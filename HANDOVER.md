@@ -1,0 +1,16 @@
+# Lumora • Engineering handover • 2026-12-23
+
+## Resume without chat history
+Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md on docs/project-handover. Main has synthetic offline Python tests only. Run bash test.sh. No production console exists. Separate project [Coordinator](https://github.com/LumoraLighting/coordinator/pull/4) handles task routing.
+
+1. Recheck [PR 5](https://github.com/LumoraLighting/lumora/pull/5) head e352938d021fa09531d7dd306aa0a81decfa4008. CI succeeded. GitHub rejected squash merge with HTTP 405 requiring one approving reviewer. Owner and PR author are the same account. Check effective branch rules and CODEOWNERS. Prefer a separate authorized contributor PR with Matias reviewing. Preserve required verify checks and final owner review. Check that temporary settings changes have been restored. Do not merge unrelated documentation before checking whether #5 needs updating.
+2. The owner reported installing Claude GitHub App and configuring CLAUDE_CODE_OAUTH_TOKEN as an Actions secret. No secret value should enter Git or logs. Workflow uses subscription OAuth only. Login, permissions and usage limits remain unverified. No paid fallback.
+3. After merge check main contains .github/workflows/claude.yml. [Issue 1](https://github.com/LumoraLighting/lumora/issues/1) is unassigned and already has ai-ready. As tinkaandersen add ai:claude once. Check Actions before retrying with exact comment @claude start if both labels already present. Do not dispatch locally too. Verify a separate feature branch, tests and PR. Never auto-merge. Workflow branch name includes LUM-001 but does not implement fixture IDs.
+4. LUM-001 must preserve references when renumbered, reject duplicate IDs and round-trip persistence. LUM-002 virtual patch depends on 001. LUM-003 offline test vectors can run independently. LUM-004 needs both 002 and 003. Keep both prerequisites explicit in the dispatcher. Target an isolated Depence test with 24 Robe Forte LTX units after verifying actual fixture mode and addresses. Never transmit to a live rig by default.
+
+## Proposed architecture and milestones
+Rust deterministic headless engine with separate clients, persisted event log and snapshots, versioned public commands and subscriptions. Evaluate SQLite, protobuf/gRPC, WebSocket, Tauri/React/TypeScript, wgpu, Lua and sandboxed Wasm. These are candidates, not fixed requirements. Validate on macOS, Linux and Windows. Keep core independent of GUI, AI, network services and vendors. Plugins cannot block output. Prototype failure behaviour and timing before scaling.
+
+0.1 patch and offline frames then sACN. 0.2 programmers, selection, groups, presets. 0.3 tracking, cues, playback. 0.4 SDK and MCP. 0.5 UI and hardware. 0.6 multiuser failover. 0.7 effects. 0.8 spatial, Spectra and pixels. 0.9 media, AI and load tests. 1.0 after field validation. Design stable IDs, extension boundaries, replication and reproducibility from day one. Versions are planning suggestions only.
+
+Record decisions, test commands, blockers and next action on issues. Preserve links to pushed commits. No reliance on a specific AI chat.
