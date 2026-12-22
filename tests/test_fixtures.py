@@ -36,3 +36,18 @@ class StableIds(unittest.TestCase):
     def test_load_duplicate_numbers_rejected(self):
         with self.assertRaises(ValueError):
             FixtureRegistry.loads('{"a": 1, "b": 1}')
+
+    def test_load_duplicate_ids_rejected(self):
+        with self.assertRaises(ValueError):
+            FixtureRegistry.loads('{"a": 1, "a": 2}')
+
+    def test_invalid_numbers_rejected(self):
+        for bad in (0, -1, 1.5, "1", None, True):
+            with self.subTest(number=bad):
+                r = FixtureRegistry()
+                a = r.add(1)
+                with self.assertRaises(ValueError):
+                    r.add(bad)
+                with self.assertRaises(ValueError):
+                    r.renumber({a: bad})
+                self.assertEqual(r.number(a), 1)
