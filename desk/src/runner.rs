@@ -23,11 +23,12 @@ use lumora_engine::playback::{Key, Playback};
 use lumora_engine::profile::{Frame, Profile, Transition};
 use lumora_engine::rig::{self, Rig, Types, Units};
 use lumora_engine::route::Routes;
+use lumora_engine::server::allow;
 use lumora_engine::shown::Shown;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
     decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Patched, Play,
-    Plugin, Plugins, Request, Rights,
+    Plugin, Plugins, Request, Rights, Settings,
 };
 use serde_json::{json, Value};
 
@@ -47,6 +48,9 @@ const EFFECTS: [&str; 9] = [
 ];
 
 /// An engine that speaks the same version never gives another kind of answer.
+/// The settings of one plugin, as text.
+const MAX_SETTINGS: usize = 8 * 1024;
+
 const ODD: &str = "the engine gave an answer that does not fit";
 
 /// Attributes that a control page draws on each unit, where it has them.
@@ -148,6 +152,11 @@ pub struct Runner {
     pages: Vec<Page>,
     /// Goes up with every change of the pages, also over a restart.
     pages_count: u64,
+    /// Of the plugins, by name. The show in the editor has none.
+    settings: BTreeMap<String, Settings>,
+    saved_settings: BTreeMap<String, Settings>,
+    /// How many times they have changed.
+    settings_count: u64,
     /// For release, and for cues without their own timing.
     fade: FadeSettings,
 }
@@ -211,9 +220,13 @@ impl Runner {
         }
         let tempo = show.tempo;
         let pages = std::mem::take(&mut show.pages);
+        let settings = std::mem::take(&mut show.plugins);
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let mut runner = Runner {
             saved_pages: pages.clone(),
+            saved_settings: settings.clone(),
+            settings,
+            settings_count: 0,
             pages,
             pages_count: since.map_or(1, |t| t.as_millis() as u64),
             link: Link::Here(Box::new(Stage::new()?)),
@@ -246,6 +259,7 @@ impl Runner {
         if !loaded {
             self.link.act(Do::Tempo(tempo), 0)?;
         }
+        self.tell_settings();
         Ok(())
     }
 
@@ -261,6 +275,7 @@ impl Runner {
         };
         self.link = Link::There(Box::new(client));
         self.sent = Sent::default();
+        self.tell_settings();
         self.tell(0).is_ok()
     }
 
@@ -348,18 +363,20 @@ impl Runner {
         let mut show = self.editor.show().clone();
         show.tempo = self.tempo(0);
         show.pages = self.pages.clone();
+        show.plugins = self.settings.clone();
         show
     }
 
     pub fn saved(&mut self) {
         self.saved = self.editor.show().clone();
         self.saved_pages = self.pages.clone();
+        self.saved_settings = self.settings.clone();
     }
 
     /// Another number means that the show may have changed.
     pub fn revision(&self) -> u64 {
-        // Both only go up.
-        self.editor.revision() + self.pages_count
+        // All of them only go up.
+        self.editor.revision() + self.pages_count + self.settings_count
     }
 
     /// Put other pages on the canvas. `known` is the count of those that were
@@ -384,13 +401,18 @@ impl Runner {
         let mut show = Show::loads(show)?;
         self.pages = std::mem::take(&mut show.pages);
         self.pages_count += 1;
+        self.settings = std::mem::take(&mut show.plugins);
+        self.settings_count += 1;
+        self.tell_settings();
         self.link.act(Do::Tempo(show.tempo), now_us)?;
         self.editor.replace(show);
         self.tell(now_us)
     }
 
     pub fn is_saved(&self) -> bool {
-        self.saved == *self.editor.show() && self.saved_pages == self.pages
+        self.saved == *self.editor.show()
+            && self.saved_pages == self.pages
+            && self.saved_settings == self.settings
     }
 
     /// Run one command line. A failed command changes nothing.
@@ -489,11 +511,75 @@ impl Runner {
 
     /// Let a plugin in, and get the address for it.
     pub fn admit(&self, name: &str, may: Rights) -> Result<Address, String> {
-        let name = name.to_string();
-        match self.link.plugins(Plugins::Admit(Plugin { name, may }))? {
-            Answer::Address(address) => Ok(address),
+        let plugin = Plugin {
+            name: name.to_string(),
+            may,
+        };
+        let Answer::Address(address) = self.link.plugins(Plugins::Admit(plugin))? else {
+            return Err(ODD.into());
+        };
+        // Before anybody has the address, so that it finds them when it comes.
+        self.tell_setting(name)?;
+        Ok(address)
+    }
+
+    /// Give the engine the settings of a plugin that is in.
+    fn tell_setting(&self, name: &str) -> Result<(), String> {
+        let settings = self.settings.get(name).cloned().unwrap_or_default();
+        let what = Plugins::Settings(name.to_string(), settings);
+        self.link.plugins(what).map(|_| ())
+    }
+
+    /// Those of all plugins that are in.
+    fn tell_settings(&self) {
+        for (plugin, _) in self.plugins().unwrap_or_default() {
+            // One that has just gone needs none.
+            let _ = self.tell_setting(&plugin.name);
+        }
+    }
+
+    /// Change settings of a plugin. Those that are null go.
+    pub fn set_settings(&mut self, name: &str, changes: Settings) -> Result<(), String> {
+        let mut settings = self.settings.get(name).cloned().unwrap_or_default();
+        for (key, value) in changes {
+            match value {
+                Value::Null => settings.remove(&key),
+                value => settings.insert(key, value),
+            };
+        }
+        if json!(settings).to_string().len() > MAX_SETTINGS {
+            return Err(format!(
+                "the settings of {name} are longer than {MAX_SETTINGS} bytes"
+            ));
+        }
+        match settings.is_empty() {
+            true => self.settings.remove(name),
+            false => self.settings.insert(name.to_string(), settings),
+        };
+        self.settings_count += 1;
+        self.tell_setting(name)
+    }
+
+    pub fn settings(&self, name: &str) -> Option<&Settings> {
+        self.settings.get(name)
+    }
+
+    /// What plugins have for their parts.
+    pub fn shows(&self) -> Result<BTreeMap<String, Value>, String> {
+        match self.link.plugins(Plugins::Shows)? {
+            Answer::Shows(all) => Ok(all),
             _ => Err(ODD.into()),
         }
+    }
+
+    /// Do what a part of a plugin asks for, if the plugin may.
+    pub fn act_for(&mut self, may: Rights, what: Do) -> Result<(), String> {
+        let request = Request::Do(what);
+        allow(may, &request)?;
+        let Request::Do(what) = request else {
+            return Err(ODD.into());
+        };
+        self.link.act(what, 0).map(|_| ())
     }
 
     /// Put a plugin out.

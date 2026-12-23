@@ -1,26 +1,9 @@
 /* A free canvas in the dim working light backstage. Areas are marked like places
    on a stage floor, with tape, and the buttons that lead there have the same tape.
    Colours, fonts and distances are in theme.css. */
-:root { color-scheme: dark; font: var(--weight) var(--size)/1.35 var(--font); font-variant-numeric: tabular-nums; }
-* { box-sizing: border-box; margin: 0; }
-[hidden] { display: none !important; }
+
 html, body { height: 100%; overflow: hidden; }
-body { background: var(--ground); color: var(--text); display: flex; flex-direction: column; }
-b, strong { font-weight: var(--weight-strong); }
-button, input, select {
-  font: inherit; color: inherit; background: var(--button); border: 1px solid transparent;
-  border-radius: var(--round); min-height: var(--press); padding: 0 12px;
-}
-button { cursor: pointer; touch-action: manipulation; }
-button:hover { border-color: var(--line); }
-button:active { background: var(--line); }
-button:disabled, input:disabled { opacity: .45; cursor: default; }
-input { background: var(--well); border-color: var(--line); min-width: 0; }
-input::placeholder { color: var(--muted); opacity: 1; }
-input[type=checkbox] { min-height: 0; width: 18px; height: 18px; }
-a { color: inherit; }
-:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
-.symbol { width: var(--symbol); height: var(--symbol); display: block; fill: none; stroke: currentColor; stroke-width: var(--stroke); stroke-linecap: round; stroke-linejoin: round; }
+body { background: var(--ground); display: flex; flex-direction: column; }
 
 /* The top */
 #bar, #tabs { display: flex; align-items: center; gap: 2px; padding: 0 var(--pad); background: var(--panel); position: relative; z-index: 4; }
@@ -69,6 +52,9 @@ a { color: inherit; }
 .part { position: absolute; background: var(--panel); border-radius: var(--round-panel); display: grid; grid-template-rows: auto minmax(0, 1fr); cursor: default; }
 .part > h2 { font-size: var(--size-small); font-weight: var(--weight); color: var(--muted); padding: 6px 12px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .part.bare { background: none; grid-template-rows: minmax(0, 1fr); }
+/* A page of a plugin */
+.frame { display: block; border: 0; width: 100%; height: 100%; border-radius: 0 0 var(--round-panel) var(--round-panel); background: var(--panel); }
+.body:has(> .frame) { padding: 0; overflow: hidden; }
 .body { padding: 6px var(--pad) var(--pad); min-height: 0; min-width: 0; overflow: auto; container-type: size; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .bare .body { padding: 0; }
 .none { color: var(--muted); }
@@ -171,13 +157,6 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .fader.slide span { position: static; }
 .fader.slide output { text-align: right; color: var(--muted); font-size: var(--size-small); }
 .fader.slide.held output { color: var(--held); }
-.fader.slide input { appearance: none; -webkit-appearance: none; background: none; border: 0; padding: 0; width: 100%; cursor: pointer; }
-.fader.slide input::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: var(--line); }
-.fader.slide input::-moz-range-track { height: 6px; border-radius: 3px; background: var(--line); }
-.fader.slide input::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 28px; margin-top: -11px; border-radius: 3px; background: var(--text); }
-.fader.slide input::-moz-range-thumb { width: 14px; height: 28px; border: 0; border-radius: 3px; background: var(--text); }
-input[type=color] { padding: 4px; width: 60px; }
-select { padding: 0 6px; background: var(--well); border-color: var(--line); max-width: 100%; min-width: 0; }
 .new-effect { display: flex; flex-wrap: wrap; gap: var(--gap); padding-bottom: 8px; }
 .effect { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 18px; align-items: center; border-top: 1px solid var(--line); padding: 6px 0; }
 .effect > :nth-child(1) { font-weight: var(--weight-strong); }

@@ -20,7 +20,7 @@ const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 11] = [
+const FILES: [(&str, &str, &str); 14] = [
     ("/", HTML, include_str!("../ui/index.html")),
     ("/app.js", SCRIPT, include_str!("../ui/app.js")),
     ("/style.css", STYLE, include_str!("../ui/style.css")),
@@ -29,6 +29,10 @@ const FILES: [(&str, &str, &str); 11] = [
     ("/canvas", HTML, include_str!("../ui/canvas.html")),
     ("/canvas.js", SCRIPT, include_str!("../ui/canvas.js")),
     ("/canvas.css", STYLE, include_str!("../ui/canvas.css")),
+    ("/base.css", STYLE, include_str!("../ui/base.css")),
+    // For parts of plugins, see [`part_page`].
+    ("/part.js", SCRIPT, include_str!("../ui/part.js")),
+    ("/part.css", STYLE, include_str!("../ui/part.css")),
     ("/parts.js", SCRIPT, include_str!("../ui/parts.js")),
     ("/theme.css", STYLE, include_str!("../ui/theme.css")),
     ("/symbols.js", SCRIPT, include_str!("../ui/symbols.js")),
@@ -56,6 +60,17 @@ pub enum Call {
     Pages {
         known: u64,
         pages: Vec<Page>,
+    },
+    /// The page of a part that a plugin has, as text.
+    PartPage {
+        plugin: String,
+        part: String,
+    },
+    /// What a part of a plugin wants: change settings, and then do something.
+    Part {
+        plugin: String,
+        set: Map<String, Value>,
+        act: Option<Value>,
     },
     /// List the modes in a GDTF file, or import the one with this index.
     Gdtf {
@@ -193,13 +208,45 @@ enum Ask {
 struct Response {
     status: &'static str,
     kind: &'static str,
+    /// What the browser lets the page do.
+    policy: String,
     body: String,
+}
+
+/// Lumora's own pages.
+const OWN: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+                   img-src data:; frame-src 'self'; base-uri 'none'; form-action 'none'; \
+                   frame-ancestors 'none'";
+
+/// A page of a plugin. It is in a frame on the canvas, as if it came from
+/// another place: it can talk to the canvas, which says who it is and passes on
+/// what it wants, and to nobody else.
+fn part_page(host: &str, text: &str) -> Response {
+    let own = format!("http://{host}");
+    let head = concat!(
+        "<!DOCTYPE html>\n<meta charset=\"utf-8\">\n",
+        "<link rel=\"stylesheet\" href=\"/theme.css\">\n",
+        "<link rel=\"stylesheet\" href=\"/base.css\">\n",
+        "<link rel=\"stylesheet\" href=\"/part.css\">\n",
+        "<script src=\"/part.js\"></script>\n",
+    );
+    Response {
+        policy: format!(
+            "sandbox allow-scripts allow-forms; default-src 'none'; \
+             script-src {own}/part.js 'unsafe-inline'; \
+             style-src {own}/theme.css {own}/base.css {own}/part.css 'unsafe-inline'; \
+             img-src data:; font-src data:; base-uri 'none'; form-action 'none'; \
+             frame-ancestors {own}"
+        ),
+        ..ok(HTML, &format!("{head}{text}"))
+    }
 }
 
 fn ok(kind: &'static str, body: &str) -> Response {
     Response {
         status: "200 OK",
         kind,
+        policy: OWN.into(),
         body: body.to_string(),
     }
 }
@@ -208,6 +255,7 @@ fn refuse(status: &'static str) -> Response {
     Response {
         status,
         kind: "text/plain",
+        policy: OWN.into(),
         body: status.to_string(),
     }
 }
@@ -224,12 +272,11 @@ fn answer(
         stream,
         "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\n\
          Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
-         Referrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; \
-         script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; \
-         base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n",
+         Referrer-Policy: same-origin\r\nContent-Security-Policy: {}\r\n\r\n",
         r.status,
         r.kind,
-        r.body.len()
+        r.body.len(),
+        r.policy
     )?;
     stream.write_all(r.body.as_bytes())?;
     stream.flush()?;
@@ -287,12 +334,25 @@ fn respond(
                 Err(_) => refuse("400 Bad Request"),
             }
         }
+        ["GET", path, _] if path.starts_with("/part/") => {
+            let Some((plugin, name)) = path["/part/".len()..].split_once('/') else {
+                return Ok(refuse("404 Not Found"));
+            };
+            let page = handle(Ask::Call(Call::PartPage {
+                plugin: plugin.to_string(),
+                part: name.to_string(),
+            }));
+            match page {
+                Ok(Value::String(text)) => part_page(host, &text),
+                _ => refuse("404 Not Found"),
+            }
+        }
         ["GET", path, _] => match FILES.iter().find(|(at, ..)| *at == path) {
             Some((_, kind, text)) => ok(kind, text),
             None => refuse("404 Not Found"),
         },
         ["POST", path, _]
-            if ["/command", "/pages"].contains(&path)
+            if ["/command", "/pages", "/part"].contains(&path)
                 || path.split('?').next() == Some("/gdtf") =>
         {
             if header("origin") != Some(&format!("http://{host}")) {
@@ -303,7 +363,7 @@ fn respond(
                 return Ok(refuse("411 Length Required"));
             };
             let most = match path {
-                "/command" => MAX_BODY,
+                "/command" | "/part" => MAX_BODY,
                 "/pages" => MAX_PAGES,
                 _ => MAX_FILE,
             };
@@ -324,6 +384,10 @@ fn respond(
                     Ok(NewPages { known, pages }) => Some(Call::Pages { known, pages }),
                     Err(_) => None,
                 },
+                "/part" => match serde_json::from_slice(&body) {
+                    Ok(Wish { plugin, set, act }) => Some(Call::Part { plugin, set, act }),
+                    Err(_) => None,
+                },
                 _ => parse_file(path, body),
             };
             match call {
@@ -340,6 +404,16 @@ fn respond(
 struct NewPages {
     known: u64,
     pages: Vec<Page>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wish {
+    plugin: String,
+    #[serde(default)]
+    set: Map<String, Value>,
+    #[serde(default, rename = "do")]
+    act: Option<Value>,
 }
 
 fn parse_file(path: &str, file: Vec<u8>) -> Option<Call> {

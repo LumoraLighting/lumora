@@ -1,0 +1,68 @@
+<!-- An example of a part for the canvas. See desk/ui/part.js for what it can do. -->
+<style>
+  body { display: grid; grid-template-rows: minmax(40px, 1fr) auto; gap: var(--gap); }
+  svg { width: 100%; height: 100%; }
+  path { fill: none; stroke: var(--line); stroke-width: 3; vector-effect: non-scaling-stroke; }
+  .on path { stroke: var(--go); }
+  #dot { position: absolute; width: 14px; height: 14px; margin: -7px; border-radius: 50%; background: var(--text); }
+  #curve { position: relative; min-height: 0; margin: 8px; }
+  form { display: grid; grid-template-columns: auto 1fr 3.4em; gap: 0 8px; align-items: center; }
+  label { display: contents; }
+  input { min-height: 34px; }
+  output { text-align: right; color: var(--muted); }
+  button { grid-column: 1 / -1; }
+  [aria-pressed=true] { background: var(--go); color: var(--on-go); }
+</style>
+<div id="curve">
+  <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path></path></svg>
+  <div id="dot" hidden></div>
+</div>
+<form>
+  <label>Seconds <input id="seconds" type="range" min="1" max="20" step="0.5"><output></output></label>
+  <label>Lowest <input id="low" type="range" min="0" max="100"><output></output></label>
+  <label>Highest <input id="high" type="range" min="0" max="100"><output></output></label>
+  <button id="on" type="button">Breathe</button>
+</form>
+<script>
+  const $ = (id) => document.getElementById(id);
+  // As in breathe.py, for what was never set.
+  const now = { seconds: 6, low: 20, high: 100, on: true };
+  let phase = null; // what the program says, and when
+  const level = (at) => now.low + (now.high - now.low) * (0.5 - 0.5 * Math.cos(at * 2 * Math.PI));
+
+  function draw() {
+    for (const id of ["seconds", "low", "high"]) {
+      $(id).value = now[id];
+      $(id).nextElementSibling.textContent = `${now[id]}${id === "seconds" ? " s" : "%"}`;
+    }
+    $("on").ariaPressed = now.on;
+    document.body.className = now.on ? "on" : "";
+    const points = Array.from({ length: 51 }, (_, i) => `${i * 2},${100 - level(i / 50)}`);
+    document.querySelector("path").setAttribute("d", `M${points.join("L")}`);
+  }
+  for (const id of ["seconds", "low", "high"]) $(id).addEventListener("input", () => {
+    now[id] = Number($(id).value);
+    lumora.set({ [id]: now[id] });
+    draw();
+  });
+  $("on").addEventListener("click", () => {
+    now.on = !now.on;
+    lumora.set({ on: now.on });
+    draw();
+  });
+
+  lumora.on(({ settings, shows }) => {
+    Object.assign(now, { seconds: 6, low: 20, high: 100, on: true }, settings);
+    if (shows?.phase !== phase?.at) phase = shows && { at: shows.phase, since: performance.now() };
+    draw();
+  });
+  (function frame() {
+    $("dot").hidden = !phase || !now.on;
+    if (phase) {
+      const at = (phase.at + (performance.now() - phase.since) / 1000 / now.seconds) % 1;
+      $("dot").style.left = `${at * 100}%`;
+      $("dot").style.top = `${100 - level(at)}%`;
+    }
+    requestAnimationFrame(frame);
+  })();
+</script>

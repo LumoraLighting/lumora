@@ -22,13 +22,15 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 use crate::guard::{Start, PARTS};
 use crate::news::{Board, Snapshot};
 use crate::output;
 use crate::stage::{Live, Loaded, Stage};
 use crate::wire::{
-    decode, encode, Address, Answer, Config, Do, Edit, Follow, Hello, Line, Plugin, Plugins,
-    Request, Rights, Welcome, PLUGINS_FROM, VERSION,
+    decode, encode, Address, Answer, Ask, Config, Do, Edit, Follow, Hello, Line, Plugin, Plugins,
+    Request, Rights, Settings, Welcome, PLUGINS_FROM, VERSION,
 };
 
 /// Longer than any [`Hello`].
@@ -40,6 +42,8 @@ const ALONE: Duration = Duration::from_secs(10);
 
 /// The longest request of a plugin.
 const MAX_LINE: u64 = 256 * 1024;
+/// The longest [`Request::Show`].
+const MAX_SHOW: usize = 64 * 1024;
 const MAX_PLUGINS: usize = 16;
 /// Plugins get one part in this many of the time.
 const SHARE: u32 = 4;
@@ -159,6 +163,8 @@ struct Kept {
     id: u64,
     key: String,
     plugin: Plugin,
+    #[serde(default)]
+    settings: Settings,
 }
 
 struct Engine {
@@ -253,15 +259,15 @@ impl Engine {
             plugins: Mutex::new(
                 std::mem::take(&mut self.plugins)
                     .into_iter()
-                    .map(|Kept { id, key, plugin }| {
-                        let stream = None;
+                    .map(|kept| {
+                        let name = kept.plugin.name.clone();
+                        let (stream, shows) = (None, None);
                         let admitted = Admitted {
-                            id,
-                            key,
-                            plugin,
+                            kept,
                             stream,
+                            shows,
                         };
-                        (admitted.plugin.name.clone(), admitted)
+                        (name, admitted)
                     })
                     .collect(),
             ),
@@ -329,7 +335,9 @@ impl Engine {
                                 Request::Set { values, gone } => {
                                     self.stage.set(id, &name, values, gone)
                                 }
-                                Request::Plugins(_) | Request::Follow(_) => Err("not here".into()),
+                                Request::Plugins(_) | Request::Show(_) | Request::Follow(_) => {
+                                    Err("not here".into())
+                                }
                             };
                             let _ = reply.send(answer);
                             used += begin.elapsed();
@@ -360,9 +368,10 @@ impl Engine {
                             answer
                         }
                         // The door has taken care of these.
-                        Request::Set { .. } | Request::Plugins(_) | Request::Follow(_) => {
-                            Err("not here".into())
-                        }
+                        Request::Set { .. }
+                        | Request::Plugins(_)
+                        | Request::Show(_)
+                        | Request::Follow(_) => Err("not here".into()),
                     };
                     if last {
                         // Before the answer, so that a new engine can start
@@ -483,11 +492,11 @@ enum Who {
 }
 
 struct Admitted {
-    id: u64,
-    key: String,
-    plugin: Plugin,
+    kept: Kept,
     /// While it is connected.
     stream: Option<TcpStream>,
+    /// For its parts, while it is connected.
+    shows: Option<Value>,
 }
 
 /// Lets in one desk at a time, and the plugins that it has admitted.
@@ -512,8 +521,8 @@ impl Door {
             return Some(Who::Desk);
         }
         let plugins = self.plugins();
-        let found = plugins.values().find(|p| p.key == key)?;
-        Some(Who::Plugin(found.id, found.plugin.clone()))
+        let found = plugins.values().find(|p| p.kept.key == key)?;
+        Some(Who::Plugin(found.kept.id, found.kept.plugin.clone()))
     }
 
     fn answer(&self, stream: TcpStream, events: &Sender<Event>) {
@@ -557,14 +566,14 @@ impl Door {
                 // This one is shut down when the desk puts the plugin out.
                 let Ok(copy) = stream.try_clone() else { return };
                 match self.plugins().get_mut(&plugin.name) {
-                    Some(p) if p.id == id && p.stream.is_none() => p.stream = Some(copy),
+                    Some(p) if p.kept.id == id && p.stream.is_none() => p.stream = Some(copy),
                     _ => return refuse("a plugin with this key is already connected"),
                 }
                 self.plugin(&stream, lines, events, id, &plugin);
                 // First, so that its values are gone when it can come back.
                 let _ = events.send(Event::Left(id));
                 match self.plugins().get_mut(&plugin.name) {
-                    Some(p) if p.id == id => p.stream = None,
+                    Some(p) if p.kept.id == id => (p.stream, p.shows) = (None, None),
                     _ => {}
                 }
             }
@@ -599,7 +608,9 @@ impl Door {
             }
             let answer = request.and_then(|request| match request {
                 Request::Plugins(what) => self.manage(what),
-                Request::Set { .. } => Err("only plugins set values like that".into()),
+                Request::Set { .. } | Request::Show(_) | Request::Ask(Ask::Settings) => {
+                    Err("only plugins do that".into())
+                }
                 request => ask(events, None, request),
             });
             if voice.answer(answer).is_err() {
@@ -641,6 +652,14 @@ impl Door {
             }
             let answer = request.and_then(|request| {
                 allow(plugin.may, &request)?;
+                let request = match request {
+                    Request::Ask(Ask::Settings) => return self.settings(id, &plugin.name),
+                    Request::Show(_) if line.len() > MAX_SHOW => {
+                        return Err(format!("a part can get at most {MAX_SHOW} bytes"));
+                    }
+                    Request::Show(what) => return self.show(id, &plugin.name, what),
+                    request => request,
+                };
                 ask(events, Some((id, plugin.name.clone())), request)
             });
             if voice.answer(answer).is_err() {
@@ -649,16 +668,30 @@ impl Door {
         }
     }
 
+    // The light has nothing to do with these, so the main loop is not asked.
+
+    fn settings(&self, id: u64, name: &str) -> Result_<Answer> {
+        let plugins = self.plugins();
+        let mine = plugins.get(name).filter(|p| p.kept.id == id);
+        let settings = &mine.ok_or("the plugin is out")?.kept.settings;
+        Ok(Answer::Settings(settings.clone()))
+    }
+
+    fn show(&self, id: u64, name: &str, what: Value) -> Result_<Answer> {
+        let mut plugins = self.plugins();
+        let mine = plugins.get_mut(name).filter(|p| p.kept.id == id);
+        mine.ok_or("the plugin is out")?.shows = Some(what);
+        Ok(Answer::Done)
+    }
+
     fn manage(&self, what: Plugins) -> Result_<Answer> {
         let mut plugins = self.plugins();
         // Before the answer, so that a key that was given out holds.
         let keep = |plugins: &BTreeMap<String, Admitted>| {
-            let kept = |p: &Admitted| Kept {
-                id: p.id,
-                key: p.key.clone(),
-                plugin: p.plugin.clone(),
-            };
-            tell(PARTS[2], &plugins.values().map(kept).collect::<Vec<_>>());
+            tell(
+                PARTS[2],
+                &plugins.values().map(|p| &p.kept).collect::<Vec<_>>(),
+            );
         };
         // Its own thread sees that the connection has ended, and does the rest.
         let put_out = |old: Admitted| {
@@ -669,8 +702,22 @@ impl Door {
         match what {
             Plugins::List => {
                 let all = plugins.values();
-                let all = all.map(|p| (p.plugin.clone(), p.stream.is_some()));
+                let all = all.map(|p| (p.kept.plugin.clone(), p.stream.is_some()));
                 Ok(Answer::Plugins(all.collect()))
+            }
+            Plugins::Settings(name, settings) => {
+                let plugin = plugins.get_mut(&name);
+                plugin
+                    .ok_or_else(|| format!("no plugin {name}"))?
+                    .kept
+                    .settings = settings;
+                keep(&plugins);
+                Ok(Answer::Done)
+            }
+            Plugins::Shows => {
+                let shows =
+                    |(name, p): (&String, &Admitted)| Some((name.clone(), p.shows.clone()?));
+                Ok(Answer::Shows(plugins.iter().filter_map(shows).collect()))
             }
             Plugins::Dismiss(name) => {
                 let old = plugins.remove(&name);
@@ -687,10 +734,14 @@ impl Door {
                     ..self.address.clone()
                 };
                 let new = Admitted {
-                    id: self.ids.fetch_add(1, Ordering::SeqCst),
-                    key: address.key.clone(),
-                    plugin: plugin.clone(),
+                    kept: Kept {
+                        id: self.ids.fetch_add(1, Ordering::SeqCst),
+                        key: address.key.clone(),
+                        plugin: plugin.clone(),
+                        settings: Settings::new(),
+                    },
                     stream: None,
+                    shows: None,
                 };
                 plugins
                     .insert(plugin.name, new)
@@ -762,9 +813,10 @@ fn say_in_turn(stream: &Mutex<TcpStream>, line: &Line, is_on: impl Fn() -> bool)
     }
 }
 
-fn allow(may: Rights, request: &Request) -> Result_<()> {
+/// Whether a plugin with these rights may ask for this.
+pub fn allow(may: Rights, request: &Request) -> Result_<()> {
     let (allowed, right) = match request {
-        Request::Ask(_) | Request::Follow(_) => return Ok(()),
+        Request::Ask(_) | Request::Follow(_) | Request::Show(_) => return Ok(()),
         Request::Set { .. } => (may.values, "values"),
         Request::Do(Do::Blackout(_) | Do::Master(_)) => (may.master, "master"),
         Request::Do(Do::Edit(_) | Do::Stop) | Request::Plugins(_) => {

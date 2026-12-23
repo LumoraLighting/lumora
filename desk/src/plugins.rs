@@ -12,6 +12,17 @@
 //! on it starts with Lumora. Its program finds the engine's address in the
 //! environment variable [`ADDRESS`], and must end when the connection does.
 //!
+//! It can have parts for the canvas:
+//!
+//! ```json
+//! "parts": { "speed": { "name": "Speed", "about": "How fast it goes.",
+//!                       "page": "speed.html", "size": [300, 200] } }
+//! ```
+//!
+//! `page` is a file in the folder of the plugin: what goes in the body of an HTML
+//! page, with its scripts and styles in it. `desk/ui/part.js` says what such a
+//! page can do. It never has more rights than the plugin.
+//!
 //! Without `run`, some other program starts it, such as the app of a device. It
 //! finds the address in `plugins/NAME.json` in the home of Lumora, a new one
 //! each time an engine starts.
@@ -24,7 +35,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lumora_engine::client;
-use lumora_engine::wire::{encode, Address, Plugin, Rights};
+use lumora_engine::wire::{encode, Address, Do, Plugin, Rights, Settings};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::autosave::write_file;
@@ -39,6 +51,10 @@ const AGAIN: Duration = Duration::from_secs(2);
 /// It is given up when it fails this many times in a row, each before `STEADY`.
 const TRIES: u32 = 3;
 const STEADY: Duration = Duration::from_secs(60);
+
+/// The largest page of a part.
+const MAX_PAGE: u64 = 1024 * 1024;
+const SIZES: std::ops::RangeInclusive<u32> = 40..=2000;
 
 /// What the user wants with plugins.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,12 +94,47 @@ pub fn is_name(name: &str) -> bool {
     (1..=32).contains(&name.len()) && name.chars().all(fits)
 }
 
+/// One that can be put on the canvas.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Part {
+    name: String,
+    #[serde(default)]
+    about: String,
+    /// A file in the folder of the plugin.
+    page: String,
+    size: [u32; 2],
+}
+
+impl Part {
+    fn check(&self, id: &str) -> Result<(), String> {
+        let words = |s: &str, most| !s.trim().is_empty() && s.chars().count() <= most;
+        let file = Path::new(&self.page);
+        if !is_name(id) {
+            return Err(format!("the part {id} needs an id of a-z, 0-9, - and _"));
+        }
+        if !words(&self.name, 40) || self.about.chars().count() > 200 {
+            return Err(format!("the part {id} needs a name of at most 40 letters"));
+        }
+        // Nothing outside of its folder.
+        let plain = file.file_name() == Some(file.as_os_str());
+        if !plain || self.page.contains('\\') || !self.page.ends_with(".html") {
+            return Err(format!("page of the part {id} must be an .html file"));
+        }
+        if !self.size.iter().all(|s| SIZES.contains(s)) {
+            return Err(format!("size of the part {id} goes from 40 to 2000"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct Manifest {
     about: String,
     /// Empty if another program starts it.
     run: Vec<String>,
     may: Rights,
+    parts: BTreeMap<String, Part>,
 }
 
 impl Manifest {
@@ -92,7 +143,7 @@ impl Manifest {
         let doc = doc.as_object().ok_or("it must be an object")?;
         if let Some(other) = doc
             .keys()
-            .find(|k| !["about", "run", "may"].contains(&k.as_str()))
+            .find(|k| !["about", "run", "may", "parts"].contains(&k.as_str()))
         {
             return Err(format!("{other} is not known. A newer Lumora may know it"));
         }
@@ -111,6 +162,11 @@ impl Manifest {
             return Err("run must name a program".into());
         }
         let may = rights(may.iter().map(String::as_str));
+        let parts: BTreeMap<String, Part> = match doc.get("parts") {
+            None => BTreeMap::new(),
+            Some(parts) => BTreeMap::deserialize(parts).map_err(|e| format!("parts: {e}"))?,
+        };
+        parts.iter().try_for_each(|(id, part)| part.check(id))?;
         Ok(Manifest {
             about: doc
                 .get("about")
@@ -119,6 +175,7 @@ impl Manifest {
                 .to_string(),
             run,
             may: may.ok_or("may takes play, values and master")?,
+            parts,
         })
     }
 }
@@ -525,12 +582,91 @@ impl Host {
         }
     }
 
-    fn state(on: Option<&On>) -> (&'static str, Option<&str>) {
+    /// What a plugin that is on may do, and how it is installed.
+    fn working(&self, name: &str) -> Result<(Rights, &Path, &Manifest), String> {
+        let on = self.on.get(name);
+        let on = on.filter(|on| !matches!(on.state, State::Stopped(_)));
+        let on = on.ok_or_else(|| format!("the plugin {name} is off"))?;
+        let found = self.installed.get(name).ok_or("it is not installed")?;
+        let manifest = found.manifest.as_ref().map_err(String::clone)?;
+        Ok((on.may, &found.folder, manifest))
+    }
+
+    /// The page of a part. Nothing of a plugin is shown before the user has turned
+    /// it on.
+    pub fn page(&self, name: &str, part: &str) -> Result<String, String> {
+        let (_, folder, manifest) = self.working(name)?;
+        let part = manifest.parts.get(part);
+        let page = &part.ok_or("the plugin has no such part")?.page;
+        let failed = |e: std::io::Error| format!("{page}: {e}");
+        let folder = folder.canonicalize().map_err(failed)?;
+        let file = folder.join(page).canonicalize().map_err(failed)?;
+        if file.parent() != Some(&folder) {
+            return Err(format!("{page} is not in the folder of the plugin"));
+        }
+        let mut text = String::new();
+        let file = File::open(file).map_err(failed)?;
+        let length = file.take(MAX_PAGE + 1).read_to_string(&mut text);
+        match length.map_err(failed)? as u64 > MAX_PAGE {
+            true => Err(format!("{page} is larger than {MAX_PAGE} bytes")),
+            false => Ok(text),
+        }
+    }
+
+    /// Do what a part wants, within the rights that the user has given the plugin.
+    pub fn wish(
+        &self,
+        runner: &mut Runner,
+        name: &str,
+        set: Settings,
+        act: Option<Value>,
+    ) -> Result<(), String> {
+        let (may, _, manifest) = self.working(name)?;
+        if manifest.parts.is_empty() {
+            return Err(format!("the plugin {name} has no parts"));
+        }
+        let failed = |e: String| format!("{name}: {e}");
+        if !set.is_empty() {
+            runner.set_settings(name, set).map_err(failed)?;
+        }
+        if let Some(act) = act {
+            let act: Do = serde_json::from_value(act).map_err(|e| failed(e.to_string()))?;
+            runner.act_for(may, act).map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    /// For the parts of plugins that are on.
+    pub fn view_parts(&self, runner: &Runner) -> Value {
+        let with =
+            |name: &&String| matches!(self.working(name), Ok((.., m)) if !m.parts.is_empty());
+        let names: Vec<&String> = self.on.keys().filter(with).collect();
+        if names.is_empty() {
+            return json!({});
+        }
+        let shows = runner.shows().unwrap_or_default();
+        let row = |name: &String| {
+            let settings = runner.settings(name).cloned().unwrap_or_default();
+            let row = json!({ "settings": settings, "shows": shows.get(name) });
+            (name.clone(), row)
+        };
+        Value::Object(names.into_iter().map(row).collect())
+    }
+
+    fn state<'a>(
+        installed: Option<&Installed>,
+        on: Option<&'a On>,
+    ) -> (&'static str, Option<&'a str>) {
+        let manifest = installed.and_then(|p| p.manifest.as_ref().ok());
         match on {
             None => ("off", None),
             Some(on) => match &on.state {
                 State::Stopped(why) => ("stopped", Some(why)),
                 State::Running { .. } | State::Outside(_) if on.connected => ("running", None),
+                // It may well have no program.
+                State::Outside(_) if manifest.is_some_and(|m| !m.parts.is_empty()) => {
+                    ("ready", None)
+                }
                 State::Outside(_) => ("waiting", None),
                 _ => ("starting", None),
             },
@@ -547,7 +683,7 @@ impl Host {
     fn list(&self, runner: &Runner) -> Result<String, String> {
         let mut rows = Vec::new();
         for (name, (installed, on)) in self.all() {
-            let (state, why) = Host::state(on);
+            let (state, why) = Host::state(installed, on);
             let mut row = format!("{name}: {state}");
             match installed.map(|p| &p.manifest) {
                 Some(Ok(m)) => row += &format!(", may {}. {}", m.may, m.about),
@@ -572,7 +708,7 @@ impl Host {
     /// For the control page.
     pub fn view(&self) -> Value {
         let row = |(name, (installed, on)): (&str, (Option<&Installed>, Option<&On>))| {
-            let (state, why) = Host::state(on);
+            let (state, why) = Host::state(installed, on);
             let manifest = installed.map(|p| &p.manifest);
             let broken = manifest.and_then(|m| m.as_ref().err());
             let manifest = manifest.and_then(|m| m.as_ref().ok());
@@ -583,6 +719,12 @@ impl Host {
                 "why": why.or(broken.map(String::as_str)),
                 "about": manifest.map(|m| &m.about),
                 "may": manifest.map(|m| words(m.may)),
+                "parts": manifest.map(|m| m.parts.iter().map(|(id, p)| json!({
+                    "id": id,
+                    "name": p.name,
+                    "about": p.about,
+                    "size": p.size,
+                })).collect::<Vec<_>>()),
             })
         };
         self.all().into_iter().map(row).collect()

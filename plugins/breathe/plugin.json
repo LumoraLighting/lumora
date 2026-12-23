@@ -1,5 +1,13 @@
 {
   "about": "Every dimmer slowly breathes over the cues. An example.",
   "run": ["python3", "breathe.py"],
-  "may": ["values"]
+  "may": ["values"],
+  "parts": {
+    "breath": {
+      "name": "Breathe",
+      "about": "How fast and how deep the dimmers breathe",
+      "page": "breath.html",
+      "size": [320, 300]
+    }
+  }
 }

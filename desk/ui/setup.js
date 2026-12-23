@@ -7,7 +7,7 @@ const touched = { "patch-unit": false, "patch-at": false };
 for (const id of Object.keys(touched)) $(id).addEventListener("input", () => { touched[id] = $(id).value.trim() !== ""; });
 
 const RIGHTS = { play: "run cues and tempo", values: "set values", master: "use master and blackout" };
-const STATES = { off: "Off", starting: "Starting", waiting: "Waiting for its program", running: "Running", stopped: "Stopped" };
+const STATES = { off: "Off", starting: "Starting", waiting: "Waiting for its program", ready: "On", running: "Running", stopped: "Stopped" };
 
 function drawInstalled(plugins) {
   list("installed", plugins, (p) => {
@@ -27,6 +27,7 @@ function drawInstalled(plugins) {
     const about = make("div");
     about.append(make("p", "", p.about ?? ""));
     if (p.may) about.append(make("p", "may", `It may ${may}.`));
+    if (p.parts?.length) about.append(make("p", "may", `For the canvas: ${p.parts.map((part) => part.name).join(", ")}.`));
     if (p.why) about.append(make("p", "why", `${p.why[0].toUpperCase()}${p.why.slice(1)}`));
     row.append(make("b", "", p.name), make("span", p.state, STATES[p.state]), about, buttons);
     return row;

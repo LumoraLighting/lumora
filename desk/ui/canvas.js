@@ -294,7 +294,7 @@ $("world").addEventListener("focusin", (event) => {
 
 // -- the page -------------------------------------------------------------------------
 
-const partOf = (o) => parts[o.type] ?? { name: o.type };
+const partOf = (o) => parts[o.type] ?? pluginPart(o.type) ?? { name: o.type };
 function partTitle(o) {
   const { name, list } = partOf(o);
   if (!list) return name;
@@ -330,7 +330,7 @@ function partElement(o) {
         setText(name, text);
       }
       // Its list can be deleted, and come back with Undo.
-      const why = !kind.make ? "This part is not in this version of Lumora." : kind.list && !theList(o) ? "This cue list is gone. Press Edit to choose another." : null;
+      const why = kind.why ? kind.why() : !kind.make ? "This part is not in this version of Lumora." : kind.list && !theList(o) ? "This cue list is gone. Press Edit to choose another." : null;
       if (why) {
         setText(gone, why);
         if (!gone.isConnected) body.replaceChildren(gone);
@@ -543,7 +543,7 @@ function openPicker(event) {
   const search = field("Search");
   const found = make("div");
   box.append(search, found);
-  const kinds = [[null, { name: "Area", about: "A place with a name that buttons lead to", group: WAY }], ...Object.entries(parts)];
+  const kinds = [[null, { name: "Area", about: "A place with a name that buttons lead to", group: WAY }], ...Object.entries(parts), ...pluginParts()];
   const put = (type, kind) => {
     box.remove();
     if (!type) {
@@ -726,6 +726,8 @@ document.addEventListener("keydown", (event) => {
   if (event.target.matches("input, select")) return;
   run(event.shiftKey ? "one" : "tap");
 });
+// A page of a plugin has the press for itself, but a menu must close all the same.
+addEventListener("blur", () => { if (document.activeElement?.matches("iframe")) closeAll(); });
 addEventListener("resize", () => { if (pages) look(); });
 
 // -- drawing --------------------------------------------------------------------------------
