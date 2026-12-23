@@ -684,6 +684,7 @@ const parts = {
     make(body, o) { body.append(make("p", "text", o.text || "Press Edit to write here")); return {}; },
   },
 
+
   command: {
     name: "Command line", about: "For those who like to type", group: WAY, size: [420, 40], bare: true,
     make(body) {
@@ -710,3 +711,109 @@ const parts = {
 };
 const typed = [];
 let typedAt = 0;
+
+// -- parts of plugins ------------------------------------------------------------
+// Such a part is a page in a frame that can reach nothing but this script, see
+// part.js. Lumora itself checks what its plugin may do. The type of a part is
+// "plugin:NAME/ID", so a Lumora that does not know it keeps it.
+
+const PLUGINS = "Plugins";
+const pluginType = (p, part) => `plugin:${p.name}/${part.id}`;
+
+/** All that are installed, as in `parts`. */
+const pluginParts = () => state.installed.flatMap((p) => (p.parts ?? []).map((part) => [pluginType(p, part), { ...pluginPart(pluginType(p, part)), about: part.about || `From ${p.name}` }]));
+
+function pluginPart(type) {
+  const [, plugin, id] = /^plugin:([^/]+)\/(.+)$/.exec(type) ?? [];
+  if (!plugin) return null;
+  const now = () => state.installed.find((p) => p.name === plugin);
+  const part = now()?.parts?.find((q) => q.id === id);
+  return {
+    name: part?.name ?? plugin,
+    group: PLUGINS,
+    size: part?.size,
+    why() {
+      const p = now();
+      if (!p) return `The plugin ${plugin} is not installed.`;
+      if (!p.on) return `The plugin ${plugin} is off. Turn it on under Plugins.`;
+      if (p.state === "stopped") return `The plugin ${plugin} has stopped. Plugins says why.`;
+      return p.parts?.some((q) => q.id === id) ? null : `The plugin ${plugin} does not have this part any more.`;
+    },
+    make: (body) => pluginFrame(body, plugin, id, part.name),
+  };
+}
+
+const frames = new Map(); // the window of each, to what is behind it
+addEventListener("message", (event) => {
+  // Who it is follows from the window, whatever it says.
+  if (event.data?.lumora === 1) frames.get(event.source)?.(event.data);
+});
+
+function pluginFrame(body, plugin, id, name) {
+  const e = Object.assign(make("iframe", "frame"), { title: name, src: `part/${plugin}/${id}` });
+  e.sandbox = "allow-scripts allow-forms";
+  body.append(e);
+  for (const w of frames.keys()) if (w.closed) frames.delete(w);
+  let ready = false;
+  let wantsUnits = false;
+  let told = "";
+  let units = null;
+  const give = (now) => e.contentWindow?.postMessage({ lumora: 1, now }, "*");
+  const draw = () => {
+    if (!ready) return;
+    const p = state.installed.find((q) => q.name === plugin);
+    const now = {
+      plugin: { name: plugin, may: p.may, running: p.state === "running" },
+      settings: {}, shows: null, ...state.parts[plugin],
+      ...Object.fromEntries(["master", "blackout", "tempo", "beat", "paused", "sending"].map((key) => [key, state[key]])),
+      lists: state.lists.map(({ number, name: called, active, cue, cue_name, level, can_go, chosen: with_ }) => ({ number, name: called, active, cue, cue_name, level, can_go, chosen: with_ })),
+    };
+    const text = JSON.stringify(now);
+    if (text !== told) give(now);
+    told = text;
+    if (!wantsUnits || units === state.units) return;
+    units = state.units;
+    give({ units: units.map(({ number, selected, levels }) => ({ number, selected, levels })) });
+  };
+  frames.set(e.contentWindow, (message) => {
+    if (message.hello) {
+      ready = true;
+      wantsUnits ||= message.units === true;
+      told = "";
+      units = null;
+      draw();
+    }
+    // Nothing on the canvas does anything while it is edited.
+    if (body.inert) return;
+    if (message.set && typeof message.set === "object") wish(plugin, { set: message.set });
+    if (message.do !== undefined) wish(plugin, { do: message.do });
+  });
+  return { draw };
+}
+
+// What plugins want, one request at a time for each. A setting that changes
+// faster than that only goes with its latest value.
+const wishes = new Map();
+const MOST_WISHES = 20;
+async function wish(plugin, what) {
+  if (!wishes.has(plugin)) wishes.set(plugin, { waiting: [], busy: false });
+  const mine = wishes.get(plugin);
+  const last = mine.waiting.at(-1);
+  if (what.set && last?.set && last.do === undefined) Object.assign(last.set, what.set);
+  else if (mine.waiting.length < MOST_WISHES) mine.waiting.push(what);
+  else say(`${plugin} wants too much at once. Some of it was left out.`, true);
+  if (mine.busy) return;
+  mine.busy = true;
+  while (mine.waiting.length) {
+    let error;
+    try {
+      const response = await fetch("part", { method: "POST", body: JSON.stringify({ plugin, ...mine.waiting.shift() }) });
+      error = response.ok ? (await response.json()).error : `${plugin}: Lumora did not understand its part.`;
+    } catch {
+      mine.waiting.length = 0;
+      error = "Not sent. Lumora is not answering.";
+    }
+    if (error) say(error, true);
+  }
+  mine.busy = false;
+}

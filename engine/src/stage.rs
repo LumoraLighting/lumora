@@ -245,6 +245,8 @@ impl Stage {
             Ask::Rig => Answer::Rig(self.rig.clone()),
             Ask::Cues => Answer::Cues(cues_of(self.cues(MAIN)?)?),
             Ask::Lists => Answer::Lists(self.lists()?),
+            // The door has taken care of it.
+            Ask::Settings => return Err("not here".into()),
         })
     }
 

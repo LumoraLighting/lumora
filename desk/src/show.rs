@@ -18,7 +18,7 @@ use lumora_engine::effects::{self, DEFAULT_TEMPO};
 use lumora_engine::playback::{Key, NORMAL};
 use lumora_engine::rig::{self, Units};
 use lumora_engine::route::Routes;
-use lumora_engine::wire::MAIN;
+use lumora_engine::wire::{Settings, MAIN};
 
 /// What a preset holds for one attribute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +119,9 @@ pub struct Show {
     /// The canvas. Empty until it is changed. [`crate::runner::Runner`] has the
     /// pages of the show that is open, so that undo leaves them alone.
     pub pages: Vec<Page>,
+    /// What was set in the parts of plugins, by plugin. As with the pages, the
+    /// runner has those of the show that is open.
+    pub plugins: BTreeMap<String, Settings>,
 }
 
 impl Default for Show {
@@ -131,6 +134,7 @@ impl Default for Show {
             patch: None,
             outputs: Routes::default(),
             pages: Vec::new(),
+            plugins: BTreeMap::new(),
         }
     }
 }
@@ -194,6 +198,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"pages\":{}", json!(self.pages)),
         };
+        let plugins = match self.plugins.is_empty() {
+            true => String::new(),
+            false => format!(",\"plugins\":{}", json!(self.plugins)),
+        };
         let mut lists = Map::new();
         for (number, list) in &self.lists {
             let mut out = Map::new();
@@ -216,7 +224,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{lists}{tempo}{patch}{outputs}{pages}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{lists}{tempo}{patch}{outputs}{pages}{plugins}}}",
             self.lists[&MAIN].cues.dumps(),
             self.groups.dumps(),
             Value::Object(presets)
@@ -253,6 +261,10 @@ impl Show {
                 "pages" => {
                     show.pages = Vec::deserialize(value).map_err(|e| format!("pages: {e}"))?;
                     canvas::check(&show.pages)?;
+                }
+                "plugins" => {
+                    let plugins = BTreeMap::deserialize(value);
+                    show.plugins = plugins.map_err(|e| format!("plugins: {e}"))?;
                 }
                 "tempo" => {
                     let tempo = value.as_u64().and_then(|t| u16::try_from(t).ok());

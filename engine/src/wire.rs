@@ -15,6 +15,11 @@
 //! something changes. They can come between a request and its answer, but only
 //! to clients that follow.
 //!
+//! A plugin can have parts on the canvas of the desk. A part and the program of
+//! the plugin do not talk directly: the part changes the settings of the plugin,
+//! which the program asks for with [`Ask::Settings`], and the program says with
+//! [`Request::Show`] what the part is to show.
+//!
 //! The engine keeps the time, so nothing here says when something is to happen:
 //! it happens on arrival. Change [`VERSION`] when a client or an engine from
 //! before the change would misunderstand something.
@@ -25,6 +30,7 @@ use std::path::PathBuf;
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 
 use crate::cues::CueList;
 use crate::fade::FadeSettings;
@@ -33,9 +39,12 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
+
+/// What has been set in the parts of a plugin, by name.
+pub type Settings = serde_json::Map<String, Value>;
 
 /// Orders that do not name a cue list are for this one, which every show has.
 pub const MAIN: u64 = 1;
@@ -141,6 +150,10 @@ pub enum Plugins {
     Dismiss(String),
     /// [`Answer::Plugins`]
     List,
+    /// The settings of a plugin, in place of all from before.
+    Settings(String, Settings),
+    /// [`Answer::Shows`]
+    Shows,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,6 +169,9 @@ pub enum Request {
         gone: Vec<(String, String)>,
     },
     Plugins(Plugins),
+    /// What the parts of a plugin are to show, in place of what was there. Any
+    /// value of at most 64 KiB, which means what the plugin wants it to.
+    Show(Value),
     /// Tell what changes from now on, starting with how it is.
     Follow(Follow),
 }
@@ -222,6 +238,8 @@ pub enum Ask {
     Lists,
     /// Values from [`Edit::values`], for a client that takes over.
     Programmer,
+    /// [`Answer::Settings`], for the plugin that asks.
+    Settings,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -340,6 +358,9 @@ pub enum Answer {
     Address(Address),
     /// The plugins, and whether each is connected.
     Plugins(Vec<(Plugin, bool)>),
+    Settings(Settings),
+    /// What plugins have for their parts, see [`Request::Show`].
+    Shows(BTreeMap<String, Value>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

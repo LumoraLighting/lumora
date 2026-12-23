@@ -1,0 +1,3 @@
+/* The page of a part that a plugin has. It lies on the panel of the part. */
+html, body { height: 100%; }
+body { background: var(--panel); padding: 2px var(--pad) var(--pad); overflow: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }

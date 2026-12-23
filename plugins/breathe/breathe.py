@@ -25,7 +25,7 @@ class Engine:
         self.connection = socket.create_connection(("127.0.0.1", address["port"]), 5)
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.lines = self.connection.makefile("r", encoding="utf-8")
-        self.welcome = self.say({"lumora": 2, "key": address["key"]})
+        self.welcome = self.say({"lumora": 9, "key": address["key"]})
 
     def say(self, message):
         """Send one message and return the answer to it."""
@@ -50,13 +50,36 @@ def main():
     units = engine.say({"Ask": "Rig"})["Rig"]
     dimmers = [unit["id"] for unit in units if "dimmer" in unit["attributes"]]
     print(f"{len(dimmers)} dimmers breathe. Stop with Ctrl-C", flush=True)
-    start = time.monotonic()
+    phase = 0
+    frame = 0
+    breathes = False
+    last = time.monotonic()
     while True:
-        # From 20 to 100 percent and back in 6 seconds.
-        wave = 0.6 - 0.4 * math.cos((time.monotonic() - start) * math.tau / 6)
-        level = round(wave * 65535)
-        engine.say({"Set": {"values": [[unit, "dimmer", level] for unit in dimmers]}})
+        # What its part on the canvas has set, or as it was made.
+        settings = engine.say({"Ask": "Settings"})["Settings"]
+        now = time.monotonic()
+        phase = (phase + (now - last) / max(1, number(settings, "seconds", 6))) % 1
+        last = now
+        if settings.get("on", True):
+            low, high = number(settings, "low", 20), number(settings, "high", 100)
+            percent = low + (high - low) * (0.5 - 0.5 * math.cos(phase * math.tau))
+            level = round(min(100, max(0, percent)) / 100 * 65535)
+            engine.say({"Set": {"values": [[unit, "dimmer", level] for unit in dimmers]}})
+            breathes = True
+        elif breathes:
+            # The cues show again.
+            engine.say({"Set": {"gone": [[unit, "dimmer"] for unit in dimmers]}})
+            breathes = False
+        # The part goes on by itself in between.
+        if frame % 20 == 0:
+            engine.say({"Show": {"phase": round(phase, 3)}})
+        frame += 1
         time.sleep(1 / 40)
+
+
+def number(settings, name, otherwise):
+    value = settings.get(name)
+    return value if isinstance(value, (int, float)) else otherwise
 
 
 if __name__ == "__main__":

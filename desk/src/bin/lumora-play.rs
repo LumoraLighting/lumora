@@ -306,7 +306,7 @@ fn recover(
         Found::Changes(text) => match check(&text).and_then(|_| runner.recover(&text, 0)) {
             Ok(()) => {
                 if !runner.is_saved() {
-                    println!("RECOVERED changes that were not saved. save keeps them, undo goes back to the saved show, except for the canvas");
+                    println!("RECOVERED changes that were not saved. save keeps them, undo goes back to the saved show, except for the canvas and plugins");
                 }
                 return Ok(true);
             }
@@ -571,6 +571,7 @@ fn run(args: Args) -> Result<(), String> {
                         Ok(mut view) => {
                             view["file"] = json!(show.as_ref().map(|p| p.display().to_string()));
                             view["installed"] = host.view();
+                            view["parts"] = host.view_parts(&runner);
                             last = view.clone();
                             Ok(view)
                         }
@@ -594,6 +595,13 @@ fn run(args: Args) -> Result<(), String> {
                         replies.map(|r| json!({ "reply": r.last() }))
                     }
                     Call::Pages { known, pages } => runner.set_pages(known, pages),
+                    Call::PartPage { plugin, part } => {
+                        host.page(&plugin, &part).map(|page| json!(page))
+                    }
+                    Call::Part { plugin, set, act } => {
+                        let done = host.wish(&mut runner, &plugin, set, act);
+                        done.map(|_| json!({}))
+                    }
                     Call::Gdtf { .. } => Err("not here".into()),
                 };
                 // The browser may have given up.

@@ -330,7 +330,7 @@ Turn them on and off under Plugins on the control page, or with commands:
 | `plugin breathe on` | Start it, now and every time Lumora starts |
 | `plugin breathe off` | Stop it, also the next time |
 
-`breathe` is an example that makes all dimmers breathe slowly. It needs Python 3.
+`breathe` is an example that makes all dimmers breathe slowly. It needs Python 3. Its part for the canvas sets how fast and how deep.
 
 - What a plugin sets lies over the cues. Your own values win over it until `clear`.
 - When it stops, crashes or is turned off, what it has set is gone and the cues show again.
@@ -340,6 +340,14 @@ Turn them on and off under Plugins on the control page, or with commands:
 - The limits are for the connection to Lumora. A plugin is still a program that can do anything else on your computer, so only turn on those you trust.
 
 To use a program that you start yourself, let it in with `plugin NAME` and what it may do: `play`, `values`, `master`, or nothing to only look. `plugin NAME off` puts it out. Do that again after each `q`. The messages are described in `engine/src/wire.rs`. A program need not ask all the time: with `Follow` the engine sends what changes by itself.
+
+### Parts for the canvas
+A plugin can have parts of its own. Turn the plugin on, press **Edit** on the canvas and then an empty place, and find them under Plugins. What you set in them is saved in the show, and a show with that cannot be opened with an older Lumora.
+
+- A part can do no more than its plugin may. It cannot load anything from elsewhere or see the rest of the page.
+- When the plugin is off, the part says so and nothing of it runs.
+- To make one, see `plugins/breathe`: `parts` in `plugin.json` has the name, the size and the file, and `breath.html` is the part. `desk/ui/part.js` says what it can do. It gets the colours and buttons of Lumora by itself. Press Edit and Done to see a change in the file.
+- Without `run` in `plugin.json`, a plugin can be only a part, such as a large Go button.
 
 ### Stream Deck with Bitfocus Companion
 Companion 4.0 or later, on the same computer as Lumora, can run the show from a Stream Deck or anything else that it supports.
