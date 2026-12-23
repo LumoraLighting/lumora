@@ -4,7 +4,7 @@
 //! Attributes get the names that the other profiles use, so colours, presets and
 //! effects work on them. What a profile cannot hold is told in `notes`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 
 use roxmltree::{Document, Node, ParsingOptions};
@@ -434,6 +434,8 @@ struct Channel<'a> {
     base: String,
     path: Vec<usize>,
     reference: Option<usize>,
+    /// The start address that the offsets count from.
+    part: u64,
     offsets: Vec<u64>,
     default: u64,
     transition: Transition,
@@ -519,7 +521,6 @@ fn import(
     let inks = light && !used.iter().any(|a| a.starts_with("ColorSub_"));
 
     let mut channels: Vec<Channel> = Vec::new();
-    let mut breaks = BTreeSet::new();
     let mut unplaced = BTreeSet::new();
     for node in &nodes {
         let offsets = node.attribute("Offset").unwrap_or("None").trim();
@@ -586,18 +587,20 @@ fn import(
                 let n = number.parse().map_err(|_| "a DMX break is not a number")?;
                 (n, list.iter().find(|b| b.0 == n).map_or(0, |b| b.1))
             };
-            breaks.insert(own);
             let channel = Channel {
                 gdtf,
                 base: attribute_name(gdtf, inks),
                 path: place.path.clone(),
                 reference: place.reference,
+                part: own,
                 offsets: offsets.iter().map(|o| o + before).collect(),
                 default,
                 transition,
             };
             // Cells may share their channels.
-            let same = |c: &Channel| c.gdtf == gdtf && c.offsets == channel.offsets;
+            let same = |c: &Channel| {
+                c.gdtf == gdtf && c.part == channel.part && c.offsets == channel.offsets
+            };
             if !channels.iter().any(same) {
                 channels.push(channel);
             }
@@ -606,12 +609,6 @@ fn import(
             unplaced.insert(gdtf);
         }
     }
-    if breaks.len() > 1 {
-        return Err(format!(
-            "it has {} start addresses, and a unit in Lumora has one",
-            breaks.len()
-        ));
-    }
     if !unplaced.is_empty() {
         let names: Vec<&str> = unplaced.into_iter().collect();
         notes.push(format!(
@@ -619,13 +616,23 @@ fn import(
             names.join(", ")
         ));
     }
-    let footprint = channels.iter().flat_map(|c| &c.offsets).max();
-    let footprint = *footprint.ok_or("it has no DMX channels")?;
-    if footprint > UNIVERSE_SIZE {
-        return Err(format!(
-            "it has {footprint} channels, and there is room for 512"
-        ));
+    // Channels at each start address. The offsets go on from one to the next.
+    let mut parts: BTreeMap<u64, u64> = BTreeMap::new();
+    for c in &channels {
+        let size = parts.entry(c.part).or_default();
+        *size = c.offsets.iter().copied().fold(*size, u64::max);
     }
+    if parts.is_empty() {
+        return Err("it has no DMX channels".into());
+    }
+    if let Some(size) = parts.values().find(|s| **s > UNIVERSE_SIZE) {
+        return Err(format!("it has {size} channels, and there is room for 512"));
+    }
+    for c in &mut channels {
+        let before: u64 = parts.range(..c.part).map(|(_, size)| size).sum();
+        c.offsets.iter_mut().for_each(|o| *o += before);
+    }
+    let parts: Vec<u64> = parts.into_values().collect();
 
     // One of a kind keeps its name, also if the rest of it is in cells. What is
     // left in the same place is numbered in DMX order.
@@ -711,9 +718,15 @@ fn import(
         ));
     }
     notes.dedup();
-    let profile = Profile::new(manufacturer, model, mode_name, footprint, &attributes)
+    let profile = Profile::in_parts(manufacturer, model, mode_name, &parts, &attributes)
         .and_then(|p| p.with_mixing(&inverted, &dimmed))
         .map_err(|e| e.to_string())?;
+    if parts.len() > 1 {
+        let (count, size) = (parts.len(), profile.size());
+        notes.push(format!(
+            "It has {count} start addresses, with {size}. Give all of them when you patch it"
+        ));
+    }
     Ok(Imported {
         name: type_name(&[manufacturer, model, mode_name]),
         profile,

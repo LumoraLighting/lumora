@@ -594,7 +594,8 @@ function drawPatch({ types, units }) {
     $("patch-type").value = type;
     importedType = null;
   }
-  list("patched", units.map((u) => [u.number, `${u.universe}.${u.address}`, u.type]), ([number, at, type]) => {
+  const starts = (u) => [[u.universe, u.address], ...u.more];
+  list("patched", units.map((u) => [u.number, starts(u).map((at) => at.join(".")).join(" + "), u.type]), ([number, at, type]) => {
     const row = make("li");
     row.append(make("b", "", number), make("span", "", at), make("span", "", typeLabel(type)));
     return row;
@@ -605,18 +606,43 @@ function drawPatch({ types, units }) {
   if (!units.length && !drawn.empty) $("patch").open = true;
   drawn.empty = !units.length;
   $("unpatch").disabled = !units.some((u) => u.selected);
-  const channels = (name) => types.find((t) => t.name === name)?.channels ?? 1;
+  const parts = (name) => types.find((t) => t.name === name)?.parts ?? [1];
   const suggest = (id, value) => { if (!typed[id] && document.activeElement !== $(id)) $(id).value = value; };
   suggest("patch-unit", Math.max(0, ...units.map((u) => u.number)) + 1);
-  // After the last channel in use, or in the next universe if it is too long.
+  // After the last channel in use, or in the next universe if it is too long. If
+  // the type has more start addresses, each part of the units comes after the
+  // part before it.
   let [universe, address] = [1, 1];
   for (const u of units) {
-    const next = u.address + channels(u.type);
-    if (u.universe > universe || (u.universe === universe && next > address)) [universe, address] = [u.universe, next];
+    starts(u).forEach(([own, at], i) => {
+      const next = at + parts(u.type)[i];
+      if (own > universe || (own === universe && next > address)) [universe, address] = [own, next];
+    });
   }
-  if (address + channels($("patch-type").value) - 1 > 512) [universe, address] = [universe + 1, 1];
-  suggest("patch-at", `${universe}.${address}`);
+  const chosen = parts($("patch-type").value);
+  const count = Math.min(512, Math.max(1, Math.floor(Number($("patch-count").value)) || 1));
+  const free = chosen.map((channels) => {
+    let first;
+    for (let i = 0; i < count; i++) {
+      if (address + channels - 1 > 512) [universe, address] = [universe + 1, 1];
+      first ??= `${universe}.${address}`;
+      address += channels;
+    }
+    return first;
+  });
+  const several = chosen.length > 1;
+  $("patch-at-name").textContent = several
+    ? `${chosen.length} start addresses, for ${chosen.join(" and ")} channels`
+    : "Universe and address";
+  $("patch-at").classList.toggle("several", several);
+  suggest("patch-at", free.join(" "));
 }
+
+for (const id of ["patch-type", "patch-count"]) $(id).addEventListener("input", () => {
+  // Another type may have another number of start addresses.
+  if (id === "patch-type") typed["patch-at"] = false;
+  if (state) drawPatch(state);
+});
 
 let importedType = null;
 

@@ -12,5 +12,6 @@ pub fn unregistered_fixtures(patch: &Patch, registry: &FixtureRegistry) -> Vec<S
         .map(|e| e.fixture)
         .collect();
     missing.sort();
+    missing.dedup();
     missing
 }

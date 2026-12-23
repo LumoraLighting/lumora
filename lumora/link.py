@@ -7,10 +7,10 @@ def unregistered_fixtures(patch, registry):
     Read-only: neither argument is modified. Fixture numbers are never used,
     so renumbering cannot change the result.
     """
-    missing = []
+    missing = set()
     for fixture_id, _, _, _ in patch.entries():
         try:
             registry.number(fixture_id)
         except KeyError:
-            missing.append(fixture_id)
+            missing.add(fixture_id)
     return sorted(missing)

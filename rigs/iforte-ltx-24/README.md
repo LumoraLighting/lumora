@@ -164,6 +164,18 @@ An LED bar is one unit with cells. Unit 25 is the whole bar, and 25.1 is its fir
 - Groups can hold cells. A preset with the same colour on all cells also works on other lamps, and their colour presets work on bars.
 - Older versions of Lumora cannot open a show that uses these types.
 
+#### Lamps with several start addresses
+Some lamps are set to more than one address, for example when the dimmer is somewhere else than the colours. In Lumora that is still one unit. Give all the addresses, in the order that `types` lists the channels:
+
+| Command | Does |
+|---|---|
+| `patch 31 thru 34 rgb-separate-dimmer 5.1 6.1` | Colours from universe 5, address 1, and dimmers from universe 6, address 1. Each part is counted on by itself, so unit 32 is at 5.4 and 6.2 |
+| `patch 31 5.101 6.50` | Move a unit. Both addresses are needed |
+
+- On the control page, the address field asks for as many addresses as the type has, with a space between them.
+- A GDTF file says which channels belong to which address, in the order of its DMX breaks. Check that order in the manual of the lamp.
+- Older versions of Lumora cannot open a show with such units.
+
 #### Import a lamp from a GDTF file
 Many manufacturers publish GDTF files, for example on gdtf-share.com.
 
@@ -174,8 +186,8 @@ Many manufacturers publish GDTF files, for example on gdtf-share.com.
 - Lumora reads the channels, their defaults and the modes. It does not use the pictures, 3D models, wheel slots or physical values in the file.
 - Pan, tilt, dimmer, zoom, CMY, RGB and the other common attributes get the same names as on the other lamps. Other attributes get the GDTF name, such as `iris_pulse_open`.
 - Dimmers and LED colours start at 0. The shutter starts open if the file says where that is. Reset, lamp and control channels are locked at their default.
-- LED bars and lamps with several heads get cells, see below. Types with cells that were imported before LUM-032 must be imported again.
-- Lamps with more than one start address cannot be imported. Only the first two bytes of a channel are used.
+- LED bars and lamps with several heads get cells, see above. Types with cells that were imported before LUM-032 must be imported again.
+- Lamps with more than one start address get an address for each part, see above. Only the first two bytes of a channel are used.
 - The types are in `profiles/imported/`, or `imported/` next to the file you give with `--profile`. A show does not contain them, so copy that folder too if you move the show to another computer. Git ignores it.
 
 ### During a show

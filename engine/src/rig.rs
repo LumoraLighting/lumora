@@ -24,6 +24,22 @@ pub struct Unit {
     pub kind: String,
     pub universe: u64,
     pub address: u64,
+    /// Universe and address of its other parts, if the type has several start
+    /// addresses.
+    pub more: Vec<(u64, u64)>,
+}
+
+impl Unit {
+    /// Universe and address of every part.
+    pub fn starts(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        std::iter::once((self.universe, self.address)).chain(self.more.iter().copied())
+    }
+}
+
+/// Such as "4.1", or "4.1 and 5.1" for a unit with two start addresses.
+pub fn places(starts: impl IntoIterator<Item = (u64, u64)>) -> String {
+    let starts = starts.into_iter().map(|(u, a)| format!("{u}.{a}"));
+    starts.collect::<Vec<_>>().join(" and ")
 }
 
 /// Units by number.
@@ -51,11 +67,16 @@ impl Rig {
         let profile = types.get(kind).ok_or(format!("no type {kind}"))?;
         let mut units = Units::new();
         for e in patch.entries() {
-            if e.channels != profile.channels() {
-                let channels = profile.channels();
+            if e.part > 1 {
+                continue;
+            }
+            let parts = patch.parts(&e.fixture);
+            let has = parts.iter().map(|p| (p.part, p.channels));
+            if !has.eq((1..).zip(profile.parts().iter().copied())) {
                 return Err(format!(
-                    "patch: {} has {} channels and its type has {channels}",
-                    e.fixture, e.channels
+                    "patch: {} does not have the {} of its type",
+                    e.fixture,
+                    profile.size()
                 ));
             }
             let Some(number) = registry.number(&e.fixture) else {
@@ -66,6 +87,7 @@ impl Rig {
                 kind: kind.to_string(),
                 universe: e.universe,
                 address: e.address,
+                more: parts[1..].iter().map(|p| (p.universe, p.address)).collect(),
             };
             units.insert(number, unit);
         }
@@ -82,33 +104,47 @@ pub fn check(units: &Units, types: &Types) -> Result<(), String> {
     let mut ids = BTreeSet::new();
     let mut taken: Vec<(u64, u64, u64, u64)> = Vec::new();
     for (&number, unit) in units {
-        let Unit {
-            fixture,
-            kind,
-            universe,
-            address,
-        } = unit;
+        let Unit { fixture, kind, .. } = unit;
         if number < 1 || fixture.is_empty() || !ids.insert(fixture) {
             return Err(format!("unit {number}: the number or id cannot be used"));
         }
         let profile = types
             .get(kind)
             .ok_or_else(|| format!("unit {number}: there is no type {kind}"))?;
-        if !(1..=MAX_UNIVERSE).contains(universe) {
-            return Err(format!("universes go from 1 to {MAX_UNIVERSE}"));
-        }
-        let end = address.saturating_add(profile.channels() - 1);
-        if *address < 1 || end > UNIVERSE_SIZE {
+        let parts = profile.parts();
+        if unit.more.len() + 1 != parts.len() {
             return Err(format!(
-                "unit {number} does not fit at {universe}.{address}, it has {} channels",
-                profile.channels()
+                "unit {number}: {kind} has {}, so it needs {} start {}",
+                profile.size(),
+                parts.len(),
+                if parts.len() == 1 {
+                    "address"
+                } else {
+                    "addresses"
+                }
             ));
         }
-        taken.push((*universe, *address, end, number));
+        for ((universe, address), channels) in unit.starts().zip(parts) {
+            if !(1..=MAX_UNIVERSE).contains(&universe) {
+                return Err(format!("universes go from 1 to {MAX_UNIVERSE}"));
+            }
+            let end = address.saturating_add(channels - 1);
+            if address < 1 || end > UNIVERSE_SIZE {
+                return Err(format!(
+                    "unit {number} does not fit at {universe}.{address}, it has {channels} channels there"
+                ));
+            }
+            taken.push((universe, address, end, number));
+        }
     }
     taken.sort_unstable();
     for pair in taken.windows(2) {
         let ((u, _, end, a), (v, start, _, b)) = (pair[0], pair[1]);
+        if u == v && start <= end && a == b {
+            return Err(format!(
+                "the parts of unit {a} overlap at {v}.{start}, nothing is changed"
+            ));
+        }
         if u == v && start <= end {
             return Err(format!(
                 "units {a} and {b} overlap at {v}.{start}, nothing is changed"
@@ -124,14 +160,13 @@ pub fn renderer(units: &Units, types: &Types) -> Result<Renderer, String> {
     let mut profiles = BTreeMap::new();
     for unit in units.values() {
         let profile = &types[&unit.kind];
-        patch
-            .add(
-                &unit.fixture,
-                unit.universe,
-                unit.address,
-                profile.channels(),
-            )
-            .map_err(|e| format!("patch: {e}"))?;
+        for ((part, (universe, address)), &channels) in
+            (1..).zip(unit.starts()).zip(profile.parts())
+        {
+            patch
+                .add_part(&unit.fixture, part, universe, address, channels)
+                .map_err(|e| format!("patch: {e}"))?;
+        }
         profiles.insert(unit.fixture.clone(), profile.clone());
     }
     Renderer::new(&patch, &profiles).map_err(|e| format!("patch: {e}"))
@@ -155,13 +190,20 @@ pub fn reaches(profile: &Profile, name: &str) -> bool {
 
 pub fn dumps(units: &Units) -> String {
     let row = |(number, u): (&u64, &Unit)| {
-        json!({
+        let mut row = json!({
             "unit": number,
             "fixture": u.fixture,
             "type": u.kind,
             "universe": u.universe,
             "address": u.address,
-        })
+        });
+        // Left out for most units, so older versions can read them.
+        if !u.more.is_empty() {
+            let more = u.more.iter();
+            let more = more.map(|(u, a)| json!({ "universe": u, "address": a }));
+            row["more"] = more.collect();
+        }
+        row
     };
     Value::Array(units.iter().map(row).collect()).to_string()
 }
@@ -170,24 +212,41 @@ pub fn loads(value: &Value) -> Result<Units, String> {
     let rows = value.as_array().ok_or("patch must be a list")?;
     let mut units = Units::new();
     for row in rows {
-        let number = |key: &str| {
+        let whole = |row: &Value, key: &str| {
             row[key]
                 .as_u64()
                 .ok_or_else(|| format!("patch: {key} must be a whole number"))
         };
+        let number = |key: &str| whole(row, key);
         let text = |key: &str| match &row[key] {
             Value::String(s) if !s.is_empty() => Ok(s.clone()),
             _ => Err(format!("patch: {key} is missing")),
         };
         // Dropping something unknown would lose it at the next save.
-        if row.as_object().is_none_or(|r| r.len() != 5) {
-            return Err("patch: a unit has unit, fixture, type, universe and address".into());
+        let more = row.get("more");
+        let size = |row: &Value| row.as_object().map(|r| r.len());
+        if size(row) != Some(5 + usize::from(more.is_some())) {
+            return Err(
+                "patch: a unit has unit, fixture, type, universe, address and maybe more".into(),
+            );
         }
+        let other = |at: &Value| match size(at) {
+            Some(2) => Ok((whole(at, "universe")?, whole(at, "address")?)),
+            _ => Err("patch: more must list universes and addresses".to_string()),
+        };
+        let more = match more {
+            None => Vec::new(),
+            Some(more) => {
+                let more = more.as_array().ok_or("patch: more must be a list")?;
+                more.iter().map(other).collect::<Result<_, _>>()?
+            }
+        };
         let unit = Unit {
             fixture: text("fixture")?,
             kind: text("type")?,
             universe: number("universe")?,
             address: number("address")?,
+            more,
         };
         let number = number("unit")?;
         if units.insert(number, unit).is_some() {
