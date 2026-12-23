@@ -1,0 +1,49 @@
+"""Virtual patch: maps stable fixture IDs to universe/address ranges."""
+import json
+
+UNIVERSE_SIZE = 512
+
+
+def _int(value, name):
+    if type(value) is not int:
+        raise ValueError(name + " must be an integer")
+    return value
+
+
+class Patch:
+    def __init__(self):
+        self._entries = {}  # fixture id -> (universe, address, channels)
+
+    def add(self, fixture_id, universe, address, channels):
+        if not isinstance(fixture_id, str) or not fixture_id:
+            raise ValueError("fixture id must be a non-empty string")
+        if fixture_id in self._entries:
+            raise ValueError("fixture already patched")
+        if _int(universe, "universe") < 1:
+            raise ValueError("universe must be >= 1")
+        if _int(channels, "channels") < 1:
+            raise ValueError("channels must be >= 1")
+        if _int(address, "address") < 1 or address + channels - 1 > UNIVERSE_SIZE:
+            raise ValueError("address range outside 1..512")
+        for other, (u, a, c) in self._entries.items():
+            if u == universe and address < a + c and a < address + channels:
+                raise ValueError("channel collision with " + other)
+        self._entries[fixture_id] = (universe, address, channels)
+
+    def get(self, fixture_id):
+        return self._entries[fixture_id]
+
+    def dumps(self):
+        """Deterministic output: sorted by universe, address, then id."""
+        rows = sorted((u, a, c, f) for f, (u, a, c) in self._entries.items())
+        return json.dumps(
+            [{"fixture": f, "universe": u, "address": a, "channels": c}
+             for u, a, c, f in rows],
+            sort_keys=True, separators=(",", ":"))
+
+    @classmethod
+    def loads(cls, text):
+        patch = cls()
+        for row in json.loads(text):
+            patch.add(row["fixture"], row["universe"], row["address"], row["channels"])
+        return patch
