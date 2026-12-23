@@ -1,0 +1,110 @@
+import os, sys, unittest
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from lumora.cues import CueList, RELEASE
+
+A, B = ("f1", "dim"), ("f1", "pan")
+
+
+def basic():
+    c = CueList()
+    c.add_cue("a", "1", {A: 100, B: 200})
+    c.add_cue("b", "2", {A: 300})
+    c.add_cue("c", "3", {B: RELEASE})
+    return c
+
+
+class Cues(unittest.TestCase):
+    def test_tracking_and_sources(self):
+        c = basic()
+        self.assertEqual(c.state_at("a"), {A: (100, "a"), B: (200, "a")})
+        self.assertEqual(c.state_at("b"), {A: (300, "b"), B: (200, "a")})
+        self.assertEqual(c.state_at("c"), {A: (300, "b")})
+
+    def test_decimal_numbers_sort_numerically(self):
+        c = CueList()
+        for cid, n in [("x", "10"), ("y", "1.5"), ("z", "2"), ("w", "1.25")]:
+            c.add_cue(cid, n)
+        self.assertEqual(c.order(), ["w", "y", "z", "x"])
+        c.renumber("x", "0.5")
+        self.assertEqual(c.order(), ["x", "w", "y", "z"])
+        self.assertEqual(c.number("x"), "0.5")
+
+    def test_rejections_leave_state(self):
+        c = basic()
+        before = c.dumps()
+        for args in [("a", "9"), ("n", "1"), ("n", "1.0"), ("n", "x"), ("n", 2),
+                     ("n", "-1"), ("", "9"), ("n", "9", {A: 65536}),
+                     ("n", "9", {A: True}), ("n", "9", {("", "d"): 1})]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                c.add_cue(*args)
+        with self.assertRaises(ValueError):
+            c.renumber("a", "2")
+        with self.assertRaises(ValueError):
+            c.set_value("a", "f1", "dim", -1)
+        self.assertEqual(c.dumps(), before)
+
+    def test_block_stops_earlier_edits(self):
+        c = basic()
+        c.make_block("c")
+        self.assertEqual(c.state_at("c"), {A: (300, "c")})
+        c.set_value("a", "f1", "dim", 999)
+        c.set_value("a", "f2", "dim", 5)
+        self.assertEqual(c.state_at("b"),
+                         {A: (300, "b"), B: (200, "a"), ("f2", "dim"): (5, "a")})
+        self.assertEqual(c.state_at("c"), {A: (300, "c")})
+
+    def test_cue_only_restores_previous_value(self):
+        d = CueList()
+        d.add_cue("a", "1", {A: 10})
+        d.add_cue("b", "2")
+        d.add_cue("c", "3")
+        d.set_value("b", "f1", "dim", 20, cue_only=True)
+        self.assertEqual(d.state_at("b"), {A: (20, "b")})
+        self.assertEqual(d.state_at("c"), {A: (10, "c")})
+
+    def test_cue_only_restores_release_and_keeps_explicit_next(self):
+        d = CueList()
+        d.add_cue("a", "1")
+        d.add_cue("b", "2")
+        d.add_cue("c", "3", {A: 30})
+        d.set_value("a", "f1", "dim", 5, cue_only=True)
+        d.set_value("b", "f1", "pan", 6, cue_only=True)
+        self.assertEqual(d.state_at("a"), {A: (5, "a")})
+        self.assertEqual(d.state_at("b"), {B: (6, "b")})  # dim restored to released
+        self.assertEqual(d.state_at("c"), {A: (30, "c")})
+
+    def test_goto_equals_stepping(self):
+        c = basic()
+        c.add_cue("d", "2.5", {A: 1, ("f2", "dim"): 2})
+        c.make_block("d")
+        c.add_cue("e", "4", {A: RELEASE})
+        state = {}
+        for cid in c.order():
+            state = c.step(state, cid)
+            self.assertEqual(state, c.state_at(cid))
+        self.assertEqual(c.state_at("e"), {("f2", "dim"): (2, "d")})
+
+    def test_json_round_trip(self):
+        c = basic()
+        c.make_block("b")
+        text = c.dumps()
+        self.assertEqual(CueList.loads(text).dumps(), text)
+        self.assertEqual(
+            text,
+            '[{"block":false,"changes":[{"attribute":"dim","fixture":"f1","value":100},'
+            '{"attribute":"pan","fixture":"f1","value":200}],"id":"a","number":"1"},'
+            '{"block":true,"changes":[{"attribute":"dim","fixture":"f1","value":300},'
+            '{"attribute":"pan","fixture":"f1","value":200}],"id":"b","number":"2"},'
+            '{"block":false,"changes":[{"attribute":"pan","fixture":"f1","value":null}],'
+            '"id":"c","number":"3"}]')
+
+    def test_json_rejects_duplicates(self):
+        row = '{"block":false,"changes":[],"id":"%s","number":"%s"}'
+        for rows in [(("a", "1"), ("a", "2")), (("a", "1"), ("b", "1.0"))]:
+            text = "[" + ",".join(row % r for r in rows) + "]"
+            with self.assertRaises(ValueError):
+                CueList.loads(text)
+
+
+if __name__ == "__main__":
+    unittest.main()
