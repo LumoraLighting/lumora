@@ -538,6 +538,7 @@ function list(id, data, build) {
   }
 }
 
+const NORMAL = 5;
 const listName = (l) => l.name ?? `List ${l.number}`;
 const theList = () => state.lists.find((l) => l.chosen);
 const listRows = new Map();
@@ -577,6 +578,7 @@ function listRow(n) {
   const draw = (l) => {
     const called = listName(l);
     let now = l.active ? `Cue ${l.cue ?? "deleted"}${l.cue_name ? ` ${l.cue_name}` : ""}` : l.empty ? "No cues yet" : "Off";
+    if (l.priority !== NORMAL) now += `, priority ${l.priority}`;
     if (l.follow_left !== null) now += `, next in ${l.follow_left.toFixed(1)} s`;
     if (name.textContent !== called) {
       name.textContent = called;
@@ -854,6 +856,8 @@ function draw() {
   const several = s.lists.length > 1;
   $("cues-title").textContent = several ? `Cues in ${listName(here)}` : "Cues";
   $("delete-list").disabled = here.number === 1;
+  $("priority-name").textContent = `Priority of ${listName(here)}`;
+  if (document.activeElement !== $("priority")) $("priority").value = here.priority;
   if (drawn.list !== here.number) {
     // The cue that was chosen is one of another list.
     if (drawn.list !== undefined) {
@@ -1030,6 +1034,10 @@ function nameList(n) {
 }
 submit("new-list", () => nameList(Math.max(...state.lists.map((l) => l.number)) + 1));
 click("rename-list", () => nameList(theList().number));
+$("priority").addEventListener("change", () => {
+  run(`priority ${$("priority").value} ${theList().number}`);
+  $("priority").blur();
+});
 click("delete-list", () => run(`delete list ${theList().number}`));
 named("new-group", "group-name", "group");
 named("new-preset", "preset-name", "preset");

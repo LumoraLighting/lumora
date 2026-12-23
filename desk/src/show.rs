@@ -4,6 +4,7 @@
 //! looking presets up. Changing a preset rewrites the cues that use it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 use serde_json::{json, Map, Value};
 
@@ -12,7 +13,7 @@ use lumora_engine::cells;
 use lumora_engine::cues::CueList;
 pub use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
 use lumora_engine::effects::{self, DEFAULT_TEMPO};
-use lumora_engine::playback::Key;
+use lumora_engine::playback::{Key, NORMAL};
 use lumora_engine::rig::{self, Units};
 use lumora_engine::wire::MAIN;
 
@@ -80,10 +81,24 @@ pub fn merge(preset: &mut Preset, values: &BTreeMap<Key, u16>, units: &[String])
 }
 
 /// A cue list.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct List {
     pub name: Option<String>,
+    /// 1 to 9. Lists with a higher one win, whatever is started last.
+    pub priority: u8,
     pub cues: CueList,
+}
+
+pub const PRIORITIES: RangeInclusive<u8> = 1..=9;
+
+impl Default for List {
+    fn default() -> List {
+        List {
+            name: None,
+            priority: NORMAL,
+            cues: CueList::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,10 +179,13 @@ impl Show {
             if let Some(name) = &list.name {
                 out.insert("name".into(), json!(name));
             }
+            if list.priority != NORMAL {
+                out.insert("priority".into(), json!(list.priority));
+            }
             if *number != MAIN {
                 let cues = serde_json::from_str(&list.cues.dumps());
                 out.insert("cues".into(), cues.unwrap_or_default());
-            } else if list.name.is_none() {
+            } else if out.is_empty() {
                 continue;
             }
             lists.insert(number.to_string(), Value::Object(out));
@@ -233,13 +251,18 @@ impl Show {
 
 /// The cues of the main list are in the part `cues`, where they always were.
 fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), String> {
-    let wrong = "lists must have numbers from 1, and name and cues";
+    let wrong = "lists must have numbers from 1, and name, priority from 1 to 9, and cues";
     for (number, value) in value.as_object().ok_or(wrong)? {
         let number: u64 = number.parse().ok().filter(|n| *n > 0).ok_or(wrong)?;
         let list = lists.entry(number).or_default();
         for (key, value) in value.as_object().ok_or(wrong)? {
             match (key.as_str(), value) {
                 ("name", Value::String(name)) => list.name = Some(name.clone()),
+                ("priority", value) => {
+                    let priority = value.as_u64().and_then(|p| u8::try_from(p).ok());
+                    let priority = priority.filter(|p| PRIORITIES.contains(p));
+                    list.priority = priority.ok_or(wrong)?;
+                }
                 ("cues", _) if number != MAIN => {
                     let cues = CueList::loads(&value.to_string());
                     list.cues = cues.map_err(|e| format!("cues of list {number}: {e}"))?;

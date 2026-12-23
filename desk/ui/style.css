@@ -133,6 +133,8 @@ main > section { background: var(--panel); border-radius: 8px; padding: 12px 16p
 #lists .go { background: var(--go); color: #06230f; font-weight: 600; }
 #lists .fader { grid-column: 1 / -1; grid-template-columns: 3em 1fr 3em; }
 #new-list { display: grid; gap: 8px; }
+#priority-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+#new-list p { color: var(--muted); font-size: 13px; }
 #new-list input { padding: 0 8px; min-width: 0; }
 #cues { list-style: none; padding: 0; max-height: 216px; overflow-y: auto; }
 #cues button {

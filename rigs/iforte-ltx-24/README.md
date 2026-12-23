@@ -149,15 +149,18 @@ r 2
 | `g 2`, `b 2`, `c 5 2`, `r 2` | Go, back, go to cue 5, and release in list 2, whichever list you work with |
 | `r all` | Release every list |
 | `level 50 2` | Dim what list 2 does to 50 % |
+| `priority 9 2` | Give list 2 a priority from 1 to 9. 5 is normal |
 | `delete list 2` | Delete the list. If it is on stage, its light fades out |
 
 - When two lists want the same thing of a lamp, the one whose cue set it last wins. A cue takes over only what it sets itself, not what stays as it was in its list.
+- A list with a higher priority goes before that: it wins whatever is started last. A new priority on stage fades in. It is saved in the show, and Undo takes it back.
+- When you store in the cue that is on stage, its list takes over what you stored, so the light stays after `clear`. A list with a higher priority still wins, and the reply then says so.
 - Release fades to what the other lists say, and not to dark.
 - Go in a list with only one cue starts that cue again, so it can take back what another list took.
 - The level works on dimmers. It is not saved in the show. The master is on top of all levels.
 - Pause, tempo, master and blackout are for all lists.
 - Groups and presets are shared. A preset that changes does so in all lists.
-- On the control page, open **Cue lists** to make one. From two lists on, each has its own Go, Release and level at the top. The buttons under the cues are for the list that is shown.
+- On the control page, open **Cue lists** to make one. From two lists on, each has its own Go, Release and level at the top. The priority is under **Cue lists**, for the list that is shown. The buttons under the cues are for the list that is shown.
 - Shows from before open as they were, with their cues in list 1. A show with several lists cannot be opened by older versions of Lumora.
 
 ### More lamps and other types

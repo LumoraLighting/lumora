@@ -8,12 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
 
-use crate::show::{self, preset_value, List, Show};
+use crate::show::{self, preset_value, List, Show, PRIORITIES};
 use lumora_engine::cells;
 use lumora_engine::cues::CueList;
 use lumora_engine::effects::{self, Form, Param, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
-use lumora_engine::playback::Key;
+use lumora_engine::playback::{Key, NORMAL};
 use lumora_engine::profile::{Profile, Transition};
 use lumora_engine::rig::{self, places, Rig, Types, Unit, Units};
 use lumora_engine::wire::MAIN;
@@ -27,7 +27,7 @@ wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, ste
 speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
 name NUMBER TEXT: name a cue, without TEXT the name is removed | tempo NUMBER BPM (or off): the tempo when a cue starts
 patch 25 thru 30 TYPE 4.1: add units from universe 4, address 1, or change them. A type with two start addresses needs both, such as 4.1 5.1 | unpatch 25 thru 30 | patch: list | types
-list: show the cues | list NUMBER: work with another cue list | list NUMBER NAME: name a list, or make one | delete list NUMBER | lists | groups | presets | undo | redo";
+list: show the cues | list NUMBER: work with another cue list | list NUMBER NAME: name a list, or make one | delete list NUMBER | lists | priority 1 to 9 [LIST]: a list with a higher one wins, 5 is normal | groups | presets | undo | redo";
 
 /// Effects in the cues: where their values are going.
 pub type Running = BTreeMap<Key, u16>;
@@ -216,7 +216,11 @@ pub struct Editor {
     last_gesture: Option<u64>,
     /// Counts changes, also undo and redo.
     revision: u64,
+    stored: Option<Stored>,
 }
+
+/// What the last `store` was: the list, the cue, and what it stored.
+pub type Stored = (u64, String, BTreeSet<Key>);
 
 fn text(e: impl Display) -> String {
     e.to_string()
@@ -313,6 +317,7 @@ impl Editor {
             gesture: None,
             last_gesture: None,
             revision: 0,
+            stored: None,
         };
         editor.patched();
         editor
@@ -555,7 +560,19 @@ impl Editor {
                 s.programmer.clear();
                 Ok("programmer is empty".into())
             }),
-            ("store", [number]) => self.edit(|s, _, _| s.store(number)),
+            ("store", [number]) => {
+                let reply = self.edit(|s, _, _| s.store(number));
+                if reply.is_ok() {
+                    let cue = self.state.cue(number);
+                    let what = self.state.programmer.keys().cloned().collect();
+                    self.stored = cue.ok().map(|cue| (self.state.list, cue, what));
+                }
+                reply
+            }
+            ("priority", [priority]) => self.edit(|s, _, _| s.priority(priority, s.list)),
+            ("priority", [priority, list]) => {
+                self.edit(|s, _, _| s.priority(priority, s.find_list(list)?))
+            }
             ("time", [number, times @ ..]) if (1..=3).contains(&times.len()) => {
                 self.edit(|s, _, _| s.time(number, times))
             }
@@ -567,8 +584,8 @@ impl Editor {
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
             (
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
-                | "stop" | "store" | "time" | "follow" | "group" | "preset" | "use" | "delete"
-                | "renumber",
+                | "stop" | "store" | "priority" | "time" | "follow" | "group" | "preset" | "use"
+                | "delete" | "renumber",
                 _,
             ) => Err(format!("wrong use of {word}\n{HELP}")),
             _ if self.types.values().any(|p| rig::reaches(p, word))
@@ -964,6 +981,11 @@ impl Editor {
         lines.join("\n")
     }
 
+    /// The last `store`, if this is the first time it is asked for.
+    pub fn take_stored(&mut self) -> Option<Stored> {
+        self.stored.take()
+    }
+
     /// Which list is worked with, for people.
     pub fn list_name(&self) -> String {
         list_name(self.state.list, &self.state.show.lists[&self.state.list])
@@ -976,8 +998,12 @@ impl Editor {
             } else {
                 ""
             };
+            let priority = match list.priority {
+                NORMAL => String::new(),
+                p => format!(", priority {p}"),
+            };
             format!(
-                "{}: {} cues{here}",
+                "{}: {} cues{priority}{here}",
                 list_name(*n, list),
                 list.cues.order().len()
             )
@@ -1036,6 +1062,13 @@ fn check_name(name: &str) -> Result<(), String> {
 impl State {
     fn cues(&mut self) -> &mut CueList {
         &mut self.show.lists.entry(self.list).or_default().cues
+    }
+
+    fn priority(&mut self, word: &str, number: u64) -> Result<String, String> {
+        let priority = word.parse().ok().filter(|p| PRIORITIES.contains(p));
+        let list = self.show.lists.entry(number).or_default();
+        list.priority = priority.ok_or("priority goes from 1 to 9, and 5 is normal")?;
+        Ok(format!("{} has priority {word}", list_name(number, list)))
     }
 
     fn find_list(&self, word: &str) -> Result<u64, String> {

@@ -457,10 +457,38 @@ impl Runner {
         let mut reply = result?;
         let before = self.universes.clone();
         self.tell(now_us)?;
+        if word == "store" {
+            reply += &self.not_on_top(now_us)?;
+        }
         if self.universes != before {
             reply += &format!(". Universes: {:?}", self.universes);
         }
         Ok(reply)
+    }
+
+    /// Why the light may change at `clear` after a store, though it is stored.
+    fn not_on_top(&self, now_us: i64) -> Result<String, String> {
+        let lists = &self.editor.show().lists;
+        let chosen = self.editor.list();
+        if lists.len() < 2 {
+            return Ok(String::new());
+        }
+        let look = self.look(now_us)?;
+        let name = editor::list_name(chosen, &lists[&chosen]);
+        if playing(&look, chosen)?.current.is_none() {
+            return Ok(format!(". Press go in {name} to see it on stage"));
+        }
+        let over = |l: &&ListLook| {
+            let priority = lists.get(&l.number).map_or(0, |l| l.priority);
+            l.current.is_some() && priority > lists[&chosen].priority
+        };
+        Ok(match look.lists.iter().find(over) {
+            Some(l) => {
+                let over = editor::list_name(l.number, &lists[&l.number]);
+                format!(". {over} has a higher priority and goes before {name}")
+            }
+            None => String::new(),
+        })
     }
 
     /// The effects that cues are running.
@@ -478,7 +506,8 @@ impl Runner {
     /// Tell the engine what has changed in the show and the programmer.
     fn tell(&mut self, now_us: i64) -> Result<(), String> {
         let revision = Some(self.editor.revision());
-        if self.sent.revision == revision {
+        let mut stored = self.editor.take_stored();
+        if self.sent.revision == revision && stored.is_none() {
             return Ok(());
         }
         let whole = self.sent.revision.is_none();
@@ -487,11 +516,14 @@ impl Runner {
         let nothing = List::default();
         for (&number, list) in now {
             let sent = self.sent.lists.get(&number);
-            if sent != Some(list) {
+            let stored = stored.take_if(|(n, ..)| *n == number);
+            if sent != Some(list) || stored.is_some() {
                 let (cues, cues_gone) = list.cues.since(&sent.unwrap_or(&nothing).cues);
                 lists.push(ListEdit {
                     number,
                     name: list.name.clone(),
+                    priority: list.priority,
+                    stored: stored.map(|(_, cue, what)| (cue, what)),
                     cues,
                     cues_gone,
                 });
@@ -693,6 +725,7 @@ impl Runner {
             Ok(json!({
                 "number": number,
                 "name": list.name,
+                "priority": list.priority,
                 "chosen": *number == self.editor.list(),
                 "active": id.is_some(),
                 "cue": id.and_then(|id| list.cues.number(id).ok()),
