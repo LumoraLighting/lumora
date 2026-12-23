@@ -2,5 +2,8 @@
 //! See `lumora_engine::wire` for how to start it and talk to it.
 
 fn main() -> std::process::ExitCode {
-    lumora_engine::server::main()
+    match std::env::args().nth(1).as_deref() {
+        Some(lumora_engine::guard::WORKER) => lumora_engine::server::main(),
+        _ => lumora_engine::guard::main(),
+    }
 }

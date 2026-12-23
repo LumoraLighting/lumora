@@ -5,6 +5,9 @@
 //! the main loop only does what they say, so neither a slow client nor one that
 //! goes away can hold up the light. All plugins together get a [`SHARE`] of
 //! that time, and the desk goes before them.
+//!
+//! It is the worker of a [`crate::guard`], which it tells what it does, so that
+//! another one can go on after a crash. A thread of its own writes that.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, VecDeque};
@@ -14,16 +17,17 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::guard::{Start, PARTS};
 use crate::output;
-use crate::stage::Stage;
+use crate::stage::{Live, Loaded, Stage};
 use crate::wire::{
-    decode, encode, Address, Answer, Config, Do, Hello, Plugin, Plugins, Request, Rights, Welcome,
-    PLUGINS_FROM, VERSION,
+    decode, encode, Address, Answer, Config, Do, Edit, Hello, Plugin, Plugins, Request, Rights,
+    Welcome, PLUGINS_FROM, VERSION,
 };
 
 /// Longer than any [`Hello`].
@@ -40,6 +44,13 @@ const MAX_PLUGINS: usize = 16;
 const SHARE: u32 = 4;
 /// Nothing for a plugin is begun this close to a frame.
 const CLEAR: Duration = Duration::from_millis(3);
+
+/// How often the guard hears that all is well.
+const ALIVE: Duration = Duration::from_millis(250);
+/// Changes go to the guard at most this often.
+const KEEP_US: i64 = 100_000;
+/// Effects drift from where they were kept while their speed fades.
+const EFFECTS_US: i64 = 5_000_000;
 
 type Result_<T> = Result<T, String>;
 type Reply = Sender<Result_<Answer>>;
@@ -58,42 +69,95 @@ fn random() -> [u8; 16] {
     (random() << 64 | random()).to_be_bytes()
 }
 
-fn key() -> String {
+pub(crate) fn key() -> String {
     random().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A random version 4 UUID, new for each run.
-fn cid() -> [u8; 16] {
+pub(crate) fn cid() -> [u8; 16] {
     let mut out = random();
     out[6] = out[6] & 0x0F | 0x40;
     out[8] = out[8] & 0x3F | 0x80;
     out
 }
 
-/// Run with the [`Config`] on standard input. The first line of output is
-/// `{"Ok": Address}`, or `{"Err": "why"}` if it cannot start.
+/// One line for the guard. When that is gone, the light goes out soon anyway.
+fn tell(kind: u8, message: &impl serde::Serialize) {
+    if let Ok(text) = encode(message) {
+        tell_text(kind, &text);
+    }
+}
+
+fn tell_text(kind: u8, text: &str) {
+    let mut line = Vec::with_capacity(text.len() + 2);
+    line.push(kind);
+    line.extend(text.as_bytes());
+    line.push(b'\n');
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(&line).and_then(|_| out.flush());
+}
+
+type Begin = (Start, Option<Edit>, Option<Live>, Vec<Kept>);
+
+/// What [`crate::guard`] gives on standard input. A part that cannot be read is
+/// left out: the light goes before it.
+fn begin() -> Result_<Begin> {
+    let mut input = io::stdin().lock();
+    let mut line = || {
+        let mut line = String::new();
+        input.read_line(&mut line).map_err(|e| e.to_string())?;
+        Ok::<String, String>(line)
+    };
+    let start = decode(&line()?)?;
+    let parts = [line()?, line()?, line()?];
+    Ok((
+        start,
+        decode(&parts[0]).ok(),
+        decode(&parts[1]).ok(),
+        decode(&parts[2]).unwrap_or_default(),
+    ))
+}
+
+/// Be the worker of a [`crate::guard`].
 pub fn main() -> ExitCode {
-    let mut line = String::new();
-    let config = match io::stdin().lock().read_line(&mut line) {
-        Ok(_) => decode::<Config>(&line),
-        Err(e) => Err(e.to_string()),
-    };
-    // Its reader goes away before this does, so nothing else is ever printed.
-    let say = |first: Result_<Address>| {
-        let line = encode(&first).unwrap_or_default();
-        let _ = writeln!(io::stdout(), "{line}");
-    };
-    match config.and_then(Engine::open) {
+    let started = begin().and_then(|(start, show, live, plugins)| {
+        let file = start.config.file.clone();
+        let old = start.resume.is_some();
+        let mut engine = Engine::open(start)?;
+        engine.plugins = plugins;
+        engine.resume(show, live);
+        // Last, so that whoever finds it can use it.
+        if let Some(file) = file {
+            let there = read_address(&file).as_ref() == Some(&engine.address);
+            let written = match old {
+                true if there => Ok(()),
+                true => crate::client::write(&file, &engine.address),
+                false => write_address(&file, &engine.address)
+                    .map_err(|e| format!("{}: {e}", file.display())),
+            };
+            written?;
+        }
+        Ok(engine)
+    });
+    match started {
         Ok(engine) => {
-            say(Ok(engine.address.clone()));
+            tell(b'a', &engine.address.port);
             engine.run();
             ExitCode::SUCCESS
         }
         Err(e) => {
-            say(Err(e));
+            tell_text(b'e', &e.replace('\n', " "));
             ExitCode::FAILURE
         }
     }
+}
+
+/// A plugin that is let in, for the next worker.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Kept {
+    id: u64,
+    key: String,
+    plugin: Plugin,
 }
 
 struct Engine {
@@ -101,38 +165,70 @@ struct Engine {
     stage: Stage,
     listener: TcpListener,
     address: Address,
+    /// Its time at the start.
+    from_us: i64,
+    /// Whether it goes on for another one.
+    old: bool,
+    /// Whether it has a show.
+    loaded: bool,
+    plugins: Vec<Kept>,
 }
 
 impl Engine {
-    fn open(config: Config) -> Result_<Engine> {
+    fn open(start: Start) -> Result_<Engine> {
+        let config = start.config;
         if !(1..=44).contains(&config.rate) {
             return Err("the rate goes from 1 to 44".into());
         }
         let mut stage = Stage::new()?;
         if let Some(send) = &config.send {
             // There are no units yet, but it must have a universe to begin with.
-            let mut to = output::Config::new(send.interface, vec![1], cid());
+            let mut to = output::Config::new(send.interface, vec![1], start.cid);
             if let Some(unicast) = send.to {
                 to.destination = output::Destination::Unicast(unicast);
             }
+            to.sequence = start.resume.as_ref().map_or(0, |r| r.sequence);
             let output = output::Output::new(to).map_err(|e| e.to_string())?;
             stage.attach(output)?;
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
+        let bind = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+        // The same port again, so that everybody finds it.
+        let old = start.resume.as_ref().map(|r| r.port);
+        let listener = (0..20).find_map(|n| {
+            if n > 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            bind(old?).ok()
+        });
+        let listener = listener.map_or_else(|| bind(0), Ok);
+        let listener = listener.map_err(|e| e.to_string())?;
         let address = Address {
             port: listener.local_addr().map_err(|e| e.to_string())?.port(),
-            key: key(),
-            pid: std::process::id(),
+            key: start.key,
+            pid: start.pid,
         };
-        if let Some(file) = &config.file {
-            write_address(file, &address).map_err(|e| format!("{}: {e}", file.display()))?;
-        }
         Ok(Engine {
             config,
             stage,
             listener,
             address,
+            from_us: start.resume.as_ref().map_or(0, |r| r.now_us),
+            old: start.resume.is_some(),
+            loaded: false,
+            plugins: Vec::new(),
         })
+    }
+
+    /// As far as it can: with half of it there is still an engine that can be
+    /// told what to do.
+    fn resume(&mut self, show: Option<Edit>, live: Option<Live>) {
+        let Some(show) = show else { return };
+        let done = self.stage.act(Do::Edit(Box::new(show)), 0);
+        self.loaded = done.is_ok();
+        if let Some(live) = live.filter(|_| self.loaded) {
+            self.from_us = self.from_us.max(live.last_us());
+            let _ = self.stage.resume(live);
+        }
     }
 
     /// Nobody can find it any more.
@@ -150,10 +246,34 @@ impl Engine {
             address: self.address.clone(),
             welcome: self.config.clone(),
             taken: AtomicBool::new(false),
-            loaded: AtomicBool::new(false),
-            plugins: Mutex::default(),
-            ids: AtomicU64::new(0),
+            loaded: AtomicBool::new(self.loaded),
+            ids: AtomicU64::new(self.plugins.iter().map(|p| p.id + 1).max().unwrap_or(0)),
+            plugins: Mutex::new(
+                std::mem::take(&mut self.plugins)
+                    .into_iter()
+                    .map(|Kept { id, key, plugin }| {
+                        let stream = None;
+                        let admitted = Admitted {
+                            id,
+                            key,
+                            plugin,
+                            stream,
+                        };
+                        (admitted.plugin.name.clone(), admitted)
+                    })
+                    .collect(),
+            ),
         });
+        // The guard holds the other end of the input for as long as it is there.
+        std::thread::spawn({
+            let tx = tx.clone();
+            move || {
+                let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+                let _ = ask(&tx, None, Request::Do(Do::Stop));
+                let _ = tx.send(Event::Gone);
+            }
+        });
+        let guard = Guard::new();
         let listener = self.listener.try_clone();
         std::thread::spawn({
             let door = door.clone();
@@ -169,10 +289,17 @@ impl Engine {
         });
 
         let start = Instant::now();
-        let now_us = || i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
+        let from_us = self.from_us;
+        let now_us = || {
+            let since = i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
+            from_us.saturating_add(since)
+        };
+        let mut kept = (0, 0);
+        let mut kept_us = from_us;
         let period = Duration::from_secs(1) / self.config.rate;
         let mut next = start;
-        let mut alone = true;
+        // One that goes on for another has no desk to wait for.
+        let mut alone = !self.old || self.config.file.is_none();
         // Plugins wait here for time. Each has at most one request.
         let mut waiting: VecDeque<((u64, String), Request, Reply)> = VecDeque::new();
         let share = period / SHARE;
@@ -246,7 +373,18 @@ impl Engine {
                 Ok(Event::Gone) => {}
                 Err(RecvTimeoutError::Timeout) => {
                     // Clients see what is wrong.
-                    let _ = self.stage.tick(now_us());
+                    let now = now_us();
+                    let _ = self.stage.tick(now);
+                    guard.alive(now, self.stage.sequence());
+                    let changes = self.stage.changes();
+                    let since = now - kept_us;
+                    if changes != kept && since >= KEEP_US
+                        || since >= EFFECTS_US && self.stage.has_effects()
+                    {
+                        let show = (changes.0 != kept.0).then(|| self.stage.loaded());
+                        guard.keep(show, self.stage.keep());
+                        (kept, kept_us) = (changes, now);
+                    }
                     if alone && start.elapsed() > ALONE {
                         let _ = self.stage.stop();
                         break;
@@ -270,6 +408,58 @@ impl Engine {
                 break;
             }
         }
+    }
+}
+
+/// Tells the guard, without holding up the light.
+struct Guard {
+    /// Time and sequence number.
+    alive: Arc<(AtomicI64, AtomicU8)>,
+    keep: Sender<(Option<Loaded>, Live)>,
+}
+
+impl Guard {
+    fn new() -> Guard {
+        let alive = Arc::new((AtomicI64::new(-1), AtomicU8::new(0)));
+        std::thread::spawn({
+            let alive = alive.clone();
+            move || {
+                let mut last = -1;
+                loop {
+                    let now = alive.0.load(Ordering::SeqCst);
+                    // Without new frames, silence tells the guard.
+                    if now != last {
+                        tell(b'b', &(now, alive.1.load(Ordering::SeqCst)));
+                        last = now;
+                    }
+                    std::thread::sleep(ALIVE);
+                }
+            }
+        });
+        let (keep, kept) = mpsc::channel::<(Option<Loaded>, Live)>();
+        std::thread::spawn(move || {
+            while let Ok((mut show, mut live)) = kept.recv() {
+                // Only the latest matters.
+                for (newer, now) in kept.try_iter() {
+                    show = newer.or(show);
+                    live = now;
+                }
+                if let Some(show) = show {
+                    tell(PARTS[0], &show.edit());
+                }
+                tell(PARTS[1], &live);
+            }
+        });
+        Guard { alive, keep }
+    }
+
+    fn alive(&self, now_us: i64, sequence: u8) {
+        self.alive.1.store(sequence, Ordering::SeqCst);
+        self.alive.0.store(now_us, Ordering::SeqCst);
+    }
+
+    fn keep(&self, show: Option<Loaded>, live: Live) {
+        let _ = self.keep.send((show, live));
     }
 }
 
@@ -431,6 +621,15 @@ impl Door {
 
     fn manage(&self, what: Plugins) -> Result_<Answer> {
         let mut plugins = self.plugins();
+        // Before the answer, so that a key that was given out holds.
+        let keep = |plugins: &BTreeMap<String, Admitted>| {
+            let kept = |p: &Admitted| Kept {
+                id: p.id,
+                key: p.key.clone(),
+                plugin: p.plugin.clone(),
+            };
+            tell(PARTS[2], &plugins.values().map(kept).collect::<Vec<_>>());
+        };
         // Its own thread sees that the connection has ended, and does the rest.
         let put_out = |old: Admitted| {
             if let Some(stream) = old.stream {
@@ -446,6 +645,7 @@ impl Door {
             Plugins::Dismiss(name) => {
                 let old = plugins.remove(&name);
                 put_out(old.ok_or_else(|| format!("no plugin {name}"))?);
+                keep(&plugins);
                 Ok(Answer::Done)
             }
             Plugins::Admit(plugin) => {
@@ -466,6 +666,7 @@ impl Door {
                     .insert(plugin.name, new)
                     .into_iter()
                     .for_each(put_out);
+                keep(&plugins);
                 Ok(Answer::Address(address))
             }
         }

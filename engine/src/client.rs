@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 
@@ -16,11 +16,15 @@ use crate::wire::{decode, encode, Address, Answer, Config, Hello, Request, Welco
 const PATIENCE: Duration = Duration::from_secs(5);
 
 pub const LOST: &str =
-    "the engine has stopped or does not answer, so the lights may be out. Save, quit and start Lumora again";
+    "the engine has stopped or does not answer. It normally starts again by itself within seconds. If the lights stay out, save, quit and start Lumora again";
+
+/// An engine that crashed is back within this time.
+const BACK: Duration = Duration::from_millis(1500);
 
 pub struct Client {
+    address: Address,
     /// `None` after a failure, because later answers could belong to earlier
-    /// requests.
+    /// requests. See [`Client::again`].
     stream: RefCell<Option<BufReader<TcpStream>>>,
     pub welcome: Welcome,
 }
@@ -55,19 +59,47 @@ fn open(address: &Address, stop: bool) -> Result<Option<BufReader<TcpStream>>, S
     Ok(Some(BufReader::new(stream)))
 }
 
+/// [`open`], but wait a little for one that is just starting again.
+fn open_or_wait(address: &Address, stop: bool) -> Result<Option<BufReader<TcpStream>>, String> {
+    let start = Instant::now();
+    loop {
+        let found = open(address, stop)?;
+        if found.is_some() || start.elapsed() > BACK {
+            return Ok(found);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 impl Client {
     fn connect(address: &Address) -> Result<Option<Client>, String> {
-        let Some(mut stream) = open(address, false)? else {
-            return Ok(None);
-        };
-        let welcome = line::<Result<Welcome, String>>(&mut stream)??;
-        Ok(Some(Client {
-            stream: RefCell::new(Some(stream)),
-            welcome,
-        }))
+        open(address, false)?
+            .map(|stream| Client::greet(address, stream))
+            .transpose()
     }
 
-    /// Start an engine. `program` must call [`crate::server::main`].
+    fn greet(address: &Address, mut stream: BufReader<TcpStream>) -> Result<Client, String> {
+        let welcome = line::<Result<Welcome, String>>(&mut stream)??;
+        Ok(Client {
+            address: address.clone(),
+            stream: RefCell::new(Some(stream)),
+            welcome,
+        })
+    }
+
+    /// Whether an earlier request has failed with [`LOST`].
+    pub fn is_lost(&self) -> bool {
+        self.stream.borrow().is_none()
+    }
+
+    /// Another connection to the same engine, if it is there again after a
+    /// crash. It may not have the last things that it was told.
+    pub fn again(&self) -> Option<Client> {
+        Client::connect(&self.address).ok()?
+    }
+
+    /// Start an engine. `program` must call [`crate::guard::main`], or
+    /// [`crate::server::main`] with the argument [`crate::guard::WORKER`].
     pub fn launch(mut program: Command, config: &Config) -> Result<Client, String> {
         let failed = |e: io::Error| format!("the engine did not start: {e}");
         apart(&mut program);
@@ -101,7 +133,8 @@ impl Client {
         let Some(address) = known(file)? else {
             return Ok(None);
         };
-        let found = Client::connect(&address)
+        let found = open_or_wait(&address, false)
+            .and_then(|s| s.map(|s| Client::greet(&address, s)).transpose())
             .map_err(|e| format!("an engine is already sending, but {e} (process {}). --stop-engine ends it. If there is no such process, delete {}", address.pid, file.display()))?;
         if found.is_none() {
             std::fs::remove_file(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -114,7 +147,7 @@ impl Client {
         let Some(address) = known(file)? else {
             return Ok(false);
         };
-        let Some(mut stream) = open(&address, true)? else {
+        let Some(mut stream) = open_or_wait(&address, true)? else {
             return Ok(false);
         };
         let answer = line::<Result<(), String>>(&mut stream).and_then(|r| r);

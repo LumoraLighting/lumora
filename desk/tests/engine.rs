@@ -150,10 +150,126 @@ fn work_is_safe_when_the_engine_is_lost() {
     let show = std::fs::read_to_string(stage.home.join("a.json")).unwrap();
     assert!(show.contains("Later"));
 
+    // That was all of it, so nothing starts again.
+    stage.drain();
+    stage
+        .rx
+        .set_read_timeout(Some(Duration::from_millis(1500)))
+        .unwrap();
+    while stage.rx.recv(&mut [0; 1024]).is_ok() {}
+
     // The address that was left behind is in nobody's way.
     let mut desk = Desk::open(stage.send("a.json"));
     desk.say("c 1\n");
     stage.wait_for(DIMMER, 255);
     desk.say("q\n");
     while !stage.packet().1 {}
+}
+
+/// The process that plays, which the one in engine.json has started.
+fn worker(stage: &Stage) -> u32 {
+    let address = std::fs::read_to_string(stage.home.join("engine.json")).unwrap();
+    let address: serde_json::Value = serde_json::from_str(&address).unwrap();
+    let mut find = Command::new("pgrep");
+    let found = find.args(["-P", &address["pid"].to_string()]).output();
+    let found = String::from_utf8(found.unwrap().stdout).unwrap();
+    found.trim().parse().unwrap()
+}
+
+fn signal(pid: u32, how: &str) {
+    let done = Command::new("kill").args([how, &pid.to_string()]).status();
+    assert!(done.unwrap().success());
+}
+
+/// Send a signal to the worker, and find the pause where another process went on with the frames, and the packets
+/// around it. Their numbers do not follow each other there.
+fn gap(stage: &Stage, worker: u32, how: &str) -> (Duration, Vec<u8>, Vec<u8>) {
+    stage.drain();
+    let mut before = stage.packet().0;
+    signal(worker, how);
+    let start = Instant::now();
+    let mut last = start;
+    while start.elapsed() < Duration::from_secs(8) {
+        let (packet, ended) = stage.packet();
+        assert!(!ended, "the stream was ended");
+        if packet[111] != before[111].wrapping_add(1) {
+            return (last.elapsed(), before, packet);
+        }
+        last = Instant::now();
+        before = packet;
+    }
+    panic!("nothing went on");
+}
+
+#[test]
+fn a_crashed_engine_goes_on_where_it_was() {
+    let stage = Stage::new("a crashed engine");
+    let mut desk = Desk::open(stage.send("a.json"));
+    desk.say("f all\ndimmer 100\nstore 1\ncyan 100\nstore 2\nclear\ntime 2 10\nfollow 2 11\n");
+    desk.say("f 3\ndimmer 0\nstore 3\nclear\nf 2\ndimmer 40\nmaster 50\nc 1\nc 2\nsave\n");
+    desk.until("saved");
+    stage.wait_until(CYAN, |v| v > 25);
+    let old = worker(&stage);
+    let (pause, before, after) = gap(&stage, old, "-9");
+    // Well within the 2.5 seconds that receivers wait.
+    println!("light back after {pause:?}");
+    assert!(pause < Duration::from_millis(1500), "{pause:?}");
+    // Nothing jumps, and the fade has gone on in the meantime.
+    assert_eq!((before[DIMMER], after[DIMMER]), (128, 128));
+    assert_eq!((before[DIMMER + 54], after[DIMMER + 54]), (51, 51));
+    let faded = i64::from(after[CYAN]) - i64::from(before[CYAN]);
+    let expected = pause.as_millis() as i64 * 255 / 10_000;
+    assert!(
+        (faded - expected).abs() <= 6,
+        "{faded} {expected} {pause:?}"
+    );
+    // Receivers take it for the same source, and the number as a later one.
+    assert_eq!(before[22..38], after[22..38]);
+    let ahead = after[111].wrapping_sub(before[111]);
+    assert!((1..128).contains(&ahead), "{ahead}");
+
+    // The desk finds it again, and works as before.
+    desk.until("was started again");
+    assert_ne!(worker(&stage), old);
+    desk.say("clear\ns\n");
+    let out = desk.until("cue 2");
+    assert!(out.contains("master at 50"), "{out}");
+    stage.wait_for(DIMMER + 54, 128);
+
+    // One that hangs is replaced too, also without a desk. The next cue comes
+    // when it should.
+    drop(desk);
+    let (pause, _, after) = gap(&stage, worker(&stage), "-STOP");
+    assert!(pause > Duration::from_secs(2), "{pause:?}");
+    assert_eq!(after[DIMMER], 128);
+    stage.wait_for(DIMMER + 2 * 54, 0);
+
+    let mut desk = Desk::open(stage.send("a.json"));
+    let out = desk.until("cue 3");
+    assert!(out.contains("still running"), "{out}");
+    // It is gone for good when it is told so right after a crash.
+    signal(worker(&stage), "-9");
+    desk.say("q!\n");
+    while !stage.packet().1 {}
+    assert!(desk.child.wait().unwrap().success());
+    assert!(!stage.home.join("engine.json").exists());
+}
+
+#[test]
+fn an_engine_that_always_crashes_is_given_up() {
+    let stage = Stage::new("a hopeless engine");
+    let mut desk = Desk::open(stage.send("a.json"));
+    desk.say(SHOW);
+    desk.say("c 1\n");
+    stage.wait_for(DIMMER, 255);
+    let file = stage.home.join("engine.json");
+    let start = Instant::now();
+    while file.exists() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        let _ = std::panic::catch_unwind(|| signal(worker(&stage), "-9"));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    desk.until("the engine has stopped");
+    desk.say("q!\n");
+    assert!(desk.child.wait().unwrap().success());
 }

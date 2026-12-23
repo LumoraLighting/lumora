@@ -12,6 +12,7 @@ pub mod effects;
 pub mod eventlog;
 pub mod fade;
 pub mod fixtures;
+pub mod guard;
 pub mod link;
 pub mod merge;
 pub mod output;

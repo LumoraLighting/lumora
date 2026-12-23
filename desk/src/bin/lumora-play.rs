@@ -21,6 +21,7 @@ use lumora_desk::plugins::Host;
 use lumora_desk::runner::{Reply, Runner, HELP};
 use lumora_desk::web::{self, Call};
 use lumora_engine::client::{Client, LOST};
+use lumora_engine::guard;
 use lumora_engine::output::SACN_PORT;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
@@ -41,7 +42,7 @@ Unsaved changes to it are kept in FILE.autosave and come back after a crash.
 --unicast sends to one receiver instead of sACN multicast.
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
-The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
+An engine that crashes is started again. The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
 show to take over, or use --stop-engine to end it. q ends both.";
 
 struct Args {
@@ -619,6 +620,11 @@ fn run(args: Args) -> Result<(), String> {
                 shown = runner.cue();
             }
             Err(RecvTimeoutError::Timeout) => {
+                if runner.reconnect() {
+                    println!("The engine had stopped and was started again. The light goes on from where it was");
+                    // Not a cue that started by itself.
+                    shown = runner.cue();
+                }
                 // Report a problem once.
                 let look = runner.look(0);
                 let result = look.map_or_else(Some, |look| look.problem);
@@ -668,7 +674,8 @@ fn run(args: Args) -> Result<(), String> {
 fn main() -> ExitCode {
     let only: Vec<String> = std::env::args().skip(1).collect();
     match only.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["--engine"] => return lumora_engine::server::main(),
+        ["--engine"] => return guard::main(),
+        ["--engine", guard::WORKER] => return lumora_engine::server::main(),
         ["--stop-engine"] => {
             return match engine_file().and_then(|f| Client::stop(&f)) {
                 Ok(true) => {

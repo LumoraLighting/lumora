@@ -79,6 +79,9 @@ pub struct Config {
     pub cid: [u8; 16],
     pub source_name: String,
     pub priority: i64,
+    /// The number of the first packet. Above 0 when another sender goes on for
+    /// one with the same `cid`.
+    pub sequence: u8,
 }
 
 impl Config {
@@ -93,6 +96,7 @@ impl Config {
             cid,
             source_name: "Lumora".to_string(),
             priority: 100,
+            sequence: 0,
         }
     }
 }
@@ -131,7 +135,7 @@ impl Output {
             if !streams.iter().any(|s| s.universe == u) {
                 streams.push(Stream {
                     universe: u,
-                    sequence: 0,
+                    sequence: config.sequence,
                 });
             }
         }
@@ -186,17 +190,22 @@ impl Output {
                 let _ = self.terminate(u);
             }
         }
+        // In step with the others, so that one number is enough for all.
+        let sequence = self.sequence();
         self.streams.retain(|s| universes.contains(&s.universe));
         for &universe in universes {
             if !self.streams.iter().any(|s| s.universe == universe) {
-                self.streams.push(Stream {
-                    universe,
-                    sequence: 0,
-                });
+                self.streams.push(Stream { universe, sequence });
             }
         }
         self.config.universes = universes.to_vec();
         Ok(())
+    }
+
+    /// Of the next packet.
+    pub fn sequence(&self) -> u8 {
+        let first = self.streams.first();
+        first.map_or(self.config.sequence, |s| s.sequence)
     }
 
     fn terminate(&mut self, universe: i64) -> Result<(), Error> {
@@ -318,7 +327,10 @@ impl Output {
 
 impl Drop for Output {
     fn drop(&mut self) {
-        let _ = self.stop();
+        // Another worker goes on after a crash, so the light must stay.
+        if !std::thread::panicking() {
+            let _ = self.stop();
+        }
     }
 }
 
@@ -381,9 +393,10 @@ mod tests {
         }
         assert!(out.send(1, &[0; 512]).is_err());
         out.send_all(&[(2, &[0; 512]), (3, &[0; 512])]);
+        // A new one is in step with the first, which sent one and ended with three.
         let (two, three) = (recv(&rx), recv(&rx));
         assert_eq!((universe_of(&two), two[111]), (2, 1));
-        assert_eq!((universe_of(&three), three[111]), (3, 0));
+        assert_eq!((universe_of(&three), three[111]), (3, 4));
         out.set_universes(&[]).unwrap();
         assert!(out.send_all(&[]).is_empty());
     }

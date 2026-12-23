@@ -263,7 +263,10 @@ The light comes from an engine, a program of its own that `lumora-play` starts. 
 
 - There is only one engine that sends at a time on a computer. Lumora says so if it is playing another show.
 - After an update of Lumora, an engine from before it may have to be stopped first.
-- If the engine itself crashes or the computer stops, the light stops. Your work in `lumora-play` can still be saved.
+- If the engine itself crashes, it is started again at once and goes on where it was: cues, fades, effects, levels, master and the values in your programmer. If it hangs, that takes about 3 seconds. What was done in the last tenth of a second can be lost.
+- Plugins connect again by themselves. What they had set is gone until they set it again.
+- If the engine crashes three times in a row right after its start, it comes back with the show but dark. After six times it is given up, and Lumora says that it does not answer. Your work can still be saved.
+- If the computer stops, the light stops. There is no second computer that takes over yet.
 - A dry run has an engine of its own, which ends together with it.
 
 ## Plugins
