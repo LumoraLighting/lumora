@@ -12,9 +12,9 @@
 <script>
   const say = (id, text) => { document.getElementById(id).textContent = text; };
   const words = (cue) => [cue.number, cue.name].filter(Boolean).join(" ");
-  lumora.on(({ lists, cues }) => {
-    // The list that commands are for.
-    const list = lists.find((l) => l.chosen) ?? lists[0];
+  lumora.on(({ own, lists, cues }) => {
+    // Without a choice, or if it is gone, the list that commands are for.
+    const list = lists.find((l) => l.number === own.list) ?? lists.find((l) => l.chosen) ?? lists[0];
     const mine = cues.filter((cue) => cue.list === list.number);
     const live = mine.find((cue) => cue.current);
     const next = mine.find((cue) => cue.next);

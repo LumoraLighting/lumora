@@ -86,7 +86,8 @@ fn one_page(name: &str) -> Value {
         "areas": [{"id": "b", "name": "Drums", "colour": 2, "x": -10, "y": 0, "w": 900, "h": 500}],
         "parts": [
             {"type": "go", "x": 10, "y": 20, "w": 300, "h": 100, "list": 2},
-            {"type": "from a plugin", "x": 0, "y": 0, "w": 10, "h": 10, "to": "b", "text": "é"},
+            {"type": "from a plugin", "x": 0, "y": 0, "w": 10, "h": 10, "to": "b", "text": "é",
+             "own": {"cue": {"list": 1, "id": "cue-1"}, "words": "Blinder"}},
         ],
     }])
 }
@@ -143,6 +144,8 @@ fn pages_that_do_not_fit_are_refused() {
     assert!(wrong(&|p| p[0]["parts"][0]["w"] = json!(0)).is_some());
     assert!(wrong(&|p| p[0]["name"] = json!(" ")).is_some());
     assert!(wrong(&|p| p[0]["areas"][0]["id"] = json!("a")).is_some());
+    let long = json!({"words": "x".repeat(2_000)});
+    assert!(wrong(&|p| p[0]["parts"][0]["own"] = long.clone()).is_some());
     // From a newer version. Dropping it would lose it at the next save.
     assert!(wrong(&|p| p[0]["parts"][0]["new"] = json!(1)).is_some());
 }

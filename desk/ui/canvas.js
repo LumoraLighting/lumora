@@ -483,6 +483,15 @@ function buildTools() {
     input.addEventListener("change", () => set(() => action(input.value.trim())));
     box.append(input);
   };
+  const colours = (now, action) => {
+    for (let n = 1; n <= MARKS; n++) {
+      const b = button("", () => set(() => action(n)), "mark");
+      b.style.setProperty("--mark", mark(n));
+      b.ariaLabel = `Colour ${n}`;
+      b.ariaPressed = now === n;
+      box.append(b);
+    }
+  };
   const choice = (label, all, now, action) => {
     const select = make("select");
     select.ariaLabel = label;
@@ -492,13 +501,7 @@ function buildTools() {
   };
   if (isArea(o)) {
     text(o.name, "Name of the area", (name) => { o.name = name.slice(0, 60) || o.name; });
-    for (let n = 1; n <= MARKS; n++) {
-      const b = button("", () => set(() => { o.colour = n; }), "mark");
-      b.style.setProperty("--mark", mark(n));
-      b.ariaLabel = `Colour ${n}`;
-      b.ariaPressed = o.colour === n;
-      box.append(b);
-    }
+    colours(o.colour, (n) => { o.colour = n; });
   } else {
     if (partOf(o).list) {
       const lists = state.lists.map((l) => [l.number, listName(l)]);
@@ -510,6 +513,23 @@ function buildTools() {
       choice("Leads to", [["", "Leads to"], ["back", "Where I was before"], ...to], target(o.to) ? o.to : "", (id) => { o.to = id || undefined; });
     }
     if (["jump", "text"].includes(o.type)) text(o.text ?? "", o.type === "jump" ? "Own words" : "Text", (words) => { o.text = words || undefined; });
+    for (const { id, type, name, empty } of partOf(o).choose ?? []) {
+      const now = o.own?.[id];
+      // A copy has the same object until one of them changes.
+      const own = (value) => {
+        const { [id]: _, ...rest } = o.own ?? {};
+        o.own = value === undefined ? rest : { ...rest, [id]: value };
+      };
+      if (type === "text") text(now ?? "", name, (words) => own(words || undefined));
+      // The one that it has goes when it is pressed again.
+      else if (type === "colour") colours(now, (n) => own(n === now ? undefined : n));
+      else {
+        const all = type === "list" ? state.lists.map((l) => [l.number, listName(l)])
+          : state.lists.flatMap((l) => cuesOf(l).map((c) => [JSON.stringify({ list: l.number, id: c.id }), `${state.lists.length > 1 ? `${listName(l)}: ` : ""}${cueWords(c)}`]));
+        const value = now === undefined ? "" : JSON.stringify(type === "list" ? now : { list: now.list, id: now.id });
+        choice(name, [["", empty ?? (type === "list" ? "Choose a cue list" : "Choose a cue")], ...all], value, (v) => own(v ? JSON.parse(v) : undefined));
+      }
+    }
     const another = signed("copy", "", () => add({ ...o, x: o.x + 2 * STEP, y: o.y + 2 * STEP }));
     another.title = another.ariaLabel = "Copy";
     box.append(another);
@@ -558,6 +578,9 @@ function openPicker(event) {
     const has = (text) => text.toLowerCase().includes(word);
     // A word in what it is about only counts if no name has it.
     const names = kinds.filter(([, k]) => has(k.name));
+    // Enter takes the first one, so that is the one with just this name.
+    const exact = ([, k]) => k.name.toLowerCase() === word;
+    names.sort((a, b) => exact(b) - exact(a));
     const all = names.length ? names : kinds.filter(([, k]) => has(k.about));
     found.replaceChildren(...[...new Set(all.map(([, k]) => k.group))].flatMap((group) => {
       const rows = make("ul");

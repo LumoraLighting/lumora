@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 /// Far enough in every direction, and still exact when it is drawn.
 const FAR: i32 = 100_000;
@@ -59,6 +60,9 @@ pub struct Part {
     pub to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// What was chosen for this copy of a part from a plugin.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub own: Map<String, Value>,
 }
 
 pub fn check(pages: &[Page]) -> Result<(), String> {
@@ -92,7 +96,8 @@ pub fn check(pages: &[Page]) -> Result<(), String> {
         }
         for part in &page.parts {
             let text = part.text.iter().chain(&part.to).chain([&part.kind]);
-            if text.clone().any(|t| t.len() > MAX_TEXT) {
+            let own = Value::Object(part.own.clone()).to_string();
+            if text.clone().any(|t| t.len() > MAX_TEXT) || own.len() > MAX_TEXT {
                 return Err(format!("a text on page {name} is too long"));
             }
         }

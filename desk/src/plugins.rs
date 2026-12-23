@@ -19,6 +19,16 @@
 //!                       "page": "speed.html", "size": [300, 200] } }
 //! ```
 //!
+//! With `"bare": true` it has no name and no ground of its own, as a button. What
+//! each copy of it on the canvas has for itself is chosen there while it is edited:
+//!
+//! ```json
+//! "choose": [{ "id": "cue", "type": "cue", "name": "Cue", "empty": "Choose a cue" }]
+//! ```
+//!
+//! The types are `cue`, `list`, `text` and `colour`. `empty` stands there before
+//! something is chosen, for a cue or a list.
+//!
 //! `page` is a file in the folder of the plugin: what goes in the body of an HTML
 //! page, with its scripts and styles in it. `desk/ui/part.js` says what such a
 //! page can do. It never has more rights than the plugin.
@@ -27,7 +37,7 @@
 //! finds the address in `plugins/NAME.json` in the home of Lumora, a new one
 //! each time an engine starts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -36,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use lumora_engine::client;
 use lumora_engine::wire::{encode, Address, Do, Plugin, Rights, Settings};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::autosave::{set_aside, write_file};
@@ -55,6 +65,8 @@ const STEADY: Duration = Duration::from_secs(60);
 
 /// The largest page of a part.
 const MAX_PAGE: u64 = 1024 * 1024;
+/// Things to choose for one part.
+const MAX_CHOICES: usize = 8;
 const SIZES: std::ops::RangeInclusive<u32> = 40..=2000;
 
 /// What the user wants with plugins.
@@ -97,6 +109,27 @@ pub fn is_name(name: &str) -> bool {
     (1..=32).contains(&name.len()) && name.chars().all(fits)
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Cue,
+    List,
+    Text,
+    Colour,
+}
+
+/// Something to choose for each copy of a part.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Choice {
+    id: String,
+    #[serde(rename = "type")]
+    kind: Kind,
+    name: String,
+    #[serde(default)]
+    empty: Option<String>,
+}
+
 /// One that can be put on the canvas.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,6 +140,10 @@ struct Part {
     /// A file in the folder of the plugin.
     page: String,
     size: [u32; 2],
+    #[serde(default)]
+    bare: bool,
+    #[serde(default)]
+    choose: Vec<Choice>,
 }
 
 impl Part {
@@ -118,6 +155,18 @@ impl Part {
         }
         if !words(&self.name, 40) || self.about.chars().count() > 200 {
             return Err(format!("the part {id} needs a name of at most 40 letters"));
+        }
+        let mut ids = HashSet::new();
+        let fits = |c: &Choice| {
+            let empty = c.empty.as_ref().is_none_or(|e| words(e, 40));
+            is_name(&c.id) && words(&c.name, 40) && empty
+        };
+        if self.choose.len() > MAX_CHOICES
+            || !self.choose.iter().all(|c| fits(c) && ids.insert(&c.id))
+        {
+            return Err(format!(
+                "choose of the part {id} has at most {MAX_CHOICES}, each with an id and a name of its own"
+            ));
         }
         // Nothing outside of its folder.
         let plain = file.file_name() == Some(file.as_os_str());
@@ -836,6 +885,8 @@ impl Host {
                     "name": p.name,
                     "about": p.about,
                     "size": p.size,
+                    "bare": p.bare,
+                    "choose": p.choose,
                 })).collect::<Vec<_>>()),
             })
         };

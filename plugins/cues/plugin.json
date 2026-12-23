@@ -2,17 +2,31 @@
   "about": "A button for each cue, and what is live now and comes next.",
   "may": ["play"],
   "parts": {
+    "cue": {
+      "name": "Cue button",
+      "about": "One button for a cue that you choose",
+      "page": "cue.html",
+      "size": [220, 90],
+      "bare": true,
+      "choose": [
+        { "id": "cue", "type": "cue", "name": "Cue" },
+        { "id": "words", "type": "text", "name": "Own words" },
+        { "id": "colour", "type": "colour", "name": "Colour" }
+      ]
+    },
     "buttons": {
       "name": "Cue buttons",
-      "about": "A button for each cue. Press one to start it",
+      "about": "A button for each cue, of one list or all",
       "page": "buttons.html",
-      "size": [420, 260]
+      "size": [420, 260],
+      "choose": [{ "id": "list", "type": "list", "name": "Cue list", "empty": "All cue lists" }]
     },
     "now": {
       "name": "Now and next",
       "about": "The live cue and the next one, in large letters",
       "page": "now.html",
-      "size": [420, 220]
+      "size": [420, 220],
+      "choose": [{ "id": "list", "type": "list", "name": "Cue list", "empty": "The list in use" }]
     }
   }
 }

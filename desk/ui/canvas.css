@@ -54,6 +54,7 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .part.bare { background: none; grid-template-rows: minmax(0, 1fr); }
 /* A page of a plugin */
 .frame { display: block; border: 0; width: 100%; height: 100%; border-radius: 0 0 var(--round-panel) var(--round-panel); background: var(--panel); }
+.bare .frame { background: none; border-radius: var(--round); }
 .body:has(> .frame) { padding: 0; overflow: hidden; }
 .body { padding: 6px var(--pad) var(--pad); min-height: 0; min-width: 0; overflow: auto; container-type: size; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .bare .body { padding: 0; }
@@ -74,7 +75,8 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .corner { display: none; position: absolute; right: calc(-14px / var(--z)); bottom: calc(-14px / var(--z)); width: calc(28px / var(--z)); height: calc(28px / var(--z)); border-radius: 50%; background: var(--text); border: calc(8px / var(--z)) solid var(--ground); cursor: nwse-resize; pointer-events: auto; touch-action: none; }
 .chosen > .corner { display: block; }
 #tools, #picker { position: absolute; z-index: 3; background: var(--panel); border: 1px solid var(--line); border-radius: var(--round-panel); cursor: default; touch-action: auto; }
-#tools { display: flex; gap: 4px; padding: 5px; }
+#tools { display: flex; flex-wrap: wrap; max-width: calc(100% - 12px); gap: 4px; padding: 5px; }
+#tools select { max-width: 220px; }
 #tools input { width: 150px; }
 #tools button { padding: 0 7px; }
 #tools .mark { width: 28px; min-height: 28px; align-self: center; padding: 0; background: var(--mark); }

@@ -1,0 +1,30 @@
+<!-- An example of a part with choices of its own: `choose` in plugin.json. -->
+<style>
+  body { padding: 0; background: none; }
+  button {
+    width: 100%; height: 100%; min-height: 0; padding: 4px 12px; text-align: left; line-height: 1.15;
+    border-left: var(--tape) solid var(--mark, var(--muted)); overflow: hidden; overflow-wrap: anywhere;
+    font-size: clamp(14px, min(28vh, 14vw), 60px); font-weight: var(--weight-strong);
+  }
+  small { display: block; font-size: max(12px, 0.5em); font-weight: var(--weight); color: var(--muted); }
+  .live { background: var(--go); color: var(--on-go); }
+  .live small { color: inherit; }
+  button:disabled { opacity: 1; color: var(--muted); }
+</style>
+<button disabled><span></span><small></small></button>
+<script>
+  const button = document.querySelector("button");
+  let cue;
+  button.addEventListener("click", () => lumora.start(cue));
+  lumora.on(({ own, lists, cues }) => {
+    cue = own.cue && cues.find((c) => c.list === own.cue.list && c.id === own.cue.id);
+    const list = lists.find((l) => l.number === cue?.list);
+    button.disabled = !cue;
+    button.className = cue?.current ? "live" : "";
+    button.ariaCurrent = Boolean(cue?.current);
+    button.style.setProperty("--mark", own.colour ? `var(--mark-${own.colour})` : "");
+    button.firstChild.textContent = own.words || cue?.name || (cue ? `Cue ${cue.number}` : "Cue button");
+    button.lastChild.textContent = !own.cue ? "Press Edit and choose a cue" : !cue ? "This cue is gone"
+      : [`Cue ${cue.number}`, lists.length > 1 && (list.name ?? `List ${list.number}`)].filter(Boolean).join(", ");
+  }, { cues: true });
+</script>
