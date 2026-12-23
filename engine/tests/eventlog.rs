@@ -262,3 +262,48 @@ fn rejected_input_leaves_state_unchanged() {
     assert_eq!(log.len(), 0);
     assert!(!dir.log().exists() || fs::read(dir.log()).unwrap().is_empty());
 }
+
+#[test]
+fn floats_survive_reopening_exactly() {
+    let path = std::env::temp_dir().join(format!("lumora-floats-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut floats = Vec::new();
+    while floats.len() < 5000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        floats.extend(Some(f64::from_bits(x)).filter(|f| f.is_finite()));
+    }
+    let payload = serde_json::json!(floats);
+    let mut log = EventLog::open(&path).unwrap();
+    log.append("add", payload, 0.into()).unwrap();
+    let events = EventLog::open(&path).unwrap().active_events();
+    std::fs::remove_file(&path).unwrap();
+    for (i, f) in floats.iter().enumerate() {
+        let got = events[0].payload[i].as_f64().unwrap();
+        assert_eq!(got.to_bits(), f.to_bits(), "{f:e}");
+    }
+}
+
+#[test]
+fn accepted_nesting_can_always_be_reopened() {
+    let path = std::env::temp_dir().join(format!("lumora-depth-{}", std::process::id()));
+    let mut accepted = 0;
+    for depth in 120..132 {
+        for leaf in [serde_json::json!(null), serde_json::json!([])] {
+            let _ = std::fs::remove_file(&path);
+            let mut payload = leaf;
+            for _ in 0..depth {
+                payload = serde_json::json!([payload]);
+            }
+            let mut log = EventLog::open(&path).unwrap();
+            let written = log.append("add", payload, 0.into()).is_ok();
+            assert_eq!(EventLog::open(&path).unwrap().len(), usize::from(written));
+            accepted += usize::from(written);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    // 126 arrays inside the event object is the deepest readable payload.
+    assert_eq!(accepted, 7 + 6);
+}

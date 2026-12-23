@@ -20,8 +20,9 @@ use crate::text::write_json_string;
 pub const VERSION: u64 = 1;
 pub const UNDO: &str = "undo";
 pub const REDO: &str = "redo";
-/// serde_json refuses to parse deeper values, so never write them.
-const MAX_DEPTH: usize = 128;
+/// Arrays and objects nested in each other, counting the event object itself.
+/// serde_json refuses to parse more, so never write them.
+const MAX_NESTING: usize = 127;
 
 #[derive(Debug)]
 pub enum Error {
@@ -130,7 +131,7 @@ fn write_number(out: &mut String, n: &Number) {
 }
 
 fn write_value(out: &mut String, v: &Value, depth: usize) -> Result<(), Error> {
-    if depth > MAX_DEPTH {
+    if depth >= MAX_NESTING && matches!(v, Value::Array(_) | Value::Object(_)) {
         return Err(Error::InvalidPayload);
     }
     match v {
