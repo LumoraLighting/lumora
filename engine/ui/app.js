@@ -451,6 +451,10 @@ function draw() {
   $("output").textContent = s.sending ? "Sending to lights" : "Dry run, nothing is sent";
   $("output").classList.toggle("sending", s.sending);
   s.units.forEach(drawUnit);
+  master.set(s.master);
+  master.e.classList.toggle("held", s.master < 100);
+  $("blackout").textContent = s.blackout ? "Blackout is on" : "Blackout";
+  $("blackout").setAttribute("aria-pressed", s.blackout);
 
   const enabled = s.selection.length > 0;
   $("values").classList.toggle("off", !enabled);
@@ -510,12 +514,20 @@ function draw() {
   $("goto").disabled = $("delete").disabled = $("times").disabled = !known;
 }
 
+const master = slider("Master", "master", { min: 0, max: 100, step: 0.5 }, (v) => [`master ${v}`], percent);
+$("master").append(master.e);
+
 // -- buttons --------------------------------------------------------------
 
 const click = (id, action) => $(id).addEventListener("click", action);
 const submit = (id, action) => $(id).addEventListener("submit", (event) => {
   event.preventDefault();
   action();
+});
+// Says what is wanted, so two presses in a hurry cannot cancel each other.
+click("blackout", () => {
+  if (!state) return run("blackout on");
+  run(state.blackout ? "blackout off" : "blackout on");
 });
 click("go", () => run("g"));
 click("back", () => run("b"));

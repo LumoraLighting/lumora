@@ -350,6 +350,11 @@ impl Renderer {
         self.slots[*slot].profile.default(attribute)
     }
 
+    /// Ids of all patched fixtures.
+    pub fn fixtures(&self) -> impl Iterator<Item = &String> {
+        self.by_fixture.keys()
+    }
+
     /// Transition of a patched fixture's attribute, if both exist.
     pub fn transition_of(&self, fixture: &str, attribute: &str) -> Option<Transition> {
         let slot = self.by_fixture.get(fixture)?;
