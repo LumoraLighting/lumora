@@ -19,6 +19,8 @@ pub const TERMINATION_PACKETS: usize = 3;
 pub enum Error {
     /// The interface address is 0.0.0.0.
     UnspecifiedInterface,
+    /// The unicast destination is 0.0.0.0, multicast, broadcast or port 0.
+    InvalidDestination,
     /// The universe list is empty.
     NoUniverses,
     /// The universe is invalid or not configured for this output.
@@ -37,6 +39,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::UnspecifiedInterface => f.write_str("interface address must be specified"),
+            Error::InvalidDestination => {
+                f.write_str("unicast destination must be a single host and port")
+            }
             Error::NoUniverses => f.write_str("universe list must not be empty"),
             Error::Universe(u) => write!(f, "universe {u} is invalid or not configured"),
             Error::Interface(e) => write!(f, "interface cannot be used: {e}"),
@@ -54,7 +59,9 @@ impl std::error::Error for Error {}
 pub enum Destination {
     /// Standard group `239.255.<hi>.<lo>` port 5568 for each universe.
     Multicast,
-    /// A single unicast address for every universe.
+    /// A single unicast address for every universe. The packets carry the
+    /// chosen interface address as source, but the operating system's routing
+    /// table picks the route, so the receiver must be on that network.
     Unicast(SocketAddrV4),
 }
 
@@ -66,6 +73,9 @@ pub struct Config {
     pub destination: Destination,
     /// Multicast TTL. Default 1.
     pub ttl: u32,
+    /// Let receivers on this computer, such as a visualizer, get the multicast
+    /// packets too. Default true, as in the operating systems.
+    pub multicast_loop: bool,
     pub cid: [u8; 16],
     pub source_name: String,
     pub priority: i64,
@@ -79,6 +89,7 @@ impl Config {
             universes,
             destination: Destination::Multicast,
             ttl: 1,
+            multicast_loop: true,
             cid,
             source_name: "Lumora".to_string(),
             priority: 100,
@@ -108,6 +119,12 @@ impl Output {
         if config.universes.is_empty() {
             return Err(Error::NoUniverses);
         }
+        if let Destination::Unicast(to) = config.destination {
+            let ip = to.ip();
+            if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || to.port() == 0 {
+                return Err(Error::InvalidDestination);
+            }
+        }
         let mut streams: Vec<Stream> = Vec::new();
         for &u in &config.universes {
             sacn::multicast_address(u).map_err(|_| Error::Universe(u))?;
@@ -118,6 +135,19 @@ impl Output {
                 });
             }
         }
+        // Encode once so a bad source name or priority fails here, not live.
+        let mut buf = [0; sacn::PACKET_SIZE];
+        sacn::encode_data_packet_into(
+            &mut buf,
+            streams[0].universe,
+            &[0; sacn::UNIVERSE_SIZE],
+            &config.cid,
+            &config.source_name,
+            config.priority,
+            0,
+            0,
+        )
+        .map_err(Error::Encode)?;
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
             .map_err(Error::Interface)?;
         // Port 0: the OS picks a free source port. Binding to the interface
@@ -131,13 +161,15 @@ impl Output {
         socket
             .set_multicast_ttl_v4(config.ttl)
             .map_err(Error::Socket)?;
-        socket.set_multicast_loop_v4(false).map_err(Error::Socket)?;
+        socket
+            .set_multicast_loop_v4(config.multicast_loop)
+            .map_err(Error::Socket)?;
         Ok(Output {
             config,
             socket,
             streams,
             enabled: false,
-            buf: [0; sacn::PACKET_SIZE],
+            buf,
         })
     }
 
@@ -165,6 +197,11 @@ impl Output {
     /// Multicast TTL set on the socket.
     pub fn multicast_ttl(&self) -> std::io::Result<u32> {
         self.socket.multicast_ttl_v4()
+    }
+
+    /// Whether receivers on this computer get the multicast packets.
+    pub fn multicast_loop(&self) -> std::io::Result<bool> {
+        self.socket.multicast_loop_v4()
     }
 
     /// Destination address for a universe.
@@ -305,6 +342,43 @@ mod tests {
         // TEST-NET-1 address is never assigned to a local interface.
         let c = Config::new(Ipv4Addr::new(192, 0, 2, 1), vec![1], CID);
         assert!(matches!(Output::new(c), Err(Error::Interface(_))));
+    }
+
+    #[test]
+    fn rejects_bad_settings_before_sending() {
+        for to in [
+            "0.0.0.0:5568",
+            "239.255.0.1:5568",
+            "255.255.255.255:5568",
+            "127.0.0.1:0",
+        ] {
+            let mut c = Config::new(LO, vec![1], CID);
+            c.destination = Destination::Unicast(to.parse().unwrap());
+            assert!(
+                matches!(Output::new(c), Err(Error::InvalidDestination)),
+                "{to}"
+            );
+        }
+        let mut c = Config::new(LO, vec![1], CID);
+        c.priority = 201;
+        assert!(matches!(
+            Output::new(c),
+            Err(Error::Encode(sacn::Error::Priority))
+        ));
+        let mut c = Config::new(LO, vec![1], CID);
+        c.source_name = "x".repeat(64);
+        assert!(matches!(
+            Output::new(c),
+            Err(Error::Encode(sacn::Error::SourceName))
+        ));
+    }
+
+    #[test]
+    fn multicast_loop_is_configurable() {
+        let mut c = Config::new(LO, vec![1], CID);
+        assert!(Output::new(c.clone()).unwrap().multicast_loop().unwrap());
+        c.multicast_loop = false;
+        assert!(!Output::new(c).unwrap().multicast_loop().unwrap());
     }
 
     #[test]
