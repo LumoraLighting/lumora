@@ -7,7 +7,7 @@ Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh. No produc
 - Claude dispatch works through .github/workflows/claude.yml, verified by live runs. Subscription OAuth only, no paid fallback. Usage limits have not been tested.
 - LUM-001 to LUM-006 and LUM-008 to LUM-014 are merged. All modules under lumora/ are offline Python reference implementations: fixtures (stable IDs), patch, link (patch against registry), engine (frames from a patch), selection (selections and groups), eventlog (undo and redo), merge (priority, HTP, LTP, lowest, programmer), cues (tracking, block, Cue Only), fade, profile (attributes to channels, frames from values), sacn and artnet (packet encoding). tests/test_profile.py covers the path from cue to frame.
 - sACN and Art-Net packets matched the PyPI packages sacn 1.11.0 and stupidArtnet byte for byte on random input. They were not checked against the published standards or real devices.
-- LUM-007 sACN output ([issue 13](https://github.com/LumoraLighting/lumora/issues/13)) is not started. It waits for the engine language decision below.
+- LUM-007 sACN output ([issue 13](https://github.com/LumoraLighting/lumora/issues/13)) is not started. It is written in Rust only and depends on LUM-016 and LUM-019.
 - Main requires a pull request and green verify, but zero approvals, since the project has a single maintainer. Never merge without the maintainer's explicit approval.
 
 ### Dispatch a task
@@ -16,7 +16,8 @@ Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh. No produc
 3. After merge close the issue as completed. Pull requests use "Refs", so issues do not close themselves, and Coordinator only unblocks dependants of completed issues.
 
 ### Known gaps and next steps
-- Open decision for the maintainer: Rust or Python for the engine. Recommended: Rust, with the Python modules and their tests kept as the reference that the Rust version must match. Decide before LUM-007 so output is not written twice.
+- Decided by the maintainer on 2026-12-23: the engine is written in Rust. The Python modules and their tests stay as the reference that the Rust version must match.
+- Start with LUM-015 (workspace, shared test vectors, fixtures and patch). LUM-016 to LUM-019 port the other modules and can run in parallel once LUM-015 is merged.
 - The modules are not connected into a running engine. There is no playback, clock or output loop.
 - Fades are not connected to cues, and the event log is not used by any module yet.
 - merge defaults to HTP for attributes without a mode. Set LTP explicitly for attributes such as pan and tilt.
