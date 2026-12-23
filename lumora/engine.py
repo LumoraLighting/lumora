@@ -10,11 +10,12 @@ def compute_frames(patch, values):
     without a value are 0. Output does not depend on input order.
     """
     frames = {}
-    for universe, _, _, _ in sorted(
-            (u, a, c, f) for f, (u, a, c) in patch._entries.items()):
+    patched = set()
+    for fixture_id, universe, _, _ in patch.entries():
+        patched.add(fixture_id)
         frames.setdefault(universe, bytearray(UNIVERSE_SIZE))
     for fixture_id in sorted(values, key=str):
-        if fixture_id not in patch._entries:
+        if fixture_id not in patched:
             raise ValueError("unknown fixture id: %r" % (fixture_id,))
         universe, address, channels = patch.get(fixture_id)
         seq = values[fixture_id]
