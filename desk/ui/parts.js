@@ -96,19 +96,6 @@ function pad(kind, name, key, lines) {
   return { e, set: (x, y) => { if (hand.free()) place(x, y); } };
 }
 
-/** Rebuild what is in `e` only when it changed, so that buttons do not vanish
- *  under a finger. */
-function filled(e, build) {
-  let shown;
-  return (data) => {
-    const text = JSON.stringify(data);
-    if (text === shown) return false;
-    shown = text;
-    e.replaceChildren(...data.map(build));
-    return true;
-  };
-}
-
 const button = (text, action, name = "") => {
   const b = make("button", name, text);
   b.type = "button";
@@ -137,6 +124,8 @@ const levelOf = (name) => (attribute(name)?.value ?? 0) / FULL;
 const theList = (o) => state.lists.find((l) => l.number === (o.list ?? 1));
 // Those of the list that is worked with have a place of their own in the state.
 const cuesOf = (l) => l.cues ?? state.cues;
+/** Lines that edit a cue list. An edit is for the list that is worked with. */
+const inList = (o, lines) => (theList(o).chosen ? lines : [`list ${o.list}`, ...lines]);
 const cueWords = (c) => `${c.number}${c.name ? ` ${c.name}` : ""}`;
 
 /** Buttons with names, and a field to make another one. */
@@ -162,6 +151,160 @@ function named(body, word, first, lines, empty) {
   return (names) => fill([...first.map(([text]) => text), ...names, ...(first.length || names.length ? [] : [null])]);
 }
 
+// Values that can have a time of their own. Single attributes can get one with a
+// command, and then have a row as well.
+const OWN = ["dimmer", "position", "colour", "beam"];
+
+/** The fields for one cue. They keep what is typed until it is saved. */
+function cueTimes(body, o) {
+  const form = make("form", "times");
+  const which = make("select");
+  which.ariaLabel = "Cue";
+  const input = (text, more = {}) => {
+    const e = make("label", "", text);
+    const i = Object.assign(make("input"), { autocomplete: "off", inputMode: "decimal", ...more });
+    e.append(i);
+    return Object.assign(i, { row: e });
+  };
+  const name = input("Name", { inputMode: "text", maxLength: 60 });
+  const [up, down, delay] = ["Up", "Down", "Delay"].map((text) => input(text));
+  const shift = input("Shift", { placeholder: "off" });
+  shift.row.title = "The selected units start one after another, in the order you selected them. The last one starts this much after the first";
+  const follow = input("Next cue after", { placeholder: "off" });
+  const tempo = input("BPM at start", { placeholder: "off" });
+  const from = make("select");
+  for (const [value, text] of [["start", "first to last"], ["reverse", "last to first"], ["middle", "from the middle"], ["ends", "from the ends"]]) from.add(new Option(text, value));
+  const fromRow = make("label", "", "Order of shift");
+  fromRow.append(from);
+  const mib = Object.assign(make("input"), { type: "checkbox" });
+  const mibRow = make("label", "check");
+  mibRow.append(mib, "Move in black");
+  mibRow.title = "Lamps that are dark before this cue get ready for it";
+  const table = make("table");
+  const save = make("button", "", "Save");
+  const reshift = button("Shift the selected units instead", () => {
+    const c = cue();
+    if (c) send(inList(o, shiftLines(c, true)), newGesture());
+  });
+  const buttons = make("div", "row");
+  buttons.append(save, reshift);
+  const pick = make("label", "", "Cue");
+  pick.append(which);
+  form.append(pick, name.row, up.row, down.row, delay.row, shift.row, fromRow, follow.row, tempo.row, mibRow, table, buttons);
+  const none = make("p", "none", "No cues yet.");
+  body.append(none, form);
+
+  let number = null; // of the cue in the fields
+  let loaded = null; // the cue as it was put there
+  let typedIn = false;
+  let rows = new Map();
+  const cues = () => cuesOf(theList(o));
+  const cue = () => cues().find((c) => c.number === number);
+  const times = (c) => c.time ?? [state.default_time, state.default_time, 0];
+  const text = (e) => e.value.trim().replace(",", ".");
+  const order = (c) => Object.values(c.shifts)[0]?.from ?? "start";
+
+  const load = (c) => {
+    typedIn = false;
+    name.value = c.name ?? "";
+    [up.value, down.value, delay.value] = times(c);
+    shift.value = c.shifts.all?.time ?? "";
+    from.value = order(c);
+    follow.value = c.follow ?? "";
+    tempo.value = c.tempo ?? "";
+    mib.checked = c.mib;
+    const head = make("tr");
+    head.append(...["Own times", "Up", "Down", "Delay", "Shift"].map((t) => make("th", "", t)));
+    rows = new Map();
+    const has = Object.keys({ ...c.times, ...c.shifts }).filter((part) => part !== "all");
+    table.replaceChildren(head, ...[...new Set([...OWN, ...has])].map((part) => {
+      const row = make("tr");
+      const own = [...(c.times[part] ?? ["", "", ""]), c.shifts[part]?.time ?? ""];
+      const fields = own.map((value, i) => Object.assign(make("input"), { value, inputMode: "decimal", autocomplete: "off", ariaLabel: `${title(part)} ${["up", "down", "delay", "shift"][i]}` }));
+      row.append(make("th", "", title(part)), ...fields.map((f) => { const cell = make("td"); cell.append(f); return cell; }));
+      rows.set(part, fields);
+      return row;
+    }));
+  };
+
+  // Only what was changed is sent.
+  const timeLines = (c) => {
+    const lines = [];
+    const old = times(c).map(String);
+    const all = [text(up) || old[0], text(down) || text(up) || old[1], text(delay) || "0"];
+    if (all.join() !== old.join()) lines.push(`time ${number} ${all.join(" ")}`);
+    for (const [part, fields] of rows) {
+      const own = fields.slice(0, 3).map(text);
+      const before = c.times[part];
+      if (own.every((t) => !t)) {
+        if (before) lines.push(`time ${number} ${part} off`);
+        continue;
+      }
+      // What is left out is as in the cue, but down is as up if that is given.
+      const now = [own[0] || all[0], own[1] || own[0] || all[1], own[2] || all[2]];
+      if (now.join() !== before?.join()) lines.push(`time ${number} ${part} ${now.join(" ")}`);
+    }
+    return lines;
+  };
+  // `again` is for shifts that only get other units.
+  const shiftLines = (c, again = false) => {
+    const lines = [];
+    // Shifts can have different orders. They keep them unless another is chosen.
+    const turned = from.value !== order(c);
+    for (const [part, f] of [["all", shift], ...[...rows].map(([part, fields]) => [part, fields[3]])]) {
+      const old = c.shifts[part];
+      const words = `shift ${number}${part === "all" ? "" : ` ${part}`}`;
+      const time = text(f);
+      if (!time && old) lines.push(`${words} off`);
+      if (time && (again || time !== String(old?.time) || turned)) lines.push(`${words} ${time}${turned || !old ? ` ${from.value}` : ""}`);
+    }
+    return lines;
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const c = cue();
+    if (!c) return;
+    const lines = [];
+    if (name.value.trim() !== (c.name ?? "")) lines.push(`name ${number} ${name.value.trim()}`);
+    lines.push(...timeLines(c), ...shiftLines(c));
+    if (mib.checked !== c.mib) lines.push(`mib ${number} ${mib.checked ? "on" : "off"}`);
+    for (const [word, f, old] of [["follow", follow, c.follow], ["tempo", tempo, c.tempo]])
+      if ((text(f) || "off") !== String(old ?? "off")) lines.push(`${word} ${number} ${text(f) || "off"}`);
+    if (!lines.length) return say("Nothing was changed.", false, "typed");
+    send(inList(o, lines), newGesture());
+    typedIn = false;
+  });
+  form.addEventListener("input", (event) => { if (event.target !== which) typedIn = true; });
+  which.addEventListener("change", () => { number = which.value; loaded = null; typedIn = false; draw(); });
+
+  const fill = filled(which, ([value, words]) => new Option(words, value));
+  const draw = () => {
+    const all = cues();
+    none.hidden = all.length > 0;
+    form.hidden = !all.length;
+    if (!all.length) return;
+    if (!cue()) {
+      // To begin with, and when it was deleted: the one on stage, or the first.
+      number = (all.find((c) => c.current) ?? all[0]).number;
+      loaded = null;
+      typedIn = false;
+    }
+    fill(all.map((c) => [c.number, cueWords(c)]));
+    if (which.value !== number) which.value = number;
+    const c = cue();
+    const { current, next, ...now } = c;
+    const words = JSON.stringify(now);
+    if (words !== loaded && !typedIn) {
+      loaded = words;
+      load(c);
+    }
+    const same = ({ units }) => units.join() === state.selection.join();
+    const shifts = Object.values(c.shifts);
+    reshift.hidden = state.selection.length < 2 || shifts.every(same);
+  };
+  return { draw };
+}
+
 const LIGHT = "Lights and values";
 const CUES = "Cues";
 const WAY = "Find your way";
@@ -183,7 +326,7 @@ const parts = {
           tiles.clear();
           for (const u of units) tiles.set(u.number, tile(u.number));
           box.replaceChildren(...[...tiles.values()].map((t) => t.e));
-          if (!units.length) box.append(make("p", "none", "No units yet. Patch some first."));
+          if (!units.length) box.append(button("Patch the first units", () => document.querySelector("[data-menu=Patch]").click()));
           fit();
         }
         for (const u of units) {
@@ -272,6 +415,46 @@ const parts = {
         const hue = !range ? 3 : most === r ? ((g - b) / range + 6) % 6 : most === g ? (b - r) / range + 2 : (r - g) / range + 4;
         p.set(hue / 6, most ? 1 - range / most : 1);
       } };
+    },
+  },
+
+  effects: {
+    name: "Effects", about: "Waves, chases and circles on what is selected", group: LIGHT, size: [760, 280],
+    make(body) {
+      const form = make("form", "new-effect");
+      const on = make("select");
+      on.ariaLabel = "What the effect moves";
+      const [toRow, toName, to] = [make("label"), make("span"), make("input")];
+      Object.assign(to, { inputMode: "decimal", autocomplete: "off", size: 3 });
+      toRow.append(toName, to, "%");
+      const [colourRow, colour] = [make("label", "", "to "), make("input")];
+      Object.assign(colour, { type: "color", value: "#0040ff" });
+      colourRow.append(colour);
+      form.append(on, toRow, colourRow, ...["Wave", "Chase", "Step", "Ramp"].map((text) => Object.assign(make("button", "", text), { value: text.toLowerCase() })));
+      const running = make("div", "running");
+      const none = make("p", "none");
+      body.append(form, none, running);
+      const draw = effectsPanel({ form, on, toRow, toName, to, colourRow, colour, running });
+      return { draw() {
+        draw(state.attributes, state.selection.length > 0);
+        none.hidden = state.attributes.some((a) => a.effect);
+        setText(none, state.selection.length ? "No effect is running on these units." : "Select units to start an effect.");
+      } };
+    },
+  },
+
+  cells: {
+    name: "Cells", about: "Single cells of LED bars", group: LIGHT, size: [600, 260],
+    make(body) {
+      const box = make("div", "cells");
+      const all = button("Select cells one by one");
+      all.title = "Then effects and thru go from cell to cell";
+      const bars = make("div", "bars");
+      box.append(all, bars);
+      const none = make("p", "none", "Select units that have cells, such as LED bars.");
+      body.append(none, box);
+      const draw = cellBars({ box, all, bars });
+      return { draw() { draw(state.units); none.hidden = !box.hidden; } };
     },
   },
 
@@ -383,9 +566,8 @@ const parts = {
       const name = field("Name", { maxLength: 60 });
       const store = make("button");
       const remove = button("Delete", () => {
-        // The list first, because an edit is for the list that is worked with.
         const c = called();
-        if (c) send([`list ${o.list}`, `delete cue ${c.number}`], newGesture());
+        if (c) send(inList(o, [`delete cue ${c.number}`]), newGesture());
         number.value = "";
       });
       const row = make("div");
@@ -408,12 +590,53 @@ const parts = {
       number.addEventListener("input", draw);
       form.addEventListener("submit", (event) => {
         event.preventDefault();
-        const lines = [`list ${o.list}`, `store ${wanted()}`];
+        const lines = [`store ${wanted()}`];
         if (name.value.trim()) lines.push(`name ${wanted()} ${name.value.trim()}`);
-        send(lines, newGesture());
+        send(inList(o, lines), newGesture());
         number.value = name.value = "";
       });
       return { draw };
+    },
+  },
+
+  times: {
+    name: "Cue times", about: "Fade, delay, shift, follow and name of a cue", group: CUES, size: [500, 480], list: true,
+    make: cueTimes,
+  },
+
+  lists: {
+    name: "Cue lists", about: "All cue lists. Make, name and delete them", group: CUES, size: [360, 330],
+    make(body) {
+      const rows = make("ul", "lists");
+      const form = make("form", "new-list");
+      const name = field("Name of a list", { maxLength: 60 });
+      const label = make("label");
+      const labelText = make("span");
+      const priority = make("select");
+      for (let n = 9; n >= 1; n--) priority.add(new Option({ 9: "9 highest", 5: "5 normal", 1: "1 lowest" }[n] ?? n, n));
+      label.append(labelText, priority);
+      const chosen = () => state.lists.find((l) => l.chosen);
+      const call = (n) => {
+        if (!name.value.trim()) return say("Give the cue list a name first.", true);
+        run(`list ${n} ${name.value.trim()}`);
+        name.value = "";
+      };
+      const rename = button("Rename", () => call(chosen().number));
+      const remove = button("Delete", () => run(`delete list ${chosen().number}`));
+      form.append(name, make("button", "", "New list"), rename, remove, label);
+      form.addEventListener("submit", (event) => { event.preventDefault(); call(Math.max(...state.lists.map((l) => l.number)) + 1); });
+      priority.addEventListener("change", () => { run(`priority ${priority.value} ${chosen().number}`); priority.blur(); });
+      body.append(rows, form);
+      const draw = listRows(rows);
+      return { draw() {
+        draw(state.lists);
+        const l = chosen();
+        setText(labelText, `Priority of ${listName(l)}`);
+        rename.title = `Give ${listName(l)} this name`;
+        remove.title = `Delete ${listName(l)}`;
+        remove.disabled = l.number === 1;
+        if (document.activeElement !== priority) priority.value = l.priority;
+      } };
     },
   },
 

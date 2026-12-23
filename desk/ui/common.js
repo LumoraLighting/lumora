@@ -28,7 +28,7 @@ let sending = false;
 
 function send(lines, gesture = null, key = null) {
   const last = waiting[waiting.length - 1];
-  if (key && last && last.key === key && last.gesture === gesture) last.lines = lines;
+  if (key && gesture !== null && last && last.key === key && last.gesture === gesture) last.lines = lines;
   else waiting.push({ lines, gesture, key });
   pump();
 }
@@ -55,6 +55,8 @@ async function pump() {
 }
 
 const run = (...lines) => send(lines);
+/** Like `run`, for what is worth an answer in words. */
+const ask = (...lines) => send(lines, null, "typed");
 const newGesture = () => Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);
 
 let known = 0; // number of the state that is shown
@@ -85,6 +87,63 @@ async function poll() {
 function alertText(text) {
   if ($("alert").textContent !== text) $("alert").textContent = text;
   $("alert").hidden = !text;
+}
+
+// -- elements ---------------------------------------------------------------
+
+const drawn = {}; // what was last put in lists that are only rebuilt on a change
+const submit = (id, action) => $(id).addEventListener("submit", (event) => {
+  event.preventDefault();
+  action();
+});
+
+const click = (id, action) => $(id).addEventListener("click", action);
+
+/** Rebuild what is in `e` only when it changed, so that buttons do not vanish
+ *  under a finger. */
+function filled(e, build) {
+  let shown;
+  return (data) => {
+    const text = JSON.stringify(data);
+    if (text === shown) return false;
+    shown = text;
+    const focused = [...e.children].findIndex((c) => c.contains(document.activeElement));
+    e.replaceChildren(...data.map(build));
+    if (focused >= 0) {
+      const c = e.children[focused];
+      (c?.matches("button") ? c : c?.querySelector("button"))?.focus();
+    }
+    return true;
+  };
+}
+const fills = {};
+const list = (id, data, build) => (fills[id] ??= filled($(id), build))(data);
+
+// A fader. `lines` turns its position into commands and `show` into text.
+function slider(name, key, range, lines, show) {
+  const e = make("label", "fader slide");
+  const input = make("input");
+  const out = make("output");
+  Object.assign(input, { type: "range", ...range });
+  e.append(make("span", "", name), input, out);
+  const f = { e, input, out, gesture: null, until: 0 };
+  input.addEventListener("input", () => {
+    f.gesture ??= newGesture();
+    f.until = performance.now() + 400;
+    out.textContent = show(Number(input.value));
+    send(lines(Number(input.value)), f.gesture, key);
+  });
+  // A drag that ends where it began gives no change event.
+  for (const end of ["change", "pointerup", "pointercancel", "blur"])
+    input.addEventListener(end, () => { f.gesture = null; });
+  // Do not pull the handle out of the hand.
+  f.free = () => f.gesture === null && performance.now() >= f.until;
+  f.set = (value, text) => {
+    if (!f.free()) return;
+    input.value = value;
+    out.textContent = text ?? show(value);
+  };
+  return f;
 }
 
 // -- light ------------------------------------------------------------------
@@ -209,6 +268,61 @@ function pick(number, range) {
   choosing(() => now);
 }
 
+/** Buttons for the cells of the units that are selected, in `e.bars`. */
+function cellBars(e) {
+  const fill = filled(e.bars, ([number, ...cells]) => {
+    const row = make("div", "bar");
+    row.setAttribute("role", "group");
+    row.setAttribute("aria-label", `Unit ${number}`);
+    const whole = make("button", "whole", number);
+    whole.title = "The whole unit";
+    whole.addEventListener("click", () => choosing((now) => [...now.filter((s) => unitOf(s) !== number), number]));
+    row.append(whole, ...cells.map((c) => {
+      const b = make("button", "cell", c);
+      b.setAttribute("aria-label", `Cell ${number}.${c}`);
+      b.addEventListener("click", (event) => pickCell(number, c, event.shiftKey));
+      return b;
+    }));
+    return row;
+  });
+  const draw = (units) => {
+    const shown = units.filter((u) => u.cells.length && (u.selected || u.cells.some((c) => c.selected)));
+    e.box.hidden = !shown.length;
+    e.all.disabled = !shown.some((u) => u.selected);
+    fill(shown.map((u) => [u.number, ...u.cells.map((c) => c.number)]));
+    shown.forEach((unit, i) => {
+      const [whole, ...cells] = e.bars.children[i].children;
+      whole.setAttribute("aria-pressed", unit.selected);
+      unit.cells.forEach((cell, k) => {
+        cells[k].style.setProperty("--light", cellColour(unit, cell));
+        cells[k].classList.toggle("held", cell.programmer);
+        cells[k].setAttribute("aria-pressed", unit.selected || cell.selected);
+      });
+    });
+  };
+  e.all.addEventListener("click", () => run("cells"));
+  return draw;
+}
+
+let lastCell = null;
+function pickCell(number, cell, range) {
+  const name = `${number}.${cell}`;
+  const unit = state.units.find((u) => u.number === number);
+  let picked = [name];
+  if (range && lastCell?.number === number) {
+    const [a, b] = [lastCell.cell, cell].sort((x, y) => x - y);
+    const between = unit.cells.map((c) => c.number).filter((c) => c >= a && c <= b);
+    picked = between.map((c) => `${number}.${c}`);
+  }
+  lastCell = { number, cell };
+  choosing((now) => {
+    // From the whole unit, the first click chooses just that cell.
+    const others = now.filter((s) => s !== number);
+    if (!range && others.includes(name)) return others.filter((s) => s !== name);
+    return [...others, ...picked.filter((p) => !others.includes(p))];
+  });
+}
+
 // -- words ------------------------------------------------------------------
 
 const title = (name) => {
@@ -228,3 +342,210 @@ const seconds = (n) => `${Number(n.toFixed(2))} s`;
 
 const duration = (up, down, delay) =>
   (up === down ? seconds(up) : `${seconds(up)} up, ${seconds(down)} down`) + (delay ? ` after ${seconds(delay)}` : "");
+
+// -- effects ----------------------------------------------------------------
+
+// Pan with tilt, and the three inks, are handled as one effect.
+const TOGETHER = { circle: ["Circle", POSITION], colour: ["Colour", COLOUR] };
+
+function effectLines(shape, on, to) {
+  if (on === "circle") return [`circle ${to}`];
+  if (on === "colour") return inks(to).map(([name, v]) => `${shape} ${name} ${v}`);
+  return [`${shape} ${on} ${to}`];
+}
+
+// The speed fader covers 0.5 to 300 BPM in even steps for the ear.
+const toBpm = (v) => {
+  const bpm = 0.5 * 600 ** (v / 1000);
+  return bpm < 10 ? Number(bpm.toFixed(1)) : Math.round(bpm);
+};
+const fromBpm = (bpm) => (1000 * Math.log(Math.max(bpm, 0.5) / 0.5)) / Math.log(600);
+
+/** Starting effects, and a row for each that runs. `e` has the elements. */
+function effectsPanel(e) {
+  let shownMoves = null;
+  function drawEffectChoice(attributes) {
+    const moves = attributes.filter((a) => a.moves && a.available).map((a) => a.name);
+    if (shownMoves === moves.join()) return;
+    shownMoves = moves.join();
+    const before = e.on.value;
+    e.on.replaceChildren();
+    const has = (names) => names.every((n) => moves.includes(n));
+    const first = ["dimmer", "colour", "circle", "pan", "tilt"];
+    const rest = moves.filter((n) => !first.includes(n));
+    for (const name of [...first, ...rest]) {
+      const group = TOGETHER[name];
+      if (group ? !has(group[1]) : !moves.includes(name)) continue;
+      const o = make("option", "", group ? group[0] : title(name));
+      o.value = name;
+      e.on.append(o);
+    }
+    const kept = [...e.on.options].some((o) => o.value === before);
+    if (kept) e.on.value = before;
+    else chooseEffect();
+  }
+
+  function chooseEffect() {
+    const on = e.on.value;
+    const position = on === "circle" || POSITION.includes(on);
+    e.toRow.hidden = on === "colour";
+    e.colourRow.hidden = on !== "colour";
+    e.toName.textContent = position ? "size" : "to";
+    e.to.value = position ? 20 : 0;
+    for (const b of e.form.querySelectorAll("button")) b.hidden = on === "circle" && b.value !== "wave";
+    e.form.querySelector("[value=wave]").textContent = on === "circle" ? "Start" : "Wave";
+  }
+
+  function addPace(row, beats) {
+    const o = make("option", "", `Every ${beats === 1 ? "beat" : `${beats} beats`}`);
+    o.value = beats;
+    row.pace.append(o);
+  }
+
+  const effectRows = new Map();
+  function effectRow(on, attributes) {
+    const position = on === "circle" || POSITION.includes(on);
+    const row = { shape: "wave", e: make("div", "effect") };
+    row.name = make("span");
+    if (on === "colour") {
+      const label = make("label", "", "To ");
+      const input = make("input");
+      input.type = "color";
+      row.until = 0;
+      row.gesture = null;
+      input.addEventListener("input", () => {
+        row.gesture ??= newGesture();
+        row.until = performance.now() + 400;
+        send(effectLines(row.shape, on, input.value), row.gesture, "effect colour");
+      });
+      for (const end of ["change", "blur"]) input.addEventListener(end, () => { row.gesture = null; });
+      label.append(input);
+      row.to = {
+        e: label,
+        set: (hex) => {
+          if (row.gesture === null && performance.now() > row.until && input.value !== hex) input.value = hex;
+        },
+      };
+    } else {
+      row.to = slider(position ? "Size" : "To", `effect ${on}`, { min: position ? 1 : 0, max: 100, step: 0.5 },
+        (v) => effectLines(row.shape, on, v), percent);
+    }
+    const each = (word, v) => attributes.map((a) => `${word} ${a} ${v}`);
+    row.speed = slider("Speed", `speed ${on}`, { min: 0, max: 1000, step: 1 },
+      (v) => each("speed", toBpm(v)), (v) => `${toBpm(v)} BPM`);
+    row.pace = make("select");
+    row.pace.setAttribute("aria-label", "Follow the tempo");
+    const own = make("option", "", "Own speed");
+    own.value = 0;
+    row.pace.append(own);
+    for (const n of [1, 2, 4, 8, 16, 32]) addPace(row, n);
+    row.pace.addEventListener("change", () => {
+      const beats = Number(row.pace.value);
+      send(beats ? each("beats", beats) : each("speed", toBpm(Number(row.speed.input.value))));
+    });
+    row.spread = slider("Spread", `spread ${on}`, { min: 0, max: 400, step: 5 }, (v) => each("spread", v), percent);
+    const stop = make("button", "", "Stop");
+    stop.addEventListener("click", () => run(...attributes.map((a) => `stop ${a}`)));
+    row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop);
+    e.running.append(row.e);
+    return row;
+  }
+
+  const draw = (attributes, enabled) => {
+    drawEffectChoice(attributes);
+    for (const f of e.form.elements) f.disabled = !enabled;
+    const found = new Map(attributes.filter((a) => a.effect).map((a) => [a.name, a.effect]));
+    const shown = new Map();
+    for (const [on, [, names]] of Object.entries(TOGETHER)) {
+      if (!names.every((n) => found.has(n))) continue;
+      shown.set(on, names);
+    }
+    for (const name of found.keys())
+      if (![...shown.values()].some((names) => names.includes(name))) shown.set(name, [name]);
+    for (const [on, row] of effectRows) row.e.hidden = !shown.has(on);
+    for (const [on, names] of shown) {
+      if (!effectRows.has(on)) effectRows.set(on, effectRow(on, names));
+      const row = effectRows.get(on);
+      const effect = found.get(names[0]);
+      row.shape = effect.name;
+      row.name.textContent = on === "circle" ? "Circle" : `${TOGETHER[on]?.[0] ?? title(on)} ${effect.name}`;
+      row.to.set(on === "colour" ? hexOf((c) => found.get(c).to / 100) : effect.to);
+      const pace = effect.beats ?? 0;
+      if (![...row.pace.options].some((o) => Number(o.value) === pace)) addPace(row, pace);
+      if (document.activeElement !== row.pace || row.paceShown !== pace) row.pace.value = pace;
+      row.paceShown = pace;
+      row.speed.input.disabled = pace > 0;
+      row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
+      row.spread.set(effect.spread);
+    }
+  };
+
+  e.on.addEventListener("change", chooseEffect);
+  e.form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const on = e.on.value;
+    const to = on === "colour" ? e.colour.value : e.to.value.trim();
+    run(...effectLines(event.submitter?.value ?? "wave", on, to));
+  });
+  return draw;
+}
+
+// -- cue lists --------------------------------------------------------------
+
+const NORMAL = 5;
+/** A row for each cue list in `e`. Rows stay, because a level may be under a
+ *  finger. */
+function listRows(e) {
+  const rows = new Map();
+  return (lists) => {
+    for (const [n, row] of rows)
+      if (!lists.some((l) => l.number === n)) {
+        row.e.remove();
+        rows.delete(n);
+      }
+    lists.forEach((l, i) => {
+      let row = rows.get(l.number);
+      if (!row) {
+        row = listRow(l.number);
+        rows.set(l.number, row);
+        e.insertBefore(row.e, e.children[i] ?? null);
+      }
+      row.draw(l);
+    });
+  };
+}
+
+function listRow(n) {
+  const e = make("li");
+  const choose = make("button", "choose");
+  const name = make("b");
+  const cue = make("span");
+  choose.append(name, cue);
+  choose.addEventListener("click", () => run(`list ${n}`));
+  const go = make("button", "go", "Go");
+  go.addEventListener("click", () => run(`g ${n}`));
+  const release = make("button", "", "Release");
+  release.addEventListener("click", () => run(`r ${n}`));
+  const level = slider("Level", `level ${n}`, { min: 0, max: 100, step: 0.5 }, (v) => [`level ${v} ${n}`], percent);
+  e.append(choose, go, release, level.e);
+  const draw = (l) => {
+    const called = listName(l);
+    let now = l.active ? `Cue ${l.cue ?? "deleted"}${l.cue_name ? ` ${l.cue_name}` : ""}` : l.empty ? "No cues yet" : "Off";
+    if (l.priority !== NORMAL) now += `, priority ${l.priority}`;
+    if (l.follow_left !== null) now += `, next in ${l.follow_left.toFixed(1)} s`;
+    if (name.textContent !== called) {
+      name.textContent = called;
+      go.setAttribute("aria-label", `Go in ${called}`);
+      release.setAttribute("aria-label", `Release ${called}`);
+      level.input.setAttribute("aria-label", `Level of ${called}`);
+    }
+    if (cue.textContent !== now) cue.textContent = now;
+    choose.setAttribute("aria-pressed", l.chosen);
+    e.classList.toggle("live", l.active);
+    go.disabled = !l.can_go;
+    release.disabled = !l.active;
+    level.set(l.level);
+    level.e.classList.toggle("held", l.level < 100);
+  };
+  return { e, draw };
+}

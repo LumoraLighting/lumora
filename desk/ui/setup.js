@@ -1,0 +1,208 @@
+"use strict";
+// The patch, the outputs and the installed plugins, for both pages. The elements
+// have the same ids on both.
+
+// Suggest the next free unit and address until something else is typed.
+const touched = { "patch-unit": false, "patch-at": false };
+for (const id of Object.keys(touched)) $(id).addEventListener("input", () => { touched[id] = $(id).value.trim() !== ""; });
+
+const RIGHTS = { play: "run cues and tempo", values: "set values", master: "use master and blackout" };
+const STATES = { off: "Off", starting: "Starting", waiting: "Waiting for its program", running: "Running", stopped: "Stopped" };
+
+function drawInstalled(plugins) {
+  list("installed", plugins, (p) => {
+    const row = make("li");
+    // One that has stopped can be tried again, or turned off.
+    const button = (text, word) => {
+      const b = make("button", "", text);
+      b.type = "button";
+      b.setAttribute("aria-label", `${text} ${p.name}`);
+      b.addEventListener("click", () => ask(`plugin ${p.name} ${word}`));
+      return b;
+    };
+    const buttons = make("div", "row");
+    if (p.may && (!p.on || p.state === "stopped")) buttons.append(button(p.on ? "Turn on again" : "Turn on", "on"));
+    if (p.on) buttons.append(button("Turn off", "off"));
+    const may = p.may?.map((r) => RIGHTS[r]).join(", ") || "only look";
+    const about = make("div");
+    about.append(make("p", "", p.about ?? ""));
+    if (p.may) about.append(make("p", "may", `It may ${may}.`));
+    if (p.why) about.append(make("p", "why", `${p.why[0].toUpperCase()}${p.why.slice(1)}`));
+    row.append(make("b", "", p.name), make("span", p.state, STATES[p.state]), about, buttons);
+    return row;
+  });
+}
+
+function drawOutputs({ outputs, only_to: only }) {
+  list("output-list", outputs, ([from, to, places]) => {
+    const row = make("li");
+    const where = make("div");
+    for (const place of places) where.append(make("p", "", place));
+    if (!places.length) where.append(make("p", "off", "Not sent"));
+    row.append(make("b", "", from === to ? `Universe ${from}` : `Universes ${from} to ${to}`), where);
+    return row;
+  });
+  $("output-note").hidden = !only && outputs.length > 0;
+  $("output-note").textContent = only
+    ? `For now everything goes to ${only} only, because Lumora was started with --unicast.`
+    : "There are no universes yet. Patch some units first.";
+}
+
+function drawPatch({ types, units }) {
+  const type = importedType ?? $("patch-type").value;
+  list("patch-type", types, (t) => {
+    const o = make("option", "", `${t.label} (${t.channels} ch)`);
+    o.value = t.name;
+    return o;
+  });
+  // A new list forgets what was chosen. One that was just imported is next.
+  if (types.some((t) => t.name === type)) {
+    $("patch-type").value = type;
+    importedType = null;
+  }
+  const starts = (u) => [[u.universe, u.address], ...u.more];
+  list("patched", units.map((u) => [u.number, starts(u).map((at) => at.join(".")).join(" + "), u.type]), ([number, at, type]) => {
+    const row = make("li");
+    row.append(make("b", "", number), make("span", "", at), make("span", "", typeLabel(type)));
+    return row;
+  });
+  $("patch-note").textContent = units.length
+    ? "To change a unit, enter its number with the new type and address."
+    : "There are no units yet. Choose a type and patch some to begin.";
+  if (!units.length && !drawn.empty) $("patch").open = true;
+  drawn.empty = !units.length;
+  $("unpatch").disabled = !units.some((u) => u.selected);
+  const parts = (name) => types.find((t) => t.name === name)?.parts ?? [1];
+  const suggest = (id, value) => { if (!touched[id] && document.activeElement !== $(id)) $(id).value = value; };
+  suggest("patch-unit", Math.max(0, ...units.map((u) => u.number)) + 1);
+  // After the last channel in use, or in the next universe if it is too long. If
+  // the type has more start addresses, each part of the units comes after the
+  // part before it.
+  let [universe, address] = [1, 1];
+  for (const u of units) {
+    starts(u).forEach(([own, at], i) => {
+      const next = at + parts(u.type)[i];
+      if (own > universe || (own === universe && next > address)) [universe, address] = [own, next];
+    });
+  }
+  const chosen = parts($("patch-type").value);
+  const count = Math.min(512, Math.max(1, Math.floor(Number($("patch-count").value)) || 1));
+  const free = chosen.map((channels) => {
+    let first;
+    for (let i = 0; i < count; i++) {
+      if (address + channels - 1 > 512) [universe, address] = [universe + 1, 1];
+      first ??= `${universe}.${address}`;
+      address += channels;
+    }
+    return first;
+  });
+  const several = chosen.length > 1;
+  $("patch-at-name").textContent = several
+    ? `${chosen.length} start addresses, for ${chosen.join(" and ")} channels`
+    : "Universe and address";
+  $("patch-at").classList.toggle("several", several);
+  suggest("patch-at", free.join(" "));
+}
+
+for (const id of ["patch-type", "patch-count"]) $(id).addEventListener("input", () => {
+  // Another type may have another number of start addresses.
+  if (id === "patch-type") touched["patch-at"] = false;
+  if (state) drawPatch(state);
+});
+
+let importedType = null;
+
+async function sendFile(path) {
+  try {
+    const response = await fetch(path, { method: "POST", body: $("gdtf-file").files[0] });
+    if (response.status === 413) return { error: "The file is too large." };
+    if (!response.ok) throw new Error(response.status);
+    return await response.json();
+  } catch {
+    return { error: "The file was not read. Choose it again." };
+  }
+}
+
+function importResult(text, notes = [], error = false) {
+  const about = make("ul");
+  about.append(...notes.map((n) => make("li", "", `${n}.`)));
+  $("import-result").replaceChildren(text, ...(notes.length ? [about] : []));
+  $("import-result").classList.toggle("error", error);
+}
+
+$("gdtf-file").addEventListener("change", async () => {
+  const button = $("import").querySelector("button");
+  button.disabled = $("gdtf-modes").hidden = true;
+  const file = $("gdtf-file").files[0];
+  if (!file) return importResult("");
+  importResult("Reading the file.");
+  const result = await sendFile("gdtf");
+  if (file !== $("gdtf-file").files[0]) return; // Another one was chosen.
+  if (result.error) return importResult(result.error, [], true);
+  $("gdtf-mode").replaceChildren(...result.modes.map((mode, i) => {
+    const o = make("option", "", `${mode.name} (${mode.problem ?? `${mode.channels} ch`})`);
+    o.value = i;
+    o.disabled = Boolean(mode.problem);
+    return o;
+  }));
+  const usable = result.modes.findIndex((m) => !m.problem);
+  $("gdtf-modes").hidden = false;
+  if (usable < 0) return importResult("Lumora cannot use any of the modes in this file. The list says why.", [], true);
+  $("gdtf-mode").value = usable;
+  button.disabled = false;
+  importResult("");
+});
+
+submit("import", async () => {
+  const button = $("import").querySelector("button");
+  button.disabled = true;
+  const result = await sendFile(`gdtf?mode=${$("gdtf-mode").value}`);
+  button.disabled = false;
+  if (result.error) return importResult(result.error, [], true);
+  importedType = result.type;
+  importResult(`Imported ${result.label}, ${result.channels} channels. It is chosen above, ready to patch.`, result.notes);
+});
+
+// 1, 2, 3, 7 becomes "1-3" and "7".
+function runs(numbers) {
+  const out = [];
+  for (const n of [...numbers].sort((a, b) => a - b)) {
+    const last = out[out.length - 1];
+    if (last && last[1] === n - 1) last[1] = n;
+    else out.push([n, n]);
+  }
+  return out.map(([a, b]) => `${a}-${b}`);
+}
+
+submit("new-units", () => {
+  const first = Number($("patch-unit").value);
+  const count = Number($("patch-count").value);
+  if (!Number.isInteger(first) || !Number.isInteger(count) || first < 1 || count < 1)
+    return say("First unit and how many must be whole numbers from 1.", true);
+  ask(`patch ${first}-${first + count - 1} ${$("patch-type").value} ${$("patch-at").value.trim()}`);
+  touched["patch-unit"] = touched["patch-at"] = false;
+  document.activeElement?.blur();
+});
+click("unpatch", () => {
+  // All at once is one step for Undo.
+  const numbers = state.units.filter((u) => u.selected).map((u) => u.number);
+  send(runs(numbers).map((r) => `unpatch ${r}`), newGesture(), "typed");
+});
+const outputHow = () => {
+  const single = $("output-how").value !== "multicast";
+  $("output-address").parentElement.hidden = !single;
+};
+$("output-how").addEventListener("change", outputHow);
+// A reloaded page may still have the old choice.
+outputHow();
+const outputWhich = () => $("output-which").value.trim() || "all";
+function sendTo(add) {
+  const how = $("output-how").value;
+  const address = $("output-address").value.trim();
+  if (how !== "multicast" && !address) return say("Give the address of the receiver first, for example 10.0.0.5.", true);
+  const words = how === "multicast" ? ["sacn"] : [how, address];
+  ask(["output", outputWhich(), ...add, ...words, $("output-first").value.trim()].join(" ").trim());
+}
+submit("output-to", () => sendTo([]));
+click("output-add", () => sendTo(["add"]));
+click("output-off", () => ask(`output ${outputWhich()} off`));

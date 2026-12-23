@@ -2,14 +2,8 @@
 // The first control page. What it has in common with the canvas is in common.js.
 
 let chosen = null; // cue number the edit fields show
-const drawn = {}; // what was last put in lists that are only rebuilt on a change
 const faders = new Map();
 const tiles = new Map();
-
-const submit = (id, action) => $(id).addEventListener("submit", (event) => {
-  event.preventDefault();
-  action();
-});
 
 function say(text, error) {
   $("reply").textContent = text;
@@ -35,85 +29,14 @@ function drawUnits(units) {
   });
 }
 let drawnUnits = "";
-
-// Buttons for the cells of the units that are selected.
-function drawBars(units) {
-  const shown = units.filter((u) => u.cells.length && (u.selected || u.cells.some((c) => c.selected)));
-  $("cells").hidden = !shown.length;
-  $("all-cells").disabled = !shown.some((u) => u.selected);
-  list("bars", shown.map((u) => [u.number, ...u.cells.map((c) => c.number)]), ([number, ...cells]) => {
-    const row = make("div", "bar");
-    row.setAttribute("role", "group");
-    row.setAttribute("aria-label", `Unit ${number}`);
-    const whole = make("button", "whole", number);
-    whole.title = "The whole unit";
-    whole.addEventListener("click", () => choosing((now) => [...now.filter((s) => unitOf(s) !== number), number]));
-    row.append(whole, ...cells.map((c) => {
-      const b = make("button", "cell", c);
-      b.setAttribute("aria-label", `Cell ${number}.${c}`);
-      b.addEventListener("click", (event) => pickCell(number, c, event.shiftKey));
-      return b;
-    }));
-    return row;
-  });
-  shown.forEach((unit, i) => {
-    const [whole, ...cells] = $("bars").children[i].children;
-    whole.setAttribute("aria-pressed", unit.selected);
-    unit.cells.forEach((cell, k) => {
-      cells[k].style.setProperty("--light", cellColour(unit, cell));
-      cells[k].classList.toggle("held", cell.programmer);
-      cells[k].setAttribute("aria-pressed", unit.selected || cell.selected);
-    });
-  });
-}
-
-let lastCell = null;
-function pickCell(number, cell, range) {
-  const name = `${number}.${cell}`;
-  const unit = state.units.find((u) => u.number === number);
-  let picked = [name];
-  if (range && lastCell?.number === number) {
-    const [a, b] = [lastCell.cell, cell].sort((x, y) => x - y);
-    const between = unit.cells.map((c) => c.number).filter((c) => c >= a && c <= b);
-    picked = between.map((c) => `${number}.${c}`);
-  }
-  lastCell = { number, cell };
-  choosing((now) => {
-    // From the whole unit, the first click chooses just that cell.
-    const others = now.filter((s) => s !== number);
-    if (!range && others.includes(name)) return others.filter((s) => s !== name);
-    return [...others, ...picked.filter((p) => !others.includes(p))];
-  });
-}
+const drawBars = cellBars({ box: $("cells"), all: $("all-cells"), bars: $("bars") });
+const drawEffects = effectsPanel({
+  form: $("new-effect"), on: $("effect-on"), toRow: $("effect-to-row"), toName: $("effect-to-name"), to: $("effect-to"),
+  colourRow: $("effect-colour-row"), colour: $("effect-colour"), running: $("running"),
+});
+const drawRows = listRows($("lists"));
 
 // -- values ---------------------------------------------------------------
-
-// A fader. `lines` turns its position into commands and `show` into text.
-function slider(name, key, range, lines, show) {
-  const e = make("label", "fader");
-  const input = make("input");
-  const out = make("output");
-  Object.assign(input, { type: "range", ...range });
-  e.append(make("span", "", name), input, out);
-  const f = { e, input, out, gesture: null, until: 0 };
-  input.addEventListener("input", () => {
-    f.gesture ??= newGesture();
-    f.until = performance.now() + 400;
-    out.textContent = show(Number(input.value));
-    send(lines(Number(input.value)), f.gesture, key);
-  });
-  // A drag that ends where it began gives no change event.
-  for (const end of ["change", "pointerup", "pointercancel", "blur"])
-    input.addEventListener(end, () => { f.gesture = null; });
-  // Do not pull the handle out of the hand.
-  f.free = () => f.gesture === null && performance.now() >= f.until;
-  f.set = (value, text) => {
-    if (!f.free()) return;
-    input.value = value;
-    out.textContent = text ?? show(value);
-  };
-  return f;
-}
 
 // Stepped attributes, such as wheels, are set as the DMX value in the chart
 // from the maker. The others are in percent.
@@ -143,148 +66,6 @@ function drawFader(attribute, enabled) {
   const shown = snap ? value >> 8 : (value / FULL) * 100;
   f.set(shown, !enabled ? "" : mixed ? "mixed" : undefined);
 }
-
-// -- effects --------------------------------------------------------------
-
-// Pan with tilt, and the three inks, are handled as one effect.
-const TOGETHER = { circle: ["Circle", POSITION], colour: ["Colour", COLOUR] };
-
-function drawEffectChoice(attributes) {
-  const moves = attributes.filter((a) => a.moves && a.available).map((a) => a.name);
-  if (drawn.moves === moves.join()) return;
-  drawn.moves = moves.join();
-  const before = $("effect-on").value;
-  $("effect-on").replaceChildren();
-  const has = (names) => names.every((n) => moves.includes(n));
-  const first = ["dimmer", "colour", "circle", "pan", "tilt"];
-  const rest = moves.filter((n) => !first.includes(n));
-  for (const name of [...first, ...rest]) {
-    const group = TOGETHER[name];
-    if (group ? !has(group[1]) : !moves.includes(name)) continue;
-    const o = make("option", "", group ? group[0] : title(name));
-    o.value = name;
-    $("effect-on").append(o);
-  }
-  const kept = [...$("effect-on").options].some((o) => o.value === before);
-  if (kept) $("effect-on").value = before;
-  else chooseEffect();
-}
-
-function chooseEffect() {
-  const on = $("effect-on").value;
-  const position = on === "circle" || POSITION.includes(on);
-  $("effect-to-row").hidden = on === "colour";
-  $("effect-colour-row").hidden = on !== "colour";
-  $("effect-to-name").textContent = position ? "size" : "to";
-  $("effect-to").value = position ? 20 : 0;
-  for (const b of $("new-effect").querySelectorAll("button")) b.hidden = on === "circle" && b.value !== "wave";
-  $("new-effect").querySelector("[value=wave]").textContent = on === "circle" ? "Start" : "Wave";
-}
-
-function effectLines(shape, on, to) {
-  if (on === "circle") return [`circle ${to}`];
-  if (on === "colour") return inks(to).map(([name, v]) => `${shape} ${name} ${v}`);
-  return [`${shape} ${on} ${to}`];
-}
-
-// The speed fader covers 0.5 to 300 BPM in even steps for the ear.
-const toBpm = (v) => {
-  const bpm = 0.5 * 600 ** (v / 1000);
-  return bpm < 10 ? Number(bpm.toFixed(1)) : Math.round(bpm);
-};
-const fromBpm = (bpm) => (1000 * Math.log(Math.max(bpm, 0.5) / 0.5)) / Math.log(600);
-
-function addPace(row, beats) {
-  const o = make("option", "", `Every ${beats === 1 ? "beat" : `${beats} beats`}`);
-  o.value = beats;
-  row.pace.append(o);
-}
-
-const effectRows = new Map();
-function effectRow(on, attributes) {
-  const position = on === "circle" || POSITION.includes(on);
-  const row = { shape: "wave", e: make("div", "effect") };
-  row.name = make("span");
-  if (on === "colour") {
-    const label = make("label", "", "To ");
-    const input = make("input");
-    input.type = "color";
-    row.until = 0;
-    row.gesture = null;
-    input.addEventListener("input", () => {
-      row.gesture ??= newGesture();
-      row.until = performance.now() + 400;
-      send(effectLines(row.shape, on, input.value), row.gesture, "effect colour");
-    });
-    for (const end of ["change", "blur"]) input.addEventListener(end, () => { row.gesture = null; });
-    label.append(input);
-    row.to = {
-      e: label,
-      set: (hex) => {
-        if (row.gesture === null && performance.now() > row.until && input.value !== hex) input.value = hex;
-      },
-    };
-  } else {
-    row.to = slider(position ? "Size" : "To", `effect ${on}`, { min: position ? 1 : 0, max: 100, step: 0.5 },
-      (v) => effectLines(row.shape, on, v), percent);
-  }
-  const each = (word, v) => attributes.map((a) => `${word} ${a} ${v}`);
-  row.speed = slider("Speed", `speed ${on}`, { min: 0, max: 1000, step: 1 },
-    (v) => each("speed", toBpm(v)), (v) => `${toBpm(v)} BPM`);
-  row.pace = make("select");
-  row.pace.setAttribute("aria-label", "Follow the tempo");
-  const own = make("option", "", "Own speed");
-  own.value = 0;
-  row.pace.append(own);
-  for (const n of [1, 2, 4, 8, 16, 32]) addPace(row, n);
-  row.pace.addEventListener("change", () => {
-    const beats = Number(row.pace.value);
-    send(beats ? each("beats", beats) : each("speed", toBpm(Number(row.speed.input.value))));
-  });
-  row.spread = slider("Spread", `spread ${on}`, { min: 0, max: 400, step: 5 }, (v) => each("spread", v), percent);
-  const stop = make("button", "", "Stop");
-  stop.addEventListener("click", () => run(...attributes.map((a) => `stop ${a}`)));
-  row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop);
-  $("running").append(row.e);
-  return row;
-}
-
-function drawEffects(attributes, enabled) {
-  drawEffectChoice(attributes);
-  for (const e of $("new-effect").elements) e.disabled = !enabled;
-  const found = new Map(attributes.filter((a) => a.effect).map((a) => [a.name, a.effect]));
-  const shown = new Map();
-  for (const [on, [, names]] of Object.entries(TOGETHER)) {
-    if (!names.every((n) => found.has(n))) continue;
-    shown.set(on, names);
-  }
-  for (const name of found.keys())
-    if (![...shown.values()].some((names) => names.includes(name))) shown.set(name, [name]);
-  for (const [on, row] of effectRows) row.e.hidden = !shown.has(on);
-  for (const [on, names] of shown) {
-    if (!effectRows.has(on)) effectRows.set(on, effectRow(on, names));
-    const row = effectRows.get(on);
-    const effect = found.get(names[0]);
-    row.shape = effect.name;
-    row.name.textContent = on === "circle" ? "Circle" : `${TOGETHER[on]?.[0] ?? title(on)} ${effect.name}`;
-    row.to.set(on === "colour" ? hexOf((c) => found.get(c).to / 100) : effect.to);
-    const pace = effect.beats ?? 0;
-    if (![...row.pace.options].some((o) => Number(o.value) === pace)) addPace(row, pace);
-    if (document.activeElement !== row.pace || row.paceShown !== pace) row.pace.value = pace;
-    row.paceShown = pace;
-    row.speed.input.disabled = pace > 0;
-    row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
-    row.spread.set(effect.spread);
-  }
-}
-
-$("effect-on").addEventListener("change", chooseEffect);
-$("new-effect").addEventListener("submit", (event) => {
-  event.preventDefault();
-  const on = $("effect-on").value;
-  const to = on === "colour" ? $("effect-colour").value : $("effect-to").value.trim();
-  run(...effectLines(event.submitter?.value ?? "wave", on, to));
-});
 
 let padGesture = null;
 let padUntil = 0;
@@ -321,77 +102,7 @@ for (const end of ["change", "blur"]) $("colour").addEventListener(end, () => { 
 
 // -- lists ----------------------------------------------------------------
 
-// Rebuild a list only when it changed, so buttons do not vanish under a click.
-function list(id, data, build) {
-  const text = JSON.stringify(data);
-  if (drawn[id] === text) return;
-  drawn[id] = text;
-  const focused = [...$(id).children].findIndex((c) => c.contains(document.activeElement));
-  $(id).replaceChildren(...data.map(build));
-  if (focused >= 0) {
-    const c = $(id).children[focused];
-    (c?.matches("button") ? c : c?.querySelector("button"))?.focus();
-  }
-}
-
-const NORMAL = 5;
 const theList = () => state.lists.find((l) => l.chosen);
-const listRows = new Map();
-
-// Rows stay, because a level may be under a finger.
-function drawLists(lists) {
-  $("lists").hidden = lists.length < 2;
-  for (const [n, row] of listRows)
-    if (!lists.some((l) => l.number === n)) {
-      row.e.remove();
-      listRows.delete(n);
-    }
-  lists.forEach((l, i) => {
-    let row = listRows.get(l.number);
-    if (!row) {
-      row = listRow(l.number);
-      listRows.set(l.number, row);
-      $("lists").insertBefore(row.e, $("lists").children[i] ?? null);
-    }
-    row.draw(l);
-  });
-}
-
-function listRow(n) {
-  const e = make("li");
-  const choose = make("button", "choose");
-  const name = make("b");
-  const cue = make("span");
-  choose.append(name, cue);
-  choose.addEventListener("click", () => run(`list ${n}`));
-  const go = make("button", "go", "Go");
-  go.addEventListener("click", () => run(`g ${n}`));
-  const release = make("button", "", "Release");
-  release.addEventListener("click", () => run(`r ${n}`));
-  const level = slider("Level", `level ${n}`, { min: 0, max: 100, step: 0.5 }, (v) => [`level ${v} ${n}`], percent);
-  e.append(choose, go, release, level.e);
-  const draw = (l) => {
-    const called = listName(l);
-    let now = l.active ? `Cue ${l.cue ?? "deleted"}${l.cue_name ? ` ${l.cue_name}` : ""}` : l.empty ? "No cues yet" : "Off";
-    if (l.priority !== NORMAL) now += `, priority ${l.priority}`;
-    if (l.follow_left !== null) now += `, next in ${l.follow_left.toFixed(1)} s`;
-    if (name.textContent !== called) {
-      name.textContent = called;
-      go.setAttribute("aria-label", `Go in ${called}`);
-      release.setAttribute("aria-label", `Release ${called}`);
-      level.input.setAttribute("aria-label", `Level of ${called}`);
-    }
-    if (cue.textContent !== now) cue.textContent = now;
-    choose.setAttribute("aria-pressed", l.chosen);
-    e.classList.toggle("live", l.active);
-    go.disabled = !l.can_go;
-    release.disabled = !l.active;
-    level.set(l.level);
-    level.e.classList.toggle("held", l.level < 100);
-  };
-  return { e, draw };
-}
-
 // Times for a part of the values in a cue. Single attributes can get one with a
 // command, and then have a row as well.
 const PARTS = ["dimmer", "position", "colour", "beam"];
@@ -505,181 +216,6 @@ function choose(cue) {
 const cueCalled = (number) =>
   state?.cues.find((c) => number !== "" && Number(c.number) === Number(number));
 
-// -- patch ----------------------------------------------------------------
-
-// Suggest the next free unit and address until something else is typed.
-const typed = { "patch-unit": false, "patch-at": false };
-for (const id of Object.keys(typed)) $(id).addEventListener("input", () => { typed[id] = $(id).value.trim() !== ""; });
-
-const RIGHTS = { play: "run cues and tempo", values: "set values", master: "use master and blackout" };
-const STATES = { off: "Off", starting: "Starting", waiting: "Waiting for its program", running: "Running", stopped: "Stopped" };
-
-function drawInstalled(plugins) {
-  $("installed-plugins").hidden = !plugins.length;
-  list("installed", plugins, (p) => {
-    const row = make("li");
-    // One that has stopped can be tried again, or turned off.
-    const button = (text, word) => {
-      const b = make("button", "", text);
-      b.type = "button";
-      b.setAttribute("aria-label", `${text} ${p.name}`);
-      b.addEventListener("click", () => run(`plugin ${p.name} ${word}`));
-      return b;
-    };
-    const buttons = make("div", "row");
-    if (p.may && (!p.on || p.state === "stopped")) buttons.append(button(p.on ? "Turn on again" : "Turn on", "on"));
-    if (p.on) buttons.append(button("Turn off", "off"));
-    const may = p.may?.map((r) => RIGHTS[r]).join(", ") || "only look";
-    const about = make("div");
-    about.append(make("p", "", p.about ?? ""));
-    if (p.may) about.append(make("p", "may", `It may ${may}.`));
-    if (p.why) about.append(make("p", "why", `${p.why[0].toUpperCase()}${p.why.slice(1)}`));
-    row.append(make("b", "", p.name), make("span", p.state, STATES[p.state]), about, buttons);
-    return row;
-  });
-}
-
-function drawOutputs({ outputs, only_to: only }) {
-  list("output-list", outputs, ([from, to, places]) => {
-    const row = make("li");
-    const where = make("div");
-    for (const place of places) where.append(make("p", "", place));
-    if (!places.length) where.append(make("p", "off", "Not sent"));
-    row.append(make("b", "", from === to ? `Universe ${from}` : `Universes ${from} to ${to}`), where);
-    return row;
-  });
-  $("output-note").hidden = !only && outputs.length > 0;
-  $("output-note").textContent = only
-    ? `For now everything goes to ${only} only, because Lumora was started with --unicast.`
-    : "There are no universes yet. Patch some units first.";
-}
-
-function drawPatch({ types, units }) {
-  const type = importedType ?? $("patch-type").value;
-  list("patch-type", types, (t) => {
-    const o = make("option", "", `${t.label} (${t.channels} ch)`);
-    o.value = t.name;
-    return o;
-  });
-  // A new list forgets what was chosen. One that was just imported is next.
-  if (types.some((t) => t.name === type)) {
-    $("patch-type").value = type;
-    importedType = null;
-  }
-  const starts = (u) => [[u.universe, u.address], ...u.more];
-  list("patched", units.map((u) => [u.number, starts(u).map((at) => at.join(".")).join(" + "), u.type]), ([number, at, type]) => {
-    const row = make("li");
-    row.append(make("b", "", number), make("span", "", at), make("span", "", typeLabel(type)));
-    return row;
-  });
-  $("patch-note").textContent = units.length
-    ? "To change a unit, enter its number with the new type and address."
-    : "There are no units yet. Choose a type and patch some to begin.";
-  if (!units.length && !drawn.empty) $("patch").open = true;
-  drawn.empty = !units.length;
-  $("unpatch").disabled = !units.some((u) => u.selected);
-  const parts = (name) => types.find((t) => t.name === name)?.parts ?? [1];
-  const suggest = (id, value) => { if (!typed[id] && document.activeElement !== $(id)) $(id).value = value; };
-  suggest("patch-unit", Math.max(0, ...units.map((u) => u.number)) + 1);
-  // After the last channel in use, or in the next universe if it is too long. If
-  // the type has more start addresses, each part of the units comes after the
-  // part before it.
-  let [universe, address] = [1, 1];
-  for (const u of units) {
-    starts(u).forEach(([own, at], i) => {
-      const next = at + parts(u.type)[i];
-      if (own > universe || (own === universe && next > address)) [universe, address] = [own, next];
-    });
-  }
-  const chosen = parts($("patch-type").value);
-  const count = Math.min(512, Math.max(1, Math.floor(Number($("patch-count").value)) || 1));
-  const free = chosen.map((channels) => {
-    let first;
-    for (let i = 0; i < count; i++) {
-      if (address + channels - 1 > 512) [universe, address] = [universe + 1, 1];
-      first ??= `${universe}.${address}`;
-      address += channels;
-    }
-    return first;
-  });
-  const several = chosen.length > 1;
-  $("patch-at-name").textContent = several
-    ? `${chosen.length} start addresses, for ${chosen.join(" and ")} channels`
-    : "Universe and address";
-  $("patch-at").classList.toggle("several", several);
-  suggest("patch-at", free.join(" "));
-}
-
-for (const id of ["patch-type", "patch-count"]) $(id).addEventListener("input", () => {
-  // Another type may have another number of start addresses.
-  if (id === "patch-type") typed["patch-at"] = false;
-  if (state) drawPatch(state);
-});
-
-let importedType = null;
-
-async function sendFile(path) {
-  try {
-    const response = await fetch(path, { method: "POST", body: $("gdtf-file").files[0] });
-    if (response.status === 413) return { error: "The file is too large." };
-    if (!response.ok) throw new Error(response.status);
-    return await response.json();
-  } catch {
-    return { error: "The file was not read. Choose it again." };
-  }
-}
-
-function importResult(text, notes = [], error = false) {
-  const about = make("ul");
-  about.append(...notes.map((n) => make("li", "", `${n}.`)));
-  $("import-result").replaceChildren(text, ...(notes.length ? [about] : []));
-  $("import-result").classList.toggle("error", error);
-}
-
-$("gdtf-file").addEventListener("change", async () => {
-  const button = $("import").querySelector("button");
-  button.disabled = $("gdtf-modes").hidden = true;
-  const file = $("gdtf-file").files[0];
-  if (!file) return importResult("");
-  importResult("Reading the file.");
-  const result = await sendFile("gdtf");
-  if (file !== $("gdtf-file").files[0]) return; // Another one was chosen.
-  if (result.error) return importResult(result.error, [], true);
-  $("gdtf-mode").replaceChildren(...result.modes.map((mode, i) => {
-    const o = make("option", "", `${mode.name} (${mode.problem ?? `${mode.channels} ch`})`);
-    o.value = i;
-    o.disabled = Boolean(mode.problem);
-    return o;
-  }));
-  const usable = result.modes.findIndex((m) => !m.problem);
-  $("gdtf-modes").hidden = false;
-  if (usable < 0) return importResult("Lumora cannot use any of the modes in this file. The list says why.", [], true);
-  $("gdtf-mode").value = usable;
-  button.disabled = false;
-  importResult("");
-});
-
-submit("import", async () => {
-  const button = $("import").querySelector("button");
-  button.disabled = true;
-  const result = await sendFile(`gdtf?mode=${$("gdtf-mode").value}`);
-  button.disabled = false;
-  if (result.error) return importResult(result.error, [], true);
-  importedType = result.type;
-  importResult(`Imported ${result.label}, ${result.channels} channels. It is chosen above, ready to patch.`, result.notes);
-});
-
-// 1, 2, 3, 7 becomes "1-3" and "7".
-function runs(numbers) {
-  const out = [];
-  for (const n of [...numbers].sort((a, b) => a - b)) {
-    const last = out[out.length - 1];
-    if (last && last[1] === n - 1) last[1] = n;
-    else out.push([n, n]);
-  }
-  return out.map(([a, b]) => `${a}-${b}`);
-}
-
 // -- drawing --------------------------------------------------------------
 
 function draw() {
@@ -691,6 +227,7 @@ function draw() {
   drawBars(s.units);
   drawPatch(s);
   drawInstalled(s.installed);
+  $("installed-plugins").hidden = !s.installed.length;
   drawOutputs(s);
   const plugins = s.plugins.map(([name, n]) => `${name} sets ${n} value${n === 1 ? "" : "s"}`);
   $("plugins").textContent = plugins.join(", ");
@@ -737,7 +274,8 @@ function draw() {
     b.addEventListener("click", () => run(`use ${name}`));
     return b;
   });
-  drawLists(s.lists);
+  drawRows(s.lists);
+  $("lists").hidden = s.lists.length < 2;
   const here = theList();
   const several = s.lists.length > 1;
   $("cues-title").textContent = several ? `Cues in ${listName(here)}` : "Cues";
@@ -788,7 +326,6 @@ $("master").append(master.e);
 
 // -- buttons --------------------------------------------------------------
 
-const click = (id, action) => $(id).addEventListener("click", action);
 // Says what is wanted, so two presses in a hurry cannot cancel each other.
 click("blackout", () => {
   if (!state) return run("blackout on");
@@ -805,7 +342,6 @@ click("redo", () => run("redo"));
 click("clear", () => run("clear"));
 click("all", () => run("f all"));
 click("none", () => run("f none"));
-click("all-cells", () => run("cells"));
 click("save", () => {
   if (state?.file) return run("save");
   $("line").value = "save shows/my-show.json";
@@ -905,38 +441,6 @@ function named(form, input, word) {
     $(input).value = "";
   });
 }
-submit("new-units", () => {
-  const first = Number($("patch-unit").value);
-  const count = Number($("patch-count").value);
-  if (!Number.isInteger(first) || !Number.isInteger(count) || first < 1 || count < 1)
-    return say("First unit and how many must be whole numbers from 1.", true);
-  run(`patch ${first}-${first + count - 1} ${$("patch-type").value} ${$("patch-at").value.trim()}`);
-  typed["patch-unit"] = typed["patch-at"] = false;
-  document.activeElement?.blur();
-});
-click("unpatch", () => {
-  // All at once is one step for Undo.
-  const numbers = state.units.filter((u) => u.selected).map((u) => u.number);
-  send(runs(numbers).map((r) => `unpatch ${r}`), newGesture());
-});
-const outputHow = () => {
-  const single = $("output-how").value !== "multicast";
-  $("output-address").parentElement.hidden = !single;
-};
-$("output-how").addEventListener("change", outputHow);
-// A reloaded page may still have the old choice.
-outputHow();
-const outputWhich = () => $("output-which").value.trim() || "all";
-function sendTo(add) {
-  const how = $("output-how").value;
-  const address = $("output-address").value.trim();
-  if (how !== "multicast" && !address) return say("Give the address of the receiver first, for example 10.0.0.5.", true);
-  const words = how === "multicast" ? ["sacn"] : [how, address];
-  run(["output", outputWhich(), ...add, ...words, $("output-first").value.trim()].join(" ").trim());
-}
-submit("output-to", () => sendTo([]));
-click("output-add", () => sendTo(["add"]));
-click("output-off", () => run(`output ${outputWhich()} off`));
 const listField = () => $("list-name").value.trim();
 function nameList(n) {
   if (!listField()) return say("Give the cue list a name first.", true);

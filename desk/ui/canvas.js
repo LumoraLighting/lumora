@@ -12,11 +12,14 @@ const FIRST = (() => {
       part("go", 30, 30, 560, 300, main), part("cues", 610, 30, 360, 300, main), part("level", 990, 30, 100, 300, main), part("tempo", 1110, 30, 100, 300),
       part("units", 30, 350, 940, 280), part("jump", 990, 350, 220, 85, { to: "busk" }), part("jump", 990, 447, 220, 85, { to: "values" }), part("jump", 990, 545, 220, 85, { to: "program" }),
       part("groups", 1390, 30, 330, 290), part("presets", 1390, 340, 330, 290), part("faders", 1740, 30, 510, 290), part("colour", 1740, 340, 250, 290), part("position", 2010, 340, 240, 290),
-      part("programmer", 2270, 30, 300, 110), part("tempo", 2270, 160, 300, 110), part("jump", 2270, 455, 300, 80, { to: "run" }), part("jump", 2270, 550, 300, 80, { to: "back", text: "Back" })] },
-    { id: "program", name: "Program", areas: [area("select", "Select", 2, 0, 0, 900, 640), area("values", "Set values", 6, 1000, 0, 900, 640), area("cues", "Cues", 4, 0, 760, 900, 460)], parts: [
+      part("programmer", 2270, 30, 300, 110), part("tempo", 2270, 160, 300, 110), part("jump", 2270, 360, 300, 80, { to: "effects" }), part("jump", 2270, 455, 300, 80, { to: "run" }), part("jump", 2270, 550, 300, 80, { to: "back", text: "Back" })] },
+    { id: "program", name: "Program", areas: [area("select", "Select", 2, 0, 0, 900, 640), area("values", "Set values", 6, 1000, 0, 900, 640), area("cues", "Cues", 4, 0, 760, 900, 460), area("effects", "Effects", 1, 1000, 760, 900, 460), area("times", "Times and lists", 5, 0, 1360, 900, 540), area("cells", "Cells of LED bars", 3, 1000, 1360, 900, 540)], parts: [
       part("units", 30, 30, 840, 390), part("groups", 30, 440, 560, 170), part("jump", 610, 440, 260, 80, { to: "values" }), part("jump", 610, 530, 260, 80, { to: "cues" }),
       part("faders", 1030, 30, 460, 340), part("position", 1510, 30, 360, 340), part("colour", 1030, 390, 220, 220), part("presets", 1270, 390, 220, 220), part("programmer", 1510, 390, 360, 100), part("jump", 1510, 510, 170, 100, { to: "select" }), part("jump", 1700, 510, 170, 100, { to: "cues" }),
-      part("cues", 30, 790, 420, 400, main), part("store", 470, 790, 400, 140, main), part("go", 470, 950, 400, 120, main), part("command", 470, 1090, 400, 40), part("jump", 470, 1145, 400, 45, { to: "select" })] },
+      part("effects", 1030, 790, 840, 280), part("jump", 1030, 1090, 260, 100, { to: "select" }), part("jump", 1310, 1090, 260, 100, { to: "values" }), part("tempo", 1590, 1090, 280, 100),
+      part("times", 30, 1390, 500, 480, main), part("lists", 550, 1390, 320, 410), part("jump", 550, 1820, 320, 50, { to: "cues" }),
+      part("cells", 1030, 1390, 840, 480),
+      part("cues", 30, 790, 420, 400, main), part("store", 470, 790, 400, 140, main), part("go", 470, 950, 400, 120, main), part("command", 470, 1090, 400, 40), part("jump", 470, 1145, 190, 45, { to: "select" }), part("jump", 680, 1145, 190, 45, { to: "times" })] },
   ];
 })();
 const MARKS = 6; // in theme.css
@@ -45,8 +48,12 @@ function say(text, error, key) {
   if (!text || (!error && key !== "typed" && key !== "here")) return;
   $("hint").textContent = $("hint").title = text;
   $("hint").classList.toggle("error", error);
+  // An open menu covers the hint, so it has the answer too.
+  for (const old of document.querySelectorAll(".menu .reply")) old.remove();
+  const reply = make("p", `reply${error ? " error" : ""}`, text);
+  document.querySelector(".menu[data-stays]:not([hidden])")?.append(reply);
   clearTimeout(quiet);
-  quiet = setTimeout(() => { $("hint").textContent = ""; }, 9000);
+  quiet = setTimeout(() => { $("hint").textContent = ""; reply.remove(); }, 9000);
 }
 const tell = (text) => say(text, false, "here");
 
@@ -608,18 +615,28 @@ $("remove-page").addEventListener("click", () => {
 // -- the top ------------------------------------------------------------------------------
 
 function closeAll() {
-  document.querySelector(".menu")?.remove();
+  for (const e of document.querySelectorAll(".menu")) {
+    if ("stays" in e.dataset) e.hidden = true;
+    else e.remove();
+  }
   $("picker")?.remove();
   for (const b of document.querySelectorAll("#bar [aria-expanded=true]")) b.ariaExpanded = false;
 }
+/** `content` is an element that stays on the page, or what to put in a new one. */
 function openMenu(from, name, content) {
   const open = from.ariaExpanded === "true";
   closeAll();
   if (open) return;
   from.ariaExpanded = true;
-  const e = make("div", `menu ${name}`);
-  e.append(...content);
-  $("bar").append(e);
+  let e = content;
+  if (Array.isArray(content)) {
+    e = make("div", `menu ${name}`);
+    e.append(...content);
+    $("bar").append(e);
+  } else {
+    e.hidden = false;
+    if (state) drawMenus();
+  }
   e.style.left = `${within(from.offsetLeft, 10, Math.max(10, innerWidth - e.offsetWidth - 10))}px`;
 }
 
@@ -637,6 +654,9 @@ const menus = {
     });
     return [form, make("p", "", "The pages of the canvas are saved in the show too.")];
   },
+  Patch: () => $("patch"),
+  Network: () => $("network"),
+  Plugins: () => $("installed-plugins"),
   Settings() {
     const label = make("label");
     const box = Object.assign(make("input"), { type: "checkbox", checked: still });
@@ -646,15 +666,16 @@ const menus = {
       document.body.classList.toggle("still", still);
     });
     label.append(box, "Hold the canvas still on this screen");
-    return [label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do.")];
+    return [label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do."),
+      Object.assign(make("a", "", "Open the first control page"), { href: "/" })];
   },
 };
 for (const [name, content] of Object.entries(menus)) {
   const b = button(name, () => openMenu(b, "", content()));
+  b.dataset.menu = name;
   b.ariaExpanded = false;
   $("menus").append(b);
 }
-$("menus").append(Object.assign(make("a", "", "Patch, outputs and plugins"), { href: "/", title: "On the first control page" }));
 
 $("blackout").append(symbol("blackout"));
 // Says what is wanted, so two presses in a hurry cannot cancel each other.
@@ -719,7 +740,19 @@ function draw() {
     if (!masterFader?.e.isConnected || masterFader.free()) drawMaster(state.master);
     masterFader?.set(state.master, { held: state.master < 100 });
   }
+  drawMenus();
   for (const part of shown) part.draw();
+}
+/** Those that are open. */
+function drawMenus() {
+  if (!$("patch").hidden) drawPatch(state);
+  if (!$("installed-plugins").hidden) {
+    drawInstalled(state.installed);
+    $("no-plugins").hidden = state.installed.length > 0;
+  }
+  if ($("network").hidden) return;
+  drawOutputs(state);
+  setText($("sending"), state.sending ? "Lumora is sending." : "Nothing is sent. Lumora was started without --send, so this is a dry run.");
 }
 function frame(now) {
   if (state && pages) for (const part of shown) part.frame(now);
