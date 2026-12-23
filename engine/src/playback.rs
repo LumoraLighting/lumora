@@ -78,7 +78,10 @@ impl fmt::Display for Error {
             Error::EmptyList => write!(f, "cue list is empty"),
             Error::StartOfList => write!(f, "already at the first cue"),
             Error::NoCurrentCue => write!(f, "no current cue"),
-            Error::CurrentCueMissing => write!(f, "current cue no longer exists"),
+            Error::CurrentCueMissing => write!(
+                f,
+                "current cue no longer exists, go to another cue by number"
+            ),
             Error::UnknownAttribute => write!(f, "attribute has no profile default"),
             Error::LockedAttribute => write!(f, "attribute is locked"),
             Error::TimeWentBackwards => write!(f, "time must not go backwards"),
@@ -413,6 +416,27 @@ impl Playback {
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
         let tracks = self.retarget(&cues::State::new(), vt, s)?;
         self.commit(now_us, offset, None, tracks);
+        Ok(())
+    }
+
+    /// Take edits of the cue list into the current cue at once, without a
+    /// fade. Running fades with the same target, a pause and the cue's start
+    /// time are kept. Does nothing when no cue is current; if the current cue
+    /// is gone, it fails and all values stay.
+    pub fn refresh(&mut self, cues: &CueList, now_us: i64) -> Result<(), Error> {
+        let vt = self.virtual_time(now_us)?;
+        let Some(id) = &self.current else {
+            return Ok(());
+        };
+        let at_once = FadeSettings {
+            delay_us: 0,
+            up_us: 0,
+            down_us: 0,
+            curve: fade::Curve::Linear,
+        };
+        self.tracks = self.retarget(&cues.state_at(id)?, vt, at_once)?;
+        self.seq = self.seq.saturating_add(1);
+        self.last_us = Some(now_us);
         Ok(())
     }
 

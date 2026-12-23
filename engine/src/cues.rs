@@ -200,6 +200,15 @@ impl CueList {
             .ok_or(Error::UnknownCue)
     }
 
+    /// The cue with this number, compared numerically: "1.0" finds cue "1".
+    pub fn find_number(&self, number: &str) -> Result<Option<String>, Error> {
+        let wanted = Number::parse(number)?;
+        let mut cues = self.cues.iter();
+        Ok(cues
+            .find(|(_, c)| c.parsed == wanted)
+            .map(|(id, _)| id.clone()))
+    }
+
     pub fn is_block(&self, cue_id: &str) -> Result<bool, Error> {
         self.cues
             .get(cue_id)
