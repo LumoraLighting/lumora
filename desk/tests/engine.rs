@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, UdpSocket};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -272,4 +272,53 @@ fn an_engine_that_always_crashes_is_given_up() {
     desk.until("the engine has stopped");
     desk.say("q!\n");
     assert!(desk.child.wait().unwrap().success());
+}
+
+#[test]
+fn a_show_says_where_its_universes_go() {
+    let stage = Stage::new("outputs");
+    let node = UdpSocket::bind("127.0.0.1:0").unwrap();
+    node.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let to = node.local_addr().unwrap();
+    let sacn = stage.rx.local_addr().unwrap();
+    let start = || stage.play("a.json", &["--send", "--interface", "127.0.0.1"]);
+    // Before the first start, so that nothing is ever multicast here.
+    let show = |outputs: &str| format!(r#"{{"cues":[],"groups":{{}},"presets":{{}},{outputs}}}"#);
+    let off = show(r#""outputs":{"all":[]}"#);
+    std::fs::write(stage.home.join("a.json"), off).unwrap();
+    let mut desk = Desk::open(start());
+    let out = desk.until("not sent");
+    assert!(out.contains("universes 1 to 3: not sent"), "{out}");
+    let say = format!("output 1 artnet {to} 17\noutput 1 add sacn {sacn}\nf 1\ndimmer 100\n");
+    desk.say(&say);
+    desk.until(&format!(
+        "Art-Net to {to}, universe 17 there and sACN to {sacn}"
+    ));
+    stage.wait_for(DIMMER, 255);
+    let wait = |level: u8| loop {
+        let mut p = [0; 700];
+        let n = node.recv(&mut p).expect("the light stopped");
+        assert_eq!((n, &p[..8], p[14], p[15]), (530, &b"Art-Net\0"[..], 17, 0));
+        if p[18 + 52] == level {
+            break;
+        }
+    };
+    wait(255);
+
+    // Two that would meet, and one without an address, change nothing.
+    desk.say(&format!("output 2 artnet {to} 17\noutput 2 artnet\n"));
+    desk.until("universes 1 and 2 would both go to");
+    desk.until("needs the address");
+
+    // The next engine and a new desk know it too.
+    let worker = worker(&stage);
+    signal(worker, "-9");
+    desk.until("was started again");
+    desk.say("dimmer 20\nsave\n");
+    wait(51);
+    desk.say("q\n");
+    assert!(desk.child.wait().unwrap().success());
+    let mut desk = Desk::open(start());
+    desk.until(&format!("universe 1: Art-Net to {to}"));
+    desk.say("q!\n");
 }

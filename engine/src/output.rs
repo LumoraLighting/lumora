@@ -1,18 +1,21 @@
-//! sACN output on an explicitly chosen network interface.
+//! sACN and Art-Net output on an explicitly chosen network interface.
 //!
 //! Nothing is sent until [`Output::enable`] is called. There is no default
 //! interface, no broadcast fallback, and no thread or timer: the caller
 //! decides when to call [`Output::send`].
 
+use crate::artnet;
+use crate::route::{is_receiver, Protocol, Route, Routes, Target};
+pub use crate::route::{ARTNET_PORT, SACN_PORT};
 use crate::sacn;
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use socket2::{Domain, SockAddr, Socket, Type};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
-pub const SACN_PORT: u16 = 5568;
 /// Option bit: stream terminated.
 pub const OPTION_TERMINATED: i64 = 0x40;
-/// Packets sent per universe when a stream ends.
+/// Packets sent per universe when an sACN stream ends. Art-Net has no end.
 pub const TERMINATION_PACKETS: usize = 3;
 
 #[derive(Debug)]
@@ -29,6 +32,10 @@ pub enum Error {
     Interface(std::io::Error),
     /// Setting a socket option failed.
     Socket(std::io::Error),
+    /// A packet could not be sent there.
+    Send(SocketAddrV4, std::io::Error),
+    /// The routes cannot be used.
+    Routes(String),
     /// The packet could not be encoded.
     Encode(sacn::Error),
     /// Sending requires `enable` first.
@@ -46,6 +53,16 @@ impl fmt::Display for Error {
             Error::Universe(u) => write!(f, "universe {u} is invalid or not configured"),
             Error::Interface(e) => write!(f, "interface cannot be used: {e}"),
             Error::Socket(e) => write!(f, "socket error: {e}"),
+            Error::Send(to, e) => {
+                write!(f, "cannot send to {to}: {e}")?;
+                match e.kind() {
+                    std::io::ErrorKind::PermissionDenied => {
+                        f.write_str(". It may be a broadcast address, which is not allowed")
+                    }
+                    _ => Ok(()),
+                }
+            }
+            Error::Routes(e) => f.write_str(e),
             Error::Encode(e) => write!(f, "encode error: {e}"),
             Error::NotEnabled => f.write_str("output is not enabled"),
         }
@@ -57,11 +74,13 @@ impl std::error::Error for Error {}
 /// Where packets go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Destination {
-    /// Standard group `239.255.<hi>.<lo>` port 5568 for each universe.
-    Multicast,
-    /// A single unicast address for every universe. The packets carry the
-    /// chosen interface address as source, but the operating system's routing
-    /// table picks the route, so the receiver must be on that network.
+    /// Where the [`Routes`] say. Without any that is multicast: the standard
+    /// group `239.255.<hi>.<lo>` port 5568 for each universe.
+    Routes,
+    /// All universes to a single address as sACN, whatever the routes say. The
+    /// packets carry the chosen interface address as source, but the operating
+    /// system's routing table picks the route, so the receiver must be on that
+    /// network.
     Unicast(SocketAddrV4),
 }
 
@@ -79,9 +98,9 @@ pub struct Config {
     pub cid: [u8; 16],
     pub source_name: String,
     pub priority: i64,
-    /// The number of the first packet. Above 0 when another sender goes on for
+    /// The count of the first packet. Above 0 when another sender goes on for
     /// one with the same `cid`.
-    pub sequence: u8,
+    pub sequence: u32,
 }
 
 impl Config {
@@ -90,7 +109,7 @@ impl Config {
         Config {
             interface,
             universes,
-            destination: Destination::Multicast,
+            destination: Destination::Routes,
             ttl: 1,
             multicast_loop: true,
             cid,
@@ -102,16 +121,16 @@ impl Config {
 }
 
 struct Stream {
-    universe: i64,
-    sequence: u8,
+    /// Counts packets. The numbers in the packets come from it.
+    sequence: u32,
+    to: Vec<Target>,
 }
 
 pub struct Output {
     config: Config,
     socket: Socket,
-    streams: Vec<Stream>,
+    streams: BTreeMap<i64, Stream>,
     enabled: bool,
-    buf: [u8; sacn::PACKET_SIZE],
 }
 
 impl Output {
@@ -124,26 +143,18 @@ impl Output {
             return Err(Error::NoUniverses);
         }
         if let Destination::Unicast(to) = config.destination {
-            let ip = to.ip();
-            if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || to.port() == 0 {
+            if !is_receiver(to) {
                 return Err(Error::InvalidDestination);
             }
         }
-        let mut streams: Vec<Stream> = Vec::new();
         for &u in &config.universes {
             sacn::multicast_address(u).map_err(|_| Error::Universe(u))?;
-            if !streams.iter().any(|s| s.universe == u) {
-                streams.push(Stream {
-                    universe: u,
-                    sequence: config.sequence,
-                });
-            }
         }
         // Encode once so a bad source name or priority fails here, not live.
         let mut buf = [0; sacn::PACKET_SIZE];
         sacn::encode_data_packet_into(
             &mut buf,
-            streams[0].universe,
+            config.universes[0],
             &[0; sacn::UNIVERSE_SIZE],
             &config.cid,
             &config.source_name,
@@ -152,7 +163,7 @@ impl Output {
             0,
         )
         .map_err(Error::Encode)?;
-        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(socket2::Protocol::UDP))
             .map_err(Error::Interface)?;
         // Port 0: the OS picks a free source port. Binding to the interface
         // address fails if the address does not belong to this host.
@@ -168,51 +179,56 @@ impl Output {
         socket
             .set_multicast_loop_v4(config.multicast_loop)
             .map_err(Error::Socket)?;
-        Ok(Output {
+        let universes = config.universes.clone();
+        let mut output = Output {
             config,
             socket,
-            streams,
+            streams: BTreeMap::new(),
             enabled: false,
-            buf,
-        })
+        };
+        output.set(&universes, &Routes::default())?;
+        Ok(output)
     }
 
-    /// Send these universes from now on. Streams that go on keep their
-    /// sequence, and those that end are terminated.
-    pub fn set_universes(&mut self, universes: &[i64]) -> Result<(), Error> {
-        for &u in universes {
-            sacn::multicast_address(u).map_err(|_| Error::Universe(u))?;
-        }
-        let old: Vec<i64> = self.streams.iter().map(|s| s.universe).collect();
-        for &u in old.iter().filter(|u| !universes.contains(u)) {
-            if self.enabled {
-                // Receivers that do not get it time out by themselves.
-                let _ = self.terminate(u);
+    /// Send these universes from now on, and there. Streams that go on keep
+    /// their sequence, and sACN streams that end are terminated. If it fails,
+    /// everything stays as it was.
+    pub fn set(&mut self, universes: &[i64], routes: &Routes) -> Result<(), Error> {
+        let targets = match self.config.destination {
+            Destination::Routes => routes.targets(universes),
+            Destination::Unicast(to) => {
+                let all = vec![Route::sacn(Some(to))];
+                let own = BTreeMap::new();
+                Routes { all, own }.targets(universes)
             }
-        }
+        };
+        let targets = targets.map_err(Error::Routes)?;
         // In step with the others, so that one number is enough for all.
         let sequence = self.sequence();
-        self.streams.retain(|s| universes.contains(&s.universe));
-        for &universe in universes {
-            if !self.streams.iter().any(|s| s.universe == universe) {
-                self.streams.push(Stream { universe, sequence });
+        if self.enabled {
+            // Another universe may go there now.
+            let stay: BTreeSet<&Target> = targets.values().flatten().collect();
+            for stream in self.streams.values_mut() {
+                for target in stream.to.iter().filter(|t| !stay.contains(t)) {
+                    // Receivers that do not get it time out by themselves.
+                    let _ = terminate(&self.socket, &self.config, target, &mut stream.sequence);
+                }
             }
         }
+        let old = std::mem::take(&mut self.streams);
+        let stream = |(universe, to)| {
+            let sequence = old.get(&universe).map_or(sequence, |s| s.sequence);
+            (universe, Stream { sequence, to })
+        };
+        self.streams = targets.into_iter().map(stream).collect();
         self.config.universes = universes.to_vec();
         Ok(())
     }
 
-    /// Of the next packet.
-    pub fn sequence(&self) -> u8 {
-        let first = self.streams.first();
+    /// The count of the next packet.
+    pub fn sequence(&self) -> u32 {
+        let first = self.streams.values().next();
         first.map_or(self.config.sequence, |s| s.sequence)
-    }
-
-    fn terminate(&mut self, universe: i64) -> Result<(), Error> {
-        for _ in 0..TERMINATION_PACKETS {
-            self.send_packet(universe, &[0; sacn::UNIVERSE_SIZE], OPTION_TERMINATED)?;
-        }
-        Ok(())
     }
 
     pub fn config(&self) -> &Config {
@@ -246,17 +262,9 @@ impl Output {
         self.socket.multicast_loop_v4()
     }
 
-    /// Destination address for a universe.
-    pub fn destination_for(&self, universe: i64) -> Result<SocketAddrV4, Error> {
-        match self.config.destination {
-            Destination::Unicast(addr) => Ok(addr),
-            Destination::Multicast => {
-                let text =
-                    sacn::multicast_address(universe).map_err(|_| Error::Universe(universe))?;
-                let ip: Ipv4Addr = text.parse().map_err(|_| Error::Universe(universe))?;
-                Ok(SocketAddrV4::new(ip, SACN_PORT))
-            }
-        }
+    /// Where a universe goes.
+    pub fn targets(&self, universe: i64) -> &[Target] {
+        self.streams.get(&universe).map_or(&[], |s| &s.to)
     }
 
     /// Allow sending. Does not send anything itself.
@@ -264,12 +272,22 @@ impl Output {
         self.enabled = true;
     }
 
-    /// Send one frame (exactly 512 slots) for a configured universe.
+    /// Send one frame (exactly 512 slots) for a configured universe. If it cannot
+    /// be sent to one place, the others still get it.
     pub fn send(&mut self, universe: i64, data: &[u8]) -> Result<(), Error> {
         if !self.enabled {
             return Err(Error::NotEnabled);
         }
-        self.send_packet(universe, data, 0)
+        let stream = self.streams.get_mut(&universe);
+        let stream = stream.ok_or(Error::Universe(universe))?;
+        let mut result = Ok(());
+        for target in &stream.to {
+            let sent = send(&self.socket, &self.config, target, data, stream.sequence, 0);
+            result = result.and(sent);
+        }
+        // It advances per attempt.
+        stream.sequence = stream.sequence.wrapping_add(1);
+        result
     }
 
     /// Send frames for several universes. A failure on one universe does not
@@ -281,48 +299,87 @@ impl Output {
             .collect()
     }
 
-    /// Terminate all streams (three packets per universe) and disable.
+    /// Terminate all sACN streams (three packets per universe) and disable.
+    /// Art-Net just stops, and the receiver decides what happens then.
     /// Returns the universes that failed. Does nothing if not enabled.
     pub fn stop(&mut self) -> Vec<(i64, Error)> {
         if !self.enabled {
             return Vec::new();
         }
         self.enabled = false;
-        let universes: Vec<i64> = self.streams.iter().map(|s| s.universe).collect();
         let mut failed = Vec::new();
-        for u in universes {
-            if let Err(e) = self.terminate(u) {
-                failed.push((u, e));
+        for (&universe, stream) in &mut self.streams {
+            for target in &stream.to {
+                let done = terminate(&self.socket, &self.config, target, &mut stream.sequence);
+                failed.extend(done.err().map(|e| (universe, e)));
             }
         }
         failed
     }
+}
 
-    fn send_packet(&mut self, universe: i64, data: &[u8], options: i64) -> Result<(), Error> {
-        let dest = self.destination_for(universe)?;
-        let stream = self
-            .streams
-            .iter_mut()
-            .find(|s| s.universe == universe)
-            .ok_or(Error::Universe(universe))?;
-        sacn::encode_data_packet_into(
-            &mut self.buf,
-            universe,
-            data,
-            &self.config.cid,
-            &self.config.source_name,
-            self.config.priority,
-            i64::from(stream.sequence),
-            options,
-        )
-        .map_err(Error::Encode)?;
-        // The sequence advances per attempt; u8 wraps 255 -> 0.
-        stream.sequence = stream.sequence.wrapping_add(1);
-        self.socket
-            .send_to(&self.buf, &SockAddr::from(dest))
-            .map_err(Error::Socket)?;
-        Ok(())
+fn terminate(
+    socket: &Socket,
+    config: &Config,
+    target: &Target,
+    sequence: &mut u32,
+) -> Result<(), Error> {
+    if target.protocol == Protocol::Artnet {
+        return Ok(());
     }
+    for _ in 0..TERMINATION_PACKETS {
+        let n = *sequence;
+        *sequence = n.wrapping_add(1);
+        let nothing = [0; sacn::UNIVERSE_SIZE];
+        send(socket, config, target, &nothing, n, OPTION_TERMINATED)?;
+    }
+    Ok(())
+}
+
+/// Send one packet. `options` are for sACN.
+fn send(
+    socket: &Socket,
+    config: &Config,
+    target: &Target,
+    data: &[u8],
+    sequence: u32,
+    options: i64,
+) -> Result<(), Error> {
+    let to = target.address;
+    let failed = |e| Error::Send(to, e);
+    // The system may take it and lose it, which nobody would find.
+    if config.interface.is_loopback() && !to.ip().is_loopback() && !to.ip().is_multicast() {
+        return Err(failed(std::io::Error::other(
+            "with --interface 127.0.0.1, only programs on this computer can be reached",
+        )));
+    }
+    let mut buf = [0; sacn::PACKET_SIZE];
+    let packet = match target.protocol {
+        Protocol::Sacn => {
+            sacn::encode_data_packet_into(
+                &mut buf,
+                target.universe,
+                data,
+                &config.cid,
+                &config.source_name,
+                config.priority,
+                i64::from(sequence % 256),
+                options,
+            )
+            .map_err(Error::Encode)?;
+            &buf[..]
+        }
+        Protocol::Artnet => {
+            let buf = &mut buf[..artnet::PACKET_LENGTH];
+            // 0 would mean that the packets have no numbers.
+            let sequence = i64::from(sequence % 255) + 1;
+            artnet::encode_artdmx_into(buf, data, target.universe, sequence, 0)
+                .map_err(|e| Error::Routes(e.to_string()))?;
+            buf
+        }
+    };
+    let sent = socket.send_to(packet, &SockAddr::from(to));
+    sent.map_err(failed).map(|_| ())
 }
 
 impl Drop for Output {
@@ -385,19 +442,19 @@ mod tests {
         out.enable();
         out.send_all(&[(1, &[0; 512]), (2, &[0; 512])]);
         let _ = (recv(&rx), recv(&rx));
-        assert!(out.set_universes(&[0]).is_err());
-        out.set_universes(&[2, 3]).unwrap();
+        assert!(out.set(&[0], &Routes::default()).is_err());
+        out.set(&[2, 3], &Routes::default()).unwrap();
         for _ in 0..TERMINATION_PACKETS {
             let p = recv(&rx);
             assert_eq!((universe_of(&p), i64::from(p[112])), (1, OPTION_TERMINATED));
         }
         assert!(out.send(1, &[0; 512]).is_err());
         out.send_all(&[(2, &[0; 512]), (3, &[0; 512])]);
-        // A new one is in step with the first, which sent one and ended with three.
+        // A new one is in step with the others.
         let (two, three) = (recv(&rx), recv(&rx));
         assert_eq!((universe_of(&two), two[111]), (2, 1));
-        assert_eq!((universe_of(&three), three[111]), (3, 4));
-        out.set_universes(&[]).unwrap();
+        assert_eq!((universe_of(&three), three[111]), (3, 1));
+        out.set(&[], &Routes::default()).unwrap();
         assert!(out.send_all(&[]).is_empty());
     }
 
@@ -437,6 +494,70 @@ mod tests {
         ));
     }
 
+    /// Protocol, universe there, sequence, whether it ends, and the first slot.
+    fn read(p: &[u8]) -> (Protocol, u16, u8, bool, u8) {
+        match p.len() {
+            artnet::PACKET_LENGTH => {
+                let universe = u16::from_le_bytes([p[14], p[15]]);
+                (Protocol::Artnet, universe, p[12], false, p[18])
+            }
+            _ => (Protocol::Sacn, universe_of(p), p[111], p[112] != 0, p[126]),
+        }
+    }
+
+    #[test]
+    fn a_universe_goes_where_the_routes_say() {
+        use Protocol::{Artnet, Sacn};
+        let (node, to_node) = receiver();
+        let (other, to_other) = receiver();
+        let mut c = Config::new(LO, vec![1], CID);
+        c.sequence = 253;
+        let mut out = Output::new(c).unwrap();
+        let shifted = Route {
+            shift: 100,
+            ..Route::sacn(Some(to_other))
+        };
+        let mut routes = Routes {
+            all: vec![Route::artnet(to_node), shifted],
+            own: BTreeMap::from([(2, vec![])]),
+        };
+        out.set(&[1, 2], &routes).unwrap();
+        out.enable();
+        // Art-Net never has number 0.
+        for (sacn, art) in [(253, 254), (254, 255), (255, 1), (0, 2)] {
+            assert!(out.send_all(&[(1, &[9; 512]), (2, &[8; 512])]).is_empty());
+            assert_eq!(read(&recv(&node)), (Artnet, 0, art, false, 9));
+            assert_eq!(read(&recv(&other)), (Sacn, 101, sacn, false, 9));
+        }
+
+        // What stays goes on. The sACN stream ends, and Art-Net has no end.
+        routes.own.insert(1, vec![Route::artnet(to_node)]);
+        out.set(&[1], &routes).unwrap();
+        for n in 1..=3 {
+            assert_eq!(read(&recv(&other)), (Sacn, 101, n, true, 0));
+        }
+        out.send(1, &[7; 512]).unwrap();
+        assert_eq!(read(&recv(&node)).4, 7);
+
+        // Nothing changes if it cannot be used.
+        routes.own.insert(1, vec![Route::artnet(to_node); 2]);
+        assert!(matches!(out.set(&[1], &routes), Err(Error::Routes(_))));
+
+        // One that cannot be reached does not take the light from the others.
+        let far = "192.0.2.1:6454".parse().unwrap();
+        routes
+            .own
+            .insert(1, vec![Route::artnet(far), Route::artnet(to_node)]);
+        out.set(&[1], &routes).unwrap();
+        assert!(matches!(out.send(1, &[6; 512]), Err(Error::Send(to, _)) if to == far));
+        assert_eq!(read(&recv(&node)).4, 6);
+        assert!(out.stop().is_empty());
+        for rx in [node, other] {
+            rx.set_nonblocking(true).unwrap();
+            assert!(rx.recv(&mut [0; 700]).is_err());
+        }
+    }
+
     #[test]
     fn multicast_loop_is_configurable() {
         let mut c = Config::new(LO, vec![1], CID);
@@ -452,7 +573,7 @@ mod tests {
         assert_eq!(out.multicast_interface().unwrap(), LO);
         assert_eq!(out.multicast_ttl().unwrap(), 1);
         assert_eq!(
-            out.destination_for(300).unwrap(),
+            out.targets(300)[0].address,
             SocketAddrV4::new(Ipv4Addr::new(239, 255, 1, 44), 5568)
         );
         let mut c = Config::new(LO, vec![1], CID);

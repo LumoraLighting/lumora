@@ -42,7 +42,7 @@ const GIVE_UP: u32 = 6;
 
 /// Further than a worker can have come since it last told its number, but still
 /// an increase for receivers.
-const SKIP: u8 = 100;
+const SKIP: u32 = 100;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Start {
@@ -60,7 +60,7 @@ pub struct Start {
 pub struct Resume {
     pub port: u16,
     pub now_us: i64,
-    pub sequence: u8,
+    pub sequence: u32,
 }
 
 /// What the last worker told.
@@ -68,7 +68,7 @@ pub struct Resume {
 struct Kept {
     parts: [Vec<u8>; PARTS.len()],
     /// When it was told, and its time and sequence number.
-    alive: Option<(Instant, i64, u8)>,
+    alive: Option<(Instant, i64, u32)>,
 }
 
 impl Kept {

@@ -17,7 +17,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -414,13 +414,13 @@ impl Engine {
 /// Tells the guard, without holding up the light.
 struct Guard {
     /// Time and sequence number.
-    alive: Arc<(AtomicI64, AtomicU8)>,
+    alive: Arc<(AtomicI64, AtomicU32)>,
     keep: Sender<(Option<Loaded>, Live)>,
 }
 
 impl Guard {
     fn new() -> Guard {
-        let alive = Arc::new((AtomicI64::new(-1), AtomicU8::new(0)));
+        let alive = Arc::new((AtomicI64::new(-1), AtomicU32::new(0)));
         std::thread::spawn({
             let alive = alive.clone();
             move || {
@@ -453,7 +453,7 @@ impl Guard {
         Guard { alive, keep }
     }
 
-    fn alive(&self, now_us: i64, sequence: u8) {
+    fn alive(&self, now_us: i64, sequence: u32) {
         self.alive.1.store(sequence, Ordering::SeqCst);
         self.alive.0.store(now_us, Ordering::SeqCst);
     }

@@ -26,8 +26,9 @@ use crate::cues::CueList;
 use crate::fade::FadeSettings;
 use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
+use crate::route::Routes;
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -50,7 +51,7 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Send {
     pub interface: Ipv4Addr,
-    /// One receiver instead of multicast.
+    /// One receiver for all as sACN, instead of where the show says.
     pub to: Option<SocketAddrV4>,
 }
 
@@ -58,8 +59,8 @@ impl std::fmt::Display for Send {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "from {} to ", self.interface)?;
         match self.to {
-            Some(to) => to.fmt(f),
-            None => f.write_str("multicast"),
+            Some(to) => write!(f, "{to} only, as sACN"),
+            None => f.write_str("where the show says"),
         }
     }
 }
@@ -226,6 +227,8 @@ pub struct Edit {
     /// Unit, attribute and value. They override the cues.
     pub values: Vec<(String, String, u16)>,
     pub values_gone: Vec<(String, String)>,
+    /// Where the universes go.
+    pub routes: Option<Routes>,
     /// For release, and for cues without their own.
     pub fade: Option<FadeSettings>,
 }

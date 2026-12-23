@@ -55,6 +55,24 @@
     <div id="import-result" role="status"></div>
     <ul id="patched"></ul>
   </details>
+  <details id="outputs">
+    <summary>Outputs</summary>
+    <form id="output-to" class="row">
+      <label>Universes <input id="output-which" autocomplete="off" size="7" value="all"></label>
+      <label>Send as <select id="output-how">
+        <option value="multicast">sACN multicast</option>
+        <option value="sacn">sACN to one receiver</option>
+        <option value="artnet">Art-Net to one receiver</option>
+      </select></label>
+      <label hidden>Address <input id="output-address" autocomplete="off" placeholder="10.0.0.5"></label>
+      <label title="Leave it empty for the same universe. Art-Net counts from 0, so universe 1 is 0 there">First universe there <input id="output-first" inputmode="numeric" autocomplete="off" size="5" placeholder="same"></label>
+      <button>Send only there</button>
+      <button id="output-add" type="button">Send there too</button>
+      <button id="output-off" type="button">Do not send</button>
+    </form>
+    <p id="output-note" hidden></p>
+    <ul id="output-list"></ul>
+  </details>
   <details id="installed-plugins" hidden>
     <summary>Plugins</summary>
     <ul id="installed"></ul>
