@@ -5,8 +5,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 
-use lumora_engine::runner::{Reply, Runner};
-use lumora_engine::web::{serve, Call};
+use lumora_desk::runner::{Reply, Runner};
+use lumora_desk::web::{serve, Call};
 use serde_json::{json, Value};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");

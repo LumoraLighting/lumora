@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
+use lumora_desk::runner::{Reply, Runner};
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Units};
-use lumora_engine::runner::{Reply, Runner};
 use serde_json::{json, Value};
 
 fn types() -> BTreeMap<String, Profile> {

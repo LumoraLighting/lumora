@@ -1,0 +1,402 @@
+//! Plays what a client gives it and sends the frames.
+//!
+//! The caller supplies the time and decides when to call [`Stage::tick`], so
+//! everything here can be tested without a clock. Without an [`Output`] it is a
+//! dry run: frames are rendered and nothing is sent.
+//!
+//! A cue uses its own timing, or the default fade when it has none. A cue with
+//! a follow time starts the next cue by itself, exactly that long after its own
+//! start however often `tick` is called. Pausing holds that time too. After
+//! [`Do::Back`] nothing follows until the next go, so going back stays there.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
+use std::sync::Arc;
+
+use crate::cues::{self, CueList, MAX_TEMPO, MIN_TEMPO};
+use crate::effects::{self, Param, SPEED_UNIT};
+use crate::fade::{Curve, FadeSettings};
+use crate::output::{self, Output};
+use crate::playback::{self, Key, Playback};
+use crate::profile::{Frame, Values, FRAME_SIZE};
+use crate::rig::{self, Types, Units};
+use crate::wire::{Answer, Ask, Do, Edit, Look};
+
+/// Taps further apart than this start over.
+const TAP_PAUSE_US: i64 = 3_000_000;
+const TAPS: usize = 8;
+
+/// A client may get a frame that is this old.
+const FRESH_US: i64 = 50_000;
+
+pub struct Stage {
+    playback: Playback,
+    cues: CueList,
+    /// Values that override the cues.
+    values: BTreeMap<Key, u16>,
+    frames: Vec<Frame>,
+    output: Option<Output>,
+    /// For release, and for cues without their own timing.
+    fade: FadeSettings,
+    /// Whether the current cue may start the next one by itself.
+    follow: bool,
+    /// What the last frame showed and when, until something changes.
+    drawn: Option<(i64, Arc<Values>)>,
+    /// Times of the latest taps in one row.
+    taps: Vec<i64>,
+    problem: Option<String>,
+}
+
+fn text(e: impl Display) -> String {
+    e.to_string()
+}
+
+impl Stage {
+    /// Without units or cues.
+    pub fn new() -> Result<Stage, String> {
+        let renderer = rig::renderer(&Units::new(), &Types::new())?;
+        Ok(Stage {
+            playback: Playback::new(renderer),
+            cues: CueList::new(),
+            values: BTreeMap::new(),
+            frames: Vec::new(),
+            output: None,
+            fade: FadeSettings {
+                delay_us: 0,
+                up_us: 0,
+                down_us: 0,
+                curve: Curve::Linear,
+            },
+            follow: false,
+            drawn: None,
+            taps: Vec::new(),
+            problem: None,
+        })
+    }
+
+    pub fn universes(&self) -> Vec<i64> {
+        let all = self.playback.renderer().universes().iter();
+        // Out of range becomes 0, which the output rejects.
+        all.map(|&u| i64::try_from(u).unwrap_or(0)).collect()
+    }
+
+    pub fn frames(&self) -> &[Frame] {
+        &self.frames
+    }
+
+    /// Send frames through `output` from now on, and enable it.
+    pub fn attach(&mut self, mut output: Output) -> Result<(), String> {
+        // Before it is enabled, or streams that never began are ended.
+        output.set_universes(&self.universes()).map_err(text)?;
+        output.enable();
+        self.output = Some(output);
+        Ok(())
+    }
+
+    pub fn ask(&self, ask: &Ask, now_us: i64) -> Result<Answer, String> {
+        Ok(match ask {
+            Ask::Look => Answer::Look(self.look(now_us)?),
+            Ask::Values => Answer::Values {
+                output: self.shown(now_us)?,
+                plain: by_unit(self.playback.plain_values_at(now_us).map_err(text)?),
+            },
+            Ask::Targets => Answer::Targets(by_unit(self.playback.effect_targets())),
+            Ask::Unit(id) => self.unit(id, now_us)?,
+            Ask::Programmer => {
+                let values = self.values.iter();
+                let values = values.map(|((u, a), &v)| (u.clone(), a.clone(), v));
+                Answer::Programmer(values.collect())
+            }
+        })
+    }
+
+    /// One that fails changes nothing.
+    pub fn act(&mut self, what: Do, now_us: i64) -> Result<Answer, String> {
+        self.drawn = None;
+        match what {
+            // First of all, so that no other problem can stand in the way.
+            Do::Blackout(on) => {
+                let on = on.unwrap_or(!self.playback.is_blackout());
+                self.playback.set_blackout(on);
+                return Ok(self.dark());
+            }
+            Do::Master(level) => {
+                self.playback.set_master(level);
+                return Ok(self.dark());
+            }
+            Do::Stop => {
+                self.stop()?;
+                return Ok(Answer::Done);
+            }
+            _ => {}
+        }
+        self.advance(now_us)?;
+        match what {
+            Do::Go => {
+                let id = self.playback.next_cue(&self.cues).map_err(text)?;
+                self.start(&id, now_us, true)?;
+            }
+            Do::Back => {
+                let id = self.playback.previous_cue(&self.cues).map_err(text)?;
+                self.start(&id, now_us, false)?;
+            }
+            Do::Goto(id) => self.start(&id, now_us, true)?,
+            Do::Release => self.playback.release(now_us, self.fade).map_err(text)?,
+            Do::Pause if self.playback.is_paused() => self.playback.resume(now_us).map_err(text)?,
+            Do::Pause => self.playback.pause(now_us).map_err(text)?,
+            Do::Tap => return self.tap(now_us).map(Answer::Tapped),
+            Do::One => self.playback.restart_beat(now_us).map_err(text)?,
+            Do::Tempo(tempo) => {
+                self.taps.clear();
+                self.playback.set_tempo(tempo, now_us).map_err(text)?;
+            }
+            Do::Edit(edit) => {
+                self.edit(*edit, now_us)?;
+                return Ok(Answer::Universes(self.universes()));
+            }
+            Do::Blackout(_) | Do::Master(_) | Do::Stop => {}
+        }
+        Ok(Answer::Done)
+    }
+
+    /// The id of the cue that was started last.
+    pub fn current_cue(&self) -> Option<&str> {
+        self.playback.current_cue()
+    }
+
+    pub fn tempo(&self) -> u16 {
+        self.playback.tempo()
+    }
+
+    fn dark(&self) -> Answer {
+        Answer::Dark {
+            blackout: self.playback.is_blackout(),
+            master: self.playback.master(),
+        }
+    }
+
+    fn look(&self, now_us: i64) -> Result<Look, String> {
+        let status = self.playback.status(now_us).map_err(text)?;
+        Ok(Look {
+            current: status.current,
+            fading: status.fading,
+            paused: status.paused,
+            follow_left_us: self.following(now_us)?.map(|(_, left)| left),
+            tempo: self.playback.tempo(),
+            beat: self.playback.beat_at(now_us).map_err(text)?,
+            master: self.playback.master(),
+            blackout: self.playback.is_blackout(),
+            sending: self.output.is_some(),
+            universes: self.universes(),
+            problem: self.problem.clone(),
+        })
+    }
+
+    fn shown(&self, now_us: i64) -> Result<Arc<Values>, String> {
+        match &self.drawn {
+            // The last frame will do, and saves calculating all of it again.
+            Some((at, shown)) if (0..FRESH_US).contains(&(now_us - at)) => Ok(shown.clone()),
+            _ => {
+                let mut values = self.playback.values_at(now_us).map_err(text)?;
+                values.extend(self.values.iter().map(|(k, &v)| (k.clone(), v)));
+                let output = self.playback.output(values, now_us).map_err(text)?;
+                Ok(Arc::new(by_unit(output)))
+            }
+        }
+    }
+
+    fn unit(&self, id: &str, now_us: i64) -> Result<Answer, String> {
+        let mut moving = BTreeSet::new();
+        let mut values = Vec::new();
+        for ((unit, attribute), v) in self.playback.values_at(now_us).map_err(text)? {
+            if let Some((_, param)) = effects::split(&attribute) {
+                if param == Param::Amount && v > 0 {
+                    moving.insert(unit);
+                }
+            } else if unit == id {
+                values.push((attribute, v));
+            }
+        }
+        let moving = moving.len();
+        Ok(Answer::Unit { values, moving })
+    }
+
+    fn edit(&mut self, edit: Edit, now_us: i64) -> Result<(), String> {
+        // This can fail, so it comes before everything that changes something.
+        let renderer = match &edit.patch {
+            Some(patch) => Some(rig::renderer(&patch.units, &patch.types)?),
+            None => None,
+        };
+        let new_patch = renderer.is_some();
+        if let Some(renderer) = renderer {
+            self.playback.set_renderer(renderer);
+            let universes = self.universes();
+            self.frames = vec![[0; FRAME_SIZE]; universes.len()];
+            if let Some(output) = &mut self.output {
+                output.set_universes(&universes).map_err(text)?;
+            }
+        }
+        self.fade = edit.fade.unwrap_or(self.fade);
+        let new_cues = edit.whole || !edit.cues.order().is_empty() || !edit.cues_gone.is_empty();
+        if edit.whole {
+            self.cues = CueList::new();
+            self.values.clear();
+        }
+        self.cues.update(edit.cues, &edit.cues_gone);
+        for key in &edit.values_gone {
+            self.values.remove(key);
+        }
+        for (unit, attribute, v) in &edit.values {
+            let key = (unit.clone(), attribute.clone());
+            self.values.insert(key, *v);
+        }
+        if edit.whole || new_patch || !edit.values_gone.is_empty() {
+            self.playback.clear_programmer(None, None);
+            for ((unit, attribute), &v) in &self.values {
+                let set = self.playback.set_programmer(unit, attribute, v.into());
+                set.map_err(text)?;
+            }
+        } else {
+            for (unit, attribute, v) in &edit.values {
+                let set = self.playback.set_programmer(unit, attribute, (*v).into());
+                set.map_err(text)?;
+            }
+        }
+        if !new_cues && !new_patch {
+            return Ok(());
+        }
+        match self.playback.refresh(&self.cues, now_us) {
+            // The current cue was removed: its look stays until the next one.
+            Err(playback::Error::Cues(cues::Error::UnknownCue)) => Ok(()),
+            other => other.map_err(text),
+        }
+    }
+
+    /// A beat now. From the second tap in a row, the time between them is the
+    /// tempo. One tap alone only moves the beat.
+    fn tap(&mut self, now_us: i64) -> Result<bool, String> {
+        let last = self.taps.last().map(|t| now_us - t);
+        let shortest = 60e6 * SPEED_UNIT / f64::from(MAX_TEMPO);
+        // Allow for taps that are a little early at the fastest tempo.
+        if last.is_some_and(|d| (d as f64) < shortest * 0.8) {
+            return Err("tapped too fast, the highest tempo is 300 BPM".into());
+        }
+        if last.is_some_and(|d| d > TAP_PAUSE_US) {
+            self.taps.clear();
+        }
+        // A tap far from the rhythm so far is a new tempo.
+        if let (Some(last), [first, .., end]) = (last, self.taps.as_slice()) {
+            let usual = (end - first) as f64 / (self.taps.len() - 1) as f64;
+            if !(0.82..1.22).contains(&(last as f64 / usual)) {
+                self.taps.drain(..self.taps.len() - 1);
+            }
+        }
+        self.taps.push(now_us);
+        if self.taps.len() > TAPS {
+            self.taps.remove(0);
+        }
+        let mut found = false;
+        if let [first, .., end] = self.taps.as_slice() {
+            let each = (end - first) as f64 / (self.taps.len() - 1) as f64;
+            let tempo = (60e6 * SPEED_UNIT / each).round();
+            let tempo = tempo.clamp(f64::from(MIN_TEMPO), f64::from(MAX_TEMPO));
+            self.playback
+                .set_tempo(tempo as u16, now_us)
+                .map_err(text)?;
+            found = true;
+        }
+        self.playback.align_beat(now_us).map_err(text)?;
+        Ok(found)
+    }
+
+    fn start(&mut self, id: &str, now_us: i64, follow: bool) -> Result<(), String> {
+        let fade = self.cues.timing(id).map_err(text)?.unwrap_or(self.fade);
+        self.playback
+            .goto(&self.cues, id, now_us, fade)
+            .map_err(text)?;
+        self.follow = follow;
+        if let Some(tempo) = self.cues.tempo(id).map_err(text)? {
+            self.taps.clear();
+            self.playback.set_tempo(tempo, now_us).map_err(text)?;
+        }
+        Ok(())
+    }
+
+    /// The next cue and the time until it starts by itself (negative if that
+    /// time has passed).
+    fn following(&self, now_us: i64) -> Result<Option<(String, i64)>, String> {
+        let elapsed = self.playback.cue_elapsed_us(now_us).map_err(text)?;
+        let (Some(id), Some(elapsed), true) = (self.playback.current_cue(), elapsed, self.follow)
+        else {
+            return Ok(None);
+        };
+        // The current cue may have been removed; then nothing follows it.
+        let follow = self.cues.follow_us(id).unwrap_or(None);
+        // The last cue has nothing to follow it.
+        let next = self.playback.next_cue(&self.cues).ok();
+        Ok(next.zip(follow.map(|f| f - elapsed)))
+    }
+
+    /// Start the cues that were due by `now_us`, each at its exact time.
+    pub fn advance(&mut self, now_us: i64) -> Result<(), String> {
+        while !self.playback.is_paused() {
+            match self.following(now_us)? {
+                Some((next, left)) if left <= 0 => self.start(&next, now_us + left, true)?,
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Render the frames for `now_us` and send them, if there is an output.
+    /// If rendering fails, the previous frames are sent again.
+    pub fn tick(&mut self, now_us: i64) -> Result<(), String> {
+        let result = self.frame(now_us);
+        self.problem = result.clone().err();
+        result
+    }
+
+    fn frame(&mut self, now_us: i64) -> Result<(), String> {
+        let advanced = self.advance(now_us);
+        let rendered = self.playback.render_into(now_us, &mut self.frames);
+        let rendered = rendered.map(|out| self.drawn = Some((now_us, Arc::new(out))));
+        let universes = self.universes();
+        let failed = match &mut self.output {
+            None => Vec::new(),
+            Some(out) => {
+                let frames: Vec<(i64, &[u8])> = universes
+                    .into_iter()
+                    .zip(self.frames.iter().map(|f| f.as_slice()))
+                    .collect();
+                out.send_all(&frames)
+            }
+        };
+        advanced?;
+        rendered.map_err(text)?;
+        report(failed)
+    }
+
+    /// End the sACN streams. Does nothing in a dry run.
+    pub fn stop(&mut self) -> Result<(), String> {
+        report(self.output.as_mut().map(Output::stop).unwrap_or_default())
+    }
+}
+
+fn by_unit<V: From<u16>>(values: BTreeMap<Key, u16>) -> BTreeMap<String, BTreeMap<String, V>> {
+    let mut out: BTreeMap<String, BTreeMap<String, V>> = BTreeMap::new();
+    for ((unit, attribute), v) in values {
+        out.entry(unit).or_default().insert(attribute, v.into());
+    }
+    out
+}
+
+fn report(failed: Vec<(i64, output::Error)>) -> Result<(), String> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let parts: Vec<String> = failed
+        .iter()
+        .map(|(u, e)| format!("universe {u}: {e}"))
+        .collect();
+    Err(parts.join("; "))
+}

@@ -1,0 +1,14 @@
+[package]
+name = "lumora-desk"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Lumora desk: programming, show files and control page. The engine does the light"
+publish = false
+
+[dependencies]
+lumora-engine = { path = "../engine" }
+roxmltree = "0.21.3"
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

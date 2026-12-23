@@ -8,7 +8,7 @@ use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::text::write_json_string;
+use lumora_engine::text::write_json_string;
 
 /// `groups` refuses to build more groups than this, so a huge count cannot
 /// exhaust memory. Python has no such limit.

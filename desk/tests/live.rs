@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-use lumora_engine::autosave::{find, path_for, set_aside, Found, Writer};
-use lumora_engine::runner::{Reply, Runner};
+use lumora_desk::autosave::{find, path_for, set_aside, Found, Writer};
+use lumora_desk::runner::{Reply, Runner};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");

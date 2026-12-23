@@ -4,8 +4,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use lumora_engine::runner::{Reply, Runner};
-use lumora_engine::show::Show;
+use lumora_desk::runner::{Reply, Runner};
+use lumora_desk::show::Show;
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -187,7 +187,7 @@ fn an_edit_does_not_disturb_a_fade_a_pause_or_follow() {
         );
         assert_eq!(edited.cue(), plain.cue());
     }
-    assert_eq!(edited.cue(), Some("2"));
+    assert_eq!(edited.cue().as_deref(), Some("2"));
 
     let mut r = build();
     run(
@@ -428,7 +428,7 @@ fn deleting_and_renumbering_cues_keeps_the_other_looks() {
     assert_eq!(channel(&mut r, 0, 1, 15), 255);
     assert!(r.command("renumber 3 1.0", 0).is_err());
     run(&mut r, 0, &["renumber 3 0.5"]);
-    assert_eq!(r.cue(), Some("0.5"));
+    assert_eq!(r.cue().as_deref(), Some("0.5"));
     assert!(run(&mut r, 0, &["list"]).starts_with("cue 0.5: 2 values"));
 }
 

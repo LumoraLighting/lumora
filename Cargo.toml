@@ -1,3 +1,3 @@
 [workspace]
-members = ["engine"]
+members = ["engine", "desk"]
 resolver = "2"

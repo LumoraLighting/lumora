@@ -8,14 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
 
-use crate::cells;
-use crate::cues::CueList;
-use crate::effects::{self, Form, Param, SPEED_UNIT};
-use crate::fade::{Curve, FadeSettings};
-use crate::playback::Key;
-use crate::profile::{Profile, Transition};
-use crate::rig::{self, places, Rig, Types, Unit, Units};
 use crate::show::{self, preset_value, Show};
+use lumora_engine::cells;
+use lumora_engine::cues::CueList;
+use lumora_engine::effects::{self, Form, Param, SPEED_UNIT};
+use lumora_engine::fade::{Curve, FadeSettings};
+use lumora_engine::playback::Key;
+use lumora_engine::profile::{Profile, Transition};
+use lumora_engine::rig::{self, places, Rig, Types, Unit, Units};
 
 pub const HELP: &str = "f 1 thru 12: select units (also f all, f 1 5 9) | f 25.1 thru 25.4: select cells of a unit | cells: all cells of the selected units | dimmer 50: set percent | pan 40 thru 60: spread
 colour_wheel_1 dmx 43: set a DMX value | attributes: list names | clear: empty the programmer
@@ -376,6 +376,28 @@ impl Editor {
         })
     }
 
+    /// The type of a unit, by id.
+    pub fn profile(&self, unit: &str) -> Option<&Profile> {
+        self.kinds.profile(unit)
+    }
+
+    /// Take over values that are not cleared yet, where they still fit.
+    pub fn hold(&mut self, values: impl IntoIterator<Item = (Key, u16)>) {
+        let values = values.into_iter().filter(|(key, _)| self.kinds.takes(key));
+        let entry = |(key, value)| {
+            (
+                key,
+                Entry {
+                    value,
+                    preset: None,
+                },
+            )
+        };
+        let values: BTreeMap<_, _> = values.map(entry).collect();
+        self.state.programmer = values;
+        self.revision += 1;
+    }
+
     /// The numbers of the cells of a unit, by id.
     pub fn cells(&self, unit: &str) -> &[u64] {
         self.kinds.profile(unit).map_or(&[], |p| p.cells())
@@ -686,7 +708,7 @@ impl Editor {
                 });
             }
             for ((universe, address), channels) in next.iter_mut().zip(parts) {
-                if number > from && *address > crate::patch::UNIVERSE_SIZE + 1 - channels {
+                if number > from && *address > lumora_engine::patch::UNIVERSE_SIZE + 1 - channels {
                     (*universe, *address) = (universe.saturating_add(1), 1);
                 }
             }

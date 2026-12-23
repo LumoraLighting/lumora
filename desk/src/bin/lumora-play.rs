@@ -1,28 +1,34 @@
-//! Plays a cue list on a rig from the keyboard. See `rigs/iforte-ltx-24`.
+//! Makes and plays a show from the keyboard and a control page. See
+//! `rigs/iforte-ltx-24`.
+//!
+//! The light comes from an engine, which is this program once more, started with
+//! `--engine`. With `--send` it goes on if this one crashes, and the next start
+//! finds it again.
 //!
 //! A dry run unless both `--send` and `--interface` are given.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::io::BufRead;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use lumora_engine::autosave::{self, write_file, Found, Writer};
-use lumora_engine::gdtf::{self, Imported};
-use lumora_engine::output::{Config, Destination, Output, SACN_PORT};
+use lumora_desk::autosave::{self, write_file, Found, Writer};
+use lumora_desk::gdtf::{self, Imported};
+use lumora_desk::runner::{Reply, Runner, HELP};
+use lumora_desk::web::{self, Call};
+use lumora_engine::client::{Client, LOST};
+use lumora_engine::output::SACN_PORT;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
-use lumora_engine::runner::{Reply, Runner, HELP};
-use lumora_engine::web::{self, Call};
+use lumora_engine::wire::{Config, Send};
 use serde_json::{json, Value};
 
 const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT]
                    [--send --interface ADDRESS [--unicast ADDRESS[:PORT]]]
+       lumora-play --stop-engine
 
 Nothing is sent without --send.
 --rig is a folder with patch.json, fixtures.json and cues.json, where all units have the type in --profile.
@@ -33,7 +39,9 @@ Unsaved changes to it are kept in FILE.autosave and come back after a crash.
 --interface is the IPv4 address of the network card to send from.
 --unicast sends to one receiver instead of sACN multicast.
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
---ui serves a control page to browsers on this computer only, for example --ui 7070.";
+--ui serves a control page to browsers on this computer only, for example --ui 7070.
+The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
+show to take over, or use --stop-engine to end it. q ends both.";
 
 struct Args {
     rig: Option<PathBuf>,
@@ -128,15 +136,6 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     })
 }
 
-/// A random version 4 UUID, new for each run.
-fn cid() -> [u8; 16] {
-    let random = || u128::from(RandomState::new().build_hasher().finish());
-    let mut out = (random() << 64 | random()).to_be_bytes();
-    out[6] = out[6] & 0x0F | 0x40;
-    out[8] = out[8] & 0x3F | 0x80;
-    out
-}
-
 /// Where `save` or `save FILE` goes. Another show is never overwritten.
 fn save_path(current: Option<&PathBuf>, file: Option<String>) -> Result<PathBuf, String> {
     match (file.map(PathBuf::from), current) {
@@ -167,6 +166,77 @@ fn save_show(
     }
     *current = Some(path);
     Ok(reply)
+}
+
+/// How often the terminal looks at what the engine does.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// Where an engine that sends says how to reach it. One place for all shows, so
+/// that a forgotten one is found and there are never two.
+fn engine_file() -> Result<PathBuf, String> {
+    let folder = std::env::var_os("LUMORA_HOME").map(PathBuf::from);
+    let home = || std::env::var_os("HOME").or(std::env::var_os("USERPROFILE"));
+    let folder = folder.or_else(|| Some(PathBuf::from(home()?).join(".lumora")));
+    let folder = folder.ok_or("no home folder. Set LUMORA_HOME to a folder")?;
+    Ok(folder.join("engine.json"))
+}
+
+/// Start an engine for the show, or take over the one that already sends it.
+/// Returns whether it was there.
+fn begin(runner: &mut Runner, show: String, rate: u32, send: Option<Send>) -> Result<bool, String> {
+    let file = engine_file();
+    let Some(send) = send else {
+        // Looking must not disturb it.
+        if file.is_ok_and(|f| f.exists()) {
+            println!("Note: an engine may still be sending from an earlier start. This is a dry run and does not control it. --stop-engine ends it");
+        }
+        runner.connect(launch(Config {
+            show,
+            rate,
+            send: None,
+            file: None,
+        })?)?;
+        println!(
+            "Dry run: universes {:?}, nothing is sent",
+            runner.universes()
+        );
+        return Ok(false);
+    };
+    let file = file?;
+    let found = Client::find(&file)?;
+    let resumed = found.is_some();
+    let client = match found {
+        Some(client) if client.welcome.show != show => {
+            return Err(format!(
+                "an engine is still sending {}. Open that show to take over, or end it with --stop-engine",
+                client.welcome.show
+            ));
+        }
+        Some(client) => client,
+        None => launch(Config {
+            show,
+            rate,
+            send: Some(send.clone()),
+            file: Some(file),
+        })?,
+    };
+    let now = client.welcome.send.clone().unwrap_or(send.clone());
+    runner.connect(client)?;
+    if resumed {
+        println!("The engine was still running, and the light went on");
+    }
+    println!("SENDING sACN universes {:?} {now}", runner.universes());
+    if now != send {
+        println!("It keeps that until you quit with q. Then start again to send {send}");
+    }
+    Ok(resumed)
+}
+
+fn launch(config: Config) -> Result<Client, String> {
+    let program = std::env::current_exe().map_err(|e| format!("the engine did not start: {e}"))?;
+    let mut program = Command::new(program);
+    program.arg("--engine");
+    Client::launch(program, &config)
 }
 
 /// At most this much work is lost in a crash.
@@ -427,30 +497,21 @@ fn run(args: Args) -> Result<(), String> {
         Some(file) => recover(&mut runner, file, |text| load(text).map(|_| ()))?,
         None => false,
     };
-    let universes = runner.universes();
-    match args.interface {
-        Some(interface) if args.send => {
-            // Without units there is nothing to send yet.
-            let first = match universes.is_empty() {
-                true => vec![1],
-                false => universes.clone(),
-            };
-            let mut config = Config::new(interface, first, cid());
-            let to = match args.unicast {
-                Some(to) => {
-                    config.destination = Destination::Unicast(to);
-                    to.to_string()
-                }
-                None => "multicast".to_string(),
-            };
-            let mut output = Output::new(config).map_err(|e| e.to_string())?;
-            output.enable();
-            runner.attach(output)?;
-            println!("SENDING sACN universes {universes:?} from {interface} to {to}");
-        }
-        _ => println!("Dry run: universes {universes:?}, nothing is sent"),
-    }
+    let id = show.clone().or(args.rig.map(|r| r.join("cues.json")));
+    let id = id.map(|f| std::path::absolute(&f).unwrap_or(f));
+    let id = id.unwrap_or_default().display().to_string();
+    let send = args.interface.filter(|_| args.send);
+    let send = send.map(|interface| Send {
+        interface,
+        to: args.unicast,
+    });
+    let resumed = begin(&mut runner, id, args.rate, send)?;
     println!("{HELP}");
+    if resumed {
+        if let Ok(Reply::Text(t)) = runner.command("s", 0) {
+            println!("{t}");
+        }
+    }
 
     let (tx, rx) = mpsc::channel();
     let mut changes = Changes {
@@ -474,37 +535,37 @@ fn run(args: Args) -> Result<(), String> {
         let _ = tx.send(Event::EndOfInput);
     });
 
-    let start = Instant::now();
-    let now_us = || i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
-    let period = Duration::from_secs(1) / args.rate;
-    let mut next = start;
+    let mut next = Instant::now();
     let mut problem: Option<String> = None;
-    let mut shown: Option<String> = None;
+    let mut shown = runner.cue();
+    // For the control page when the engine does not answer.
+    let mut last = json!(null);
     loop {
-        // A frame that is due goes first, however many events are waiting.
-        let left = next.saturating_duration_since(Instant::now());
-        let event = if left.is_zero() {
-            Err(RecvTimeoutError::Timeout)
-        } else {
-            rx.recv_timeout(left)
-        };
+        // The engine keeps the time. It only looks here what it does.
+        let event = rx.recv_timeout(next.saturating_duration_since(Instant::now()));
         match event {
             Ok(Event::Web(call, reply)) => {
                 let result = match call {
-                    Call::State => runner.view(now_us()).map(|mut view| {
-                        view["file"] = json!(show.as_ref().map(|p| p.display().to_string()));
-                        view["problem"] = json!(problem);
-                        view
-                    }),
+                    Call::State => match runner.view(0) {
+                        Ok(mut view) => {
+                            view["file"] = json!(show.as_ref().map(|p| p.display().to_string()));
+                            last = view.clone();
+                            Ok(view)
+                        }
+                        Err(e) if last.is_object() => {
+                            last["problem"] = json!(e);
+                            Ok(last.clone())
+                        }
+                        Err(e) => Err(e),
+                    },
                     Call::Command { lines, gesture } => {
-                        let mut run =
-                            |line: &String| match runner.command_in(gesture, line, now_us())? {
-                                Reply::Quit => Err("quit in the terminal".to_string()),
-                                Reply::Text(t) => Ok(t),
-                                Reply::Save(file) => {
-                                    save_show(&mut runner, &mut show, &mut changes, file)
-                                }
-                            };
+                        let mut run = |line: &String| match runner.command_in(gesture, line, 0)? {
+                            Reply::Quit => Err("quit in the terminal".to_string()),
+                            Reply::Text(t) => Ok(t),
+                            Reply::Save(file) => {
+                                save_show(&mut runner, &mut show, &mut changes, file)
+                            }
+                        };
                         let replies: Result<Vec<String>, String> =
                             lines.iter().map(&mut run).collect();
                         replies.map(|r| json!({ "reply": r.last() }))
@@ -519,7 +580,7 @@ fn run(args: Args) -> Result<(), String> {
                 let _ = reply.send(added.map(|_| json!({})));
             }
             Ok(Event::Line(line)) => {
-                match runner.command(&line, now_us()) {
+                match runner.command(&line, 0) {
                     Ok(Reply::Quit) => {
                         // Saved, or not wanted.
                         changes.forget(show.as_deref());
@@ -534,11 +595,12 @@ fn run(args: Args) -> Result<(), String> {
                     }
                     Err(e) => println!("error: {e}"),
                 }
-                shown = runner.cue().map(str::to_string);
+                shown = runner.cue();
             }
             Err(RecvTimeoutError::Timeout) => {
-                // Report a problem once, not on every frame.
-                let result = runner.tick(now_us()).err();
+                // Report a problem once.
+                let look = runner.look(0);
+                let result = look.map_or_else(Some, |look| look.problem);
                 if result != problem {
                     match &result {
                         Some(e) => println!("error: {e}"),
@@ -546,20 +608,16 @@ fn run(args: Args) -> Result<(), String> {
                     }
                     problem = result;
                 }
-                if runner.cue() != shown.as_deref() {
+                let cue = runner.cue();
+                if cue != shown && problem.as_deref() != Some(LOST) {
                     // A cue started by itself.
-                    if let Ok(Reply::Text(t)) = runner.command("s", now_us()) {
+                    if let Ok(Reply::Text(t)) = runner.command("s", 0) {
                         println!("{t}");
                     }
-                    shown = runner.cue().map(str::to_string);
+                    shown = cue;
                 }
                 changes.keep_now_and_then(&runner, show.as_deref());
-                next += period;
-                let now = Instant::now();
-                if next < now {
-                    // After a stall, carry on from now instead of catching up.
-                    next = now + period;
-                }
+                next = Instant::now() + LOOK;
             }
             Ok(Event::EndOfInput) | Err(RecvTimeoutError::Disconnected) => {
                 if !runner.is_saved() {
@@ -578,10 +636,32 @@ fn run(args: Args) -> Result<(), String> {
     }
     let stopped = runner.stop();
     changes.writer.finish();
-    stopped
+    // One that was lost has been reported, and the show is safe.
+    stopped.or_else(|e| if e == LOST { Ok(()) } else { Err(e) })
 }
 
 fn main() -> ExitCode {
+    let only: Vec<String> = std::env::args().skip(1).collect();
+    match only.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--engine"] => return lumora_engine::server::main(),
+        ["--stop-engine"] => {
+            return match engine_file().and_then(|f| Client::stop(&f)) {
+                Ok(true) => {
+                    println!("The engine has stopped sending");
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => {
+                    println!("No engine is sending");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {}
+    }
     let args = match parse(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(e) => {

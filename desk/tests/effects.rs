@@ -1,7 +1,7 @@
 //! Effects: waveforms, spread, cues, fades and changes while running.
 //! Nothing is sent.
 
-use lumora_engine::runner::{Reply, Runner};
+use lumora_desk::runner::{Reply, Runner};
 use serde_json::Value;
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");

@@ -1,7 +1,7 @@
 //! Cue names and the tempo that effects follow. Nothing is sent.
 
+use lumora_desk::runner::{Reply, Runner};
 use lumora_engine::effects::Beat;
-use lumora_engine::runner::{Reply, Runner};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
