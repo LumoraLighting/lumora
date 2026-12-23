@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lumora_engine::client::Client;
-use lumora_engine::wire::{Answer, Ask, Do, Edit, Plugins, Request};
+use lumora_engine::wire::{Answer, Ask, Do, Edit, Follow, News, Plugins, Request, Topic};
 
 mod common;
 use common::{Desk, Stage, DIMMER};
@@ -240,4 +240,104 @@ fn the_example_works() {
     plugin.kill().unwrap();
     plugin.wait().unwrap();
     stage.wait_for(DIMMER, 255);
+}
+
+#[test]
+fn plugins_can_follow_what_goes_on() {
+    let stage = Stage::new("following");
+    let mut desk = Desk::open(stage.send("a.json"));
+    desk.say(SHOW);
+    stage.wait_for(DIMMER, 255);
+    let one = join(&stage, &mut desk, "one", "play");
+    let two = join(&stage, &mut desk, "two", "");
+    let follow = |client: &Client, topics: &[Topic]| {
+        let topics = topics.to_vec();
+        let what = Follow {
+            topics,
+            every_ms: 0,
+        };
+        let answer = client.request(&Request::Follow(what));
+        assert_eq!(answer, Ok(Answer::Done));
+    };
+    let wait = Duration::from_secs(3);
+    let next = |client: &Client| client.news(wait).unwrap().expect("no news");
+    use Topic::{Lists, Look, Rig, Values};
+    follow(&one, &[Look, Values, Rig, Lists]);
+    let News::Look(look) = next(&one) else {
+        panic!()
+    };
+    assert_eq!(look.current.as_deref(), Some("cue-1"));
+    let News::Values { whole, set, .. } = next(&one) else {
+        panic!()
+    };
+    assert!(whole);
+    assert_eq!(set["iforte-ltx-24"]["dimmer"], 65535);
+    assert!(matches!(next(&one), News::Rig(units) if units.len() == 24));
+    assert!(matches!(next(&one), News::Lists(lists) if lists[0].cues.len() == 2));
+    // Nothing happens, and the beat is no news.
+    assert_eq!(one.news(Duration::from_millis(700)), Ok(None));
+
+    // Answers and news do not get mixed up.
+    follow(&two, &[Values]);
+    assert!(matches!(next(&two), News::Values { whole: true, .. }));
+    for _ in 0..50 {
+        assert!(matches!(
+            one.request(&Request::Ask(Ask::Look)),
+            Ok(Answer::Look(_))
+        ));
+    }
+    one.request(&Request::Do(Do::Goto("cue-2".into()))).unwrap();
+    for client in [&one, &two] {
+        loop {
+            match next(client) {
+                News::Look(look) => assert_eq!(look.current.as_deref(), Some("cue-2")),
+                News::Values { whole, set, .. } => {
+                    assert!(!whole);
+                    assert_eq!(set["iforte-ltx-01"]["dimmer"], 0);
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    // Only the last one counts, and nothing at all ends it.
+    follow(&one, &[Lists]);
+    while !matches!(next(&one), News::Lists(_)) {}
+    desk.say("name 1 Open\n");
+    let News::Lists(lists) = next(&one) else {
+        panic!()
+    };
+    assert_eq!(lists[0].cues[0].name.as_deref(), Some("Open"));
+    follow(&one, &[]);
+    desk.say("name 1 Shut\nc 1\n");
+    stage.wait_for(DIMMER, 255);
+    assert_eq!(one.news(Duration::from_millis(300)), Ok(None));
+
+    // One that never reads does not hold up the others or the light.
+    let address = std::fs::read_to_string(file(&stage, "one")).unwrap();
+    drop(one);
+    let address: serde_json::Value = serde_json::from_str(&address).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let port = address["port"].as_u64().unwrap() as u16;
+    let mut deaf = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let hello = format!(
+        "{{\"lumora\":2,\"key\":{}}}\n{{\"Follow\":{{\"topics\":[\"Values\"]}}}}\n",
+        address["key"]
+    );
+    deaf.write_all(hello.as_bytes()).unwrap();
+    desk.say("f all\nwave cyan 100\nspeed 120\n");
+    let start = Instant::now();
+    let mut news = 0;
+    while start.elapsed() < Duration::from_secs(2) {
+        next(&two);
+        news += 1;
+    }
+    assert!((60..=85).contains(&news), "{news}");
+    // The engine is gone at once, and its followers know.
+    desk.say("q!\n");
+    let start = Instant::now();
+    while two.news(wait).is_ok() {}
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(two.is_lost());
 }

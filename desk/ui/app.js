@@ -69,12 +69,19 @@ function say(text, error) {
 const run = (...lines) => send(lines);
 const newGesture = () => Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);
 
+let known = 0; // number of the state that is shown
 async function poll() {
   try {
-    const response = await fetch("state", { signal: AbortSignal.timeout(3000) });
-    const next = await response.json();
-    if (next.error) throw new Error(next.error);
-    state = next;
+    // Only what has changed comes, unless Lumora does not know what is here.
+    const response = await fetch(`state?since=${known}`, { signal: AbortSignal.timeout(3000) });
+    const news = await response.json();
+    if (news.error) throw new Error(news.error);
+    if (news.whole) state = news.whole;
+    else {
+      state = { ...state, ...news.set };
+      if (Object.keys(news.units).length) state.units = Object.assign([...state.units], news.units);
+    }
+    known = news.count;
     heard = performance.now();
     draw();
     alertText(state.problem ? `Output problem: ${state.problem}` : "");

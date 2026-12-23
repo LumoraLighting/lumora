@@ -4,13 +4,14 @@
 //! control the lights either: `Host` must be this server, which stops DNS
 //! rebinding, and a command must come from its own page (`Origin`).
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 const PAGE: &str = include_str!("../ui/index.html");
 const SCRIPT: &str = include_str!("../ui/app.js");
@@ -40,6 +41,84 @@ pub enum Call {
     },
 }
 
+/// Pages that ask at about the same time get the same state.
+const FRESH: Duration = Duration::from_millis(40);
+/// A page that has not asked for longer than so many states gets all of it.
+const STATES: usize = 50;
+
+/// The states that pages may have, so that each gets only what has changed.
+/// However many pages there are, the show is looked at once.
+struct States {
+    /// Unlike those of an earlier start.
+    count: u64,
+    latest: VecDeque<(u64, Value)>,
+    /// When the last one was made, until a command changes something.
+    at: Option<Instant>,
+}
+
+impl States {
+    fn new() -> States {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        States {
+            count: since.map_or(1, |t| t.as_millis() as u64),
+            latest: VecDeque::new(),
+            at: None,
+        }
+    }
+
+    fn since(
+        &mut self,
+        known: u64,
+        state: impl Fn() -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        if self.at.is_none_or(|at| at.elapsed() >= FRESH) {
+            let new = state()?;
+            self.at = Some(Instant::now());
+            if self.latest.back().is_none_or(|(_, last)| *last != new) {
+                self.count += 1;
+                self.latest.push_back((self.count, new));
+            }
+            if self.latest.len() > STATES {
+                self.latest.pop_front();
+            }
+        }
+        let (count, now) = self.latest.back().ok_or("nothing to show")?;
+        let old = self.latest.iter().find(|(n, _)| *n == known);
+        let new = old.and_then(|(_, old)| changes(old, now));
+        let mut out = new.unwrap_or_else(|| json!({ "whole": now }));
+        out["count"] = json!(count);
+        Ok(out)
+    }
+}
+
+/// `set` has the parts that are different. Of `units`, which is most of it, there
+/// are only those that are, by their place. `None` if that cannot tell it all.
+fn changes(old: &Value, new: &Value) -> Option<Value> {
+    let (old, new) = (old.as_object()?, new.as_object()?);
+    if !old.keys().eq(new.keys()) {
+        return None;
+    }
+    let mut set = Map::new();
+    let mut units = Map::new();
+    for (key, new) in new {
+        let old = &old[key];
+        if old == new {
+            continue;
+        }
+        match (key.as_str(), old, new) {
+            ("units", Value::Array(old), Value::Array(new)) if old.len() == new.len() => {
+                let both = old.iter().zip(new).enumerate();
+                let changed = both.filter(|(_, (old, new))| old != new);
+                units.extend(changed.map(|(i, (_, new))| (i.to_string(), new.clone())));
+            }
+            _ => {
+                set.insert(key.clone(), new.clone());
+            }
+        }
+    }
+    Some(json!({ "set": set, "units": units }))
+}
+
 /// Serve the page from a background thread until the program ends.
 pub fn serve(
     listener: TcpListener,
@@ -49,7 +128,19 @@ pub fn serve(
     if !address.ip().is_loopback() {
         return Err(io::Error::other("the page is for this computer only"));
     }
-    let handle = Arc::new(handle);
+    let states = Mutex::new(States::new());
+    let handle = Arc::new(move |ask: Ask| {
+        let states = || states.lock().unwrap_or_else(PoisonError::into_inner);
+        match ask {
+            Ask::Since(known) => states().since(known, || handle(Call::State)),
+            Ask::Call(Call::State) => handle(Call::State),
+            Ask::Call(call) => {
+                let result = handle(call);
+                states().at = None;
+                result
+            }
+        }
+    });
     let open = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || loop {
         let Ok((stream, _)) = listener.accept() else {
@@ -68,6 +159,12 @@ pub fn serve(
         });
     });
     Ok(())
+}
+
+enum Ask {
+    Call(Call),
+    /// What has changed in the state since the one with this number.
+    Since(u64),
 }
 
 struct Response {
@@ -95,7 +192,7 @@ fn refuse(status: &'static str) -> Response {
 fn answer(
     mut stream: TcpStream,
     address: SocketAddr,
-    handle: &dyn Fn(Call) -> Result<Value, String>,
+    handle: &dyn Fn(Ask) -> Result<Value, String>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
@@ -125,7 +222,7 @@ fn answer(
 fn respond(
     stream: &mut TcpStream,
     address: SocketAddr,
-    handle: &dyn Fn(Call) -> Result<Value, String>,
+    handle: &dyn Fn(Ask) -> Result<Value, String>,
 ) -> io::Result<Response> {
     let mut data = Vec::new();
     let mut part = [0; 4096];
@@ -163,7 +260,13 @@ fn respond(
         ["GET", "/", _] => ok("text/html", PAGE),
         ["GET", "/app.js", _] => ok("text/javascript", SCRIPT),
         ["GET", "/style.css", _] => ok("text/css", STYLE),
-        ["GET", "/state", _] => result(handle(Call::State)),
+        ["GET", "/state", _] => result(handle(Ask::Call(Call::State))),
+        ["GET", path, _] if path.starts_with("/state?since=") => {
+            match path["/state?since=".len()..].parse() {
+                Ok(known) => result(handle(Ask::Since(known))),
+                Err(_) => refuse("400 Bad Request"),
+            }
+        }
         ["POST", path, _] if path == "/command" || path.split('?').next() == Some("/gdtf") => {
             if header("origin") != Some(&format!("http://{host}")) {
                 return Ok(refuse("403 Forbidden"));
@@ -190,7 +293,7 @@ fn respond(
                 parse_file(path, body)
             };
             match call {
-                Some(call) => result(handle(call)),
+                Some(call) => result(handle(Ask::Call(call))),
                 None => refuse("400 Bad Request"),
             }
         }

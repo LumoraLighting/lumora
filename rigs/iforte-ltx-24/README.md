@@ -339,7 +339,7 @@ Turn them on and off under Plugins on the control page, or with commands:
 - Lumora tells you what a plugin asks to do: run cues and tempo, set values, or use master and blackout. If that changes later, it does not start until you turn it on again.
 - The limits are for the connection to Lumora. A plugin is still a program that can do anything else on your computer, so only turn on those you trust.
 
-To use a program that you start yourself, let it in with `plugin NAME` and what it may do: `play`, `values`, `master`, or nothing to only look. `plugin NAME off` puts it out. Do that again after each `q`.
+To use a program that you start yourself, let it in with `plugin NAME` and what it may do: `play`, `values`, `master`, or nothing to only look. `plugin NAME off` puts it out. Do that again after each `q`. The messages are described in `engine/src/wire.rs`. A program need not ask all the time: with `Follow` the engine sends what changes by itself.
 
 ### Stream Deck with Bitfocus Companion
 Companion 4.0 or later, on the same computer as Lumora, can run the show from a Stream Deck or anything else that it supports.

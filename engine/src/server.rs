@@ -23,11 +23,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::guard::{Start, PARTS};
+use crate::news::{Board, Snapshot};
 use crate::output;
 use crate::stage::{Live, Loaded, Stage};
 use crate::wire::{
-    decode, encode, Address, Answer, Config, Do, Edit, Hello, Plugin, Plugins, Request, Rights,
-    Welcome, PLUGINS_FROM, VERSION,
+    decode, encode, Address, Answer, Config, Do, Edit, Follow, Hello, Line, Plugin, Plugins,
+    Request, Rights, Welcome, PLUGINS_FROM, VERSION,
 };
 
 /// Longer than any [`Hello`].
@@ -245,6 +246,7 @@ impl Engine {
         let door = Arc::new(Door {
             address: self.address.clone(),
             welcome: self.config.clone(),
+            board: Arc::default(),
             taken: AtomicBool::new(false),
             loaded: AtomicBool::new(self.loaded),
             ids: AtomicU64::new(self.plugins.iter().map(|p| p.id + 1).max().unwrap_or(0)),
@@ -296,6 +298,8 @@ impl Engine {
         };
         let mut kept = (0, 0);
         let mut kept_us = from_us;
+        // The last that was put on the board, and the count of changes then.
+        let mut shown: Option<(u64, Snapshot)> = None;
         let period = Duration::from_secs(1) / self.config.rate;
         let mut next = start;
         // One that goes on for another has no desk to wait for.
@@ -325,7 +329,7 @@ impl Engine {
                                 Request::Set { values, gone } => {
                                     self.stage.set(id, &name, values, gone)
                                 }
-                                Request::Plugins(_) => Err("only the desk may do that".into()),
+                                Request::Plugins(_) | Request::Follow(_) => Err("not here".into()),
                             };
                             let _ = reply.send(answer);
                             used += begin.elapsed();
@@ -356,7 +360,9 @@ impl Engine {
                             answer
                         }
                         // The door has taken care of these.
-                        Request::Set { .. } | Request::Plugins(_) => Err("not here".into()),
+                        Request::Set { .. } | Request::Plugins(_) | Request::Follow(_) => {
+                            Err("not here".into())
+                        }
                     };
                     if last {
                         // Before the answer, so that a new engine can start
@@ -377,6 +383,12 @@ impl Engine {
                     let _ = self.stage.tick(now);
                     guard.alive(now, self.stage.sequence());
                     let changes = self.stage.changes();
+                    if door.board.is_followed() {
+                        if let Ok(new) = self.stage.snapshot(now, shown.as_ref()) {
+                            door.board.put(new.clone());
+                            shown = Some((changes.0, new));
+                        }
+                    }
                     let since = now - kept_us;
                     if changes != kept && since >= KEEP_US
                         || since >= EFFECTS_US && self.stage.has_effects()
@@ -482,6 +494,7 @@ struct Admitted {
 struct Door {
     address: Address,
     welcome: Config,
+    board: Arc<Board>,
     taken: AtomicBool,
     loaded: AtomicBool,
     plugins: Mutex<BTreeMap<String, Admitted>>,
@@ -572,17 +585,24 @@ impl Door {
     }
 
     fn desk(&self, stream: &TcpStream, lines: BufReader<&TcpStream>, events: &Sender<Event>) {
-        if say(stream, &self.welcome(None)).is_err() {
+        let Some(voice) = Voice::greet(stream, &self.board, &self.welcome(None)) else {
             return;
-        }
+        };
         for line in lines.lines() {
             let Ok(line) = line else { return };
-            let answer = decode(&line).and_then(|request| match request {
+            let request = decode(&line);
+            if let Ok(Request::Follow(what)) = request {
+                if voice.follow(what).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let answer = request.and_then(|request| match request {
                 Request::Plugins(what) => self.manage(what),
                 Request::Set { .. } => Err("only plugins set values like that".into()),
                 request => ask(events, None, request),
             });
-            if say(stream, &answer).is_err() {
+            if voice.answer(answer).is_err() {
                 return;
             }
         }
@@ -596,9 +616,10 @@ impl Door {
         id: u64,
         plugin: &Plugin,
     ) {
-        if say(stream, &self.welcome(Some(plugin.clone()))).is_err() {
+        let welcome = self.welcome(Some(plugin.clone()));
+        let Some(voice) = Voice::greet(stream, &self.board, &welcome) else {
             return;
-        }
+        };
         loop {
             let mut line = Vec::new();
             match lines.by_ref().take(MAX_LINE).read_until(b'\n', &mut line) {
@@ -606,14 +627,23 @@ impl Door {
                 _ => return,
             }
             if line.last() != Some(&b'\n') {
-                return refuse_line(stream);
+                let why =
+                    format!("a request has at most {MAX_LINE} bytes and ends with a new line");
+                let _ = voice.answer(Err(why));
+                return;
             }
             let request = decode(&String::from_utf8_lossy(&line));
+            if let Ok(Request::Follow(what)) = request {
+                if voice.follow(what).is_err() {
+                    return;
+                }
+                continue;
+            }
             let answer = request.and_then(|request| {
                 allow(plugin.may, &request)?;
                 ask(events, Some((id, plugin.name.clone())), request)
             });
-            if say(stream, &answer).is_err() {
+            if voice.answer(answer).is_err() {
                 return;
             }
         }
@@ -673,9 +703,68 @@ impl Door {
     }
 }
 
+/// What is said to one client: answers, and news from a thread of its own.
+struct Voice {
+    /// Held for as long as it takes to write a line.
+    stream: Arc<Mutex<TcpStream>>,
+    /// Counts what was followed. A thread ends when it is no longer its turn.
+    turn: Arc<AtomicU64>,
+    board: Arc<Board>,
+}
+
+impl Voice {
+    fn greet(stream: &TcpStream, board: &Arc<Board>, welcome: &Result_<Welcome>) -> Option<Voice> {
+        say(stream, welcome).ok()?;
+        Some(Voice {
+            stream: Arc::new(Mutex::new(stream.try_clone().ok()?)),
+            turn: Arc::default(),
+            board: board.clone(),
+        })
+    }
+
+    fn answer(&self, answer: Result_<Answer>) -> io::Result<()> {
+        let answer = answer.map_or_else(Line::Err, Line::Ok);
+        say_in_turn(&self.stream, &answer, || true)
+    }
+
+    /// Answer, and then send the news.
+    fn follow(&self, what: Follow) -> io::Result<()> {
+        let mine = self.turn.fetch_add(1, Ordering::SeqCst) + 1;
+        self.answer(Ok(Answer::Done))?;
+        if what.topics.is_empty() {
+            return Ok(());
+        }
+        let (stream, turn) = (self.stream.clone(), self.turn.clone());
+        let board = self.board.clone();
+        std::thread::spawn(move || {
+            let is_on = || turn.load(Ordering::SeqCst) == mine;
+            board.follow(&what, is_on, |news| {
+                say_in_turn(&stream, &Line::News(news), is_on).is_ok()
+            });
+        });
+        Ok(())
+    }
+}
+
+impl Drop for Voice {
+    fn drop(&mut self) {
+        self.turn.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Say it if `is_on` still says yes when nobody else speaks.
+fn say_in_turn(stream: &Mutex<TcpStream>, line: &Line, is_on: impl Fn() -> bool) -> io::Result<()> {
+    let line = encode(line).map_err(io::Error::other)? + "\n";
+    let mut stream = stream.lock().unwrap_or_else(PoisonError::into_inner);
+    match is_on() {
+        true => stream.write_all(line.as_bytes()),
+        false => Ok(()),
+    }
+}
+
 fn allow(may: Rights, request: &Request) -> Result_<()> {
     let (allowed, right) = match request {
-        Request::Ask(_) => return Ok(()),
+        Request::Ask(_) | Request::Follow(_) => return Ok(()),
         Request::Set { .. } => (may.values, "values"),
         Request::Do(Do::Blackout(_) | Do::Master(_)) => (may.master, "master"),
         Request::Do(Do::Edit(_) | Do::Stop) | Request::Plugins(_) => {
@@ -698,11 +787,6 @@ fn ask(events: &Sender<Event>, from: Option<(u64, String)>, request: Request) ->
 fn say(mut stream: &TcpStream, message: &impl serde::Serialize) -> io::Result<()> {
     let line = encode(message).map_err(io::Error::other)? + "\n";
     stream.write_all(line.as_bytes())
-}
-
-fn refuse_line(stream: &TcpStream) {
-    let why = format!("a request has at most {MAX_LINE} bytes and ends with a new line");
-    let _ = say(stream, &Result_::<Answer>::Err(why));
 }
 
 fn greeting(stream: &TcpStream, lines: &mut BufReader<&TcpStream>) -> Result_<Hello> {
