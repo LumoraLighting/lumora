@@ -785,6 +785,25 @@ impl Playback {
         self.lists.get(&list).map_or(NORMAL, |l| l.priority)
     }
 
+    /// Go on without lists. What the ones so far hold stays as it is, with their
+    /// levels, under numbers that no list has. Release them first.
+    pub fn retire(&mut self) {
+        const FAR: u64 = 1 << 32;
+        let mut tracks = Tracks::clone(&self.tracks);
+        let mut used = BTreeSet::new();
+        for held in &mut tracks.0 {
+            for layer in Arc::make_mut(&mut held.layers) {
+                used.insert(layer.list);
+                layer.list += FAR;
+            }
+        }
+        let old = std::mem::take(&mut self.lists).into_iter();
+        let old = old.filter(|(n, _)| used.contains(n));
+        self.lists = old.map(|(n, playing)| (n + FAR, playing)).collect();
+        self.plans.clear();
+        self.replace(tracks);
+    }
+
     /// Change which lists go before others. What that changes on stage fades.
     pub fn set_priority(
         &mut self,

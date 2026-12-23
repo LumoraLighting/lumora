@@ -232,6 +232,9 @@ impl Engine {
         let Some(show) = show else { return };
         let done = self.stage.act(Do::Edit(Box::new(show)), 0);
         self.loaded = done.is_ok();
+        if let Some(show) = self.stage.show() {
+            self.config.show = show.to_string();
+        }
         if let Some(live) = live.filter(|_| self.loaded) {
             self.from_us = self.from_us.max(live.last_us());
             let _ = self.stage.resume(live);
@@ -251,7 +254,8 @@ impl Engine {
         let (tx, rx) = mpsc::channel();
         let door = Arc::new(Door {
             address: self.address.clone(),
-            welcome: self.config.clone(),
+            show: Mutex::new(self.config.show.clone()),
+            send: self.config.send.clone(),
             board: Arc::default(),
             taken: AtomicBool::new(false),
             loaded: AtomicBool::new(self.loaded),
@@ -361,7 +365,11 @@ impl Engine {
                         Request::Ask(ask) => self.stage.ask(&ask, now_us()),
                         Request::Do(what) => {
                             let load = matches!(&what, Do::Edit(e) if e.whole);
+                            let named = matches!(&what, Do::Edit(e) if e.show.is_some());
                             let answer = self.stage.act(what, now_us());
+                            if let Some(show) = self.stage.show().filter(|_| named) {
+                                *door.name() = show.to_string();
+                            }
                             if load && answer.is_ok() {
                                 door.loaded.store(true, Ordering::SeqCst);
                             }
@@ -502,7 +510,9 @@ struct Admitted {
 /// Lets in one desk at a time, and the plugins that it has admitted.
 struct Door {
     address: Address,
-    welcome: Config,
+    /// Which one it is now.
+    show: Mutex<String>,
+    send: Option<crate::wire::Send>,
     board: Arc<Board>,
     taken: AtomicBool,
     loaded: AtomicBool,
@@ -514,6 +524,10 @@ impl Door {
     /// No thread panics while it has them, and the light matters more anyway.
     fn plugins(&self) -> MutexGuard<'_, BTreeMap<String, Admitted>> {
         self.plugins.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn name(&self) -> MutexGuard<'_, String> {
+        self.show.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn who(&self, key: &str) -> Option<Who> {
@@ -582,12 +596,12 @@ impl Door {
 
     fn welcome(&self, plugin: Option<Plugin>) -> Result_<Welcome> {
         let show = match plugin {
-            None => self.welcome.show.clone(),
+            None => self.name().clone(),
             Some(_) => String::new(),
         };
         Ok(Welcome {
             show,
-            send: self.welcome.send.clone(),
+            send: self.send.clone(),
             loaded: self.loaded.load(Ordering::SeqCst),
             plugin,
         })

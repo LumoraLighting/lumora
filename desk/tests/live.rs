@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lumora_desk::autosave::{find, path_for, set_aside, Found, Writer};
 use lumora_desk::runner::{Reply, Runner};
+use lumora_desk::show::Show;
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -286,4 +287,69 @@ fn a_crash_loses_nothing() {
         assert!(!kept.exists());
     }
     assert!(dir.join("a.json.autosave.old2").exists());
+}
+
+#[test]
+fn another_show_is_opened_without_a_restart() {
+    let dir = folder("other shows");
+    let [a, b, c] = ["a.json", "b one.json", "c.json"].map(|n| dir.join(n));
+    let mut p = Program::open(&a);
+    p.say("f 1\ndimmer 100\nstore 1\nsave\n");
+    p.until("saved");
+    // An empty one with the same lamps, which is there at once.
+    p.say(&format!("new with lamps {}\n", b.display()));
+    p.until("with the same lamps");
+    let empty = Show::loads(&std::fs::read_to_string(&b).unwrap()).unwrap();
+    assert_eq!(empty.patch.unwrap().len(), 24);
+    assert!(empty.lists[&1].cues.order().is_empty());
+    p.say("f 2\ndimmer 50\nstore 7\n");
+    p.until("cue 7 stored");
+    wait_for(|| path_for(&b).exists());
+    // Nothing is lost, unless the user says so.
+    p.say(&format!("open {}\n", a.display()));
+    p.until("error: the show is not saved. Use save, or open!");
+    p.say(&format!("new {}\n", c.display()));
+    p.until("error: the show is not saved. Use save, or new!");
+    assert!(!c.exists());
+    p.say(&format!("open! {}\nlist\n", a.display()));
+    p.until("cue 1");
+    wait_for(|| !path_for(&b).exists());
+    // Undo stays in the show.
+    p.say("undo\n");
+    p.until("error: ");
+    // Changes to the open show can be thrown away by opening it again.
+    p.say("name 1 wrong\n");
+    wait_for(|| path_for(&a).exists());
+    p.say(&format!("open! {}\nq\n", a.display()));
+    p.until("opened");
+    assert!(p.child.wait().unwrap().success());
+    assert!(!path_for(&a).exists());
+
+    // What was not saved after a crash comes back here too.
+    let changed = std::fs::read_to_string(&a).unwrap();
+    std::fs::write(path_for(&b), &changed).unwrap();
+    let mut p = Program::open(&a);
+    p.say(&format!("open {}\n", b.display()));
+    p.until("RECOVERED");
+    p.say("save\n");
+    p.until("saved");
+    // One that cannot be opened leaves the open one alone.
+    std::fs::write(&c, "{").unwrap();
+    let none = dir.join("none.json");
+    for wrong in [
+        format!("open {}", c.display()),
+        format!("open {}", none.display()),
+        format!("open {}", dir.display()),
+        format!("new {}", c.display()),
+        "open".to_string(),
+        "new".to_string(),
+    ] {
+        p.say(&format!("{wrong}\n"));
+        p.until("error: ");
+    }
+    assert_eq!(std::fs::read_to_string(&c).unwrap(), "{");
+    assert!(!none.exists());
+    p.say("list\n");
+    p.until("cue 1");
+    assert!(!p.end().contains("not saved"));
 }

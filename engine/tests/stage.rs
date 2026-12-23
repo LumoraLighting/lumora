@@ -459,6 +459,77 @@ fn getting_ready_goes_on_after_a_crash() {
 }
 
 #[test]
+fn another_show_begins_while_the_light_fades_out() {
+    let seconds = |s: i64| FadeSettings {
+        delay_us: 0,
+        up_us: s * S,
+        down_us: s * S,
+        curve: Curve::Linear,
+    };
+    let dim = |level: u16| {
+        let mut cues = CueList::new();
+        let value = [("one", "dimmer", Some(i64::from(level)))];
+        cues.add_cue("a", "1", &value).unwrap();
+        cues
+    };
+    let show = |name: &str, level: u16, fresh: bool| Edit {
+        show: Some(name.into()),
+        fresh,
+        fade: Some(seconds(0)),
+        lists: vec![ListEdit {
+            release_us: Some(10 * S),
+            ..main(dim(level), &[]).remove(0)
+        }],
+        ..edit()
+    };
+    let open = |stage: &mut Stage, e: Edit, t| act(stage, Do::Edit(Box::new(e)), t).unwrap();
+    let mut stage = Stage::new().unwrap();
+    open(&mut stage, show("a", 65_535, false), 0);
+    act(&mut stage, Do::Go, 0).unwrap();
+    act(&mut stage, Do::List(MAIN, Play::Level(32_768)), 0).unwrap();
+    assert_eq!(dimmer(&mut stage, 0), 128);
+    // Another cue with the same id, a list with the same number, and a pause.
+    act(&mut stage, Do::Pause, S).unwrap();
+    open(&mut stage, show("b", 13_107, true), S);
+    assert_eq!(stage.show(), Some("b"));
+    let Answer::Look(look) = stage.ask(&Ask::Look, S).unwrap() else {
+        panic!()
+    };
+    assert_eq!((look.current, look.paused), (None, false));
+    assert_eq!((look.lists.len(), look.lists[0].level), (1, 65_535));
+    // The old light goes out from where it was, without a jump.
+    assert_eq!(dimmer(&mut stage, S), 128);
+    assert_eq!(dimmer(&mut stage, 6 * S), 96);
+    // Also over a crash, and the name comes along.
+    let kept = encode(&stage.loaded().edit()).unwrap();
+    let live = encode(&stage.keep()).unwrap();
+    let mut stage = Stage::new().unwrap();
+    stage.act(Do::Edit(decode(&kept).unwrap()), 0).unwrap();
+    stage.resume(decode(&live).unwrap()).unwrap();
+    assert_eq!(stage.show(), Some("b"));
+    assert_eq!(dimmer(&mut stage, 6 * S), 96);
+    assert_eq!(dimmer(&mut stage, 11 * S), 0);
+    act(&mut stage, Do::Go, 12 * S).unwrap();
+    assert_eq!(dimmer(&mut stage, 12 * S), 51);
+
+    // Go in the new show before the old one is out: it is there afterwards.
+    open(&mut stage, show("c", 26_214, true), 13 * S);
+    act(&mut stage, Do::Go, 14 * S).unwrap();
+    assert_eq!(dimmer(&mut stage, 14 * S), 102);
+    assert_eq!(dimmer(&mut stage, 30 * S), 102);
+
+    // A whole edit alone is the same show, and the light stays.
+    open(&mut stage, show("c", 26_214, false), 31 * S);
+    assert_eq!(dimmer(&mut stage, 40 * S), 102);
+    // One that cannot be used changes nothing.
+    let mut bad = show("d", 0, true);
+    bad.patch.as_mut().unwrap().types.clear();
+    assert!(act(&mut stage, Do::Edit(Box::new(bad)), 41 * S).is_err());
+    assert_eq!(stage.show(), Some("c"));
+    assert_eq!(dimmer(&mut stage, 60 * S), 102);
+}
+
+#[test]
 fn a_shift_starts_units_one_after_another() {
     let mut show = edit();
     let units = &mut show.patch.as_mut().unwrap().units;
