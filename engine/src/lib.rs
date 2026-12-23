@@ -8,6 +8,7 @@ pub mod fade;
 pub mod fixtures;
 pub mod link;
 pub mod merge;
+pub mod output;
 pub mod patch;
 pub mod profile;
 pub mod sacn;

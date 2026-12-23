@@ -1,0 +1,407 @@
+//! sACN output on an explicitly chosen network interface.
+//!
+//! Nothing is sent until [`Output::enable`] is called. There is no default
+//! interface, no broadcast fallback, and no thread or timer: the caller
+//! decides when to call [`Output::send`].
+
+use crate::sacn;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+pub const SACN_PORT: u16 = 5568;
+/// Option bit: stream terminated.
+pub const OPTION_TERMINATED: i64 = 0x40;
+/// Packets sent per universe when a stream ends.
+pub const TERMINATION_PACKETS: usize = 3;
+
+#[derive(Debug)]
+pub enum Error {
+    /// The interface address is 0.0.0.0.
+    UnspecifiedInterface,
+    /// The universe list is empty.
+    NoUniverses,
+    /// The universe is invalid or not configured for this output.
+    Universe(i64),
+    /// The interface could not be used (bind or multicast interface failed).
+    Interface(std::io::Error),
+    /// Setting a socket option failed.
+    Socket(std::io::Error),
+    /// The packet could not be encoded.
+    Encode(sacn::Error),
+    /// Sending requires `enable` first.
+    NotEnabled,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::UnspecifiedInterface => f.write_str("interface address must be specified"),
+            Error::NoUniverses => f.write_str("universe list must not be empty"),
+            Error::Universe(u) => write!(f, "universe {u} is invalid or not configured"),
+            Error::Interface(e) => write!(f, "interface cannot be used: {e}"),
+            Error::Socket(e) => write!(f, "socket error: {e}"),
+            Error::Encode(e) => write!(f, "encode error: {e}"),
+            Error::NotEnabled => f.write_str("output is not enabled"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Where packets go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    /// Standard group `239.255.<hi>.<lo>` port 5568 for each universe.
+    Multicast,
+    /// A single unicast address for every universe.
+    Unicast(SocketAddrV4),
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Local interface address. Must not be 0.0.0.0.
+    pub interface: Ipv4Addr,
+    pub universes: Vec<i64>,
+    pub destination: Destination,
+    /// Multicast TTL. Default 1.
+    pub ttl: u32,
+    pub cid: [u8; 16],
+    pub source_name: String,
+    pub priority: i64,
+}
+
+impl Config {
+    /// Interface and universes are required; there are no defaults for them.
+    pub fn new(interface: Ipv4Addr, universes: Vec<i64>, cid: [u8; 16]) -> Config {
+        Config {
+            interface,
+            universes,
+            destination: Destination::Multicast,
+            ttl: 1,
+            cid,
+            source_name: "Lumora".to_string(),
+            priority: 100,
+        }
+    }
+}
+
+struct Stream {
+    universe: i64,
+    sequence: u8,
+}
+
+pub struct Output {
+    config: Config,
+    socket: Socket,
+    streams: Vec<Stream>,
+    enabled: bool,
+    buf: [u8; sacn::PACKET_SIZE],
+}
+
+impl Output {
+    /// Validate the config and bind the socket. Sends nothing.
+    pub fn new(config: Config) -> Result<Output, Error> {
+        if config.interface.is_unspecified() {
+            return Err(Error::UnspecifiedInterface);
+        }
+        if config.universes.is_empty() {
+            return Err(Error::NoUniverses);
+        }
+        let mut streams: Vec<Stream> = Vec::new();
+        for &u in &config.universes {
+            sacn::multicast_address(u).map_err(|_| Error::Universe(u))?;
+            if !streams.iter().any(|s| s.universe == u) {
+                streams.push(Stream {
+                    universe: u,
+                    sequence: 0,
+                });
+            }
+        }
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .map_err(Error::Interface)?;
+        // Port 0: the OS picks a free source port. Binding to the interface
+        // address fails if the address does not belong to this host.
+        socket
+            .bind(&SockAddr::from(SocketAddrV4::new(config.interface, 0)))
+            .map_err(Error::Interface)?;
+        socket
+            .set_multicast_if_v4(&config.interface)
+            .map_err(Error::Interface)?;
+        socket
+            .set_multicast_ttl_v4(config.ttl)
+            .map_err(Error::Socket)?;
+        socket.set_multicast_loop_v4(false).map_err(Error::Socket)?;
+        Ok(Output {
+            config,
+            socket,
+            streams,
+            enabled: false,
+            buf: [0; sacn::PACKET_SIZE],
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Interface address the socket is bound to (for inspection).
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket
+            .local_addr()?
+            .as_socket()
+            .ok_or_else(|| std::io::Error::other("not an IP socket"))
+    }
+
+    /// Multicast interface set on the socket.
+    pub fn multicast_interface(&self) -> std::io::Result<Ipv4Addr> {
+        self.socket.multicast_if_v4()
+    }
+
+    /// Multicast TTL set on the socket.
+    pub fn multicast_ttl(&self) -> std::io::Result<u32> {
+        self.socket.multicast_ttl_v4()
+    }
+
+    /// Destination address for a universe.
+    pub fn destination_for(&self, universe: i64) -> Result<SocketAddrV4, Error> {
+        match self.config.destination {
+            Destination::Unicast(addr) => Ok(addr),
+            Destination::Multicast => {
+                let text =
+                    sacn::multicast_address(universe).map_err(|_| Error::Universe(universe))?;
+                let ip: Ipv4Addr = text.parse().map_err(|_| Error::Universe(universe))?;
+                Ok(SocketAddrV4::new(ip, SACN_PORT))
+            }
+        }
+    }
+
+    /// Allow sending. Does not send anything itself.
+    pub fn enable(&mut self) {
+        self.enabled = true;
+    }
+
+    /// Send one frame (exactly 512 slots) for a configured universe.
+    pub fn send(&mut self, universe: i64, data: &[u8]) -> Result<(), Error> {
+        if !self.enabled {
+            return Err(Error::NotEnabled);
+        }
+        self.send_packet(universe, data, 0)
+    }
+
+    /// Send frames for several universes. A failure on one universe does not
+    /// stop the others; the failed universes are returned with their errors.
+    pub fn send_all(&mut self, frames: &[(i64, &[u8])]) -> Vec<(i64, Error)> {
+        frames
+            .iter()
+            .filter_map(|(u, data)| self.send(*u, data).err().map(|e| (*u, e)))
+            .collect()
+    }
+
+    /// Terminate all streams (three packets per universe) and disable.
+    /// Returns the universes that failed. Does nothing if not enabled.
+    pub fn stop(&mut self) -> Vec<(i64, Error)> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.enabled = false;
+        let zeros = [0u8; sacn::UNIVERSE_SIZE];
+        let universes: Vec<i64> = self.streams.iter().map(|s| s.universe).collect();
+        let mut failed = Vec::new();
+        for u in universes {
+            for _ in 0..TERMINATION_PACKETS {
+                if let Err(e) = self.send_packet(u, &zeros, OPTION_TERMINATED) {
+                    failed.push((u, e));
+                    break;
+                }
+            }
+        }
+        failed
+    }
+
+    fn send_packet(&mut self, universe: i64, data: &[u8], options: i64) -> Result<(), Error> {
+        let dest = self.destination_for(universe)?;
+        let stream = self
+            .streams
+            .iter_mut()
+            .find(|s| s.universe == universe)
+            .ok_or(Error::Universe(universe))?;
+        sacn::encode_data_packet_into(
+            &mut self.buf,
+            universe,
+            data,
+            &self.config.cid,
+            &self.config.source_name,
+            self.config.priority,
+            i64::from(stream.sequence),
+            options,
+        )
+        .map_err(Error::Encode)?;
+        // The sequence advances per attempt; u8 wraps 255 -> 0.
+        stream.sequence = stream.sequence.wrapping_add(1);
+        self.socket
+            .send_to(&self.buf, &SockAddr::from(dest))
+            .map_err(Error::Socket)?;
+        Ok(())
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    const LO: Ipv4Addr = Ipv4Addr::LOCALHOST;
+    const CID: [u8; 16] = [7; 16];
+
+    fn receiver() -> (UdpSocket, SocketAddrV4) {
+        let s = UdpSocket::bind((LO, 0)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let SocketAddr::V4(addr) = s.local_addr().unwrap() else {
+            unreachable!()
+        };
+        (s, addr)
+    }
+
+    fn unicast(universes: Vec<i64>, to: SocketAddrV4) -> Output {
+        let mut c = Config::new(LO, universes, CID);
+        c.destination = Destination::Unicast(to);
+        Output::new(c).unwrap()
+    }
+
+    fn recv(s: &UdpSocket) -> Vec<u8> {
+        let mut b = [0u8; 1024];
+        let n = s.recv(&mut b).unwrap();
+        b[..n].to_vec()
+    }
+
+    fn universe_of(p: &[u8]) -> u16 {
+        u16::from_be_bytes([p[113], p[114]])
+    }
+
+    #[test]
+    fn rejects_unspecified_and_empty() {
+        let c = Config::new(Ipv4Addr::UNSPECIFIED, vec![1], CID);
+        assert!(matches!(Output::new(c), Err(Error::UnspecifiedInterface)));
+        let c = Config::new(LO, vec![], CID);
+        assert!(matches!(Output::new(c), Err(Error::NoUniverses)));
+        let c = Config::new(LO, vec![0], CID);
+        assert!(matches!(Output::new(c), Err(Error::Universe(0))));
+    }
+
+    #[test]
+    fn rejects_interface_not_on_host() {
+        // TEST-NET-1 address is never assigned to a local interface.
+        let c = Config::new(Ipv4Addr::new(192, 0, 2, 1), vec![1], CID);
+        assert!(matches!(Output::new(c), Err(Error::Interface(_))));
+    }
+
+    #[test]
+    fn multicast_options_without_sending() {
+        let out = Output::new(Config::new(LO, vec![1, 300], CID)).unwrap();
+        assert!(!out.is_enabled());
+        assert_eq!(out.multicast_interface().unwrap(), LO);
+        assert_eq!(out.multicast_ttl().unwrap(), 1);
+        assert_eq!(
+            out.destination_for(300).unwrap(),
+            SocketAddrV4::new(Ipv4Addr::new(239, 255, 1, 44), 5568)
+        );
+        let mut c = Config::new(LO, vec![1], CID);
+        c.ttl = 4;
+        assert_eq!(Output::new(c).unwrap().multicast_ttl().unwrap(), 4);
+    }
+
+    #[test]
+    fn creation_sends_nothing_and_send_needs_enable() {
+        let (rx, addr) = receiver();
+        rx.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut out = unicast(vec![1], addr);
+        assert!(matches!(out.send(1, &[0; 512]), Err(Error::NotEnabled)));
+        assert!(rx.recv(&mut [0u8; 1024]).is_err());
+        // Dropping a never-enabled output sends nothing either.
+        drop(out);
+        assert!(rx.recv(&mut [0u8; 1024]).is_err());
+    }
+
+    #[test]
+    fn sends_with_per_universe_sequence_and_wraps() {
+        let (rx, addr) = receiver();
+        let mut out = unicast(vec![1, 2], addr);
+        out.enable();
+        let mut data = [0u8; 512];
+        data[0] = 99;
+        for i in 0..257u32 {
+            out.send(1, &data).unwrap();
+            let p = recv(&rx);
+            assert_eq!(p.len(), 638);
+            assert_eq!(universe_of(&p), 1);
+            assert_eq!(p[111], (i % 256) as u8);
+            assert_eq!(p[126], 99);
+            assert_eq!(p[112], 0);
+        }
+        out.send(2, &data).unwrap();
+        let p = recv(&rx);
+        assert_eq!((universe_of(&p), p[111]), (2, 0));
+        assert!(matches!(out.send(3, &data), Err(Error::Universe(3))));
+        out.enable();
+        let _ = out.stop();
+    }
+
+    #[test]
+    fn failure_on_one_universe_does_not_stop_others() {
+        let (rx, addr) = receiver();
+        let mut out = unicast(vec![1, 2], addr);
+        out.enable();
+        let good = [1u8; 512];
+        let bad = [1u8; 10];
+        let failed = out.send_all(&[(1, &bad), (2, &good)]);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, 1);
+        assert_eq!(universe_of(&recv(&rx)), 2);
+    }
+
+    #[test]
+    fn stop_sends_three_terminations_per_universe() {
+        let (rx, addr) = receiver();
+        let mut out = unicast(vec![1, 2], addr);
+        out.enable();
+        assert!(out.stop().is_empty());
+        assert!(!out.is_enabled());
+        let mut count = [0; 2];
+        for _ in 0..6 {
+            let p = recv(&rx);
+            assert_eq!(p[112] & 0x40, 0x40);
+            count[usize::from(universe_of(&p)) - 1] += 1;
+        }
+        assert_eq!(count, [3, 3]);
+        // A second stop sends nothing.
+        rx.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        assert!(out.stop().is_empty());
+        assert!(rx.recv(&mut [0u8; 1024]).is_err());
+    }
+
+    #[test]
+    fn drop_of_enabled_output_terminates() {
+        let (rx, addr) = receiver();
+        let mut out = unicast(vec![5], addr);
+        out.enable();
+        drop(out);
+        for _ in 0..3 {
+            let p = recv(&rx);
+            assert_eq!((universe_of(&p), p[112] & 0x40), (5, 0x40));
+        }
+    }
+}
