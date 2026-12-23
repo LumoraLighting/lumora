@@ -44,6 +44,10 @@ pub struct Editor {
     state: State,
     undo: Vec<State>,
     redo: Vec<State>,
+    /// The mouse or touch movement that edits belong to now, and the one the
+    /// last undo step was made for. One movement is one undo step.
+    gesture: Option<u64>,
+    last_gesture: Option<u64>,
 }
 
 fn text(e: impl Display) -> String {
@@ -56,7 +60,7 @@ fn name(word: &str) -> Result<String, String> {
     let name = word.to_lowercase();
     let letters = name.chars().all(|c| c.is_alphanumeric() || c == '_');
     let starts = name.chars().next().is_some_and(char::is_alphabetic);
-    if !letters || !starts || name == "all" || name == "thru" {
+    if !letters || !starts || ["all", "none", "thru"].contains(&name.as_str()) {
         return Err(format!(
             "{word} cannot be a name. Use letters, digits and _, starting with a letter"
         ));
@@ -96,6 +100,8 @@ impl Editor {
             },
             undo: Vec::new(),
             redo: Vec::new(),
+            gesture: None,
+            last_gesture: None,
         }
     }
 
@@ -105,6 +111,26 @@ impl Editor {
 
     pub fn cues(&self) -> &CueList {
         &self.state.show.cues
+    }
+
+    /// Unit numbers and ids.
+    pub fn units(&self) -> &BTreeMap<u64, String> {
+        &self.units
+    }
+
+    /// Selected unit ids, in the order they were selected.
+    pub fn selection(&self) -> &[String] {
+        &self.selection
+    }
+
+    /// Names that can be set.
+    pub fn attributes(&self) -> &[String] {
+        &self.attributes
+    }
+
+    /// Edits from now on belong to this movement, or are steps of their own.
+    pub fn set_gesture(&mut self, gesture: Option<u64>) {
+        self.gesture = gesture;
     }
 
     /// Values set but not cleared. They override the cues.
@@ -127,12 +153,18 @@ impl Editor {
             ("use", [name]) => self.edit(|s, selection, _| s.recall(name, selection)),
             ("delete", [what, name]) => self.edit(|s, _, _| s.delete(what, name)),
             ("renumber", [old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
-            ("undo", []) => Self::swap(&mut self.state, &mut self.undo, &mut self.redo)
-                .map(|_| "undone".into())
-                .ok_or("nothing to undo".into()),
-            ("redo", []) => Self::swap(&mut self.state, &mut self.redo, &mut self.undo)
-                .map(|_| "done again".into())
-                .ok_or("nothing to redo".into()),
+            ("undo", []) => {
+                self.last_gesture = None;
+                Self::swap(&mut self.state, &mut self.undo, &mut self.redo)
+                    .map(|_| "undone".into())
+                    .ok_or("nothing to undo".into())
+            }
+            ("redo", []) => {
+                self.last_gesture = None;
+                Self::swap(&mut self.state, &mut self.redo, &mut self.undo)
+                    .map(|_| "done again".into())
+                    .ok_or("nothing to redo".into())
+            }
             ("clear", []) => self.edit(|s, _, _| {
                 s.programmer.clear();
                 Ok("programmer is empty".into())
@@ -163,7 +195,11 @@ impl Editor {
         let units: Vec<String> = self.units.values().cloned().collect();
         let reply = change(&mut new, &self.selection, &units)?;
         if new != self.state {
-            self.undo.push(std::mem::replace(&mut self.state, new));
+            let old = std::mem::replace(&mut self.state, new);
+            if self.gesture.is_none() || self.gesture != self.last_gesture {
+                self.undo.push(old);
+            }
+            self.last_gesture = self.gesture;
             if self.undo.len() > MAX_UNDO {
                 self.undo.remove(0);
             }
@@ -180,6 +216,10 @@ impl Editor {
     fn select(&mut self, rest: &str) -> Result<String, String> {
         let spaced = rest.replace([',', '+'], " ").replace('-', " thru ");
         let words: Vec<&str> = spaced.split_whitespace().collect();
+        if words == ["none"] {
+            self.selection.clear();
+            return Ok("no units selected".into());
+        }
         let number = |w: &str| {
             w.parse::<u64>()
                 .map_err(|_| format!("{w} is not a unit number or group"))

@@ -92,3 +92,13 @@ clear
 - Pan and tilt are kept per unit, so changing one unit moves only that one.
 - `preset` takes only values you have set yourself, not those that came from another preset.
 - Shows saved with groups and presets cannot be opened by older versions. Old shows still open.
+
+## Control page
+Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on the same computer. The terminal must stay open, and its commands still work.
+
+- Click units to select them. Shift-click selects a range. The beams show dimmer, colour, zoom and where the dot is on the pan and tilt pad. They are a drawing, not a simulation of the stage.
+- Colour wheels, gobos, shutter and other attributes are not drawn. A dashed ring on a unit means that a colour wheel is in use.
+- One drag of a fader is one step for Undo.
+- Values you set are pink until you press Clear. Then the cues show again.
+- The command line at the bottom takes the same commands as the terminal, except that an empty line does nothing and `q` works only in the terminal.
+- Only this computer can open the page. Closing the page does not stop the lights.

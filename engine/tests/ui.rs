@@ -1,0 +1,251 @@
+//! The control page: its state, undo of drags, and the server. Loopback only,
+//! and nothing is sent to lights.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+
+use lumora_engine::runner::{Reply, Runner};
+use lumora_engine::web::{serve, Call};
+use serde_json::{json, Value};
+
+const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
+const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
+const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+const S: i64 = 1_000_000;
+
+fn empty() -> Runner {
+    Runner::load(PATCH, FIXTURES, PROFILE, "[]", 2 * S).unwrap()
+}
+
+fn run(r: &mut Runner, t: i64, lines: &[&str]) {
+    for line in lines {
+        assert!(matches!(r.command(line, t), Ok(Reply::Text(_))), "{line}");
+    }
+}
+
+fn attribute(view: &Value, name: &str) -> Value {
+    let all = view["attributes"].as_array().unwrap();
+    all.iter().find(|a| a["name"] == name).unwrap().clone()
+}
+
+#[test]
+fn view_shows_what_is_sent() {
+    let mut r = empty();
+    let v = r.view(0).unwrap();
+    assert_eq!(v["units"].as_array().unwrap().len(), 24);
+    assert_eq!(v["units"][0]["levels"]["pan"], 32768);
+    assert_eq!(v["active"], false);
+    assert_eq!(v["saved"], true);
+    assert_eq!(v["sending"], false);
+
+    run(
+        &mut r,
+        0,
+        &["f 2 1", "dimmer 0 thru 100", "group pair", "store 1"],
+    );
+    run(&mut r, 0, &["time 1 2 4 0", "follow 1 9"]);
+    let v = r.view(0).unwrap();
+    assert_eq!(v["selection"], json!([2, 1]));
+    assert_eq!(v["groups"], json!([{"name": "pair", "units": [2, 1]}]));
+    let dimmer = attribute(&v, "dimmer");
+    assert_eq!(
+        (&dimmer["value"], &dimmer["mixed"]),
+        (&json!(0), &json!(true))
+    );
+    assert_eq!(dimmer["programmer"], true);
+    assert_eq!(attribute(&v, "colour_wheel_1")["snap"], true);
+    assert_eq!(attribute(&v, "cyan")["programmer"], false);
+    assert_eq!(v["units"][0]["levels"]["dimmer"], 65535);
+    assert_eq!(v["saved"], false);
+    let cue = json!({"number": "1", "current": false, "next": true,
+                     "time": [2.0, 4.0, 0.0], "follow": 9.0});
+    assert_eq!(v["cues"], json!([cue]));
+
+    // During a fade the levels match the frames.
+    run(&mut r, 0, &["clear", "g"]);
+    r.tick(S).unwrap();
+    let v = r.view(S).unwrap();
+    let level = v["units"][0]["levels"]["dimmer"].as_u64().unwrap();
+    assert_eq!(level >> 8, u64::from(r.frames()[0][52]));
+    assert_eq!(
+        (&v["fading"], &v["cues"][0]["current"]),
+        (&json!(true), &json!(true))
+    );
+}
+
+#[test]
+fn one_drag_is_one_undo_step() {
+    let mut r = empty();
+    let drag = |r: &mut Runner, gesture, line: &str| {
+        r.command_in(gesture, line, 0).unwrap();
+    };
+    let dimmer = |r: &Runner| attribute(&r.view(0).unwrap(), "dimmer")["value"].clone();
+    run(&mut r, 0, &["f 1", "dimmer 100"]);
+    for line in ["dimmer 80", "pan 10", "dimmer 60", "dimmer 40"] {
+        drag(&mut r, Some(1), line);
+    }
+    drag(&mut r, Some(2), "dimmer 0");
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(dimmer(&r), 26214);
+    // The same drag going on after an undo is a new step.
+    drag(&mut r, Some(1), "dimmer 20");
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(dimmer(&r), 26214);
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(dimmer(&r), 65535);
+    run(&mut r, 0, &["redo"]);
+    assert_eq!(dimmer(&r), 26214);
+    // Edits outside a drag are always separate.
+    run(&mut r, 0, &["dimmer 1", "dimmer 2", "undo"]);
+    assert_eq!(dimmer(&r), 655);
+    run(&mut r, 0, &["f none"]);
+    assert!(r.command("dimmer 5", 0).is_err());
+    assert!(r.command("group none", 0).is_err());
+}
+
+fn ask(port: u16, request: &str) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(request.as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+fn get(port: u16, path: &str) -> String {
+    ask(
+        port,
+        &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    )
+}
+
+fn post(port: u16, body: &str) -> String {
+    let n = body.len();
+    let host = format!("127.0.0.1:{port}");
+    ask(
+        port,
+        &format!("POST /command HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Length: {n}\r\n\r\n{body}"),
+    )
+}
+
+#[test]
+fn server_answers_its_own_page_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    serve(listener, |call| match call {
+        Call::State => Ok(json!({"n": 1})),
+        Call::Command { lines, gesture } if lines != ["bad"] => Ok(json!([lines, gesture])),
+        _ => Err("no".into()),
+    })
+    .unwrap();
+    for (path, want) in [
+        ("/", "<title>Lumora</title>"),
+        ("/app.js", "text/javascript"),
+        ("/style.css", "text/css"),
+        ("/state", "{\"n\":1}"),
+        ("/nothing", "404"),
+        ("/../Cargo.toml", "404"),
+    ] {
+        assert!(get(port, path).contains(want), "{path}");
+    }
+    assert!(get(port, "/").contains("frame-ancestors 'none'"));
+    let reply = post(port, r#"{"lines":["f 1","é"],"gesture":7}"#);
+    assert!(reply.ends_with("\r\n\r\n[[\"f 1\",\"é\"],7]"), "{reply}");
+    assert!(post(port, r#"{"lines":["bad"]}"#).ends_with("{\"error\":\"no\"}"));
+    for bad in [
+        "",
+        "[]",
+        "{",
+        r#"{"lines":[1]}"#,
+        r#"{"lines":["a\nb"]}"#,
+        r#"{"lines":[],"gesture":-1}"#,
+    ] {
+        assert!(post(port, bad).starts_with("HTTP/1.1 400"), "{bad}");
+    }
+
+    let own = format!("127.0.0.1:{port}");
+    let command = |host: &str, more: &str| {
+        ask(
+            port,
+            &format!("POST /command HTTP/1.1\r\nHost: {host}\r\n{more}\r\n\r\n"),
+        )
+    };
+    for (host, more, want) in [
+        // Another site, a page without an origin, and a renamed host.
+        (own.as_str(), "Origin: http://example.com", "403"),
+        (&own, "Origin: null", "403"),
+        (&own, "Content-Length: 0", "403"),
+        ("example.com", "Origin: http://example.com", "403"),
+        (&own, &format!("Host: {own}\r\nOrigin: http://{own}"), "403"),
+        (&own, &format!("Origin: http://{own}"), "411"),
+        (
+            &own,
+            &format!("Origin: http://{own}\r\nContent-Length: 99999"),
+            "413",
+        ),
+        (
+            &own,
+            &format!("Origin: http://{own}\r\nContent-Length: -1"),
+            "411",
+        ),
+    ] {
+        let reply = command(host, more);
+        assert!(
+            reply.starts_with(&format!("HTTP/1.1 {want}")),
+            "{more}: {reply}"
+        );
+    }
+    assert!(ask(port, "GET /state HTTP/1.1\r\nHost: evil.test\r\n\r\n").contains(" 403 "));
+    assert!(ask(port, "rubbish\r\n\r\n").contains(" 403 "));
+
+    let public = TcpListener::bind("0.0.0.0:0").unwrap();
+    assert!(serve(public, |_| Ok(Value::Null)).is_err());
+}
+
+struct Program(Child);
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn program_with_page_plays_while_it_is_asked() {
+    let mut program = Program(
+        Command::new(env!("CARGO_BIN_EXE_lumora-play"))
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+            .args(["--rig", "rigs/iforte-ltx-24", "--ui", "0"])
+            .args(["--profile", "profiles/robe-iforte-ltx-mode-1.json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(program.0.stdout.take().unwrap()).lines();
+    let port = loop {
+        let line = lines.next().unwrap().unwrap();
+        if let Some(rest) = line.strip_prefix("Control page: http://127.0.0.1:") {
+            break rest.trim_end_matches('/').parse().unwrap();
+        }
+    };
+    let state = || -> Value {
+        let reply = get(port, "/state");
+        serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    assert_eq!(state()["file"], Value::Null);
+    let reply = post(port, r#"{"lines":["f 1","dimmer 100","nope","dimmer 0"]}"#);
+    assert!(reply.contains("unknown command"), "{reply}");
+    // Lines before the failed one were run, those after it were not.
+    assert_eq!(state()["units"][0]["levels"]["dimmer"], 65535);
+    assert!(post(port, r#"{"lines":["q!"]}"#).contains("quit in the terminal"));
+    assert!(post(port, r#"{"lines":["save"]}"#).contains("give a file name"));
+    // Commands typed in the terminal show on the page.
+    let mut stdin = program.0.stdin.take().unwrap();
+    stdin.write_all(b"f 3\nclear\n").unwrap();
+    while state()["selection"] != json!([3]) {}
+    // The end of input still ends the program, though the page is open.
+    drop(stdin);
+    assert!(program.0.wait().unwrap().success());
+}

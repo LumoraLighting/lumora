@@ -5,7 +5,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::BufRead;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -13,15 +13,18 @@ use std::time::{Duration, Instant};
 
 use lumora_engine::output::{Config, Destination, Output, SACN_PORT};
 use lumora_engine::runner::{Reply, Runner, HELP};
+use lumora_engine::web::{self, Call};
+use serde_json::{json, Value};
 
-const USAGE: &str = "usage: lumora-play --rig DIR --profile FILE [--cues FILE] [--fade SECONDS] [--rate HZ]
+const USAGE: &str = "usage: lumora-play --rig DIR --profile FILE [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT]
                    [--send --interface ADDRESS [--unicast ADDRESS[:PORT]]]
 
 DIR holds patch.json, fixtures.json and cues.json. Nothing is sent without --send.
 --cues is your own show, used instead of cues.json. A new file starts empty.
 --interface is the IPv4 address of the network card to send from.
 --unicast sends to one receiver instead of sACN multicast.
---fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.";
+--fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
+--ui serves a control page to browsers on this computer only, for example --ui 7070.";
 
 struct Args {
     rig: PathBuf,
@@ -32,11 +35,19 @@ struct Args {
     send: bool,
     interface: Option<Ipv4Addr>,
     unicast: Option<SocketAddrV4>,
+    ui: Option<u16>,
+}
+
+/// Something for the main loop to do between frames.
+enum Event {
+    Line(String),
+    EndOfInput,
+    Web(Call, mpsc::Sender<Result<Value, String>>),
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut rig, mut profile, mut cues) = (None, None, None);
-    let (mut interface, mut unicast) = (None, None);
+    let (mut interface, mut unicast, mut ui) = (None, None, None);
     let (mut fade_us, mut rate, mut send) = (3_000_000, 40, false);
     while let Some(name) = args.next() {
         if name == "--send" {
@@ -51,6 +62,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--rate",
             "--interface",
             "--unicast",
+            "--ui",
         ]
         .contains(&name.as_str())
         {
@@ -75,6 +87,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     return Err(bad());
                 }
             }
+            "--ui" => ui = Some(value.parse().map_err(|_| bad())?),
             "--interface" => interface = Some(value.parse().map_err(|_| bad())?),
             _ => {
                 let with_port = value.parse::<SocketAddrV4>();
@@ -95,6 +108,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         send,
         interface,
         unicast,
+        ui,
     })
 }
 
@@ -131,6 +145,37 @@ fn save_path(current: Option<&PathBuf>, file: Option<String>) -> Result<PathBuf,
         }
         (Some(new), _) => Ok(new),
     }
+}
+
+/// Save the show and return the reply. `current` is the file it belongs to.
+fn save_show(
+    runner: &mut Runner,
+    current: &mut Option<PathBuf>,
+    file: Option<String>,
+) -> Result<String, String> {
+    let path = save_path(current.as_ref(), file)?;
+    save(&path, &runner.show())?;
+    runner.saved();
+    let reply = format!("saved {}", path.display());
+    *current = Some(path);
+    Ok(reply)
+}
+
+/// Serve the control page. Its calls are answered by the main loop.
+fn serve(port: u16, events: mpsc::Sender<Event>) -> Result<(), String> {
+    let failed = |e| format!("--ui {port}: {e}");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(failed)?;
+    let address = listener.local_addr().map_err(failed)?;
+    web::serve(listener, move |call| {
+        let gone = "Lumora is not answering";
+        let (reply, answer) = mpsc::channel();
+        events.send(Event::Web(call, reply)).map_err(|_| gone)?;
+        let wait = Duration::from_secs(5);
+        answer.recv_timeout(wait).map_err(|_| gone)?
+    })
+    .map_err(failed)?;
+    println!("Control page: http://{address}/");
+    Ok(())
 }
 
 fn run(args: Args) -> Result<(), String> {
@@ -174,13 +219,17 @@ fn run(args: Args) -> Result<(), String> {
     println!("{HELP}");
 
     let (tx, rx) = mpsc::channel();
+    if let Some(port) = args.ui {
+        serve(port, tx.clone())?;
+    }
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
+            if tx.send(Event::Line(line)).is_err() {
                 break;
             }
         }
+        let _ = tx.send(Event::EndOfInput);
     });
 
     let start = Instant::now();
@@ -190,23 +239,44 @@ fn run(args: Args) -> Result<(), String> {
     let mut problem: Option<String> = None;
     let mut shown: Option<String> = None;
     loop {
-        match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok(line) => {
+        // A frame that is due goes first, however many events are waiting.
+        let left = next.saturating_duration_since(Instant::now());
+        let event = if left.is_zero() {
+            Err(RecvTimeoutError::Timeout)
+        } else {
+            rx.recv_timeout(left)
+        };
+        match event {
+            Ok(Event::Web(call, reply)) => {
+                let result = match call {
+                    Call::State => runner.view(now_us()).map(|mut view| {
+                        view["file"] = json!(show.as_ref().map(|p| p.display().to_string()));
+                        view["problem"] = json!(problem);
+                        view
+                    }),
+                    Call::Command { lines, gesture } => {
+                        let mut run =
+                            |line: &String| match runner.command_in(gesture, line, now_us())? {
+                                Reply::Quit => Err("quit in the terminal".to_string()),
+                                Reply::Text(t) => Ok(t),
+                                Reply::Save(file) => save_show(&mut runner, &mut show, file),
+                            };
+                        let replies: Result<Vec<String>, String> =
+                            lines.iter().map(&mut run).collect();
+                        replies.map(|r| json!({ "reply": r.last() }))
+                    }
+                };
+                // The browser may have given up.
+                let _ = reply.send(result);
+            }
+            Ok(Event::Line(line)) => {
                 match runner.command(&line, now_us()) {
                     Ok(Reply::Quit) => break,
                     Ok(Reply::Text(t)) => println!("{t}"),
-                    Ok(Reply::Save(file)) => {
-                        let result = save_path(show.as_ref(), file)
-                            .and_then(|path| save(&path, &runner.show()).map(|_| path));
-                        match result {
-                            Ok(path) => {
-                                println!("saved {}", path.display());
-                                runner.saved();
-                                show = Some(path);
-                            }
-                            Err(e) => println!("error: {e}"),
-                        }
-                    }
+                    Ok(Reply::Save(file)) => match save_show(&mut runner, &mut show, file) {
+                        Ok(reply) => println!("{reply}"),
+                        Err(e) => println!("error: {e}"),
+                    },
                     Err(e) => println!("error: {e}"),
                 }
                 shown = runner.cue().map(str::to_string);
@@ -235,8 +305,7 @@ fn run(args: Args) -> Result<(), String> {
                     next = now + period;
                 }
             }
-            // End of input.
-            Err(RecvTimeoutError::Disconnected) => {
+            Ok(Event::EndOfInput) | Err(RecvTimeoutError::Disconnected) => {
                 if !runner.is_saved() {
                     println!("warning: the show was not saved");
                 }

@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lumora</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Lumora</h1>
+  <p id="file"></p>
+  <p id="output"></p>
+  <div class="row">
+    <button id="undo">Undo</button>
+    <button id="redo">Redo</button>
+    <button id="save">Save</button>
+  </div>
+</header>
+<p id="alert" role="alert" hidden></p>
+
+<section id="rig" aria-label="Units">
+  <div id="units"></div>
+  <div class="row">
+    <button id="all">Select all</button>
+    <button id="none">Select none</button>
+    <div id="groups" class="row"></div>
+    <form id="new-group" class="row">
+      <input id="group-name" aria-label="Group name" placeholder="Group name" autocomplete="off" size="12">
+      <button>Save group</button>
+    </form>
+  </div>
+</section>
+
+<main>
+  <section id="playback" aria-labelledby="cues-title">
+    <h2 id="cues-title">Cues</h2>
+    <p id="status"></p>
+    <ol id="cues"></ol>
+    <p id="no-cues">No cues yet. Select units, set their values and store cue 1.</p>
+    <div id="transport">
+      <button id="go">Go</button>
+      <button id="back">Back</button>
+      <button id="pause">Pause</button>
+      <button id="release">Release</button>
+    </div>
+    <form id="edit-cue">
+      <div class="row">
+        <label>Cue <input id="cue-number" value="1" inputmode="decimal" autocomplete="off" size="5"></label>
+        <button id="store">Store</button>
+        <button id="goto" type="button">Go to</button>
+        <button id="delete" type="button">Delete</button>
+      </div>
+      <fieldset id="times">
+        <legend>Times in seconds</legend>
+        <label>Up <input id="up" inputmode="decimal" autocomplete="off" size="4"></label>
+        <label>Down <input id="down" inputmode="decimal" autocomplete="off" size="4"></label>
+        <label>Delay <input id="delay" inputmode="decimal" autocomplete="off" size="4"></label>
+        <label>Next cue after <input id="follow" inputmode="decimal" autocomplete="off" size="4" placeholder="off"></label>
+        <button id="set-times" type="button">Set times</button>
+      </fieldset>
+    </form>
+  </section>
+
+  <section id="values" aria-labelledby="values-title">
+    <div class="row">
+      <h2 id="values-title">Values</h2>
+      <p id="programmer"></p>
+      <button id="clear">Clear</button>
+    </div>
+    <div class="row">
+      <div id="presets" class="row"></div>
+      <form id="new-preset" class="row">
+        <input id="preset-name" aria-label="Preset name" placeholder="Preset name" autocomplete="off" size="12">
+        <button>Save preset</button>
+      </form>
+    </div>
+    <div id="main-values">
+      <div id="position">
+        <div id="pad" aria-hidden="true"><i id="dot"></i></div>
+        <div id="position-faders"></div>
+      </div>
+      <div>
+        <label id="colour-row">Colour <input id="colour" type="color"></label>
+        <div id="main-faders"></div>
+      </div>
+    </div>
+    <details>
+      <summary>More attributes</summary>
+      <div id="more-faders"></div>
+    </details>
+  </section>
+</main>
+
+<form id="command">
+  <label for="line">Command</label>
+  <input id="line" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="f 1 thru 12">
+  <output id="reply" for="line"></output>
+</form>
+</body>
+</html>
