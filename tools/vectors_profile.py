@@ -1,0 +1,155 @@
+"""Shared vectors for lumora/profile.py (discovered by gen_vectors.py)."""
+from lumora.patch import Patch
+from lumora.profile import Profile, render_frames
+
+ERRORS = (ValueError, KeyError, TypeError, AttributeError)
+
+
+def attempt(fn):
+    try:
+        return {"ok": fn()}
+    except ERRORS:
+        return {"error": True}
+
+
+ROWS = [("dim", 1, 5, 0), ("pan", 2, 4, 0x8000), ("shutter", 3, None, 0x1200)]
+
+
+def prof(channels=6, rows=ROWS):
+    return Profile("Acme", "Synth", "Mode A", channels, rows)
+
+
+def good():
+    return prof().dumps()
+
+
+def loads_inputs():
+    g = good()
+    return [
+        g,
+        '{"manufacturer":"a","model":"b","mode":"c","channels":1,"attributes":[]}',
+        ' {"mode":"c","model":"b","manufacturer":"a","channels":2,'
+        '"attributes":[{"name":"z","coarse":2,"default":65535},'
+        '{"default":1,"coarse":1,"name":"caf\\u00e9\\ud83d\\ude00","fine":null}]} ',
+        '{"manufacturer":"é😀","model":"\\n\\"","mode":"m","channels":1,"extra":1,'
+        '"attributes":[{"name":"a","coarse":1,"fine":null,"default":0,"x":0}]}',
+        g.replace('"name":"pan"', '"name":"dim"'),
+        g.replace('"coarse":3', '"coarse":1'),
+        g.replace('"coarse":3', '"coarse":7'),
+        g.replace('"coarse":3', '"coarse":0'),
+        g.replace('"fine":5', '"fine":7'),
+        g.replace('"fine":5', '"fine":1'),
+        g.replace('"fine":5', '"fine":"5"'),
+        g.replace('"default":4608', '"default":65536'),
+        g.replace('"default":4608', '"default":-1'),
+        g.replace('"default":4608', '"default":1.0'),
+        g.replace('"default":4608', '"default":true'),
+        g.replace('"default":4608', '"default":null'),
+        g.replace('"channels":6', '"channels":0'),
+        g.replace('"channels":6', '"channels":513'),
+        g.replace('"channels":6', '"channels":6.0'),
+        g.replace('"channels":6', '"channels":"6"'),
+        g.replace('"manufacturer":"Acme"', '"manufacturer":""'),
+        g.replace('"manufacturer":"Acme"', '"manufacturer":1'),
+        g.replace('"model":"Synth"', '"model":null'),
+        g.replace('"mode":"Mode A"', '"mode":""'),
+        g.replace('"name":"dim"', '"name":""'),
+        g.replace('"name":"dim"', '"name":5'),
+        g.replace('"coarse":3,', ""),
+        g.replace('"default":4608,', ""),
+        g.replace('"manufacturer":"Acme",', ""),
+        g.replace('"channels":6,', ""),
+        '{"manufacturer":"a","model":"b","mode":"c","channels":1}',
+        '{"manufacturer":"a","model":"b","mode":"c","channels":1,"attributes":[1]}',
+        "[]",
+        "null",
+        "",
+        "{",
+    ]
+
+
+def new_cases():
+    rows = [
+        [("a", 1, None, 0)],
+        [("a", 1, 2, 65535), ("b", 6, None, 1)],
+        [("a", 1, None, 0), ("a", 2, None, 0)],
+        [("a", 1, None, 0), ("b", 1, None, 0)],
+        [("a", 1, 2, 0), ("b", 2, None, 0)],
+        [("a", 1, 1, 0)],
+        [("a", 7, None, 0)],
+        [("a", 0, None, 0)],
+        [("a", -1, None, 0)],
+        [("a", 1, 7, 0)],
+        [("a", 1, None, 65536)],
+        [("a", 1, None, -1)],
+        [("a", True, None, 0)],
+        [("a", 1, 2.0, 0)],
+        [("a", 1, None, 1.5)],
+        [("", 1, None, 0)],
+    ]
+    return [{"channels": 6, "rows": r,
+             **attempt(lambda r=r: prof(rows=r).dumps())} for r in rows] + [
+        {"channels": c, "rows": [["a", 1, None, 0]],
+         **attempt(lambda c=c: prof(channels=c, rows=[("a", 1, None, 0)]).dumps())}
+        for c in (0, 1, 512, 513, -1, True, 2.5)]
+
+
+def render_cases():
+    def patch(*adds):
+        p = Patch()
+        for a in adds:
+            p.add(*a)
+        return p
+
+    two = [("f1", 1, 10, 6), ("f2", 2, 1, 6)]
+    mini = Profile("A", "B", "C", 2, [("v", 1, 2, 0x0102)]).dumps()
+    wide = Profile("A", "B", "C", 512, [("v", 1, 512, 0xABCD)]).dumps()
+    five = Profile("A", "B", "C", 5, [("x", 1, None, 0)]).dumps()
+    cases = [
+        # (patch adds, {fixture: profile text}, [[fixture, attr, value]])
+        ([], {}, []),
+        (two, {"f1": good(), "f2": good()}, []),
+        (two, {"f1": good(), "f2": good()},
+         [["f1", "dim", 0x1234], ["f1", "pan", 65535], ["f2", "shutter", 0xFFFF],
+          ["f2", "dim", 0]]),
+        (two, {"f1": good(), "f2": good()},
+         [["f1", "dim", 65535], ["f1", "pan", 0], ["f1", "shutter", 255]]),
+        ([("f1", 1, 1, 2), ("f2", 1, 511, 2), ("a", 3, 3, 2)],
+         {"f1": mini, "f2": mini, "a": mini}, [["a", "v", 0xFFFF]]),
+        ([("w", 7, 1, 512)], {"w": wide}, [["w", "v", 0x0102]]),
+        ([("w", 7, 1, 512)], {"w": wide}, []),
+        # first universe in patch is not the lowest
+        ([("z", 9, 1, 2), ("y", 2, 5, 2)], {"z": mini, "y": mini},
+         [["z", "v", 0x7F80]]),
+        # errors
+        (two, {"f1": good()}, []),
+        (two, {"f1": good(), "f2": good(), "f3": good()}, []),
+        (two, {"f1": good(), "f2": good()}, [["zz", "dim", 1]]),
+        (two, {"f1": good(), "f2": good()}, [["f1", "nope", 1]]),
+        (two, {"f1": good(), "f2": good()}, [["f1", "dim", 65536]]),
+        (two, {"f1": good(), "f2": good()}, [["f1", "dim", -1]]),
+        (two, {"f1": good(), "f2": good()}, [["f1", "dim", True]]),
+        (two, {"f1": good(), "f2": good()}, [["f1", "dim", 1.0]]),
+        (two, {"f1": good(), "f2": good()}, [["f1", "dim", "1"]]),
+        (two, {"f1": good(), "f2": good()}, [["f1", "dim", 1], ["f1", "bad", 1]]),
+        ([("f1", 1, 1, 6), ("f2", 1, 7, 5)], {"f1": good(), "f2": five},
+         [["f2", "x", 1]]),
+        ([("f1", 1, 1, 5)], {"f1": good()}, []),
+    ]
+    out = []
+    for adds, profiles, values in cases:
+        def run(adds=adds, profiles=profiles, values=values):
+            frames = render_frames(
+                patch(*adds),
+                {f: Profile.loads(t) for f, t in profiles.items()},
+                {(f, a): v for f, a, v in values})
+            return {str(u): b.hex() for u, b in sorted(frames.items())}
+        out.append({"patch": [list(a) for a in adds], "profiles": profiles,
+                    "values": values, **attempt(run)})
+    return out
+
+
+def vectors():
+    loads = [{"input": t, **attempt(lambda t=t: Profile.loads(t).dumps())}
+             for t in loads_inputs()]
+    return {"loads": loads, "new": new_cases(), "render": render_cases()}
