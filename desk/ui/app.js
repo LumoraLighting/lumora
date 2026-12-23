@@ -582,6 +582,34 @@ const cueCalled = (number) =>
 const typed = { "patch-unit": false, "patch-at": false };
 for (const id of Object.keys(typed)) $(id).addEventListener("input", () => { typed[id] = $(id).value.trim() !== ""; });
 
+const RIGHTS = { play: "run cues and tempo", values: "set values", master: "use master and blackout" };
+const STATES = { off: "Off", starting: "Starting", running: "Running", stopped: "Stopped" };
+
+function drawInstalled(plugins) {
+  $("installed-plugins").hidden = !plugins.length;
+  list("installed", plugins, (p) => {
+    const row = make("li");
+    // One that has stopped can be tried again, or turned off.
+    const button = (text, word) => {
+      const b = make("button", "", text);
+      b.type = "button";
+      b.setAttribute("aria-label", `${text} ${p.name}`);
+      b.addEventListener("click", () => run(`plugin ${p.name} ${word}`));
+      return b;
+    };
+    const buttons = make("div", "row");
+    if (p.may && (!p.on || p.state === "stopped")) buttons.append(button(p.on ? "Turn on again" : "Turn on", "on"));
+    if (p.on) buttons.append(button("Turn off", "off"));
+    const may = p.may?.map((r) => RIGHTS[r]).join(", ") || "only look";
+    const about = make("div");
+    about.append(make("p", "", p.about ?? ""));
+    if (p.may) about.append(make("p", "may", `It may ${may}.`));
+    if (p.why) about.append(make("p", "why", `${p.why[0].toUpperCase()}${p.why.slice(1)}`));
+    row.append(make("b", "", p.name), make("span", p.state, STATES[p.state]), about, buttons);
+    return row;
+  });
+}
+
 function drawPatch({ types, units }) {
   const type = importedType ?? $("patch-type").value;
   list("patch-type", types, (t) => {
@@ -718,6 +746,7 @@ function draw() {
   drawUnits(s.units);
   drawBars(s.units);
   drawPatch(s);
+  drawInstalled(s.installed);
   const plugins = s.plugins.map(([name, n]) => `${name} sets ${n} value${n === 1 ? "" : "s"}`);
   $("plugins").textContent = plugins.join(", ");
   $("plugins").hidden = !plugins.length;

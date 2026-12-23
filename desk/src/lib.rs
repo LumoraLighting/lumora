@@ -5,6 +5,7 @@
 pub mod autosave;
 pub mod editor;
 pub mod gdtf;
+pub mod plugins;
 pub mod runner;
 pub mod selection;
 pub mod show;

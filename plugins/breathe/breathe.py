@@ -1,8 +1,9 @@
 """An example plugin: every dimmer slowly breathes over the cues.
 
-In Lumora:   plugin breathe values
-Then here:   python3 examples/breathe.py
-Stop with Ctrl-C, and the cues show again. See engine/src/wire.rs for all messages.
+In Lumora: plugin breathe on. See engine/src/wire.rs for all messages.
+
+To start it yourself while you work on it: plugin breathe values, and then
+python3 plugins/breathe/breathe.py in another terminal.
 """
 import json
 import math
@@ -16,7 +17,11 @@ HOME = pathlib.Path(os.environ.get("LUMORA_HOME") or pathlib.Path.home() / ".lum
 
 class Engine:
     def __init__(self, name):
-        address = json.loads((HOME / "plugins" / f"{name}.json").read_text())
+        # Lumora gives the address to plugins that it starts.
+        address = os.environ.get("LUMORA_ENGINE")
+        if not address:
+            address = (HOME / "plugins" / f"{name}.json").read_text()
+        address = json.loads(address)
         self.connection = socket.create_connection(("127.0.0.1", address["port"]), 5)
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.lines = self.connection.makefile("r", encoding="utf-8")
@@ -24,8 +29,11 @@ class Engine:
 
     def say(self, message):
         """Send one message and return the answer to it."""
-        self.connection.sendall((json.dumps(message) + "\n").encode())
-        line = self.lines.readline()
+        try:
+            self.connection.sendall((json.dumps(message) + "\n").encode())
+            line = self.lines.readline()
+        except ConnectionError:
+            line = ""
         if not line:
             raise SystemExit("The engine closed the connection")
         answer = json.loads(line)

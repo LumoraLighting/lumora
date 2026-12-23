@@ -164,6 +164,10 @@ struct Program {
 impl Program {
     fn open(show: &Path) -> Program {
         let mut child = Command::new(env!("CARGO_BIN_EXE_lumora-play"))
+            .env(
+                "LUMORA_HOME",
+                concat!(env!("CARGO_TARGET_TMPDIR"), "/no-plugins"),
+            )
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
             .args(["--rig", "rigs/iforte-ltx-24", "--fade", "0"])
             .args(["--profile", "profiles/robe-iforte-ltx-mode-1.json"])

@@ -219,26 +219,26 @@ The light comes from an engine, a program of its own that `lumora-play` starts. 
 - A dry run has an engine of its own, which ends together with it.
 
 ## Plugins
-A plugin is another program that works beside `lumora-play`. You decide what it may do:
+A plugin is another program that works beside `lumora-play`. The ones in the folder `plugins` come with Lumora. Your own go in `.lumora/plugins` in your home folder, one folder for each.
+
+Turn them on and off under Plugins on the control page, or with commands:
 
 | Command | Does |
 |---|---|
-| `plugin NAME` | Let it in. It may only look |
-| `plugin NAME play values master` | It may also run cues and tempo (`play`), set values (`values`), and use master and blackout (`master`). Give only what it needs |
-| `plugins` | Show the plugins and whether they are connected |
-| `plugin NAME off` | Put it out |
+| `plugins` | Show the plugins, what they may do and how they are |
+| `plugin breathe on` | Start it, now and every time Lumora starts |
+| `plugin breathe off` | Stop it, also the next time |
+
+`breathe` is an example that makes all dimmers breathe slowly. It needs Python 3.
 
 - What a plugin sets lies over the cues. Your own values win over it until `clear`.
-- When it stops, crashes or is put out, what it has set is gone and the cues show again.
+- When it stops, crashes or is turned off, what it has set is gone and the cues show again.
+- One that fails is started again after 2 seconds. After three times in a row it is given up, and `plugins` says why. Everything it writes is in `.lumora/plugins/NAME.log`.
 - A slow or greedy plugin cannot hold up the light. All of them share a small part of the engine's time.
-- Let the plugins in again after each `q`.
-- The limits are for the connection to Lumora. A plugin is still a program that can do anything else on your computer, so only run those you trust.
+- Lumora tells you what a plugin asks to do: run cues and tempo, set values, or use master and blackout. If that changes later, it does not start until you turn it on again.
+- The limits are for the connection to Lumora. A plugin is still a program that can do anything else on your computer, so only turn on those you trust.
 
-Try the example, which makes all dimmers breathe slowly. Type `plugin breathe values` in Lumora, and run this in another terminal in the same folder:
-
-   ```bash
-   python3 examples/breathe.py
-   ```
+To use a program that you start yourself, let it in with `plugin NAME` and what it may do: `play`, `values`, `master`, or nothing to only look. `plugin NAME off` puts it out. Do that again after each `q`.
 
 ## Control page
 Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on the same computer. The terminal must stay open, and its commands still work.

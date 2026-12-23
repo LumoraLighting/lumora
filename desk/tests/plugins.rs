@@ -203,7 +203,7 @@ fn the_example_works() {
         let mut c = Command::new("python3");
         c.arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../examples/breathe.py"
+            "/../plugins/breathe/breathe.py"
         ));
         c.env("LUMORA_HOME", &stage.home);
         c.stdout(Stdio::piped()).stderr(Stdio::piped());

@@ -313,6 +313,10 @@ fn import_patch_and_open_again() {
     std::fs::copy(root.join("profiles/robe-iforte-ltx-mode-1.json"), &ltx).unwrap();
     let start = || {
         Command::new(env!("CARGO_BIN_EXE_lumora-play"))
+            .env(
+                "LUMORA_HOME",
+                concat!(env!("CARGO_TARGET_TMPDIR"), "/no-plugins"),
+            )
             .current_dir(&root)
             .args(["--rig", "rigs/iforte-ltx-24", "--ui", "0", "--profile"])
             .arg(&ltx)

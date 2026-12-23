@@ -70,11 +70,7 @@ impl Client {
     /// Start an engine. `program` must call [`crate::server::main`].
     pub fn launch(mut program: Command, config: &Config) -> Result<Client, String> {
         let failed = |e: io::Error| format!("the engine did not start: {e}");
-        // Ctrl-C in the terminal is for the desk and not for the lights.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut program, 0);
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut program, 0x0800_0200);
+        apart(&mut program);
         let program = program.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = program.spawn().map_err(failed)?;
         if let Some(mut stdin) = child.stdin.take() {
@@ -140,6 +136,14 @@ impl Client {
             Err(LOST.into())
         })
     }
+}
+
+/// Ctrl-C in the terminal is for the desk, and not for this program.
+pub fn apart(program: &mut Command) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(program, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(program, 0x0800_0200);
 }
 
 /// Write the address for a plugin, in place of an earlier one.
