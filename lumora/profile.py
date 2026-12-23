@@ -4,6 +4,10 @@ A profile describes one mode of one fixture type. Each attribute has a coarse
 channel offset (1-based, relative to the fixture address), an optional fine
 channel offset (need not be adjacent) and a 16-bit default value.
 
+An attribute also has a transition, which says how it may change:
+"fade" (the default), "snap" (goes straight to a new value, never through the
+values between) or "locked" (always renders the default; values are rejected).
+
 `render_frames` turns a Patch, profiles and values into 512-byte frames.
 Values use the key shape {(fixture_id, attribute): value}. Results from
 other modules carry a source as well, so strip it first:
@@ -16,6 +20,7 @@ import json
 from lumora.patch import UNIVERSE_SIZE
 
 MAX_VALUE = 65535
+TRANSITIONS = ("fade", "snap", "locked")
 
 
 def _int(value, name):
@@ -38,7 +43,10 @@ def _level(value, name="value"):
 
 class Profile:
     def __init__(self, manufacturer, model, mode, channels, attributes):
-        """attributes: list of (name, coarse, fine or None, default)."""
+        """attributes: list of (name, coarse, fine or None, default).
+
+        A fifth value, the transition, is optional.
+        """
         self.manufacturer = _text(manufacturer, "manufacturer")
         self.model = _text(model, "model")
         self.mode = _text(mode, "mode")
@@ -46,9 +54,13 @@ class Profile:
         if not 1 <= channels <= UNIVERSE_SIZE:
             raise ValueError("channels must be 1..512")
         self._attrs = {}  # name -> (coarse, fine, default)
+        self._transitions = {}  # name -> one of TRANSITIONS
         used = set()
         for row in attributes:
-            name, coarse, fine, default = row
+            name, coarse, fine, default = row[:4]
+            transition, = row[4:] or ("fade",)
+            if transition not in TRANSITIONS:
+                raise ValueError("unknown transition: %r" % (transition,))
             if _text(name, "attribute name") in self._attrs:
                 raise ValueError("duplicate attribute name: " + name)
             offsets = [_int(coarse, "coarse offset")]
@@ -61,6 +73,7 @@ class Profile:
                     raise ValueError("channel %d used twice" % off)
                 used.add(off)
             self._attrs[name] = (coarse, fine, _level(default, "default"))
+            self._transitions[name] = transition
 
     def attributes(self):
         """Sorted list of (name, coarse, fine, default); a snapshot."""
@@ -72,19 +85,28 @@ class Profile:
     def default(self, attribute):
         return self._attrs[attribute][2]
 
+    def transition(self, attribute):
+        return self._transitions[attribute]
+
+    def _row(self, name, coarse, fine, default):
+        row = {"name": name, "coarse": coarse, "fine": fine, "default": default}
+        if self._transitions[name] != "fade":
+            row["transition"] = self._transitions[name]
+        return row
+
     def dumps(self):
-        """Deterministic JSON, attributes sorted by name."""
+        """Deterministic JSON, attributes sorted by name; "fade" is left out."""
         return json.dumps({
             "manufacturer": self.manufacturer, "model": self.model,
             "mode": self.mode, "channels": self.channels,
-            "attributes": [{"name": n, "coarse": c, "fine": f, "default": d}
-                           for n, c, f, d in self.attributes()]},
+            "attributes": [self._row(*a) for a in self.attributes()]},
             sort_keys=True, separators=(",", ":"))
 
     @classmethod
     def loads(cls, text):
         data = json.loads(text)
-        rows = [(r["name"], r["coarse"], r.get("fine"), r["default"])
+        rows = [(r["name"], r["coarse"], r.get("fine"), r["default"],
+                 r.get("transition", "fade"))
                 for r in data["attributes"]]
         return cls(data["manufacturer"], data["model"], data["mode"],
                    data["channels"], rows)
@@ -120,6 +142,8 @@ def render_frames(patch, profiles, values):
             raise ValueError("fixture without profile: %s" % fid)
         if not profiles[fid].has(attr):
             raise ValueError("unknown attribute: %s.%s" % (fid, attr))
+        if profiles[fid].transition(attr) == "locked":
+            raise ValueError("locked attribute: %s.%s" % (fid, attr))
         per_fixture.setdefault(fid, {})[attr] = _level(value)
     frames = {}
     for fid, universe, address, channels in entries:

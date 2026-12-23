@@ -129,6 +129,38 @@
       "input": "{\"manufacturer\":\"a\",\"model\":\"b\",\"mode\":\"c\",\"channels\":1,\"attributes\":[1]}"
     },
     {
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"transition\":\"fade\"}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}",
+      "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\"}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"transition\":\"snap\"}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}",
+      "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"transition\":\"snap\"}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"transition\":\"locked\"}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}",
+      "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"transition\":\"locked\"}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"transition\":\"Snap\"}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"transition\":\"\"}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"transition\":null}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"transition\":1}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"transition\":[]}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
       "error": true,
       "input": "[]"
     },
@@ -359,6 +391,52 @@
           1,
           null,
           0
+        ]
+      ]
+    },
+    {
+      "channels": 6,
+      "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":null,\"name\":\"a\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"b\",\"transition\":\"snap\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"c\",\"transition\":\"locked\"},{\"coarse\":4,\"default\":0,\"fine\":null,\"name\":\"d\"}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}",
+      "rows": [
+        [
+          "a",
+          1,
+          null,
+          0,
+          "fade"
+        ],
+        [
+          "b",
+          2,
+          null,
+          0,
+          "snap"
+        ],
+        [
+          "c",
+          3,
+          null,
+          0,
+          "locked"
+        ],
+        [
+          "d",
+          4,
+          null,
+          0
+        ]
+      ]
+    },
+    {
+      "channels": 6,
+      "error": true,
+      "rows": [
+        [
+          "a",
+          1,
+          null,
+          0,
+          "jump"
         ]
       ]
     },
@@ -672,6 +750,50 @@
           "z",
           "v",
           32640
+        ]
+      ]
+    },
+    {
+      "ok": {
+        "1": "ff34000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "patch": [
+        [
+          "m",
+          1,
+          1,
+          2
+        ]
+      ],
+      "profiles": {
+        "m": "{\"attributes\":[{\"coarse\":2,\"default\":13312,\"fine\":null,\"name\":\"l\",\"transition\":\"locked\"},{\"coarse\":1,\"default\":4608,\"fine\":null,\"name\":\"s\",\"transition\":\"snap\"}],\"channels\":2,\"manufacturer\":\"A\",\"mode\":\"C\",\"model\":\"B\"}"
+      },
+      "values": [
+        [
+          "m",
+          "s",
+          65280
+        ]
+      ]
+    },
+    {
+      "error": true,
+      "patch": [
+        [
+          "m",
+          1,
+          1,
+          2
+        ]
+      ],
+      "profiles": {
+        "m": "{\"attributes\":[{\"coarse\":2,\"default\":13312,\"fine\":null,\"name\":\"l\",\"transition\":\"locked\"},{\"coarse\":1,\"default\":4608,\"fine\":null,\"name\":\"s\",\"transition\":\"snap\"}],\"channels\":2,\"manufacturer\":\"A\",\"mode\":\"C\",\"model\":\"B\"}"
+      },
+      "values": [
+        [
+          "m",
+          "l",
+          13312
         ]
       ]
     },

@@ -55,6 +55,30 @@ class Validation(unittest.TestCase):
             Profile.loads(clash)
 
 
+class Transitions(unittest.TestCase):
+    ROWS = [("a", 1, None, 0), ("b", 2, None, 0, "snap"),
+            ("c", 3, None, 0x0A00, "locked")]
+
+    def test_round_trip_and_rejects(self):
+        p = prof(rows=self.ROWS)
+        again = Profile.loads(p.dumps())
+        self.assertEqual([again.transition(n) for n in "abc"],
+                         ["fade", "snap", "locked"])
+        self.assertEqual(again.dumps(), p.dumps())
+        self.assertNotIn("fade", p.dumps())
+        self.assertEqual(p.attributes()[1], ("b", 2, None, 0))
+        with self.assertRaises(ValueError):
+            prof(rows=[("a", 1, None, 0, "jump")])
+
+    def test_locked_always_renders_its_default(self):
+        patch = Patch()
+        patch.add("f1", 1, 1, 6)
+        profiles = {"f1": prof(rows=self.ROWS)}
+        self.assertEqual(render_frames(patch, profiles, {})[1][2], 0x0A)
+        with self.assertRaises(ValueError):
+            render_frames(patch, profiles, {("f1", "c"): 0x0A00})
+
+
 class Render(unittest.TestCase):
     def test_literal_bytes_two_universes(self):
         patch, profiles = setup()

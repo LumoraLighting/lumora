@@ -61,6 +61,9 @@ def loads_inputs():
         g.replace('"channels":6,', ""),
         '{"manufacturer":"a","model":"b","mode":"c","channels":1}',
         '{"manufacturer":"a","model":"b","mode":"c","channels":1,"attributes":[1]}',
+        *(g.replace('"name":"shutter"', '"name":"shutter","transition":' + t)
+          for t in ('"fade"', '"snap"', '"locked"', '"Snap"', '""', "null", "1",
+                    "[]")),
         "[]",
         "null",
         "",
@@ -86,6 +89,9 @@ def new_cases():
         [("a", 1, 2.0, 0)],
         [("a", 1, None, 1.5)],
         [("", 1, None, 0)],
+        [("a", 1, None, 0, "fade"), ("b", 2, None, 0, "snap"),
+         ("c", 3, None, 0, "locked"), ("d", 4, None, 0)],
+        [("a", 1, None, 0, "jump")],
     ]
     return [{"channels": 6, "rows": r,
              **attempt(lambda r=r: prof(rows=r).dumps())} for r in rows] + [
@@ -104,6 +110,8 @@ def render_cases():
     two = [("f1", 1, 10, 6), ("f2", 2, 1, 6)]
     mini = Profile("A", "B", "C", 2, [("v", 1, 2, 0x0102)]).dumps()
     wide = Profile("A", "B", "C", 512, [("v", 1, 512, 0xABCD)]).dumps()
+    mixed = Profile("A", "B", "C", 2, [("s", 1, None, 0x1200, "snap"),
+                                       ("l", 2, None, 0x3400, "locked")]).dumps()
     five = Profile("A", "B", "C", 5, [("x", 1, None, 0)]).dumps()
     cases = [
         # (patch adds, {fixture: profile text}, [[fixture, attr, value]])
@@ -121,7 +129,9 @@ def render_cases():
         # first universe in patch is not the lowest
         ([("z", 9, 1, 2), ("y", 2, 5, 2)], {"z": mini, "y": mini},
          [["z", "v", 0x7F80]]),
+        ([("m", 1, 1, 2)], {"m": mixed}, [["m", "s", 0xFF00]]),
         # errors
+        ([("m", 1, 1, 2)], {"m": mixed}, [["m", "l", 0x3400]]),
         (two, {"f1": good()}, []),
         (two, {"f1": good(), "f2": good(), "f3": good()}, []),
         (two, {"f1": good(), "f2": good()}, [["zz", "dim", 1]]),

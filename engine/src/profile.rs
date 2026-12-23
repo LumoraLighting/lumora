@@ -31,6 +31,8 @@ pub enum Error {
     UnknownFixture,
     MissingProfile,
     UnknownAttribute,
+    LockedAttribute,
+    UnknownTransition,
     ChannelMismatch,
     BufferSize,
     Parse(String),
@@ -48,6 +50,8 @@ impl fmt::Display for Error {
             Error::UnknownFixture => write!(f, "unknown fixture"),
             Error::MissingProfile => write!(f, "fixture without profile"),
             Error::UnknownAttribute => write!(f, "unknown attribute"),
+            Error::LockedAttribute => write!(f, "attribute is locked"),
+            Error::UnknownTransition => write!(f, "transition must be fade, snap or locked"),
             Error::ChannelMismatch => write!(f, "channel count differs from patch"),
             Error::BufferSize => write!(f, "frame buffer count differs from universe count"),
             Error::Parse(m) => write!(f, "invalid profile text: {m}"),
@@ -65,14 +69,46 @@ fn text(value: &str, name: &'static str) -> Result<(), Error> {
     }
 }
 
+/// How an attribute may change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Transition {
+    #[default]
+    Fade,
+    /// Goes straight to a new value, never through the values between.
+    Snap,
+    /// Always renders the default; values are rejected.
+    Locked,
+}
+
+impl Transition {
+    fn name(self) -> &'static str {
+        match self {
+            Transition::Fade => "fade",
+            Transition::Snap => "snap",
+            Transition::Locked => "locked",
+        }
+    }
+}
+
+impl std::str::FromStr for Transition {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        [Transition::Fade, Transition::Snap, Transition::Locked]
+            .into_iter()
+            .find(|t| t.name() == s)
+            .ok_or(Error::UnknownTransition)
+    }
+}
+
 /// An attribute row: coarse offset, optional fine offset (both 1-based) and a
-/// 16-bit default.
+/// 16-bit default, and how it may change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attribute {
     pub name: String,
     pub coarse: u64,
     pub fine: Option<u64>,
     pub default: u64,
+    pub transition: Transition,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,7 +117,8 @@ pub struct Profile {
     model: String,
     mode: String,
     channels: u64,
-    attrs: BTreeMap<String, (u64, Option<u64>, u64)>, // name -> (coarse, fine, default)
+    // name -> (coarse, fine, default, transition)
+    attrs: BTreeMap<String, (u64, Option<u64>, u64, Transition)>,
 }
 
 impl Profile {
@@ -116,7 +153,7 @@ impl Profile {
             if a.default > MAX_VALUE {
                 return Err(Error::InvalidLevel);
             }
-            attrs.insert(a.name.clone(), (a.coarse, a.fine, a.default));
+            attrs.insert(a.name.clone(), (a.coarse, a.fine, a.default, a.transition));
         }
         Ok(Self {
             manufacturer: manufacturer.to_string(),
@@ -135,11 +172,12 @@ impl Profile {
     pub fn attributes(&self) -> Vec<Attribute> {
         self.attrs
             .iter()
-            .map(|(n, &(coarse, fine, default))| Attribute {
+            .map(|(n, &(coarse, fine, default, transition))| Attribute {
                 name: n.clone(),
                 coarse,
                 fine,
                 default,
+                transition,
             })
             .collect()
     }
@@ -152,10 +190,14 @@ impl Profile {
         self.attrs.get(attribute).map(|a| a.2)
     }
 
+    pub fn transition(&self, attribute: &str) -> Option<Transition> {
+        self.attrs.get(attribute).map(|a| a.3)
+    }
+
     /// Same bytes as the Python `Profile.dumps`.
     pub fn dumps(&self) -> String {
         let mut out = String::from("{\"attributes\":[");
-        for (i, (name, &(coarse, fine, default))) in self.attrs.iter().enumerate() {
+        for (i, (name, &(coarse, fine, default, transition))) in self.attrs.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
@@ -170,6 +212,10 @@ impl Profile {
             }
             out.push_str(",\"name\":");
             write_json_string(&mut out, name);
+            if transition != Transition::Fade {
+                out.push_str(",\"transition\":");
+                write_json_string(&mut out, transition.name());
+            }
             out.push('}');
         }
         out.push_str("],\"channels\":");
@@ -217,11 +263,17 @@ impl Profile {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(int(v.clone(), "fine must be an integer")?),
             };
+            let transition = match r.get("transition") {
+                None => Transition::Fade,
+                Some(Value::String(t)) => t.parse()?,
+                Some(_) => return Err(Error::UnknownTransition),
+            };
             attributes.push(Attribute {
                 name: string(r, "name")?,
                 coarse: int(field(r, "coarse")?, "coarse must be an integer")?,
                 fine,
                 default: int(field(r, "default")?, "default must be an integer")?,
+                transition,
             });
         }
         let channels = int(field(obj, "channels")?, "channels must be an integer")?;
@@ -237,7 +289,7 @@ impl Profile {
     /// Write this fixture's channels into `frame` at 0-based index `base`.
     /// The caller has checked `base + channels <= FRAME_SIZE` and the values.
     fn write(&self, frame: &mut Frame, base: usize, values: Option<&BTreeMap<String, u64>>) {
-        for (name, &(coarse, fine, default)) in &self.attrs {
+        for (name, &(coarse, fine, default, _)) in &self.attrs {
             let v = values.and_then(|m| m.get(name)).copied().unwrap_or(default);
             // Offsets were checked against `channels` and the patch range.
             frame[base + coarse as usize - 1] = (v >> 8) as u8;
@@ -298,6 +350,12 @@ impl Renderer {
         self.slots[*slot].profile.default(attribute)
     }
 
+    /// Transition of a patched fixture's attribute, if both exist.
+    pub fn transition_of(&self, fixture: &str, attribute: &str) -> Option<Transition> {
+        let slot = self.by_fixture.get(fixture)?;
+        self.slots[*slot].profile.transition(attribute)
+    }
+
     /// Patched universes in ascending order; `render_into` buffers follow it.
     pub fn universes(&self) -> &[u64] {
         &self.universes
@@ -316,8 +374,10 @@ impl Renderer {
             let slot = self.by_fixture.get(fixture).ok_or(Error::UnknownFixture)?;
             let profile = &self.slots[*slot].profile;
             for (attr, &v) in attrs {
-                if !profile.has(attr) {
-                    return Err(Error::UnknownAttribute);
+                match profile.transition(attr) {
+                    None => return Err(Error::UnknownAttribute),
+                    Some(Transition::Locked) => return Err(Error::LockedAttribute),
+                    Some(_) => {}
                 }
                 if v > MAX_VALUE {
                     return Err(Error::InvalidLevel);

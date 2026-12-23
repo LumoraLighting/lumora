@@ -14,6 +14,9 @@
 //!   is unchanged keeps its running fade. A newly active attribute fades from
 //!   its profile default. A released one fades to its profile default and is
 //!   then removed from the values.
+//! * An attribute with [`Transition::Snap`] holds its value during the delay
+//!   and then goes straight to the target; up and down times and the curve do
+//!   not apply to it.
 //! * `pause` freezes a virtual clock, so all values are held exactly and a
 //!   resumed fade continues with its remaining time. A command while paused
 //!   first resumes, from the held values. `pause` while paused and `resume`
@@ -26,7 +29,9 @@
 //! * A cue whose attribute has no profile default (unpatched fixture or
 //!   unknown attribute) makes the command fail with
 //!   [`Error::UnknownAttribute`]. So does `set_programmer`, because one
-//!   unknown value would otherwise stop every frame from rendering.
+//!   unknown value would otherwise stop every frame from rendering. Setting a
+//!   [`Transition::Locked`] attribute fails the same way with
+//!   [`Error::LockedAttribute`]; releasing one is allowed and does nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -34,7 +39,7 @@ use std::fmt;
 use crate::cues::{self, CueList};
 use crate::fade::{self, Curve, Fade};
 use crate::merge::{self, Merger};
-use crate::profile::{self, Frame, Renderer, Values};
+use crate::profile::{self, Frame, Renderer, Transition, Values};
 
 /// Source id and priority of cue values in the internal merger.
 const SOURCE: &str = "playback";
@@ -55,6 +60,8 @@ pub enum Error {
     CurrentCueMissing,
     /// A cue or programmer value sets an attribute that has no profile default.
     UnknownAttribute,
+    /// A cue or programmer value sets an attribute that the profile locks.
+    LockedAttribute,
     TimeWentBackwards,
     TimeOverflow,
     Cues(cues::Error),
@@ -72,6 +79,7 @@ impl fmt::Display for Error {
             Error::NoCurrentCue => write!(f, "no current cue"),
             Error::CurrentCueMissing => write!(f, "current cue no longer exists"),
             Error::UnknownAttribute => write!(f, "attribute has no profile default"),
+            Error::LockedAttribute => write!(f, "attribute is locked"),
             Error::TimeWentBackwards => write!(f, "time must not go backwards"),
             Error::TimeOverflow => write!(f, "time out of range"),
             Error::Cues(e) => e.fmt(f),
@@ -133,6 +141,8 @@ struct Track {
     /// Fading to (and then removed at) the profile default.
     released: bool,
     default: u16,
+    /// Goes straight to the target after the delay.
+    snap: bool,
     /// Command sequence number when the target last changed (LTP order).
     activation: i64,
 }
@@ -144,9 +154,19 @@ impl Track {
         vt: i64,
         s: FadeSettings,
         released: bool,
-        default: u16,
+        (default, snap): (u16, bool),
         seq: i64,
     ) -> Result<Track, Error> {
+        // A fade without duration steps to its target after the delay.
+        let s = if snap {
+            FadeSettings {
+                up_us: 0,
+                down_us: 0,
+                ..s
+            }
+        } else {
+            s
+        };
         let fade = Fade::new(
             i64::from(from),
             i64::from(to),
@@ -167,6 +187,7 @@ impl Track {
             end_us: i128::from(vt) + span,
             released,
             default,
+            snap,
             activation: seq,
         })
     }
@@ -218,11 +239,17 @@ impl Playback {
         &self.renderer
     }
 
-    fn default_of(&self, fixture: &str, attribute: &str) -> Result<u16, Error> {
-        self.renderer
+    /// Default value, and whether the attribute snaps. Fails if it cannot be set.
+    fn settable(&self, fixture: &str, attribute: &str) -> Result<(u16, bool), Error> {
+        let default = self
+            .renderer
             .default_of(fixture, attribute)
             .and_then(|d| u16::try_from(d).ok())
-            .ok_or(Error::UnknownAttribute)
+            .ok_or(Error::UnknownAttribute)?;
+        match self.renderer.transition_of(fixture, attribute) {
+            Some(Transition::Locked) => Err(Error::LockedAttribute),
+            t => Ok((default, t == Some(Transition::Snap))),
+        }
     }
 
     /// Programmer values override playback until cleared.
@@ -232,7 +259,7 @@ impl Playback {
         attribute: &str,
         value: i64,
     ) -> Result<(), Error> {
-        self.default_of(fixture, attribute)?;
+        self.settable(fixture, attribute)?;
         Ok(self.merger.set_programmer(fixture, attribute, value)?)
     }
 
@@ -429,12 +456,12 @@ impl Playback {
                     released: false,
                     ..t.clone()
                 },
-                Some(&(v, _)) => Track::start(now, v, vt, s, false, t.default, seq)?,
+                Some(&(v, _)) => Track::start(now, v, vt, s, false, (t.default, t.snap), seq)?,
                 None if t.target == t.default => Track {
                     released: true,
                     ..t.clone()
                 },
-                None => Track::start(now, t.default, vt, s, true, t.default, seq)?,
+                None => Track::start(now, t.default, vt, s, true, (t.default, t.snap), seq)?,
             };
             out.insert(k.clone(), track);
         }
@@ -442,10 +469,10 @@ impl Playback {
             if out.contains_key(k) {
                 continue;
             }
-            let default = self.default_of(&k.0, &k.1)?;
+            let (default, snap) = self.settable(&k.0, &k.1)?;
             out.insert(
                 k.clone(),
-                Track::start(default, v, vt, s, false, default, seq)?,
+                Track::start(default, v, vt, s, false, (default, snap), seq)?,
             );
         }
         Ok(out)
