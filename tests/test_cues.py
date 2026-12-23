@@ -1,6 +1,6 @@
 import os, sys, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from lumora.cues import CueList, RELEASE
+from lumora.cues import CueList, RELEASE, delays
 
 A, B = ("f1", "dim"), ("f1", "pan")
 
@@ -157,6 +157,31 @@ class Cues(unittest.TestCase):
                 c.set_own_time("a", name, bad)
         self.assertEqual(CueList.loads(c.dumps()).own_times("a"), c.own_times("a"))
         c.set_own_time("a", "colour", None)
+        self.assertEqual(c.dumps(), basic().dumps())
+
+    def test_shifts(self):
+        c = basic()
+        for direction, want in (("start", [0, 33, 66, 100]), ("reverse", [100, 66, 33, 0]),
+                                ("middle", [100, 0, 0, 100]), ("ends", [0, 100, 100, 0])):
+            shift = {"from": direction, "units": ["p", "q", "r", "s"], "us": 100}
+            self.assertEqual(list(delays(shift).values()), want)
+        self.assertEqual(delays(dict(shift, units=["p"])), {"p": 0})
+        self.assertEqual(delays(dict(shift, units=["p", "q"])), {"p": 0, "q": 0})
+        c.set_shift("a", "all", shift)
+        c.shifts("a")["all"]["units"].append("x")  # a copy
+        c.set_mib("a", True)
+        self.assertEqual(c.shifts("a"), {"all": shift})
+        again = CueList.loads(c.dumps())
+        self.assertEqual((again.shifts("a"), again.mib("a"), again.mib("b")),
+                         ({"all": shift}, True, False))
+        for bad in (dict(shift, units=["p", "p"]), dict(shift, us=-1),
+                    dict(shift, units="pq"), {**shift, "from": "x"}, 5):
+            with self.assertRaises(ValueError):
+                c.set_shift("a", "all", bad)
+        with self.assertRaises(ValueError):
+            c.set_mib("a", 1)
+        c.set_shift("a", "all", None)
+        c.set_mib("a", False)
         self.assertEqual(c.dumps(), basic().dumps())
 
     def test_links_follow_a_preset(self):

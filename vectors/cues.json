@@ -744,6 +744,110 @@
       "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"times\":{\"pan\":5}}]"
     },
     {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":{\"pan\":{\"from\":\"middle\",\"units\":[\"\\u00e6\",\"q\"],\"us\":5,\"x\":1},\"all\":{\"us\":0,\"units\":[],\"from\":\"ends\"}},\"mib\":true,\"name\":\"x\"}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"id\":\"a\",\"mib\":true,\"name\":\"x\",\"number\":\"1\",\"shifts\":{\"all\":{\"from\":\"ends\",\"units\":[],\"us\":0},\"pan\":{\"from\":\"middle\",\"units\":[\"\\u00e6\",\"q\"],\"us\":5}}}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":{\"all\":{\"from\":\"start\",\"units\":[\"p\"],\"us\":86400000001}}}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":{\"all\":{\"from\":\"up\",\"units\":[\"p\"],\"us\":1}}}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":{\"all\":{\"from\":\"start\",\"units\":[\"p\",\"p\"],\"us\":1}}}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":{\"all\":{\"from\":\"start\",\"units\":[\"\"],\"us\":1}}}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":{\"all\":{\"from\":\"start\",\"units\":{},\"us\":1}}}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":{\"all\":{\"from\":\"start\",\"units\":[\"p\"]}}}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":{\"all\":{\"units\":[\"p\"],\"us\":1}}}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":{\"\":{\"from\":\"start\",\"units\":[\"p\"],\"us\":1}}}]"
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":{\"all\":null}}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":null}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":{}}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"shifts\":[]}]"
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"mib\":false}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"mib\":null}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"mib\":1}]"
+    },
+    {
       "error": true,
       "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"timing\":{}}]"
     },

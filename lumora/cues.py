@@ -12,6 +12,11 @@ cover is up to playback. This module only stores them. A cue may also have a nam
 names need not be unique. A cue may set a tempo when it starts, in hundredths of
 a beat per minute. One without a tempo leaves it as it is.
 
+A cue may shift its values from unit to unit: the last of the "units" starts
+"us" later than the first, in the order that "from" says. Shifts have names like
+own times, or "all" for the whole cue. A cue with "mib" lets units that are dark
+before it get ready for it (move in black). Both are for playback to carry out.
+
 A value may be linked to a named preset. The cue keeps the value itself, and
 `update_links` rewrites it when the preset changes. Recording another value or
 a release removes the link; copies made for cue-only and block cues keep it.
@@ -24,6 +29,8 @@ from lumora.fade import CURVES
 
 MAX_TIME_US = 86_400_000_000  # one day
 MIN_TEMPO, MAX_TEMPO = 2000, 30000  # 20 to 300 beats per minute
+ALL = "all"  # the name of a shift for the whole cue
+DIRECTIONS = ("start", "reverse", "middle", "ends")
 RELEASE = None  # stored change meaning "release this attribute"
 _NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?\Z")
 
@@ -82,6 +89,45 @@ def _own_times(value):
     return {name: timing for name, timing in times.items() if timing is not None}
 
 
+def _shift(value):
+    """A checked copy. None means no shift."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("a shift must be an object")
+    if value["from"] not in DIRECTIONS:
+        raise ValueError("unknown direction: %r" % (value["from"],))
+    if not isinstance(value["units"], list):
+        raise ValueError("units must be a list")
+    units = [_text(unit, "unit") for unit in value["units"]]
+    if len(set(units)) != len(units):
+        raise ValueError("duplicate unit in shift")
+    return {"from": value["from"], "units": units, "us": _time(value["us"], "us")}
+
+
+def _shifts(value):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("shifts must be an object")
+    shifts = {_text(name, "name"): _shift(shift) for name, shift in value.items()}
+    return {name: shift for name, shift in shifts.items() if shift is not None}
+
+
+def delays(shift):
+    """{unit: how much later it starts}."""
+    units, last = shift["units"], len(shift["units"]) - 1
+    out = {}
+    for i, unit in enumerate(units):
+        odd = last % 2
+        step, steps = {"start": (i, last), "reverse": (last - i, last)}.get(
+            shift["from"], (abs(2 * i - last) - odd, last - odd))
+        if shift["from"] == "ends":
+            step = steps - step
+        out[unit] = shift["us"] * step // steps if steps > 0 else 0
+    return out
+
+
 def _key(fixture, attribute):
     return (_text(fixture, "fixture id"), _text(attribute, "attribute"))
 
@@ -91,7 +137,7 @@ class CueList:
         self._cues = {}  # id -> {"number": str, "block": bool, "changes": {key: int|None},
         #       "timing": dict|None, "follow_us": int|None,
         #       "links": {key: preset name}, "name": str|None, "tempo": int|None,
-        #       "times": {name: timing}}
+        #       "times": {name: timing}, "shifts": {name: shift}, "mib": bool}
 
     # -- structure ---------------------------------------------------------
     def _check_number(self, number, ignore_id=None):
@@ -118,7 +164,8 @@ class CueList:
             clean[_key(fixture, attribute)] = value if value is RELEASE else _value(value)
         self._cues[cue_id] = {"number": number, "block": False, "changes": clean,
                               "timing": None, "follow_us": None, "links": {},
-                              "name": None, "tempo": None, "times": {}}
+                              "name": None, "tempo": None, "times": {},
+                              "shifts": {}, "mib": False}
 
     def renumber(self, cue_id, number):
         self._cues[cue_id]  # KeyError if unknown
@@ -145,6 +192,28 @@ class CueList:
             times.pop(name, None)
         else:
             times[name] = timing
+
+    def shifts(self, cue_id):
+        """A copy of {name: shift}."""
+        shifts = self._cues[cue_id]["shifts"].items()
+        return {name: dict(s, units=list(s["units"])) for name, s in shifts}
+
+    def set_shift(self, cue_id, name, shift):
+        """None removes it."""
+        shifts = self._cues[cue_id]["shifts"]
+        name, shift = _text(name, "name"), _shift(shift)
+        if shift is None:
+            shifts.pop(name, None)
+        else:
+            shifts[name] = shift
+
+    def mib(self, cue_id):
+        return self._cues[cue_id]["mib"]
+
+    def set_mib(self, cue_id, on):
+        if type(on) is not bool:
+            raise ValueError("mib must be a boolean")
+        self._cues[cue_id]["mib"] = on
 
     def follow_us(self, cue_id):
         return self._cues[cue_id]["follow_us"]
@@ -299,6 +368,10 @@ class CueList:
                     rows[-1][name] = cue[name]
             if cue["times"]:
                 rows[-1]["times"] = cue["times"]
+            if cue["shifts"]:
+                rows[-1]["shifts"] = cue["shifts"]
+            if cue["mib"]:
+                rows[-1]["mib"] = True
         return json.dumps(rows, sort_keys=True, separators=(",", ":"))
 
     @classmethod
@@ -318,6 +391,8 @@ class CueList:
                     result.link(row["id"], c["fixture"], c["attribute"], c["preset"])
             result.set_timing(row["id"], row.get("timing"))
             result._cues[row["id"]]["times"] = _own_times(row.get("times"))
+            result._cues[row["id"]]["shifts"] = _shifts(row.get("shifts"))
+            result.set_mib(row["id"], row.get("mib", False))
             result.set_follow(row["id"], row.get("follow_us"))
             result.set_name(row["id"], row.get("name"))
             result.set_tempo(row["id"], row.get("tempo"))

@@ -28,7 +28,7 @@ use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 use crate::route::Routes;
 
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 

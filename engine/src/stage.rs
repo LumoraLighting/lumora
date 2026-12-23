@@ -212,6 +212,10 @@ impl Stage {
     pub fn resume(&mut self, live: Live) -> Result<(), String> {
         self.drawn = None;
         self.playback.restore(live.playback);
+        for (&number, list) in &self.lists {
+            // Without the current cue there is nothing to get ready for.
+            let _ = self.playback.replan(number, &list.cues);
+        }
         for (number, list) in &mut self.lists {
             list.follow = live.follow.contains(number);
         }
@@ -676,6 +680,13 @@ impl Stage {
                 break;
             };
             self.start(number, &next, now_us + left, true)?;
+        }
+        for (&number, list) in &self.lists {
+            let done = self.playback.prepare(number, &list.cues, now_us);
+            if done.map_err(text)? {
+                self.changes.1 += 1;
+                self.drawn = None;
+            }
         }
         Ok(())
     }

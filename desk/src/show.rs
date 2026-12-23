@@ -148,6 +148,9 @@ impl Show {
                 self.groups.set(&name, &ids).map_err(|e| e.to_string())?;
             }
         }
+        for list in self.lists.values_mut() {
+            list.cues.forget_units(units);
+        }
         for level in self.presets.values_mut().flat_map(|p| p.values_mut()) {
             if let Level::Each(each) = level {
                 each.retain(|id, _| !units.contains(id));

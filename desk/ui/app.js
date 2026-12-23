@@ -606,26 +606,27 @@ const duration = (up, down, delay) =>
 // command, and then have a row as well.
 const PARTS = ["dimmer", "position", "colour", "beam"];
 function drawOwnTimes(cue) {
-  const names = [...PARTS, ...Object.keys(cue.times).filter((name) => !PARTS.includes(name))];
-  $("own-times").replaceChildren(...names.map((name) => {
+  const has = Object.keys({ ...cue.times, ...cue.shifts }).filter((name) => name !== "all");
+  const names = new Set([...PARTS, ...has]);
+  $("own-times").replaceChildren(...[...names].map((name) => {
     const row = make("tr");
     row.dataset.name = name;
     const head = make("th", "", title(name));
     head.scope = "row";
     row.append(head);
-    ["up", "down", "delay"].forEach((what, i) => {
+    ["up", "down", "delay", "shift"].forEach((what, i) => {
       const input = make("input");
       input.inputMode = "decimal";
       input.autocomplete = "off";
       input.setAttribute("aria-label", `${title(name)} ${what}`);
-      input.value = cue.times[name]?.[i] ?? "";
+      input.value = (what === "shift" ? cue.shifts[name]?.time : cue.times[name]?.[i]) ?? "";
       const cell = make("td");
       cell.append(input);
       row.append(cell);
     });
     return row;
   }));
-  if (Object.keys(cue.times).length) $("own").open = true;
+  if (has.length) $("own").open = true;
 }
 
 // What the rows say, for the ones that differ from the cue.
@@ -634,7 +635,7 @@ function ownTimeLines(cue) {
   for (const row of $("own-times").children) {
     const { name } = row.dataset;
     const old = cue.times[name];
-    let [up, down, delay] = [...row.querySelectorAll("input")].map((input) => input.value.trim());
+    let [up, down, delay] = [...row.querySelectorAll("input")].slice(0, 3).map((input) => input.value.trim());
     if (!up && !down && !delay) {
       if (old) lines.push(`time ${number()} ${name} off`);
       continue;
@@ -648,12 +649,38 @@ function ownTimeLines(cue) {
   return lines;
 }
 
+const sameUnits = (a, b) => a.length === b.length && a.every((unit, i) => String(unit) === String(b[i]));
+
+const shiftOrder = (cue) => Object.values(cue.shifts)[0]?.from ?? "start";
+
+// "again" is for shifts that only get other units.
+function shiftLines(cue, again = false) {
+  const lines = [];
+  // Shifts can have different orders. They keep them unless another is chosen.
+  const from = $("shift-from").value;
+  const turned = from !== shiftOrder(cue);
+  const fields = [["all", $("shift")], ...[...$("own-times").children].map((row) => [row.dataset.name, [...row.querySelectorAll("input")][3]])];
+  for (const [name, input] of fields) {
+    const old = cue.shifts[name];
+    const time = input.value.trim();
+    const words = `shift ${number()}${name === "all" ? "" : ` ${name}`}`;
+    if (!time && old) lines.push(`${words} off`);
+    if (time && (again || time !== String(old?.time) || turned)) lines.push(`${words} ${time}${turned || !old ? ` ${from}` : ""}`);
+  }
+  return lines;
+}
+
+const SHIFTED = { start: "", reverse: " in reverse", middle: " from the middle", ends: " from the ends" };
+
 function cueRow(cue) {
   const row = make("li");
   const b = make("button", cue.current ? "current" : cue.next ? "next" : "");
   const [up, down, delay] = cue.time ?? [state.default_time, state.default_time, 0];
   let time = duration(up, down, delay);
   for (const [name, own] of Object.entries(cue.times)) time += `, ${name.replaceAll("_", " ")} ${duration(...own)}`;
+  for (const [name, { time: late, from, units }] of Object.entries(cue.shifts))
+    time += `, ${name === "all" ? "" : `${name.replaceAll("_", " ")} `}shifted ${seconds(late)} over ${units.length} units${SHIFTED[from]}`;
+  if (cue.mib) time += ", move in black";
   if (cue.follow !== null) time += `, next cue at ${seconds(cue.follow)}`;
   const about = make("div");
   if (cue.name) about.append(make("span", "name", cue.name));
@@ -674,6 +701,9 @@ function choose(cue) {
   $("up").value = up;
   $("down").value = down;
   $("delay").value = delay;
+  $("shift").value = cue.shifts.all?.time ?? "";
+  $("shift-from").value = shiftOrder(cue);
+  $("mib").checked = cue.mib;
   drawOwnTimes(cue);
   $("follow").value = cue.follow ?? "";
   $("cue-tempo").value = cue.tempo ?? "";
@@ -956,6 +986,8 @@ function draw() {
   if (chosen === null && called) return choose(called);
   if (!called) chosen = null;
   const known = Boolean(called);
+  const shifts = Object.values(called?.shifts ?? {});
+  $("reshift").hidden = s.selection.length < 2 || shifts.every(({ units }) => sameUnits(units, s.selection));
   $("store").textContent = known ? "Update" : "Store";
   $("store").disabled = !s.programmer;
   $("goto").disabled = $("delete").disabled = $("times").disabled = !known;
@@ -1021,7 +1053,8 @@ function saveCue() {
   const lines = [];
   if (cueName() !== (cue.name ?? "")) lines.push(`name ${number()} ${cueName()}`);
   if (up !== up0 || down !== down0 || delay !== delay0) lines.push(`time ${number()} ${up} ${down} ${delay}`);
-  lines.push(...ownTimeLines(cue));
+  lines.push(...ownTimeLines(cue), ...shiftLines(cue));
+  if ($("mib").checked !== cue.mib) lines.push(`mib ${number()} ${cue.mib ? "off" : "on"}`);
   if (follow !== String(cue.follow ?? "off")) lines.push(`follow ${number()} ${follow}`);
   const tempo = value("cue-tempo", "off");
   if (tempo !== String(cue.tempo ?? "off")) lines.push(`tempo ${number()} ${tempo}`);
@@ -1029,6 +1062,10 @@ function saveCue() {
   send(lines, newGesture());
 }
 click("set-times", saveCue);
+click("reshift", () => {
+  const cue = cueCalled(number());
+  if (cue) send(shiftLines(cue, true), newGesture());
+});
 
 // The tap counts when the finger lands, not when it lifts. A click without a
 // pointer comes from the keyboard.

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::show::{self, preset_value, List, Show, PRIORITIES};
 use lumora_engine::cells;
-use lumora_engine::cues::{CueList, GROUPS};
+use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS};
 use lumora_engine::effects::{self, Form, Param, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::playback::{Key, NORMAL};
@@ -23,6 +23,8 @@ use lumora_engine::wire::MAIN;
 pub const HELP: &str = "f 1 thru 12: select units (also f all, f 1 5 9) | f 25.1 thru 25.4: select cells of a unit | cells: all cells of the selected units | dimmer 50: set percent | pan 40 thru 60: spread
 colour_wheel_1 dmx 43: set a DMX value | attributes: list names | clear: empty the programmer
 store NUMBER: save the programmer in a cue | time NUMBER UP [DOWN [DELAY]], also for dimmer, position, colour, beam or an attribute: time NUMBER colour UP (or off) | follow NUMBER SECONDS (or off)
+shift NUMBER SECONDS: the selected units start one after another, the last one SECONDS after the first. Add reverse, middle or ends for another order, or dimmer, position and so on before SECONDS | shift NUMBER off
+mib NUMBER on (or off, or mib all on): lamps that are dark before the cue move to their place in it
 group NAME: name the selected units, then f NAME | preset NAME: name the programmer values, then use NAME
 delete cue NUMBER (or group NAME, preset NAME) | renumber OLD NEW
 wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
@@ -652,16 +654,28 @@ impl Editor {
                 self.edit(|s, _, _| s.time(number, times))
             }
             ("time", [number, what, times @ ..]) if (1..=3).contains(&times.len()) => {
-                let known = effects::split(what).is_none()
-                    && cells::split(what).is_none()
-                    && self.types.values().any(|p| rig::reaches(p, what));
-                if !known && !GROUPS.contains(what) {
-                    return Some(Err(format!(
-                        "no {what} to give a time. Use {} or an attribute",
-                        GROUPS.join(", ")
-                    )));
+                if let Err(e) = self.check_part(what) {
+                    return Some(Err(e));
                 }
                 self.edit(|s, _, _| s.own_time(number, what, times))
+            }
+            ("shift", [number, words @ ..]) if !words.is_empty() => {
+                let own = words[0].starts_with(char::is_alphabetic) && words[0] != "off";
+                let (what, words) = match own {
+                    true => (words[0], &words[1..]),
+                    false => (cues::ALL, words),
+                };
+                let part = match what {
+                    cues::ALL => Ok(()),
+                    what => self.check_part(what),
+                };
+                if let Err(e) = part {
+                    return Some(Err(e));
+                }
+                self.edit(|s, selection, units| s.shift(number, what, words, selection, units))
+            }
+            ("mib", [number, on @ ("on" | "off")]) => {
+                self.edit(|s, _, _| s.mib(number, *on == "on"))
             }
             ("name", [number, ..]) => {
                 let name = rest.trim_start().strip_prefix(number).unwrap_or("").trim();
@@ -671,8 +685,8 @@ impl Editor {
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
             (
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
-                | "stop" | "store" | "priority" | "time" | "follow" | "group" | "preset" | "use"
-                | "delete" | "renumber",
+                | "stop" | "store" | "priority" | "time" | "shift" | "mib" | "follow" | "group"
+                | "preset" | "use" | "delete" | "renumber",
                 _,
             ) => Err(format!("wrong use of {word}\n{HELP}")),
             _ if self.types.values().any(|p| rig::reaches(p, word))
@@ -1004,6 +1018,20 @@ impl Editor {
         })
     }
 
+    /// Whether a part of a cue can have times of its own by this name.
+    fn check_part(&self, what: &str) -> Result<(), String> {
+        let known = effects::split(what).is_none()
+            && cells::split(what).is_none()
+            && self.types.values().any(|p| rig::reaches(p, what));
+        match known || GROUPS.contains(&what) {
+            true => Ok(()),
+            false => Err(format!(
+                "no {what} to give a time. Use {} or an attribute",
+                GROUPS.join(", ")
+            )),
+        }
+    }
+
     /// The name of a type. `generic-` may be left out.
     fn kind(&self, word: &str) -> Result<String, String> {
         let word = word.to_lowercase();
@@ -1203,6 +1231,16 @@ impl Editor {
             for (what, t) in cues.own_times(&id).into_iter().flatten() {
                 line += &format!(", {what} {}", times(t));
             }
+            for (what, shift) in cues.shifts(&id).into_iter().flatten() {
+                let what = match what.as_str() {
+                    cues::ALL => "",
+                    what => &format!("{what} "),
+                };
+                line += &format!(", {what}{}", shifted(shift));
+            }
+            if cues.mib(&id) == Ok(true) {
+                line += ", move in black";
+            }
             if let Ok(Some(us)) = cues.follow_us(&id) {
                 line += &format!(", next cue after {} s", s(us));
             }
@@ -1216,6 +1254,18 @@ impl Editor {
         }
         out.join("\n")
     }
+}
+
+/// `shifted 3 s over 12 units from the middle`
+fn shifted(shift: &Shift) -> String {
+    let from = match shift.from {
+        Direction::Start => "",
+        Direction::Reverse => " in reverse",
+        Direction::Middle => " from the middle",
+        Direction::Ends => " from the ends",
+    };
+    let seconds = shift.us as f64 / 1e6;
+    format!("shifted {seconds} s over {} units{from}", shift.units.len())
 }
 
 /// `list 2 Effects`
@@ -1700,6 +1750,64 @@ impl State {
         Ok(match new {
             Some(_) => format!("time set for {what} in cue {number}"),
             None => format!("{what} follows the time of cue {number}"),
+        })
+    }
+
+    /// `SECONDS [ORDER]` or `off`, for the selected units, or without any those it
+    /// had, or else all.
+    fn shift(
+        &mut self,
+        number: &str,
+        what: &str,
+        words: &[&str],
+        selection: &[String],
+        all: &[String],
+    ) -> Result<String, String> {
+        let id = self.cue(number)?;
+        let cues = self.cues();
+        let old = cues.shifts(&id).map_err(text)?.get(what);
+        let (us, from) = match words {
+            ["off"] => {
+                old.ok_or(format!("cue {number} has no such shift"))?;
+                cues.set_shift(&id, what, None).map_err(text)?;
+                return Ok(format!("the shift is gone from cue {number}"));
+            }
+            [us] => (us, old.map_or(Direction::Start, |s| s.from)),
+            [us, from] => {
+                let from = Direction::named(from);
+                (
+                    us,
+                    from.ok_or("the order is start, reverse, middle or ends")?,
+                )
+            }
+            _ => return Err("for example shift 2 3, or shift 2 position 3 middle".into()),
+        };
+        let us = seconds(us)?;
+        let units = match (selection, old) {
+            ([], Some(old)) => old.units.clone(),
+            ([], None) => all.to_vec(),
+            _ => selection.to_vec(),
+        };
+        if units.len() < 2 {
+            return Err("select at least two units, in the order they are to start".into());
+        }
+        let shift = Shift { from, units, us };
+        let reply = format!("cue {number} is {}", shifted(&shift));
+        cues.set_shift(&id, what, Some(shift)).map_err(text)?;
+        Ok(reply)
+    }
+
+    fn mib(&mut self, number: &str, on: bool) -> Result<String, String> {
+        let (ids, which) = match number {
+            "all" => (self.cues().order(), "all cues".to_string()),
+            number => (vec![self.cue(number)?], format!("cue {number}")),
+        };
+        for id in &ids {
+            self.cues().set_mib(id, on).map_err(text)?;
+        }
+        Ok(match on {
+            true => format!("lamps that are dark get ready for {which}"),
+            false => format!("lamps do not get ready for {which}"),
         })
     }
 

@@ -41,6 +41,13 @@
 //!   unknown value would otherwise stop every frame from rendering. Setting a
 //!   [`Transition::Locked`] attribute fails the same way with
 //!   [`Error::LockedAttribute`]; releasing one is allowed and does nothing.
+//! * A cue may shift its values from unit to unit, see [`cues::Shift`]. That comes
+//!   on top of the delay.
+//! * Move in black: a unit that is dark takes over early what it will have in the
+//!   cue that lights it next, if that cue wants it ([`CueList::mib`]). Call
+//!   [`Playback::prepare`] for that. It counts what is on stage, so a unit that
+//!   another list or the programmer lights waits, and one that another list
+//!   holds in any way is left alone.
 //! * Values such as `dimmer.speed` describe an effect, see [`crate::effects`].
 //!   Only attributes that fade can have one. `amount` and `to` fade with the
 //!   cue. The others change at once, or after `amount` has faded out when the
@@ -57,7 +64,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cells;
-use crate::cues::{self, CueList};
+use crate::cues::{self, CueList, Delays};
 use crate::effects::{self, Beat, Clocks, Param, Running, DEFAULT_TEMPO};
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
@@ -68,6 +75,13 @@ use crate::text::pairs;
 pub type Key = (String, String);
 
 const FULL: u16 = u16::MAX;
+/// How long units take to get ready in the dark.
+const PREPARE: FadeSettings = FadeSettings {
+    delay_us: 0,
+    up_us: 2_000_000,
+    down_us: 2_000_000,
+    curve: fade::Curve::EaseInOut,
+};
 /// The priority of a list that has not been given one.
 pub const NORMAL: u8 = 5;
 
@@ -320,6 +334,35 @@ fn read_tracks<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Tracks>, D::Error>
     pairs::deserialize(d).map(Arc::new)
 }
 
+/// A dark unit that a later cue lights.
+struct Next {
+    /// What lights it: its dimmers, and the effects on them.
+    lights: Vec<Key>,
+    /// What it will have in that cue, without `lights`.
+    values: Vec<(Key, (u16, String))>,
+}
+
+/// By unit.
+type Plan = BTreeMap<String, Next>;
+
+/// Whether the attribute, or an effect on it, is about brightness.
+fn is_light(attribute: &str) -> bool {
+    let attribute = effects::split(attribute).map_or(attribute, |(a, _)| a);
+    let attribute = cells::split(attribute).map_or(attribute, |(a, _)| a);
+    cues::group_of(attribute) == DIMMER
+}
+
+/// `target` where the units that are `ready` have what is planned for them.
+fn ahead(mut target: cues::State, plan: &Plan, ready: &BTreeSet<String>) -> cues::State {
+    if ready.is_empty() {
+        return target;
+    }
+    target.retain(|(unit, attribute), _| !ready.contains(unit) || is_light(attribute));
+    let next = ready.iter().filter_map(|unit| plan.get(unit));
+    target.extend(next.flat_map(|n| n.values.iter().cloned()));
+    target
+}
+
 /// The last layer of a pile and the result.
 #[derive(Clone, Copy)]
 struct Pile {
@@ -340,6 +383,9 @@ struct Playing {
     started_us: Option<i64>,
     level: u16,
     priority: u8,
+    /// Units that are dark and have gone ahead to a later cue.
+    #[serde(default)]
+    ready: BTreeSet<String>,
 }
 
 impl Default for Playing {
@@ -349,6 +395,7 @@ impl Default for Playing {
             started_us: None,
             level: FULL,
             priority: NORMAL,
+            ready: BTreeSet::new(),
         }
     }
 }
@@ -432,6 +479,8 @@ pub struct Playback {
     /// These override the cues.
     programmer: BTreeMap<Key, u16>,
     lists: BTreeMap<u64, Playing>,
+    /// Of the lists with units that can get ready.
+    plans: BTreeMap<u64, Plan>,
     tracks: Arc<Tracks>,
     /// Counts the commands that start or release cues.
     count: u64,
@@ -453,6 +502,7 @@ impl Playback {
             renderer,
             programmer: BTreeMap::new(),
             lists: BTreeMap::new(),
+            plans: BTreeMap::new(),
             tracks: Arc::default(),
             count: 0,
             last_us: None,
@@ -481,9 +531,10 @@ impl Playback {
     }
 
     /// Carry on from there, except for the programmer. Nothing may ask for an
-    /// earlier time than [`Saved::last_us`].
+    /// earlier time than [`Saved::last_us`]. Call [`Playback::replan`] with the cues.
     pub fn restore(&mut self, saved: Saved) {
         self.lists = saved.lists;
+        self.plans.clear();
         self.tracks = saved.tracks;
         self.count = saved.count;
         self.last_us = saved.last_us;
@@ -1089,6 +1140,7 @@ impl Playback {
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
         let tracks = self.retarget(list, &cues::State::new(), |_, _| false, vt, |_| s)?;
         self.commit(list, now_us, offset, None, tracks);
+        self.expect(list, Plan::new(), BTreeSet::new());
         Ok(())
     }
 
@@ -1116,11 +1168,19 @@ impl Playback {
             down_us: 0,
             curve: fade::Curve::Linear,
         };
+        let (target, plan, ready) = match self.ahead(list, cues, id) {
+            Ok(found) => found,
+            Err(e) => {
+                self.plans.remove(&list);
+                return Err(e);
+            }
+        };
         self.tracks = {
             let stored = stored.filter(|(cue, _)| cue == id);
             let set = |k: &Key, _| stored.is_some_and(|(_, keys)| keys.contains(k));
-            Arc::new(self.retarget(list, &cues.state_at(id)?, set, vt, |_| at_once)?)
+            Arc::new(self.retarget(list, &target, set, vt, |_| at_once)?)
         };
+        self.expect(list, plan, ready);
         self.count += 1;
         self.last_us = Some(now_us);
         Ok(())
@@ -1154,14 +1214,168 @@ impl Playback {
     ) -> Result<(), Error> {
         let offset = self.resumed_offset(now_us)?;
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
-        let target = cues.state_at(cue_id)?;
+        let (target, plan, ready) = self.ahead(list, cues, cue_id)?;
         let changes = cues.changes(cue_id)?;
         let set = |k: &Key, new| new || changes.contains_key(k);
         let times = cues.own_times(cue_id)?;
-        let time = |k: &Key| cues::time_of(times, &k.1, s);
+        let delays = Delays::new(cues.shifts(cue_id)?);
+        let time = |k: &Key| {
+            if ready.contains(&k.0) && !is_light(&k.1) {
+                return PREPARE;
+            }
+            let s = cues::time_of(times, &k.1, s);
+            let delay_us = s.delay_us.saturating_add(delays.of(&k.0, &k.1));
+            FadeSettings { delay_us, ..s }
+        };
         let tracks = self.retarget(list, &target, set, vt, time)?;
         self.commit(list, now_us, offset, Some(cue_id.to_string()), tracks);
+        self.expect(list, plan, ready);
         Ok(())
+    }
+
+    /// What the list goes to in this cue, what dark units can get ready for then,
+    /// and those that already are.
+    fn ahead(
+        &self,
+        list: u64,
+        cues: &CueList,
+        cue_id: &str,
+    ) -> Result<(cues::State, Plan, BTreeSet<String>), Error> {
+        let target = cues.state_at(cue_id)?;
+        let plan = self.plan(cues, cue_id, &target)?;
+        let ready = self.lists.get(&list).map(|l| &l.ready);
+        let ready = ready.into_iter().flatten();
+        let ready = ready.filter(|unit| plan.contains_key(*unit)).cloned();
+        let ready: BTreeSet<String> = ready.collect();
+        Ok((ahead(target, &plan, &ready), plan, ready))
+    }
+
+    fn expect(&mut self, list: u64, plan: Plan, ready: BTreeSet<String>) {
+        self.lists.entry(list).or_default().ready = ready;
+        match plan.is_empty() {
+            true => self.plans.remove(&list),
+            false => self.plans.insert(list, plan),
+        };
+    }
+
+    /// The units that are dark in this cue, where `state` is what it holds, and
+    /// that the next cue to light them wants to get ready.
+    fn plan(&self, cues: &CueList, cue_id: &str, state: &cues::State) -> Result<Plan, Error> {
+        let mut plan = Plan::new();
+        let order = cues.order();
+        let mut later = &order[position(&order, cue_id)? + 1..];
+        while let [rest @ .., last] = later {
+            if cues.mib(last)? {
+                break;
+            }
+            later = rest;
+        }
+        if later.is_empty() {
+            return Ok(plan);
+        }
+        let value = |state: &cues::State, k: &Key| match state.get(k) {
+            Some(&(v, _)) => u64::from(v),
+            None => self.renderer.default_of(&k.0, &k.1).unwrap_or(0),
+        };
+        let mut dark: BTreeMap<&String, Vec<Key>> = BTreeMap::new();
+        for unit in self.renderer.fixtures() {
+            let names = self.renderer.names(unit).filter(|a| is_light(a));
+            let lights = names.flat_map(|a| {
+                let key = |a: String| (unit.clone(), a);
+                [key(a.to_string()), key(Param::Amount.of(a))]
+            });
+            let lights: Vec<Key> = lights.collect();
+            if !lights.is_empty() && lights.iter().all(|k| value(state, k) == 0) {
+                dark.insert(unit, lights);
+            }
+        }
+        let mut state = state.clone();
+        for id in later {
+            cues.step_in(&mut state, id)?;
+            // Only these can have become lit, or all of them.
+            let changes = cues.changes(id)?;
+            let lit: Vec<String> = match cues.is_block(id)? {
+                true => dark.keys().map(|u| (*u).clone()).collect(),
+                false => {
+                    let lights = changes.keys().filter(|(_, a)| is_light(a));
+                    let units: BTreeSet<&String> = lights.map(|(u, _)| u).collect();
+                    units.into_iter().cloned().collect()
+                }
+            };
+            for unit in lit {
+                let is_lit = |l: &Vec<Key>| l.iter().any(|k| value(&state, k) > 0);
+                if !dark.get(&unit).is_some_and(is_lit) {
+                    continue;
+                }
+                let lights = dark.remove(&unit).unwrap_or_default();
+                if cues.mib(id)? {
+                    let from = (unit.clone(), String::new());
+                    let values = state.range(from..).take_while(|(k, _)| k.0 == unit);
+                    // One that cannot be set is for that cue to complain about.
+                    let values = values
+                        .filter(|(k, _)| !is_light(&k.1) && self.settable(&k.0, &k.1).is_ok())
+                        .map(|(k, v)| (k.clone(), v.clone()));
+                    let values = values.collect();
+                    plan.insert(unit, Next { lights, values });
+                }
+            }
+            if dark.is_empty() {
+                break;
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Find out again what can get ready, after [`Playback::restore`].
+    pub fn replan(&mut self, list: u64, cues: &CueList) -> Result<(), Error> {
+        let Some(id) = self.current_cue(list) else {
+            return Ok(());
+        };
+        let (_, plan, ready) = self.ahead(list, cues, id)?;
+        self.expect(list, plan, ready);
+        Ok(())
+    }
+
+    /// Let units that have become dark get ready for a later cue. Returns whether
+    /// any did. Call this for every frame.
+    pub fn prepare(&mut self, list: u64, cues: &CueList, now_us: i64) -> Result<bool, Error> {
+        let (Some(plan), false) = (self.plans.get(&list), self.is_paused()) else {
+            return Ok(false);
+        };
+        let vt = self.virtual_time(now_us)?;
+        let Some(playing) = self.lists.get(&list) else {
+            return Ok(false);
+        };
+        let waiting = plan.iter().filter(|(u, _)| !playing.ready.contains(*u));
+        let now = waiting.filter(|(unit, next)| self.is_free(list, unit, next, vt));
+        let now: Vec<String> = now.map(|(unit, _)| unit.clone()).collect();
+        let (false, Some(id)) = (now.is_empty(), &playing.current) else {
+            return Ok(false);
+        };
+        let mut ready = playing.ready.clone();
+        ready.extend(now);
+        let target = ahead(cues.state_at(id)?, plan, &ready);
+        let tracks = self.retarget(list, &target, |_, _| false, vt, |_| PREPARE)?;
+        self.tracks = Arc::new(tracks);
+        self.lists.entry(list).or_default().ready = ready;
+        self.count += 1;
+        self.last_us = Some(now_us);
+        Ok(true)
+    }
+
+    /// Whether the unit is dark on stage, and no other list holds it.
+    fn is_free(&self, list: u64, unit: &String, next: &Next, vt: i64) -> bool {
+        let dark = |k: &Key| {
+            let on_stage = || match self.tracks.get(k) {
+                Some(layers) => self.pile(k, layers, vt).value,
+                None => 0,
+            };
+            self.programmer.get(k).copied().unwrap_or_else(on_stage) == 0
+        };
+        let from = (unit.clone(), String::new());
+        let mut held = self.tracks.range(from..).take_while(|(k, _)| k.0 == *unit);
+        next.lights.iter().all(dark)
+            && held.all(|(_, layers)| layers.iter().all(|l| l.list == list || l.track.released))
     }
 
     /// New tracks where `list` goes to `target` at virtual time `vt`. Does not

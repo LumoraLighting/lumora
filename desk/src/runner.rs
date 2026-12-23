@@ -14,7 +14,7 @@ use std::net::SocketAddrV4;
 
 use lumora_engine::cells;
 use lumora_engine::client::Client;
-use lumora_engine::cues::CueList;
+use lumora_engine::cues::{CueList, Shift};
 use lumora_engine::effects::SPEED_UNIT;
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::output::Output;
@@ -752,7 +752,18 @@ impl Runner {
             };
             let own = cues.own_times(id).into_iter().flatten();
             let own: BTreeMap<&String, Value> = own.map(|(k, t)| (k, seconds(t))).collect();
+            let shifts = cues.shifts(id).into_iter().flatten();
+            let shift = |(k, s): (_, &Shift)| {
+                let (us, from) = (s.us as f64 / 1e6, s.from.name());
+                (
+                    k,
+                    json!({ "time": us, "from": from, "units": numbers(&s.units) }),
+                )
+            };
+            let shifts: BTreeMap<&String, Value> = shifts.map(shift).collect();
             json!({
+                "shifts": shifts,
+                "mib": cues.mib(id).unwrap_or(false),
                 "number": cues.number(id).unwrap_or(id),
                 "name": cues.name(id).ok().flatten(),
                 "current": chosen.current.as_ref() == Some(id),

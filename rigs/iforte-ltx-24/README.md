@@ -91,6 +91,33 @@ With `time 2 4`, `time 2 colour 1` and `time 2 position 5`, the colour of cue 2 
 - Release uses the default fade, not the times of a cue.
 - An older Lumora opens the show, but plays without the own times and loses them when it saves.
 
+### Units one after another
+A shift lets the units in a cue start one by one. Select them in the order you want and type `shift 2 3`: the last one starts 3 seconds after the first, and the others are spread evenly between. On the control page it is **Shift** for the cue.
+
+| Command | Does |
+|---|---|
+| `shift 2 3 reverse` | The last unit starts first. `middle` goes from the middle out, and `ends` from the ends in |
+| `shift 2 position 3` | Only for position. `dimmer`, `colour`, `beam` and single attributes work too, and go before the shift of the whole cue |
+| `shift 2 off` | All together again |
+
+- Without a selection, the units that the shift had stay, or it takes all units by number.
+- A shift comes on top of the delay. Cells can be shifted like units: `f 25`, `cells`, `shift 2 3`.
+- To shift other units, select them and press **Shift the selected units instead**, or type the command again.
+- **Next cue after** still counts from the start of the cue. Release is not shifted.
+
+### Move in black
+With `mib 4 on`, lamps that are dark before cue 4 move to their place in it as soon as they are dark, so you do not see them travel when they open. On the control page it is **Move in black** for the cue. `mib all on` is for all cues that the list has now.
+
+- It is for the cue where the lamp opens again, also if there are dark cues in between. Only that cue needs it.
+- Pan, tilt, colour, zoom, gobos and everything else but the dimmer get ready, in 2 seconds. If the cue comes sooner, the rest of the movement is seen.
+- Dark means that the dimmer is at 0 in the cue and on stage. Blackout and master do not count.
+- A lamp that another cue list holds is left alone. So is a lamp without a dimmer.
+- If you open a dark lamp by hand, it may already be in its next place.
+- Leave it off when you want to see the lamp move while it opens.
+- Before the first cue nothing gets ready, since no cue is playing.
+
+An older Lumora opens a show with shifts or move in black, but plays without them and loses them when it saves.
+
 ### Presets
 A cue stored with `use blue` follows the preset. To change it everywhere, set a new value and save the preset again:
 
