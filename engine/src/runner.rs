@@ -12,8 +12,10 @@
 //! Editing commands go to the [`Editor`]. Programmer values show at once, and
 //! so does an edit that changes the current cue.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+
+use serde_json::{json, Value};
 
 use crate::cues::{self, CueList};
 use crate::editor::{self, Editor};
@@ -28,6 +30,20 @@ use crate::show::Show;
 
 pub const HELP: &str =
     "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release | s: status | save [FILE] | q: quit | help: editing commands";
+
+/// Attributes that a control page draws on each unit, where it has them.
+const ON_UNIT: [&str; 10] = [
+    "dimmer",
+    "cyan",
+    "magenta",
+    "yellow",
+    "cto",
+    "colour_wheel_1",
+    "colour_wheel_2",
+    "pan",
+    "tilt",
+    "zoom",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
@@ -203,6 +219,118 @@ impl Runner {
             }
         }
         self.status(now_us).map(Reply::Text)
+    }
+
+    /// Like [`Runner::command`], for one of many edits made by the same mouse or
+    /// touch movement. Together they are one undo step.
+    pub fn command_in(
+        &mut self,
+        gesture: Option<u64>,
+        line: &str,
+        now_us: i64,
+    ) -> Result<Reply, String> {
+        self.editor.set_gesture(gesture);
+        let result = self.command(line, now_us);
+        self.editor.set_gesture(None);
+        result
+    }
+
+    /// Everything a control page shows. Levels are 0 to 65535.
+    pub fn view(&self, now_us: i64) -> Result<Value, String> {
+        let status = self.playback.status(now_us).map_err(text)?;
+        let mut values = self.playback.values_at(now_us).map_err(text)?;
+        values.extend(self.editor.programmer().map(|(k, v)| (k.clone(), v)));
+        let level = |unit: &str, attribute: &str| {
+            let set = values.get(&(unit.to_string(), attribute.to_string()));
+            let default = || self.playback.renderer().default_of(unit, attribute);
+            set.map(|&v| u64::from(v)).or_else(default)
+        };
+        let mut held: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for ((unit, attribute), _) in self.editor.programmer() {
+            held.entry(unit).or_default().insert(attribute);
+        }
+        let selection = self.editor.selection();
+        let numbers: BTreeMap<&str, u64> = self
+            .editor
+            .units()
+            .iter()
+            .map(|(&n, id)| (id.as_str(), n))
+            .collect();
+
+        let unit = |(number, id): (&u64, &String)| {
+            let mut levels = serde_json::Map::new();
+            for a in ON_UNIT {
+                if let Some(v) = level(id, a) {
+                    levels.insert(a.to_string(), json!(v));
+                }
+            }
+            json!({
+                "number": number,
+                "selected": selection.contains(id),
+                "programmer": held.contains_key(id.as_str()),
+                "levels": levels,
+            })
+        };
+        let attribute = |name: &String| {
+            let first = selection.first();
+            let of = |id: &String| level(id, name);
+            let shown = first.or_else(|| self.editor.units().values().next());
+            let snap = shown.and_then(|id| self.playback.renderer().transition_of(id, name));
+            json!({
+                "name": name,
+                "snap": snap == Some(Transition::Snap),
+                "value": shown.and_then(of),
+                "mixed": selection.iter().any(|id| Some(of(id)) != first.map(of)),
+                "programmer": selection
+                    .iter()
+                    .any(|id| held.get(id.as_str()).is_some_and(|h| h.contains(name.as_str()))),
+            })
+        };
+        let cues = self.cues();
+        let next = self.playback.next_cue(cues).ok();
+        let cue = |id: &String| {
+            let timing = cues.timing(id).ok().flatten();
+            let time = timing.as_ref().map(|t| {
+                let s = |us: i64| us as f64 / 1e6;
+                json!([s(t.up_us), s(t.down_us), s(t.delay_us)])
+            });
+            json!({
+                "number": cues.number(id).unwrap_or(id),
+                "current": status.current.as_ref() == Some(id),
+                "next": next.as_ref() == Some(id),
+                "time": time,
+                "follow": cues.follow_us(id).ok().flatten().map(|us| us as f64 / 1e6),
+            })
+        };
+        let show = self.editor.show();
+        let group = |name: String| {
+            let ids = show.groups.get(&name).unwrap_or_default();
+            let units: Vec<u64> = ids
+                .iter()
+                .filter_map(|id| numbers.get(id.as_str()).copied())
+                .collect();
+            json!({ "name": name, "units": units })
+        };
+        let left = self.following(now_us)?.map(|(_, left)| left.max(0) as f64);
+        Ok(json!({
+            "units": self.editor.units().iter().map(unit).collect::<Vec<_>>(),
+            "selection": selection
+                .iter()
+                .filter_map(|id| numbers.get(id.as_str()))
+                .collect::<Vec<_>>(),
+            "attributes": self.editor.attributes().iter().map(attribute).collect::<Vec<_>>(),
+            "cues": cues.order().iter().map(cue).collect::<Vec<_>>(),
+            "groups": show.groups.names().into_iter().map(group).collect::<Vec<_>>(),
+            "presets": show.presets.keys().collect::<Vec<_>>(),
+            "active": status.current.is_some(),
+            "paused": status.paused,
+            "fading": status.fading,
+            "follow_left": left.map(|us| us / 1e6),
+            "default_time": self.fade.up_us as f64 / 1e6,
+            "programmer": self.editor.programmer().len(),
+            "saved": self.is_saved(),
+            "sending": self.output.is_some(),
+        }))
     }
 
     /// Bring playback up to date with the editor.
