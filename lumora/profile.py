@@ -1,0 +1,134 @@
+"""Fixture profiles: map named attributes to DMX channel offsets.
+
+A profile describes one mode of one fixture type. Each attribute has a coarse
+channel offset (1-based, relative to the fixture address), an optional fine
+channel offset (need not be adjacent) and a 16-bit default value.
+
+`render_frames` turns a Patch, profiles and values into 512-byte frames.
+Values use the key shape {(fixture_id, attribute): value}. Results from
+other modules carry a source as well, so strip it first:
+
+    values = {k: v for k, (v, _src) in merger.resolve().items()}
+    values = {k: v for k, (v, _src) in cues.state_at(cue_id).items()}
+"""
+import json
+
+from lumora.patch import UNIVERSE_SIZE
+
+MAX_VALUE = 65535
+
+
+def _int(value, name):
+    if type(value) is not int:
+        raise ValueError(name + " must be an integer")
+    return value
+
+
+def _text(value, name):
+    if not isinstance(value, str) or not value:
+        raise ValueError(name + " must be a non-empty string")
+    return value
+
+
+def _level(value, name="value"):
+    if not 0 <= _int(value, name) <= MAX_VALUE:
+        raise ValueError(name + " must be 0..65535")
+    return value
+
+
+class Profile:
+    def __init__(self, manufacturer, model, mode, channels, attributes):
+        """attributes: list of (name, coarse, fine or None, default)."""
+        self.manufacturer = _text(manufacturer, "manufacturer")
+        self.model = _text(model, "model")
+        self.mode = _text(mode, "mode")
+        self.channels = _int(channels, "channels")
+        if not 1 <= channels <= UNIVERSE_SIZE:
+            raise ValueError("channels must be 1..512")
+        self._attrs = {}  # name -> (coarse, fine, default)
+        used = set()
+        for row in attributes:
+            name, coarse, fine, default = row
+            if _text(name, "attribute name") in self._attrs:
+                raise ValueError("duplicate attribute name: " + name)
+            offsets = [_int(coarse, "coarse offset")]
+            if fine is not None:
+                offsets.append(_int(fine, "fine offset"))
+            for off in offsets:
+                if not 1 <= off <= channels:
+                    raise ValueError("offset outside channel count")
+                if off in used:
+                    raise ValueError("channel %d used twice" % off)
+                used.add(off)
+            self._attrs[name] = (coarse, fine, _level(default, "default"))
+
+    def attributes(self):
+        """Sorted list of (name, coarse, fine, default); a snapshot."""
+        return [(n,) + self._attrs[n] for n in sorted(self._attrs)]
+
+    def has(self, attribute):
+        return attribute in self._attrs
+
+    def default(self, attribute):
+        return self._attrs[attribute][2]
+
+    def dumps(self):
+        """Deterministic JSON, attributes sorted by name."""
+        return json.dumps({
+            "manufacturer": self.manufacturer, "model": self.model,
+            "mode": self.mode, "channels": self.channels,
+            "attributes": [{"name": n, "coarse": c, "fine": f, "default": d}
+                           for n, c, f, d in self.attributes()]},
+            sort_keys=True, separators=(",", ":"))
+
+    @classmethod
+    def loads(cls, text):
+        data = json.loads(text)
+        rows = [(r["name"], r["coarse"], r.get("fine"), r["default"])
+                for r in data["attributes"]]
+        return cls(data["manufacturer"], data["model"], data["mode"],
+                   data["channels"], rows)
+
+    def write(self, buf, base, values):
+        """Write this fixture's channels into buf at 0-based index base."""
+        for name, (coarse, fine, default) in self._attrs.items():
+            v = values.get(name, default)
+            if fine is None:
+                buf[base + coarse - 1] = v >> 8
+            else:
+                buf[base + coarse - 1] = v >> 8
+                buf[base + fine - 1] = v & 0xFF
+
+
+def render_frames(patch, profiles, values):
+    """Return {universe: 512-byte frame} for every patched universe.
+
+    profiles: {fixture_id: Profile}. values: {(fixture_id, attribute): int}.
+    Raises ValueError on any inconsistent input; nothing is modified.
+    """
+    entries = patch.entries()
+    patched = {f for f, _u, _a, _c in entries}
+    for fid in profiles:
+        if fid not in patched:
+            raise ValueError("profile for unknown fixture: %s" % fid)
+    per_fixture = {}
+    for key, value in values.items():
+        fid, attr = key
+        if fid not in patched:
+            raise ValueError("value for unknown fixture: %s" % fid)
+        if fid not in profiles:
+            raise ValueError("fixture without profile: %s" % fid)
+        if not profiles[fid].has(attr):
+            raise ValueError("unknown attribute: %s.%s" % (fid, attr))
+        per_fixture.setdefault(fid, {})[attr] = _level(value)
+    frames = {}
+    for fid, universe, address, channels in entries:
+        if fid not in profiles:
+            raise ValueError("fixture without profile: %s" % fid)
+        if profiles[fid].channels != channels:
+            raise ValueError("channel count differs from patch: %s" % fid)
+        frames.setdefault(universe, bytearray(UNIVERSE_SIZE))
+    for fid, universe, address, _c in entries:
+        profiles[fid].write(frames[universe], address - 1,
+                            per_fixture.get(fid, {}))
+    return {u: bytes(f) for u, f in frames.items()}
