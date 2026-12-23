@@ -771,8 +771,10 @@ function pluginFrame(body, plugin, id, name) {
   for (const w of frames.keys()) if (w.closed) frames.delete(w);
   let ready = false;
   let wantsUnits = false;
+  let wantsCues = false;
   let told = "";
   let units = null;
+  let cues = null;
   let turn = state.installed.find((q) => q.name === plugin)?.turn;
   const give = (now) => e.contentWindow?.postMessage({ lumora: 1, now }, "*");
   const draw = () => {
@@ -788,10 +790,18 @@ function pluginFrame(body, plugin, id, name) {
       plugin: { name: plugin, may: p.may, running: p.state === "running" },
       settings: {}, shows: null, ...state.parts[plugin],
       ...Object.fromEntries(["master", "blackout", "tempo", "beat", "paused", "sending"].map((key) => [key, state[key]])),
-      lists: state.lists.map(({ number, name: called, active, cue, cue_name, level, can_go, chosen: with_ }) => ({ number, name: called, active, cue, cue_name, level, can_go, chosen: with_ })),
+      lists: state.lists.map(({ number, name: called, active, cue, cue_name, level, can_go, chosen: with_, follow_left }) => ({ number, name: called, active, cue, cue_name, level, can_go, chosen: with_, follow_left })),
     };
-    const text = JSON.stringify(now);
-    if (text !== told) give(now);
+    if (wantsCues) {
+      const all = state.lists.flatMap((l) => cuesOf(l).map((c) => ({ list: l.number, id: c.id, number: c.number, name: c.name, current: c.current, next: c.next })));
+      const text = JSON.stringify(all);
+      // Together with the lists, so that they never tell different things.
+      if (text !== cues) now.cues = all;
+      cues = text;
+    }
+    const { cues: fresh, ...rest } = now;
+    const text = JSON.stringify(rest);
+    if (text !== told || fresh) give(now);
     told = text;
     if (!wantsUnits || units === state.units) return;
     units = state.units;
@@ -801,8 +811,9 @@ function pluginFrame(body, plugin, id, name) {
     if (message.hello) {
       ready = true;
       wantsUnits ||= message.units === true;
+      wantsCues ||= message.cues === true;
       told = "";
-      units = null;
+      units = cues = null;
       draw();
     }
     // Nothing on the canvas does anything while it is edited.

@@ -358,6 +358,8 @@ A plugin can have parts of its own. Turn the plugin on, press **Edit** on the ca
 
 - A part can do no more than its plugin may. It cannot load anything from elsewhere or see the rest of the page.
 - When the plugin is off, the part says so and nothing of it runs.
+- `cues` comes with Lumora and has two: **Cue buttons**, with a button for each cue of every list, and **Now and next**, with the live cue and the next one in large letters, for the list you have pressed in Cue lists.
+- A part can see the cues of all lists, and start a certain one if its plugin may run cues. `plugins/cues` shows how.
 - To make one, see `plugins/breathe`: `parts` in `plugin.json` has the name, the size and the file, and `breath.html` is the part. `desk/ui/part.js` says what it can do. It gets the colours and buttons of Lumora by itself. Press Edit and Done to see a change in the file.
 - Without `run` in `plugin.json`, a plugin can be only a part, such as a large Go button.
 

@@ -1,0 +1,18 @@
+{
+  "about": "A button for each cue, and what is live now and comes next.",
+  "may": ["play"],
+  "parts": {
+    "buttons": {
+      "name": "Cue buttons",
+      "about": "A button for each cue. Press one to start it",
+      "page": "buttons.html",
+      "size": [420, 260]
+    },
+    "now": {
+      "name": "Now and next",
+      "about": "The live cue and the next one, in large letters",
+      "page": "now.html",
+      "size": [420, 220]
+    }
+  }
+}

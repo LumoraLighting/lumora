@@ -1,0 +1,27 @@
+<!-- An example of a part that only shows something. -->
+<style>
+  body { display: grid; align-content: center; gap: 4vh; overflow-wrap: anywhere; }
+  section { border-left: 6px solid var(--go); padding-left: 14px; }
+  section + section { border-color: var(--next); }
+  h2 { font-size: var(--size-small); font-weight: var(--weight); color: var(--muted); }
+  p { font-size: clamp(16px, min(17vh, 9vw), 120px); line-height: 1.1; font-weight: var(--weight-strong); }
+  section + section p { font-size: clamp(14px, min(11vh, 6vw), 80px); }
+</style>
+<section><h2 id="list">Now</h2><p id="live"></p></section>
+<section><h2 id="when">Next</h2><p id="next"></p></section>
+<script>
+  const say = (id, text) => { document.getElementById(id).textContent = text; };
+  const words = (cue) => [cue.number, cue.name].filter(Boolean).join(" ");
+  lumora.on(({ lists, cues }) => {
+    // The list that commands are for.
+    const list = lists.find((l) => l.chosen) ?? lists[0];
+    const mine = cues.filter((cue) => cue.list === list.number);
+    const live = mine.find((cue) => cue.current);
+    const next = mine.find((cue) => cue.next);
+    const left = list.follow_left;
+    say("list", lists.length > 1 ? `Now in ${list.name ?? `List ${list.number}`}` : "Now");
+    say("live", live ? words(live) : "No cue is live");
+    say("when", typeof left === "number" ? `Next in ${Math.ceil(left)} s` : "Next");
+    say("next", next ? words(next) : mine.length ? "End of the list" : "No cues yet");
+  }, { cues: true });
+</script>

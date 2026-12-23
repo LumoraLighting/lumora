@@ -1,0 +1,48 @@
+<!-- An example of a part that starts cues. See desk/ui/part.js for what it can do. -->
+<style>
+  h2 { font-size: var(--size-small); font-weight: var(--weight); color: var(--muted); margin: 8px 0 4px; }
+  h2:first-child { margin-top: 0; }
+  div { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: var(--gap); }
+  button { min-height: 64px; padding: 6px 10px; text-align: left; border-left: 5px solid transparent; overflow-wrap: anywhere; }
+  b { display: block; }
+  .next { border-left-color: var(--next); }
+  .live { background: var(--go); color: var(--on-go); }
+  p { color: var(--muted); }
+</style>
+<main></main>
+<script>
+  const main = document.querySelector("main");
+  let shown = "";
+  let buttons = [];
+
+  function build(lists, cues) {
+    main.replaceChildren();
+    buttons = [];
+    for (const list of lists) {
+      const mine = cues.filter((cue) => cue.list === list.number);
+      if (!mine.length) continue;
+      if (lists.length > 1) main.append(Object.assign(document.createElement("h2"), { textContent: list.name ?? `List ${list.number}` }));
+      const box = document.createElement("div");
+      for (const cue of mine) {
+        const button = document.createElement("button");
+        button.append(Object.assign(document.createElement("b"), { textContent: cue.number }), cue.name ?? "");
+        button.addEventListener("click", () => lumora.start(cue));
+        box.append(button);
+        buttons.push(button);
+      }
+      main.append(box);
+    }
+    if (!buttons.length) main.append(Object.assign(document.createElement("p"), { textContent: "No cues yet." }));
+  }
+
+  lumora.on(({ lists, cues }) => {
+    // Only when there is something new, so that no button goes away under a finger.
+    const what = JSON.stringify([lists.map((l) => [l.number, l.name]), cues.map((c) => [c.list, c.id, c.number, c.name])]);
+    if (what !== shown) build(lists, cues);
+    shown = what;
+    cues.forEach((cue, i) => {
+      buttons[i].className = cue.current ? "live" : cue.next ? "next" : "";
+      buttons[i].ariaCurrent = cue.current;
+    });
+  }, { cues: true });
+</script>

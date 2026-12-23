@@ -5,6 +5,7 @@
 //   lumora.on((now) => { ... })     called at once and when something changes
 //   lumora.set({ speed: 4 })        change settings of the plugin. null removes one
 //   lumora.do("Go")                 do something, if the plugin may
+//   lumora.start(cue)               start one of the cues below, if it may play
 //
 // `now` has:
 //   settings   what was set, by all parts of the plugin and on all screens. It is
@@ -13,7 +14,11 @@
 //   shows      what the program last gave with {"Show": ...}, or null
 //   plugin     { name, may, running }
 //   master, blackout, tempo, beat, paused, sending
-//   lists      [{ number, name, active, cue, cue_name, level, can_go, chosen }]
+//   lists      [{ number, name, active, cue, cue_name, level, can_go, chosen,
+//                follow_left }]. follow_left is in seconds, null if no cue comes by itself
+//   cues       [{ list, id, number, name, current, next }], of all lists and in order,
+//              only after lumora.on(..., { cues: true }). To remember a cue in the
+//              settings, keep its list and id: { list, id } is enough for lumora.start
 //   units      [{ number, selected, levels }], only after lumora.on(..., { units: true })
 //
 // `lumora.do` takes what `Do` in engine/src/wire.rs has, such as "Go", "Tap",
@@ -45,9 +50,9 @@ const lumora = (() => {
     heard();
   });
   return {
-    on(listener, { units = false } = {}) {
+    on(listener, { units = false, cues = false } = {}) {
       listeners.push(listener);
-      tell({ hello: true, units });
+      tell({ hello: true, units, cues });
       heard();
     },
     set(settings) {
@@ -58,5 +63,6 @@ const lumora = (() => {
       setTimeout(heard, 650);
     },
     do(what) { tell({ do: what }); },
+    start({ list, id }) { tell({ do: { List: [list, { Goto: id }] } }); },
   };
 })();
