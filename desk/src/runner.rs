@@ -872,6 +872,7 @@ impl Runner {
             };
             let shifts: BTreeMap<&String, Value> = shifts.map(shift).collect();
             json!({
+                "id": id,
                 "shifts": shifts,
                 "mib": cues.mib(id).unwrap_or(false),
                 "number": cues.number(id).unwrap_or(id),
