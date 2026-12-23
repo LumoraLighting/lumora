@@ -9,7 +9,11 @@ use std::fmt;
 
 use serde_json::Value;
 
+use crate::fade::{Curve, FadeSettings};
 use crate::text::write_json_string;
+
+/// Longest time a cue may hold: one day.
+pub const MAX_TIME_US: i64 = 86_400_000_000;
 
 /// Largest 16-bit value.
 pub const MAX_VALUE: i64 = 65535;
@@ -30,6 +34,8 @@ pub enum Error {
     DuplicateId,
     DuplicateNumber,
     DuplicateChange,
+    /// A time outside 0..=[`MAX_TIME_US`].
+    InvalidTime,
     UnknownCue,
     Parse(String),
 }
@@ -45,6 +51,7 @@ impl fmt::Display for Error {
             Error::DuplicateId => write!(f, "duplicate cue id"),
             Error::DuplicateNumber => write!(f, "duplicate cue number"),
             Error::DuplicateChange => write!(f, "duplicate change in cue"),
+            Error::InvalidTime => write!(f, "time must be an integer from 0 to one day"),
             Error::UnknownCue => write!(f, "unknown cue id"),
             Error::Parse(m) => write!(f, "invalid cue list text: {m}"),
         }
@@ -108,6 +115,38 @@ struct Cue {
     parsed: Number,
     block: bool,
     changes: Changes,
+    timing: Option<FadeSettings>,
+    follow_us: Option<i64>,
+}
+
+fn time(us: i64) -> Result<i64, Error> {
+    if (0..=MAX_TIME_US).contains(&us) {
+        Ok(us)
+    } else {
+        Err(Error::InvalidTime)
+    }
+}
+
+/// `up_us` and `down_us` are required; `null` or a missing value is no timing.
+fn load_timing(value: Option<&Value>) -> Result<Option<FadeSettings>, Error> {
+    let o = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(o)) => o,
+        Some(_) => return Err(Error::Parse("timing must be an object".into())),
+    };
+    let int = |v: Option<&Value>| v.and_then(Value::as_i64).ok_or(Error::InvalidTime);
+    Ok(Some(FadeSettings {
+        up_us: int(o.get("up_us"))?,
+        down_us: int(o.get("down_us"))?,
+        delay_us: o.get("delay_us").map_or(Ok(0), |v| int(Some(v)))?,
+        curve: match o.get("curve") {
+            None => Curve::Linear,
+            Some(v) => v
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| Error::Parse("unknown curve".into()))?,
+        },
+    }))
 }
 
 fn apply(state: &mut State, cue_id: &str, cue: &Cue) {
@@ -203,6 +242,8 @@ impl CueList {
                 parsed,
                 block: false,
                 changes: clean,
+                timing: None,
+                follow_us: None,
             },
         );
         Ok(())
@@ -217,6 +258,40 @@ impl CueList {
             cue.number = number.to_string();
             cue.parsed = parsed;
         }
+        Ok(())
+    }
+
+    /// The cue's own timing, if it has one.
+    pub fn timing(&self, cue_id: &str) -> Result<Option<FadeSettings>, Error> {
+        self.cues
+            .get(cue_id)
+            .map(|c| c.timing)
+            .ok_or(Error::UnknownCue)
+    }
+
+    pub fn set_timing(&mut self, cue_id: &str, timing: Option<FadeSettings>) -> Result<(), Error> {
+        if let Some(t) = timing {
+            for us in [t.delay_us, t.up_us, t.down_us] {
+                time(us)?;
+            }
+        }
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        cue.timing = timing;
+        Ok(())
+    }
+
+    /// Time from this cue's start to the automatic start of the next cue.
+    pub fn follow_us(&self, cue_id: &str) -> Result<Option<i64>, Error> {
+        self.cues
+            .get(cue_id)
+            .map(|c| c.follow_us)
+            .ok_or(Error::UnknownCue)
+    }
+
+    pub fn set_follow(&mut self, cue_id: &str, follow_us: Option<i64>) -> Result<(), Error> {
+        let follow_us = follow_us.map(time).transpose()?;
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        cue.follow_us = follow_us;
         Ok(())
     }
 
@@ -328,10 +403,23 @@ impl CueList {
                 }
                 out.push('}');
             }
-            out.push_str("],\"id\":");
+            out.push(']');
+            if let Some(us) = cue.follow_us {
+                out.push_str(&format!(",\"follow_us\":{us}"));
+            }
+            out.push_str(",\"id\":");
             write_json_string(&mut out, cid);
             out.push_str(",\"number\":");
             write_json_string(&mut out, &cue.number);
+            if let Some(t) = cue.timing {
+                out.push_str(&format!(
+                    ",\"timing\":{{\"curve\":\"{}\",\"delay_us\":{},\"down_us\":{},\"up_us\":{}}}",
+                    t.curve.name(),
+                    t.delay_us,
+                    t.down_us,
+                    t.up_us
+                ));
+            }
             out.push('}');
         }
         out.push(']');
@@ -391,6 +479,12 @@ impl CueList {
             if let Some(cue) = list.cues.get_mut(id) {
                 cue.block = block;
             }
+            list.set_timing(id, load_timing(obj.get("timing"))?)?;
+            let follow = match obj.get("follow_us") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_i64().ok_or(Error::InvalidTime)?),
+            };
+            list.set_follow(id, follow)?;
         }
         Ok(list)
     }

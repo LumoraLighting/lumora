@@ -4,7 +4,8 @@
 use std::fs;
 use std::path::Path;
 
-use lumora_engine::cues::{CueList, Error};
+use lumora_engine::cues::{CueList, Error, MAX_TIME_US};
+use lumora_engine::fade::{Curve, FadeSettings};
 use serde_json::{json, Value};
 
 fn load() -> Value {
@@ -128,4 +129,32 @@ fn extreme_input_returns_errors() {
     assert!(cl.add_cue("c", &"9".repeat(100_000), &[]).is_err());
     assert!(CueList::loads(&"[".repeat(100_000)).is_err());
     assert!(CueList::loads("[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[{\"fixture\":\"f\",\"attribute\":\"d\",\"value\":99999999999999999999}]}]").is_err());
+}
+
+#[test]
+fn timing_is_checked_and_a_bad_edit_changes_nothing() {
+    let mut cl = CueList::new();
+    cl.add_cue("a", "1", &[]).unwrap();
+    let good = FadeSettings {
+        delay_us: 0,
+        up_us: MAX_TIME_US,
+        down_us: 1,
+        curve: Curve::EaseIn,
+    };
+    cl.set_timing("a", Some(good)).unwrap();
+    cl.set_follow("a", Some(5)).unwrap();
+    let before = cl.clone();
+    for us in [-1, MAX_TIME_US + 1, i64::MIN, i64::MAX] {
+        let bad = FadeSettings {
+            delay_us: us,
+            ..good
+        };
+        assert_eq!(cl.set_timing("a", Some(bad)), Err(Error::InvalidTime));
+        assert_eq!(cl.set_follow("a", Some(us)), Err(Error::InvalidTime));
+    }
+    assert_eq!(cl.set_timing("zz", None), Err(Error::UnknownCue));
+    assert_eq!(cl.set_follow("zz", None), Err(Error::UnknownCue));
+    assert_eq!(cl, before);
+    assert_eq!(cl.timing("a"), Ok(Some(good)));
+    assert_eq!(cl.follow_us("a"), Ok(Some(5)));
 }

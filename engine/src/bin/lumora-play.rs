@@ -20,7 +20,7 @@ const USAGE: &str = "usage: lumora-play --rig DIR --profile FILE [--fade SECONDS
 DIR holds patch.json and cues.json. Nothing is sent without --send.
 --interface is the IPv4 address of the network card to send from.
 --unicast sends to one receiver instead of sACN multicast.
---fade is the time for every cue, default 3. --rate is 1 to 44, default 40.";
+--fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.";
 
 struct Args {
     rig: PathBuf,
@@ -145,13 +145,17 @@ fn run(args: Args) -> Result<(), String> {
     let period = Duration::from_secs(1) / args.rate;
     let mut next = start;
     let mut problem: Option<String> = None;
+    let mut shown: Option<String> = None;
     loop {
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok(line) => match runner.command(&line, now_us()) {
-                Ok(Reply::Quit) => break,
-                Ok(Reply::Text(t)) => println!("{t}"),
-                Err(e) => println!("error: {e}"),
-            },
+            Ok(line) => {
+                match runner.command(&line, now_us()) {
+                    Ok(Reply::Quit) => break,
+                    Ok(Reply::Text(t)) => println!("{t}"),
+                    Err(e) => println!("error: {e}"),
+                }
+                shown = runner.cue().map(str::to_string);
+            }
             Err(RecvTimeoutError::Timeout) => {
                 // Report a problem once, not on every frame.
                 let result = runner.tick(now_us()).err();
@@ -161,6 +165,13 @@ fn run(args: Args) -> Result<(), String> {
                         None => println!("output works again"),
                     }
                     problem = result;
+                }
+                if runner.cue() != shown.as_deref() {
+                    // A cue started by itself.
+                    if let Ok(Reply::Text(t)) = runner.command("s", now_us()) {
+                        println!("{t}");
+                    }
+                    shown = runner.cue().map(str::to_string);
                 }
                 next += period;
                 let now = Instant::now();
