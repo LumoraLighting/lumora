@@ -1,0 +1,285 @@
+//! Master, blackout and autosave. Nothing is sent.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+use lumora_engine::autosave::{find, path_for, set_aside, Found, Writer};
+use lumora_engine::runner::{Reply, Runner};
+
+const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
+const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
+const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+const S: i64 = 1_000_000;
+
+fn load(show: &str) -> Runner {
+    Runner::load(PATCH, FIXTURES, PROFILE, show, 0).unwrap()
+}
+
+fn run(r: &mut Runner, t: i64, lines: &[&str]) -> String {
+    let mut last = String::new();
+    for line in lines {
+        match r.command(line, t) {
+            Ok(Reply::Text(text)) => last = text,
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+    last
+}
+
+/// Channel `c` of unit 1.
+fn out(r: &mut Runner, t: i64, c: usize) -> u8 {
+    r.tick(t).unwrap();
+    r.frames()[0][c - 1]
+}
+const CYAN: usize = 14;
+const DIMMER: usize = 53;
+
+#[test]
+fn master_and_blackout_dim_everything_and_change_nothing() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["f all", "dimmer 100", "cyan 100", "store 1", "clear", "c 1"],
+    );
+    let show = r.show();
+    assert_eq!(run(&mut r, 0, &["master 50"]), "master at 50%");
+    assert_eq!((out(&mut r, 0, DIMMER), out(&mut r, 0, CYAN)), (128, 255));
+    // The programmer and effects are dimmed too.
+    run(&mut r, 0, &["f 1", "dimmer 40"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 51);
+    run(&mut r, 0, &["step dimmer 100"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 128);
+    run(&mut r, 0, &["blackout"]);
+    for frame in r.frames() {
+        assert_eq!(frame.len(), 512);
+    }
+    r.tick(0).unwrap();
+    for n in 0..24 {
+        assert_eq!(r.frames()[n / 9][n % 9 * 54 + 52..][..2], [0, 0]);
+    }
+    let v = r.view(0).unwrap();
+    assert_eq!((&v["blackout"], &v["master"]), (&true.into(), &50.0.into()));
+    assert_eq!(v["units"][3]["levels"]["dimmer"], 0);
+    // The faders still show the value itself.
+    let all = v["attributes"].as_array().unwrap();
+    let dimmer = all.iter().find(|a| a["name"] == "dimmer").unwrap();
+    assert_eq!(dimmer["value"], 26214);
+    assert!(run(&mut r, 0, &["s"]).contains("BLACKOUT"));
+    // The show goes on in the dark, and comes back where it is.
+    run(
+        &mut r,
+        S,
+        &["clear", "blackout on", "blackout off", "master 100%"],
+    );
+    assert_eq!(out(&mut r, S, DIMMER), 255);
+    assert_eq!(r.show(), show);
+    // It works while paused, and also when the clock is wrong.
+    run(&mut r, 5 * S, &["p", "blackout"]);
+    assert_eq!(out(&mut r, 5 * S, DIMMER), 0);
+    assert!(r.command("g", 0).is_err());
+    assert_eq!(run(&mut r, 0, &["blackout"]), "full light");
+    assert_eq!(out(&mut r, 6 * S, DIMMER), 255);
+    for bad in [
+        "master",
+        "master 101",
+        "master -1",
+        "master x",
+        "master NaN",
+        "blackout 1",
+        "blackout x",
+    ] {
+        assert!(r.command(bad, 6 * S).is_err(), "{bad}");
+    }
+    assert_eq!(out(&mut r, 6 * S, DIMMER), 255);
+}
+
+#[test]
+fn recovered_changes_are_one_undo_step() {
+    let mut r = load("[]");
+    run(&mut r, 0, &["f 1", "dimmer 100", "store 1", "tempo 99"]);
+    let changed = r.show();
+    let mut r = load("[]");
+    let before = r.revision();
+    r.recover(&changed, 0).unwrap();
+    assert_ne!(r.revision(), before);
+    assert!(!r.is_saved());
+    assert_eq!(r.show(), changed);
+    run(&mut r, 0, &["undo"]);
+    assert!(r.is_saved());
+    assert!(r.recover("{", 0).is_err());
+    assert!(r.is_saved());
+}
+
+fn folder(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn autosave_files() {
+    let dir = folder("autosave files");
+    let show = dir.join("a.json");
+    assert_eq!(find(&show).unwrap(), Found::Nothing);
+    let (tx, problems) = std::sync::mpsc::channel();
+    let w = Writer::new(move |p| tx.send(p).unwrap());
+    // The show does not need to exist yet, nor its folder.
+    let deep = dir.join("new/b.json");
+    w.write(&deep, || "1".into());
+    w.write(&show, || "2".into());
+    w.write(&show, || "3".into());
+    w.remove(&dir.join("none.json"));
+    // A folder in the way is reported once.
+    std::fs::create_dir(path_for(&dir.join("c.json"))).unwrap();
+    w.write(&dir.join("c.json"), || "4".into());
+    w.write(&dir.join("c.json"), || "5".into());
+    w.finish();
+    assert_eq!(problems.iter().count(), 1);
+    assert_eq!(find(&deep).unwrap(), Found::Changes("1".into()));
+    assert_eq!(find(&show).unwrap(), Found::Changes("3".into()));
+    std::fs::write(&show, "x").unwrap();
+    let file = std::fs::File::options().append(true).open(&show).unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(9))
+        .unwrap();
+    assert_eq!(find(&show).unwrap(), Found::Older);
+    // Moved aside, never over an earlier one.
+    let first = set_aside(&path_for(&show)).unwrap();
+    std::fs::write(path_for(&show), "6").unwrap();
+    let second = set_aside(&path_for(&show)).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(std::fs::read_to_string(first).unwrap(), "3");
+    assert_eq!(find(&show).unwrap(), Found::Nothing);
+}
+
+struct Program {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
+}
+
+impl Program {
+    fn open(show: &Path) -> Program {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lumora-play"))
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+            .args(["--rig", "rigs/iforte-ltx-24", "--fade", "0"])
+            .args(["--profile", "profiles/robe-iforte-ltx-mode-1.json"])
+            .arg("--cues")
+            .arg(show)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        Program {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    fn say(&mut self, text: &str) {
+        self.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    /// Everything up to and including the line with `wanted`.
+    fn until(&mut self, wanted: &str) -> String {
+        let mut out = String::new();
+        loop {
+            let line = self
+                .lines
+                .next()
+                .unwrap_or_else(|| panic!("no {wanted} in {out}"));
+            out += &(line.unwrap() + "\n");
+            if out.contains(wanted) {
+                return out;
+            }
+        }
+    }
+
+    fn end(mut self) -> String {
+        drop(self.stdin.take());
+        let out: Vec<String> = self.lines.by_ref().map(|l| l.unwrap()).collect();
+        assert!(self.child.wait().unwrap().success());
+        out.join("\n")
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn wait_for(what: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !what() {
+        assert!(start.elapsed() < Duration::from_secs(20), "waited too long");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_crash_loses_nothing() {
+    let dir = folder("a crash");
+    let show = dir.join("a.json");
+    let kept = path_for(&show);
+    let mut p = Program::open(&show);
+    p.say("f 1\ndimmer 100\nstore 1\nsave\nstore 2\n");
+    p.until("cue 2 stored");
+    let saved = std::fs::read_to_string(&show).unwrap();
+    wait_for(|| kept.exists());
+    p.child.kill().unwrap();
+    drop(p);
+    assert_eq!(std::fs::read_to_string(&show).unwrap(), saved);
+
+    // The next start has the changes. Undo gives them up, redo is still there.
+    let mut p = Program::open(&show);
+    p.say("list\n");
+    let out = p.until("cue 2");
+    assert!(out.contains("RECOVERED"), "{out}");
+    p.say("undo\nlist\n");
+    p.until("cue 1");
+    wait_for(|| !kept.exists());
+    p.say("redo\n");
+    p.until("done again");
+    wait_for(|| kept.exists());
+    p.say("save\n");
+    p.until("saved");
+    wait_for(|| !kept.exists());
+    assert!(!p.end().contains("not saved"));
+    assert_ne!(std::fs::read_to_string(&show).unwrap(), saved);
+
+    // The end of input keeps the changes at once; q! does not want them.
+    let mut p = Program::open(&show);
+    p.say("name 1 x\n");
+    assert!(p.end().contains("come back the next time"));
+    assert!(kept.exists());
+    let mut p = Program::open(&show);
+    p.say("q\nq!\n");
+    let out = p.end();
+    assert!(
+        out.contains("RECOVERED") && out.contains("error: the show is not saved"),
+        "{out}"
+    );
+    assert!(!kept.exists());
+
+    // Changes that do not fit are put aside and the show still opens.
+    for bad in ["{", r#"{"cues":[],"new":1}"#] {
+        std::fs::write(&kept, bad).unwrap();
+        let mut p = Program::open(&show);
+        p.say("list\n");
+        assert!(p.until("cue 2").contains("are not used"));
+        assert!(!kept.exists());
+    }
+    assert!(dir.join("a.json.autosave.old2").exists());
+}

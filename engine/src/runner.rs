@@ -30,7 +30,7 @@ use crate::profile::{Frame, Profile, Renderer, Transition, FRAME_SIZE};
 use crate::show::{Show, MAX_TEMPO, MIN_TEMPO};
 
 pub const HELP: &str =
-    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release | s: status | tap, or tempo BPM: the beat for effects | save [FILE] | q: quit | help: editing commands";
+    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release | s: status | tap, or tempo BPM: the beat for effects | blackout: off or back on | master PERCENT | save [FILE] | q: quit | help: editing commands";
 
 /// Taps further apart than this start over.
 const TAP_PAUSE_US: i64 = 3_000_000;
@@ -186,13 +186,33 @@ impl Runner {
     /// The show as text, for saving. It takes the tempo along, but a new tempo
     /// alone does not make the show unsaved.
     pub fn show(&self) -> String {
+        self.snapshot().dumps()
+    }
+
+    /// The show as it is now, to turn into text somewhere else.
+    pub fn snapshot(&self) -> Show {
         let mut show = self.editor.show().clone();
         show.tempo = self.playback.tempo();
-        show.dumps()
+        show
     }
 
     pub fn saved(&mut self) {
         self.saved = self.editor.show().clone();
+    }
+
+    /// Another number means that the show may have changed.
+    pub fn revision(&self) -> u64 {
+        self.editor.revision()
+    }
+
+    /// Go on with changes that were not saved, from [`Runner::show`] of an
+    /// earlier run. Undo goes back to the saved show. Check first that they
+    /// can be loaded with this rig.
+    pub fn recover(&mut self, show: &str, now_us: i64) -> Result<(), String> {
+        let show = Show::loads(show)?;
+        self.playback.set_tempo(show.tempo, now_us).map_err(text)?;
+        self.editor.replace(show);
+        self.show_edits(now_us)
     }
 
     pub fn is_saved(&self) -> bool {
@@ -201,9 +221,13 @@ impl Runner {
 
     /// Run one command line. A failed command changes nothing.
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
-        self.advance(now_us)?;
         let line = line.trim();
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        // First of all, so that no other problem can stand in the way.
+        if let Some(reply) = self.darken(word, rest.trim()) {
+            return reply.map(Reply::Text);
+        }
+        self.advance(now_us)?;
         match (word, rest.trim()) {
             ("" | "g", "") => {
                 let id = self.playback.next_cue(self.cues()).map_err(text)?;
@@ -276,7 +300,7 @@ impl Runner {
         let status = self.playback.status(now_us).map_err(text)?;
         let mut values = self.playback.values_at(now_us).map_err(text)?;
         values.extend(self.editor.programmer().map(|(k, v)| (k.clone(), v)));
-        let output = self.playback.with_effects(values.clone(), now_us);
+        let output = self.playback.output(values.clone(), now_us);
         let output = output.map_err(text)?;
         let running = self.playback.effect_targets();
         let level_in = |values: &BTreeMap<playback::Key, u16>, unit: &str, attribute: &str| {
@@ -375,12 +399,51 @@ impl Runner {
             "fading": status.fading,
             "follow_left": left.map(|us| us / 1e6),
             "default_time": self.fade.up_us as f64 / 1e6,
+            "master": self.master(),
+            "blackout": self.playback.is_blackout(),
             "tempo": f64::from(self.playback.tempo()) / SPEED_UNIT,
             "beat": self.playback.beat_at(now_us).map_err(text)?,
             "programmer": self.editor.programmer().len(),
             "saved": self.is_saved(),
             "sending": self.output.is_some(),
         }))
+    }
+
+    fn darken(&mut self, word: &str, rest: &str) -> Option<Result<String, String>> {
+        match (word, rest) {
+            ("blackout", "" | "on" | "off") => {
+                let on = match rest {
+                    "" => !self.playback.is_blackout(),
+                    word => word == "on",
+                };
+                self.playback.set_blackout(on);
+            }
+            ("blackout", _) => return Some(Err("blackout, blackout on or blackout off".into())),
+            ("master", level) => {
+                let level = level.strip_suffix('%').unwrap_or(level).replace(',', ".");
+                let level = level.parse::<f64>().ok();
+                match level.filter(|l| (0.0..=100.0).contains(l)) {
+                    Some(l) => self.playback.set_master((l * 655.35).round() as u16),
+                    None => return Some(Err("master goes from 0 to 100".into())),
+                }
+            }
+            _ => return None,
+        }
+        Some(Ok(self.dark().unwrap_or("full light".into())))
+    }
+
+    /// In percent, with one decimal.
+    fn master(&self) -> f64 {
+        (f64::from(self.playback.master()) / 65.535).round() / 10.0
+    }
+
+    /// What holds the light down, if anything does.
+    fn dark(&self) -> Option<String> {
+        match (self.playback.is_blackout(), self.playback.master()) {
+            (true, _) => Some("BLACKOUT, all dimmers are at 0".into()),
+            (_, u16::MAX) => None,
+            _ => Some(format!("master at {}%", self.master())),
+        }
     }
 
     fn tempo(&self) -> String {
@@ -517,6 +580,9 @@ impl Runner {
         }
         if !moving.is_empty() {
             out.push_str(&format!(" | effects on {} units", moving.len()));
+        }
+        if let Some(dark) = self.dark() {
+            out.push_str(&format!(" | {dark}"));
         }
         let values = self.editor.programmer().len();
         if values > 0 {

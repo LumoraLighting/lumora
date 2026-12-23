@@ -123,6 +123,19 @@ Type `tap` on the beat, or `tempo 128`. The second tap sets the tempo, and more 
 - `save` keeps the tempo in the show, but a new tempo alone does not count as unsaved.
 - Pause holds the beat too, so tap again afterwards.
 
+### During a show
+| Command | Does |
+|---|---|
+| `blackout` | All dimmers to 0 at once, or back on. Cues and effects go on in the dark |
+| `master 50` | Dim everything to 50 % of what the cues say |
+
+- Both work while paused, and change nothing in the show. A new start has full light.
+- Blackout is not an emergency stop. Lamps still move, and it needs Lumora and the network to work.
+- Changes you have not saved are written to `shows/my-show.json.autosave` within about 2 seconds. After a crash they come back at the next start. `save` keeps them and `undo` goes back to the saved show.
+- Autosave needs a file, so start with `--cues` or save early. It keeps cues, groups and presets, not values you have not stored, nor which cue was playing.
+- `q!` throws the changes away. If the show was written after the autosave, for example because you copied a backup over it, the autosave is set aside as `.autosave.old1` and not used.
+- Do not open the same show in two Lumoras at once.
+
 ## Control page
 Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on the same computer. The terminal must stay open, and its commands still work.
 
@@ -130,6 +143,7 @@ Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on t
 - Choose what to move under Effects and start it. Each running effect gets its own faders for value or size, speed and spread. They show the first selected unit.
 - Colour wheels, gobos, shutter and other attributes are not drawn. A dashed ring on a unit means that a colour wheel is in use.
 - Tap with the button or the T key. The button lights up on the beat. Choose how many beats an effect takes in its row.
+- Master and Blackout are always at the bottom of the page.
 - One drag of a fader is one step for Undo.
 - Values you set are pink until you press Clear. Then the cues show again.
 - The command line at the bottom takes the same commands as the terminal, except that an empty line does nothing and `q` works only in the terminal.

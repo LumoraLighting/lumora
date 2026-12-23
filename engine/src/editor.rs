@@ -99,6 +99,8 @@ pub struct Editor {
     /// last undo step was made for. One movement is one undo step.
     gesture: Option<u64>,
     last_gesture: Option<u64>,
+    /// Counts changes, also undo and redo.
+    revision: u64,
 }
 
 fn text(e: impl Display) -> String {
@@ -159,11 +161,25 @@ impl Editor {
             redo: Vec::new(),
             gesture: None,
             last_gesture: None,
+            revision: 0,
         }
     }
 
     pub fn show(&self) -> &Show {
         &self.state.show
+    }
+
+    /// Another number means that something may have changed.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Take another version of the show, as one undo step.
+    pub fn replace(&mut self, show: Show) {
+        let _ = self.edit(|s, _, _| {
+            s.show = show;
+            Ok(String::new())
+        });
     }
 
     pub fn cues(&self) -> &CueList {
@@ -229,12 +245,14 @@ impl Editor {
             ("renumber", [old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
             ("undo", []) => {
                 self.last_gesture = None;
+                self.revision += 1;
                 Self::swap(&mut self.state, &mut self.undo, &mut self.redo)
                     .map(|_| "undone".into())
                     .ok_or("nothing to undo".into())
             }
             ("redo", []) => {
                 self.last_gesture = None;
+                self.revision += 1;
                 Self::swap(&mut self.state, &mut self.redo, &mut self.undo)
                     .map(|_| "done again".into())
                     .ok_or("nothing to redo".into())
@@ -331,6 +349,7 @@ impl Editor {
                 self.undo.remove(0);
             }
             self.redo.clear();
+            self.revision += 1;
         }
         Ok(reply)
     }

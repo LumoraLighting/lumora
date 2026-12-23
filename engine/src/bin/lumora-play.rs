@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use lumora_engine::autosave::{self, write_file, Found, Writer};
 use lumora_engine::output::{Config, Destination, Output, SACN_PORT};
 use lumora_engine::runner::{Reply, Runner, HELP};
 use lumora_engine::web::{self, Call};
@@ -21,6 +22,7 @@ const USAGE: &str = "usage: lumora-play --rig DIR --profile FILE [--cues FILE] [
 
 DIR holds patch.json, fixtures.json and cues.json. Nothing is sent without --send.
 --cues is your own show, used instead of cues.json. A new file starts empty.
+Unsaved changes to it are kept in FILE.autosave and come back after a crash.
 --interface is the IPv4 address of the network card to send from.
 --unicast sends to one receiver instead of sACN multicast.
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
@@ -121,20 +123,6 @@ fn cid() -> [u8; 16] {
     out
 }
 
-/// Write through a temporary file, so a failure cannot damage an old show.
-fn save(path: &Path, show: &str) -> Result<(), String> {
-    let write = || {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut temporary = path.as_os_str().to_owned();
-        temporary.push(".tmp");
-        std::fs::write(&temporary, show)?;
-        std::fs::rename(&temporary, path)
-    };
-    write().map_err(|e| format!("not saved: {}: {e}", path.display()))
-}
-
 /// Where `save` or `save FILE` goes. Another show is never overwritten.
 fn save_path(current: Option<&PathBuf>, file: Option<String>) -> Result<PathBuf, String> {
     match (file.map(PathBuf::from), current) {
@@ -151,14 +139,93 @@ fn save_path(current: Option<&PathBuf>, file: Option<String>) -> Result<PathBuf,
 fn save_show(
     runner: &mut Runner,
     current: &mut Option<PathBuf>,
+    changes: &mut Changes,
     file: Option<String>,
 ) -> Result<String, String> {
     let path = save_path(current.as_ref(), file)?;
-    save(&path, &runner.show())?;
+    write_file(&path, &runner.show()).map_err(|e| format!("not saved: {}: {e}", path.display()))?;
     runner.saved();
     let reply = format!("saved {}", path.display());
+    changes.forget(current.as_deref());
+    if current.as_ref() != Some(&path) {
+        // Changes to a show that had this name before. Usually there are none.
+        let _ = autosave::set_aside(&autosave::path_for(&path));
+    }
     *current = Some(path);
     Ok(reply)
+}
+
+/// At most this much work is lost in a crash.
+const AUTOSAVE: Duration = Duration::from_secs(2);
+
+/// Keeps the changes that are not saved in the autosave.
+struct Changes {
+    writer: Writer,
+    /// Whether there is an autosave.
+    kept: bool,
+    revision: u64,
+    next: Instant,
+}
+
+impl Changes {
+    fn keep(&mut self, runner: &Runner, show: Option<&Path>) {
+        let Some(show) = show else { return };
+        self.revision = runner.revision();
+        if runner.is_saved() {
+            if std::mem::take(&mut self.kept) {
+                self.writer.remove(show);
+            }
+            return;
+        }
+        let now = runner.snapshot();
+        self.writer.write(show, move || now.dumps());
+        self.kept = true;
+    }
+
+    fn keep_now_and_then(&mut self, runner: &Runner, show: Option<&Path>) {
+        let now = Instant::now();
+        if runner.revision() != self.revision && now >= self.next {
+            self.next = now + AUTOSAVE;
+            self.keep(runner, show);
+        }
+    }
+
+    fn forget(&mut self, show: Option<&Path>) {
+        self.kept = false;
+        if let Some(show) = show {
+            self.writer.remove(show);
+        }
+    }
+}
+
+/// Take up the changes from an earlier run that did not end well. `check` says
+/// whether they fit this rig. Returns whether there is an autosave.
+fn recover(
+    runner: &mut Runner,
+    show: &Path,
+    check: impl Fn(&str) -> Result<(), String>,
+) -> Result<bool, String> {
+    let path = autosave::path_for(show);
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let why = match autosave::find(show).map_err(failed)? {
+        Found::Nothing => return Ok(false),
+        Found::Older => "the show was written later".to_string(),
+        Found::Changes(text) => match check(&text).and_then(|_| runner.recover(&text, 0)) {
+            Ok(()) => {
+                if !runner.is_saved() {
+                    println!("RECOVERED changes that were not saved. save keeps them, undo goes back to the saved show");
+                }
+                return Ok(true);
+            }
+            Err(e) => e,
+        },
+    };
+    let kept = autosave::set_aside(&path).map_err(failed)?;
+    println!(
+        "Unsaved changes from earlier are not used: {why}. They are in {}",
+        kept.display()
+    );
+    Ok(false)
 }
 
 /// Serve the control page. Its calls are answered by the main loop.
@@ -191,13 +258,15 @@ fn run(args: Args) -> Result<(), String> {
         Some(file) => read(file.clone())?,
         None => read(args.rig.join("cues.json"))?,
     };
-    let mut runner = Runner::load(
-        &read(args.rig.join("patch.json"))?,
-        &read(args.rig.join("fixtures.json"))?,
-        &read(args.profile)?,
-        &cues,
-        args.fade_us,
-    )?;
+    let patch = read(args.rig.join("patch.json"))?;
+    let fixtures = read(args.rig.join("fixtures.json"))?;
+    let profile = read(args.profile)?;
+    let load = |show: &str| Runner::load(&patch, &fixtures, &profile, show, args.fade_us);
+    let mut runner = load(&cues)?;
+    let kept = match &show {
+        Some(file) => recover(&mut runner, file, |text| load(text).map(|_| ()))?,
+        None => false,
+    };
     let universes = runner.universes();
     match args.interface {
         Some(interface) if args.send => {
@@ -219,6 +288,13 @@ fn run(args: Args) -> Result<(), String> {
     println!("{HELP}");
 
     let (tx, rx) = mpsc::channel();
+    let mut changes = Changes {
+        // Also one that says the same as the show is looked at soon.
+        revision: u64::MAX,
+        kept,
+        next: Instant::now(),
+        writer: Writer::new(|problem| println!("error: {problem}")),
+    };
     if let Some(port) = args.ui {
         serve(port, tx.clone())?;
     }
@@ -259,7 +335,9 @@ fn run(args: Args) -> Result<(), String> {
                             |line: &String| match runner.command_in(gesture, line, now_us())? {
                                 Reply::Quit => Err("quit in the terminal".to_string()),
                                 Reply::Text(t) => Ok(t),
-                                Reply::Save(file) => save_show(&mut runner, &mut show, file),
+                                Reply::Save(file) => {
+                                    save_show(&mut runner, &mut show, &mut changes, file)
+                                }
                             };
                         let replies: Result<Vec<String>, String> =
                             lines.iter().map(&mut run).collect();
@@ -271,12 +349,18 @@ fn run(args: Args) -> Result<(), String> {
             }
             Ok(Event::Line(line)) => {
                 match runner.command(&line, now_us()) {
-                    Ok(Reply::Quit) => break,
+                    Ok(Reply::Quit) => {
+                        // Saved, or not wanted.
+                        changes.forget(show.as_deref());
+                        break;
+                    }
                     Ok(Reply::Text(t)) => println!("{t}"),
-                    Ok(Reply::Save(file)) => match save_show(&mut runner, &mut show, file) {
-                        Ok(reply) => println!("{reply}"),
-                        Err(e) => println!("error: {e}"),
-                    },
+                    Ok(Reply::Save(file)) => {
+                        match save_show(&mut runner, &mut show, &mut changes, file) {
+                            Ok(reply) => println!("{reply}"),
+                            Err(e) => println!("error: {e}"),
+                        }
+                    }
                     Err(e) => println!("error: {e}"),
                 }
                 shown = runner.cue().map(str::to_string);
@@ -298,6 +382,7 @@ fn run(args: Args) -> Result<(), String> {
                     }
                     shown = runner.cue().map(str::to_string);
                 }
+                changes.keep_now_and_then(&runner, show.as_deref());
                 next += period;
                 let now = Instant::now();
                 if next < now {
@@ -308,12 +393,21 @@ fn run(args: Args) -> Result<(), String> {
             Ok(Event::EndOfInput) | Err(RecvTimeoutError::Disconnected) => {
                 if !runner.is_saved() {
                     println!("warning: the show was not saved");
+                    changes.keep(&runner, show.as_deref());
+                    if let Some(show) = &show {
+                        println!(
+                            "The changes come back the next time you open {}",
+                            show.display()
+                        );
+                    }
                 }
                 break;
             }
         }
     }
-    runner.stop()
+    let stopped = runner.stop();
+    changes.writer.finish();
+    stopped
 }
 
 fn main() -> ExitCode {

@@ -37,6 +37,9 @@
 //!   cue. The others change at once, or after `amount` has faded out when the
 //!   effect is released, so an effect keeps its movement while it fades.
 //!   Pausing holds effects too.
+//! * The master and blackout come last. They scale `dimmer` on every fixture
+//!   that has one, whatever cues, effects and the programmer say, and they work
+//!   while paused. No stored value changes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -50,6 +53,9 @@ use crate::profile::{self, Frame, Renderer, Transition, Values};
 
 /// Source id and priority of cue values in the internal merger.
 const SOURCE: &str = "playback";
+
+/// The attribute that the master and blackout work on.
+const DIMMER: &str = "dimmer";
 
 pub type Key = (String, String);
 
@@ -228,6 +234,9 @@ pub struct Playback {
     seq: i64,
     clocks: Clocks,
     beat: Beat,
+    /// 65535 is full.
+    master: u16,
+    blackout: bool,
 }
 
 impl Playback {
@@ -248,6 +257,8 @@ impl Playback {
             seq: 0,
             clocks: Clocks::default(),
             beat: Beat::new(DEFAULT_TEMPO),
+            master: u16::MAX,
+            blackout: false,
         }
     }
 
@@ -389,17 +400,47 @@ impl Playback {
         Ok(())
     }
 
-    /// What `values` become with their effects at `now_us`.
-    pub fn with_effects(
+    pub fn master(&self) -> u16 {
+        self.master
+    }
+
+    pub fn set_master(&mut self, level: u16) {
+        self.master = level;
+    }
+
+    pub fn is_blackout(&self) -> bool {
+        self.blackout
+    }
+
+    pub fn set_blackout(&mut self, on: bool) {
+        self.blackout = on;
+    }
+
+    /// What `values` become at `now_us` with their effects, the master and
+    /// blackout.
+    pub fn output(
         &self,
         values: BTreeMap<Key, u16>,
         now_us: i64,
     ) -> Result<BTreeMap<Key, u16>, Error> {
         let vt = self.virtual_time(now_us)?;
-        Ok(self.clocks.apply(values, vt, &self.beat, |k| {
+        let default = |k: &Key| {
             let default = self.renderer.default_of(&k.0, &k.1);
             default.and_then(|d| u16::try_from(d).ok()).unwrap_or(0)
-        }))
+        };
+        let mut out = self.clocks.apply(values, vt, &self.beat, default);
+        let master = if self.blackout { 0 } else { self.master };
+        if master < u16::MAX {
+            for fixture in self.renderer.fixtures() {
+                if self.renderer.default_of(fixture, DIMMER).is_some() {
+                    let key = (fixture.clone(), DIMMER.to_string());
+                    let full = out.get(&key).copied().unwrap_or_else(|| default(&key));
+                    let level = u32::from(full) * u32::from(master) / u32::from(u16::MAX);
+                    out.insert(key, level as u16);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Merge playback values with programmer values and render one frame per
@@ -424,7 +465,7 @@ impl Playback {
         let vt = self.virtual_time(now_us)?;
         self.clocks.update(&merged, vt, &self.beat);
         let mut out = Values::new();
-        for ((fixture, attribute), v) in self.with_effects(merged, now_us)? {
+        for ((fixture, attribute), v) in self.output(merged, now_us)? {
             out.entry(fixture)
                 .or_default()
                 .insert(attribute, u64::from(v));
