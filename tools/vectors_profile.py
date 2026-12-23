@@ -1,4 +1,6 @@
 """Shared vectors for lumora/profile.py (discovered by gen_vectors.py)."""
+import json
+
 from lumora.patch import Patch
 from lumora.profile import Profile, render_frames
 
@@ -29,10 +31,26 @@ def mixing(**lists):
     return Profile("A", "RGBW", "m", 5, rows, **lists).dumps()
 
 
+def bar(dimmed, *dimmers):
+    rows = [("cyan.1", 1, None, 0), ("cyan.2", 2, 3, 0), ("white.2", 4, None, 0)]
+    rows += [(n, 5 + i, None, 65535) for i, n in enumerate(dimmers)]
+    data = {"manufacturer": "A", "model": "Bar", "mode": "m", "channels": 6,
+            "attributes": [dict(zip(("name", "coarse", "fine", "default"), r))
+                           for r in rows],
+            "inverted": ["cyan.1", "cyan.2"], "dimmed": dimmed}
+    return json.dumps(data)
+
+
+ALL = ["cyan.1", "cyan.2", "white.2"]
+
+
 def loads_inputs():
     g = good()
     m = mixing(inverted=["yellow", "cyan"], dimmed=["cyan"])
     return [
+        bar(ALL), bar(ALL, "dimmer"), bar(ALL, "dimmer.2"),
+        bar(["cyan.1", "dimmer.2"], "dimmer.2"),
+        bar(["dimmer.2"], "dimmer", "dimmer.2"), bar(["dimmer.1"]),
         g,
         '{"manufacturer":"a","model":"b","mode":"c","channels":1,"attributes":[]}',
         ' {"mode":"c","model":"b","manufacturer":"a","channels":2,'
@@ -133,7 +151,17 @@ def render_cases():
     rgbw = mixing(inverted=ink, dimmed=ink + ["white"])
     plain = mixing(inverted=ink)
     five_two = [("f1", 1, 1, 5), ("f2", 1, 6, 5)]
+    bars = [("f1", 1, 1, 6), ("f2", 1, 7, 6), ("f3", 1, 13, 6)]
+    kinds = {"f1": bar(ALL), "f2": bar(ALL, "dimmer"),
+             "f3": bar(["cyan.1", "dimmer.2"], "dimmer.2")}
     cases = [
+        # Cells: a dimmer for each, below the one for all.
+        (bars, kinds, []),
+        (bars, kinds, [[f, a, v] for f in kinds for a, v in
+                       (("dimmer", 0xC000), ("dimmer.1", 0x8000),
+                        ("cyan.2", 0x1234), ("white.2", 0xFFFF))]),
+        (bars, kinds, [["f1", "dimmer", 65535], ["f1", "dimmer.2", 0],
+                       ["f2", "dimmer.2", 0x4000], ["f3", "dimmer.2", 0x4000]]),
         # Colour mixing with and without a dimmer of its own.
         (five_two, {"f1": rgbw, "f2": plain}, []),
         (five_two, {"f1": rgbw, "f2": plain},

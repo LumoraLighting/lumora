@@ -189,19 +189,50 @@ fn cells_are_numbered() {
     assert_eq!(m.profile.channels(), 10);
     assert_eq!(
         names(&m.profile),
-        "dimmer cyan_1 magenta_1 yellow_1 cyan_2 magenta_2 yellow_2 cyan_3 magenta_3 yellow_3"
+        "dimmer cyan.1 magenta.1 yellow.1 cyan.2 magenta.2 yellow.2 cyan.3 magenta.3 yellow.3"
     );
-    assert!(m.notes[0].contains("more than one of cyan, magenta, yellow"));
-    // The dimmer that Lumora makes reaches all cells.
+    assert_eq!(m.profile.cells(), [1, 2, 3]);
+    assert!(m.notes[0].contains("3 cells"), "{:?}", m.notes);
+    assert_eq!(m.profile.default("dimmer.2"), Some(0xFFFF));
+    // Without a dimmer channel, there is one for the bar and one for each cell.
     let m = made(&file(&bar(""), &cells));
     let v: Value = serde_json::from_str(&m.profile.dumps()).unwrap();
     assert_eq!(v["dimmed"].as_array().unwrap().len(), 9);
     assert_eq!(v["inverted"].as_array().unwrap().len(), 9);
-    // Several dimmers get one above them, and are open themselves.
-    let m = made(&file(&bar(""), &[channel("1", own, "Dimmer", "")]));
-    assert_eq!(names(&m.profile), "dimmer_1 dimmer_2 dimmer_3");
-    assert_eq!(m.profile.default("dimmer_2"), Some(0xFFFF));
     assert_eq!(m.profile.default("dimmer"), Some(0));
+    assert_eq!(m.profile.default("dimmer.3"), Some(0xFFFF));
+    // Dimmers in the cells get one above them, and are open themselves.
+    let m = made(&file(&bar(""), &[channel("1", own, "Dimmer", "")]));
+    assert_eq!(names(&m.profile), "dimmer.1 dimmer.2 dimmer.3");
+    assert_eq!(m.profile.default("dimmer.2"), Some(0xFFFF));
+    assert_eq!(m.profile.default("dimmer"), Some(0));
+}
+
+#[test]
+fn parts_with_the_same_attributes_are_cells() {
+    // Without references, as in many files. The heads share a yoke.
+    let heads = r#"<Geometry Name="Body"><Axis Name="Yoke">
+        <Axis Name="Left"><Beam Name="L"/></Axis><Axis Name="Right"><Beam Name="R"/></Axis>
+        </Axis></Geometry>"#;
+    let at = |g: &str| format!(r#"Geometry="{g}""#);
+    let list = [
+        channel("1", &at("Yoke"), "Pan", ""),
+        channel("2", &at("Right"), "Tilt", ""),
+        channel("3", &at("R"), "Dimmer", ""),
+        channel("4", &at("Left"), "Tilt", ""),
+        channel("5", &at("L"), "Dimmer", ""),
+        channel("6", &at("L"), "Zoom", ""),
+        channel("7", &at("Body"), "Control1", ""),
+        channel("8", &at("L"), "Control1", ""),
+    ];
+    let m = made(&file(heads, &list));
+    assert_eq!(
+        names(&m.profile),
+        "pan tilt.1 dimmer.1 tilt.2 dimmer.2 zoom control_1_1 control_1_2"
+    );
+    // Twice in one place is not a cell.
+    let twice = [channel("1", "", "Zoom", ""), channel("2", "", "Zoom", "")];
+    assert_eq!(names(&made(&file(BODY, &twice)).profile), "zoom_1 zoom_2");
 }
 
 #[test]

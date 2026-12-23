@@ -6,6 +6,7 @@ const $ = (id) => document.getElementById(id);
 const FULL = 65535;
 const MAIN = ["dimmer", "cyan", "magenta", "yellow", "white", "cto", "zoom"];
 const POSITION = ["pan", "tilt"];
+const COLOUR = ["cyan", "magenta", "yellow"];
 
 let state = null;
 let chosen = null; // cue number the edit fields show
@@ -104,14 +105,15 @@ function tile(number) {
   const beam = svg("polygon", {});
   const pool = svg("ellipse", {});
   const lens = svg("circle", { class: "lens", cx: 50, cy: 12, r: 7 });
-  art.append(beam, pool, lens);
+  const grid = svg("g", {});
+  art.append(beam, pool, lens, grid);
   const label = make("span", "label");
   const level = make("span", "level");
   label.append(make("b", "", number), level);
   e.append(art, label);
   e.addEventListener("click", (event) => pick(number, event.shiftKey));
   $("units").append(e);
-  return { e, beam, pool, lens, level };
+  return { e, beam, pool, lens, level, grid, cells: [] };
 }
 
 function drawUnits(units) {
@@ -131,11 +133,7 @@ function drawUnit(unit) {
   if (!tiles.has(number)) tiles.set(number, tile(number));
   const t = tiles.get(number);
   const v = (name, other = 0) => (unit.levels[name] ?? other) / FULL;
-  // Colour mixing on a white source, with the warm filter on top.
-  const warm = [0, 0.28, 0.58];
-  const rgb = ["cyan", "magenta", "yellow"].map((c, i) =>
-    Math.round(255 * Math.min(1, (1 - v(c)) * (1 - warm[i] * v("cto")) + v("white"))));
-  const colour = `rgb(${rgb.join(" ")})`;
+  const colour = colourOf(unit.levels);
   // The beam lands where the dot is on the pan and tilt pad.
   const x = 14 + 72 * v("pan", FULL / 2);
   const y = 68 - 32 * v("tilt", FULL / 2);
@@ -156,7 +154,109 @@ function drawUnit(unit) {
   t.e.title = `${typeLabel(unit.type)}${wheel ? ". A colour wheel is in use. Its colour is not shown." : ""}`;
   t.level.textContent = `${Math.round(dimmer * 100)}%`;
   t.e.classList.toggle("held", unit.programmer);
-  t.e.setAttribute("aria-pressed", unit.selected);
+  const some = unit.cells.some((c) => c.selected);
+  t.e.setAttribute("aria-pressed", unit.selected ? "true" : some ? "mixed" : "false");
+  drawCells(t, unit);
+}
+
+// Colour mixing on a white source, with the warm filter on top. `light` dims it
+// for cells, which are drawn without a beam.
+function colourOf(levels, light = 1) {
+  const v = (name) => (levels[name] ?? 0) / FULL;
+  const warm = [0, 0.28, 0.58];
+  const inked = COLOUR.some((c) => c in levels);
+  const rgb = COLOUR.map((c, i) => {
+    // White LEDs alone are dark until they are turned up.
+    const mixed = inked || !("white" in levels) ? (1 - v(c)) * (1 - warm[i] * v("cto")) : 0;
+    return Math.round(255 * light * Math.min(1, mixed + v("white")));
+  });
+  return `rgb(${rgb.join(" ")})`;
+}
+
+const cellColour = (unit, cell) => {
+  const light = ((unit.levels.dimmer ?? FULL) / FULL) * ((cell.levels.dimmer ?? FULL) / FULL);
+  return light > 0 ? colourOf(cell.levels, 0.15 + 0.85 * light) : "#060b1b";
+};
+
+// A unit with cells is drawn as its cells, up to 16 in a row.
+function drawCells(t, unit) {
+  const n = unit.cells.length;
+  for (const e of [t.beam, t.pool, t.lens]) e.style.display = n ? "none" : "";
+  if (t.cells.length !== n) {
+    const across = Math.min(n, 16);
+    const rows = Math.ceil(n / across) || 1;
+    const [w, h] = [92 / across, Math.min(60 / rows, 40)];
+    t.cells = unit.cells.map((_, i) => svg("rect", {
+      class: "cell",
+      x: 4 + w * (i % across) + 0.5,
+      y: 40 - (h * rows) / 2 + h * Math.floor(i / across) + 0.5,
+      width: w - 1,
+      height: h - 1,
+    }));
+    t.grid.replaceChildren(...t.cells);
+  }
+  unit.cells.forEach((cell, i) => {
+    t.cells[i].style.fill = cellColour(unit, cell);
+    t.cells[i].classList.toggle("on", cell.selected);
+  });
+}
+
+// Buttons for the cells of the units that are selected.
+function drawBars(units) {
+  const shown = units.filter((u) => u.cells.length && (u.selected || u.cells.some((c) => c.selected)));
+  $("cells").hidden = !shown.length;
+  $("all-cells").disabled = !shown.some((u) => u.selected);
+  list("bars", shown.map((u) => [u.number, ...u.cells.map((c) => c.number)]), ([number, ...cells]) => {
+    const row = make("div", "bar");
+    row.setAttribute("role", "group");
+    row.setAttribute("aria-label", `Unit ${number}`);
+    const whole = make("button", "whole", number);
+    whole.title = "The whole unit";
+    whole.addEventListener("click", () => choosing((now) => [...now.filter((s) => unitOf(s) !== number), number]));
+    row.append(whole, ...cells.map((c) => {
+      const b = make("button", "cell", c);
+      b.setAttribute("aria-label", `Cell ${number}.${c}`);
+      b.addEventListener("click", (event) => pickCell(number, c, event.shiftKey));
+      return b;
+    }));
+    return row;
+  });
+  shown.forEach((unit, i) => {
+    const [whole, ...cells] = $("bars").children[i].children;
+    whole.setAttribute("aria-pressed", unit.selected);
+    unit.cells.forEach((cell, k) => {
+      cells[k].style.setProperty("--light", cellColour(unit, cell));
+      cells[k].classList.toggle("held", cell.programmer);
+      cells[k].setAttribute("aria-pressed", unit.selected || cell.selected);
+    });
+  });
+}
+
+const unitOf = (selected) => Number(String(selected).split(".")[0]);
+
+function choosing(change) {
+  // Two quick clicks must both count, before the next state arrives.
+  state.selection = change([...state.selection]);
+  run(state.selection.length ? `f ${state.selection.join(" ")}` : "f none");
+}
+
+let lastCell = null;
+function pickCell(number, cell, range) {
+  const name = `${number}.${cell}`;
+  const unit = state.units.find((u) => u.number === number);
+  let picked = [name];
+  if (range && lastCell?.number === number) {
+    const [a, b] = [lastCell.cell, cell].sort((x, y) => x - y);
+    const between = unit.cells.map((c) => c.number).filter((c) => c >= a && c <= b);
+    picked = between.map((c) => `${number}.${c}`);
+  }
+  lastCell = { number, cell };
+  choosing((now) => {
+    // From the whole unit, the first click chooses just that cell.
+    const others = now.filter((s) => s !== number);
+    if (!range && others.includes(name)) return others.filter((s) => s !== name);
+    return [...others, ...picked.filter((p) => !others.includes(p))];
+  });
 }
 
 const typeLabel = (name) => state.types.find((t) => t.name === name)?.label ?? name;
@@ -164,17 +264,18 @@ const typeLabel = (name) => state.types.find((t) => t.name === name)?.label ?? n
 let lastPicked = null;
 function pick(number, range) {
   if (!state) return;
-  let now = [...state.selection];
+  // The whole unit takes the place of its cells.
+  const same = (s) => s !== number && unitOf(s) === number;
+  let now = state.selection.filter((s) => !same(s));
   if (range && lastPicked !== null) {
     const [a, b] = [Math.min(number, lastPicked), Math.max(number, lastPicked)];
     const between = state.units.map((u) => u.number).filter((n) => n >= a && n <= b);
+    now = now.filter((s) => typeof s === "number" || !between.includes(unitOf(s)));
     now = now.concat(between.filter((n) => !now.includes(n)));
   } else if (now.includes(number)) now = now.filter((n) => n !== number);
   else now.push(number);
   lastPicked = number;
-  // Two quick clicks must both count, before the next state arrives.
-  state.selection = now;
-  run(now.length ? `f ${now.join(" ")}` : "f none");
+  choosing(() => now);
 }
 
 // -- values ---------------------------------------------------------------
@@ -244,7 +345,6 @@ function drawFader(attribute, enabled) {
 
 // -- effects --------------------------------------------------------------
 
-const COLOUR = ["cyan", "magenta", "yellow"];
 const inks = (hex) => COLOUR.map((name, i) =>
   [name, ((1 - parseInt(hex.slice(1 + 2 * i, 3 + 2 * i), 16) / 255) * 100).toFixed(1)]);
 const hexOf = (level) => "#" + COLOUR
@@ -588,6 +688,7 @@ function draw() {
   $("output").textContent = s.sending ? "Sending to lights" : "Dry run, nothing is sent";
   $("output").classList.toggle("sending", s.sending);
   drawUnits(s.units);
+  drawBars(s.units);
   drawPatch(s);
   master.set(s.master);
   master.e.classList.toggle("held", s.master < 100);
@@ -596,8 +697,10 @@ function draw() {
 
   const enabled = s.selection.length > 0;
   $("values").classList.toggle("off", !enabled);
-  const count = s.selection.length;
-  $("values-title").textContent = !enabled ? "Select units to set values" : `Values for ${count} ${count === 1 ? "unit" : "units"}`;
+  const cells = s.selection.filter((n) => typeof n === "string").length;
+  const count = (n, what) => (n ? [`${n} ${what}${n === 1 ? "" : "s"}`] : []);
+  const chosenUnits = [...count(s.selection.length - cells, "unit"), ...count(cells, "cell")].join(" and ");
+  $("values-title").textContent = enabled ? `Values for ${chosenUnits}` : "Select units to set values";
   const has = (name) => s.attributes.some((a) => a.name === name && a.available);
   $("position").hidden = !POSITION.some(has);
   $("values").classList.toggle("no-position", $("position").hidden);
@@ -677,6 +780,7 @@ click("redo", () => run("redo"));
 click("clear", () => run("clear"));
 click("all", () => run("f all"));
 click("none", () => run("f none"));
+click("all-cells", () => run("cells"));
 click("save", () => {
   if (state?.file) return run("save");
   $("line").value = "save shows/my-show.json";

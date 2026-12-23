@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::cells;
 use crate::playback::Key;
 
 const FULL: f64 = 65535.0;
@@ -69,6 +70,7 @@ pub fn split(name: &str) -> Option<(&str, Param)> {
 
 /// Pan and tilt belong to each unit, and effects move around them.
 pub fn is_position(attribute: &str) -> bool {
+    let attribute = cells::split(attribute).map_or(attribute, |(a, _)| a);
     attribute == "pan" || attribute == "tilt"
 }
 
@@ -192,17 +194,27 @@ impl Clock {
 #[derive(Debug, Clone, Default)]
 pub struct Clocks(BTreeMap<Key, Clock>);
 
-fn value(values: &BTreeMap<Key, u16>, (unit, attribute): &Key, param: Param) -> u16 {
-    let key = (unit.clone(), param.of(attribute));
-    values.get(&key).copied().unwrap_or(0)
-}
-
-/// The attributes with an effect that shows.
-fn running(values: &BTreeMap<Key, u16>) -> impl Iterator<Item = Key> + '_ {
-    values.iter().filter(|(_, &v)| v > 0).filter_map(|(k, _)| {
-        let (attribute, param) = split(&k.1)?;
-        (param == Param::Amount).then(|| (k.0.clone(), attribute.to_string()))
-    })
+/// The values of the effects that show. The values of one effect are next to
+/// each other in the map, so this goes through it once.
+fn running(values: &BTreeMap<Key, u16>) -> Vec<(Key, [u16; PARAMS.len()])> {
+    let mut out: Vec<(Key, [u16; PARAMS.len()])> = Vec::new();
+    for ((unit, name), &value) in values {
+        let Some((attribute, param)) = split(name) else {
+            continue;
+        };
+        let same = out
+            .last()
+            .is_some_and(|((u, a), _)| u == unit && a == attribute);
+        if !same {
+            let key = (unit.clone(), attribute.to_string());
+            out.push((key, [0; PARAMS.len()]));
+        }
+        if let Some((_, params)) = out.last_mut() {
+            params[param as usize] = value;
+        }
+    }
+    out.retain(|(_, params)| params[Param::Amount as usize] > 0);
+    out
 }
 
 impl Clocks {
@@ -211,9 +223,9 @@ impl Clocks {
     pub fn update(&mut self, values: &BTreeMap<Key, u16>, now_us: i64, beat: &Beat) {
         let mut next = BTreeMap::new();
         let mut new = Vec::new();
-        for key in running(values) {
-            let speed = value(values, &key, Param::Speed);
-            let beats = value(values, &key, Param::Beats);
+        for (key, params) in running(values) {
+            let speed = params[Param::Speed as usize];
+            let beats = params[Param::Beats as usize];
             match self.0.get(&key) {
                 Some(old) => {
                     let phase = old.phase_at(now_us, beat);
@@ -230,6 +242,10 @@ impl Clocks {
                 }
                 None => new.push((key, speed, beats)),
             }
+        }
+        if new.is_empty() {
+            self.0 = next;
+            return;
         }
         let old = next.clone();
         for (key, speed, beats) in new {
@@ -260,17 +276,15 @@ impl Clocks {
         default: impl Fn(&Key) -> u16,
     ) -> BTreeMap<Key, u16> {
         let mut moved = Vec::new();
-        for key in running(&values) {
-            let part = |p| f64::from(value(&values, &key, p)) / FULL;
+        for (key, params) in running(&values) {
+            let value = |p: Param| f64::from(params[p as usize]);
+            let part = |p| value(p) / FULL;
             let base = values.get(&key).copied().unwrap_or_else(|| default(&key));
             let clock = self.0.get(&key).map_or(0.0, |c| c.phase_at(now_us, beat));
-            let offset = f64::from(value(&values, &key, Param::Phase)) / 65536.0;
+            let offset = value(Param::Phase) / 65536.0;
             let phase = (clock + offset).rem_euclid(1.0);
-            let form = Form::from_code(value(&values, &key, Param::Form));
-            let at = form.at(
-                phase,
-                f64::from(value(&values, &key, Param::Width)) / 65536.0,
-            );
+            let form = Form::from_code(params[Param::Form as usize]);
+            let at = form.at(phase, value(Param::Width) / 65536.0);
             let base = f64::from(base);
             let way = if is_position(&key.1) {
                 (at - 0.5) * FULL

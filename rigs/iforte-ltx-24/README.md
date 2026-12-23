@@ -139,10 +139,26 @@ Open **Patch** on the control page, or use these commands:
 - With `--send`, a universe is sent as soon as something is patched in it.
 - Colours, presets and effects work across types. A command skips the selected units that do not have the attribute, and the reply says how many got it.
 - RGB lamps have `cyan`, `magenta` and `yellow` like the others, so `cyan 100` turns red off. The white LED is `white`, and the colour picker does not use it.
-- `generic-rgb` and `generic-rgbw` are for lamps without a dimmer channel. Lumora dims the colours. Use `generic-dimmer-rgb` and `generic-dimmer-rgbw` if the first channel is a dimmer. Patch an LED bar with several cells as one unit per cell.
+- `generic-rgb` and `generic-rgbw` are for lamps without a dimmer channel. Lumora dims the colours. Use `generic-dimmer-rgb` and `generic-dimmer-rgbw` if the first channel is a dimmer.
 - The channel order must match the manual of the lamp. Otherwise, import the GDTF file of the lamp.
 - The first change to the patch puts the whole patch in the show. From then on the show does not use `--rig`. Older versions of Lumora cannot open it.
 - To start with no lamps at all, leave out `--rig` and `--profile` and give only `--cues`.
+
+#### LED bars and other lamps with cells
+An LED bar is one unit with cells. Unit 25 is the whole bar, and 25.1 is its first cell.
+
+| Command | Does |
+|---|---|
+| `patch 25 thru 28 bar-8-rgb 4.1` | Add four bars with 8 RGB cells. There is also `bar-12-rgb`, and GDTF files have their own |
+| `f 25` | Select the bar. Colours go to all its cells |
+| `f 25.1 thru 25.4` | Select some cells. `f 25.1 thru 26.8` goes on into the next bar |
+| `cells` | From the selected units to all their cells, one by one |
+
+- On the control page, select a bar and click its cells below the units. Shift-click selects a range. **Select cells one by one** does the same as `cells`.
+- Each cell has a dimmer of its own, which is full from the start, below the dimmer of the bar. `f 25`, `dimmer 50` dims the bar, and `f 25.3`, `dimmer 0` turns one cell off.
+- For a light that runs along the bars: `f 25 thru 28`, `dimmer 100`, `cells`, `dimmer 0`, `chase dimmer 100`. Colour effects run along the cells without `cells`.
+- Groups can hold cells. A preset with the same colour on all cells also works on other lamps, and their colour presets work on bars.
+- Older versions of Lumora cannot open a show that uses these types.
 
 #### Import a lamp from a GDTF file
 Many manufacturers publish GDTF files, for example on gdtf-share.com.
@@ -154,7 +170,7 @@ Many manufacturers publish GDTF files, for example on gdtf-share.com.
 - Lumora reads the channels, their defaults and the modes. It does not use the pictures, 3D models, wheel slots or physical values in the file.
 - Pan, tilt, dimmer, zoom, CMY, RGB and the other common attributes get the same names as on the other lamps. Other attributes get the GDTF name, such as `iris_pulse_open`.
 - Dimmers and LED colours start at 0. The shutter starts open if the file says where that is. Reset, lamp and control channels are locked at their default.
-- Cells of an LED bar are numbered, such as `cyan_1` and `cyan_2`. The colour picker does not use them.
+- LED bars and lamps with several heads get cells, see below. Types with cells that were imported before LUM-032 must be imported again.
 - Lamps with more than one start address cannot be imported. Only the first two bytes of a channel are used.
 - The types are in `profiles/imported/`, or `imported/` next to the file you give with `--profile`. A show does not contain them, so copy that folder too if you move the show to another computer. Git ignores it.
 

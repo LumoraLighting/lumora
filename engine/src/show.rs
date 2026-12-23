@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::cells;
 use crate::cues::CueList;
 use crate::effects::{self, DEFAULT_TEMPO};
 use crate::playback::Key;
@@ -38,8 +39,13 @@ pub const MAX_TEMPO: u16 = 30_000;
 /// Attribute name to level.
 pub type Preset = BTreeMap<String, Level>;
 
+/// A cell without a value of its own has the one that is for all cells.
 pub fn preset_value(preset: &Preset, (unit, attribute): &Key) -> Option<u16> {
-    preset.get(attribute)?.get(unit)
+    let level = |name: &str| preset.get(name)?.get(unit);
+    level(attribute).or_else(|| match cells::plain(attribute) {
+        (name, Some(_)) => level(&name),
+        _ => None,
+    })
 }
 
 /// Take new values into a preset. Attributes that are not mentioned stay.
@@ -104,7 +110,8 @@ impl Show {
         for name in self.groups.names() {
             let mut ids = self.groups.get(&name).unwrap_or_default();
             let before = ids.len();
-            ids.retain(|id| !units.contains(id));
+            let gone = |id: &str| units.iter().any(|u| u == id);
+            ids.retain(|id| !gone(id) && !cells::from_id(id).is_some_and(|(u, _)| gone(u)));
             if ids.is_empty() && before > 0 {
                 self.groups.remove(&name).map_err(|e| e.to_string())?;
             } else if ids.len() < before {

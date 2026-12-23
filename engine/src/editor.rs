@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
 
+use crate::cells;
 use crate::cues::CueList;
 use crate::effects::{self, Form, Param, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
@@ -16,7 +17,7 @@ use crate::profile::{Profile, Transition};
 use crate::rig::{self, Rig, Types, Unit, Units};
 use crate::show::{self, preset_value, Show};
 
-pub const HELP: &str = "f 1 thru 12: select units (also f all, f 1 5 9) | dimmer 50: set percent | pan 40 thru 60: spread
+pub const HELP: &str = "f 1 thru 12: select units (also f all, f 1 5 9) | f 25.1 thru 25.4: select cells of a unit | cells: all cells of the selected units | dimmer 50: set percent | pan 40 thru 60: spread
 colour_wheel_1 dmx 43: set a DMX value | attributes: list names | clear: empty the programmer
 store NUMBER: save the programmer in a cue | time NUMBER UP [DOWN [DELAY]] | follow NUMBER SECONDS (or off)
 group NAME: name the selected units, then f NAME | preset NAME: name the programmer values, then use NAME
@@ -53,6 +54,110 @@ fn phase(i: usize, n: usize, spread: f64) -> u16 {
     // Rounded up like the width of a chase, so that the last unit is off when
     // the first one starts. 65536 is the start again.
     ((-behind).rem_euclid(1.0) * 65536.0 - 1e-6).ceil() as u32 as u16
+}
+
+/// A unit or one of its cells, as something with values.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Target {
+    pub unit: String,
+    pub cell: Option<u64>,
+}
+
+impl Target {
+    /// The name that the attribute has here.
+    pub fn name(&self, attribute: &str) -> String {
+        cells::of(attribute, self.cell)
+    }
+
+    pub fn key(&self, attribute: &str) -> Key {
+        (self.unit.clone(), self.name(attribute))
+    }
+}
+
+/// `4 units`, `8 cells` or both.
+fn amount<'a>(targets: impl IntoIterator<Item = &'a Target>) -> String {
+    let (mut units, mut cells) = (0, 0);
+    for t in targets {
+        match t.cell {
+            None => units += 1,
+            Some(_) => cells += 1,
+        }
+    }
+    match (units, cells) {
+        (_, 0) => format!("{units} units"),
+        (0, _) => format!("{cells} cells"),
+        _ => format!("{units} units and {cells} cells"),
+    }
+}
+
+/// The type of each unit in the patch.
+#[derive(Clone)]
+struct Kinds {
+    of: BTreeMap<String, String>,
+    types: Arc<Types>,
+}
+
+impl Kinds {
+    fn new(patch: &Units, types: &Arc<Types>) -> Kinds {
+        let units = patch.values();
+        Kinds {
+            of: units.map(|u| (u.fixture.clone(), u.kind.clone())).collect(),
+            types: types.clone(),
+        }
+    }
+
+    fn profile(&self, unit: &str) -> Option<&Profile> {
+        self.types.get(self.of.get(unit)?)
+    }
+
+    fn takes(&self, (unit, name): &Key) -> bool {
+        self.profile(unit).is_some_and(|p| rig::takes(p, name))
+    }
+
+    /// What a selected id is, if it is still there.
+    fn target(&self, id: &str) -> Option<Target> {
+        if self.of.contains_key(id) {
+            let unit = id.to_string();
+            return Some(Target { unit, cell: None });
+        }
+        let (unit, cell) = cells::from_id(id)?;
+        self.profile(unit)?.cells().contains(&cell).then(|| Target {
+            unit: unit.to_string(),
+            cell: Some(cell),
+        })
+    }
+
+    /// Where `name` goes for these ids: to the unit, or to all its cells if it
+    /// is only there. Each place comes once.
+    fn having(&self, ids: &[String], name: &str) -> Vec<Target> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        // Whole units cannot lead to the same place twice.
+        let twice = ids.iter().any(|id| !self.of.contains_key(id));
+        for t in ids.iter().filter_map(|id| self.target(id)) {
+            let Some(profile) = self.profile(&t.unit) else {
+                continue;
+            };
+            let there = |t: &Target| rig::takes(profile, &t.name(name));
+            let found = match t.cell {
+                None if !there(&t) => {
+                    let cells = profile.cells().iter().map(|&c| Target {
+                        unit: t.unit.clone(),
+                        cell: Some(c),
+                    });
+                    cells.filter(there).collect()
+                }
+                _ if there(&t) => vec![t],
+                _ => vec![],
+            };
+            out.extend(
+                found
+                    .into_iter()
+                    .filter(|t| !twice || seen.insert(t.clone())),
+            );
+        }
+        out
+    }
 }
 
 /// Counts for messages, without the many values that make up an effect.
@@ -93,8 +198,7 @@ pub struct Editor {
     rig: Units,
     /// Fixture number to stable id.
     units: BTreeMap<u64, String>,
-    /// Stable id to type.
-    kinds: BTreeMap<String, String>,
+    kinds: Kinds,
     /// Attributes that some unit has.
     attributes: Vec<String>,
     /// Selected ids in the order they were given.
@@ -172,23 +276,17 @@ fn range<'a>(args: &'a [&'a str]) -> Result<(u64, u64, &'a [&'a str]), String> {
     Ok((from, to, rest))
 }
 
-fn kinds(patch: &Units) -> BTreeMap<String, String> {
-    let units = patch.values();
-    units.map(|u| (u.fixture.clone(), u.kind.clone())).collect()
-}
-
-fn takes(kinds: &BTreeMap<String, String>, types: &Types, (fixture, name): &Key) -> bool {
-    let profile = kinds.get(fixture).and_then(|kind| types.get(kind));
-    profile.is_some_and(|p| rig::takes(p, name))
-}
-
 impl Editor {
     pub fn new(rig: Rig, show: Show) -> Editor {
+        let types = Arc::new(rig.types);
         let mut editor = Editor {
-            types: Arc::new(rig.types),
+            kinds: Kinds {
+                of: BTreeMap::new(),
+                types: types.clone(),
+            },
+            types,
             rig: rig.units,
             units: BTreeMap::new(),
-            kinds: BTreeMap::new(),
             attributes: Vec::new(),
             selection: Vec::new(),
             state: State {
@@ -213,13 +311,13 @@ impl Editor {
         let profiles = types.iter().filter_map(|t| self.types.get(*t));
         let names: BTreeSet<String> = profiles
             .flat_map(|p| p.names().filter(|n| rig::takes(p, n)))
-            .map(str::to_string)
+            .map(|n| cells::plain(n).0)
             .collect();
-        self.kinds = kinds(self.patch());
+        self.kinds = Kinds::new(self.patch(), &self.types);
         self.units = units;
         self.attributes = names.into_iter().collect();
-        let units: BTreeSet<&String> = self.units.values().collect();
-        self.selection.retain(|id| units.contains(id));
+        let kinds = &self.kinds;
+        self.selection.retain(|id| kinds.target(id).is_some());
     }
 
     /// Another type to patch. One that is there cannot become something else,
@@ -230,6 +328,7 @@ impl Editor {
             Some(_) => Err(format!("there is another type {name}")),
             None => {
                 Arc::make_mut(&mut self.types).insert(name.to_string(), profile);
+                self.kinds.types = self.types.clone();
                 Ok(())
             }
         }
@@ -244,18 +343,37 @@ impl Editor {
         self.state.show.patch.as_ref().unwrap_or(&self.rig)
     }
 
-    /// The selected units that have the attribute, and with `effect` only those
-    /// where it can move.
-    pub fn having(&self, attribute: &str, effect: bool) -> Vec<String> {
-        let has = |id: &&String| {
-            let profile = self.kinds.get(*id).and_then(|k| self.types.get(k));
-            profile.is_some_and(|p| match p.transition(attribute) {
-                Some(Transition::Fade) => true,
-                Some(Transition::Snap) => !effect,
-                _ => false,
-            })
-        };
-        self.selection.iter().filter(has).cloned().collect()
+    /// The selected units and cells that have the attribute, and with `effect`
+    /// only those where it can move.
+    pub fn having(&self, attribute: &str, effect: bool) -> Vec<Target> {
+        let mut found = self.kinds.having(&self.selection, attribute);
+        found.retain(|t| !effect || self.fades(t, attribute));
+        found
+    }
+
+    fn fades(&self, target: &Target, attribute: &str) -> bool {
+        let profile = self.kinds.profile(&target.unit);
+        let how = profile.and_then(|p| p.transition(&target.name(attribute)));
+        how == Some(Transition::Fade)
+    }
+
+    /// The first place in the rig that has the attribute.
+    pub fn example(&self, attribute: &str) -> Option<Target> {
+        let mut units = self.units.values();
+        units.find_map(|id| {
+            let found = self.kinds.having(std::slice::from_ref(id), attribute);
+            found.into_iter().next()
+        })
+    }
+
+    /// The numbers of the cells of a unit, by id.
+    pub fn cells(&self, unit: &str) -> &[u64] {
+        self.kinds.profile(unit).map_or(&[], |p| p.cells())
+    }
+
+    /// What an id in a selection or group stands for.
+    pub fn target(&self, id: &str) -> Option<Target> {
+        self.kinds.target(id)
     }
 
     pub fn show(&self) -> &Show {
@@ -284,7 +402,7 @@ impl Editor {
         &self.units
     }
 
-    /// Selected unit ids, in the order they were selected.
+    /// Selected ids of units and cells, in the order they were selected.
     pub fn selection(&self) -> &[String] {
         &self.selection
     }
@@ -322,26 +440,37 @@ impl Editor {
             ("circle", [size]) => self.effect(running, word, &["pan", "tilt"], size),
             ("speed" | "beats" | "spread", [attribute @ .., n]) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
-                self.edit(|s, units, _| s.adjust(running, units, word, only, n))
+                let units = self.selected();
+                self.edit(|s, _, _| s.adjust(running, &units, word, only, n))
             }
             ("stop", attribute) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
-                self.edit(|s, units, _| s.stop(running, units, only))
+                let units = self.selected();
+                self.edit(|s, _, _| s.stop(running, &units, only))
             }
             ("list", []) => Ok(self.list()),
             ("groups", []) => Ok(self.groups()),
             ("presets", []) => Ok(self.presets()),
-            ("group", [name]) => self.edit(|s, selection, _| s.group(name, selection)),
-            ("preset", [name]) => self.edit(|s, _, units| s.preset(name, units)),
+            ("group", [name]) => {
+                let kinds = self.kinds.clone();
+                self.edit(|s, selection, _| s.group(name, selection, &kinds))
+            }
+            ("cells", []) => self.select_cells(),
+            ("preset", [name]) => {
+                let kinds = self.kinds.clone();
+                self.edit(|s, _, units| s.preset(name, units, &kinds))
+            }
             ("use", [name]) => {
-                let (types, kinds) = (self.types.clone(), self.kinds.clone());
-                let fits = |key: &Key| takes(&kinds, &types, key);
-                self.edit(|s, selection, _| s.recall(name, selection, fits))
+                let kinds = self.kinds.clone();
+                self.edit(|s, selection, _| s.recall(name, selection, &kinds))
             }
             ("patch", []) => Ok(self.patch_list()),
             ("types", []) => Ok(self.type_list()),
             ("patch", args) => self.repatch(args),
             ("unpatch", args) => self.unpatch(args),
+            ("cells", _) => {
+                Err("cells takes nothing after it. For some cells use f 25.1 thru 25.4".into())
+            }
             ("delete", [what, name]) => self.edit(|s, _, _| s.delete(what, name)),
             ("renumber", [old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
             ("undo", []) => {
@@ -379,7 +508,7 @@ impl Editor {
                 | "renumber",
                 _,
             ) => Err(format!("wrong use of {word}\n{HELP}")),
-            _ if self.types.values().any(|p| rig::takes(p, word))
+            _ if self.types.values().any(|p| rig::reaches(p, word))
                 && effects::split(word)
                     .is_none_or(|_| self.attributes.iter().any(|a| a == word)) =>
             {
@@ -401,14 +530,17 @@ impl Editor {
         attributes: &[&str],
         to: &str,
     ) -> Result<String, String> {
-        let mut units = self.selection.clone();
+        let mut units = match attributes.first() {
+            Some(a) => self.having(a, true),
+            None => Vec::new(),
+        };
         for a in attributes {
-            let with = self.having(a, true);
-            units.retain(|u| with.contains(u));
-            let possible = self
-                .types
-                .values()
-                .any(|p| p.transition(a) == Some(Transition::Fade));
+            units.retain(|t| self.fades(t, a));
+            let moves =
+                |p: &Profile, cell| p.transition(&cells::of(a, cell)) == Some(Transition::Fade);
+            let mut types = self.types.values();
+            let possible =
+                types.any(|p| moves(p, None) || p.cells().iter().any(|&c| moves(p, Some(c))));
             if !possible || (units.is_empty() && !self.selection.is_empty()) {
                 return Err(format!("{a} cannot have an effect on the selected units"));
             }
@@ -416,10 +548,44 @@ impl Editor {
         self.edit(|s, _, _| s.effect(running, &units, word, attributes, to))
     }
 
+    fn selected(&self) -> Vec<Target> {
+        let ids = self.selection.iter();
+        ids.filter_map(|id| self.kinds.target(id)).collect()
+    }
+
+    /// Select the cells of the selected units one by one. Units without cells
+    /// stay selected.
+    fn select_cells(&mut self) -> Result<String, String> {
+        let mut out: Vec<String> = Vec::new();
+        for t in self.selected() {
+            let all = self.cells(&t.unit);
+            let ids = match t.cell {
+                None if !all.is_empty() => {
+                    let ids = all.iter().map(|&c| cells::id(&t.unit, Some(c)));
+                    ids.collect()
+                }
+                cell => vec![cells::id(&t.unit, cell)],
+            };
+            for id in ids {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        if out.iter().all(|id| self.units.values().any(|u| u == id)) {
+            return Err("the selected units have no cells".into());
+        }
+        self.selection = out;
+        Ok(format!("{} selected", amount(&self.selected())))
+    }
+
     /// The effect that runs on this attribute of the first selected unit.
     pub fn effect_on(&self, running: &Running, attribute: &str) -> Option<Effect> {
         let units = &self.having(attribute, true);
-        let get = |i: usize, p| self.state.param(running, units.get(i)?, attribute, p);
+        let get = |i: usize, p| {
+            let t = units.get(i)?;
+            self.state.param(running, &t.unit, &t.name(attribute), p)
+        };
         let part = |p| f64::from(get(0, p).unwrap_or(0)) * 100.0 / 65535.0;
         let amount = get(0, Param::Amount).filter(|&a| a > 0)?;
         let position = effects::is_position(attribute);
@@ -549,7 +715,7 @@ impl Editor {
     /// Change the patch and forget what it has no place for.
     fn set_patch(&mut self, units: Units) -> Result<String, String> {
         rig::check(&units, &self.types)?;
-        let (types, kinds) = (self.types.clone(), kinds(&units));
+        let kinds = Kinds::new(&units, &self.types);
         let ids: BTreeSet<&String> = units.values().map(|u| &u.fixture).collect();
         let removed: Vec<String> = self
             .units
@@ -558,7 +724,7 @@ impl Editor {
             .cloned()
             .collect();
         self.edit(|s, _, _| {
-            let fits = |key: &Key| takes(&kinds, &types, key);
+            let fits = |key: &Key| kinds.takes(key);
             s.programmer.retain(|k, _| fits(k));
             let gone = s.show.cues.retain(fits);
             s.show.remove_units(&removed)?;
@@ -610,22 +776,25 @@ impl Editor {
             self.selection.clear();
             return Ok("no units selected".into());
         }
-        let number = |w: &str| {
-            w.parse::<u64>()
-                .map_err(|_| format!("{w} is not a unit number or group"))
+        // A unit, or a unit and a cell.
+        let number = |w: &str| -> Result<(u64, Option<u64>), String> {
+            let wrong = || format!("{w} is not a unit number, a cell such as 25.1, or a group");
+            let (unit, cell) = match w.split_once('.') {
+                None => (w, None),
+                Some((unit, cell)) => (unit, Some(cell.parse().map_err(|_| wrong())?)),
+            };
+            Ok((unit.parse().map_err(|_| wrong())?, cell))
         };
-        let mut found: Vec<&String> = Vec::new();
+        let mut found: Vec<String> = Vec::new();
         if words == ["all"] {
-            found.extend(self.units.values());
+            found.extend(self.units.values().cloned());
         } else {
             let mut rest = words.as_slice();
             while let [first, tail @ ..] = rest {
                 if let Ok(group) = self.state.show.groups.get(&first.to_lowercase()) {
                     // The show may come from a rig with other units.
-                    let known = self.units.values().filter(|u| group.contains(u));
-                    let mut known: Vec<&String> = known.collect();
-                    known.sort_by_key(|u| group.iter().position(|g| g == *u));
-                    found.extend(known);
+                    let known = |id: &String| self.kinds.target(id).is_some();
+                    found.extend(group.into_iter().filter(known));
                     rest = tail;
                     continue;
                 }
@@ -635,40 +804,65 @@ impl Editor {
                     let (last, tail) = tail.split_first().ok_or("thru needs a unit after it")?;
                     let to = number(last)?;
                     rest = tail;
+                    if from.1.is_some() != to.1.is_some() {
+                        return Err("give a cell at both ends, for example 25.1 thru 25.4".into());
+                    }
+                    let (low, high) = (from.min(to), from.max(to));
                     // Numbers without a unit are skipped inside a range.
-                    let range = self.units.range(from.min(to)..=from.max(to));
-                    let mut ids: Vec<&String> = range.map(|(_, id)| id).collect();
+                    let range = self.units.range(low.0..=high.0);
+                    let mut ids: Vec<String> = Vec::new();
+                    for (&n, id) in range {
+                        if low.1.is_none() {
+                            ids.push(id.clone());
+                            continue;
+                        }
+                        let cells = self.cells(id).iter().map(|&c| Some(c));
+                        let cells = cells.filter(|&c| (low..=high).contains(&(n, c)));
+                        ids.extend(cells.map(|c| cells::id(id, c)));
+                    }
                     if ids.is_empty() {
-                        return Err(format!("no units from {from} to {to}"));
+                        let what = if low.1.is_some() { "cells" } else { "units" };
+                        return Err(format!("no {what} from {first} to {last}"));
                     }
                     if from > to {
                         ids.reverse();
                     }
                     found.extend(ids);
                 } else {
-                    found.push(self.units.get(&from).ok_or(format!("no unit {from}"))?);
+                    let id = self.units.get(&from.0);
+                    let id = cells::id(id.ok_or(format!("no unit {}", from.0))?, from.1);
+                    if self.kinds.target(&id).is_none() {
+                        return Err(format!("unit {} has no such cell", from.0));
+                    }
+                    found.push(id);
                 }
             }
         }
         if found.is_empty() {
             return Err("which units? For example f 1 thru 12, or f all".into());
         }
-        let mut selection: Vec<String> = Vec::new();
-        for id in found {
-            if !selection.contains(id) {
-                selection.push(id.clone());
-            }
-        }
-        self.selection = selection;
-        Ok(format!("{} units selected", self.selection.len()))
+        let mut seen = BTreeSet::new();
+        found.retain(|id| seen.insert(id.clone()));
+        self.selection = found;
+        Ok(format!("{} selected", amount(&self.selected())))
+    }
+
+    /// `25` for a unit and `25.3` for a cell.
+    pub fn number(&self, id: &str) -> Option<String> {
+        let t = self.kinds.target(id)?;
+        let (n, _) = self.units.iter().find(|(_, u)| **u == t.unit)?;
+        Some(match t.cell {
+            None => n.to_string(),
+            Some(c) => format!("{n}.{c}"),
+        })
     }
 
     fn groups(&self) -> String {
         let groups = &self.state.show.groups;
-        let number = |id: &String| self.units.iter().find(|(_, u)| *u == id).map(|(n, _)| n);
+        let number = |id: &String| self.number(id);
         let line = |name: String| {
             let ids = groups.get(&name).unwrap_or_default();
-            let numbers: Vec<String> = ids.iter().filter_map(number).map(text).collect();
+            let numbers: Vec<String> = ids.iter().filter_map(number).collect();
             format!("{name}: {}", numbers.join(" "))
         };
         let lines: Vec<String> = groups.names().into_iter().map(line).collect();
@@ -741,7 +935,7 @@ impl State {
     fn effect(
         &mut self,
         running: &Running,
-        units: &[String],
+        units: &[Target],
         word: &str,
         attributes: &[&str],
         to: &str,
@@ -751,19 +945,18 @@ impl State {
         }
         let to = level(percent(to)?);
         let half = u16::MAX / 2 + 1;
-        let all: Vec<(&String, &str)> = units
+        let all: Vec<Key> = units
             .iter()
-            .flat_map(|u| attributes.iter().map(move |&a| (u, a)))
+            .flat_map(|t| attributes.iter().map(move |a| t.key(a)))
             .collect();
-        let on = |s: &State, (u, a): &(&String, &str)| {
-            s.param(running, u, a, Param::Amount).unwrap_or(0) > 0
-        };
+        let on = |s: &State, (u, a): &Key| s.param(running, u, a, Param::Amount).unwrap_or(0) > 0;
         let keep = all.iter().all(|k| on(self, k));
         let speed = all.iter().find(|k| on(self, k));
         let speed = speed.and_then(|(u, a)| self.param(running, u, a, Param::Speed));
         let speed = speed.unwrap_or((NEW_SPEED * SPEED_UNIT) as u16);
-        for (i, unit) in units.iter().enumerate() {
+        for (i, target) in units.iter().enumerate() {
             for &a in attributes {
+                let (unit, name) = &target.key(a);
                 let form = match word {
                     "ramp" => Form::Ramp,
                     "step" | "chase" => Form::Step,
@@ -771,58 +964,66 @@ impl State {
                     _ => Form::Sine,
                 };
                 if effects::is_position(a) {
-                    self.put(unit, a, Param::Amount, to);
+                    self.put(unit, name, Param::Amount, to);
                 } else {
-                    self.put(unit, a, Param::Amount, u16::MAX);
-                    self.put(unit, a, Param::To, to);
+                    self.put(unit, name, Param::Amount, u16::MAX);
+                    self.put(unit, name, Param::To, to);
                 }
-                self.put(unit, a, Param::Form, form.code());
+                self.put(unit, name, Param::Form, form.code());
                 match word {
-                    "step" => self.put(unit, a, Param::Width, half),
+                    "step" => self.put(unit, name, Param::Width, half),
                     // One unit at a time. Rounded up, so there is no gap.
                     "chase" => {
                         let width = 65536_usize.div_ceil(units.len().max(2));
                         let width = u16::try_from(width).unwrap_or(half);
-                        self.put(unit, a, Param::Width, width);
+                        self.put(unit, name, Param::Width, width);
                     }
                     _ => {}
                 }
-                let old = |s: &State, p| s.param(running, unit, a, p).filter(|_| keep);
+                let old = |s: &State, p| s.param(running, unit, name, p).filter(|_| keep);
                 let phase = old(self, Param::Phase).unwrap_or(phase(i, units.len(), 100.0));
                 let speed = old(self, Param::Speed).unwrap_or(speed);
-                self.put(unit, a, Param::Phase, phase);
-                self.put(unit, a, Param::Speed, speed);
+                self.put(unit, name, Param::Phase, phase);
+                self.put(unit, name, Param::Speed, speed);
                 if let Some(beats) = old(self, Param::Beats) {
-                    self.put(unit, a, Param::Beats, beats);
+                    self.put(unit, name, Param::Beats, beats);
                 }
             }
         }
         Ok(format!(
-            "{word} on {} of {} units, {} BPM",
+            "{word} on {} of {}, {} BPM",
             attributes.join(" and "),
-            units.len(),
+            amount(units),
             f64::from(speed) / SPEED_UNIT
         ))
     }
 
-    /// The units that have each effect, in the order they are selected.
+    /// The units and cells that have each effect, in the order they are selected.
     fn effects(
         &self,
         running: &Running,
-        units: &[String],
+        units: &[Target],
         only: Option<&str>,
-    ) -> Result<BTreeMap<String, Vec<String>>, String> {
-        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for unit in units {
+    ) -> Result<BTreeMap<String, Vec<Target>>, String> {
+        let mut out: BTreeMap<String, Vec<Target>> = BTreeMap::new();
+        for Target { unit, cell } in units {
             let own = self.programmer.keys().chain(running.keys());
             let names = own.filter(|(u, _)| u == unit).filter_map(|(_, name)| {
                 let (attribute, p) = effects::split(name)?;
-                (p == Param::Amount).then_some(attribute)
+                (p == Param::Amount).then(|| cells::plain(attribute))
             });
-            for a in names.collect::<std::collections::BTreeSet<_>>() {
-                let on = self.param(running, unit, a, Param::Amount).unwrap_or(0) > 0;
-                if on && only.is_none_or(|o| o == a) {
-                    out.entry(a.to_string()).or_default().push(unit.clone());
+            // A whole unit has the effects of its cells.
+            let names = names.filter(|(_, c)| cell.is_none() || c == cell);
+            for (a, cell) in names.collect::<BTreeSet<_>>() {
+                let unit = unit.clone();
+                let target = Target { unit, cell };
+                let name = target.name(&a);
+                let on = self.param(running, &target.unit, &name, Param::Amount);
+                if on.unwrap_or(0) > 0 && only.is_none_or(|o| o == a || o == name) {
+                    let found = out.entry(a).or_default();
+                    if !found.contains(&target) {
+                        found.push(target);
+                    }
                 }
             }
         }
@@ -835,7 +1036,7 @@ impl State {
     fn adjust(
         &mut self,
         running: &Running,
-        units: &[String],
+        units: &[Target],
         word: &str,
         only: Option<&str>,
         number: &str,
@@ -853,7 +1054,8 @@ impl State {
         let value = (n * SPEED_UNIT).round() as u16;
         let found = self.effects(running, units, only)?;
         for (attribute, units) in &found {
-            for (i, unit) in units.iter().enumerate() {
+            for (i, target) in units.iter().enumerate() {
+                let (unit, attribute) = &target.key(attribute);
                 match word {
                     "beats" => self.put(unit, attribute, Param::Beats, value),
                     "speed" => {
@@ -882,12 +1084,13 @@ impl State {
     fn stop(
         &mut self,
         running: &Running,
-        units: &[String],
+        units: &[Target],
         only: Option<&str>,
     ) -> Result<String, String> {
         let found = self.effects(running, units, only)?;
         for (attribute, units) in &found {
-            for unit in units {
+            for target in units {
+                let (unit, attribute) = &target.key(attribute);
                 self.programmer.retain(|(u, name), _| {
                     u != unit || effects::split(name).is_none_or(|(a, _)| a != attribute)
                 });
@@ -901,7 +1104,7 @@ impl State {
         Ok(format!("stopped {}", names.join(" and ")))
     }
 
-    fn set(&mut self, units: &[String], attribute: &str, args: &[&str]) -> Result<String, String> {
+    fn set(&mut self, units: &[Target], attribute: &str, args: &[&str]) -> Result<String, String> {
         if units.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
         }
@@ -926,34 +1129,34 @@ impl State {
                 ))
             }
         };
-        for (id, level) in units.iter().zip(levels) {
+        for (target, level) in units.iter().zip(levels) {
             let entry = Entry {
                 value: level,
                 preset: None,
             };
-            self.programmer
-                .insert((id.clone(), attribute.to_string()), entry);
+            self.programmer.insert(target.key(attribute), entry);
         }
         Ok(format!(
-            "{attribute} {} on {} units",
+            "{attribute} {} on {}",
             args.join(" "),
-            units.len()
+            amount(units)
         ))
     }
 
-    fn group(&mut self, word: &str, units: &[String]) -> Result<String, String> {
+    fn group(&mut self, word: &str, units: &[String], kinds: &Kinds) -> Result<String, String> {
         let name = name(word)?;
         if units.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
         }
         self.show.groups.set(&name, units).map_err(text)?;
-        Ok(format!("group {name} has {} units", units.len()))
+        let targets: Vec<Target> = units.iter().filter_map(|id| kinds.target(id)).collect();
+        Ok(format!("group {name} has {}", amount(&targets)))
     }
 
     /// Create or change a preset from the values that do not already come from
     /// a preset. They are then linked to it, so a cue stored from the
     /// programmer follows later changes.
-    fn preset(&mut self, word: &str, units: &[String]) -> Result<String, String> {
+    fn preset(&mut self, word: &str, units: &[String], kinds: &Kinds) -> Result<String, String> {
         let name = name(word)?;
         let new = self.programmer.iter().filter(|(_, e)| e.preset.is_none());
         let new: BTreeMap<Key, u16> = new.map(|(k, e)| (k.clone(), e.value)).collect();
@@ -961,7 +1164,23 @@ impl State {
             return Err("no new values in the programmer, set some first".into());
         }
         let preset = self.show.presets.entry(name.clone()).or_default();
-        show::merge(preset, &new, units);
+        // One value on all cells is a value for the unit, which other types of
+        // units can use too.
+        let mut whole: BTreeMap<Key, u16> = BTreeMap::new();
+        for ((unit, name), &value) in &new {
+            let (plain, cell) = cells::plain(name);
+            // Old values for single cells would go before one for the unit.
+            let split = |k: &String| matches!(cells::plain(k), (p, Some(_)) if p == plain);
+            let all = kinds.having(std::slice::from_ref(unit), &plain);
+            let same = |t: &Target| t.cell.is_some() && new.get(&t.key(&plain)) == Some(&value);
+            let one = cell.is_some()
+                && !all.is_empty()
+                && all.iter().all(same)
+                && !preset.keys().any(split);
+            let name = if one { plain.clone() } else { name.clone() };
+            whole.insert((unit.clone(), name), value);
+        }
+        show::merge(preset, &whole, units);
         for (key, entry) in &mut self.programmer {
             if entry.preset.as_ref().is_none_or(|p| *p == name) {
                 entry.value = preset_value(preset, key).unwrap_or(entry.value);
@@ -978,12 +1197,7 @@ impl State {
     }
 
     /// Put a preset in the programmer for the selected units.
-    fn recall(
-        &mut self,
-        word: &str,
-        units: &[String],
-        fits: impl Fn(&Key) -> bool,
-    ) -> Result<String, String> {
+    fn recall(&mut self, word: &str, units: &[String], kinds: &Kinds) -> Result<String, String> {
         let name = word.to_lowercase();
         let preset = self.show.presets.get(&name);
         let preset = preset.ok_or_else(|| format!("no preset {name}"))?;
@@ -991,14 +1205,31 @@ impl State {
             return Err("select units first, for example f 1 thru 12".into());
         }
         let mut hit = 0;
-        for unit in units {
+        let targets: Vec<Target> = units.iter().filter_map(|id| kinds.target(id)).collect();
+        for (id, target) in units.iter().zip(&targets) {
             let mut any = false;
-            for (attribute, level) in preset {
-                let key = (unit.clone(), attribute.clone());
-                if let Some(value) = level.get(unit).filter(|_| fits(&key)) {
-                    let preset = Some(name.clone());
-                    self.programmer.insert(key, Entry { value, preset });
-                    any = true;
+            for attribute in preset.keys() {
+                // Values for a cell go only there, the others where they fit.
+                let keys: Vec<Key> = match cells::plain(attribute) {
+                    (_, Some(c)) => {
+                        let here = target.cell.is_none_or(|t| t == c);
+                        let key = (target.unit.clone(), attribute.clone());
+                        [key]
+                            .into_iter()
+                            .filter(|k| here && kinds.takes(k))
+                            .collect()
+                    }
+                    _ => {
+                        let having = kinds.having(std::slice::from_ref(id), attribute);
+                        having.iter().map(|t| t.key(attribute)).collect()
+                    }
+                };
+                for key in keys {
+                    if let Some(value) = preset_value(preset, &key) {
+                        let preset = Some(name.clone());
+                        self.programmer.insert(key, Entry { value, preset });
+                        any = true;
+                    }
                 }
             }
             hit += usize::from(any);
@@ -1008,7 +1239,7 @@ impl State {
                 "preset {name} has no values for the selected units"
             ));
         }
-        Ok(format!("{name} on {hit} of {} units", units.len()))
+        Ok(format!("{name} on {hit} of {}", amount(&targets)))
     }
 
     fn delete(&mut self, what: &str, word: &str) -> Result<String, String> {
