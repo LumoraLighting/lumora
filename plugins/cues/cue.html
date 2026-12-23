@@ -15,16 +15,31 @@
 <script>
   const button = document.querySelector("button");
   let cue;
-  button.addEventListener("click", () => lumora.start(cue));
-  lumora.on(({ own, lists, cues }) => {
+  let last;
+  // What was asked for just now counts until Lumora has told what came of it, so
+  // that a quick second press is not taken for the first.
+  let asked = null;
+  const live = () => (asked && performance.now() < asked.until ? asked.live : Boolean(cue?.current));
+  button.addEventListener("click", () => {
+    const off = last.own.off && live();
+    if (off) lumora.do({ List: [cue.list, "Release"] });
+    else lumora.start(cue);
+    asked = { live: !off, until: performance.now() + 600 };
+    draw(last);
+    setTimeout(() => draw(last), 650);
+  });
+  function draw(now) {
+    last = now;
+    const { own, lists, cues } = now;
     cue = own.cue && cues.find((c) => c.list === own.cue.list && c.id === own.cue.id);
     const list = lists.find((l) => l.number === cue?.list);
     button.disabled = !cue;
-    button.className = cue?.current ? "live" : "";
-    button.ariaCurrent = Boolean(cue?.current);
+    button.className = live() ? "live" : "";
+    button.ariaCurrent = live();
     button.style.setProperty("--mark", own.colour ? `var(--mark-${own.colour})` : "");
     button.firstChild.textContent = own.words || cue?.name || (cue ? `Cue ${cue.number}` : "Cue button");
     button.lastChild.textContent = !own.cue ? "Press Edit and choose a cue" : !cue ? "This cue is gone"
       : [`Cue ${cue.number}`, lists.length > 1 && (list.name ?? `List ${list.number}`)].filter(Boolean).join(", ");
-  }, { cues: true });
+  }
+  lumora.on(draw, { cues: true });
 </script>

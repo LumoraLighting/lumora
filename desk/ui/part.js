@@ -13,8 +13,8 @@
 //              {"Ask": "Settings"}
 //   own        what was chosen for this copy of the part, while the canvas is edited:
 //              by the ids in `choose` of plugin.json, and only what was chosen. A cue
-//              is { list, id }, a list its number, a text a string, and a colour n is
-//              var(--mark-n)
+//              is { list, id }, a list its number, a text a string, a switch true,
+//              and a colour n is var(--mark-n)
 //   shows      what the program last gave with {"Show": ...}, or null
 //   plugin     { name, may, running }
 //   master, blackout, tempo, beat, paused, sending

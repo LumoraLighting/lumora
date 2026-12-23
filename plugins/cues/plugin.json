@@ -11,6 +11,7 @@
       "choose": [
         { "id": "cue", "type": "cue", "name": "Cue" },
         { "id": "words", "type": "text", "name": "Own words" },
+        { "id": "off", "type": "switch", "name": "Press again to release" },
         { "id": "colour", "type": "colour", "name": "Colour" }
       ]
     },

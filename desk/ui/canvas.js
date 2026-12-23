@@ -523,6 +523,11 @@ function buildTools() {
       if (type === "text") text(now ?? "", name, (words) => own(words || undefined));
       // The one that it has goes when it is pressed again.
       else if (type === "colour") colours(now, (n) => own(n === now ? undefined : n));
+      else if (type === "switch") {
+        const b = button(name, () => set(() => own(now ? undefined : true)));
+        b.ariaPressed = Boolean(now);
+        box.append(b);
+      }
       else {
         const all = type === "list" ? state.lists.map((l) => [l.number, listName(l)])
           : state.lists.flatMap((l) => cuesOf(l).map((c) => [JSON.stringify({ list: l.number, id: c.id }), `${state.lists.length > 1 ? `${listName(l)}: ` : ""}${cueWords(c)}`]));
