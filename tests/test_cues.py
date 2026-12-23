@@ -146,6 +146,19 @@ class Cues(unittest.TestCase):
         c.set_follow("a", None)
         self.assertEqual(c.dumps(), basic().dumps())
 
+    def test_own_times(self):
+        c = basic()
+        c.set_own_time("a", "colour", {"up_us": 1, "down_us": 2})
+        c.own_times("a")["colour"]["up_us"] = 9  # a copy
+        self.assertEqual(c.own_times("a")["colour"]["up_us"], 1)
+        self.assertEqual(c.own_times("b"), {})
+        for name, bad in (("", None), ("pan", {"up_us": -1, "down_us": 1}), ("pan", 5)):
+            with self.assertRaises(ValueError):
+                c.set_own_time("a", name, bad)
+        self.assertEqual(CueList.loads(c.dumps()).own_times("a"), c.own_times("a"))
+        c.set_own_time("a", "colour", None)
+        self.assertEqual(c.dumps(), basic().dumps())
+
     def test_links_follow_a_preset(self):
         c = basic()
         c.link("a", *A, "p")

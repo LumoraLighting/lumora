@@ -27,7 +27,7 @@ use crate::fade::FadeSettings;
 use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 

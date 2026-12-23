@@ -3,6 +3,9 @@
 //! Each cue stores only changed 16-bit values per (fixture id, attribute).
 //! Values track forward until changed or released. A block cue stores the
 //! full tracked state and stops earlier edits passing through.
+//!
+//! A cue may have own times for some of its values, by the name of an attribute
+//! or of one of the [`GROUPS`]. [`time_of`] says which one applies.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -11,6 +14,7 @@ use serde_json::Value;
 
 use crate::fade::{Curve, FadeSettings};
 use crate::text::write_json_string;
+use crate::{cells, effects};
 
 /// Longest time a cue may hold: one day.
 pub const MAX_TIME_US: i64 = 86_400_000_000;
@@ -28,6 +32,60 @@ pub type Changes = BTreeMap<Key, Option<u16>>;
 /// 20 to 300 beats per minute.
 pub const MIN_TEMPO: u16 = 2_000;
 pub const MAX_TEMPO: u16 = 30_000;
+
+/// Own times of a cue: name -> time.
+pub type Times = BTreeMap<String, FadeSettings>;
+
+/// Names that stand for many attributes in the times of a cue.
+pub const GROUPS: [&str; 4] = ["dimmer", "position", "colour", "beam"];
+
+const COLOURS: [&str; 21] = [
+    "cyan",
+    "magenta",
+    "yellow",
+    "red",
+    "green",
+    "blue",
+    "white",
+    "amber",
+    "lime",
+    "uv",
+    "purple",
+    "pink",
+    "blue_green",
+    "light_blue",
+    "warm_white",
+    "cool_white",
+    "cto",
+    "ctb",
+    "ctc",
+    "tint",
+    "green_correction",
+];
+
+/// The one of the [`GROUPS`] that an attribute is in, given without a cell.
+pub fn group_of(attribute: &str) -> &'static str {
+    let base = attribute.strip_suffix("_led").unwrap_or(attribute);
+    match base {
+        "dimmer" => "dimmer",
+        "pan" | "tilt" | "pan_tilt_speed" => "position",
+        _ if COLOURS.contains(&base) || base.contains("colour") => "colour",
+        _ => "beam",
+    }
+}
+
+/// The time for an attribute, also in a cell and for all values of its effect:
+/// its own, or that of its group, or `other`.
+pub fn time_of(times: &Times, attribute: &str, other: FadeSettings) -> FadeSettings {
+    if times.is_empty() {
+        return other;
+    }
+    let attribute = effects::split(attribute).map_or(attribute, |(a, _)| a);
+    let attribute = cells::split(attribute).map_or(attribute, |(a, _)| a);
+    let own = times.get(attribute);
+    *own.or_else(|| times.get(group_of(attribute)))
+        .unwrap_or(&other)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -125,6 +183,7 @@ struct Cue {
     block: bool,
     changes: Changes,
     timing: Option<FadeSettings>,
+    times: Times,
     follow_us: Option<i64>,
     /// Preset names for values that come from a preset. Only for keys that
     /// have a value in `changes`.
@@ -162,6 +221,40 @@ fn load_timing(value: Option<&Value>) -> Result<Option<FadeSettings>, Error> {
                 .ok_or_else(|| Error::Parse("unknown curve".into()))?,
         },
     }))
+}
+
+fn load_times(value: Option<&Value>) -> Result<Times, Error> {
+    let o = match value {
+        None | Some(Value::Null) => return Ok(Times::new()),
+        Some(Value::Object(o)) => o,
+        Some(_) => return Err(Error::Parse("times must be an object".into())),
+    };
+    let mut out = Times::new();
+    for (name, value) in o {
+        text(name, "name")?;
+        if let Some(t) = load_timing(Some(value))? {
+            check_timing(&t)?;
+            out.insert(name.clone(), t);
+        }
+    }
+    Ok(out)
+}
+
+fn check_timing(t: &FadeSettings) -> Result<(), Error> {
+    for us in [t.delay_us, t.up_us, t.down_us] {
+        time(us)?;
+    }
+    Ok(())
+}
+
+fn write_timing(out: &mut String, t: &FadeSettings) {
+    out.push_str(&format!(
+        "{{\"curve\":\"{}\",\"delay_us\":{},\"down_us\":{},\"up_us\":{}}}",
+        t.curve.name(),
+        t.delay_us,
+        t.down_us,
+        t.up_us
+    ));
 }
 
 fn apply(state: &mut State, cue_id: &str, cue: &Cue) {
@@ -284,6 +377,7 @@ impl CueList {
                 block: false,
                 changes: clean,
                 timing: None,
+                times: Times::new(),
                 follow_us: None,
                 links: BTreeMap::new(),
                 name: None,
@@ -315,12 +409,34 @@ impl CueList {
 
     pub fn set_timing(&mut self, cue_id: &str, timing: Option<FadeSettings>) -> Result<(), Error> {
         if let Some(t) = timing {
-            for us in [t.delay_us, t.up_us, t.down_us] {
-                time(us)?;
-            }
+            check_timing(&t)?;
         }
         let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
         cue.timing = timing;
+        Ok(())
+    }
+
+    pub fn own_times(&self, cue_id: &str) -> Result<&Times, Error> {
+        let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
+        Ok(&cue.times)
+    }
+
+    /// `None` removes it, so that the timing of the cue applies.
+    pub fn set_own_time(
+        &mut self,
+        cue_id: &str,
+        name: &str,
+        timing: Option<FadeSettings>,
+    ) -> Result<(), Error> {
+        text(name, "name")?;
+        if let Some(t) = &timing {
+            check_timing(t)?;
+        }
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        match timing {
+            Some(t) => cue.times.insert(name.to_string(), t),
+            None => cue.times.remove(name),
+        };
         Ok(())
     }
 
@@ -600,14 +716,18 @@ impl CueList {
             if let Some(tempo) = cue.tempo {
                 out.push_str(&format!(",\"tempo\":{tempo}"));
             }
-            if let Some(t) = cue.timing {
-                out.push_str(&format!(
-                    ",\"timing\":{{\"curve\":\"{}\",\"delay_us\":{},\"down_us\":{},\"up_us\":{}}}",
-                    t.curve.name(),
-                    t.delay_us,
-                    t.down_us,
-                    t.up_us
-                ));
+            for (i, (name, t)) in cue.times.iter().enumerate() {
+                out.push_str(if i == 0 { ",\"times\":{" } else { "," });
+                write_json_string(&mut out, name);
+                out.push(':');
+                write_timing(&mut out, t);
+            }
+            if !cue.times.is_empty() {
+                out.push('}');
+            }
+            if let Some(t) = &cue.timing {
+                out.push_str(",\"timing\":");
+                write_timing(&mut out, t);
             }
             out.push('}');
         }
@@ -675,6 +795,7 @@ impl CueList {
             list.add_cue(id, number, &changes)?;
             if let Some(cue) = list.cues.get_mut(id) {
                 cue.block = block;
+                cue.times = load_times(obj.get("times"))?;
             }
             for (fixture, attribute, preset) in links {
                 list.link(id, fixture, attribute, preset)?;

@@ -5,7 +5,8 @@
 //! is read. Reading values never changes what later commands or reads return.
 //!
 //! * Every command (`go`, `back`, `goto`, `pause`, `resume`, `release`) takes
-//!   the current time and, where it starts a fade, [`FadeSettings`]. A command
+//!   the current time and, where it starts a fade, [`FadeSettings`]. Own times in
+//!   a cue go before those. A command
 //!   that fails changes nothing. Time going backwards is an error, for
 //!   commands and for reads.
 //! * The target state is taken from the cue list when the command is given.
@@ -1010,7 +1011,7 @@ impl Playback {
     pub fn release(&mut self, list: u64, now_us: i64, s: FadeSettings) -> Result<(), Error> {
         let offset = self.resumed_offset(now_us)?;
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
-        let tracks = self.retarget(list, &cues::State::new(), |_, _| false, vt, s)?;
+        let tracks = self.retarget(list, &cues::State::new(), |_, _| false, vt, |_| s)?;
         self.commit(list, now_us, offset, None, tracks);
         Ok(())
     }
@@ -1042,7 +1043,7 @@ impl Playback {
         self.tracks = {
             let stored = stored.filter(|(cue, _)| cue == id);
             let set = |k: &Key, _| stored.is_some_and(|(_, keys)| keys.contains(k));
-            self.retarget(list, &cues.state_at(id)?, set, vt, at_once)?
+            self.retarget(list, &cues.state_at(id)?, set, vt, |_| at_once)?
         };
         self.count += 1;
         self.last_us = Some(now_us);
@@ -1080,7 +1081,9 @@ impl Playback {
         let target = cues.state_at(cue_id)?;
         let changes = cues.changes(cue_id)?;
         let set = |k: &Key, new| new || changes.contains_key(k);
-        let tracks = self.retarget(list, &target, set, vt, s)?;
+        let times = cues.own_times(cue_id)?;
+        let time = |k: &Key| cues::time_of(times, &k.1, s);
+        let tracks = self.retarget(list, &target, set, vt, time)?;
         self.commit(list, now_us, offset, Some(cue_id.to_string()), tracks);
         Ok(())
     }
@@ -1095,13 +1098,14 @@ impl Playback {
         target: &cues::State,
         sets: impl Fn(&Key, bool) -> bool,
         vt: i64,
-        s: FadeSettings,
+        time: impl Fn(&Key) -> FadeSettings,
     ) -> Result<Tracks, Error> {
         let rank = (self.priority(list), self.count + 1);
         // Over all those that have a lower one.
         let place = |layers: &[Layer]| layers.iter().take_while(|l| l.rank < rank).count();
         let mut out = Tracks::new();
         for (k, pile) in &self.tracks {
+            let s = time(k);
             let mut layers = pile.clone();
             let fits = |i: usize| self.pile(k, &pile[..=i], vt).held;
             // Those at the bottom that are done. One in between may still let
@@ -1195,7 +1199,7 @@ impl Playback {
                 base: old,
                 shared,
             };
-            let track = Track::start(begin, v, vt, s, false, (default, snap))?;
+            let track = Track::start(begin, v, vt, time(k), false, (default, snap))?;
             let layer = Layer { list, rank, track };
             out.entry(k.clone()).or_default().insert(to, layer);
         }

@@ -162,9 +162,13 @@ fn timing_is_checked_and_a_bad_edit_changes_nothing() {
         };
         assert_eq!(cl.set_timing("a", Some(bad)), Err(Error::InvalidTime));
         assert_eq!(cl.set_follow("a", Some(us)), Err(Error::InvalidTime));
+        let own = cl.set_own_time("a", "pan", Some(bad));
+        assert_eq!(own, Err(Error::InvalidTime));
     }
     assert_eq!(cl.set_timing("zz", None), Err(Error::UnknownCue));
     assert_eq!(cl.set_follow("zz", None), Err(Error::UnknownCue));
+    assert_eq!(cl.set_own_time("zz", "pan", None), Err(Error::UnknownCue));
+    assert!(cl.set_own_time("a", "", None).is_err());
     assert_eq!(cl, before);
     assert_eq!(cl.timing("a"), Ok(Some(good)));
     assert_eq!(cl.follow_us("a"), Ok(Some(5)));

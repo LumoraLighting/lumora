@@ -59,7 +59,7 @@ fn view_shows_what_is_sent() {
     assert_eq!(v["units"][0]["levels"]["dimmer"], 65535);
     assert_eq!(v["saved"], false);
     let cue = json!({"number": "1", "name": null, "current": false, "next": true,
-                     "time": [2.0, 4.0, 0.0], "follow": 9.0, "tempo": null});
+                     "time": [2.0, 4.0, 0.0], "times": {}, "follow": 9.0, "tempo": null});
     assert_eq!(v["cues"], json!([cue]));
 
     // During a fade the levels match the frames.

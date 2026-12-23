@@ -6,7 +6,9 @@ tracked state and stops earlier edits passing through.
 
 A cue may have its own timing, {"up_us", "down_us", "delay_us", "curve"}, and a
 follow time: how long after its start the next cue starts by itself. Times are
-integer microseconds. This module only stores them. A cue may also have a name;
+integer microseconds. It may also have own times for some of its values, by the
+name of an attribute or of a group of them such as "colour". What the names
+cover is up to playback. This module only stores them. A cue may also have a name;
 names need not be unique. A cue may set a tempo when it starts, in hundredths of
 a beat per minute. One without a tempo leaves it as it is.
 
@@ -71,6 +73,15 @@ def _timing(value):
             "curve": curve}
 
 
+def _own_times(value):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("times must be an object")
+    times = {_text(name, "name"): _timing(timing) for name, timing in value.items()}
+    return {name: timing for name, timing in times.items() if timing is not None}
+
+
 def _key(fixture, attribute):
     return (_text(fixture, "fixture id"), _text(attribute, "attribute"))
 
@@ -79,7 +90,8 @@ class CueList:
     def __init__(self):
         self._cues = {}  # id -> {"number": str, "block": bool, "changes": {key: int|None},
         #       "timing": dict|None, "follow_us": int|None,
-        #       "links": {key: preset name}, "name": str|None, "tempo": int|None}
+        #       "links": {key: preset name}, "name": str|None, "tempo": int|None,
+        #       "times": {name: timing}}
 
     # -- structure ---------------------------------------------------------
     def _check_number(self, number, ignore_id=None):
@@ -106,7 +118,7 @@ class CueList:
             clean[_key(fixture, attribute)] = value if value is RELEASE else _value(value)
         self._cues[cue_id] = {"number": number, "block": False, "changes": clean,
                               "timing": None, "follow_us": None, "links": {},
-                              "name": None, "tempo": None}
+                              "name": None, "tempo": None, "times": {}}
 
     def renumber(self, cue_id, number):
         self._cues[cue_id]  # KeyError if unknown
@@ -120,6 +132,19 @@ class CueList:
 
     def set_timing(self, cue_id, timing):
         self._cues[cue_id]["timing"] = _timing(timing)
+
+    def own_times(self, cue_id):
+        """A copy of {name: timing}."""
+        return {name: dict(t) for name, t in self._cues[cue_id]["times"].items()}
+
+    def set_own_time(self, cue_id, name, timing):
+        """None removes it, so that the timing of the cue applies."""
+        times = self._cues[cue_id]["times"]
+        name, timing = _text(name, "name"), _timing(timing)
+        if timing is None:
+            times.pop(name, None)
+        else:
+            times[name] = timing
 
     def follow_us(self, cue_id):
         return self._cues[cue_id]["follow_us"]
@@ -272,6 +297,8 @@ class CueList:
             for name in ("timing", "follow_us", "name", "tempo"):
                 if cue[name] is not None:
                     rows[-1][name] = cue[name]
+            if cue["times"]:
+                rows[-1]["times"] = cue["times"]
         return json.dumps(rows, sort_keys=True, separators=(",", ":"))
 
     @classmethod
@@ -290,6 +317,7 @@ class CueList:
                 if c.get("preset") is not None:
                     result.link(row["id"], c["fixture"], c["attribute"], c["preset"])
             result.set_timing(row["id"], row.get("timing"))
+            result._cues[row["id"]]["times"] = _own_times(row.get("times"))
             result.set_follow(row["id"], row.get("follow_us"))
             result.set_name(row["id"], row.get("name"))
             result.set_tempo(row["id"], row.get("tempo"))

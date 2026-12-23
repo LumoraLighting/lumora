@@ -693,16 +693,19 @@ impl Runner {
         };
         let cue = |id: &String| {
             let timing = cues.timing(id).ok().flatten();
-            let time = timing.as_ref().map(|t| {
+            let seconds = |t: &FadeSettings| {
                 let s = |us: i64| us as f64 / 1e6;
                 json!([s(t.up_us), s(t.down_us), s(t.delay_us)])
-            });
+            };
+            let own = cues.own_times(id).into_iter().flatten();
+            let own: BTreeMap<&String, Value> = own.map(|(k, t)| (k, seconds(t))).collect();
             json!({
                 "number": cues.number(id).unwrap_or(id),
                 "name": cues.name(id).ok().flatten(),
                 "current": chosen.current.as_ref() == Some(id),
                 "next": next == Some(id),
-                "time": time,
+                "time": timing.as_ref().map(seconds),
+                "times": own,
                 "tempo": cues.tempo(id).ok().flatten().map(|t| f64::from(t) / SPEED_UNIT),
                 "follow": cues.follow_us(id).ok().flatten().map(|us| us as f64 / 1e6),
             })

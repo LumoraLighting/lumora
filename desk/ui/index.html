@@ -116,6 +116,14 @@
         <label>Up <input id="up" inputmode="decimal" autocomplete="off" size="4"></label>
         <label>Down <input id="down" inputmode="decimal" autocomplete="off" size="4"></label>
         <label>Delay <input id="delay" inputmode="decimal" autocomplete="off" size="4"></label>
+        <details id="own">
+          <summary>Own times</summary>
+          <p>Empty fields follow the time of the cue.</p>
+          <table>
+            <thead><tr><td></td><th scope="col">Up</th><th scope="col">Down</th><th scope="col">Delay</th></tr></thead>
+            <tbody id="own-times"></tbody>
+          </table>
+        </details>
         <label>Next cue after <input id="follow" inputmode="decimal" autocomplete="off" size="4" placeholder="off"></label>
         <label>Tempo at start <input id="cue-tempo" inputmode="decimal" autocomplete="off" size="6" placeholder="off"> BPM</label>
         <button id="set-times" type="button">Save changes</button>
