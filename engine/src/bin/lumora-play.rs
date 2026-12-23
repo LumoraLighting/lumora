@@ -94,10 +94,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
 
 /// A random version 4 UUID, new for each run.
 fn cid() -> [u8; 16] {
-    let mut out = [0; 16];
-    for half in out.chunks_exact_mut(8) {
-        half.copy_from_slice(&RandomState::new().build_hasher().finish().to_be_bytes());
-    }
+    let random = || u128::from(RandomState::new().build_hasher().finish());
+    let mut out = (random() << 64 | random()).to_be_bytes();
     out[6] = out[6] & 0x0F | 0x40;
     out[8] = out[8] & 0x3F | 0x80;
     out
