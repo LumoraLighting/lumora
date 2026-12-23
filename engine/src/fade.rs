@@ -1,1 +1,254 @@
-//! Fades and transitions. Not implemented yet.
+//! Deterministic fades. Port of `lumora/fade.py`.
+//!
+//! Time is always an argument in integer microseconds; no clock is read. All
+//! maths is exact integer maths. The distance `|end - start| * progress` is
+//! rounded half up and applied toward the end value.
+
+use std::fmt;
+use std::str::FromStr;
+
+pub const MAX_VALUE: i64 = 0xFFFF;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A value outside 0..=65535.
+    ValueRange,
+    /// A negative time where Python requires `>= 0`.
+    NegativeTime,
+    UnknownCurve(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::ValueRange => write!(f, "value out of range"),
+            Error::NegativeTime => write!(f, "time must not be negative"),
+            Error::UnknownCurve(c) => write!(f, "unknown curve: {c:?}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Curve {
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    Snap,
+}
+
+impl FromStr for Curve {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        match s {
+            "linear" => Ok(Curve::Linear),
+            "ease-in" => Ok(Curve::EaseIn),
+            "ease-out" => Ok(Curve::EaseOut),
+            "ease-in-out" => Ok(Curve::EaseInOut),
+            "snap" => Ok(Curve::Snap),
+            other => Err(Error::UnknownCurve(other.to_string())),
+        }
+    }
+}
+
+fn check_value(v: i64) -> Result<(), Error> {
+    if (0..=MAX_VALUE).contains(&v) {
+        Ok(())
+    } else {
+        Err(Error::ValueRange)
+    }
+}
+
+fn check_time(v: i64) -> Result<(), Error> {
+    if v >= 0 {
+        Ok(())
+    } else {
+        Err(Error::NegativeTime)
+    }
+}
+
+/// `floor(dist * num / den + 1/2)` for `0 <= num <= den`, `den > 0`, without
+/// overflow (bitwise long division; `num` and `den` may use all 128 bits).
+fn mul_div_round(dist: u64, num: u128, den: u128) -> u128 {
+    let (mut q, mut r) = (0u128, 0u128);
+    for bit in (0..64).rev() {
+        q <<= 1;
+        let (r2, carry) = r.overflowing_add(r);
+        if carry || r2 >= den {
+            r = r2.wrapping_sub(den);
+            q += 1;
+        } else {
+            r = r2;
+        }
+        if (dist >> bit) & 1 == 1 {
+            let (r2, carry) = r.overflowing_add(num);
+            if carry || r2 >= den {
+                r = r2.wrapping_sub(den);
+                q += 1;
+            } else {
+                r = r2;
+            }
+        }
+    }
+    let (twice, carry) = r.overflowing_add(r);
+    if carry || twice >= den {
+        q + 1
+    } else {
+        q
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn value(
+    start: i64,
+    end: i64,
+    elapsed: i128,
+    delay_us: i64,
+    up_us: i64,
+    down_us: i64,
+    curve: Curve,
+) -> Result<u16, Error> {
+    check_value(start)?;
+    check_value(end)?;
+    check_time(delay_us)?;
+    check_time(up_us)?;
+    check_time(down_us)?;
+    let x = elapsed - i128::from(delay_us);
+    if x < 0 || start == end {
+        return Ok(start as u16);
+    }
+    let d = i128::from(if end > start { up_us } else { down_us });
+    if d == 0 || x >= d {
+        return Ok(end as u16);
+    }
+    if curve == Curve::Snap {
+        return Ok(start as u16);
+    }
+    // 0 < x < d < 2^63, so everything below fits in u128.
+    let (x, d) = (x as u128, d as u128);
+    let den = d * d;
+    let num = match curve {
+        Curve::Linear => {
+            // x/d exactly; keep the denominator small.
+            let step = mul_div_round(start.abs_diff(end), x, d) as i64;
+            return Ok(apply(start, end, step));
+        }
+        Curve::EaseIn => x * x,
+        Curve::EaseOut => den - (d - x) * (d - x),
+        Curve::EaseInOut => {
+            if 2 * x < d {
+                2 * x * x
+            } else {
+                den - 2 * (d - x) * (d - x)
+            }
+        }
+        Curve::Snap => unreachable!(),
+    };
+    let step = mul_div_round(start.abs_diff(end), num, den) as i64;
+    Ok(apply(start, end, step))
+}
+
+fn apply(start: i64, end: i64, step: i64) -> u16 {
+    (if end > start {
+        start + step
+    } else {
+        start - step
+    }) as u16
+}
+
+/// The 16-bit value `elapsed_us` after the fade was triggered.
+pub fn fade_value(
+    start: i64,
+    end: i64,
+    elapsed_us: i64,
+    delay_us: i64,
+    up_us: i64,
+    down_us: i64,
+    curve: Curve,
+) -> Result<u16, Error> {
+    value(
+        start,
+        end,
+        i128::from(elapsed_us),
+        delay_us,
+        up_us,
+        down_us,
+        curve,
+    )
+}
+
+/// Immutable running fade; `retarget` returns a new `Fade`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fade {
+    start: i64,
+    end: i64,
+    t0_us: i64,
+    delay_us: i64,
+    up_us: i64,
+    down_us: i64,
+    curve: Curve,
+}
+
+impl Fade {
+    pub fn new(
+        start: i64,
+        end: i64,
+        t0_us: i64,
+        delay_us: i64,
+        up_us: i64,
+        down_us: i64,
+        curve: Curve,
+    ) -> Result<Self, Error> {
+        check_value(start)?;
+        check_value(end)?;
+        check_time(delay_us)?;
+        check_time(up_us)?;
+        check_time(down_us)?;
+        Ok(Fade {
+            start,
+            end,
+            t0_us,
+            delay_us,
+            up_us,
+            down_us,
+            curve,
+        })
+    }
+
+    pub fn value_at(&self, now_us: i64) -> u16 {
+        // Fields were validated in `new`, so this cannot fail.
+        value(
+            self.start,
+            self.end,
+            i128::from(now_us) - i128::from(self.t0_us),
+            self.delay_us,
+            self.up_us,
+            self.down_us,
+            self.curve,
+        )
+        .unwrap_or(self.start as u16)
+    }
+
+    /// Start a new fade from the current value at `now_us` (no jump).
+    pub fn retarget(
+        &self,
+        now_us: i64,
+        new_end: i64,
+        delay_us: i64,
+        up_us: i64,
+        down_us: i64,
+        curve: Curve,
+    ) -> Result<Fade, Error> {
+        Fade::new(
+            i64::from(self.value_at(now_us)),
+            new_end,
+            now_us,
+            delay_us,
+            up_us,
+            down_us,
+            curve,
+        )
+    }
+}
