@@ -4,7 +4,7 @@ use lumora_engine::cues::CueList;
 use lumora_engine::fade::Curve;
 use lumora_engine::patch::Patch;
 use lumora_engine::playback::{Error, FadeSettings, Playback};
-use lumora_engine::profile::{Attribute, Frame, Profile, Renderer, FRAME_SIZE};
+use lumora_engine::profile::{Attribute, Frame, Profile, Renderer, Transition, FRAME_SIZE};
 use std::collections::BTreeMap;
 
 const S: i64 = 1_000_000;
@@ -24,6 +24,7 @@ fn attr(name: &str, coarse: u64, fine: Option<u64>, default: u64) -> Attribute {
         coarse,
         fine,
         default,
+        transition: Transition::Fade,
     }
 }
 
@@ -309,4 +310,83 @@ fn release_to_the_same_target_keeps_the_running_fade() {
     p.back(&c, 3 * S, fs(S, 10 * S, 10 * S)).unwrap();
     assert_eq!(get(&p, 3 * S + S / 2, "pan"), Some(28672));
     assert_eq!(get(&p, 4 * S, "pan"), Some(32768));
+}
+
+/// f1 at 1..3: dim fades, wheel snaps (default 0x1000), reset is locked.
+fn snapping() -> Playback {
+    let with = |a: Attribute, transition| Attribute { transition, ..a };
+    let rows = [
+        attr("dim", 1, None, 0),
+        with(attr("wheel", 2, None, 0x1000), Transition::Snap),
+        with(attr("reset", 3, None, 0x0A00), Transition::Locked),
+    ];
+    let profile = Profile::new("Synth", "Test", "snap", 3, &rows).unwrap();
+    let mut patch = Patch::new();
+    patch.add("f1", 1, 1, 3).unwrap();
+    let profiles = BTreeMap::from([("f1".to_string(), profile)]);
+    Playback::new(Renderer::new(&patch, &profiles).unwrap())
+}
+
+fn wheel_cues() -> CueList {
+    let mut c = CueList::new();
+    let both = [("f1", "dim", Some(0xFF00)), ("f1", "wheel", Some(0x8000))];
+    c.add_cue("a", "1", &both).unwrap();
+    c.add_cue("b", "2", &[("f1", "wheel", Some(0x4000))])
+        .unwrap();
+    c.add_cue("c", "3", &[("f1", "wheel", None)]).unwrap();
+    c
+}
+
+#[test]
+fn snap_goes_straight_to_the_target_after_the_delay() {
+    let (mut p, c) = (snapping(), wheel_cues());
+    // No delay: at once, while dim still fades.
+    p.go(&c, 0, fs(0, 4 * S, 4 * S)).unwrap();
+    assert_eq!(get(&p, 0, "wheel"), Some(0x8000));
+    assert_eq!(get(&p, 2 * S, "dim"), Some(0x7F80));
+    assert_eq!(frame(&mut p, 2 * S), [0x7F, 0x80, 0x0A]);
+    // With a delay it holds, then changes.
+    p.go(&c, 5 * S, fs(S, 4 * S, 4 * S)).unwrap();
+    assert_eq!(get(&p, 6 * S - 1, "wheel"), Some(0x8000));
+    assert!(p.status(6 * S - 1).unwrap().fading);
+    assert_eq!(get(&p, 6 * S, "wheel"), Some(0x4000));
+    assert!(!p.status(6 * S).unwrap().fading);
+    // Released: holds, then the default, which is then removed.
+    p.go(&c, 7 * S, fs(S, 4 * S, 4 * S)).unwrap();
+    assert_eq!(get(&p, 8 * S - 1, "wheel"), Some(0x4000));
+    assert_eq!(get(&p, 8 * S, "wheel"), None);
+    assert_eq!(frame(&mut p, 8 * S)[1], 0x10);
+}
+
+#[test]
+fn snap_interrupted_or_paused_during_its_delay() {
+    let (mut p, c) = (snapping(), wheel_cues());
+    p.go(&c, 0, fs(2 * S, 4 * S, 4 * S)).unwrap();
+    // Interrupted before it changed: still the default, with a new delay.
+    p.go(&c, S, fs(2 * S, 4 * S, 4 * S)).unwrap();
+    assert_eq!(get(&p, 3 * S - 1, "wheel"), Some(0x1000));
+    // Paused with half a second left.
+    p.pause(2 * S + S / 2).unwrap();
+    assert_eq!(get(&p, 9 * S, "wheel"), Some(0x1000));
+    p.resume(10 * S).unwrap();
+    assert_eq!(get(&p, 10 * S + S / 2 - 1, "wheel"), Some(0x1000));
+    assert_eq!(get(&p, 10 * S + S / 2, "wheel"), Some(0x4000));
+}
+
+#[test]
+fn locked_attributes_cannot_be_set() {
+    let (mut p, mut c) = (snapping(), wheel_cues());
+    // Releasing a locked attribute does nothing.
+    c.add_cue("d", "4", &[("f1", "reset", None)]).unwrap();
+    c.add_cue("e", "5", &[("f1", "reset", Some(0x0A00))])
+        .unwrap();
+    p.goto(&c, "d", 0, fs(0, 0, 0)).unwrap();
+    assert_eq!(frame(&mut p, 0), [0xFF, 0x10, 0x0A]);
+    assert_eq!(p.go(&c, S, fs(0, 0, 0)), Err(Error::LockedAttribute));
+    assert_eq!(
+        p.set_programmer("f1", "reset", 0x8200),
+        Err(Error::LockedAttribute)
+    );
+    assert_eq!(p.current_cue(), Some("d"));
+    assert_eq!(frame(&mut p, 0), [0xFF, 0x10, 0x0A]);
 }

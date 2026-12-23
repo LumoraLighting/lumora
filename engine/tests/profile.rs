@@ -6,7 +6,7 @@ use std::path::Path;
 
 use lumora_engine::patch::Patch;
 use lumora_engine::profile::{
-    render_frames, Attribute, Error, Frame, Profile, Renderer, Values, FRAME_SIZE,
+    render_frames, Attribute, Error, Frame, Profile, Renderer, Transition, Values, FRAME_SIZE,
 };
 use serde_json::Value;
 
@@ -75,6 +75,14 @@ fn constructor() {
                     coarse: r[1].as_u64().ok_or("coarse")?,
                     fine,
                     default: r[3].as_u64().ok_or("default")?,
+                    transition: match r.get(4) {
+                        None => Transition::Fade,
+                        Some(t) => t
+                            .as_str()
+                            .unwrap()
+                            .parse()
+                            .map_err(|e: Error| e.to_string())?,
+                    },
                 });
             }
             Profile::new("Acme", "Synth", "Mode A", channels, &rows)
@@ -147,6 +155,7 @@ fn setup() -> (Patch, BTreeMap<String, Profile>) {
         coarse: c,
         fine: f,
         default: d,
+        transition: Transition::Fade,
     });
     let p = Profile::new("Acme", "Synth", "Mode A", 6, &rows).unwrap();
     let mut patch = Patch::new();
@@ -203,6 +212,7 @@ fn extreme_input_returns_errors() {
         coarse: u64::MAX,
         fine: Some(u64::MAX),
         default: u64::MAX,
+        transition: Transition::Fade,
     };
     assert!(Profile::new("a", "b", "c", 4, &[row]).is_err());
     assert!(Profile::loads(&"[".repeat(100_000)).is_err());
