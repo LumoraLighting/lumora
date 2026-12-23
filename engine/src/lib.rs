@@ -10,6 +10,7 @@ pub mod link;
 pub mod merge;
 pub mod output;
 pub mod patch;
+pub mod playback;
 pub mod profile;
 pub mod sacn;
 pub mod selection;

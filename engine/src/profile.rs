@@ -292,6 +292,12 @@ impl Renderer {
         })
     }
 
+    /// Profile default of a patched fixture's attribute, if both exist.
+    pub fn default_of(&self, fixture: &str, attribute: &str) -> Option<u64> {
+        let slot = self.by_fixture.get(fixture)?;
+        self.slots[*slot].profile.default(attribute)
+    }
+
     /// Patched universes in ascending order; `render_into` buffers follow it.
     pub fn universes(&self) -> &[u64] {
         &self.universes
