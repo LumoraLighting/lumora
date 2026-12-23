@@ -148,6 +148,52 @@ fn a_show_with_one_list_is_written_as_before() {
 }
 
 #[test]
+fn a_store_on_stage_stays_after_clear_in_every_list() {
+    let mut r = two();
+    // The song is started last, and covers list 2.
+    run(&mut r, 0, &["g 2", "g 1", "f 1", "dimmer 60"]);
+    run(&mut r, 0, &["store 1", "clear"]);
+    assert_eq!(dimmer(&mut r, 0), 153);
+    run(&mut r, 0, &["g 1", "dimmer 60", "store 1", "clear"]);
+    assert_eq!(dimmer(&mut r, 0), 153);
+
+    // Where it cannot stay, the reply says why.
+    run(&mut r, 0, &["dimmer 10", "r 2"]);
+    let text = run(&mut r, 0, &["store 1"]);
+    assert!(text.contains("Press go in list 2 Crowd light"), "{text}");
+    run(&mut r, 0, &["g 2", "priority 9 1"]);
+    let text = run(&mut r, 0, &["store 1"]);
+    assert!(text.contains("list 1 has a higher priority"), "{text}");
+    run(&mut r, 0, &["clear"]);
+    assert_eq!(dimmer(&mut r, 0), 255);
+}
+
+#[test]
+fn priorities_belong_to_the_show() {
+    let mut r = two();
+    run(&mut r, 0, &["priority 7"]);
+    run(&mut r, 0, &["g 2", "g 1"]);
+    assert_eq!(dimmer(&mut r, 0), 51);
+    let mut again = open(&r.show());
+    assert_eq!(list(&again, 1)["priority"], 7);
+    run(&mut again, 0, &["g 2", "g 1"]);
+    assert_eq!(dimmer(&mut again, 0), 51);
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(dimmer(&mut r, 0), 255);
+    assert!(!r.show().contains("priority"));
+    for wrong in [
+        "priority",
+        "priority 0",
+        "priority 10",
+        "priority 5 9",
+        "priority x",
+    ] {
+        assert!(r.command(wrong, 0).is_err(), "{wrong}");
+    }
+    assert!(Show::loads(r#"{"lists":{"1":{"priority":10}}}"#).is_err());
+}
+
+#[test]
 fn lists_follow_on_their_own() {
     let mut r = two();
     run(

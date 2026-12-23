@@ -207,8 +207,74 @@ fn a_list_hides_the_effects_under_it() {
     assert!((78..85).contains(&seen[0]) && seen[39] > 245);
 }
 
+#[test]
+fn a_higher_priority_wins_whatever_is_started_last() {
+    let mut p = playback();
+    let song = cues(&[&[("dimmer", 40_000)], &[("dimmer", 50_000)]]);
+    let hall = cues(&[&[("dimmer", 20_000)]]);
+    p.set_priority(2, 6, 0, NOW).unwrap();
+    p.go(2, &hall, 0, NOW).unwrap();
+    p.go(1, &song, 0, NOW).unwrap();
+    p.goto(1, &song, "2", 0, TEN).unwrap();
+    assert_eq!(dimmer(&p, 5 * S), Some(20_000));
+    // Release fades to where the song has gone in the meantime.
+    p.release(2, 10 * S, TEN).unwrap();
+    assert_eq!(dimmer(&p, 15 * S), Some(35_000));
+    assert_eq!(dimmer(&p, 20 * S), Some(50_000));
+    p.go(2, &hall, 20 * S, NOW).unwrap();
+    // A change of priority on stage fades, both ways.
+    p.set_priority(2, 4, 20 * S, TEN).unwrap();
+    assert_eq!(dimmer(&p, 20 * S), Some(20_000));
+    assert_eq!(dimmer(&p, 25 * S), Some(35_000));
+    assert_eq!(dimmer(&p, 30 * S), Some(50_000));
+    p.goto(2, &hall, "1", 30 * S, NOW).unwrap();
+    assert_eq!(dimmer(&p, 30 * S), Some(50_000));
+    p.set_priority(2, 9, 30 * S, TEN).unwrap();
+    assert_eq!(dimmer(&p, 35 * S), Some(35_000));
+    assert_eq!(dimmer(&p, 40 * S), Some(20_000));
+}
+
+#[test]
+fn effects_fade_with_the_priority() {
+    let mut p = playback();
+    let effect = cues(&[&[("dimmer.amount", 60_000), ("dimmer.to", 65_535)]]);
+    let still = cues(&[&[("dimmer", 20_000)]]);
+    p.go(1, &effect, 0, NOW).unwrap();
+    p.go(2, &still, 0, NOW).unwrap();
+    let amount = |p: &Playback, t| get(p, t, "dimmer.amount").unwrap();
+    assert_eq!(amount(&p, 0), 0);
+    p.set_priority(2, 4, 0, TEN).unwrap();
+    assert_eq!(amount(&p, 0), 0);
+    assert_eq!(amount(&p, 10 * S), 60_000);
+    p.set_priority(1, 3, 10 * S, TEN).unwrap();
+    assert_eq!(amount(&p, 10 * S), 60_000);
+    assert_eq!(amount(&p, 20 * S), 0);
+    p.set_priority(2, 2, 20 * S, TEN).unwrap();
+    assert_eq!(amount(&p, 20 * S), 0);
+    assert_eq!(amount(&p, 30 * S), 60_000);
+    assert_eq!(dimmer(&p, 30 * S), Some(20_000));
+}
+
+#[test]
+fn what_is_stored_on_stage_stays_there() {
+    let mut p = playback();
+    let song = cues(&[&[("dimmer", 40_000), ("red", 100)]]);
+    p.go(2, &cues(&[&[("dimmer", 20_000), ("red", 1)]]), 0, NOW)
+        .unwrap();
+    p.go(1, &song, 0, NOW).unwrap();
+    let new = cues(&[&[("dimmer", 30_000), ("red", 2)]]);
+    let key = ("f".to_string(), "dimmer".to_string());
+    let stored = |cue: &str| (cue.to_string(), [key.clone()].into());
+    p.refresh(2, &new, Some(&stored("7")), 0).unwrap();
+    assert_eq!(dimmer(&p, 0), Some(40_000));
+    // Also when it already had the value, and nothing but what was stored.
+    p.refresh(2, &new, Some(&stored("1")), 0).unwrap();
+    assert_eq!(dimmer(&p, 0), Some(30_000));
+    assert_eq!(get(&p, 0, "red"), Some(100));
+}
+
 /// Random orders: nothing ever jumps when a command is given, and when all
-/// fades are done the value is that of the list that set it last.
+/// fades are done the value is that of the highest priority set last.
 #[test]
 fn no_order_of_commands_jumps_or_ends_wrong() {
     let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
@@ -222,12 +288,20 @@ fn no_order_of_commands_jumps_or_ends_wrong() {
         let mut p = playback();
         // One value for each list, or none, last set at the end.
         let mut order: Vec<(u64, u16)> = Vec::new();
+        let mut priority = [5; 4];
         let mut t = 0;
-        for _ in 0..8 {
+        for _ in 0..12 {
             let list = 1 + random(3);
             let before = dimmer(&p, t).unwrap_or(0);
-            order.retain(|(l, _)| *l != list);
             let s = fade(S + random(5) as i64 * S);
+            if random(3) == 0 {
+                priority[list as usize] = 4 + random(3) as u8;
+                p.set_priority(list, priority[list as usize], t, s).unwrap();
+                let after = dimmer(&p, t).unwrap_or(0);
+                assert!(before.abs_diff(after) <= 2, "{round}: {before} {after}");
+                continue;
+            }
+            order.retain(|(l, _)| *l != list);
             if random(3) == 0 {
                 p.release(list, t, s).unwrap();
             } else {
@@ -245,7 +319,8 @@ fn no_order_of_commands_jumps_or_ends_wrong() {
             assert!(step < 1000, "{round}: {a} {b:?}");
         }
         t += 20 * S;
-        let expected = order.last().map(|(_, v)| *v);
+        let expected = order.iter().max_by_key(|(l, _)| priority[*l as usize]);
+        let expected = expected.map(|(_, v)| *v);
         assert_eq!(dimmer(&p, t), expected, "{round}");
         assert!(!p.status(t).unwrap().fading, "{round}");
     }

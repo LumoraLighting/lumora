@@ -14,7 +14,7 @@
 //! it happens on arrival. Change [`VERSION`] when a client or an engine from
 //! before the change would misunderstand something.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use crate::fade::FadeSettings;
 use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -234,6 +234,11 @@ pub struct Edit {
 pub struct ListEdit {
     pub number: u64,
     pub name: Option<String>,
+    /// Lists with a higher one win, whatever is started last.
+    pub priority: u8,
+    /// The cue that was just stored in, and what: unit and attribute. If the cue
+    /// is on stage, this wins as if the cue had set it now.
+    pub stored: Option<(String, BTreeSet<(String, String)>)>,
     /// New cues, and cues that have changed.
     pub cues: CueList,
     pub cues_gone: Vec<String>,

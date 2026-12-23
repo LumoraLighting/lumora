@@ -39,9 +39,10 @@ fn edit() -> Edit {
 fn main(cues: CueList, gone: &[&str]) -> Vec<ListEdit> {
     vec![ListEdit {
         number: MAIN,
-        name: None,
         cues,
         cues_gone: gone.iter().map(|id| id.to_string()).collect(),
+        priority: 5,
+        ..ListEdit::default()
     }]
 }
 

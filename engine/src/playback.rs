@@ -20,9 +20,8 @@
 //! * Each list plays by itself, and several can hold the same attribute. The one
 //!   whose cue set it last wins; what a cue only tracks from earlier cues does
 //!   not take anything back. A new value fades from what is on stage, and a
-//!   released one fades to what the lists under it say by then. Priorities
-//!   between lists, if they come, belong in [`Playback::retarget`], where a
-//!   value is put on top, and nowhere else.
+//!   released one fades to what the lists under it say by then. A list
+//!   with a higher priority goes before that.
 //! * A list that wins an attribute also hides the effects that other lists had
 //!   on it from before.
 //! * The level of a list scales the dimmers that it holds.
@@ -50,7 +49,7 @@
 //!   that has one, whatever cues, effects and the programmer say, and they work
 //!   while paused. No stored value changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::cells;
@@ -64,6 +63,8 @@ use crate::profile::{self, Frame, Renderer, Transition, Values, DIMMER};
 pub type Key = (String, String);
 
 const FULL: u16 = u16::MAX;
+/// The priority of a list that has not been given one.
+pub const NORMAL: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -275,8 +276,9 @@ impl Track {
 #[derive(Debug, Clone)]
 struct Layer {
     list: u64,
-    /// Which command put it where it is. A later one is a higher number.
-    at: u64,
+    /// The higher one wins: the priority of its list, and then which command put
+    /// it where it is.
+    rank: (u8, u64),
     track: Track,
 }
 
@@ -302,6 +304,7 @@ struct Playing {
     /// Virtual time at which the last fade command was given.
     started_us: Option<i64>,
     level: u16,
+    priority: u8,
 }
 
 impl Default for Playing {
@@ -310,6 +313,7 @@ impl Default for Playing {
             current: None,
             started_us: None,
             level: FULL,
+            priority: NORMAL,
         }
     }
 }
@@ -353,7 +357,7 @@ fn shows<'a>(
             let cover = over.track.covers(vt);
             match over.list == layer.list {
                 true => between(shows, FULL, cover),
-                false if over.at > layer.at => between(shows, 0, cover),
+                false if over.rank > layer.rank => between(shows, 0, cover),
                 false => shows,
             }
         })
@@ -545,6 +549,140 @@ impl Playback {
         self.lists.entry(list).or_default().level = level;
     }
 
+    fn priority(&self, list: u64) -> u8 {
+        self.lists.get(&list).map_or(NORMAL, |l| l.priority)
+    }
+
+    /// Change which lists go before others. What that changes on stage fades.
+    pub fn set_priority(
+        &mut self,
+        list: u64,
+        priority: u8,
+        now_us: i64,
+        s: FadeSettings,
+    ) -> Result<(), Error> {
+        let old = self.priority(list);
+        if old == priority {
+            return Ok(());
+        }
+        let vt = self.virtual_time(now_us)?;
+        let mut tracks = self.tracks.clone();
+        for (k, layers) in &mut tracks {
+            let mine = |l: &Layer| l.list == list && !l.track.released;
+            // The attribute that an effect moves, and whether it is this one.
+            let moves = effects::split(&k.1).filter(|(_, p)| *p == Param::Amount);
+            let near = |name: String| self.tracks.get(&(k.0.clone(), name));
+            let Some(i) = layers.iter().position(mine) else {
+                // Between an effect and the attribute that it moves, one hides the
+                // other.
+                let other = match (moves, effects::split(&k.1)) {
+                    (Some((attribute, _)), _) => near(attribute.to_string()),
+                    (None, Some(_)) => None,
+                    (None, None) => near(Param::Amount.of(&k.1)),
+                };
+                let over = other.and_then(|p| p.iter().find(|l| mine(l)));
+                if let Some((_, at)) = over.map(|l| l.rank) {
+                    let shown = |l: &Layer| l.rank < (old, at) && l.rank > (priority, at);
+                    for i in 0..layers.len() {
+                        if shown(&layers[i]) && !layers[i].track.released {
+                            let its = layers[i].rank;
+                            self.lift(k, layers, (i, i), its, vt, s)?;
+                        }
+                    }
+                }
+                continue;
+            };
+            let rank = (priority, layers[i].rank.1);
+            if priority > old {
+                let above = &layers[i + 1..];
+                let to = i + above.iter().take_while(|l| l.rank < rank).count();
+                let hides = || near(Param::Amount.of(&k.1)).is_some();
+                if to > i || moves.is_some() || hides() {
+                    self.lift(k, layers, (i, to), rank, vt, s)?;
+                } else {
+                    layers[i].rank = rank;
+                }
+                continue;
+            }
+            layers[i].rank = rank;
+            self.sink(k, layers, i, vt, s)?;
+        }
+        self.lists.entry(list).or_default().priority = priority;
+        self.tracks = tracks;
+        self.last_us = Some(now_us);
+        Ok(())
+    }
+
+    /// Let the layers under number `i` that rank higher go up past it, the lowest
+    /// first.
+    fn sink(
+        &self,
+        k: &Key,
+        layers: &mut Vec<Layer>,
+        i: usize,
+        vt: i64,
+        s: FadeSettings,
+    ) -> Result<(), Error> {
+        let rank = layers[i].rank;
+        let low = layers[..i].iter().take_while(|l| l.rank < rank).count();
+        let mut next = low;
+        for _ in low..i {
+            if layers[next].track.released {
+                // This one goes on fading out under it.
+                layers[next].rank = (rank.0, 0);
+                next += 1;
+            } else {
+                let its = layers[next].rank;
+                self.lift(k, layers, (next, i), its, vt, s)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Put a layer over those up to `to`. It fades from what is there now to
+    /// its target.
+    fn lift(
+        &self,
+        k: &Key,
+        layers: &mut Vec<Layer>,
+        (from, to): (usize, usize),
+        rank: (u8, u64),
+        vt: i64,
+        s: FadeSettings,
+    ) -> Result<(), Error> {
+        let target = layers[from].track.target;
+        self.lift_to(target, k, layers, (from, to), rank, vt, s)
+    }
+
+    /// [`Playback::lift`] with a new target.
+    #[allow(clippy::too_many_arguments)]
+    fn lift_to(
+        &self,
+        target: u16,
+        k: &Key,
+        layers: &mut Vec<Layer>,
+        (from, to): (usize, usize),
+        rank: (u8, u64),
+        vt: i64,
+        s: FadeSettings,
+    ) -> Result<(), Error> {
+        let old = self.pile(k, &layers[..=to], vt).value;
+        let Layer { list, track: t, .. } = layers.remove(from);
+        let base = match to {
+            0 => t.default,
+            _ => self.pile(k, &layers[..to], vt).value,
+        };
+        let begin = Begin {
+            from: old,
+            cover: 0,
+            base,
+            shared: !layers.is_empty(),
+        };
+        let track = Track::start(begin, target, vt, s, false, (t.default, t.snap))?;
+        layers.insert(to, Layer { list, rank, track });
+        Ok(())
+    }
+
     /// The result of these layers of `key`, of which there is at least one.
     fn pile(&self, key: &Key, layers: &[Layer], vt: i64) -> Pile {
         self.pile_in(&key.1, layers, vt, |attribute| {
@@ -665,7 +803,7 @@ impl Playback {
             let plain = before.get(attribute);
             let hidden = plain
                 .and_then(top)
-                .is_some_and(|p| p.list != layer.list && p.at > layer.at);
+                .is_some_and(|p| p.list != layer.list && p.rank > layer.rank);
             (!hidden).then(|| (k.clone(), layer.track.target))
         };
         self.tracks.iter().filter_map(target).collect()
@@ -872,7 +1010,7 @@ impl Playback {
     pub fn release(&mut self, list: u64, now_us: i64, s: FadeSettings) -> Result<(), Error> {
         let offset = self.resumed_offset(now_us)?;
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
-        let tracks = self.retarget(list, &cues::State::new(), None, vt, s)?;
+        let tracks = self.retarget(list, &cues::State::new(), |_, _| false, vt, s)?;
         self.commit(list, now_us, offset, None, tracks);
         Ok(())
     }
@@ -881,7 +1019,16 @@ impl Playback {
     /// fade. Running fades with the same target, a pause and the cue's start
     /// time are kept. Does nothing when no cue is current; if the current cue
     /// is gone, it fails and all values stay.
-    pub fn refresh(&mut self, list: u64, cues: &CueList, now_us: i64) -> Result<(), Error> {
+    ///
+    /// What was `stored` in the current cue wins as if the cue had set it now, so
+    /// that the light stays when the programmer is cleared.
+    pub fn refresh(
+        &mut self,
+        list: u64,
+        cues: &CueList,
+        stored: Option<&(String, BTreeSet<Key>)>,
+        now_us: i64,
+    ) -> Result<(), Error> {
         let vt = self.virtual_time(now_us)?;
         let Some(id) = self.current_cue(list) else {
             return Ok(());
@@ -892,7 +1039,11 @@ impl Playback {
             down_us: 0,
             curve: fade::Curve::Linear,
         };
-        self.tracks = self.retarget(list, &cues.state_at(id)?, None, vt, at_once)?;
+        self.tracks = {
+            let stored = stored.filter(|(cue, _)| cue == id);
+            let set = |k: &Key, _| stored.is_some_and(|(_, keys)| keys.contains(k));
+            self.retarget(list, &cues.state_at(id)?, set, vt, at_once)?
+        };
         self.count += 1;
         self.last_us = Some(now_us);
         Ok(())
@@ -927,23 +1078,28 @@ impl Playback {
         let offset = self.resumed_offset(now_us)?;
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
         let target = cues.state_at(cue_id)?;
-        let tracks = self.retarget(list, &target, Some(cues.changes(cue_id)?), vt, s)?;
+        let changes = cues.changes(cue_id)?;
+        let set = |k: &Key, new| new || changes.contains_key(k);
+        let tracks = self.retarget(list, &target, set, vt, s)?;
         self.commit(list, now_us, offset, Some(cue_id.to_string()), tracks);
         Ok(())
     }
 
     /// New tracks where `list` goes to `target` at virtual time `vt`. Does not
-    /// change `self`. What is in `sets`, or gets another value, is put on top.
-    /// Without `sets`, only what the list did not hold is.
+    /// change `self`. What it `sets`, given an attribute and whether it gets
+    /// another value, and what the list did not hold, goes over the other lists
+    /// with the same priority.
     fn retarget(
         &self,
         list: u64,
         target: &cues::State,
-        sets: Option<&cues::Changes>,
+        sets: impl Fn(&Key, bool) -> bool,
         vt: i64,
         s: FadeSettings,
     ) -> Result<Tracks, Error> {
-        let at = self.count + 1;
+        let rank = (self.priority(list), self.count + 1);
+        // Over all those that have a lower one.
+        let place = |layers: &[Layer]| layers.iter().take_while(|l| l.rank < rank).count();
         let mut out = Tracks::new();
         for (k, pile) in &self.tracks {
             let mut layers = pile.clone();
@@ -963,7 +1119,7 @@ impl Playback {
             let here = self.pile(k, &layers[..=i], vt);
             let form = (t.default, t.snap);
             let shared = layers.len() > 1;
-            let on_top = i + 1 == layers.len();
+            let to = place(&layers).max(i + 1) - 1;
             // From where it is, and as far as it covers now.
             let begin = Begin {
                 from: here.own,
@@ -974,23 +1130,15 @@ impl Playback {
             let track = match target.get(k) {
                 Some(&(v, _)) => {
                     let same = t.target == v && !(t.released && shared);
-                    let set = sets.is_some_and(|sets| sets.contains_key(k) || t.target != v);
-                    if set && !on_top {
-                        let old = self.pile(k, &layers, vt).value;
-                        layers.remove(i);
-                        let begin = Begin {
-                            from: old,
-                            cover: 0,
-                            base: self.pile(k, &layers, vt).value,
-                            shared,
-                        };
-                        let track = Track::start(begin, v, vt, s, false, form)?;
-                        layers.push(Layer { list, at, track });
+                    // The rank of one that was let go may be an old one.
+                    let set = sets(k, t.target != v) || t.released;
+                    if set && to > i {
+                        self.lift_to(v, k, &mut layers, (i, to), rank, vt, s)?;
                         out.insert(k.clone(), layers);
                         continue;
                     }
                     if set {
-                        layers[i].at = at;
+                        layers[i].rank = rank;
                     }
                     match (same, t.released) {
                         (true, false) => t,
@@ -1021,6 +1169,7 @@ impl Playback {
                 None => Track::start(begin, here.under, vt, s, true, form)?,
             };
             layers[i].track = track;
+            self.sink(k, &mut layers, i, vt, s)?;
             out.insert(k.clone(), layers);
         }
         for (k, &(v, _)) in target {
@@ -1030,9 +1179,10 @@ impl Playback {
             }
             let (default, snap) = self.settable(&k.0, &k.1)?;
             let shared = !pile.is_empty();
-            let old = match shared {
-                true => self.pile(k, pile, vt).value,
-                false => default,
+            let to = place(pile);
+            let old = match to {
+                0 => default,
+                _ => self.pile(k, &pile[..to], vt).value,
             };
             // A new effect has its form and speed from the start of its fade.
             let from = match effects::split(&k.1) {
@@ -1046,8 +1196,8 @@ impl Playback {
                 shared,
             };
             let track = Track::start(begin, v, vt, s, false, (default, snap))?;
-            let layer = Layer { list, at, track };
-            out.entry(k.clone()).or_default().push(layer);
+            let layer = Layer { list, rank, track };
+            out.entry(k.clone()).or_default().insert(to, layer);
         }
         Ok(out)
     }

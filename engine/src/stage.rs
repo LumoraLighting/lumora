@@ -408,7 +408,15 @@ impl Stage {
                 done.map_err(text)?;
             }
         }
+        let mut stored = BTreeMap::new();
         for new in edit.lists {
+            let priority = self
+                .playback
+                .set_priority(new.number, new.priority, now_us, self.fade);
+            priority.map_err(text)?;
+            if let Some(what) = new.stored {
+                stored.insert(new.number, what);
+            }
             let list = self.lists.entry(new.number).or_default();
             list.name = new.name;
             list.cues.update(new.cues, &new.cues_gone);
@@ -432,7 +440,10 @@ impl Stage {
             return Ok(());
         }
         for (&number, list) in &self.lists {
-            match self.playback.refresh(number, &list.cues, now_us) {
+            match self
+                .playback
+                .refresh(number, &list.cues, stored.get(&number), now_us)
+            {
                 // The current cue was removed: its look stays until the next one.
                 Err(playback::Error::Cues(cues::Error::UnknownCue)) => {}
                 other => other.map_err(text)?,
