@@ -79,6 +79,7 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 #tools select { max-width: 220px; }
 #tools input { width: 150px; }
 #tools button { padding: 0 7px; }
+#tools button[aria-pressed=true]:not(.mark) { background: var(--text); color: var(--ground); }
 #tools .mark { width: 28px; min-height: 28px; align-self: center; padding: 0; background: var(--mark); }
 #tools .mark[aria-pressed=true] { border: 3px solid var(--text); }
 #picker { width: 300px; max-height: min(420px, 100% - 12px); overflow: auto; padding: var(--pad); display: grid; gap: 8px; align-content: start; }

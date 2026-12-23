@@ -26,7 +26,7 @@
 //! "choose": [{ "id": "cue", "type": "cue", "name": "Cue", "empty": "Choose a cue" }]
 //! ```
 //!
-//! The types are `cue`, `list`, `text` and `colour`. `empty` stands there before
+//! The types are `cue`, `list`, `text`, `colour` and `switch`. `empty` stands there before
 //! something is chosen, for a cue or a list.
 //!
 //! `page` is a file in the folder of the plugin: what goes in the body of an HTML
@@ -116,6 +116,8 @@ enum Kind {
     List,
     Text,
     Colour,
+    /// Yes, or nothing.
+    Switch,
 }
 
 /// Something to choose for each copy of a part.
