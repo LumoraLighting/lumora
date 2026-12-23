@@ -39,7 +39,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -297,7 +297,7 @@ pub struct Edit {
     pub values_gone: Vec<(String, String)>,
     /// Where the universes go.
     pub routes: Option<Routes>,
-    /// For release, and for cues without their own.
+    /// For release of lists without their own time, and for cues without theirs.
     pub fade: Option<FadeSettings>,
 }
 
@@ -307,6 +307,9 @@ pub struct ListEdit {
     pub name: Option<String>,
     /// Lists with a higher one win, whatever is started last.
     pub priority: u8,
+    /// How long its light takes to fade out when it is released, if not as
+    /// `fade` in [`Edit`].
+    pub release_us: Option<i64>,
     /// The cue that was just stored in, and what: unit and attribute. If the cue
     /// is on stage, this wins as if the cue had set it now.
     pub stored: Option<(String, BTreeSet<(String, String)>)>,

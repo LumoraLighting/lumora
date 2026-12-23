@@ -89,9 +89,13 @@ pub struct List {
     pub name: Option<String>,
     /// 1 to 9. Lists with a higher one win, whatever is started last.
     pub priority: u8,
+    /// How long its light takes to fade out. Without it, as cues without a time.
+    pub release_us: Option<i64>,
     pub cues: CueList,
 }
 
+/// A day.
+pub const LONGEST_US: i64 = 86_400_000_000;
 pub const PRIORITIES: RangeInclusive<u8> = 1..=9;
 
 impl Default for List {
@@ -99,6 +103,7 @@ impl Default for List {
         List {
             name: None,
             priority: NORMAL,
+            release_us: None,
             cues: CueList::default(),
         }
     }
@@ -211,6 +216,9 @@ impl Show {
             if list.priority != NORMAL {
                 out.insert("priority".into(), json!(list.priority));
             }
+            if let Some(us) = list.release_us {
+                out.insert("release_us".into(), json!(us));
+            }
             if *number != MAIN {
                 let cues = serde_json::from_str(&list.cues.dumps());
                 out.insert("cues".into(), cues.unwrap_or_default());
@@ -292,7 +300,8 @@ impl Show {
 
 /// The cues of the main list are in the part `cues`, where they always were.
 fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), String> {
-    let wrong = "lists must have numbers from 1, and name, priority from 1 to 9, and cues";
+    let wrong =
+        "lists must have numbers from 1, and name, priority from 1 to 9, release_us, and cues";
     for (number, value) in value.as_object().ok_or(wrong)? {
         let number: u64 = number.parse().ok().filter(|n| *n > 0).ok_or(wrong)?;
         let list = lists.entry(number).or_default();
@@ -303,6 +312,10 @@ fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), Stri
                     let priority = value.as_u64().and_then(|p| u8::try_from(p).ok());
                     let priority = priority.filter(|p| PRIORITIES.contains(p));
                     list.priority = priority.ok_or(wrong)?;
+                }
+                ("release_us", value) => {
+                    let us = value.as_i64().filter(|us| (0..=LONGEST_US).contains(us));
+                    list.release_us = Some(us.ok_or(wrong)?);
                 }
                 ("cues", _) if number != MAIN => {
                     let cues = CueList::loads(&value.to_string());

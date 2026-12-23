@@ -194,6 +194,55 @@ fn priorities_belong_to_the_show() {
 }
 
 #[test]
+fn each_list_has_its_time_for_release() {
+    let mut r = two();
+    run(&mut r, 0, &["g 1", "g 2"]);
+    assert_eq!(dimmer(&mut r, 0), 51);
+    let text = run(&mut r, 0, &["release 10 2"]);
+    assert!(text.contains("fades out in 10 s"), "{text}");
+    assert_eq!(list(&r, 1)["release"], 10.0);
+    assert!(list(&r, 0)["release"].is_null());
+    let show = r.show();
+    // List 2 goes from 51 to what list 1 has under it.
+    run(&mut r, 0, &["r 2"]);
+    assert_eq!(dimmer(&mut r, 5 * S), 153);
+    assert_eq!(dimmer(&mut r, 10 * S), 255);
+    // List 1 has no time of its own.
+    run(&mut r, 10 * S, &["r 1"]);
+    assert_eq!(dimmer(&mut r, 10 * S), 0);
+
+    // Saved, for all lists at once, and when the list is deleted.
+    let mut again = open(&show);
+    assert_eq!(again.show(), show);
+    run(&mut again, 0, &["g 1", "g 2", "r all"]);
+    assert_eq!(dimmer(&mut again, 5 * S), 25);
+    let mut again = open(&show);
+    run(&mut again, 0, &["g 1", "g 2", "delete list 2"]);
+    assert_eq!(dimmer(&mut again, 5 * S), 153);
+
+    // For the chosen list, off, and undo.
+    let mut again = open(&show);
+    run(&mut again, 0, &["list 1", "release 4", "release off 2"]);
+    assert_eq!(list(&again, 0)["release"], 4.0);
+    assert!(list(&again, 1)["release"].is_null());
+    run(&mut again, 0, &["undo", "undo"]);
+    assert_eq!(again.show(), show);
+    for wrong in [
+        "release",
+        "release x",
+        "release -1",
+        "release 90000",
+        "release 1 9",
+    ] {
+        assert!(r.command(wrong, 0).is_err(), "{wrong}");
+    }
+    for wrong in ["-1", "1.5", "\"1\"", "86400000001", "null"] {
+        let show = format!(r#"{{"lists":{{"1":{{"release_us":{wrong}}}}}}}"#);
+        assert!(Show::loads(&show).is_err(), "{wrong}");
+    }
+}
+
+#[test]
 fn lists_follow_on_their_own() {
     let mut r = two();
     run(

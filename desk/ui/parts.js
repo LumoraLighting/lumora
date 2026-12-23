@@ -620,7 +620,7 @@ const parts = {
   },
 
   lists: {
-    name: "Cue lists", about: "All cue lists. Make, name and delete them", group: CUES, size: [360, 330],
+    name: "Cue lists", about: "All cue lists. Make, name and delete them", group: CUES, size: [360, 390],
     make(body) {
       const rows = make("ul", "lists");
       const form = make("form", "new-list");
@@ -630,6 +630,12 @@ const parts = {
       const priority = make("select");
       for (let n = 9; n >= 1; n--) priority.add(new Option({ 9: "9 highest", 5: "5 normal", 1: "1 lowest" }[n] ?? n, n));
       label.append(labelText, priority);
+      const fade = make("label");
+      const fadeText = make("span");
+      const seconds = field("Seconds", { inputMode: "decimal", size: 5 });
+      fade.title = "How long its light fades out when it is released. Empty is as cues without a time";
+      fade.append(fadeText, seconds);
+      let shown = null; // the list and time in the field
       const chosen = () => state.lists.find((l) => l.chosen);
       const call = (n) => {
         if (!name.value.trim()) return say("Give the cue list a name first.", true);
@@ -638,9 +644,15 @@ const parts = {
       };
       const rename = button("Rename", () => call(chosen().number));
       const remove = button("Delete", () => run(`delete list ${chosen().number}`));
-      form.append(name, make("button", "", "New list"), rename, remove, label);
+      form.append(name, make("button", "", "New list"), rename, remove, label, fade);
       form.addEventListener("submit", (event) => { event.preventDefault(); call(Math.max(...state.lists.map((l) => l.number)) + 1); });
       priority.addEventListener("change", () => { run(`priority ${priority.value} ${chosen().number}`); priority.blur(); });
+      // Enter would make a new list.
+      seconds.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); seconds.blur(); } });
+      seconds.addEventListener("change", () => {
+        run(`release ${seconds.value.trim().replace(",", ".") || "off"} ${shown.number}`);
+        shown = null;
+      });
       body.append(rows, form);
       const draw = listRows(rows);
       return { draw() {
@@ -651,6 +663,12 @@ const parts = {
         remove.title = `Delete ${listName(l)}`;
         remove.disabled = l.number === 1;
         if (document.activeElement !== priority) priority.value = l.priority;
+        // What is being typed is for the list that it was begun for.
+        if (document.activeElement === seconds && shown) return;
+        shown = { number: l.number };
+        setText(fadeText, `Fade out of ${listName(l)}, seconds`);
+        seconds.placeholder = state.default_time;
+        seconds.value = l.release ?? "";
       } };
     },
   },
