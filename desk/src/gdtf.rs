@@ -9,9 +9,9 @@ use std::io::{Cursor, Read};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
-use crate::cells;
-use crate::patch::UNIVERSE_SIZE;
-use crate::profile::{Attribute, Profile, Transition, DIMMER};
+use lumora_engine::cells;
+use lumora_engine::patch::UNIVERSE_SIZE;
+use lumora_engine::profile::{Attribute, Profile, Transition, DIMMER};
 
 /// Limits for files that are broken or made to do harm.
 const MAX_XML: u64 = 64 * 1024 * 1024;

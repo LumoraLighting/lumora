@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::cells;
@@ -17,7 +18,7 @@ pub const MAX_UNIVERSE: u64 = 63_999;
 /// Profiles by type name.
 pub type Types = BTreeMap<String, Profile>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unit {
     /// The id that cues use. It stays when the unit moves or changes type.
     pub fixture: String,

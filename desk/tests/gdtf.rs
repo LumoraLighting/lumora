@@ -5,7 +5,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use lumora_engine::gdtf::{description, modes, Imported};
+use lumora_desk::gdtf::{description, modes, Imported};
 use lumora_engine::profile::{Profile, Transition};
 use serde_json::Value;
 

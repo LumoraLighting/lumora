@@ -190,6 +190,23 @@ impl CueList {
         Self::default()
     }
 
+    /// What has to be done to `old` to make it this list, for [`CueList::update`]:
+    /// the cues that are new or different, and the ids of those that are gone.
+    pub fn since(&self, old: &CueList) -> (CueList, Vec<String>) {
+        let new = self
+            .cues
+            .iter()
+            .filter(|(id, c)| old.cues.get(*id) != Some(c));
+        let cues = new.map(|(id, c)| (id.clone(), c.clone())).collect();
+        let gone = old.cues.keys().filter(|id| !self.cues.contains_key(*id));
+        (CueList { cues }, gone.cloned().collect())
+    }
+
+    pub fn update(&mut self, new: CueList, gone: &[String]) {
+        self.cues.retain(|id, _| !gone.contains(id));
+        self.cues.extend(new.cues);
+    }
+
     fn check_number(&self, number: &str, ignore_id: Option<&str>) -> Result<Number, Error> {
         let parsed = Number::parse(number)?;
         for (id, cue) in &self.cues {

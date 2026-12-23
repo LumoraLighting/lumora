@@ -1,0 +1,11 @@
+//! Lumora desk: programming, show files and the control page. The light itself
+//! comes from `lumora-engine`, which runs as a program of its own.
+#![forbid(unsafe_code)]
+
+pub mod autosave;
+pub mod editor;
+pub mod gdtf;
+pub mod runner;
+pub mod selection;
+pub mod show;
+pub mod web;

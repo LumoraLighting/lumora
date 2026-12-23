@@ -5,8 +5,8 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::process::{Command, Output as Finished, Stdio};
 use std::time::Duration;
 
+use lumora_desk::runner::{Reply, Runner};
 use lumora_engine::output::{Config, Destination, Output};
-use lumora_engine::runner::{Reply, Runner};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -101,7 +101,7 @@ fn a_cue_that_cannot_play_is_found_when_loading() {
 fn ticks_send_every_universe_and_stop_ends_the_streams() {
     let (rx, addr) = receiver();
     let mut r = runner();
-    let mut config = Config::new(Ipv4Addr::LOCALHOST, r.universes(), [1; 16]);
+    let mut config = Config::new(Ipv4Addr::LOCALHOST, r.universes().to_vec(), [1; 16]);
     config.destination = Destination::Unicast(addr.parse().unwrap());
     let mut output = Output::new(config).unwrap();
     output.enable();
@@ -130,6 +130,8 @@ fn play(extra: &[&str]) -> Command {
         std::fs::write(format!("{rig}/cues.json"), plain_cues()).unwrap();
     });
     let mut c = Command::new(env!("CARGO_BIN_EXE_lumora-play"));
+    // Not where an engine of the user may be.
+    c.env("LUMORA_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/play"));
     c.current_dir(root)
         .args(["--rig", rig])
         .args(["--profile", "profiles/robe-iforte-ltx-mode-1.json"])
@@ -230,12 +232,12 @@ fn cues_use_their_own_timing_and_follow() {
     // Cue 2 starts at 4 s and falls in 2 s; cue 3 starts at 7 s with the
     // default 2 s. Nothing follows the last cue.
     assert_eq!(channel(&mut r, 4 * S - 1, 53), 255);
-    assert_eq!(r.cue(), Some("1"));
+    assert_eq!(r.cue().as_deref(), Some("1"));
     assert_eq!(channel(&mut r, 5 * S, 53), 0x7F);
-    assert_eq!(r.cue(), Some("2"));
+    assert_eq!(r.cue().as_deref(), Some("2"));
     assert_eq!(channel(&mut r, 8 * S, 53), 0x7F);
     assert_eq!(channel(&mut r, 99 * S, 53), 255);
-    assert_eq!(r.cue(), Some("3"));
+    assert_eq!(r.cue().as_deref(), Some("3"));
 }
 
 #[test]
@@ -261,16 +263,16 @@ fn pause_holds_the_follow_time_and_back_cancels_it() {
     r.command("", 0).unwrap();
     r.command("p", 3 * S).unwrap();
     r.tick(50 * S).unwrap();
-    assert_eq!(r.cue(), Some("1"));
+    assert_eq!(r.cue().as_deref(), Some("1"));
     r.command("p", 50 * S).unwrap();
     r.tick(51 * S - 1).unwrap();
-    assert_eq!(r.cue(), Some("1"));
+    assert_eq!(r.cue().as_deref(), Some("1"));
     r.tick(51 * S).unwrap();
-    assert_eq!(r.cue(), Some("2"));
+    assert_eq!(r.cue().as_deref(), Some("2"));
     // Going back stays there.
     r.command("b", 52 * S).unwrap();
     r.tick(90 * S).unwrap();
-    assert_eq!(r.cue(), Some("1"));
+    assert_eq!(r.cue().as_deref(), Some("1"));
     // Go starts following again, and release ends it.
     r.command("g", 90 * S).unwrap();
     r.command("r", 91 * S).unwrap();
@@ -279,7 +281,7 @@ fn pause_holds_the_follow_time_and_back_cancels_it() {
     // A follow that is due comes before a command given at the same time.
     r.command("c 1", 100 * S).unwrap();
     r.command("g", 104 * S).unwrap();
-    assert_eq!(r.cue(), Some("3"));
+    assert_eq!(r.cue().as_deref(), Some("3"));
 }
 
 #[test]
@@ -287,7 +289,7 @@ fn the_demo_cues_load() {
     let mut r = Runner::load(PATCH, FIXTURES, PROFILE, CUES, 0).unwrap();
     r.command("", 0).unwrap();
     r.tick(6 * S).unwrap();
-    assert_eq!(r.cue(), Some("2"));
+    assert_eq!(r.cue().as_deref(), Some("2"));
     r.tick(60 * S).unwrap();
-    assert_eq!(r.cue(), Some("2"));
+    assert_eq!(r.cue().as_deref(), Some("2"));
 }

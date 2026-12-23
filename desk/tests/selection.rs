@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use lumora_engine::selection::{Error, NamedGroups, Selection, MAX_GROUPS};
+use lumora_desk::selection::{Error, NamedGroups, Selection, MAX_GROUPS};
 use serde_json::{json, Value};
 
 fn load() -> Value {

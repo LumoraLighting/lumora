@@ -11,7 +11,11 @@ Separate deterministic playback from client windows. Model fixture identities in
 Run bash test.sh with Python 3.9+. Read AGENTS.md before claiming an issue. The reference vector is synthetic. Confirm the manufacturer mode before mapping real fixtures.
 
 ## Rust engine
-The engine is a Cargo workspace with the library crate `engine` (`lumora-engine`). The Python modules in `lumora/` remain the reference. Needs Rust (stable, with `rustfmt` and `clippy`).
+A Cargo workspace with two crates:
+- `engine` (`lumora-engine`) plays cues, computes DMX and sends it. It runs as a program of its own and takes messages over a connection on the same computer. `engine/src/wire.rs` describes them.
+- `desk` (`lumora-desk`) is for programming: editor, show files, terminal and control page. The program `lumora-play` starts an engine and talks to it. The engine must not depend on the desk.
+
+The Python modules in `lumora/` remain the reference for the engine. Needs Rust (stable, with `rustfmt` and `clippy`).
 - `bash test.sh` runs everything: Python tests, the vector check, `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test`.
-- `cargo build` builds the library; `cargo test` runs only the Rust tests.
+- `cargo build` builds everything; `cargo test` runs only the Rust tests.
 - Shared test vectors live in `vectors/` and are generated from the Python modules. After changing Python behaviour run `python3 tools/gen_vectors.py` and commit the result. `test.sh` fails if they are out of date. For a new module add `tools/vectors_<name>.py` and `engine/tests/<name>.rs`.

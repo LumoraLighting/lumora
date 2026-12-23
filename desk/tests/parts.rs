@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use lumora_engine::gdtf::modes;
+use lumora_desk::gdtf::modes;
+use lumora_desk::runner::{Reply, Runner};
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
-use lumora_engine::runner::{Reply, Runner};
 use serde_json::json;
 
 const APART: &str = include_str!("../../profiles/generic-rgb-separate-dimmer.json");
@@ -43,7 +43,7 @@ fn run_at(r: &mut Runner, t: i64, lines: &[&str]) -> String {
 
 /// The channels that are not 0, by universe and address.
 fn lit(r: &Runner) -> Vec<(i64, usize, u8)> {
-    let frames = r.universes().into_iter().zip(r.frames());
+    let frames = r.universes().iter().copied().zip(r.frames());
     let on = frames.flat_map(|(u, f)| {
         let on = f.iter().enumerate().filter(|(_, &b)| b > 0);
         on.map(move |(i, &b)| (u, i + 1, b)).collect::<Vec<_>>()

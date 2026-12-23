@@ -79,8 +79,8 @@ async function poll() {
     draw();
     alertText(state.problem ? `Output problem: ${state.problem}` : "");
   } catch (e) {
-    // The lights keep their look as long as Lumora itself runs.
-    alertText("No contact with Lumora. What you see may be out of date. Check that it still runs in the terminal.");
+    // The engine goes on without the desk.
+    alertText("No contact with Lumora. What you see may be out of date. If it has stopped in the terminal, start it again with the same show.");
     console.warn(e);
   }
   setTimeout(poll, 100);

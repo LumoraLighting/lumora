@@ -21,7 +21,7 @@ Use an isolated network, or run Depence and Lumora on the same computer. Make su
    ```
 
 4. Add `--send --interface ADDRESS` to the same command to send. ADDRESS is this computer's IPv4 address on the isolated network. If multicast does not arrive, also add `--unicast ADDRESS` with the address of the Depence computer. On the same computer, `--interface 127.0.0.1 --unicast 127.0.0.1` keeps everything off the network.
-5. Press Enter for the next cue. Stop with `q`, which ends the sACN streams. Ctrl-C does not, so receivers wait for their own timeout.
+5. Press Enter for the next cue. Stop with `q`, which ends the sACN streams. Ctrl-C does not: the light goes on, see below.
 
 `cues.json` holds the test cues. Each cue has its own times, in microseconds:
 
@@ -202,6 +202,21 @@ Many manufacturers publish GDTF files, for example on gdtf-share.com.
 - Autosave needs a file, so start with `--cues` or save early. It keeps cues, groups and presets, not values you have not stored, nor which cue was playing.
 - `q!` throws the changes away. If the show was written after the autosave, for example because you copied a backup over it, the autosave is set aside as `.autosave.old1` and not used.
 - Do not open the same show in two Lumoras at once.
+
+## If Lumora crashes
+The light comes from an engine, a program of its own that `lumora-play` starts. With `--send` it goes on if `lumora-play` crashes or is stopped with Ctrl-C. Cues that start by themselves still do.
+
+- Start `lumora-play` again with the same command to take over. The cue, the tempo and values that are not cleared are still there. What you had selected and the undo steps are not.
+- `q` stops both. To stop an engine that was left without starting Lumora, run this in the same folder:
+
+   ```bash
+   cargo run --release --locked --bin lumora-play -- --stop-engine
+   ```
+
+- There is only one engine that sends at a time on a computer. Lumora says so if it is playing another show.
+- After an update of Lumora, an engine from before it may have to be stopped first.
+- If the engine itself crashes or the computer stops, the light stops. Your work in `lumora-play` can still be saved.
+- A dry run has an engine of its own, which ends together with it.
 
 ## Control page
 Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on the same computer. The terminal must stay open, and its commands still work.
