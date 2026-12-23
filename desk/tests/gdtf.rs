@@ -346,10 +346,12 @@ fn import_patch_and_open_again() {
         "description.xml",
         &file(BODY, &[channel("2", "", "Dimmer", "")]),
     );
-    assert_eq!(
-        self::post(&address, "http://evil.example", "/gdtf", &one).0,
-        "403"
-    );
+    // The answer arrives although nobody reads the file.
+    let large = vec![0; 3_000_000];
+    for _ in 0..50 {
+        let answer = self::post(&address, "http://evil.example", "/gdtf", &large);
+        assert_eq!(answer.0, "403");
+    }
     assert_eq!(post("/gdtf?mode=x", &one).0, "400");
     let (_, list) = post("/gdtf", &one);
     assert_eq!(list["modes"][0]["channels"], 1);
