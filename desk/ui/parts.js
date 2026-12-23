@@ -124,6 +124,19 @@ const levelOf = (name) => (attribute(name)?.value ?? 0) / FULL;
 const theList = (o) => state.lists.find((l) => l.number === (o.list ?? 1));
 // Those of the list that is worked with have a place of their own in the state.
 const cuesOf = (l) => l.cues ?? state.cues;
+const SHIFTED = { start: "", reverse: " in reverse", middle: " from the middle", ends: " from the ends" };
+/** What a cue has besides its own fade. */
+function cueExtras(c) {
+  const of = (name) => name.replaceAll("_", " ");
+  return [
+    ...Object.entries(c.times).map(([name, own]) => `${of(name)} ${duration(...own)}`),
+    ...Object.entries(c.shifts).map(([name, { time, from, units }]) =>
+      `${name === "all" ? "" : `${of(name)} `}shifted ${seconds(time)} over ${units.length} units${SHIFTED[from]}`),
+    ...(c.mib ? ["move in black"] : []),
+    ...(c.follow !== null ? [`next cue at ${seconds(c.follow)}`] : []),
+    ...(c.tempo !== null ? [`${c.tempo} BPM`] : []),
+  ].join(", ");
+}
 /** Lines that edit a cue list. An edit is for the list that is worked with. */
 const inList = (o, lines) => (theList(o).chosen ? lines : [`list ${o.list}`, ...lines]);
 const cueWords = (c) => `${c.number}${c.name ? ` ${c.name}` : ""}`;
@@ -494,10 +507,12 @@ const parts = {
       const all = make("ol", "cues");
       const none = make("p", "none", "No cues yet.");
       body.append(all, none);
-      const fill = filled(all, ([number, name, time]) => {
+      const fill = filled(all, ([number, name, time, extras]) => {
         const row = make("li");
         const b = button("", () => run(`c ${number} ${o.list}`));
-        b.append(make("b", "", number), make("div", "", name ?? ""), make("span", "", time));
+        const about = make("div", "", name ?? "");
+        if (extras) about.append(make("small", "", extras));
+        b.append(make("b", "", number), about, make("span", "", time));
         row.append(b);
         return row;
       });
@@ -505,7 +520,7 @@ const parts = {
       return { draw() {
         const cues = cuesOf(theList(o));
         const time = (c) => duration(...(c.time ?? [state.default_time, state.default_time, 0]));
-        if (fill(cues.map((c) => [c.number, c.name, time(c)]))) current = null;
+        if (fill(cues.map((c) => [c.number, c.name, time(c), cueExtras(c)]))) current = null;
         none.hidden = cues.length > 0;
         cues.forEach((c, i) => {
           const b = all.children[i].firstChild;

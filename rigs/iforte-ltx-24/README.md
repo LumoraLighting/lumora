@@ -82,7 +82,7 @@ c 1
 ```
 
 ### Own times in a cue
-With `time 2 4`, `time 2 colour 1` and `time 2 position 5`, the colour of cue 2 changes in 1 second, the lamps move in 5, and the rest takes 4. On the control page the fields are under **Own times** for the cue; press **Save changes**.
+With `time 2 4`, `time 2 colour 1` and `time 2 position 5`, the colour of cue 2 changes in 1 second, the lamps move in 5, and the rest takes 4. On the control page the fields are under **Own times** in **Cue times**; press **Save**.
 
 - `beam` is everything that is not dimmer, position or colour: zoom, focus, gobos, blades and so on.
 - An attribute goes before its group: with `time 2 zoom 7`, zoom takes 7 seconds whatever `beam` says.
@@ -92,7 +92,7 @@ With `time 2 4`, `time 2 colour 1` and `time 2 position 5`, the colour of cue 2 
 - An older Lumora opens the show, but plays without the own times and loses them when it saves.
 
 ### Units one after another
-A shift lets the units in a cue start one by one. Select them in the order you want and type `shift 2 3`: the last one starts 3 seconds after the first, and the others are spread evenly between. On the control page it is **Shift** for the cue.
+A shift lets the units in a cue start one by one. Select them in the order you want and type `shift 2 3`: the last one starts 3 seconds after the first, and the others are spread evenly between. On the control page it is **Shift** in **Cue times**.
 
 | Command | Does |
 |---|---|
@@ -106,7 +106,7 @@ A shift lets the units in a cue start one by one. Select them in the order you w
 - **Next cue after** still counts from the start of the cue. Release is not shifted.
 
 ### Move in black
-With `mib 4 on`, lamps that are dark before cue 4 move to their place in it as soon as they are dark, so you do not see them travel when they open. On the control page it is **Move in black** for the cue. `mib all on` is for all cues that the list has now.
+With `mib 4 on`, lamps that are dark before cue 4 move to their place in it as soon as they are dark, so you do not see them travel when they open. On the control page it is **Move in black** in **Cue times**. `mib all on` is for all cues that the list has now.
 
 - It is for the cue where the lamp opens again, also if there are dark cues in between. Only that cue needs it.
 - Pan, tilt, colour, zoom, gobos and everything else but the dimmer get ready, in 2 seconds. If the cue comes sooner, the rest of the movement is seen.
@@ -159,9 +159,9 @@ Type `tap` on the beat, or `tempo 128`. The second tap sets the tempo, and more 
 - Effects with the same number of beats are always together. A new tempo does not make them jump.
 - One tap alone, after a pause of 3 seconds, only moves the beat to the tap.
 - Lumora does not know which beat is the first in a bar.
-- `tempo 3 128` makes cue 3 set the tempo to 128 when it starts, and `tempo 3 off` takes it away again. On the control page it is in the fields for the cue.
+- `tempo 3 128` makes cue 3 set the tempo to 128 when it starts, and `tempo 3 off` takes it away again. On the control page it is in **Cue times**.
 - A cue without a tempo leaves the tempo as it is, also when you jump to it. So your taps stay until a cue with a tempo starts.
-- Type `one` on the first beat of the bar. All effects with `beats` then start their cycle there. They move to it during one beat, so that they do not jump. On the control page it is **Beat 1**, or Shift and T. The four dots show the beats of the bar.
+- Type `one` on the first beat of the bar. All effects with `beats` then start their cycle there. They move to it during one beat, so that they do not jump. On the control page it is **Beat 1**, or Shift and T. The button lights up on the first beat of the bar.
 - A cue with a tempo does not move the beat. Tap or mark beat 1 for that.
 - `save` keeps the tempo in the show, but a new tempo alone does not count as unsaved.
 - Pause holds the beat too, so tap again afterwards.
@@ -199,7 +199,7 @@ r 2
 - The level works on dimmers. It is not saved in the show. The master is on top of all levels.
 - Pause, tempo, master and blackout are for all lists.
 - Groups and presets are shared. A preset that changes does so in all lists.
-- On the control page, open **Cue lists** to make one. From two lists on, each has its own Go, Release and level at the top. The priority is under **Cue lists**, for the list that is shown. The buttons under the cues are for the list that is shown.
+- On the control page, make one in **Cue lists**. Each has its own Go, Release and level there, and the priority is for the list you press. The other parts for cues are each for one list, which you choose with Edit.
 - Shows from before open as they were, with their cues in list 1. A show with several lists cannot be opened by older versions of Lumora.
 
 ### More lamps and other types
@@ -233,7 +233,7 @@ An LED bar is one unit with cells. Unit 25 is the whole bar, and 25.1 is its fir
 | `f 25.1 thru 25.4` | Select some cells. `f 25.1 thru 26.8` goes on into the next bar |
 | `cells` | From the selected units to all their cells, one by one |
 
-- On the control page, select a bar and click its cells below the units. Shift-click selects a range. **Select cells one by one** does the same as `cells`.
+- On the control page, select a bar and click its cells in the part **Cells**. Shift-click selects a range. **Select cells one by one** does the same as `cells`.
 - Each cell has a dimmer of its own, which is full from the start, below the dimmer of the bar. `f 25`, `dimmer 50` dims the bar, and `f 25.3`, `dimmer 0` turns one cell off.
 - For a light that runs along the bars: `f 25 thru 28`, `dimmer 100`, `cells`, `dimmer 0`, `chase dimmer 100`. Colour effects run along the cells without `cells`.
 - Groups can hold cells. A preset with the same colour on all cells also works on other lamps, and their colour presets work on bars.
@@ -266,7 +266,7 @@ Many manufacturers publish GDTF files, for example on gdtf-share.com.
 - The types are in `profiles/imported/`, or `imported/` next to the file you give with `--profile`. A show does not contain them, so copy that folder too if you move the show to another computer. Git ignores it.
 
 ### Outputs
-Each universe is sent as sACN multicast until you say something else. Open **Outputs** on the control page, or use commands:
+Each universe is sent as sACN multicast until you say something else. Open **Network** on the control page, or use commands:
 
 | Command | Does |
 |---|---|
@@ -365,20 +365,9 @@ Companion 4.0 or later, on the same computer as Lumora, can run the show from a 
 - Buttons that you make yourself can use the same actions, and variables such as `$(lumora:cue_name)`.
 
 ## Control page
-Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on the same computer. The terminal must stay open, and its commands still work.
+Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on the same computer. The terminal must stay open, and its commands still work. Only this computer can open the page, and closing it does not stop the lights.
 
-- Click units to select them. Shift-click selects a range. The beams show dimmer, colour, zoom and where the dot is on the pan and tilt pad. They are a drawing, not a simulation of the stage.
-- Choose what to move under Effects and start it. Each running effect gets its own faders for value or size, speed and spread. They show the first selected unit.
-- Colour wheels, gobos, shutter and other attributes are not drawn. A dashed ring on a unit means that a colour wheel is in use.
-- Tap with the button or the T key. The button lights up on the beat. Choose how many beats an effect takes in its row.
-- Master and Blackout are always at the bottom of the page.
-- One drag of a fader is one step for Undo.
-- Values you set are pink until you press Clear. Then the cues show again.
-- The command line at the bottom takes the same commands as the terminal, except that an empty line does nothing and `q` works only in the terminal.
-- Only this computer can open the page. Closing the page does not stop the lights.
-
-## Canvas
-The canvas is the new page, where you build your own screens. Start with `--ui 7070` and open http://127.0.0.1:7070/canvas in a browser, or press **Open the canvas** on the control page. The canvas can do everything the control page can. The control page stays for now, under **Settings**.
+The page is a free canvas, where you build your own screens.
 
 - A show begins with two pages, **Show** and **Program**. Change them as you like. They are saved in the show.
 - Drag the background to move around. Zoom with two fingers, or with Ctrl or Cmd and the wheel. **See all** shows the whole page.
@@ -387,7 +376,13 @@ The canvas is the new page, where you build your own screens. Start with `--ui 7
 - **Patch**, **Network** and **Plugins** are menus at the top. A menu stays open while you work in it, until you press beside it or Esc.
 - Press a cue to go to it.
 - **Cue times** has the times, shift, follow, tempo and name of the cue you choose there. Nothing changes until you press **Save**.
-- **Cue lists** starts and levels every list. The list you press is the one that commands and the old page work with.
+- **Cue lists** starts and levels every list. The list you press is the one that commands without a list are for.
+- Click units to select them. Shift-click selects a range. The beams show dimmer, colour, zoom and where the lamp points. They are a drawing, not a simulation of the stage. A dashed ring means that a colour wheel is in use. Gobos and shutter are not drawn.
+- Values you set are pink until you press Clear. Then the cues show again. One drag of a fader is one step for Undo.
+- Choose what to move under **Effects** and start it. Each running effect gets its own faders, which show the first selected unit.
+- Tap with the button or the T key. The button lights up on the beat.
+- The line at the top says when a plugin sets values over the cues.
+- The command line takes the same commands as the terminal, except that an empty line does nothing and `q` works only in the terminal.
 - **Store** without a number makes a new cue after the others. It never writes over one unless you type its number.
 - Under **Settings** you can hold the canvas still, so that a hand that slips does not move it during a show. This is for each screen.
 

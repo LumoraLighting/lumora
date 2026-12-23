@@ -240,10 +240,11 @@ fn server_answers_its_own_page_only() {
     .unwrap();
     for (path, want) in [
         ("/", "<title>Lumora</title>"),
-        ("/app.js", "text/javascript"),
-        ("/style.css", "text/css"),
+        ("/canvas.js", "text/javascript"),
+        ("/canvas.css", "text/css"),
+        ("/app.js", "404"),
         ("/setup.js", "function drawPatch"),
-        ("/canvas", "<title>Lumora canvas</title>"),
+        ("/canvas", "<title>Lumora</title>"),
         ("/theme.css", "text/css"),
         ("/symbols.js", "text/javascript"),
         ("/state", "{\"n\":1}"),

@@ -40,8 +40,8 @@ struct Page {
 
 impl Page {
     fn open(desk: &mut Desk) -> Page {
-        let out = desk.until("Canvas: http://");
-        let host = out.split("Canvas: http://").nth(1).unwrap();
+        let out = desk.until("Control page: http://");
+        let host = out.split("Control page: http://").nth(1).unwrap();
         let host = host.split('/').next().unwrap().to_string();
         Page { host }
     }
