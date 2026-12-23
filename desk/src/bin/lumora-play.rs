@@ -17,13 +17,14 @@ use std::time::{Duration, Instant};
 
 use lumora_desk::autosave::{self, write_file, Found, Writer};
 use lumora_desk::gdtf::{self, Imported};
+use lumora_desk::plugins::Host;
 use lumora_desk::runner::{Reply, Runner, HELP};
 use lumora_desk::web::{self, Call};
-use lumora_engine::client::{self, Client, LOST};
+use lumora_engine::client::{Client, LOST};
 use lumora_engine::output::SACN_PORT;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
-use lumora_engine::wire::{Address, Config, Send};
+use lumora_engine::wire::{Config, Send};
 use serde_json::{json, Value};
 
 const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT]
@@ -182,18 +183,6 @@ fn home() -> Result<PathBuf, String> {
     let home = || std::env::var_os("HOME").or(std::env::var_os("USERPROFILE"));
     let folder = folder.or_else(|| Some(PathBuf::from(home()?).join(".lumora")));
     folder.ok_or("no home folder. Set LUMORA_HOME to a folder".into())
-}
-
-/// Put the address where the plugin finds it, or take it away.
-fn tell_plugin(name: &str, address: Option<Address>) -> Result<String, String> {
-    let file = home()?.join("plugins").join(format!("{name}.json"));
-    let Some(address) = address else {
-        // Its key is worth nothing now, so one that stays does no harm.
-        let _ = std::fs::remove_file(&file);
-        return Ok(format!("plugin {name} is out, and its values are gone"));
-    };
-    client::write(&file, &address)?;
-    Ok(format!("plugin {name} can connect with {}", file.display()))
 }
 
 /// Start an engine for the show, or take over the one that already sends it.
@@ -433,6 +422,9 @@ fn type_name(file: &Path) -> String {
     name.to_lowercase()
 }
 
+/// The folder with plugins, here and in the home of Lumora.
+const PLUGINS: &str = "plugins";
+
 /// Where types from GDTF files go, inside the folder with the others.
 const IMPORTED: &str = "imported";
 
@@ -528,6 +520,14 @@ fn run(args: Args) -> Result<(), String> {
         }
     }
 
+    // Those that come with Lumora, and the user's own.
+    let folder = std::path::absolute(PLUGINS).map_err(|e| e.to_string())?;
+    let home = home()?;
+    let (mut host, wrong) = Host::open(vec![folder, home.join(PLUGINS)], home, &runner);
+    if let Some(e) = wrong {
+        println!("No plugins are started: {e}");
+    }
+
     let (tx, rx) = mpsc::channel();
     let mut changes = Changes {
         // Also one that says the same as the show is looked at soon.
@@ -564,6 +564,7 @@ fn run(args: Args) -> Result<(), String> {
                     Call::State => match runner.view(0) {
                         Ok(mut view) => {
                             view["file"] = json!(show.as_ref().map(|p| p.display().to_string()));
+                            view["installed"] = host.view();
                             last = view.clone();
                             Ok(view)
                         }
@@ -580,7 +581,7 @@ fn run(args: Args) -> Result<(), String> {
                             Reply::Save(file) => {
                                 save_show(&mut runner, &mut show, &mut changes, file)
                             }
-                            Reply::Plugin(name, address) => tell_plugin(&name, address),
+                            Reply::Plugins(order) => host.order(&runner, order),
                         };
                         let replies: Result<Vec<String>, String> =
                             lines.iter().map(&mut run).collect();
@@ -603,7 +604,7 @@ fn run(args: Args) -> Result<(), String> {
                         break;
                     }
                     Ok(Reply::Text(t)) => println!("{t}"),
-                    Ok(Reply::Plugin(name, address)) => match tell_plugin(&name, address) {
+                    Ok(Reply::Plugins(order)) => match host.order(&runner, order) {
                         Ok(reply) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
                     },
@@ -636,6 +637,9 @@ fn run(args: Args) -> Result<(), String> {
                     }
                     shown = cue;
                 }
+                for news in host.tick(&runner) {
+                    println!("{news}");
+                }
                 changes.keep_now_and_then(&runner, show.as_deref());
                 next = Instant::now() + LOOK;
             }
@@ -655,6 +659,7 @@ fn run(args: Args) -> Result<(), String> {
         }
     }
     let stopped = runner.stop();
+    host.finish();
     changes.writer.finish();
     // One that was lost has been reported, and the show is safe.
     stopped.or_else(|e| if e == LOST { Ok(()) } else { Err(e) })

@@ -1,0 +1,5 @@
+{
+  "about": "Every dimmer slowly breathes over the cues. An example.",
+  "run": ["python3", "breathe.py"],
+  "may": ["values"]
+}

@@ -27,12 +27,13 @@ use lumora_engine::wire::{
 use serde_json::{json, Value};
 
 use crate::editor::{self, Editor, Target};
+use crate::plugins::{self, Order};
 use crate::show::Show;
 
 pub const HELP: &str =
     "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release | s: status | tap, or tempo BPM: the beat for effects | one: this is the first beat | blackout: off or back on | master PERCENT | save [FILE] | q: quit | plugins | help: editing commands";
 
-const PLUGIN: &str = "plugin NAME, and what it may do: play, values, master, or nothing to only look. plugin NAME off puts it out";
+const PLUGIN: &str = "plugin NAME on or off for an installed one. For another: plugin NAME, and what it may do: play, values, master, or look";
 
 /// Commands that depend on the effects in the cues that are playing.
 const EFFECTS: [&str; 9] = [
@@ -67,8 +68,8 @@ pub enum Reply {
     /// [`Runner::saved`] when that worked.
     Save(Option<String>),
     Quit,
-    /// Tell a plugin how to reach the engine, or that it may not any more.
-    Plugin(String, Option<Address>),
+    /// For [`crate::plugins::Host::order`].
+    Plugins(Order),
 }
 
 /// The engine: a program of its own, or one in here that is given the time.
@@ -363,8 +364,8 @@ impl Runner {
             }
             ("save", "") => return Ok(Reply::Save(None)),
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
-            ("plugins", "") => return self.plugins().map(Reply::Text),
-            ("plugin", words) => return self.plugin(words),
+            ("plugins", "") => return Ok(Reply::Plugins(Order::List)),
+            ("plugin", words) => return order(words).map(Reply::Plugins),
             ("help", "") => return Ok(Reply::Text(format!("{HELP}\n{}", editor::HELP))),
             ("q", "") if !self.is_saved() => {
                 return Err("the show is not saved. Use save, or q! to quit without saving".into())
@@ -378,52 +379,26 @@ impl Runner {
         self.status(now_us).map(Reply::Text)
     }
 
-    /// `NAME`, what it may do, or `NAME off`.
-    fn plugin(&self, words: &str) -> Result<Reply, String> {
-        let mut words = words.split_whitespace();
-        let name = words.next().ok_or(PLUGIN)?.to_lowercase();
-        // It is also the name of a file.
-        let fits = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-        if name.len() > 32 || !name.chars().all(fits) {
-            return Err("a plugin name has at most 32 letters a to z, digits, - and _".into());
-        }
-        let words: Vec<&str> = words.collect();
-        if words == ["off"] {
-            self.link.plugins(Plugins::Dismiss(name.clone()))?;
-            return Ok(Reply::Plugin(name, None));
-        }
-        let mut may = Rights::default();
-        for word in words {
-            match word {
-                "look" => {}
-                "play" => may.play = true,
-                "values" => may.values = true,
-                "master" => may.master = true,
-                _ => return Err(PLUGIN.into()),
-            }
-        }
-        let admit = Plugins::Admit(Plugin {
-            name: name.clone(),
-            may,
-        });
-        match self.link.plugins(admit)? {
-            Answer::Address(address) => Ok(Reply::Plugin(name, Some(address))),
+    /// Let a plugin in, and get the address for it.
+    pub fn admit(&self, name: &str, may: Rights) -> Result<Address, String> {
+        let name = name.to_string();
+        match self.link.plugins(Plugins::Admit(Plugin { name, may }))? {
+            Answer::Address(address) => Ok(address),
             _ => Err(ODD.into()),
         }
     }
 
-    fn plugins(&self) -> Result<String, String> {
-        let Answer::Plugins(all) = self.link.plugins(Plugins::List)? else {
-            return Err(ODD.into());
-        };
-        let row = |(plugin, here): &(Plugin, bool)| {
-            let here = if *here { "connected" } else { "not connected" };
-            format!("{}: may {}, {here}", plugin.name, plugin.may)
-        };
-        let rows: Vec<String> = all.iter().map(row).collect();
-        match rows.is_empty() {
-            true => Ok(format!("no plugins. {PLUGIN}")),
-            false => Ok(rows.join("\n")),
+    /// Put a plugin out.
+    pub fn dismiss(&self, name: &str) -> Result<(), String> {
+        let out = self.link.plugins(Plugins::Dismiss(name.to_string()));
+        out.map(|_| ())
+    }
+
+    /// Those that have been let in, and whether they are connected.
+    pub fn plugins(&self) -> Result<Vec<(Plugin, bool)>, String> {
+        match self.link.plugins(Plugins::List)? {
+            Answer::Plugins(all) => Ok(all),
+            _ => Err(ODD.into()),
         }
     }
 
@@ -736,6 +711,21 @@ impl Runner {
         }
         Ok(out)
     }
+}
+
+/// `NAME on`, `NAME off`, or `NAME` and what it may do.
+fn order(words: &str) -> Result<Order, String> {
+    let mut words = words.split_whitespace();
+    let name = words.next().ok_or(PLUGIN)?.to_lowercase();
+    if !plugins::is_name(&name) {
+        return Err("a plugin name has at most 32 letters a to z, digits, - and _".into());
+    }
+    let words: Vec<&str> = words.collect();
+    Ok(match words[..] {
+        ["on"] => Order::On(name),
+        ["off"] => Order::Off(name),
+        _ => Order::Let(name, plugins::rights(words).ok_or(PLUGIN)?),
+    })
 }
 
 fn darken(word: &str, rest: &str) -> Option<Result<Do, String>> {

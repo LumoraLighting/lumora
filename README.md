@@ -15,7 +15,7 @@ A Cargo workspace with two crates:
 - `engine` (`lumora-engine`) plays cues, computes DMX and sends it. It runs as a program of its own and takes messages over a connection on the same computer. `engine/src/wire.rs` describes them.
 - `desk` (`lumora-desk`) is for programming: editor, show files, terminal and control page. The program `lumora-play` starts an engine and talks to it. The engine must not depend on the desk.
 
-A plugin is a program of its own, in any language, that connects to the engine beside the desk. `examples/breathe.py` is a small one.
+A plugin is a program of its own, in any language, that connects to the engine beside the desk. `plugins/breathe` is a small one, and `desk/src/plugins.rs` describes how they are installed.
 
 The Python modules in `lumora/` remain the reference for the engine. Needs Rust (stable, with `rustfmt` and `clippy`).
 - `bash test.sh` runs everything: Python tests, the vector check, `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test`.
