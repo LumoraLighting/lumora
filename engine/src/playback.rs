@@ -37,7 +37,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::cues::{self, CueList};
-use crate::fade::{self, Curve, Fade};
+pub use crate::fade::FadeSettings;
+use crate::fade::{self, Fade};
 use crate::merge::{self, Merger};
 use crate::profile::{self, Frame, Renderer, Transition, Values};
 
@@ -111,15 +112,6 @@ impl From<profile::Error> for Error {
     fn from(e: profile::Error) -> Self {
         Error::Render(e)
     }
-}
-
-/// Fade timing for one command, in microseconds (all `>= 0`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FadeSettings {
-    pub delay_us: i64,
-    pub up_us: i64,
-    pub down_us: i64,
-    pub curve: Curve,
 }
 
 /// Playback state at a given time.
@@ -202,12 +194,19 @@ impl Track {
     }
 }
 
+fn position(order: &[String], cue_id: &str) -> Result<usize, Error> {
+    let found = order.iter().position(|c| c == cue_id);
+    found.ok_or(Error::CurrentCueMissing)
+}
+
 pub struct Playback {
     renderer: Renderer,
     merger: Merger,
     /// Keys currently written to the merger by `render_into`.
     written: BTreeSet<Key>,
     current: Option<String>,
+    /// Virtual time at which the last fade command was given.
+    started_us: Option<i64>,
     tracks: BTreeMap<Key, Track>,
     /// Time of the last command; nothing may be earlier.
     last_us: Option<i64>,
@@ -227,6 +226,7 @@ impl Playback {
             merger,
             written: BTreeSet::new(),
             current: None,
+            started_us: None,
             tracks: BTreeMap::new(),
             last_us: None,
             offset_us: 0,
@@ -356,32 +356,44 @@ impl Playback {
         self.tracks.get(k).map_or(0, |t| t.activation)
     }
 
-    /// Go to the next cue (the first one when none is current).
-    pub fn go(&mut self, cues: &CueList, now_us: i64, s: FadeSettings) -> Result<(), Error> {
+    /// The cue that `go` would start (the first one when none is current).
+    pub fn next_cue(&self, cues: &CueList) -> Result<String, Error> {
         let order = cues.order();
-        let next = match &self.current {
-            None => order.first().ok_or(Error::EmptyList)?,
-            Some(c) => {
-                let i = order
-                    .iter()
-                    .position(|x| x == c)
-                    .ok_or(Error::CurrentCueMissing)?;
-                order.get(i + 1).ok_or(Error::EndOfList)?
-            }
+        let i = match &self.current {
+            None if order.is_empty() => return Err(Error::EmptyList),
+            None => 0,
+            Some(c) => 1 + position(&order, c)?,
         };
-        self.start(cues, next, now_us, s)
+        order.get(i).cloned().ok_or(Error::EndOfList)
+    }
+
+    /// The cue that `back` would start.
+    pub fn previous_cue(&self, cues: &CueList) -> Result<String, Error> {
+        let order = cues.order();
+        let i = position(&order, self.current.as_ref().ok_or(Error::NoCurrentCue)?)?;
+        let i = i.checked_sub(1).ok_or(Error::StartOfList)?;
+        order.get(i).cloned().ok_or(Error::StartOfList)
+    }
+
+    /// Time since the current cue was started, not counting pauses.
+    pub fn cue_elapsed_us(&self, now_us: i64) -> Result<Option<i64>, Error> {
+        let vt = self.virtual_time(now_us)?;
+        match (&self.current, self.started_us) {
+            (Some(_), Some(t)) => vt.checked_sub(t).map(Some).ok_or(Error::TimeOverflow),
+            _ => Ok(None),
+        }
+    }
+
+    /// Go to the next cue.
+    pub fn go(&mut self, cues: &CueList, now_us: i64, s: FadeSettings) -> Result<(), Error> {
+        let next = self.next_cue(cues)?;
+        self.start(cues, &next, now_us, s)
     }
 
     /// Go to the previous cue.
     pub fn back(&mut self, cues: &CueList, now_us: i64, s: FadeSettings) -> Result<(), Error> {
-        let order = cues.order();
-        let c = self.current.as_ref().ok_or(Error::NoCurrentCue)?;
-        let i = order
-            .iter()
-            .position(|x| x == c)
-            .ok_or(Error::CurrentCueMissing)?;
-        let prev = i.checked_sub(1).ok_or(Error::StartOfList)?;
-        self.start(cues, &order[prev], now_us, s)
+        let previous = self.previous_cue(cues)?;
+        self.start(cues, &previous, now_us, s)
     }
 
     /// Go to a cue by ID. The end state equals stepping there.
@@ -490,6 +502,8 @@ impl Playback {
         self.paused_at = None;
         self.seq = self.seq.saturating_add(1);
         self.current = current;
+        // The caller has already computed this difference without overflow.
+        self.started_us = now_us.checked_sub(offset);
         self.tracks = tracks;
     }
 }

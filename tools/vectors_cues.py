@@ -205,5 +205,32 @@ def vectors():
         '"value":5}]},{"id":"b","number":"2","block":true,"changes":[{"fixture":"f",'
         '"attribute":"d","value":null},{"fixture":"g","attribute":"d","value":6}]}]',
     ]
+    timing = [
+        '"timing":{"up_us":1,"down_us":2}',
+        '"timing":{"up_us":0,"down_us":86400000000,"delay_us":3,"curve":"ease-in-out","x":1},"follow_us":0',
+        '"timing":null,"follow_us":null',
+        '"follow_us":86400000000',
+        '"follow_us":86400000001',
+        '"follow_us":-1',
+        '"follow_us":1.0',
+        '"follow_us":true',
+        '"follow_us":"1"',
+        '"timing":{}',
+        '"timing":{"up_us":1}',
+        '"timing":{"down_us":1}',
+        '"timing":[]',
+        '"timing":1',
+        '"timing":{"up_us":-1,"down_us":2}',
+        '"timing":{"up_us":1,"down_us":null}',
+        '"timing":{"up_us":1,"down_us":86400000001}',
+        '"timing":{"up_us":1,"down_us":2,"delay_us":null}',
+        '"timing":{"up_us":1,"down_us":2,"delay_us":1.5}',
+        '"timing":{"up_us":1,"down_us":2,"curve":"Linear"}',
+        '"timing":{"up_us":1,"down_us":2,"curve":null}',
+        '"timing":{"up_us":1,"down_us":2,"curve":1}',
+        '"timing":{"up_us":1,"down_us":2,"curve":[]}',
+    ]
+    loads += ['[{"id":"a","number":"1","block":false,"changes":[],' + t + "}]"
+              for t in timing]
     return {"scenarios": [{"ops": ops, **scenario(ops)} for ops in scenarios],
             "loads": [loads_case(t) for t in loads]}

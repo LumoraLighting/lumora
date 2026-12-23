@@ -125,6 +125,27 @@ class Cues(unittest.TestCase):
             CueList.loads('[{"block":false,"changes":[' + change % 1 + "," + change % 2
                           + '],"id":"a","number":"1"}]')
 
+    def test_timing_and_follow(self):
+        c = basic()
+        self.assertIsNone(c.timing("a"))
+        self.assertNotIn("timing", c.dumps())
+        c.set_timing("a", {"up_us": 1, "down_us": 2})
+        c.set_follow("a", 3)
+        c.timing("a")["up_us"] = 9  # a copy
+        self.assertEqual(c.timing("a"), {"up_us": 1, "down_us": 2,
+                                         "delay_us": 0, "curve": "linear"})
+        for bad in ({"up_us": 1, "down_us": -1}, {"up_us": 1, "down_us": 1.5}, 5):
+            with self.assertRaises(ValueError):
+                c.set_timing("a", bad)
+        with self.assertRaises(ValueError):
+            c.set_follow("a", -1)
+        again = CueList.loads(c.dumps())
+        self.assertEqual(again.timing("a"), c.timing("a"))
+        self.assertEqual((again.follow_us("a"), again.follow_us("b")), (3, None))
+        c.set_timing("a", None)
+        c.set_follow("a", None)
+        self.assertEqual(c.dumps(), basic().dumps())
+
 
 if __name__ == "__main__":
     unittest.main()

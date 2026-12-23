@@ -23,13 +23,16 @@ Use an isolated network, or run Depence and Lumora on the same computer. Make su
 4. Add `--send --interface ADDRESS` to the same command to send. ADDRESS is this computer's IPv4 address on the isolated network. If multicast does not arrive, also add `--unicast ADDRESS` with the address of the Depence computer. On the same computer, `--interface 127.0.0.1 --unicast 127.0.0.1` keeps everything off the network.
 5. Press Enter for the next cue. Stop with `q`, which ends the sACN streams. Ctrl-C does not, so receivers wait for their own timeout.
 
-`cues.json` holds the test cues. Every cue fades over 3 seconds unless `--fade` says otherwise.
+`cues.json` holds the test cues. Each cue has its own times, in microseconds:
 
-| Cue | Expected |
-|---|---|
-| 1 | All units open to full, white, pointing at their centre position |
-| 2 | All units fade to cyan |
-| 3 | Pan fans out to 45 degrees on each side, tilt moves 45 degrees |
-| 4 | All units fade to dark |
+- `timing`: `up_us` for rising values, `down_us` for falling ones, and optionally `delay_us` and `curve` (`linear`, `ease-in`, `ease-out`, `ease-in-out` or `snap`). A cue without it uses `--fade`.
+- `follow_us`: the next cue starts by itself this long after this one started. Pausing holds it. After `b`, nothing follows until the next `g` or `c`.
+
+| Cue | Time | Expected |
+|---|---|---|
+| 1 | 2 s, and cue 2 starts by itself 6 s after cue 1 | All units open to full, white, pointing at their centre position |
+| 2 | 4 s | All units fade to cyan |
+| 3 | 1 s delay, then 5 s with a soft start and stop | Pan fans out to 45 degrees on each side, tilt moves 45 degrees |
+| 4 | 3 s | All units fade to dark |
 
 Check that all 24 units react, and in particular units 9, 10, 18 and 19 at the universe boundaries.

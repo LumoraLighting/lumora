@@ -3,6 +3,11 @@
 //! The caller supplies the time and decides when to call [`Runner::tick`], so
 //! everything here can be tested without a clock. Without an [`Output`] it is a
 //! dry run: frames are rendered and nothing is sent.
+//!
+//! A cue uses its own timing, or the default fade when it has none. A cue with
+//! a follow time starts the next cue by itself, exactly that long after its own
+//! start however often `tick` is called. Pausing holds that time too. After
+//! `b` nothing follows until the next `g` or `c`, so going back stays there.
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -28,7 +33,10 @@ pub struct Runner {
     cues: CueList,
     frames: Vec<Frame>,
     output: Option<Output>,
+    /// For release, and for cues without their own timing.
     fade: FadeSettings,
+    /// Whether the current cue may start the next one by itself.
+    follow: bool,
     first_fixture: String,
 }
 
@@ -81,6 +89,7 @@ impl Runner {
             frames,
             output: None,
             fade,
+            follow: false,
             first_fixture,
         })
     }
@@ -102,28 +111,75 @@ impl Runner {
 
     /// Run one command line. A failed command changes nothing.
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
+        self.advance(now_us)?;
         let line = line.trim();
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
-        let (p, cues, fade) = (&mut self.playback, &self.cues, self.fade);
         match (word, rest.trim()) {
-            ("" | "g", "") => p.go(cues, now_us, fade).map_err(text)?,
-            ("b", "") => p.back(cues, now_us, fade).map_err(text)?,
-            ("r", "") => p.release(now_us, fade).map_err(text)?,
-            ("p", "") if p.is_paused() => p.resume(now_us).map_err(text)?,
-            ("p", "") => p.pause(now_us).map_err(text)?,
+            ("" | "g", "") => {
+                let id = self.playback.next_cue(&self.cues).map_err(text)?;
+                self.start(&id, now_us, true)?;
+            }
+            ("b", "") => {
+                let id = self.playback.previous_cue(&self.cues).map_err(text)?;
+                self.start(&id, now_us, false)?;
+            }
             ("c", number) if !number.is_empty() => {
-                let id = cues
+                let id = self
+                    .cues
                     .order()
                     .into_iter()
-                    .find(|id| cues.number(id) == Ok(number))
+                    .find(|id| self.cues.number(id) == Ok(number))
                     .ok_or_else(|| format!("no cue {number}"))?;
-                p.goto(cues, &id, now_us, fade).map_err(text)?
+                self.start(&id, now_us, true)?;
             }
+            ("r", "") => self.playback.release(now_us, self.fade).map_err(text)?,
+            ("p", "") if self.playback.is_paused() => self.playback.resume(now_us).map_err(text)?,
+            ("p", "") => self.playback.pause(now_us).map_err(text)?,
             ("s", "") => {}
             ("q", "") => return Ok(Reply::Quit),
             _ => return Err(format!("unknown command. {HELP}")),
         }
         self.status(now_us).map(Reply::Text)
+    }
+
+    fn start(&mut self, id: &str, now_us: i64, follow: bool) -> Result<(), String> {
+        let fade = self.cues.timing(id).map_err(text)?.unwrap_or(self.fade);
+        self.playback
+            .goto(&self.cues, id, now_us, fade)
+            .map_err(text)?;
+        self.follow = follow;
+        Ok(())
+    }
+
+    /// The next cue and the time until it starts by itself (negative if that
+    /// time has passed).
+    fn following(&self, now_us: i64) -> Result<Option<(String, i64)>, String> {
+        let elapsed = self.playback.cue_elapsed_us(now_us).map_err(text)?;
+        let (Some(id), Some(elapsed), true) = (self.playback.current_cue(), elapsed, self.follow)
+        else {
+            return Ok(None);
+        };
+        let follow = self.cues.follow_us(id).map_err(text)?;
+        // The last cue has nothing to follow it.
+        let next = self.playback.next_cue(&self.cues).ok();
+        Ok(next.zip(follow.map(|f| f - elapsed)))
+    }
+
+    /// Start the cues that were due by `now_us`, each at its exact time.
+    fn advance(&mut self, now_us: i64) -> Result<(), String> {
+        while !self.playback.is_paused() {
+            match self.following(now_us)? {
+                Some((next, left)) if left <= 0 => self.start(&next, now_us + left, true)?,
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Number of the current cue.
+    pub fn cue(&self) -> Option<&str> {
+        let id = self.playback.current_cue()?;
+        self.cues.number(id).ok()
     }
 
     fn status(&self, now_us: i64) -> Result<String, String> {
@@ -136,6 +192,9 @@ impl Runner {
             out.push_str(", paused");
         } else if s.fading {
             out.push_str(", fading");
+        }
+        if let Some((_, left)) = self.following(now_us)? {
+            out.push_str(&format!(", next cue in {:.1} s", left as f64 / 1e6));
         }
         out.push_str(&format!(" | {}:", self.first_fixture));
         for ((fixture, attribute), v) in self.playback.values_at(now_us).map_err(text)? {
@@ -150,6 +209,7 @@ impl Runner {
     /// Render the frames for `now_us` and send them, if there is an output.
     /// If rendering fails, the previous frames are sent again.
     pub fn tick(&mut self, now_us: i64) -> Result<(), String> {
+        let advanced = self.advance(now_us);
         let rendered = self.playback.render_into(now_us, &mut self.frames);
         let universes = self.universes();
         let failed = match &mut self.output {
@@ -162,6 +222,7 @@ impl Runner {
                 out.send_all(&frames)
             }
         };
+        advanced?;
         rendered.map_err(text)?;
         report(failed)
     }

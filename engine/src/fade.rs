@@ -39,6 +39,18 @@ pub enum Curve {
     Snap,
 }
 
+impl Curve {
+    pub fn name(self) -> &'static str {
+        match self {
+            Curve::Linear => "linear",
+            Curve::EaseIn => "ease-in",
+            Curve::EaseOut => "ease-out",
+            Curve::EaseInOut => "ease-in-out",
+            Curve::Snap => "snap",
+        }
+    }
+}
+
 impl FromStr for Curve {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self, Error> {
@@ -51,6 +63,15 @@ impl FromStr for Curve {
             other => Err(Error::UnknownCurve(other.to_string())),
         }
     }
+}
+
+/// Fade timing in microseconds (all `>= 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FadeSettings {
+    pub delay_us: i64,
+    pub up_us: i64,
+    pub down_us: i64,
+    pub curve: Curve,
 }
 
 fn check_value(v: i64) -> Result<(), Error> {

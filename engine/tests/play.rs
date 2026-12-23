@@ -13,8 +13,19 @@ const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json")
 const CUES: &str = include_str!("../../rigs/iforte-ltx-24/cues.json");
 const S: i64 = 1_000_000;
 
+/// The demo cues without their own timing.
+fn plain_cues() -> String {
+    let mut cues: serde_json::Value = serde_json::from_str(CUES).unwrap();
+    for cue in cues.as_array_mut().unwrap() {
+        let cue = cue.as_object_mut().unwrap();
+        cue.remove("timing");
+        cue.remove("follow_us");
+    }
+    cues.to_string()
+}
+
 fn runner() -> Runner {
-    Runner::load(PATCH, PROFILE, CUES, 2 * S).unwrap()
+    Runner::load(PATCH, PROFILE, &plain_cues(), 2 * S).unwrap()
 }
 
 /// Channel `c` (1..54) of the first unit, at time `t`.
@@ -106,10 +117,17 @@ fn ticks_send_every_universe_and_stop_ends_the_streams() {
 }
 
 fn play(extra: &[&str]) -> Command {
+    static RIG: std::sync::Once = std::sync::Once::new();
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+    let rig = concat!(env!("CARGO_TARGET_TMPDIR"), "/plain-rig");
+    RIG.call_once(|| {
+        std::fs::create_dir_all(rig).unwrap();
+        std::fs::write(format!("{rig}/patch.json"), PATCH).unwrap();
+        std::fs::write(format!("{rig}/cues.json"), plain_cues()).unwrap();
+    });
     let mut c = Command::new(env!("CARGO_BIN_EXE_lumora-play"));
     c.current_dir(root)
-        .args(["--rig", "rigs/iforte-ltx-24"])
+        .args(["--rig", rig])
         .args(["--profile", "profiles/robe-iforte-ltx-mode-1.json"])
         .args(["--fade", "0"])
         .args(extra)
@@ -175,4 +193,97 @@ fn program_sends_until_quit() {
         }
     }
     assert!(child.wait().unwrap().success());
+}
+
+/// Dimmer cues on unit 1. Cue 1 rises in 1 s after a delay of 1 s and is
+/// followed after 4 s; cue 2 falls in 2 s and is followed after 3 s.
+const TIMED: &str = r#"[
+  {"id":"a","number":"1","block":false,"follow_us":4000000,
+   "timing":{"up_us":1000000,"down_us":9000000,"delay_us":1000000},
+   "changes":[{"fixture":"iforte-ltx-01","attribute":"dimmer","value":65280}]},
+  {"id":"b","number":"2","block":false,"follow_us":3000000,
+   "timing":{"up_us":9000000,"down_us":2000000},
+   "changes":[{"fixture":"iforte-ltx-01","attribute":"dimmer","value":0}]},
+  {"id":"c","number":"3","block":false,"follow_us":1,
+   "changes":[{"fixture":"iforte-ltx-01","attribute":"dimmer","value":65280}]}
+]"#;
+
+fn timed() -> Runner {
+    Runner::load(PATCH, PROFILE, TIMED, 2 * S).unwrap()
+}
+
+#[test]
+fn cues_use_their_own_timing_and_follow() {
+    let mut r = timed();
+    r.command("", 0).unwrap();
+    assert_eq!(channel(&mut r, S, 53), 0);
+    assert_eq!(channel(&mut r, S + S / 2, 53), 0x7F);
+    assert_eq!(channel(&mut r, 2 * S, 53), 255);
+    let Ok(Reply::Text(status)) = r.command("s", 3 * S) else {
+        panic!()
+    };
+    assert!(status.contains("next cue in 1.0 s"), "{status}");
+    // Cue 2 starts at 4 s and falls in 2 s; cue 3 starts at 7 s with the
+    // default 2 s. Nothing follows the last cue.
+    assert_eq!(channel(&mut r, 4 * S - 1, 53), 255);
+    assert_eq!(r.cue(), Some("1"));
+    assert_eq!(channel(&mut r, 5 * S, 53), 0x7F);
+    assert_eq!(r.cue(), Some("2"));
+    assert_eq!(channel(&mut r, 8 * S, 53), 0x7F);
+    assert_eq!(channel(&mut r, 99 * S, 53), 255);
+    assert_eq!(r.cue(), Some("3"));
+}
+
+#[test]
+fn follow_times_do_not_depend_on_how_often_ticks_come() {
+    for end in [4 * S + 7, 5 * S, 7 * S + 123_456, 8 * S] {
+        let (mut often, mut once) = (timed(), timed());
+        often.command("", 0).unwrap();
+        once.command("", 0).unwrap();
+        for t in (0..end).step_by(33_333) {
+            often.tick(t).unwrap();
+        }
+        often.tick(end).unwrap();
+        // Two follows can be due in a single tick.
+        once.tick(end).unwrap();
+        assert_eq!(often.cue(), once.cue());
+        assert_eq!(often.frames(), once.frames(), "at {end}");
+    }
+}
+
+#[test]
+fn pause_holds_the_follow_time_and_back_cancels_it() {
+    let mut r = timed();
+    r.command("", 0).unwrap();
+    r.command("p", 3 * S).unwrap();
+    r.tick(50 * S).unwrap();
+    assert_eq!(r.cue(), Some("1"));
+    r.command("p", 50 * S).unwrap();
+    r.tick(51 * S - 1).unwrap();
+    assert_eq!(r.cue(), Some("1"));
+    r.tick(51 * S).unwrap();
+    assert_eq!(r.cue(), Some("2"));
+    // Going back stays there.
+    r.command("b", 52 * S).unwrap();
+    r.tick(90 * S).unwrap();
+    assert_eq!(r.cue(), Some("1"));
+    // Go starts following again, and release ends it.
+    r.command("g", 90 * S).unwrap();
+    r.command("r", 91 * S).unwrap();
+    r.tick(99 * S).unwrap();
+    assert_eq!(r.cue(), None);
+    // A follow that is due comes before a command given at the same time.
+    r.command("c 1", 100 * S).unwrap();
+    r.command("g", 104 * S).unwrap();
+    assert_eq!(r.cue(), Some("3"));
+}
+
+#[test]
+fn the_demo_cues_load() {
+    let mut r = Runner::load(PATCH, PROFILE, CUES, 0).unwrap();
+    r.command("", 0).unwrap();
+    r.tick(6 * S).unwrap();
+    assert_eq!(r.cue(), Some("2"));
+    r.tick(60 * S).unwrap();
+    assert_eq!(r.cue(), Some("2"));
 }

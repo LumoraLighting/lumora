@@ -3,11 +3,18 @@
 Each cue stores only changed 16-bit values per (fixture id, attribute).
 Values track forward until changed or released. A block cue stores the full
 tracked state and stops earlier edits passing through.
+
+A cue may have its own timing, {"up_us", "down_us", "delay_us", "curve"}, and a
+follow time: how long after its start the next cue starts by itself. Times are
+integer microseconds. This module only stores them.
 """
 import json
 import re
 from decimal import Decimal
 
+from lumora.fade import CURVES
+
+MAX_TIME_US = 86_400_000_000  # one day
 RELEASE = None  # stored change meaning "release this attribute"
 _NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?\Z")
 
@@ -30,13 +37,35 @@ def _value(value):
     return value
 
 
+def _time(value, name):
+    if type(value) is not int or not 0 <= value <= MAX_TIME_US:
+        raise ValueError(name + " must be an integer from 0 to one day")
+    return value
+
+
+def _timing(value):
+    """A checked copy. up_us and down_us are required; None means no timing."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("timing must be an object")
+    curve = value.get("curve", "linear")
+    if curve not in CURVES:
+        raise ValueError("unknown curve: %r" % (curve,))
+    return {"up_us": _time(value["up_us"], "up_us"),
+            "down_us": _time(value["down_us"], "down_us"),
+            "delay_us": _time(value.get("delay_us", 0), "delay_us"),
+            "curve": curve}
+
+
 def _key(fixture, attribute):
     return (_text(fixture, "fixture id"), _text(attribute, "attribute"))
 
 
 class CueList:
     def __init__(self):
-        self._cues = {}  # id -> {"number": str, "block": bool, "changes": {key: int|None}}
+        self._cues = {}  # id -> {"number": str, "block": bool, "changes": {key: int|None},
+        #       "timing": dict|None, "follow_us": int|None}
 
     # -- structure ---------------------------------------------------------
     def _check_number(self, number, ignore_id=None):
@@ -61,12 +90,29 @@ class CueList:
         clean = {}
         for (fixture, attribute), value in (changes or {}).items():
             clean[_key(fixture, attribute)] = value if value is RELEASE else _value(value)
-        self._cues[cue_id] = {"number": number, "block": False, "changes": clean}
+        self._cues[cue_id] = {"number": number, "block": False, "changes": clean,
+                              "timing": None, "follow_us": None}
 
     def renumber(self, cue_id, number):
         self._cues[cue_id]  # KeyError if unknown
         self._check_number(number, ignore_id=cue_id)
         self._cues[cue_id]["number"] = number
+
+    def timing(self, cue_id):
+        """A copy of the cue's own timing, or None."""
+        timing = self._cues[cue_id]["timing"]
+        return None if timing is None else dict(timing)
+
+    def set_timing(self, cue_id, timing):
+        self._cues[cue_id]["timing"] = _timing(timing)
+
+    def follow_us(self, cue_id):
+        return self._cues[cue_id]["follow_us"]
+
+    def set_follow(self, cue_id, follow_us):
+        """follow_us: time from this cue's start to the next cue's, or None."""
+        cue = self._cues[cue_id]
+        cue["follow_us"] = None if follow_us is None else _time(follow_us, "follow_us")
 
     # -- editing -----------------------------------------------------------
     def _next_id(self, cue_id):
@@ -137,6 +183,9 @@ class CueList:
                 "id": cid, "number": cue["number"], "block": cue["block"],
                 "changes": [{"fixture": f, "attribute": a, "value": v}
                             for (f, a), v in sorted(cue["changes"].items())]})
+            for name in ("timing", "follow_us"):
+                if cue[name] is not None:
+                    rows[-1][name] = cue[name]
         return json.dumps(rows, sort_keys=True, separators=(",", ":"))
 
     @classmethod
@@ -151,4 +200,6 @@ class CueList:
                 raise ValueError("duplicate change in cue " + str(row["id"]))
             result.add_cue(row["id"], row["number"], changes)
             result._cues[row["id"]]["block"] = row["block"]
+            result.set_timing(row["id"], row.get("timing"))
+            result.set_follow(row["id"], row.get("follow_us"))
         return result

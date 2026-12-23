@@ -1,5 +1,5 @@
 [
-  {"id": "open", "number": "1", "block": false, "changes": [
+  {"id": "open", "number": "1", "block": false, "timing": {"up_us": 2000000, "down_us": 2000000, "delay_us": 0, "curve": "linear"}, "follow_us": 6000000, "changes": [
     {"fixture": "iforte-ltx-01", "attribute": "dimmer", "value": 65535},
     {"fixture": "iforte-ltx-02", "attribute": "dimmer", "value": 65535},
     {"fixture": "iforte-ltx-03", "attribute": "dimmer", "value": 65535},
@@ -25,7 +25,7 @@
     {"fixture": "iforte-ltx-23", "attribute": "dimmer", "value": 65535},
     {"fixture": "iforte-ltx-24", "attribute": "dimmer", "value": 65535}
   ]},
-  {"id": "cyan", "number": "2", "block": false, "changes": [
+  {"id": "cyan", "number": "2", "block": false, "timing": {"up_us": 4000000, "down_us": 4000000, "delay_us": 0, "curve": "linear"}, "changes": [
     {"fixture": "iforte-ltx-01", "attribute": "cyan", "value": 65535},
     {"fixture": "iforte-ltx-02", "attribute": "cyan", "value": 65535},
     {"fixture": "iforte-ltx-03", "attribute": "cyan", "value": 65535},
@@ -51,7 +51,7 @@
     {"fixture": "iforte-ltx-23", "attribute": "cyan", "value": 65535},
     {"fixture": "iforte-ltx-24", "attribute": "cyan", "value": 65535}
   ]},
-  {"id": "fan", "number": "3", "block": false, "changes": [
+  {"id": "fan", "number": "3", "block": false, "timing": {"up_us": 5000000, "down_us": 5000000, "delay_us": 1000000, "curve": "ease-in-out"}, "changes": [
     {"fixture": "iforte-ltx-01", "attribute": "pan", "value": 27307},
     {"fixture": "iforte-ltx-01", "attribute": "tilt", "value": 43691},
     {"fixture": "iforte-ltx-02", "attribute": "pan", "value": 27782},
@@ -101,7 +101,7 @@
     {"fixture": "iforte-ltx-24", "attribute": "pan", "value": 38229},
     {"fixture": "iforte-ltx-24", "attribute": "tilt", "value": 43691}
   ]},
-  {"id": "dark", "number": "4", "block": false, "changes": [
+  {"id": "dark", "number": "4", "block": false, "timing": {"up_us": 3000000, "down_us": 3000000, "delay_us": 0, "curve": "linear"}, "changes": [
     {"fixture": "iforte-ltx-01", "attribute": "dimmer", "value": 0},
     {"fixture": "iforte-ltx-02", "attribute": "dimmer", "value": 0},
     {"fixture": "iforte-ltx-03", "attribute": "dimmer", "value": 0},
