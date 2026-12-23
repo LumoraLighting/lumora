@@ -22,7 +22,8 @@ Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh (Python 3.
 - Fades are not connected to cues, and the event log is not used by any module yet.
 - merge defaults to HTP for attributes without a mode. Set LTP explicitly for attributes such as pan and tilt.
 - Universes count from 1 as in sACN. artnet.universe_to_port_address converts to Art-Net port addresses.
-- The test rig uses 24 Robe iForte LTX WB units in mode 1, patched back to back from universe 1 address 1 (maintainer, 2026-12-23). Still missing: the official DMX chart for that mode. Its channel count decides the other addresses. A unit cannot cross a universe boundary, so confirm where each new universe starts. Do not guess channels. All profiles so far are synthetic.
+- The test rig is 24 Robe iForte LTX WB units in mode 1, patched back to back from universe 1 address 1 (maintainer, 2026-12-23). The profile in profiles/ follows Robe's DMX protocol version 1.7. The patch is in rigs/iforte-ltx-24. Confirm in Depence that units 10 and 19 start at 2.1 and 3.1. All other profiles are synthetic.
+- Profiles do not mark which attributes must snap. Fading special_functions, max_light_intensity, shutter, led_frequency or a wheel passes through other functions, such as resets. Keep special_functions and max_light_intensity out of cues, and add snap behaviour before fading the others.
 - Test with Depence on an isolated network first. Never transmit to a live rig by default.
 
 ## Proposed architecture and milestones
