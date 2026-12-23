@@ -414,7 +414,6 @@ fn serve(port: u16, events: mpsc::Sender<Event>, types: PathBuf) -> Result<(), S
     })
     .map_err(failed)?;
     println!("Control page: http://{address}/");
-    println!("Canvas: http://{address}/canvas");
     Ok(())
 }
 

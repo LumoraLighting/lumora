@@ -1,8 +1,8 @@
 "use strict";
-// What both pages use. They hold no show data of their own. They ask for the
-// state ten times a second and send the same text commands as the terminal
-// takes. Each page has its own `draw` for a new state, and `say` for a reply
-// to what was sent with a key.
+// What the rest is built on. The page holds no show data of its own. It asks for
+// the state ten times a second and sends the same text commands as the terminal
+// takes. canvas.js has `draw` for a new state, and `say` for a reply to what was
+// sent with a key.
 
 const $ = (id) => document.getElementById(id);
 const FULL = 65535;
@@ -91,7 +91,6 @@ function alertText(text) {
 
 // -- elements ---------------------------------------------------------------
 
-const drawn = {}; // what was last put in lists that are only rebuilt on a change
 const submit = (id, action) => $(id).addEventListener("submit", (event) => {
   event.preventDefault();
   action();

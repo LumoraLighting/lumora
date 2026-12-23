@@ -1,6 +1,5 @@
 "use strict";
-// The patch, the outputs and the installed plugins, for both pages. The elements
-// have the same ids on both.
+// What is in the menus for the patch, the outputs and the installed plugins.
 
 // Suggest the next free unit and address until something else is typed.
 const touched = { "patch-unit": false, "patch-at": false };
@@ -70,8 +69,6 @@ function drawPatch({ types, units }) {
   $("patch-note").textContent = units.length
     ? "To change a unit, enter its number with the new type and address."
     : "There are no units yet. Choose a type and patch some to begin.";
-  if (!units.length && !drawn.empty) $("patch").open = true;
-  drawn.empty = !units.length;
   $("unpatch").disabled = !units.some((u) => u.selected);
   const parts = (name) => types.find((t) => t.name === name)?.parts ?? [1];
   const suggest = (id, value) => { if (!touched[id] && document.activeElement !== $(id)) $(id).value = value; };

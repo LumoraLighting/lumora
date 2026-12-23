@@ -924,7 +924,7 @@ impl Runner {
             }))
         };
         let mut lists: Vec<Value> = show.lists.iter().map(list).collect::<Result<_, String>>()?;
-        // The first control page has the cues of the chosen list in a place of their own.
+        // Apart, as the lists change more often than the cues that are worked on.
         let chosen_at = show.lists.keys().position(|n| *n == self.editor.list());
         let cues = chosen_at.map(|i| lists[i]["cues"].take());
         Ok(json!({

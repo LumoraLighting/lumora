@@ -107,7 +107,8 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .cues button:hover { background: var(--button); }
 .cues .now { background: var(--live) !important; border-left-color: var(--go); }
 .cues .next { border-left-color: var(--next); }
-.cues span { color: var(--muted); }
+.cues span, .cues small { color: var(--muted); }
+.cues small { display: block; font-size: var(--size-small); line-height: 1.25; }
 .playback { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: var(--gap); height: 100%; }
 .playback button { min-height: 0; min-width: 0; padding: 0 4px; overflow: hidden; }
 .playback .on { background: var(--next); color: var(--on-next); }

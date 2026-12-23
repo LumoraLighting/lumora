@@ -666,8 +666,7 @@ const menus = {
       document.body.classList.toggle("still", still);
     });
     label.append(box, "Hold the canvas still on this screen");
-    return [label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do."),
-      Object.assign(make("a", "", "Open the first control page"), { href: "/" })];
+    return [label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do.")];
   },
 };
 for (const [name, content] of Object.entries(menus)) {
@@ -735,8 +734,10 @@ addEventListener("resize", () => { if (pages) look(); });
 function draw() {
   takePages();
   const sent = state.sending ? "sending to lights" : "nothing is sent, dry run";
-  $("file").title = state.file ?? "";
-  setText($("file"), `${state.file?.split(/[\\/]/).pop() ?? "Example show"}, ${state.saved ? "" : "not saved, "}${sent}`);
+  // They lie over the cues, so it must be easy to see why the light is not as stored.
+  const over = state.plugins.map(([name, n]) => `, ${name} sets ${n} value${n === 1 ? "" : "s"}`).join("");
+  $("file").title = `${state.file ?? "Example show"}${over}`;
+  setText($("file"), `${state.file?.split(/[\\/]/).pop() ?? "Example show"}, ${state.saved ? "" : "not saved, "}${sent}${over}`);
   $("blackout").ariaPressed = state.blackout;
   if (turn.gesture === null && performance.now() > turn.until) {
     if (!masterFader?.e.isConnected || masterFader.free()) drawMaster(state.master);
