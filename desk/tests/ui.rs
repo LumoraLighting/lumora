@@ -242,6 +242,7 @@ fn server_answers_its_own_page_only() {
         ("/", "<title>Lumora</title>"),
         ("/app.js", "text/javascript"),
         ("/style.css", "text/css"),
+        ("/setup.js", "function drawPatch"),
         ("/canvas", "<title>Lumora canvas</title>"),
         ("/theme.css", "text/css"),
         ("/symbols.js", "text/javascript"),

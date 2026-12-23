@@ -370,13 +370,16 @@ Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on t
 - Only this computer can open the page. Closing the page does not stop the lights.
 
 ## Canvas
-The canvas is the new page, where you build your own screens. Start with `--ui 7070` and open http://127.0.0.1:7070/canvas in a browser, or press **Open the canvas** on the control page. The control page stays until the canvas can do all of it: effects, times of cues, patch, outputs and plugins are still only there.
+The canvas is the new page, where you build your own screens. Start with `--ui 7070` and open http://127.0.0.1:7070/canvas in a browser, or press **Open the canvas** on the control page. The canvas can do everything the control page can. The control page stays for now, under **Settings**.
 
 - A show begins with two pages, **Show** and **Program**. Change them as you like. They are saved in the show.
 - Drag the background to move around. Zoom with two fingers, or with Ctrl or Cmd and the wheel. **See all** shows the whole page.
 - An area is a place with a name and coloured corners. A jump button leads to a page, to an area, or back to where you were.
 - Drag up or down on the ring at the top to change the master, or press it for a fader. Blackout is beside it.
+- **Patch**, **Network** and **Plugins** are menus at the top. A menu stays open while you work in it, until you press beside it or Esc.
 - Press a cue to go to it.
+- **Cue times** has the times, shift, follow, tempo and name of the cue you choose there. Nothing changes until you press **Save**.
+- **Cue lists** starts and levels every list. The list you press is the one that commands and the old page work with.
 - **Store** without a number makes a new cue after the others. It never writes over one unless you type its number.
 - Under **Settings** you can hold the canvas still, so that a hand that slips does not move it during a show. This is for each screen.
 
