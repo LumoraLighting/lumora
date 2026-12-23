@@ -1,4 +1,6 @@
 //! A desk and its engine as two programs, sending to this test only.
+// Not every test needs all of it.
+#![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::UdpSocket;

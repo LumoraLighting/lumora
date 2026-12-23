@@ -583,7 +583,7 @@ const typed = { "patch-unit": false, "patch-at": false };
 for (const id of Object.keys(typed)) $(id).addEventListener("input", () => { typed[id] = $(id).value.trim() !== ""; });
 
 const RIGHTS = { play: "run cues and tempo", values: "set values", master: "use master and blackout" };
-const STATES = { off: "Off", starting: "Starting", running: "Running", stopped: "Stopped" };
+const STATES = { off: "Off", starting: "Starting", waiting: "Waiting for its program", running: "Running", stopped: "Stopped" };
 
 function drawInstalled(plugins) {
   $("installed-plugins").hidden = !plugins.length;

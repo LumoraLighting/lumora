@@ -1,0 +1,17 @@
+{
+  "name": "lumora",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lumora in Bitfocus Companion",
+  "license": "GPL-3.0-only",
+  "main": "main.js",
+  "scripts": {
+    "package": "companion-module-build --output ../lumora --ignore-license-rules"
+  },
+  "dependencies": {
+    "@companion-module/base": "~1.12.1"
+  },
+  "devDependencies": {
+    "@companion-module/tools": "^2.9.1"
+  }
+}

@@ -4,3 +4,5 @@ shows/
 
 # Types imported from GDTF files
 profiles/imported/
+/plugins/companion/module/node_modules/
+/plugins/companion/module/pkg/

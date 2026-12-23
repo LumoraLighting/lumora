@@ -11,6 +11,10 @@
 //! it on by name, and that is for this folder and these rights only. From then
 //! on it starts with Lumora. Its program finds the engine's address in the
 //! environment variable [`ADDRESS`], and must end when the connection does.
+//!
+//! Without `run`, some other program starts it, such as the app of a device. It
+//! finds the address in `plugins/NAME.json` in the home of Lumora, a new one
+//! each time an engine starts.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -20,7 +24,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lumora_engine::client;
-use lumora_engine::wire::{encode, Plugin, Rights};
+use lumora_engine::wire::{encode, Address, Plugin, Rights};
 use serde_json::{json, Map, Value};
 
 use crate::autosave::write_file;
@@ -77,6 +81,7 @@ pub fn is_name(name: &str) -> bool {
 #[derive(Clone)]
 struct Manifest {
     about: String,
+    /// Empty if another program starts it.
     run: Vec<String>,
     may: Rights,
 }
@@ -97,8 +102,12 @@ impl Manifest {
                 list.and_then(|l| l.iter().map(|w| w.as_str().map(str::to_string)).collect());
             list.ok_or_else(|| format!("{key} must be a list of words"))
         };
-        let (run, may): (Vec<String>, Vec<String>) = (list("run")?, list("may")?);
-        if run.first().is_none_or(String::is_empty) {
+        let may: Vec<String> = list("may")?;
+        let run = match doc.contains_key("run") {
+            true => list("run")?,
+            false => Vec::new(),
+        };
+        if doc.contains_key("run") && run.first().is_none_or(String::is_empty) {
             return Err("run must name a program".into());
         }
         let may = rights(may.iter().map(String::as_str));
@@ -127,6 +136,8 @@ enum State {
         child: Option<Child>,
         since: Instant,
     },
+    /// Another program starts it, and finds this address in a file.
+    Outside(Option<Address>),
     Stopped(String),
 }
 
@@ -178,6 +189,8 @@ impl Host {
             let connected = here.iter().any(|(p, here)| *here && p.name == name);
             let state = match host.fits(&name, &folder, may) {
                 Err(why) => State::Stopped(why),
+                // Its address still holds.
+                Ok(()) if connected && host.is_outside(&name) => State::Outside(None),
                 Ok(()) if connected => State::Running {
                     child: None,
                     since: Instant::now(),
@@ -194,6 +207,11 @@ impl Host {
             host.on.insert(name, on);
         }
         (host, problem)
+    }
+
+    fn is_outside(&self, name: &str) -> bool {
+        let manifest = self.installed.get(name).map(|p| &p.manifest);
+        matches!(manifest, Some(Ok(m)) if m.run.is_empty())
     }
 
     /// Whether it still is what the user turned on.
@@ -284,11 +302,26 @@ impl Host {
                 "{name} is an installed plugin that is on. Turn it off first"
             )),
             Order::Let(name, may) => {
-                let address = runner.admit(&name, may)?;
+                self.let_in(runner, &name, may)?;
                 let file = self.file(&name, "json");
-                client::write(&file, &address)?;
                 Ok(format!("plugin {name} can connect with {}", file.display()))
             }
+        }
+    }
+
+    /// Admit it, and put the address where it looks.
+    fn let_in(&self, runner: &Runner, name: &str, may: Rights) -> Result<Address, String> {
+        let address = runner.admit(name, may)?;
+        client::write(&self.file(name, "json"), &address)?;
+        Ok(address)
+    }
+
+    /// Take an address away, unless another Lumora has put its own there.
+    fn forget(&self, name: &str, address: &Address) {
+        let file = self.file(name, "json");
+        let there = std::fs::read_to_string(&file).ok();
+        if there.is_some() && there == encode(address).ok() {
+            let _ = std::fs::remove_file(file);
         }
     }
 
@@ -307,14 +340,10 @@ impl Host {
             }
         }
         let folder = found.folder.clone();
-        let child = self.start(runner, &name, &folder, &manifest)?;
         let on = On {
+            state: self.start(runner, &name, &folder, &manifest)?,
             folder: folder.clone(),
             may: manifest.may,
-            state: State::Running {
-                child: Some(child),
-                since: Instant::now(),
-            },
             failed: 0,
             connected: false,
         };
@@ -355,13 +384,18 @@ impl Host {
         }
     }
 
+    /// Start its program, or let it in if another program starts it.
     fn start(
         &self,
         runner: &Runner,
         name: &str,
         folder: &Path,
         manifest: &Manifest,
-    ) -> Result<Child, String> {
+    ) -> Result<State, String> {
+        if manifest.run.is_empty() {
+            let address = self.let_in(runner, name, manifest.may)?;
+            return Ok(State::Outside(Some(address)));
+        }
         let log = self.file(name, "log");
         let failed = |e: std::io::Error| format!("plugin {name} did not start: {e}");
         std::fs::create_dir_all(self.home.join("plugins")).map_err(failed)?;
@@ -380,9 +414,13 @@ impl Host {
             .stdin(Stdio::null())
             .stderr(log.try_clone().map_err(failed)?)
             .stdout(log);
-        program.spawn().map_err(|e| {
+        let child = program.spawn().map_err(|e| {
             let _ = runner.dismiss(name);
             format!("plugin {name} did not start: {}: {e}", manifest.run[0])
+        })?;
+        Ok(State::Running {
+            child: Some(child),
+            since: Instant::now(),
         })
     }
 
@@ -418,13 +456,10 @@ impl Host {
                     let ready = self.fits(&name, &on.folder, on.may);
                     let manifest = self.installed.get(&name).map(|p| p.manifest.clone());
                     let manifest = manifest.unwrap_or_else(|| Err("it is not installed".into()));
-                    let child = ready
+                    let started = ready
                         .and(manifest)
                         .and_then(|m| self.start(runner, &name, &on.folder, &m));
-                    Some(child.map_or_else(State::Stopped, |child| State::Running {
-                        child: Some(child),
-                        since: now,
-                    }))
+                    Some(started.unwrap_or_else(State::Stopped))
                 }
                 State::Running { child: None, .. } if !on.connected => Some(State::Waiting(now)),
                 State::Running {
@@ -478,7 +513,10 @@ impl Host {
 
     /// After the engine has stopped: wait until all programs have ended.
     pub fn finish(mut self) {
-        for (_, on) in std::mem::take(&mut self.on) {
+        for (name, on) in std::mem::take(&mut self.on) {
+            if let State::Outside(Some(address)) = &on.state {
+                self.forget(&name, address);
+            }
             self.end(on.state);
         }
         while !self.ending.is_empty() {
@@ -492,7 +530,8 @@ impl Host {
             None => ("off", None),
             Some(on) => match &on.state {
                 State::Stopped(why) => ("stopped", Some(why)),
-                State::Running { .. } if on.connected => ("running", None),
+                State::Running { .. } | State::Outside(_) if on.connected => ("running", None),
+                State::Outside(_) => ("waiting", None),
                 _ => ("starting", None),
             },
         }

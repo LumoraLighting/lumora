@@ -1,0 +1,23 @@
+{
+  "$schema": "../node_modules/@companion-module/base/assets/manifest.schema.json",
+  "id": "lumora",
+  "name": "Lumora",
+  "shortname": "lumora",
+  "description": "Run cues, tempo, master and blackout in Lumora",
+  "version": "0.0.0",
+  "license": "GPL-3.0-only",
+  "repository": "https://github.com/LumoraLighting/lumora",
+  "bugs": "https://github.com/LumoraLighting/lumora/issues",
+  "maintainers": [{ "name": "LumoraLighting" }],
+  "legacyIds": [],
+  "runtime": {
+    "type": "node22",
+    "api": "nodejs-ipc",
+    "apiVersion": "0.0.0",
+    "entrypoint": "../main.js",
+    "permissions": { "filesystem": true }
+  },
+  "manufacturer": "Lumora",
+  "products": ["Lumora"],
+  "keywords": ["Lighting", "sACN"]
+}
