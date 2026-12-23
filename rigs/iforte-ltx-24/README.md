@@ -51,6 +51,8 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `store 1` | Save the programmer in cue 1, new or existing |
 | `name 1 First verse` | Name a cue. `name 1` removes the name |
 | `time 1 3`, `time 1 3 5 1` | Fade up, and optionally down and delay, in seconds |
+| `time 1 colour 1`, `time 1 position 5 5 0.5` | Own time for a part of cue 1: `dimmer`, `position`, `colour`, `beam` or one attribute such as `zoom` |
+| `time 1 colour off` | Colour follows the time of the cue again |
 | `follow 1 10`, `follow 1 off` | Start the next cue by itself 10 seconds after cue 1 |
 | `group left` | Name the selected units. `f left` selects them again |
 | `preset blue` | Name the new values in the programmer |
@@ -78,6 +80,16 @@ time 2 4
 save
 c 1
 ```
+
+### Own times in a cue
+With `time 2 4`, `time 2 colour 1` and `time 2 position 5`, the colour of cue 2 changes in 1 second, the lamps move in 5, and the rest takes 4. On the control page the fields are under **Own times** for the cue; press **Save changes**.
+
+- `beam` is everything that is not dimmer, position or colour: zoom, focus, gobos, blades and so on.
+- An attribute goes before its group: with `time 2 zoom 7`, zoom takes 7 seconds whatever `beam` says.
+- An own time replaces the whole time of the cue, also its delay. Without a delay in the command it starts at once.
+- An effect fades in the time of the attribute it moves. Wheels do not fade, but wait for the delay.
+- Release uses the default fade, not the times of a cue.
+- An older Lumora opens the show, but plays without the own times and loses them when it saves.
 
 ### Presets
 A cue stored with `use blue` follows the preset. To change it everywhere, set a new value and save the preset again:

@@ -107,6 +107,14 @@ fn bad_input_changes_nothing() {
         "time 1 x",
         "time 1 90000",
         "time 1 1 1 1 1",
+        "time 1 colour",
+        "time 1 colour x",
+        "time 1 colour 1 1 1 1",
+        "time 1 colour off",
+        "time 1 nothing 1",
+        "time 1 cyan.2 1",
+        "time 1 pan.speed 1",
+        "time 9 colour 1",
         "follow 1",
         "follow 1 x",
         "follow 9 1",
@@ -151,6 +159,50 @@ fn build_and_play_a_show() {
     let mut again = Runner::load(PATCH, FIXTURES, PROFILE, &r.show(), 0).unwrap();
     run(&mut again, 0, &["c 2"]);
     assert_eq!(channel(&mut again, 9 * S, 12, 14), 255);
+}
+
+#[test]
+fn parts_of_a_cue_have_own_times() {
+    let mut r = empty();
+    run(&mut r, 0, &["f all", "dimmer 100", "store 1", "clear", ""]);
+    run(&mut r, 0, &["f all", "cyan 100", "magenta 100", "pan 100"]);
+    run(&mut r, 0, &["store 2", "clear", "time 2 4"]);
+    run(
+        &mut r,
+        0,
+        &[
+            "time 2 colour 2",
+            "time 2 magenta 8 8 2",
+            "time 2 position 5 6 1",
+        ],
+    );
+    let list = run(&mut r, 0, &["list"]);
+    assert!(
+        list.ends_with(
+            "up 4 s, down 4 s, delay 0 s, colour up 2 s, down 2 s, delay 0 s, \
+             magenta up 8 s, down 8 s, delay 2 s, position up 5 s, down 6 s, delay 1 s"
+        ),
+        "{list}"
+    );
+    let times = r.view(0).unwrap()["cues"][1]["times"].clone();
+    assert_eq!(times["position"], serde_json::json!([5.0, 6.0, 1.0]));
+    let play = |r: &mut Runner| {
+        run(r, 0, &["c 2"]);
+        // Cyan, magenta and pan halfway, each at its own time.
+        assert_eq!(channel(r, S, 1, 14), 0x80);
+        assert_eq!(channel(r, 2 * S, 1, 14), 255);
+        assert_eq!(channel(r, 2 * S, 1, 15), 0);
+        assert_eq!(channel(r, 6 * S, 1, 15), 0x80);
+        assert_eq!(channel(r, 6 * S, 1, 1), 255);
+    };
+    let mut again = Runner::load(PATCH, FIXTURES, PROFILE, &r.show(), 0).unwrap();
+    play(&mut r);
+    play(&mut again);
+    // Without its own time, magenta is a colour like the others.
+    run(&mut again, 9 * S, &["time 2 magenta off", "c 1", "c 2"]);
+    assert_eq!(channel(&mut again, 11 * S, 1, 15), 255);
+    run(&mut again, 11 * S, &["undo"]);
+    assert!(again.show().contains("magenta\":{"), "{}", again.show());
 }
 
 #[test]

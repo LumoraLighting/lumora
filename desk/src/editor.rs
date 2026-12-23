@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::show::{self, preset_value, List, Show, PRIORITIES};
 use lumora_engine::cells;
-use lumora_engine::cues::CueList;
+use lumora_engine::cues::{CueList, GROUPS};
 use lumora_engine::effects::{self, Form, Param, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::playback::{Key, NORMAL};
@@ -20,7 +20,7 @@ use lumora_engine::wire::MAIN;
 
 pub const HELP: &str = "f 1 thru 12: select units (also f all, f 1 5 9) | f 25.1 thru 25.4: select cells of a unit | cells: all cells of the selected units | dimmer 50: set percent | pan 40 thru 60: spread
 colour_wheel_1 dmx 43: set a DMX value | attributes: list names | clear: empty the programmer
-store NUMBER: save the programmer in a cue | time NUMBER UP [DOWN [DELAY]] | follow NUMBER SECONDS (or off)
+store NUMBER: save the programmer in a cue | time NUMBER UP [DOWN [DELAY]], also for dimmer, position, colour, beam or an attribute: time NUMBER colour UP (or off) | follow NUMBER SECONDS (or off)
 group NAME: name the selected units, then f NAME | preset NAME: name the programmer values, then use NAME
 delete cue NUMBER (or group NAME, preset NAME) | renumber OLD NEW
 wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
@@ -264,6 +264,17 @@ pub fn tempo(word: &str) -> Result<u16, String> {
 
 fn seconds(word: &str) -> Result<i64, String> {
     Ok((decimal(word, 86_400.0)? * 1e6).round() as i64)
+}
+
+/// `UP [DOWN [DELAY]]`. What is not given stays as it was.
+fn timing(times: &[&str], old: Option<FadeSettings>) -> Result<FadeSettings, String> {
+    let times: Vec<i64> = times.iter().map(|t| seconds(t)).collect::<Result<_, _>>()?;
+    Ok(FadeSettings {
+        up_us: times[0],
+        down_us: *times.get(1).unwrap_or(&times[0]),
+        delay_us: *times.get(2).unwrap_or(&old.map_or(0, |t| t.delay_us)),
+        curve: old.map_or(Curve::Linear, |t| t.curve),
+    })
 }
 
 fn level(percent: f64) -> u16 {
@@ -573,8 +584,23 @@ impl Editor {
             ("priority", [priority, list]) => {
                 self.edit(|s, _, _| s.priority(priority, s.find_list(list)?))
             }
-            ("time", [number, times @ ..]) if (1..=3).contains(&times.len()) => {
+            ("time", [number, times @ ..])
+                if (1..=3).contains(&times.len())
+                    && times[0].starts_with(|c: char| !c.is_alphabetic()) =>
+            {
                 self.edit(|s, _, _| s.time(number, times))
+            }
+            ("time", [number, what, times @ ..]) if (1..=3).contains(&times.len()) => {
+                let known = effects::split(what).is_none()
+                    && cells::split(what).is_none()
+                    && self.types.values().any(|p| rig::reaches(p, what));
+                if !known && !GROUPS.contains(what) {
+                    return Some(Err(format!(
+                        "no {what} to give a time. Use {} or an attribute",
+                        GROUPS.join(", ")
+                    )));
+                }
+                self.edit(|s, _, _| s.own_time(number, what, times))
             }
             ("name", [number, ..]) => {
                 let name = rest.trim_start().strip_prefix(number).unwrap_or("").trim();
@@ -1015,6 +1041,10 @@ impl Editor {
     fn cue_lines(&self) -> String {
         let cues = self.cues();
         let s = |us: i64| us as f64 / 1e6;
+        let times = |t: &FadeSettings| {
+            let (up, down, delay) = (s(t.up_us), s(t.down_us), s(t.delay_us));
+            format!("up {up} s, down {down} s, delay {delay} s")
+        };
         let mut out: Vec<String> = Vec::new();
         for id in cues.order() {
             let mut line = format!("cue {}", cues.number(&id).unwrap_or(&id));
@@ -1026,8 +1056,10 @@ impl Editor {
                 cues.changes(&id).map_or(String::new(), |c| count(c.keys()))
             );
             if let Ok(Some(t)) = cues.timing(&id) {
-                let (up, down, delay) = (s(t.up_us), s(t.down_us), s(t.delay_us));
-                line += &format!(", up {up} s, down {down} s, delay {delay} s");
+                line += &format!(", {}", times(&t));
+            }
+            for (what, t) in cues.own_times(&id).into_iter().flatten() {
+                line += &format!(", {what} {}", times(t));
             }
             if let Ok(Some(us)) = cues.follow_us(&id) {
                 line += &format!(", next cue after {} s", s(us));
@@ -1504,16 +1536,29 @@ impl State {
 
     fn time(&mut self, number: &str, times: &[&str]) -> Result<String, String> {
         let id = self.cue(number)?;
-        let times: Vec<i64> = times.iter().map(|t| seconds(t)).collect::<Result<_, _>>()?;
         let old = self.cues().timing(&id).map_err(text)?;
-        let timing = FadeSettings {
-            up_us: times[0],
-            down_us: *times.get(1).unwrap_or(&times[0]),
-            delay_us: *times.get(2).unwrap_or(&old.map_or(0, |t| t.delay_us)),
-            curve: old.map_or(Curve::Linear, |t| t.curve),
-        };
+        let timing = timing(times, old)?;
         self.cues().set_timing(&id, Some(timing)).map_err(text)?;
         Ok(format!("time set for cue {number}"))
+    }
+
+    /// For `what` alone: an attribute, or one of the [`GROUPS`].
+    fn own_time(&mut self, number: &str, what: &str, times: &[&str]) -> Result<String, String> {
+        let id = self.cue(number)?;
+        let cues = self.cues();
+        let old = cues.own_times(&id).map_err(text)?.get(what).copied();
+        let new = match times {
+            ["off"] if old.is_none() => {
+                return Err(format!("cue {number} has no own time for {what}"))
+            }
+            ["off"] => None,
+            times => Some(timing(times, old)?),
+        };
+        cues.set_own_time(&id, what, new).map_err(text)?;
+        Ok(match new {
+            Some(_) => format!("time set for {what} in cue {number}"),
+            None => format!("{what} follows the time of cue {number}"),
+        })
     }
 
     fn name(&mut self, number: &str, name: &str) -> Result<String, String> {

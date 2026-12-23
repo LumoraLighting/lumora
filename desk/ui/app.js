@@ -599,12 +599,61 @@ function listRow(n) {
 
 const seconds = (n) => `${Number(n.toFixed(2))} s`;
 
+const duration = (up, down, delay) =>
+  (up === down ? seconds(up) : `${seconds(up)} up, ${seconds(down)} down`) + (delay ? ` after ${seconds(delay)}` : "");
+
+// Times for a part of the values in a cue. Single attributes can get one with a
+// command, and then have a row as well.
+const PARTS = ["dimmer", "position", "colour", "beam"];
+function drawOwnTimes(cue) {
+  const names = [...PARTS, ...Object.keys(cue.times).filter((name) => !PARTS.includes(name))];
+  $("own-times").replaceChildren(...names.map((name) => {
+    const row = make("tr");
+    row.dataset.name = name;
+    const head = make("th", "", title(name));
+    head.scope = "row";
+    row.append(head);
+    ["up", "down", "delay"].forEach((what, i) => {
+      const input = make("input");
+      input.inputMode = "decimal";
+      input.autocomplete = "off";
+      input.setAttribute("aria-label", `${title(name)} ${what}`);
+      input.value = cue.times[name]?.[i] ?? "";
+      const cell = make("td");
+      cell.append(input);
+      row.append(cell);
+    });
+    return row;
+  }));
+  if (Object.keys(cue.times).length) $("own").open = true;
+}
+
+// What the rows say, for the ones that differ from the cue.
+function ownTimeLines(cue) {
+  const lines = [];
+  for (const row of $("own-times").children) {
+    const { name } = row.dataset;
+    const old = cue.times[name];
+    let [up, down, delay] = [...row.querySelectorAll("input")].map((input) => input.value.trim());
+    if (!up && !down && !delay) {
+      if (old) lines.push(`time ${number()} ${name} off`);
+      continue;
+    }
+    // One that is left out is as in the cue, but down is as up if that is given.
+    down ||= up || $("down").value.trim() || String(cue.time?.[1] ?? state.default_time);
+    up ||= $("up").value.trim() || String(cue.time?.[0] ?? state.default_time);
+    delay ||= $("delay").value.trim() || "0";
+    if (`${up} ${down} ${delay}` !== old?.join(" ")) lines.push(`time ${number()} ${name} ${up} ${down} ${delay}`);
+  }
+  return lines;
+}
+
 function cueRow(cue) {
   const row = make("li");
   const b = make("button", cue.current ? "current" : cue.next ? "next" : "");
   const [up, down, delay] = cue.time ?? [state.default_time, state.default_time, 0];
-  let time = up === down ? seconds(up) : `${seconds(up)} up, ${seconds(down)} down`;
-  if (delay) time += `, after ${seconds(delay)}`;
+  let time = duration(up, down, delay);
+  for (const [name, own] of Object.entries(cue.times)) time += `, ${name.replaceAll("_", " ")} ${duration(...own)}`;
   if (cue.follow !== null) time += `, next cue at ${seconds(cue.follow)}`;
   const about = make("div");
   if (cue.name) about.append(make("span", "name", cue.name));
@@ -625,6 +674,7 @@ function choose(cue) {
   $("up").value = up;
   $("down").value = down;
   $("delay").value = delay;
+  drawOwnTimes(cue);
   $("follow").value = cue.follow ?? "";
   $("cue-tempo").value = cue.tempo ?? "";
   $("cue-name").value = cue.name ?? "";
@@ -955,6 +1005,7 @@ function saveCue() {
   const lines = [];
   if (cueName() !== (cue.name ?? "")) lines.push(`name ${number()} ${cueName()}`);
   if (up !== up0 || down !== down0 || delay !== delay0) lines.push(`time ${number()} ${up} ${down} ${delay}`);
+  lines.push(...ownTimeLines(cue));
   if (follow !== String(cue.follow ?? "off")) lines.push(`follow ${number()} ${follow}`);
   const tempo = value("cue-tempo", "off");
   if (tempo !== String(cue.tempo ?? "off")) lines.push(`tempo ${number()} ${tempo}`);

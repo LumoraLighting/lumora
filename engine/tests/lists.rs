@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use lumora_engine::cues::CueList;
+use lumora_engine::cues::{time_of, CueList, Times};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::patch::Patch;
 use lumora_engine::playback::Playback;
@@ -273,6 +273,52 @@ fn what_is_stored_on_stage_stays_there() {
     assert_eq!(get(&p, 0, "red"), Some(100));
 }
 
+/// A cue's own times go for groups and attributes, their effects and cells, and
+/// also for what the cue releases.
+#[test]
+fn own_times_apply_to_their_part_of_a_cue() {
+    let mut p = playback();
+    let mut list = cues(&[&[("dimmer", 60_000), ("red", 60_000)]]);
+    list.add_cue(
+        "2",
+        "2",
+        &[("f", "dimmer", None), ("f", "red", Some(20_000))],
+    )
+    .unwrap();
+    list.set_own_time("1", "colour", Some(fade(2 * S))).unwrap();
+    list.set_own_time("2", "dimmer", Some(fade(4 * S))).unwrap();
+    p.goto(1, &list, "1", 0, TEN).unwrap();
+    assert_eq!(get(&p, S, "red"), Some(30_000));
+    assert_eq!(get(&p, 2 * S, "red"), Some(60_000));
+    assert_eq!(dimmer(&p, 2 * S), Some(12_000));
+    assert_eq!(dimmer(&p, 10 * S), Some(60_000));
+    p.goto(1, &list, "2", 10 * S, TEN).unwrap();
+    assert_eq!(dimmer(&p, 12 * S), Some(30_000));
+    assert_eq!(dimmer(&p, 14 * S), None);
+    assert_eq!(get(&p, 15 * S, "red"), Some(40_000));
+
+    let times = Times::from([
+        ("colour".to_string(), fade(1)),
+        ("red".to_string(), fade(2)),
+        ("position".to_string(), fade(3)),
+        ("beam".to_string(), fade(4)),
+    ]);
+    for (name, time) in [
+        ("cyan", 1),
+        ("colour_wheel_1", 1),
+        ("cyan.12", 1),
+        ("red", 2),
+        ("red.3", 2),
+        ("red.3.amount", 2),
+        ("pan.speed", 3),
+        ("zoom", 4),
+        ("dimmer", 9),
+        ("dimmer.amount", 9),
+    ] {
+        assert_eq!(time_of(&times, name, fade(9)), fade(time), "{name}");
+    }
+}
+
 /// Random orders: nothing ever jumps when a command is given, and when all
 /// fades are done the value is that of the highest priority set last.
 #[test]
@@ -306,8 +352,12 @@ fn no_order_of_commands_jumps_or_ends_wrong() {
                 p.release(list, t, s).unwrap();
             } else {
                 let value = random(65_536) as u16;
-                p.goto(list, &cues(&[&[("dimmer", value)]]), "1", t, s)
-                    .unwrap();
+                let mut cues = cues(&[&[("dimmer", value)]]);
+                if random(2) == 0 {
+                    let own = fade(S + random(5) as i64 * S);
+                    cues.set_own_time("1", "dimmer", Some(own)).unwrap();
+                }
+                p.goto(list, &cues, "1", t, s).unwrap();
                 order.push((list, value));
             }
             let after = dimmer(&p, t).unwrap_or(0);
