@@ -1,0 +1,2134 @@
+{
+  "loads": [
+    {
+      "input": "",
+      "ok": {
+        "active": [],
+        "can_redo": false,
+        "can_undo": false,
+        "ignored_tail": null,
+        "len": 0,
+        "state": [],
+        "then": {
+          "active": [
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 1,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":{\"k\":[1,2]},\"seq\":1,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 1,
+          "seq": 1,
+          "state": [
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n",
+      "ok": {
+        "active": [
+          {
+            "payload": "a",
+            "seq": 1,
+            "ts": 0,
+            "type": "add",
+            "v": 1
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": null,
+        "len": 1,
+        "state": [
+          [
+            "add",
+            "a"
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": "a",
+              "seq": 1,
+              "ts": 0,
+              "type": "add",
+              "v": 1
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 2,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":{\"k\":[1,2]},\"seq\":2,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 2,
+          "seq": 2,
+          "state": [
+            [
+              "add",
+              "a"
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":\"b\",\"seq\":2,\"ts\":0,\"type\":\"add\",\"v\":1}\n",
+      "ok": {
+        "active": [
+          {
+            "payload": "a",
+            "seq": 1,
+            "ts": 0,
+            "type": "add",
+            "v": 1
+          },
+          {
+            "payload": "b",
+            "seq": 2,
+            "ts": 0,
+            "type": "add",
+            "v": 1
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": null,
+        "len": 2,
+        "state": [
+          [
+            "add",
+            "a"
+          ],
+          [
+            "add",
+            "b"
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": "a",
+              "seq": 1,
+              "ts": 0,
+              "type": "add",
+              "v": 1
+            },
+            {
+              "payload": "b",
+              "seq": 2,
+              "ts": 0,
+              "type": "add",
+              "v": 1
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 3,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":\"b\",\"seq\":2,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":{\"k\":[1,2]},\"seq\":3,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 3,
+          "seq": 3,
+          "state": [
+            [
+              "add",
+              "a"
+            ],
+            [
+              "add",
+              "b"
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":null,\"seq\":2,\"ts\":0,\"type\":\"undo\",\"v\":1}\n",
+      "ok": {
+        "active": [],
+        "can_redo": true,
+        "can_undo": false,
+        "ignored_tail": null,
+        "len": 2,
+        "state": [],
+        "then": {
+          "active": [
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 3,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":null,\"seq\":2,\"ts\":0,\"type\":\"undo\",\"v\":1}\n{\"payload\":{\"k\":[1,2]},\"seq\":3,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 3,
+          "seq": 3,
+          "state": [
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":null,\"seq\":2,\"ts\":0,\"type\":\"undo\",\"v\":1}\n{\"payload\":null,\"seq\":3,\"ts\":0,\"type\":\"redo\",\"v\":1}\n",
+      "ok": {
+        "active": [
+          {
+            "payload": "a",
+            "seq": 1,
+            "ts": 0,
+            "type": "add",
+            "v": 1
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": null,
+        "len": 3,
+        "state": [
+          [
+            "add",
+            "a"
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": "a",
+              "seq": 1,
+              "ts": 0,
+              "type": "add",
+              "v": 1
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 4,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":null,\"seq\":2,\"ts\":0,\"type\":\"undo\",\"v\":1}\n{\"payload\":null,\"seq\":3,\"ts\":0,\"type\":\"redo\",\"v\":1}\n{\"payload\":{\"k\":[1,2]},\"seq\":4,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 4,
+          "seq": 4,
+          "state": [
+            [
+              "add",
+              "a"
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":null,\"seq\":2,\"ts\":0,\"type\":\"undo\",\"v\":1}\n{\"payload\":\"c\",\"seq\":3,\"ts\":0,\"type\":\"add\",\"v\":1}\n",
+      "ok": {
+        "active": [
+          {
+            "payload": "c",
+            "seq": 3,
+            "ts": 0,
+            "type": "add",
+            "v": 1
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": null,
+        "len": 3,
+        "state": [
+          [
+            "add",
+            "c"
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": "c",
+              "seq": 3,
+              "ts": 0,
+              "type": "add",
+              "v": 1
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 4,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":null,\"seq\":2,\"ts\":0,\"type\":\"undo\",\"v\":1}\n{\"payload\":\"c\",\"seq\":3,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":{\"k\":[1,2]},\"seq\":4,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 4,
+          "seq": 4,
+          "state": [
+            [
+              "add",
+              "c"
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":\"b\",\"se",
+      "ok": {
+        "active": [
+          {
+            "payload": "a",
+            "seq": 1,
+            "ts": 0,
+            "type": "add",
+            "v": 1
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": "{\"payload\":\"b\",\"se",
+        "len": 1,
+        "state": [
+          [
+            "add",
+            "a"
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": "a",
+              "seq": 1,
+              "ts": 0,
+              "type": "add",
+              "v": 1
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 2,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":{\"k\":[1,2]},\"seq\":2,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 2,
+          "seq": 2,
+          "state": [
+            [
+              "add",
+              "a"
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":\"b\",\"seq\":2,\"ts\":0,\"type\":\"add\",\"v\":1}",
+      "ok": {
+        "active": [
+          {
+            "payload": "a",
+            "seq": 1,
+            "ts": 0,
+            "type": "add",
+            "v": 1
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": "{\"payload\":\"b\",\"seq\":2,\"ts\":0,\"type\":\"add\",\"v\":1}",
+        "len": 1,
+        "state": [
+          [
+            "add",
+            "a"
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": "a",
+              "seq": 1,
+              "ts": 0,
+              "type": "add",
+              "v": 1
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 2,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":{\"k\":[1,2]},\"seq\":2,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 2,
+          "seq": 2,
+          "state": [
+            [
+              "add",
+              "a"
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{oops",
+      "ok": {
+        "active": [
+          {
+            "payload": "a",
+            "seq": 1,
+            "ts": 0,
+            "type": "add",
+            "v": 1
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": "{oops",
+        "len": 1,
+        "state": [
+          [
+            "add",
+            "a"
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": "a",
+              "seq": 1,
+              "ts": 0,
+              "type": "add",
+              "v": 1
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 2,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":{\"k\":[1,2]},\"seq\":2,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 2,
+          "seq": 2,
+          "state": [
+            [
+              "add",
+              "a"
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}",
+      "ok": {
+        "active": [],
+        "can_redo": false,
+        "can_undo": false,
+        "ignored_tail": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}",
+        "len": 0,
+        "state": [],
+        "then": {
+          "active": [
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 1,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":{\"k\":[1,2]},\"seq\":1,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 1,
+          "seq": 1,
+          "state": [
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "error": true,
+      "input": "\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n\n"
+    },
+    {
+      "error": true,
+      "input": "garbage\n{\"payload\":\"b\",\"seq\":2,\"ts\":0,\"type\":\"add\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{oops\nx"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":\"c\",\"seq\":3,\"ts\":0,\"type\":\"add\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"b\",\"seq\":2,\"ts\":0,\"type\":\"add\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":2}\n"
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1.0}\n",
+      "ok": {
+        "active": [
+          {
+            "payload": "a",
+            "seq": 1,
+            "ts": 0,
+            "type": "add",
+            "v": 1.0
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": null,
+        "len": 1,
+        "state": [
+          [
+            "add",
+            "a"
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": "a",
+              "seq": 1,
+              "ts": 0,
+              "type": "add",
+              "v": 1.0
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 2,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1.0}\n{\"payload\":{\"k\":[1,2]},\"seq\":2,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 2,
+          "seq": 2,
+          "state": [
+            [
+              "add",
+              "a"
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":true}\n",
+      "ok": {
+        "active": [
+          {
+            "payload": "a",
+            "seq": 1,
+            "ts": 0,
+            "type": "add",
+            "v": true
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": null,
+        "len": 1,
+        "state": [
+          [
+            "add",
+            "a"
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": "a",
+              "seq": 1,
+              "ts": 0,
+              "type": "add",
+              "v": true
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 2,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":true}\n{\"payload\":{\"k\":[1,2]},\"seq\":2,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 2,
+          "seq": 2,
+          "state": [
+            [
+              "add",
+              "a"
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":\"1\"}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"x\":1,\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":true,\"ts\":0,\"type\":\"add\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1.0,\"ts\":0,\"type\":\"add\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":\"1\",\"ts\":0,\"type\":\"add\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":true,\"type\":\"add\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":\"0\",\"type\":\"add\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":null,\"type\":\"add\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":5,\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":null,\"seq\":1,\"ts\":0,\"type\":\"undo\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":null,\"seq\":2,\"ts\":0,\"type\":\"redo\",\"v\":1}\n"
+    },
+    {
+      "error": true,
+      "input": "[1]\n"
+    },
+    {
+      "error": true,
+      "input": "null\n"
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":1.5e+16,\"type\":\"add\",\"v\":1}\n",
+      "ok": {
+        "active": [
+          {
+            "payload": "a",
+            "seq": 1,
+            "ts": 1.5e+16,
+            "type": "add",
+            "v": 1
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": null,
+        "len": 1,
+        "state": [
+          [
+            "add",
+            "a"
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": "a",
+              "seq": 1,
+              "ts": 1.5e+16,
+              "type": "add",
+              "v": 1
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 2,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"a\",\"seq\":1,\"ts\":1.5e+16,\"type\":\"add\",\"v\":1}\n{\"payload\":{\"k\":[1,2]},\"seq\":2,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 2,
+          "seq": 2,
+          "state": [
+            [
+              "add",
+              "a"
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{ \"v\" : 1 , \"seq\" : 1 , \"type\" : \"add\" , \"payload\" : {\"b\":1,\"a\":2} , \"ts\" : 3 }\n",
+      "ok": {
+        "active": [
+          {
+            "payload": {
+              "a": 2,
+              "b": 1
+            },
+            "seq": 1,
+            "ts": 3,
+            "type": "add",
+            "v": 1
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": null,
+        "len": 1,
+        "state": [
+          [
+            "add",
+            {
+              "a": 2,
+              "b": 1
+            }
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": {
+                "a": 2,
+                "b": 1
+              },
+              "seq": 1,
+              "ts": 3,
+              "type": "add",
+              "v": 1
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 2,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{ \"v\" : 1 , \"seq\" : 1 , \"type\" : \"add\" , \"payload\" : {\"b\":1,\"a\":2} , \"ts\" : 3 }\n{\"payload\":{\"k\":[1,2]},\"seq\":2,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 2,
+          "seq": 2,
+          "state": [
+            [
+              "add",
+              {
+                "a": 2,
+                "b": 1
+              }
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{\"payload\":\"caf\\u00e9 \\ud83d\\ude00\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n",
+      "ok": {
+        "active": [
+          {
+            "payload": "caf\u00e9 \ud83d\ude00",
+            "seq": 1,
+            "ts": 0,
+            "type": "add",
+            "v": 1
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": null,
+        "len": 1,
+        "state": [
+          [
+            "add",
+            "caf\u00e9 \ud83d\ude00"
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": "caf\u00e9 \ud83d\ude00",
+              "seq": 1,
+              "ts": 0,
+              "type": "add",
+              "v": 1
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 2,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"caf\\u00e9 \\ud83d\\ude00\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\n{\"payload\":{\"k\":[1,2]},\"seq\":2,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 2,
+          "seq": 2,
+          "state": [
+            [
+              "add",
+              "caf\u00e9 \ud83d\ude00"
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "input": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\r\n",
+      "ok": {
+        "active": [
+          {
+            "payload": "a",
+            "seq": 1,
+            "ts": 0,
+            "type": "add",
+            "v": 1
+          }
+        ],
+        "can_redo": false,
+        "can_undo": true,
+        "ignored_tail": null,
+        "len": 1,
+        "state": [
+          [
+            "add",
+            "a"
+          ]
+        ],
+        "then": {
+          "active": [
+            {
+              "payload": "a",
+              "seq": 1,
+              "ts": 0,
+              "type": "add",
+              "v": 1
+            },
+            {
+              "payload": {
+                "k": [
+                  1,
+                  2
+                ]
+              },
+              "seq": 2,
+              "ts": 99,
+              "type": "next",
+              "v": 1
+            }
+          ],
+          "can_redo": false,
+          "can_undo": true,
+          "file": "{\"payload\":\"a\",\"seq\":1,\"ts\":0,\"type\":\"add\",\"v\":1}\r\n{\"payload\":{\"k\":[1,2]},\"seq\":2,\"ts\":99,\"type\":\"next\",\"v\":1}\n",
+          "len": 2,
+          "seq": 2,
+          "state": [
+            [
+              "add",
+              "a"
+            ],
+            [
+              "next",
+              {
+                "k": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    }
+  ],
+  "ops": [
+    {
+      "active": [],
+      "can_redo": false,
+      "can_undo": false,
+      "file": "",
+      "len": 0,
+      "ops": [],
+      "results": [],
+      "state": []
+    },
+    {
+      "active": [],
+      "can_redo": true,
+      "can_undo": false,
+      "file": "{\"payload\":{\"a\":[2],\"b\":1},\"seq\":1,\"ts\":10,\"type\":\"add\",\"v\":1}\n{\"payload\":null,\"seq\":2,\"ts\":11,\"type\":\"undo\",\"v\":1}\n",
+      "len": 2,
+      "ops": [
+        [
+          "append",
+          "add",
+          {
+            "a": [
+              2
+            ],
+            "b": 1
+          },
+          10
+        ],
+        [
+          "undo",
+          11
+        ]
+      ],
+      "results": [
+        1,
+        2
+      ],
+      "state": []
+    },
+    {
+      "active": [],
+      "can_redo": true,
+      "can_undo": false,
+      "file": "{\"payload\":1,\"seq\":1,\"ts\":1,\"type\":\"a\",\"v\":1}\n{\"payload\":2,\"seq\":2,\"ts\":2,\"type\":\"b\",\"v\":1}\n{\"payload\":null,\"seq\":3,\"ts\":3,\"type\":\"undo\",\"v\":1}\n{\"payload\":null,\"seq\":4,\"ts\":4,\"type\":\"undo\",\"v\":1}\n{\"payload\":null,\"seq\":5,\"ts\":5,\"type\":\"redo\",\"v\":1}\n{\"payload\":3,\"seq\":6,\"ts\":6,\"type\":\"c\",\"v\":1}\n{\"payload\":null,\"seq\":7,\"ts\":8,\"type\":\"undo\",\"v\":1}\n{\"payload\":null,\"seq\":8,\"ts\":9,\"type\":\"undo\",\"v\":1}\n",
+      "len": 8,
+      "ops": [
+        [
+          "append",
+          "a",
+          1,
+          1
+        ],
+        [
+          "append",
+          "b",
+          2,
+          2
+        ],
+        [
+          "undo",
+          3
+        ],
+        [
+          "undo",
+          4
+        ],
+        [
+          "redo",
+          5
+        ],
+        [
+          "append",
+          "c",
+          3,
+          6
+        ],
+        [
+          "redo",
+          7
+        ],
+        [
+          "undo",
+          8
+        ],
+        [
+          "undo",
+          9
+        ],
+        [
+          "undo",
+          10
+        ]
+      ],
+      "results": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        null,
+        7,
+        8,
+        null
+      ],
+      "state": []
+    },
+    {
+      "active": [],
+      "can_redo": false,
+      "can_undo": false,
+      "file": "",
+      "len": 0,
+      "ops": [
+        [
+          "undo",
+          1
+        ]
+      ],
+      "results": [
+        null
+      ],
+      "state": []
+    },
+    {
+      "active": [],
+      "can_redo": false,
+      "can_undo": false,
+      "file": "",
+      "len": 0,
+      "ops": [
+        [
+          "redo",
+          1
+        ]
+      ],
+      "results": [
+        null
+      ],
+      "state": []
+    },
+    {
+      "active": [
+        {
+          "payload": null,
+          "seq": 1,
+          "ts": 1,
+          "type": "a",
+          "v": 1
+        }
+      ],
+      "can_redo": false,
+      "can_undo": true,
+      "file": "{\"payload\":null,\"seq\":1,\"ts\":1,\"type\":\"a\",\"v\":1}\n{\"payload\":null,\"seq\":2,\"ts\":2,\"type\":\"undo\",\"v\":1}\n{\"payload\":null,\"seq\":3,\"ts\":3,\"type\":\"redo\",\"v\":1}\n",
+      "len": 3,
+      "ops": [
+        [
+          "append",
+          "a",
+          null,
+          1
+        ],
+        [
+          "undo",
+          2
+        ],
+        [
+          "redo",
+          3
+        ],
+        [
+          "redo",
+          4
+        ]
+      ],
+      "results": [
+        1,
+        2,
+        3,
+        null
+      ],
+      "state": [
+        [
+          "a",
+          null
+        ]
+      ]
+    },
+    {
+      "active": [],
+      "can_redo": false,
+      "can_undo": false,
+      "file": "",
+      "len": 0,
+      "ops": [
+        [
+          "append",
+          "undo",
+          null,
+          1
+        ]
+      ],
+      "results": [
+        null
+      ],
+      "state": []
+    },
+    {
+      "active": [],
+      "can_redo": false,
+      "can_undo": false,
+      "file": "",
+      "len": 0,
+      "ops": [
+        [
+          "append",
+          "redo",
+          null,
+          1
+        ]
+      ],
+      "results": [
+        null
+      ],
+      "state": []
+    },
+    {
+      "active": [],
+      "can_redo": false,
+      "can_undo": false,
+      "file": "",
+      "len": 0,
+      "ops": [
+        [
+          "append",
+          "",
+          null,
+          1
+        ]
+      ],
+      "results": [
+        null
+      ],
+      "state": []
+    },
+    {
+      "active": [
+        {
+          "payload": 2,
+          "seq": 1,
+          "ts": 1,
+          "type": "a",
+          "v": 1
+        }
+      ],
+      "can_redo": false,
+      "can_undo": true,
+      "file": "{\"payload\":2,\"seq\":1,\"ts\":1,\"type\":\"a\",\"v\":1}\n",
+      "len": 1,
+      "ops": [
+        [
+          "append",
+          "a",
+          1,
+          "nan"
+        ],
+        [
+          "append",
+          "a",
+          2,
+          1
+        ]
+      ],
+      "results": [
+        null,
+        1
+      ],
+      "state": [
+        [
+          "a",
+          2
+        ]
+      ]
+    },
+    {
+      "active": [],
+      "can_redo": false,
+      "can_undo": false,
+      "file": "",
+      "len": 0,
+      "ops": [
+        [
+          "append",
+          "a",
+          1,
+          true
+        ]
+      ],
+      "results": [
+        null
+      ],
+      "state": []
+    },
+    {
+      "active": [],
+      "can_redo": false,
+      "can_undo": false,
+      "file": "",
+      "len": 0,
+      "ops": [
+        [
+          "append",
+          "a",
+          1,
+          "5"
+        ]
+      ],
+      "results": [
+        null
+      ],
+      "state": []
+    },
+    {
+      "active": [],
+      "can_redo": false,
+      "can_undo": false,
+      "file": "",
+      "len": 0,
+      "ops": [
+        [
+          "append",
+          "a",
+          1,
+          null
+        ]
+      ],
+      "results": [
+        null
+      ],
+      "state": []
+    },
+    {
+      "active": [
+        {
+          "payload": 1,
+          "seq": 1,
+          "ts": 0,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1.0,
+          "seq": 2,
+          "ts": 1.0,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 3,
+          "ts": -0.0,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 4,
+          "ts": 1e+16,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 5,
+          "ts": 1000000000000000.0,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 6,
+          "ts": 1e-05,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 7,
+          "ts": 0.0001,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 8,
+          "ts": 123456789.125,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 9,
+          "ts": 1.5e+300,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 10,
+          "ts": 5e-324,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 11,
+          "ts": 0.1,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 12,
+          "ts": -2.5e-07,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 13,
+          "ts": 1e+22,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 14,
+          "ts": 1.2345678901234568e+16,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 15,
+          "ts": 9007199254740993,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 16,
+          "ts": 9223372036854775808,
+          "type": "a",
+          "v": 1
+        },
+        {
+          "payload": 1,
+          "seq": 17,
+          "ts": -9223372036854775808,
+          "type": "a",
+          "v": 1
+        }
+      ],
+      "can_redo": false,
+      "can_undo": true,
+      "file": "{\"payload\":1,\"seq\":1,\"ts\":0,\"type\":\"a\",\"v\":1}\n{\"payload\":1.0,\"seq\":2,\"ts\":1.0,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":3,\"ts\":-0.0,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":4,\"ts\":1e+16,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":5,\"ts\":1000000000000000.0,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":6,\"ts\":1e-05,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":7,\"ts\":0.0001,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":8,\"ts\":123456789.125,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":9,\"ts\":1.5e+300,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":10,\"ts\":5e-324,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":11,\"ts\":0.1,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":12,\"ts\":-2.5e-07,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":13,\"ts\":1e+22,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":14,\"ts\":1.2345678901234568e+16,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":15,\"ts\":9007199254740993,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":16,\"ts\":9223372036854775808,\"type\":\"a\",\"v\":1}\n{\"payload\":1,\"seq\":17,\"ts\":-9223372036854775808,\"type\":\"a\",\"v\":1}\n",
+      "len": 17,
+      "ops": [
+        [
+          "append",
+          "a",
+          1,
+          0
+        ],
+        [
+          "append",
+          "a",
+          1.0,
+          1.0
+        ],
+        [
+          "append",
+          "a",
+          1,
+          -0.0
+        ],
+        [
+          "append",
+          "a",
+          1,
+          1e+16
+        ],
+        [
+          "append",
+          "a",
+          1,
+          1000000000000000.0
+        ],
+        [
+          "append",
+          "a",
+          1,
+          1e-05
+        ],
+        [
+          "append",
+          "a",
+          1,
+          0.0001
+        ],
+        [
+          "append",
+          "a",
+          1,
+          123456789.125
+        ],
+        [
+          "append",
+          "a",
+          1,
+          1.5e+300
+        ],
+        [
+          "append",
+          "a",
+          1,
+          5e-324
+        ],
+        [
+          "append",
+          "a",
+          1,
+          0.1
+        ],
+        [
+          "append",
+          "a",
+          1,
+          -2.5e-07
+        ],
+        [
+          "append",
+          "a",
+          1,
+          1e+22
+        ],
+        [
+          "append",
+          "a",
+          1,
+          1.2345678901234568e+16
+        ],
+        [
+          "append",
+          "a",
+          1,
+          9007199254740993
+        ],
+        [
+          "append",
+          "a",
+          1,
+          9223372036854775808
+        ],
+        [
+          "append",
+          "a",
+          1,
+          -9223372036854775808
+        ]
+      ],
+      "results": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17
+      ],
+      "state": [
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1.0
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ]
+      ]
+    },
+    {
+      "active": [
+        {
+          "payload": {
+            "e": 1e+16,
+            "f": 1.0,
+            "i": 9223372036854775807,
+            "n": -9223372036854775808,
+            "s": 1e-07,
+            "u": 18446744073709551615,
+            "x": 0.30000000000000004,
+            "z": -0.0
+          },
+          "seq": 1,
+          "ts": 1,
+          "type": "t",
+          "v": 1
+        }
+      ],
+      "can_redo": false,
+      "can_undo": true,
+      "file": "{\"payload\":{\"e\":1e+16,\"f\":1.0,\"i\":9223372036854775807,\"n\":-9223372036854775808,\"s\":1e-07,\"u\":18446744073709551615,\"x\":0.30000000000000004,\"z\":-0.0},\"seq\":1,\"ts\":1,\"type\":\"t\",\"v\":1}\n",
+      "len": 1,
+      "ops": [
+        [
+          "append",
+          "t",
+          {
+            "e": 1e+16,
+            "f": 1.0,
+            "i": 9223372036854775807,
+            "n": -9223372036854775808,
+            "s": 1e-07,
+            "u": 18446744073709551615,
+            "x": 0.30000000000000004,
+            "z": -0.0
+          },
+          1
+        ]
+      ],
+      "results": [
+        1
+      ],
+      "state": [
+        [
+          "t",
+          {
+            "e": 1e+16,
+            "f": 1.0,
+            "i": 9223372036854775807,
+            "n": -9223372036854775808,
+            "s": 1e-07,
+            "u": 18446744073709551615,
+            "x": 0.30000000000000004,
+            "z": -0.0
+          }
+        ]
+      ]
+    },
+    {
+      "active": [
+        {
+          "payload": {
+            "a": {
+              "b": {},
+              "y": []
+            },
+            "m": [
+              [],
+              [
+                []
+              ],
+              {}
+            ],
+            "z": 1
+          },
+          "seq": 1,
+          "ts": 1,
+          "type": "t",
+          "v": 1
+        }
+      ],
+      "can_redo": false,
+      "can_undo": true,
+      "file": "{\"payload\":{\"a\":{\"b\":{},\"y\":[]},\"m\":[[],[[]],{}],\"z\":1},\"seq\":1,\"ts\":1,\"type\":\"t\",\"v\":1}\n",
+      "len": 1,
+      "ops": [
+        [
+          "append",
+          "t",
+          {
+            "a": {
+              "b": {},
+              "y": []
+            },
+            "m": [
+              [],
+              [
+                []
+              ],
+              {}
+            ],
+            "z": 1
+          },
+          1
+        ]
+      ],
+      "results": [
+        1
+      ],
+      "state": [
+        [
+          "t",
+          {
+            "a": {
+              "b": {},
+              "y": []
+            },
+            "m": [
+              [],
+              [
+                []
+              ],
+              {}
+            ],
+            "z": 1
+          }
+        ]
+      ]
+    },
+    {
+      "active": [
+        {
+          "payload": "caf\u00e9 \ud83d\ude00 \u0001\u007f\"\\\n\t\u2028",
+          "seq": 1,
+          "ts": 1,
+          "type": "u\u00e9\ud83d\ude00",
+          "v": 1
+        },
+        {
+          "payload": {
+            "z": 3,
+            "\u00e9": 1,
+            "\ud7ff": 6,
+            "\uffff": 4,
+            "\ud800\udc00": 5,
+            "\ud83d\ude00": 2
+          },
+          "seq": 2,
+          "ts": 2,
+          "type": "k",
+          "v": 1
+        }
+      ],
+      "can_redo": false,
+      "can_undo": true,
+      "file": "{\"payload\":\"caf\\u00e9 \\ud83d\\ude00 \\u0001\\u007f\\\"\\\\\\n\\t\\u2028\",\"seq\":1,\"ts\":1,\"type\":\"u\\u00e9\\ud83d\\ude00\",\"v\":1}\n{\"payload\":{\"z\":3,\"\\u00e9\":1,\"\\ud7ff\":6,\"\\uffff\":4,\"\\ud800\\udc00\":5,\"\\ud83d\\ude00\":2},\"seq\":2,\"ts\":2,\"type\":\"k\",\"v\":1}\n",
+      "len": 2,
+      "ops": [
+        [
+          "append",
+          "u\u00e9\ud83d\ude00",
+          "caf\u00e9 \ud83d\ude00 \u0001\u007f\"\\\n\t\u2028",
+          1
+        ],
+        [
+          "append",
+          "k",
+          {
+            "z": 3,
+            "\u00e9": 1,
+            "\ud7ff": 6,
+            "\uffff": 4,
+            "\ud800\udc00": 5,
+            "\ud83d\ude00": 2
+          },
+          2
+        ]
+      ],
+      "results": [
+        1,
+        2
+      ],
+      "state": [
+        [
+          "u\u00e9\ud83d\ude00",
+          "caf\u00e9 \ud83d\ude00 \u0001\u007f\"\\\n\t\u2028"
+        ],
+        [
+          "k",
+          {
+            "z": 3,
+            "\u00e9": 1,
+            "\ud7ff": 6,
+            "\uffff": 4,
+            "\ud800\udc00": 5,
+            "\ud83d\ude00": 2
+          }
+        ]
+      ]
+    },
+    {
+      "active": [
+        {
+          "payload": [
+            true,
+            false,
+            null,
+            "x",
+            1,
+            2.5
+          ],
+          "seq": 1,
+          "ts": 1,
+          "type": "a",
+          "v": 1
+        }
+      ],
+      "can_redo": false,
+      "can_undo": true,
+      "file": "{\"payload\":[true,false,null,\"x\",1,2.5],\"seq\":1,\"ts\":1,\"type\":\"a\",\"v\":1}\n",
+      "len": 1,
+      "ops": [
+        [
+          "append",
+          "a",
+          [
+            true,
+            false,
+            null,
+            "x",
+            1,
+            2.5
+          ],
+          1
+        ]
+      ],
+      "results": [
+        1
+      ],
+      "state": [
+        [
+          "a",
+          [
+            true,
+            false,
+            null,
+            "x",
+            1,
+            2.5
+          ]
+        ]
+      ]
+    },
+    {
+      "active": [
+        {
+          "payload": 1,
+          "seq": 1,
+          "ts": 1,
+          "type": "a",
+          "v": 1
+        }
+      ],
+      "can_redo": true,
+      "can_undo": true,
+      "file": "{\"payload\":1,\"seq\":1,\"ts\":1,\"type\":\"a\",\"v\":1}\n{\"payload\":2,\"seq\":2,\"ts\":2,\"type\":\"b\",\"v\":1}\n{\"payload\":null,\"seq\":3,\"ts\":3,\"type\":\"undo\",\"v\":1}\n{\"payload\":3,\"seq\":4,\"ts\":4,\"type\":\"c\",\"v\":1}\n{\"payload\":null,\"seq\":5,\"ts\":6,\"type\":\"undo\",\"v\":1}\n{\"payload\":null,\"seq\":6,\"ts\":7,\"type\":\"undo\",\"v\":1}\n{\"payload\":null,\"seq\":7,\"ts\":9,\"type\":\"redo\",\"v\":1}\n",
+      "len": 7,
+      "ops": [
+        [
+          "append",
+          "a",
+          1,
+          1
+        ],
+        [
+          "append",
+          "b",
+          2,
+          2
+        ],
+        [
+          "undo",
+          3
+        ],
+        [
+          "append",
+          "c",
+          3,
+          4
+        ],
+        [
+          "redo",
+          5
+        ],
+        [
+          "undo",
+          6
+        ],
+        [
+          "undo",
+          7
+        ],
+        [
+          "undo",
+          8
+        ],
+        [
+          "redo",
+          9
+        ]
+      ],
+      "results": [
+        1,
+        2,
+        3,
+        4,
+        null,
+        5,
+        6,
+        null,
+        7
+      ],
+      "state": [
+        [
+          "a",
+          1
+        ]
+      ]
+    }
+  ],
+  "then": [
+    "append",
+    "next",
+    {
+      "k": [
+        1,
+        2
+      ]
+    },
+    99
+  ]
+}
