@@ -4,7 +4,7 @@
 //! Values track forward until changed or released. A block cue stores the
 //! full tracked state and stops earlier edits passing through.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde_json::Value;
@@ -36,6 +36,8 @@ pub enum Error {
     DuplicateChange,
     /// A time outside 0..=[`MAX_TIME_US`].
     InvalidTime,
+    /// The cue has no value that could be linked to a preset.
+    NothingToLink,
     UnknownCue,
     Parse(String),
 }
@@ -52,6 +54,7 @@ impl fmt::Display for Error {
             Error::DuplicateNumber => write!(f, "duplicate cue number"),
             Error::DuplicateChange => write!(f, "duplicate change in cue"),
             Error::InvalidTime => write!(f, "time must be an integer from 0 to one day"),
+            Error::NothingToLink => write!(f, "no value to link"),
             Error::UnknownCue => write!(f, "unknown cue id"),
             Error::Parse(m) => write!(f, "invalid cue list text: {m}"),
         }
@@ -117,6 +120,9 @@ struct Cue {
     changes: Changes,
     timing: Option<FadeSettings>,
     follow_us: Option<i64>,
+    /// Preset names for values that come from a preset. Only for keys that
+    /// have a value in `changes`.
+    links: BTreeMap<Key, String>,
 }
 
 fn time(us: i64) -> Result<i64, Error> {
@@ -253,6 +259,7 @@ impl CueList {
                 changes: clean,
                 timing: None,
                 follow_us: None,
+                links: BTreeMap::new(),
             },
         );
         Ok(())
@@ -329,15 +336,99 @@ impl CueList {
             if let Some(next) = next {
                 let n = &self.cues[next];
                 if !n.changes.contains_key(&key) && !n.block {
-                    let prev = self.state_at(cue_id)?.get(&key).map(|(p, _)| *p);
+                    let state = self.state_at(cue_id)?;
+                    let prev = state.get(&key);
+                    let link = prev.and_then(|(_, src)| self.link_in(src, &key));
                     if let Some(n) = self.cues.get_mut(next) {
-                        n.changes.insert(key.clone(), prev);
+                        n.changes.insert(key.clone(), prev.map(|(p, _)| *p));
+                        if let Some(link) = link {
+                            n.links.insert(key.clone(), link);
+                        }
                     }
                 }
             }
         }
         if let Some(cue) = self.cues.get_mut(cue_id) {
+            cue.links.remove(&key);
             cue.changes.insert(key, Some(v));
+        }
+        Ok(())
+    }
+
+    fn link_in(&self, cue_id: &str, key: &Key) -> Option<String> {
+        self.cues.get(cue_id)?.links.get(key).cloned()
+    }
+
+    /// Say that a value recorded in this cue comes from a preset. Recording
+    /// another value or a release removes the link.
+    pub fn link(
+        &mut self,
+        cue_id: &str,
+        fixture: &str,
+        attribute: &str,
+        preset: &str,
+    ) -> Result<(), Error> {
+        let key = key(fixture, attribute)?;
+        let preset = text(preset, "preset")?.to_string();
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        if !matches!(cue.changes.get(&key), Some(Some(_))) {
+            return Err(Error::NothingToLink);
+        }
+        cue.links.insert(key, preset);
+        Ok(())
+    }
+
+    /// Write new preset values to every cue linked to it. A key without a new
+    /// value keeps its old one and loses the link. Returns the number of
+    /// values changed.
+    pub fn update_links(&mut self, preset: &str, value: impl Fn(&Key) -> Option<u16>) -> usize {
+        let mut changed = 0;
+        for cue in self.cues.values_mut() {
+            let changes = &mut cue.changes;
+            cue.links.retain(|key, name| {
+                if name != preset {
+                    return true;
+                }
+                let new = value(key);
+                if new.is_some() && changes.get(key) != Some(&new) {
+                    changes.insert(key.clone(), new);
+                    changed += 1;
+                }
+                new.is_some()
+            });
+        }
+        changed
+    }
+
+    /// Names of all presets that cues are linked to.
+    pub fn linked_presets(&self) -> BTreeSet<String> {
+        let links = self.cues.values().flat_map(|c| c.links.values());
+        links.cloned().collect()
+    }
+
+    /// Remove a cue. The next cue takes over what it set, so the state of
+    /// every other cue stays the same.
+    pub fn delete_cue(&mut self, cue_id: &str) -> Result<(), Error> {
+        let order = self.order();
+        let cue = self.cues.remove(cue_id).ok_or(Error::UnknownCue)?;
+        let next = order
+            .iter()
+            .position(|c| c == cue_id)
+            .and_then(|i| order.get(i + 1))
+            .and_then(|id| self.cues.get_mut(id));
+        if let Some(next) = next.filter(|n| !n.block) {
+            for (key, v) in cue.changes {
+                if !next.changes.contains_key(&key) {
+                    if let Some(link) = cue.links.get(&key) {
+                        next.links.insert(key.clone(), link.clone());
+                    }
+                    next.changes.insert(key, v);
+                }
+            }
+            if cue.block {
+                next.block = true;
+                next.changes.retain(|_, v| v.is_some());
+            }
         }
         Ok(())
     }
@@ -345,6 +436,7 @@ impl CueList {
     pub fn release(&mut self, cue_id: &str, fixture: &str, attribute: &str) -> Result<(), Error> {
         let key = key(fixture, attribute)?;
         let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        cue.links.remove(&key);
         if cue.block {
             cue.changes.remove(&key); // absent from a block means released
         } else {
@@ -356,7 +448,12 @@ impl CueList {
     /// Record the full tracked state in the cue and mark it as a block.
     pub fn make_block(&mut self, cue_id: &str) -> Result<(), Error> {
         let state = self.state_at(cue_id)?;
+        let links = state
+            .iter()
+            .filter_map(|(k, (_, src))| Some((k.clone(), self.link_in(src, k)?)))
+            .collect();
         if let Some(cue) = self.cues.get_mut(cue_id) {
+            cue.links = links;
             cue.changes = state.into_iter().map(|(k, (v, _))| (k, Some(v))).collect();
             cue.block = true;
         }
@@ -405,6 +502,10 @@ impl CueList {
                 write_json_string(&mut out, a);
                 out.push_str(",\"fixture\":");
                 write_json_string(&mut out, f);
+                if let Some(preset) = cue.links.get(&(f.clone(), a.clone())) {
+                    out.push_str(",\"preset\":");
+                    write_json_string(&mut out, preset);
+                }
                 out.push_str(",\"value\":");
                 match v {
                     Some(v) => out.push_str(&v.to_string()),
@@ -465,6 +566,7 @@ impl CueList {
                 _ => return Err(parse("changes must be an array")),
             };
             let mut changes = Vec::with_capacity(rows.len());
+            let mut links = Vec::new();
             for c in rows {
                 let c = c
                     .as_object()
@@ -481,12 +583,22 @@ impl CueList {
                     other => Some(other.as_i64().ok_or(Error::InvalidValue)?),
                 };
                 changes.push((fixture, attribute, v));
+                match c.get("preset") {
+                    None | Some(Value::Null) => {}
+                    Some(p) => {
+                        let preset = p.as_str().ok_or(Error::EmptyText("preset"))?;
+                        links.push((fixture, attribute, preset));
+                    }
+                }
             }
             let id = field("id")?.as_str().ok_or(Error::EmptyText("cue id"))?;
             let number = field("number")?.as_str().ok_or(Error::InvalidNumber)?;
             list.add_cue(id, number, &changes)?;
             if let Some(cue) = list.cues.get_mut(id) {
                 cue.block = block;
+            }
+            for (fixture, attribute, preset) in links {
+                list.link(id, fixture, attribute, preset)?;
             }
             list.set_timing(id, load_timing(obj.get("timing"))?)?;
             let follow = match obj.get("follow_us") {

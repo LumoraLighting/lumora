@@ -24,6 +24,7 @@ use crate::output::{self, Output};
 use crate::patch::Patch;
 use crate::playback::{self, FadeSettings, Playback};
 use crate::profile::{Frame, Profile, Renderer, Transition, FRAME_SIZE};
+use crate::show::Show;
 
 pub const HELP: &str =
     "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release | s: status | save [FILE] | q: quit | help: editing commands";
@@ -40,8 +41,8 @@ pub enum Reply {
 pub struct Runner {
     playback: Playback,
     editor: Editor,
-    /// The cue list as last loaded or saved.
-    saved: CueList,
+    /// The show as last loaded or saved.
+    saved: Show,
     frames: Vec<Frame>,
     output: Option<Output>,
     /// For release, and for cues without their own timing.
@@ -62,26 +63,32 @@ impl Runner {
         patch: &str,
         fixtures: &str,
         profile: &str,
-        cues: &str,
+        show: &str,
         fade_us: i64,
     ) -> Result<Runner, String> {
         let patch = Patch::loads(patch).map_err(|e| format!("patch: {e}"))?;
         let profile = Profile::loads(profile).map_err(|e| format!("profile: {e}"))?;
-        let cues = CueList::loads(cues).map_err(|e| format!("cues: {e}"))?;
+        let show = Show::loads(show)?;
+        let cues = &show.cues;
         let registry = FixtureRegistry::loads(fixtures).map_err(|e| format!("fixtures: {e}"))?;
         if let Some(id) = unregistered_fixtures(&patch, &registry).first() {
             return Err(format!("fixtures: {id} has no number"));
+        }
+        let settable: Vec<String> = profile
+            .attributes()
+            .into_iter()
+            .filter(|a| a.transition != Transition::Locked)
+            .map(|a| a.name)
+            .collect();
+        for (name, preset) in &show.presets {
+            if let Some(a) = preset.keys().find(|a| !settable.contains(a)) {
+                return Err(format!("preset {name}: {a} cannot be set"));
+            }
         }
         let entries = patch.entries();
         let units = entries
             .iter()
             .filter_map(|e| Some((registry.number(&e.fixture)?, e.fixture.clone())))
-            .collect();
-        let settable = profile
-            .attributes()
-            .into_iter()
-            .filter(|a| a.transition != Transition::Locked)
-            .map(|a| a.name)
             .collect();
         let first_fixture = entries.first().ok_or("patch: no fixtures")?.fixture.clone();
         let profiles: BTreeMap<String, Profile> = entries
@@ -105,15 +112,15 @@ impl Runner {
         let mut trial = playback()?;
         for id in &cues.order() {
             trial
-                .goto(&cues, id, 0, fade)
+                .goto(cues, id, 0, fade)
                 .map_err(|e| format!("cue {}: {e}", cues.number(id).unwrap_or(id)))?;
         }
         let playback = playback()?;
         let frames = vec![[0; FRAME_SIZE]; playback.renderer().universes().len()];
         Ok(Runner {
             playback,
-            saved: cues.clone(),
-            editor: Editor::new(units, settable, cues),
+            saved: show.clone(),
+            editor: Editor::new(units, settable, show),
             frames,
             output: None,
             fade,
@@ -141,17 +148,17 @@ impl Runner {
         self.editor.cues()
     }
 
-    /// The cue list as text, for saving.
+    /// The show as text, for saving.
     pub fn show(&self) -> String {
-        self.cues().dumps()
+        self.editor.show().dumps()
     }
 
     pub fn saved(&mut self) {
-        self.saved = self.cues().clone();
+        self.saved = self.editor.show().clone();
     }
 
     pub fn is_saved(&self) -> bool {
-        self.saved == *self.cues()
+        self.saved == *self.editor.show()
     }
 
     /// Run one command line. A failed command changes nothing.
@@ -181,7 +188,7 @@ impl Runner {
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
             ("help", "") => return Ok(Reply::Text(format!("{HELP}\n{}", editor::HELP))),
             ("q", "") if !self.is_saved() => {
-                return Err("the cues are not saved. Use save, or q! to quit without saving".into())
+                return Err("the show is not saved. Use save, or q! to quit without saving".into())
             }
             ("q" | "q!", "") => return Ok(Reply::Quit),
             (_, rest) => {
@@ -201,7 +208,7 @@ impl Runner {
     /// Bring playback up to date with the editor.
     fn show_edits(&mut self, now_us: i64) -> Result<(), String> {
         self.playback.clear_programmer(None, None);
-        for ((unit, attribute), &v) in self.editor.programmer() {
+        for ((unit, attribute), v) in self.editor.programmer() {
             self.playback
                 .set_programmer(unit, attribute, i64::from(v))
                 .map_err(text)?;

@@ -51,6 +51,12 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `store 1` | Save the programmer in cue 1, new or existing |
 | `time 1 3`, `time 1 3 5 1` | Fade up, and optionally down and delay, in seconds |
 | `follow 1 10`, `follow 1 off` | Start the next cue by itself 10 seconds after cue 1 |
+| `group left` | Name the selected units. `f left` selects them again |
+| `preset blue` | Name the new values in the programmer |
+| `use blue` | Put the preset on the selected units |
+| `groups`, `presets` | List them |
+| `delete cue 2`, `delete group left`, `delete preset blue` | Delete. The other cues keep their look |
+| `renumber 2 5` | Give a cue another number |
 | `list`, `undo`, `redo` | Show the cues, take back a change, do it again |
 | `save`, `save shows/other.json` | Save the show |
 
@@ -71,3 +77,18 @@ time 2 4
 save
 c 1
 ```
+
+### Presets
+A cue stored with `use blue` follows the preset. To change it everywhere, set a new value and save the preset again:
+
+```text
+f 1
+cyan 60
+preset blue
+clear
+```
+
+- Colours and other attributes with one common value work on every unit, also those the preset was not made with.
+- Pan and tilt are kept per unit, so changing one unit moves only that one.
+- `preset` takes only values you have set yourself, not those that came from another preset.
+- Shows saved with groups and presets cannot be opened by older versions. Old shows still open.

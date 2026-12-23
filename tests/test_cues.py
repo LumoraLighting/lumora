@@ -146,6 +146,33 @@ class Cues(unittest.TestCase):
         c.set_follow("a", None)
         self.assertEqual(c.dumps(), basic().dumps())
 
+    def test_links_follow_a_preset(self):
+        c = basic()
+        c.link("a", *A, "p")
+        c.link("b", *A, "p")
+        c.set_value("b", *A, 5)  # a recorded value is no longer linked
+        self.assertEqual(c.update_links("p", {A: 7}), 1)
+        self.assertEqual(c.state_at("a")[A], (7, "a"))
+        self.assertEqual(c.state_at("b")[A], (5, "b"))
+        self.assertEqual(CueList.loads(c.dumps()).links("a"), {A: "p"})
+        c.update_links("p", {})
+        self.assertEqual((c.links("a"), c.state_at("a")[A][0]), ({}, 7))
+        with self.assertRaises(ValueError):
+            c.link("c", *B, "p")  # a release
+
+    def test_delete_keeps_every_other_state(self):
+        def looks(c, ids):
+            return {i: {k: v for k, (v, _s) in c.state_at(i).items()} for i in ids}
+        for block in (None, "a", "b", "c"):
+            for gone in "abc":
+                c = basic()
+                if block:
+                    c.make_block(block)
+                rest = [i for i in "abc" if i != gone]
+                before = looks(c, rest)
+                c.delete_cue(gone)
+                self.assertEqual(looks(c, rest), before, (block, gone))
+
 
 if __name__ == "__main__":
     unittest.main()

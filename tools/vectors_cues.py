@@ -25,6 +25,12 @@ def run_op(cl, op):
         cl.make_block(op[1])
     elif name == "renumber":
         cl.renumber(op[1], op[2])
+    elif name == "link":
+        cl.link(op[1], op[2], op[3], op[4])
+    elif name == "update":
+        cl.update_links(op[1], {(f, a): v for f, a, v in op[2]})
+    elif name == "delete":
+        cl.delete_cue(op[1])
     else:
         raise AssertionError(name)
 
@@ -52,7 +58,37 @@ def vectors():
     base = [["add", "a", "1", [["f1", "dim", 100], ["f2", "dim", 200]]],
             ["add", "b", "2", [["f1", "dim", 300]]],
             ["add", "c", "3", [["f2", "dim", None]]]]
+    # f1 dim comes from preset p in cues a and b, f2 dim from q in cue a
+    linked = base + [["link", "a", "f1", "dim", "p"], ["link", "b", "f1", "dim", "p"],
+                     ["link", "a", "f2", "dim", "q"]]
     scenarios = [
+        linked,
+        # bad links change nothing
+        linked + [["link", "zz", "f1", "dim", "p"], ["link", "a", "f9", "dim", "p"],
+                  ["link", "c", "f2", "dim", "p"], ["link", "a", "f1", "dim", ""],
+                  ["link", "a", "f1", "dim", None], ["link", "a", "", "dim", "p"]],
+        # update rewrites linked values only; a missing key loses its link
+        linked + [["update", "p", [["f1", "dim", 7], ["f2", "dim", 8]]]],
+        linked + [["update", "p", []], ["update", "p", [["f1", "dim", 7]]]],
+        linked + [["update", "zz", [["f1", "dim", 7]]]],
+        linked + [["update", "p", [["f1", "dim", 65536]]]],
+        # a new value or a release removes the link, a relink replaces it
+        linked + [["set", "a", "f1", "dim", 5, False], ["release", "b", "f1", "dim"],
+                  ["link", "a", "f2", "dim", "r"], ["update", "q", [["f2", "dim", 9]]]],
+        # cue-only and block copies keep the link
+        linked + [["set", "b", "f2", "dim", 5, True], ["set", "b", "f1", "dim", 6, True],
+                  ["update", "p", [["f1", "dim", 7]]]],
+        linked + [["set", "a", "f2", "dim", 5, True], ["update", "q", [["f2", "dim", 9]]]],
+        linked + [["block", "b"], ["update", "q", [["f2", "dim", 9]]],
+                  ["release", "b", "f2", "dim"]],
+        # delete: the next cue takes over what it lacks
+        linked + [["delete", "a"], ["update", "q", [["f2", "dim", 9]]]],
+        linked + [["delete", "b"], ["update", "p", [["f1", "dim", 7]]]],
+        linked + [["delete", "c"], ["delete", "zz"], ["delete", "c"]],
+        linked + [["block", "b"], ["delete", "a"]],
+        linked + [["block", "b"], ["delete", "b"]],
+        linked + [["block", "b"], ["block", "c"], ["delete", "b"]],
+        linked + [["delete", "a"], ["delete", "b"], ["delete", "c"], ["add", "a", "1", []]],
         [],
         base,
         # numeric ordering, not text ordering
@@ -204,6 +240,15 @@ def vectors():
         '[{"id":"a","number":"1","block":false,"changes":[{"fixture":"f","attribute":"d",'
         '"value":5}]},{"id":"b","number":"2","block":true,"changes":[{"fixture":"f",'
         '"attribute":"d","value":null},{"fixture":"g","attribute":"d","value":6}]}]',
+    ]
+    loads += [
+        '[{"id":"a","number":"1","block":false,"changes":[{"fixture":"f","attribute":"d","value":1,"preset":"p"}]}]',
+        '[{"id":"a","number":"1","block":false,"changes":[{"fixture":"f","attribute":"d","value":1,"preset":null}]}]',
+        '[{"id":"a","number":"1","block":false,"changes":[{"fixture":"f","attribute":"d","value":1,"preset":""}]}]',
+        '[{"id":"a","number":"1","block":false,"changes":[{"fixture":"f","attribute":"d","value":1,"preset":1}]}]',
+        '[{"id":"a","number":"1","block":false,"changes":[{"fixture":"f","attribute":"d","value":null,"preset":"p"}]}]',
+        '[{"id":"a","number":"1","block":false,"changes":[{"fixture":"f","attribute":"d","value":null,"preset":null}]}]',
+        '[{"id":"a","number":"1","block":false,"changes":[{"fixture":"f","attribute":"d","value":1,"preset":"é\\n"}]}]',
     ]
     timing = [
         '"timing":{"up_us":1,"down_us":2}',

@@ -61,6 +61,17 @@ fn run_op(cl: &mut CueList, op: &Value) -> Result<(), Error> {
         "release" => cl.release(s(&op[1])?, s(&op[2])?, s(&op[3])?),
         "block" => cl.make_block(s(&op[1])?),
         "renumber" => cl.renumber(s(&op[1])?, s(&op[2])?),
+        "link" => cl.link(s(&op[1])?, s(&op[2])?, s(&op[3])?, s(&op[4])?),
+        "update" => {
+            let mut values = std::collections::BTreeMap::new();
+            for c in op[2].as_array().unwrap() {
+                let v = u16::try_from(int(&c[2])?).map_err(|_| Error::InvalidValue)?;
+                values.insert((s(&c[0])?.to_string(), s(&c[1])?.to_string()), v);
+            }
+            cl.update_links(s(&op[1])?, |k| values.get(k).copied());
+            Ok(())
+        }
+        "delete" => cl.delete_cue(s(&op[1])?),
         other => panic!("unknown op {other}"),
     }
 }

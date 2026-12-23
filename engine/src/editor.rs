@@ -10,18 +10,28 @@ use std::fmt::Display;
 use crate::cues::CueList;
 use crate::fade::{Curve, FadeSettings};
 use crate::playback::Key;
+use crate::show::{self, preset_value, Show};
 
 pub const HELP: &str = "f 1 thru 12: select units (also f all, f 1 5 9) | dimmer 50: set percent | pan 40 thru 60: spread
 colour_wheel_1 dmx 43: set a DMX value | attributes: list names | clear: empty the programmer
 store NUMBER: save the programmer in a cue | time NUMBER UP [DOWN [DELAY]] | follow NUMBER SECONDS (or off)
-list: show the cues | undo | redo";
+group NAME: name the selected units, then f NAME | preset NAME: name the programmer values, then use NAME
+delete cue NUMBER (or group NAME, preset NAME) | renumber OLD NEW
+list: show the cues | groups | presets | undo | redo";
 
 const MAX_UNDO: usize = 200;
 
+/// A programmer value and the preset it came from.
+#[derive(Clone, PartialEq)]
+struct Entry {
+    value: u16,
+    preset: Option<String>,
+}
+
 #[derive(Clone, PartialEq)]
 struct State {
-    cues: CueList,
-    programmer: BTreeMap<Key, u16>,
+    show: Show,
+    programmer: BTreeMap<Key, Entry>,
 }
 
 pub struct Editor {
@@ -38,6 +48,20 @@ pub struct Editor {
 
 fn text(e: impl Display) -> String {
     e.to_string()
+}
+
+/// A name for a group or preset. It must not look like a unit number, and
+/// capital letters make no difference.
+fn name(word: &str) -> Result<String, String> {
+    let name = word.to_lowercase();
+    let letters = name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let starts = name.chars().next().is_some_and(char::is_alphabetic);
+    if !letters || !starts || name == "all" || name == "thru" {
+        return Err(format!(
+            "{word} cannot be a name. Use letters, digits and _, starting with a letter"
+        ));
+    }
+    Ok(name)
 }
 
 /// A decimal number from 0 to `max`; a comma works as a decimal point.
@@ -61,13 +85,13 @@ fn level(percent: f64) -> u16 {
 }
 
 impl Editor {
-    pub fn new(units: BTreeMap<u64, String>, attributes: Vec<String>, cues: CueList) -> Editor {
+    pub fn new(units: BTreeMap<u64, String>, attributes: Vec<String>, show: Show) -> Editor {
         Editor {
             units,
             attributes,
             selection: Vec::new(),
             state: State {
-                cues,
+                show,
                 programmer: BTreeMap::new(),
             },
             undo: Vec::new(),
@@ -75,13 +99,17 @@ impl Editor {
         }
     }
 
+    pub fn show(&self) -> &Show {
+        &self.state.show
+    }
+
     pub fn cues(&self) -> &CueList {
-        &self.state.cues
+        &self.state.show.cues
     }
 
     /// Values set but not cleared. They override the cues.
-    pub fn programmer(&self) -> &BTreeMap<Key, u16> {
-        &self.state.programmer
+    pub fn programmer(&self) -> impl ExactSizeIterator<Item = (&Key, u16)> {
+        self.state.programmer.iter().map(|(k, e)| (k, e.value))
     }
 
     /// Run a command, or return `None` if it is not an editing command. A
@@ -92,24 +120,34 @@ impl Editor {
             ("f", _) => self.select(rest),
             ("attributes", []) => Ok(self.attributes.join(" ")),
             ("list", []) => Ok(self.list()),
+            ("groups", []) => Ok(self.groups()),
+            ("presets", []) => Ok(self.presets()),
+            ("group", [name]) => self.edit(|s, selection, _| s.group(name, selection)),
+            ("preset", [name]) => self.edit(|s, _, units| s.preset(name, units)),
+            ("use", [name]) => self.edit(|s, selection, _| s.recall(name, selection)),
+            ("delete", [what, name]) => self.edit(|s, _, _| s.delete(what, name)),
+            ("renumber", [old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
             ("undo", []) => Self::swap(&mut self.state, &mut self.undo, &mut self.redo)
                 .map(|_| "undone".into())
                 .ok_or("nothing to undo".into()),
             ("redo", []) => Self::swap(&mut self.state, &mut self.redo, &mut self.undo)
                 .map(|_| "done again".into())
                 .ok_or("nothing to redo".into()),
-            ("clear", []) => self.edit(|s, _| {
+            ("clear", []) => self.edit(|s, _, _| {
                 s.programmer.clear();
                 Ok("programmer is empty".into())
             }),
-            ("store", [number]) => self.edit(|s, _| s.store(number)),
+            ("store", [number]) => self.edit(|s, _, _| s.store(number)),
             ("time", [number, times @ ..]) if (1..=3).contains(&times.len()) => {
-                self.edit(|s, _| s.time(number, times))
+                self.edit(|s, _, _| s.time(number, times))
             }
-            ("follow", [number, time]) => self.edit(|s, _| s.follow(number, time)),
-            ("store" | "time" | "follow", _) => Err(format!("wrong use of {word}\n{HELP}")),
+            ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
+            (
+                "store" | "time" | "follow" | "group" | "preset" | "use" | "delete" | "renumber",
+                _,
+            ) => Err(format!("wrong use of {word}\n{HELP}")),
             _ if self.attributes.iter().any(|a| a == word) => {
-                self.edit(|s, selection| s.set(selection, word, &args))
+                self.edit(|s, selection, _| s.set(selection, word, &args))
             }
             _ => return None,
         };
@@ -119,10 +157,11 @@ impl Editor {
     /// Apply a change to a copy, and keep it with an undo step if it worked.
     fn edit(
         &mut self,
-        change: impl FnOnce(&mut State, &[String]) -> Result<String, String>,
+        change: impl FnOnce(&mut State, &[String], &[String]) -> Result<String, String>,
     ) -> Result<String, String> {
         let mut new = self.state.clone();
-        let reply = change(&mut new, &self.selection)?;
+        let units: Vec<String> = self.units.values().cloned().collect();
+        let reply = change(&mut new, &self.selection, &units)?;
         if new != self.state {
             self.undo.push(std::mem::replace(&mut self.state, new));
             if self.undo.len() > MAX_UNDO {
@@ -143,7 +182,7 @@ impl Editor {
         let words: Vec<&str> = spaced.split_whitespace().collect();
         let number = |w: &str| {
             w.parse::<u64>()
-                .map_err(|_| format!("{w} is not a unit number"))
+                .map_err(|_| format!("{w} is not a unit number or group"))
         };
         let mut found: Vec<&String> = Vec::new();
         if words == ["all"] {
@@ -151,6 +190,15 @@ impl Editor {
         } else {
             let mut rest = words.as_slice();
             while let [first, tail @ ..] = rest {
+                if let Ok(group) = self.state.show.groups.get(&first.to_lowercase()) {
+                    // The show may come from a rig with other units.
+                    let known = self.units.values().filter(|u| group.contains(u));
+                    let mut known: Vec<&String> = known.collect();
+                    known.sort_by_key(|u| group.iter().position(|g| g == *u));
+                    found.extend(known);
+                    rest = tail;
+                    continue;
+                }
                 let from = number(first)?;
                 rest = tail;
                 if let ["thru", tail @ ..] = rest {
@@ -185,8 +233,35 @@ impl Editor {
         Ok(format!("{} units selected", self.selection.len()))
     }
 
+    fn groups(&self) -> String {
+        let groups = &self.state.show.groups;
+        let number = |id: &String| self.units.iter().find(|(_, u)| *u == id).map(|(n, _)| n);
+        let line = |name: String| {
+            let ids = groups.get(&name).unwrap_or_default();
+            let numbers: Vec<String> = ids.iter().filter_map(number).map(text).collect();
+            format!("{name}: {}", numbers.join(" "))
+        };
+        let lines: Vec<String> = groups.names().into_iter().map(line).collect();
+        if lines.is_empty() {
+            return "no groups".into();
+        }
+        lines.join("\n")
+    }
+
+    fn presets(&self) -> String {
+        let line = |(name, preset): (&String, &show::Preset)| {
+            let attributes: Vec<&str> = preset.keys().map(String::as_str).collect();
+            format!("{name}: {}", attributes.join(" "))
+        };
+        let lines: Vec<String> = self.state.show.presets.iter().map(line).collect();
+        if lines.is_empty() {
+            return "no presets".into();
+        }
+        lines.join("\n")
+    }
+
     fn list(&self) -> String {
-        let cues = &self.state.cues;
+        let cues = self.cues();
         let s = |us: i64| us as f64 / 1e6;
         let mut out: Vec<String> = Vec::new();
         for id in cues.order() {
@@ -235,8 +310,12 @@ impl State {
             }
         };
         for (id, level) in units.iter().zip(levels) {
+            let entry = Entry {
+                value: level,
+                preset: None,
+            };
             self.programmer
-                .insert((id.clone(), attribute.to_string()), level);
+                .insert((id.clone(), attribute.to_string()), entry);
         }
         Ok(format!(
             "{attribute} {} on {} units",
@@ -245,8 +324,105 @@ impl State {
         ))
     }
 
+    fn group(&mut self, word: &str, units: &[String]) -> Result<String, String> {
+        let name = name(word)?;
+        if units.is_empty() {
+            return Err("select units first, for example f 1 thru 12".into());
+        }
+        self.show.groups.set(&name, units).map_err(text)?;
+        Ok(format!("group {name} has {} units", units.len()))
+    }
+
+    /// Create or change a preset from the values that do not already come from
+    /// a preset. They are then linked to it, so a cue stored from the
+    /// programmer follows later changes.
+    fn preset(&mut self, word: &str, units: &[String]) -> Result<String, String> {
+        let name = name(word)?;
+        let new = self.programmer.iter().filter(|(_, e)| e.preset.is_none());
+        let new: BTreeMap<Key, u16> = new.map(|(k, e)| (k.clone(), e.value)).collect();
+        if new.is_empty() {
+            return Err("no new values in the programmer, set some first".into());
+        }
+        let preset = self.show.presets.entry(name.clone()).or_default();
+        show::merge(preset, &new, units);
+        for (key, entry) in &mut self.programmer {
+            if entry.preset.as_ref().is_none_or(|p| *p == name) {
+                entry.value = preset_value(preset, key).unwrap_or(entry.value);
+                entry.preset = Some(name.clone());
+            }
+        }
+        let changed = self
+            .show
+            .cues
+            .update_links(&name, |k| preset_value(preset, k));
+        Ok(format!(
+            "preset {name} saved, {changed} values changed in cues"
+        ))
+    }
+
+    /// Put a preset in the programmer for the selected units.
+    fn recall(&mut self, word: &str, units: &[String]) -> Result<String, String> {
+        let name = word.to_lowercase();
+        let preset = self.show.presets.get(&name);
+        let preset = preset.ok_or_else(|| format!("no preset {name}"))?;
+        if units.is_empty() {
+            return Err("select units first, for example f 1 thru 12".into());
+        }
+        let mut hit = 0;
+        for unit in units {
+            let mut any = false;
+            for (attribute, level) in preset {
+                if let Some(value) = level.get(unit) {
+                    let preset = Some(name.clone());
+                    self.programmer
+                        .insert((unit.clone(), attribute.clone()), Entry { value, preset });
+                    any = true;
+                }
+            }
+            hit += usize::from(any);
+        }
+        if hit == 0 {
+            return Err(format!(
+                "preset {name} has no values for the selected units"
+            ));
+        }
+        Ok(format!("{name} on {hit} of {} units", units.len()))
+    }
+
+    fn delete(&mut self, what: &str, word: &str) -> Result<String, String> {
+        let name = word.to_lowercase();
+        match what {
+            "cue" => {
+                let id = self.cue(word)?;
+                self.show.cues.delete_cue(&id).map_err(text)?;
+                Ok(format!("cue {word} deleted, the other cues look the same"))
+            }
+            "group" => {
+                let gone = self.show.groups.remove(&name);
+                gone.map_err(|_| format!("no group {name}"))?;
+                Ok(format!("group {name} deleted"))
+            }
+            "preset" => {
+                let gone = self.show.presets.remove(&name);
+                gone.ok_or_else(|| format!("no preset {name}"))?;
+                self.show.cues.update_links(&name, |_| None);
+                for entry in self.programmer.values_mut() {
+                    entry.preset.take_if(|p| *p == name);
+                }
+                Ok(format!("preset {name} deleted, cues keep their values"))
+            }
+            _ => Err("delete cue NUMBER, delete group NAME or delete preset NAME".into()),
+        }
+    }
+
+    fn renumber(&mut self, old: &str, new: &str) -> Result<String, String> {
+        let id = self.cue(old)?;
+        self.show.cues.renumber(&id, new).map_err(text)?;
+        Ok(format!("cue {old} is now cue {new}"))
+    }
+
     fn cue(&self, number: &str) -> Result<String, String> {
-        let id = self.cues.find_number(number).map_err(text)?;
+        let id = self.show.cues.find_number(number).map_err(text)?;
         id.ok_or_else(|| format!("no cue {number}"))
     }
 
@@ -254,24 +430,27 @@ impl State {
         if self.programmer.is_empty() {
             return Err("the programmer is empty, set some values first".into());
         }
-        let found = self.cues.find_number(number).map_err(text)?;
+        let found = self.show.cues.find_number(number).map_err(text)?;
         let what = if found.is_some() { "updated" } else { "stored" };
         let id = match found {
             Some(id) => id,
             None => {
                 // An old cue may have this id after a renumber.
                 let mut id = format!("cue-{number}");
-                while self.cues.number(&id).is_ok() {
+                while self.show.cues.number(&id).is_ok() {
                     id.push('x');
                 }
-                self.cues.add_cue(&id, number, &[]).map_err(text)?;
+                self.show.cues.add_cue(&id, number, &[]).map_err(text)?;
                 id
             }
         };
-        for ((unit, attribute), &v) in &self.programmer {
-            self.cues
-                .set_value(&id, unit, attribute, i64::from(v), false)
+        for ((unit, attribute), entry) in &self.programmer {
+            let cues = &mut self.show.cues;
+            cues.set_value(&id, unit, attribute, i64::from(entry.value), false)
                 .map_err(text)?;
+            if let Some(preset) = &entry.preset {
+                cues.link(&id, unit, attribute, preset).map_err(text)?;
+            }
         }
         Ok(format!(
             "cue {number} {what} with {} values. The programmer still overrides the cues until clear",
@@ -282,14 +461,14 @@ impl State {
     fn time(&mut self, number: &str, times: &[&str]) -> Result<String, String> {
         let id = self.cue(number)?;
         let times: Vec<i64> = times.iter().map(|t| seconds(t)).collect::<Result<_, _>>()?;
-        let old = self.cues.timing(&id).map_err(text)?;
+        let old = self.show.cues.timing(&id).map_err(text)?;
         let timing = FadeSettings {
             up_us: times[0],
             down_us: *times.get(1).unwrap_or(&times[0]),
             delay_us: *times.get(2).unwrap_or(&old.map_or(0, |t| t.delay_us)),
             curve: old.map_or(Curve::Linear, |t| t.curve),
         };
-        self.cues.set_timing(&id, Some(timing)).map_err(text)?;
+        self.show.cues.set_timing(&id, Some(timing)).map_err(text)?;
         Ok(format!("time set for cue {number}"))
     }
 
@@ -299,7 +478,7 @@ impl State {
             "off" => None,
             t => Some(seconds(t)?),
         };
-        self.cues.set_follow(&id, follow).map_err(text)?;
+        self.show.cues.set_follow(&id, follow).map_err(text)?;
         Ok(format!("follow set for cue {number}"))
     }
 }
