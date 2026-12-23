@@ -153,6 +153,11 @@ impl Runner {
         Ok(())
     }
 
+    /// Add a type that units can be patched as.
+    pub fn add_type(&mut self, name: &str, profile: Profile) -> Result<(), String> {
+        self.editor.add_type(name, profile)
+    }
+
     pub fn frames(&self) -> &[Frame] {
         &self.frames
     }

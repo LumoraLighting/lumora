@@ -12,7 +12,7 @@ use crate::cues::CueList;
 use crate::effects::{self, Form, Param, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
 use crate::playback::Key;
-use crate::profile::Transition;
+use crate::profile::{Profile, Transition};
 use crate::rig::{self, Rig, Types, Unit, Units};
 use crate::show::{self, preset_value, Show};
 
@@ -220,6 +220,19 @@ impl Editor {
         self.attributes = names.into_iter().collect();
         let units: BTreeSet<&String> = self.units.values().collect();
         self.selection.retain(|id| units.contains(id));
+    }
+
+    /// Another type to patch. One that is there cannot become something else,
+    /// because units may use it, also after undo.
+    pub fn add_type(&mut self, name: &str, profile: Profile) -> Result<(), String> {
+        match self.types.get(name) {
+            Some(old) if *old == profile => Ok(()),
+            Some(_) => Err(format!("there is another type {name}")),
+            None => {
+                Arc::make_mut(&mut self.types).insert(name.to_string(), profile);
+                Ok(())
+            }
+        }
     }
 
     pub fn types(&self) -> &Types {
@@ -569,7 +582,7 @@ impl Editor {
     }
 
     fn type_list(&self) -> String {
-        let line = |(name, p): (&String, &crate::profile::Profile)| {
+        let line = |(name, p): (&String, &Profile)| {
             format!("{name}: {}, {} channels", p.label(), p.channels())
         };
         self.types.iter().map(line).collect::<Vec<_>>().join("\n")

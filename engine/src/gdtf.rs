@@ -1,0 +1,683 @@
+//! Makes profiles from GDTF files (DIN SPEC 15800), one for each DMX mode.
+//!
+//! Only `description.xml` is read: channels, defaults and how attributes change.
+//! Attributes get the names that the other profiles use, so colours, presets and
+//! effects work on them. What a profile cannot hold is told in `notes`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Cursor, Read};
+
+use roxmltree::{Document, Node, ParsingOptions};
+
+use crate::patch::UNIVERSE_SIZE;
+use crate::profile::{Attribute, Profile, Transition, DIMMER};
+
+/// Limits for files that are broken or made to do harm.
+const MAX_XML: u64 = 64 * 1024 * 1024;
+const MAX_NODES: u32 = 4_000_000;
+const MAX_INSTANCES: usize = 4096;
+const MAX_DEPTH: usize = 32;
+
+/// Commands. An attribute with such a name could not be set.
+const RESERVED: [&str; 45] = [
+    "attributes",
+    "b",
+    "back",
+    "beats",
+    "blackout",
+    "c",
+    "chase",
+    "circle",
+    "clear",
+    "delete",
+    "f",
+    "follow",
+    "g",
+    "go",
+    "group",
+    "groups",
+    "help",
+    "list",
+    "master",
+    "name",
+    "p",
+    "patch",
+    "preset",
+    "presets",
+    "q",
+    "r",
+    "ramp",
+    "redo",
+    "renumber",
+    "s",
+    "save",
+    "speed",
+    "spread",
+    "step",
+    "stop",
+    "store",
+    "tap",
+    "tempo",
+    "time",
+    "types",
+    "undo",
+    "unpatch",
+    "use",
+    "wave",
+    "x",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Imported {
+    /// A name for the type, made of the manufacturer, model and mode.
+    pub name: String,
+    pub profile: Profile,
+    /// What the user should know about it.
+    pub notes: Vec<String>,
+}
+
+/// The name of a mode, and the type made of it or why it cannot be used.
+pub type Mode = (String, Result<Imported, String>);
+
+/// The text of `description.xml`.
+pub fn description(file: &[u8]) -> Result<String, String> {
+    let bad = |e: zip::result::ZipError| format!("this is not a GDTF file: {e}");
+    let mut archive = zip::ZipArchive::new(Cursor::new(file)).map_err(bad)?;
+    let is_description = |i: &usize| {
+        let name = archive.name_for_index(*i).and_then(Result::ok);
+        name.is_some_and(|n| n.eq_ignore_ascii_case("description.xml"))
+    };
+    let index = (0..archive.len())
+        .find(is_description)
+        .ok_or("this is not a GDTF file: it has no description.xml")?;
+    let mut text = Vec::new();
+    let read = archive.by_index(index).map_err(bad)?;
+    read.take(MAX_XML + 1)
+        .read_to_end(&mut text)
+        .map_err(|e| format!("the file is damaged: {e}"))?;
+    if text.len() as u64 > MAX_XML {
+        return Err("the description in the file is too large".into());
+    }
+    let text = String::from_utf8(text).map_err(|_| "the description is not UTF-8 text")?;
+    Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
+fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+    children(node, name).next()
+}
+
+fn children<'a, 'i: 'a, 'n>(
+    node: Node<'a, 'i>,
+    name: &'n str,
+) -> impl Iterator<Item = Node<'a, 'i>> + use<'a, 'i, 'n> {
+    node.children().filter(move |n| n.tag_name().name() == name)
+}
+
+/// Every mode of the fixture.
+pub fn modes(description: &str) -> Result<Vec<Mode>, String> {
+    let options = ParsingOptions {
+        nodes_limit: MAX_NODES,
+        ..ParsingOptions::default()
+    };
+    let document = Document::parse_with_options(description, options)
+        .map_err(|e| format!("the description cannot be read: {e}"))?;
+    let fixture = child(document.root_element(), "FixtureType");
+    let fixture = fixture.ok_or("the file has no fixture type")?;
+    let word = |names: &[&str], other: &str| {
+        let mut found = names.iter().filter_map(|n| fixture.attribute(*n));
+        let found = found.find(|v| !v.trim().is_empty());
+        found.unwrap_or(other).trim().to_string()
+    };
+    let manufacturer = word(&["Manufacturer"], "Unknown");
+    let model = word(&["Name", "LongName", "ShortName"], "Fixture");
+    let geometries: Vec<Node> = child(fixture, "Geometries")
+        .map(|g| g.children().filter(Node::is_element).collect())
+        .unwrap_or_default();
+    let list = child(fixture, "DMXModes").ok_or("the file has no DMX modes")?;
+    let out: Vec<_> = children(list, "DMXMode")
+        .enumerate()
+        .map(|(i, mode)| {
+            let name = mode.attribute("Name").unwrap_or("").trim();
+            let name = match name {
+                "" => format!("Mode {}", i + 1),
+                name => name.to_string(),
+            };
+            let made = import(&manufacturer, &model, &name, mode, &geometries);
+            (name, made)
+        })
+        .collect();
+    if out.is_empty() {
+        return Err("the file has no DMX modes".into());
+    }
+    Ok(out)
+}
+
+/// A place where the channels of a geometry are used. A cell of an LED bar is a
+/// reference to a geometry, with an offset for each DMX break.
+struct Place {
+    geometry: String,
+    breaks: Option<Vec<(u64, u64)>>,
+}
+
+fn walk(
+    node: Node,
+    all: &[Node],
+    breaks: Option<&Vec<(u64, u64)>>,
+    depth: usize,
+    out: &mut Vec<Place>,
+) -> Result<(), String> {
+    if depth > MAX_DEPTH || out.len() > MAX_INSTANCES {
+        return Err("its geometry is too large".into());
+    }
+    if node.tag_name().name() == "GeometryReference" {
+        let wanted = node.attribute("Geometry").unwrap_or("");
+        let Some(target) = all.iter().find(|g| g.attribute("Name") == Some(wanted)) else {
+            return Ok(());
+        };
+        let own = children(node, "Break").map(|b| {
+            let number = b.attribute("DMXBreak").and_then(|n| n.trim().parse().ok());
+            let number = number.unwrap_or(1);
+            let offset = address(b.attribute("DMXOffset").unwrap_or("1"));
+            // A reference inside a reference starts where the outer one is.
+            let outer = breaks.and_then(|o| o.iter().find(|(n, _)| *n == number));
+            (number, offset + outer.map_or(0, |(_, o)| *o))
+        });
+        let own = Some(own.collect());
+        return walk(*target, all, own.as_ref(), depth + 1, out);
+    }
+    if let Some(name) = node.attribute("Name") {
+        out.push(Place {
+            geometry: name.to_string(),
+            breaks: breaks.cloned(),
+        });
+    }
+    for inner in node.children().filter(Node::is_element) {
+        walk(inner, all, breaks, depth + 1, out)?;
+    }
+    Ok(())
+}
+
+/// Channels before a DMX address, which is a number or `universe.address`.
+fn address(text: &str) -> u64 {
+    let number = |t: &str| t.trim().parse::<u32>().map_or(1, u64::from).max(1) - 1;
+    match text.split_once('.') {
+        Some((universe, address)) => number(universe) * UNIVERSE_SIZE + number(address),
+        None => number(text),
+    }
+}
+
+/// A DMX value such as `128/1` as the 16 bits a profile has, on a channel of
+/// `bytes` bytes. A single byte goes in the upper half.
+fn level(text: &str, bytes: usize) -> Option<u64> {
+    let (value, size) = text.trim().split_once('/').unwrap_or((text.trim(), "1"));
+    let shift = size.ends_with('s');
+    let size: usize = size.trim_end_matches('s').parse().ok()?;
+    if !(1..=4).contains(&size) {
+        return None;
+    }
+    let value = value.parse::<u64>().ok()?.min((1 << (8 * size)) - 1);
+    let source: Vec<u64> = (0..size).rev().map(|i| value >> (8 * i) & 0xFF).collect();
+    // A longer channel repeats the bytes, or gets zeros when they are shifted.
+    let byte = |i: usize| match i {
+        _ if i >= bytes => 0,
+        _ if i < size => source[i],
+        _ if shift => 0,
+        _ => source[i % size],
+    };
+    Some(byte(0) << 8 | byte(1))
+}
+
+/// The number in names like `Gobo2Pos`.
+fn numbered(name: &str) -> (String, u64) {
+    let digits: String = name.chars().filter(char::is_ascii_digit).collect();
+    let plain = name.chars().filter(|c| !c.is_ascii_digit()).collect();
+    (plain, digits.parse().unwrap_or(1))
+}
+
+/// Lumora's name for a GDTF attribute.
+fn attribute_name(gdtf: &str, inks: bool) -> String {
+    let (plain, n) = numbered(gdtf);
+    // The first one of its kind usually has no number.
+    let count = |name: &str| match n {
+        1 => name.to_string(),
+        n => format!("{name}_{n}"),
+    };
+    let ink = |ink: &str, light: &str| if inks { ink } else { light }.to_string();
+    let name = match plain.as_str() {
+        "ColorSub_C" => "cyan".into(),
+        "ColorSub_M" => "magenta".into(),
+        "ColorSub_Y" => "yellow".into(),
+        "ColorAdd_R" | "ColorRGB_Red" => ink("cyan", "red"),
+        "ColorAdd_G" | "ColorRGB_Green" => ink("magenta", "green"),
+        "ColorAdd_B" | "ColorRGB_Blue" => ink("yellow", "blue"),
+        "ColorAdd_C" => "cyan_led".into(),
+        "ColorAdd_M" => "magenta_led".into(),
+        "ColorAdd_Y" => "yellow_led".into(),
+        "ColorAdd_RY" => "amber".into(),
+        "ColorAdd_GY" => "lime".into(),
+        "ColorAdd_GC" => "blue_green".into(),
+        "ColorAdd_BC" => "light_blue".into(),
+        "ColorAdd_BM" => "purple".into(),
+        "ColorAdd_RM" => "pink".into(),
+        "ColorAdd_W" => "white".into(),
+        "ColorAdd_WW" => "warm_white".into(),
+        "ColorAdd_CW" => "cool_white".into(),
+        "ColorAdd_UV" => "uv".into(),
+        "Color" => format!("colour_wheel_{n}"),
+        "Gobo" => count("gobo_wheel"),
+        "GoboPos" => count("gobo_rotation"),
+        "Prism" => format!("prism_{n}"),
+        "PrismPos" => format!("prism_{n}_rotation"),
+        "AnimationWheel" => count("effect_wheel_animation"),
+        "Focus" => count("focus"),
+        "Frost" => count("frost"),
+        "Shutter" => count("shutter"),
+        "BladeA" => format!("blade_{n}"),
+        "BladeB" => format!("blade_{n}_b"),
+        "BladeRot" => format!("blade_{n}_swivel"),
+        "ShaperRot" => "framing_rotation".into(),
+        "PositionMSpeed" => "pan_tilt_speed".into(),
+        "LEDFrequency" => "led_frequency".into(),
+        _ => snake(gdtf),
+    };
+    if name.is_empty() || RESERVED.contains(&name.as_str()) {
+        return format!("{name}_value");
+    }
+    name
+}
+
+/// `IrisPulseOpen` as `iris_pulse_open`.
+fn snake(name: &str) -> String {
+    let mut out = String::new();
+    let mut before = ' ';
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() {
+            before = '_';
+            continue;
+        }
+        let new = c.is_ascii_uppercase() && !before.is_ascii_uppercase()
+            || c.is_ascii_digit() != before.is_ascii_digit()
+            || before == '_';
+        if new && !out.is_empty() {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+        before = c;
+    }
+    out.replace("color", "colour")
+}
+
+/// Whether the channel goes smoothly from one value to another. Wheels, modes
+/// and speeds do not: in between is something else.
+fn fades(plain: &str) -> bool {
+    let smooth = [
+        "Dimmer",
+        "Pan",
+        "Tilt",
+        "CTO",
+        "CTC",
+        "CTB",
+        "Tint",
+        "Zoom",
+        "Focus",
+        "Iris",
+        "Frost",
+        "ShaperRot",
+        "BladeA",
+        "BladeB",
+        "BladeRot",
+        "BladeSoftA",
+        "BladeSoftB",
+        "GoboPos",
+        "PrismPos",
+        "AnimationWheelPos",
+        "BeamShaper",
+        "BeamShaperPos",
+        "Blower",
+        "Fan",
+        "Fog",
+        "Haze",
+    ];
+    let families = [
+        "ColorAdd_",
+        "ColorSub_",
+        "ColorRGB_",
+        "HSB_",
+        "CIE_",
+        "XYZ_",
+        "Rot_",
+        "Scale_",
+        "Video",
+    ];
+    let smooth = smooth.contains(&plain) || families.iter().any(|f| plain.starts_with(f));
+    smooth && !["ColorRGB_Quality", "HSB_Quality"].contains(&plain)
+}
+
+/// Channels that can reset or switch off the fixture, or do nothing.
+fn locked(plain: &str) -> bool {
+    let names = [
+        "Control",
+        "Function",
+        "LampControl",
+        "LampPowerMode",
+        "NoFeature",
+        "Dummy",
+        "",
+    ];
+    names.contains(&plain) || plain.ends_with("Reset")
+}
+
+/// Light of its own colour, which a dimmer must scale.
+fn emits(gdtf: &str) -> bool {
+    let light = ["ColorRGB_Red", "ColorRGB_Green", "ColorRGB_Blue"];
+    gdtf.starts_with("ColorAdd_") || light.contains(&gdtf)
+}
+
+/// Values and names of the functions and sets of a channel, in order.
+fn steps(channel: Node, bytes: usize) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    for function in channel
+        .descendants()
+        .filter(|n| n.tag_name().name() == "ChannelFunction")
+    {
+        let from = |n: Node| level(n.attribute("DMXFrom").unwrap_or("0/1"), bytes).unwrap_or(0);
+        let name = |n: Node| n.attribute("Name").unwrap_or("").to_lowercase();
+        out.push((from(function), name(function)));
+        out.extend(children(function, "ChannelSet").map(|s| (from(s), name(s))));
+    }
+    out.sort_by_key(|s| s.0);
+    out
+}
+
+/// The default from the function that is active from the start.
+fn default_of(channel: Node, logical: Node, bytes: usize) -> u64 {
+    let functions = || {
+        let all = channel.descendants();
+        all.filter(|n| n.tag_name().name() == "ChannelFunction")
+    };
+    let wanted = channel.attribute("InitialFunction").unwrap_or("");
+    let wanted = wanted.rsplit('.').next().unwrap_or("");
+    let initial = functions().find(|f| !wanted.is_empty() && f.attribute("Name") == Some(wanted));
+    let first = child(logical, "ChannelFunction");
+    // Files before version 1.1 have it on the channel.
+    let from = [initial, first, Some(channel)].into_iter().flatten();
+    let mut found = from.filter_map(|n| level(n.attribute("Default")?, bytes));
+    found.next().unwrap_or(0)
+}
+
+/// The first logical channel and its GDTF attribute.
+fn logical_of<'a, 'i>(channel: Node<'a, 'i>) -> Option<(Node<'a, 'i>, &'a str)> {
+    let logical = child(channel, "LogicalChannel")?;
+    let function = child(logical, "ChannelFunction");
+    let name = logical.attribute("Attribute");
+    let name = name.or(function.and_then(|f| f.attribute("Attribute")));
+    let name = name.unwrap_or("NoFeature");
+    Some((logical, name.rsplit('.').next().unwrap_or(name)))
+}
+
+struct Channel<'a> {
+    gdtf: &'a str,
+    base: String,
+    cell: bool,
+    offsets: Vec<u64>,
+    default: u64,
+    transition: Transition,
+}
+
+fn import(
+    manufacturer: &str,
+    model: &str,
+    mode_name: &str,
+    mode: Node,
+    geometries: &[Node],
+) -> Result<Imported, String> {
+    let mut notes = Vec::new();
+    let nodes: Vec<Node> = child(mode, "DMXChannels")
+        .map(|c| children(c, "DMXChannel").collect())
+        .unwrap_or_default();
+    let mut places = Vec::new();
+    let root = mode.attribute("Geometry").unwrap_or("");
+    let root = geometries
+        .iter()
+        .find(|g| g.attribute("Name") == Some(root));
+    match root.or(geometries.first().filter(|_| geometries.len() == 1)) {
+        Some(root) => walk(*root, geometries, None, 0, &mut places)?,
+        None => {
+            // Without a geometry, every channel is there once.
+            let names: BTreeSet<&str> = nodes
+                .iter()
+                .filter_map(|n| n.attribute("Geometry"))
+                .collect();
+            places.extend(names.into_iter().map(|n| Place {
+                geometry: n.to_string(),
+                breaks: None,
+            }));
+        }
+    }
+    // Red, green and blue become the inks that the other fixtures have.
+    let used: BTreeSet<&str> = nodes
+        .iter()
+        .filter_map(|n| Some(logical_of(*n)?.1))
+        .collect();
+    let has = |all: [&str; 3]| all.iter().all(|a| used.contains(a));
+    let light = has(["ColorAdd_R", "ColorAdd_G", "ColorAdd_B"])
+        || has(["ColorRGB_Red", "ColorRGB_Green", "ColorRGB_Blue"]);
+    let inks = light && !used.iter().any(|a| a.starts_with("ColorSub_"));
+
+    let mut channels: Vec<Channel> = Vec::new();
+    let mut breaks = BTreeSet::new();
+    let mut unplaced = BTreeSet::new();
+    for node in &nodes {
+        let offsets = node.attribute("Offset").unwrap_or("None").trim();
+        if offsets.is_empty() || offsets.eq_ignore_ascii_case("none") {
+            continue; // A virtual channel, made by the console.
+        }
+        let offsets: Option<Vec<u64>> = offsets
+            .split(',')
+            .map(|o| {
+                o.trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&o| o > 0)
+                    .map(u64::from)
+            })
+            .collect();
+        let offsets = offsets.ok_or("a channel has an offset that is not a number")?;
+        let Some((logical, gdtf)) = logical_of(*node) else {
+            return Err("a channel has no function".into());
+        };
+        let (plain, _) = numbered(gdtf);
+        let bytes = offsets.len();
+        let mut default = default_of(*node, logical, bytes);
+        let snap = logical.attribute("Snap").unwrap_or("No");
+        let snap = ["yes", "on"].contains(&snap.to_lowercase().as_str());
+        let transition = match () {
+            _ if locked(&plain) => Transition::Locked,
+            _ if fades(&plain) && !snap => Transition::Fade,
+            _ => Transition::Snap,
+        };
+        let steps = steps(*node, bytes);
+        if plain == "Shutter" {
+            let at = steps
+                .iter()
+                .rfind(|(from, name)| *from <= default && !name.is_empty());
+            let open = steps
+                .iter()
+                .find(|(_, n)| n.contains("open") && !n.contains("puls"));
+            match (at, open) {
+                (Some((_, name)), Some((from, _))) if name.contains("clos") => default = *from,
+                (Some((_, name)), _) if name.contains("open") => {}
+                _ => notes.push("The file does not say if the shutter is open at its default. Check it on the lamp".to_string()),
+            }
+        }
+        if plain == "Dimmer" {
+            let mut other = node.descendants().filter_map(|f| f.attribute("Attribute"));
+            if other.any(|a| numbered(a.rsplit('.').next().unwrap_or(a)).0 != "Dimmer") {
+                notes.push("The dimmer channel also has other functions, so some percentages may do something else than dim".into());
+            }
+        }
+        // Dark until a value is set, then white, like the other profiles.
+        if plain == "Dimmer" || emits(gdtf) {
+            default = 0;
+        }
+        let geometry = node.attribute("Geometry").unwrap_or("");
+        let number = node.attribute("DMXBreak").unwrap_or("1").trim();
+        let mut found = false;
+        for place in places.iter().filter(|p| p.geometry == geometry) {
+            found = true;
+            let list = place.breaks.as_deref().unwrap_or_default();
+            let (own, before) = if number.eq_ignore_ascii_case("overwrite") {
+                *list.last().unwrap_or(&(1, 0))
+            } else {
+                let n = number.parse().map_err(|_| "a DMX break is not a number")?;
+                (n, list.iter().find(|b| b.0 == n).map_or(0, |b| b.1))
+            };
+            breaks.insert(own);
+            let channel = Channel {
+                gdtf,
+                base: attribute_name(gdtf, inks),
+                cell: place.breaks.is_some(),
+                offsets: offsets.iter().map(|o| o + before).collect(),
+                default,
+                transition,
+            };
+            // Cells may share their channels.
+            let same = |c: &Channel| c.gdtf == gdtf && c.offsets == channel.offsets;
+            if !channels.iter().any(same) {
+                channels.push(channel);
+            }
+        }
+        if !found {
+            unplaced.insert(gdtf);
+        }
+    }
+    if breaks.len() > 1 {
+        return Err(format!(
+            "it has {} start addresses, and a unit in Lumora has one",
+            breaks.len()
+        ));
+    }
+    if !unplaced.is_empty() {
+        let names: Vec<&str> = unplaced.into_iter().collect();
+        notes.push(format!(
+            "Not imported, the file does not say where they are: {}",
+            names.join(", ")
+        ));
+    }
+    let footprint = channels.iter().flat_map(|c| &c.offsets).max();
+    let footprint = *footprint.ok_or("it has no DMX channels")?;
+    if footprint > UNIVERSE_SIZE {
+        return Err(format!(
+            "it has {footprint} channels, and there is room for 512"
+        ));
+    }
+
+    // One of a kind keeps its name. The others are numbered in DMX order.
+    channels.sort_by_key(|c| c.offsets[0]);
+    let mut bases: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, c) in channels.iter().enumerate() {
+        bases.entry(c.base.clone()).or_default().push(i);
+    }
+    let mut names = vec![String::new(); channels.len()];
+    let mut taken: BTreeSet<String> = bases.keys().cloned().collect();
+    let mut many = BTreeSet::new();
+    for (base, group) in &bases {
+        let whole: Vec<&usize> = group.iter().filter(|&&i| !channels[i].cell).collect();
+        let plain = match whole[..] {
+            _ if group.len() == 1 => Some(group[0]),
+            [i] => Some(*i),
+            _ => None,
+        };
+        let mut n = 0;
+        for &i in group {
+            names[i] = base.clone();
+            if Some(i) == plain {
+                continue;
+            }
+            many.insert(base.as_str());
+            loop {
+                n += 1;
+                names[i] = format!("{base}_{n}");
+                if taken.insert(names[i].clone()) {
+                    break;
+                }
+            }
+        }
+    }
+    if !many.is_empty() {
+        let list: Vec<&str> = many.iter().copied().collect();
+        notes.push(format!(
+            "There is more than one of {}. They are numbered, and each is set by itself",
+            list.join(", ")
+        ));
+    }
+
+    let mut dimmed = Vec::new();
+    if !names.iter().any(|n| n == DIMMER) {
+        let dimmers = channels.iter().any(|c| c.base == DIMMER);
+        for (c, name) in channels.iter_mut().zip(&names) {
+            if dimmers && c.base == DIMMER {
+                // One dimmer for all of them, which are open themselves.
+                c.default = 0xFFFF;
+                dimmed.push(name.clone());
+            } else if !dimmers && emits(c.gdtf) {
+                dimmed.push(name.clone());
+            }
+        }
+        if dimmed.is_empty() {
+            notes.push("It has no dimmer. The master and Blackout do not work on it".into());
+        }
+    }
+    let inverted: Vec<String> = channels
+        .iter()
+        .zip(&names)
+        .filter(|(c, _)| inks && emits(c.gdtf) && ["cyan", "magenta", "yellow"].contains(&&*c.base))
+        .map(|(_, n)| n.clone())
+        .collect();
+    let mut shut: Vec<&str> = Vec::new();
+    let mut attributes = Vec::new();
+    for (c, name) in channels.iter().zip(&names) {
+        if c.transition == Transition::Locked {
+            shut.push(name);
+        }
+        attributes.push(Attribute {
+            name: name.clone(),
+            coarse: c.offsets[0],
+            fine: c.offsets.get(1).copied(),
+            default: c.default,
+            transition: c.transition,
+        });
+    }
+    if !shut.is_empty() {
+        notes.push(format!(
+            "Locked at the default for safety: {}",
+            shut.join(", ")
+        ));
+    }
+    notes.dedup();
+    let profile = Profile::new(manufacturer, model, mode_name, footprint, &attributes)
+        .and_then(|p| p.with_mixing(&inverted, &dimmed))
+        .map_err(|e| e.to_string())?;
+    Ok(Imported {
+        name: type_name(&[manufacturer, model, mode_name]),
+        profile,
+        notes,
+    })
+}
+
+/// Usable in a file name and as one word in a command.
+fn type_name(parts: &[&str]) -> String {
+    let mut out = String::new();
+    for c in parts.join("-").chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= 80 {
+            break;
+        }
+    }
+    let out = out.trim_end_matches('-');
+    if out.is_empty() { "imported" } else { out }.to_string()
+}

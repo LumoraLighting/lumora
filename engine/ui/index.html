@@ -43,6 +43,12 @@
       <button id="unpatch" type="button">Remove selected units</button>
     </form>
     <p id="patch-note"></p>
+    <form id="import" class="row">
+      <label>Add a type from a GDTF file <input id="gdtf-file" type="file" accept=".gdtf"></label>
+      <label id="gdtf-modes" hidden>Mode <select id="gdtf-mode"></select></label>
+      <button disabled>Import type</button>
+    </form>
+    <div id="import-result" role="status"></div>
     <ul id="patched"></ul>
   </details>
 </section>

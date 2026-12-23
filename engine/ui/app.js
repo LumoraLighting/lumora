@@ -20,6 +20,11 @@ function make(tag, name, text) {
   return e;
 }
 
+const submit = (id, action) => $(id).addEventListener("submit", (event) => {
+  event.preventDefault();
+  action();
+});
+
 // -- talking to Lumora ----------------------------------------------------
 
 // One request at a time keeps the order. While one is on its way, a new value
@@ -476,11 +481,17 @@ const typed = { "patch-unit": false, "patch-at": false };
 for (const id of Object.keys(typed)) $(id).addEventListener("input", () => { typed[id] = $(id).value.trim() !== ""; });
 
 function drawPatch({ types, units }) {
+  const type = importedType ?? $("patch-type").value;
   list("patch-type", types, (t) => {
     const o = make("option", "", `${t.label} (${t.channels} ch)`);
     o.value = t.name;
     return o;
   });
+  // A new list forgets what was chosen. One that was just imported is next.
+  if (types.some((t) => t.name === type)) {
+    $("patch-type").value = type;
+    importedType = null;
+  }
   list("patched", units.map((u) => [u.number, `${u.universe}.${u.address}`, u.type]), ([number, at, type]) => {
     const row = make("li");
     row.append(make("b", "", number), make("span", "", at), make("span", "", typeLabel(type)));
@@ -504,6 +515,59 @@ function drawPatch({ types, units }) {
   if (address + channels($("patch-type").value) - 1 > 512) [universe, address] = [universe + 1, 1];
   suggest("patch-at", `${universe}.${address}`);
 }
+
+let importedType = null;
+
+async function sendFile(path) {
+  try {
+    const response = await fetch(path, { method: "POST", body: $("gdtf-file").files[0] });
+    if (response.status === 413) return { error: "The file is too large." };
+    if (!response.ok) throw new Error(response.status);
+    return await response.json();
+  } catch {
+    return { error: "The file was not read. Choose it again." };
+  }
+}
+
+function importResult(text, notes = [], error = false) {
+  const about = make("ul");
+  about.append(...notes.map((n) => make("li", "", `${n}.`)));
+  $("import-result").replaceChildren(text, ...(notes.length ? [about] : []));
+  $("import-result").classList.toggle("error", error);
+}
+
+$("gdtf-file").addEventListener("change", async () => {
+  const button = $("import").querySelector("button");
+  button.disabled = $("gdtf-modes").hidden = true;
+  const file = $("gdtf-file").files[0];
+  if (!file) return importResult("");
+  importResult("Reading the file.");
+  const result = await sendFile("gdtf");
+  if (file !== $("gdtf-file").files[0]) return; // Another one was chosen.
+  if (result.error) return importResult(result.error, [], true);
+  $("gdtf-mode").replaceChildren(...result.modes.map((mode, i) => {
+    const o = make("option", "", `${mode.name} (${mode.problem ?? `${mode.channels} ch`})`);
+    o.value = i;
+    o.disabled = Boolean(mode.problem);
+    return o;
+  }));
+  const usable = result.modes.findIndex((m) => !m.problem);
+  $("gdtf-modes").hidden = false;
+  if (usable < 0) return importResult("Lumora cannot use any of the modes in this file. The list says why.", [], true);
+  $("gdtf-mode").value = usable;
+  button.disabled = false;
+  importResult("");
+});
+
+submit("import", async () => {
+  const button = $("import").querySelector("button");
+  button.disabled = true;
+  const result = await sendFile(`gdtf?mode=${$("gdtf-mode").value}`);
+  button.disabled = false;
+  if (result.error) return importResult(result.error, [], true);
+  importedType = result.type;
+  importResult(`Imported ${result.label}, ${result.channels} channels. It is chosen above, ready to patch.`, result.notes);
+});
 
 // 1, 2, 3, 7 becomes "1-3" and "7".
 function runs(numbers) {
@@ -599,10 +663,6 @@ $("master").append(master.e);
 // -- buttons --------------------------------------------------------------
 
 const click = (id, action) => $(id).addEventListener("click", action);
-const submit = (id, action) => $(id).addEventListener("submit", (event) => {
-  event.preventDefault();
-  action();
-});
 // Says what is wanted, so two presses in a hurry cannot cancel each other.
 click("blackout", () => {
   if (!state) return run("blackout on");

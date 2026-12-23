@@ -1,3 +1,6 @@
 __pycache__/
 target/
 shows/
+
+# Types imported from GDTF files
+profiles/imported/
