@@ -87,6 +87,19 @@
         <div id="main-faders"></div>
       </div>
     </div>
+    <section id="effects" aria-labelledby="effects-title">
+      <form id="new-effect" class="row">
+        <h3 id="effects-title">Effects</h3>
+        <select id="effect-on" aria-label="What the effect moves"></select>
+        <label id="effect-to-row"><span id="effect-to-name">to</span> <input id="effect-to" inputmode="decimal" autocomplete="off" size="3"> %</label>
+        <label id="effect-colour-row">to <input id="effect-colour" type="color" value="#0040ff"></label>
+        <button value="wave">Wave</button>
+        <button value="chase">Chase</button>
+        <button value="step">Step</button>
+        <button value="ramp">Ramp</button>
+      </form>
+      <div id="running"></div>
+    </section>
     <details>
       <summary>More attributes</summary>
       <div id="more-faders"></div>

@@ -32,11 +32,17 @@
 //!   unknown value would otherwise stop every frame from rendering. Setting a
 //!   [`Transition::Locked`] attribute fails the same way with
 //!   [`Error::LockedAttribute`]; releasing one is allowed and does nothing.
+//! * Values such as `dimmer.speed` describe an effect, see [`crate::effects`].
+//!   Only attributes that fade can have one. `amount` and `to` fade with the
+//!   cue. The others change at once, or after `amount` has faded out when the
+//!   effect is released, so an effect keeps its movement while it fades.
+//!   Pausing holds effects too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::cues::{self, CueList};
+use crate::effects::{self, Clocks, Param};
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
 use crate::merge::{self, Merger};
@@ -59,6 +65,8 @@ pub enum Error {
     NoCurrentCue,
     /// The current cue was deleted from the list.
     CurrentCueMissing,
+    /// An effect on an attribute that does not fade, such as a wheel.
+    NoEffect,
     /// A cue or programmer value sets an attribute that has no profile default.
     UnknownAttribute,
     /// A cue or programmer value sets an attribute that the profile locks.
@@ -82,6 +90,7 @@ impl fmt::Display for Error {
                 f,
                 "current cue no longer exists, go to another cue by number"
             ),
+            Error::NoEffect => write!(f, "attribute cannot have an effect"),
             Error::UnknownAttribute => write!(f, "attribute has no profile default"),
             Error::LockedAttribute => write!(f, "attribute is locked"),
             Error::TimeWentBackwards => write!(f, "time must not go backwards"),
@@ -217,6 +226,7 @@ pub struct Playback {
     offset_us: i64,
     paused_at: Option<i64>,
     seq: i64,
+    clocks: Clocks,
 }
 
 impl Playback {
@@ -235,6 +245,7 @@ impl Playback {
             offset_us: 0,
             paused_at: None,
             seq: 0,
+            clocks: Clocks::default(),
         }
     }
 
@@ -244,6 +255,17 @@ impl Playback {
 
     /// Default value, and whether the attribute snaps. Fails if it cannot be set.
     fn settable(&self, fixture: &str, attribute: &str) -> Result<(u16, bool), Error> {
+        // An attribute of the profile goes before an effect value.
+        if self.renderer.default_of(fixture, attribute).is_none() {
+            if let Some((attribute, param)) = effects::split(attribute) {
+                let (_, snap) = self.settable(fixture, attribute)?;
+                return if snap {
+                    Err(Error::NoEffect)
+                } else {
+                    Ok((0, !param.fades()))
+                };
+            }
+        }
         let default = self
             .renderer
             .default_of(fixture, attribute)
@@ -329,6 +351,29 @@ impl Playback {
             .collect())
     }
 
+    /// Where the effects of the cues are going: `amount`, `speed` and so on,
+    /// without those that are on their way out.
+    pub fn effect_targets(&self) -> BTreeMap<Key, u16> {
+        let tracks = self.tracks.iter().filter(|(_, t)| !t.released);
+        tracks
+            .filter(|(k, _)| effects::split(&k.1).is_some())
+            .map(|(k, t)| (k.clone(), t.target))
+            .collect()
+    }
+
+    /// What `values` become with their effects at `now_us`.
+    pub fn with_effects(
+        &self,
+        values: BTreeMap<Key, u16>,
+        now_us: i64,
+    ) -> Result<BTreeMap<Key, u16>, Error> {
+        let vt = self.virtual_time(now_us)?;
+        Ok(self.clocks.apply(values, vt, |k| {
+            let default = self.renderer.default_of(&k.0, &k.1);
+            default.and_then(|d| u16::try_from(d).ok()).unwrap_or(0)
+        }))
+    }
+
     /// Merge playback values with programmer values and render one frame per
     /// universe into `frames` (in `renderer().universes()` order). On error
     /// the buffers are untouched.
@@ -346,8 +391,11 @@ impl Playback {
                 .set_value(SOURCE, &k.0, &k.1, i64::from(v), self.activation(k))?;
             self.written.insert(k.clone());
         }
+        let merged = self.merger.resolve().into_iter().map(|(k, (v, _))| (k, v));
+        let merged: BTreeMap<Key, u16> = merged.collect();
+        self.clocks.update(&merged, self.virtual_time(now_us)?);
         let mut out = Values::new();
-        for ((fixture, attribute), (v, _)) in self.merger.resolve() {
+        for ((fixture, attribute), v) in self.with_effects(merged, now_us)? {
             out.entry(fixture)
                 .or_default()
                 .insert(attribute, u64::from(v));
@@ -497,6 +545,16 @@ impl Playback {
                     released: true,
                     ..t.clone()
                 },
+                None if effects::split(&k.1).is_some_and(|(_, p)| p != Param::Amount) => {
+                    // Hold it until the amount has faded out.
+                    let s = FadeSettings {
+                        delay_us: s.delay_us.saturating_add(s.down_us),
+                        up_us: 0,
+                        down_us: 0,
+                        ..s
+                    };
+                    Track::start(now, t.default, vt, s, true, (t.default, t.snap), seq)?
+                }
                 None => Track::start(now, t.default, vt, s, true, (t.default, t.snap), seq)?,
             };
             out.insert(k.clone(), track);
@@ -506,9 +564,14 @@ impl Playback {
                 continue;
             }
             let (default, snap) = self.settable(&k.0, &k.1)?;
+            // A new effect has its form and speed from the start of its fade.
+            let from = match effects::split(&k.1) {
+                Some((_, p)) if p != Param::Amount => v,
+                _ => default,
+            };
             out.insert(
                 k.clone(),
-                Track::start(default, v, vt, s, false, (default, snap), seq)?,
+                Track::start(from, v, vt, s, false, (default, snap), seq)?,
             );
         }
         Ok(out)

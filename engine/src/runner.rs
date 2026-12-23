@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 use crate::cues::{self, CueList};
 use crate::editor::{self, Editor};
+use crate::effects::{self, Param};
 use crate::fade::Curve;
 use crate::fixtures::FixtureRegistry;
 use crate::link::unregistered_fixtures;
@@ -96,8 +97,18 @@ impl Runner {
             .filter(|a| a.transition != Transition::Locked)
             .map(|a| a.name)
             .collect();
+        let fading: Vec<String> = profile
+            .attributes()
+            .into_iter()
+            .filter(|a| a.transition == Transition::Fade)
+            .map(|a| a.name)
+            .collect();
+        let known = |name: &String| {
+            let effect = effects::split(name);
+            settable.contains(name) || effect.is_some_and(|(a, _)| fading.iter().any(|f| f == a))
+        };
         for (name, preset) in &show.presets {
-            if let Some(a) = preset.keys().find(|a| !settable.contains(a)) {
+            if let Some(a) = preset.keys().find(|a| !known(a)) {
                 return Err(format!("preset {name}: {a} cannot be set"));
             }
         }
@@ -136,7 +147,7 @@ impl Runner {
         Ok(Runner {
             playback,
             saved: show.clone(),
-            editor: Editor::new(units, settable, show),
+            editor: Editor::new(units, settable, fading, show),
             frames,
             output: None,
             fade,
@@ -208,14 +219,15 @@ impl Runner {
             }
             ("q" | "q!", "") => return Ok(Reply::Quit),
             (_, rest) => {
-                return match self.editor.command(word, rest) {
+                let running = self.playback.effect_targets();
+                return match self.editor.command(word, rest, &running) {
                     Some(result) => {
                         let reply = result?;
                         self.show_edits(now_us)?;
                         Ok(Reply::Text(reply))
                     }
                     None => Err(format!("unknown command. {HELP}")),
-                }
+                };
             }
         }
         self.status(now_us).map(Reply::Text)
@@ -240,7 +252,10 @@ impl Runner {
         let status = self.playback.status(now_us).map_err(text)?;
         let mut values = self.playback.values_at(now_us).map_err(text)?;
         values.extend(self.editor.programmer().map(|(k, v)| (k.clone(), v)));
-        let level = |unit: &str, attribute: &str| {
+        let output = self.playback.with_effects(values.clone(), now_us);
+        let output = output.map_err(text)?;
+        let running = self.playback.effect_targets();
+        let level_in = |values: &BTreeMap<playback::Key, u16>, unit: &str, attribute: &str| {
             let set = values.get(&(unit.to_string(), attribute.to_string()));
             let default = || self.playback.renderer().default_of(unit, attribute);
             set.map(|&v| u64::from(v)).or_else(default)
@@ -260,7 +275,7 @@ impl Runner {
         let unit = |(number, id): (&u64, &String)| {
             let mut levels = serde_json::Map::new();
             for a in ON_UNIT {
-                if let Some(v) = level(id, a) {
+                if let Some(v) = level_in(&output, id, a) {
                     levels.insert(a.to_string(), json!(v));
                 }
             }
@@ -273,12 +288,19 @@ impl Runner {
         };
         let attribute = |name: &String| {
             let first = selection.first();
-            let of = |id: &String| level(id, name);
+            let of = |id: &String| level_in(&values, id, name);
             let shown = first.or_else(|| self.editor.units().values().next());
             let snap = shown.and_then(|id| self.playback.renderer().transition_of(id, name));
             json!({
                 "name": name,
                 "snap": snap == Some(Transition::Snap),
+                "effect": self.editor.effect_on(&running, name).map(|e| json!({
+                    "name": e.name,
+                    "to": e.to,
+                    "bpm": e.bpm,
+                    "spread": e.spread,
+                })),
+                "moves": snap != Some(Transition::Snap),
                 "value": shown.and_then(of),
                 "mixed": selection.iter().any(|id| Some(of(id)) != first.map(of)),
                 "programmer": selection
@@ -404,11 +426,19 @@ impl Runner {
             out.push_str(&format!(", next cue in {:.1} s", left as f64 / 1e6));
         }
         out.push_str(&format!(" | {}:", self.first_fixture));
+        let mut moving = BTreeSet::new();
         for ((fixture, attribute), v) in self.playback.values_at(now_us).map_err(text)? {
-            if fixture == self.first_fixture {
+            if let Some((_, param)) = effects::split(&attribute) {
+                if param == Param::Amount && v > 0 {
+                    moving.insert(fixture);
+                }
+            } else if fixture == self.first_fixture {
                 let percent = f64::from(v) * 100.0 / 65535.0;
                 out.push_str(&format!(" {attribute} {percent:.0}%"));
             }
+        }
+        if !moving.is_empty() {
+            out.push_str(&format!(" | effects on {} units", moving.len()));
         }
         let values = self.editor.programmer().len();
         if values > 0 {

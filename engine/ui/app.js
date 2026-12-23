@@ -163,27 +163,43 @@ const title = (name) => {
   return name === "cto" ? "CTO" : words[0].toUpperCase() + words.slice(1);
 };
 
-// Stepped attributes, such as wheels, are set as the DMX value in the chart
-// from the maker. The others are in percent.
-function fader(attribute) {
-  const { name, snap } = attribute;
+// A fader. `lines` turns its position into commands and `show` into text.
+function slider(name, key, range, lines, show) {
   const e = make("label", "fader");
   const input = make("input");
   const out = make("output");
-  Object.assign(input, { type: "range", min: 0, max: snap ? 255 : 100, step: snap ? 1 : 0.1 });
-  e.append(make("span", "", title(name)), input, out);
+  Object.assign(input, { type: "range", ...range });
+  e.append(make("span", "", name), input, out);
   const f = { e, input, out, gesture: null, until: 0 };
   input.addEventListener("input", () => {
     f.gesture ??= newGesture();
     f.until = performance.now() + 400;
-    out.textContent = snap ? `dmx ${input.value}` : `${Math.round(input.value)}%`;
-    send([`${name} ${snap ? "dmx " : ""}${input.value}`], f.gesture, name);
+    out.textContent = show(Number(input.value));
+    send(lines(Number(input.value)), f.gesture, key);
   });
   // A drag that ends where it began gives no change event.
   for (const end of ["change", "pointerup", "pointercancel", "blur"])
     input.addEventListener(end, () => { f.gesture = null; });
+  // Do not pull the handle out of the hand.
+  f.free = () => f.gesture === null && performance.now() >= f.until;
+  f.set = (value, text) => {
+    if (!f.free()) return;
+    input.value = value;
+    out.textContent = text ?? show(value);
+  };
+  return f;
+}
+
+const percent = (v) => `${Math.round(v)}%`;
+
+// Stepped attributes, such as wheels, are set as the DMX value in the chart
+// from the maker. The others are in percent.
+function fader({ name, snap }) {
+  const f = snap
+    ? slider(title(name), name, { min: 0, max: 255, step: 1 }, (v) => [`${name} dmx ${v}`], (v) => `dmx ${v}`)
+    : slider(title(name), name, { min: 0, max: 100, step: 0.1 }, (v) => [`${name} ${v}`], percent);
   const place = POSITION.includes(name) ? "position-faders" : MAIN.includes(name) ? "main-faders" : "more-faders";
-  $(place).append(e);
+  $(place).append(f.e);
   if (name === "dimmer") $(place).append($("colour-row"));
   return f;
 }
@@ -194,12 +210,131 @@ function drawFader(attribute, enabled) {
   const f = faders.get(name);
   f.input.disabled = !enabled;
   f.e.classList.toggle("held", programmer);
-  // Do not pull the handle out of the hand.
-  if (f.gesture !== null || performance.now() < f.until) return;
   const shown = snap ? value >> 8 : (value / FULL) * 100;
-  f.input.value = shown;
-  f.out.textContent = !enabled ? "" : mixed ? "mixed" : snap ? `dmx ${shown}` : `${Math.round(shown)}%`;
+  f.set(shown, !enabled ? "" : mixed ? "mixed" : undefined);
 }
+
+// -- effects --------------------------------------------------------------
+
+const COLOUR = ["cyan", "magenta", "yellow"];
+const inks = (hex) => COLOUR.map((name, i) =>
+  [name, ((1 - parseInt(hex.slice(1 + 2 * i, 3 + 2 * i), 16) / 255) * 100).toFixed(1)]);
+const hexOf = (level) => "#" + COLOUR
+  .map((c) => Math.round(255 * (1 - level(c))).toString(16).padStart(2, "0")).join("");
+
+// Pan with tilt, and the three inks, are handled as one effect.
+const TOGETHER = { circle: ["Circle", POSITION], colour: ["Colour", COLOUR] };
+
+function drawEffectChoice(attributes) {
+  if ($("effect-on").options.length) return;
+  const moves = attributes.filter((a) => a.moves).map((a) => a.name);
+  const has = (names) => names.every((n) => moves.includes(n));
+  const first = ["dimmer", "colour", "circle", "pan", "tilt"];
+  const rest = moves.filter((n) => !first.includes(n));
+  for (const name of [...first, ...rest]) {
+    const group = TOGETHER[name];
+    if (group ? !has(group[1]) : !moves.includes(name)) continue;
+    const o = make("option", "", group ? group[0] : title(name));
+    o.value = name;
+    $("effect-on").append(o);
+  }
+  chooseEffect();
+}
+
+function chooseEffect() {
+  const on = $("effect-on").value;
+  const position = on === "circle" || POSITION.includes(on);
+  $("effect-to-row").hidden = on === "colour";
+  $("effect-colour-row").hidden = on !== "colour";
+  $("effect-to-name").textContent = position ? "size" : "to";
+  $("effect-to").value = position ? 20 : 0;
+  for (const b of $("new-effect").querySelectorAll("button")) b.hidden = on === "circle" && b.value !== "wave";
+  $("new-effect").querySelector("[value=wave]").textContent = on === "circle" ? "Start" : "Wave";
+}
+
+function effectLines(shape, on, to) {
+  if (on === "circle") return [`circle ${to}`];
+  if (on === "colour") return inks(to).map(([name, v]) => `${shape} ${name} ${v}`);
+  return [`${shape} ${on} ${to}`];
+}
+
+// The speed fader covers 0.5 to 300 BPM in even steps for the ear.
+const toBpm = (v) => {
+  const bpm = 0.5 * 600 ** (v / 1000);
+  return bpm < 10 ? Number(bpm.toFixed(1)) : Math.round(bpm);
+};
+const fromBpm = (bpm) => (1000 * Math.log(Math.max(bpm, 0.5) / 0.5)) / Math.log(600);
+
+const effectRows = new Map();
+function effectRow(on, attributes) {
+  const position = on === "circle" || POSITION.includes(on);
+  const row = { shape: "wave", e: make("div", "effect") };
+  row.name = make("span");
+  if (on === "colour") {
+    const label = make("label", "", "To ");
+    const input = make("input");
+    input.type = "color";
+    row.until = 0;
+    row.gesture = null;
+    input.addEventListener("input", () => {
+      row.gesture ??= newGesture();
+      row.until = performance.now() + 400;
+      send(effectLines(row.shape, on, input.value), row.gesture, "effect colour");
+    });
+    for (const end of ["change", "blur"]) input.addEventListener(end, () => { row.gesture = null; });
+    label.append(input);
+    row.to = {
+      e: label,
+      set: (hex) => {
+        if (row.gesture === null && performance.now() > row.until && input.value !== hex) input.value = hex;
+      },
+    };
+  } else {
+    row.to = slider(position ? "Size" : "To", `effect ${on}`, { min: position ? 1 : 0, max: 100, step: 0.5 },
+      (v) => effectLines(row.shape, on, v), percent);
+  }
+  const each = (word, v) => attributes.map((a) => `${word} ${a} ${v}`);
+  row.speed = slider("Speed", `speed ${on}`, { min: 0, max: 1000, step: 1 },
+    (v) => each("speed", toBpm(v)), (v) => `${toBpm(v)} BPM`);
+  row.spread = slider("Spread", `spread ${on}`, { min: 0, max: 400, step: 5 }, (v) => each("spread", v), percent);
+  const stop = make("button", "", "Stop");
+  stop.addEventListener("click", () => run(...attributes.map((a) => `stop ${a}`)));
+  row.e.append(row.name, row.to.e, row.speed.e, row.spread.e, stop);
+  $("running").append(row.e);
+  return row;
+}
+
+function drawEffects(attributes, enabled) {
+  drawEffectChoice(attributes);
+  for (const e of $("new-effect").elements) e.disabled = !enabled;
+  const found = new Map(attributes.filter((a) => a.effect).map((a) => [a.name, a.effect]));
+  const shown = new Map();
+  for (const [on, [, names]] of Object.entries(TOGETHER)) {
+    if (!names.every((n) => found.has(n))) continue;
+    shown.set(on, names);
+  }
+  for (const name of found.keys())
+    if (![...shown.values()].some((names) => names.includes(name))) shown.set(name, [name]);
+  for (const [on, row] of effectRows) row.e.hidden = !shown.has(on);
+  for (const [on, names] of shown) {
+    if (!effectRows.has(on)) effectRows.set(on, effectRow(on, names));
+    const row = effectRows.get(on);
+    const effect = found.get(names[0]);
+    row.shape = effect.name;
+    row.name.textContent = on === "circle" ? "Circle" : `${TOGETHER[on]?.[0] ?? title(on)} ${effect.name}`;
+    row.to.set(on === "colour" ? hexOf((c) => found.get(c).to / 100) : effect.to);
+    row.speed.set(fromBpm(effect.bpm), `${Number(effect.bpm.toFixed(1))} BPM`);
+    row.spread.set(effect.spread);
+  }
+}
+
+$("effect-on").addEventListener("change", chooseEffect);
+$("new-effect").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const on = $("effect-on").value;
+  const to = on === "colour" ? $("effect-colour").value : $("effect-to").value.trim();
+  run(...effectLines(event.submitter?.value ?? "wave", on, to));
+});
 
 let padGesture = null;
 let padUntil = 0;
@@ -230,11 +365,7 @@ let colourUntil = 0;
 $("colour").addEventListener("input", (event) => {
   colourGesture ??= newGesture();
   colourUntil = performance.now() + 400;
-  const lines = ["cyan", "magenta", "yellow"].map((name, i) => {
-    const part = parseInt(event.target.value.slice(1 + 2 * i, 3 + 2 * i), 16) / 255;
-    return `${name} ${((1 - part) * 100).toFixed(1)}`;
-  });
-  send(lines, colourGesture, "colour");
+  send(inks(event.target.value).map((ink) => ink.join(" ")), colourGesture, "colour");
 });
 for (const end of ["change", "blur"]) $("colour").addEventListener(end, () => { colourGesture = null; });
 
@@ -303,10 +434,10 @@ function draw() {
   [...s.attributes].sort((a, b) => place(a) - place(b)).forEach((a) => drawFader(a, enabled));
   const level = (name) => (s.attributes.find((a) => a.name === name)?.value ?? 0) / FULL;
   if (padGesture === null && performance.now() > padUntil) placeDot(level("pan"), level("tilt"));
+  drawEffects(s.attributes, enabled);
   $("colour").disabled = !enabled;
   if (colourGesture === null && performance.now() > colourUntil) {
-    const colour = "#" + ["cyan", "magenta", "yellow"]
-      .map((c) => Math.round(255 * (1 - level(c))).toString(16).padStart(2, "0")).join("");
+    const colour = hexOf(level);
     if ($("colour").value !== colour) $("colour").value = colour;
   }
   $("values").classList.toggle("busy", s.programmer > 0);

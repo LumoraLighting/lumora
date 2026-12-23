@@ -93,10 +93,30 @@ clear
 - `preset` takes only values you have set yourself, not those that came from another preset.
 - Shows saved with groups and presets cannot be opened by older versions. Old shows still open.
 
+### Effects
+An effect moves an attribute on the selected units until you stop it. It is stored in cues and presets like other values, and fades in and out with the cue.
+
+| Command | Does |
+|---|---|
+| `wave dimmer 0` | Glide between the value now and 0 %, as a wave over the units |
+| `chase dimmer 100` | One unit at a time goes to 100 %. Set `dimmer 0` first |
+| `step`, `ramp` | Half the time on and half off, or a slide that starts over |
+| `circle 20`, `wave pan 20` | Move around the position now. The size is a percentage of the range |
+| `speed 30` | 30 BPM, that is 30 cycles per minute. From 0.1 to 300 |
+| `spread 100` | One wave over the selected units. 0 is all together, 200 is two waves |
+| `stop` | End the effects on the selected units. Store it to end them in a cue |
+
+- `speed`, `spread` and `stop` work on all effects of the selected units, or on one: `speed pan 5`.
+- Only attributes that fade can have effects, so not wheels or the shutter.
+- Effects track: they go on in later cues until a cue stops them. Pause holds them too.
+- A circle is even in DMX values. How round it looks on stage depends on where the unit points.
+- Fast steps and chases flash. Flashing light can trigger epileptic seizures.
+
 ## Control page
 Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on the same computer. The terminal must stay open, and its commands still work.
 
 - Click units to select them. Shift-click selects a range. The beams show dimmer, colour, zoom and where the dot is on the pan and tilt pad. They are a drawing, not a simulation of the stage.
+- Choose what to move under Effects and start it. Each running effect gets its own faders for value or size, speed and spread. They show the first selected unit.
 - Colour wheels, gobos, shutter and other attributes are not drawn. A dashed ring on a unit means that a colour wheel is in use.
 - One drag of a fader is one step for Undo.
 - Values you set are pink until you press Clear. Then the cues show again.
