@@ -70,11 +70,11 @@ class Merger:
         self._programmer[(fixture, attribute)] = _level(value)
 
     def clear_programmer(self, fixture=None, attribute=None):
-        """Clear one value, or everything when called without arguments."""
-        if fixture is None and attribute is None:
-            self._programmer.clear()
-        else:
-            self._programmer.pop((fixture, attribute), None)
+        """Clear matching values. An omitted argument matches everything."""
+        self._programmer = {
+            (f, a): v for (f, a), v in self._programmer.items()
+            if (fixture is not None and f != fixture)
+            or (attribute is not None and a != attribute)}
 
     def resolve(self):
         """Return {(fixture, attribute): (value, winning source)}."""

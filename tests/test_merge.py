@@ -94,6 +94,22 @@ class ValueMerge(unittest.TestCase):
         m.set_value("a", "f", "dim", 65535)
         self.assertEqual(m.resolve()[("f", "dim")], (65535, "a"))
 
+    def test_clear_programmer_by_fixture_or_attribute(self):
+        def programmed():
+            m = Merger()
+            for f, a in [("f1", "dim"), ("f1", "pan"), ("f2", "dim")]:
+                m.set_programmer(f, a, 5)
+            return m
+        for args, left in [
+                ({"fixture": "f1"}, [("f2", "dim")]),
+                ({"attribute": "dim"}, [("f1", "pan")]),
+                ({"fixture": "f1", "attribute": "dim"}, [("f1", "pan"), ("f2", "dim")]),
+                ({}, [])]:
+            with self.subTest(args=args):
+                m = programmed()
+                m.clear_programmer(**args)
+                self.assertEqual(sorted(m.resolve()), left)
+
 
 if __name__ == "__main__":
     unittest.main()
