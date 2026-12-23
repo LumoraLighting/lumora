@@ -1,1 +1,349 @@
-//! Fixture profiles. Not implemented yet.
+//! Fixture profiles and frame rendering. Port of `lumora/profile.py`.
+//!
+//! A [`Renderer`] validates a patch and its profiles once; `render_into` then
+//! fills caller-owned buffers without allocating.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde_json::Value;
+
+use crate::patch::{Patch, UNIVERSE_SIZE};
+use crate::text::write_json_string;
+
+pub const MAX_VALUE: u64 = 65535;
+/// Bytes per DMX frame.
+pub const FRAME_SIZE: usize = 512;
+
+/// One frame per patched universe.
+pub type Frame = [u8; FRAME_SIZE];
+/// Values keyed by fixture id, then attribute name.
+pub type Values = BTreeMap<String, BTreeMap<String, u64>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    InvalidText(&'static str),
+    InvalidChannels,
+    InvalidOffset,
+    DuplicateAttribute,
+    ChannelUsedTwice,
+    InvalidLevel,
+    UnknownFixture,
+    MissingProfile,
+    UnknownAttribute,
+    ChannelMismatch,
+    BufferSize,
+    Parse(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::InvalidText(n) => write!(f, "{n} must be a non-empty string"),
+            Error::InvalidChannels => write!(f, "channels must be 1..512"),
+            Error::InvalidOffset => write!(f, "offset outside channel count"),
+            Error::DuplicateAttribute => write!(f, "duplicate attribute name"),
+            Error::ChannelUsedTwice => write!(f, "channel used twice"),
+            Error::InvalidLevel => write!(f, "value must be 0..65535"),
+            Error::UnknownFixture => write!(f, "unknown fixture"),
+            Error::MissingProfile => write!(f, "fixture without profile"),
+            Error::UnknownAttribute => write!(f, "unknown attribute"),
+            Error::ChannelMismatch => write!(f, "channel count differs from patch"),
+            Error::BufferSize => write!(f, "frame buffer count differs from universe count"),
+            Error::Parse(m) => write!(f, "invalid profile text: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn text(value: &str, name: &'static str) -> Result<(), Error> {
+    if value.is_empty() {
+        Err(Error::InvalidText(name))
+    } else {
+        Ok(())
+    }
+}
+
+/// An attribute row: coarse offset, optional fine offset (both 1-based) and a
+/// 16-bit default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribute {
+    pub name: String,
+    pub coarse: u64,
+    pub fine: Option<u64>,
+    pub default: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    manufacturer: String,
+    model: String,
+    mode: String,
+    channels: u64,
+    attrs: BTreeMap<String, (u64, Option<u64>, u64)>, // name -> (coarse, fine, default)
+}
+
+impl Profile {
+    pub fn new(
+        manufacturer: &str,
+        model: &str,
+        mode: &str,
+        channels: u64,
+        attributes: &[Attribute],
+    ) -> Result<Self, Error> {
+        text(manufacturer, "manufacturer")?;
+        text(model, "model")?;
+        text(mode, "mode")?;
+        if !(1..=UNIVERSE_SIZE).contains(&channels) {
+            return Err(Error::InvalidChannels);
+        }
+        let mut attrs = BTreeMap::new();
+        let mut used = BTreeSet::new();
+        for a in attributes {
+            text(&a.name, "attribute name")?;
+            if attrs.contains_key(&a.name) {
+                return Err(Error::DuplicateAttribute);
+            }
+            for off in std::iter::once(a.coarse).chain(a.fine) {
+                if !(1..=channels).contains(&off) {
+                    return Err(Error::InvalidOffset);
+                }
+                if !used.insert(off) {
+                    return Err(Error::ChannelUsedTwice);
+                }
+            }
+            if a.default > MAX_VALUE {
+                return Err(Error::InvalidLevel);
+            }
+            attrs.insert(a.name.clone(), (a.coarse, a.fine, a.default));
+        }
+        Ok(Self {
+            manufacturer: manufacturer.to_string(),
+            model: model.to_string(),
+            mode: mode.to_string(),
+            channels,
+            attrs,
+        })
+    }
+
+    pub fn channels(&self) -> u64 {
+        self.channels
+    }
+
+    /// Snapshot sorted by name.
+    pub fn attributes(&self) -> Vec<Attribute> {
+        self.attrs
+            .iter()
+            .map(|(n, &(coarse, fine, default))| Attribute {
+                name: n.clone(),
+                coarse,
+                fine,
+                default,
+            })
+            .collect()
+    }
+
+    pub fn has(&self, attribute: &str) -> bool {
+        self.attrs.contains_key(attribute)
+    }
+
+    pub fn default(&self, attribute: &str) -> Option<u64> {
+        self.attrs.get(attribute).map(|a| a.2)
+    }
+
+    /// Same bytes as the Python `Profile.dumps`.
+    pub fn dumps(&self) -> String {
+        let mut out = String::from("{\"attributes\":[");
+        for (i, (name, &(coarse, fine, default))) in self.attrs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"coarse\":");
+            out.push_str(&coarse.to_string());
+            out.push_str(",\"default\":");
+            out.push_str(&default.to_string());
+            out.push_str(",\"fine\":");
+            match fine {
+                Some(f) => out.push_str(&f.to_string()),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"name\":");
+            write_json_string(&mut out, name);
+            out.push('}');
+        }
+        out.push_str("],\"channels\":");
+        out.push_str(&self.channels.to_string());
+        for (key, value) in [
+            ("manufacturer", &self.manufacturer),
+            ("mode", &self.mode),
+            ("model", &self.model),
+        ] {
+            out.push_str(",\"");
+            out.push_str(key);
+            out.push_str("\":");
+            write_json_string(&mut out, value);
+        }
+        out.push('}');
+        out
+    }
+
+    pub fn loads(text: &str) -> Result<Self, Error> {
+        let parse = |m: &str| Error::Parse(m.to_string());
+        let data: Value = serde_json::from_str(text).map_err(|e| Error::Parse(e.to_string()))?;
+        let obj = data
+            .as_object()
+            .ok_or_else(|| parse("expected an object"))?;
+        let field = |o: &serde_json::Map<String, Value>, k: &str| {
+            o.get(k)
+                .cloned()
+                .ok_or_else(|| Error::Parse(format!("missing {k}")))
+        };
+        let string = |o: &serde_json::Map<String, Value>, k: &'static str| match o.get(k) {
+            Some(Value::String(s)) => Ok(s.clone()),
+            _ => Err(Error::InvalidText(k)),
+        };
+        let int = |v: Value, m: &str| v.as_u64().ok_or_else(|| parse(m));
+        let rows = match obj.get("attributes") {
+            Some(Value::Array(rows)) => rows,
+            _ => return Err(parse("attributes must be an array")),
+        };
+        let mut attributes = Vec::with_capacity(rows.len());
+        for row in rows {
+            let r = row
+                .as_object()
+                .ok_or_else(|| parse("attribute must be an object"))?;
+            let fine = match r.get("fine") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(int(v.clone(), "fine must be an integer")?),
+            };
+            attributes.push(Attribute {
+                name: string(r, "name")?,
+                coarse: int(field(r, "coarse")?, "coarse must be an integer")?,
+                fine,
+                default: int(field(r, "default")?, "default must be an integer")?,
+            });
+        }
+        let channels = int(field(obj, "channels")?, "channels must be an integer")?;
+        Self::new(
+            &string(obj, "manufacturer")?,
+            &string(obj, "model")?,
+            &string(obj, "mode")?,
+            channels,
+            &attributes,
+        )
+    }
+
+    /// Write this fixture's channels into `frame` at 0-based index `base`.
+    /// The caller has checked `base + channels <= FRAME_SIZE` and the values.
+    fn write(&self, frame: &mut Frame, base: usize, values: Option<&BTreeMap<String, u64>>) {
+        for (name, &(coarse, fine, default)) in &self.attrs {
+            let v = values.and_then(|m| m.get(name)).copied().unwrap_or(default);
+            // Offsets were checked against `channels` and the patch range.
+            frame[base + coarse as usize - 1] = (v >> 8) as u8;
+            if let Some(fine) = fine {
+                frame[base + fine as usize - 1] = (v & 0xFF) as u8;
+            }
+        }
+    }
+}
+
+struct Slot {
+    profile: Profile,
+    universe: usize, // index into `Renderer::universes`
+    base: usize,     // 0-based channel index
+}
+
+/// A validated patch plus profiles, ready to render without further allocation.
+pub struct Renderer {
+    universes: Vec<u64>,
+    slots: Vec<Slot>,
+    by_fixture: BTreeMap<String, usize>,
+}
+
+impl Renderer {
+    pub fn new(patch: &Patch, profiles: &BTreeMap<String, Profile>) -> Result<Self, Error> {
+        if profiles.keys().any(|f| patch.get(f).is_none()) {
+            return Err(Error::UnknownFixture);
+        }
+        let mut universes: Vec<u64> = Vec::new();
+        let mut slots = Vec::new();
+        let mut by_fixture = BTreeMap::new();
+        for e in patch.entries() {
+            let profile = profiles.get(&e.fixture).ok_or(Error::MissingProfile)?;
+            if profile.channels != e.channels {
+                return Err(Error::ChannelMismatch);
+            }
+            // Entries are sorted by universe, so a new universe is always last.
+            if universes.last() != Some(&e.universe) {
+                universes.push(e.universe);
+            }
+            by_fixture.insert(e.fixture, slots.len());
+            slots.push(Slot {
+                profile: profile.clone(),
+                universe: universes.len() - 1,
+                base: (e.address - 1) as usize,
+            });
+        }
+        Ok(Self {
+            universes,
+            slots,
+            by_fixture,
+        })
+    }
+
+    /// Patched universes in ascending order; `render_into` buffers follow it.
+    pub fn universes(&self) -> &[u64] {
+        &self.universes
+    }
+
+    /// Fill `frames` (one per universe, in `universes()` order). Does not
+    /// allocate. On error the buffers are untouched.
+    pub fn render_into(&self, values: &Values, frames: &mut [Frame]) -> Result<(), Error> {
+        if frames.len() != self.universes.len() {
+            return Err(Error::BufferSize);
+        }
+        for (fixture, attrs) in values {
+            if attrs.is_empty() {
+                continue;
+            }
+            let slot = self.by_fixture.get(fixture).ok_or(Error::UnknownFixture)?;
+            let profile = &self.slots[*slot].profile;
+            for (attr, &v) in attrs {
+                if !profile.has(attr) {
+                    return Err(Error::UnknownAttribute);
+                }
+                if v > MAX_VALUE {
+                    return Err(Error::InvalidLevel);
+                }
+            }
+        }
+        for f in frames.iter_mut() {
+            *f = [0; FRAME_SIZE];
+        }
+        for (fixture, slot) in &self.by_fixture {
+            let s = &self.slots[*slot];
+            s.profile
+                .write(&mut frames[s.universe], s.base, values.get(fixture));
+        }
+        Ok(())
+    }
+
+    /// Allocating convenience wrapper around `render_into`.
+    pub fn render(&self, values: &Values) -> Result<Vec<Frame>, Error> {
+        let mut frames = vec![[0; FRAME_SIZE]; self.universes.len()];
+        self.render_into(values, &mut frames)?;
+        Ok(frames)
+    }
+}
+
+/// Python `render_frames`: `{universe: frame}` for every patched universe.
+pub fn render_frames(
+    patch: &Patch,
+    profiles: &BTreeMap<String, Profile>,
+    values: &Values,
+) -> Result<BTreeMap<u64, Frame>, Error> {
+    let r = Renderer::new(patch, profiles)?;
+    let frames = r.render(values)?;
+    Ok(r.universes.iter().copied().zip(frames).collect())
+}
