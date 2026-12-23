@@ -33,6 +33,15 @@ class Patch:
     def get(self, fixture_id):
         return self._entries[fixture_id]
 
+    def entries(self):
+        """Return a list of (fixture_id, universe, address, channels).
+
+        Deterministic: sorted by universe, address, then id. The list is a
+        snapshot, so callers cannot change the patch through it.
+        """
+        return [(f, u, a, c) for u, a, c, f in sorted(
+            (u, a, c, f) for f, (u, a, c) in self._entries.items())]
+
     def dumps(self):
         """Deterministic output: sorted by universe, address, then id."""
         rows = sorted((u, a, c, f) for f, (u, a, c) in self._entries.items())
