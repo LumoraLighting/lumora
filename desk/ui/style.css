@@ -223,6 +223,7 @@ summary { cursor: pointer; padding: 8px 0; }
   align-items: center;
 }
 #reply { white-space: pre-wrap; max-height: 30vh; overflow-y: auto; overflow-wrap: anywhere; }
+#plugins { color: var(--standby); }
 #dark { flex-wrap: nowrap; gap: 16px; }
 #master .fader { grid-template-columns: auto 150px 3.2em; min-height: 0; }
 #master .fader input::-webkit-slider-runnable-track { background: var(--muted); }

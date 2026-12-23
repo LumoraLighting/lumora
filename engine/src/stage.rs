@@ -19,8 +19,8 @@ use crate::fade::{Curve, FadeSettings};
 use crate::output::{self, Output};
 use crate::playback::{self, Key, Playback};
 use crate::profile::{Frame, Values, FRAME_SIZE};
-use crate::rig::{self, Types, Units};
-use crate::wire::{Answer, Ask, Do, Edit, Look};
+use crate::rig::{self, Types, Unit, Units};
+use crate::wire::{Answer, Ask, Cue, Do, Edit, Look, RigUnit};
 
 /// Taps further apart than this start over.
 const TAP_PAUSE_US: i64 = 3_000_000;
@@ -34,6 +34,12 @@ pub struct Stage {
     cues: CueList,
     /// Values that override the cues.
     values: BTreeMap<Key, u16>,
+    /// Names of the plugins that have set values, by a number that is never
+    /// used again.
+    plugins: BTreeMap<u64, String>,
+    /// Their values, under those above. The latest is last.
+    plugin_values: BTreeMap<Key, Vec<(u64, u16)>>,
+    rig: Vec<RigUnit>,
     frames: Vec<Frame>,
     output: Option<Output>,
     /// For release, and for cues without their own timing.
@@ -59,6 +65,9 @@ impl Stage {
             playback: Playback::new(renderer),
             cues: CueList::new(),
             values: BTreeMap::new(),
+            plugins: BTreeMap::new(),
+            plugin_values: BTreeMap::new(),
+            rig: Vec::new(),
             frames: Vec::new(),
             output: None,
             fade: FadeSettings {
@@ -106,6 +115,16 @@ impl Stage {
                 let values = self.values.iter();
                 let values = values.map(|((u, a), &v)| (u.clone(), a.clone(), v));
                 Answer::Programmer(values.collect())
+            }
+            Ask::Rig => Answer::Rig(self.rig.clone()),
+            Ask::Cues => {
+                let cue = |id: String| {
+                    let number = self.cues.number(&id).map_err(text)?.to_string();
+                    let name = self.cues.name(&id).map_err(text)?.map(str::to_string);
+                    Ok(Cue { id, number, name })
+                };
+                let cues = self.cues.order().into_iter().map(cue);
+                Answer::Cues(cues.collect::<Result<_, String>>()?)
             }
         })
     }
@@ -159,6 +178,75 @@ impl Stage {
         Ok(Answer::Done)
     }
 
+    /// See [`crate::wire::Request::Set`]. `id` is a number for this plugin only.
+    pub fn set(
+        &mut self,
+        id: u64,
+        name: &str,
+        values: Vec<(String, String, u16)>,
+        gone: Vec<(String, String)>,
+    ) -> Result<Answer, String> {
+        for (unit, attribute, _) in &values {
+            let can = self.playback.can_set(unit, attribute);
+            can.map_err(|e| format!("{unit} {attribute}: {e}"))?;
+        }
+        self.drawn = None;
+        self.plugins.insert(id, name.to_string());
+        for key in &gone {
+            if let Some(all) = self.plugin_values.get_mut(key) {
+                all.retain(|(of, _)| *of != id);
+            }
+        }
+        for (unit, attribute, v) in values {
+            let key = (unit, attribute);
+            if !self.values.contains_key(&key) {
+                let set = self.playback.set_programmer(&key.0, &key.1, v.into());
+                set.map_err(text)?;
+            }
+            let all = self.plugin_values.entry(key).or_default();
+            all.retain(|(of, _)| *of != id);
+            all.push((id, v));
+        }
+        if !gone.is_empty() {
+            self.override_cues()?;
+        }
+        Ok(Answer::Done)
+    }
+
+    /// Take back everything that the plugin has set.
+    pub fn leave(&mut self, id: u64) -> Result<(), String> {
+        if self.plugins.remove(&id).is_none() {
+            return Ok(());
+        }
+        self.drawn = None;
+        for all in self.plugin_values.values_mut() {
+            all.retain(|(of, _)| *of != id);
+        }
+        self.override_cues()
+    }
+
+    /// What overrides the cues: values of plugins, and over them the others.
+    fn overriding(&self) -> impl Iterator<Item = (&Key, u16)> {
+        let plugins = self.plugin_values.iter();
+        let plugins = plugins.filter_map(|(k, all)| Some((k, all.last()?.1)));
+        plugins.chain(self.values.iter().map(|(k, &v)| (k, v)))
+    }
+
+    /// Give the playback all of [`Stage::overriding`] anew.
+    fn override_cues(&mut self) -> Result<(), String> {
+        // Plugins do not know of a new patch.
+        let playback = &self.playback;
+        self.plugin_values
+            .retain(|(unit, a), all| !all.is_empty() && playback.can_set(unit, a).is_ok());
+        let all: Vec<(Key, u16)> = self.overriding().map(|(k, v)| (k.clone(), v)).collect();
+        self.playback.clear_programmer(None, None);
+        for ((unit, attribute), v) in all {
+            let set = self.playback.set_programmer(&unit, &attribute, v.into());
+            set.map_err(text)?;
+        }
+        Ok(())
+    }
+
     /// The id of the cue that was started last.
     pub fn current_cue(&self) -> Option<&str> {
         self.playback.current_cue()
@@ -177,7 +265,13 @@ impl Stage {
 
     fn look(&self, now_us: i64) -> Result<Look, String> {
         let status = self.playback.status(now_us).map_err(text)?;
+        let mut held: BTreeMap<u64, usize> = BTreeMap::new();
+        for (id, _) in self.plugin_values.values().flatten() {
+            *held.entry(*id).or_default() += 1;
+        }
+        let name = |(id, n)| Some((self.plugins.get(&id)?.clone(), n));
         Ok(Look {
+            plugins: held.into_iter().filter_map(name).collect(),
             current: status.current,
             fading: status.fading,
             paused: status.paused,
@@ -198,7 +292,7 @@ impl Stage {
             Some((at, shown)) if (0..FRESH_US).contains(&(now_us - at)) => Ok(shown.clone()),
             _ => {
                 let mut values = self.playback.values_at(now_us).map_err(text)?;
-                values.extend(self.values.iter().map(|(k, &v)| (k.clone(), v)));
+                values.extend(self.overriding().map(|(k, v)| (k.clone(), v)));
                 let output = self.playback.output(values, now_us).map_err(text)?;
                 Ok(Arc::new(by_unit(output)))
             }
@@ -228,6 +322,21 @@ impl Stage {
             None => None,
         };
         let new_patch = renderer.is_some();
+        if let Some(patch) = &edit.patch {
+            let unit = |(&number, unit): (&u64, &Unit)| {
+                let profile = patch.types.get(&unit.kind);
+                let names = profile.into_iter().flat_map(|p| {
+                    let names = p.names().filter(|n| rig::takes(p, n));
+                    names.map(str::to_string)
+                });
+                RigUnit {
+                    number,
+                    id: unit.fixture.clone(),
+                    attributes: names.collect(),
+                }
+            };
+            self.rig = patch.units.iter().map(unit).collect();
+        }
         if let Some(renderer) = renderer {
             self.playback.set_renderer(renderer);
             let universes = self.universes();
@@ -251,11 +360,7 @@ impl Stage {
             self.values.insert(key, *v);
         }
         if edit.whole || new_patch || !edit.values_gone.is_empty() {
-            self.playback.clear_programmer(None, None);
-            for ((unit, attribute), &v) in &self.values {
-                let set = self.playback.set_programmer(unit, attribute, v.into());
-                set.map_err(text)?;
-            }
+            self.override_cues()?;
         } else {
             for (unit, attribute, v) in &edit.values {
                 let set = self.playback.set_programmer(unit, attribute, (*v).into());

@@ -291,6 +291,11 @@ impl Playback {
         }
     }
 
+    /// Whether [`Playback::set_programmer`] takes it.
+    pub fn can_set(&self, fixture: &str, attribute: &str) -> Result<(), Error> {
+        self.settable(fixture, attribute).map(|_| ())
+    }
+
     /// Programmer values override playback until cleared.
     pub fn set_programmer(
         &mut self,

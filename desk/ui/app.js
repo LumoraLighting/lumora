@@ -718,6 +718,10 @@ function draw() {
   drawUnits(s.units);
   drawBars(s.units);
   drawPatch(s);
+  const plugins = s.plugins.map(([name, n]) => `${name} sets ${n} value${n === 1 ? "" : "s"}`);
+  $("plugins").textContent = plugins.join(", ");
+  $("plugins").hidden = !plugins.length;
+  $("plugins").title = "Plugins override the cues. To put one out: plugin NAME off";
   master.set(s.master);
   master.e.classList.toggle("held", s.master < 100);
   $("blackout").textContent = s.blackout ? "Blackout is on" : "Blackout";

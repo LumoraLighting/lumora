@@ -21,14 +21,18 @@ use lumora_engine::playback::{Key, Playback};
 use lumora_engine::profile::{Frame, Profile, Transition, Values};
 use lumora_engine::rig::{self, Rig, Types, Units};
 use lumora_engine::stage::Stage;
-use lumora_engine::wire::{decode, encode, Answer, Ask, Do, Edit, Look, Patched, Request};
+use lumora_engine::wire::{
+    decode, encode, Address, Answer, Ask, Do, Edit, Look, Patched, Plugin, Plugins, Request, Rights,
+};
 use serde_json::{json, Value};
 
 use crate::editor::{self, Editor, Target};
 use crate::show::Show;
 
 pub const HELP: &str =
-    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release | s: status | tap, or tempo BPM: the beat for effects | one: this is the first beat | blackout: off or back on | master PERCENT | save [FILE] | q: quit | help: editing commands";
+    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release | s: status | tap, or tempo BPM: the beat for effects | one: this is the first beat | blackout: off or back on | master PERCENT | save [FILE] | q: quit | plugins | help: editing commands";
+
+const PLUGIN: &str = "plugin NAME, and what it may do: play, values, master, or nothing to only look. plugin NAME off puts it out";
 
 /// Commands that depend on the effects in the cues that are playing.
 const EFFECTS: [&str; 9] = [
@@ -63,6 +67,8 @@ pub enum Reply {
     /// [`Runner::saved`] when that worked.
     Save(Option<String>),
     Quit,
+    /// Tell a plugin how to reach the engine, or that it may not any more.
+    Plugin(String, Option<Address>),
 }
 
 /// The engine: a program of its own, or one in here that is given the time.
@@ -100,6 +106,13 @@ impl Link {
         match self {
             Link::Here(stage) => as_sent(stage.act(as_sent(what)?, now_us)?),
             Link::There(client) => client.request(&Request::Do(what)),
+        }
+    }
+
+    fn plugins(&self, what: Plugins) -> Result<Answer, String> {
+        match self {
+            Link::Here(_) => Err("plugins need an engine that runs by itself".into()),
+            Link::There(client) => client.request(&Request::Plugins(what)),
         }
     }
 }
@@ -350,6 +363,8 @@ impl Runner {
             }
             ("save", "") => return Ok(Reply::Save(None)),
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
+            ("plugins", "") => return self.plugins().map(Reply::Text),
+            ("plugin", words) => return self.plugin(words),
             ("help", "") => return Ok(Reply::Text(format!("{HELP}\n{}", editor::HELP))),
             ("q", "") if !self.is_saved() => {
                 return Err("the show is not saved. Use save, or q! to quit without saving".into())
@@ -361,6 +376,55 @@ impl Runner {
             self.link.act(what, now_us)?;
         }
         self.status(now_us).map(Reply::Text)
+    }
+
+    /// `NAME`, what it may do, or `NAME off`.
+    fn plugin(&self, words: &str) -> Result<Reply, String> {
+        let mut words = words.split_whitespace();
+        let name = words.next().ok_or(PLUGIN)?.to_lowercase();
+        // It is also the name of a file.
+        let fits = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if name.len() > 32 || !name.chars().all(fits) {
+            return Err("a plugin name has at most 32 letters a to z, digits, - and _".into());
+        }
+        let words: Vec<&str> = words.collect();
+        if words == ["off"] {
+            self.link.plugins(Plugins::Dismiss(name.clone()))?;
+            return Ok(Reply::Plugin(name, None));
+        }
+        let mut may = Rights::default();
+        for word in words {
+            match word {
+                "look" => {}
+                "play" => may.play = true,
+                "values" => may.values = true,
+                "master" => may.master = true,
+                _ => return Err(PLUGIN.into()),
+            }
+        }
+        let admit = Plugins::Admit(Plugin {
+            name: name.clone(),
+            may,
+        });
+        match self.link.plugins(admit)? {
+            Answer::Address(address) => Ok(Reply::Plugin(name, Some(address))),
+            _ => Err(ODD.into()),
+        }
+    }
+
+    fn plugins(&self) -> Result<String, String> {
+        let Answer::Plugins(all) = self.link.plugins(Plugins::List)? else {
+            return Err(ODD.into());
+        };
+        let row = |(plugin, here): &(Plugin, bool)| {
+            let here = if *here { "connected" } else { "not connected" };
+            format!("{}: may {}, {here}", plugin.name, plugin.may)
+        };
+        let rows: Vec<String> = all.iter().map(row).collect();
+        match rows.is_empty() {
+            true => Ok(format!("no plugins. {PLUGIN}")),
+            false => Ok(rows.join("\n")),
+        }
     }
 
     fn change(&mut self, word: &str, rest: &str, now_us: i64) -> Result<String, String> {
@@ -607,6 +671,7 @@ impl Runner {
             "programmer": self.editor.programmer().len(),
             "saved": self.is_saved(),
             "sending": look.sending,
+            "plugins": look.plugins,
             "problem": look.problem,
         }))
     }
@@ -661,6 +726,9 @@ impl Runner {
         }
         if let Some(dark) = dark(look.blackout, look.master) {
             out.push_str(&format!(" | {dark}"));
+        }
+        for (name, n) in &look.plugins {
+            out.push_str(&format!(" | plugin {name}: {n} values over the cues"));
         }
         let values = self.editor.programmer().len();
         if values > 0 {

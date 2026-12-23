@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
-use crate::server::read_address;
+use crate::server::{read_address, write_address};
 use crate::wire::{decode, encode, Address, Answer, Config, Hello, Request, Welcome, VERSION};
 
 /// An engine that takes longer than this to answer is lost.
@@ -90,6 +90,15 @@ impl Client {
         client.ok_or_else(|| "the engine stopped at once".into())
     }
 
+    /// Connect as a plugin, with the file that the desk made for it.
+    pub fn join(file: &Path) -> Result<Client, String> {
+        let address = known(file)?.ok_or_else(|| format!("{} does not exist", file.display()))?;
+        let client = Client::connect(&address)?;
+        client.ok_or_else(|| {
+            "no engine runs, or it was started again after the plugin was let in".into()
+        })
+    }
+
     /// The engine that `file` tells of, if it still runs. A file that an engine
     /// left behind when it was killed is removed.
     pub fn find(file: &Path) -> Result<Option<Client>, String> {
@@ -97,7 +106,7 @@ impl Client {
             return Ok(None);
         };
         let found = Client::connect(&address)
-            .map_err(|e| format!("an engine is already sending, but {e} (process {}). If there is no such process, delete {}", address.pid, file.display()))?;
+            .map_err(|e| format!("an engine is already sending, but {e} (process {}). --stop-engine ends it. If there is no such process, delete {}", address.pid, file.display()))?;
         if found.is_none() {
             std::fs::remove_file(file).map_err(|e| format!("{}: {e}", file.display()))?;
         }
@@ -130,6 +139,15 @@ impl Client {
             *stream = None;
             Err(LOST.into())
         })
+    }
+}
+
+/// Write the address for a plugin, in place of an earlier one.
+pub fn write(file: &Path, address: &Address) -> Result<(), String> {
+    let failed = |e: io::Error| format!("{}: {e}", file.display());
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(failed(e)),
+        _ => write_address(file, address).map_err(failed),
     }
 }
 
