@@ -63,6 +63,7 @@
 
 <main>
   <section id="playback" aria-labelledby="cues-title">
+    <ul id="lists" aria-label="Cue lists" hidden></ul>
     <h2 id="cues-title">Cues</h2>
     <p id="status"></p>
     <ol id="cues"></ol>
@@ -79,6 +80,17 @@
       <div id="bar" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
       <label><input id="bpm" inputmode="decimal" autocomplete="off" size="5"> BPM</label>
     </div>
+    <details id="edit-lists">
+      <summary>Cue lists</summary>
+      <form id="new-list">
+        <input id="list-name" aria-label="Name of the cue list" placeholder="Name, such as Effects" autocomplete="off" maxlength="60">
+        <div class="row">
+          <button>New list</button>
+          <button id="rename-list" type="button">Rename</button>
+          <button id="delete-list" type="button">Delete</button>
+        </div>
+      </form>
+    </details>
     <form id="edit-cue">
       <div class="row">
         <label>Cue <input id="cue-number" value="1" inputmode="decimal" autocomplete="off" size="5"></label>

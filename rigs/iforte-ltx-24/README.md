@@ -127,6 +127,39 @@ Type `tap` on the beat, or `tempo 128`. The second tap sets the tempo, and more 
 - `save` keeps the tempo in the show, but a new tempo alone does not count as unsaved.
 - Pause holds the beat too, so tap again afterwards.
 
+### Several cue lists
+A show starts with one cue list. Make more when parts of the light should run on their own, for example one for the song, one for light on the audience and one for effects.
+
+```text
+list 2 Audience
+f all
+dimmer 20
+store 1
+clear
+g 1
+g 2
+r 2
+```
+
+| Command | Does |
+| --- | --- |
+| `list 2 Audience` | Make list 2 and work with it, or give it a new name |
+| `list 2` | Work with list 2. Its cues are the ones you store, change and see |
+| `lists` | Show the lists |
+| `g 2`, `b 2`, `c 5 2`, `r 2` | Go, back, go to cue 5, and release in list 2, whichever list you work with |
+| `r all` | Release every list |
+| `level 50 2` | Dim what list 2 does to 50 % |
+| `delete list 2` | Delete the list. If it is on stage, its light fades out |
+
+- When two lists want the same thing of a lamp, the one whose cue set it last wins. A cue takes over only what it sets itself, not what stays as it was in its list.
+- Release fades to what the other lists say, and not to dark.
+- Go in a list with only one cue starts that cue again, so it can take back what another list took.
+- The level works on dimmers. It is not saved in the show. The master is on top of all levels.
+- Pause, tempo, master and blackout are for all lists.
+- Groups and presets are shared. A preset that changes does so in all lists.
+- On the control page, open **Cue lists** to make one. From two lists on, each has its own Go, Release and level at the top. The buttons under the cues are for the list that is shown.
+- Shows from before open as they were, with their cues in list 1. A show with several lists cannot be opened by older versions of Lumora.
+
 ### More lamps and other types
 Open **Patch** on the control page, or use these commands:
 
@@ -249,8 +282,10 @@ Companion 4.0 or later, on the same computer as Lumora, can run the show from a 
 4. On the Buttons page, open Presets and Lumora, and drag the buttons you want onto your surface.
 
 - There are buttons for go, back, pause, release, tap, blackout and the master, and one for each cue. Go shows the next cue. The cue on stage is green. Pause, blackout and a master button that has dimmed the light are yellow.
+- When the show has several cue lists, each has its own group of presets with go, back, release, its cues, and a level dial that dims only that list. The other buttons are for list 1.
 - `Master dial` is for a Stream Deck with dials: turn it to dim everything, and press it for blackout.
 - The buttons are dark while Lumora is not there. They work again by themselves when it comes back.
+- After an update of Lumora, import `lumora.tgz` again and choose the new version on the connection. Buttons that you have placed go on working, also with the old version, which knows only list 1.
 - Buttons that you make yourself can use the same actions, and variables such as `$(lumora:cue_name)`.
 
 ## Control page

@@ -1,4 +1,4 @@
-//! Edits a cue list from text commands: select units, set values in the
+//! Edits cue lists from text commands: select units, set values in the
 //! programmer, store them in cues, undo.
 //!
 //! Units are named by fixture number, values are in percent. Nothing here
@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
 
-use crate::show::{self, preset_value, Show};
+use crate::show::{self, preset_value, List, Show};
 use lumora_engine::cells;
 use lumora_engine::cues::CueList;
 use lumora_engine::effects::{self, Form, Param, SPEED_UNIT};
@@ -16,6 +16,7 @@ use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::playback::Key;
 use lumora_engine::profile::{Profile, Transition};
 use lumora_engine::rig::{self, places, Rig, Types, Unit, Units};
+use lumora_engine::wire::MAIN;
 
 pub const HELP: &str = "f 1 thru 12: select units (also f all, f 1 5 9) | f 25.1 thru 25.4: select cells of a unit | cells: all cells of the selected units | dimmer 50: set percent | pan 40 thru 60: spread
 colour_wheel_1 dmx 43: set a DMX value | attributes: list names | clear: empty the programmer
@@ -26,7 +27,7 @@ wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, ste
 speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
 name NUMBER TEXT: name a cue, without TEXT the name is removed | tempo NUMBER BPM (or off): the tempo when a cue starts
 patch 25 thru 30 TYPE 4.1: add units from universe 4, address 1, or change them. A type with two start addresses needs both, such as 4.1 5.1 | unpatch 25 thru 30 | patch: list | types
-list: show the cues | groups | presets | undo | redo";
+list: show the cues | list NUMBER: work with another cue list | list NUMBER NAME: name a list, or make one | delete list NUMBER | lists | groups | presets | undo | redo";
 
 /// Effects in the cues: where their values are going.
 pub type Running = BTreeMap<Key, u16>;
@@ -35,6 +36,7 @@ const NEW_SPEED: f64 = 30.0;
 /// Faster movement cannot be seen as a cycle at 40 frames per second.
 const MAX_SPEED: f64 = 300.0;
 const MAX_NAME: usize = 60;
+const MAX_LIST: u64 = 999;
 
 /// The effect that an attribute has on the selected units.
 #[derive(Debug, Clone, PartialEq)]
@@ -189,6 +191,8 @@ struct Entry {
 #[derive(Clone, PartialEq)]
 struct State {
     show: Show,
+    /// The cue list that is worked with. Undo goes back to the one it was in.
+    list: u64,
     programmer: BTreeMap<Key, Entry>,
 }
 
@@ -301,6 +305,7 @@ impl Editor {
             selection: Vec::new(),
             state: State {
                 show,
+                list: MAIN,
                 programmer: BTreeMap::new(),
             },
             undo: Vec::new(),
@@ -421,12 +426,28 @@ impl Editor {
     pub fn replace(&mut self, show: Show) {
         let _ = self.edit(|s, _, _| {
             s.show = show;
+            if !s.show.lists.contains_key(&s.list) {
+                s.list = MAIN;
+            }
             Ok(String::new())
         });
     }
 
+    /// The cues of the list that is worked with.
     pub fn cues(&self) -> &CueList {
-        &self.state.show.cues
+        &self.state.show.lists[&self.state.list].cues
+    }
+
+    pub fn list(&self) -> u64 {
+        self.state.list
+    }
+
+    /// The list with this number, or without one the list that is worked with.
+    pub fn list_of(&self, word: &str) -> Result<u64, String> {
+        match word {
+            "" => Ok(self.state.list),
+            word => self.state.find_list(word),
+        }
     }
 
     /// Unit numbers and ids.
@@ -480,7 +501,16 @@ impl Editor {
                 let units = self.selected();
                 self.edit(|s, _, _| s.stop(running, &units, only))
             }
-            ("list", []) => Ok(self.list()),
+            ("list", []) => Ok(self.cue_lines()),
+            ("lists", []) => Ok(self.list_lines()),
+            ("list", [number]) => self.state.find_list(number).map(|n| {
+                self.state.list = n;
+                self.list_name()
+            }),
+            ("list", [number, ..]) => {
+                let name = rest.trim_start().strip_prefix(number).unwrap_or("").trim();
+                self.edit(|s, _, _| s.name_list(number, name))
+            }
             ("groups", []) => Ok(self.groups()),
             ("presets", []) => Ok(self.presets()),
             ("group", [name]) => {
@@ -778,7 +808,8 @@ impl Editor {
         self.edit(|s, _, _| {
             let fits = |key: &Key| kinds.takes(key);
             s.programmer.retain(|k, _| fits(k));
-            let gone = s.show.cues.retain(fits);
+            let lists = s.show.lists.values_mut();
+            let gone: usize = lists.map(|l| l.cues.retain(fits)).sum();
             s.show.remove_units(&removed)?;
             s.show.patch = Some(units.clone());
             Ok(match gone {
@@ -933,7 +964,29 @@ impl Editor {
         lines.join("\n")
     }
 
-    fn list(&self) -> String {
+    /// Which list is worked with, for people.
+    pub fn list_name(&self) -> String {
+        list_name(self.state.list, &self.state.show.lists[&self.state.list])
+    }
+
+    fn list_lines(&self) -> String {
+        let line = |(n, list): (&u64, &List)| {
+            let here = if *n == self.state.list {
+                ", chosen"
+            } else {
+                ""
+            };
+            format!(
+                "{}: {} cues{here}",
+                list_name(*n, list),
+                list.cues.order().len()
+            )
+        };
+        let lines = self.state.show.lists.iter().map(line);
+        lines.collect::<Vec<_>>().join("\n")
+    }
+
+    fn cue_lines(&self) -> String {
         let cues = self.cues();
         let s = |us: i64| us as f64 / 1e6;
         let mut out: Vec<String> = Vec::new();
@@ -965,7 +1018,43 @@ impl Editor {
     }
 }
 
+/// `list 2 Effects`
+pub fn list_name(number: u64, list: &List) -> String {
+    match &list.name {
+        Some(name) => format!("list {number} {name}"),
+        None => format!("list {number}"),
+    }
+}
+
+fn check_name(name: &str) -> Result<(), String> {
+    match name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        true => Err(format!("a name has at most {MAX_NAME} characters")),
+        false => Ok(()),
+    }
+}
+
 impl State {
+    fn cues(&mut self) -> &mut CueList {
+        &mut self.show.lists.entry(self.list).or_default().cues
+    }
+
+    fn find_list(&self, word: &str) -> Result<u64, String> {
+        let known = |n: &u64| self.show.lists.contains_key(n);
+        let found = word.parse().ok().filter(known);
+        found.ok_or_else(|| format!("no list {word}. Make one with list NUMBER NAME"))
+    }
+
+    /// Name a list and work with it. A new number makes a new list.
+    fn name_list(&mut self, number: &str, name: &str) -> Result<String, String> {
+        let number = number.parse().ok().filter(|n| (1..=MAX_LIST).contains(n));
+        let number = number.ok_or_else(|| format!("lists have numbers from 1 to {MAX_LIST}"))?;
+        check_name(name)?;
+        self.list = number;
+        let list = self.show.lists.entry(number).or_default();
+        list.name = Some(name.to_string());
+        Ok(list_name(number, list))
+    }
+
     /// An effect value as it is now, from the programmer or the cues.
     fn param(&self, running: &Running, unit: &str, attribute: &str, p: Param) -> Option<u16> {
         let key = (unit.to_string(), p.of(attribute));
@@ -1239,10 +1328,10 @@ impl State {
                 entry.preset = Some(name.clone());
             }
         }
-        let changed = self
-            .show
-            .cues
-            .update_links(&name, |k| preset_value(preset, k));
+        let lists = self.show.lists.values_mut();
+        let changed: usize = lists
+            .map(|l| l.cues.update_links(&name, |k| preset_value(preset, k)))
+            .sum();
         Ok(format!(
             "preset {name} saved, {changed} values changed in cues"
         ))
@@ -1299,8 +1388,19 @@ impl State {
         match what {
             "cue" => {
                 let id = self.cue(word)?;
-                self.show.cues.delete_cue(&id).map_err(text)?;
+                self.cues().delete_cue(&id).map_err(text)?;
                 Ok(format!("cue {word} deleted, the other cues look the same"))
+            }
+            "list" => {
+                let number = self.find_list(word)?;
+                if number == MAIN {
+                    return Err("list 1 is always there. Its cues can be deleted".into());
+                }
+                self.show.lists.remove(&number);
+                if self.list == number {
+                    self.list = MAIN;
+                }
+                Ok(format!("list {number} deleted"))
             }
             "group" => {
                 let gone = self.show.groups.remove(&name);
@@ -1310,24 +1410,30 @@ impl State {
             "preset" => {
                 let gone = self.show.presets.remove(&name);
                 gone.ok_or_else(|| format!("no preset {name}"))?;
-                self.show.cues.update_links(&name, |_| None);
+                for list in self.show.lists.values_mut() {
+                    list.cues.update_links(&name, |_| None);
+                }
                 for entry in self.programmer.values_mut() {
                     entry.preset.take_if(|p| *p == name);
                 }
                 Ok(format!("preset {name} deleted, cues keep their values"))
             }
-            _ => Err("delete cue NUMBER, delete group NAME or delete preset NAME".into()),
+            _ => Err(
+                "delete cue NUMBER, delete list NUMBER, delete group NAME or delete preset NAME"
+                    .into(),
+            ),
         }
     }
 
     fn renumber(&mut self, old: &str, new: &str) -> Result<String, String> {
         let id = self.cue(old)?;
-        self.show.cues.renumber(&id, new).map_err(text)?;
+        self.cues().renumber(&id, new).map_err(text)?;
         Ok(format!("cue {old} is now cue {new}"))
     }
 
     fn cue(&self, number: &str) -> Result<String, String> {
-        let id = self.show.cues.find_number(number).map_err(text)?;
+        let cues = &self.show.lists[&self.list].cues;
+        let id = cues.find_number(number).map_err(text)?;
         id.ok_or_else(|| format!("no cue {number}"))
     }
 
@@ -1335,22 +1441,22 @@ impl State {
         if self.programmer.is_empty() {
             return Err("the programmer is empty, set some values first".into());
         }
-        let found = self.show.cues.find_number(number).map_err(text)?;
+        let found = self.cues().find_number(number).map_err(text)?;
         let what = if found.is_some() { "updated" } else { "stored" };
         let id = match found {
             Some(id) => id,
             None => {
                 // An old cue may have this id after a renumber.
                 let mut id = format!("cue-{number}");
-                while self.show.cues.number(&id).is_ok() {
+                while self.cues().number(&id).is_ok() {
                     id.push('x');
                 }
-                self.show.cues.add_cue(&id, number, &[]).map_err(text)?;
+                self.cues().add_cue(&id, number, &[]).map_err(text)?;
                 id
             }
         };
         for ((unit, attribute), entry) in &self.programmer {
-            let cues = &mut self.show.cues;
+            let cues = &mut self.show.lists.entry(self.list).or_default().cues;
             cues.set_value(&id, unit, attribute, i64::from(entry.value), false)
                 .map_err(text)?;
             if let Some(preset) = &entry.preset {
@@ -1366,24 +1472,22 @@ impl State {
     fn time(&mut self, number: &str, times: &[&str]) -> Result<String, String> {
         let id = self.cue(number)?;
         let times: Vec<i64> = times.iter().map(|t| seconds(t)).collect::<Result<_, _>>()?;
-        let old = self.show.cues.timing(&id).map_err(text)?;
+        let old = self.cues().timing(&id).map_err(text)?;
         let timing = FadeSettings {
             up_us: times[0],
             down_us: *times.get(1).unwrap_or(&times[0]),
             delay_us: *times.get(2).unwrap_or(&old.map_or(0, |t| t.delay_us)),
             curve: old.map_or(Curve::Linear, |t| t.curve),
         };
-        self.show.cues.set_timing(&id, Some(timing)).map_err(text)?;
+        self.cues().set_timing(&id, Some(timing)).map_err(text)?;
         Ok(format!("time set for cue {number}"))
     }
 
     fn name(&mut self, number: &str, name: &str) -> Result<String, String> {
         let id = self.cue(number)?;
-        if name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
-            return Err(format!("a name has at most {MAX_NAME} characters"));
-        }
+        check_name(name)?;
         let name = Some(name).filter(|n| !n.is_empty());
-        self.show.cues.set_name(&id, name).map_err(text)?;
+        self.cues().set_name(&id, name).map_err(text)?;
         Ok(match name {
             Some(name) => format!("cue {number} is named {name}"),
             None => format!("cue {number} has no name"),
@@ -1396,7 +1500,7 @@ impl State {
             "off" => None,
             bpm => Some(tempo(bpm)?),
         };
-        let cues = &mut self.show.cues;
+        let cues = self.cues();
         cues.set_tempo(&id, tempo.map(i64::from)).map_err(text)?;
         Ok(match tempo {
             Some(t) => format!(
@@ -1413,7 +1517,7 @@ impl State {
             "off" => None,
             t => Some(seconds(t)?),
         };
-        self.show.cues.set_follow(&id, follow).map_err(text)?;
+        self.cues().set_follow(&id, follow).map_err(text)?;
         Ok(format!("follow set for cue {number}"))
     }
 }

@@ -271,7 +271,10 @@ fn program_saves_and_opens_shows() {
     let out = play(&["--cues", a], "f 1\ndimmer 50\nstore 1\nsave\nq\n");
     assert!(out.contains("New show") && out.contains("saved "), "{out}");
     let saved = std::fs::read_to_string(&file).unwrap();
-    assert_eq!(Show::loads(&saved).unwrap().cues.order(), ["cue-1"]);
+    assert_eq!(
+        Show::loads(&saved).unwrap().lists[&1].cues.order(),
+        ["cue-1"]
+    );
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
     let out = play(&["--cues", a], "list\nf 2\ndimmer 50\nstore 2\n");

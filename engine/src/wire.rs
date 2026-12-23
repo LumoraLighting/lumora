@@ -27,7 +27,12 @@ use crate::fade::FadeSettings;
 use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+/// Plugins from this version on still mean what they say.
+pub const PLUGINS_FROM: u32 = 2;
+
+/// Orders that do not name a cue list are for this one, which every show has.
+pub const MAIN: u64 = 1;
 
 /// How an engine is started: this, as one line on its standard input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -160,19 +165,24 @@ pub enum Ask {
     Unit(String),
     /// [`Answer::Rig`]
     Rig,
-    /// [`Answer::Cues`]
+    /// [`Answer::Cues`], of the main list
     Cues,
+    /// [`Answer::Lists`]
+    Lists,
     /// Values from [`Edit::values`], for a client that takes over.
     Programmer,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Do {
+    /// [`Play`] for the main list.
     Go,
     Back,
     /// A cue by its id.
     Goto(String),
     Release,
+    /// An order for the cue list with this number.
+    List(u64, Play),
     /// Pause, or go on.
     Pause,
     /// A tap on the beat.
@@ -190,20 +200,43 @@ pub enum Do {
     Stop,
 }
 
+/// What one cue list is to do.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Play {
+    /// The next cue. If there is only one, it starts again.
+    Go,
+    Back,
+    /// A cue by its id.
+    Goto(String),
+    Release,
+    /// How bright its dimmers are. 65535 is full.
+    Level(u16),
+}
+
 /// What to play. Only what has changed, unless it is `whole`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Edit {
     /// Forget the cues and values from before.
     pub whole: bool,
     pub patch: Option<Patched>,
-    /// New cues, and cues that have changed.
-    pub cues: CueList,
-    pub cues_gone: Vec<String>,
+    /// New lists, and lists that have changed.
+    pub lists: Vec<ListEdit>,
+    /// What they hold is released.
+    pub lists_gone: Vec<u64>,
     /// Unit, attribute and value. They override the cues.
     pub values: Vec<(String, String, u16)>,
     pub values_gone: Vec<(String, String)>,
     /// For release, and for cues without their own.
     pub fade: Option<FadeSettings>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ListEdit {
+    pub number: u64,
+    pub name: Option<String>,
+    /// New cues, and cues that have changed.
+    pub cues: CueList,
+    pub cues_gone: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -244,6 +277,8 @@ pub enum Answer {
     Rig(Vec<RigUnit>),
     /// The cues in order.
     Cues(Vec<Cue>),
+    /// The cue lists in order.
+    Lists(Vec<List>),
     Address(Address),
     /// The plugins, and whether each is connected.
     Plugins(Vec<(Plugin, bool)>),
@@ -264,15 +299,33 @@ pub struct Cue {
     pub name: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct List {
+    pub number: u64,
+    pub name: Option<String>,
+    pub cues: Vec<Cue>,
+}
+
+/// How one cue list goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListLook {
+    pub number: u64,
+    /// The id of the cue that was started last.
+    pub current: Option<String>,
+    /// Until the next cue starts by itself.
+    pub follow_left_us: Option<i64>,
+    pub level: u16,
+}
+
 /// How it goes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Look {
-    /// The id of the cue that was started last.
+    /// The main list, as in `lists`.
     pub current: Option<String>,
+    pub follow_left_us: Option<i64>,
+    pub lists: Vec<ListLook>,
     pub fading: bool,
     pub paused: bool,
-    /// Until the next cue starts by itself.
-    pub follow_left_us: Option<i64>,
     pub tempo: u16,
     /// Beats since beat one.
     pub beat: f64,

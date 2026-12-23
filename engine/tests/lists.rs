@@ -1,0 +1,252 @@
+//! Several cue lists at the same time, with literal expected values.
+
+use std::collections::BTreeMap;
+
+use lumora_engine::cues::CueList;
+use lumora_engine::fade::{Curve, FadeSettings};
+use lumora_engine::patch::Patch;
+use lumora_engine::playback::Playback;
+use lumora_engine::profile::{Attribute, Profile, Renderer, Transition, FRAME_SIZE};
+
+const S: i64 = 1_000_000;
+const NOW: FadeSettings = fade(0);
+const TEN: FadeSettings = fade(10 * S);
+
+const fn fade(us: i64) -> FadeSettings {
+    FadeSettings {
+        delay_us: 0,
+        up_us: us,
+        down_us: us,
+        curve: Curve::Linear,
+    }
+}
+
+/// `dimmer` and `red` fade from 0, `gobo` snaps.
+fn playback() -> Playback {
+    let attribute = |name: &str, coarse, transition| Attribute {
+        name: name.into(),
+        coarse,
+        fine: None,
+        default: 0,
+        transition,
+    };
+    let attributes = [
+        attribute("dimmer", 1, Transition::Fade),
+        attribute("red", 2, Transition::Fade),
+        attribute("gobo", 3, Transition::Snap),
+    ];
+    let profile = Profile::new("Synth", "Test", "3ch", 3, &attributes).unwrap();
+    let mut patch = Patch::new();
+    patch.add("f", 1, 1, 3).unwrap();
+    let profiles = BTreeMap::from([("f".to_string(), profile)]);
+    Playback::new(Renderer::new(&patch, &profiles).unwrap())
+}
+
+type Set<'a> = &'a [(&'a str, u16)];
+
+fn cues(all: &[Set]) -> CueList {
+    let mut cues = CueList::new();
+    for (i, set) in all.iter().enumerate() {
+        let changes: Vec<_> = set
+            .iter()
+            .map(|(a, v)| ("f", *a, Some(i64::from(*v))))
+            .collect();
+        let number = (i + 1).to_string();
+        cues.add_cue(&number, &number, &changes).unwrap();
+    }
+    cues
+}
+
+fn get(p: &Playback, t: i64, attribute: &str) -> Option<u16> {
+    let key = ("f".to_string(), attribute.to_string());
+    p.values_at(t).unwrap().get(&key).copied()
+}
+
+fn dimmer(p: &Playback, t: i64) -> Option<u16> {
+    get(p, t, "dimmer")
+}
+
+#[test]
+fn the_list_started_last_wins_and_gives_back() {
+    let mut p = playback();
+    let song = cues(&[&[("dimmer", 40_000), ("red", 100)]]);
+    let hall = cues(&[&[("dimmer", 20_000)]]);
+    p.go(1, &song, 0, NOW).unwrap();
+    p.go(2, &hall, 0, TEN).unwrap();
+    assert_eq!(dimmer(&p, 0), Some(40_000));
+    assert_eq!(dimmer(&p, 5 * S), Some(30_000));
+    assert_eq!(dimmer(&p, 10 * S), Some(20_000));
+    assert_eq!(get(&p, 10 * S, "red"), Some(100));
+    // Release fades back to the song, not to the default.
+    p.release(2, 20 * S, TEN).unwrap();
+    assert_eq!(dimmer(&p, 20 * S), Some(20_000));
+    assert_eq!(dimmer(&p, 25 * S), Some(30_000));
+    assert_eq!(dimmer(&p, 30 * S), Some(40_000));
+    assert_eq!(p.current_cue(1), Some("1"));
+    assert_eq!(p.current_cue(2), None);
+    assert!(!p.status(30 * S).unwrap().fading);
+    // The one under it can be released first.
+    p.go(2, &hall, 30 * S, NOW).unwrap();
+    p.release(1, 30 * S, NOW).unwrap();
+    assert_eq!(dimmer(&p, 30 * S), Some(20_000));
+    p.release(2, 40 * S, TEN).unwrap();
+    assert_eq!(dimmer(&p, 45 * S), Some(10_000));
+    assert_eq!(dimmer(&p, 50 * S), None);
+}
+
+#[test]
+fn a_cue_takes_back_only_what_it_sets() {
+    let mut p = playback();
+    let song = cues(&[
+        &[("dimmer", 40_000), ("red", 100)],
+        &[("red", 200)],
+        &[("dimmer", 40_000)],
+    ]);
+    let hall = cues(&[&[("dimmer", 20_000)]]);
+    p.go(1, &song, 0, NOW).unwrap();
+    p.go(2, &hall, 0, NOW).unwrap();
+    // Cue 2 only tracks the dimmer.
+    p.go(1, &song, S, NOW).unwrap();
+    assert_eq!(dimmer(&p, S), Some(20_000));
+    assert_eq!(get(&p, S, "red"), Some(200));
+    // Cue 3 sets it, to the value that it had in this list.
+    p.go(1, &song, 2 * S, TEN).unwrap();
+    assert_eq!(dimmer(&p, 2 * S), Some(20_000));
+    assert_eq!(dimmer(&p, 7 * S), Some(30_000));
+    assert_eq!(dimmer(&p, 12 * S), Some(40_000));
+    // Now the hall is under the song, and releasing it cannot be seen.
+    p.release(2, 20 * S, TEN).unwrap();
+    assert_eq!(dimmer(&p, 25 * S), Some(40_000));
+}
+
+#[test]
+fn a_release_follows_what_is_under_it() {
+    let mut p = playback();
+    let song = cues(&[&[("dimmer", 40_000)], &[("dimmer", 0)]]);
+    let hall = cues(&[&[("dimmer", 20_000)]]);
+    p.go(1, &song, 0, NOW).unwrap();
+    p.go(2, &hall, 0, NOW).unwrap();
+    p.release(2, 0, TEN).unwrap();
+    // The song goes out while the hall fades to it.
+    p.go(1, &song, 5 * S, NOW).unwrap();
+    assert_eq!(dimmer(&p, 10 * S), Some(0));
+    assert_eq!(p.previous_cue(1, &song).unwrap(), "1");
+}
+
+#[test]
+fn a_level_scales_only_the_dimmers_of_its_list() {
+    let mut p = playback();
+    let song = cues(&[&[("dimmer", 40_000), ("red", 100)]]);
+    let hall = cues(&[&[("dimmer", 20_000)]]);
+    p.set_level(1, 32_768);
+    p.go(1, &song, 0, NOW).unwrap();
+    assert_eq!(dimmer(&p, 0), Some(20_000));
+    assert_eq!(get(&p, 0, "red"), Some(100));
+    p.go(2, &hall, 0, NOW).unwrap();
+    assert_eq!(dimmer(&p, 0), Some(20_000));
+    p.set_level(2, 0);
+    assert_eq!(dimmer(&p, 0), Some(0));
+    p.set_level(2, 65_535);
+    p.set_level(1, 65_535);
+    p.release(2, 0, NOW).unwrap();
+    assert_eq!(dimmer(&p, 0), Some(40_000));
+}
+
+#[test]
+fn snapping_attributes_do_not_fade_between_lists() {
+    let mut p = playback();
+    p.go(1, &cues(&[&[("gobo", 1000)]]), 0, TEN).unwrap();
+    p.go(2, &cues(&[&[("gobo", 9000)]]), 0, TEN).unwrap();
+    assert_eq!(get(&p, 1, "gobo"), Some(9000));
+    p.release(2, S, TEN).unwrap();
+    let after = get(&p, 20 * S, "gobo");
+    assert_eq!(after, Some(1000));
+    for t in 0..12 {
+        let v = get(&p, S + t * S, "gobo").unwrap();
+        assert!(v == 1000 || v == 9000, "{v}");
+    }
+}
+
+#[test]
+fn a_list_hides_the_effects_under_it() {
+    let mut p = playback();
+    let effect = cues(&[&[
+        ("dimmer", 0),
+        ("dimmer.amount", 65_535),
+        ("dimmer.to", 65_535),
+        ("dimmer.speed", 6000),
+    ]]);
+    let still = cues(&[&[("dimmer", 20_000)]]);
+    let out = |p: &mut Playback, t| {
+        let mut frames = [[0; FRAME_SIZE]; 1];
+        p.render_into(t, &mut frames).unwrap();
+        frames[0][0]
+    };
+    p.go(1, &effect, 0, NOW).unwrap();
+    let mut seen: Vec<u8> = (0..40).map(|i| out(&mut p, i * S / 40)).collect();
+    seen.sort_unstable();
+    assert!(seen[0] < 10 && seen[39] > 245);
+    p.go(2, &still, S, NOW).unwrap();
+    assert!((40..80).all(|i| out(&mut p, i * S / 40) == 78));
+    assert!(p.effect_targets().is_empty());
+    p.release(2, 2 * S, NOW).unwrap();
+    let mut seen: Vec<u8> = (80..120).map(|i| out(&mut p, i * S / 40)).collect();
+    seen.sort_unstable();
+    assert!(seen[0] < 10 && seen[39] > 245);
+    // An effect in the list on top moves what is under it.
+    let mut p = playback();
+    p.go(1, &still, 0, NOW).unwrap();
+    let on_top = cues(&[&[
+        ("dimmer.amount", 65_535),
+        ("dimmer.to", 65_535),
+        ("dimmer.speed", 6000),
+    ]]);
+    p.go(2, &on_top, 0, NOW).unwrap();
+    let mut seen: Vec<u8> = (0..40).map(|i| out(&mut p, i * S / 40)).collect();
+    seen.sort_unstable();
+    assert!((78..85).contains(&seen[0]) && seen[39] > 245);
+}
+
+/// Random orders: nothing ever jumps when a command is given, and when all
+/// fades are done the value is that of the list that set it last.
+#[test]
+fn no_order_of_commands_jumps_or_ends_wrong() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut random = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for round in 0..3000 {
+        let mut p = playback();
+        // One value for each list, or none, last set at the end.
+        let mut order: Vec<(u64, u16)> = Vec::new();
+        let mut t = 0;
+        for _ in 0..8 {
+            let list = 1 + random(3);
+            let before = dimmer(&p, t).unwrap_or(0);
+            order.retain(|(l, _)| *l != list);
+            let s = fade(S + random(5) as i64 * S);
+            if random(3) == 0 {
+                p.release(list, t, s).unwrap();
+            } else {
+                let value = random(65_536) as u16;
+                p.goto(list, &cues(&[&[("dimmer", value)]]), "1", t, s)
+                    .unwrap();
+                order.push((list, value));
+            }
+            let after = dimmer(&p, t).unwrap_or(0);
+            assert!(before.abs_diff(after) <= 2, "{round}: {before} {after}");
+            t += random(4) as i64 * S + random(1000) as i64;
+            // Within a frame, no fade of a second or more moves far.
+            let (a, b) = (dimmer(&p, t).unwrap_or(0), dimmer(&p, t + 1000));
+            let step = a.abs_diff(b.unwrap_or(0));
+            assert!(step < 1000, "{round}: {a} {b:?}");
+        }
+        t += 20 * S;
+        let expected = order.last().map(|(_, v)| *v);
+        assert_eq!(dimmer(&p, t), expected, "{round}");
+        assert!(!p.status(t).unwrap().fading, "{round}");
+    }
+}

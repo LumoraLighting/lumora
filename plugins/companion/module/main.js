@@ -26,9 +26,13 @@ const AWAY = { bgcolor: combineRgb(14, 23, 48), color: combineRgb(110, 122, 160)
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const percent = (master) => Math.round((master / FULL) * 100);
+const part = (wanted) => Math.round((Math.min(100, Math.max(0, wanted)) / 100) * FULL);
 /** Cue 1.0 is cue 1. */
 const sameCue = (a, b) => String(a).trim() !== "" && Number(a) === Number(b);
 const nameId = (number) => `name_${number.replace(".", "_")}`;
+/** The list that every show has. Buttons from before there were more are for it. */
+const MAIN = 1;
+const listName = ({ number, name }) => name || `List ${number}`;
 
 /** One connection to the engine. Every request gets one answer, in order. */
 class Engine {
@@ -46,7 +50,7 @@ class Engine {
     });
     this.socket.on("error", () => {});
     this.socket.on("close", () => this.close());
-    this.ready = this.say({ lumora: 2, key });
+    this.ready = this.say({ lumora: 3, key });
   }
 
   answer(line) {
@@ -78,10 +82,10 @@ class Engine {
 class Lumora extends InstanceBase {
   async init(config) {
     this.config = config;
-    this.cues = [];
+    this.lists = [{ number: MAIN, name: null, cues: [] }];
     this.look = null;
-    /** Changes of the master that Lumora has not answered yet. */
-    this.turning = 0;
+    /** Changes of the master and of levels that Lumora has not answered yet. */
+    this.turning = {};
     this.define();
     this.show();
     this.following = this.follow();
@@ -151,15 +155,16 @@ class Lumora extends InstanceBase {
   async watch() {
     for (let n = 0; ; n++) {
       if (n % 10 === 0) {
-        const { Cues: cues } = await this.engine.say({ Ask: "Cues" });
-        if (JSON.stringify(cues) !== JSON.stringify(this.cues)) {
-          this.cues = cues;
+        const { Lists: lists } = await this.engine.say({ Ask: "Lists" });
+        if (JSON.stringify(lists) !== JSON.stringify(this.lists)) {
+          this.lists = lists;
           this.define();
         }
       }
       const { Look: look } = await this.engine.say({ Ask: "Look" });
       // Quick turns of a dial go on from the last one, not from an old answer.
-      if (this.turning) look.master = this.look.master;
+      if (this.turning.master) look.master = this.look.master;
+      for (const list of look.lists) if (this.turning[list.number]) list.level = this.now(list.number).level;
       this.look = look;
       if (n === 0) this.updateStatus(InstanceStatus.Ok);
       this.show();
@@ -172,20 +177,44 @@ class Lumora extends InstanceBase {
     await this.engine.say({ Do: what });
   }
 
+  /** How a list goes, if there is one with this number. */
+  now(list) {
+    return this.look?.lists.find((l) => l.number === Number(list ?? MAIN));
+  }
+
+  /** An order for one list. */
+  async play({ list }, what) {
+    if (this.look && !this.now(list)) throw new Error(`There is no cue list ${list}`);
+    await this.run({ List: [Number(list ?? MAIN), what] });
+  }
+
+  /** Several of these can be on their way at once. */
+  async turn(id, order) {
+    this.turning[id] = (this.turning[id] ?? 0) + 1;
+    try {
+      await order();
+    } finally {
+      this.turning[id]--;
+    }
+  }
+
   async setMaster(wanted) {
     if (!this.look) throw new Error("Lumora is not there");
-    this.look.master = Math.round((Math.min(100, Math.max(0, wanted)) / 100) * FULL);
-    this.turning++;
-    try {
-      await this.run({ Master: this.look.master });
-    } finally {
-      this.turning--;
-    }
+    this.look.master = part(wanted);
+    await this.turn("master", () => this.run({ Master: this.look.master }));
+  }
+
+  async setLevel(options, wanted) {
+    const now = this.now(options.list);
+    if (now) now.level = part(wanted(percent(now.level)));
+    await this.turn(Number(options.list), () => this.play(options, { Level: now?.level ?? FULL }));
   }
 
   // ---- What Companion offers ----
 
   define() {
+    const main = this.lists.find((l) => l.number === MAIN)?.cues ?? [];
+    const others = this.lists.filter((l) => l.number !== MAIN);
     this.setVariableDefinitions([
       { variableId: "cue", name: "Cue on stage: number" },
       { variableId: "cue_name", name: "Cue on stage: name" },
@@ -193,33 +222,57 @@ class Lumora extends InstanceBase {
       { variableId: "next_name", name: "Next cue: name" },
       { variableId: "bpm", name: "Tempo in beats per minute" },
       { variableId: "master", name: "Master in percent" },
-      ...this.cues.map(({ number }) => ({ variableId: nameId(number), name: `Name of cue ${number}` })),
+      ...main.map(({ number }) => ({ variableId: nameId(number), name: `Name of cue ${number}` })),
+      ...this.lists.map((l) => ({ variableId: `level_${l.number}`, name: `${listName(l)}: level in percent` })),
+      ...others.flatMap((l) => [
+        { variableId: `list_${l.number}`, name: `${listName(l)}: name` },
+        { variableId: `cue_${l.number}`, name: `${listName(l)}: number of the cue on stage` },
+        { variableId: `cue_name_${l.number}`, name: `${listName(l)}: name of the cue on stage` },
+        { variableId: `next_${l.number}`, name: `${listName(l)}: number of the next cue` },
+        { variableId: `next_name_${l.number}`, name: `${listName(l)}: name of the next cue` },
+        ...l.cues.map(({ number }) => ({
+          variableId: `list_${l.number}_${nameId(number)}`,
+          name: `${listName(l)}: name of cue ${number}`,
+        })),
+      ]),
     ]);
+    // The same number may be a cue in several lists.
+    const called = new Map();
+    for (const { number, name } of this.lists.flatMap((l) => l.cues))
+      called.set(number, [...(called.get(number) ?? []), ...(name ? [name] : [])]);
     const cue = {
       type: "dropdown",
       id: "cue",
       label: "Cue",
-      choices: this.cues.map(({ number, name }) => ({ id: number, label: name ? `${number} ${name}` : number })),
-      default: this.cues[0]?.number ?? "1",
+      choices: [...called].map(([number, names]) => ({ id: number, label: `${number} ${names.join(" / ")}`.trim() })),
+      default: main[0]?.number ?? "1",
       allowCustom: true,
       tooltip: "Choose a cue, or type its number",
+    };
+    const list = {
+      type: "dropdown",
+      id: "list",
+      label: "Cue list",
+      choices: this.lists.map((l) => ({ id: l.number, label: l.name ? `${l.number} ${l.name}` : listName(l) })),
+      default: MAIN,
     };
     const number = (id, label, min, max, value) => ({ type: "number", id, label, min, max, default: value });
     const action = (name, callback, options = []) => ({ name, options, callback: ({ options }) => callback(options) });
     this.setActionDefinitions({
-      go: action("Go", () => this.run("Go")),
-      back: action("Back", () => this.run("Back")),
+      go: action("Go", (options) => this.play(options, "Go"), [list]),
+      back: action("Back", (options) => this.play(options, "Back"), [list]),
       goto: action(
         "Go to a cue",
         (options) => {
-          const found = this.cues.find((c) => sameCue(options.cue, c.number));
+          const cues = this.lists.find((l) => l.number === Number(options.list ?? MAIN))?.cues ?? [];
+          const found = cues.find((c) => sameCue(options.cue, c.number));
           if (!found) throw new Error(`There is no cue ${options.cue}`);
-          return this.run({ Goto: found.id });
+          return this.play(options, { Goto: found.id });
         },
-        [cue],
+        [cue, list],
       ),
       pause: action("Pause, or go on", () => this.run("Pause")),
-      release: action("Release", () => this.run("Release")),
+      release: action("Release", (options) => this.play(options, "Release"), [list]),
       tap: action("Tap the tempo", () => this.run("Tap")),
       blackout: action(
         "Blackout",
@@ -246,6 +299,15 @@ class Lumora extends InstanceBase {
         ({ by }) => this.setMaster(percent(this.look?.master ?? 0) + Number(by)),
         [number("by", "Percent, below 0 for down", -100, 100, 2)],
       ),
+      level: action("Set the level of a cue list", (options) => this.setLevel(options, () => Number(options.percent)), [
+        list,
+        number("percent", "Percent", 0, 100, 100),
+      ]),
+      level_by: action(
+        "Turn a cue list up or down",
+        (options) => this.setLevel(options, (now) => now + Number(options.by)),
+        [list, number("by", "Percent, below 0 for down", -100, 100, 2)],
+      ),
     });
     const feedback = (name, defaultStyle, callback, options = []) => ({
       type: "boolean",
@@ -258,9 +320,13 @@ class Lumora extends InstanceBase {
       cue: feedback(
         "The cue is on stage",
         GO,
-        (options) => this.cues.some((c) => c.id === this.look?.current && sameCue(options.cue, c.number)),
-        [cue],
+        (options) => {
+          const { cue: at } = this.place(options.list);
+          return !!at && sameCue(options.cue, at.number);
+        },
+        [cue, list],
       ),
+      list: feedback("The cue list is on stage", GO, (options) => this.now(options.list)?.current != null, [list]),
       paused: feedback("Paused", STANDBY, () => !!this.look?.paused),
       blackout: feedback("Blackout is on", STANDBY, () => !!this.look?.blackout),
       master: feedback(
@@ -311,31 +377,78 @@ class Lumora extends InstanceBase {
       // Full is how it should be, so that is not a thing to warn about.
       all[`master_${value}`] = preset("Master", `Master ${value}%`, `Master\n${value}%`, press, value < 100 ? [at] : []);
     }
-    for (const { number, name } of this.cues) {
-      const options = { cue: number };
-      const text = `${number}\n$(lumora:${nameId(number)})`;
-      const on = { feedbackId: "cue", options, style: GO };
-      all[`cue_${number}`] = preset("Cues", name ? `Cue ${number} ${name}` : `Cue ${number}`, text, down("goto", options), [on]);
+    const several = this.lists.length > 1;
+    for (const l of this.lists) {
+      const list = l.number;
+      const first = list === MAIN;
+      const id = first ? "" : `_${list}`;
+      const cuesIn = first ? "Cues" : listName(l);
+      const title = first ? listName(l) : `$(lumora:list_${list})`;
+      const on = { feedbackId: "list", options: { list }, style: GO };
+      if (!first) {
+        all[`go${id}`] = preset(cuesIn, "Go", `${title}\nGO $(lumora:next_${list})`, down("go", { list }), [on]);
+        all[`back${id}`] = preset(cuesIn, "Back", `${title}\nBack`, down("back", { list }));
+        all[`release${id}`] = preset(cuesIn, "Release", `${title}\nRelease`, down("release", { list }));
+      }
+      if (several) {
+        all[`level_${list}`] = preset(
+          first ? "Run" : cuesIn,
+          "Level dial: turn to dim the list, press for full",
+          `${title}\n$(lumora:level_${list})%`,
+          down("level", { list, percent: 100 }),
+          [on],
+          {
+            options: { rotaryActions: true },
+            step: {
+              rotate_left: down("level_by", { list, by: -2 }),
+              rotate_right: down("level_by", { list, by: 2 }),
+            },
+          },
+        );
+      }
+      for (const { number, name } of l.cues) {
+        const options = { cue: number, list };
+        const text = `${number}\n$(lumora:${first ? "" : `list_${list}_`}${nameId(number)})`;
+        const live = { feedbackId: "cue", options, style: GO };
+        const label = name ? `Cue ${number} ${name}` : `Cue ${number}`;
+        all[`cue${id}_${number}`] = preset(cuesIn, label, text, down("goto", options), [live]);
+      }
     }
     return all;
   }
 
+  /** The cue of a list that is on stage, and the one after it. */
+  place(list) {
+    const number = Number(list ?? MAIN);
+    const cues = this.lists.find((l) => l.number === number)?.cues ?? [];
+    const now = this.now(number);
+    const at = cues.findIndex((c) => now?.current != null && c.id === now.current);
+    // After a cue that was deleted on stage, nobody here knows the next one.
+    const next = !now || (now.current != null && at < 0) ? undefined : cues[at + 1];
+    return { cue: cues[at], next };
+  }
+
   /** Tell Companion what Lumora does now, if it is something new. */
   show() {
-    const { look, cues } = this;
-    const at = cues.findIndex((c) => look?.current != null && c.id === look.current);
-    // After a cue that was deleted on stage, nobody here knows the next one.
-    const next = !look || (look.current != null && at < 0) ? undefined : cues[at + 1];
+    const { look } = this;
     const values = {
-      cue: cues[at]?.number ?? "",
-      cue_name: cues[at]?.name ?? "",
-      next: next?.number ?? "",
-      next_name: next?.name ?? "",
       bpm: look ? Math.round(look.tempo / 100) : "",
       master: look ? percent(look.master) : "",
-      ...Object.fromEntries(cues.map(({ number, name }) => [nameId(number), name ?? ""])),
     };
-    const state = JSON.stringify([values, !!look, look?.current, look?.paused, look?.blackout]);
+    for (const l of this.lists) {
+      const first = l.number === MAIN;
+      const id = first ? "" : `_${l.number}`;
+      const { cue, next } = this.place(l.number);
+      values[`cue${id}`] = cue?.number ?? "";
+      values[`cue_name${id}`] = cue?.name ?? "";
+      values[`next${id}`] = next?.number ?? "";
+      values[`next_name${id}`] = next?.name ?? "";
+      values[`level_${l.number}`] = look ? percent(this.now(l.number)?.level ?? FULL) : "";
+      if (!first) values[`list_${l.number}`] = listName(l);
+      for (const { number, name } of l.cues) values[`${first ? "" : `list_${l.number}_`}${nameId(number)}`] = name ?? "";
+    }
+    const current = look?.lists.map((l) => l.current);
+    const state = JSON.stringify([values, !!look, current, look?.paused, look?.blackout]);
     if (state === this.shown) return;
     this.shown = state;
     this.setVariableValues(values);
