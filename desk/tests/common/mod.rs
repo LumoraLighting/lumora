@@ -90,6 +90,8 @@ impl Stage {
     }
 
     pub fn wait_until(&self, slot: usize, fits: impl Fn(u8) -> bool) {
+        // What is on stage now, not what is left from before.
+        self.drain();
         let start = Instant::now();
         while !fits(self.packet().0[slot]) {
             assert!(start.elapsed() < Duration::from_secs(10));
