@@ -7,6 +7,10 @@ tracked state and stops earlier edits passing through.
 A cue may have its own timing, {"up_us", "down_us", "delay_us", "curve"}, and a
 follow time: how long after its start the next cue starts by itself. Times are
 integer microseconds. This module only stores them.
+
+A value may be linked to a named preset. The cue keeps the value itself, and
+`update_links` rewrites it when the preset changes. Recording another value or
+a release removes the link; copies made for cue-only and block cues keep it.
 """
 import json
 import re
@@ -65,7 +69,8 @@ def _key(fixture, attribute):
 class CueList:
     def __init__(self):
         self._cues = {}  # id -> {"number": str, "block": bool, "changes": {key: int|None},
-        #       "timing": dict|None, "follow_us": int|None}
+        #       "timing": dict|None, "follow_us": int|None,
+        #       "links": {key: preset name}}
 
     # -- structure ---------------------------------------------------------
     def _check_number(self, number, ignore_id=None):
@@ -91,7 +96,7 @@ class CueList:
         for (fixture, attribute), value in (changes or {}).items():
             clean[_key(fixture, attribute)] = value if value is RELEASE else _value(value)
         self._cues[cue_id] = {"number": number, "block": False, "changes": clean,
-                              "timing": None, "follow_us": None}
+                              "timing": None, "follow_us": None, "links": {}}
 
     def renumber(self, cue_id, number):
         self._cues[cue_id]  # KeyError if unknown
@@ -132,11 +137,15 @@ class CueList:
                 and not self._cues[nxt]["block"]:
             prev = self.state_at(cue_id).get(key)
             self._cues[nxt]["changes"][key] = RELEASE if prev is None else prev[0]
+            if prev is not None and key in self._cues[prev[1]]["links"]:
+                self._cues[nxt]["links"][key] = self._cues[prev[1]]["links"][key]
         cue["changes"][key] = value
+        cue["links"].pop(key, None)
 
     def release(self, cue_id, fixture, attribute):
         key = _key(fixture, attribute)
         cue = self._cues[cue_id]
+        cue["links"].pop(key, None)
         if cue["block"]:
             cue["changes"].pop(key, None)  # absent from a block means released
         else:
@@ -145,8 +154,57 @@ class CueList:
     def make_block(self, cue_id):
         """Record the full tracked state in the cue and mark it as a block."""
         cue = self._cues[cue_id]
-        cue["changes"] = {k: v for k, (v, _src) in self.state_at(cue_id).items()}
+        state = self.state_at(cue_id)
+        cue["links"] = {k: self._cues[src]["links"][k] for k, (_v, src) in state.items()
+                        if k in self._cues[src]["links"]}
+        cue["changes"] = {k: v for k, (v, _src) in state.items()}
         cue["block"] = True
+
+    def delete_cue(self, cue_id):
+        """Remove a cue. The next cue takes over what it set, so the state of
+        every other cue stays the same."""
+        cue = self._cues[cue_id]
+        nxt = self._cues.get(self._next_id(cue_id))
+        if nxt is not None and not nxt["block"]:
+            for key, value in cue["changes"].items():
+                if key not in nxt["changes"]:
+                    nxt["changes"][key] = value
+                    if key in cue["links"]:
+                        nxt["links"][key] = cue["links"][key]
+            if cue["block"]:
+                nxt["block"] = True
+                nxt["changes"] = {k: v for k, v in nxt["changes"].items()
+                                  if v is not RELEASE}
+        del self._cues[cue_id]
+
+    # -- presets -----------------------------------------------------------
+    def links(self, cue_id):
+        """A copy of {(fixture, attribute): preset name}."""
+        return dict(self._cues[cue_id]["links"])
+
+    def link(self, cue_id, fixture, attribute, preset):
+        """Say that a value recorded in this cue comes from a preset."""
+        key = _key(fixture, attribute)
+        cue = self._cues[cue_id]
+        if cue["changes"].get(key) is RELEASE:
+            raise ValueError("no value to link")
+        cue["links"][key] = _text(preset, "preset")
+
+    def update_links(self, preset, values):
+        """Write new preset values, {(fixture, attribute): value}, to every cue
+        linked to it. A key that is not in values keeps its value and loses the
+        link. Returns the number of values changed."""
+        for value in values.values():
+            _value(value)
+        changed = 0
+        for cue in self._cues.values():
+            for key in [k for k, name in cue["links"].items() if name == preset]:
+                if key not in values:
+                    del cue["links"][key]
+                elif cue["changes"][key] != values[key]:
+                    cue["changes"][key] = values[key]
+                    changed += 1
+        return changed
 
     # -- tracking ----------------------------------------------------------
     @staticmethod
@@ -183,6 +241,10 @@ class CueList:
                 "id": cid, "number": cue["number"], "block": cue["block"],
                 "changes": [{"fixture": f, "attribute": a, "value": v}
                             for (f, a), v in sorted(cue["changes"].items())]})
+            for change in rows[-1]["changes"]:
+                key = (change["fixture"], change["attribute"])
+                if key in cue["links"]:
+                    change["preset"] = cue["links"][key]
             for name in ("timing", "follow_us"):
                 if cue[name] is not None:
                     rows[-1][name] = cue[name]
@@ -200,6 +262,9 @@ class CueList:
                 raise ValueError("duplicate change in cue " + str(row["id"]))
             result.add_cue(row["id"], row["number"], changes)
             result._cues[row["id"]]["block"] = row["block"]
+            for c in row["changes"]:
+                if c.get("preset") is not None:
+                    result.link(row["id"], c["fixture"], c["attribute"], c["preset"])
             result.set_timing(row["id"], row.get("timing"))
             result.set_follow(row["id"], row.get("follow_us"))
         return result

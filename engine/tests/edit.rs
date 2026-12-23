@@ -4,8 +4,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use lumora_engine::cues::CueList;
 use lumora_engine::runner::{Reply, Runner};
+use lumora_engine::show::Show;
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -210,7 +210,7 @@ fn undoing_the_current_cue_keeps_its_look() {
         &["f all", "dimmer 100", "store 1", "follow 1 3", "c 1"],
     );
     run(&mut r, S, &["undo", "undo"]);
-    assert_eq!(r.show(), "[]");
+    assert_eq!(run(&mut r, S, &["list"]), "no cues");
     run(&mut r, S, &["clear"]);
     assert_eq!(lit(&mut r, 9 * S).len(), 24);
     assert!(r.command("", 9 * S).is_err());
@@ -267,12 +267,12 @@ fn program_saves_and_opens_shows() {
     let out = play(&["--cues", a], "f 1\ndimmer 50\nstore 1\nsave\nq\n");
     assert!(out.contains("New show") && out.contains("saved "), "{out}");
     let saved = std::fs::read_to_string(&file).unwrap();
-    assert_eq!(CueList::loads(&saved).unwrap().order(), ["cue-1"]);
+    assert_eq!(Show::loads(&saved).unwrap().cues.order(), ["cue-1"]);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
     let out = play(&["--cues", a], "list\nf 2\ndimmer 50\nstore 2\n");
     assert!(out.contains("cue 1: 1 values"), "{out}");
-    assert!(out.contains("were not saved"), "{out}");
+    assert!(out.contains("was not saved"), "{out}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
 
     // The demo has no file of its own, and another show is not overwritten.
@@ -285,4 +285,178 @@ fn program_saves_and_opens_shows() {
         "/../rigs/iforte-ltx-24/cues.json"
     );
     assert_eq!(std::fs::read_to_string(on_disk).unwrap(), demo);
+}
+
+#[test]
+fn groups_select_units_in_order() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &["f 3 thru 1", "group Left", "f 9", "group right"],
+    );
+    assert_eq!(run(&mut r, 0, &["groups"]), "left: 3 2 1\nright: 9");
+    run(&mut r, 0, &["f left 5 RIGHT", "dimmer 100"]);
+    assert_eq!(lit(&mut r, 0), [1, 2, 3, 5, 9]);
+    run(&mut r, 0, &["clear", "f left", "pan 0 thru 100"]);
+    assert_eq!([1, 2, 3].map(|n| channel(&mut r, 0, n, 1)), [255, 0x80, 0]);
+    run(&mut r, 0, &["delete group left"]);
+    let before = r.show();
+    for bad in [
+        "f left",
+        "delete group left",
+        "group",
+        "group 5",
+        "group all",
+        "group thru",
+        "group a-b",
+        "group a b",
+        "group _x",
+        "preset 1",
+        "preset",
+        "use",
+        "use nothing",
+        "delete",
+        "delete cue",
+        "delete cue 9",
+        "delete preset x",
+        "delete unit 1",
+        "renumber 1",
+        "renumber 1 2",
+        "groups 1",
+    ] {
+        assert!(r.command(bad, 0).is_err(), "{bad}");
+    }
+    assert_eq!(r.show(), before);
+    assert!(empty().command("group a", 0).is_err());
+}
+
+#[test]
+fn changing_a_preset_changes_the_cues_that_use_it() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "cyan 100", "preset blue", "clear"]);
+    // A colour made on one unit works on all.
+    run(
+        &mut r,
+        0,
+        &["f 1 thru 12", "use blue", "dimmer 100", "store 1", "clear"],
+    );
+    run(&mut r, 0, &["f 20", "cyan 100", "store 1", "clear", "c 1"]);
+    assert_eq!(channel(&mut r, 0, 12, 14), 255);
+    // Changed on one unit, while the others still hold the old preset.
+    run(
+        &mut r,
+        0,
+        &["f 1 thru 12", "use blue", "f 1", "cyan 20", "magenta 40"],
+    );
+    let reply = run(&mut r, 0, &["preset blue"]);
+    assert_eq!(reply, "preset blue saved, 12 values changed in cues");
+    assert_eq!(channel(&mut r, 0, 12, 14), 51);
+    run(&mut r, 0, &["clear"]);
+    assert_eq!([1, 12].map(|n| channel(&mut r, 0, n, 14)), [51, 51]);
+    // Unit 20 has the value but not the preset, and dimmers are untouched.
+    assert_eq!(channel(&mut r, 0, 20, 14), 255);
+    assert_eq!(channel(&mut r, 0, 12, 53), 255);
+    // Undo takes back the preset and the cues together.
+    run(&mut r, 0, &["undo", "undo", "clear"]);
+    assert_eq!(channel(&mut r, 0, 12, 14), 255);
+    // The link survives saving.
+    let mut again = Runner::load(PATCH, FIXTURES, PROFILE, &r.show(), 0).unwrap();
+    assert!(again.is_saved());
+    assert_eq!(again.show(), r.show());
+    run(
+        &mut again,
+        0,
+        &["c 1", "f 5", "cyan 40", "preset blue", "clear"],
+    );
+    assert_eq!(channel(&mut again, 0, 12, 14), 102);
+    // Without the preset the cues keep their look.
+    run(&mut again, 0, &["delete preset blue"]);
+    assert_eq!(channel(&mut again, 0, 12, 14), 102);
+    assert!(!again.show().contains("\"preset\""));
+}
+
+#[test]
+fn position_presets_belong_to_each_unit() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &["f 1 thru 3", "pan 50", "tilt 0 thru 100", "preset centre"],
+    );
+    run(&mut r, 0, &["store 1", "clear", "c 1"]);
+    // Only unit 2 moves, although all had the same pan.
+    run(&mut r, 0, &["f 2", "pan 100", "preset centre", "clear"]);
+    assert_eq!(
+        [1, 2, 3].map(|n| channel(&mut r, 0, n, 1)),
+        [0x80, 255, 0x80]
+    );
+    assert_eq!([1, 2, 3].map(|n| channel(&mut r, 0, n, 3)), [0, 0x80, 255]);
+    // It says nothing about other units.
+    assert!(r.command("f 4", 0).is_ok());
+    assert!(r.command("use centre", 0).is_err());
+    assert_eq!(
+        run(&mut r, 0, &["f 3 4", "use centre"]),
+        "centre on 1 of 2 units"
+    );
+    // Values that come from one preset do not go into the next.
+    run(&mut r, 0, &["cyan 100", "preset blue"]);
+    assert_eq!(run(&mut r, 0, &["presets"]), "blue: cyan\ncentre: pan tilt");
+}
+
+#[test]
+fn a_common_value_can_be_split_between_units() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "cyan 100", "preset mix", "clear"]);
+    run(
+        &mut r,
+        0,
+        &["f 1 thru 2", "cyan 0 thru 40", "preset mix", "clear"],
+    );
+    run(&mut r, 0, &["f all", "use mix"]);
+    assert_eq!([1, 2, 3].map(|n| channel(&mut r, 0, n, 14)), [0, 102, 255]);
+}
+
+#[test]
+fn deleting_and_renumbering_cues_keeps_the_other_looks() {
+    let mut r = empty();
+    run(&mut r, 0, &["f all", "dimmer 100", "store 1", "clear"]);
+    run(&mut r, 0, &["f 1", "cyan 100", "store 2", "clear"]);
+    run(&mut r, 0, &["f 1", "magenta 100", "store 3", "clear"]);
+    run(&mut r, 0, &["delete cue 2", "c 3"]);
+    assert_eq!(channel(&mut r, 0, 1, 14), 255);
+    assert_eq!(channel(&mut r, 0, 1, 15), 255);
+    assert!(r.command("renumber 3 1.0", 0).is_err());
+    run(&mut r, 0, &["renumber 3 0.5"]);
+    assert_eq!(r.cue(), Some("0.5"));
+    assert!(run(&mut r, 0, &["list"]).starts_with("cue 0.5: 2 values"));
+}
+
+#[test]
+fn damaged_shows_are_rejected() {
+    let load = |show: &str| Runner::load(PATCH, FIXTURES, PROFILE, show, 0).err();
+    assert_eq!(load("{}"), None);
+    // The preset wins over a value edited by hand.
+    let show = r#"{"cues":[{"id":"a","number":"1","block":false,"changes":[
+        {"fixture":"iforte-ltx-01","attribute":"cyan","value":1,"preset":"blue"}]}],
+        "presets":{"blue":{"cyan":65535}}}"#;
+    let mut r = Runner::load(PATCH, FIXTURES, PROFILE, show, 0).unwrap();
+    run(&mut r, 0, &["c 1"]);
+    assert_eq!(channel(&mut r, 0, 1, 14), 255);
+    for bad in [
+        &show.replace("\"blue\":{", "\"red\":{"),
+        &show.replace("65535", "65536"),
+        &show.replace("65535", "-1"),
+        &show.replace("65535", "{\"iforte-ltx-01\":1.5}"),
+        &show.replace("{\"cyan\":65535}", "1"),
+        &show.replace("\"presets\"", "\"palettes\""),
+        r#"{"presets":{"x":{"special_functions":65535}}}"#,
+        r#"{"presets":[]}"#,
+        r#"{"groups":{"a":[1]}}"#,
+        r#"{"cues":5}"#,
+        "{",
+        "5",
+    ] {
+        assert!(load(bad).is_some(), "{bad}");
+    }
 }

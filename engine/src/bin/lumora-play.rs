@@ -238,7 +238,7 @@ fn run(args: Args) -> Result<(), String> {
             // End of input.
             Err(RecvTimeoutError::Disconnected) => {
                 if !runner.is_saved() {
-                    println!("warning: the cues were not saved");
+                    println!("warning: the show was not saved");
                 }
                 break;
             }

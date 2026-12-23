@@ -16,4 +16,5 @@ pub mod profile;
 pub mod runner;
 pub mod sacn;
 pub mod selection;
+pub mod show;
 mod text;
