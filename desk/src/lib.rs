@@ -4,6 +4,7 @@
 
 pub mod autosave;
 pub mod canvas;
+pub mod earlier;
 pub mod editor;
 pub mod gdtf;
 pub mod package;

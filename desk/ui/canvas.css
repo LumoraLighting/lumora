@@ -220,6 +220,8 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .shows ul { max-height: 40vh; overflow-y: auto; display: grid; gap: 4px; }
 .shows li button { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 16px; text-align: left; }
 .shows li span { color: var(--muted); }
+.shows summary { cursor: pointer; padding: 6px 0; }
+.shows details > * + * { margin-top: 8px; }
 .shows .row { display: flex; flex-wrap: wrap; gap: 8px; }
 .menu a { color: var(--muted); }
 #gdtf-file, #plugin-file { padding: 4px; max-width: 100%; }

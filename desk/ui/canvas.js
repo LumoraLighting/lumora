@@ -707,7 +707,33 @@ async function listShows(e) {
     make("h3", "", "Open"),
     others.length ? rows : make("p", "", `There are no other shows in ${there.folder}.`),
     make("h3", "", "New"), form,
+    ...earlierShows(e, there),
   );
+}
+
+/** The versions before the last times the show was saved. They open as copies. */
+function earlierShows(e, there) {
+  if (!there.earlier.length) return [];
+  const show = there.shows.find((s) => s.open)?.name ?? "this show";
+  const box = make("details");
+  const rows = make("ul");
+  for (const version of there.earlier) {
+    const at = new Date(version);
+    const two = (n) => String(n).padStart(2, "0");
+    const day = `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}`;
+    const called = `${show} ${day} ${two(at.getHours())}.${two(at.getMinutes())}`;
+    const taken = (name) => there.shows.some((s) => s.name.toLowerCase() === name.toLowerCase());
+    let name = called;
+    for (let n = 2; taken(name); n++) name = `${called} (${n})`;
+    const when = at.toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const row = make("li");
+    const b = button(when, () => leave(e, `Open the version from ${when}`, `earlier! ${version} ${there.folder}/${name}.json`));
+    b.title = `Opens as ${name}`;
+    row.append(b);
+    rows.append(row);
+  }
+  box.append(make("summary", "", `Earlier versions of ${show}`), make("p", "", "Lumora keeps the last 20. One opens as a copy, so the show stays as it is."), rows);
+  return [box];
 }
 
 /** Go over to another show with `line`. First ask, if something would be lost. */

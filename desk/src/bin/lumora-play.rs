@@ -16,6 +16,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use lumora_desk::autosave::{self, write_file, Found, Writer};
+use lumora_desk::earlier;
 use lumora_desk::gdtf::{self, Imported};
 use lumora_desk::package::Package;
 use lumora_desk::plugins::Host;
@@ -223,14 +224,73 @@ fn new_show(
     file: String,
     lamps: bool,
 ) -> Result<String, String> {
+    let text = runner.blank(lamps).dumps();
+    let path = begin_show(base, runner, current, changes, file, &text)?;
+    Ok(match lamps {
+        true => format!("new show {} with the same lamps", path.display()),
+        false => format!("new show {}. Patch some lamps to begin", path.display()),
+    })
+}
+
+/// The versions of the show that is open.
+fn versions(current: Option<&PathBuf>) -> Result<(&PathBuf, Vec<u64>), String> {
+    let show = current.ok_or("the show has no file yet, so there are no earlier versions")?;
+    let found = earlier::list(show).map_err(|e| format!("earlier versions: {e}"))?;
+    Ok((show, found))
+}
+
+fn list_versions(current: Option<&PathBuf>) -> Result<String, String> {
+    let (show, found) = versions(current)?;
+    if found.is_empty() {
+        return Ok(format!("no earlier versions of {}", show.display()));
+    }
+    let now = std::time::SystemTime::now();
+    let line = |(i, v): (usize, &u64)| format!("{}: saved {}", i + 1, earlier::ago(*v, now));
+    let lines: Vec<String> = found.iter().enumerate().map(line).collect();
+    Ok(lines.join("\n"))
+}
+
+/// Go over to a copy of an earlier version. `version` is its place in the list,
+/// or when it was saved.
+fn open_version(
+    base: &Base,
+    runner: &mut Runner,
+    current: &mut Option<PathBuf>,
+    changes: &mut Changes,
+    version: u64,
+    file: String,
+) -> Result<String, String> {
+    let (show, found) = versions(current.as_ref())?;
+    let place = usize::try_from(version).ok().and_then(|n| n.checked_sub(1));
+    let version = place.and_then(|i| found.get(i)).copied().unwrap_or(version);
+    let from = earlier::path(show, version);
+    if version == 0 || !from.is_file() {
+        return Err("there is no such version. earlier lists them".into());
+    }
+    let text = read(from)?;
+    let path = begin_show(base, runner, current, changes, file, &text)?;
+    Ok(format!(
+        "opened the earlier version as {}. It waits for go",
+        path.display()
+    ))
+}
+
+/// Write a show to a new `file` and go over to it.
+fn begin_show(
+    base: &Base,
+    runner: &mut Runner,
+    current: &mut Option<PathBuf>,
+    changes: &mut Changes,
+    file: String,
+    text: &str,
+) -> Result<PathBuf, String> {
     let path = PathBuf::from(file);
     if path.exists() {
         return Err(format!("{} already exists, choose another", path.display()));
     }
-    let text = runner.blank(lamps).dumps();
-    let next = base.load(&text)?;
+    let next = base.load(text)?;
     let failed = |e| format!("not made: {}: {e}", path.display());
-    write_file(&path, &text).map_err(failed)?;
+    write_file(&path, text).map_err(failed)?;
     if let Err(e) = runner.change_show(next, &id_of(&path), 0) {
         let _ = std::fs::remove_file(&path);
         return Err(e);
@@ -240,12 +300,8 @@ fn new_show(
     // Changes to a show that had this name before. Usually there are none.
     let _ = autosave::set_aside(&autosave::path_for(&path));
     changes.follow(false);
-    let reply = match lamps {
-        true => format!("new show {} with the same lamps", path.display()),
-        false => format!("new show {}. Patch some lamps to begin", path.display()),
-    };
-    *current = Some(path);
-    Ok(reply)
+    *current = Some(path.clone());
+    Ok(path)
 }
 
 /// The shows next to the one that is open, the latest first.
@@ -287,6 +343,7 @@ fn list_shows(current: Option<&PathBuf>) -> Value {
     json!({
         "folder": folder.display().to_string(),
         "shows": found.iter().map(show).collect::<Vec<_>>(),
+        "earlier": current.and_then(|c| earlier::list(c).ok()).unwrap_or_default(),
     })
 }
 
@@ -298,10 +355,19 @@ fn save_show(
     file: Option<String>,
 ) -> Result<String, String> {
     let path = save_path(current.as_ref(), file)?;
-    write_file(&path, &runner.show()).map_err(|e| format!("not saved: {}: {e}", path.display()))?;
+    let text = runner.show();
+    let kept = earlier::keep(&path, &text);
+    write_file(&path, &text).map_err(|e| format!("not saved: {}: {e}", path.display()))?;
     runner.saved();
     runner.set_id(&id_of(&path));
-    let reply = format!("saved {}", path.display());
+    let reply = match kept {
+        Ok(()) => format!("saved {}", path.display()),
+        // The work now matters more than that.
+        Err(e) => format!(
+            "saved {}, but the version before it was not kept: {e}",
+            path.display()
+        ),
+    };
     changes.forget(current.as_deref());
     if current.as_ref() != Some(&path) {
         // Changes to a show that had this name before. Usually there are none.
@@ -792,6 +858,15 @@ fn run(args: Args) -> Result<(), String> {
                             Reply::New { file, lamps } => {
                                 new_show(&base, &mut runner, &mut show, &mut changes, file, lamps)
                             }
+                            Reply::Versions => list_versions(show.as_ref()),
+                            Reply::Version { version, file } => open_version(
+                                &base,
+                                &mut runner,
+                                &mut show,
+                                &mut changes,
+                                version,
+                                file,
+                            ),
                             Reply::Plugins(order) => host.order(&runner, order),
                         };
                         let replies: Result<Vec<String>, String> =
@@ -843,6 +918,24 @@ fn run(args: Args) -> Result<(), String> {
                     }
                     Ok(Reply::Open(file)) => {
                         match open_show(&base, &mut runner, &mut show, &mut changes, file) {
+                            Ok(reply) => println!("{reply}"),
+                            Err(e) => println!("error: {e}"),
+                        }
+                    }
+                    Ok(Reply::Versions) => match list_versions(show.as_ref()) {
+                        Ok(reply) => println!("{reply}"),
+                        Err(e) => println!("error: {e}"),
+                    },
+                    Ok(Reply::Version { version, file }) => {
+                        let done = open_version(
+                            &base,
+                            &mut runner,
+                            &mut show,
+                            &mut changes,
+                            version,
+                            file,
+                        );
+                        match done {
                             Ok(reply) => println!("{reply}"),
                             Err(e) => println!("error: {e}"),
                         }
