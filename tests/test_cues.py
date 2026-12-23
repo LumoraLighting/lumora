@@ -105,6 +105,26 @@ class Cues(unittest.TestCase):
             with self.assertRaises(ValueError):
                 CueList.loads(text)
 
+    def test_cue_only_keeps_value_already_tracking_onward(self):
+        for block in (False, True):
+            with self.subTest(block=block):
+                c = CueList()
+                c.add_cue("a", "1", {A: 10})
+                c.add_cue("b", "2", {A: 50})
+                c.add_cue("c", "3")
+                if block:
+                    c.make_block("b")
+                c.set_value("b", "f1", "dim", 20, cue_only=True)
+                c.set_value("b", "f1", "dim", 25, cue_only=True)
+                self.assertEqual(c.state_at("b"), {A: (25, "b")})
+                self.assertEqual(c.state_at("c"), {A: (50, "c")})
+
+    def test_json_rejects_duplicate_changes(self):
+        change = '{"attribute":"dim","fixture":"f1","value":%d}'
+        with self.assertRaises(ValueError):
+            CueList.loads('[{"block":false,"changes":[' + change % 1 + "," + change % 2
+                          + '],"id":"a","number":"1"}]')
+
 
 if __name__ == "__main__":
     unittest.main()

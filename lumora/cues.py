@@ -75,15 +75,16 @@ class CueList:
         return order[i + 1] if i + 1 < len(order) else None
 
     def set_value(self, cue_id, fixture, attribute, value, cue_only=False):
-        """Record a value in a cue. With cue_only, the following cue gets the
-        previous tracked value (or a release) unless it already changes it."""
+        """Record a value in a cue. With cue_only, later cues are unaffected:
+        the following cue gets the value this cue had before the edit (or a
+        release), unless it already changes it."""
         key = _key(fixture, attribute)
         _value(value)
         cue = self._cues[cue_id]
         nxt = self._next_id(cue_id)
         if cue_only and nxt is not None and key not in self._cues[nxt]["changes"] \
                 and not self._cues[nxt]["block"]:
-            prev = self._state_before(cue_id).get(key)
+            prev = self.state_at(cue_id).get(key)
             self._cues[nxt]["changes"][key] = RELEASE if prev is None else prev[0]
         cue["changes"][key] = value
 
@@ -127,11 +128,6 @@ class CueList:
             if cid == cue_id:
                 return state
 
-    def _state_before(self, cue_id):
-        order = self.order()
-        i = order.index(cue_id)
-        return self.state_at(order[i - 1]) if i else {}
-
     # -- persistence -------------------------------------------------------
     def dumps(self):
         rows = []
@@ -149,8 +145,10 @@ class CueList:
         for row in json.loads(text):
             if type(row["block"]) is not bool:
                 raise ValueError("block must be a boolean")
-            result.add_cue(row["id"], row["number"],
-                           {(c["fixture"], c["attribute"]): c["value"]
-                            for c in row["changes"]})
+            changes = {(c["fixture"], c["attribute"]): c["value"]
+                       for c in row["changes"]}
+            if len(changes) != len(row["changes"]):
+                raise ValueError("duplicate change in cue " + str(row["id"]))
+            result.add_cue(row["id"], row["number"], changes)
             result._cues[row["id"]]["block"] = row["block"]
         return result
