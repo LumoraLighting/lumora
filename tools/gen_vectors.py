@@ -1,9 +1,13 @@
 """Write shared test vectors from the Python reference modules.
 
 Usage: python3 tools/gen_vectors.py [--check]
-Writes vectors/{fixtures,patch,link}.json. With --check, writes nothing and
-exits 1 if the committed files differ. Offline, standard library only.
+Writes vectors/{fixtures,patch,link}.json, and vectors/<name>.json for every
+tools/vectors_<name>.py, which must define vectors() returning JSON data. Add
+new modules that way instead of editing this file. With --check, writes nothing
+and exits 1 if the committed files differ. Offline, standard library only.
 """
+import glob
+import importlib
 import json
 import os
 import sys
@@ -173,6 +177,10 @@ def main():
         "patch.json": patch_vectors(),
         "link.json": link_vectors(),
     }
+    tools = os.path.dirname(os.path.abspath(__file__))
+    for path in sorted(glob.glob(os.path.join(tools, "vectors_*.py"))):
+        module = os.path.splitext(os.path.basename(path))[0]
+        outputs[module[len("vectors_"):] + ".json"] = importlib.import_module(module).vectors()
     out_dir = os.path.join(ROOT, "vectors")
     stale = []
     for name, data in sorted(outputs.items()):
