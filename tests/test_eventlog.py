@@ -1,4 +1,5 @@
 import os, sys, tempfile, unittest
+from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from lumora.eventlog import EventLog
 
@@ -147,6 +148,22 @@ class EventLogTests(unittest.TestCase):
         log.undo(5)
         self.assertEqual(self.fold(log), self.fold(EventLog(self.path)))
         self.assertEqual(self.fold(log), [0, 1, 2, 3])
+
+    def test_failed_write_does_not_corrupt_log(self):
+        for truncate_fails in (False, True):
+            with self.subTest(truncate_fails=truncate_fails):
+                self.write(b"")
+                log = EventLog(self.path)
+                log.append("add", 1, 0)
+                error = OSError("disk")
+                with mock.patch("os.fsync", side_effect=error), \
+                     mock.patch("os.truncate", side_effect=error if truncate_fails
+                                else os.truncate):
+                    with self.assertRaises(OSError):
+                        log.append("add", 2, 1)
+                self.assertEqual(self.fold(log), [1])
+                log.append("add", 3, 2)
+                self.assertEqual(self.fold(EventLog(self.path)), [1, 3])
 
 
 if __name__ == "__main__":

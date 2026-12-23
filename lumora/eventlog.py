@@ -25,6 +25,7 @@ class EventLog:
         self._active = []   # indexes into _events, oldest first
         self._redo = []     # indexes, most recently undone last
         self._good_size = 0  # bytes of valid complete lines
+        self._dirty = False  # a failed write may have left bytes behind
         self.ignored_tail = None  # text of an incomplete final line, if any
         if os.path.exists(path):
             self._load()
@@ -78,13 +79,25 @@ class EventLog:
     def _write(self, ev):
         line = json.dumps(ev, sort_keys=True, separators=(",", ":")) + "\n"
         data = line.encode("ascii")
-        # Open without truncation; drop any incomplete tail first.
-        with open(self.path, "ab" if os.path.exists(self.path) else "wb") as f:
-            if self.ignored_tail is not None:
-                f.truncate(self._good_size)
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
+        # Append mode does not truncate; drop any incomplete tail first.
+        dirty = self._dirty or self.ignored_tail is not None
+        self._dirty = True
+        try:
+            with open(self.path, "ab") as f:
+                if dirty:
+                    f.truncate(self._good_size)
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            # The event is rejected, so it must not reappear on reopen. If this
+            # also fails, _dirty makes the next write remove the leftovers.
+            try:
+                os.truncate(self.path, self._good_size)
+            except OSError:
+                pass
+            raise
+        self._dirty = False
         self._good_size += len(data)
         self.ignored_tail = None
 
