@@ -1,0 +1,55 @@
+/* How the canvas looks, all in one place: change a value here and it changes
+   everywhere. canvas.css and the scripts name these and have no colours or fonts
+   of their own. The symbols are in symbols.js. */
+:root {
+  /* The ground, from the back to the front */
+  --ground: #0b1328;
+  --dots: #26345f;
+  --panel: #141e3c;
+  --button: #24325c;
+  --line: #3a4b7d;
+  --well: #0b1328; /* faders, pads and fields */
+  --dark: #060b1b; /* a lamp without light */
+  --shadow: #050a18;
+
+  --text: #e3e9fb;
+  --muted: #a3b0d6;
+
+  /* What is going on */
+  --go: #4fc38a;
+  --on-go: #06230f;
+  --live: #1c4a42; /* behind the cue that is on stage */
+  --next: #f0b548;
+  --on-next: #2c1d00;
+  --held: #ff9486; /* set by hand, or needs attention */
+  --on-held: #2b0b06;
+  --chosen: #1b2750;
+
+  /* The tape that marks areas. An area has the number of one of them. */
+  --mark-1: #ff5fa2;
+  --mark-2: #4fd1ff;
+  --mark-3: #7dff8a;
+  --mark-4: #ffd84a;
+  --mark-5: #ff8b3d;
+  --mark-6: #b48cff;
+  --tape: 8px;
+  --tape-length: 44px;
+
+  /* Letters */
+  --font: "Avenir Next", "Segoe UI Variable Text", "Noto Sans", system-ui, sans-serif;
+  --size: 15px;
+  --size-small: 13px;
+  --size-title: 17px;
+  --size-area: 26px;
+  --weight: 400;
+  --weight-strong: 600;
+
+  /* Shapes and distances */
+  --round: 5px;
+  --round-panel: 7px;
+  --gap: 6px;
+  --pad: 10px;
+  --press: 36px; /* the least height of what is pressed */
+  --symbol: 22px;
+  --stroke: 2;
+}

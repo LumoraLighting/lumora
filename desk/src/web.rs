@@ -11,14 +11,31 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-const PAGE: &str = include_str!("../ui/index.html");
-const SCRIPT: &str = include_str!("../ui/app.js");
-const STYLE: &str = include_str!("../ui/style.css");
+use crate::canvas::Page;
+
+const HTML: &str = "text/html";
+const SCRIPT: &str = "text/javascript";
+const STYLE: &str = "text/css";
+/// Path, kind and text.
+const FILES: [(&str, &str, &str); 10] = [
+    ("/", HTML, include_str!("../ui/index.html")),
+    ("/app.js", SCRIPT, include_str!("../ui/app.js")),
+    ("/style.css", STYLE, include_str!("../ui/style.css")),
+    ("/common.js", SCRIPT, include_str!("../ui/common.js")),
+    ("/canvas", HTML, include_str!("../ui/canvas.html")),
+    ("/canvas.js", SCRIPT, include_str!("../ui/canvas.js")),
+    ("/canvas.css", STYLE, include_str!("../ui/canvas.css")),
+    ("/parts.js", SCRIPT, include_str!("../ui/parts.js")),
+    ("/theme.css", STYLE, include_str!("../ui/theme.css")),
+    ("/symbols.js", SCRIPT, include_str!("../ui/symbols.js")),
+];
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 16 * 1024;
+const MAX_PAGES: usize = 4 * 1024 * 1024;
 /// A GDTF file also holds pictures and 3D models.
 const MAX_FILE: usize = 128 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
@@ -33,6 +50,11 @@ pub enum Call {
     Command {
         lines: Vec<String>,
         gesture: Option<u64>,
+    },
+    /// Put other pages on the canvas in place of those with this count.
+    Pages {
+        known: u64,
+        pages: Vec<Page>,
     },
     /// List the modes in a GDTF file, or import the one with this index.
     Gdtf {
@@ -257,9 +279,6 @@ fn respond(
     let json = |v: Value| ok("application/json", &v.to_string());
     let result = |r: Result<Value, String>| json(r.unwrap_or_else(|e| json!({ "error": e })));
     Ok(match request[..] {
-        ["GET", "/", _] => ok("text/html", PAGE),
-        ["GET", "/app.js", _] => ok("text/javascript", SCRIPT),
-        ["GET", "/style.css", _] => ok("text/css", STYLE),
         ["GET", "/state", _] => result(handle(Ask::Call(Call::State))),
         ["GET", path, _] if path.starts_with("/state?since=") => {
             match path["/state?since=".len()..].parse() {
@@ -267,7 +286,14 @@ fn respond(
                 Err(_) => refuse("400 Bad Request"),
             }
         }
-        ["POST", path, _] if path == "/command" || path.split('?').next() == Some("/gdtf") => {
+        ["GET", path, _] => match FILES.iter().find(|(at, ..)| *at == path) {
+            Some((_, kind, text)) => ok(kind, text),
+            None => refuse("404 Not Found"),
+        },
+        ["POST", path, _]
+            if ["/command", "/pages"].contains(&path)
+                || path.split('?').next() == Some("/gdtf") =>
+        {
             if header("origin") != Some(&format!("http://{host}")) {
                 return Ok(refuse("403 Forbidden"));
             }
@@ -275,8 +301,12 @@ fn respond(
             let Some(length) = length else {
                 return Ok(refuse("411 Length Required"));
             };
-            let command = path == "/command";
-            if length > if command { MAX_BODY } else { MAX_FILE } {
+            let most = match path {
+                "/command" => MAX_BODY,
+                "/pages" => MAX_PAGES,
+                _ => MAX_FILE,
+            };
+            if length > most {
                 return Ok(refuse("413 Content Too Large"));
             }
             let mut body = data.split_off(end + 4);
@@ -287,10 +317,13 @@ fn respond(
             if body.len() < length {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            let call = if command {
-                parse_command(&body)
-            } else {
-                parse_file(path, body)
+            let call = match path {
+                "/command" => parse_command(&body),
+                "/pages" => match serde_json::from_slice(&body) {
+                    Ok(NewPages { known, pages }) => Some(Call::Pages { known, pages }),
+                    Err(_) => None,
+                },
+                _ => parse_file(path, body),
             };
             match call {
                 Some(call) => result(handle(Ask::Call(call))),
@@ -300,6 +333,12 @@ fn respond(
         [_, _, _] => refuse("404 Not Found"),
         _ => refuse("400 Bad Request"),
     })
+}
+
+#[derive(Deserialize)]
+struct NewPages {
+    known: u64,
+    pages: Vec<Page>,
 }
 
 fn parse_file(path: &str, file: Vec<u8>) -> Option<Call> {

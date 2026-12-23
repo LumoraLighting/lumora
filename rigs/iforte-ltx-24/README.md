@@ -368,3 +368,26 @@ Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on t
 - Values you set are pink until you press Clear. Then the cues show again.
 - The command line at the bottom takes the same commands as the terminal, except that an empty line does nothing and `q` works only in the terminal.
 - Only this computer can open the page. Closing the page does not stop the lights.
+
+## Canvas
+The canvas is the new page, where you build your own screens. Start with `--ui 7070` and open http://127.0.0.1:7070/canvas in a browser, or press **Open the canvas** on the control page. The control page stays until the canvas can do all of it: effects, times of cues, patch, outputs and plugins are still only there.
+
+- A show begins with two pages, **Show** and **Program**. Change them as you like. They are saved in the show.
+- Drag the background to move around. Zoom with two fingers, or with Ctrl or Cmd and the wheel. **See all** shows the whole page.
+- An area is a place with a name and coloured corners. A jump button leads to a page, to an area, or back to where you were.
+- Drag up or down on the ring at the top to change the master, or press it for a fader. Blackout is beside it.
+- Press a cue to go to it.
+- **Store** without a number makes a new cue after the others. It never writes over one unless you type its number.
+- Under **Settings** you can hold the canvas still, so that a hand that slips does not move it during a show. This is for each screen.
+
+To build:
+1. Press **Edit**. The lights go on, but the buttons on the canvas do nothing until you press **Done**. Master and Blackout at the top still work.
+2. Press an empty place and choose a part. Parts for cues ask which cue list they are for.
+3. Drag a part to move it, and its corner to change the size. Drag an area by its name, and what is in it comes along.
+4. **Undo** at the top is for the canvas. The one on a page is for the light. Neither changes what the other does.
+
+If two screens change the pages at the same time, the last change is refused and the page shows what the other one did.
+
+A show with changed pages cannot be opened with an older Lumora. Make a copy of the file first if you may need that.
+
+All colours, fonts, sizes and distances are in `desk/ui/theme.css`, and all symbols in `desk/ui/symbols.js`. Build Lumora again after a change.

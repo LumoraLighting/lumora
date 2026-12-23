@@ -1,0 +1,101 @@
+//! The pages of the canvas: what is on them, and where.
+//!
+//! They are a part of the show, but not of its undo: taking back a change to the
+//! light must not move what is on the screen, and the other way round.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+/// Far enough in every direction, and still exact when it is drawn.
+const FAR: i32 = 100_000;
+const SMALLEST: i32 = 10;
+const MAX_PAGES: usize = 100;
+/// On one page.
+const MAX_THINGS: usize = 500;
+const MAX_TEXT: usize = 2_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    /// Buttons lead to pages and areas by id, so both can get another name.
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub areas: Vec<Area>,
+    #[serde(default)]
+    pub parts: Vec<Part>,
+}
+
+/// A place on a page with a name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Area {
+    pub id: String,
+    pub name: String,
+    /// Which of the marking colours, whatever those are. From 1.
+    pub colour: u8,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Part {
+    /// The page shows one that it does not know as such, and keeps it.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    /// The cue list it is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<u64>,
+    /// The page or area that it leads to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+pub fn check(pages: &[Page]) -> Result<(), String> {
+    if pages.len() > MAX_PAGES {
+        return Err(format!("there can be {MAX_PAGES} pages"));
+    }
+    let mut ids = HashSet::new();
+    for page in pages {
+        let name = &page.name;
+        if page.areas.len() + page.parts.len() > MAX_THINGS {
+            return Err(format!("page {name} has more than {MAX_THINGS} parts"));
+        }
+        let areas = page.areas.iter();
+        let named = areas.clone().map(|a| (&a.id, &a.name));
+        for (id, name) in named.chain([(&page.id, name)]) {
+            if name.trim().is_empty() || name.chars().count() > 60 {
+                return Err("a page or area needs a name of at most 60 letters".into());
+            }
+            if id.is_empty() || id.len() > 40 || !ids.insert(id) {
+                return Err(format!("{name} needs an id of its own"));
+            }
+        }
+        let boxes = areas.map(|a| (a.x, a.y, a.w, a.h));
+        let boxes = boxes.chain(page.parts.iter().map(|p| (p.x, p.y, p.w, p.h)));
+        for (x, y, w, h) in boxes {
+            let near = |v: i32| (-FAR..=FAR).contains(&v);
+            let size = |v: i32| (SMALLEST..=FAR).contains(&v);
+            if !(near(x) && near(y) && size(w) && size(h)) {
+                return Err(format!("something on page {name} is too far away"));
+            }
+        }
+        for part in &page.parts {
+            let text = part.text.iter().chain(&part.to).chain([&part.kind]);
+            if text.clone().any(|t| t.len() > MAX_TEXT) {
+                return Err(format!("a text on page {name} is too long"));
+            }
+        }
+    }
+    Ok(())
+}
