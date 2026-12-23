@@ -306,7 +306,7 @@ fn recover(
         Found::Changes(text) => match check(&text).and_then(|_| runner.recover(&text, 0)) {
             Ok(()) => {
                 if !runner.is_saved() {
-                    println!("RECOVERED changes that were not saved. save keeps them, undo goes back to the saved show");
+                    println!("RECOVERED changes that were not saved. save keeps them, undo goes back to the saved show, except for the canvas");
                 }
                 return Ok(true);
             }
@@ -414,6 +414,7 @@ fn serve(port: u16, events: mpsc::Sender<Event>, types: PathBuf) -> Result<(), S
     })
     .map_err(failed)?;
     println!("Control page: http://{address}/");
+    println!("Canvas: http://{address}/canvas");
     Ok(())
 }
 
@@ -592,6 +593,7 @@ fn run(args: Args) -> Result<(), String> {
                             lines.iter().map(&mut run).collect();
                         replies.map(|r| json!({ "reply": r.last() }))
                     }
+                    Call::Pages { known, pages } => runner.set_pages(known, pages),
                     Call::Gdtf { .. } => Err("not here".into()),
                 };
                 // The browser may have given up.

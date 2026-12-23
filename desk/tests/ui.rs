@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 
+use lumora_desk::canvas::Page;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::web::{serve, Call};
 use serde_json::{json, Value};
@@ -75,6 +76,103 @@ fn view_shows_what_is_sent() {
     );
 }
 
+fn pages(json: Value) -> Vec<Page> {
+    serde_json::from_value(json).unwrap()
+}
+
+fn one_page(name: &str) -> Value {
+    json!([{
+        "id": "a", "name": name,
+        "areas": [{"id": "b", "name": "Drums", "colour": 2, "x": -10, "y": 0, "w": 900, "h": 500}],
+        "parts": [
+            {"type": "go", "x": 10, "y": 20, "w": 300, "h": 100, "list": 2},
+            {"type": "from a plugin", "x": 0, "y": 0, "w": 10, "h": 10, "to": "b", "text": "é"},
+        ],
+    }])
+}
+
+#[test]
+fn pages_belong_to_the_show_but_not_to_its_undo() {
+    let mut r = empty();
+    let before = r.show();
+    assert!(!before.contains("pages"));
+    let count = |r: &Runner| r.view(0).unwrap()["pages"]["count"].as_u64().unwrap();
+    let first = count(&r);
+    let revision = r.revision();
+    run(&mut r, 0, &["f 1", "dimmer 50", "group one"]);
+    r.set_pages(first, pages(one_page("Show"))).unwrap();
+    assert!(r.revision() > revision && !r.is_saved());
+    let v = r.view(0).unwrap();
+    assert_eq!(v["pages"]["pages"], one_page("Show"));
+    // Another screen that did not know about it.
+    assert!(r
+        .set_pages(first, Vec::new())
+        .unwrap_err()
+        .contains("another screen"));
+
+    run(&mut r, 0, &["undo", "undo"]);
+    assert_eq!(r.view(0).unwrap()["pages"]["pages"], one_page("Show"));
+    r.saved();
+    assert!(r.is_saved());
+    let show = r.show();
+    r.set_pages(count(&r), pages(one_page("Other"))).unwrap();
+    assert!(!r.is_saved());
+    let other = r.show();
+
+    // Opened again, and with changes that were not saved.
+    let mut r = Runner::load(PATCH, FIXTURES, PROFILE, &show, 2 * S).unwrap();
+    assert!(r.is_saved());
+    assert_eq!(r.show(), show);
+    let old = count(&r);
+    r.recover(&other, 0).unwrap();
+    assert!(count(&r) > old && !r.is_saved());
+    assert_eq!(r.view(0).unwrap()["pages"]["pages"], one_page("Other"));
+}
+
+#[test]
+fn pages_that_do_not_fit_are_refused() {
+    let wrong = |change: &dyn Fn(&mut Value)| {
+        let mut p = one_page("Show");
+        change(&mut p);
+        let show = format!("{{\"cues\":[],\"pages\":{p}}}");
+        Runner::load(PATCH, FIXTURES, PROFILE, &show, 0).err()
+    };
+    assert_eq!(wrong(&|_| ()), None);
+    let far = wrong(&|p| p[0]["parts"][0]["x"] = json!(100_001)).unwrap();
+    assert!(far.contains("too far away"), "{far}");
+    assert!(wrong(&|p| p[0]["parts"][0]["w"] = json!(0)).is_some());
+    assert!(wrong(&|p| p[0]["name"] = json!(" ")).is_some());
+    assert!(wrong(&|p| p[0]["areas"][0]["id"] = json!("a")).is_some());
+    // From a newer version. Dropping it would lose it at the next save.
+    assert!(wrong(&|p| p[0]["parts"][0]["new"] = json!(1)).is_some());
+}
+
+#[test]
+fn each_list_has_its_cues() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 50",
+            "store 1",
+            "list 2 Hits",
+            "store 7",
+            "g 2",
+        ],
+    );
+    let v = r.view(0).unwrap();
+    assert_eq!(v["lists"][0]["cues"][0]["number"], "1");
+    assert_eq!(v["lists"][0]["cues"][0]["next"], true);
+    // Those of the list that is worked with are in `cues`.
+    assert_eq!(v["lists"][1]["cues"], Value::Null);
+    assert_eq!(
+        (&v["cues"][0]["number"], &v["cues"][0]["current"]),
+        (&json!("7"), &json!(true))
+    );
+}
+
 #[test]
 fn one_drag_is_one_undo_step() {
     let mut r = empty();
@@ -136,6 +234,7 @@ fn server_answers_its_own_page_only() {
     serve(listener, |call| match call {
         Call::State => Ok(json!({"n": 1})),
         Call::Command { lines, gesture } if lines != ["bad"] => Ok(json!([lines, gesture])),
+        Call::Pages { known, pages } => Ok(json!([known, pages[0].name])),
         _ => Err("no".into()),
     })
     .unwrap();
@@ -143,6 +242,9 @@ fn server_answers_its_own_page_only() {
         ("/", "<title>Lumora</title>"),
         ("/app.js", "text/javascript"),
         ("/style.css", "text/css"),
+        ("/canvas", "<title>Lumora canvas</title>"),
+        ("/theme.css", "text/css"),
+        ("/symbols.js", "text/javascript"),
         ("/state", "{\"n\":1}"),
         ("/nothing", "404"),
         ("/../Cargo.toml", "404"),
@@ -163,6 +265,19 @@ fn server_answers_its_own_page_only() {
     ] {
         assert!(post(port, bad).starts_with("HTTP/1.1 400"), "{bad}");
     }
+
+    let host = format!("127.0.0.1:{port}");
+    let to_pages = |origin: &str, body: &str| {
+        let n = body.len();
+        ask(
+            port,
+            &format!("POST /pages HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{origin}\r\nContent-Length: {n}\r\n\r\n{body}"),
+        )
+    };
+    let body = json!({"known": 5, "pages": one_page("Show")}).to_string();
+    assert!(to_pages(&host, &body).ends_with("[5,\"Show\"]"));
+    assert!(to_pages("example.com", &body).contains(" 403 "));
+    assert!(to_pages(&host, r#"{"known":5,"pages":[1]}"#).contains(" 400 "));
 
     let own = format!("127.0.0.1:{port}");
     let command = |host: &str, more: &str| {

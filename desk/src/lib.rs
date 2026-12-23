@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod autosave;
+pub mod canvas;
 pub mod editor;
 pub mod gdtf;
 pub mod plugins;

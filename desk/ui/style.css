@@ -29,6 +29,7 @@ h1 { font-size: 20px; font-weight: 600; }
 h2 { font-size: 20px; font-weight: 500; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 20px; }
+header a { color: var(--text); }
 header .row { margin-left: auto; }
 #file, #status, #programmer, #no-cues, legend { color: var(--muted); }
 #output.sending { color: var(--go); }
@@ -71,7 +72,7 @@ button:disabled, input:disabled { opacity: .45; cursor: default; }
 .unit[aria-pressed=true] { background: var(--raised); border-color: var(--text); }
 
 .unit[aria-pressed=mixed] { border: 1px dashed var(--text); }
-.unit .cell { stroke: var(--line); stroke-width: .5; }
+.unit .cell { fill: #060b1b; stroke: var(--line); stroke-width: .5; }
 .unit .cell.on { stroke: var(--text); stroke-width: 2; }
 
 #cells { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: flex-start; }

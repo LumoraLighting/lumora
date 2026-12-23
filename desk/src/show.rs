@@ -9,6 +9,7 @@ use std::ops::RangeInclusive;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::canvas::{self, Page};
 use crate::selection::NamedGroups;
 use lumora_engine::cells;
 use lumora_engine::cues::CueList;
@@ -115,6 +116,9 @@ pub struct Show {
     pub patch: Option<Units>,
     /// Where the universes go.
     pub outputs: Routes,
+    /// The canvas. Empty until it is changed. [`crate::runner::Runner`] has the
+    /// pages of the show that is open, so that undo leaves them alone.
+    pub pages: Vec<Page>,
 }
 
 impl Default for Show {
@@ -126,6 +130,7 @@ impl Default for Show {
             tempo: DEFAULT_TEMPO,
             patch: None,
             outputs: Routes::default(),
+            pages: Vec::new(),
         }
     }
 }
@@ -185,6 +190,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"outputs\":{}", json!(self.outputs)),
         };
+        let pages = match self.pages.is_empty() {
+            true => String::new(),
+            false => format!(",\"pages\":{}", json!(self.pages)),
+        };
         let mut lists = Map::new();
         for (number, list) in &self.lists {
             let mut out = Map::new();
@@ -207,7 +216,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{lists}{tempo}{patch}{outputs}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{lists}{tempo}{patch}{outputs}{pages}}}",
             self.lists[&MAIN].cues.dumps(),
             self.groups.dumps(),
             Value::Object(presets)
@@ -240,6 +249,10 @@ impl Show {
                 "outputs" => {
                     show.outputs =
                         Routes::deserialize(value).map_err(|e| format!("outputs: {e}"))?;
+                }
+                "pages" => {
+                    show.pages = Vec::deserialize(value).map_err(|e| format!("pages: {e}"))?;
+                    canvas::check(&show.pages)?;
                 }
                 "tempo" => {
                     let tempo = value.as_u64().and_then(|t| u16::try_from(t).ok());

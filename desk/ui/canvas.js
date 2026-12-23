@@ -1,0 +1,729 @@
+"use strict";
+// The canvas: pages without edges, on which parts can be put anywhere. The pages
+// are saved with the show. What a part shows and does is in parts.js.
+
+// Until something is changed, a show has these.
+const FIRST = (() => {
+  const part = (type, x, y, w, h, more) => ({ type, x, y, w, h, ...more });
+  const area = (id, name, colour, x, y, w, h) => ({ id, name, colour, x, y, w, h });
+  const main = { list: 1 };
+  return [
+    { id: "show", name: "Show", areas: [area("run", "Run the show", 3, 0, 0, 1240, 660), area("busk", "Busking", 1, 1360, 0, 1240, 660)], parts: [
+      part("go", 30, 30, 560, 300, main), part("cues", 610, 30, 360, 300, main), part("level", 990, 30, 100, 300, main), part("tempo", 1110, 30, 100, 300),
+      part("units", 30, 350, 940, 280), part("jump", 990, 350, 220, 85, { to: "busk" }), part("jump", 990, 447, 220, 85, { to: "values" }), part("jump", 990, 545, 220, 85, { to: "program" }),
+      part("groups", 1390, 30, 330, 290), part("presets", 1390, 340, 330, 290), part("faders", 1740, 30, 510, 290), part("colour", 1740, 340, 250, 290), part("position", 2010, 340, 240, 290),
+      part("programmer", 2270, 30, 300, 110), part("tempo", 2270, 160, 300, 110), part("jump", 2270, 455, 300, 80, { to: "run" }), part("jump", 2270, 550, 300, 80, { to: "back", text: "Back" })] },
+    { id: "program", name: "Program", areas: [area("select", "Select", 2, 0, 0, 900, 640), area("values", "Set values", 6, 1000, 0, 900, 640), area("cues", "Cues", 4, 0, 760, 900, 460)], parts: [
+      part("units", 30, 30, 840, 390), part("groups", 30, 440, 560, 170), part("jump", 610, 440, 260, 80, { to: "values" }), part("jump", 610, 530, 260, 80, { to: "cues" }),
+      part("faders", 1030, 30, 460, 340), part("position", 1510, 30, 360, 340), part("colour", 1030, 390, 220, 220), part("presets", 1270, 390, 220, 220), part("programmer", 1510, 390, 360, 100), part("jump", 1510, 510, 170, 100, { to: "select" }), part("jump", 1700, 510, 170, 100, { to: "cues" }),
+      part("cues", 30, 790, 420, 400, main), part("store", 470, 790, 400, 140, main), part("go", 470, 950, 400, 120, main), part("command", 470, 1090, 400, 40), part("jump", 470, 1145, 400, 45, { to: "select" })] },
+  ];
+})();
+const MARKS = 6; // in theme.css
+const STEP = 10; // things are put on every tenth place
+const [LEAST_W, LEAST_H] = [60, 40];
+const FAR = 100000;
+const [LEAST_ZOOM, MOST_ZOOM] = [0.1, 3];
+
+const mark = (colour) => `var(--mark-${((colour - 1) % MARKS) + 1})`;
+const newId = () => Math.random().toString(36).slice(2, 12);
+const copy = (value) => JSON.parse(JSON.stringify(value));
+
+let pages = null;
+let page = null;
+let editing = false;
+let chosen = null; // the part or area that is being changed
+let shown = []; // of the parts on this page: what `make` gave
+const elements = new Map(); // of what is on this page
+const view = { x: 0, y: 0, z: 1 };
+
+// -- words from Lumora ----------------------------------------------------------
+
+let quiet = 0;
+function say(text, error, key) {
+  // What a button did shows on the stage. Only an answer to typing is worth words.
+  if (!text || (!error && key !== "typed" && key !== "here")) return;
+  $("hint").textContent = $("hint").title = text;
+  $("hint").classList.toggle("error", error);
+  clearTimeout(quiet);
+  quiet = setTimeout(() => { $("hint").textContent = ""; }, 9000);
+}
+const tell = (text) => say(text, false, "here");
+
+// -- the pages, here and in the show ----------------------------------------------
+
+let count = 0; // of the pages that are here
+let unsaved = false;
+let saving = false;
+let holding = false; // something is being dragged
+let history = [];
+
+/** Take over pages that are newer than those here. */
+function takePages() {
+  if (saving || unsaved || holding || state.pages.count <= count) return;
+  const first = pages === null;
+  const now = copy(state.pages.pages.length ? state.pages.pages : FIRST);
+  count = state.pages.count;
+  if (JSON.stringify(now) === JSON.stringify(pages)) return;
+  pages = now;
+  history = [];
+  page = pages.find((q) => q.id === page?.id) ?? pages[0];
+  chosen = null;
+  show();
+  if (first) stand(page, page.areas[0]);
+}
+
+async function savePages() {
+  unsaved = true;
+  if (saving) return;
+  saving = true;
+  while (unsaved) {
+    unsaved = false;
+    let error;
+    try {
+      const response = await fetch("pages", { method: "POST", body: JSON.stringify({ known: count, pages }) });
+      const result = response.ok ? await response.json() : { error: "Lumora did not take the change." };
+      ({ error } = result);
+      if (!error) ({ count } = result);
+    } catch {
+      error = "The change was not kept. Lumora is not answering.";
+    }
+    if (error) {
+      // Go back to what Lumora has.
+      unsaved = false;
+      count = 0;
+      say(error[0].toUpperCase() + error.slice(1), true);
+    }
+  }
+  saving = false;
+}
+
+/** Change something on the pages, as one step for Undo. */
+function change(action) {
+  history.push(JSON.stringify(pages));
+  if (history.length > 200) history.shift();
+  action();
+  savePages();
+}
+
+function undoCanvas() {
+  if (!history.length) return;
+  pages = JSON.parse(history.pop());
+  page = pages.find((q) => q.id === page.id) ?? pages[0];
+  chosen = null;
+  savePages();
+  show();
+}
+
+function target(id) {
+  if (id === "back") return { name: "Back" };
+  for (const q of pages) {
+    if (q.id === id) return { page: q, name: q.name };
+    const area = q.areas.find((a) => a.id === id);
+    if (area) return { page: q, area, name: area.name };
+  }
+  return null;
+}
+
+// -- looking around -----------------------------------------------------------------
+
+function look() {
+  const dots = 40 * view.z * (view.z < 0.5 ? 2 : 1);
+  $("world").style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.z})`;
+  $("world").style.setProperty("--z", view.z);
+  $("view").style.backgroundSize = `${dots}px ${dots}px`;
+  $("view").style.backgroundPosition = `${view.x - dots / 2}px ${view.y - dots / 2}px`;
+  placeTools();
+}
+
+const NAME = 44; // the height that the name above an area takes
+/** The view that shows all of these. */
+function fit(all) {
+  const { clientWidth: w, clientHeight: h } = $("view");
+  const above = (o) => o.y - ("colour" in o ? NAME : 0);
+  const [x, y] = [Math.min(...all.map((o) => o.x)), Math.min(...all.map(above))];
+  const [right, bottom] = [Math.max(...all.map((o) => o.x + o.w)), Math.max(...all.map((o) => o.y + o.h))];
+  const edge = 14;
+  const z = Math.max(LEAST_ZOOM, Math.min(2, (w - 2 * edge) / (right - x), (h - 2 * edge) / (bottom - y)));
+  return { z, x: (w - (x + right) * z) / 2, y: (h - (y + bottom) * z) / 2 };
+}
+function everything(on) {
+  const all = [...on.parts, ...on.areas];
+  return all.length ? fit(all) : { x: 40, y: 60, z: 1 };
+}
+
+let flight = 0;
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+/** Go there in one movement, so that it is easy to see where it is. */
+function fly(to) {
+  cancelAnimationFrame(flight);
+  const from = { ...view };
+  const start = performance.now();
+  const time = calm.matches ? 0 : 260;
+  const [cx, cy] = [$("view").clientWidth / 2, $("view").clientHeight / 2];
+  const middle = (v) => [(cx - v.x) / v.z, (cy - v.y) / v.z];
+  const [a, b] = [middle(from), middle(to)];
+  const step = (now) => {
+    const part = time ? Math.min(1, Math.max(0, (now - start) / time)) : 1;
+    const e = 1 - (1 - part) ** 3;
+    view.z = from.z * (to.z / from.z) ** e;
+    view.x = cx - (a[0] + (b[0] - a[0]) * e) * view.z;
+    view.y = cy - (a[1] + (b[1] - a[1]) * e) * view.z;
+    look();
+    if (part < 1) flight = requestAnimationFrame(step);
+  };
+  step(start);
+}
+/** Be there at once. */
+function stand(on, area) {
+  cancelAnimationFrame(flight);
+  Object.assign(view, area ? fit([area]) : everything(on));
+  look();
+}
+
+const places = []; // to go back to
+function go(to, area) {
+  places.push({ page: page.id, view: { ...view } });
+  if (places.length > 50) places.shift();
+  if (to === page) return fly(area ? fit([area]) : everything(page));
+  page = to;
+  chosen = null;
+  show();
+  stand(page, area);
+}
+function goBack() {
+  const last = places.pop();
+  const to = last && pages.find((q) => q.id === last.page);
+  if (!to) return tell("This is where you began.");
+  if (to === page) return fly(last.view);
+  page = to;
+  chosen = null;
+  show();
+  Object.assign(view, last.view);
+  look();
+}
+function jump(id) {
+  const to = target(id);
+  if (id === "back") goBack();
+  else if (to) go(to.page, to.area);
+  else say("Press Edit and choose where this button leads.", true);
+}
+
+function zoom(by, x = $("view").clientWidth / 2, y = $("view").clientHeight / 2) {
+  cancelAnimationFrame(flight);
+  const z = Math.min(MOST_ZOOM, Math.max(LEAST_ZOOM, view.z * by));
+  view.x = x - ((x - view.x) * z) / view.z;
+  view.y = y - ((y - view.y) * z) / view.z;
+  view.z = z;
+  look();
+}
+
+// The canvas can be held still during a show. That is for each screen.
+const STILL = "lumora-still";
+let still = localStorage.getItem(STILL) === "yes";
+const held = () => still && !editing;
+
+$("view").addEventListener("wheel", (event) => {
+  const pinch = event.ctrlKey || event.metaKey;
+  // A list under the pointer scrolls by itself.
+  for (let e = event.target; e !== $("view") && !pinch; e = e.parentElement)
+    if (getComputedStyle(e).overflowY === "auto" && (e.scrollHeight > e.clientHeight + 1 || (event.deltaX && e.scrollWidth > e.clientWidth + 1))) return;
+  event.preventDefault();
+  if (held()) return;
+  const box = $("view").getBoundingClientRect();
+  if (pinch) return zoom(Math.exp(-event.deltaY / 200), event.clientX - box.left, event.clientY - box.top);
+  cancelAnimationFrame(flight);
+  view.x -= event.deltaX;
+  view.y -= event.deltaY;
+  look();
+}, { passive: false });
+
+const fingers = new Map();
+let slid = false;
+$("view").addEventListener("pointerdown", (event) => {
+  if (event.target !== $("view") && event.target !== $("world")) return;
+  if (event.button === 2) return;
+  closeAll();
+  if (!fingers.size) slid = false;
+  fingers.set(event.pointerId, [event.clientX, event.clientY]);
+  $("view").setPointerCapture(event.pointerId);
+});
+$("view").addEventListener("pointermove", (event) => {
+  const old = fingers.get(event.pointerId);
+  if (!old) return;
+  const now = [event.clientX, event.clientY];
+  if (!slid && Math.hypot(now[0] - old[0], now[1] - old[1]) < 5) return;
+  slid = true;
+  fingers.set(event.pointerId, now);
+  if (held()) return;
+  cancelAnimationFrame(flight);
+  $("view").classList.add("panning");
+  const other = [...fingers].find(([id]) => id !== event.pointerId)?.[1];
+  if (other) {
+    const box = $("view").getBoundingClientRect();
+    const apart = (p) => Math.hypot(p[0] - other[0], p[1] - other[1]) || 1;
+    zoom(apart(now) / apart(old), (now[0] + other[0]) / 2 - box.left, (now[1] + other[1]) / 2 - box.top);
+  }
+  view.x += (now[0] - old[0]) / fingers.size;
+  view.y += (now[1] - old[1]) / fingers.size;
+  look();
+});
+for (const end of ["pointerup", "pointercancel"]) $("view").addEventListener(end, (event) => {
+  if (!fingers.delete(event.pointerId)) return;
+  if (!fingers.size) $("view").classList.remove("panning");
+  if (slid || fingers.size || end === "pointercancel" || !editing) return;
+  if (chosen) choose(null);
+  else openPicker(event);
+});
+// What gets the focus from the keyboard must be in sight.
+$("world").addEventListener("focusin", (event) => {
+  if (!event.target.matches(":focus-visible")) return;
+  const [e, box] = [event.target.getBoundingClientRect(), $("view").getBoundingClientRect()];
+  if (e.left >= box.left && e.top >= box.top && e.right <= box.right && e.bottom <= box.bottom) return;
+  view.x += (box.left + box.right - e.left - e.right) / 2;
+  view.y += (box.top + box.bottom - e.top - e.bottom) / 2;
+  look();
+});
+
+// -- the page -------------------------------------------------------------------------
+
+const partOf = (o) => parts[o.type] ?? { name: o.type };
+function partTitle(o) {
+  const { name, list } = partOf(o);
+  if (!list) return name;
+  const l = state.lists.find((q) => q.number === o.list);
+  return `${name}: ${l ? listName(l) : "no list"}`;
+}
+const lay = (e, o) => Object.assign(e.style, { left: `${o.x}px`, top: `${o.y}px`, width: `${o.w}px`, height: `${o.h}px` });
+
+function areaElement(o) {
+  const e = make("section", "area");
+  e.style.setProperty("--mark", mark(o.colour));
+  const name = make("h2", "", o.name);
+  e.append(name, make("i"), make("i"), make("i"), make("i"));
+  return [e, name];
+}
+
+function partElement(o) {
+  const kind = partOf(o);
+  const e = make("section", kind.bare ? "part bare" : "part");
+  const body = make("div", "body");
+  const name = make("h2");
+  if (!kind.bare) e.append(name);
+  e.append(body);
+  body.inert = editing;
+  const gone = make("p", "none");
+  let made = null;
+  shown.push({
+    o,
+    draw() {
+      const text = partTitle(o);
+      if (e.ariaLabel !== text) {
+        e.ariaLabel = text;
+        setText(name, text);
+      }
+      // Its list can be deleted, and come back with Undo.
+      const why = !kind.make ? "This part is not in this version of Lumora." : kind.list && !theList(o) ? "This cue list is gone. Press Edit to choose another." : null;
+      if (why) {
+        setText(gone, why);
+        if (!gone.isConnected) body.replaceChildren(gone);
+        made = null;
+        return;
+      }
+      if (!made) {
+        body.replaceChildren();
+        made = kind.make(body, o);
+      }
+      made.draw?.();
+    },
+    frame: (now) => made?.frame?.(now),
+    fit: () => made?.fit?.(),
+  });
+  return [e, e];
+}
+
+/** Build the page that is open. */
+function show() {
+  document.body.classList.toggle("editing", editing);
+  document.body.classList.toggle("still", still);
+  $("edit").ariaPressed = editing;
+  $("edit").textContent = editing ? "Done" : "Edit";
+  $("pages").replaceChildren(...pages.map((q) => {
+    const b = button(q.name, () => go(q));
+    if (q === page) b.ariaCurrent = "page";
+    return b;
+  }));
+  $("page-tools").hidden = !editing;
+  $("page-name").value = page.name;
+  $("remove-page").disabled = pages.length < 2;
+  shown = [];
+  elements.clear();
+  $("world").replaceChildren(...[...page.areas, ...page.parts].map((o) => {
+    const [e, grip] = page.areas.includes(o) ? areaElement(o) : partElement(o);
+    lay(e, o);
+    elements.set(o, e);
+    if (editing) movable(e, o, grip);
+    return e;
+  }));
+  choose(chosen);
+  draw();
+}
+
+function choose(o) {
+  chosen = o;
+  for (const [q, e] of elements) e.classList.toggle("chosen", q === o);
+  $("undo-canvas").hidden = !editing || !history.length;
+  buildTools();
+}
+
+// -- changing the page ------------------------------------------------------------------
+
+const near = (v) => Math.round(v / STEP) * STEP;
+const within = (v, least, most) => Math.min(most, Math.max(least, v));
+const isArea = (o) => page.areas.includes(o);
+const inside = (a) => page.parts.filter((o) => o.x >= a.x && o.y >= a.y && o.x + o.w <= a.x + a.w && o.y + o.h <= a.y + a.h);
+
+/** Move by `dx` and `dy` from where it was, or make it that much larger. What is in
+ *  an area goes with it. */
+function shift(was, dx, dy, larger) {
+  const o = was[0].o;
+  if (larger) {
+    o.w = within(near(was[0].w + dx), LEAST_W, FAR);
+    o.h = within(near(was[0].h + dy), LEAST_H, FAR);
+  } else for (const q of was) {
+    q.o.x = within(q.x + near(was[0].x + dx) - was[0].x, -FAR, FAR);
+    q.o.y = within(q.y + near(was[0].y + dy) - was[0].y, -FAR, FAR);
+  }
+  for (const q of was) lay(elements.get(q.o), q.o);
+  if (larger) shown.find((s) => s.o === o)?.fit();
+  placeTools();
+}
+const before = (o) => [o, ...(isArea(o) ? inside(o) : [])].map((q) => ({ o: q, x: q.x, y: q.y, w: q.w, h: q.h }));
+
+function movable(e, o, grip) {
+  const corner = make("div", "corner");
+  e.append(corner);
+  grip.tabIndex = 0;
+  const start = (event) => {
+    if (event.button !== 0 || holding) return;
+    event.stopPropagation();
+    closeAll();
+    choose(o);
+    const on = event.currentTarget;
+    const larger = event.target === corner;
+    const old = JSON.stringify(pages);
+    const was = before(o);
+    let moved = false;
+    holding = true;
+    on.setPointerCapture(event.pointerId);
+    const move = (m) => {
+      const [dx, dy] = [m.clientX - event.clientX, m.clientY - event.clientY];
+      if (!moved && Math.hypot(dx, dy) < 4) return;
+      moved = true;
+      shift(was, dx / view.z, dy / view.z, larger);
+    };
+    const end = () => {
+      holding = false;
+      on.removeEventListener("pointermove", move);
+      for (const name of ["pointerup", "pointercancel"]) on.removeEventListener(name, end);
+      if (!moved || JSON.stringify(pages) === old) return;
+      history.push(old);
+      $("undo-canvas").hidden = false;
+      savePages();
+    };
+    on.addEventListener("pointermove", move);
+    for (const name of ["pointerup", "pointercancel"]) on.addEventListener(name, end);
+  };
+  grip.addEventListener("pointerdown", start);
+  if (grip !== e) corner.addEventListener("pointerdown", start);
+  grip.addEventListener("focus", () => { if (chosen !== o) choose(o); });
+  grip.addEventListener("keydown", (event) => {
+    if (event.key === "Delete" || event.key === "Backspace") return remove(o);
+    const by = { ArrowLeft: [-STEP, 0], ArrowRight: [STEP, 0], ArrowUp: [0, -STEP], ArrowDown: [0, STEP] }[event.key];
+    if (!by) return;
+    event.preventDefault();
+    change(() => shift(before(o), ...by, event.shiftKey));
+    $("undo-canvas").hidden = false;
+  });
+}
+
+function remove(o) {
+  change(() => {
+    page.parts = page.parts.filter((q) => q !== o);
+    page.areas = page.areas.filter((q) => q !== o);
+  });
+  chosen = null;
+  show();
+  tell("Removed. Undo brings it back.");
+}
+
+function add(o, area = false) {
+  change(() => (area ? page.areas : page.parts).push(o));
+  chosen = o;
+  show();
+}
+
+/** What can be changed about the chosen one, just above it. */
+function buildTools() {
+  $("tools")?.remove();
+  const o = chosen;
+  if (!editing || !o) return;
+  const box = make("div");
+  box.id = "tools";
+  const set = (action) => { change(action); show(); };
+  const text = (value, label, action) => {
+    const input = field(label, { value });
+    input.addEventListener("change", () => set(() => action(input.value.trim())));
+    box.append(input);
+  };
+  const choice = (label, all, now, action) => {
+    const select = make("select");
+    select.ariaLabel = label;
+    for (const [value, name] of all) select.add(new Option(name, value, false, String(value) === String(now)));
+    select.addEventListener("change", () => set(() => action(select.value)));
+    box.append(select);
+  };
+  if (isArea(o)) {
+    text(o.name, "Name of the area", (name) => { o.name = name.slice(0, 60) || o.name; });
+    for (let n = 1; n <= MARKS; n++) {
+      const b = button("", () => set(() => { o.colour = n; }), "mark");
+      b.style.setProperty("--mark", mark(n));
+      b.ariaLabel = `Colour ${n}`;
+      b.ariaPressed = o.colour === n;
+      box.append(b);
+    }
+  } else {
+    if (partOf(o).list) {
+      const lists = state.lists.map((l) => [l.number, listName(l)]);
+      if (!theList(o)) lists.unshift([o.list, "Choose a cue list"]);
+      choice("Cue list", lists, o.list, (n) => { o.list = Number(n); });
+    }
+    if (o.type === "jump") {
+      const to = pages.flatMap((q) => [[q.id, q.name], ...q.areas.map((a) => [a.id, `${q.name}: ${a.name}`])]);
+      choice("Leads to", [["", "Leads to"], ["back", "Where I was before"], ...to], target(o.to) ? o.to : "", (id) => { o.to = id || undefined; });
+    }
+    if (["jump", "text"].includes(o.type)) text(o.text ?? "", o.type === "jump" ? "Own words" : "Text", (words) => { o.text = words || undefined; });
+    const another = signed("copy", "", () => add({ ...o, x: o.x + 2 * STEP, y: o.y + 2 * STEP }));
+    another.title = another.ariaLabel = "Copy";
+    box.append(another);
+  }
+  const gone = signed("remove", "", () => remove(o));
+  gone.title = gone.ariaLabel = "Remove";
+  box.append(gone);
+  $("view").append(box);
+  placeTools();
+}
+
+function placeTools() {
+  const box = $("tools");
+  if (!box || !chosen) return;
+  const { clientWidth: w, clientHeight: h } = $("view");
+  const [left, top] = [view.x + chosen.x * view.z, view.y + chosen.y * view.z];
+  // Above a part. An area has its name there, so just inside it.
+  let y = isArea(chosen) ? top + 14 : top - box.offsetHeight - 10;
+  if (y < 6) y = Math.min(top + chosen.h * view.z + 18, h - box.offsetHeight - 6);
+  box.style.left = `${within(left + (isArea(chosen) ? 14 : 0), 6, Math.max(6, w - box.offsetWidth - 6))}px`;
+  box.style.top = `${within(y, 6, Math.max(6, h - box.offsetHeight - 6))}px`;
+}
+
+/** Choose what to put at the place that was pressed. */
+function openPicker(event) {
+  const edge = $("view").getBoundingClientRect();
+  const [sx, sy] = [event.clientX - edge.left, event.clientY - edge.top];
+  const [x, y] = [near((sx - view.x) / view.z), near((sy - view.y) / view.z)].map((v) => within(v, -FAR, FAR));
+  const box = make("div");
+  box.id = "picker";
+  const search = field("Search");
+  const found = make("div");
+  box.append(search, found);
+  const kinds = [[null, { name: "Area", about: "A place with a name that buttons lead to", group: WAY }], ...Object.entries(parts)];
+  const put = (type, kind) => {
+    box.remove();
+    if (!type) {
+      const colour = (page.areas.length % MARKS) + 1;
+      return add({ id: newId(), name: `Area ${page.areas.length + 1}`, colour, x, y, w: 900, h: 560 }, true);
+    }
+    const [w, h] = kind.size;
+    add({ type, x, y, w, h, ...(kind.list && { list: state.lists.find((l) => l.chosen).number }) });
+  };
+  const list = () => {
+    const word = search.value.trim().toLowerCase();
+    const has = (text) => text.toLowerCase().includes(word);
+    // A word in what it is about only counts if no name has it.
+    const names = kinds.filter(([, k]) => has(k.name));
+    const all = names.length ? names : kinds.filter(([, k]) => has(k.about));
+    found.replaceChildren(...[...new Set(all.map(([, k]) => k.group))].flatMap((group) => {
+      const rows = make("ul");
+      for (const [type, kind] of all.filter(([, k]) => k.group === group)) {
+        const row = make("li");
+        const b = button(kind.name, () => put(type, kind));
+        b.append(make("span", "", kind.about));
+        row.append(b);
+        rows.append(row);
+      }
+      return [make("h3", "", group), rows];
+    }));
+    if (!all.length) found.append(make("p", "none", "Nothing has that name."));
+  };
+  search.addEventListener("input", list);
+  search.addEventListener("keydown", (e) => { if (e.key === "Enter") found.querySelector("button")?.click(); });
+  list();
+  $("view").append(box);
+  box.style.left = `${within(sx, 6, Math.max(6, edge.width - box.offsetWidth - 6))}px`;
+  box.style.top = `${within(sy, 6, Math.max(6, edge.height - box.offsetHeight - 6))}px`;
+  search.focus();
+}
+
+$("edit").addEventListener("click", () => {
+  if (!pages) return;
+  closeAll();
+  editing = !editing;
+  chosen = null;
+  show();
+  if (editing) tell("Press an empty place to add something. Drag to move.");
+});
+$("undo-canvas").addEventListener("click", undoCanvas);
+$("new-page").addEventListener("click", () => {
+  const added = { id: newId(), name: `Page ${pages.length + 1}`, areas: [], parts: [] };
+  change(() => pages.push(added));
+  go(added);
+  $("page-name").select();
+});
+$("page-tools").addEventListener("submit", (event) => { event.preventDefault(); $("page-name").blur(); });
+$("page-name").addEventListener("change", () => {
+  const name = $("page-name").value.trim();
+  if (name && name !== page.name) change(() => { page.name = name; });
+  show();
+});
+$("remove-page").addEventListener("click", () => {
+  const i = pages.indexOf(page);
+  change(() => pages.splice(i, 1));
+  page = pages[Math.max(0, i - 1)];
+  chosen = null;
+  show();
+  stand(page, page.areas[0]);
+  tell("The page was removed. Undo brings it back.");
+});
+
+// -- the top ------------------------------------------------------------------------------
+
+function closeAll() {
+  document.querySelector(".menu")?.remove();
+  $("picker")?.remove();
+  for (const b of document.querySelectorAll("#bar [aria-expanded=true]")) b.ariaExpanded = false;
+}
+function openMenu(from, name, content) {
+  const open = from.ariaExpanded === "true";
+  closeAll();
+  if (open) return;
+  from.ariaExpanded = true;
+  const e = make("div", `menu ${name}`);
+  e.append(...content);
+  $("bar").append(e);
+  e.style.left = `${within(from.offsetLeft, 10, Math.max(10, innerWidth - e.offsetWidth - 10))}px`;
+}
+
+const menus = {
+  File() {
+    const form = make("form");
+    const name = field("File name", { value: state?.file ?? "shows/my-show.json", spellcheck: false, size: 30 });
+    form.append(name, make("button", "", "Save"));
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const file = name.value.trim();
+      if (!file) return say("Give the show a file name first.", true);
+      send([file === state?.file ? "save" : `save ${file}`], null, "typed");
+      closeAll();
+    });
+    return [form, make("p", "", "The pages of the canvas are saved in the show too.")];
+  },
+  Settings() {
+    const label = make("label");
+    const box = Object.assign(make("input"), { type: "checkbox", checked: still });
+    box.addEventListener("change", () => {
+      still = box.checked;
+      localStorage.setItem(STILL, still ? "yes" : "no");
+      document.body.classList.toggle("still", still);
+    });
+    label.append(box, "Hold the canvas still on this screen");
+    return [label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do.")];
+  },
+};
+for (const [name, content] of Object.entries(menus)) {
+  const b = button(name, () => openMenu(b, "", content()));
+  b.ariaExpanded = false;
+  $("menus").append(b);
+}
+$("menus").append(Object.assign(make("a", "", "Patch, outputs and plugins"), { href: "/", title: "On the first control page" }));
+
+$("blackout").append(symbol("blackout"));
+// Says what is wanted, so two presses in a hurry cannot cancel each other.
+$("blackout").addEventListener("click", () => run(state?.blackout ? "blackout off" : "blackout on"));
+
+let masterFader = null;
+function drawMaster(level) {
+  $("ring").setAttribute("stroke-dasharray", `${level} 100`);
+  $("master").querySelector("b").textContent = Math.round(level);
+  $("master").ariaLabel = `Master, ${Math.round(level)} percent`;
+  $("master").classList.toggle("low", level < 100);
+}
+const masterLines = (v) => { drawMaster(v); return [`master ${v}`]; };
+const turn = { gesture: null, moved: false, until: 0 };
+$("master").addEventListener("pointerdown", (event) => {
+  if (event.button !== 0 || !state) return;
+  $("master").setPointerCapture(event.pointerId);
+  Object.assign(turn, { gesture: newGesture(), moved: false, y: event.clientY, from: state.master });
+});
+$("master").addEventListener("pointermove", (event) => {
+  if (turn.gesture === null) return;
+  if (Math.abs(event.clientY - turn.y) > 4) turn.moved = true;
+  if (!turn.moved) return;
+  turn.until = performance.now() + 400;
+  send(masterLines(within(Math.round(turn.from + (turn.y - event.clientY) / 2), 0, 100)), turn.gesture, "master");
+});
+for (const end of ["pointerup", "pointercancel"]) $("master").addEventListener(end, () => { turn.gesture = null; });
+$("master").addEventListener("click", (event) => {
+  // The end of a drag is not a press. One from the keyboard is.
+  if (event.detail !== 0 && turn.moved) return;
+  masterFader = upright("Master", "master", 100, masterLines);
+  openMenu($("master"), "master", [masterFader.e, button("Full", () => run("master 100"))]);
+  draw();
+});
+
+$("zoom").append(
+  Object.assign(signed("farther", "", () => zoom(0.8)), { ariaLabel: "Zoom out", title: "Zoom out" }),
+  signed("all", "See all", () => fly(everything(page))),
+  Object.assign(signed("closer", "", () => zoom(1.25)), { ariaLabel: "Zoom in", title: "Zoom in" }),
+);
+
+document.addEventListener("pointerdown", (event) => {
+  if (!event.target.closest(".menu, #picker, #bar")) closeAll();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") return closeAll();
+  if (event.key.toLowerCase() !== "t" || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.target.matches("input, select")) return;
+  run(event.shiftKey ? "one" : "tap");
+});
+addEventListener("resize", () => { if (pages) look(); });
+
+// -- drawing --------------------------------------------------------------------------------
+
+function draw() {
+  takePages();
+  const sent = state.sending ? "sending to lights" : "nothing is sent, dry run";
+  $("file").title = state.file ?? "";
+  setText($("file"), `${state.file?.split(/[\\/]/).pop() ?? "Example show"}, ${state.saved ? "" : "not saved, "}${sent}`);
+  $("blackout").ariaPressed = state.blackout;
+  if (turn.gesture === null && performance.now() > turn.until) {
+    if (!masterFader?.e.isConnected || masterFader.free()) drawMaster(state.master);
+    masterFader?.set(state.master, { held: state.master < 100 });
+  }
+  for (const part of shown) part.draw();
+}
+function frame(now) {
+  if (state && pages) for (const part of shown) part.frame(now);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+poll();

@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Display;
 use std::net::SocketAddrV4;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lumora_engine::cells;
 use lumora_engine::client::Client;
@@ -30,6 +31,7 @@ use lumora_engine::wire::{
 };
 use serde_json::{json, Value};
 
+use crate::canvas::{self, Page};
 use crate::editor::{self, Editor, Target};
 use crate::plugins::{self, Order};
 use crate::show::{List, Show};
@@ -141,6 +143,11 @@ pub struct Runner {
     editor: Editor,
     /// The show as last loaded or saved.
     saved: Show,
+    saved_pages: Vec<Page>,
+    /// The canvas. The show in the editor has none.
+    pages: Vec<Page>,
+    /// Goes up with every change of the pages, also over a restart.
+    pages_count: u64,
     /// For release, and for cues without their own timing.
     fade: FadeSettings,
 }
@@ -168,7 +175,7 @@ impl Runner {
     /// Every cue is tried first, so a cue that cannot play is found here and not
     /// in a show.
     pub fn open(rig: Rig, show: &str, fade_us: i64) -> Result<Runner, String> {
-        let show = Show::loads(show)?;
+        let mut show = Show::loads(show)?;
         let patch = show.patch.clone().unwrap_or_else(|| rig.units.clone());
         rig::check(&patch, &rig.types)?;
         let outputs = show.outputs.targets(&editor::universes(&patch));
@@ -203,7 +210,12 @@ impl Runner {
             }
         }
         let tempo = show.tempo;
+        let pages = std::mem::take(&mut show.pages);
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let mut runner = Runner {
+            saved_pages: pages.clone(),
+            pages,
+            pages_count: since.map_or(1, |t| t.as_millis() as u64),
             link: Link::Here(Box::new(Stage::new()?)),
             sent: Sent::default(),
             universes: Vec::new(),
@@ -335,30 +347,50 @@ impl Runner {
     pub fn snapshot(&self) -> Show {
         let mut show = self.editor.show().clone();
         show.tempo = self.tempo(0);
+        show.pages = self.pages.clone();
         show
     }
 
     pub fn saved(&mut self) {
         self.saved = self.editor.show().clone();
+        self.saved_pages = self.pages.clone();
     }
 
     /// Another number means that the show may have changed.
     pub fn revision(&self) -> u64 {
-        self.editor.revision()
+        // Both only go up.
+        self.editor.revision() + self.pages_count
+    }
+
+    /// Put other pages on the canvas. `known` is the count of those that were
+    /// changed, so that two screens do not undo the work of each other.
+    pub fn set_pages(&mut self, known: u64, pages: Vec<Page>) -> Result<Value, String> {
+        if known != self.pages_count {
+            return Err(
+                "the pages were changed on another screen, so this change was not kept. Try again"
+                    .into(),
+            );
+        }
+        canvas::check(&pages)?;
+        self.pages = pages;
+        self.pages_count += 1;
+        Ok(json!({ "count": self.pages_count }))
     }
 
     /// Go on with changes that were not saved, from [`Runner::show`] of an
     /// earlier run. Undo goes back to the saved show. Check first that they
     /// can be loaded with this rig.
     pub fn recover(&mut self, show: &str, now_us: i64) -> Result<(), String> {
-        let show = Show::loads(show)?;
+        let mut show = Show::loads(show)?;
+        self.pages = std::mem::take(&mut show.pages);
+        self.pages_count += 1;
         self.link.act(Do::Tempo(show.tempo), now_us)?;
         self.editor.replace(show);
         self.tell(now_us)
     }
 
     pub fn is_saved(&self) -> bool {
-        self.saved == *self.editor.show()
+        self.saved == *self.editor.show() && self.saved_pages == self.pages
     }
 
     /// Run one command line. A failed command changes nothing.
@@ -735,17 +767,8 @@ impl Runner {
                 }),
             })
         };
-        let cues = self.cues();
-        let order = cues.order();
         let chosen = playing(&look, self.editor.list())?;
-        let next = match &chosen.current {
-            None => order.first(),
-            Some(id) => {
-                let now = order.iter().position(|c| c == id);
-                now.and_then(|i| order.get(i + 1))
-            }
-        };
-        let cue = |id: &String| {
+        let cue = |cues: &CueList, id: &String, current: Option<&String>, next: Option<&String>| {
             let timing = cues.timing(id).ok().flatten();
             let seconds = |t: &FadeSettings| {
                 let s = |us: i64| us as f64 / 1e6;
@@ -767,7 +790,7 @@ impl Runner {
                 "mib": cues.mib(id).unwrap_or(false),
                 "number": cues.number(id).unwrap_or(id),
                 "name": cues.name(id).ok().flatten(),
-                "current": chosen.current.as_ref() == Some(id),
+                "current": current == Some(id),
                 "next": next == Some(id),
                 "time": timing.as_ref().map(seconds),
                 "times": own,
@@ -785,6 +808,15 @@ impl Runner {
             let now = playing(&look, *number)?;
             let id = now.current.as_ref();
             let order = list.cues.order();
+            let next = match id {
+                None => order.first(),
+                Some(id) => {
+                    let now = order.iter().position(|c| c == id);
+                    now.and_then(|i| order.get(i + 1))
+                }
+            };
+            let cues = order.iter().map(|c| cue(&list.cues, c, id, next));
+            let cues: Vec<Value> = cues.collect();
             let can_go = match id {
                 None => !order.is_empty(),
                 Some(_) if order.len() == 1 => true,
@@ -802,9 +834,13 @@ impl Runner {
                 "can_go": can_go,
                 "level": master(now.level),
                 "follow_left": left(now),
+                "cues": cues,
             }))
         };
-        let lists: Vec<Value> = show.lists.iter().map(list).collect::<Result<_, String>>()?;
+        let mut lists: Vec<Value> = show.lists.iter().map(list).collect::<Result<_, String>>()?;
+        // The first control page has the cues of the chosen list in a place of their own.
+        let chosen_at = show.lists.keys().position(|n| *n == self.editor.list());
+        let cues = chosen_at.map(|i| lists[i]["cues"].take());
         Ok(json!({
             "types": self.editor.types().iter().map(|(name, p)| json!({
                 "name": name,
@@ -815,7 +851,7 @@ impl Runner {
             "units": self.editor.patch().iter().map(unit).collect::<Vec<_>>(),
             "selection": numbers(selection),
             "attributes": self.editor.attributes().iter().map(attribute).collect::<Vec<_>>(),
-            "cues": order.iter().map(cue).collect::<Vec<_>>(),
+            "cues": cues,
             "lists": lists,
             "groups": show.groups.names().into_iter().map(group).collect::<Vec<_>>(),
             "presets": show.presets.keys().collect::<Vec<_>>(),
@@ -835,6 +871,7 @@ impl Runner {
             "sending": look.sending,
             "plugins": look.plugins,
             "problem": look.problem,
+            "pages": { "count": self.pages_count, "pages": self.pages },
         }))
     }
 
