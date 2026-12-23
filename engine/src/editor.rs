@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 
 use crate::cues::CueList;
+use crate::effects::{self, Form, Param, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
 use crate::playback::Key;
 use crate::show::{self, preset_value, Show};
@@ -17,7 +18,51 @@ colour_wheel_1 dmx 43: set a DMX value | attributes: list names | clear: empty t
 store NUMBER: save the programmer in a cue | time NUMBER UP [DOWN [DELAY]] | follow NUMBER SECONDS (or off)
 group NAME: name the selected units, then f NAME | preset NAME: name the programmer values, then use NAME
 delete cue NUMBER (or group NAME, preset NAME) | renumber OLD NEW
+wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
+speed BPM | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
 list: show the cues | groups | presets | undo | redo";
+
+/// Effects in the cues: where their values are going.
+pub type Running = BTreeMap<Key, u16>;
+
+const NEW_SPEED: f64 = 30.0;
+/// Faster movement cannot be seen as a cycle at 40 frames per second.
+const MAX_SPEED: f64 = 300.0;
+
+/// The effect that an attribute has on the selected units.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Effect {
+    pub name: &'static str,
+    /// Percent: the value it moves to, or the size for pan and tilt.
+    pub to: f64,
+    pub bpm: f64,
+    pub spread: f64,
+}
+
+/// Where unit `i` of `n` starts, so that the first one leads.
+fn phase(i: usize, n: usize, spread: f64) -> u16 {
+    let behind = spread / 100.0 * i as f64 / n.max(1) as f64;
+    // Rounded up like the width of a chase, so that the last unit is off when
+    // the first one starts. 65536 is the start again.
+    ((-behind).rem_euclid(1.0) * 65536.0 - 1e-6).ceil() as u32 as u16
+}
+
+/// Counts for messages, without the many values that make up an effect.
+fn count<'a>(keys: impl Iterator<Item = &'a Key>) -> String {
+    let (mut values, mut running) = (0, 0);
+    for (_, name) in keys {
+        match effects::split(name) {
+            None => values += 1,
+            Some((_, Param::Amount)) => running += 1,
+            Some(_) => {}
+        }
+    }
+    match running {
+        0 => format!("{values} values"),
+        _ if values == 0 => format!("{running} effects"),
+        _ => format!("{values} values and {running} effects"),
+    }
+}
 
 const MAX_UNDO: usize = 200;
 
@@ -39,6 +84,8 @@ pub struct Editor {
     units: BTreeMap<u64, String>,
     /// Attributes that can be set.
     attributes: Vec<String>,
+    /// Those of them that can have an effect.
+    fading: Vec<String>,
     /// Selected ids in the order they were given.
     selection: Vec<String>,
     state: State,
@@ -89,10 +136,16 @@ fn level(percent: f64) -> u16 {
 }
 
 impl Editor {
-    pub fn new(units: BTreeMap<u64, String>, attributes: Vec<String>, show: Show) -> Editor {
+    pub fn new(
+        units: BTreeMap<u64, String>,
+        attributes: Vec<String>,
+        fading: Vec<String>,
+        show: Show,
+    ) -> Editor {
         Editor {
             units,
             attributes,
+            fading,
             selection: Vec::new(),
             state: State {
                 show,
@@ -140,11 +193,28 @@ impl Editor {
 
     /// Run a command, or return `None` if it is not an editing command. A
     /// failed command changes nothing.
-    pub fn command(&mut self, word: &str, rest: &str) -> Option<Result<String, String>> {
+    pub fn command(
+        &mut self,
+        word: &str,
+        rest: &str,
+        running: &Running,
+    ) -> Option<Result<String, String>> {
         let args: Vec<&str> = rest.split_whitespace().collect();
         let result = match (word, args.as_slice()) {
             ("f", _) => self.select(rest),
             ("attributes", []) => Ok(self.attributes.join(" ")),
+            ("wave" | "ramp" | "step" | "chase", [attribute, to]) => {
+                self.effect(running, word, &[attribute], to)
+            }
+            ("circle", [size]) => self.effect(running, word, &["pan", "tilt"], size),
+            ("speed" | "spread", [attribute @ .., n]) if attribute.len() <= 1 => {
+                let only = attribute.first().copied();
+                self.edit(|s, units, _| s.adjust(running, units, word, only, n))
+            }
+            ("stop", attribute) if attribute.len() <= 1 => {
+                let only = attribute.first().copied();
+                self.edit(|s, units, _| s.stop(running, units, only))
+            }
             ("list", []) => Ok(self.list()),
             ("groups", []) => Ok(self.groups()),
             ("presets", []) => Ok(self.presets()),
@@ -175,7 +245,8 @@ impl Editor {
             }
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
             (
-                "store" | "time" | "follow" | "group" | "preset" | "use" | "delete" | "renumber",
+                "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "spread" | "stop"
+                | "store" | "time" | "follow" | "group" | "preset" | "use" | "delete" | "renumber",
                 _,
             ) => Err(format!("wrong use of {word}\n{HELP}")),
             _ if self.attributes.iter().any(|a| a == word) => {
@@ -184,6 +255,50 @@ impl Editor {
             _ => return None,
         };
         Some(result)
+    }
+
+    fn effect(
+        &mut self,
+        running: &Running,
+        word: &str,
+        attributes: &[&str],
+        to: &str,
+    ) -> Result<String, String> {
+        for a in attributes {
+            if !self.fading.iter().any(|f| f == a) {
+                return Err(format!("{a} cannot have an effect"));
+            }
+        }
+        self.edit(|s, units, _| s.effect(running, units, word, attributes, to))
+    }
+
+    /// The effect that runs on this attribute of the first selected unit.
+    pub fn effect_on(&self, running: &Running, attribute: &str) -> Option<Effect> {
+        let units = &self.selection;
+        let get = |i: usize, p| self.state.param(running, units.get(i)?, attribute, p);
+        let part = |p| f64::from(get(0, p).unwrap_or(0)) * 100.0 / 65535.0;
+        let amount = get(0, Param::Amount).filter(|&a| a > 0)?;
+        let position = effects::is_position(attribute);
+        let turn = |i| f64::from(get(i, Param::Phase).unwrap_or(0)) / 65536.0;
+        let half = u16::MAX / 2 + 1;
+        Some(Effect {
+            name: match Form::from_code(get(0, Param::Form).unwrap_or(0)) {
+                Form::Sine | Form::Cosine => "wave",
+                Form::Ramp => "ramp",
+                Form::Step if get(0, Param::Width) == Some(half) => "step",
+                Form::Step => "chase",
+            },
+            to: if position {
+                f64::from(amount) * 100.0 / 65535.0
+            } else {
+                part(Param::To)
+            },
+            bpm: f64::from(get(0, Param::Speed).unwrap_or(0)) / SPEED_UNIT,
+            spread: match units.len() {
+                0 | 1 => 0.0,
+                n => (turn(0) - turn(1)).rem_euclid(1.0) * n as f64 * 100.0,
+            },
+        })
     }
 
     /// Apply a change to a copy, and keep it with an undo step if it worked.
@@ -306,7 +421,10 @@ impl Editor {
         let mut out: Vec<String> = Vec::new();
         for id in cues.order() {
             let mut line = format!("cue {}", cues.number(&id).unwrap_or(&id));
-            line += &format!(": {} values", cues.changes(&id).map_or(0, |c| c.len()));
+            line += &format!(
+                ": {}",
+                cues.changes(&id).map_or(String::new(), |c| count(c.keys()))
+            );
             if let Ok(Some(t)) = cues.timing(&id) {
                 let (up, down, delay) = (s(t.up_us), s(t.down_us), s(t.delay_us));
                 line += &format!(", up {up} s, down {down} s, delay {delay} s");
@@ -324,6 +442,168 @@ impl Editor {
 }
 
 impl State {
+    /// An effect value as it is now, from the programmer or the cues.
+    fn param(&self, running: &Running, unit: &str, attribute: &str, p: Param) -> Option<u16> {
+        let key = (unit.to_string(), p.of(attribute));
+        let own = self.programmer.get(&key).map(|e| e.value);
+        own.or_else(|| running.get(&key).copied())
+    }
+
+    fn put(&mut self, unit: &str, attribute: &str, p: Param, value: u16) {
+        let entry = Entry {
+            value,
+            preset: None,
+        };
+        self.programmer
+            .insert((unit.to_string(), p.of(attribute)), entry);
+    }
+
+    /// Start an effect or change what it does. If it already runs on all the
+    /// units, it keeps its speed and spread.
+    fn effect(
+        &mut self,
+        running: &Running,
+        units: &[String],
+        word: &str,
+        attributes: &[&str],
+        to: &str,
+    ) -> Result<String, String> {
+        if units.is_empty() {
+            return Err("select units first, for example f 1 thru 12".into());
+        }
+        let to = level(percent(to)?);
+        let half = u16::MAX / 2 + 1;
+        let all: Vec<(&String, &str)> = units
+            .iter()
+            .flat_map(|u| attributes.iter().map(move |&a| (u, a)))
+            .collect();
+        let on = |s: &State, (u, a): &(&String, &str)| {
+            s.param(running, u, a, Param::Amount).unwrap_or(0) > 0
+        };
+        let keep = all.iter().all(|k| on(self, k));
+        let speed = all.iter().find(|k| on(self, k));
+        let speed = speed.and_then(|(u, a)| self.param(running, u, a, Param::Speed));
+        let speed = speed.unwrap_or((NEW_SPEED * SPEED_UNIT) as u16);
+        for (i, unit) in units.iter().enumerate() {
+            for &a in attributes {
+                let form = match word {
+                    "ramp" => Form::Ramp,
+                    "step" | "chase" => Form::Step,
+                    "circle" if a == "pan" => Form::Cosine,
+                    _ => Form::Sine,
+                };
+                if effects::is_position(a) {
+                    self.put(unit, a, Param::Amount, to);
+                } else {
+                    self.put(unit, a, Param::Amount, u16::MAX);
+                    self.put(unit, a, Param::To, to);
+                }
+                self.put(unit, a, Param::Form, form.code());
+                match word {
+                    "step" => self.put(unit, a, Param::Width, half),
+                    // One unit at a time. Rounded up, so there is no gap.
+                    "chase" => {
+                        let width = 65536_usize.div_ceil(units.len().max(2));
+                        let width = u16::try_from(width).unwrap_or(half);
+                        self.put(unit, a, Param::Width, width);
+                    }
+                    _ => {}
+                }
+                let old = |s: &State, p| s.param(running, unit, a, p).filter(|_| keep);
+                let phase = old(self, Param::Phase).unwrap_or(phase(i, units.len(), 100.0));
+                let speed = old(self, Param::Speed).unwrap_or(speed);
+                self.put(unit, a, Param::Phase, phase);
+                self.put(unit, a, Param::Speed, speed);
+            }
+        }
+        Ok(format!(
+            "{word} on {} of {} units, {} BPM",
+            attributes.join(" and "),
+            units.len(),
+            f64::from(speed) / SPEED_UNIT
+        ))
+    }
+
+    /// The units that have each effect, in the order they are selected.
+    fn effects(
+        &self,
+        running: &Running,
+        units: &[String],
+        only: Option<&str>,
+    ) -> Result<BTreeMap<String, Vec<String>>, String> {
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for unit in units {
+            let own = self.programmer.keys().chain(running.keys());
+            let names = own.filter(|(u, _)| u == unit).filter_map(|(_, name)| {
+                let (attribute, p) = effects::split(name)?;
+                (p == Param::Amount).then_some(attribute)
+            });
+            for a in names.collect::<std::collections::BTreeSet<_>>() {
+                let on = self.param(running, unit, a, Param::Amount).unwrap_or(0) > 0;
+                if on && only.is_none_or(|o| o == a) {
+                    out.entry(a.to_string()).or_default().push(unit.clone());
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err("the selected units have no such effect".into());
+        }
+        Ok(out)
+    }
+
+    fn adjust(
+        &mut self,
+        running: &Running,
+        units: &[String],
+        word: &str,
+        only: Option<&str>,
+        number: &str,
+    ) -> Result<String, String> {
+        let speed = word == "speed";
+        let n = decimal(number, if speed { MAX_SPEED } else { 1000.0 })?;
+        if speed && n < 0.1 {
+            return Err("the slowest speed is 0.1. Use stop to end an effect".into());
+        }
+        let found = self.effects(running, units, only)?;
+        for (attribute, units) in &found {
+            for (i, unit) in units.iter().enumerate() {
+                if speed {
+                    let value = (n * SPEED_UNIT).round() as u16;
+                    self.put(unit, attribute, Param::Speed, value);
+                } else {
+                    let value = phase(i, units.len(), n);
+                    self.put(unit, attribute, Param::Phase, value);
+                }
+            }
+        }
+        let names: Vec<&str> = found.keys().map(String::as_str).collect();
+        let unit = if speed { " BPM" } else { "%" };
+        Ok(format!("{word} {n}{unit} on {}", names.join(" and ")))
+    }
+
+    /// End effects. One that is only in the programmer is taken out of it.
+    fn stop(
+        &mut self,
+        running: &Running,
+        units: &[String],
+        only: Option<&str>,
+    ) -> Result<String, String> {
+        let found = self.effects(running, units, only)?;
+        for (attribute, units) in &found {
+            for unit in units {
+                self.programmer.retain(|(u, name), _| {
+                    u != unit || effects::split(name).is_none_or(|(a, _)| a != attribute)
+                });
+                let key = (unit.clone(), Param::Amount.of(attribute));
+                if running.get(&key).is_some_and(|&v| v > 0) {
+                    self.put(unit, attribute, Param::Amount, 0);
+                }
+            }
+        }
+        let names: Vec<&str> = found.keys().map(String::as_str).collect();
+        Ok(format!("stopped {}", names.join(" and ")))
+    }
+
     fn set(&mut self, units: &[String], attribute: &str, args: &[&str]) -> Result<String, String> {
         if units.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
@@ -493,8 +773,8 @@ impl State {
             }
         }
         Ok(format!(
-            "cue {number} {what} with {} values. The programmer still overrides the cues until clear",
-            self.programmer.len()
+            "cue {number} {what} with {}. The programmer still overrides the cues until clear",
+            count(self.programmer.keys())
         ))
     }
 

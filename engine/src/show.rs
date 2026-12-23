@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 
 use crate::cues::CueList;
+use crate::effects;
 use crate::playback::Key;
 use crate::selection::NamedGroups;
 
@@ -47,7 +48,7 @@ pub fn merge(preset: &mut Preset, values: &BTreeMap<Key, u16>, units: &[String])
         new.entry(attribute).or_default().insert(unit.clone(), v);
     }
     for (attribute, each) in new {
-        let position = attribute == "pan" || attribute == "tilt";
+        let position = effects::is_position(attribute);
         let distinct: BTreeSet<u16> = each.values().copied().collect();
         let common = match distinct.first() {
             Some(&v) if distinct.len() == 1 && !position => Some(v),
