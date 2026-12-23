@@ -181,6 +181,41 @@ fn companion_runs_the_show() {
     companion.act("release", json!({}));
     stage.wait_for(DIMMER, 0);
 
+    // Another cue list, with buttons of its own.
+    desk.say("list 2 Hall light\nf 1\ndimmer 20\nstore 1\nclear\nsave\n");
+    companion.until(|m| {
+        let level = |p: &Value| p["id"] == "level_2" && p["category"] == "Hall light";
+        m["name"] == "setPresetDefinitions"
+            && m["payload"]["presets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(level)
+    });
+    let list =
+        json!({ "id": "l", "controlId": "c", "feedbackId": "list", "options": { "list": 2 } });
+    companion.say("updateFeedbacks", json!({ "feedbacks": { "l": list } }));
+    companion.feedback("l", false);
+    companion.act("go", json!({ "list": 1 }));
+    stage.wait_for(DIMMER, 255);
+    companion.act("go", json!({ "list": 2 }));
+    companion.feedback("l", true);
+    stage.wait_for(DIMMER, 51);
+    for _ in 0..10 {
+        companion.act("level_by", json!({ "list": 2, "by": -5 }));
+    }
+    stage.wait_for(DIMMER, 25);
+    companion.act("level", json!({ "list": 2, "percent": 100 }));
+    companion.act("goto", json!({ "cue": "2.5", "list": 2 }));
+    companion.until(|m| m.to_string().contains("There is no cue 2.5"));
+    companion.act("release", json!({ "list": 2 }));
+    stage.wait_for(DIMMER, 255);
+    companion.act("go", json!({ "list": 7 }));
+    companion.until(|m| m.to_string().contains("There is no cue list 7"));
+    // A button from before there were lists.
+    companion.act("release", json!({}));
+    stage.wait_for(DIMMER, 0);
+
     // Lumora quits and comes back, and the buttons work again by themselves.
     let file = stage.home.join("plugins/companion.json");
     assert!(file.exists());

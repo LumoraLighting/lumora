@@ -538,6 +538,63 @@ function list(id, data, build) {
   }
 }
 
+const listName = (l) => l.name ?? `List ${l.number}`;
+const theList = () => state.lists.find((l) => l.chosen);
+const listRows = new Map();
+
+// Rows stay, because a level may be under a finger.
+function drawLists(lists) {
+  $("lists").hidden = lists.length < 2;
+  for (const [n, row] of listRows)
+    if (!lists.some((l) => l.number === n)) {
+      row.e.remove();
+      listRows.delete(n);
+    }
+  lists.forEach((l, i) => {
+    let row = listRows.get(l.number);
+    if (!row) {
+      row = listRow(l.number);
+      listRows.set(l.number, row);
+      $("lists").insertBefore(row.e, $("lists").children[i] ?? null);
+    }
+    row.draw(l);
+  });
+}
+
+function listRow(n) {
+  const e = make("li");
+  const choose = make("button", "choose");
+  const name = make("b");
+  const cue = make("span");
+  choose.append(name, cue);
+  choose.addEventListener("click", () => run(`list ${n}`));
+  const go = make("button", "go", "Go");
+  go.addEventListener("click", () => run(`g ${n}`));
+  const release = make("button", "", "Release");
+  release.addEventListener("click", () => run(`r ${n}`));
+  const level = slider("Level", `level ${n}`, { min: 0, max: 100, step: 0.5 }, (v) => [`level ${v} ${n}`], percent);
+  e.append(choose, go, release, level.e);
+  const draw = (l) => {
+    const called = listName(l);
+    let now = l.active ? `Cue ${l.cue ?? "deleted"}${l.cue_name ? ` ${l.cue_name}` : ""}` : l.empty ? "No cues yet" : "Off";
+    if (l.follow_left !== null) now += `, next in ${l.follow_left.toFixed(1)} s`;
+    if (name.textContent !== called) {
+      name.textContent = called;
+      go.setAttribute("aria-label", `Go in ${called}`);
+      release.setAttribute("aria-label", `Release ${called}`);
+      level.input.setAttribute("aria-label", `Level of ${called}`);
+    }
+    if (cue.textContent !== now) cue.textContent = now;
+    choose.setAttribute("aria-pressed", l.chosen);
+    e.classList.toggle("live", l.active);
+    go.disabled = !l.can_go;
+    release.disabled = !l.active;
+    level.set(l.level);
+    level.e.classList.toggle("held", l.level < 100);
+  };
+  return { e, draw };
+}
+
 const seconds = (n) => `${Number(n.toFixed(2))} s`;
 
 function cueRow(cue) {
@@ -792,6 +849,19 @@ function draw() {
     b.addEventListener("click", () => run(`use ${name}`));
     return b;
   });
+  drawLists(s.lists);
+  const here = theList();
+  const several = s.lists.length > 1;
+  $("cues-title").textContent = several ? `Cues in ${listName(here)}` : "Cues";
+  $("delete-list").disabled = here.number === 1;
+  if (drawn.list !== here.number) {
+    // The cue that was chosen is one of another list.
+    if (drawn.list !== undefined) {
+      chosen = null;
+      $("cue-name").value = "";
+    }
+    drawn.list = here.number;
+  }
   list("cues", s.cues, cueRow);
   for (const [i, row] of [...$("cues").children].entries())
     row.firstChild.setAttribute("aria-pressed", s.cues[i].number === chosen);
@@ -804,7 +874,7 @@ function draw() {
   else if (live) status += " is live";
   if (s.follow_left !== null) status += `, next cue in ${s.follow_left.toFixed(1)} s`;
   $("status").textContent = status;
-  $("go").disabled = !s.cues.some((c) => c.next);
+  $("go").disabled = !here.can_go;
   $("back").disabled = !live;
   $("release").disabled = !live;
   if (document.activeElement !== $("bpm")) $("bpm").value = Number(s.tempo.toFixed(1));
@@ -832,10 +902,12 @@ click("blackout", () => {
   if (!state) return run("blackout on");
   run(state.blackout ? "blackout off" : "blackout on");
 });
-click("go", () => run("g"));
-click("back", () => run("b"));
+// They name the list that is shown, so they are never for another one.
+const here = (word) => run(state ? `${word} ${theList().number}` : word);
+click("go", () => here("g"));
+click("back", () => here("b"));
 click("pause", () => run("p"));
-click("release", () => run("r"));
+click("release", () => here("r"));
 click("undo", () => run("undo"));
 click("redo", () => run("redo"));
 click("clear", () => run("clear"));
@@ -864,7 +936,7 @@ submit("edit-cue", () => {
   if (cueName() !== (cueCalled(number())?.name ?? "")) lines.push(`name ${number()} ${cueName()}`);
   send(lines, newGesture());
 });
-click("goto", () => run(`c ${number()}`));
+click("goto", () => here(`c ${number()}`));
 click("delete", () => run(`delete cue ${number()}`));
 // Only what was changed is sent, and it is one step for Undo.
 function saveCue() {
@@ -950,6 +1022,15 @@ click("unpatch", () => {
   const numbers = state.units.filter((u) => u.selected).map((u) => u.number);
   send(runs(numbers).map((r) => `unpatch ${r}`), newGesture());
 });
+const listField = () => $("list-name").value.trim();
+function nameList(n) {
+  if (!listField()) return say("Give the cue list a name first.", true);
+  run(`list ${n} ${listField()}`);
+  $("list-name").value = "";
+}
+submit("new-list", () => nameList(Math.max(...state.lists.map((l) => l.number)) + 1));
+click("rename-list", () => nameList(theList().number));
+click("delete-list", () => run(`delete list ${theList().number}`));
 named("new-group", "group-name", "group");
 named("new-preset", "preset-name", "preset");
 

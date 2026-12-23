@@ -1,0 +1,192 @@
+//! Several cue lists on the desk. Nothing is sent.
+
+use lumora_desk::runner::{Reply, Runner};
+use lumora_desk::show::Show;
+use serde_json::Value;
+
+const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
+const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
+const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+const S: i64 = 1_000_000;
+
+fn open(show: &str) -> Runner {
+    Runner::load(PATCH, FIXTURES, PROFILE, show, 0).unwrap()
+}
+
+fn run(r: &mut Runner, t: i64, lines: &[&str]) -> String {
+    let mut last = String::new();
+    for line in lines {
+        match r.command(line, t) {
+            Ok(Reply::Text(text)) => last = text,
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+    last
+}
+
+fn dimmer(r: &mut Runner, t: i64) -> u8 {
+    r.tick(t).unwrap();
+    r.frames()[0][52]
+}
+
+fn list(r: &Runner, i: usize) -> Value {
+    r.view(0).unwrap()["lists"][i].clone()
+}
+
+/// Cue 1 with unit 1 at full, and cue 1 of list 2 with it at 20 %.
+fn two() -> Runner {
+    let mut r = open("[]");
+    run(&mut r, 0, &["f 1", "dimmer 100", "store 1", "clear"]);
+    run(
+        &mut r,
+        0,
+        &["list 2 Crowd light", "dimmer 20", "store 1", "clear"],
+    );
+    r
+}
+
+#[test]
+fn each_list_plays_by_itself() {
+    let mut r = two();
+    assert_eq!(r.view(0).unwrap()["cues"].as_array().unwrap().len(), 1);
+    let text = run(&mut r, 0, &["g 1"]);
+    assert!(text.starts_with("list 1: cue 1"), "{text}");
+    assert_eq!(dimmer(&mut r, 0), 255);
+    // Without a number it is the list that is worked with.
+    let text = run(&mut r, 0, &["g"]);
+    assert!(text.starts_with("list 2 Crowd light: cue 1"), "{text}");
+    assert!(text.contains("| list 1: cue 1"), "{text}");
+    assert_eq!(dimmer(&mut r, 0), 51);
+    run(&mut r, 0, &["level 50"]);
+    assert_eq!(dimmer(&mut r, 0), 25);
+    let now = list(&r, 1);
+    assert_eq!((&now["level"], &now["cue"]), (&50.0.into(), &"1".into()));
+    assert_eq!(list(&r, 0)["level"], 100.0);
+    run(&mut r, 0, &["r 2"]);
+    assert_eq!(dimmer(&mut r, 0), 255);
+    assert_eq!(list(&r, 1)["active"], false);
+    run(&mut r, 0, &["c 1 2", "level 100 2"]);
+    assert_eq!(dimmer(&mut r, 0), 51);
+    // The only cue of a list starts again, and takes the unit back.
+    run(&mut r, 0, &["g 1"]);
+    assert_eq!(dimmer(&mut r, 0), 255);
+    assert_eq!(list(&r, 1)["can_go"], true);
+    run(&mut r, 0, &["g 2"]);
+    assert_eq!(dimmer(&mut r, 0), 51);
+    run(&mut r, 0, &["r all"]);
+    assert_eq!(dimmer(&mut r, 0), 0);
+    for wrong in [
+        "g 3",
+        "c 1 3",
+        "c 7 2",
+        "level 101",
+        "level 5 3",
+        "r x",
+        "list 3",
+        "list 0 x",
+    ] {
+        assert!(r.command(wrong, 0).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn lists_are_edited_one_at_a_time() {
+    let mut r = two();
+    run(&mut r, 0, &["g 1", "list 1", "name 1 Verse"]);
+    let show = Show::loads(&r.show()).unwrap();
+    let name = |n: u64| show.lists[&n].cues.name("cue-1").unwrap();
+    assert_eq!((name(1), name(2)), (Some("Verse"), None));
+    // Undo goes back to the list that the edit was in.
+    run(&mut r, 0, &["list 2", "undo"]);
+    assert_eq!(list(&r, 0)["chosen"], true);
+    let text = run(&mut r, 0, &["lists"]);
+    assert_eq!(text, "list 1: 1 cues, chosen\nlist 2 Crowd light: 1 cues");
+
+    // A preset changes in all lists, also in what plays.
+    run(&mut r, 0, &["f 1", "dimmer 60", "preset warm", "store 1"]);
+    run(&mut r, 0, &["list 2", "store 1", "clear", "g 2"]);
+    run(&mut r, 0, &["dimmer 40", "preset warm", "clear"]);
+    assert_eq!(dimmer(&mut r, 0), 102);
+    run(&mut r, 0, &["r 2"]);
+    assert_eq!(dimmer(&mut r, 0), 102);
+    assert!(run(&mut r, 0, &["unpatch 1"]).contains("2 values are gone"));
+}
+
+#[test]
+fn a_deleted_list_lets_go_and_undo_brings_it_back() {
+    let mut r = two();
+    assert!(r.command("delete list 1", 0).is_err());
+    run(&mut r, 0, &["g 1", "g 2", "delete list 2"]);
+    assert_eq!(dimmer(&mut r, 0), 255);
+    assert_eq!(list(&r, 0)["chosen"], true);
+    assert!(r.command("g 2", 0).is_err());
+    run(&mut r, S, &["undo", "g 2"]);
+    assert_eq!(dimmer(&mut r, S), 51);
+}
+
+#[test]
+fn a_show_with_one_list_is_written_as_before() {
+    let mut r = open("[]");
+    run(&mut r, 0, &["f 1", "dimmer 100", "store 1"]);
+    assert!(!r.show().contains("lists"));
+    let mut r = two();
+    run(&mut r, 0, &["list 1 Song"]);
+    let text = r.show();
+    let mut again = open(&text);
+    assert_eq!(again.show(), text);
+    assert_eq!(list(&again, 0)["name"], "Song");
+    run(&mut again, 0, &["g 2"]);
+    assert_eq!(dimmer(&mut again, 0), 51);
+    for wrong in [
+        r#"{"lists":[]}"#,
+        r#"{"lists":{"0":{}}}"#,
+        r#"{"lists":{"1":{"cues":[]}}}"#,
+        r#"{"lists":{"2":{"speed":1}}}"#,
+    ] {
+        assert!(Show::loads(wrong).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn lists_follow_on_their_own() {
+    let mut r = two();
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 40", "store 2", "clear", "follow 1 2"],
+    );
+    run(
+        &mut r,
+        0,
+        &[
+            "list 1",
+            "f 2",
+            "dimmer 100",
+            "store 2",
+            "clear",
+            "follow 1 1",
+        ],
+    );
+    run(&mut r, 0, &["g 1", "g 2"]);
+    assert_eq!(list(&r, 1)["follow_left"], 2.0);
+    assert_eq!(dimmer(&mut r, S), 51);
+    let view = r.view(S).unwrap();
+    assert_eq!(view["lists"][0]["cue"], "2");
+    assert_eq!(view["lists"][1]["cue"], "1");
+    // Both are late at once, and each still starts at its own time.
+    let mut late = two();
+    run(
+        &mut late,
+        0,
+        &[
+            "f 1",
+            "dimmer 40",
+            "store 2",
+            "clear",
+            "follow 1 2",
+            "g 1",
+            "g 2",
+        ],
+    );
+    assert_eq!(dimmer(&mut late, 5 * S), 102);
+}

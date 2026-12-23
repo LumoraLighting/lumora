@@ -23,7 +23,7 @@ use crate::output;
 use crate::stage::Stage;
 use crate::wire::{
     decode, encode, Address, Answer, Config, Do, Hello, Plugin, Plugins, Request, Rights, Welcome,
-    VERSION,
+    PLUGINS_FROM, VERSION,
 };
 
 /// Longer than any [`Hello`].
@@ -334,7 +334,11 @@ impl Door {
             let _ = events.send(Event::Gone);
             return;
         }
-        if hello.lumora != VERSION {
+        let oldest = match who {
+            Who::Desk => VERSION,
+            _ => PLUGINS_FROM,
+        };
+        if !(oldest..=VERSION).contains(&hello.lumora) {
             return refuse("it is from another version of Lumora");
         }
         match who {

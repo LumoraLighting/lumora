@@ -1,4 +1,4 @@
-//! A show: cues, named groups, presets, the tempo and the patch in one file.
+//! A show: cue lists, named groups, presets, the tempo and the patch in one file.
 //!
 //! A cue keeps the value of a preset as well as its name, so cues play without
 //! looking presets up. Changing a preset rewrites the cues that use it.
@@ -14,6 +14,7 @@ pub use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
 use lumora_engine::effects::{self, DEFAULT_TEMPO};
 use lumora_engine::playback::Key;
 use lumora_engine::rig::{self, Units};
+use lumora_engine::wire::MAIN;
 
 /// What a preset holds for one attribute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,9 +79,17 @@ pub fn merge(preset: &mut Preset, values: &BTreeMap<Key, u16>, units: &[String])
     }
 }
 
+/// A cue list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct List {
+    pub name: Option<String>,
+    pub cues: CueList,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Show {
-    pub cues: CueList,
+    /// By number. [`MAIN`] is always there.
+    pub lists: BTreeMap<u64, List>,
     pub groups: NamedGroups,
     pub presets: BTreeMap<String, Preset>,
     /// The tempo to start with, in hundredths of a beat per minute.
@@ -92,7 +101,7 @@ pub struct Show {
 impl Default for Show {
     fn default() -> Show {
         Show {
-            cues: CueList::default(),
+            lists: BTreeMap::from([(MAIN, List::default())]),
             groups: NamedGroups::default(),
             presets: BTreeMap::new(),
             tempo: DEFAULT_TEMPO,
@@ -102,6 +111,10 @@ impl Default for Show {
 }
 
 impl Show {
+    pub fn main(&mut self) -> &mut List {
+        self.lists.entry(MAIN).or_default()
+    }
+
     /// Take units out of the groups and presets. A group without units goes too.
     pub fn remove_units(&mut self, units: &[String]) -> Result<(), String> {
         for name in self.groups.names() {
@@ -145,9 +158,27 @@ impl Show {
             None => String::new(),
             Some(units) => format!(",\"patch\":{}", rig::dumps(units)),
         };
+        let mut lists = Map::new();
+        for (number, list) in &self.lists {
+            let mut out = Map::new();
+            if let Some(name) = &list.name {
+                out.insert("name".into(), json!(name));
+            }
+            if *number != MAIN {
+                let cues = serde_json::from_str(&list.cues.dumps());
+                out.insert("cues".into(), cues.unwrap_or_default());
+            } else if list.name.is_none() {
+                continue;
+            }
+            lists.insert(number.to_string(), Value::Object(out));
+        }
+        let lists = match lists.is_empty() {
+            true => String::new(),
+            false => format!(",\"lists\":{}", Value::Object(lists)),
+        };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{tempo}{patch}}}",
-            self.cues.dumps(),
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{lists}{tempo}{patch}}}",
+            self.lists[&MAIN].cues.dumps(),
             self.groups.dumps(),
             Value::Object(presets)
         )
@@ -158,22 +189,22 @@ impl Show {
         let data: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let Value::Object(data) = data else {
             let cues = CueList::loads(text).map_err(|e| format!("cues: {e}"))?;
-            return Ok(Show {
-                cues,
-                ..Show::default()
-            });
+            let mut show = Show::default();
+            show.main().cues = cues;
+            return Ok(show);
         };
         let mut show = Show::default();
         for (key, value) in &data {
             match key.as_str() {
                 "cues" => {
-                    show.cues =
+                    show.main().cues =
                         CueList::loads(&value.to_string()).map_err(|e| format!("cues: {e}"))?
                 }
                 "groups" => {
                     show.groups = NamedGroups::loads(&value.to_string())
                         .map_err(|e| format!("groups: {e}"))?
                 }
+                "lists" => load_lists(value, &mut show.lists)?,
                 "presets" => show.presets = load_presets(value)?,
                 "patch" => show.patch = Some(rig::loads(value)?),
                 "tempo" => {
@@ -185,17 +216,39 @@ impl Show {
                 other => return Err(format!("unknown part {other}, from a newer version?")),
             }
         }
-        for name in show.cues.linked_presets() {
+        for name in show.lists.values().flat_map(|l| l.cues.linked_presets()) {
             if !show.presets.contains_key(&name) {
                 return Err(format!("a cue uses preset {name}, which does not exist"));
             }
         }
         // The preset decides if a file was edited by hand.
         for (name, preset) in &show.presets {
-            show.cues.update_links(name, |k| preset_value(preset, k));
+            for list in show.lists.values_mut() {
+                list.cues.update_links(name, |k| preset_value(preset, k));
+            }
         }
         Ok(show)
     }
+}
+
+/// The cues of the main list are in the part `cues`, where they always were.
+fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), String> {
+    let wrong = "lists must have numbers from 1, and name and cues";
+    for (number, value) in value.as_object().ok_or(wrong)? {
+        let number: u64 = number.parse().ok().filter(|n| *n > 0).ok_or(wrong)?;
+        let list = lists.entry(number).or_default();
+        for (key, value) in value.as_object().ok_or(wrong)? {
+            match (key.as_str(), value) {
+                ("name", Value::String(name)) => list.name = Some(name.clone()),
+                ("cues", _) if number != MAIN => {
+                    let cues = CueList::loads(&value.to_string());
+                    list.cues = cues.map_err(|e| format!("cues of list {number}: {e}"))?;
+                }
+                _ => return Err(wrong.into()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn load_presets(value: &Value) -> Result<BTreeMap<String, Preset>, String> {

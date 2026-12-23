@@ -22,16 +22,17 @@ use lumora_engine::profile::{Frame, Profile, Transition, Values};
 use lumora_engine::rig::{self, Rig, Types, Units};
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
-    decode, encode, Address, Answer, Ask, Do, Edit, Look, Patched, Plugin, Plugins, Request, Rights,
+    decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Patched, Play,
+    Plugin, Plugins, Request, Rights,
 };
 use serde_json::{json, Value};
 
 use crate::editor::{self, Editor, Target};
 use crate::plugins::{self, Order};
-use crate::show::Show;
+use crate::show::{List, Show};
 
 pub const HELP: &str =
-    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release | s: status | tap, or tempo BPM: the beat for effects | one: this is the first beat | blackout: off or back on | master PERCENT | save [FILE] | q: quit | plugins | help: editing commands";
+    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release, r all: every list | level PERCENT: the dimmers of the list | with a list number after it, g, b, c NUMBER, r and level PERCENT are for that list | s: status | tap, or tempo BPM: the beat for effects | one: this is the first beat | blackout: off or back on | master PERCENT | save [FILE] | q: quit | plugins | help: editing commands";
 
 const PLUGIN: &str = "plugin NAME on or off for an installed one. For another: plugin NAME, and what it may do: play, values, master, or look";
 
@@ -123,7 +124,7 @@ impl Link {
 struct Sent {
     /// The revision of the editor that this was.
     revision: Option<u64>,
-    cues: CueList,
+    lists: BTreeMap<u64, List>,
     patch: Option<Units>,
     values: BTreeMap<Key, u16>,
 }
@@ -164,7 +165,6 @@ impl Runner {
     /// in a show.
     pub fn open(rig: Rig, show: &str, fade_us: i64) -> Result<Runner, String> {
         let show = Show::loads(show)?;
-        let cues = &show.cues;
         let patch = show.patch.clone().unwrap_or_else(|| rig.units.clone());
         rig::check(&patch, &rig.types)?;
         for (name, preset) in &show.presets {
@@ -184,10 +184,17 @@ impl Runner {
             return Err("fade time must not be negative".into());
         }
         let mut trial = playback()?;
-        for id in &cues.order() {
-            trial
-                .goto(cues, id, 0, fade)
-                .map_err(|e| format!("cue {}: {e}", cues.number(id).unwrap_or(id)))?;
+        for (&number, list) in &show.lists {
+            let cues = &list.cues;
+            for id in &cues.order() {
+                trial.goto(number, cues, id, 0, fade).map_err(|e| {
+                    let cue = cues.number(id).unwrap_or(id);
+                    match show.lists.len() {
+                        1 => format!("cue {cue}: {e}"),
+                        _ => format!("list {number} cue {cue}: {e}"),
+                    }
+                })?;
+            }
         }
         let tempo = show.tempo;
         let mut runner = Runner {
@@ -336,14 +343,21 @@ impl Runner {
         if let Link::Here(stage) = &mut self.link {
             stage.advance(now_us)?;
         }
+        if let Some(play) = self.play(word, rest.trim()) {
+            let (list, what) = play?;
+            self.link.act(Do::List(list, what), now_us)?;
+            return self.status(list, now_us).map(Reply::Text);
+        }
         let what = match (word, rest.trim()) {
-            ("" | "g", "") => Some(Do::Go),
-            ("b", "") => Some(Do::Back),
-            ("c", number) if !number.is_empty() => {
-                let found = self.cues().find_number(number).map_err(text)?;
-                Some(Do::Goto(found.ok_or_else(|| format!("no cue {number}"))?))
+            ("r", "all") => {
+                for list in self.look(now_us)?.lists {
+                    if list.current.is_some() {
+                        self.link
+                            .act(Do::List(list.number, Play::Release), now_us)?;
+                    }
+                }
+                None
             }
-            ("r", "") => Some(Do::Release),
             ("p", "") => Some(Do::Pause),
             ("s", "") => None,
             ("tap", "") => {
@@ -376,7 +390,36 @@ impl Runner {
         if let Some(what) = what {
             self.link.act(what, now_us)?;
         }
-        self.status(now_us).map(Reply::Text)
+        self.status(self.editor.list(), now_us).map(Reply::Text)
+    }
+
+    /// An order for one cue list: the one that is named last, or else the one
+    /// that is worked with.
+    fn play(&self, word: &str, rest: &str) -> Option<Result<(u64, Play), String>> {
+        let args: Vec<&str> = rest.split_whitespace().collect();
+        let (what, list) = match (word, &args[..]) {
+            ("" | "g" | "b" | "r", []) => ("", ""),
+            ("r", ["all"]) => return None,
+            ("g" | "b" | "r", [list]) => ("", *list),
+            ("c" | "level", [what]) => (*what, ""),
+            ("c" | "level", [what, list]) => (*what, *list),
+            _ => return None,
+        };
+        let order = |list: u64| {
+            Ok::<Play, String>(match word {
+                "b" => Play::Back,
+                "r" => Play::Release,
+                "c" => {
+                    let cues = &self.editor.show().lists[&list].cues;
+                    let found = cues.find_number(what).map_err(text)?;
+                    Play::Goto(found.ok_or_else(|| format!("no cue {what}"))?)
+                }
+                "level" => Play::Level(percent(what).ok_or("level goes from 0 to 100")?),
+                _ => Play::Go,
+            })
+        };
+        let list = self.editor.list_of(list);
+        Some(list.and_then(|list| Ok((list, order(list)?))))
     }
 
     /// Let a plugin in, and get the address for it.
@@ -439,7 +482,23 @@ impl Runner {
             return Ok(());
         }
         let whole = self.sent.revision.is_none();
-        let (cues, cues_gone) = self.editor.cues().since(&self.sent.cues);
+        let now = &self.editor.show().lists;
+        let mut lists = Vec::new();
+        let nothing = List::default();
+        for (&number, list) in now {
+            let sent = self.sent.lists.get(&number);
+            if sent != Some(list) {
+                let (cues, cues_gone) = list.cues.since(&sent.unwrap_or(&nothing).cues);
+                lists.push(ListEdit {
+                    number,
+                    name: list.name.clone(),
+                    cues,
+                    cues_gone,
+                });
+            }
+        }
+        let gone = self.sent.lists.keys().filter(|n| !now.contains_key(n));
+        let lists_gone = gone.copied().collect();
         let units = self.editor.patch();
         let patch = (self.sent.patch.as_ref() != Some(units)).then(|| {
             let types = units.values().filter_map(|u| {
@@ -461,8 +520,8 @@ impl Runner {
         let edit = Edit {
             whole,
             fade: whole.then_some(self.fade),
-            cues: cues.clone(),
-            cues_gone: cues_gone.clone(),
+            lists,
+            lists_gone,
             values,
             values_gone: old.into_keys().collect(),
             patch,
@@ -471,7 +530,7 @@ impl Runner {
             return Err(ODD.into());
         };
         self.universes = universes;
-        self.sent.cues.update(cues, &cues_gone);
+        self.sent.lists = self.editor.show().lists.clone();
         self.sent.patch = Some(self.editor.patch().clone());
         self.sent.values = self
             .editor
@@ -592,7 +651,8 @@ impl Runner {
         };
         let cues = self.cues();
         let order = cues.order();
-        let next = match &look.current {
+        let chosen = playing(&look, self.editor.list())?;
+        let next = match &chosen.current {
             None => order.first(),
             Some(id) => {
                 let now = order.iter().position(|c| c == id);
@@ -608,7 +668,7 @@ impl Runner {
             json!({
                 "number": cues.number(id).unwrap_or(id),
                 "name": cues.name(id).ok().flatten(),
-                "current": look.current.as_ref() == Some(id),
+                "current": chosen.current.as_ref() == Some(id),
                 "next": next == Some(id),
                 "time": time,
                 "tempo": cues.tempo(id).ok().flatten().map(|t| f64::from(t) / SPEED_UNIT),
@@ -620,7 +680,30 @@ impl Runner {
             let ids = show.groups.get(&name).unwrap_or_default();
             json!({ "name": name, "units": numbers(&ids) })
         };
-        let left = look.follow_left_us.map(|left| left.max(0) as f64);
+        let left = |l: &ListLook| l.follow_left_us.map(|left| left.max(0) as f64 / 1e6);
+        let list = |(number, list): (&u64, &List)| {
+            let now = playing(&look, *number)?;
+            let id = now.current.as_ref();
+            let order = list.cues.order();
+            let can_go = match id {
+                None => !order.is_empty(),
+                Some(_) if order.len() == 1 => true,
+                Some(id) => order.contains(id) && order.last() != Some(id),
+            };
+            Ok(json!({
+                "number": number,
+                "name": list.name,
+                "chosen": *number == self.editor.list(),
+                "active": id.is_some(),
+                "cue": id.and_then(|id| list.cues.number(id).ok()),
+                "cue_name": id.and_then(|id| list.cues.name(id).ok().flatten()),
+                "empty": order.is_empty(),
+                "can_go": can_go,
+                "level": master(now.level),
+                "follow_left": left(now),
+            }))
+        };
+        let lists: Vec<Value> = show.lists.iter().map(list).collect::<Result<_, String>>()?;
         Ok(json!({
             "types": self.editor.types().iter().map(|(name, p)| json!({
                 "name": name,
@@ -632,12 +715,13 @@ impl Runner {
             "selection": numbers(selection),
             "attributes": self.editor.attributes().iter().map(attribute).collect::<Vec<_>>(),
             "cues": order.iter().map(cue).collect::<Vec<_>>(),
+            "lists": lists,
             "groups": show.groups.names().into_iter().map(group).collect::<Vec<_>>(),
             "presets": show.presets.keys().collect::<Vec<_>>(),
-            "active": look.current.is_some(),
+            "active": chosen.current.is_some(),
             "paused": look.paused,
             "fading": look.fading,
-            "follow_left": left.map(|us| us / 1e6),
+            "follow_left": left(chosen),
             "default_time": self.fade.up_us as f64 / 1e6,
             "master": master(look.master),
             "blackout": look.blackout,
@@ -655,34 +739,56 @@ impl Runner {
         format!("tempo {} BPM", f64::from(self.tempo(now_us)) / SPEED_UNIT)
     }
 
-    /// Number of the current cue.
+    /// Number of the current cue in the list that is worked with.
     pub fn cue(&self) -> Option<String> {
         let id = match &self.link {
-            Link::Here(stage) => stage.current_cue()?.to_string(),
-            Link::There(_) => self.look(0).ok()?.current?,
+            Link::Here(stage) => stage.current_cue(self.editor.list())?.to_string(),
+            Link::There(_) => {
+                let look = self.look(0).ok()?;
+                playing(&look, self.editor.list()).ok()?.current.clone()?
+            }
         };
         self.cues().number(&id).ok().map(str::to_string)
     }
 
-    fn status(&self, now_us: i64) -> Result<String, String> {
+    /// How it goes, with this list first.
+    fn status(&self, first: u64, now_us: i64) -> Result<String, String> {
         let look = self.look(now_us)?;
-        let mut out = match &look.current {
-            Some(id) => {
-                let number = self.cues().number(id).unwrap_or(id);
-                match self.cues().name(id) {
-                    Ok(Some(name)) => format!("cue {number} {name}"),
-                    _ => format!("cue {number}"),
+        let lists = &self.editor.show().lists;
+        let describe = |number: u64| {
+            let (list, now) = (&lists[&number], playing(&look, number)?);
+            let mut out = match lists.len() {
+                1 => String::new(),
+                _ => editor::list_name(number, list) + ": ",
+            };
+            match &now.current {
+                Some(id) => {
+                    let cue = list.cues.number(id).unwrap_or(id);
+                    out += &format!("cue {cue}");
+                    if let Ok(Some(name)) = list.cues.name(id) {
+                        out += &format!(" {name}");
+                    }
                 }
+                None => out += "no cue",
             }
-            None => "no cue".to_string(),
+            if now.level < u16::MAX {
+                out += &format!(" at {}%", master(now.level));
+            }
+            Ok::<String, String>(out)
         };
+        let mut out = describe(first)?;
         if look.paused {
             out.push_str(", paused");
         } else if look.fading {
             out.push_str(", fading");
         }
-        if let Some(left) = look.follow_left_us {
+        if let Some(left) = playing(&look, first)?.follow_left_us {
             out.push_str(&format!(", next cue in {:.1} s", left as f64 / 1e6));
+        }
+        for list in &look.lists {
+            if list.number != first && list.current.is_some() {
+                out.push_str(&format!(" | {}", describe(list.number)?));
+            }
         }
         let first = self.editor.units().values().next();
         if let Some(first) = first {
@@ -728,16 +834,25 @@ fn order(words: &str) -> Result<Order, String> {
     })
 }
 
+fn playing(look: &Look, list: u64) -> Result<&ListLook, String> {
+    let found = look.lists.iter().find(|l| l.number == list);
+    found.ok_or_else(|| ODD.into())
+}
+
+fn percent(level: &str) -> Option<u16> {
+    let level = level.strip_suffix('%').unwrap_or(level).replace(',', ".");
+    let level = level.parse::<f64>().ok();
+    let level = level.filter(|l| (0.0..=100.0).contains(l));
+    level.map(|l| (l * 655.35).round() as u16)
+}
+
 fn darken(word: &str, rest: &str) -> Option<Result<Do, String>> {
     Some(match (word, rest) {
         ("blackout", "") => Ok(Do::Blackout(None)),
         ("blackout", "on" | "off") => Ok(Do::Blackout(Some(rest == "on"))),
         ("blackout", _) => Err("blackout, blackout on or blackout off".into()),
         ("master", level) => {
-            let level = level.strip_suffix('%').unwrap_or(level).replace(',', ".");
-            let level = level.parse::<f64>().ok();
-            let level = level.filter(|l| (0.0..=100.0).contains(l));
-            let level = level.map(|l| Do::Master((l * 655.35).round() as u16));
+            let level = percent(level).map(Do::Master);
             level.ok_or("master goes from 0 to 100".into())
         }
         _ => return None,

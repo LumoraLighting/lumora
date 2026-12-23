@@ -75,13 +75,14 @@ fn nothing_active_before_go() {
     let p = playback();
     assert!(p.values_at(0).unwrap().is_empty());
     let s = p.status(0).unwrap();
-    assert_eq!((s.current, s.fading, s.paused), (None, false, false));
+    assert_eq!((s.fading, s.paused), (false, false));
+    assert_eq!(p.current_cue(1), None);
 }
 
 #[test]
 fn up_fade_start_middle_end() {
     let (mut p, c) = (playback(), cues());
-    p.go(&c, 0, fs(0, 2 * S, 0)).unwrap();
+    p.go(1, &c, 0, fs(0, 2 * S, 0)).unwrap();
     assert_eq!(get(&p, 0, "dim"), Some(0));
     assert_eq!(get(&p, S, "dim"), Some(32640));
     assert_eq!(get(&p, 2 * S, "dim"), Some(65280));
@@ -89,14 +90,14 @@ fn up_fade_start_middle_end() {
     assert_eq!(get(&p, 0, "pan"), Some(0));
     assert!(p.status(S).unwrap().fading);
     assert!(!p.status(2 * S).unwrap().fading);
-    assert_eq!(p.current_cue(), Some("a"));
+    assert_eq!(p.current_cue(1), Some("a"));
 }
 
 #[test]
 fn down_fade_with_delay() {
     let (mut p, c) = (playback(), cues());
-    p.go(&c, 0, fs(0, 0, 0)).unwrap();
-    p.go(&c, 10 * S, fs(S, 0, 4 * S)).unwrap();
+    p.go(1, &c, 0, fs(0, 0, 0)).unwrap();
+    p.go(1, &c, 10 * S, fs(S, 0, 4 * S)).unwrap();
     assert_eq!(get(&p, 10 * S, "dim"), Some(65280));
     assert_eq!(get(&p, 11 * S, "dim"), Some(65280)); // delay over
     assert_eq!(get(&p, 12 * S, "dim"), Some(48960));
@@ -107,11 +108,11 @@ fn down_fade_with_delay() {
 #[test]
 fn interrupted_fade_does_not_jump_and_untouched_attribute_continues() {
     let (mut p, c) = (playback(), cues());
-    p.go(&c, 0, fs(0, 4 * S, 4 * S)).unwrap(); // dim 0 -> 65280, pan 32768 -> 0
+    p.go(1, &c, 0, fs(0, 4 * S, 4 * S)).unwrap(); // dim 0 -> 65280, pan 32768 -> 0
     assert_eq!(get(&p, S, "dim"), Some(16320));
     assert_eq!(get(&p, S, "pan"), Some(24576));
     // cue b: dim -> 0, pan unchanged: its fade keeps running.
-    p.go(&c, S, fs(0, 4 * S, 2 * S)).unwrap();
+    p.go(1, &c, S, fs(0, 4 * S, 2 * S)).unwrap();
     assert_eq!(get(&p, S, "dim"), Some(16320));
     assert_eq!(get(&p, 2 * S, "dim"), Some(8160));
     assert_eq!(get(&p, 3 * S, "dim"), Some(0));
@@ -122,7 +123,7 @@ fn interrupted_fade_does_not_jump_and_untouched_attribute_continues() {
 #[test]
 fn pause_and_resume_keep_remaining_time() {
     let (mut p, c) = (playback(), cues());
-    p.go(&c, 0, fs(0, 4 * S, 4 * S)).unwrap();
+    p.go(1, &c, 0, fs(0, 4 * S, 4 * S)).unwrap();
     p.pause(S).unwrap();
     assert!(p.is_paused());
     assert_eq!(get(&p, S, "dim"), Some(16320));
@@ -137,9 +138,9 @@ fn pause_and_resume_keep_remaining_time() {
 #[test]
 fn command_while_paused_resumes_from_held_values() {
     let (mut p, c) = (playback(), cues());
-    p.go(&c, 0, fs(0, 4 * S, 4 * S)).unwrap();
+    p.go(1, &c, 0, fs(0, 4 * S, 4 * S)).unwrap();
     p.pause(S).unwrap();
-    p.go(&c, 20 * S, fs(0, 0, 4 * S)).unwrap(); // cue b, dim down in 4 s
+    p.go(1, &c, 20 * S, fs(0, 0, 4 * S)).unwrap(); // cue b, dim down in 4 s
     assert!(!p.is_paused());
     assert_eq!(get(&p, 20 * S, "dim"), Some(16320));
     assert_eq!(get(&p, 22 * S, "dim"), Some(8160));
@@ -148,16 +149,16 @@ fn command_while_paused_resumes_from_held_values() {
 #[test]
 fn release_fades_to_default_then_removes() {
     let (mut p, c) = (playback(), cues());
-    p.go(&c, 0, fs(0, 0, 0)).unwrap(); // dim 65280, pan 0
-    p.release(S, fs(0, 2 * S, 2 * S)).unwrap();
-    assert_eq!(p.current_cue(), None);
+    p.go(1, &c, 0, fs(0, 0, 0)).unwrap(); // dim 65280, pan 0
+    p.release(1, S, fs(0, 2 * S, 2 * S)).unwrap();
+    assert_eq!(p.current_cue(1), None);
     assert_eq!(get(&p, 2 * S, "dim"), Some(32640));
     assert_eq!(get(&p, 2 * S, "pan"), Some(16384));
     assert_eq!(get(&p, 3 * S, "dim"), None);
     assert_eq!(get(&p, 3 * S, "pan"), None);
     assert_eq!(frame(&mut p, 3 * S), [0, 128, 0]); // defaults again
-    p.go(&c, 4 * S, fs(0, 0, 0)).unwrap(); // starts at the first cue
-    assert_eq!(p.current_cue(), Some("a"));
+    p.go(1, &c, 4 * S, fs(0, 0, 0)).unwrap(); // starts at the first cue
+    assert_eq!(p.current_cue(1), Some("a"));
 }
 
 #[test]
@@ -166,7 +167,7 @@ fn frames_8_and_16_bit() {
     assert_eq!(frame(&mut p, 0), [0, 128, 0]);
     let mut c2 = c.clone();
     c2.set_value("a", "f1", "pan", 0x1234, false).unwrap();
-    p.go(&c2, 0, fs(0, 2 * S, 2 * S)).unwrap();
+    p.go(1, &c2, 0, fs(0, 2 * S, 2 * S)).unwrap();
     assert_eq!(frame(&mut p, 0), [0, 128, 0]);
     // dim 32640 = 0x7F80, pan halfway 32768 -> 4660 = 18714 = 0x491A
     assert_eq!(frame(&mut p, S), [0x7F, 0x49, 0x1A]);
@@ -176,7 +177,7 @@ fn frames_8_and_16_bit() {
 #[test]
 fn programmer_overrides_until_cleared() {
     let (mut p, c) = (playback(), cues());
-    p.go(&c, 0, fs(0, 0, 0)).unwrap();
+    p.go(1, &c, 0, fs(0, 0, 0)).unwrap();
     p.set_programmer("f1", "dim", 0x4000).unwrap();
     assert_eq!(frame(&mut p, S)[0], 0x40);
     p.clear_programmer(None, None);
@@ -186,52 +187,55 @@ fn programmer_overrides_until_cleared() {
 #[test]
 fn errors_change_nothing() {
     let (mut p, c) = (playback(), cues());
-    assert_eq!(p.back(&c, 0, fs(0, 0, 0)), Err(Error::NoCurrentCue));
-    p.goto(&c, "c", 5, fs(0, 0, 0)).unwrap();
-    assert_eq!(p.go(&c, 6, fs(0, 0, 0)), Err(Error::EndOfList));
-    assert!(p.goto(&c, "zz", 6, fs(0, 0, 0)).is_err());
+    assert_eq!(p.back(1, &c, 0, fs(0, 0, 0)), Err(Error::NoCurrentCue));
+    p.goto(1, &c, "c", 5, fs(0, 0, 0)).unwrap();
+    assert_eq!(p.go(1, &c, 6, fs(0, 0, 0)), Err(Error::EndOfList));
+    assert!(p.goto(1, &c, "zz", 6, fs(0, 0, 0)).is_err());
     assert_eq!(
-        p.goto(&c, "a", 4, fs(0, 0, 0)),
+        p.goto(1, &c, "a", 4, fs(0, 0, 0)),
         Err(Error::TimeWentBackwards)
     );
     assert_eq!(p.pause(4), Err(Error::TimeWentBackwards));
     assert!(p.values_at(4).is_err());
-    assert!(p.go(&c, 6, fs(-1, 0, 0)).is_err());
-    assert_eq!(p.current_cue(), Some("c"));
-    p.goto(&c, "a", 7, fs(0, 0, 0)).unwrap();
-    assert_eq!(p.back(&c, 8, fs(0, 0, 0)), Err(Error::StartOfList));
-    assert_eq!(p.current_cue(), Some("a"));
+    assert!(p.go(1, &c, 6, fs(-1, 0, 0)).is_err());
+    assert_eq!(p.current_cue(1), Some("c"));
+    p.goto(1, &c, "a", 7, fs(0, 0, 0)).unwrap();
+    assert_eq!(p.back(1, &c, 8, fs(0, 0, 0)), Err(Error::StartOfList));
+    assert_eq!(p.current_cue(1), Some("a"));
 }
 
 #[test]
 fn goto_equals_stepping() {
     let c = cues();
     let (mut x, mut y) = (playback(), playback());
-    x.go(&c, 0, fs(0, 0, 0)).unwrap();
-    x.go(&c, 1, fs(0, 0, 0)).unwrap();
-    x.go(&c, 2, fs(0, 0, 0)).unwrap();
-    y.goto(&c, "c", 2, fs(0, 0, 0)).unwrap();
+    x.go(1, &c, 0, fs(0, 0, 0)).unwrap();
+    x.go(1, &c, 1, fs(0, 0, 0)).unwrap();
+    x.go(1, &c, 2, fs(0, 0, 0)).unwrap();
+    y.goto(1, &c, "c", 2, fs(0, 0, 0)).unwrap();
     assert_eq!(x.values_at(10).unwrap(), y.values_at(10).unwrap());
-    x.back(&c, 11, fs(0, 0, 0)).unwrap();
-    y.goto(&c, "b", 11, fs(0, 0, 0)).unwrap();
+    x.back(1, &c, 11, fs(0, 0, 0)).unwrap();
+    y.goto(1, &c, "b", 11, fs(0, 0, 0)).unwrap();
     assert_eq!(x.values_at(12).unwrap(), y.values_at(12).unwrap());
 }
 
 #[test]
 fn list_edits_apply_at_next_command_and_renumber_is_defined() {
     let (mut p, mut c) = (playback(), cues());
-    p.go(&c, 0, fs(0, 0, 0)).unwrap();
+    p.go(1, &c, 0, fs(0, 0, 0)).unwrap();
     c.set_value("a", "f1", "dim", 0x1000, false).unwrap();
     assert_eq!(get(&p, 1, "dim"), Some(65280)); // not yet
     c.renumber("a", "9").unwrap(); // a is now last
-    assert_eq!(p.go(&c, 2, fs(0, 0, 0)), Err(Error::EndOfList));
-    p.back(&c, 3, fs(0, 0, 0)).unwrap();
-    assert_eq!(p.current_cue(), Some("c"));
+    assert_eq!(p.go(1, &c, 2, fs(0, 0, 0)), Err(Error::EndOfList));
+    p.back(1, &c, 3, fs(0, 0, 0)).unwrap();
+    assert_eq!(p.current_cue(1), Some("c"));
     // A current cue missing from the list: go/back error, goto recovers.
     let empty = CueList::new();
-    assert_eq!(p.go(&empty, 4, fs(0, 0, 0)), Err(Error::CurrentCueMissing));
     assert_eq!(
-        p.back(&empty, 4, fs(0, 0, 0)),
+        p.go(1, &empty, 4, fs(0, 0, 0)),
+        Err(Error::CurrentCueMissing)
+    );
+    assert_eq!(
+        p.back(1, &empty, 4, fs(0, 0, 0)),
         Err(Error::CurrentCueMissing)
     );
 }
@@ -240,9 +244,9 @@ fn list_edits_apply_at_next_command_and_renumber_is_defined() {
 fn unpatched_attribute_is_an_error_and_changes_nothing() {
     let (mut p, mut c) = (playback(), cues());
     c.add_cue("d", "4", &[("zz", "dim", Some(1))]).unwrap();
-    p.goto(&c, "c", 0, fs(0, 0, 0)).unwrap();
-    assert_eq!(p.go(&c, 1, fs(0, 0, 0)), Err(Error::UnknownAttribute));
-    assert_eq!(p.current_cue(), Some("c"));
+    p.goto(1, &c, "c", 0, fs(0, 0, 0)).unwrap();
+    assert_eq!(p.go(1, &c, 1, fs(0, 0, 0)), Err(Error::UnknownAttribute));
+    assert_eq!(p.current_cue(1), Some("c"));
 }
 
 #[test]
@@ -258,7 +262,7 @@ fn reading_often_equals_reading_once() {
                 let _ = p.status(t).unwrap();
             }
         };
-        p.go(&c, 0, fs(0, 4 * S, 4 * S)).unwrap();
+        p.go(1, &c, 0, fs(0, 4 * S, 4 * S)).unwrap();
         for t in (0..S).step_by(77_777) {
             at(&mut p, t);
         }
@@ -267,11 +271,11 @@ fn reading_often_equals_reading_once() {
             at(&mut p, t);
         }
         p.resume(5 * S).unwrap();
-        p.go(&c, 6 * S, fs(S, 3 * S, 3 * S)).unwrap();
+        p.go(1, &c, 6 * S, fs(S, 3 * S, 3 * S)).unwrap();
         for t in (6 * S..9 * S).step_by(123_457) {
             at(&mut p, t);
         }
-        p.release(9 * S, fs(0, 2 * S, 2 * S)).unwrap();
+        p.release(1, 9 * S, fs(0, 2 * S, 2 * S)).unwrap();
         for t in (9 * S..12 * S).step_by(99_999) {
             at(&mut p, t);
         }
@@ -284,7 +288,7 @@ fn reading_often_equals_reading_once() {
 #[test]
 fn unknown_programmer_value_is_rejected_and_frames_keep_rendering() {
     let (mut p, c) = (playback(), cues());
-    p.go(&c, 0, fs(0, 0, 0)).unwrap();
+    p.go(1, &c, 0, fs(0, 0, 0)).unwrap();
     for (fixture, attribute) in [("f1", "typo"), ("f9", "dim")] {
         assert_eq!(
             p.set_programmer(fixture, attribute, 1),
@@ -300,14 +304,14 @@ fn release_to_the_same_target_keeps_the_running_fade() {
     let mut c = cues();
     c.add_cue("d", "4", &[("f1", "pan", Some(32768))]).unwrap();
     c.add_cue("e", "5", &[("f1", "pan", None)]).unwrap();
-    p.goto(&c, "a", 0, fs(0, 0, 0)).unwrap();
+    p.goto(1, &c, "a", 0, fs(0, 0, 0)).unwrap();
     // Pan fades from 0 to its default, 32768, over 4 s.
-    p.goto(&c, "d", 0, fs(0, 4 * S, 4 * S)).unwrap();
+    p.goto(1, &c, "d", 0, fs(0, 4 * S, 4 * S)).unwrap();
     // Released halfway, and later active again with the same value.
-    p.go(&c, 2 * S, fs(S, 10 * S, 10 * S)).unwrap();
+    p.go(1, &c, 2 * S, fs(S, 10 * S, 10 * S)).unwrap();
     assert_eq!(get(&p, 3 * S, "pan"), Some(24576));
     assert_eq!(get(&p, 4 * S, "pan"), None);
-    p.back(&c, 3 * S, fs(S, 10 * S, 10 * S)).unwrap();
+    p.back(1, &c, 3 * S, fs(S, 10 * S, 10 * S)).unwrap();
     assert_eq!(get(&p, 3 * S + S / 2, "pan"), Some(28672));
     assert_eq!(get(&p, 4 * S, "pan"), Some(32768));
 }
@@ -341,18 +345,18 @@ fn wheel_cues() -> CueList {
 fn snap_goes_straight_to_the_target_after_the_delay() {
     let (mut p, c) = (snapping(), wheel_cues());
     // No delay: at once, while dim still fades.
-    p.go(&c, 0, fs(0, 4 * S, 4 * S)).unwrap();
+    p.go(1, &c, 0, fs(0, 4 * S, 4 * S)).unwrap();
     assert_eq!(get(&p, 0, "wheel"), Some(0x8000));
     assert_eq!(get(&p, 2 * S, "dim"), Some(0x7F80));
     assert_eq!(frame(&mut p, 2 * S), [0x7F, 0x80, 0x0A]);
     // With a delay it holds, then changes.
-    p.go(&c, 5 * S, fs(S, 4 * S, 4 * S)).unwrap();
+    p.go(1, &c, 5 * S, fs(S, 4 * S, 4 * S)).unwrap();
     assert_eq!(get(&p, 6 * S - 1, "wheel"), Some(0x8000));
     assert!(p.status(6 * S - 1).unwrap().fading);
     assert_eq!(get(&p, 6 * S, "wheel"), Some(0x4000));
     assert!(!p.status(6 * S).unwrap().fading);
     // Released: holds, then the default, which is then removed.
-    p.go(&c, 7 * S, fs(S, 4 * S, 4 * S)).unwrap();
+    p.go(1, &c, 7 * S, fs(S, 4 * S, 4 * S)).unwrap();
     assert_eq!(get(&p, 8 * S - 1, "wheel"), Some(0x4000));
     assert_eq!(get(&p, 8 * S, "wheel"), None);
     assert_eq!(frame(&mut p, 8 * S)[1], 0x10);
@@ -361,9 +365,9 @@ fn snap_goes_straight_to_the_target_after_the_delay() {
 #[test]
 fn snap_interrupted_or_paused_during_its_delay() {
     let (mut p, c) = (snapping(), wheel_cues());
-    p.go(&c, 0, fs(2 * S, 4 * S, 4 * S)).unwrap();
+    p.go(1, &c, 0, fs(2 * S, 4 * S, 4 * S)).unwrap();
     // Interrupted before it changed: still the default, with a new delay.
-    p.go(&c, S, fs(2 * S, 4 * S, 4 * S)).unwrap();
+    p.go(1, &c, S, fs(2 * S, 4 * S, 4 * S)).unwrap();
     assert_eq!(get(&p, 3 * S - 1, "wheel"), Some(0x1000));
     // Paused with half a second left.
     p.pause(2 * S + S / 2).unwrap();
@@ -380,13 +384,13 @@ fn locked_attributes_cannot_be_set() {
     c.add_cue("d", "4", &[("f1", "reset", None)]).unwrap();
     c.add_cue("e", "5", &[("f1", "reset", Some(0x0A00))])
         .unwrap();
-    p.goto(&c, "d", 0, fs(0, 0, 0)).unwrap();
+    p.goto(1, &c, "d", 0, fs(0, 0, 0)).unwrap();
     assert_eq!(frame(&mut p, 0), [0xFF, 0x10, 0x0A]);
-    assert_eq!(p.go(&c, S, fs(0, 0, 0)), Err(Error::LockedAttribute));
+    assert_eq!(p.go(1, &c, S, fs(0, 0, 0)), Err(Error::LockedAttribute));
     assert_eq!(
         p.set_programmer("f1", "reset", 0x8200),
         Err(Error::LockedAttribute)
     );
-    assert_eq!(p.current_cue(), Some("d"));
+    assert_eq!(p.current_cue(1), Some("d"));
     assert_eq!(frame(&mut p, 0), [0xFF, 0x10, 0x0A]);
 }

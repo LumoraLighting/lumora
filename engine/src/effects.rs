@@ -215,44 +215,50 @@ impl Clock {
 #[derive(Debug, Clone, Default)]
 pub struct Clocks(BTreeMap<Key, Clock>);
 
-/// The values of the effects that show. The values of one effect are next to
-/// each other in the map, so this goes through it once.
-fn running(values: &BTreeMap<Key, u16>) -> Vec<(Key, [u16; PARAMS.len()])> {
-    let mut out: Vec<(Key, [u16; PARAMS.len()])> = Vec::new();
-    for ((unit, name), &value) in values {
+/// The values of the effects that are in some values.
+#[derive(Debug, Clone, Default)]
+pub struct Running(Vec<(Key, [u16; PARAMS.len()])>);
+
+impl Running {
+    /// The values of one effect must come after each other, as they do in a map.
+    /// Returns false if `key` is not a value of an effect.
+    pub fn take(&mut self, (unit, name): &Key, value: u16) -> bool {
         let Some((attribute, param)) = split(name) else {
-            continue;
+            return false;
         };
-        let same = out
-            .last()
-            .is_some_and(|((u, a), _)| u == unit && a == attribute);
-        if !same {
+        let last = self.0.last();
+        if !last.is_some_and(|((u, a), _)| u == unit && a == attribute) {
             let key = (unit.clone(), attribute.to_string());
-            out.push((key, [0; PARAMS.len()]));
+            self.0.push((key, [0; PARAMS.len()]));
         }
-        if let Some((_, params)) = out.last_mut() {
+        if let Some((_, params)) = self.0.last_mut() {
             params[param as usize] = value;
         }
+        true
     }
-    out.retain(|(_, params)| params[Param::Amount as usize] > 0);
-    out
+
+    /// Those that show.
+    fn iter(&self) -> impl Iterator<Item = &(Key, [u16; PARAMS.len()])> {
+        let shows = |(_, params): &&(Key, [u16; PARAMS.len()])| params[Param::Amount as usize] > 0;
+        self.0.iter().filter(shows)
+    }
 }
 
 impl Clocks {
     /// Start, stop and change the speed of effects. A new one falls in with an
     /// effect that already has its speed, first of all one on the same unit.
-    pub fn update(&mut self, values: &BTreeMap<Key, u16>, now_us: i64, beat: &Beat) {
+    pub fn update(&mut self, running: &Running, now_us: i64, beat: &Beat) {
         let mut next = BTreeMap::new();
         let mut new = Vec::new();
-        for (key, params) in running(values) {
+        for (key, params) in running.iter() {
             let speed = params[Param::Speed as usize];
             let beats = params[Param::Beats as usize];
-            match self.0.get(&key) {
+            match self.0.get(key) {
                 Some(old) => {
                     let phase = old.phase_at(now_us, beat);
                     let at_us = now_us;
                     next.insert(
-                        key,
+                        key.clone(),
                         Clock {
                             phase,
                             at_us,
@@ -261,7 +267,7 @@ impl Clocks {
                         },
                     );
                 }
-                None => new.push((key, speed, beats)),
+                None => new.push((key.clone(), speed, beats)),
             }
         }
         if new.is_empty() {
@@ -287,21 +293,22 @@ impl Clocks {
         self.0 = next;
     }
 
-    /// Replace each value that has an effect, and remove the effect values.
+    /// Replace each value that has an effect. `values` has none of effects.
     /// `default` gives the value of an attribute that is not in `values`.
     pub fn apply(
         &self,
         mut values: BTreeMap<Key, u16>,
+        running: &Running,
         now_us: i64,
         beat: &Beat,
         default: impl Fn(&Key) -> u16,
     ) -> BTreeMap<Key, u16> {
         let mut moved = Vec::new();
-        for (key, params) in running(&values) {
+        for (key, params) in running.iter() {
             let value = |p: Param| f64::from(params[p as usize]);
             let part = |p| value(p) / FULL;
-            let base = values.get(&key).copied().unwrap_or_else(|| default(&key));
-            let clock = self.0.get(&key).map_or(0.0, |c| c.phase_at(now_us, beat));
+            let base = values.get(key).copied().unwrap_or_else(|| default(key));
+            let clock = self.0.get(key).map_or(0.0, |c| c.phase_at(now_us, beat));
             let offset = value(Param::Phase) / 65536.0;
             let phase = (clock + offset).rem_euclid(1.0);
             let form = Form::from_code(params[Param::Form as usize]);
@@ -313,9 +320,8 @@ impl Clocks {
                 at * (part(Param::To) * FULL - base)
             };
             let out = base + way * part(Param::Amount);
-            moved.push((key, out.round().clamp(0.0, FULL) as u16));
+            moved.push((key.clone(), out.round().clamp(0.0, FULL) as u16));
         }
-        values.retain(|k, _| split(&k.1).is_none());
         values.extend(moved);
         values
     }

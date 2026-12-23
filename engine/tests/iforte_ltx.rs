@@ -88,7 +88,7 @@ fn a_long_fade_never_sends_other_functions() {
         down_us: 4_000_000,
         curve: Curve::Linear,
     };
-    playback.go(&cues, 0, settings).unwrap();
+    playback.go(1, &cues, 0, settings).unwrap();
 
     let snap_channels: Vec<usize> = profile
         .attributes()

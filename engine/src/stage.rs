@@ -7,7 +7,7 @@
 //! A cue uses its own timing, or the default fade when it has none. A cue with
 //! a follow time starts the next cue by itself, exactly that long after its own
 //! start however often `tick` is called. Pausing holds that time too. After
-//! [`Do::Back`] nothing follows until the next go, so going back stays there.
+//! [`Play::Back`] nothing follows until the next go, so going back stays there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
@@ -20,7 +20,7 @@ use crate::output::{self, Output};
 use crate::playback::{self, Key, Playback};
 use crate::profile::{Frame, Values, FRAME_SIZE};
 use crate::rig::{self, Types, Unit, Units};
-use crate::wire::{Answer, Ask, Cue, Do, Edit, Look, RigUnit};
+use crate::wire::{Answer, Ask, Cue, Do, Edit, List, ListLook, Look, Play, RigUnit, MAIN};
 
 /// Taps further apart than this start over.
 const TAP_PAUSE_US: i64 = 3_000_000;
@@ -29,9 +29,17 @@ const TAPS: usize = 8;
 /// A client may get a frame that is this old.
 const FRESH_US: i64 = 50_000;
 
+#[derive(Default)]
+struct Listed {
+    name: Option<String>,
+    cues: CueList,
+    /// Whether the current cue may start the next one by itself.
+    follow: bool,
+}
+
 pub struct Stage {
     playback: Playback,
-    cues: CueList,
+    lists: BTreeMap<u64, Listed>,
     /// Values that override the cues.
     values: BTreeMap<Key, u16>,
     /// Names of the plugins that have set values, by a number that is never
@@ -44,8 +52,6 @@ pub struct Stage {
     output: Option<Output>,
     /// For release, and for cues without their own timing.
     fade: FadeSettings,
-    /// Whether the current cue may start the next one by itself.
-    follow: bool,
     /// What the last frame showed and when, until something changes.
     drawn: Option<(i64, Arc<Values>)>,
     /// Times of the latest taps in one row.
@@ -63,7 +69,7 @@ impl Stage {
         let renderer = rig::renderer(&Units::new(), &Types::new())?;
         Ok(Stage {
             playback: Playback::new(renderer),
-            cues: CueList::new(),
+            lists: BTreeMap::from([(MAIN, Listed::default())]),
             values: BTreeMap::new(),
             plugins: BTreeMap::new(),
             plugin_values: BTreeMap::new(),
@@ -76,7 +82,6 @@ impl Stage {
                 down_us: 0,
                 curve: Curve::Linear,
             },
-            follow: false,
             drawn: None,
             taps: Vec::new(),
             problem: None,
@@ -117,14 +122,17 @@ impl Stage {
                 Answer::Programmer(values.collect())
             }
             Ask::Rig => Answer::Rig(self.rig.clone()),
-            Ask::Cues => {
-                let cue = |id: String| {
-                    let number = self.cues.number(&id).map_err(text)?.to_string();
-                    let name = self.cues.name(&id).map_err(text)?.map(str::to_string);
-                    Ok(Cue { id, number, name })
+            Ask::Cues => Answer::Cues(cues_of(self.cues(MAIN)?)?),
+            Ask::Lists => {
+                let list = |(&number, list): (&u64, &Listed)| {
+                    Ok(List {
+                        number,
+                        name: list.name.clone(),
+                        cues: cues_of(&list.cues)?,
+                    })
                 };
-                let cues = self.cues.order().into_iter().map(cue);
-                Answer::Cues(cues.collect::<Result<_, String>>()?)
+                let lists = self.lists.iter().map(list);
+                Answer::Lists(lists.collect::<Result<_, String>>()?)
             }
         })
     }
@@ -151,16 +159,11 @@ impl Stage {
         }
         self.advance(now_us)?;
         match what {
-            Do::Go => {
-                let id = self.playback.next_cue(&self.cues).map_err(text)?;
-                self.start(&id, now_us, true)?;
-            }
-            Do::Back => {
-                let id = self.playback.previous_cue(&self.cues).map_err(text)?;
-                self.start(&id, now_us, false)?;
-            }
-            Do::Goto(id) => self.start(&id, now_us, true)?,
-            Do::Release => self.playback.release(now_us, self.fade).map_err(text)?,
+            Do::Go => self.play(MAIN, Play::Go, now_us)?,
+            Do::Back => self.play(MAIN, Play::Back, now_us)?,
+            Do::Goto(id) => self.play(MAIN, Play::Goto(id), now_us)?,
+            Do::Release => self.play(MAIN, Play::Release, now_us)?,
+            Do::List(list, what) => self.play(list, what, now_us)?,
             Do::Pause if self.playback.is_paused() => self.playback.resume(now_us).map_err(text)?,
             Do::Pause => self.playback.pause(now_us).map_err(text)?,
             Do::Tap => return self.tap(now_us).map(Answer::Tapped),
@@ -176,6 +179,35 @@ impl Stage {
             Do::Blackout(_) | Do::Master(_) | Do::Stop => {}
         }
         Ok(Answer::Done)
+    }
+
+    fn cues(&self, list: u64) -> Result<&CueList, String> {
+        let found = self.lists.get(&list).map(|l| &l.cues);
+        found.ok_or_else(|| format!("no cue list {list}"))
+    }
+
+    fn play(&mut self, list: u64, what: Play, now_us: i64) -> Result<(), String> {
+        let cues = self.cues(list)?;
+        match what {
+            Play::Go => {
+                // A list with one cue can take back what other lists took.
+                let id = match &cues.order()[..] {
+                    [only] => only.clone(),
+                    _ => self.playback.next_cue(list, cues).map_err(text)?,
+                };
+                self.start(list, &id, now_us, true)
+            }
+            Play::Back => {
+                let id = self.playback.previous_cue(list, cues).map_err(text)?;
+                self.start(list, &id, now_us, false)
+            }
+            Play::Goto(id) => self.start(list, &id, now_us, true),
+            Play::Release => self.playback.release(list, now_us, self.fade).map_err(text),
+            Play::Level(level) => {
+                self.playback.set_level(list, level);
+                Ok(())
+            }
+        }
     }
 
     /// See [`crate::wire::Request::Set`]. `id` is a number for this plugin only.
@@ -247,9 +279,9 @@ impl Stage {
         Ok(())
     }
 
-    /// The id of the cue that was started last.
-    pub fn current_cue(&self) -> Option<&str> {
-        self.playback.current_cue()
+    /// The id of the cue that the list started last.
+    pub fn current_cue(&self, list: u64) -> Option<&str> {
+        self.playback.current_cue(list)
     }
 
     pub fn tempo(&self) -> u16 {
@@ -269,13 +301,25 @@ impl Stage {
         for (id, _) in self.plugin_values.values().flatten() {
             *held.entry(*id).or_default() += 1;
         }
+        let list = |&number: &u64| {
+            Ok(ListLook {
+                number,
+                current: self.playback.current_cue(number).map(str::to_string),
+                follow_left_us: self.following(number, now_us)?.map(|(_, left)| left),
+                level: self.playback.level(number),
+            })
+        };
+        let lists = self.lists.keys().map(list);
+        let lists = lists.collect::<Result<Vec<ListLook>, String>>()?;
+        let main = lists.iter().find(|l| l.number == MAIN);
         let name = |(id, n)| Some((self.plugins.get(&id)?.clone(), n));
         Ok(Look {
             plugins: held.into_iter().filter_map(name).collect(),
-            current: status.current,
+            current: main.and_then(|l| l.current.clone()),
             fading: status.fading,
             paused: status.paused,
-            follow_left_us: self.following(now_us)?.map(|(_, left)| left),
+            follow_left_us: main.and_then(|l| l.follow_left_us),
+            lists,
             tempo: self.playback.tempo(),
             beat: self.playback.beat_at(now_us).map_err(text)?,
             master: self.playback.master(),
@@ -346,12 +390,29 @@ impl Stage {
             }
         }
         self.fade = edit.fade.unwrap_or(self.fade);
-        let new_cues = edit.whole || !edit.cues.order().is_empty() || !edit.cues_gone.is_empty();
+        let new_cues = edit.whole || !edit.lists.is_empty();
+        let mut gone = edit.lists_gone;
         if edit.whole {
-            self.cues = CueList::new();
+            let kept = |n: &u64| *n == MAIN || edit.lists.iter().any(|l| l.number == *n);
+            gone.extend(self.lists.keys().filter(|n| !kept(n)));
+            for list in self.lists.values_mut() {
+                list.cues = CueList::new();
+            }
             self.values.clear();
         }
-        self.cues.update(edit.cues, &edit.cues_gone);
+        for number in gone {
+            self.lists.remove(&number);
+            // Its light fades out as after a release.
+            if self.playback.current_cue(number).is_some() {
+                let done = self.playback.release(number, now_us, self.fade);
+                done.map_err(text)?;
+            }
+        }
+        for new in edit.lists {
+            let list = self.lists.entry(new.number).or_default();
+            list.name = new.name;
+            list.cues.update(new.cues, &new.cues_gone);
+        }
         for key in &edit.values_gone {
             self.values.remove(key);
         }
@@ -370,11 +431,14 @@ impl Stage {
         if !new_cues && !new_patch {
             return Ok(());
         }
-        match self.playback.refresh(&self.cues, now_us) {
-            // The current cue was removed: its look stays until the next one.
-            Err(playback::Error::Cues(cues::Error::UnknownCue)) => Ok(()),
-            other => other.map_err(text),
+        for (&number, list) in &self.lists {
+            match self.playback.refresh(number, &list.cues, now_us) {
+                // The current cue was removed: its look stays until the next one.
+                Err(playback::Error::Cues(cues::Error::UnknownCue)) => {}
+                other => other.map_err(text)?,
+            }
         }
+        Ok(())
     }
 
     /// A beat now. From the second tap in a row, the time between them is the
@@ -414,41 +478,55 @@ impl Stage {
         Ok(found)
     }
 
-    fn start(&mut self, id: &str, now_us: i64, follow: bool) -> Result<(), String> {
-        let fade = self.cues.timing(id).map_err(text)?.unwrap_or(self.fade);
+    fn start(&mut self, number: u64, id: &str, now_us: i64, follow: bool) -> Result<(), String> {
+        let list = self.lists.get_mut(&number);
+        let list = list.ok_or_else(|| format!("no cue list {number}"))?;
+        let fade = list.cues.timing(id).map_err(text)?.unwrap_or(self.fade);
         self.playback
-            .goto(&self.cues, id, now_us, fade)
+            .goto(number, &list.cues, id, now_us, fade)
             .map_err(text)?;
-        self.follow = follow;
-        if let Some(tempo) = self.cues.tempo(id).map_err(text)? {
+        list.follow = follow;
+        if let Some(tempo) = list.cues.tempo(id).map_err(text)? {
             self.taps.clear();
             self.playback.set_tempo(tempo, now_us).map_err(text)?;
         }
         Ok(())
     }
 
-    /// The next cue and the time until it starts by itself (negative if that
+    /// The next cue of a list and the time until it starts by itself (negative if that
     /// time has passed).
-    fn following(&self, now_us: i64) -> Result<Option<(String, i64)>, String> {
-        let elapsed = self.playback.cue_elapsed_us(now_us).map_err(text)?;
-        let (Some(id), Some(elapsed), true) = (self.playback.current_cue(), elapsed, self.follow)
-        else {
+    fn following(&self, number: u64, now_us: i64) -> Result<Option<(String, i64)>, String> {
+        let Some(list) = self.lists.get(&number).filter(|l| l.follow) else {
+            return Ok(None);
+        };
+        let elapsed = self.playback.cue_elapsed_us(number, now_us);
+        let current = self.playback.current_cue(number);
+        let (Some(id), Some(elapsed)) = (current, elapsed.map_err(text)?) else {
             return Ok(None);
         };
         // The current cue may have been removed; then nothing follows it.
-        let follow = self.cues.follow_us(id).unwrap_or(None);
+        let follow = list.cues.follow_us(id).unwrap_or(None);
         // The last cue has nothing to follow it.
-        let next = self.playback.next_cue(&self.cues).ok();
+        let next = self.playback.next_cue(number, &list.cues).ok();
         Ok(next.zip(follow.map(|f| f - elapsed)))
     }
 
     /// Start the cues that were due by `now_us`, each at its exact time.
     pub fn advance(&mut self, now_us: i64) -> Result<(), String> {
         while !self.playback.is_paused() {
-            match self.following(now_us)? {
-                Some((next, left)) if left <= 0 => self.start(&next, now_us + left, true)?,
-                _ => break,
+            // Time does not run backwards, so the earliest of all lists is first.
+            let mut first: Option<(i64, u64, String)> = None;
+            for &number in self.lists.keys() {
+                if let Some((next, left)) = self.following(number, now_us)? {
+                    if left <= 0 && first.as_ref().is_none_or(|(l, ..)| left < *l) {
+                        first = Some((left, number, next));
+                    }
+                }
             }
+            let Some((left, number, next)) = first else {
+                break;
+            };
+            self.start(number, &next, now_us + left, true)?;
         }
         Ok(())
     }
@@ -485,6 +563,15 @@ impl Stage {
     pub fn stop(&mut self) -> Result<(), String> {
         report(self.output.as_mut().map(Output::stop).unwrap_or_default())
     }
+}
+
+fn cues_of(cues: &CueList) -> Result<Vec<Cue>, String> {
+    let cue = |id: String| {
+        let number = cues.number(&id).map_err(text)?.to_string();
+        let name = cues.name(&id).map_err(text)?.map(str::to_string);
+        Ok(Cue { id, number, name })
+    };
+    cues.order().into_iter().map(cue).collect()
 }
 
 fn by_unit<V: From<u16>>(values: BTreeMap<Key, u16>) -> BTreeMap<String, BTreeMap<String, V>> {

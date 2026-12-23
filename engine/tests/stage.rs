@@ -4,7 +4,9 @@ use lumora_engine::cues::CueList;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Types, Unit, Units};
 use lumora_engine::stage::Stage;
-use lumora_engine::wire::{decode, encode, Answer, Ask, Do, Edit, Patched, Request};
+use lumora_engine::wire::{
+    decode, encode, Answer, Ask, Do, Edit, ListEdit, Patched, Request, MAIN,
+};
 
 const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
 const S: i64 = 1_000_000;
@@ -29,9 +31,18 @@ fn edit() -> Edit {
             units: Units::from([(1, unit)]),
             types: Types::from([("ltx".to_string(), profile)]),
         }),
-        cues,
+        lists: main(cues, &[]),
         ..Edit::default()
     }
+}
+
+fn main(cues: CueList, gone: &[&str]) -> Vec<ListEdit> {
+    vec![ListEdit {
+        number: MAIN,
+        name: None,
+        cues,
+        cues_gone: gone.iter().map(|id| id.to_string()).collect(),
+    }]
 }
 
 fn act(stage: &mut Stage, what: Do, t: i64) -> Result<Answer, String> {
@@ -74,7 +85,7 @@ fn messages_are_enough_to_play_a_show() {
     cues.add_cue("a", "1", &[("one", "dimmer", Some(0x4000))])
         .unwrap();
     let change = Edit {
-        cues,
+        lists: main(cues, &[]),
         values_gone: vec![("one".into(), "dimmer".into())],
         ..Edit::default()
     };
@@ -83,7 +94,7 @@ fn messages_are_enough_to_play_a_show() {
 
     // The cue on stage is deleted: its look stays.
     let gone = Edit {
-        cues_gone: vec!["a".into()],
+        lists: main(CueList::new(), &["a"]),
         ..Edit::default()
     };
     act(&mut stage, Do::Edit(Box::new(gone)), S).unwrap();
@@ -157,7 +168,7 @@ fn values_of_plugins_lie_between_cues_and_programmer() {
     act(&mut stage, Do::Edit(Box::new(edit())), 0).unwrap();
     assert_eq!(dimmer(&mut stage, 0), 0x40);
     let mut other = edit();
-    other.cues = CueList::new();
+    other.lists = main(CueList::new(), &[]);
     let patch = other.patch.as_mut().unwrap();
     patch.units.get_mut(&1).unwrap().fixture = "three".into();
     act(&mut stage, Do::Edit(Box::new(other)), 0).unwrap();
