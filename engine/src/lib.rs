@@ -3,6 +3,7 @@
 
 pub mod artnet;
 pub mod cues;
+pub mod editor;
 pub mod eventlog;
 pub mod fade;
 pub mod fixtures;

@@ -36,3 +36,38 @@ Use an isolated network, or run Depence and Lumora on the same computer. Make su
 | 4 | 3 s | All units fade to dark |
 
 Check that all 24 units react, and in particular units 9, 10, 18 and 19 at the universe boundaries.
+
+## Build your own show
+Add `--cues shows/my-show.json` to the command. A new file starts as an empty show. Git ignores `shows/`, so updates do not touch it. The test cues above are an example and are never overwritten.
+
+| Command | Does |
+|---|---|
+| `f 1 thru 12`, `f 1 5 9`, `f all` | Select units |
+| `dimmer 100`, `cyan 50` | Set percent on the selected units |
+| `pan 40 thru 60` | Spread the values over the selected units, in the order they were selected |
+| `colour_wheel_1 dmx 43` | Set the DMX value from Robe's chart, for wheels and the shutter |
+| `attributes` | List the names that can be set |
+| `clear` | Empty the programmer, so the cues show again |
+| `store 1` | Save the programmer in cue 1, new or existing |
+| `time 1 3`, `time 1 3 5 1` | Fade up, and optionally down and delay, in seconds |
+| `follow 1 10`, `follow 1 off` | Start the next cue by itself 10 seconds after cue 1 |
+| `list`, `undo`, `redo` | Show the cues, take back a change, do it again |
+| `save`, `save shows/other.json` | Save the show |
+
+Programmer values override the cues until `clear`. Use it after each `store`, or the same values also go into the next cue. Values track: a cue keeps what earlier cues set until it is changed.
+
+An example with two cues:
+
+```text
+f all
+dimmer 100
+store 1
+clear
+f 1 thru 12
+cyan 100
+store 2
+clear
+time 2 4
+save
+c 1
+```

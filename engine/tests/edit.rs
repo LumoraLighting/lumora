@@ -1,0 +1,288 @@
+//! Programming cues from text commands. Nothing is sent.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use lumora_engine::cues::CueList;
+use lumora_engine::runner::{Reply, Runner};
+
+const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
+const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
+const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+const S: i64 = 1_000_000;
+
+fn empty() -> Runner {
+    Runner::load(PATCH, FIXTURES, PROFILE, "[]", 0).unwrap()
+}
+
+fn run(r: &mut Runner, t: i64, lines: &[&str]) -> String {
+    let mut last = String::new();
+    for line in lines {
+        match r.command(line, t) {
+            Ok(Reply::Text(text)) => last = text,
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+    last
+}
+
+/// Channel `c` (1..54) of unit `n` (1..24) at time `t`.
+fn channel(r: &mut Runner, t: i64, n: usize, c: usize) -> u8 {
+    r.tick(t).unwrap();
+    r.frames()[(n - 1) / 9][(n - 1) % 9 * 54 + c - 1]
+}
+
+/// Units with an open dimmer.
+fn lit(r: &mut Runner, t: i64) -> Vec<usize> {
+    (1..=24).filter(|&n| channel(r, t, n, 53) > 0).collect()
+}
+
+#[test]
+fn selections() {
+    for (line, want) in [
+        ("f 3", vec![3]),
+        ("f 1 thru 4", vec![1, 2, 3, 4]),
+        ("f 1-3, 9 + 24", vec![1, 2, 3, 9, 24]),
+        ("f 4 thru 2 3", vec![2, 3, 4]),
+        ("f 23 thru 99999999999", vec![23, 24]),
+        ("f all", (1..=24).collect()),
+    ] {
+        let mut r = empty();
+        run(&mut r, 0, &[line, "dimmer 100"]);
+        assert_eq!(lit(&mut r, 0), want, "{line}");
+    }
+}
+
+#[test]
+fn values_show_at_once() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1 thru 3", "dimmer 50", "pan 0 thru 100"]);
+    assert_eq!(channel(&mut r, 0, 1, 53), 0x80);
+    assert_eq!([1, 2, 3].map(|n| channel(&mut r, 0, n, 1)), [0, 0x80, 255]);
+    // A range that runs backwards spreads from its first unit.
+    run(&mut r, 0, &["f 3 thru 1", "tilt 0 thru 100"]);
+    assert_eq!([1, 2, 3].map(|n| channel(&mut r, 0, n, 3)), [255, 0x80, 0]);
+    run(&mut r, 0, &["f 1", "colour_wheel_1 dmx 43", "zoom 12,5%"]);
+    assert_eq!(channel(&mut r, 0, 1, 10), 43);
+    assert_eq!(channel(&mut r, 0, 1, 39), 0x20);
+    run(&mut r, 0, &["clear"]);
+    assert!(lit(&mut r, 0).is_empty());
+    assert_eq!(channel(&mut r, 0, 1, 39), 0x80);
+}
+
+#[test]
+fn bad_input_changes_nothing() {
+    let mut r = empty();
+    assert!(r.command("dimmer 50", 0).is_err());
+    run(&mut r, 0, &["f 1", "dimmer 50", "store 1"]);
+    let before = r.show();
+    for bad in [
+        "f",
+        "f 25",
+        "f 0",
+        "f x",
+        "f 1 thru",
+        "f thru 3",
+        "f 30 thru 40",
+        "f 1 99",
+        "dimmer",
+        "dimmer 101",
+        "dimmer -1",
+        "dimmer NaN",
+        "dimmer inf",
+        "dimmer x",
+        "dimmer 1 2",
+        "dimmer 1 thru",
+        "dimmer dmx 256",
+        "dimmer dmx -1",
+        "special_functions 50",
+        "max_light_intensity dmx 91",
+        "nothing 5",
+        "store",
+        "store x",
+        "store 1 2",
+        "time 1",
+        "time 9 1",
+        "time 1 x",
+        "time 1 90000",
+        "time 1 1 1 1 1",
+        "follow 1",
+        "follow 1 x",
+        "follow 9 1",
+        "redo",
+        "undo 2",
+        "clear 1",
+    ] {
+        assert!(r.command(bad, 0).is_err(), "{bad}");
+    }
+    assert_eq!(r.show(), before);
+    // The selection and the programmer are also as they were.
+    assert_eq!(lit(&mut r, 0), [1]);
+    assert_eq!(channel(&mut r, 0, 1, 53), 0x80);
+    run(&mut r, 0, &["dimmer 100"]);
+    assert_eq!(lit(&mut r, 0), [1]);
+}
+
+#[test]
+fn build_and_play_a_show() {
+    let mut r = empty();
+    assert!(r.command("", 0).is_err());
+    run(&mut r, 0, &["f all", "dimmer 100", "store 1", "clear"]);
+    run(&mut r, 0, &["f 1 thru 12", "cyan 100", "store 2", "clear"]);
+    run(&mut r, 0, &["time 2 2 3 1", "follow 1 5"]);
+    let list = run(&mut r, 0, &["list"]);
+    assert_eq!(
+        list,
+        "cue 1: 24 values, next cue after 5 s\ncue 2: 12 values, up 2 s, down 3 s, delay 1 s"
+    );
+    run(&mut r, 0, &[""]);
+    assert_eq!(lit(&mut r, 0).len(), 24);
+    assert_eq!(channel(&mut r, 5 * S, 1, 14), 0);
+    assert_eq!(channel(&mut r, 7 * S, 1, 14), 0x80);
+    assert_eq!(channel(&mut r, 8 * S, 12, 14), 255);
+    assert_eq!(channel(&mut r, 8 * S, 13, 14), 0);
+    // Only the times that are given change.
+    run(&mut r, 8 * S, &["time 2 4", "follow 1 off"]);
+    let list = run(&mut r, 8 * S, &["list"]);
+    assert!(list.ends_with("up 4 s, down 4 s, delay 1 s"), "{list}");
+    assert!(!list.contains("next"), "{list}");
+    // The show plays the same after a reload.
+    let mut again = Runner::load(PATCH, FIXTURES, PROFILE, &r.show(), 0).unwrap();
+    run(&mut again, 0, &["c 2"]);
+    assert_eq!(channel(&mut again, 9 * S, 12, 14), 255);
+}
+
+#[test]
+fn updating_the_current_cue_keeps_the_look_after_clear() {
+    let mut r = empty();
+    run(&mut r, 0, &["f all", "dimmer 100", "store 1", "clear", ""]);
+    // "1.0" is cue 1.
+    let reply = run(&mut r, S, &["f 1", "dimmer 20", "store 1.0"]);
+    assert!(reply.starts_with("cue 1.0 updated"), "{reply}");
+    run(&mut r, S, &["clear"]);
+    assert_eq!(channel(&mut r, S, 1, 53), 51);
+    assert_eq!(channel(&mut r, S, 2, 53), 255);
+    // Undo the clear, then the store.
+    run(&mut r, S, &["undo", "undo", "undo"]);
+    assert_eq!(channel(&mut r, S, 1, 53), 255);
+}
+
+#[test]
+fn an_edit_does_not_disturb_a_fade_a_pause_or_follow() {
+    let build = || {
+        let mut r = empty();
+        run(&mut r, 0, &["f all", "dimmer 100", "store 1", "clear"]);
+        run(&mut r, 0, &["f 1", "cyan 100", "store 2", "clear"]);
+        run(&mut r, 0, &["time 1 4", "follow 1 6", ""]);
+        r
+    };
+    let (mut edited, mut plain) = (build(), build());
+    run(&mut edited, S, &["f 5", "magenta 100", "store 1", "clear"]);
+    assert_eq!(channel(&mut edited, S, 5, 15), 255);
+    for t in [S, 2 * S, 6 * S - 1, 6 * S] {
+        assert_eq!(
+            channel(&mut edited, t, 1, 53),
+            channel(&mut plain, t, 1, 53)
+        );
+        assert_eq!(edited.cue(), plain.cue());
+    }
+    assert_eq!(edited.cue(), Some("2"));
+
+    let mut r = build();
+    run(
+        &mut r,
+        2 * S,
+        &["p", "f 5", "magenta 100", "store 1", "clear"],
+    );
+    assert_eq!(channel(&mut r, 50 * S, 5, 15), 255);
+    assert_eq!(channel(&mut r, 50 * S, 1, 53), 0x80);
+    run(&mut r, 50 * S, &["p"]);
+    assert_eq!(channel(&mut r, 52 * S, 1, 53), 255);
+}
+
+#[test]
+fn undoing_the_current_cue_keeps_its_look() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &["f all", "dimmer 100", "store 1", "follow 1 3", "c 1"],
+    );
+    run(&mut r, S, &["undo", "undo"]);
+    assert_eq!(r.show(), "[]");
+    run(&mut r, S, &["clear"]);
+    assert_eq!(lit(&mut r, 9 * S).len(), 24);
+    assert!(r.command("", 9 * S).is_err());
+    run(&mut r, 9 * S, &["s", "r"]);
+    assert!(lit(&mut r, 9 * S).is_empty());
+    assert!(r.command("redo", 9 * S).is_err());
+}
+
+#[test]
+fn quit_asks_about_unsaved_cues() {
+    let mut r = empty();
+    assert_eq!(r.command("q", 0), Ok(Reply::Quit));
+    run(&mut r, 0, &["f 1", "dimmer 50"]);
+    assert_eq!(r.command("q", 0), Ok(Reply::Quit));
+    run(&mut r, 0, &["store 1"]);
+    assert!(r.command("q", 0).is_err());
+    assert_eq!(r.command("q!", 0), Ok(Reply::Quit));
+    assert_eq!(r.command("save", 0), Ok(Reply::Save(None)));
+    let file = Ok(Reply::Save(Some("my show.json".into())));
+    assert_eq!(r.command("save my show.json", 0), file);
+    r.saved();
+    assert_eq!(r.command("q", 0), Ok(Reply::Quit));
+    run(&mut r, 0, &["undo"]);
+    assert!(r.command("q", 0).is_err());
+}
+
+/// Run the program with these arguments and commands. Always a dry run.
+fn play(args: &[&str], input: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lumora-play"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+        .args(["--rig", "rigs/iforte-ltx-24"])
+        .args(["--profile", "profiles/robe-iforte-ltx-mode-1.json"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+    let done = child.wait_with_output().unwrap();
+    assert!(done.status.success());
+    String::from_utf8(done.stdout).unwrap()
+}
+
+#[test]
+fn program_saves_and_opens_shows() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("saved shows");
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = dir.join("a.json");
+    let a = file.to_str().unwrap();
+    let demo = include_str!("../../rigs/iforte-ltx-24/cues.json");
+
+    let out = play(&["--cues", a], "f 1\ndimmer 50\nstore 1\nsave\nq\n");
+    assert!(out.contains("New show") && out.contains("saved "), "{out}");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(CueList::loads(&saved).unwrap().order(), ["cue-1"]);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+    let out = play(&["--cues", a], "list\nf 2\ndimmer 50\nstore 2\n");
+    assert!(out.contains("cue 1: 1 values"), "{out}");
+    assert!(out.contains("were not saved"), "{out}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+
+    // The demo has no file of its own, and another show is not overwritten.
+    let out = play(&[], &format!("time 1 9\nsave\nsave {a}\nq!\n"));
+    assert!(out.contains("give a file name"), "{out}");
+    assert!(out.contains("already exists"), "{out}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    let on_disk = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rigs/iforte-ltx-24/cues.json"
+    );
+    assert_eq!(std::fs::read_to_string(on_disk).unwrap(), demo);
+}

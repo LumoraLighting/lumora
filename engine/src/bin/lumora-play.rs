@@ -6,7 +6,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::BufRead;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -14,10 +14,11 @@ use std::time::{Duration, Instant};
 use lumora_engine::output::{Config, Destination, Output, SACN_PORT};
 use lumora_engine::runner::{Reply, Runner, HELP};
 
-const USAGE: &str = "usage: lumora-play --rig DIR --profile FILE [--fade SECONDS] [--rate HZ]
+const USAGE: &str = "usage: lumora-play --rig DIR --profile FILE [--cues FILE] [--fade SECONDS] [--rate HZ]
                    [--send --interface ADDRESS [--unicast ADDRESS[:PORT]]]
 
-DIR holds patch.json and cues.json. Nothing is sent without --send.
+DIR holds patch.json, fixtures.json and cues.json. Nothing is sent without --send.
+--cues is your own show, used instead of cues.json. A new file starts empty.
 --interface is the IPv4 address of the network card to send from.
 --unicast sends to one receiver instead of sACN multicast.
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.";
@@ -25,6 +26,7 @@ DIR holds patch.json and cues.json. Nothing is sent without --send.
 struct Args {
     rig: PathBuf,
     profile: PathBuf,
+    cues: Option<PathBuf>,
     fade_us: i64,
     rate: u32,
     send: bool,
@@ -33,7 +35,8 @@ struct Args {
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
-    let (mut rig, mut profile, mut interface, mut unicast) = (None, None, None, None);
+    let (mut rig, mut profile, mut cues) = (None, None, None);
+    let (mut interface, mut unicast) = (None, None);
     let (mut fade_us, mut rate, mut send) = (3_000_000, 40, false);
     while let Some(name) = args.next() {
         if name == "--send" {
@@ -43,6 +46,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         if ![
             "--rig",
             "--profile",
+            "--cues",
             "--fade",
             "--rate",
             "--interface",
@@ -57,6 +61,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         match name.as_str() {
             "--rig" => rig = Some(PathBuf::from(&value)),
             "--profile" => profile = Some(PathBuf::from(&value)),
+            "--cues" => cues = Some(PathBuf::from(&value)),
             "--fade" => {
                 let s: f64 = value.parse().map_err(|_| bad())?;
                 if !(0.0..=3600.0).contains(&s) {
@@ -84,6 +89,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(Args {
         rig: rig.ok_or("--rig is missing")?,
         profile: profile.ok_or("--profile is missing")?,
+        cues,
         fade_us,
         rate,
         send,
@@ -101,13 +107,50 @@ fn cid() -> [u8; 16] {
     out
 }
 
+/// Write through a temporary file, so a failure cannot damage an old show.
+fn save(path: &Path, show: &str) -> Result<(), String> {
+    let write = || {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        std::fs::write(&temporary, show)?;
+        std::fs::rename(&temporary, path)
+    };
+    write().map_err(|e| format!("not saved: {}: {e}", path.display()))
+}
+
+/// Where `save` or `save FILE` goes. Another show is never overwritten.
+fn save_path(current: Option<&PathBuf>, file: Option<String>) -> Result<PathBuf, String> {
+    match (file.map(PathBuf::from), current) {
+        (None, Some(current)) => Ok(current.clone()),
+        (None, None) => Err("give a file name, for example save shows/my-show.json".into()),
+        (Some(new), current) if new.exists() && current != Some(&new) => {
+            Err(format!("{} already exists, choose another", new.display()))
+        }
+        (Some(new), _) => Ok(new),
+    }
+}
+
 fn run(args: Args) -> Result<(), String> {
     let read =
         |p: PathBuf| std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
+    // The rig's own cues are an example, so `save` does not go there.
+    let mut show = args.cues;
+    let cues = match &show {
+        Some(file) if !file.exists() => {
+            println!("New show: {}", file.display());
+            "[]".to_string()
+        }
+        Some(file) => read(file.clone())?,
+        None => read(args.rig.join("cues.json"))?,
+    };
     let mut runner = Runner::load(
         &read(args.rig.join("patch.json"))?,
+        &read(args.rig.join("fixtures.json"))?,
         &read(args.profile)?,
-        &read(args.rig.join("cues.json"))?,
+        &cues,
         args.fade_us,
     )?;
     let universes = runner.universes();
@@ -152,6 +195,18 @@ fn run(args: Args) -> Result<(), String> {
                 match runner.command(&line, now_us()) {
                     Ok(Reply::Quit) => break,
                     Ok(Reply::Text(t)) => println!("{t}"),
+                    Ok(Reply::Save(file)) => {
+                        let result = save_path(show.as_ref(), file)
+                            .and_then(|path| save(&path, &runner.show()).map(|_| path));
+                        match result {
+                            Ok(path) => {
+                                println!("saved {}", path.display());
+                                runner.saved();
+                                show = Some(path);
+                            }
+                            Err(e) => println!("error: {e}"),
+                        }
+                    }
                     Err(e) => println!("error: {e}"),
                 }
                 shown = runner.cue().map(str::to_string);
@@ -181,7 +236,12 @@ fn run(args: Args) -> Result<(), String> {
                 }
             }
             // End of input.
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                if !runner.is_saved() {
+                    println!("warning: the cues were not saved");
+                }
+                break;
+            }
         }
     }
     runner.stop()

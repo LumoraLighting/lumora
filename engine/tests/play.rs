@@ -9,6 +9,7 @@ use lumora_engine::output::{Config, Destination, Output};
 use lumora_engine::runner::{Reply, Runner};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
+const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
 const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
 const CUES: &str = include_str!("../../rigs/iforte-ltx-24/cues.json");
 const S: i64 = 1_000_000;
@@ -25,7 +26,7 @@ fn plain_cues() -> String {
 }
 
 fn runner() -> Runner {
-    Runner::load(PATCH, PROFILE, &plain_cues(), 2 * S).unwrap()
+    Runner::load(PATCH, FIXTURES, PROFILE, &plain_cues(), 2 * S).unwrap()
 }
 
 /// Channel `c` (1..54) of the first unit, at time `t`.
@@ -88,10 +89,12 @@ fn bad_commands_change_nothing() {
 #[test]
 fn a_cue_that_cannot_play_is_found_when_loading() {
     let locked = CUES.replace("\"cyan\", \"value\"", "\"special_functions\", \"value\"");
-    let error = Runner::load(PATCH, PROFILE, &locked, 0).err().unwrap();
+    let error = Runner::load(PATCH, FIXTURES, PROFILE, &locked, 0)
+        .err()
+        .unwrap();
     assert_eq!(error, "cue 2: attribute is locked");
-    assert!(Runner::load(PATCH, PROFILE, "[]", 0).is_err());
-    assert!(Runner::load("[]", PROFILE, CUES, 0).is_err());
+    assert!(Runner::load("[]", FIXTURES, PROFILE, CUES, 0).is_err());
+    assert!(Runner::load(PATCH, "{}", PROFILE, CUES, 0).is_err());
 }
 
 #[test]
@@ -123,6 +126,7 @@ fn play(extra: &[&str]) -> Command {
     RIG.call_once(|| {
         std::fs::create_dir_all(rig).unwrap();
         std::fs::write(format!("{rig}/patch.json"), PATCH).unwrap();
+        std::fs::write(format!("{rig}/fixtures.json"), FIXTURES).unwrap();
         std::fs::write(format!("{rig}/cues.json"), plain_cues()).unwrap();
     });
     let mut c = Command::new(env!("CARGO_BIN_EXE_lumora-play"));
@@ -209,7 +213,7 @@ const TIMED: &str = r#"[
 ]"#;
 
 fn timed() -> Runner {
-    Runner::load(PATCH, PROFILE, TIMED, 2 * S).unwrap()
+    Runner::load(PATCH, FIXTURES, PROFILE, TIMED, 2 * S).unwrap()
 }
 
 #[test]
@@ -280,7 +284,7 @@ fn pause_holds_the_follow_time_and_back_cancels_it() {
 
 #[test]
 fn the_demo_cues_load() {
-    let mut r = Runner::load(PATCH, PROFILE, CUES, 0).unwrap();
+    let mut r = Runner::load(PATCH, FIXTURES, PROFILE, CUES, 0).unwrap();
     r.command("", 0).unwrap();
     r.tick(6 * S).unwrap();
     assert_eq!(r.cue(), Some("2"));
