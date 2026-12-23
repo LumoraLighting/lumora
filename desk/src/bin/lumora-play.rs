@@ -19,11 +19,11 @@ use lumora_desk::autosave::{self, write_file, Found, Writer};
 use lumora_desk::gdtf::{self, Imported};
 use lumora_desk::runner::{Reply, Runner, HELP};
 use lumora_desk::web::{self, Call};
-use lumora_engine::client::{Client, LOST};
+use lumora_engine::client::{self, Client, LOST};
 use lumora_engine::output::SACN_PORT;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
-use lumora_engine::wire::{Config, Send};
+use lumora_engine::wire::{Address, Config, Send};
 use serde_json::{json, Value};
 
 const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT]
@@ -174,11 +174,26 @@ const LOOK: Duration = Duration::from_millis(100);
 /// Where an engine that sends says how to reach it. One place for all shows, so
 /// that a forgotten one is found and there are never two.
 fn engine_file() -> Result<PathBuf, String> {
+    Ok(home()?.join("engine.json"))
+}
+
+fn home() -> Result<PathBuf, String> {
     let folder = std::env::var_os("LUMORA_HOME").map(PathBuf::from);
     let home = || std::env::var_os("HOME").or(std::env::var_os("USERPROFILE"));
     let folder = folder.or_else(|| Some(PathBuf::from(home()?).join(".lumora")));
-    let folder = folder.ok_or("no home folder. Set LUMORA_HOME to a folder")?;
-    Ok(folder.join("engine.json"))
+    folder.ok_or("no home folder. Set LUMORA_HOME to a folder".into())
+}
+
+/// Put the address where the plugin finds it, or take it away.
+fn tell_plugin(name: &str, address: Option<Address>) -> Result<String, String> {
+    let file = home()?.join("plugins").join(format!("{name}.json"));
+    let Some(address) = address else {
+        // Its key is worth nothing now, so one that stays does no harm.
+        let _ = std::fs::remove_file(&file);
+        return Ok(format!("plugin {name} is out, and its values are gone"));
+    };
+    client::write(&file, &address)?;
+    Ok(format!("plugin {name} can connect with {}", file.display()))
 }
 
 /// Start an engine for the show, or take over the one that already sends it.
@@ -565,6 +580,7 @@ fn run(args: Args) -> Result<(), String> {
                             Reply::Save(file) => {
                                 save_show(&mut runner, &mut show, &mut changes, file)
                             }
+                            Reply::Plugin(name, address) => tell_plugin(&name, address),
                         };
                         let replies: Result<Vec<String>, String> =
                             lines.iter().map(&mut run).collect();
@@ -587,6 +603,10 @@ fn run(args: Args) -> Result<(), String> {
                         break;
                     }
                     Ok(Reply::Text(t)) => println!("{t}"),
+                    Ok(Reply::Plugin(name, address)) => match tell_plugin(&name, address) {
+                        Ok(reply) => println!("{reply}"),
+                        Err(e) => println!("error: {e}"),
+                    },
                     Ok(Reply::Save(file)) => {
                         match save_show(&mut runner, &mut show, &mut changes, file) {
                             Ok(reply) => println!("{reply}"),

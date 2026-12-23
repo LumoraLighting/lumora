@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::process::{Command, Output as Finished, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use lumora_desk::runner::{Reply, Runner};
@@ -130,8 +131,15 @@ fn play(extra: &[&str]) -> Command {
         std::fs::write(format!("{rig}/cues.json"), plain_cues()).unwrap();
     });
     let mut c = Command::new(env!("CARGO_BIN_EXE_lumora-play"));
-    // Not where an engine of the user may be.
-    c.env("LUMORA_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/play"));
+    // Not where an engine of the user, or of another test, may be.
+    static HOMES: AtomicUsize = AtomicUsize::new(0);
+    let home = format!(
+        "{}/play-{}-{}",
+        env!("CARGO_TARGET_TMPDIR"),
+        std::process::id(),
+        HOMES.fetch_add(1, Ordering::SeqCst)
+    );
+    c.env("LUMORA_HOME", home);
     c.current_dir(root)
         .args(["--rig", rig])
         .args(["--profile", "profiles/robe-iforte-ltx-mode-1.json"])

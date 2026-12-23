@@ -218,6 +218,28 @@ The light comes from an engine, a program of its own that `lumora-play` starts. 
 - If the engine itself crashes or the computer stops, the light stops. Your work in `lumora-play` can still be saved.
 - A dry run has an engine of its own, which ends together with it.
 
+## Plugins
+A plugin is another program that works beside `lumora-play`. You decide what it may do:
+
+| Command | Does |
+|---|---|
+| `plugin NAME` | Let it in. It may only look |
+| `plugin NAME play values master` | It may also run cues and tempo (`play`), set values (`values`), and use master and blackout (`master`). Give only what it needs |
+| `plugins` | Show the plugins and whether they are connected |
+| `plugin NAME off` | Put it out |
+
+- What a plugin sets lies over the cues. Your own values win over it until `clear`.
+- When it stops, crashes or is put out, what it has set is gone and the cues show again.
+- A slow or greedy plugin cannot hold up the light. All of them share a small part of the engine's time.
+- Let the plugins in again after each `q`.
+- The limits are for the connection to Lumora. A plugin is still a program that can do anything else on your computer, so only run those you trust.
+
+Try the example, which makes all dimmers breathe slowly. Type `plugin breathe values` in Lumora, and run this in another terminal in the same folder:
+
+   ```bash
+   python3 examples/breathe.py
+   ```
+
 ## Control page
 Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on the same computer. The terminal must stay open, and its commands still work.
 

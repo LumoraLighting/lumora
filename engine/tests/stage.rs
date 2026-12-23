@@ -109,3 +109,63 @@ fn nonsense_is_refused() {
         assert!(decode::<Request>(line).is_err(), "{line}");
     }
 }
+
+#[test]
+fn values_of_plugins_lie_between_cues_and_programmer() {
+    let mut stage = Stage::new().unwrap();
+    act(&mut stage, Do::Edit(Box::new(edit())), 0).unwrap();
+    act(&mut stage, Do::Go, 0).unwrap();
+    let dim = |v| vec![("one".to_string(), "dimmer".to_string(), v)];
+    let key = || vec![("one".to_string(), "dimmer".to_string())];
+    let (a, b) = (1, 2);
+    stage.set(a, "a", dim(0x1000), vec![]).unwrap();
+    assert_eq!(dimmer(&mut stage, 0), 0x10);
+    // Among plugins the latest wins, and the other is still there after it.
+    stage.set(b, "b", dim(0x2000), vec![]).unwrap();
+    assert_eq!(dimmer(&mut stage, 0), 0x20);
+    stage.set(a, "a", dim(0x3000), vec![]).unwrap();
+    assert_eq!(dimmer(&mut stage, 0), 0x30);
+    stage.set(a, "a", vec![], key()).unwrap();
+    assert_eq!(dimmer(&mut stage, 0), 0x20);
+
+    // The programmer is over both.
+    let own = Edit {
+        values: dim(0x8000),
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(own)), 0).unwrap();
+    stage.set(b, "b", dim(0x4000), vec![]).unwrap();
+    assert_eq!(dimmer(&mut stage, 0), 0x80);
+    let clear = Edit {
+        values_gone: key(),
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(clear)), 0).unwrap();
+    assert_eq!(dimmer(&mut stage, 0), 0x40);
+
+    // One value that cannot be set stops all of them.
+    let mut bad = dim(0x5000);
+    bad.push(("two".into(), "dimmer".into(), 0));
+    assert!(stage.set(b, "b", bad, vec![]).is_err());
+    assert_eq!(dimmer(&mut stage, 0), 0x40);
+    let Answer::Look(look) = stage.ask(&Ask::Look, 0).unwrap() else {
+        panic!()
+    };
+    assert_eq!(look.plugins, [("b".to_string(), 1)]);
+
+    // Another desk takes over, and then the unit is taken out of the patch.
+    act(&mut stage, Do::Edit(Box::new(edit())), 0).unwrap();
+    assert_eq!(dimmer(&mut stage, 0), 0x40);
+    let mut other = edit();
+    other.cues = CueList::new();
+    let patch = other.patch.as_mut().unwrap();
+    patch.units.get_mut(&1).unwrap().fixture = "three".into();
+    act(&mut stage, Do::Edit(Box::new(other)), 0).unwrap();
+    act(&mut stage, Do::Edit(Box::new(edit())), 0).unwrap();
+    act(&mut stage, Do::Goto("a".into()), 0).unwrap();
+    assert_eq!(dimmer(&mut stage, 0), 255);
+    stage.set(b, "b", dim(0), vec![]).unwrap();
+    assert_eq!(dimmer(&mut stage, 0), 0);
+    stage.leave(b).unwrap();
+    assert_eq!(dimmer(&mut stage, 0), 255);
+}

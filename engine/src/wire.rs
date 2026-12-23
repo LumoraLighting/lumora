@@ -5,6 +5,11 @@
 //! every [`Request`] gets one answer, `{"Ok": Answer}` or `{"Err": "why"}`, in
 //! order.
 //!
+//! The one desk may do everything. Programs beside it are plugins: the desk lets
+//! each of them in with a key of its own and says what it may do, see
+//! [`Rights`]. What a plugin sets lies over the cues and under the programmer,
+//! and is gone as soon as the plugin is.
+//!
 //! The engine keeps the time, so nothing here says when something is to happen:
 //! it happens on arrival. Change [`VERSION`] when a client or an engine from
 //! before the change would misunderstand something.
@@ -22,7 +27,7 @@ use crate::fade::FadeSettings;
 use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// How an engine is started: this, as one line on its standard input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,12 +85,66 @@ pub struct Welcome {
     pub send: Option<Send>,
     /// Whether it already has a show from an earlier client.
     pub loaded: bool,
+    /// Who the client is, if it is a plugin. It is not told `show`.
+    pub plugin: Option<Plugin>,
+}
+
+/// What a plugin may do besides asking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rights {
+    /// Start cues, pause and release, and set the tempo.
+    pub play: bool,
+    /// Set values, see [`Request::Set`].
+    pub values: bool,
+    /// Master and blackout.
+    pub master: bool,
+}
+
+impl std::fmt::Display for Rights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("look")?;
+        let all = [
+            (self.play, " play"),
+            (self.values, " values"),
+            (self.master, " master"),
+        ];
+        all.iter()
+            .filter(|(may, _)| *may)
+            .try_for_each(|(_, name)| f.write_str(name))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plugin {
+    pub name: String,
+    pub may: Rights,
+}
+
+/// Only for the desk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Plugins {
+    /// Let a plugin in, with [`Answer::Address`]. One that has the name already
+    /// is put out.
+    Admit(Plugin),
+    /// Put a plugin out, by name.
+    Dismiss(String),
+    /// [`Answer::Plugins`]
+    List,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Request {
     Ask(Ask),
     Do(Do),
+    /// Set values of a plugin, and take back some that it has set. If one
+    /// cannot be set, nothing happens. Among plugins the latest value wins.
+    Set {
+        #[serde(default)]
+        values: Vec<(String, String, u16)>,
+        #[serde(default)]
+        gone: Vec<(String, String)>,
+    },
+    Plugins(Plugins),
 }
 
 /// Questions change nothing.
@@ -99,6 +158,10 @@ pub enum Ask {
     Targets,
     /// [`Answer::Unit`]
     Unit(String),
+    /// [`Answer::Rig`]
+    Rig,
+    /// [`Answer::Cues`]
+    Cues,
     /// Values from [`Edit::values`], for a client that takes over.
     Programmer,
 }
@@ -177,6 +240,28 @@ pub enum Answer {
         moving: usize,
     },
     Programmer(Vec<(String, String, u16)>),
+    /// The units in order.
+    Rig(Vec<RigUnit>),
+    /// The cues in order.
+    Cues(Vec<Cue>),
+    Address(Address),
+    /// The plugins, and whether each is connected.
+    Plugins(Vec<(Plugin, bool)>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RigUnit {
+    pub number: u64,
+    pub id: String,
+    /// Names that can be set.
+    pub attributes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cue {
+    pub id: String,
+    pub number: String,
+    pub name: Option<String>,
 }
 
 /// How it goes.
@@ -195,6 +280,8 @@ pub struct Look {
     pub blackout: bool,
     pub sending: bool,
     pub universes: Vec<i64>,
+    /// Plugins that have set values, and how many.
+    pub plugins: Vec<(String, usize)>,
     /// What went wrong with the last frame.
     pub problem: Option<String>,
 }
