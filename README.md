@@ -9,3 +9,9 @@ Separate deterministic playback from client windows. Model fixture identities in
 
 ## Development
 Run bash test.sh with Python 3.9+. Read AGENTS.md before claiming an issue. The reference vector is synthetic. Confirm the manufacturer mode before mapping real fixtures.
+
+## Rust engine
+The engine is a Cargo workspace with the library crate `engine` (`lumora-engine`). The Python modules in `lumora/` remain the reference. Needs Rust (stable, with `rustfmt` and `clippy`).
+- `bash test.sh` runs everything: Python tests, the vector check, `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test`.
+- `cargo build` builds the library; `cargo test` runs only the Rust tests.
+- Shared test vectors live in `vectors/` and are generated from the Python modules. After changing Python behaviour run `python3 tools/gen_vectors.py` and commit the result. `test.sh` fails if they are out of date.

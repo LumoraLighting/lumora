@@ -1,0 +1,11 @@
+[package]
+name = "lumora-engine"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Lumora lighting engine (Rust port of the Python reference modules)"
+publish = false
+
+[dependencies]
+serde = "1"
+serde_json = "1"

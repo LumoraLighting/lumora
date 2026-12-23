@@ -1,0 +1,319 @@
+{
+  "adds": [
+    {
+      "adds": [
+        [
+          "a",
+          1,
+          1,
+          512
+        ]
+      ],
+      "ok": "[{\"address\":1,\"channels\":512,\"fixture\":\"a\",\"universe\":1}]"
+    },
+    {
+      "adds": [
+        [
+          "a",
+          1,
+          1,
+          512
+        ],
+        [
+          "b",
+          1,
+          1,
+          1
+        ]
+      ],
+      "error": true
+    },
+    {
+      "adds": [
+        [
+          "a",
+          1,
+          10,
+          5
+        ],
+        [
+          "b",
+          1,
+          6,
+          5
+        ]
+      ],
+      "error": true
+    },
+    {
+      "adds": [
+        [
+          "a",
+          1,
+          10,
+          5
+        ],
+        [
+          "b",
+          1,
+          14,
+          5
+        ]
+      ],
+      "error": true
+    },
+    {
+      "adds": [
+        [
+          "a",
+          1,
+          10,
+          5
+        ],
+        [
+          "b",
+          1,
+          15,
+          5
+        ],
+        [
+          "c",
+          2,
+          10,
+          5
+        ]
+      ],
+      "ok": "[{\"address\":10,\"channels\":5,\"fixture\":\"a\",\"universe\":1},{\"address\":15,\"channels\":5,\"fixture\":\"b\",\"universe\":1},{\"address\":10,\"channels\":5,\"fixture\":\"c\",\"universe\":2}]"
+    },
+    {
+      "adds": [
+        [
+          "a",
+          1,
+          10,
+          5
+        ],
+        [
+          "b",
+          1,
+          5,
+          5
+        ]
+      ],
+      "ok": "[{\"address\":5,\"channels\":5,\"fixture\":\"b\",\"universe\":1},{\"address\":10,\"channels\":5,\"fixture\":\"a\",\"universe\":1}]"
+    },
+    {
+      "adds": [
+        [
+          "a",
+          1,
+          10,
+          5
+        ],
+        [
+          "b",
+          1,
+          5,
+          6
+        ]
+      ],
+      "error": true
+    },
+    {
+      "adds": [
+        [
+          "a",
+          1,
+          10,
+          5
+        ],
+        [
+          "a",
+          3,
+          1,
+          1
+        ]
+      ],
+      "error": true
+    },
+    {
+      "adds": [
+        [
+          "b",
+          1,
+          1,
+          513
+        ]
+      ],
+      "error": true
+    },
+    {
+      "adds": [
+        [
+          "b",
+          2,
+          510,
+          4
+        ]
+      ],
+      "error": true
+    },
+    {
+      "adds": [
+        [
+          "b",
+          0,
+          1,
+          1
+        ]
+      ],
+      "error": true
+    },
+    {
+      "adds": [
+        [
+          "b",
+          2,
+          1,
+          0
+        ]
+      ],
+      "error": true
+    },
+    {
+      "adds": [
+        [
+          "",
+          2,
+          1,
+          1
+        ]
+      ],
+      "error": true
+    },
+    {
+      "adds": [
+        [
+          "b",
+          2,
+          true,
+          1
+        ]
+      ],
+      "error": true
+    },
+    {
+      "adds": [
+        [
+          "b",
+          2,
+          1.5,
+          1
+        ]
+      ],
+      "error": true
+    }
+  ],
+  "loads": [
+    {
+      "input": "[]",
+      "ok": "[]"
+    },
+    {
+      "input": "[{\"fixture\":\"a\",\"universe\":1,\"address\":1,\"channels\":4}]",
+      "ok": "[{\"address\":1,\"channels\":4,\"fixture\":\"a\",\"universe\":1}]"
+    },
+    {
+      "input": "[{\"universe\":2,\"fixture\":\"y\",\"channels\":4,\"address\":1},{\"fixture\":\"x\",\"universe\":1,\"address\":20,\"channels\":4},{\"fixture\":\"w\",\"universe\":1,\"address\":1,\"channels\":4}]",
+      "ok": "[{\"address\":1,\"channels\":4,\"fixture\":\"w\",\"universe\":1},{\"address\":20,\"channels\":4,\"fixture\":\"x\",\"universe\":1},{\"address\":1,\"channels\":4,\"fixture\":\"y\",\"universe\":2}]"
+    },
+    {
+      "input": " [ {\"fixture\":\"caf\\u00e9\\ud83d\\ude00\",\"universe\":1,\"address\":512,\"channels\":1} ] ",
+      "ok": "[{\"address\":512,\"channels\":1,\"fixture\":\"caf\\u00e9\\ud83d\\ude00\",\"universe\":1}]"
+    },
+    {
+      "input": "[{\"fixture\":\"\u00e9\ud83d\ude00\\n\\\"\",\"universe\":1,\"address\":1,\"channels\":1,\"extra\":null}]",
+      "ok": "[{\"address\":1,\"channels\":1,\"fixture\":\"\\u00e9\\ud83d\\ude00\\n\\\"\",\"universe\":1}]"
+    },
+    {
+      "input": "[{\"fixture\":\"a\",\"fixture\":\"b\",\"universe\":1,\"address\":1,\"channels\":1}]",
+      "ok": "[{\"address\":1,\"channels\":1,\"fixture\":\"b\",\"universe\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":1,\"address\":1,\"channels\":2},{\"fixture\":\"b\",\"universe\":1,\"address\":2,\"channels\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":1,\"address\":1,\"channels\":1},{\"fixture\":\"a\",\"universe\":2,\"address\":1,\"channels\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"\",\"universe\":1,\"address\":1,\"channels\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":1,\"universe\":1,\"address\":1,\"channels\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":0,\"address\":1,\"channels\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":1,\"address\":0,\"channels\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":1,\"address\":513,\"channels\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":1,\"address\":510,\"channels\":4}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":1,\"address\":1,\"channels\":0}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":1.0,\"address\":1,\"channels\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":1,\"address\":true,\"channels\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":1,\"address\":1,\"channels\":\"1\"}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":-1,\"address\":1,\"channels\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":1,\"address\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[1]"
+    },
+    {
+      "error": true,
+      "input": "[null]"
+    },
+    {
+      "error": true,
+      "input": "null"
+    },
+    {
+      "error": true,
+      "input": ""
+    },
+    {
+      "error": true,
+      "input": "["
+    }
+  ]
+}

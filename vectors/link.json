@@ -1,0 +1,84 @@
+{
+  "cases": [
+    {
+      "missing": [],
+      "patch": "[]",
+      "registry": "{}"
+    },
+    {
+      "missing": [],
+      "patch": "[]",
+      "registry": "{\"a\": 1}"
+    },
+    {
+      "missing": [],
+      "patch": "[]",
+      "registry": "{\"a\": 1, \"b\": 2, \"z\": 3}"
+    },
+    {
+      "missing": [],
+      "patch": "[]",
+      "registry": "{\"m\": 7}"
+    },
+    {
+      "missing": [
+        "a",
+        "b"
+      ],
+      "patch": "[{\"fixture\":\"a\",\"universe\":1,\"address\":1,\"channels\":1},{\"fixture\":\"b\",\"universe\":1,\"address\":2,\"channels\":1}]",
+      "registry": "{}"
+    },
+    {
+      "missing": [
+        "b"
+      ],
+      "patch": "[{\"fixture\":\"a\",\"universe\":1,\"address\":1,\"channels\":1},{\"fixture\":\"b\",\"universe\":1,\"address\":2,\"channels\":1}]",
+      "registry": "{\"a\": 1}"
+    },
+    {
+      "missing": [],
+      "patch": "[{\"fixture\":\"a\",\"universe\":1,\"address\":1,\"channels\":1},{\"fixture\":\"b\",\"universe\":1,\"address\":2,\"channels\":1}]",
+      "registry": "{\"a\": 1, \"b\": 2, \"z\": 3}"
+    },
+    {
+      "missing": [
+        "a",
+        "b"
+      ],
+      "patch": "[{\"fixture\":\"a\",\"universe\":1,\"address\":1,\"channels\":1},{\"fixture\":\"b\",\"universe\":1,\"address\":2,\"channels\":1}]",
+      "registry": "{\"m\": 7}"
+    },
+    {
+      "missing": [
+        "a",
+        "m",
+        "z"
+      ],
+      "patch": "[{\"fixture\":\"z\",\"universe\":1,\"address\":1,\"channels\":1},{\"fixture\":\"m\",\"universe\":2,\"address\":1,\"channels\":1},{\"fixture\":\"a\",\"universe\":3,\"address\":1,\"channels\":1}]",
+      "registry": "{}"
+    },
+    {
+      "missing": [
+        "m",
+        "z"
+      ],
+      "patch": "[{\"fixture\":\"z\",\"universe\":1,\"address\":1,\"channels\":1},{\"fixture\":\"m\",\"universe\":2,\"address\":1,\"channels\":1},{\"fixture\":\"a\",\"universe\":3,\"address\":1,\"channels\":1}]",
+      "registry": "{\"a\": 1}"
+    },
+    {
+      "missing": [
+        "m"
+      ],
+      "patch": "[{\"fixture\":\"z\",\"universe\":1,\"address\":1,\"channels\":1},{\"fixture\":\"m\",\"universe\":2,\"address\":1,\"channels\":1},{\"fixture\":\"a\",\"universe\":3,\"address\":1,\"channels\":1}]",
+      "registry": "{\"a\": 1, \"b\": 2, \"z\": 3}"
+    },
+    {
+      "missing": [
+        "a",
+        "z"
+      ],
+      "patch": "[{\"fixture\":\"z\",\"universe\":1,\"address\":1,\"channels\":1},{\"fixture\":\"m\",\"universe\":2,\"address\":1,\"channels\":1},{\"fixture\":\"a\",\"universe\":3,\"address\":1,\"channels\":1}]",
+      "registry": "{\"m\": 7}"
+    }
+  ]
+}
