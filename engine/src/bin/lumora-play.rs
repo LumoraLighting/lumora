@@ -9,9 +9,11 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use lumora_engine::autosave::{self, write_file, Found, Writer};
+use lumora_engine::gdtf::{self, Imported};
 use lumora_engine::output::{Config, Destination, Output, SACN_PORT};
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
@@ -50,6 +52,7 @@ enum Event {
     Line(String),
     EndOfInput,
     Web(Call, mpsc::Sender<Result<Value, String>>),
+    NewType(String, Profile, mpsc::Sender<Result<Value, String>>),
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -239,13 +242,92 @@ fn recover(
     Ok(false)
 }
 
+/// Store an imported type in `folder`. Another type is never overwritten: if the
+/// name is taken, the new one gets a number. Returns its name.
+fn store_type(folder: &Path, made: &Imported) -> Result<String, String> {
+    let failed = |e| format!("{}: {e}", folder.display());
+    let same = |file: &PathBuf| {
+        let profile = read(file.clone())
+            .ok()
+            .and_then(|t| Profile::loads(&t).ok());
+        profile.as_ref() == Some(&made.profile)
+    };
+    for n in 1.. {
+        let name = match n {
+            1 => made.name.clone(),
+            n => format!("{}-{n}", made.name),
+        };
+        let file = format!("{name}.json");
+        // The types that come with Lumora are in the folder above.
+        let above = folder.parent().unwrap_or(Path::new(".")).join(&file);
+        let own = folder.join(&file);
+        let there = [above, own.clone()].into_iter().find(|f| f.exists());
+        match there {
+            None => {
+                let text = made.profile.dumps() + "\n";
+                write_file(&own, &text).map_err(failed)?;
+                return Ok(name);
+            }
+            Some(f) if same(&f) => return Ok(name),
+            Some(_) => {}
+        }
+    }
+    unreachable!("some number is free")
+}
+
+/// Runs outside the main loop, so a large file cannot delay the lights.
+fn import(
+    file: &[u8],
+    mode: Option<usize>,
+    folder: &Path,
+    events: &mpsc::Sender<Event>,
+) -> Result<Value, String> {
+    let mut modes = gdtf::modes(&gdtf::description(file)?)?;
+    let Some(mode) = mode else {
+        let list = modes.iter().map(|(name, made)| {
+            json!({
+                "name": name,
+                "channels": made.as_ref().map(|m| m.profile.channels()).ok(),
+                "problem": made.as_ref().err(),
+            })
+        });
+        return Ok(json!({ "modes": list.collect::<Vec<_>>() }));
+    };
+    if mode >= modes.len() {
+        return Err("the file has no such mode".into());
+    }
+    let (mode, made) = modes.swap_remove(mode);
+    let made = made.map_err(|e| format!("{mode} cannot be imported: {e}"))?;
+    let name = store_type(folder, &made)?;
+    let (reply, answer) = mpsc::channel();
+    let gone = "Lumora is not answering";
+    events
+        .send(Event::NewType(name.clone(), made.profile.clone(), reply))
+        .map_err(|_| gone)?;
+    answer
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| gone)??;
+    Ok(json!({
+        "type": name,
+        "label": made.profile.label(),
+        "channels": made.profile.channels(),
+        "notes": made.notes,
+    }))
+}
+
 /// Serve the control page. Its calls are answered by the main loop.
-fn serve(port: u16, events: mpsc::Sender<Event>) -> Result<(), String> {
+fn serve(port: u16, events: mpsc::Sender<Event>, types: PathBuf) -> Result<(), String> {
     let failed = |e| format!("--ui {port}: {e}");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(failed)?;
     let address = listener.local_addr().map_err(failed)?;
+    let importing = Mutex::new(());
     web::serve(listener, move |call| {
         let gone = "Lumora is not answering";
+        if let Call::Gdtf { file, mode } = &call {
+            // One at a time, so two cannot take the same name.
+            let _one = importing.lock().map_err(|_| "the import failed")?;
+            return import(file, *mode, &types, &events);
+        }
         let (reply, answer) = mpsc::channel();
         events.send(Event::Web(call, reply)).map_err(|_| gone)?;
         let wait = Duration::from_secs(5);
@@ -266,6 +348,18 @@ fn type_name(file: &Path) -> String {
     name.to_lowercase()
 }
 
+/// Where types from GDTF files go, inside the folder with the others.
+const IMPORTED: &str = "imported";
+
+/// The folder of `chosen`, or `profiles`.
+fn types_folder(chosen: Option<&PathBuf>) -> &Path {
+    match chosen.map(|f| f.parent()) {
+        None => Path::new("profiles"),
+        Some(Some(p)) if p != Path::new("") => p,
+        Some(_) => Path::new("."),
+    }
+}
+
 /// All profiles next to `chosen`, or in the folder `profiles`.
 fn load_types(chosen: Option<&PathBuf>) -> Result<Types, String> {
     let load = |file: &Path| {
@@ -273,14 +367,18 @@ fn load_types(chosen: Option<&PathBuf>) -> Result<Types, String> {
         profile.map_err(|e| format!("{}: {e}", file.display()))
     };
     let mut types = Types::new();
-    let folder = match chosen.map(|f| f.parent()) {
-        None => Path::new("profiles"),
-        Some(Some(p)) if p != Path::new("") => p,
-        Some(_) => Path::new("."),
-    };
+    let folder = types_folder(chosen);
     let failed = |e| format!("{}: {e}", folder.display());
-    for file in std::fs::read_dir(folder).map_err(failed)? {
-        let file = file.map_err(failed)?.path();
+    let list = |folder: &Path| -> std::io::Result<Vec<PathBuf>> {
+        std::fs::read_dir(folder)?.map(|f| Ok(f?.path())).collect()
+    };
+    // The ones that come with Lumora go last and win.
+    let mut files = match list(&folder.join(IMPORTED)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        other => other.map_err(failed)?,
+    };
+    files.extend(list(folder).map_err(failed)?);
+    for file in files {
         if file.extension().is_none_or(|e| e != "json") {
             continue;
         }
@@ -363,7 +461,8 @@ fn run(args: Args) -> Result<(), String> {
         writer: Writer::new(|problem| println!("error: {problem}")),
     };
     if let Some(port) = args.ui {
-        serve(port, tx.clone())?;
+        let types = types_folder(args.profile.as_ref()).join(IMPORTED);
+        serve(port, tx.clone(), types)?;
     }
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
@@ -410,9 +509,14 @@ fn run(args: Args) -> Result<(), String> {
                             lines.iter().map(&mut run).collect();
                         replies.map(|r| json!({ "reply": r.last() }))
                     }
+                    Call::Gdtf { .. } => Err("not here".into()),
                 };
                 // The browser may have given up.
                 let _ = reply.send(result);
+            }
+            Ok(Event::NewType(name, profile, reply)) => {
+                let added = runner.add_type(&name, profile);
+                let _ = reply.send(added.map(|_| json!({})));
             }
             Ok(Event::Line(line)) => {
                 match runner.command(&line, now_us()) {

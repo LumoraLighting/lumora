@@ -140,9 +140,23 @@ Open **Patch** on the control page, or use these commands:
 - Colours, presets and effects work across types. A command skips the selected units that do not have the attribute, and the reply says how many got it.
 - RGB lamps have `cyan`, `magenta` and `yellow` like the others, so `cyan 100` turns red off. The white LED is `white`, and the colour picker does not use it.
 - `generic-rgb` and `generic-rgbw` are for lamps without a dimmer channel. Lumora dims the colours. Use `generic-dimmer-rgb` and `generic-dimmer-rgbw` if the first channel is a dimmer. Patch an LED bar with several cells as one unit per cell.
-- The channel order must match the manual of the lamp. Otherwise, copy a file in `profiles/` under a new name and change it.
+- The channel order must match the manual of the lamp. Otherwise, import the GDTF file of the lamp.
 - The first change to the patch puts the whole patch in the show. From then on the show does not use `--rig`. Older versions of Lumora cannot open it.
 - To start with no lamps at all, leave out `--rig` and `--profile` and give only `--cues`.
+
+#### Import a lamp from a GDTF file
+Many manufacturers publish GDTF files, for example on gdtf-share.com.
+
+1. Open **Patch** on the control page and choose the file under "Add a type from a GDTF file".
+2. Choose the mode that is set on the lamp and press **Import type**. The type is then chosen for the next units you patch.
+3. Read the notes below the button, and try one lamp before you use the type in a show.
+
+- Lumora reads the channels, their defaults and the modes. It does not use the pictures, 3D models, wheel slots or physical values in the file.
+- Pan, tilt, dimmer, zoom, CMY, RGB and the other common attributes get the same names as on the other lamps. Other attributes get the GDTF name, such as `iris_pulse_open`.
+- Dimmers and LED colours start at 0. The shutter starts open if the file says where that is. Reset, lamp and control channels are locked at their default.
+- Cells of an LED bar are numbered, such as `cyan_1` and `cyan_2`. The colour picker does not use them.
+- Lamps with more than one start address cannot be imported. Only the first two bytes of a channel are used.
+- The types are in `profiles/imported/`, or `imported/` next to the file you give with `--profile`. A show does not contain them, so copy that folder too if you move the show to another computer. Git ignores it.
 
 ### During a show
 | Command | Does |

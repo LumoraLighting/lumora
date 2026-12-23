@@ -18,6 +18,8 @@ const STYLE: &str = include_str!("../ui/style.css");
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 16 * 1024;
+/// A GDTF file also holds pictures and 3D models.
+const MAX_FILE: usize = 128 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -30,6 +32,11 @@ pub enum Call {
     Command {
         lines: Vec<String>,
         gesture: Option<u64>,
+    },
+    /// List the modes in a GDTF file, or import the one with this index.
+    Gdtf {
+        file: Vec<u8>,
+        mode: Option<usize>,
     },
 }
 
@@ -150,7 +157,7 @@ fn respond(
         ["GET", "/app.js", _] => ok("text/javascript", SCRIPT),
         ["GET", "/style.css", _] => ok("text/css", STYLE),
         ["GET", "/state", _] => result(handle(Call::State)),
-        ["POST", "/command", _] => {
+        ["POST", path, _] if path == "/command" || path.split('?').next() == Some("/gdtf") => {
             if header("origin") != Some(&format!("http://{host}")) {
                 return Ok(refuse("403 Forbidden"));
             }
@@ -158,15 +165,24 @@ fn respond(
             let Some(length) = length else {
                 return Ok(refuse("411 Length Required"));
             };
-            if length > MAX_BODY {
+            let command = path == "/command";
+            if length > if command { MAX_BODY } else { MAX_FILE } {
                 return Ok(refuse("413 Content Too Large"));
             }
             let mut body = data.split_off(end + 4);
             body.truncate(length);
-            let have = body.len();
-            body.resize(length, 0);
-            stream.read_exact(&mut body[have..])?;
-            match command(&body) {
+            let left = (length - body.len()) as u64;
+            // Grows as it arrives, whatever length was promised.
+            stream.take(left).read_to_end(&mut body)?;
+            if body.len() < length {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let call = if command {
+                parse_command(&body)
+            } else {
+                parse_file(path, body)
+            };
+            match call {
                 Some(call) => result(handle(call)),
                 None => refuse("400 Bad Request"),
             }
@@ -176,7 +192,15 @@ fn respond(
     })
 }
 
-fn command(body: &[u8]) -> Option<Call> {
+fn parse_file(path: &str, file: Vec<u8>) -> Option<Call> {
+    let mode = match path.split_once('?') {
+        None => None,
+        Some((_, query)) => Some(query.strip_prefix("mode=")?.parse().ok()?),
+    };
+    Some(Call::Gdtf { file, mode })
+}
+
+fn parse_command(body: &[u8]) -> Option<Call> {
     let body: Value = serde_json::from_slice(body).ok()?;
     let lines = body.get("lines")?.as_array()?.iter();
     let lines = lines.map(|l| {

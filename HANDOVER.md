@@ -34,7 +34,9 @@ Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh (Python 3.
 - LUM-029 adds master, blackout (last step in Playback::output, on the attribute dimmer) and autosave (engine/src/autosave.rs). The autosave exists only while there are unsaved changes, and is written from its own thread so that it cannot delay frames.
 - The maintainer reported on 2026-12-23 that master, blackout and autosave work on a Mac.
 - LUM-030 adds several fixture types and a patch in the show (engine/src/rig.rs). A show without "patch" uses --rig. RGB fixtures have the attributes cyan, magenta and yellow, inverted at the output, so colours work across types. `dimmed` in a profile makes a dimmer for fixtures without one. The Python reference has both.
-- Not built: GDTF import and fixtures with several cells as one unit.
+- The maintainer reported on 2026-12-23 that the patch and the new types work on a Mac.
+- LUM-031 imports types from GDTF files on the control page (engine/src/gdtf.rs). Files are read in the connection's thread, and only the finished type goes to the main loop. Types are stored in profiles/imported, which Git ignores. Do not commit GDTF files or profiles from manufacturers. Tested with made-up files and the nine BlenderDMX files of open-stage, not with a file from a manufacturer.
+- Not built: fixtures with several cells as one unit, and with several start addresses.
 - The test rig is 24 Robe iForte LTX WB units in mode 1, patched back to back from universe 1 address 1 (maintainer, 2026-12-23). The profile in profiles/ follows Robe's DMX protocol version 1.7. The patch is in rigs/iforte-ltx-24. Confirm in Depence that units 10 and 19 start at 2.1 and 3.1. All other profiles are synthetic.
 - Each profile attribute is `fade` (default), `snap` or `locked` (LUM-021). Snap attributes change after the cue delay without passing through other functions. Locked ones, special_functions and max_light_intensity on the iForte LTX, always render the default, and cues and the programmer cannot set them.
 - Test with Depence on an isolated network first. Never transmit to a live rig by default.

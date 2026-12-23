@@ -7,7 +7,9 @@ description = "Lumora lighting engine (Rust port of the Python reference modules
 publish = false
 
 [dependencies]
+roxmltree = "0.21.3"
 serde = "1"
 # float_roundtrip: stored floats must load back exactly.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 socket2 = { version = "0.6.7", features = ["all"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

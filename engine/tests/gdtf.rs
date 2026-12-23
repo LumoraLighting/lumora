@@ -1,0 +1,355 @@
+//! Types from GDTF files. The files are made here.
+
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use lumora_engine::gdtf::{description, modes, Imported};
+use lumora_engine::profile::{Profile, Transition};
+use serde_json::Value;
+
+fn channel(offset: &str, more: &str, attribute: &str, functions: &str) -> String {
+    let functions = match functions {
+        "" => format!(r#"<ChannelFunction Attribute="{attribute}" Default="0/1"/>"#),
+        f => f.to_string(),
+    };
+    let geometry = match more.contains("Geometry=") {
+        true => "",
+        false => r#"Geometry="Body""#,
+    };
+    format!(
+        r#"<DMXChannel Offset="{offset}" {geometry} {more}><LogicalChannel Attribute="{attribute}">{functions}</LogicalChannel></DMXChannel>"#
+    )
+}
+
+fn file(geometries: &str, channels: &[String]) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><GDTF DataVersion="1.2">
+        <FixtureType Name="Spot &amp; Wash" Manufacturer="Æ Lys"><Geometries>{geometries}</Geometries>
+        <DMXModes><DMXMode Name="Mode 1" Geometry="Body"><DMXChannels>{}</DMXChannels></DMXMode>
+        </DMXModes></FixtureType></GDTF>"#,
+        channels.concat()
+    )
+}
+
+const BODY: &str = r#"<Geometry Name="Body"/>"#;
+
+fn made(text: &str) -> Imported {
+    modes(text).unwrap().remove(0).1.unwrap()
+}
+
+/// Name, coarse, fine and default.
+fn rows(profile: &Profile) -> Vec<(String, u64, Option<u64>, u64)> {
+    let mut rows: Vec<_> = profile
+        .attributes()
+        .into_iter()
+        .map(|a| (a.name, a.coarse, a.fine, a.default))
+        .collect();
+    rows.sort_by_key(|r| r.1);
+    rows
+}
+
+fn names(profile: &Profile) -> String {
+    let names: Vec<String> = rows(profile).into_iter().map(|r| r.0).collect();
+    names.join(" ")
+}
+
+#[test]
+fn a_moving_head_gets_the_names_of_the_others() {
+    let shutter = r#"<ChannelFunction Attribute="Shutter1" Name="Closed" Default="0/1"/>
+        <ChannelFunction Attribute="Shutter1Strobe" Name="Strobe" DMXFrom="10/1"/>
+        <ChannelFunction Attribute="Shutter1" Name="Open" DMXFrom="200/1"/>"#;
+    let pan = r#"<ChannelFunction Attribute="Pan" Name="Pan 1" Default="0/1"/>
+        <ChannelFunction Attribute="Pan" Name="Pan 2" Default="32768/2"/>"#;
+    let m = made(&file(
+        BODY,
+        &[
+            channel("1,2", r#"InitialFunction="Body_Pan.Pan.Pan 2""#, "Pan", pan),
+            channel("3,4", "", "Tilt", r#"<ChannelFunction Default="128/1"/>"#),
+            channel("5", "", "Control1", ""),
+            channel("6", "", "Color1", ""),
+            channel("7", "", "ColorSub_C", ""),
+            channel("8", "", "ColorSub_M", ""),
+            channel("9", "", "ColorSub_Y", ""),
+            channel("10", "", "Gobo1", ""),
+            channel(
+                "11,12",
+                "",
+                "Gobo1Pos",
+                r#"<ChannelFunction Default="128/1s"/>"#,
+            ),
+            channel("13", "", "Prism1", ""),
+            channel("14", "", "Shutter1", shutter),
+            // Older files have the default here. The third byte is too fine.
+            channel(
+                "15,16,17",
+                r#"Default="255/1""#,
+                "Dimmer",
+                "<ChannelFunction/>",
+            ),
+            channel("None", "", "ColorAdd_R", ""),
+            channel("18", "", "Time", ""),
+            channel("20", "", "Zoom", r#"<ChannelFunction Default="300/1"/>"#),
+        ],
+    ));
+    assert_eq!(m.name, "lys-spot-wash-mode-1");
+    assert_eq!(m.profile.channels(), 20);
+    let row = |n: &str, c, f, d| (n.to_string(), c, f, d);
+    assert_eq!(
+        rows(&m.profile),
+        [
+            row("pan", 1, Some(2), 0x8000),
+            row("tilt", 3, Some(4), 0x8080),
+            row("control_1", 5, None, 0),
+            row("colour_wheel_1", 6, None, 0),
+            row("cyan", 7, None, 0),
+            row("magenta", 8, None, 0),
+            row("yellow", 9, None, 0),
+            row("gobo_wheel", 10, None, 0),
+            row("gobo_rotation", 11, Some(12), 0x8000),
+            row("prism_1", 13, None, 0),
+            // Closed would leave the lamp dark.
+            row("shutter", 14, None, 200 << 8),
+            row("dimmer", 15, Some(16), 0),
+            row("time_value", 18, None, 0),
+            row("zoom", 20, None, 0xFF00),
+        ]
+    );
+    let how = |a: &str| m.profile.transition(a).unwrap();
+    assert_eq!(how("control_1"), Transition::Locked);
+    assert_eq!(how("colour_wheel_1"), Transition::Snap);
+    assert_eq!(how("shutter"), Transition::Snap);
+    assert_eq!(how("cyan"), Transition::Fade);
+    assert_eq!(how("gobo_rotation"), Transition::Fade);
+    assert_eq!(m.notes, ["Locked at the default for safety: control_1"]);
+    assert!(!m.profile.dumps().contains("inverted"));
+    // What is written can be read again.
+    assert_eq!(Profile::loads(&m.profile.dumps()).unwrap(), m.profile);
+}
+
+#[test]
+fn coloured_light_without_a_dimmer_gets_one() {
+    let all = ["R", "G", "B", "W", "RY", "UV"];
+    let list: Vec<String> = all
+        .iter()
+        .enumerate()
+        .map(|(i, c)| channel(&(i + 1).to_string(), "", &format!("ColorAdd_{c}"), ""))
+        .collect();
+    let m = made(&file(BODY, &list));
+    assert_eq!(names(&m.profile), "cyan magenta yellow white amber uv");
+    assert_eq!(m.profile.default("dimmer"), Some(0));
+    let text = m.profile.dumps();
+    assert!(text.contains(r#""inverted":["cyan","magenta","yellow"]"#));
+    // Without all three there is nothing to mix.
+    let m = made(&file(BODY, &list[..2]));
+    assert_eq!(names(&m.profile), "red green");
+    // Both kinds of mixing in one lamp keep apart.
+    let both = [
+        list[0].clone(),
+        list[1].clone(),
+        list[2].clone(),
+        channel("4", "", "ColorSub_C", ""),
+    ];
+    assert_eq!(
+        names(&made(&file(BODY, &both)).profile),
+        "red green blue cyan"
+    );
+    let m = made(&file(BODY, &[channel("1", "", "Fog1", "")]));
+    assert!(m.notes[0].contains("no dimmer"));
+}
+
+/// Four cells of three channels, the last one shared with the third.
+fn bar(first: &str) -> String {
+    let cell = |n: u32, at: &str| {
+        format!(
+            r#"<GeometryReference Name="C{n}" Geometry="Cell"><Break DMXBreak="1" DMXOffset="{at}"/></GeometryReference>"#
+        )
+    };
+    format!(
+        r#"<Geometry Name="Cell"><Beam Name="Lens"/></Geometry><Geometry Name="Body"><Axis Name="A">{}{}{}{}</Axis></Geometry>{first}"#,
+        cell(1, "2"),
+        cell(2, "5"),
+        cell(3, "1.8"),
+        cell(4, "8")
+    )
+}
+
+#[test]
+fn cells_are_numbered() {
+    let own = r#"DMXBreak="Overwrite" Geometry="Lens""#;
+    let cells = [
+        channel("1", own, "ColorAdd_R", ""),
+        channel("2", own, "ColorAdd_G", ""),
+        channel("3", own, "ColorAdd_B", ""),
+    ];
+    let mut with_dimmer = cells.to_vec();
+    with_dimmer.push(channel("1", "", "Dimmer", ""));
+    let m = made(&file(&bar(""), &with_dimmer));
+    assert_eq!(m.profile.channels(), 10);
+    assert_eq!(
+        names(&m.profile),
+        "dimmer cyan_1 magenta_1 yellow_1 cyan_2 magenta_2 yellow_2 cyan_3 magenta_3 yellow_3"
+    );
+    assert!(m.notes[0].contains("more than one of cyan, magenta, yellow"));
+    // The dimmer that Lumora makes reaches all cells.
+    let m = made(&file(&bar(""), &cells));
+    let v: Value = serde_json::from_str(&m.profile.dumps()).unwrap();
+    assert_eq!(v["dimmed"].as_array().unwrap().len(), 9);
+    assert_eq!(v["inverted"].as_array().unwrap().len(), 9);
+    // Several dimmers get one above them, and are open themselves.
+    let m = made(&file(&bar(""), &[channel("1", own, "Dimmer", "")]));
+    assert_eq!(names(&m.profile), "dimmer_1 dimmer_2 dimmer_3");
+    assert_eq!(m.profile.default("dimmer_2"), Some(0xFFFF));
+    assert_eq!(m.profile.default("dimmer"), Some(0));
+}
+
+#[test]
+fn what_cannot_be_used_is_told() {
+    let problem = |text: &str| modes(text).unwrap().remove(0).1.unwrap_err();
+    let two = [
+        channel("1", "", "Dimmer", ""),
+        channel("1", r#"DMXBreak="2""#, "Color1", ""),
+    ];
+    assert!(problem(&file(BODY, &two)).contains("2 start addresses"));
+    assert!(problem(&file(BODY, &[channel("513", "", "Dimmer", "")])).contains("room for 512"));
+    assert!(problem(&file(BODY, &[channel("0", "", "Dimmer", "")])).contains("offset"));
+    assert!(problem(&file(BODY, &[])).contains("no DMX channels"));
+    let clash = [channel("1", "", "Dimmer", ""), channel("1", "", "Zoom", "")];
+    assert!(problem(&file(BODY, &clash)).contains("used twice"));
+    // Geometry that contains itself.
+    let round = r#"<Geometry Name="Body"><GeometryReference Geometry="Body"/></Geometry>"#;
+    assert!(problem(&file(round, &two[..1])).contains("too large"));
+    let away = [
+        two[0].clone(),
+        channel("2", r#"Geometry="Gone""#, "Zoom", ""),
+    ];
+    let m = made(&file(BODY, &away));
+    assert!(m.notes[0].contains("Zoom"), "{:?}", m.notes);
+    let mixed = r#"<ChannelFunction Attribute="Dimmer"/><ChannelFunction Attribute="Shutter1Strobe" DMXFrom="200/1"/>"#;
+    let m = made(&file(BODY, &[channel("1", "", "Dimmer", mixed)]));
+    assert!(m.notes[0].contains("other functions"));
+
+    for bad in [
+        "",
+        "<GDTF/>",
+        "<GDTF><FixtureType/></GDTF>",
+        "<a",
+        "<GDTF><FixtureType><DMXModes/></FixtureType></GDTF>",
+    ] {
+        assert!(modes(bad).is_err(), "{bad}");
+    }
+    // Entities can make a small file enormous, so they are not allowed.
+    let bomb = r#"<!DOCTYPE a [<!ENTITY b "bbbb">]><GDTF>&b;</GDTF>"#;
+    assert!(modes(bomb).is_err());
+    for bad in [&b""[..], b"PK", b"hello", &zipped("other.xml", "x")] {
+        assert!(description(bad).unwrap_err().contains("not a GDTF file"));
+    }
+    let text = file(BODY, &two);
+    assert_eq!(
+        description(&zipped("Description.xml", &text)).unwrap(),
+        text
+    );
+}
+
+fn zipped(name: &str, text: &str) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file(name, options).unwrap();
+    zip.write_all(text.as_bytes()).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+fn post(address: &str, origin: &str, path: &str, body: &[u8]) -> (String, Value) {
+    let mut s = TcpStream::connect(address).unwrap();
+    let length = body.len();
+    write!(s, "POST {path} HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Length: {length}\r\n\r\n").unwrap();
+    s.write_all(body).unwrap();
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().to_string();
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+#[test]
+fn import_patch_and_open_again() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("gdtf import");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let ltx = dir.join("robe-iforte-ltx-mode-1.json");
+    std::fs::copy(root.join("profiles/robe-iforte-ltx-mode-1.json"), &ltx).unwrap();
+    let start = || {
+        Command::new(env!("CARGO_BIN_EXE_lumora-play"))
+            .current_dir(&root)
+            .args(["--rig", "rigs/iforte-ltx-24", "--ui", "0", "--profile"])
+            .arg(&ltx)
+            .arg("--cues")
+            .arg(dir.join("show.json"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut child = start();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let address = loop {
+        let line = lines.next().unwrap().unwrap();
+        if let Some((_, rest)) = line.split_once("http://") {
+            break rest.trim_end_matches('/').to_string();
+        }
+    };
+    let own = format!("http://{address}");
+    let post = |path: &str, body: &[u8]| post(&address, &own, path, body);
+
+    // Larger than a command may be.
+    let long = format!("<!--{}-->", "x".repeat(300_000));
+    let text = file(BODY, &[channel("1", "", "Dimmer", "")]) + &long;
+    let one = zipped("description.xml", &text);
+    let two = zipped(
+        "description.xml",
+        &file(BODY, &[channel("2", "", "Dimmer", "")]),
+    );
+    assert_eq!(
+        self::post(&address, "http://evil.example", "/gdtf", &one).0,
+        "403"
+    );
+    assert_eq!(post("/gdtf?mode=x", &one).0, "400");
+    let (_, list) = post("/gdtf", &one);
+    assert_eq!(list["modes"][0]["channels"], 1);
+    assert!(post("/gdtf?mode=1", &one).1["error"].is_string());
+    assert!(post("/gdtf", b"no").1["error"].is_string());
+    assert!(!dir.join("imported").exists());
+
+    let import = |file: &[u8]| {
+        post("/gdtf?mode=0", file).1["type"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = import(&one);
+    assert_eq!(first, "lys-spot-wash-mode-1");
+    assert_eq!(import(&one), first);
+    // The same name with other channels is another type.
+    let second = import(&two);
+    assert_eq!(second, format!("{first}-2"));
+    let body = format!(r#"{{"lines":["patch 30 {second} 9.1","save"]}}"#);
+    let (_, reply) = post("/command", body.as_bytes());
+    assert!(reply["error"].is_null(), "{reply}");
+    drop(child.stdin.take());
+    child.wait().unwrap();
+
+    // The type is there at the next start.
+    let mut child = start();
+    child.stdin.take().unwrap().write_all(b"patch\n").unwrap();
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(out.contains(&format!("unit 30: 9.1 {second}")), "{out}");
+}
