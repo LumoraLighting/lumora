@@ -38,7 +38,7 @@ use crate::plugins::{self, Order};
 use crate::show::{List, Show};
 
 pub const HELP: &str =
-    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release, r all: every list | level PERCENT: the dimmers of the list | with a list number after it, g, b, c NUMBER, r and level PERCENT are for that list | s: status | tap, or tempo BPM: the beat for effects | one: this is the first beat | blackout: off or back on | master PERCENT | save [FILE] | open FILE | new FILE, or new with lamps FILE: an empty show | q: quit | plugins | help: editing commands";
+    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release, r all: every list | level PERCENT: the dimmers of the list | with a list number after it, g, b, c NUMBER, r and level PERCENT are for that list | s: status | tap, or tempo BPM: the beat for effects | one: this is the first beat | blackout: off or back on | master PERCENT | save [FILE] | open FILE | new FILE, or new with lamps FILE: an empty show | earlier: list the versions before the last save | earlier NUMBER FILE: open a copy of one | q: quit | plugins | help: editing commands";
 
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
@@ -84,6 +84,13 @@ pub enum Reply {
     New {
         file: String,
         lamps: bool,
+    },
+    /// List the earlier versions of the show, see [`crate::earlier`].
+    Versions,
+    /// Go over to a copy of this version, in this file.
+    Version {
+        version: u64,
+        file: String,
     },
     /// For [`crate::plugins::Host::order`].
     Plugins(Order),
@@ -526,7 +533,8 @@ impl Runner {
             ("plugins", "") => return Ok(Reply::Plugins(Order::List)),
             ("plugin", words) => return order(words).map(Reply::Plugins),
             ("help", "") => return Ok(Reply::Text(format!("{HELP}\n{}", editor::HELP))),
-            ("open" | "new", _) if !self.is_saved() => {
+            ("earlier", "") => return Ok(Reply::Versions),
+            ("open" | "new" | "earlier", _) if !self.is_saved() => {
                 return Err(format!(
                     "the show is not saved. Use save, or {word}! to go on without saving"
                 ))
@@ -541,6 +549,15 @@ impl Runner {
             }
             ("open" | "open!" | "new" | "new!", _) => {
                 return Err("give a file name, for example open shows/my-show.json".into())
+            }
+            ("earlier" | "earlier!", words) => {
+                let found = words.split_once(' ');
+                let found = found.and_then(|(n, file)| Some((n.parse().ok()?, file.trim())));
+                let Some((version, file)) = found.filter(|(_, file)| !file.is_empty()) else {
+                    return Err("give a number from the list and a file name for the copy, for example earlier 1 shows/before.json".into());
+                };
+                let file = file.to_string();
+                return Ok(Reply::Version { version, file });
             }
             ("q", "") if !self.is_saved() => {
                 return Err("the show is not saved. Use save, or q! to quit without saving".into())

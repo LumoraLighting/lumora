@@ -64,10 +64,13 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `save`, `save shows/other.json` | Save the show. With a new name, you go on in the copy |
 | `open shows/other.json` | Go over to another show |
 | `new shows/other.json`, `new with lamps shows/other.json` | Begin an empty show, or one with the patch and groups of this one |
+| `earlier` | List the earlier versions of the show, the latest first |
+| `earlier 2 shows/before.json` | Open number 2 as a copy with that name |
 
 You can also open, begin and save shows in the menu **File** on the control page. It lists the shows in the folder of the one that is open.
 - Lumora keeps sending. Cues that are on fade out in the time for release of their list, and the new show is dark until you press go. Values in the programmer go out at once, and so do lamps that are not in the patch of the new show.
 - The master and blackout stay as they are.
+- Each time you save, the version before goes to the folder `my-show.json.earlier` next to the show. The last 20 can be opened, under **Earlier versions** in **File**. They are on the same disk, so also keep a copy of your shows somewhere else.
 - If there are changes that are not saved, Lumora asks first. In the terminal, `open!` and `new!` throw them away.
 - A new show sends its universes to the same places as the one before. A show that you open sends to its own.
 

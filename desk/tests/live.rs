@@ -3,9 +3,10 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumora_desk::autosave::{find, path_for, set_aside, Found, Writer};
+use lumora_desk::earlier;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Show;
 
@@ -351,5 +352,81 @@ fn another_show_is_opened_without_a_restart() {
     assert!(!none.exists());
     p.say("list\n");
     p.until("cue 1");
+    assert!(!p.end().contains("not saved"));
+}
+
+#[test]
+fn versions_before_a_save_are_kept() {
+    let dir = folder("versions");
+    let show = dir.join("a.json");
+    let write = |text: &str| {
+        earlier::keep(&show, text).unwrap();
+        std::fs::write(&show, text).unwrap();
+    };
+    write("0");
+    assert!(earlier::list(&show).unwrap().is_empty());
+    // The same again is not another version.
+    write("0");
+    assert!(earlier::list(&show).unwrap().is_empty());
+    let own = dir.join("a.json.earlier/notes.json");
+    write("1");
+    std::fs::write(&own, "mine").unwrap();
+    for n in 2..=30 {
+        write(&n.to_string());
+    }
+    let found = earlier::list(&show).unwrap();
+    assert_eq!(found.len(), 20);
+    assert!(found.windows(2).all(|w| w[0] > w[1]));
+    let text = |v: u64| std::fs::read_to_string(earlier::path(&show, v)).unwrap();
+    assert_eq!(
+        (text(found[0]), text(found[19])),
+        ("29".into(), "10".into())
+    );
+    // The oldest that was offered is there after one more save.
+    write("31");
+    assert_eq!(text(found[19]), "10");
+    write("32");
+    assert!(!earlier::path(&show, found[19]).exists());
+    assert_eq!(std::fs::read_to_string(own).unwrap(), "mine");
+    let now = UNIX_EPOCH + Duration::from_secs(200_000);
+    assert_eq!(earlier::ago(199_990_000, now), "less than a minute ago");
+    assert_eq!(earlier::ago(199_900_000, now), "1 minute ago");
+    assert_eq!(earlier::ago(1, now), "2 days ago");
+}
+
+#[test]
+fn an_earlier_version_opens_as_a_copy() {
+    let dir = folder("an earlier version");
+    let (show, copy) = (dir.join("a.json"), dir.join("copy.json"));
+    let mut p = Program::open(&show);
+    p.say("earlier\n");
+    p.until("no earlier versions");
+    p.say("f 1\ndimmer 100\nstore 1\nstore 2\nsave\n");
+    p.until("saved");
+    let first = std::fs::read_to_string(&show).unwrap();
+    p.say("delete cue 2\nsave\n");
+    p.until("saved");
+    p.say("earlier\n");
+    p.until("1: saved less than a minute ago");
+    let now = std::fs::read_to_string(&show).unwrap();
+    // Not over another show, and not away from work that is not saved.
+    p.say(&format!("earlier 1 {}\n", show.display()));
+    p.until("already exists");
+    for wrong in ["earlier 1", "earlier x y", "earlier 0 y", "earlier 7 y"] {
+        p.say(&format!("{wrong}\n"));
+        p.until("error: ");
+    }
+    p.say(&format!("name 1 x\nearlier 1 {}\n", copy.display()));
+    p.until("error: the show is not saved. Use save, or earlier!");
+    assert!(!copy.exists());
+    p.say(&format!("earlier! 1 {}\nlist\n", copy.display()));
+    p.until("cue 2");
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), first);
+    assert_eq!(std::fs::read_to_string(&show).unwrap(), now);
+    // The show is saved also when the version before cannot be kept.
+    std::fs::write(dir.join("copy.json.earlier"), "in the way").unwrap();
+    p.say("name 1 y\nsave\n");
+    assert!(p.until("was not kept").contains("saved"));
+    assert_ne!(std::fs::read_to_string(&copy).unwrap(), first);
     assert!(!p.end().contains("not saved"));
 }
