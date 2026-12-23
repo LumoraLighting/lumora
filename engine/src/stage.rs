@@ -21,8 +21,8 @@ use crate::effects::{self, Param, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
 use crate::news::Snapshot;
 use crate::output::{self, Output};
-use crate::playback::{self, Key, Playback, Saved};
-use crate::profile::{Frame, Renderer, Values, FRAME_SIZE};
+use crate::playback::{self, Drawn, Key, Playback, Saved};
+use crate::profile::{Frame, Renderer, FRAME_SIZE};
 use crate::rig::{self, Types, Unit, Units};
 use crate::route::Routes;
 use crate::wire::{
@@ -111,7 +111,7 @@ pub struct Stage {
     /// For release, and for cues without their own timing.
     fade: FadeSettings,
     /// What the last frame showed and when, until something changes.
-    drawn: Option<(i64, Arc<Values>)>,
+    drawn: Option<(i64, Drawn)>,
     /// Times of the latest taps in one row.
     taps: Vec<i64>,
     problem: Option<String>,
@@ -231,10 +231,10 @@ impl Stage {
     pub fn ask(&self, ask: &Ask, now_us: i64) -> Result<Answer, String> {
         Ok(match ask {
             Ask::Look => Answer::Look(self.look(now_us)?),
-            Ask::Values => Answer::Values {
-                output: self.shown(now_us)?,
-                plain: by_unit(self.playback.plain_values_at(now_us).map_err(text)?),
-            },
+            Ask::Values => {
+                let Drawn { plain, output } = self.shown(now_us)?;
+                Answer::Values { output, plain }
+            }
             Ask::Targets => Answer::Targets(by_unit(self.playback.effect_targets())),
             Ask::Unit(id) => self.unit(id, now_us)?,
             Ask::Programmer => {
@@ -453,16 +453,11 @@ impl Stage {
         })
     }
 
-    fn shown(&self, now_us: i64) -> Result<Arc<Values>, String> {
+    fn shown(&self, now_us: i64) -> Result<Drawn, String> {
         match &self.drawn {
             // The last frame will do, and saves calculating all of it again.
             Some((at, shown)) if (0..FRESH_US).contains(&(now_us - at)) => Ok(shown.clone()),
-            _ => {
-                let mut values = self.playback.values_at(now_us).map_err(text)?;
-                values.extend(self.overriding().map(|(k, v)| (k.clone(), v)));
-                let output = self.playback.output(values, now_us).map_err(text)?;
-                Ok(Arc::new(by_unit(output)))
-            }
+            _ => self.playback.drawn_at(now_us).map_err(text),
         }
     }
 
@@ -481,7 +476,7 @@ impl Stage {
         Ok(Snapshot {
             now_us,
             look: Arc::new(self.look(now_us)?),
-            values: self.shown(now_us)?,
+            values: self.shown(now_us)?.output,
             rig,
             lists,
         })
@@ -490,13 +485,13 @@ impl Stage {
     fn unit(&self, id: &str, now_us: i64) -> Result<Answer, String> {
         let mut moving = BTreeSet::new();
         let mut values = Vec::new();
-        for ((unit, attribute), v) in self.playback.values_at(now_us).map_err(text)? {
-            if let Some((_, param)) = effects::split(&attribute) {
+        for ((unit, attribute), v) in self.playback.piles_at(now_us).map_err(text)? {
+            if let Some((_, param)) = effects::split(attribute) {
                 if param == Param::Amount && v > 0 {
                     moving.insert(unit);
                 }
             } else if unit == id {
-                values.push((attribute, v));
+                values.push((attribute.clone(), v));
             }
         }
         let moving = moving.len();
@@ -725,7 +720,7 @@ impl Stage {
     fn frame(&mut self, now_us: i64) -> Result<(), String> {
         let advanced = self.advance(now_us);
         let rendered = self.playback.render_into(now_us, &mut self.frames);
-        let rendered = rendered.map(|out| self.drawn = Some((now_us, Arc::new(out))));
+        let rendered = rendered.map(|out| self.drawn = Some((now_us, out)));
         let universes = self.universes();
         let failed = match &mut self.output {
             None => Vec::new(),

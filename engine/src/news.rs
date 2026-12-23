@@ -5,13 +5,12 @@
 //! own that compares the latest snapshot with what its client knows and sends
 //! the difference. One that is slow skips what it missed, and holds up nobody.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::effects::SPEED_UNIT;
-use crate::profile::Values;
+use crate::shown::Shown;
 use crate::wire::{Follow, List, Look, News, RigUnit, Topic};
 
 /// No client gets news more often than this, in milliseconds.
@@ -23,7 +22,7 @@ const LOOK_UP: Duration = Duration::from_secs(1);
 pub struct Snapshot {
     pub now_us: i64,
     pub look: Arc<Look>,
-    pub values: Arc<Values>,
+    pub values: Shown,
     pub rig: Arc<Vec<RigUnit>>,
     pub lists: Arc<Vec<List>>,
 }
@@ -145,7 +144,7 @@ fn news(topic: &Topic, last: Option<&Snapshot>, now: &Snapshot) -> Option<News> 
             let same = last.is_some_and(|l| same_look(l, now));
             (!same).then(|| News::Look(Look::clone(&now.look)))
         }
-        Topic::Values => difference(last.map(|l| &*l.values), &now.values),
+        Topic::Values => difference(last.map(|l| &l.values), &now.values),
         Topic::Rig => is_new(last.map(|l| &l.rig), &now.rig).then(|| News::Rig(now.rig.to_vec())),
         Topic::Lists => {
             let new = is_new(last.map(|l| &l.lists), &now.lists);
@@ -154,30 +153,15 @@ fn news(topic: &Topic, last: Option<&Snapshot>, now: &Snapshot) -> Option<News> 
     }
 }
 
-fn difference(last: Option<&Values>, now: &Values) -> Option<News> {
+fn difference(last: Option<&Shown>, now: &Shown) -> Option<News> {
     let Some(last) = last else {
         return Some(News::Values {
             whole: true,
-            set: now.clone(),
+            set: now.to_values(),
             gone: Vec::new(),
         });
     };
-    let nothing = BTreeMap::new();
-    let mut set = Values::new();
-    for (unit, values) in now {
-        let old = last.get(unit).unwrap_or(&nothing);
-        let new = values.iter().filter(|(a, v)| old.get(*a) != Some(v));
-        let new: BTreeMap<String, u64> = new.map(|(a, &v)| (a.clone(), v)).collect();
-        if !new.is_empty() {
-            set.insert(unit.clone(), new);
-        }
-    }
-    let mut gone = Vec::new();
-    for (unit, values) in last {
-        let new = now.get(unit).unwrap_or(&nothing);
-        let old = values.keys().filter(|a| !new.contains_key(*a));
-        gone.extend(old.map(|a| (unit.clone(), a.clone())));
-    }
+    let (set, gone) = now.since(last);
     let whole = false;
     (!set.is_empty() || !gone.is_empty()).then_some(News::Values { whole, set, gone })
 }
@@ -185,13 +169,16 @@ fn difference(last: Option<&Values>, now: &Values) -> Option<News> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shown::Names;
 
-    fn snapshot(now_us: i64, look: Look, values: &[(&str, u64)]) -> Snapshot {
-        let values = values.iter().map(|(a, v)| (a.to_string(), *v)).collect();
+    fn snapshot(now_us: i64, look: Look, values: &[(&str, u16)]) -> Snapshot {
+        let attributes = values.iter().map(|(a, _)| a.to_string()).collect();
+        let names = Names::new([("one".to_string(), Arc::new(attributes))].into_iter());
+        let values = values.iter().map(|(_, v)| Some(*v)).collect();
         Snapshot {
             now_us,
             look: Arc::new(look),
-            values: Arc::new(Values::from([("one".to_string(), values)])),
+            values: Shown::new(Arc::new(names), values),
             rig: Arc::default(),
             lists: Arc::default(),
         }
@@ -227,11 +214,11 @@ mod tests {
         let Some(News::Values { whole, set, gone }) = news(&topic, None, &a) else {
             panic!()
         };
-        assert!(whole && set == *a.values && gone.is_empty());
+        assert!(whole && set == a.values.to_values() && gone.is_empty());
         let Some(News::Values { whole, set, gone }) = news(&topic, Some(&a), &b) else {
             panic!()
         };
-        assert!(!whole && set == *b.values);
+        assert!(!whole && set == b.values.to_values());
         assert_eq!(gone, [("one".to_string(), "cyan".to_string())]);
         assert_eq!(news(&topic, Some(&b), &b), None);
         assert_eq!(news(&Topic::Rig, Some(&a), &b), None);

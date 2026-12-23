@@ -16,11 +16,14 @@
 //!   are always together.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cells;
+use crate::crew;
 use crate::playback::Key;
+use crate::shown::Names;
 
 const FULL: f64 = 65535.0;
 /// Speeds are stored in hundredths of a cycle per minute.
@@ -194,7 +197,7 @@ impl Beat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-struct Clock {
+pub struct Clock {
     /// Position in the cycle at `at_us`, 0 to 1.
     phase: f64,
     at_us: i64,
@@ -213,124 +216,172 @@ impl Clock {
     }
 }
 
-/// The running effects and where they are in their cycle.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Clocks(#[serde(with = "crate::text::pairs")] BTreeMap<Key, Clock>);
+/// The running effects by their place, in order, and where they are in their cycle.
+#[derive(Debug, Clone, Default)]
+pub struct Clocks(Vec<(u32, Clock)>);
+
+/// [`Clocks`] with names, for another program. Quick to make.
+#[derive(Debug, Clone)]
+pub enum Kept {
+    Here(Arc<Names>, Clocks),
+    Read(Vec<(Key, Clock)>),
+}
+
+impl Serialize for Kept {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Kept::Read(clocks) => clocks.serialize(s),
+            Kept::Here(names, Clocks(clocks)) => {
+                let named = clocks.iter();
+                s.collect_seq(named.filter_map(|(p, c)| Some((names.at(*p as usize)?, c))))
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Kept {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Kept, D::Error> {
+        Vec::deserialize(d).map(Kept::Read)
+    }
+}
+
+/// The values that describe an effect, by [`Param`].
+pub type Params = [u16; PARAMS.len()];
+
+/// Effects in order of the place of the attribute that they move, which is first.
+pub type Running = [(u32, Params)];
+
+/// Those that show.
+fn showing(running: &Running) -> impl Iterator<Item = &(u32, Params)> {
+    running
+        .iter()
+        .filter(|(_, p)| p[Param::Amount as usize] > 0)
+}
 
 impl Clocks {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-}
 
-/// The values of the effects that are in some values.
-#[derive(Debug, Clone, Default)]
-pub struct Running(Vec<(Key, [u16; PARAMS.len()])>);
+    pub fn keep(&self, names: &Arc<Names>) -> Kept {
+        Kept::Here(names.clone(), self.clone())
+    }
 
-impl Running {
-    /// The values of one effect must come after each other, as they do in a map.
-    /// Returns false if `key` is not a value of an effect.
-    pub fn take(&mut self, (unit, name): &Key, value: u16) -> bool {
-        let Some((attribute, param)) = split(name) else {
-            return false;
+    /// Those that have a place in `names`.
+    pub fn take(kept: Kept, names: &Names) -> Clocks {
+        let place = |unit: &str, attribute: &str| {
+            let place = names.find(unit, attribute)?;
+            u32::try_from(place).ok()
         };
-        let last = self.0.last();
-        if !last.is_some_and(|((u, a), _)| u == unit && a == attribute) {
-            let key = (unit.clone(), attribute.to_string());
-            self.0.push((key, [0; PARAMS.len()]));
-        }
-        if let Some((_, params)) = self.0.last_mut() {
-            params[param as usize] = value;
-        }
-        true
+        let mut clocks: Vec<(u32, Clock)> = match kept {
+            Kept::Read(clocks) => clocks
+                .into_iter()
+                .filter_map(|((unit, attribute), c)| Some((place(&unit, &attribute)?, c)))
+                .collect(),
+            Kept::Here(old, Clocks(clocks)) => clocks
+                .into_iter()
+                .filter_map(|(at, c)| {
+                    let (unit, attribute) = old.at(at as usize)?;
+                    Some((place(unit, attribute)?, c))
+                })
+                .collect(),
+        };
+        clocks.sort_by_key(|(place, _)| *place);
+        Clocks(clocks)
     }
 
-    /// Those that show.
-    fn iter(&self) -> impl Iterator<Item = &(Key, [u16; PARAMS.len()])> {
-        let shows = |(_, params): &&(Key, [u16; PARAMS.len()])| params[Param::Amount as usize] > 0;
-        self.0.iter().filter(shows)
-    }
-}
-
-impl Clocks {
     /// Start, stop and change the speed of effects. A new one falls in with an
     /// effect that already has its speed, first of all one on the same unit.
-    pub fn update(&mut self, running: &Running, now_us: i64, beat: &Beat) {
-        let mut next = BTreeMap::new();
+    pub fn update(&mut self, running: &Running, names: &Names, now_us: i64, beat: &Beat) {
+        let mut next = Vec::with_capacity(self.0.len());
         let mut new = Vec::new();
-        for (key, params) in running.iter() {
+        let mut old = self.0.iter().peekable();
+        for &(place, params) in showing(running) {
             let speed = params[Param::Speed as usize];
             let beats = params[Param::Beats as usize];
-            match self.0.get(key) {
-                Some(old) => {
-                    let phase = old.phase_at(now_us, beat);
-                    let at_us = now_us;
-                    next.insert(
-                        key.clone(),
-                        Clock {
-                            phase,
-                            at_us,
-                            speed,
-                            beats,
-                        },
-                    );
-                }
-                None => new.push((key.clone(), speed, beats)),
+            while old.next_if(|(p, _)| *p < place).is_some() {}
+            let mut clock = Clock {
+                phase: 0.0,
+                at_us: now_us,
+                speed,
+                beats,
+            };
+            match old.next_if(|(p, _)| *p == place) {
+                Some((_, old)) => clock.phase = old.phase_at(now_us, beat),
+                None => new.push(next.len()),
             }
+            next.push((place, clock));
         }
-        if new.is_empty() {
-            self.0 = next;
-            return;
-        }
-        let old = next.clone();
-        for (key, speed, beats) in new {
-            let same = || old.iter().filter(|(_, c)| c.speed == speed && c.beats == 0);
-            let found = same().find(|(k, _)| k.0 == key.0).or_else(|| same().next());
-            let phase = found.map_or(0.0, |(_, c)| c.phase);
-            let at_us = now_us;
-            next.insert(
-                key,
-                Clock {
-                    phase,
-                    at_us,
-                    speed,
-                    beats,
-                },
-            );
+        if !new.is_empty() {
+            let old = |i: &usize| new.binary_search(i).is_err();
+            // The first of all that has each speed.
+            let mut first: BTreeMap<u16, f64> = BTreeMap::new();
+            for (_, (_, clock)) in next.iter().enumerate().filter(|(i, _)| old(i)) {
+                if clock.beats == 0 {
+                    first.entry(clock.speed).or_insert(clock.phase);
+                }
+            }
+            let phase = |&i: &usize| {
+                let (place, Clock { speed, .. }) = next[i];
+                let unit = names.around(place as usize);
+                let from = next.partition_point(|(p, _)| (*p as usize) < unit.start);
+                let near = next[from..].iter().enumerate();
+                let mut near = near
+                    .take_while(|(_, (p, _))| (*p as usize) < unit.end)
+                    .filter(|(n, (_, c))| c.speed == speed && c.beats == 0 && old(&(from + n)));
+                let near = near.next().map(|(_, (_, c))| c.phase);
+                near.or_else(|| first.get(&speed).copied()).unwrap_or(0.0)
+            };
+            let phases: Vec<f64> = new.iter().map(phase).collect();
+            for (i, phase) in new.into_iter().zip(phases) {
+                next[i].1.phase = phase;
+            }
         }
         self.0 = next;
     }
 
-    /// Replace each value that has an effect. `values` has none of effects.
-    /// `default` gives the value of an attribute that is not in `values`.
+    /// Replace each value that has an effect, both by place.
     pub fn apply(
         &self,
-        mut values: BTreeMap<Key, u16>,
+        values: &mut [Option<u16>],
         running: &Running,
+        (names, defaults): (&Names, &[u16]),
         now_us: i64,
         beat: &Beat,
-        default: impl Fn(&Key) -> u16,
-    ) -> BTreeMap<Key, u16> {
-        let mut moved = Vec::new();
-        for (key, params) in running.iter() {
-            let value = |p: Param| f64::from(params[p as usize]);
-            let part = |p| value(p) / FULL;
-            let base = values.get(key).copied().unwrap_or_else(|| default(key));
-            let clock = self.0.get(key).map_or(0.0, |c| c.phase_at(now_us, beat));
-            let offset = value(Param::Phase) / 65536.0;
-            let phase = (clock + offset).rem_euclid(1.0);
-            let form = Form::from_code(params[Param::Form as usize]);
-            let at = form.at(phase, value(Param::Width) / 65536.0);
-            let base = f64::from(base);
-            let way = if is_position(&key.1) {
-                (at - 0.5) * FULL
-            } else {
-                at * (part(Param::To) * FULL - base)
-            };
-            let out = base + way * part(Param::Amount);
-            moved.push((key.clone(), out.round().clamp(0.0, FULL) as u16));
+    ) {
+        // The clocks are those of the last update.
+        let mut clocks = self.0.iter().peekable();
+        let running: Vec<(&(u32, Params), Option<&Clock>)> = showing(running)
+            .map(|effect| {
+                while clocks.next_if(|(p, _)| *p < effect.0).is_some() {}
+                let clock = clocks.next_if(|(p, _)| *p == effect.0);
+                (effect, clock.map(|(_, c)| c))
+            })
+            .collect();
+        let before = &*values;
+        let moved = crew::split(&running, 2000, |running| {
+            let each = running.iter().map(|&(&(place, params), clock)| {
+                let at = place as usize;
+                let value = |p: Param| f64::from(params[p as usize]);
+                let part = |p| value(p) / FULL;
+                let base = f64::from(before[at].unwrap_or(defaults[at]));
+                let clock = clock.map_or(0.0, |c| c.phase_at(now_us, beat));
+                let offset = value(Param::Phase) / 65536.0;
+                let phase = (clock + offset).rem_euclid(1.0);
+                let form = Form::from_code(params[Param::Form as usize]);
+                let turn = form.at(phase, value(Param::Width) / 65536.0);
+                let way = if names.at(at).is_some_and(|(_, a)| is_position(a)) {
+                    (turn - 0.5) * FULL
+                } else {
+                    turn * (part(Param::To) * FULL - base)
+                };
+                let out = base + way * part(Param::Amount);
+                (at, out.round().clamp(0.0, FULL) as u16)
+            });
+            each.collect::<Vec<_>>()
+        });
+        for (at, v) in moved.into_iter().flatten() {
+            values[at] = Some(v);
         }
-        values.extend(moved);
-        values
     }
 }

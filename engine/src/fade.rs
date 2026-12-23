@@ -95,6 +95,16 @@ fn check_time(v: i64) -> Result<(), Error> {
 /// `floor(dist * num / den + 1/2)` for `0 <= num <= den`, `den > 0`, without
 /// overflow (bitwise long division; `num` and `den` may use all 128 bits).
 fn mul_div_round(dist: u64, num: u128, den: u128) -> u128 {
+    // This is nearly all of them, and there can be many in a frame.
+    let doubled = num
+        .checked_mul(2 * u128::from(dist))
+        .and_then(|n| n.checked_add(den));
+    if let (Some(n), Some(d)) = (doubled, den.checked_mul(2)) {
+        return match (u64::try_from(n), u64::try_from(d)) {
+            (Ok(n), Ok(d)) => u128::from(n / d),
+            _ => n / d,
+        };
+    }
     let (mut q, mut r) = (0u128, 0u128);
     for bit in (0..64).rev() {
         q <<= 1;

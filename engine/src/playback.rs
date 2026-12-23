@@ -59,18 +59,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cells;
-use crate::cues::{self, CueList, Delays};
-use crate::effects::{self, Beat, Clocks, Param, Running, DEFAULT_TEMPO};
+use crate::crew;
+use crate::cues::{self, Aim, Changes, CueList, Delays};
+use crate::effects::{self, Beat, Clocks, Param, Params, Running, DEFAULT_TEMPO};
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
 use crate::merge;
-use crate::profile::{self, Frame, Renderer, Transition, Values, DIMMER};
-use crate::text::pairs;
+use crate::profile::{self, Frame, Renderer, Transition, DIMMER};
+use crate::shown::{Names, Shown};
 
 pub type Key = (String, String);
 
@@ -307,8 +309,95 @@ struct Layer {
     track: Track,
 }
 
-/// The layers of each attribute, with the one that wins last.
-type Tracks = BTreeMap<Key, Vec<Layer>>;
+/// Where an attribute or a value of an effect on it is among all of a rig, see
+/// [`Names`].
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    /// Of the attribute.
+    at: u32,
+    param: Option<Param>,
+}
+
+impl Place {
+    fn find(names: &Names, unit: &str, attribute: &str) -> Option<Place> {
+        let find = |name| u32::try_from(names.find(unit, name)?).ok();
+        if let Some(at) = find(attribute) {
+            return Some(Place { at, param: None });
+        }
+        let (attribute, param) = effects::split(attribute)?;
+        let (at, param) = (find(attribute)?, Some(param));
+        Some(Place { at, param })
+    }
+}
+
+/// An attribute that lists hold.
+#[derive(Debug, Clone)]
+struct Held {
+    key: Arc<Key>,
+    place: Place,
+    /// The one that wins is last. Shared with earlier tracks if nothing changes.
+    layers: Arc<Vec<Layer>>,
+}
+
+/// All that is held, in order.
+#[derive(Debug, Clone, Default)]
+struct Tracks(Vec<Held>);
+
+impl Tracks {
+    fn get(&self, unit: &str, attribute: &str) -> Option<&[Layer]> {
+        find(self.unit(unit), attribute)
+    }
+
+    /// What is held of one unit.
+    fn unit(&self, unit: &str) -> &[Held] {
+        let from = self.0.partition_point(|h| h.key.0.as_str() < unit);
+        let rest = &self.0[from..];
+        &rest[..rest.partition_point(|h| h.key.0 == unit)]
+    }
+
+    /// One unit after another.
+    fn units(&self) -> impl Iterator<Item = &[Held]> {
+        self.0.chunk_by(|a, b| a.key.0 == b.key.0)
+    }
+}
+
+/// An attribute of the unit that all of these are of.
+fn find<'a>(unit: &'a [Held], attribute: &str) -> Option<&'a [Layer]> {
+    let i = unit.binary_search_by(|h| h.key.1.as_str().cmp(attribute));
+    Some(&unit[i.ok()?].layers)
+}
+
+/// What there is at a virtual time, by place. Only what still moves has to be
+/// calculated again for the next frame.
+struct Course {
+    vt: i64,
+    /// Without effects.
+    values: Vec<Option<u16>>,
+    /// Also those of the programmer, but with what the cues say.
+    effects: Vec<(u32, Params)>,
+    /// For each place its number in `effects`, if there are any.
+    rows: Vec<u32>,
+    /// Ranges in [`Tracks`], each for a unit where something moves.
+    live: Vec<Range<usize>>,
+}
+
+const NONE: u32 = u32::MAX;
+
+impl Course {
+    fn row(&self, at: u32) -> Option<usize> {
+        let row = self.rows.get(at as usize).copied();
+        row.filter(|r| *r != NONE).map(|r| r as usize)
+    }
+}
+
+/// The values of a frame.
+#[derive(Debug, Clone)]
+pub struct Drawn {
+    /// Of cues and programmer.
+    pub plain: Shown,
+    /// With effects, master and blackout.
+    pub output: Shown,
+}
 
 /// All that goes on, for a playback that carries on from here. Quick to make.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,18 +409,28 @@ pub struct Saved {
     last_us: Option<i64>,
     offset_us: i64,
     paused_at: Option<i64>,
-    clocks: Clocks,
+    clocks: effects::Kept,
     beat: Beat,
     master: u16,
     blackout: bool,
 }
 
 fn write_tracks<S: Serializer>(tracks: &Arc<Tracks>, s: S) -> Result<S::Ok, S::Error> {
-    pairs::serialize(tracks, s)
+    s.collect_seq(tracks.0.iter().map(|h| (&*h.key, &*h.layers)))
 }
 
 fn read_tracks<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Tracks>, D::Error> {
-    pairs::deserialize(d).map(Arc::new)
+    let all = Vec::<(Key, Vec<Layer>)>::deserialize(d)?;
+    let held = |(key, layers): (Key, _)| Held {
+        key: Arc::new(key),
+        // Known once there is a rig, see [`Playback::fit`].
+        place: Place {
+            at: NONE,
+            param: None,
+        },
+        layers: Arc::new(layers),
+    };
+    Ok(Arc::new(Tracks(all.into_iter().map(held).collect())))
 }
 
 /// A dark unit that a later cue lights.
@@ -339,7 +438,7 @@ struct Next {
     /// What lights it: its dimmers, and the effects on them.
     lights: Vec<Key>,
     /// What it will have in that cue, without `lights`.
-    values: Vec<(Key, (u16, String))>,
+    values: Vec<(Key, u16)>,
 }
 
 /// By unit.
@@ -353,13 +452,23 @@ fn is_light(attribute: &str) -> bool {
 }
 
 /// `target` where the units that are `ready` have what is planned for them.
-fn ahead(mut target: cues::State, plan: &Plan, ready: &BTreeSet<String>) -> cues::State {
+fn ahead<'a>(
+    mut target: Vec<Aim<'a>>,
+    changes: &Changes,
+    plan: &'a Plan,
+    ready: &BTreeSet<String>,
+) -> Vec<Aim<'a>> {
     if ready.is_empty() {
         return target;
     }
-    target.retain(|(unit, attribute), _| !ready.contains(unit) || is_light(attribute));
+    target.retain(|aim| !ready.contains(&aim.key.0) || is_light(&aim.key.1));
     let next = ready.iter().filter_map(|unit| plan.get(unit));
-    target.extend(next.flat_map(|n| n.values.iter().cloned()));
+    target.extend(next.flat_map(|n| &n.values).map(|(key, value)| Aim {
+        key,
+        value: *value,
+        set: changes.contains_key(key),
+    }));
+    target.sort_by_key(|aim| aim.key);
     target
 }
 
@@ -445,30 +554,6 @@ fn shows<'a>(
         })
 }
 
-/// The attributes of a unit so far, going through [`Tracks`] in order. An
-/// attribute comes before its cells and effects, so what these need is always
-/// there, without looking it up among all units.
-#[derive(Default)]
-struct Before<'a> {
-    unit: &'a str,
-    seen: Vec<(&'a str, &'a [Layer])>,
-}
-
-impl<'a> Before<'a> {
-    fn push(&mut self, (unit, attribute): &'a Key, layers: &'a [Layer]) {
-        if self.unit != unit {
-            self.unit = unit;
-            self.seen.clear();
-        }
-        self.seen.push((attribute, layers));
-    }
-
-    fn get(&self, attribute: &str) -> Option<&'a [Layer]> {
-        let i = self.seen.binary_search_by(|(a, _)| (*a).cmp(attribute));
-        Some(self.seen[i.ok()?].1)
-    }
-}
-
 fn position(order: &[String], cue_id: &str) -> Result<usize, Error> {
     let found = order.iter().position(|c| c == cue_id);
     found.ok_or(Error::CurrentCueMissing)
@@ -477,11 +562,13 @@ fn position(order: &[String], cue_id: &str) -> Result<usize, Error> {
 pub struct Playback {
     renderer: Renderer,
     /// These override the cues.
-    programmer: BTreeMap<Key, u16>,
+    programmer: BTreeMap<Key, (Place, u16)>,
     lists: BTreeMap<u64, Playing>,
     /// Of the lists with units that can get ready.
     plans: BTreeMap<u64, Plan>,
     tracks: Arc<Tracks>,
+    /// Of the last frame, until `tracks` or `lists` change.
+    course: Option<Course>,
     /// Counts the commands that start or release cues.
     count: u64,
     /// Time of the last command; nothing may be earlier.
@@ -504,6 +591,7 @@ impl Playback {
             lists: BTreeMap::new(),
             plans: BTreeMap::new(),
             tracks: Arc::default(),
+            course: None,
             count: 0,
             last_us: None,
             offset_us: 0,
@@ -523,7 +611,7 @@ impl Playback {
             last_us: self.last_us,
             offset_us: self.offset_us,
             paused_at: self.paused_at,
-            clocks: self.clocks.clone(),
+            clocks: self.clocks.keep(self.renderer.places()),
             beat: self.beat,
             master: self.master,
             blackout: self.blackout,
@@ -540,7 +628,7 @@ impl Playback {
         self.last_us = saved.last_us;
         self.offset_us = saved.offset_us;
         self.paused_at = saved.paused_at;
-        self.clocks = saved.clocks;
+        self.clocks = Clocks::take(saved.clocks, self.renderer.places());
         self.beat = saved.beat;
         self.master = saved.master;
         self.blackout = saved.blackout;
@@ -560,6 +648,8 @@ impl Playback {
     /// Go on with another patch. Values that it has no place for are gone. Call
     /// [`Playback::refresh`] with cues that fit it.
     pub fn set_renderer(&mut self, renderer: Renderer) {
+        let clocks = self.clocks.keep(self.renderer.places());
+        self.clocks = Clocks::take(clocks, renderer.places());
         self.renderer = renderer;
         self.fit();
         self.clear_programmer(None, None);
@@ -567,11 +657,17 @@ impl Playback {
 
     /// Drop what the patch has no place for.
     fn fit(&mut self) {
+        self.course = None;
         let mut tracks = Arc::unwrap_or_clone(std::mem::take(&mut self.tracks));
-        tracks.retain(|k, pile| {
+        tracks.0.retain_mut(|held| {
+            let (k, pile) = (&held.key, Arc::make_mut(&mut held.layers));
             let Ok((default, snap)) = self.settable(&k.0, &k.1) else {
                 return false;
             };
+            let Some(place) = Place::find(self.renderer.places(), &k.0, &k.1) else {
+                return false;
+            };
+            held.place = place;
             pile.retain_mut(|Layer { track: t, .. }| {
                 // One on its way to the default of another type never gets there.
                 if t.released && default != t.default {
@@ -627,7 +723,14 @@ impl Playback {
         self.settable(fixture, attribute)?;
         let value = u16::try_from(value).map_err(|_| merge::Error::InvalidValue)?;
         let key = (fixture.to_string(), attribute.to_string());
-        self.programmer.insert(key, value);
+        let place = Place::find(self.renderer.places(), fixture, attribute);
+        let place = place.ok_or(Error::UnknownAttribute)?;
+        self.programmer.insert(key, (place, value));
+        let course = self.course.as_ref();
+        if place.param.is_some() && course.is_some_and(|c| c.row(place.at).is_none()) {
+            // It needs a row for this effect.
+            self.course = None;
+        }
         Ok(())
     }
 
@@ -675,6 +778,7 @@ impl Playback {
 
     pub fn set_level(&mut self, list: u64, level: u16) {
         self.lists.entry(list).or_default().level = level;
+        self.course = None;
     }
 
     pub fn priority(&self, list: u64) -> u8 {
@@ -695,18 +799,19 @@ impl Playback {
         }
         let vt = self.virtual_time(now_us)?;
         let mut tracks = Tracks::clone(&self.tracks);
-        for (k, layers) in &mut tracks {
+        for Held { key: k, layers, .. } in &mut tracks.0 {
+            let layers = Arc::make_mut(layers);
             let mine = |l: &Layer| l.list == list && !l.track.released;
             // The attribute that an effect moves, and whether it is this one.
             let moves = effects::split(&k.1).filter(|(_, p)| *p == Param::Amount);
-            let near = |name: String| self.tracks.get(&(k.0.clone(), name));
+            let near = |name: &str| self.tracks.get(&k.0, name);
             let Some(i) = layers.iter().position(mine) else {
                 // Between an effect and the attribute that it moves, one hides the
                 // other.
                 let other = match (moves, effects::split(&k.1)) {
-                    (Some((attribute, _)), _) => near(attribute.to_string()),
+                    (Some((attribute, _)), _) => near(attribute),
                     (None, Some(_)) => None,
-                    (None, None) => near(Param::Amount.of(&k.1)),
+                    (None, None) => near(&Param::Amount.of(&k.1)),
                 };
                 let over = other.and_then(|p| p.iter().find(|l| mine(l)));
                 if let Some((_, at)) = over.map(|l| l.rank) {
@@ -724,7 +829,7 @@ impl Playback {
             if priority > old {
                 let above = &layers[i + 1..];
                 let to = i + above.iter().take_while(|l| l.rank < rank).count();
-                let hides = || near(Param::Amount.of(&k.1)).is_some();
+                let hides = || near(&Param::Amount.of(&k.1)).is_some();
                 if to > i || moves.is_some() || hides() {
                     self.lift(k, layers, (i, to), rank, vt, s)?;
                 } else {
@@ -736,7 +841,7 @@ impl Playback {
             self.sink(k, layers, i, vt, s)?;
         }
         self.lists.entry(list).or_default().priority = priority;
-        self.tracks = Arc::new(tracks);
+        self.replace(tracks);
         self.last_us = Some(now_us);
         Ok(())
     }
@@ -813,10 +918,8 @@ impl Playback {
 
     /// The result of these layers of `key`, of which there is at least one.
     fn pile(&self, key: &Key, layers: &[Layer], vt: i64) -> Pile {
-        self.pile_in(&key.1, layers, vt, |attribute| {
-            let pile = self.tracks.get(&(key.0.clone(), attribute.to_string()));
-            pile.map(Vec::as_slice)
-        })
+        let near = |attribute: &str| self.tracks.get(&key.0, attribute);
+        self.pile_in(&key.1, layers, vt, near)
     }
 
     /// `near` gives the layers of another attribute of the same unit. This is
@@ -876,25 +979,22 @@ impl Playback {
 
     pub fn status(&self, now_us: i64) -> Result<Status, Error> {
         let vt = self.virtual_time(now_us)?;
-        let mut layers = self.tracks.values().flatten();
+        let moves = |held: &[Held]| {
+            let mut layers = held.iter().flat_map(|h| &*h.layers);
+            layers.any(|l| l.track.moving(vt))
+        };
+        let course = self.course.as_ref().filter(|c| c.vt <= vt);
+        let fading = match course {
+            Some(c) => c
+                .live
+                .iter()
+                .any(|unit| moves(&self.tracks.0[unit.clone()])),
+            None => moves(&self.tracks.0),
+        };
         Ok(Status {
-            fading: layers.any(|l| l.track.moving(vt)),
+            fading,
             paused: self.is_paused(),
         })
-    }
-
-    /// [`Playback::values_at`] without the values that describe effects, and with
-    /// the programmer.
-    pub fn plain_values_at(&self, now_us: i64) -> Result<BTreeMap<Key, u16>, Error> {
-        let vt = self.virtual_time(now_us)?;
-        let plain = |k: &Key| effects::split(&k.1).is_none();
-        let programmer = self.programmer.iter().filter(|(k, _)| plain(k));
-        Ok(self
-            .piles(vt)
-            .filter(|(k, _)| plain(k))
-            .chain(programmer.map(|(k, &v)| (k, v)))
-            .map(|(k, v)| (k.clone(), v))
-            .collect())
     }
 
     /// Playback values at `now_us` (programmer values excluded). Released
@@ -904,37 +1004,40 @@ impl Playback {
         Ok(self.piles(vt).map(|(k, v)| (k.clone(), v)).collect())
     }
 
+    /// [`Playback::values_at`] one after another.
+    pub fn piles_at(&self, now_us: i64) -> Result<impl Iterator<Item = (&Key, u16)>, Error> {
+        let vt = self.virtual_time(now_us)?;
+        Ok(self.piles(vt))
+    }
+
     fn piles(&self, vt: i64) -> impl Iterator<Item = (&Key, u16)> + '_ {
-        // A list by itself needs them for its level.
-        let several = self.lists.len() > 1 || self.lists.values().any(|l| l.level < FULL);
-        let mut before = Before::default();
-        self.tracks.iter().filter_map(move |(k, layers)| {
-            if several {
-                before.push(k, layers);
-            }
-            let pile = self.pile_in(&k.1, layers, vt, |attribute| before.get(attribute));
-            pile.held.then_some((k, pile.value))
+        self.tracks.units().flat_map(move |unit| {
+            unit.iter().filter_map(move |h| {
+                let pile = self.pile_in(&h.key.1, &h.layers, vt, |a| find(unit, a));
+                pile.held.then_some((&*h.key, pile.value))
+            })
         })
     }
 
     /// Where the effects of the cues are going: `amount`, `speed` and so on,
     /// without those that are on their way out.
-    pub fn effect_targets<'a>(&'a self) -> BTreeMap<Key, u16> {
+    pub fn effect_targets(&self) -> BTreeMap<Key, u16> {
         fn top(pile: &[Layer]) -> Option<&Layer> {
             pile.iter().rev().find(|l| !l.track.released)
         }
-        let mut before = Before::default();
-        let target = |(k, pile): (_, &'a Vec<Layer>)| {
-            before.push(k, pile);
+        let effects = self.tracks.0.iter().filter(|h| h.place.param.is_some());
+        let target = |held: &Held| {
+            let k = &held.key;
             let (attribute, _) = effects::split(&k.1)?;
-            let layer = top(pile)?;
-            let plain = before.get(attribute);
-            let hidden = plain
+            let layer = top(&held.layers)?;
+            let hidden = self
+                .tracks
+                .get(&k.0, attribute)
                 .and_then(top)
                 .is_some_and(|p| p.list != layer.list && p.rank > layer.rank);
-            (!hidden).then(|| (k.clone(), layer.track.target))
+            (!hidden).then(|| (Key::clone(k), layer.track.target))
         };
-        self.tracks.iter().filter_map(target).collect()
+        effects.filter_map(target).collect()
     }
 
     /// Hundredths of a beat per minute.
@@ -987,85 +1090,161 @@ impl Playback {
         self.blackout = on;
     }
 
-    /// What `values` become at `now_us` with their effects, the master and
-    /// blackout.
-    pub fn output(
-        &self,
-        mut values: BTreeMap<Key, u16>,
-        now_us: i64,
-    ) -> Result<BTreeMap<Key, u16>, Error> {
-        let mut running = Running::default();
-        values.retain(|k, v| !running.take(k, *v));
-        self.moved(values, &running, now_us)
-    }
-
-    fn moved(
-        &self,
-        values: BTreeMap<Key, u16>,
-        running: &Running,
-        now_us: i64,
-    ) -> Result<BTreeMap<Key, u16>, Error> {
-        let vt = self.virtual_time(now_us)?;
-        let default = |k: &Key| {
-            let default = self.renderer.default_of(&k.0, &k.1);
-            default.and_then(|d| u16::try_from(d).ok()).unwrap_or(0)
-        };
-        let mut out = self.clocks.apply(values, running, vt, &self.beat, default);
-        let master = if self.blackout { 0 } else { self.master };
-        if master < u16::MAX {
-            for fixture in self.renderer.fixtures() {
-                if self.renderer.default_of(fixture, DIMMER).is_some() {
-                    let key = (fixture.clone(), DIMMER.to_string());
-                    let full = out.get(&key).copied().unwrap_or_else(|| default(&key));
-                    let level = u32::from(full) * u32::from(master) / u32::from(u16::MAX);
-                    out.insert(key, level as u16);
+    /// Everything that is held, still to be calculated.
+    fn course(&self) -> Course {
+        let names = self.renderer.places();
+        let places = self.tracks.0.iter().map(|h| h.place);
+        let places = places.chain(self.programmer.values().map(|(place, _)| *place));
+        let effects = places.filter(|p| p.param.is_some()).map(|p| p.at);
+        let mut effects: Vec<u32> = effects.collect();
+        effects.sort_unstable();
+        effects.dedup();
+        let mut rows = Vec::new();
+        if !effects.is_empty() {
+            rows = vec![NONE; names.len()];
+            for (i, at) in effects.iter().enumerate() {
+                rows[*at as usize] = i as u32;
+            }
+        }
+        let mut live: Vec<Range<usize>> = Vec::new();
+        let mut unit = 0..0;
+        for (i, held) in self.tracks.0.iter().enumerate() {
+            let at = held.place.at as usize;
+            match live.last_mut().filter(|_| unit.contains(&at)) {
+                Some(last) => last.end = i + 1,
+                None => {
+                    unit = names.around(at);
+                    live.push(i..i + 1);
                 }
             }
         }
-        Ok(out)
+        Course {
+            vt: i64::MIN,
+            values: vec![None; names.len()],
+            effects: effects
+                .into_iter()
+                .map(|at| (at, Params::default()))
+                .collect(),
+            rows,
+            live,
+        }
+    }
+
+    /// Bring `course` to a later time.
+    fn go_on(&self, course: &mut Course, vt: i64) {
+        let all: usize = course.live.iter().map(Range::len).sum();
+        let least = course.live.len() * 3000 / all.max(1);
+        let parts = crew::split(&course.live, least, |units| {
+            let mut out = Vec::new();
+            let mut live = Vec::new();
+            for range in units {
+                let unit = &self.tracks.0[range.clone()];
+                let mut moves = false;
+                for Held { key, place, layers } in unit {
+                    let pile = self.pile_in(&key.1, layers, vt, |a| find(unit, a));
+                    out.push((*place, pile.held.then_some(pile.value)));
+                    let ends = layers
+                        .iter()
+                        .map(|l| l.track.settled_us.max(l.track.end_us));
+                    moves |= ends.max().is_some_and(|end| end > i128::from(vt));
+                }
+                if moves {
+                    live.push(range.clone());
+                }
+            }
+            (out, live)
+        });
+        course.vt = vt;
+        course.live.clear();
+        for (values, live) in parts {
+            for (Place { at, param }, v) in values {
+                match param {
+                    None => course.values[at as usize] = v,
+                    Some(param) => {
+                        if let Some(row) = course.row(at) {
+                            course.effects[row].1[param as usize] = v.unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            course.live.extend(live);
+        }
+    }
+
+    /// Put the programmer over it. Returns the values by place without effects,
+    /// and the effects.
+    fn override_with(&self, course: &Course) -> (Vec<Option<u16>>, Vec<(u32, Params)>) {
+        let mut values = course.values.clone();
+        let mut effects = course.effects.clone();
+        for &(Place { at, param }, v) in self.programmer.values() {
+            match param {
+                None => values[at as usize] = Some(v),
+                Some(param) => {
+                    if let Some(row) = course.row(at) {
+                        effects[row].1[param as usize] = v;
+                    }
+                }
+            }
+        }
+        (values, effects)
+    }
+
+    /// With effects, the master and blackout.
+    fn finish(&self, plain: Vec<Option<u16>>, running: &Running, vt: i64) -> Drawn {
+        let names = self.renderer.places();
+        let defaults = self.renderer.defaults();
+        let mut out = plain.clone();
+        self.clocks
+            .apply(&mut out, running, (names, defaults), vt, &self.beat);
+        let master = if self.blackout { 0 } else { self.master };
+        if master < u16::MAX {
+            for &at in self.renderer.dimmers() {
+                let full = out[at].unwrap_or(defaults[at]);
+                let level = u32::from(full) * u32::from(master) / u32::from(u16::MAX);
+                out[at] = Some(level as u16);
+            }
+        }
+        Drawn {
+            plain: Shown::new(names.clone(), plain),
+            output: Shown::new(names.clone(), out),
+        }
+    }
+
+    /// What a frame at `now_us` would show. Changes nothing.
+    pub fn drawn_at(&self, now_us: i64) -> Result<Drawn, Error> {
+        let vt = self.virtual_time(now_us)?;
+        let mut course = self.course();
+        self.go_on(&mut course, vt);
+        let (plain, running) = self.override_with(&course);
+        Ok(self.finish(plain, &running, vt))
     }
 
     /// Merge playback values with programmer values and render one frame per
     /// universe into `frames` (in `renderer().universes()` order). On error
-    /// the buffers are untouched.
+    /// the buffers are untouched. Effects start and stop here.
     /// Returns what was rendered.
-    pub fn render_into(&mut self, now_us: i64, frames: &mut [Frame]) -> Result<Values, Error> {
-        let out = self.values_out(now_us)?;
-        self.renderer.render_into(&out, frames)?;
-        Ok(out)
+    pub fn render_into(&mut self, now_us: i64, frames: &mut [Frame]) -> Result<Drawn, Error> {
+        let vt = self.virtual_time(now_us)?;
+        let course = self.course.take().filter(|c| c.vt <= vt);
+        let mut course = course.unwrap_or_else(|| self.course());
+        self.go_on(&mut course, vt);
+        let (plain, running) = self.override_with(&course);
+        self.course = Some(course);
+        let names = self.renderer.places();
+        self.clocks.update(&running, names, vt, &self.beat);
+        let drawn = self.finish(plain, &running, vt);
+        self.renderer.draw(drawn.output.values(), frames)?;
+        Ok(drawn)
     }
 
-    /// What `render_into` renders, by fixture. Effects start and stop here.
-    fn values_out(&mut self, now_us: i64) -> Result<Values, Error> {
-        let vt = self.virtual_time(now_us)?;
-        // Both are in order, and the programmer goes before the cues.
-        let mut programmer = self.programmer.iter().peekable();
-        let mut plain = Vec::new();
-        let mut running = Running::default();
-        let mut take = |k: &Key, v: u16| {
-            if !running.take(k, v) {
-                plain.push((k.clone(), v));
-            }
-        };
-        for (k, v) in self.piles(vt) {
-            while let Some((over, &v)) = programmer.next_if(|(over, _)| *over < k) {
-                take(over, v);
-            }
-            match programmer.next_if(|(over, _)| *over == k) {
-                Some((_, &v)) => take(k, v),
-                None => take(k, v),
-            }
+    /// Put new tracks in place of the old ones.
+    fn replace(&mut self, tracks: Tracks) {
+        self.course = None;
+        let old = std::mem::replace(&mut self.tracks, Arc::new(tracks));
+        // Nobody should wait for that.
+        if old.0.len() > 5000 {
+            crew::drop_later(old);
         }
-        programmer.for_each(|(k, &v)| take(k, v));
-        self.clocks.update(&running, vt, &self.beat);
-        let plain = plain.into_iter().collect();
-        let mut out = Values::new();
-        for ((fixture, attribute), v) in self.moved(plain, &running, now_us)? {
-            out.entry(fixture)
-                .or_default()
-                .insert(attribute, u64::from(v));
-        }
-        Ok(out)
     }
 
     /// The cue that `go` would start (the first one when none is current).
@@ -1138,7 +1317,7 @@ impl Playback {
     pub fn release(&mut self, list: u64, now_us: i64, s: FadeSettings) -> Result<(), Error> {
         let offset = self.resumed_offset(now_us)?;
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
-        let tracks = self.retarget(list, &cues::State::new(), |_, _| false, vt, |_| s)?;
+        let tracks = self.retarget(list, &[], false, vt, |_| s)?;
         self.commit(list, now_us, offset, None, tracks);
         self.expect(list, Plan::new(), BTreeSet::new());
         Ok(())
@@ -1168,18 +1347,20 @@ impl Playback {
             down_us: 0,
             curve: fade::Curve::Linear,
         };
-        let (target, plan, ready) = match self.ahead(list, cues, id) {
+        let (plan, ready) = match self.ahead(list, cues, id) {
             Ok(found) => found,
             Err(e) => {
                 self.plans.remove(&list);
                 return Err(e);
             }
         };
-        self.tracks = {
-            let stored = stored.filter(|(cue, _)| cue == id);
-            let set = |k: &Key, _| stored.is_some_and(|(_, keys)| keys.contains(k));
-            Arc::new(self.retarget(list, &target, set, vt, |_| at_once)?)
-        };
+        let mut target = ahead(cues.aims(id)?, cues.changes(id)?, &plan, &ready);
+        let stored = stored.filter(|(cue, _)| cue == id);
+        for aim in &mut target {
+            aim.set = stored.is_some_and(|(_, keys)| keys.contains(aim.key));
+        }
+        let tracks = self.retarget(list, &target, false, vt, |_| at_once)?;
+        self.replace(tracks);
         self.expect(list, plan, ready);
         self.count += 1;
         self.last_us = Some(now_us);
@@ -1214,9 +1395,8 @@ impl Playback {
     ) -> Result<(), Error> {
         let offset = self.resumed_offset(now_us)?;
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
-        let (target, plan, ready) = self.ahead(list, cues, cue_id)?;
-        let changes = cues.changes(cue_id)?;
-        let set = |k: &Key, new| new || changes.contains_key(k);
+        let (plan, ready) = self.ahead(list, cues, cue_id)?;
+        let target = ahead(cues.aims(cue_id)?, cues.changes(cue_id)?, &plan, &ready);
         let times = cues.own_times(cue_id)?;
         let delays = Delays::new(cues.shifts(cue_id)?);
         let time = |k: &Key| {
@@ -1227,27 +1407,25 @@ impl Playback {
             let delay_us = s.delay_us.saturating_add(delays.of(&k.0, &k.1));
             FadeSettings { delay_us, ..s }
         };
-        let tracks = self.retarget(list, &target, set, vt, time)?;
+        let tracks = self.retarget(list, &target, true, vt, time)?;
         self.commit(list, now_us, offset, Some(cue_id.to_string()), tracks);
         self.expect(list, plan, ready);
         Ok(())
     }
 
-    /// What the list goes to in this cue, what dark units can get ready for then,
-    /// and those that already are.
+    /// What dark units can get ready for in this cue, and those that already are.
     fn ahead(
         &self,
         list: u64,
         cues: &CueList,
         cue_id: &str,
-    ) -> Result<(cues::State, Plan, BTreeSet<String>), Error> {
-        let target = cues.state_at(cue_id)?;
-        let plan = self.plan(cues, cue_id, &target)?;
+    ) -> Result<(Plan, BTreeSet<String>), Error> {
+        let plan = self.plan(cues, cue_id)?;
         let ready = self.lists.get(&list).map(|l| &l.ready);
         let ready = ready.into_iter().flatten();
         let ready = ready.filter(|unit| plan.contains_key(*unit)).cloned();
-        let ready: BTreeSet<String> = ready.collect();
-        Ok((ahead(target, &plan, &ready), plan, ready))
+        let ready = ready.collect();
+        Ok((plan, ready))
     }
 
     fn expect(&mut self, list: u64, plan: Plan, ready: BTreeSet<String>) {
@@ -1258,10 +1436,11 @@ impl Playback {
         };
     }
 
-    /// The units that are dark in this cue, where `state` is what it holds, and
-    /// that the next cue to light them wants to get ready.
-    fn plan(&self, cues: &CueList, cue_id: &str, state: &cues::State) -> Result<Plan, Error> {
+    /// The units that are dark in this cue, and that the next cue to light them
+    /// wants to get ready.
+    fn plan(&self, cues: &CueList, cue_id: &str) -> Result<Plan, Error> {
         let mut plan = Plan::new();
+        cues.changes(cue_id)?;
         let order = cues.order();
         let mut later = &order[position(&order, cue_id)? + 1..];
         while let [rest @ .., last] = later {
@@ -1273,54 +1452,86 @@ impl Playback {
         if later.is_empty() {
             return Ok(plan);
         }
-        let value = |state: &cues::State, k: &Key| match state.get(k) {
-            Some(&(v, _)) => u64::from(v),
-            None => self.renderer.default_of(&k.0, &k.1).unwrap_or(0),
+        let now = cues.aims(cue_id)?;
+        let now_of = |unit: &str| {
+            let rest = &now[now.partition_point(|a| a.key.0.as_str() < unit)..];
+            &rest[..rest.partition_point(|a| a.key.0 == unit)]
         };
-        let mut dark: BTreeMap<&String, Vec<Key>> = BTreeMap::new();
+        let default = |unit: &str, a: &str| {
+            let default = self.renderer.default_of(unit, a).unwrap_or(0);
+            u16::try_from(default).unwrap_or(FULL)
+        };
+        let mut dark: BTreeMap<&str, Vec<Key>> = BTreeMap::new();
+        // What they have, cue by cue.
+        let mut state: BTreeMap<&Key, u16> = BTreeMap::new();
         for unit in self.renderer.fixtures() {
-            let names = self.renderer.names(unit).filter(|a| is_light(a));
-            let lights = names.flat_map(|a| {
-                let key = |a: String| (unit.clone(), a);
-                [key(a.to_string()), key(Param::Amount.of(a))]
-            });
-            let lights: Vec<Key> = lights.collect();
-            if !lights.is_empty() && lights.iter().all(|k| value(state, k) == 0) {
-                dark.insert(unit, lights);
-            }
-        }
-        let mut state = state.clone();
-        for id in later {
-            cues.step_in(&mut state, id)?;
-            // Only these can have become lit, or all of them.
-            let changes = cues.changes(id)?;
-            let lit: Vec<String> = match cues.is_block(id)? {
-                true => dark.keys().map(|u| (*u).clone()).collect(),
-                false => {
-                    let lights = changes.keys().filter(|(_, a)| is_light(a));
-                    let units: BTreeSet<&String> = lights.map(|(u, _)| u).collect();
-                    units.into_iter().cloned().collect()
-                }
+            let held = now_of(unit);
+            let lit = |a: &str| match held.binary_search_by(|h| h.key.1.as_str().cmp(a)) {
+                Ok(i) => held[i].value > 0,
+                Err(_) => default(unit, a) > 0,
             };
-            for unit in lit {
-                let is_lit = |l: &Vec<Key>| l.iter().any(|k| value(&state, k) > 0);
-                if !dark.get(&unit).is_some_and(is_lit) {
+            let names = || self.renderer.names(unit).filter(|a| is_light(a));
+            // Most are lit, and the first dimmer tells it.
+            if names().next().is_none() || names().any(|a| lit(a) || lit(&Param::Amount.of(a))) {
+                continue;
+            }
+            let key = |a: String| (unit.clone(), a);
+            let lights = names().flat_map(|a| [key(a.to_string()), key(Param::Amount.of(a))]);
+            dark.insert(unit, lights.collect());
+            state.extend(held.iter().map(|a| (a.key, a.value)));
+        }
+        for id in later {
+            if dark.is_empty() {
+                break;
+            }
+            let block = cues.is_block(id)?;
+            if block {
+                state.clear();
+            }
+            // Only these can have become lit, or all of them.
+            let mut changed: Vec<&str> = Vec::new();
+            let mut last: Option<(&str, bool)> = None;
+            for (k, change) in cues.changes(id)? {
+                let unit = k.0.as_str();
+                let is_dark = match last {
+                    Some((u, is_dark)) if u == unit => is_dark,
+                    _ => dark.contains_key(unit),
+                };
+                last = Some((unit, is_dark));
+                if !is_dark {
                     continue;
                 }
-                let lights = dark.remove(&unit).unwrap_or_default();
+                match change {
+                    Some(v) => state.insert(k, *v),
+                    None => state.remove(k),
+                };
+                if is_light(&k.1) && changed.last() != Some(&unit) {
+                    changed.push(unit);
+                }
+            }
+            if block {
+                changed = dark.keys().copied().collect();
+            }
+            for unit in changed {
+                let is_lit = |k: &Key| match state.get(k) {
+                    Some(v) => *v > 0,
+                    None => default(&k.0, &k.1) > 0,
+                };
+                if !dark.get(unit).is_some_and(|l| l.iter().any(is_lit)) {
+                    continue;
+                }
+                let lights = dark.remove(unit).unwrap_or_default();
                 if cues.mib(id)? {
-                    let from = (unit.clone(), String::new());
-                    let values = state.range(from..).take_while(|(k, _)| k.0 == unit);
+                    let from = (unit.to_string(), String::new());
+                    let values = state.range::<&Key, _>(&from..);
+                    let values = values.take_while(|(k, _)| k.0 == unit);
                     // One that cannot be set is for that cue to complain about.
                     let values = values
                         .filter(|(k, _)| !is_light(&k.1) && self.settable(&k.0, &k.1).is_ok())
-                        .map(|(k, v)| (k.clone(), v.clone()));
+                        .map(|(k, v)| (Key::clone(k), *v));
                     let values = values.collect();
-                    plan.insert(unit, Next { lights, values });
+                    plan.insert(unit.to_string(), Next { lights, values });
                 }
-            }
-            if dark.is_empty() {
-                break;
             }
         }
         Ok(plan)
@@ -1331,7 +1542,7 @@ impl Playback {
         let Some(id) = self.current_cue(list) else {
             return Ok(());
         };
-        let (_, plan, ready) = self.ahead(list, cues, id)?;
+        let (plan, ready) = self.ahead(list, cues, id)?;
         self.expect(list, plan, ready);
         Ok(())
     }
@@ -1354,9 +1565,10 @@ impl Playback {
         };
         let mut ready = playing.ready.clone();
         ready.extend(now);
-        let target = ahead(cues.state_at(id)?, plan, &ready);
-        let tracks = self.retarget(list, &target, |_, _| false, vt, |_| PREPARE)?;
-        self.tracks = Arc::new(tracks);
+        let mut target = ahead(cues.aims(id)?, cues.changes(id)?, plan, &ready);
+        target.iter_mut().for_each(|aim| aim.set = false);
+        let tracks = self.retarget(list, &target, false, vt, |_| PREPARE)?;
+        self.replace(tracks);
         self.lists.entry(list).or_default().ready = ready;
         self.count += 1;
         self.last_us = Some(now_us);
@@ -1364,39 +1576,104 @@ impl Playback {
     }
 
     /// Whether the unit is dark on stage, and no other list holds it.
-    fn is_free(&self, list: u64, unit: &String, next: &Next, vt: i64) -> bool {
+    fn is_free(&self, list: u64, unit: &str, next: &Next, vt: i64) -> bool {
         let dark = |k: &Key| {
-            let on_stage = || match self.tracks.get(k) {
+            let on_stage = || match self.tracks.get(&k.0, &k.1) {
                 Some(layers) => self.pile(k, layers, vt).value,
                 None => 0,
             };
-            self.programmer.get(k).copied().unwrap_or_else(on_stage) == 0
+            self.programmer.get(k).map_or_else(on_stage, |(_, v)| *v) == 0
         };
-        let from = (unit.clone(), String::new());
-        let mut held = self.tracks.range(from..).take_while(|(k, _)| k.0 == *unit);
-        next.lights.iter().all(dark)
-            && held.all(|(_, layers)| layers.iter().all(|l| l.list == list || l.track.released))
+        let mut layers = self.tracks.unit(unit).iter().flat_map(|h| &*h.layers);
+        next.lights.iter().all(dark) && layers.all(|l| l.list == list || l.track.released)
     }
 
     /// New tracks where `list` goes to `target` at virtual time `vt`. Does not
-    /// change `self`. What it `sets`, given an attribute and whether it gets
-    /// another value, and what the list did not hold, goes over the other lists
-    /// with the same priority.
+    /// change `self`. What `target` sets, what the list did not hold and, with
+    /// `new_wins`, what gets another value goes over the other lists with the same
+    /// priority.
     fn retarget(
         &self,
         list: u64,
-        target: &cues::State,
-        sets: impl Fn(&Key, bool) -> bool,
+        target: &[Aim],
+        new_wins: bool,
+        vt: i64,
+        time: impl Fn(&Key) -> FadeSettings + Sync,
+    ) -> Result<Tracks, Error> {
+        // Parts of both that go together, cut where the longer one is.
+        const PART: usize = 1000;
+        let held = &self.tracks.0;
+        let cuts = match held.len() > target.len() {
+            true => held.iter().step_by(PART).map(|h| &*h.key).collect(),
+            false => target
+                .iter()
+                .step_by(PART)
+                .map(|a| a.key)
+                .collect::<Vec<_>>(),
+        };
+        let mut parts: Vec<(&[Held], &[Aim])> = Vec::new();
+        let (mut held, mut target) = (&held[..], target);
+        for cut in cuts.into_iter().skip(1) {
+            let (first, rest) = held.split_at(held.partition_point(|h| *h.key < *cut));
+            let (aims, others) = target.split_at(target.partition_point(|a| a.key < cut));
+            parts.push((first, aims));
+            (held, target) = (rest, others);
+        }
+        parts.push((held, target));
+        let done: Vec<Result<Vec<Held>, Error>> = crew::split(&parts, 2, |parts| {
+            let mut out = Vec::new();
+            for (held, target) in parts {
+                self.retarget_part(&mut out, list, (held, target), new_wins, vt, &time)?;
+            }
+            Ok(out)
+        });
+        let mut all = Vec::new();
+        for part in done {
+            let mut part = part?;
+            match all.is_empty() {
+                true => all = part,
+                false => all.append(&mut part),
+            }
+        }
+        Ok(Tracks(all))
+    }
+
+    /// `held` and `target` are for the same part of the rig.
+    fn retarget_part(
+        &self,
+        out: &mut Vec<Held>,
+        list: u64,
+        (held, target): (&[Held], &[Aim]),
+        new_wins: bool,
         vt: i64,
         time: impl Fn(&Key) -> FadeSettings,
-    ) -> Result<Tracks, Error> {
+    ) -> Result<(), Error> {
         let rank = (self.priority(list), self.count + 1);
         // Over all those that have a lower one.
-        let place = |layers: &[Layer]| layers.iter().take_while(|l| l.rank < rank).count();
-        let mut out = Tracks::new();
-        for (k, pile) in self.tracks.iter() {
+        let over = |layers: &[Layer]| layers.iter().take_while(|l| l.rank < rank).count();
+        let mut target = target.iter().peekable();
+        for old in held {
+            let Held { key: k, place, .. } = old;
+            let pile = &old.layers;
+            while let Some(aim) = target.next_if(|a| *a.key < **k) {
+                out.push(self.new_track(list, aim, Vec::new(), rank, vt, time(aim.key))?);
+            }
+            let aim = target.next_if(|a| *a.key == **k);
+            // Mostly, nothing happens to it.
+            if let ([only], Some(aim)) = (&pile[..], aim) {
+                let same = only.list == list && only.track.target == aim.value;
+                if same && !aim.set && !only.track.released {
+                    out.push(old.clone());
+                    continue;
+                }
+            }
+            let keep = |layers| Held {
+                key: k.clone(),
+                place: *place,
+                layers: Arc::new(layers),
+            };
             let s = time(k);
-            let mut layers = pile.clone();
+            let mut layers = Vec::clone(pile);
             let fits = |i: usize| self.pile(k, &pile[..=i], vt).held;
             // Those at the bottom that are done. One in between may still let
             // something through.
@@ -1404,8 +1681,10 @@ impl Playback {
                 layers.remove(0);
             }
             let Some(i) = layers.iter().position(|l| l.list == list) else {
-                if !layers.is_empty() {
-                    out.insert(k.clone(), layers);
+                match aim {
+                    Some(aim) => out.push(self.new_track(list, aim, layers, rank, vt, s)?),
+                    None if layers.is_empty() => {}
+                    None => out.push(keep(layers)),
                 }
                 continue;
             };
@@ -1413,7 +1692,7 @@ impl Playback {
             let here = self.pile(k, &layers[..=i], vt);
             let form = (t.default, t.snap);
             let shared = layers.len() > 1;
-            let to = place(&layers).max(i + 1) - 1;
+            let to = over(&layers).max(i + 1) - 1;
             // From where it is, and as far as it covers now.
             let begin = Begin {
                 from: here.own,
@@ -1421,14 +1700,14 @@ impl Playback {
                 base: here.under,
                 shared,
             };
-            let track = match target.get(k) {
-                Some(&(v, _)) => {
+            let track = match aim {
+                Some(&Aim { value: v, set, .. }) => {
                     let same = t.target == v && !(t.released && shared);
                     // The rank of one that was let go may be an old one.
-                    let set = sets(k, t.target != v) || t.released;
+                    let set = set || new_wins && t.target != v || t.released;
                     if set && to > i {
                         self.lift_to(v, k, &mut layers, (i, to), rank, vt, s)?;
-                        out.insert(k.clone(), layers);
+                        out.push(keep(layers));
                         continue;
                     }
                     if set {
@@ -1464,36 +1743,51 @@ impl Playback {
             };
             layers[i].track = track;
             self.sink(k, &mut layers, i, vt, s)?;
-            out.insert(k.clone(), layers);
+            out.push(keep(layers));
         }
-        for (k, &(v, _)) in target {
-            let pile = out.get(k).map_or(&[][..], Vec::as_slice);
-            if pile.iter().any(|l| l.list == list) {
-                continue;
-            }
-            let (default, snap) = self.settable(&k.0, &k.1)?;
-            let shared = !pile.is_empty();
-            let to = place(pile);
-            let old = match to {
-                0 => default,
-                _ => self.pile(k, &pile[..to], vt).value,
-            };
-            // A new effect has its form and speed from the start of its fade.
-            let from = match effects::split(&k.1) {
-                Some((_, p)) if p != Param::Amount && !shared => v,
-                _ => old,
-            };
-            let begin = Begin {
-                from,
-                cover: 0,
-                base: old,
-                shared,
-            };
-            let track = Track::start(begin, v, vt, time(k), false, (default, snap))?;
-            let layer = Layer { list, rank, track };
-            out.entry(k.clone()).or_default().insert(to, layer);
+        for aim in target {
+            out.push(self.new_track(list, aim, Vec::new(), rank, vt, time(aim.key))?);
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// Add a layer to `pile` for what `list` did not hold.
+    fn new_track(
+        &self,
+        list: u64,
+        &Aim {
+            key: k, value: v, ..
+        }: &Aim,
+        mut pile: Vec<Layer>,
+        rank: (u8, u64),
+        vt: i64,
+        s: FadeSettings,
+    ) -> Result<Held, Error> {
+        let (default, snap) = self.settable(&k.0, &k.1)?;
+        let place = Place::find(self.renderer.places(), &k.0, &k.1);
+        let place = place.ok_or(Error::UnknownAttribute)?;
+        let shared = !pile.is_empty();
+        let to = pile.iter().take_while(|l| l.rank < rank).count();
+        let old = match to {
+            0 => default,
+            _ => self.pile(k, &pile[..to], vt).value,
+        };
+        // A new effect has its form and speed from the start of its fade.
+        let from = match effects::split(&k.1) {
+            Some((_, p)) if p != Param::Amount && !shared => v,
+            _ => old,
+        };
+        let begin = Begin {
+            from,
+            cover: 0,
+            base: old,
+            shared,
+        };
+        let track = Track::start(begin, v, vt, s, false, (default, snap))?;
+        pile.insert(to, Layer { list, rank, track });
+        let key = Arc::new(k.clone());
+        let layers = Arc::new(pile);
+        Ok(Held { key, place, layers })
     }
 
     fn commit(
@@ -1511,7 +1805,7 @@ impl Playback {
         playing.current = current;
         // The caller has already computed this difference without overflow.
         playing.started_us = now_us.checked_sub(offset);
-        self.tracks = Arc::new(tracks);
+        self.replace(tracks);
         self.count += 1;
     }
 }

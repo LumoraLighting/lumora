@@ -507,3 +507,73 @@ fn a_shift_starts_units_one_after_another() {
     assert_eq!(started(8 * S - 1, 52), [no, yes, yes, yes, yes]);
     assert_eq!(started(8 * S, 52), [yes; 5]);
 }
+
+#[test]
+fn a_big_rig_plays_like_a_small_one() {
+    // So many units that several cores share the work.
+    const UNITS: u64 = 450;
+    let rig = |ids: Vec<u64>| {
+        let mut stage = Stage::new().unwrap();
+        let unit = |(at, &id): (usize, &u64)| {
+            let unit = Unit {
+                fixture: format!("u{id:03}"),
+                kind: "ltx".into(),
+                universe: at as u64 / 4 + 1,
+                address: at as u64 % 4 * 100 + 1,
+                more: Vec::new(),
+            };
+            (id + 1, unit)
+        };
+        let units: Units = ids.iter().enumerate().map(unit).collect();
+        let mut cues = CueList::new();
+        for (cue, level) in [("1", 60_000), ("2", 0), ("3", 30_000)] {
+            let mut changes = Vec::new();
+            for id in &ids {
+                let level = level + *id as i64 * 7;
+                for name in ["dimmer", "pan", "tilt", "zoom", "cyan", "yellow"] {
+                    changes.push((format!("u{id:03}"), name.to_string(), Some(level)));
+                }
+                for (name, v) in [("amount", 9_000), ("speed", 3_000), ("phase", *id as i64)] {
+                    changes.push((format!("u{id:03}"), format!("tilt.{name}"), Some(v)));
+                }
+            }
+            let changes: Vec<_> = changes.iter().map(|(u, a, v)| (&**u, &**a, *v)).collect();
+            cues.add_cue(cue, cue, &changes).unwrap();
+            cues.set_timing(cue, Some(seconds(2))).unwrap();
+        }
+        let edit = Edit {
+            whole: true,
+            patch: Some(Patched {
+                units,
+                types: Types::from([("ltx".to_string(), Profile::loads(PROFILE).unwrap())]),
+            }),
+            lists: main(cues, &[]),
+            ..Edit::default()
+        };
+        stage.act(Do::Edit(Box::new(edit)), 0).unwrap();
+        stage
+    };
+    let mut big = rig((0..UNITS).collect());
+    let few = [0, 111, 237, UNITS - 1];
+    let mut small = rig(few.to_vec());
+    let mut t = 0;
+    for cue in ["1", "2", "3", "1"] {
+        for stage in [&mut big, &mut small] {
+            stage.act(Do::Goto(cue.into()), t).unwrap();
+        }
+        for _ in 0..25 {
+            t += 90_000;
+            big.tick(t).unwrap();
+            small.tick(t).unwrap();
+            for (at, id) in few.iter().enumerate() {
+                let from = at * 100;
+                let (universe, of_big) = (*id as usize / 4, *id as usize % 4 * 100);
+                assert_eq!(
+                    big.frames()[universe][of_big..of_big + 100],
+                    small.frames()[0][from..from + 100],
+                    "unit {id} at {t}"
+                );
+            }
+        }
+    }
+}

@@ -7,6 +7,7 @@
 pub mod artnet;
 pub mod cells;
 pub mod client;
+mod crew;
 pub mod cues;
 pub mod effects;
 pub mod eventlog;
@@ -24,6 +25,7 @@ pub mod rig;
 pub mod route;
 pub mod sacn;
 pub mod server;
+pub mod shown;
 pub mod stage;
 pub mod text;
 pub mod wire;

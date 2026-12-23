@@ -14,16 +14,18 @@
 //! them in `parts`. The offsets go on from one part to the next: with parts
 //! `[24, 1]`, offset 25 is the first channel at the second address.
 //!
-//! A [`Renderer`] validates a patch and its profiles once; `render_into` then
-//! fills caller-owned buffers without allocating.
+//! A [`Renderer`] validates a patch and its profiles once; `draw` then fills
+//! caller-owned buffers from numbers alone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::cells;
 use crate::patch::{Patch, UNIVERSE_SIZE};
+use crate::shown::Names;
 use crate::text::write_json_string;
 
 pub const MAX_VALUE: u64 = 65535;
@@ -453,54 +455,64 @@ impl Profile {
         .with_mixing(&inverted, &dimmed)
     }
 
-    /// Write this fixture's channels into `frames`. The caller has checked that
-    /// there is a place for each part, that it fits there, and the values.
-    fn write(
-        &self,
-        frames: &mut [Frame],
-        places: &[Place],
-        values: Option<&BTreeMap<String, u64>>,
-    ) {
-        let mut put = |offset: u64, byte: u8| {
+    /// What this fixture's channels come from. Its attributes have the places
+    /// from `first` on, in the order of `names`. The caller has checked that there
+    /// is an address for each part, and that it fits there.
+    fn sources(&self, first: usize, names: &[String], at: &[Place]) -> Vec<Source> {
+        let place = |name: &str| {
+            let found = names.binary_search_by(|n| (**n).cmp(name));
+            found.map_or(NONE, |i| (first + i) as u32)
+        };
+        let channel = |offset: u64| {
             let mut index = offset as usize - 1;
-            for (place, &count) in places.iter().zip(&self.parts) {
+            for (place, &count) in at.iter().zip(&self.parts) {
                 if index < count as usize {
-                    frames[place.universe][place.base + index] = byte;
-                    return;
+                    return (place.universe as u32, (place.base + index) as u32);
                 }
                 index -= count as usize;
             }
-        };
-        let level = |name: &str, default| {
-            let set = values.and_then(|m| m.get(name));
-            set.copied().unwrap_or(default)
+            (NONE, 0)
         };
         let whole = match self.made.contains_key(DIMMER) {
-            true => level(DIMMER, 0),
-            false => MAX_VALUE,
+            true => place(DIMMER),
+            false => NONE,
         };
-        for (name, &(coarse, fine, default, _)) in &self.attrs {
-            let mut v = level(name, default);
-            if self.inverted.contains(name) {
-                v = MAX_VALUE - v;
+        let source = |(name, &(coarse, fine, ..)): (&String, &(u64, Option<u64>, _, _))| {
+            let dimmed = self.dimmed.get(name);
+            let cell = dimmed.and_then(Option::as_ref);
+            Source {
+                place: place(name),
+                inverted: self.inverted.contains(name),
+                cell: cell.map_or(NONE, |c| place(c)),
+                whole: dimmed.map_or(NONE, |_| whole),
+                coarse: channel(coarse),
+                fine: fine.map_or((NONE, 0), channel),
             }
-            if let Some(cell) = self.dimmed.get(name) {
-                if let Some(cell) = cell {
-                    v = v * level(cell, MAX_VALUE) / MAX_VALUE;
-                }
-                v = v * whole / MAX_VALUE;
-            }
-            put(coarse, (v >> 8) as u8);
-            if let Some(fine) = fine {
-                put(fine, (v & 0xFF) as u8);
-            }
-        }
+        };
+        self.attrs.iter().map(source).collect()
     }
 }
 
-struct Slot {
+/// In place of a number that is not there.
+const NONE: u32 = u32::MAX;
+
+/// Where one attribute goes. All but the channels are places in [`Names`].
+struct Source {
+    place: u32,
+    inverted: bool,
+    /// Dimmers that scale it.
+    cell: u32,
+    whole: u32,
+    /// Index of the universe, and of the channel in it.
+    coarse: (u32, u32),
+    fine: (u32, u32),
+}
+
+/// The type of a fixture.
+struct Kind {
     profile: Profile,
-    places: Vec<Place>, // one for each part
+    /// In order.
+    names: Arc<Vec<String>>,
 }
 
 /// Where a part of a fixture starts.
@@ -509,11 +521,16 @@ struct Place {
     base: usize,     // 0-based channel index
 }
 
-/// A validated patch plus profiles, ready to render without further allocation.
+/// A validated patch plus profiles, ready to render.
 pub struct Renderer {
     universes: Vec<u64>,
-    slots: Vec<Slot>,
-    by_fixture: BTreeMap<String, usize>,
+    by_fixture: BTreeMap<String, Arc<Kind>>,
+    names: Arc<Names>,
+    /// By place.
+    defaults: Vec<u16>,
+    sources: Vec<Source>,
+    /// The dimmers of whole fixtures.
+    dimmers: Vec<usize>,
 }
 
 impl Renderer {
@@ -535,38 +552,60 @@ impl Renderer {
             let parts = found.entry(e.fixture).or_default();
             parts.insert(e.part, (e.channels, place));
         }
-        let mut slots = Vec::new();
+        let mut kinds: Vec<Arc<Kind>> = Vec::new();
         let mut by_fixture = BTreeMap::new();
+        let (mut defaults, mut sources, mut dimmers) = (Vec::new(), Vec::new(), Vec::new());
         for (fixture, parts) in found {
             let profile = profiles.get(&fixture).ok_or(Error::MissingProfile)?;
             let has = parts.iter().map(|(&part, &(channels, _))| (part, channels));
             if !has.eq((1..).zip(profile.parts.iter().copied())) {
                 return Err(Error::ChannelMismatch);
             }
-            by_fixture.insert(fixture, slots.len());
-            slots.push(Slot {
-                profile: profile.clone(),
-                places: parts.into_values().map(|(_, place)| place).collect(),
+            let known = kinds.iter().find(|k| k.profile == *profile).cloned();
+            let kind = known.unwrap_or_else(|| {
+                let mut names: Vec<String> = profile.names().map(str::to_string).collect();
+                names.sort();
+                let kind = Arc::new(Kind {
+                    profile: profile.clone(),
+                    names: Arc::new(names),
+                });
+                kinds.push(kind.clone());
+                kind
             });
+            let places: Vec<Place> = parts.into_values().map(|(_, place)| place).collect();
+            let first = defaults.len();
+            sources.extend(profile.sources(first, &kind.names, &places));
+            for (i, name) in kind.names.iter().enumerate() {
+                if name == DIMMER {
+                    dimmers.push(first + i);
+                }
+                // Profiles have no value above that.
+                let default = profile.default(name).unwrap_or(0);
+                defaults.push(u16::try_from(default).unwrap_or(u16::MAX));
+            }
+            by_fixture.insert(fixture, kind);
         }
+        let names = |(id, kind): (&String, &Arc<Kind>)| (id.clone(), kind.names.clone());
+        let names = Arc::new(Names::new(by_fixture.iter().map(names)));
         Ok(Self {
             universes,
-            slots,
             by_fixture,
+            names,
+            defaults,
+            sources,
+            dimmers,
         })
     }
 
     /// Profile default of a patched fixture's attribute, if both exist.
     pub fn default_of(&self, fixture: &str, attribute: &str) -> Option<u64> {
-        let slot = self.by_fixture.get(fixture)?;
-        self.slots[*slot].profile.default(attribute)
+        self.by_fixture.get(fixture)?.profile.default(attribute)
     }
 
     /// Names of a patched fixture's attributes.
     pub fn names(&self, fixture: &str) -> impl Iterator<Item = &str> {
-        let slot = self.by_fixture.get(fixture);
-        slot.into_iter()
-            .flat_map(|&s| self.slots[s].profile.names())
+        let kind = self.by_fixture.get(fixture);
+        kind.into_iter().flat_map(|k| k.profile.names())
     }
 
     /// Ids of all patched fixtures.
@@ -576,8 +615,7 @@ impl Renderer {
 
     /// Transition of a patched fixture's attribute, if both exist.
     pub fn transition_of(&self, fixture: &str, attribute: &str) -> Option<Transition> {
-        let slot = self.by_fixture.get(fixture)?;
-        self.slots[*slot].profile.transition(attribute)
+        self.by_fixture.get(fixture)?.profile.transition(attribute)
     }
 
     /// Patched universes in ascending order; `render_into` buffers follow it.
@@ -585,37 +623,75 @@ impl Renderer {
         &self.universes
     }
 
-    /// Fill `frames` (one per universe, in `universes()` order). Does not
-    /// allocate. On error the buffers are untouched.
+    /// The places of all attributes.
+    pub fn places(&self) -> &Arc<Names> {
+        &self.names
+    }
+
+    /// Default values, by place.
+    pub fn defaults(&self) -> &[u16] {
+        &self.defaults
+    }
+
+    /// Places of the dimmers for a whole fixture.
+    pub fn dimmers(&self) -> &[usize] {
+        &self.dimmers
+    }
+
+    /// Fill `frames` (one per universe, in `universes()` order) from values by
+    /// place, one for each of [`Renderer::places`].
+    pub fn draw(&self, values: &[Option<u16>], frames: &mut [Frame]) -> Result<(), Error> {
+        if frames.len() != self.universes.len() || values.len() != self.defaults.len() {
+            return Err(Error::BufferSize);
+        }
+        let level = |place: u32| {
+            let place = place as usize;
+            u64::from(values[place].unwrap_or(self.defaults[place]))
+        };
+        for f in frames.iter_mut() {
+            *f = [0; FRAME_SIZE];
+        }
+        for source in &self.sources {
+            let mut v = level(source.place);
+            if source.inverted {
+                v = MAX_VALUE - v;
+            }
+            for by in [source.cell, source.whole] {
+                if by != NONE {
+                    v = v * level(by) / MAX_VALUE;
+                }
+            }
+            let (universe, channel) = source.coarse;
+            frames[universe as usize][channel as usize] = (v >> 8) as u8;
+            let (universe, channel) = source.fine;
+            if universe != NONE {
+                frames[universe as usize][channel as usize] = (v & 0xFF) as u8;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Renderer::draw`] with names. On error the buffers are untouched.
     pub fn render_into(&self, values: &Values, frames: &mut [Frame]) -> Result<(), Error> {
         if frames.len() != self.universes.len() {
             return Err(Error::BufferSize);
         }
-        for (fixture, attrs) in values {
-            if attrs.is_empty() {
-                continue;
-            }
-            let slot = self.by_fixture.get(fixture).ok_or(Error::UnknownFixture)?;
-            let profile = &self.slots[*slot].profile;
+        let mut all = vec![None; self.defaults.len()];
+        for (fixture, attrs) in values.iter().filter(|(_, attrs)| !attrs.is_empty()) {
+            let kind = self.by_fixture.get(fixture).ok_or(Error::UnknownFixture)?;
             for (attr, &v) in attrs {
-                match profile.transition(attr) {
+                match kind.profile.transition(attr) {
                     None => return Err(Error::UnknownAttribute),
                     Some(Transition::Locked) => return Err(Error::LockedAttribute),
                     Some(_) => {}
                 }
-                if v > MAX_VALUE {
-                    return Err(Error::InvalidLevel);
+                let v = u16::try_from(v).map_err(|_| Error::InvalidLevel)?;
+                if let Some(place) = self.names.find(fixture, attr) {
+                    all[place] = Some(v);
                 }
             }
         }
-        for f in frames.iter_mut() {
-            *f = [0; FRAME_SIZE];
-        }
-        for (fixture, slot) in &self.by_fixture {
-            let s = &self.slots[*slot];
-            s.profile.write(frames, &s.places, values.get(fixture));
-        }
-        Ok(())
+        self.draw(&all, frames)
     }
 
     /// Allocating convenience wrapper around `render_into`.
