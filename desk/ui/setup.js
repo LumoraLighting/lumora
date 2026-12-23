@@ -22,6 +22,7 @@ function drawInstalled(plugins) {
     const buttons = make("div", "row");
     if (p.may && (!p.on || p.state === "stopped")) buttons.append(button(p.on ? "Turn on again" : "Turn on", "on"));
     if (p.on) buttons.append(button("Turn off", "off"));
+    else if (p.own) buttons.append(button("Remove", "remove"));
     const may = p.may?.map((r) => RIGHTS[r]).join(", ") || "only look";
     const about = make("div");
     about.append(make("p", "", p.about ?? ""));
@@ -110,9 +111,9 @@ for (const id of ["patch-type", "patch-count"]) $(id).addEventListener("input", 
 
 let importedType = null;
 
-async function sendFile(path) {
+async function sendFile(path, body = $("gdtf-file").files[0]) {
   try {
-    const response = await fetch(path, { method: "POST", body: $("gdtf-file").files[0] });
+    const response = await fetch(path, { method: "POST", body });
     if (response.status === 413) return { error: "The file is too large." };
     if (!response.ok) throw new Error(response.status);
     return await response.json();
@@ -159,6 +160,55 @@ submit("import", async () => {
   if (result.error) return importResult(result.error, [], true);
   importedType = result.type;
   importResult(`Imported ${result.label}, ${result.channels} channels. It is chosen above, ready to patch.`, result.notes);
+});
+
+// -- installing a plugin --------------------------------------------------
+
+function offerPlugin(error, ...lines) {
+  $("plugin-offer").replaceChildren(...lines);
+  $("plugin-offer").classList.toggle("error", error);
+}
+
+$("plugin-file").addEventListener("change", async () => {
+  const input = $("plugin-file");
+  const file = input.files[0];
+  if (!file) return offerPlugin(false);
+  offerPlugin(false, "Reading the file.");
+  // What is installed is what was looked at, also if the file changes meanwhile.
+  const bytes = await file.arrayBuffer().catch(() => null);
+  const path = `plugin?name=${encodeURIComponent(file.name.replace(/\.zip$/i, "").replace(/[^a-z0-9_-]+/gi, "-"))}`;
+  const found = bytes ? await sendFile(path, bytes) : { error: "The file was not read. Choose it again." };
+  if (file !== input.files[0]) return; // Another one was chosen.
+  // So that the same file can be chosen again.
+  const done = () => { input.value = ""; };
+  if (found.error) {
+    done();
+    return offerPlugin(true, found.error);
+  }
+  const { name, what, there } = found;
+  const p = (text) => make("p", "", text);
+  const lines = [make("b", "", name), p(what.about), p(`It may ${what.may.map((r) => RIGHTS[r]).join(", ") || "only look"}.`)];
+  if (what.parts.length) lines.push(p(`For the canvas: ${what.parts.join(", ")}.`));
+  if (what.run.length) lines.push(p(`It runs a program: ${what.run.join(" ")}. A program can do anything on this computer, so install it only if you trust whoever made it.`));
+  else lines.push(p(what.parts.length ? "It has no program, only parts for the canvas." : "Another program connects to it, such as the app of a device."));
+  if (there.before) {
+    const had = there.before.may;
+    const more = had && what.may.filter((r) => !had.includes(r)).map((r) => RIGHTS[r]);
+    if (more?.length) lines.push(p(`New is that it may ${more.join(", ")}.`));
+    lines.push(p(`It takes the place of the ${name} that is installed. The files of that one are kept.${there.on ? " What it sets is gone for a moment." : ""}`));
+  }
+  const yes = make("button", "", there.before ? "Replace and turn on" : "Install and turn on");
+  const no = make("button", "", "Cancel");
+  const buttons = make("div", "row");
+  buttons.append(yes, no);
+  no.addEventListener("click", () => { done(); offerPlugin(false); });
+  yes.addEventListener("click", async () => {
+    yes.disabled = no.disabled = true;
+    const result = await sendFile(`${path}&install`, bytes);
+    done();
+    offerPlugin(Boolean(result.error), result.error ?? result.reply);
+  });
+  offerPlugin(false, ...lines, buttons);
 });
 
 // 1, 2, 3, 7 becomes "1-3" and "7".

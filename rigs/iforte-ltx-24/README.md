@@ -329,6 +329,7 @@ Turn them on and off under Plugins on the control page, or with commands:
 | `plugins` | Show the plugins, what they may do and how they are |
 | `plugin breathe on` | Start it, now and every time Lumora starts |
 | `plugin breathe off` | Stop it, also the next time |
+| `plugin NAME remove` | Remove one that you have installed. Its files are kept |
 
 `breathe` is an example that makes all dimmers breathe slowly. It needs Python 3. Its part for the canvas sets how fast and how deep.
 
@@ -340,6 +341,17 @@ Turn them on and off under Plugins on the control page, or with commands:
 - The limits are for the connection to Lumora. A plugin is still a program that can do anything else on your computer, so only turn on those you trust.
 
 To use a program that you start yourself, let it in with `plugin NAME` and what it may do: `play`, `values`, `master`, or nothing to only look. `plugin NAME off` puts it out. Do that again after each `q`. The messages are described in `engine/src/wire.rs`. A program need not ask all the time: with `Follow` the engine sends what changes by itself.
+
+### Install a plugin
+1. Open **Plugins** on the control page and choose the .zip file of the plugin.
+2. Read what it is, what it may do and which program it runs. Nothing is installed or started yet.
+3. Press **Install and turn on**, or **Cancel**.
+
+- If it is already installed, the new one takes its place. What is new in what it may do is written there. The files of the one before are kept in `.lumora/plugins/NAME.old1`, then `.old2` and so on. You can delete those folders when you do not need them.
+- **Remove** is there for your own plugins when they are off, and keeps the files in the same way. Those that come with Lumora can only be turned off.
+- Safari may unpack a .zip file by itself when it is downloaded. Then press Compress on the folder in Finder, and choose that file.
+- To make such a file, compress the folder with `plugin.json` in it. The name of the folder is the name of the plugin. Links and passwords are not accepted.
+- Lumora does not check who made a plugin.
 
 ### Parts for the canvas
 A plugin can have parts of its own. Turn the plugin on, press **Edit** on the canvas and then an empty place, and find them under Plugins. What you set in them is saved in the show, and a show with that cannot be opened with an older Lumora.

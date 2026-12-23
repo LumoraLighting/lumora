@@ -39,10 +39,11 @@ use lumora_engine::wire::{encode, Address, Do, Plugin, Rights, Settings};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::autosave::write_file;
+use crate::autosave::{set_aside, write_file};
 use crate::runner::Runner;
 
 pub const ADDRESS: &str = "LUMORA_ENGINE";
+pub const MANIFEST: &str = "plugin.json";
 
 /// Time to end after the connection has.
 const GRACE: Duration = Duration::from_secs(2);
@@ -64,6 +65,8 @@ pub enum Order {
     On(String),
     /// Turn it off, or put out one that was let in.
     Off(String),
+    /// Take one that the user has installed away.
+    Remove(String),
     /// Let in one that somebody else starts.
     Let(String, Rights),
 }
@@ -129,7 +132,7 @@ impl Part {
 }
 
 #[derive(Clone)]
-struct Manifest {
+pub struct Manifest {
     about: String,
     /// Empty if another program starts it.
     run: Vec<String>,
@@ -138,7 +141,22 @@ struct Manifest {
 }
 
 impl Manifest {
-    fn loads(text: &str) -> Result<Manifest, String> {
+    /// The files of its parts.
+    pub fn pages(&self) -> impl Iterator<Item = &str> {
+        self.parts.values().map(|p| p.page.as_str())
+    }
+
+    /// What the user should know before installing it.
+    pub fn view(&self) -> Value {
+        json!({
+            "about": self.about,
+            "run": self.run,
+            "may": words(self.may),
+            "parts": self.parts.values().map(|p| &p.name).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn loads(text: &str) -> Result<Manifest, String> {
         let doc: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let doc = doc.as_object().ok_or("it must be an object")?;
         if let Some(other) = doc
@@ -205,6 +223,8 @@ struct On {
     /// How many times in a row it has failed.
     failed: u32,
     connected: bool,
+    /// Another each time it is turned on, so that pages load its parts again.
+    turn: u64,
 }
 
 pub struct Host {
@@ -216,6 +236,7 @@ pub struct Host {
     on: BTreeMap<String, On>,
     /// Those that were turned off, and when their time is up.
     ending: Vec<(Child, Instant)>,
+    turns: u64,
 }
 
 impl Host {
@@ -228,6 +249,7 @@ impl Host {
             installed: BTreeMap::new(),
             on: BTreeMap::new(),
             ending: Vec::new(),
+            turns: 0,
         };
         host.scan();
         let (remembered, problem) = match host.remembered() {
@@ -260,6 +282,7 @@ impl Host {
                 state,
                 failed: 0,
                 connected,
+                turn: 0,
             };
             host.on.insert(name, on);
         }
@@ -299,7 +322,7 @@ impl Host {
             };
             for folder in all.flatten().map(|f| f.path()) {
                 let name = folder.file_name().unwrap_or_default().to_string_lossy();
-                let file = folder.join("plugin.json");
+                let file = folder.join(MANIFEST);
                 if !is_name(&name) || !file.is_file() || self.installed.contains_key(&*name) {
                     continue;
                 }
@@ -355,6 +378,10 @@ impl Host {
                 self.turn_on(runner, name)
             }
             Order::Off(name) => self.turn_off(runner, &name),
+            Order::Remove(name) => {
+                self.scan();
+                self.remove(runner, &name)
+            }
             Order::Let(name, _) if self.on.contains_key(&name) => Err(format!(
                 "{name} is an installed plugin that is on. Turn it off first"
             )),
@@ -397,12 +424,14 @@ impl Host {
             }
         }
         let folder = found.folder.clone();
+        self.turns += 1;
         let on = On {
             state: self.start(runner, &name, &folder, &manifest)?,
             folder: folder.clone(),
             may: manifest.may,
             failed: 0,
             connected: false,
+            turn: self.turns,
         };
         self.on.insert(name.clone(), on);
         let folder = folder
@@ -430,6 +459,87 @@ impl Host {
         self.remember(name, None)
             .map_err(|e| format!("plugin {name} is off, but it comes back the next time: {e}"))?;
         Ok(format!("plugin {name} is off"))
+    }
+
+    /// Where the user's own plugins are.
+    pub fn own(home: &Path) -> PathBuf {
+        home.join("plugins")
+    }
+
+    fn is_own(&self, installed: &Installed) -> bool {
+        installed.folder.parent() == Some(&Host::own(&self.home))
+    }
+
+    /// Whether a plugin with this name can be installed, and what is there now.
+    pub fn offer(&mut self, name: &str) -> Result<Value, String> {
+        self.scan();
+        let there = self.installed.get(name);
+        if there.is_some_and(|p| !self.is_own(p)) {
+            return Err(format!(
+                "a plugin {name} comes with Lumora. Give the folder of the other one a new name"
+            ));
+        }
+        let before = there.map(|p| p.manifest.as_ref().map(Manifest::view).unwrap_or_default());
+        Ok(json!({ "before": before, "on": self.on.contains_key(name) }))
+    }
+
+    /// Take the folder `new` as the plugin `name`, in place of one that is there,
+    /// and turn it on.
+    pub fn install(&mut self, runner: &Runner, name: &str, new: &Path) -> Result<String, String> {
+        self.offer(name)?;
+        self.stop(runner, name)?;
+        let folder = Host::own(&self.home).join(name);
+        let failed = |e: std::io::Error| format!("{}: {e}", folder.display());
+        // Also what is there without being a plugin.
+        let old = match folder.symlink_metadata() {
+            Ok(_) => Some(set_aside(&folder).map_err(failed)?),
+            Err(_) => None,
+        };
+        if let Err(e) = std::fs::rename(new, &folder) {
+            if let Some(old) = old {
+                let _ = std::fs::rename(old, &folder);
+            }
+            return Err(failed(e));
+        }
+        self.scan();
+        let kept = old.map_or(String::new(), |old| {
+            format!(". The one before is in {}", old.display())
+        });
+        match self.turn_on(runner, name.to_string()) {
+            Ok(reply) => Ok(format!("{reply}{kept}")),
+            Err(e) => Err(format!("{name} is installed, but not on: {e}{kept}")),
+        }
+    }
+
+    fn remove(&mut self, runner: &Runner, name: &str) -> Result<String, String> {
+        let there = self.installed.get(name);
+        let there = there.ok_or_else(|| format!("no plugin {name} is installed"))?;
+        if !self.is_own(there) {
+            return Err(format!(
+                "{name} comes with Lumora and cannot be removed. Turn it off instead"
+            ));
+        }
+        let folder = there.folder.clone();
+        self.stop(runner, name)?;
+        let old = set_aside(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        self.scan();
+        Ok(format!(
+            "plugin {name} is removed. Its files are kept in {}",
+            old.display()
+        ))
+    }
+
+    /// Turn it off if it is on, and wait until its program has ended: it may
+    /// have files open.
+    fn stop(&mut self, runner: &Runner, name: &str) -> Result<(), String> {
+        if self.on.contains_key(name) {
+            self.turn_off(runner, name)?;
+        }
+        while !self.ending.is_empty() {
+            self.reap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
     }
 
     fn end(&mut self, state: State) {
@@ -715,6 +825,8 @@ impl Host {
             json!({
                 "name": name,
                 "on": on.is_some(),
+                "turn": on.map(|on| on.turn),
+                "own": installed.is_some_and(|p| self.is_own(p)),
                 "state": state,
                 "why": why.or(broken.map(String::as_str)),
                 "about": manifest.map(|m| &m.about),

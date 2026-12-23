@@ -6,6 +6,7 @@ pub mod autosave;
 pub mod canvas;
 pub mod editor;
 pub mod gdtf;
+pub mod package;
 pub mod plugins;
 pub mod runner;
 pub mod selection;

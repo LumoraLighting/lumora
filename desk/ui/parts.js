@@ -773,10 +773,17 @@ function pluginFrame(body, plugin, id, name) {
   let wantsUnits = false;
   let told = "";
   let units = null;
+  let turn = state.installed.find((q) => q.name === plugin)?.turn;
   const give = (now) => e.contentWindow?.postMessage({ lumora: 1, now }, "*");
   const draw = () => {
-    if (!ready) return;
     const p = state.installed.find((q) => q.name === plugin);
+    if (p.turn !== turn) {
+      // It was turned on again, and may be another version.
+      turn = p.turn;
+      ready = false;
+      e.src = `part/${plugin}/${id}`;
+    }
+    if (!ready) return;
     const now = {
       plugin: { name: plugin, may: p.may, running: p.state === "running" },
       settings: {}, shows: null, ...state.parts[plugin],

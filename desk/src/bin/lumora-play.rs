@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use lumora_desk::autosave::{self, write_file, Found, Writer};
 use lumora_desk::gdtf::{self, Imported};
+use lumora_desk::package::Package;
 use lumora_desk::plugins::Host;
 use lumora_desk::runner::{Reply, Runner, HELP};
 use lumora_desk::web::{self, Call};
@@ -64,6 +65,10 @@ enum Event {
     EndOfInput,
     Web(Call, mpsc::Sender<Result<Value, String>>),
     NewType(String, Profile, mpsc::Sender<Result<Value, String>>),
+    /// Whether a plugin with this name can be installed.
+    Offer(String, mpsc::Sender<Result<Value, String>>),
+    /// The plugin that is unpacked in this folder.
+    Install(String, PathBuf, mpsc::Sender<Result<Value, String>>),
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -354,6 +359,47 @@ fn store_type(folder: &Path, made: &Imported) -> Result<String, String> {
     unreachable!("some number is free")
 }
 
+/// Ask the main loop.
+fn ask(
+    events: &mpsc::Sender<Event>,
+    event: impl FnOnce(mpsc::Sender<Result<Value, String>>) -> Event,
+) -> Result<Value, String> {
+    let gone = "Lumora is not answering";
+    let (reply, answer) = mpsc::channel();
+    events.send(event(reply)).map_err(|_| gone)?;
+    let wait = Duration::from_secs(5);
+    answer.recv_timeout(wait).map_err(|_| gone)?
+}
+
+/// Tell what a plugin in a file is, or install it in `folder`. Outside the main
+/// loop as well.
+fn install(
+    file: &[u8],
+    called: &str,
+    now: bool,
+    folder: &Path,
+    events: &mpsc::Sender<Event>,
+) -> Result<Value, String> {
+    let mut package = Package::open(file, called)?;
+    let name = package.name.clone();
+    let offer = ask(events, |reply| Event::Offer(name.clone(), reply))?;
+    if !now {
+        let what = package.manifest.view();
+        return Ok(json!({ "name": name, "what": what, "there": offer }));
+    }
+    // With a dot, so it is not taken for a plugin before all of it is there.
+    let new = folder.join(format!("{name}.new"));
+    // From an earlier time that was cut short.
+    let _ = std::fs::remove_dir_all(&new);
+    let done = package
+        .unpack(&new)
+        .and_then(|()| ask(events, |reply| Event::Install(name, new.clone(), reply)));
+    if done.is_err() {
+        let _ = std::fs::remove_dir_all(&new);
+    }
+    done
+}
+
 /// Runs outside the main loop, so a large file cannot delay the lights.
 fn import(
     file: &[u8],
@@ -378,14 +424,9 @@ fn import(
     let (mode, made) = modes.swap_remove(mode);
     let made = made.map_err(|e| format!("{mode} cannot be imported: {e}"))?;
     let name = store_type(folder, &made)?;
-    let (reply, answer) = mpsc::channel();
-    let gone = "Lumora is not answering";
-    events
-        .send(Event::NewType(name.clone(), made.profile.clone(), reply))
-        .map_err(|_| gone)?;
-    answer
-        .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| gone)??;
+    let profile = made.profile.clone();
+    let new = |reply| Event::NewType(name.clone(), profile, reply);
+    ask(events, new)?;
     Ok(json!({
         "type": name,
         "label": made.profile.label(),
@@ -395,22 +436,34 @@ fn import(
 }
 
 /// Serve the control page. Its calls are answered by the main loop.
-fn serve(port: u16, events: mpsc::Sender<Event>, types: PathBuf) -> Result<(), String> {
+fn serve(
+    port: u16,
+    events: mpsc::Sender<Event>,
+    types: PathBuf,
+    plugins: PathBuf,
+) -> Result<(), String> {
     let failed = |e| format!("--ui {port}: {e}");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(failed)?;
     let address = listener.local_addr().map_err(failed)?;
     let importing = Mutex::new(());
     web::serve(listener, move |call| {
-        let gone = "Lumora is not answering";
-        if let Call::Gdtf { file, mode } = &call {
-            // One at a time, so two cannot take the same name.
-            let _one = importing.lock().map_err(|_| "the import failed")?;
-            return import(file, *mode, &types, &events);
+        // One at a time, so two cannot take the same name.
+        let one = || importing.lock().map_err(|_| "an earlier import failed");
+        match &call {
+            Call::Gdtf { file, mode } => {
+                let _one = one()?;
+                import(file, *mode, &types, &events)
+            }
+            Call::Plugin {
+                file,
+                name,
+                install: now,
+            } => {
+                let _one = one()?;
+                install(file, name, *now, &plugins, &events)
+            }
+            _ => ask(&events, |reply| Event::Web(call, reply)),
         }
-        let (reply, answer) = mpsc::channel();
-        events.send(Event::Web(call, reply)).map_err(|_| gone)?;
-        let wait = Duration::from_secs(5);
-        answer.recv_timeout(wait).map_err(|_| gone)?
     })
     .map_err(failed)?;
     println!("Control page: http://{address}/");
@@ -427,7 +480,7 @@ fn type_name(file: &Path) -> String {
     name.to_lowercase()
 }
 
-/// The folder with plugins, here and in the home of Lumora.
+/// The folder with the plugins that come with Lumora.
 const PLUGINS: &str = "plugins";
 
 /// Where types from GDTF files go, inside the folder with the others.
@@ -528,7 +581,8 @@ fn run(args: Args) -> Result<(), String> {
     // Those that come with Lumora, and the user's own.
     let folder = std::path::absolute(PLUGINS).map_err(|e| e.to_string())?;
     let home = home()?;
-    let (mut host, wrong) = Host::open(vec![folder, home.join(PLUGINS)], home, &runner);
+    let own = Host::own(&home);
+    let (mut host, wrong) = Host::open(vec![folder, own.clone()], home, &runner);
     if let Some(e) = wrong {
         println!("No plugins are started: {e}");
     }
@@ -543,7 +597,7 @@ fn run(args: Args) -> Result<(), String> {
     };
     if let Some(port) = args.ui {
         let types = types_folder(args.profile.as_ref()).join(IMPORTED);
-        serve(port, tx.clone(), types)?;
+        serve(port, tx.clone(), types, own)?;
     }
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
@@ -601,7 +655,7 @@ fn run(args: Args) -> Result<(), String> {
                         let done = host.wish(&mut runner, &plugin, set, act);
                         done.map(|_| json!({}))
                     }
-                    Call::Gdtf { .. } => Err("not here".into()),
+                    Call::Gdtf { .. } | Call::Plugin { .. } => Err("not here".into()),
                 };
                 // The browser may have given up.
                 let _ = reply.send(result);
@@ -609,6 +663,13 @@ fn run(args: Args) -> Result<(), String> {
             Ok(Event::NewType(name, profile, reply)) => {
                 let added = runner.add_type(&name, profile);
                 let _ = reply.send(added.map(|_| json!({})));
+            }
+            Ok(Event::Offer(name, reply)) => {
+                let _ = reply.send(host.offer(&name));
+            }
+            Ok(Event::Install(name, folder, reply)) => {
+                let done = host.install(&runner, &name, &folder);
+                let _ = reply.send(done.map(|text| json!({ "reply": text })));
             }
             Ok(Event::Line(line)) => {
                 match runner.command(&line, 0) {

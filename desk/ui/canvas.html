@@ -68,8 +68,12 @@
   </section>
 
   <section id="installed-plugins" class="menu" aria-label="Plugins" data-stays hidden>
-    <p id="no-plugins">No plugins are installed. Put one in the folder <b>plugins</b> and start Lumora again.</p>
+    <p id="no-plugins">No plugins are installed.</p>
     <ul id="installed"></ul>
+    <form id="add-plugin">
+      <label>Install a plugin from a .zip file <input id="plugin-file" type="file" accept=".zip"></label>
+    </form>
+    <div id="plugin-offer" role="status"></div>
   </section>
 </header>
 <p id="alert" role="alert" hidden></p>
