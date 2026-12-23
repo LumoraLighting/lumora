@@ -21,8 +21,9 @@ use crate::effects::{self, Param, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
 use crate::output::{self, Output};
 use crate::playback::{self, Key, Playback, Saved};
-use crate::profile::{Frame, Values, FRAME_SIZE};
+use crate::profile::{Frame, Renderer, Values, FRAME_SIZE};
 use crate::rig::{self, Types, Unit, Units};
+use crate::route::Routes;
 use crate::wire::{
     Answer, Ask, Cue, Do, Edit, List, ListEdit, ListLook, Look, Patched, Play, RigUnit, MAIN,
 };
@@ -49,6 +50,7 @@ pub struct Loaded {
     patch: Option<Arc<Patched>>,
     lists: Vec<(u64, Option<String>, u8, Arc<CueList>)>,
     fade: FadeSettings,
+    routes: Routes,
 }
 
 impl Loaded {
@@ -66,6 +68,7 @@ impl Loaded {
             patch: self.patch.as_deref().cloned(),
             lists: self.lists.iter().map(list).collect(),
             fade: Some(self.fade),
+            routes: Some(self.routes.clone()),
             ..Edit::default()
         }
     }
@@ -103,6 +106,7 @@ pub struct Stage {
     rig: Vec<RigUnit>,
     frames: Vec<Frame>,
     output: Option<Output>,
+    routes: Routes,
     /// For release, and for cues without their own timing.
     fade: FadeSettings,
     /// What the last frame showed and when, until something changes.
@@ -131,6 +135,7 @@ impl Stage {
             rig: Vec::new(),
             frames: Vec::new(),
             output: None,
+            routes: Routes::default(),
             fade: FadeSettings {
                 delay_us: 0,
                 up_us: 0,
@@ -144,9 +149,7 @@ impl Stage {
     }
 
     pub fn universes(&self) -> Vec<i64> {
-        let all = self.playback.renderer().universes().iter();
-        // Out of range becomes 0, which the output rejects.
-        all.map(|&u| i64::try_from(u).unwrap_or(0)).collect()
+        universes(self.playback.renderer())
     }
 
     pub fn frames(&self) -> &[Frame] {
@@ -156,7 +159,7 @@ impl Stage {
     /// Send frames through `output` from now on, and enable it.
     pub fn attach(&mut self, mut output: Output) -> Result<(), String> {
         // Before it is enabled, or streams that never began are ended.
-        output.set_universes(&self.universes()).map_err(text)?;
+        output.set(&self.universes(), &self.routes).map_err(text)?;
         output.enable();
         self.output = Some(output);
         Ok(())
@@ -174,7 +177,7 @@ impl Stage {
     }
 
     /// The number of the next packet.
-    pub fn sequence(&self) -> u8 {
+    pub fn sequence(&self) -> u32 {
         self.output.as_ref().map_or(0, Output::sequence)
     }
 
@@ -188,6 +191,7 @@ impl Stage {
             patch: self.patch.clone(),
             lists: lists.collect(),
             fade: self.fade,
+            routes: self.routes.clone(),
         }
     }
 
@@ -479,6 +483,13 @@ impl Stage {
             None => None,
         };
         let new_patch = renderer.is_some();
+        let new_routes = edit.routes.is_some();
+        let routes = edit.routes.unwrap_or_else(|| self.routes.clone());
+        if new_patch || new_routes {
+            let renderer = renderer.as_ref().unwrap_or(self.playback.renderer());
+            routes.targets(&universes(renderer))?;
+        }
+        self.routes = routes;
         if let Some(patch) = &edit.patch {
             let unit = |(&number, unit): (&u64, &Unit)| {
                 let profile = patch.types.get(&unit.kind);
@@ -495,6 +506,7 @@ impl Stage {
             self.rig = patch.units.iter().map(unit).collect();
         }
         if edit.patch.is_some()
+            || new_routes
             || edit.whole
             || !edit.lists.is_empty()
             || !edit.lists_gone.is_empty()
@@ -506,10 +518,12 @@ impl Stage {
         }
         if let Some(renderer) = renderer {
             self.playback.set_renderer(renderer);
+            self.frames = vec![[0; FRAME_SIZE]; self.universes().len()];
+        }
+        if new_patch || new_routes {
             let universes = self.universes();
-            self.frames = vec![[0; FRAME_SIZE]; universes.len()];
             if let Some(output) = &mut self.output {
-                output.set_universes(&universes).map_err(text)?;
+                output.set(&universes, &self.routes).map_err(text)?;
             }
         }
         self.fade = edit.fade.unwrap_or(self.fade);
@@ -694,10 +708,16 @@ impl Stage {
         report(failed)
     }
 
-    /// End the sACN streams. Does nothing in a dry run.
+    /// End what is sent. Does nothing in a dry run.
     pub fn stop(&mut self) -> Result<(), String> {
         report(self.output.as_mut().map(Output::stop).unwrap_or_default())
     }
+}
+
+fn universes(renderer: &Renderer) -> Vec<i64> {
+    let all = renderer.universes().iter();
+    // Out of range becomes 0, which is refused.
+    all.map(|&u| i64::try_from(u).unwrap_or(0)).collect()
 }
 
 fn cues_of(cues: &CueList) -> Result<Vec<Cue>, String> {

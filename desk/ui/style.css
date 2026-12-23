@@ -105,6 +105,20 @@ main > section { background: var(--panel); border-radius: 8px; padding: 12px 16p
 #patched li { display: grid; grid-template-columns: 3em minmax(5em, auto) 1fr; gap: 8px; break-inside: avoid; }
 #patched span { color: var(--muted); overflow-wrap: anywhere; }
 
+#outputs form { padding: 4px 0 8px; gap: 8px 16px; }
+#outputs label { max-width: 100%; min-width: 0; display: flex; align-items: center; gap: 6px; }
+#outputs label[hidden] { display: none; }
+#outputs input { padding: 0 8px; width: 64px; }
+#outputs #output-which { width: 88px; }
+#outputs #output-address { width: 144px; }
+#outputs select { max-width: 100%; min-width: 0; }
+#output-note { color: var(--held); }
+#output-list { list-style: none; padding: 0; }
+#output-list li { display: grid; grid-template-columns: 11em 1fr; gap: 4px 16px; padding: 8px 0; }
+#output-list li + li { border-top: 1px solid var(--line); }
+#output-list p { margin: 0; overflow-wrap: anywhere; }
+#output-list .off { color: var(--muted); }
+
 #installed { list-style: none; padding: 0; }
 #installed li { display: grid; grid-template-columns: minmax(6em, auto) 5em 1fr auto; gap: 4px 16px; align-items: baseline; padding: 8px 0; }
 #installed li + li { border-top: 1px solid var(--line); }

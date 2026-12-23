@@ -20,7 +20,7 @@ Use an isolated network, or run Depence and Lumora on the same computer. Make su
    cargo run --release --locked --bin lumora-play -- --rig rigs/iforte-ltx-24 --profile profiles/robe-iforte-ltx-mode-1.json
    ```
 
-4. Add `--send --interface ADDRESS` to the same command to send. ADDRESS is this computer's IPv4 address on the isolated network. If multicast does not arrive, also add `--unicast ADDRESS` with the address of the Depence computer. On the same computer, `--interface 127.0.0.1 --unicast 127.0.0.1` keeps everything off the network.
+4. Add `--send --interface ADDRESS` to the same command to send. ADDRESS is this computer's IPv4 address on the isolated network. If multicast does not arrive, or to keep it to one receiver, also add `--unicast ADDRESS` with the address of the Depence computer. On the same computer, `--interface 127.0.0.1 --unicast 127.0.0.1` keeps everything off the network.
 5. Press Enter for the next cue. Stop with `q`, which ends the sACN streams. Ctrl-C does not: the light goes on, see below.
 
 `cues.json` holds the test cues. Each cue has its own times, in microseconds:
@@ -237,6 +237,29 @@ Many manufacturers publish GDTF files, for example on gdtf-share.com.
 - LED bars and lamps with several heads get cells, see above. Types with cells that were imported before LUM-032 must be imported again.
 - Lamps with more than one start address get an address for each part, see above. Only the first two bytes of a channel are used.
 - The types are in `profiles/imported/`, or `imported/` next to the file you give with `--profile`. A show does not contain them, so copy that folder too if you move the show to another computer. Git ignores it.
+
+### Outputs
+Each universe is sent as sACN multicast until you say something else. Open **Outputs** on the control page, or use commands:
+
+| Command | Does |
+|---|---|
+| `output` | Show where the universes go |
+| `output 1 thru 4 artnet 10.0.0.5` | Send universes 1 to 4 as Art-Net to one receiver, and nowhere else |
+| `output 1 add artnet 10.0.0.5` | Send universe 1 there too |
+| `output 5 artnet 10.0.0.5 0` | Universe 5 here is universe 0 there. Those after it are counted on |
+| `output 5 sacn 10.0.0.6` | sACN to one receiver instead of multicast |
+| `output 5 off` | Do not send universe 5 |
+| `output 5 default` | Treat universe 5 like the rest again |
+| `output all artnet 10.0.0.5` | The same for all universes. `output all default` goes back to sACN multicast |
+
+- **It takes effect at once**, also during a show. Outputs are saved in the show, and `undo` works.
+- Art-Net counts universes from 0. Without a number, universe 1 is sent as 0, 2 as 1 and so on. If a receiver uses net, subnet and universe, its number is net x 256 + subnet x 16 + universe.
+- Art-Net always needs the address of a receiver. Lumora never broadcasts it and does not search for receivers.
+- For a program on the same computer, use the address from `--interface`.
+- Lumora still sends only with `--send`, and from the one network card you give with `--interface`. The receiver must be on that network.
+- `--unicast` sends everything to one receiver as sACN and ignores the outputs in the show.
+- When Lumora stops, it ends the sACN streams. Art-Net has no such message, so many receivers keep the last light. Fade out or use `blackout` before `q`.
+- Older versions of Lumora cannot open a show with outputs of its own.
 
 ### During a show
 | Command | Does |

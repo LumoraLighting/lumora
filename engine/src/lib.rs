@@ -20,6 +20,7 @@ pub mod patch;
 pub mod playback;
 pub mod profile;
 pub mod rig;
+pub mod route;
 pub mod sacn;
 pub mod server;
 pub mod stage;

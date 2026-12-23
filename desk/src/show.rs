@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::selection::NamedGroups;
@@ -15,6 +16,7 @@ pub use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
 use lumora_engine::effects::{self, DEFAULT_TEMPO};
 use lumora_engine::playback::{Key, NORMAL};
 use lumora_engine::rig::{self, Units};
+use lumora_engine::route::Routes;
 use lumora_engine::wire::MAIN;
 
 /// What a preset holds for one attribute.
@@ -111,6 +113,8 @@ pub struct Show {
     pub tempo: u16,
     /// `None` until the patch is changed: the show uses the rig it is opened with.
     pub patch: Option<Units>,
+    /// Where the universes go.
+    pub outputs: Routes,
 }
 
 impl Default for Show {
@@ -121,6 +125,7 @@ impl Default for Show {
             presets: BTreeMap::new(),
             tempo: DEFAULT_TEMPO,
             patch: None,
+            outputs: Routes::default(),
         }
     }
 }
@@ -173,6 +178,10 @@ impl Show {
             None => String::new(),
             Some(units) => format!(",\"patch\":{}", rig::dumps(units)),
         };
+        let outputs = match self.outputs == Routes::default() {
+            true => String::new(),
+            false => format!(",\"outputs\":{}", json!(self.outputs)),
+        };
         let mut lists = Map::new();
         for (number, list) in &self.lists {
             let mut out = Map::new();
@@ -195,7 +204,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{lists}{tempo}{patch}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{lists}{tempo}{patch}{outputs}}}",
             self.lists[&MAIN].cues.dumps(),
             self.groups.dumps(),
             Value::Object(presets)
@@ -225,6 +234,10 @@ impl Show {
                 "lists" => load_lists(value, &mut show.lists)?,
                 "presets" => show.presets = load_presets(value)?,
                 "patch" => show.patch = Some(rig::loads(value)?),
+                "outputs" => {
+                    show.outputs =
+                        Routes::deserialize(value).map_err(|e| format!("outputs: {e}"))?;
+                }
                 "tempo" => {
                     let tempo = value.as_u64().and_then(|t| u16::try_from(t).ok());
                     let tempo = tempo.filter(|t| (MIN_TEMPO..=MAX_TEMPO).contains(t));

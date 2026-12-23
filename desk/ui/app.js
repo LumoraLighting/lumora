@@ -719,6 +719,21 @@ function drawInstalled(plugins) {
   });
 }
 
+function drawOutputs({ outputs, only_to: only }) {
+  list("output-list", outputs, ([from, to, places]) => {
+    const row = make("li");
+    const where = make("div");
+    for (const place of places) where.append(make("p", "", place));
+    if (!places.length) where.append(make("p", "off", "Not sent"));
+    row.append(make("b", "", from === to ? `Universe ${from}` : `Universes ${from} to ${to}`), where);
+    return row;
+  });
+  $("output-note").hidden = !only && outputs.length > 0;
+  $("output-note").textContent = only
+    ? `For now everything goes to ${only} only, because Lumora was started with --unicast.`
+    : "There are no universes yet. Patch some units first.";
+}
+
 function drawPatch({ types, units }) {
   const type = importedType ?? $("patch-type").value;
   list("patch-type", types, (t) => {
@@ -856,6 +871,7 @@ function draw() {
   drawBars(s.units);
   drawPatch(s);
   drawInstalled(s.installed);
+  drawOutputs(s);
   const plugins = s.plugins.map(([name, n]) => `${name} sets ${n} value${n === 1 ? "" : "s"}`);
   $("plugins").textContent = plugins.join(", ");
   $("plugins").hidden = !plugins.length;
@@ -1077,6 +1093,24 @@ click("unpatch", () => {
   const numbers = state.units.filter((u) => u.selected).map((u) => u.number);
   send(runs(numbers).map((r) => `unpatch ${r}`), newGesture());
 });
+const outputHow = () => {
+  const single = $("output-how").value !== "multicast";
+  $("output-address").parentElement.hidden = !single;
+};
+$("output-how").addEventListener("change", outputHow);
+// A reloaded page may still have the old choice.
+outputHow();
+const outputWhich = () => $("output-which").value.trim() || "all";
+function sendTo(add) {
+  const how = $("output-how").value;
+  const address = $("output-address").value.trim();
+  if (how !== "multicast" && !address) return say("Give the address of the receiver first, for example 10.0.0.5.", true);
+  const words = how === "multicast" ? ["sacn"] : [how, address];
+  run(["output", outputWhich(), ...add, ...words, $("output-first").value.trim()].join(" ").trim());
+}
+submit("output-to", () => sendTo([]));
+click("output-add", () => sendTo(["add"]));
+click("output-off", () => run(`output ${outputWhich()} off`));
 const listField = () => $("list-name").value.trim();
 function nameList(n) {
   if (!listField()) return say("Give the cue list a name first.", true);

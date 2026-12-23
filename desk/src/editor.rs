@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::net::SocketAddrV4;
 use std::sync::Arc;
 
 use crate::show::{self, preset_value, List, Show, PRIORITIES};
@@ -16,6 +17,7 @@ use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::playback::{Key, NORMAL};
 use lumora_engine::profile::{Profile, Transition};
 use lumora_engine::rig::{self, places, Rig, Types, Unit, Units};
+use lumora_engine::route::{Protocol, Route, Routes, ARTNET_PORT, SACN_PORT};
 use lumora_engine::wire::MAIN;
 
 pub const HELP: &str = "f 1 thru 12: select units (also f all, f 1 5 9) | f 25.1 thru 25.4: select cells of a unit | cells: all cells of the selected units | dimmer 50: set percent | pan 40 thru 60: spread
@@ -27,6 +29,7 @@ wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, ste
 speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
 name NUMBER TEXT: name a cue, without TEXT the name is removed | tempo NUMBER BPM (or off): the tempo when a cue starts
 patch 25 thru 30 TYPE 4.1: add units from universe 4, address 1, or change them. A type with two start addresses needs both, such as 4.1 5.1 | unpatch 25 thru 30 | patch: list | types
+output: where the universes go | output 1 thru 4 sacn (or all, for multicast) | output 1 sacn ADDRESS [UNIVERSE] | output 5 artnet ADDRESS [UNIVERSE]: UNIVERSE is the number there of the first one, and Art-Net counts from 0 | output 1 add artnet ADDRESS: send there too | output 5 off | output 5 default: as all
 list: show the cues | list NUMBER: work with another cue list | list NUMBER NAME: name a list, or make one | delete list NUMBER | lists | priority 1 to 9 [LIST]: a list with a higher one wins, 5 is normal | groups | presets | undo | redo";
 
 /// Effects in the cues: where their values are going.
@@ -305,6 +308,62 @@ fn range<'a>(args: &'a [&'a str]) -> Result<(u64, u64, &'a [&'a str]), String> {
     Ok((from, to, rest))
 }
 
+/// In order.
+pub fn universes(units: &Units) -> Vec<i64> {
+    let all = units.values().flat_map(Unit::starts);
+    let all: BTreeSet<i64> = all.filter_map(|(u, _)| i64::try_from(u).ok()).collect();
+    all.into_iter().collect()
+}
+
+/// Also for universes that have their own places but no units yet.
+fn check_outputs(outputs: &Routes, units: &Units) -> Result<(), String> {
+    let mut all = universes(units);
+    all.extend(outputs.own.keys());
+    outputs.targets(&all).map(|_| ())
+}
+
+/// `sacn 10.0.0.5 101`, for universes from `from` on.
+fn route(words: &[&str], from: i64) -> Result<Route, String> {
+    let usage = "say how and where to send, for example output 1 thru 4 artnet 10.0.0.5";
+    let (protocol, rest) = match words {
+        ["sacn", rest @ ..] => (Protocol::Sacn, rest),
+        ["artnet" | "art-net", rest @ ..] => (Protocol::Artnet, rest),
+        _ => return Err(usage.into()),
+    };
+    let (to, rest) = match rest {
+        [address, rest @ ..] if address.contains('.') => {
+            let port = match protocol {
+                Protocol::Sacn => SACN_PORT,
+                Protocol::Artnet => ARTNET_PORT,
+            };
+            let plain = |_| address.parse().map(|ip| SocketAddrV4::new(ip, port));
+            let to = address.parse().or_else(plain);
+            let to = to.map_err(|_| format!("{address} is not an address such as 10.0.0.5"))?;
+            (Some(to), rest)
+        }
+        rest => (None, rest),
+    };
+    let shift = match rest {
+        [] if protocol == Protocol::Sacn => 0,
+        [] => -1,
+        [first] => {
+            let first = first.parse::<u16>();
+            let first = first.map_err(|_| "the universe there must be a number")?;
+            i64::from(first) - from
+        }
+        _ => return Err(usage.into()),
+    };
+    if to.is_none() && protocol == Protocol::Artnet {
+        return Err("Art-Net needs the address of a receiver, for example output 1 artnet 10.0.0.5. It is not sent to everybody".into());
+    }
+    let route = Route {
+        protocol,
+        to,
+        shift,
+    };
+    route.target(from).map(|_| route)
+}
+
 impl Editor {
     pub fn new(rig: Rig, show: Show) -> Editor {
         let types = Arc::new(rig.types);
@@ -546,6 +605,8 @@ impl Editor {
             ("types", []) => Ok(self.type_list()),
             ("patch", args) => self.repatch(args),
             ("unpatch", args) => self.unpatch(args),
+            ("output", []) => Ok(self.output_list()),
+            ("output", args) => self.output(args),
             ("cells", _) => {
                 Err("cells takes nothing after it. For some cells use f 25.1 thru 25.4".into())
             }
@@ -837,9 +898,90 @@ impl Editor {
         Ok(format!("{count} units removed{gone}"))
     }
 
+    /// `output 1 thru 4 artnet 10.0.0.5`
+    fn output(&mut self, args: &[&str]) -> Result<String, String> {
+        let words: Vec<String> = args.iter().map(|w| w.to_lowercase()).collect();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        // For all, a number for the first one is that of universe 1.
+        let (which, rest) = match words[..] {
+            ["all", ..] => (None, &words[1..]),
+            _ => {
+                let (from, to, rest) = range(&words).map_err(|e| e.replace("unit", "universe"))?;
+                if to > rig::MAX_UNIVERSE {
+                    return Err(format!("universes go from 1 to {}", rig::MAX_UNIVERSE));
+                }
+                (Some(from as i64..=to as i64), rest)
+            }
+        };
+        let from = which.as_ref().map_or(1, |w| *w.start());
+        let mut outputs = self.state.show.outputs.clone();
+        match (rest, which) {
+            (["default"], None) => outputs = Routes::default(),
+            (["default"], Some(which)) => outputs.own.retain(|u, _| !which.contains(u)),
+            (["add", words @ ..], which) => {
+                let route = route(words, from)?;
+                match which {
+                    None => {
+                        outputs.all.push(route);
+                        outputs.own.values_mut().for_each(|own| own.push(route));
+                    }
+                    Some(which) => {
+                        for universe in which {
+                            let mut own = outputs.of(universe).to_vec();
+                            own.push(route);
+                            outputs.own.insert(universe, own);
+                        }
+                    }
+                }
+            }
+            (words, which) => {
+                let to = match words {
+                    ["off"] => vec![],
+                    words => vec![route(words, from)?],
+                };
+                match which {
+                    None => {
+                        outputs.all = to;
+                        outputs.own.clear();
+                    }
+                    Some(which) => outputs.own.extend(which.map(|u| (u, to.clone()))),
+                }
+            }
+        }
+        check_outputs(&outputs, self.patch())?;
+        self.edit(|s, _, _| {
+            s.show.outputs = outputs.clone();
+            Ok(String::new())
+        })?;
+        Ok(self.output_list())
+    }
+
+    /// Where the universes go, one line for those that go together.
+    pub fn output_list(&self) -> String {
+        let outputs = &self.state.show.outputs;
+        let line = |(from, to, places): (i64, i64, Vec<String>)| {
+            let which = match from == to {
+                true => format!("universe {from}"),
+                false => format!("universes {from} to {to}"),
+            };
+            let places = match places.is_empty() {
+                true => "not sent".into(),
+                false => places.join(" and "),
+            };
+            format!("{which}: {places}")
+        };
+        let lines = outputs.describe(&universes(self.patch())).into_iter();
+        let lines: Vec<String> = lines.map(line).collect();
+        match lines.is_empty() {
+            true => "no universes yet, patch some units first".into(),
+            false => lines.join("\n"),
+        }
+    }
+
     /// Change the patch and forget what it has no place for.
     fn set_patch(&mut self, units: Units) -> Result<String, String> {
         rig::check(&units, &self.types)?;
+        check_outputs(&self.state.show.outputs, &units)?;
         let kinds = Kinds::new(&units, &self.types);
         let ids: BTreeSet<&String> = units.values().map(|u| &u.fixture).collect();
         let removed: Vec<String> = self

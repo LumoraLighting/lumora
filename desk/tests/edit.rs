@@ -519,3 +519,74 @@ fn damaged_shows_are_rejected() {
         assert!(load(bad).is_some(), "{bad}");
     }
 }
+
+#[test]
+fn outputs_are_part_of_the_show() {
+    let mut r = empty();
+    let out = run(&mut r, 0, &["output"]);
+    assert_eq!(out, "universes 1 to 3: sACN multicast");
+    // Nothing is said about it in a show that does not need it.
+    assert!(!r.show().contains("outputs"));
+    let out = run(
+        &mut r,
+        0,
+        &[
+            "output 1 thru 2 artnet 10.0.0.5",
+            "output 2 add sacn",
+            "output 3 sacn 10.0.0.6:7000 101",
+            "output 8-9 off",
+        ],
+    );
+    let want = "\
+universe 1: Art-Net to 10.0.0.5, universe 0 there
+universe 2: Art-Net to 10.0.0.5, universe 1 there and sACN multicast
+universe 3: sACN to 10.0.0.6:7000, universe 101 there
+universes 8 to 9: not sent";
+    assert_eq!(out, want);
+    let show = r.show();
+    let again = Show::loads(&show).unwrap();
+    assert_eq!(again.dumps(), show);
+
+    for (line, why) in [
+        ("output 3 artnet", "needs the address"),
+        ("output 3 artnet 10.0.0", "not an address"),
+        ("output 3 artnet 255.255.255.255", "one receiver"),
+        ("output 3 sacn 239.255.0.1", "one receiver"),
+        ("output 3 artnet 10.0.0.5 0", "universes 1 and 3"),
+        ("output 1 add artnet 10.0.0.5", "already"),
+        ("output 1 artnet 10.0.0.5 32768", "0 to 32767"),
+        ("output 3 sacn 0", "1 to 63999"),
+        ("output 0 off", "not a universe number"),
+        ("output 1 to 10.0.0.5", "how and where"),
+        ("output 1", "how and where"),
+        ("output all", "how and where"),
+    ] {
+        let e = r.command(line, 0).unwrap_err();
+        assert!(e.contains(why), "{line}: {e}");
+    }
+    assert_eq!(r.show(), show);
+
+    // All means all of them, and one can go back to follow the rest.
+    let out = run(
+        &mut r,
+        0,
+        &["output all artnet 10.0.0.7 16", "output 2 off"],
+    );
+    assert!(out.starts_with("universe 1: Art-Net to 10.0.0.7, universe 16 there\nuniverse 2: not"));
+    let out = run(&mut r, 0, &["output 2 default"]);
+    assert_eq!(
+        out,
+        "universes 1 to 3: Art-Net to 10.0.0.7, universes 16 to 18 there"
+    );
+    run(&mut r, 0, &["undo", "undo", "undo"]);
+    assert_eq!(r.show(), show);
+    run(&mut r, 0, &["output all default"]);
+    assert!(!r.show().contains("outputs"));
+
+    // A patch that would let two universes meet is refused.
+    run(&mut r, 0, &["output 1 sacn 30"]);
+    let e = r.command("patch 24 30.1", 0).unwrap_err();
+    assert!(e.contains("universes 1 and 30"), "{e}");
+    let bad = r#"{"cues":[],"groups":{},"presets":{},"outputs":{"all":[],"new":1}}"#;
+    assert!(Show::loads(bad).unwrap_err().contains("outputs"));
+}

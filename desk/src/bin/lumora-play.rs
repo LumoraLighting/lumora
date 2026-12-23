@@ -39,7 +39,8 @@ All types in the folder of --profile can be patched. Without --profile that is t
 --cues is your own show, used instead of cues.json. A new file starts empty.
 Unsaved changes to it are kept in FILE.autosave and come back after a crash.
 --interface is the IPv4 address of the network card to send from.
---unicast sends to one receiver instead of sACN multicast.
+Without --unicast, the show says where each universe goes, see output. In a new show that is sACN multicast.
+--unicast sends everything to one receiver only, as sACN, whatever the show says.
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
 An engine that crashes is started again. The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
@@ -230,7 +231,10 @@ fn begin(runner: &mut Runner, show: String, rate: u32, send: Option<Send>) -> Re
     if resumed {
         println!("The engine was still running, and the light went on");
     }
-    println!("SENDING sACN universes {:?} {now}", runner.universes());
+    println!("SENDING universes {:?} {now}", runner.universes());
+    if now.to.is_none() {
+        println!("{}", runner.outputs());
+    }
     if now != send {
         println!("It keeps that until you quit with q. Then start again to send {send}");
     }

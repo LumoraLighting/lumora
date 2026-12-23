@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Display;
+use std::net::SocketAddrV4;
 
 use lumora_engine::cells;
 use lumora_engine::client::Client;
@@ -20,6 +21,7 @@ use lumora_engine::output::Output;
 use lumora_engine::playback::{Key, Playback};
 use lumora_engine::profile::{Frame, Profile, Transition, Values};
 use lumora_engine::rig::{self, Rig, Types, Units};
+use lumora_engine::route::Routes;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
     decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Patched, Play,
@@ -126,6 +128,7 @@ struct Sent {
     revision: Option<u64>,
     lists: BTreeMap<u64, List>,
     patch: Option<Units>,
+    outputs: Option<Routes>,
     values: BTreeMap<Key, u16>,
 }
 
@@ -167,6 +170,8 @@ impl Runner {
         let show = Show::loads(show)?;
         let patch = show.patch.clone().unwrap_or_else(|| rig.units.clone());
         rig::check(&patch, &rig.types)?;
+        let outputs = show.outputs.targets(&editor::universes(&patch));
+        outputs.map_err(|e| format!("outputs: {e}"))?;
         for (name, preset) in &show.presets {
             let known = |a: &String| rig.types.values().any(|p| rig::reaches(p, a));
             if let Some(a) = preset.keys().find(|a| !known(a)) {
@@ -487,10 +492,28 @@ impl Runner {
         if word == "store" {
             reply += &self.not_on_top(now_us)?;
         }
+        if word == "output" {
+            if let Some(to) = self.only_to() {
+                reply += &format!(". For now everything goes to {to} only, because Lumora was started with --unicast");
+            }
+        }
         if self.universes != before {
             reply += &format!(". Universes: {:?}", self.universes);
         }
         Ok(reply)
+    }
+
+    /// The one receiver that gets everything, whatever the show says.
+    fn only_to(&self) -> Option<SocketAddrV4> {
+        match &self.link {
+            Link::Here(_) => None,
+            Link::There(client) => client.welcome.send.as_ref()?.to,
+        }
+    }
+
+    /// Where the universes go, one line for those that go together.
+    pub fn outputs(&self) -> String {
+        self.editor.output_list()
     }
 
     /// Why the light may change at `clear` after a store, though it is stored.
@@ -576,6 +599,7 @@ impl Runner {
                 values.push((key.0.clone(), key.1.clone(), v));
             }
         }
+        let outputs = &self.editor.show().outputs;
         let edit = Edit {
             whole,
             fade: whole.then_some(self.fade),
@@ -584,6 +608,7 @@ impl Runner {
             values,
             values_gone: old.into_keys().collect(),
             patch,
+            routes: (self.sent.outputs.as_ref() != Some(outputs)).then(|| outputs.clone()),
         };
         let Answer::Universes(universes) = self.link.act(Do::Edit(Box::new(edit)), now_us)? else {
             return Err(ODD.into());
@@ -591,6 +616,7 @@ impl Runner {
         self.universes = universes;
         self.sent.lists = self.editor.show().lists.clone();
         self.sent.patch = Some(self.editor.patch().clone());
+        self.sent.outputs = Some(self.editor.show().outputs.clone());
         self.sent.values = self
             .editor
             .programmer()
@@ -790,6 +816,8 @@ impl Runner {
             "blackout": look.blackout,
             "tempo": f64::from(look.tempo) / SPEED_UNIT,
             "beat": look.beat,
+            "outputs": show.outputs.describe(&editor::universes(self.editor.patch())),
+            "only_to": self.only_to(),
             "programmer": self.editor.programmer().len(),
             "saved": self.is_saved(),
             "sending": look.sending,
