@@ -22,7 +22,7 @@ Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh (Python 3.
 - Fades are not connected to cues, and the event log is not used by any module yet.
 - merge defaults to HTP for attributes without a mode. Set LTP explicitly for attributes such as pan and tilt.
 - Universes count from 1 as in sACN. artnet.universe_to_port_address converts to Art-Net port addresses.
-- The test rig uses 24 Robe iForte LTX WB units in mode 1, starting at universe 1 address 1 (maintainer, 2026-12-23). Still missing: the official DMX chart for that mode and the addresses of the other 23. Do not guess channels. All profiles so far are synthetic.
+- The test rig uses 24 Robe iForte LTX WB units in mode 1, patched back to back from universe 1 address 1 (maintainer, 2026-12-23). Still missing: the official DMX chart for that mode. Its channel count decides the other addresses. A unit cannot cross a universe boundary, so confirm where each new universe starts. Do not guess channels. All profiles so far are synthetic.
 - Test with Depence on an isolated network first. Never transmit to a live rig by default.
 
 ## Proposed architecture and milestones
