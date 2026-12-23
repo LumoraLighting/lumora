@@ -1,0 +1,61 @@
+# Lumora roadmap
+
+Agreed with the maintainer on 2026-12-23, after reading the answers to all 400 product questions again. Numbers in brackets are question numbers, see REQUIREMENTS.md. The answers say what Lumora is to do, and hardly ever when. The order here follows what builds on what, and answer 400: first a small, stable desk that people can use, drawn so that it can grow.
+
+## Five rules
+
+Everything new has to fit these. An issue says which questions it answers and how it follows the rules. If it cannot, it waits.
+
+1. **Everything is an object.** Units, groups, presets, cues, effects, masters and buttons have an id that never changes, and a number, name and colour that can.
+2. **Everything that can be done is an action.** Buttons, keys, hardware, plugins, macros and AI use one list of actions.
+3. **All light has a source.** Cue lists, programmers, effects, plugins and masters meet in one place, and the desk can explain the result.
+4. **Everything on the screen is a part of a plugin.** Our own parts use the same access as those of others.
+5. **The light never stops** because of a screen, a plugin, AI or a network.
+
+## Steps
+
+Each step is made of small tasks that the maintainer can try on a Mac. Older shows keep opening (233).
+
+### A. Foundation
+
+1. **Objects** (29, 91, 230, 361–365, 369, 370). Done when everything can be renamed and renumbered without breaking anything, the desk shows where a preset is used, and something deleted can be brought back.
+   - LUM-058 groups and presets: id, number, name, colour
+   - Cue lists and cues in the same way
+   - Notes and tags for all of them
+   - Where is it used
+   - Bringing back what was deleted
+2. **Actions** (17, 81, 85, 86, 92, 93, 111–116, 182, 213, 255). Done when every action can be put on a button, a key or a Stream Deck, macros can be recorded, one field finds everything, and undo works after a restart. Each action says who did it. AI tools get the same list (10, 35–37, 261–280).
+3. **Values and sources** (13–15, 40–45, 104–106, 121–126, 131–137, 366–372). Real units, relative values, several programmers with pause, freeze and masters. Done when three versions of a scene can be compared, and pressing a unit tells why it looks as it does.
+
+### B. The first real desk
+
+4. **Theatre** (16, 18–21, 25, 57, 336–355). Editing in a cue, track sheet, parts, Hang and Wait, Block and Assert, what a change will affect, and presets across types with the same colour engine. Done when a whole performance can be programmed and run.
+
+### C. What makes Lumora different
+
+5. **Space** (26, 33, 61–70, 97–99): positions, MVR, XYZ, groups by place, a 3D view for each programmer, also through Depence.
+6. **Effects** (30–34, 100, 373–376): one engine with a simple view and nodes, driven by place, music, variables and faders.
+7. **Concerts** (118–120, 127–130, 138–150, 177, 178, 325–331): pages, snapshots, colour matrix, setlists, recording, MIDI and OSC.
+8. **Several people and backup** (7, 151–170, 201–215).
+
+### D. Extensions
+
+9. **Colour, time and pixels** (71–75, 281–320): Spectra, timecode, timeline, sound, video, pixel mapping.
+10. **Community** (46–49, 236–250, 381–397): libraries, association, releases, test shows.
+
+## Until steps 1 to 3 are done
+
+No new canvas parts, plugins, fixture types or effect forms, except where a step needs them. Faults are still put right at once.
+
+## Later decisions that go before the answers
+
+- The UI is a free canvas, not docked windows (78).
+- iPad and phone are for much later (80, 357).
+- Node editor (31) and 3D in the engine (61) were wanted from the start. They come in steps 6 and 5, on top of the foundation.
+
+## To be asked before step 8
+
+The answers were spoken and can be read in more than one way.
+
+- 162: whether a backup calculates all the light all the time. Taking over in the middle of a fade (166) speaks for it.
+- 197–200: one "no" was given after four questions. Whether it was for all of them, also the separate administration page.

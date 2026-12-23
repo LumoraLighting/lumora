@@ -9,6 +9,7 @@ use std::fmt::Display;
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 
+use crate::objects;
 use crate::show::{self, preset_value, List, Show, PRIORITIES};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS};
@@ -25,8 +26,9 @@ colour_wheel_1 dmx 43: set a DMX value | attributes: list names | clear: empty t
 store NUMBER: save the programmer in a cue | time NUMBER UP [DOWN [DELAY]], also for dimmer, position, colour, beam or an attribute: time NUMBER colour UP (or off) | follow NUMBER SECONDS (or off)
 shift NUMBER SECONDS: the selected units start one after another, the last one SECONDS after the first. Add reverse, middle or ends for another order, or dimmer, position and so on before SECONDS | shift NUMBER off
 mib NUMBER on (or off, or mib all on): lamps that are dark before the cue move to their place in it
-group NAME: name the selected units, then f NAME | preset NAME: name the programmer values, then use NAME
-delete cue NUMBER (or group NAME, preset NAME) | renumber OLD NEW
+group NAME: name the selected units, then f NAME, or f group NUMBER | preset NAME: name the programmer values, then use NAME, or use NUMBER | group NUMBER NAME and preset NUMBER NAME say the number too
+name preset NUMBER NAME: give it another name | renumber preset OLD NEW | colour preset NUMBER 1 to 6 (or off). The same for group
+delete cue NUMBER (or group and preset, by NUMBER or NAME) | renumber OLD NEW: for cues
 wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
 speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
 name NUMBER TEXT: name a cue, without TEXT the name is removed | tempo NUMBER BPM (or off): the tempo when a cue starts
@@ -186,7 +188,7 @@ fn count<'a>(keys: impl Iterator<Item = &'a Key>) -> String {
 
 const MAX_UNDO: usize = 200;
 
-/// A programmer value and the preset it came from.
+/// A programmer value and the id of the preset it came from.
 #[derive(Clone, PartialEq)]
 struct Entry {
     value: u16,
@@ -229,20 +231,6 @@ pub type Stored = (u64, String, BTreeSet<Key>);
 
 fn text(e: impl Display) -> String {
     e.to_string()
-}
-
-/// A name for a group or preset. It must not look like a unit number, and
-/// capital letters make no difference.
-fn name(word: &str) -> Result<String, String> {
-    let name = word.to_lowercase();
-    let letters = name.chars().all(|c| c.is_alphanumeric() || c == '_');
-    let starts = name.chars().next().is_some_and(char::is_alphabetic);
-    if !letters || !starts || ["all", "none", "thru"].contains(&name.as_str()) {
-        return Err(format!(
-            "{word} cannot be a name. Use letters, digits and _, starting with a letter"
-        ));
-    }
-    Ok(name)
 }
 
 /// A decimal number from 0 to `max`; a comma works as a decimal point.
@@ -590,18 +578,18 @@ impl Editor {
             }
             ("groups", []) => Ok(self.groups()),
             ("presets", []) => Ok(self.presets()),
-            ("group", [name]) => {
+            ("group", [_, ..]) => {
                 let kinds = self.kinds.clone();
-                self.edit(|s, selection, _| s.group(name, selection, &kinds))
+                self.edit(|s, selection, _| s.group(rest, selection, &kinds))
             }
             ("cells", []) => self.select_cells(),
-            ("preset", [name]) => {
+            ("preset", [_, ..]) => {
                 let kinds = self.kinds.clone();
-                self.edit(|s, _, units| s.preset(name, units, &kinds))
+                self.edit(|s, _, units| s.preset(rest, units, &kinds))
             }
-            ("use", [name]) => {
+            ("use", [_, ..]) => {
                 let kinds = self.kinds.clone();
-                self.edit(|s, selection, _| s.recall(name, selection, &kinds))
+                self.edit(|s, selection, _| s.recall(rest, selection, &kinds))
             }
             ("patch", []) => Ok(self.patch_list()),
             ("types", []) => Ok(self.type_list()),
@@ -612,7 +600,20 @@ impl Editor {
             ("cells", _) => {
                 Err("cells takes nothing after it. For some cells use f 25.1 thru 25.4".into())
             }
-            ("delete", [what, name]) => self.edit(|s, _, _| s.delete(what, name)),
+            ("delete", [what, _, ..]) => {
+                let which = args[1..].join(" ");
+                self.edit(|s, _, _| s.delete(what, &which))
+            }
+            ("name", [kind @ ("group" | "preset"), which, _, ..]) => {
+                let name = args[2..].join(" ");
+                self.edit(|s, _, _| s.rename_object(kind, which, &name))
+            }
+            ("renumber", [kind @ ("group" | "preset"), old, new]) => {
+                self.edit(|s, _, _| s.renumber_object(kind, old, new))
+            }
+            ("colour", [kind @ ("group" | "preset"), which, colour]) => {
+                self.edit(|s, _, _| s.colour_object(kind, which, colour))
+            }
             ("renumber", [old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
             ("undo", []) => {
                 self.last_gesture = None;
@@ -688,7 +689,7 @@ impl Editor {
             (
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
                 | "stop" | "store" | "priority" | "release" | "time" | "shift" | "mib" | "follow"
-                | "group" | "preset" | "use" | "delete" | "renumber",
+                | "group" | "preset" | "use" | "delete" | "renumber" | "colour",
                 _,
             ) => Err(format!("wrong use of {word}\n{HELP}")),
             _ if self.types.values().any(|p| rig::reaches(p, word))
@@ -1011,7 +1012,7 @@ impl Editor {
             s.programmer.retain(|k, _| fits(k));
             let lists = s.show.lists.values_mut();
             let gone: usize = lists.map(|l| l.cues.retain(fits)).sum();
-            s.show.remove_units(&removed)?;
+            s.show.remove_units(&removed);
             s.show.patch = Some(units.clone());
             Ok(match gone {
                 0 => String::new(),
@@ -1086,10 +1087,10 @@ impl Editor {
         } else {
             let mut rest = words.as_slice();
             while let [first, tail @ ..] = rest {
-                if let Ok(group) = self.state.show.groups.get(&first.to_lowercase()) {
+                if let Some((group, tail)) = self.group_in(rest)? {
                     // The show may come from a rig with other units.
-                    let known = |id: &String| self.kinds.target(id).is_some();
-                    found.extend(group.into_iter().filter(known));
+                    let known = |id: &&String| self.kinds.target(id).is_some();
+                    found.extend(group.iter().filter(known).cloned());
                     rest = tail;
                     continue;
                 }
@@ -1142,6 +1143,34 @@ impl Editor {
         Ok(format!("{} selected", amount(&self.selected())))
     }
 
+    /// The group that these words begin with, as `group NUMBER` or its name, and
+    /// the words after it.
+    #[allow(clippy::type_complexity)]
+    fn group_in<'a, 'b>(
+        &self,
+        words: &'a [&'b str],
+    ) -> Result<Option<(&[String], &'a [&'b str])>, String> {
+        let groups = &self.state.show.groups;
+        if let ["group", number, rest @ ..] = words {
+            if number.parse::<u64>().is_ok() {
+                let id = groups.find(number)?;
+                return Ok(groups.get(&id).map(|g| (g.holds.as_slice(), rest)));
+            }
+        }
+        // The longest name, so that `front left` goes before `front`.
+        let fits = |g: &objects::Object<Vec<String>>| {
+            let name = objects::plain(&g.about.name);
+            let mut name = name.split(' ');
+            let count = name.clone().count();
+            let same = words.len() >= count
+                && name.by_ref().zip(words).all(|(n, w)| n == w.to_lowercase());
+            same.then_some(count)
+        };
+        let found = groups.iter().filter_map(|(_, g)| Some((fits(g)?, g)));
+        let found = found.max_by_key(|(count, _)| *count);
+        Ok(found.map(|(count, g)| (g.holds.as_slice(), &words[count..])))
+    }
+
     /// `25` for a unit and `25.3` for a cell.
     pub fn number(&self, id: &str) -> Option<String> {
         let t = self.kinds.target(id)?;
@@ -1153,14 +1182,13 @@ impl Editor {
     }
 
     fn groups(&self) -> String {
-        let groups = &self.state.show.groups;
-        let number = |id: &String| self.number(id);
-        let line = |name: String| {
-            let ids = groups.get(&name).unwrap_or_default();
-            let numbers: Vec<String> = ids.iter().filter_map(number).collect();
-            format!("{name}: {}", numbers.join(" "))
+        let line = |(_, group): (_, &objects::Object<Vec<String>>)| {
+            let numbers = group.holds.iter().filter_map(|id| self.number(id));
+            let numbers: Vec<String> = numbers.collect();
+            let about = &group.about;
+            format!("{} {}: {}", about.number, about.name, numbers.join(" "))
         };
-        let lines: Vec<String> = groups.names().into_iter().map(line).collect();
+        let lines: Vec<String> = self.state.show.groups.iter().map(line).collect();
         if lines.is_empty() {
             return "no groups".into();
         }
@@ -1168,9 +1196,10 @@ impl Editor {
     }
 
     fn presets(&self) -> String {
-        let line = |(name, preset): (&String, &show::Preset)| {
-            let attributes: Vec<&str> = preset.keys().map(String::as_str).collect();
-            format!("{name}: {}", attributes.join(" "))
+        let line = |(_, preset): (_, &objects::Object<show::Preset>)| {
+            let attributes: Vec<&str> = preset.holds.keys().map(String::as_str).collect();
+            let about = &preset.about;
+            format!("{} {}: {}", about.number, about.name, attributes.join(" "))
         };
         let lines: Vec<String> = self.state.show.presets.iter().map(line).collect();
         if lines.is_empty() {
@@ -1560,12 +1589,14 @@ impl State {
         ))
     }
 
-    fn group(&mut self, word: &str, units: &[String], kinds: &Kinds) -> Result<String, String> {
-        let name = name(word)?;
+    fn group(&mut self, text: &str, units: &[String], kinds: &Kinds) -> Result<String, String> {
         if units.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
         }
-        self.show.groups.set(&name, units).map_err(text)?;
+        let id = self.show.groups.make(text)?;
+        let group = self.show.groups.get_mut(&id).ok_or("the group is gone")?;
+        group.holds = units.to_vec();
+        let name = &group.about.name;
         let targets: Vec<Target> = units.iter().filter_map(|id| kinds.target(id)).collect();
         Ok(format!("group {name} has {}", amount(&targets)))
     }
@@ -1573,14 +1604,15 @@ impl State {
     /// Create or change a preset from the values that do not already come from
     /// a preset. They are then linked to it, so a cue stored from the
     /// programmer follows later changes.
-    fn preset(&mut self, word: &str, units: &[String], kinds: &Kinds) -> Result<String, String> {
-        let name = name(word)?;
+    fn preset(&mut self, text: &str, units: &[String], kinds: &Kinds) -> Result<String, String> {
         let new = self.programmer.iter().filter(|(_, e)| e.preset.is_none());
         let new: BTreeMap<Key, u16> = new.map(|(k, e)| (k.clone(), e.value)).collect();
         if new.is_empty() {
             return Err("no new values in the programmer, set some first".into());
         }
-        let preset = self.show.presets.entry(name.clone()).or_default();
+        let id = self.show.presets.make(text)?;
+        let object = self.show.presets.get_mut(&id).ok_or("the preset is gone")?;
+        let preset = &mut object.holds;
         // One value on all cells is a value for the unit, which other types of
         // units can use too.
         let mut whole: BTreeMap<Key, u16> = BTreeMap::new();
@@ -1599,25 +1631,27 @@ impl State {
         }
         show::merge(preset, &whole, units);
         for (key, entry) in &mut self.programmer {
-            if entry.preset.as_ref().is_none_or(|p| *p == name) {
+            if entry.preset.as_ref().is_none_or(|p| *p == id) {
                 entry.value = preset_value(preset, key).unwrap_or(entry.value);
-                entry.preset = Some(name.clone());
+                entry.preset = Some(id.clone());
             }
         }
         let lists = self.show.lists.values_mut();
         let changed: usize = lists
-            .map(|l| l.cues.update_links(&name, |k| preset_value(preset, k)))
+            .map(|l| l.cues.update_links(&id, |k| preset_value(preset, k)))
             .sum();
         Ok(format!(
-            "preset {name} saved, {changed} values changed in cues"
+            "preset {} saved, {changed} values changed in cues",
+            object.about.name
         ))
     }
 
     /// Put a preset in the programmer for the selected units.
     fn recall(&mut self, word: &str, units: &[String], kinds: &Kinds) -> Result<String, String> {
-        let name = word.to_lowercase();
-        let preset = self.show.presets.get(&name);
-        let preset = preset.ok_or_else(|| format!("no preset {name}"))?;
+        let id = self.show.presets.find(word)?;
+        let object = self.show.presets.get(&id).ok_or("the preset is gone")?;
+        let (name, preset) = (&object.about.name, &object.holds);
+        let from = id;
         if units.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
         }
@@ -1643,7 +1677,7 @@ impl State {
                 };
                 for key in keys {
                     if let Some(value) = preset_value(preset, &key) {
-                        let preset = Some(name.clone());
+                        let preset = Some(from.clone());
                         self.programmer.insert(key, Entry { value, preset });
                         any = true;
                     }
@@ -1660,7 +1694,6 @@ impl State {
     }
 
     fn delete(&mut self, what: &str, word: &str) -> Result<String, String> {
-        let name = word.to_lowercase();
         match what {
             "cue" => {
                 let id = self.cue(word)?;
@@ -1679,26 +1712,59 @@ impl State {
                 Ok(format!("list {number} deleted"))
             }
             "group" => {
-                let gone = self.show.groups.remove(&name);
-                gone.map_err(|_| format!("no group {name}"))?;
-                Ok(format!("group {name} deleted"))
+                let id = self.show.groups.find(word)?;
+                let gone = self.show.groups.remove(&id).ok_or("the group is gone")?;
+                Ok(format!("group {} deleted", gone.about.name))
             }
             "preset" => {
-                let gone = self.show.presets.remove(&name);
-                gone.ok_or_else(|| format!("no preset {name}"))?;
+                let id = self.show.presets.find(word)?;
+                let gone = self.show.presets.remove(&id).ok_or("the preset is gone")?;
                 for list in self.show.lists.values_mut() {
-                    list.cues.update_links(&name, |_| None);
+                    list.cues.update_links(&id, |_| None);
                 }
                 for entry in self.programmer.values_mut() {
-                    entry.preset.take_if(|p| *p == name);
+                    entry.preset.take_if(|p| *p == id);
                 }
-                Ok(format!("preset {name} deleted, cues keep their values"))
+                Ok(format!(
+                    "preset {} deleted, cues keep their values",
+                    gone.about.name
+                ))
             }
             _ => Err(
-                "delete cue NUMBER, delete list NUMBER, delete group NAME or delete preset NAME"
+                "delete cue NUMBER, delete list NUMBER, delete group NAME or delete preset NAME. A number works for all"
                     .into(),
             ),
         }
+    }
+
+    fn rename_object(&mut self, kind: &str, which: &str, name: &str) -> Result<String, String> {
+        let show = &mut self.show;
+        match kind {
+            "group" => show.groups.rename(&show.groups.find(which)?, name)?,
+            _ => show.presets.rename(&show.presets.find(which)?, name)?,
+        }
+        Ok(format!("{kind} {which} is now called {name}"))
+    }
+
+    fn renumber_object(&mut self, kind: &str, old: &str, new: &str) -> Result<String, String> {
+        let show = &mut self.show;
+        match kind {
+            "group" => show.groups.renumber(&show.groups.find(old)?, new)?,
+            _ => show.presets.renumber(&show.presets.find(old)?, new)?,
+        }
+        Ok(format!("{kind} {old} is now {kind} {new}"))
+    }
+
+    fn colour_object(&mut self, kind: &str, which: &str, to: &str) -> Result<String, String> {
+        let show = &mut self.show;
+        match kind {
+            "group" => show.groups.colour(&show.groups.find(which)?, to)?,
+            _ => show.presets.colour(&show.presets.find(which)?, to)?,
+        }
+        Ok(match to {
+            "off" => format!("{kind} {which} has no colour"),
+            to => format!("{kind} {which} has colour {to}"),
+        })
     }
 
     fn renumber(&mut self, old: &str, new: &str) -> Result<String, String> {

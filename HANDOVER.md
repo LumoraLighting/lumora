@@ -1,7 +1,7 @@
 # Lumora • Engineering handover • 2026-12-23
 
 ## Resume without chat history
-Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh (Python 3.9+ and stable Rust). No production console exists. Separate project [Coordinator](https://github.com/LumoraLighting/coordinator) handles task routing.
+Read AGENTS.md, CONTRIBUTING.md, REQUIREMENTS.md and ROADMAP.md. Run bash test.sh (Python 3.9+ and stable Rust). No production console exists. Separate project [Coordinator](https://github.com/LumoraLighting/coordinator) handles task routing.
 
 ### Status
 - Claude dispatch works through .github/workflows/claude.yml, verified by live runs. Subscription OAuth only, no paid fallback. A run stops after 25 turns and loses its work: LUM-021 failed that way. Split larger tasks or do them in a local session.
@@ -88,6 +88,8 @@ Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh (Python 3.
 - LUM-056 opens and begins shows without a restart (`open FILE`, `new [with lamps] FILE`, menu File, GET /shows). The desk loads the other show in a Runner of its own and gives it the engine (Runner::change_show). Edit::fresh tells the engine to release everything and to keep those layers under list numbers from 2^32 on (Playback::retire), so that the new lists begin clean while the old light fades. Edit::show says which show the engine has, also after `save FILE`, so that the right one can take over. Wire version 11.
 - The maintainer reported on 2026-12-23 that changing the show from the menu File (LUM-056) works on their Mac.
 - LUM-057 keeps the version of a show from before each save in `SHOW.earlier/MILLISECONDS.json` (desk/src/earlier.rs): 20 that can be opened and one more, so that saving first does not remove the one that was chosen. A version always opens as a copy in a new file. If keeping one fails, the show is saved all the same and the reply says so.
+- The maintainer agreed on 2026-12-23 to ROADMAP.md: five rules that everything has to fit, and ten steps. Steps 1 to 3 (objects, actions, values) come before new features.
+- LUM-058 is the first of step 1. Groups and presets are Objects (desk/src/objects.rs): an id that never changes, and a number, name and colour. Cues link to the id of a preset, which was its name before, so older shows open as they are: there the id is the name. What is not in the show is in its part `objects`, left out while it says nothing new. An older Lumora cannot open a show with it. Ids are never given twice in a show. Commands take a number or a name (`f group 3`, `use 3`, `name preset 3 TEXT`, `renumber preset 3 7`, `colour group 3 2`), and names can have spaces.
 - Plugins are not sandboxed, and have no settings page apart from their parts. They ask for changes themselves: there are no subscriptions yet.
 - The test rig is 24 Robe iForte LTX WB units in mode 1, patched back to back from universe 1 address 1 (maintainer, 2026-12-23). The profile in profiles/ follows Robe's DMX protocol version 1.7. The patch is in rigs/iforte-ltx-24. Confirm in Depence that units 10 and 19 start at 2.1 and 3.1. All other profiles are synthetic.
 - Each profile attribute is `fade` (default), `snap` or `locked` (LUM-021). Snap attributes change after the cue delay without passing through other functions. Locked ones, special_functions and max_light_intensity on the iForte LTX, always render the default, and cues and the programmer cannot set them.
@@ -96,6 +98,6 @@ Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh (Python 3.
 ## Proposed architecture and milestones
 Rust deterministic headless engine with separate clients, persisted event log and snapshots, versioned public commands and subscriptions. Evaluate SQLite, protobuf/gRPC, WebSocket, Tauri/React/TypeScript, wgpu, Lua and sandboxed Wasm. These are candidates, not fixed requirements. Validate on macOS, Linux and Windows. Keep core independent of GUI, AI, network services and vendors. Plugins cannot block output. Prototype failure behaviour and timing before scaling.
 
-0.1 patch and offline frames then sACN. 0.2 programmers, selection, groups, presets. 0.3 tracking, cues, playback. 0.4 SDK and MCP. 0.5 UI and hardware. 0.6 multiuser failover. 0.7 effects. 0.8 spatial, Spectra and pixels. 0.9 media, AI and load tests. 1.0 after field validation. Design stable IDs, extension boundaries, replication and reproducibility from day one. Versions are planning suggestions only.
+The order of work is in ROADMAP.md, which replaces this list from the beginning: 0.1 patch and offline frames then sACN. 0.2 programmers, selection, groups, presets. 0.3 tracking, cues, playback. 0.4 SDK and MCP. 0.5 UI and hardware. 0.6 multiuser failover. 0.7 effects. 0.8 spatial, Spectra and pixels. 0.9 media, AI and load tests. 1.0 after field validation. Design stable IDs, extension boundaries, replication and reproducibility from day one. Versions are planning suggestions only.
 
 Record decisions, test commands, blockers and next action on issues. Preserve links to pushed commits. No reliance on a specific AI chat.

@@ -141,27 +141,98 @@ function cueExtras(c) {
 const inList = (o, lines) => (theList(o).chosen ? lines : [`list ${o.list}`, ...lines]);
 const cueWords = (c) => `${c.number}${c.name ? ` ${c.name}` : ""}`;
 
-/** Buttons with names, and a field to make another one. */
-function named(body, word, first, lines, empty) {
+/**
+ * Groups or presets as buttons, and a field to make another one. `first` are
+ * buttons that are always there, `use` is the line for a number. While they are
+ * edited, a press chooses one to change instead.
+ */
+function objects(body, { word, first = [], use, again, none }) {
   const box = make("div", "many");
-  const all = make("div", "tiles");
+  const tiles = make("div", "tiles");
   const form = make("form");
   const name = field(`New ${word}`, { maxLength: 60 });
-  form.append(name, make("button", "", "Save"));
+  const edit = button("Edit", () => { editing = !editing; chosen = null; draw(all); });
+  form.append(name, make("button", "", "Save"), edit);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     if (!name.value.trim()) return say(`Give the ${word} a name first.`, true);
     run(`${word} ${name.value.trim()}`);
     name.value = "";
   });
-  box.append(all, form);
-  body.append(box);
-  const fill = filled(all, (n) => {
-    if (n === null) return make("p", "none", empty);
-    const own = first.find(([text]) => text === n);
-    return button(own ? own[0] : n, () => run(own ? own[1] : lines(n)));
+
+  const change = make("form", "change");
+  const number = field("Number", { ariaLabel: `Number of the ${word}`, inputMode: "numeric", size: 4 });
+  const called = field("Name", { ariaLabel: `Name of the ${word}`, maxLength: 60 });
+  const colours = make("div", "row");
+  const marks = [null, ...Array.from({ length: MARKS }, (_, i) => i + 1)].map((n) => {
+    const b = button("", () => run(`colour ${word} ${chosen.number} ${n ?? "off"}`));
+    b.className = "mark";
+    b.ariaLabel = b.title = n ? `Colour ${n}` : "No colour";
+    if (n) b.style.setProperty("--mark", mark(n));
+    colours.append(b);
+    return [n, b];
   });
-  return (names) => fill([...first.map(([text]) => text), ...names, ...(first.length || names.length ? [] : [null])]);
+  const buttons = make("div", "row");
+  const renew = button(again, () => run(`${word} ${chosen.number}`));
+  const remove = button("Delete", () => { run(`delete ${word} ${chosen.number}`); });
+  buttons.append(renew, remove, button("Done", () => { editing = false; chosen = null; draw(all); }));
+  const names = make("div", "row");
+  names.append(number, called);
+  const hint = make("p", "none", `Press the ${word} you want to change.`);
+  change.append(hint, names, colours, buttons);
+  const lines = () => {
+    const [to, text] = [number.value.trim(), called.value.trim()];
+    if (!chosen || !to || !text) return [];
+    return [
+      ...(text !== chosen.name ? [`name ${word} ${chosen.number} ${text}`] : []),
+      ...(to !== String(chosen.number) ? [`renumber ${word} ${chosen.number} ${to}`] : []),
+    ];
+  };
+  // A field is kept when it is left, so nothing has to be saved.
+  const keep = () => { const all = lines(); if (all.length) send(all, newGesture()); };
+  change.addEventListener("submit", (event) => { event.preventDefault(); document.activeElement.blur(); });
+  for (const f of [number, called]) f.addEventListener("change", keep);
+  box.append(tiles, form, change);
+  body.append(box);
+
+  let editing = false;
+  let chosen = null; // the object that is being changed
+  let all = [];
+  let loaded = "";
+  const fill = filled(tiles, ([own, id, n, text, colour, on]) => {
+    if (own === null) return make("p", "none", none);
+    if (own) return button(text, () => run(own));
+    const b = button("", () => {
+      if (!editing) return run(use(n));
+      chosen = all.find((o) => o.id === id);
+      draw(all);
+    });
+    b.append(make("small", "", n), text);
+    if (colour) b.style.setProperty("--mark", mark(colour));
+    const long = text.split(" ").some((part) => part.length > 9);
+    b.className = `object${long ? " long" : ""}${colour ? " marked" : ""}${on ? " on" : ""}`;
+    return b;
+  });
+  const draw = (now) => {
+    all = now;
+    chosen = all.find((o) => o.id === chosen?.id) ?? null;
+    if (!all.length) editing = false;
+    const own = editing ? [] : first.map(([text, line]) => [line, null, null, text]);
+    const those = all.map((o) => [false, o.id, o.number, o.name, o.colour, o === chosen]);
+    fill([...own, ...those, ...(own.length || those.length ? [] : [[null]])]);
+    form.hidden = editing;
+    edit.hidden = !all.length;
+    change.hidden = !editing;
+    hint.hidden = chosen !== null;
+    names.hidden = colours.hidden = renew.hidden = remove.hidden = !chosen;
+    if (!chosen) { loaded = ""; return; }
+    for (const [n, b] of marks) b.setAttribute("aria-pressed", n === chosen.colour);
+    const words = JSON.stringify([chosen.id, chosen.number, chosen.name]);
+    if (words === loaded) return;
+    loaded = words;
+    [number.value, called.value] = [chosen.number, chosen.name];
+  };
+  return draw;
 }
 
 // Values that can have a time of their own. Single attributes can get one with a
@@ -474,7 +545,10 @@ const parts = {
   presets: {
     name: "Presets", about: "Colours, positions and looks as buttons", group: LIGHT, size: [300, 260],
     make(body) {
-      const draw = named(body, "preset", [], (n) => `use ${n}`, "No presets yet. Set some values, and save them here.");
+      const draw = objects(body, {
+        word: "preset", use: (n) => `use ${n}`, again: "Save the values here",
+        none: "No presets yet. Set some values, and save them here.",
+      });
       return { draw: () => draw(state.presets) };
     },
   },
@@ -482,8 +556,11 @@ const parts = {
   groups: {
     name: "Groups", about: "Select many at once", group: LIGHT, size: [300, 200],
     make(body) {
-      const draw = named(body, "group", [["All", "f all"], ["None", "f none"]], (n) => `f ${n}`);
-      return { draw: () => draw(state.groups.map((g) => g.name)) };
+      const draw = objects(body, {
+        word: "group", first: [["All", "f all"], ["None", "f none"]], use: (n) => `f group ${n}`,
+        again: "Save the selection here",
+      });
+      return { draw: () => draw(state.groups) };
     },
   },
 

@@ -34,6 +34,7 @@ use serde_json::{json, Value};
 
 use crate::canvas::{self, Page};
 use crate::editor::{self, Editor, Target};
+use crate::objects::{About, Object};
 use crate::plugins::{self, Order};
 use crate::show::{List, Show};
 
@@ -205,9 +206,10 @@ impl Runner {
         rig::check(&patch, &rig.types)?;
         let outputs = show.outputs.targets(&editor::universes(&patch));
         outputs.map_err(|e| format!("outputs: {e}"))?;
-        for (name, preset) in &show.presets {
+        for (_, preset) in show.presets.iter() {
             let known = |a: &String| rig.types.values().any(|p| rig::reaches(p, a));
-            if let Some(a) = preset.keys().find(|a| !known(a)) {
+            if let Some(a) = preset.holds.keys().find(|a| !known(a)) {
+                let name = &preset.about.name;
                 return Err(format!("preset {name}: {a} cannot be set"));
             }
         }
@@ -981,10 +983,21 @@ impl Runner {
             })
         };
         let show = self.editor.show();
-        let group = |name: String| {
-            let ids = show.groups.get(&name).unwrap_or_default();
-            json!({ "name": name, "units": numbers(&ids) })
+        let object = |id: &String, about: &About| {
+            json!({
+                "id": id,
+                "number": about.number,
+                "name": about.name,
+                "colour": about.colour,
+            })
         };
+        let group = |(id, group): (&String, &Object<Vec<String>>)| {
+            let mut out = object(id, &group.about);
+            out["units"] = json!(numbers(&group.holds));
+            out
+        };
+        let presets = show.presets.iter().map(|(id, p)| object(id, &p.about));
+        let presets: Vec<Value> = presets.collect();
         let left = |l: &ListLook| l.follow_left_us.map(|left| left.max(0) as f64 / 1e6);
         let list = |(number, list): (&u64, &List)| {
             let now = playing(&look, *number)?;
@@ -1036,8 +1049,8 @@ impl Runner {
             "attributes": self.editor.attributes().iter().map(attribute).collect::<Vec<_>>(),
             "cues": cues,
             "lists": lists,
-            "groups": show.groups.names().into_iter().map(group).collect::<Vec<_>>(),
-            "presets": show.presets.keys().collect::<Vec<_>>(),
+            "groups": show.groups.iter().map(group).collect::<Vec<_>>(),
+            "presets": presets,
             "active": chosen.current.is_some(),
             "paused": look.paused,
             "fading": look.fading,
