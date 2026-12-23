@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::cues::{self, CueList};
-use crate::effects::{self, Clocks, Param};
+use crate::effects::{self, Beat, Clocks, Param, DEFAULT_TEMPO};
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
 use crate::merge::{self, Merger};
@@ -227,6 +227,7 @@ pub struct Playback {
     paused_at: Option<i64>,
     seq: i64,
     clocks: Clocks,
+    beat: Beat,
 }
 
 impl Playback {
@@ -246,6 +247,7 @@ impl Playback {
             paused_at: None,
             seq: 0,
             clocks: Clocks::default(),
+            beat: Beat::new(DEFAULT_TEMPO),
         }
     }
 
@@ -361,6 +363,32 @@ impl Playback {
             .collect()
     }
 
+    /// Hundredths of a beat per minute.
+    pub fn tempo(&self) -> u16 {
+        self.beat.tempo()
+    }
+
+    /// Beats since the start. Pausing holds the beat with the effects.
+    pub fn beat_at(&self, now_us: i64) -> Result<f64, Error> {
+        Ok(self.beat.position_at(self.virtual_time(now_us)?))
+    }
+
+    /// Change the tempo without a jump in the effects that follow it.
+    pub fn set_tempo(&mut self, tempo: u16, now_us: i64) -> Result<(), Error> {
+        let vt = self.virtual_time(now_us)?;
+        self.beat.set_tempo(tempo, vt);
+        self.last_us = Some(now_us);
+        Ok(())
+    }
+
+    /// There is a beat now, in the music.
+    pub fn align_beat(&mut self, now_us: i64) -> Result<(), Error> {
+        let vt = self.virtual_time(now_us)?;
+        self.beat.align(vt);
+        self.last_us = Some(now_us);
+        Ok(())
+    }
+
     /// What `values` become with their effects at `now_us`.
     pub fn with_effects(
         &self,
@@ -368,7 +396,7 @@ impl Playback {
         now_us: i64,
     ) -> Result<BTreeMap<Key, u16>, Error> {
         let vt = self.virtual_time(now_us)?;
-        Ok(self.clocks.apply(values, vt, |k| {
+        Ok(self.clocks.apply(values, vt, &self.beat, |k| {
             let default = self.renderer.default_of(&k.0, &k.1);
             default.and_then(|d| u16::try_from(d).ok()).unwrap_or(0)
         }))
@@ -393,7 +421,8 @@ impl Playback {
         }
         let merged = self.merger.resolve().into_iter().map(|(k, (v, _))| (k, v));
         let merged: BTreeMap<Key, u16> = merged.collect();
-        self.clocks.update(&merged, self.virtual_time(now_us)?);
+        let vt = self.virtual_time(now_us)?;
+        self.clocks.update(&merged, vt, &self.beat);
         let mut out = Values::new();
         for ((fixture, attribute), v) in self.with_effects(merged, now_us)? {
             out.entry(fixture)

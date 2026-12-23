@@ -78,18 +78,20 @@ main > section { background: var(--panel); border-radius: 8px; padding: 12px 16p
 #cues button {
   width: 100%;
   display: grid;
-  grid-template-columns: 4.5em 1fr auto;
-  gap: 8px;
+  grid-template-columns: 3em 1fr auto;
+  gap: 0 8px;
   align-items: center;
   text-align: left;
   background: none;
   border-radius: 0;
   border-width: 0 0 0 6px;
-  padding: 0 10px;
+  padding: 3px 10px;
 }
 #cues button:hover { background: var(--raised); }
 #cues b { font-weight: 600; font-size: 17px; }
 #cues span { color: var(--muted); font-size: 13px; }
+#cues .name { display: block; color: var(--text); font-size: 15px; line-height: 1.2; overflow-wrap: anywhere; }
+#cues .time { line-height: 1.2; }
 #cues .next { border-left-color: var(--standby); }
 #cues .next .mark { color: var(--standby); }
 #cues .current { border-left-color: var(--go); background: var(--raised); }
@@ -100,6 +102,11 @@ main > section { background: var(--panel); border-radius: 8px; padding: 12px 16p
 #go { background: var(--go); color: #06230f; font-size: 22px; font-weight: 600; }
 #go:active { background: #82dcb0; }
 #pause.on { background: var(--standby); color: #2c1d00; }
+#tempo input { width: 64px; padding: 0 8px; }
+#tap { flex: 1; min-height: 44px; touch-action: manipulation; }
+#tap.beat { background: var(--line); border-color: var(--text); }
+#name-row { display: flex; align-items: center; gap: 4px; }
+#edit-cue #cue-name { flex: 1; min-width: 0; }
 #edit-cue { display: grid; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; }
 #times { border: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
 legend { padding: 0; }
@@ -156,11 +163,12 @@ select:disabled { opacity: .45; }
 #new-effect input[type=color], .effect input[type=color] { padding: 4px; width: 64px; }
 .effect {
   display: grid;
-  grid-template-columns: 9em repeat(3, minmax(0, 1fr)) auto;
-  gap: 0 20px;
+  grid-template-columns: 7.5em 1fr auto 1fr 1fr auto;
+  gap: 0 16px;
   align-items: center;
 }
-.effect .fader { grid-template-columns: auto 1fr 4.2em; }
+.effect .fader { grid-template-columns: auto minmax(40px, 1fr) 4em; }
+.effect select { padding: 0 4px; }
 .effect > label:not(.fader) { display: flex; align-items: center; gap: 8px; }
 summary { cursor: pointer; padding: 8px 0; }
 #more-faders { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 0 32px; }
@@ -188,7 +196,7 @@ summary { cursor: pointer; padding: 8px 0; }
   body { padding-inline: 12px; padding-bottom: 130px; }
   .effect { grid-template-columns: minmax(0, 1fr) auto; padding-bottom: 12px; }
   .effect > :nth-child(2) { order: 1; }
-  .effect > :nth-child(3), .effect > :nth-child(4) { grid-column: 1 / -1; order: 2; }
+  .effect > :nth-child(3), .effect > :nth-child(4), .effect > :nth-child(5) { grid-column: 1 / -1; order: 2; }
   .effect .fader { grid-template-columns: 4em 1fr 4.2em; }
   .fader, #colour-row { grid-template-columns: 7.5em 1fr 4em; }
   #colour-row { grid-template-columns: 7.5em 1fr; }

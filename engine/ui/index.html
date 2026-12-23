@@ -46,6 +46,10 @@
       <button id="pause">Pause</button>
       <button id="release">Release</button>
     </div>
+    <div id="tempo" class="row">
+      <button id="tap">Tap tempo</button>
+      <label><input id="bpm" inputmode="decimal" autocomplete="off" size="5"> BPM</label>
+    </div>
     <form id="edit-cue">
       <div class="row">
         <label>Cue <input id="cue-number" value="1" inputmode="decimal" autocomplete="off" size="5"></label>
@@ -53,13 +57,14 @@
         <button id="goto" type="button">Go to</button>
         <button id="delete" type="button">Delete</button>
       </div>
+      <label id="name-row">Name <input id="cue-name" autocomplete="off" maxlength="60"></label>
       <fieldset id="times">
         <legend>Times in seconds</legend>
         <label>Up <input id="up" inputmode="decimal" autocomplete="off" size="4"></label>
         <label>Down <input id="down" inputmode="decimal" autocomplete="off" size="4"></label>
         <label>Delay <input id="delay" inputmode="decimal" autocomplete="off" size="4"></label>
         <label>Next cue after <input id="follow" inputmode="decimal" autocomplete="off" size="4" placeholder="off"></label>
-        <button id="set-times" type="button">Set times</button>
+        <button id="set-times" type="button">Save changes</button>
       </fieldset>
     </form>
   </section>

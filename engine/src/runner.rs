@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use crate::cues::{self, CueList};
 use crate::editor::{self, Editor};
-use crate::effects::{self, Param};
+use crate::effects::{self, Param, SPEED_UNIT};
 use crate::fade::Curve;
 use crate::fixtures::FixtureRegistry;
 use crate::link::unregistered_fixtures;
@@ -27,10 +27,14 @@ use crate::output::{self, Output};
 use crate::patch::Patch;
 use crate::playback::{self, FadeSettings, Playback};
 use crate::profile::{Frame, Profile, Renderer, Transition, FRAME_SIZE};
-use crate::show::Show;
+use crate::show::{Show, MAX_TEMPO, MIN_TEMPO};
 
 pub const HELP: &str =
-    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release | s: status | save [FILE] | q: quit | help: editing commands";
+    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release | s: status | tap, or tempo BPM: the beat for effects | save [FILE] | q: quit | help: editing commands";
+
+/// Taps further apart than this start over.
+const TAP_PAUSE_US: i64 = 3_000_000;
+const TAPS: usize = 8;
 
 /// Attributes that a control page draws on each unit, where it has them.
 const ON_UNIT: [&str; 10] = [
@@ -67,6 +71,8 @@ pub struct Runner {
     /// Whether the current cue may start the next one by itself.
     follow: bool,
     first_fixture: String,
+    /// Times of the latest taps in one row.
+    taps: Vec<i64>,
 }
 
 fn text(e: impl Display) -> String {
@@ -142,7 +148,8 @@ impl Runner {
                 .goto(cues, id, 0, fade)
                 .map_err(|e| format!("cue {}: {e}", cues.number(id).unwrap_or(id)))?;
         }
-        let playback = playback()?;
+        let mut playback = playback()?;
+        playback.set_tempo(show.tempo, 0).map_err(text)?;
         let frames = vec![[0; FRAME_SIZE]; playback.renderer().universes().len()];
         Ok(Runner {
             playback,
@@ -153,6 +160,7 @@ impl Runner {
             fade,
             follow: false,
             first_fixture,
+            taps: Vec::new(),
         })
     }
 
@@ -175,9 +183,12 @@ impl Runner {
         self.editor.cues()
     }
 
-    /// The show as text, for saving.
+    /// The show as text, for saving. It takes the tempo along, but a new tempo
+    /// alone does not make the show unsaved.
     pub fn show(&self) -> String {
-        self.editor.show().dumps()
+        let mut show = self.editor.show().clone();
+        show.tempo = self.playback.tempo();
+        show.dumps()
     }
 
     pub fn saved(&mut self) {
@@ -211,6 +222,19 @@ impl Runner {
             ("p", "") if self.playback.is_paused() => self.playback.resume(now_us).map_err(text)?,
             ("p", "") => self.playback.pause(now_us).map_err(text)?,
             ("s", "") => {}
+            ("tap", "") => return self.tap(now_us).map(Reply::Text),
+            ("tempo", bpm) => {
+                let bpm: Option<f64> = bpm.replace(',', ".").parse().ok();
+                let tempo = bpm.map(|b| (b * SPEED_UNIT).round());
+                let range = f64::from(MIN_TEMPO)..=f64::from(MAX_TEMPO);
+                let tempo = tempo.filter(|t| range.contains(t));
+                let tempo = tempo.ok_or("tempo goes from 20 to 300, for example tempo 128")?;
+                self.taps.clear();
+                self.playback
+                    .set_tempo(tempo as u16, now_us)
+                    .map_err(text)?;
+                return Ok(Reply::Text(self.tempo()));
+            }
             ("save", "") => return Ok(Reply::Save(None)),
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
             ("help", "") => return Ok(Reply::Text(format!("{HELP}\n{}", editor::HELP))),
@@ -298,6 +322,7 @@ impl Runner {
                     "name": e.name,
                     "to": e.to,
                     "bpm": e.bpm,
+                    "beats": e.beats,
                     "spread": e.spread,
                 })),
                 "moves": snap != Some(Transition::Snap),
@@ -318,6 +343,7 @@ impl Runner {
             });
             json!({
                 "number": cues.number(id).unwrap_or(id),
+                "name": cues.name(id).ok().flatten(),
                 "current": status.current.as_ref() == Some(id),
                 "next": next.as_ref() == Some(id),
                 "time": time,
@@ -349,10 +375,56 @@ impl Runner {
             "fading": status.fading,
             "follow_left": left.map(|us| us / 1e6),
             "default_time": self.fade.up_us as f64 / 1e6,
+            "tempo": f64::from(self.playback.tempo()) / SPEED_UNIT,
+            "beat": self.playback.beat_at(now_us).map_err(text)?,
             "programmer": self.editor.programmer().len(),
             "saved": self.is_saved(),
             "sending": self.output.is_some(),
         }))
+    }
+
+    fn tempo(&self) -> String {
+        format!(
+            "tempo {} BPM",
+            f64::from(self.playback.tempo()) / SPEED_UNIT
+        )
+    }
+
+    /// A beat now. From the second tap in a row, the time between them is the
+    /// tempo. One tap alone only moves the beat.
+    fn tap(&mut self, now_us: i64) -> Result<String, String> {
+        let last = self.taps.last().map(|t| now_us - t);
+        let shortest = 60e6 * SPEED_UNIT / f64::from(MAX_TEMPO);
+        // Allow for taps that are a little early at the fastest tempo.
+        if last.is_some_and(|d| (d as f64) < shortest * 0.8) {
+            return Err("tapped too fast, the highest tempo is 300 BPM".into());
+        }
+        if last.is_some_and(|d| d > TAP_PAUSE_US) {
+            self.taps.clear();
+        }
+        // A tap far from the rhythm so far is a new tempo.
+        if let (Some(last), [first, .., end]) = (last, self.taps.as_slice()) {
+            let usual = (end - first) as f64 / (self.taps.len() - 1) as f64;
+            if !(0.82..1.22).contains(&(last as f64 / usual)) {
+                self.taps.drain(..self.taps.len() - 1);
+            }
+        }
+        self.taps.push(now_us);
+        if self.taps.len() > TAPS {
+            self.taps.remove(0);
+        }
+        let mut reply = "beat is here, tap on to set the tempo".to_string();
+        if let [first, .., end] = self.taps.as_slice() {
+            let each = (end - first) as f64 / (self.taps.len() - 1) as f64;
+            let tempo = (60e6 * SPEED_UNIT / each).round();
+            let tempo = tempo.clamp(f64::from(MIN_TEMPO), f64::from(MAX_TEMPO));
+            self.playback
+                .set_tempo(tempo as u16, now_us)
+                .map_err(text)?;
+            reply = self.tempo();
+        }
+        self.playback.align_beat(now_us).map_err(text)?;
+        Ok(reply)
     }
 
     /// Bring playback up to date with the editor.
@@ -414,7 +486,13 @@ impl Runner {
     fn status(&self, now_us: i64) -> Result<String, String> {
         let s = self.playback.status(now_us).map_err(text)?;
         let mut out = match &s.current {
-            Some(id) => format!("cue {}", self.cues().number(id).unwrap_or(id)),
+            Some(id) => {
+                let number = self.cues().number(id).unwrap_or(id);
+                match self.cues().name(id) {
+                    Ok(Some(name)) => format!("cue {number} {name}"),
+                    _ => format!("cue {number}"),
+                }
+            }
             None => "no cue".to_string(),
         };
         if s.paused {

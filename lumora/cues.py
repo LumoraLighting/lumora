@@ -6,7 +6,8 @@ tracked state and stops earlier edits passing through.
 
 A cue may have its own timing, {"up_us", "down_us", "delay_us", "curve"}, and a
 follow time: how long after its start the next cue starts by itself. Times are
-integer microseconds. This module only stores them.
+integer microseconds. This module only stores them. A cue may also have a name;
+names need not be unique.
 
 A value may be linked to a named preset. The cue keeps the value itself, and
 `update_links` rewrites it when the preset changes. Recording another value or
@@ -70,7 +71,7 @@ class CueList:
     def __init__(self):
         self._cues = {}  # id -> {"number": str, "block": bool, "changes": {key: int|None},
         #       "timing": dict|None, "follow_us": int|None,
-        #       "links": {key: preset name}}
+        #       "links": {key: preset name}, "name": str|None}
 
     # -- structure ---------------------------------------------------------
     def _check_number(self, number, ignore_id=None):
@@ -96,7 +97,8 @@ class CueList:
         for (fixture, attribute), value in (changes or {}).items():
             clean[_key(fixture, attribute)] = value if value is RELEASE else _value(value)
         self._cues[cue_id] = {"number": number, "block": False, "changes": clean,
-                              "timing": None, "follow_us": None, "links": {}}
+                              "timing": None, "follow_us": None, "links": {},
+                              "name": None}
 
     def renumber(self, cue_id, number):
         self._cues[cue_id]  # KeyError if unknown
@@ -118,6 +120,13 @@ class CueList:
         """follow_us: time from this cue's start to the next cue's, or None."""
         cue = self._cues[cue_id]
         cue["follow_us"] = None if follow_us is None else _time(follow_us, "follow_us")
+
+    def name(self, cue_id):
+        return self._cues[cue_id]["name"]
+
+    def set_name(self, cue_id, name):
+        """None removes the name."""
+        self._cues[cue_id]["name"] = None if name is None else _text(name, "name")
 
     # -- editing -----------------------------------------------------------
     def _next_id(self, cue_id):
@@ -245,7 +254,7 @@ class CueList:
                 key = (change["fixture"], change["attribute"])
                 if key in cue["links"]:
                     change["preset"] = cue["links"][key]
-            for name in ("timing", "follow_us"):
+            for name in ("timing", "follow_us", "name"):
                 if cue[name] is not None:
                     rows[-1][name] = cue[name]
         return json.dumps(rows, sort_keys=True, separators=(",", ":"))
@@ -267,4 +276,5 @@ class CueList:
                     result.link(row["id"], c["fixture"], c["attribute"], c["preset"])
             result.set_timing(row["id"], row.get("timing"))
             result.set_follow(row["id"], row.get("follow_us"))
+            result.set_name(row["id"], row.get("name"))
         return result
