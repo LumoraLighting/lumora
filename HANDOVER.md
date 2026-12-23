@@ -5,9 +5,8 @@ Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh. No produc
 
 ### Status
 - Claude dispatch works through .github/workflows/claude.yml, verified by live runs. Subscription OAuth only, no paid fallback. Usage limits have not been tested.
-- LUM-001 to LUM-006 and LUM-008 to LUM-013 are merged. All modules under lumora/ are offline Python reference implementations: fixtures (stable IDs), patch, link (patch against registry), engine (frames from a patch), selection (selections and groups), eventlog (undo and redo), merge (priority, HTP, LTP, lowest, programmer), cues (tracking, block, Cue Only), fade, sacn and artnet (packet encoding).
+- LUM-001 to LUM-006 and LUM-008 to LUM-014 are merged. All modules under lumora/ are offline Python reference implementations: fixtures (stable IDs), patch, link (patch against registry), engine (frames from a patch), selection (selections and groups), eventlog (undo and redo), merge (priority, HTP, LTP, lowest, programmer), cues (tracking, block, Cue Only), fade, profile (attributes to channels, frames from values), sacn and artnet (packet encoding). tests/test_profile.py covers the path from cue to frame.
 - sACN and Art-Net packets matched the PyPI packages sacn 1.11.0 and stupidArtnet byte for byte on random input. They were not checked against the published standards or real devices.
-- LUM-014 fixture profiles are in [PR 29](https://github.com/LumoraLighting/lumora/pull/29). Check whether it is merged.
 - LUM-007 sACN output ([issue 13](https://github.com/LumoraLighting/lumora/issues/13)) is not started. It waits for the engine language decision below.
 - Main requires a pull request and green verify, but zero approvals, since the project has a single maintainer. Never merge without the maintainer's explicit approval.
 
