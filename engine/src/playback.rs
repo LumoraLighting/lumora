@@ -49,13 +49,10 @@ use crate::effects::{self, Beat, Clocks, Param, DEFAULT_TEMPO};
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
 use crate::merge::{self, Merger};
-use crate::profile::{self, Frame, Renderer, Transition, Values};
+use crate::profile::{self, Frame, Renderer, Transition, Values, DIMMER};
 
 /// Source id and priority of cue values in the internal merger.
 const SOURCE: &str = "playback";
-
-/// The attribute that the master and blackout work on.
-const DIMMER: &str = "dimmer";
 
 pub type Key = (String, String);
 
@@ -264,6 +261,24 @@ impl Playback {
 
     pub fn renderer(&self) -> &Renderer {
         &self.renderer
+    }
+
+    /// Go on with another patch. Values that it has no place for are gone. Call
+    /// [`Playback::refresh`] with cues that fit it.
+    pub fn set_renderer(&mut self, renderer: Renderer) {
+        self.renderer = renderer;
+        let mut tracks = std::mem::take(&mut self.tracks);
+        tracks.retain(|k, t| match self.settable(&k.0, &k.1) {
+            // One on its way to the default of another type never gets there.
+            Ok((default, _)) if t.released && default != t.default => false,
+            Ok(new) => {
+                (t.default, t.snap) = new;
+                true
+            }
+            Err(_) => false,
+        });
+        self.tracks = tracks;
+        self.clear_programmer(None, None);
     }
 
     /// Default value, and whether the attribute snaps. Fails if it cannot be set.

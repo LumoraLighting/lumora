@@ -4,13 +4,16 @@
 //! Units are named by fixture number, values are in percent. Nothing here
 //! plays or sends anything; [`crate::runner`] shows the result.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::sync::Arc;
 
 use crate::cues::CueList;
 use crate::effects::{self, Form, Param, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
 use crate::playback::Key;
+use crate::profile::Transition;
+use crate::rig::{self, Rig, Types, Unit, Units};
 use crate::show::{self, preset_value, Show};
 
 pub const HELP: &str = "f 1 thru 12: select units (also f all, f 1 5 9) | dimmer 50: set percent | pan 40 thru 60: spread
@@ -21,6 +24,7 @@ delete cue NUMBER (or group NAME, preset NAME) | renumber OLD NEW
 wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
 speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
 name NUMBER TEXT: name a cue, without TEXT the name is removed
+patch 25 thru 30 TYPE 4.1: add units from universe 4, address 1, or change them | unpatch 25 thru 30 | patch: list | types
 list: show the cues | groups | presets | undo | redo";
 
 /// Effects in the cues: where their values are going.
@@ -84,12 +88,15 @@ struct State {
 }
 
 pub struct Editor {
+    types: Arc<Types>,
+    /// The patch of a show without its own.
+    rig: Units,
     /// Fixture number to stable id.
     units: BTreeMap<u64, String>,
-    /// Attributes that can be set.
+    /// Stable id to type.
+    kinds: BTreeMap<String, String>,
+    /// Attributes that some unit has.
     attributes: Vec<String>,
-    /// Those of them that can have an effect.
-    fading: Vec<String>,
     /// Selected ids in the order they were given.
     selection: Vec<String>,
     state: State,
@@ -141,17 +148,48 @@ fn level(percent: f64) -> u16 {
     (percent / 100.0 * 65535.0).round() as u16
 }
 
+/// More than this in one command is a typing mistake.
+const MAX_UNITS: u64 = 512;
+
+/// `25`, `25 thru 30` or `25-30`, and the words after it.
+fn range<'a>(args: &'a [&'a str]) -> Result<(u64, u64, &'a [&'a str]), String> {
+    let (first, rest) = args.split_first().ok_or("which units?")?;
+    let (first, last, rest) = match (first.split_once('-'), rest) {
+        (Some((a, b)), _) => (a, b, rest),
+        (None, ["thru", last, rest @ ..]) => (*first, *last, rest),
+        _ => (*first, *first, rest),
+    };
+    let number = |w: &str| {
+        let n = w.parse::<u64>().ok().filter(|n| (1..=99_999).contains(n));
+        n.ok_or_else(|| format!("{w} is not a unit number"))
+    };
+    let (from, to) = (number(first)?, number(last)?);
+    if from > to || to - from >= MAX_UNITS {
+        return Err(format!(
+            "give the lowest unit first, and at most {MAX_UNITS} units"
+        ));
+    }
+    Ok((from, to, rest))
+}
+
+fn kinds(patch: &Units) -> BTreeMap<String, String> {
+    let units = patch.values();
+    units.map(|u| (u.fixture.clone(), u.kind.clone())).collect()
+}
+
+fn takes(kinds: &BTreeMap<String, String>, types: &Types, (fixture, name): &Key) -> bool {
+    let profile = kinds.get(fixture).and_then(|kind| types.get(kind));
+    profile.is_some_and(|p| rig::takes(p, name))
+}
+
 impl Editor {
-    pub fn new(
-        units: BTreeMap<u64, String>,
-        attributes: Vec<String>,
-        fading: Vec<String>,
-        show: Show,
-    ) -> Editor {
-        Editor {
-            units,
-            attributes,
-            fading,
+    pub fn new(rig: Rig, show: Show) -> Editor {
+        let mut editor = Editor {
+            types: Arc::new(rig.types),
+            rig: rig.units,
+            units: BTreeMap::new(),
+            kinds: BTreeMap::new(),
+            attributes: Vec::new(),
             selection: Vec::new(),
             state: State {
                 show,
@@ -162,7 +200,49 @@ impl Editor {
             gesture: None,
             last_gesture: None,
             revision: 0,
-        }
+        };
+        editor.patched();
+        editor
+    }
+
+    /// Look at the patch again after it changed.
+    fn patched(&mut self) {
+        let patch = self.patch();
+        let units = patch.iter().map(|(n, u)| (*n, u.fixture.clone())).collect();
+        let types: BTreeSet<&String> = patch.values().map(|u| &u.kind).collect();
+        let profiles = types.iter().filter_map(|t| self.types.get(*t));
+        let names: BTreeSet<String> = profiles
+            .flat_map(|p| p.names().filter(|n| rig::takes(p, n)))
+            .map(str::to_string)
+            .collect();
+        self.kinds = kinds(self.patch());
+        self.units = units;
+        self.attributes = names.into_iter().collect();
+        let units: BTreeSet<&String> = self.units.values().collect();
+        self.selection.retain(|id| units.contains(id));
+    }
+
+    pub fn types(&self) -> &Types {
+        &self.types
+    }
+
+    /// The units, their types and addresses.
+    pub fn patch(&self) -> &Units {
+        self.state.show.patch.as_ref().unwrap_or(&self.rig)
+    }
+
+    /// The selected units that have the attribute, and with `effect` only those
+    /// where it can move.
+    pub fn having(&self, attribute: &str, effect: bool) -> Vec<String> {
+        let has = |id: &&String| {
+            let profile = self.kinds.get(*id).and_then(|k| self.types.get(k));
+            profile.is_some_and(|p| match p.transition(attribute) {
+                Some(Transition::Fade) => true,
+                Some(Transition::Snap) => !effect,
+                _ => false,
+            })
+        };
+        self.selection.iter().filter(has).cloned().collect()
     }
 
     pub fn show(&self) -> &Show {
@@ -240,21 +320,31 @@ impl Editor {
             ("presets", []) => Ok(self.presets()),
             ("group", [name]) => self.edit(|s, selection, _| s.group(name, selection)),
             ("preset", [name]) => self.edit(|s, _, units| s.preset(name, units)),
-            ("use", [name]) => self.edit(|s, selection, _| s.recall(name, selection)),
+            ("use", [name]) => {
+                let (types, kinds) = (self.types.clone(), self.kinds.clone());
+                let fits = |key: &Key| takes(&kinds, &types, key);
+                self.edit(|s, selection, _| s.recall(name, selection, fits))
+            }
+            ("patch", []) => Ok(self.patch_list()),
+            ("types", []) => Ok(self.type_list()),
+            ("patch", args) => self.repatch(args),
+            ("unpatch", args) => self.unpatch(args),
             ("delete", [what, name]) => self.edit(|s, _, _| s.delete(what, name)),
             ("renumber", [old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
             ("undo", []) => {
                 self.last_gesture = None;
                 self.revision += 1;
-                Self::swap(&mut self.state, &mut self.undo, &mut self.redo)
-                    .map(|_| "undone".into())
+                let done = Self::swap(&mut self.state, &mut self.undo, &mut self.redo);
+                self.patched();
+                done.map(|_| "undone".into())
                     .ok_or("nothing to undo".into())
             }
             ("redo", []) => {
                 self.last_gesture = None;
                 self.revision += 1;
-                Self::swap(&mut self.state, &mut self.redo, &mut self.undo)
-                    .map(|_| "done again".into())
+                let done = Self::swap(&mut self.state, &mut self.redo, &mut self.undo);
+                self.patched();
+                done.map(|_| "done again".into())
                     .ok_or("nothing to redo".into())
             }
             ("clear", []) => self.edit(|s, _, _| {
@@ -276,8 +366,15 @@ impl Editor {
                 | "renumber",
                 _,
             ) => Err(format!("wrong use of {word}\n{HELP}")),
-            _ if self.attributes.iter().any(|a| a == word) => {
-                self.edit(|s, selection, _| s.set(selection, word, &args))
+            _ if self.types.values().any(|p| rig::takes(p, word))
+                && effects::split(word)
+                    .is_none_or(|_| self.attributes.iter().any(|a| a == word)) =>
+            {
+                let units = self.having(word, false);
+                if units.is_empty() && !self.selection.is_empty() {
+                    return Some(Err(format!("the selected units have no {word}")));
+                }
+                self.edit(|s, _, _| s.set(&units, word, &args))
             }
             _ => return None,
         };
@@ -291,17 +388,24 @@ impl Editor {
         attributes: &[&str],
         to: &str,
     ) -> Result<String, String> {
+        let mut units = self.selection.clone();
         for a in attributes {
-            if !self.fading.iter().any(|f| f == a) {
-                return Err(format!("{a} cannot have an effect"));
+            let with = self.having(a, true);
+            units.retain(|u| with.contains(u));
+            let possible = self
+                .types
+                .values()
+                .any(|p| p.transition(a) == Some(Transition::Fade));
+            if !possible || (units.is_empty() && !self.selection.is_empty()) {
+                return Err(format!("{a} cannot have an effect on the selected units"));
             }
         }
-        self.edit(|s, units, _| s.effect(running, units, word, attributes, to))
+        self.edit(|s, _, _| s.effect(running, &units, word, attributes, to))
     }
 
     /// The effect that runs on this attribute of the first selected unit.
     pub fn effect_on(&self, running: &Running, attribute: &str) -> Option<Effect> {
-        let units = &self.selection;
+        let units = &self.having(attribute, true);
         let get = |i: usize, p| self.state.param(running, units.get(i)?, attribute, p);
         let part = |p| f64::from(get(0, p).unwrap_or(0)) * 100.0 / 65535.0;
         let amount = get(0, Param::Amount).filter(|&a| a > 0)?;
@@ -341,6 +445,9 @@ impl Editor {
         let reply = change(&mut new, &self.selection, &units)?;
         if new != self.state {
             let old = std::mem::replace(&mut self.state, new);
+            if old.show.patch != self.state.show.patch {
+                self.patched();
+            }
             if self.gesture.is_none() || self.gesture != self.last_gesture {
                 self.undo.push(old);
             }
@@ -352,6 +459,130 @@ impl Editor {
             self.revision += 1;
         }
         Ok(reply)
+    }
+
+    /// `patch 25 thru 30 TYPE 4.1`. Without a type, units that exist move.
+    fn repatch(&mut self, args: &[&str]) -> Result<String, String> {
+        let usage = "for example patch 25 thru 30 generic-rgb 4.1, where 4 is the universe";
+        let (from, to, rest) = range(args)?;
+        let (kind, at) = match rest {
+            [kind, at] => (Some(self.kind(kind)?), at),
+            [at] => (None, at),
+            _ => return Err(usage.into()),
+        };
+        let at = at.split_once('.').ok_or(usage)?;
+        let (mut universe, mut address): (u64, u64) = match (at.0.parse(), at.1.parse()) {
+            (Ok(u), Ok(a)) => (u, a),
+            _ => return Err(usage.into()),
+        };
+        let mut units = self.patch().clone();
+        let mut last = (universe, address);
+        for number in from..=to {
+            let old = units.get(&number);
+            let kind = kind.clone().or(old.map(|u| u.kind.clone()));
+            let kind = kind.ok_or(format!("unit {number} is new, so give a type. {usage}"))?;
+            let channels = self.types.get(&kind).map_or(1, |p| p.channels());
+            if number > from && address > crate::patch::UNIVERSE_SIZE + 1 - channels {
+                (universe, address) = (universe + 1, 1);
+            }
+            let fixture = old.map(|u| u.fixture.clone()).unwrap_or_else(|| {
+                let mut id = format!("unit-{number}");
+                while units.values().any(|u| u.fixture == id) {
+                    id.push('x');
+                }
+                id
+            });
+            last = (universe, address);
+            let unit = Unit {
+                fixture,
+                kind,
+                universe,
+                address,
+            };
+            units.insert(number, unit);
+            address = address.saturating_add(channels);
+        }
+        let gone = self.set_patch(units)?;
+        let what = match kind {
+            Some(kind) => format!(" as {kind}"),
+            None => " again".into(),
+        };
+        let place = match from == to {
+            true => format!("unit {from} is patched{what} at {}.{}", at.0, at.1),
+            false => format!(
+                "units {from} to {to} are patched{what} from {}.{}, the last one at {}.{}",
+                at.0, at.1, last.0, last.1
+            ),
+        };
+        Ok(place + &gone)
+    }
+
+    fn unpatch(&mut self, args: &[&str]) -> Result<String, String> {
+        let (from, to, rest) = range(args)?;
+        if !rest.is_empty() {
+            return Err("for example unpatch 25 thru 30".into());
+        }
+        let mut units = self.patch().clone();
+        let before = units.len();
+        units.retain(|n, _| !(from..=to).contains(n));
+        let count = before - units.len();
+        if count == 0 {
+            return Err("there are no such units".into());
+        }
+        let gone = self.set_patch(units)?;
+        Ok(format!("{count} units removed{gone}"))
+    }
+
+    /// Change the patch and forget what it has no place for.
+    fn set_patch(&mut self, units: Units) -> Result<String, String> {
+        rig::check(&units, &self.types)?;
+        let (types, kinds) = (self.types.clone(), kinds(&units));
+        let ids: BTreeSet<&String> = units.values().map(|u| &u.fixture).collect();
+        let removed: Vec<String> = self
+            .units
+            .values()
+            .filter(|id| !ids.contains(id))
+            .cloned()
+            .collect();
+        self.edit(|s, _, _| {
+            let fits = |key: &Key| takes(&kinds, &types, key);
+            s.programmer.retain(|k, _| fits(k));
+            let gone = s.show.cues.retain(fits);
+            s.show.remove_units(&removed)?;
+            s.show.patch = Some(units.clone());
+            Ok(match gone {
+                0 => String::new(),
+                n => format!(". {n} values are gone from the cues, undo brings them back"),
+            })
+        })
+    }
+
+    /// The name of a type. `generic-` may be left out.
+    fn kind(&self, word: &str) -> Result<String, String> {
+        let word = word.to_lowercase();
+        let known = |name: &String| self.types.contains_key(name);
+        let names = [word.clone(), format!("generic-{word}")];
+        names
+            .into_iter()
+            .find(known)
+            .ok_or_else(|| format!("no type {word}. These exist:\n{}", self.type_list()))
+    }
+
+    fn type_list(&self) -> String {
+        let line = |(name, p): (&String, &crate::profile::Profile)| {
+            format!("{name}: {}, {} channels", p.label(), p.channels())
+        };
+        self.types.iter().map(line).collect::<Vec<_>>().join("\n")
+    }
+
+    fn patch_list(&self) -> String {
+        let line =
+            |(n, u): (&u64, &Unit)| format!("unit {n}: {}.{} {}", u.universe, u.address, u.kind);
+        let lines: Vec<String> = self.patch().iter().map(line).collect();
+        if lines.is_empty() {
+            return "no units, for example patch 1 thru 4 generic-rgb 1.1".into();
+        }
+        lines.join("\n")
     }
 
     fn swap(state: &mut State, from: &mut Vec<State>, to: &mut Vec<State>) -> Option<()> {
@@ -734,7 +965,12 @@ impl State {
     }
 
     /// Put a preset in the programmer for the selected units.
-    fn recall(&mut self, word: &str, units: &[String]) -> Result<String, String> {
+    fn recall(
+        &mut self,
+        word: &str,
+        units: &[String],
+        fits: impl Fn(&Key) -> bool,
+    ) -> Result<String, String> {
         let name = word.to_lowercase();
         let preset = self.show.presets.get(&name);
         let preset = preset.ok_or_else(|| format!("no preset {name}"))?;
@@ -745,10 +981,10 @@ impl State {
         for unit in units {
             let mut any = false;
             for (attribute, level) in preset {
-                if let Some(value) = level.get(unit) {
+                let key = (unit.clone(), attribute.clone());
+                if let Some(value) = level.get(unit).filter(|_| fits(&key)) {
                     let preset = Some(name.clone());
-                    self.programmer
-                        .insert((unit.clone(), attribute.clone()), Entry { value, preset });
+                    self.programmer.insert(key, Entry { value, preset });
                     any = true;
                 }
             }

@@ -1,0 +1,9 @@
+{
+  "manufacturer": "Generic",
+  "model": "Dimmer",
+  "mode": "1 channel",
+  "channels": 1,
+  "attributes": [
+    {"name": "dimmer", "coarse": 1, "fine": null, "default": 0}
+  ]
+}

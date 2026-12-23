@@ -4,11 +4,12 @@
 
 const $ = (id) => document.getElementById(id);
 const FULL = 65535;
-const MAIN = ["dimmer", "cyan", "magenta", "yellow", "cto", "zoom"];
+const MAIN = ["dimmer", "cyan", "magenta", "yellow", "white", "cto", "zoom"];
 const POSITION = ["pan", "tilt"];
 
 let state = null;
 let chosen = null; // cue number the edit fields show
+const drawn = {}; // what was last put in lists that are only rebuilt on a change
 const faders = new Map();
 const tiles = new Map();
 
@@ -108,6 +109,18 @@ function tile(number) {
   return { e, beam, pool, lens, level };
 }
 
+function drawUnits(units) {
+  const numbers = units.map((u) => u.number).join();
+  if (numbers !== drawnUnits) {
+    // In order of number, wherever a new one belongs.
+    drawnUnits = numbers;
+    tiles.clear();
+    $("units").replaceChildren();
+  }
+  units.forEach(drawUnit);
+}
+let drawnUnits = "";
+
 function drawUnit(unit) {
   const number = unit.number;
   if (!tiles.has(number)) tiles.set(number, tile(number));
@@ -116,7 +129,7 @@ function drawUnit(unit) {
   // Colour mixing on a white source, with the warm filter on top.
   const warm = [0, 0.28, 0.58];
   const rgb = ["cyan", "magenta", "yellow"].map((c, i) =>
-    Math.round(255 * (1 - v(c)) * (1 - warm[i] * v("cto"))));
+    Math.round(255 * Math.min(1, (1 - v(c)) * (1 - warm[i] * v("cto")) + v("white"))));
   const colour = `rgb(${rgb.join(" ")})`;
   // The beam lands where the dot is on the pan and tilt pad.
   const x = 14 + 72 * v("pan", FULL / 2);
@@ -135,11 +148,13 @@ function drawUnit(unit) {
   t.lens.style.fill = dimmer > 0 ? colour : "";
   const wheel = v("colour_wheel_1") > 0 || v("colour_wheel_2") > 0;
   t.lens.classList.toggle("wheel", wheel);
-  t.e.title = wheel ? "A colour wheel is in use. Its colour is not shown." : "";
+  t.e.title = `${typeLabel(unit.type)}${wheel ? ". A colour wheel is in use. Its colour is not shown." : ""}`;
   t.level.textContent = `${Math.round(dimmer * 100)}%`;
   t.e.classList.toggle("held", unit.programmer);
   t.e.setAttribute("aria-pressed", unit.selected);
 }
+
+const typeLabel = (name) => state.types.find((t) => t.name === name)?.label ?? name;
 
 let lastPicked = null;
 function pick(number, range) {
@@ -206,9 +221,16 @@ function fader({ name, snap }) {
 }
 
 function drawFader(attribute, enabled) {
-  const { name, snap, value, mixed, programmer } = attribute;
-  if (!faders.has(name)) faders.set(name, fader(attribute));
+  const { name, snap, value, mixed, programmer, available } = attribute;
+  if (faders.has(name) && faders.get(name).snap !== snap) {
+    // Another type has a wheel where the last one had a fader.
+    if (name === "dimmer") $("light").prepend($("colour-row"));
+    faders.get(name).e.remove();
+    faders.delete(name);
+  }
+  if (!faders.has(name)) faders.set(name, Object.assign(fader(attribute), { snap }));
   const f = faders.get(name);
+  f.e.hidden = !available;
   f.input.disabled = !enabled;
   f.e.classList.toggle("held", programmer);
   const shown = snap ? value >> 8 : (value / FULL) * 100;
@@ -227,8 +249,11 @@ const hexOf = (level) => "#" + COLOUR
 const TOGETHER = { circle: ["Circle", POSITION], colour: ["Colour", COLOUR] };
 
 function drawEffectChoice(attributes) {
-  if ($("effect-on").options.length) return;
-  const moves = attributes.filter((a) => a.moves).map((a) => a.name);
+  const moves = attributes.filter((a) => a.moves && a.available).map((a) => a.name);
+  if (drawn.moves === moves.join()) return;
+  drawn.moves = moves.join();
+  const before = $("effect-on").value;
+  $("effect-on").replaceChildren();
   const has = (names) => names.every((n) => moves.includes(n));
   const first = ["dimmer", "colour", "circle", "pan", "tilt"];
   const rest = moves.filter((n) => !first.includes(n));
@@ -239,7 +264,9 @@ function drawEffectChoice(attributes) {
     o.value = name;
     $("effect-on").append(o);
   }
-  chooseEffect();
+  const kept = [...$("effect-on").options].some((o) => o.value === before);
+  if (kept) $("effect-on").value = before;
+  else chooseEffect();
 }
 
 function chooseEffect() {
@@ -394,7 +421,6 @@ for (const end of ["change", "blur"]) $("colour").addEventListener(end, () => { 
 // -- lists ----------------------------------------------------------------
 
 // Rebuild a list only when it changed, so buttons do not vanish under a click.
-const drawn = {};
 function list(id, data, build) {
   const text = JSON.stringify(data);
   if (drawn[id] === text) return;
@@ -443,6 +469,53 @@ function choose(cue) {
 const cueCalled = (number) =>
   state?.cues.find((c) => number !== "" && Number(c.number) === Number(number));
 
+// -- patch ----------------------------------------------------------------
+
+// Suggest the next free unit and address until something else is typed.
+const typed = { "patch-unit": false, "patch-at": false };
+for (const id of Object.keys(typed)) $(id).addEventListener("input", () => { typed[id] = $(id).value.trim() !== ""; });
+
+function drawPatch({ types, units }) {
+  list("patch-type", types, (t) => {
+    const o = make("option", "", `${t.label} (${t.channels} ch)`);
+    o.value = t.name;
+    return o;
+  });
+  list("patched", units.map((u) => [u.number, `${u.universe}.${u.address}`, u.type]), ([number, at, type]) => {
+    const row = make("li");
+    row.append(make("b", "", number), make("span", "", at), make("span", "", typeLabel(type)));
+    return row;
+  });
+  $("patch-note").textContent = units.length
+    ? "To change a unit, enter its number with the new type and address."
+    : "There are no units yet. Choose a type and patch some to begin.";
+  if (!units.length && !drawn.empty) $("patch").open = true;
+  drawn.empty = !units.length;
+  $("unpatch").disabled = !units.some((u) => u.selected);
+  const channels = (name) => types.find((t) => t.name === name)?.channels ?? 1;
+  const suggest = (id, value) => { if (!typed[id] && document.activeElement !== $(id)) $(id).value = value; };
+  suggest("patch-unit", Math.max(0, ...units.map((u) => u.number)) + 1);
+  // After the last channel in use, or in the next universe if it is too long.
+  let [universe, address] = [1, 1];
+  for (const u of units) {
+    const next = u.address + channels(u.type);
+    if (u.universe > universe || (u.universe === universe && next > address)) [universe, address] = [u.universe, next];
+  }
+  if (address + channels($("patch-type").value) - 1 > 512) [universe, address] = [universe + 1, 1];
+  suggest("patch-at", `${universe}.${address}`);
+}
+
+// 1, 2, 3, 7 becomes "1-3" and "7".
+function runs(numbers) {
+  const out = [];
+  for (const n of [...numbers].sort((a, b) => a - b)) {
+    const last = out[out.length - 1];
+    if (last && last[1] === n - 1) last[1] = n;
+    else out.push([n, n]);
+  }
+  return out.map(([a, b]) => `${a}-${b}`);
+}
+
 // -- drawing --------------------------------------------------------------
 
 function draw() {
@@ -450,7 +523,8 @@ function draw() {
   $("file").textContent = `${s.file ?? "Example show"}${s.saved ? "" : ", not saved"}`;
   $("output").textContent = s.sending ? "Sending to lights" : "Dry run, nothing is sent";
   $("output").classList.toggle("sending", s.sending);
-  s.units.forEach(drawUnit);
+  drawUnits(s.units);
+  drawPatch(s);
   master.set(s.master);
   master.e.classList.toggle("held", s.master < 100);
   $("blackout").textContent = s.blackout ? "Blackout is on" : "Blackout";
@@ -460,6 +534,11 @@ function draw() {
   $("values").classList.toggle("off", !enabled);
   const count = s.selection.length;
   $("values-title").textContent = !enabled ? "Select units to set values" : `Values for ${count} ${count === 1 ? "unit" : "units"}`;
+  const has = (name) => s.attributes.some((a) => a.name === name && a.available);
+  $("position").hidden = !POSITION.some(has);
+  $("values").classList.toggle("no-position", $("position").hidden);
+  $("colour-row").hidden = !COLOUR.every(has);
+  for (const [name, f] of faders) if (!has(name)) f.e.hidden = true;
   const place = (a) => (MAIN.includes(a.name) ? MAIN.indexOf(a.name) : MAIN.length);
   [...s.attributes].sort((a, b) => place(a) - place(b)).forEach((a) => drawFader(a, enabled));
   const level = (name) => (s.attributes.find((a) => a.name === name)?.value ?? 0) / FULL;
@@ -620,6 +699,20 @@ function named(form, input, word) {
     $(input).value = "";
   });
 }
+submit("new-units", () => {
+  const first = Number($("patch-unit").value);
+  const count = Number($("patch-count").value);
+  if (!Number.isInteger(first) || !Number.isInteger(count) || first < 1 || count < 1)
+    return say("First unit and how many must be whole numbers from 1.", true);
+  run(`patch ${first}-${first + count - 1} ${$("patch-type").value} ${$("patch-at").value.trim()}`);
+  typed["patch-unit"] = typed["patch-at"] = false;
+  document.activeElement?.blur();
+});
+click("unpatch", () => {
+  // All at once is one step for Undo.
+  const numbers = state.units.filter((u) => u.selected).map((u) => u.number);
+  send(runs(numbers).map((r) => `unpatch ${r}`), newGesture());
+});
 named("new-group", "group-name", "group");
 named("new-preset", "preset-name", "preset");
 

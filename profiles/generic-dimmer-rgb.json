@@ -1,0 +1,13 @@
+{
+  "manufacturer": "Generic",
+  "model": "RGB with dimmer",
+  "mode": "dimmer, red, green, blue",
+  "channels": 4,
+  "inverted": ["cyan", "magenta", "yellow"],
+  "attributes": [
+    {"name": "dimmer", "coarse": 1, "fine": null, "default": 0},
+    {"name": "cyan", "coarse": 2, "fine": null, "default": 0},
+    {"name": "magenta", "coarse": 3, "fine": null, "default": 0},
+    {"name": "yellow", "coarse": 4, "fine": null, "default": 0}
+  ]
+}

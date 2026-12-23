@@ -32,6 +32,19 @@
       <button>Save group</button>
     </form>
   </div>
+  <details id="patch">
+    <summary>Patch</summary>
+    <form id="new-units" class="row">
+      <label>Type <select id="patch-type"></select></label>
+      <label>First unit <input id="patch-unit" inputmode="numeric" autocomplete="off" size="4"></label>
+      <label>How many <input id="patch-count" inputmode="numeric" autocomplete="off" size="4" value="1"></label>
+      <label>Universe and address <input id="patch-at" autocomplete="off" size="7"></label>
+      <button>Patch units</button>
+      <button id="unpatch" type="button">Remove selected units</button>
+    </form>
+    <p id="patch-note"></p>
+    <ul id="patched"></ul>
+  </details>
 </section>
 
 <main>
@@ -87,7 +100,7 @@
         <div id="pad" aria-hidden="true"><i id="dot"></i></div>
         <div id="position-faders"></div>
       </div>
-      <div>
+      <div id="light">
         <label id="colour-row">Colour <input id="colour" type="color"></label>
         <div id="main-faders"></div>
       </div>

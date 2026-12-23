@@ -21,12 +21,10 @@ use crate::cues::{self, CueList};
 use crate::editor::{self, Editor};
 use crate::effects::{self, Param, SPEED_UNIT};
 use crate::fade::Curve;
-use crate::fixtures::FixtureRegistry;
-use crate::link::unregistered_fixtures;
 use crate::output::{self, Output};
-use crate::patch::Patch;
 use crate::playback::{self, FadeSettings, Playback};
-use crate::profile::{Frame, Profile, Renderer, Transition, FRAME_SIZE};
+use crate::profile::{Frame, Profile, Transition, FRAME_SIZE};
+use crate::rig::{self, Rig, Types, Units};
 use crate::show::{Show, MAX_TEMPO, MIN_TEMPO};
 
 pub const HELP: &str =
@@ -37,8 +35,9 @@ const TAP_PAUSE_US: i64 = 3_000_000;
 const TAPS: usize = 8;
 
 /// Attributes that a control page draws on each unit, where it has them.
-const ON_UNIT: [&str; 10] = [
+const ON_UNIT: [&str; 11] = [
     "dimmer",
+    "white",
     "cyan",
     "magenta",
     "yellow",
@@ -70,7 +69,8 @@ pub struct Runner {
     fade: FadeSettings,
     /// Whether the current cue may start the next one by itself.
     follow: bool,
-    first_fixture: String,
+    /// The patch that plays, to see when the editor has another one.
+    patch: Units,
     /// Times of the latest taps in one row.
     taps: Vec<i64>,
 }
@@ -80,8 +80,7 @@ fn text(e: impl Display) -> String {
 }
 
 impl Runner {
-    /// Load a rig where every fixture uses the same profile. Every cue is
-    /// tried first, so a cue that cannot play is found here and not in a show.
+    /// Load a rig where every fixture uses the same profile.
     pub fn load(
         patch: &str,
         fixtures: &str,
@@ -89,50 +88,27 @@ impl Runner {
         show: &str,
         fade_us: i64,
     ) -> Result<Runner, String> {
-        let patch = Patch::loads(patch).map_err(|e| format!("patch: {e}"))?;
         let profile = Profile::loads(profile).map_err(|e| format!("profile: {e}"))?;
+        let types = Types::from([("unit".to_string(), profile)]);
+        let rig = Rig::of_one_type(patch, fixtures, "unit", types)?;
+        Runner::open(rig, show, fade_us)
+    }
+
+    /// Open a show. It uses the units of `rig` until it has a patch of its own.
+    /// Every cue is tried first, so a cue that cannot play is found here and not
+    /// in a show.
+    pub fn open(rig: Rig, show: &str, fade_us: i64) -> Result<Runner, String> {
         let show = Show::loads(show)?;
         let cues = &show.cues;
-        let registry = FixtureRegistry::loads(fixtures).map_err(|e| format!("fixtures: {e}"))?;
-        if let Some(id) = unregistered_fixtures(&patch, &registry).first() {
-            return Err(format!("fixtures: {id} has no number"));
-        }
-        let settable: Vec<String> = profile
-            .attributes()
-            .into_iter()
-            .filter(|a| a.transition != Transition::Locked)
-            .map(|a| a.name)
-            .collect();
-        let fading: Vec<String> = profile
-            .attributes()
-            .into_iter()
-            .filter(|a| a.transition == Transition::Fade)
-            .map(|a| a.name)
-            .collect();
-        let known = |name: &String| {
-            let effect = effects::split(name);
-            settable.contains(name) || effect.is_some_and(|(a, _)| fading.iter().any(|f| f == a))
-        };
+        let patch = show.patch.clone().unwrap_or_else(|| rig.units.clone());
+        rig::check(&patch, &rig.types)?;
         for (name, preset) in &show.presets {
+            let known = |a: &String| rig.types.values().any(|p| rig::takes(p, a));
             if let Some(a) = preset.keys().find(|a| !known(a)) {
                 return Err(format!("preset {name}: {a} cannot be set"));
             }
         }
-        let entries = patch.entries();
-        let units = entries
-            .iter()
-            .filter_map(|e| Some((registry.number(&e.fixture)?, e.fixture.clone())))
-            .collect();
-        let first_fixture = entries.first().ok_or("patch: no fixtures")?.fixture.clone();
-        let profiles: BTreeMap<String, Profile> = entries
-            .into_iter()
-            .map(|e| (e.fixture, profile.clone()))
-            .collect();
-        let playback = || {
-            Renderer::new(&patch, &profiles)
-                .map(Playback::new)
-                .map_err(|e| format!("patch: {e}"))
-        };
+        let playback = || rig::renderer(&patch, &rig.types).map(Playback::new);
         let fade = FadeSettings {
             delay_us: 0,
             up_us: fade_us,
@@ -154,12 +130,12 @@ impl Runner {
         Ok(Runner {
             playback,
             saved: show.clone(),
-            editor: Editor::new(units, settable, fading, show),
+            editor: Editor::new(rig, show),
             frames,
             output: None,
             fade,
             follow: false,
-            first_fixture,
+            patch,
             taps: Vec::new(),
         })
     }
@@ -171,8 +147,10 @@ impl Runner {
     }
 
     /// Send frames through `output` from now on. It must be enabled.
-    pub fn attach(&mut self, output: Output) {
+    pub fn attach(&mut self, mut output: Output) -> Result<(), String> {
+        output.set_universes(&self.universes()).map_err(text)?;
         self.output = Some(output);
+        Ok(())
     }
 
     pub fn frames(&self) -> &[Frame] {
@@ -270,8 +248,12 @@ impl Runner {
                 let running = self.playback.effect_targets();
                 return match self.editor.command(word, rest, &running) {
                     Some(result) => {
-                        let reply = result?;
+                        let mut reply = result?;
+                        let before = self.universes();
                         self.show_edits(now_us)?;
+                        if self.universes() != before {
+                            reply += &format!(". Universes: {:?}", self.universes());
+                        }
                         Ok(Reply::Text(reply))
                     }
                     None => Err(format!("unknown command. {HELP}")),
@@ -320,7 +302,8 @@ impl Runner {
             .map(|(&n, id)| (id.as_str(), n))
             .collect();
 
-        let unit = |(number, id): (&u64, &String)| {
+        let unit = |(number, u): (&u64, &rig::Unit)| {
+            let id = &u.fixture;
             let mut levels = serde_json::Map::new();
             for a in ON_UNIT {
                 if let Some(v) = level_in(&output, id, a) {
@@ -329,18 +312,26 @@ impl Runner {
             }
             json!({
                 "number": number,
+                "type": u.kind,
+                "universe": u.universe,
+                "address": u.address,
                 "selected": selection.contains(id),
                 "programmer": held.contains_key(id.as_str()),
                 "levels": levels,
             })
         };
         let attribute = |name: &String| {
-            let first = selection.first();
+            let renderer = self.playback.renderer();
+            let having = self.editor.having(name, false);
+            let first = having.first();
             let of = |id: &String| level_in(&values, id, name);
-            let shown = first.or_else(|| self.editor.units().values().next());
-            let snap = shown.and_then(|id| self.playback.renderer().transition_of(id, name));
+            let mut units = self.editor.units().values();
+            let shown = first.or_else(|| units.find(|u| renderer.default_of(u, name).is_some()));
+            let snap = shown.and_then(|id| renderer.transition_of(id, name));
             json!({
                 "name": name,
+                // Nothing selected shows what there is.
+                "available": selection.is_empty() || first.is_some(),
                 "snap": snap == Some(Transition::Snap),
                 "effect": self.editor.effect_on(&running, name).map(|e| json!({
                     "name": e.name,
@@ -351,7 +342,7 @@ impl Runner {
                 })),
                 "moves": snap != Some(Transition::Snap),
                 "value": shown.and_then(of),
-                "mixed": selection.iter().any(|id| Some(of(id)) != first.map(of)),
+                "mixed": having.iter().any(|id| Some(of(id)) != first.map(of)),
                 "programmer": selection
                     .iter()
                     .any(|id| held.get(id.as_str()).is_some_and(|h| h.contains(name.as_str()))),
@@ -385,7 +376,12 @@ impl Runner {
         };
         let left = self.following(now_us)?.map(|(_, left)| left.max(0) as f64);
         Ok(json!({
-            "units": self.editor.units().iter().map(unit).collect::<Vec<_>>(),
+            "types": self.editor.types().iter().map(|(name, p)| json!({
+                "name": name,
+                "label": p.label(),
+                "channels": p.channels(),
+            })).collect::<Vec<_>>(),
+            "units": self.editor.patch().iter().map(unit).collect::<Vec<_>>(),
             "selection": selection
                 .iter()
                 .filter_map(|id| numbers.get(id.as_str()))
@@ -492,6 +488,16 @@ impl Runner {
 
     /// Bring playback up to date with the editor.
     fn show_edits(&mut self, now_us: i64) -> Result<(), String> {
+        if *self.editor.patch() != self.patch {
+            let renderer = rig::renderer(self.editor.patch(), self.editor.types())?;
+            self.playback.set_renderer(renderer);
+            self.patch = self.editor.patch().clone();
+            let universes = self.universes();
+            self.frames = vec![[0; FRAME_SIZE]; universes.len()];
+            if let Some(output) = &mut self.output {
+                output.set_universes(&universes).map_err(text)?;
+            }
+        }
         self.playback.clear_programmer(None, None);
         for ((unit, attribute), v) in self.editor.programmer() {
             self.playback
@@ -566,14 +572,17 @@ impl Runner {
         if let Some((_, left)) = self.following(now_us)? {
             out.push_str(&format!(", next cue in {:.1} s", left as f64 / 1e6));
         }
-        out.push_str(&format!(" | {}:", self.first_fixture));
+        let first = self.editor.units().values().next();
+        if let Some(first) = first {
+            out.push_str(&format!(" | {first}:"));
+        }
         let mut moving = BTreeSet::new();
         for ((fixture, attribute), v) in self.playback.values_at(now_us).map_err(text)? {
             if let Some((_, param)) = effects::split(&attribute) {
                 if param == Param::Amount && v > 0 {
                     moving.insert(fixture);
                 }
-            } else if fixture == self.first_fixture {
+            } else if Some(&fixture) == first {
                 let percent = f64::from(v) * 100.0 / 65535.0;
                 out.push_str(&format!(" {attribute} {percent:.0}%"));
             }

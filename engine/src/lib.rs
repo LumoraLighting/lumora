@@ -15,6 +15,7 @@ pub mod output;
 pub mod patch;
 pub mod playback;
 pub mod profile;
+pub mod rig;
 pub mod runner;
 pub mod sacn;
 pub mod selection;

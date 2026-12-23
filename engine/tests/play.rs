@@ -105,7 +105,7 @@ fn ticks_send_every_universe_and_stop_ends_the_streams() {
     config.destination = Destination::Unicast(addr.parse().unwrap());
     let mut output = Output::new(config).unwrap();
     output.enable();
-    r.attach(output);
+    r.attach(output).unwrap();
     r.command("", 0).unwrap();
     r.tick(2 * S).unwrap();
     for universe in 1..=3 {
