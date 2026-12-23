@@ -25,8 +25,8 @@
 //!   the next `go` starts at the first cue.
 //! * A cue whose attribute has no profile default (unpatched fixture or
 //!   unknown attribute) makes the command fail with
-//!   [`Error::UnknownAttribute`]. Programmer values for unknown attributes
-//!   are only rejected by the renderer, when frames are rendered.
+//!   [`Error::UnknownAttribute`]. So does `set_programmer`, because one
+//!   unknown value would otherwise stop every frame from rendering.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -53,7 +53,7 @@ pub enum Error {
     NoCurrentCue,
     /// The current cue was deleted from the list.
     CurrentCueMissing,
-    /// A cue sets an attribute that has no profile default.
+    /// A cue or programmer value sets an attribute that has no profile default.
     UnknownAttribute,
     TimeWentBackwards,
     TimeOverflow,
@@ -218,6 +218,13 @@ impl Playback {
         &self.renderer
     }
 
+    fn default_of(&self, fixture: &str, attribute: &str) -> Result<u16, Error> {
+        self.renderer
+            .default_of(fixture, attribute)
+            .and_then(|d| u16::try_from(d).ok())
+            .ok_or(Error::UnknownAttribute)
+    }
+
     /// Programmer values override playback until cleared.
     pub fn set_programmer(
         &mut self,
@@ -225,6 +232,7 @@ impl Playback {
         attribute: &str,
         value: i64,
     ) -> Result<(), Error> {
+        self.default_of(fixture, attribute)?;
         Ok(self.merger.set_programmer(fixture, attribute, value)?)
     }
 
@@ -417,9 +425,15 @@ impl Playback {
             }
             let now = t.value(vt);
             let track = match target.get(k) {
-                Some(&(v, _)) if !t.released && t.target == v => t.clone(),
+                Some(&(v, _)) if t.target == v => Track {
+                    released: false,
+                    ..t.clone()
+                },
                 Some(&(v, _)) => Track::start(now, v, vt, s, false, t.default, seq)?,
-                None if t.released => t.clone(),
+                None if t.target == t.default => Track {
+                    released: true,
+                    ..t.clone()
+                },
                 None => Track::start(now, t.default, vt, s, true, t.default, seq)?,
             };
             out.insert(k.clone(), track);
@@ -428,11 +442,7 @@ impl Playback {
             if out.contains_key(k) {
                 continue;
             }
-            let default = self
-                .renderer
-                .default_of(&k.0, &k.1)
-                .and_then(|d| u16::try_from(d).ok())
-                .ok_or(Error::UnknownAttribute)?;
+            let default = self.default_of(&k.0, &k.1)?;
             out.insert(
                 k.clone(),
                 Track::start(default, v, vt, s, false, default, seq)?,

@@ -279,3 +279,34 @@ fn reading_often_equals_reading_once() {
     };
     assert_eq!(run(true), run(false));
 }
+
+#[test]
+fn unknown_programmer_value_is_rejected_and_frames_keep_rendering() {
+    let (mut p, c) = (playback(), cues());
+    p.go(&c, 0, fs(0, 0, 0)).unwrap();
+    for (fixture, attribute) in [("f1", "typo"), ("f9", "dim")] {
+        assert_eq!(
+            p.set_programmer(fixture, attribute, 1),
+            Err(Error::UnknownAttribute)
+        );
+    }
+    assert_eq!(frame(&mut p, S)[0], 0xFF);
+}
+
+#[test]
+fn release_to_the_same_target_keeps_the_running_fade() {
+    let mut p = playback();
+    let mut c = cues();
+    c.add_cue("d", "4", &[("f1", "pan", Some(32768))]).unwrap();
+    c.add_cue("e", "5", &[("f1", "pan", None)]).unwrap();
+    p.goto(&c, "a", 0, fs(0, 0, 0)).unwrap();
+    // Pan fades from 0 to its default, 32768, over 4 s.
+    p.goto(&c, "d", 0, fs(0, 4 * S, 4 * S)).unwrap();
+    // Released halfway, and later active again with the same value.
+    p.go(&c, 2 * S, fs(S, 10 * S, 10 * S)).unwrap();
+    assert_eq!(get(&p, 3 * S, "pan"), Some(24576));
+    assert_eq!(get(&p, 4 * S, "pan"), None);
+    p.back(&c, 3 * S, fs(S, 10 * S, 10 * S)).unwrap();
+    assert_eq!(get(&p, 3 * S + S / 2, "pan"), Some(28672));
+    assert_eq!(get(&p, 4 * S, "pan"), Some(32768));
+}
