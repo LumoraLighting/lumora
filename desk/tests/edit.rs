@@ -590,3 +590,54 @@ universes 8 to 9: not sent";
     let bad = r#"{"cues":[],"groups":{},"presets":{},"outputs":{"all":[],"new":1}}"#;
     assert!(Show::loads(bad).unwrap_err().contains("outputs"));
 }
+
+#[test]
+fn shifts_and_moving_in_black_are_set_with_commands() {
+    let mut r = empty();
+    let show = ["f 3 1 2", "dimmer 100", "store 1", "clear", "f 3 1 2"];
+    run(&mut r, 0, &show);
+    let out = run(&mut r, 0, &["shift 1 3"]);
+    assert_eq!(out, "cue 1 is shifted 3 s over 3 units");
+    let set = [
+        "f none",
+        "shift 1 4 middle",
+        "f 5 thru 8",
+        "shift 1 position 2 reverse",
+        "mib 1 on",
+    ];
+    run(&mut r, 0, &set);
+    let list = run(&mut r, 0, &["list"]);
+    let want = ", shifted 4 s over 3 units from the middle, position shifted 2 s over 4 units in reverse, move in black";
+    assert!(list.contains(want), "{list}");
+    let cue = &r.view(0).unwrap()["cues"][0];
+    assert_eq!(cue["shifts"]["position"]["units"][3], 8);
+    assert_eq!(cue["mib"], true);
+    let text = r.show();
+    assert_eq!(Show::loads(&text).unwrap().dumps(), text);
+    for (line, why) in [
+        ("shift 1 3 sideways", "the order is"),
+        ("shift 1 smell 3", "no smell"),
+        ("shift 9 3", "no cue 9"),
+        ("shift 1 beam off", "no such shift"),
+        ("shift 1", "wrong use"),
+        ("shift 1 -3", ""),
+        ("mib 9 on", "no cue 9"),
+    ] {
+        let e = r.command(line, 0).unwrap_err();
+        assert!(e.contains(why), "{line}: {e}");
+    }
+    run(&mut r, 0, &["f 1"]);
+    let e = r.command("shift 1 3", 0).unwrap_err();
+    assert!(e.contains("at least two"), "{e}");
+    assert_eq!(r.show(), text);
+    // Units that are gone are gone from here too.
+    run(&mut r, 0, &["unpatch 5-7"]);
+    assert!(run(&mut r, 0, &["list"]).contains("position shifted 2 s over 1 units"));
+    run(
+        &mut r,
+        0,
+        &["shift 1 off", "shift 1 position off", "mib all off"],
+    );
+    let list = run(&mut r, 0, &["list"]);
+    assert!(!list.contains("shifted") && !list.contains("black"));
+}

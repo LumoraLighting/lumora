@@ -1,6 +1,6 @@
 //! The engine without a desk: only messages. Nothing is sent.
 
-use lumora_engine::cues::CueList;
+use lumora_engine::cues::{CueList, Direction, Shift};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Types, Unit, Units};
@@ -206,6 +206,13 @@ fn a_stage_goes_on_from_what_was_kept() {
         .unwrap();
         main.add_cue("c", "3", &[value("dimmer", 5_000)]).unwrap();
         main.set_follow("b", Some(4 * S)).unwrap();
+        let units = vec!["none".to_string(), "one".to_string()];
+        let shift = Shift {
+            from: Direction::Start,
+            units,
+            us: S,
+        };
+        main.set_shift("b", "position", Some(shift)).unwrap();
         let mut other = CueList::new();
         other
             .add_cue("x", "1", &[value("dimmer", 40_000), value("zoom", 9_000)])
@@ -282,4 +289,221 @@ fn a_stage_goes_on_from_what_was_kept() {
         let wrong = (0..500).find(|&i| found[i] != expected[i]);
         assert_eq!(wrong, None, "after command {crash}");
     }
+}
+
+/// The coarse channels of pan and the dimmer.
+fn pan_and_dimmer(stage: &mut Stage, t: i64) -> (u8, u8) {
+    stage.tick(t).unwrap();
+    (stage.frames()[0][0], stage.frames()[0][52])
+}
+
+/// Lit at the left, dark twice, and then lit at the right.
+fn in_black() -> CueList {
+    let mut cues = CueList::new();
+    let (pan, dim) = ("pan", "dimmer");
+    for (id, number, changes) in [
+        ("a", "1", vec![(pan, 0), (dim, 65_535)]),
+        ("b", "2", vec![(dim, 0)]),
+        ("c", "3", vec![(pan, 20_000), ("zoom", 1)]),
+        ("d", "4", vec![(pan, 65_535), (dim, 65_535)]),
+        ("e", "5", vec![(pan, 0)]),
+    ] {
+        let changes = changes.into_iter().map(|(a, v)| ("one", a, Some(v)));
+        cues.add_cue(id, number, &changes.collect::<Vec<_>>())
+            .unwrap();
+    }
+    cues.set_mib("d", true).unwrap();
+    cues
+}
+
+fn seconds(s: i64) -> FadeSettings {
+    FadeSettings {
+        delay_us: 0,
+        up_us: s * S,
+        down_us: s * S,
+        curve: Curve::Linear,
+    }
+}
+
+fn with(lists: Vec<ListEdit>) -> Stage {
+    let mut stage = Stage::new().unwrap();
+    let show = Edit {
+        lists,
+        fade: Some(seconds(1)),
+        ..edit()
+    };
+    act(&mut stage, Do::Edit(Box::new(show)), 0).unwrap();
+    stage
+}
+
+#[test]
+fn dark_units_get_ready_for_the_cue_that_lights_them() {
+    let mut stage = with(main(in_black(), &[]));
+    act(&mut stage, Do::Go, 0).unwrap();
+    assert_eq!(pan_and_dimmer(&mut stage, 2 * S), (0, 255));
+    act(&mut stage, Do::Go, 2 * S).unwrap();
+    // It stays while there is any light.
+    let (pan, dimmer) = pan_and_dimmer(&mut stage, 2 * S + 900_000);
+    assert!(pan == 0 && dimmer > 0);
+    assert_eq!(pan_and_dimmer(&mut stage, 3 * S), (0, 0));
+    let (pan, dimmer) = pan_and_dimmer(&mut stage, 4 * S);
+    assert!((100..156).contains(&pan) && dimmer == 0, "{pan} {dimmer}");
+    assert_eq!(pan_and_dimmer(&mut stage, 5 * S), (255, 0));
+    // The cue in between has another place for it, but it is dark there too.
+    act(&mut stage, Do::Go, 5 * S).unwrap();
+    for n in 0..10 {
+        assert_eq!(pan_and_dimmer(&mut stage, 5 * S + n * S / 4), (255, 0));
+    }
+    // An edit does not move it back.
+    let mut change = in_black();
+    change.set_name("e", Some("x")).unwrap();
+    let change = Edit {
+        lists: main(change, &[]),
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(change)), 8 * S).unwrap();
+    assert_eq!(pan_and_dimmer(&mut stage, 8 * S), (255, 0));
+    act(&mut stage, Do::Go, 8 * S).unwrap();
+    assert_eq!(pan_and_dimmer(&mut stage, 8 * S + 500_000).0, 255);
+    assert_eq!(pan_and_dimmer(&mut stage, 9 * S), (255, 255));
+    // Lit, it moves with the cue.
+    act(&mut stage, Do::Go, 9 * S).unwrap();
+    assert_eq!(pan_and_dimmer(&mut stage, 9 * S + 500_000), (127, 255));
+
+    // Without the wish it stays, and it goes back when the wish is gone.
+    act(&mut stage, Do::Goto("b".into()), 20 * S).unwrap();
+    pan_and_dimmer(&mut stage, 21 * S);
+    assert_eq!(pan_and_dimmer(&mut stage, 25 * S), (255, 0));
+    let mut change = in_black();
+    change.set_mib("d", false).unwrap();
+    let change = Edit {
+        lists: main(change, &[]),
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(change)), 25 * S).unwrap();
+    assert_eq!(pan_and_dimmer(&mut stage, 26 * S), (0, 0));
+    assert_eq!(pan_and_dimmer(&mut stage, 30 * S), (0, 0));
+}
+
+#[test]
+fn units_wait_while_something_else_lights_them() {
+    // The programmer lights it.
+    let mut stage = with(main(in_black(), &[]));
+    let dimmer = ("one".to_string(), "dimmer".to_string());
+    let light = Edit {
+        values: vec![(dimmer.0.clone(), dimmer.1.clone(), 65_535)],
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(light)), 0).unwrap();
+    act(&mut stage, Do::Goto("b".into()), 0).unwrap();
+    assert_eq!(pan_and_dimmer(&mut stage, 5 * S), (0, 255));
+    let clear = Edit {
+        values_gone: vec![dimmer],
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(clear)), 5 * S).unwrap();
+    pan_and_dimmer(&mut stage, 5 * S);
+    assert_eq!(pan_and_dimmer(&mut stage, 7 * S), (255, 0));
+
+    // Another list holds it, even if that is dark too.
+    let mut other = CueList::new();
+    other
+        .add_cue("x", "1", &[("one", "zoom", Some(9_000))])
+        .unwrap();
+    let mut lists = main(in_black(), &[]);
+    lists.push(ListEdit {
+        number: 2,
+        cues: other,
+        priority: 5,
+        ..ListEdit::default()
+    });
+    let mut stage = with(lists);
+    act(&mut stage, Do::List(2, Play::Go), 0).unwrap();
+    act(&mut stage, Do::Goto("b".into()), 0).unwrap();
+    pan_and_dimmer(&mut stage, S);
+    assert_eq!(pan_and_dimmer(&mut stage, 5 * S), (0, 0));
+    act(&mut stage, Do::List(2, Play::Release), 5 * S).unwrap();
+    pan_and_dimmer(&mut stage, 5 * S);
+    assert_eq!(pan_and_dimmer(&mut stage, 7 * S), (255, 0));
+}
+
+/// It goes on with that after a crash too, and does not start over.
+#[test]
+fn getting_ready_goes_on_after_a_crash() {
+    let run = |crash: i64| {
+        let mut stage = with(main(in_black(), &[]));
+        act(&mut stage, Do::Goto("a".into()), 0).unwrap();
+        let mut out = Vec::new();
+        for n in 0..200 {
+            let t = n * S / 20;
+            if [40, 120, 160].contains(&n) {
+                act(&mut stage, Do::Go, t).unwrap();
+            }
+            stage.tick(t).unwrap();
+            out.push(stage.frames()[0]);
+            if n == crash {
+                let show = Do::Edit(Box::new(stage.loaded().edit()));
+                let live = encode(&stage.keep()).unwrap();
+                stage = Stage::new().unwrap();
+                stage.act(show, 0).unwrap();
+                stage.resume(decode(&live).unwrap()).unwrap();
+            }
+        }
+        out
+    };
+    let expected = run(-1);
+    for crash in [45, 60, 75, 110, 125, 165] {
+        assert!(run(crash) == expected, "{crash}");
+    }
+}
+
+#[test]
+fn a_shift_starts_units_one_after_another() {
+    let mut show = edit();
+    let units = &mut show.patch.as_mut().unwrap().units;
+    let one = units[&1].clone();
+    for n in 2..=5 {
+        let unit = Unit {
+            fixture: format!("u{n}"),
+            address: 1 + 54 * (n - 1),
+            ..one.clone()
+        };
+        units.insert(n, unit);
+    }
+    let ids: Vec<String> = units.values().map(|u| u.fixture.clone()).collect();
+    let mut cues = CueList::new();
+    let all = ids.iter().flat_map(|id| {
+        let id = id.as_str();
+        [(id, "dimmer", Some(65_535)), (id, "pan", Some(65_535))]
+    });
+    cues.add_cue("a", "1", &all.collect::<Vec<_>>()).unwrap();
+    let shift = |from, us| Shift {
+        from,
+        units: ids.clone(),
+        us,
+    };
+    // The dimmers have their own.
+    let whole = Some(shift(Direction::Middle, 4 * S));
+    cues.set_shift("a", "all", whole).unwrap();
+    let dimmers = Some(shift(Direction::Reverse, 8 * S));
+    cues.set_shift("a", "dimmer", dimmers).unwrap();
+    cues.set_timing("a", Some(seconds(0))).unwrap();
+    show.lists = main(cues, &[]);
+    let mut stage = Stage::new().unwrap();
+    act(&mut stage, Do::Edit(Box::new(show)), 0).unwrap();
+    act(&mut stage, Do::Go, 0).unwrap();
+    let mut started = |t: i64, channel: usize| -> Vec<bool> {
+        stage.tick(t).unwrap();
+        let frame = stage.frames()[0];
+        (0..5).map(|i| frame[i * 54 + channel] == 255).collect()
+    };
+    let (yes, no) = (true, false);
+    assert_eq!(started(0, 0), [no, no, yes, no, no]);
+    assert_eq!(started(0, 52), [no, no, no, no, yes]);
+    assert_eq!(started(2 * S - 1, 0), [no, no, yes, no, no]);
+    assert_eq!(started(2 * S, 0), [no, yes, yes, yes, no]);
+    assert_eq!(started(2 * S, 52), [no, no, no, yes, yes]);
+    assert_eq!(started(4 * S, 0), [yes; 5]);
+    assert_eq!(started(8 * S - 1, 52), [no, yes, yes, yes, yes]);
+    assert_eq!(started(8 * S, 52), [yes; 5]);
 }

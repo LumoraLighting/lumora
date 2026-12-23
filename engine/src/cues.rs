@@ -36,6 +36,127 @@ pub const MAX_TEMPO: u16 = 30_000;
 /// Own times of a cue: name -> time.
 pub type Times = BTreeMap<String, FadeSettings>;
 
+/// Which unit of a [`Shift`] starts first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Start,
+    Reverse,
+    /// From the middle out.
+    Middle,
+    /// From the ends in.
+    Ends,
+}
+
+impl Direction {
+    const ALL: [Direction; 4] = [
+        Direction::Start,
+        Direction::Reverse,
+        Direction::Middle,
+        Direction::Ends,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Direction::Start => "start",
+            Direction::Reverse => "reverse",
+            Direction::Middle => "middle",
+            Direction::Ends => "ends",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Direction> {
+        Direction::ALL.into_iter().find(|d| d.name() == name)
+    }
+}
+
+/// Units start one after another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shift {
+    pub from: Direction,
+    /// Ids of units and cells, in order.
+    pub units: Vec<String>,
+    /// How much later the last one starts than the first.
+    pub us: i64,
+}
+
+impl Shift {
+    fn check(&self) -> Result<(), Error> {
+        time(self.us)?;
+        let mut seen = BTreeSet::new();
+        for unit in &self.units {
+            if !seen.insert(text(unit, "unit")?) {
+                return Err(Error::DuplicateUnit);
+            }
+        }
+        Ok(())
+    }
+
+    /// How much later each unit starts.
+    pub fn delays(&self) -> impl Iterator<Item = (&str, i64)> {
+        let last = self.units.len() as i64 - 1;
+        let odd = last % 2;
+        let step = move |i: i64| match self.from {
+            Direction::Start => (i, last),
+            Direction::Reverse => (last - i, last),
+            Direction::Middle => ((2 * i - last).abs() - odd, last - odd),
+            Direction::Ends => (last - (2 * i - last).abs(), last - odd),
+        };
+        let delay = move |i: usize| {
+            let (step, steps) = step(i as i64);
+            let late = i128::from(self.us) * i128::from(step);
+            late.checked_div(i128::from(steps)).unwrap_or(0) as i64
+        };
+        let units = self.units.iter().enumerate();
+        units.map(move |(i, unit)| (unit.as_str(), delay(i)))
+    }
+}
+
+/// Shifts of a cue: name as in [`Times`], or [`ALL`].
+pub type Shifts = BTreeMap<String, Shift>;
+
+/// The name of a shift for the whole cue.
+pub const ALL: &str = "all";
+
+/// [`Shifts`], quick to look up.
+pub struct Delays<'a>(BTreeMap<&'a str, BTreeMap<&'a str, i64>>);
+
+impl<'a> Delays<'a> {
+    pub fn new(shifts: &'a Shifts) -> Delays<'a> {
+        let one = |(name, shift): (&'a String, &'a Shift)| {
+            let mut delays: BTreeMap<&str, i64> = shift.delays().collect();
+            // What belongs to the whole unit goes with the first of its cells.
+            for (id, us) in shift.delays() {
+                if let Some((unit, _)) = cells::from_id(id) {
+                    if !shift.units.iter().any(|u| u == unit) {
+                        let first = delays.entry(unit).or_insert(us);
+                        *first = us.min(*first);
+                    }
+                }
+            }
+            (name.as_str(), delays)
+        };
+        Delays(shifts.iter().map(one).collect())
+    }
+
+    /// How much later the attribute of this unit starts, by its own shift, or
+    /// that of its group, or that of the cue.
+    pub fn of(&self, unit: &str, attribute: &str) -> i64 {
+        if self.0.is_empty() {
+            return 0;
+        }
+        let attribute = effects::split(attribute).map_or(attribute, |(a, _)| a);
+        let (attribute, cell) =
+            cells::split(attribute).map_or((attribute, None), |(a, c)| (a, Some(c)));
+        let named = |name: &str| self.0.get(name);
+        let shift = named(attribute).or_else(|| named(group_of(attribute)));
+        let Some(delays) = shift.or_else(|| named(ALL)) else {
+            return 0;
+        };
+        let cell = cell.and_then(|c| delays.get(cells::id(unit, Some(c)).as_str()));
+        cell.or_else(|| delays.get(unit)).copied().unwrap_or(0)
+    }
+}
+
 /// Names that stand for many attributes in the times of a cue.
 pub const GROUPS: [&str; 4] = ["dimmer", "position", "colour", "beam"];
 
@@ -96,6 +217,7 @@ pub enum Error {
     DuplicateId,
     DuplicateNumber,
     DuplicateChange,
+    DuplicateUnit,
     /// A time outside 0..=[`MAX_TIME_US`].
     InvalidTime,
     InvalidTempo,
@@ -116,6 +238,7 @@ impl fmt::Display for Error {
             Error::DuplicateId => write!(f, "duplicate cue id"),
             Error::DuplicateNumber => write!(f, "duplicate cue number"),
             Error::DuplicateChange => write!(f, "duplicate change in cue"),
+            Error::DuplicateUnit => write!(f, "duplicate unit in shift"),
             Error::InvalidTime => write!(f, "time must be an integer from 0 to one day"),
             Error::InvalidTempo => write!(f, "tempo must be 2000 to 30000"),
             Error::NothingToLink => write!(f, "no value to link"),
@@ -184,6 +307,9 @@ struct Cue {
     changes: Changes,
     timing: Option<FadeSettings>,
     times: Times,
+    shifts: Shifts,
+    /// Units that are dark before it get ready for it.
+    mib: bool,
     follow_us: Option<i64>,
     /// Preset names for values that come from a preset. Only for keys that
     /// have a value in `changes`.
@@ -238,6 +364,61 @@ fn load_times(value: Option<&Value>) -> Result<Times, Error> {
         }
     }
     Ok(out)
+}
+
+fn load_shifts(value: Option<&Value>) -> Result<Shifts, Error> {
+    let parse = |m: &str| Error::Parse(m.to_string());
+    let o = match value {
+        None | Some(Value::Null) => return Ok(Shifts::new()),
+        Some(Value::Object(o)) => o,
+        Some(_) => return Err(parse("shifts must be an object")),
+    };
+    let mut out = Shifts::new();
+    for (name, value) in o {
+        text(name, "name")?;
+        if value.is_null() {
+            continue;
+        }
+        let from = value.get("from").and_then(Value::as_str);
+        let units = value.get("units").and_then(Value::as_array);
+        let units = units.ok_or_else(|| parse("units must be a list"))?;
+        let unit = |u: &Value| u.as_str().map(str::to_string);
+        let units = units.iter().map(unit).collect::<Option<_>>();
+        let shift = Shift {
+            from: from
+                .and_then(Direction::named)
+                .ok_or_else(|| parse("unknown direction"))?,
+            units: units.ok_or(Error::EmptyText("unit"))?,
+            us: value
+                .get("us")
+                .and_then(Value::as_i64)
+                .ok_or(Error::InvalidTime)?,
+        };
+        shift.check()?;
+        out.insert(name.clone(), shift);
+    }
+    Ok(out)
+}
+
+fn write_shifts(out: &mut String, shifts: &Shifts) {
+    for (i, (name, shift)) in shifts.iter().enumerate() {
+        out.push_str(if i == 0 { ",\"shifts\":{" } else { "," });
+        write_json_string(out, name);
+        out.push_str(&format!(
+            ":{{\"from\":\"{}\",\"units\":[",
+            shift.from.name()
+        ));
+        for (i, unit) in shift.units.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_json_string(out, unit);
+        }
+        out.push_str(&format!("],\"us\":{}}}", shift.us));
+    }
+    if !shifts.is_empty() {
+        out.push('}');
+    }
 }
 
 fn check_timing(t: &FadeSettings) -> Result<(), Error> {
@@ -378,6 +559,8 @@ impl CueList {
                 changes: clean,
                 timing: None,
                 times: Times::new(),
+                shifts: Shifts::new(),
+                mib: false,
                 follow_us: None,
                 links: BTreeMap::new(),
                 name: None,
@@ -437,6 +620,54 @@ impl CueList {
             Some(t) => cue.times.insert(name.to_string(), t),
             None => cue.times.remove(name),
         };
+        Ok(())
+    }
+
+    pub fn shifts(&self, cue_id: &str) -> Result<&Shifts, Error> {
+        let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
+        Ok(&cue.shifts)
+    }
+
+    /// `None` removes it.
+    pub fn set_shift(
+        &mut self,
+        cue_id: &str,
+        name: &str,
+        shift: Option<Shift>,
+    ) -> Result<(), Error> {
+        text(name, "name")?;
+        if let Some(s) = &shift {
+            s.check()?;
+        }
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        match shift {
+            Some(s) => cue.shifts.insert(name.to_string(), s),
+            None => cue.shifts.remove(name),
+        };
+        Ok(())
+    }
+
+    /// Take units and their cells out of all shifts.
+    pub fn forget_units(&mut self, units: &[String]) {
+        let gone = |id: &str| units.iter().any(|u| u == id);
+        for cue in self.cues.values_mut() {
+            for shift in cue.shifts.values_mut() {
+                let of = |id: &str| cells::from_id(id).is_some_and(|(u, _)| gone(u));
+                shift.units.retain(|id| !gone(id) && !of(id));
+            }
+            cue.shifts.retain(|_, shift| !shift.units.is_empty());
+        }
+    }
+
+    /// Move in black: whether units that are dark before the cue get ready for it.
+    pub fn mib(&self, cue_id: &str) -> Result<bool, Error> {
+        let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
+        Ok(cue.mib)
+    }
+
+    pub fn set_mib(&mut self, cue_id: &str, on: bool) -> Result<(), Error> {
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        cue.mib = on;
         Ok(())
     }
 
@@ -656,6 +887,13 @@ impl CueList {
         Ok(new)
     }
 
+    /// [`CueList::step`] in place.
+    pub fn step_in(&self, state: &mut State, cue_id: &str) -> Result<(), Error> {
+        let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
+        apply(state, cue_id, cue);
+        Ok(())
+    }
+
     /// Full state at a cue: (fixture, attribute) -> (value, source cue id).
     pub fn state_at(&self, cue_id: &str) -> Result<State, Error> {
         if !self.cues.contains_key(cue_id) {
@@ -707,12 +945,16 @@ impl CueList {
             }
             out.push_str(",\"id\":");
             write_json_string(&mut out, cid);
+            if cue.mib {
+                out.push_str(",\"mib\":true");
+            }
             if let Some(name) = &cue.name {
                 out.push_str(",\"name\":");
                 write_json_string(&mut out, name);
             }
             out.push_str(",\"number\":");
             write_json_string(&mut out, &cue.number);
+            write_shifts(&mut out, &cue.shifts);
             if let Some(tempo) = cue.tempo {
                 out.push_str(&format!(",\"tempo\":{tempo}"));
             }
@@ -796,6 +1038,11 @@ impl CueList {
             if let Some(cue) = list.cues.get_mut(id) {
                 cue.block = block;
                 cue.times = load_times(obj.get("times"))?;
+                cue.shifts = load_shifts(obj.get("shifts"))?;
+                cue.mib = match obj.get("mib") {
+                    None => false,
+                    Some(v) => v.as_bool().ok_or_else(|| parse("mib must be a boolean"))?,
+                };
             }
             for (fixture, attribute, preset) in links {
                 list.link(id, fixture, attribute, preset)?;

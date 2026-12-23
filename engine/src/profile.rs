@@ -562,6 +562,13 @@ impl Renderer {
         self.slots[*slot].profile.default(attribute)
     }
 
+    /// Names of a patched fixture's attributes.
+    pub fn names(&self, fixture: &str) -> impl Iterator<Item = &str> {
+        let slot = self.by_fixture.get(fixture);
+        slot.into_iter()
+            .flat_map(|&s| self.slots[s].profile.names())
+    }
+
     /// Ids of all patched fixtures.
     pub fn fixtures(&self) -> impl Iterator<Item = &String> {
         self.by_fixture.keys()
