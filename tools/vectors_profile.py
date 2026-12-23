@@ -41,6 +41,11 @@ def bar(dimmed, *dimmers):
     return json.dumps(data)
 
 
+def parts(value, channels=6):
+    data = json.loads(prof(channels).dumps())
+    return json.dumps({**data, "parts": value})
+
+
 ALL = ["cyan.1", "cyan.2", "white.2"]
 
 
@@ -48,6 +53,11 @@ def loads_inputs():
     g = good()
     m = mixing(inverted=["yellow", "cyan"], dimmed=["cyan"])
     return [
+        *(parts(p) for p in ([5, 1], [1, 2, 3], [6], [], [3, 4], [6, 0], [7, -1],
+                             [5, "1"], [5.0, 1], [5, True], None, 6, "51")),
+        parts([512, 512], 512), parts([513, 1], 512),
+        parts([512, 512], 512).replace('"channels": 512', '"channels": 1024')
+        .replace('"coarse": 3', '"coarse": 1024'),
         bar(ALL), bar(ALL, "dimmer"), bar(ALL, "dimmer.2"),
         bar(["cyan.1", "dimmer.2"], "dimmer.2"),
         bar(["dimmer.2"], "dimmer", "dimmer.2"), bar(["dimmer.1"]),
@@ -155,6 +165,15 @@ def render_cases():
     kinds = {"f1": bar(ALL), "f2": bar(ALL, "dimmer"),
              "f3": bar(["cyan.1", "dimmer.2"], "dimmer.2")}
     cases = [
+        # Several start addresses. "dim" has its coarse byte in one part and its
+        # fine byte in another.
+        ([("f1", 1, 10, 4), ("f1", 3, 512, 1, 3), ("f1", 1, 9, 1, 2)],
+         {"f1": parts([4, 1, 1])}, [["f1", "dim", 0x1234], ["f1", "pan", 0x5678]]),
+        ([("f1", 1, 10, 4), ("f1", 3, 512, 1, 3)], {"f1": parts([4, 1, 1])}, []),
+        ([("f1", 1, 10, 5)], {"f1": parts([5, 1])}, []),
+        ([("f1", 1, 10, 1), ("f1", 1, 20, 5, 2)], {"f1": parts([5, 1])}, []),
+        ([("f1", 1, 10, 6), ("f1", 1, 20, 1, 2)], {"f1": good()}, []),
+        ([("f1", 1, 10, 5, 2)], {"f1": good()}, []),
         # Cells: a dimmer for each, below the one for all.
         (bars, kinds, []),
         (bars, kinds, [[f, a, v] for f in kinds for a, v in

@@ -86,6 +86,14 @@ def fixtures_vectors():
 def patch_vectors():
     loads = [
         "[]",
+        *('[{"fixture":"a","universe":2,"address":1,"channels":4%s},'
+          '{"fixture":"a","universe":1,"address":9,"channels":2%s}]' % p
+          for p in (("", ',"part":2'), (',"part":3', ',"part":1'), ("", ""),
+                    (',"part":2', ',"part":2'), ("", ',"part":0'),
+                    ("", ',"part":-1'), ("", ',"part":2.0'), ("", ',"part":true'),
+                    ("", ',"part":"2"'), ("", ',"part":null'))),
+        '[{"fixture":"a","universe":1,"address":1,"channels":4},'
+        '{"fixture":"a","universe":1,"address":4,"channels":1,"part":2}]',
         '[{"fixture":"a","universe":1,"address":1,"channels":4}]',
         '[{"universe":2,"fixture":"y","channels":4,"address":1},'
         '{"fixture":"x","universe":1,"address":20,"channels":4},'
@@ -151,6 +159,8 @@ def patch_vectors():
 def link_vectors():
     patches = [
         "[]",
+        '[{"fixture":"c","universe":1,"address":1,"channels":1},'
+        '{"fixture":"c","universe":2,"address":2,"channels":1,"part":2}]',
         '[{"fixture":"a","universe":1,"address":1,"channels":1},'
         '{"fixture":"b","universe":1,"address":2,"channels":1}]',
         '[{"fixture":"z","universe":1,"address":1,"channels":1},'

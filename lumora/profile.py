@@ -18,6 +18,10 @@ If `dimmed` lists one of cell 3, that cell gets a "dimmer.3", full by default.
 The "dimmer" of the whole bar scales it too, unless that is a channel, because
 then the fixture does it.
 
+A fixture with several start addresses lists the number of channels at each of
+them in `parts`. The offsets go on from one part to the next: with parts [24, 1],
+offset 25 is the first channel at the second address.
+
 `render_frames` turns a Patch, profiles and values into 512-byte frames.
 Values use the key shape {(fixture_id, attribute): value}. Results from
 other modules carry a source as well, so strip it first:
@@ -63,7 +67,7 @@ def _level(value, name="value"):
 
 class Profile:
     def __init__(self, manufacturer, model, mode, channels, attributes,
-                 inverted=(), dimmed=()):
+                 inverted=(), dimmed=(), parts=None):
         """attributes: list of (name, coarse, fine or None, default).
 
         A fifth value, the transition, is optional.
@@ -72,8 +76,15 @@ class Profile:
         self.model = _text(model, "model")
         self.mode = _text(mode, "mode")
         self.channels = _int(channels, "channels")
-        if not 1 <= channels <= UNIVERSE_SIZE:
-            raise ValueError("channels must be 1..512")
+        if parts is not None and (not isinstance(parts, (list, tuple))
+                                  or len(parts) < 2):
+            raise ValueError("parts must be a list of two or more")
+        self.parts = list(parts or [channels])  # channels at each address
+        for count in self.parts:
+            if not 1 <= _int(count, "channels") <= UNIVERSE_SIZE:
+                raise ValueError("channels must be 1..512")
+        if sum(self.parts) != channels:
+            raise ValueError("parts must add up to channels")
         self._attrs = {}  # name -> (coarse, fine, default)
         self._transitions = {}  # name -> one of TRANSITIONS
         used = set()
@@ -150,7 +161,8 @@ class Profile:
 
     def dumps(self):
         """Deterministic JSON, attributes sorted by name; "fade" is left out."""
-        mixing = {"inverted": self.inverted, "dimmed": self.dimmed}
+        mixing = {"inverted": self.inverted, "dimmed": self.dimmed,
+                  "parts": self.parts if len(self.parts) > 1 else None}
         return json.dumps({
             **{k: v for k, v in mixing.items() if v},
             "manufacturer": self.manufacturer, "model": self.model,
@@ -166,10 +178,19 @@ class Profile:
                 for r in data["attributes"]]
         return cls(data["manufacturer"], data["model"], data["mode"],
                    data["channels"], rows,
-                   data.get("inverted", []), data.get("dimmed", []))
+                   data.get("inverted", []), data.get("dimmed", []),
+                   data.get("parts"))
 
-    def write(self, buf, base, values):
-        """Write this fixture's channels into buf at 0-based index base."""
+    def write(self, places, values):
+        """Write this fixture's channels. places: (frame, 0-based index) of the
+        first channel of each part."""
+        def put(offset, byte):
+            for (frame, base), count in zip(places, self.parts):
+                if offset <= count:
+                    frame[base + offset - 1] = byte
+                    return
+                offset -= count
+
         for name, (coarse, fine, default) in self._attrs.items():
             v = values.get(name, default)
             if name in self.inverted:
@@ -179,11 +200,9 @@ class Profile:
                 v = v * values.get(cell, MAX_VALUE) // MAX_VALUE
                 if DIMMER in self._made:
                     v = v * values.get(DIMMER, 0) // MAX_VALUE
-            if fine is None:
-                buf[base + coarse - 1] = v >> 8
-            else:
-                buf[base + coarse - 1] = v >> 8
-                buf[base + fine - 1] = v & 0xFF
+            put(coarse, v >> 8)
+            if fine is not None:
+                put(fine, v & 0xFF)
 
 
 def render_frames(patch, profiles, values):
@@ -210,13 +229,15 @@ def render_frames(patch, profiles, values):
             raise ValueError("locked attribute: %s.%s" % (fid, attr))
         per_fixture.setdefault(fid, {})[attr] = _level(value)
     frames = {}
-    for fid, universe, address, channels in entries:
+    for fid, universe, _a, _c in entries:
         if fid not in profiles:
             raise ValueError("fixture without profile: %s" % fid)
-        if profiles[fid].channels != channels:
+        parts = patch.parts(fid)
+        if [(p, c) for p, (_, _, c) in parts.items()] != \
+                list(enumerate(profiles[fid].parts, 1)):
             raise ValueError("channel count differs from patch: %s" % fid)
         frames.setdefault(universe, bytearray(UNIVERSE_SIZE))
-    for fid, universe, address, _c in entries:
-        profiles[fid].write(frames[universe], address - 1,
-                            per_fixture.get(fid, {}))
+    for fid in patched:
+        places = [(frames[u], a - 1) for u, a, _ in patch.parts(fid).values()]
+        profiles[fid].write(places, per_fixture.get(fid, {}))
     return {u: bytes(f) for u, f in frames.items()}

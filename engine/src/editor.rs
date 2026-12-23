@@ -14,7 +14,7 @@ use crate::effects::{self, Form, Param, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
 use crate::playback::Key;
 use crate::profile::{Profile, Transition};
-use crate::rig::{self, Rig, Types, Unit, Units};
+use crate::rig::{self, places, Rig, Types, Unit, Units};
 use crate::show::{self, preset_value, Show};
 
 pub const HELP: &str = "f 1 thru 12: select units (also f all, f 1 5 9) | f 25.1 thru 25.4: select cells of a unit | cells: all cells of the selected units | dimmer 50: set percent | pan 40 thru 60: spread
@@ -25,7 +25,7 @@ delete cue NUMBER (or group NAME, preset NAME) | renumber OLD NEW
 wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
 speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
 name NUMBER TEXT: name a cue, without TEXT the name is removed | tempo NUMBER BPM (or off): the tempo when a cue starts
-patch 25 thru 30 TYPE 4.1: add units from universe 4, address 1, or change them | unpatch 25 thru 30 | patch: list | types
+patch 25 thru 30 TYPE 4.1: add units from universe 4, address 1, or change them. A type with two start addresses needs both, such as 4.1 5.1 | unpatch 25 thru 30 | patch: list | types
 list: show the cues | groups | presets | undo | redo";
 
 /// Effects in the cues: where their values are going.
@@ -655,25 +655,40 @@ impl Editor {
     fn repatch(&mut self, args: &[&str]) -> Result<String, String> {
         let usage = "for example patch 25 thru 30 generic-rgb 4.1, where 4 is the universe";
         let (from, to, rest) = range(args)?;
+        let place = |word: &&str| -> Option<(u64, u64)> {
+            let (universe, address) = word.split_once('.')?;
+            Some((universe.parse().ok()?, address.parse().ok()?))
+        };
         let (kind, at) = match rest {
-            [kind, at] => (Some(self.kind(kind)?), at),
-            [at] => (None, at),
+            [first, ..] if place(first).is_some() => (None, rest),
+            [kind, at @ ..] if !at.is_empty() => (Some(self.kind(kind)?), at),
             _ => return Err(usage.into()),
         };
-        let at = at.split_once('.').ok_or(usage)?;
-        let (mut universe, mut address): (u64, u64) = match (at.0.parse(), at.1.parse()) {
-            (Ok(u), Ok(a)) => (u, a),
-            _ => return Err(usage.into()),
-        };
+        let first: Option<Vec<_>> = at.iter().map(place).collect();
+        let first = first.ok_or(usage)?;
         let mut units = self.patch().clone();
-        let mut last = (universe, address);
+        // Each part of the next unit comes after the same part of this one.
+        let mut next = first.clone();
+        let mut last = first.clone();
         for number in from..=to {
             let old = units.get(&number);
             let kind = kind.clone().or(old.map(|u| u.kind.clone()));
             let kind = kind.ok_or(format!("unit {number} is new, so give a type. {usage}"))?;
-            let channels = self.types.get(&kind).map_or(1, |p| p.channels());
-            if number > from && address > crate::patch::UNIVERSE_SIZE + 1 - channels {
-                (universe, address) = (universe + 1, 1);
+            let profile = self.types.get(&kind).ok_or("the type is gone")?;
+            let parts = profile.parts();
+            if parts.len() != first.len() {
+                return Err(match parts.len() {
+                    1 => format!("{kind} has one start address, so give only one"),
+                    n => format!(
+                        "{kind} has {n} start addresses, with {}. Give all of them, for example patch {from} {kind} 4.1 5.1",
+                        profile.size()
+                    ),
+                });
+            }
+            for ((universe, address), channels) in next.iter_mut().zip(parts) {
+                if number > from && *address > crate::patch::UNIVERSE_SIZE + 1 - channels {
+                    (*universe, *address) = (universe.saturating_add(1), 1);
+                }
             }
             let fixture = old.map(|u| u.fixture.clone()).unwrap_or_else(|| {
                 let mut id = format!("unit-{number}");
@@ -682,15 +697,18 @@ impl Editor {
                 }
                 id
             });
-            last = (universe, address);
+            last.clone_from(&next);
+            for ((_, address), channels) in next.iter_mut().zip(parts) {
+                *address = address.saturating_add(*channels);
+            }
             let unit = Unit {
                 fixture,
                 kind,
-                universe,
-                address,
+                universe: last[0].0,
+                address: last[0].1,
+                more: last[1..].to_vec(),
             };
             units.insert(number, unit);
-            address = address.saturating_add(channels);
         }
         let gone = self.set_patch(units)?;
         let what = match kind {
@@ -698,10 +716,11 @@ impl Editor {
             None => " again".into(),
         };
         let place = match from == to {
-            true => format!("unit {from} is patched{what} at {}.{}", at.0, at.1),
+            true => format!("unit {from} is patched{what} at {}", places(first)),
             false => format!(
-                "units {from} to {to} are patched{what} from {}.{}, the last one at {}.{}",
-                at.0, at.1, last.0, last.1
+                "units {from} to {to} are patched{what} from {}, the last one at {}",
+                places(first),
+                places(last)
             ),
         };
         Ok(place + &gone)
@@ -759,15 +778,12 @@ impl Editor {
     }
 
     fn type_list(&self) -> String {
-        let line = |(name, p): (&String, &Profile)| {
-            format!("{name}: {}, {} channels", p.label(), p.channels())
-        };
+        let line = |(name, p): (&String, &Profile)| format!("{name}: {}, {}", p.label(), p.size());
         self.types.iter().map(line).collect::<Vec<_>>().join("\n")
     }
 
     fn patch_list(&self) -> String {
-        let line =
-            |(n, u): (&u64, &Unit)| format!("unit {n}: {}.{} {}", u.universe, u.address, u.kind);
+        let line = |(n, u): (&u64, &Unit)| format!("unit {n}: {} {}", places(u.starts()), u.kind);
         let lines: Vec<String> = self.patch().iter().map(line).collect();
         if lines.is_empty() {
             return "no units, for example patch 1 thru 4 generic-rgb 1.1".into();

@@ -10,6 +10,10 @@
 //! `dimmer.3`, full by default. The `dimmer` of the whole bar scales it too,
 //! unless that is a channel, because then the fixture does it.
 //!
+//! A fixture with several start addresses lists the number of channels at each of
+//! them in `parts`. The offsets go on from one part to the next: with parts
+//! `[24, 1]`, offset 25 is the first channel at the second address.
+//!
 //! A [`Renderer`] validates a patch and its profiles once; `render_into` then
 //! fills caller-owned buffers without allocating.
 
@@ -35,6 +39,8 @@ pub type Values = BTreeMap<String, BTreeMap<String, u64>>;
 pub enum Error {
     InvalidText(&'static str),
     InvalidChannels,
+    /// `parts` is not two or more numbers that add up to `channels`.
+    InvalidParts,
     InvalidOffset,
     DuplicateAttribute,
     ChannelUsedTwice,
@@ -56,6 +62,7 @@ impl fmt::Display for Error {
         match self {
             Error::InvalidText(n) => write!(f, "{n} must be a non-empty string"),
             Error::InvalidChannels => write!(f, "channels must be 1..512"),
+            Error::InvalidParts => write!(f, "parts must be two or more, and add up to channels"),
             Error::InvalidOffset => write!(f, "offset outside channel count"),
             Error::DuplicateAttribute => write!(f, "duplicate attribute name"),
             Error::ChannelUsedTwice => write!(f, "channel used twice"),
@@ -134,6 +141,8 @@ pub struct Profile {
     model: String,
     mode: String,
     channels: u64,
+    /// Channels at each start address.
+    parts: Vec<u64>,
     // name -> (coarse, fine, default, transition)
     attrs: BTreeMap<String, (u64, Option<u64>, u64, Transition)>,
     inverted: BTreeSet<String>,
@@ -152,12 +161,25 @@ impl Profile {
         channels: u64,
         attributes: &[Attribute],
     ) -> Result<Self, Error> {
+        Self::in_parts(manufacturer, model, mode, &[channels], attributes)
+    }
+
+    /// A fixture with this many channels at each of its start addresses.
+    pub fn in_parts(
+        manufacturer: &str,
+        model: &str,
+        mode: &str,
+        parts: &[u64],
+        attributes: &[Attribute],
+    ) -> Result<Self, Error> {
         text(manufacturer, "manufacturer")?;
         text(model, "model")?;
         text(mode, "mode")?;
-        if !(1..=UNIVERSE_SIZE).contains(&channels) {
+        let fits = |c: &u64| (1..=UNIVERSE_SIZE).contains(c);
+        if parts.is_empty() || !parts.iter().all(fits) {
             return Err(Error::InvalidChannels);
         }
+        let channels = parts.iter().sum();
         let mut attrs = BTreeMap::new();
         let mut used = BTreeSet::new();
         for a in attributes {
@@ -188,6 +210,7 @@ impl Profile {
             model: model.to_string(),
             mode: mode.to_string(),
             channels,
+            parts: parts.to_vec(),
             attrs,
             inverted: BTreeSet::new(),
             dimmed: BTreeMap::new(),
@@ -248,8 +271,20 @@ impl Profile {
         all.map(String::as_str)
     }
 
+    /// At all its start addresses together.
     pub fn channels(&self) -> u64 {
         self.channels
+    }
+
+    /// Channels at each start address.
+    pub fn parts(&self) -> &[u64] {
+        &self.parts
+    }
+
+    /// Such as "26 channels", or "24 and 2 channels" at two start addresses.
+    pub fn size(&self) -> String {
+        let parts: Vec<String> = self.parts.iter().map(u64::to_string).collect();
+        format!("{} channels", parts.join(" and "))
     }
 
     /// The attributes with channels, a snapshot sorted by name.
@@ -333,6 +368,10 @@ impl Profile {
             out.push_str("\":");
             write_json_string(&mut out, value);
         }
+        if self.parts.len() > 1 {
+            let parts: Vec<String> = self.parts.iter().map(u64::to_string).collect();
+            out.push_str(&format!(",\"parts\":[{}]", parts.join(",")));
+        }
         out.push('}');
         out
     }
@@ -389,19 +428,49 @@ impl Profile {
         };
         let (inverted, dimmed) = (names("inverted")?, names("dimmed")?);
         let channels = int(field(obj, "channels")?, "channels must be an integer")?;
-        Self::new(
+        let parts = match obj.get("parts") {
+            None | Some(Value::Null) => vec![channels],
+            Some(Value::Array(parts)) if parts.len() > 1 => {
+                let parts = parts
+                    .iter()
+                    .map(|p| p.as_u64().filter(|p| *p <= UNIVERSE_SIZE))
+                    .collect::<Option<Vec<u64>>>()
+                    .ok_or(Error::InvalidParts)?;
+                if parts.iter().sum::<u64>() != channels {
+                    return Err(Error::InvalidParts);
+                }
+                parts
+            }
+            Some(_) => return Err(Error::InvalidParts),
+        };
+        Self::in_parts(
             &string(obj, "manufacturer")?,
             &string(obj, "model")?,
             &string(obj, "mode")?,
-            channels,
+            &parts,
             &attributes,
         )?
         .with_mixing(&inverted, &dimmed)
     }
 
-    /// Write this fixture's channels into `frame` at 0-based index `base`.
-    /// The caller has checked `base + channels <= FRAME_SIZE` and the values.
-    fn write(&self, frame: &mut Frame, base: usize, values: Option<&BTreeMap<String, u64>>) {
+    /// Write this fixture's channels into `frames`. The caller has checked that
+    /// there is a place for each part, that it fits there, and the values.
+    fn write(
+        &self,
+        frames: &mut [Frame],
+        places: &[Place],
+        values: Option<&BTreeMap<String, u64>>,
+    ) {
+        let mut put = |offset: u64, byte: u8| {
+            let mut index = offset as usize - 1;
+            for (place, &count) in places.iter().zip(&self.parts) {
+                if index < count as usize {
+                    frames[place.universe][place.base + index] = byte;
+                    return;
+                }
+                index -= count as usize;
+            }
+        };
         let level = |name: &str, default| {
             let set = values.and_then(|m| m.get(name));
             set.copied().unwrap_or(default)
@@ -421,10 +490,9 @@ impl Profile {
                 }
                 v = v * whole / MAX_VALUE;
             }
-            // Offsets were checked against `channels` and the patch range.
-            frame[base + coarse as usize - 1] = (v >> 8) as u8;
+            put(coarse, (v >> 8) as u8);
             if let Some(fine) = fine {
-                frame[base + fine as usize - 1] = (v & 0xFF) as u8;
+                put(fine, (v & 0xFF) as u8);
             }
         }
     }
@@ -432,6 +500,11 @@ impl Profile {
 
 struct Slot {
     profile: Profile,
+    places: Vec<Place>, // one for each part
+}
+
+/// Where a part of a fixture starts.
+struct Place {
     universe: usize, // index into `Renderer::universes`
     base: usize,     // 0-based channel index
 }
@@ -449,22 +522,31 @@ impl Renderer {
             return Err(Error::UnknownFixture);
         }
         let mut universes: Vec<u64> = Vec::new();
-        let mut slots = Vec::new();
-        let mut by_fixture = BTreeMap::new();
+        let mut found: BTreeMap<String, BTreeMap<u64, (u64, Place)>> = BTreeMap::new();
         for e in patch.entries() {
-            let profile = profiles.get(&e.fixture).ok_or(Error::MissingProfile)?;
-            if profile.channels != e.channels {
-                return Err(Error::ChannelMismatch);
-            }
             // Entries are sorted by universe, so a new universe is always last.
             if universes.last() != Some(&e.universe) {
                 universes.push(e.universe);
             }
-            by_fixture.insert(e.fixture, slots.len());
-            slots.push(Slot {
-                profile: profile.clone(),
+            let place = Place {
                 universe: universes.len() - 1,
                 base: (e.address - 1) as usize,
+            };
+            let parts = found.entry(e.fixture).or_default();
+            parts.insert(e.part, (e.channels, place));
+        }
+        let mut slots = Vec::new();
+        let mut by_fixture = BTreeMap::new();
+        for (fixture, parts) in found {
+            let profile = profiles.get(&fixture).ok_or(Error::MissingProfile)?;
+            let has = parts.iter().map(|(&part, &(channels, _))| (part, channels));
+            if !has.eq((1..).zip(profile.parts.iter().copied())) {
+                return Err(Error::ChannelMismatch);
+            }
+            by_fixture.insert(fixture, slots.len());
+            slots.push(Slot {
+                profile: profile.clone(),
+                places: parts.into_values().map(|(_, place)| place).collect(),
             });
         }
         Ok(Self {
@@ -524,8 +606,7 @@ impl Renderer {
         }
         for (fixture, slot) in &self.by_fixture {
             let s = &self.slots[*slot];
-            s.profile
-                .write(&mut frames[s.universe], s.base, values.get(fixture));
+            s.profile.write(frames, &s.places, values.get(fixture));
         }
         Ok(())
     }

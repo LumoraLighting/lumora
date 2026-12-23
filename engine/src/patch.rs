@@ -1,5 +1,8 @@
 //! Virtual patch: maps stable fixture IDs to universe/address ranges.
 //! Port of `lumora/patch.py`.
+//!
+//! A fixture with several start addresses has a range for each, called its parts
+//! 1, 2 and so on. Most fixtures only have part 1.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,6 +20,7 @@ pub enum Error {
     InvalidUniverse,
     InvalidChannels,
     InvalidAddress,
+    InvalidPart,
     Collision(String),
     Parse(String),
 }
@@ -29,6 +33,7 @@ impl fmt::Display for Error {
             Error::InvalidUniverse => write!(f, "universe must be an integer >= 1"),
             Error::InvalidChannels => write!(f, "channels must be an integer >= 1"),
             Error::InvalidAddress => write!(f, "address range outside 1..512"),
+            Error::InvalidPart => write!(f, "part must be an integer >= 1"),
             Error::Collision(other) => write!(f, "channel collision with {other}"),
             Error::Parse(m) => write!(f, "invalid patch text: {m}"),
         }
@@ -43,12 +48,13 @@ pub struct Entry {
     pub universe: u64,
     pub address: u64,
     pub channels: u64,
+    pub part: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Patch {
-    // fixture id -> (universe, address, channels)
-    entries: BTreeMap<String, (u64, u64, u64)>,
+    // (fixture id, part) -> (universe, address, channels)
+    entries: BTreeMap<(String, u64), (u64, u64, u64)>,
 }
 
 impl Patch {
@@ -63,10 +69,25 @@ impl Patch {
         address: u64,
         channels: u64,
     ) -> Result<(), Error> {
+        self.add_part(fixture_id, 1, universe, address, channels)
+    }
+
+    pub fn add_part(
+        &mut self,
+        fixture_id: &str,
+        part: u64,
+        universe: u64,
+        address: u64,
+        channels: u64,
+    ) -> Result<(), Error> {
         if fixture_id.is_empty() {
             return Err(Error::InvalidFixtureId);
         }
-        if self.entries.contains_key(fixture_id) {
+        if part < 1 {
+            return Err(Error::InvalidPart);
+        }
+        let key = (fixture_id.to_string(), part);
+        if self.entries.contains_key(&key) {
             return Err(Error::AlreadyPatched);
         }
         if universe < 1 {
@@ -79,30 +100,39 @@ impl Patch {
         if address < 1 || end.is_none_or(|e| e > UNIVERSE_SIZE) {
             return Err(Error::InvalidAddress);
         }
-        for (other, &(u, a, c)) in &self.entries {
+        for ((other, _), &(u, a, c)) in &self.entries {
             if u == universe && address < a + c && a < address + channels {
                 return Err(Error::Collision(other.clone()));
             }
         }
-        self.entries
-            .insert(fixture_id.to_string(), (universe, address, channels));
+        self.entries.insert(key, (universe, address, channels));
         Ok(())
     }
 
+    /// Where part 1 is.
     pub fn get(&self, fixture_id: &str) -> Option<(u64, u64, u64)> {
-        self.entries.get(fixture_id).copied()
+        self.entries.get(&(fixture_id.to_string(), 1)).copied()
     }
 
-    /// Snapshot sorted by universe, address, channels, then id.
+    /// Snapshot of the parts of a fixture, in order.
+    pub fn parts(&self, fixture_id: &str) -> Vec<Entry> {
+        let mut parts = self.entries();
+        parts.retain(|e| e.fixture == fixture_id);
+        parts.sort_by_key(|e| e.part);
+        parts
+    }
+
+    /// Snapshot of all parts, sorted by universe, address, channels, then id.
     pub fn entries(&self) -> Vec<Entry> {
         let mut rows: Vec<Entry> = self
             .entries
             .iter()
-            .map(|(f, &(u, a, c))| Entry {
+            .map(|((f, part), &(u, a, c))| Entry {
                 fixture: f.clone(),
                 universe: u,
                 address: a,
                 channels: c,
+                part: *part,
             })
             .collect();
         rows.sort_by(|x, y| {
@@ -125,6 +155,9 @@ impl Patch {
             out.push_str(&e.channels.to_string());
             out.push_str(",\"fixture\":");
             write_json_string(&mut out, &e.fixture);
+            if e.part > 1 {
+                out.push_str(&format!(",\"part\":{}", e.part));
+            }
             out.push_str(",\"universe\":");
             out.push_str(&e.universe.to_string());
             out.push('}');
@@ -150,7 +183,11 @@ impl Patch {
             let universe = field("universe")?.as_u64().ok_or(Error::InvalidUniverse)?;
             let address = field("address")?.as_u64().ok_or(Error::InvalidAddress)?;
             let channels = field("channels")?.as_u64().ok_or(Error::InvalidChannels)?;
-            patch.add(fixture, universe, address, channels)?;
+            let part = match obj.get("part") {
+                None => 1,
+                Some(p) => p.as_u64().ok_or(Error::InvalidPart)?,
+            };
+            patch.add_part(fixture, part, universe, address, channels)?;
         }
         Ok(patch)
     }

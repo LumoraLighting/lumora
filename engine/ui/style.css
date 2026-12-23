@@ -90,6 +90,7 @@ main > section { background: var(--panel); border-radius: 8px; padding: 12px 16p
 #patch form { padding: 4px 0 8px; gap: 8px 16px; }
 #patch input { padding: 0 8px; width: 64px; }
 #patch #patch-at { width: 88px; }
+#patch #patch-at.several { width: 176px; }
 #patch, #patch label { min-width: 0; }
 #patch label { max-width: 100%; display: flex; align-items: center; gap: 6px; }
 #patch select { max-width: 100%; min-width: 0; }
@@ -101,7 +102,7 @@ main > section { background: var(--panel); border-radius: 8px; padding: 12px 16p
 #unpatch { margin-left: auto; }
 #patch-note { color: var(--muted); }
 #patched { list-style: none; padding: 8px 0 0; max-height: 240px; overflow-y: auto; columns: 300px; column-gap: 32px; }
-#patched li { display: grid; grid-template-columns: 3em 5em 1fr; gap: 8px; break-inside: avoid; }
+#patched li { display: grid; grid-template-columns: 3em minmax(5em, auto) 1fr; gap: 8px; break-inside: avoid; }
 #patched span { color: var(--muted); overflow-wrap: anywhere; }
 
 /* Cues */

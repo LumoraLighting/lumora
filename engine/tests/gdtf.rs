@@ -242,7 +242,7 @@ fn what_cannot_be_used_is_told() {
         channel("1", "", "Dimmer", ""),
         channel("1", r#"DMXBreak="2""#, "Color1", ""),
     ];
-    assert!(problem(&file(BODY, &two)).contains("2 start addresses"));
+    assert_eq!(made(&file(BODY, &two)).profile.parts(), [1, 1]);
     assert!(problem(&file(BODY, &[channel("513", "", "Dimmer", "")])).contains("room for 512"));
     assert!(problem(&file(BODY, &[channel("0", "", "Dimmer", "")])).contains("offset"));
     assert!(problem(&file(BODY, &[])).contains("no DMX channels"));

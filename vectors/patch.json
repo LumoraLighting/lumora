@@ -220,6 +220,50 @@
       "ok": "[]"
     },
     {
+      "input": "[{\"fixture\":\"a\",\"universe\":2,\"address\":1,\"channels\":4},{\"fixture\":\"a\",\"universe\":1,\"address\":9,\"channels\":2,\"part\":2}]",
+      "ok": "[{\"address\":9,\"channels\":2,\"fixture\":\"a\",\"part\":2,\"universe\":1},{\"address\":1,\"channels\":4,\"fixture\":\"a\",\"universe\":2}]"
+    },
+    {
+      "input": "[{\"fixture\":\"a\",\"universe\":2,\"address\":1,\"channels\":4,\"part\":3},{\"fixture\":\"a\",\"universe\":1,\"address\":9,\"channels\":2,\"part\":1}]",
+      "ok": "[{\"address\":9,\"channels\":2,\"fixture\":\"a\",\"universe\":1},{\"address\":1,\"channels\":4,\"fixture\":\"a\",\"part\":3,\"universe\":2}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":2,\"address\":1,\"channels\":4},{\"fixture\":\"a\",\"universe\":1,\"address\":9,\"channels\":2}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":2,\"address\":1,\"channels\":4,\"part\":2},{\"fixture\":\"a\",\"universe\":1,\"address\":9,\"channels\":2,\"part\":2}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":2,\"address\":1,\"channels\":4},{\"fixture\":\"a\",\"universe\":1,\"address\":9,\"channels\":2,\"part\":0}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":2,\"address\":1,\"channels\":4},{\"fixture\":\"a\",\"universe\":1,\"address\":9,\"channels\":2,\"part\":-1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":2,\"address\":1,\"channels\":4},{\"fixture\":\"a\",\"universe\":1,\"address\":9,\"channels\":2,\"part\":2.0}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":2,\"address\":1,\"channels\":4},{\"fixture\":\"a\",\"universe\":1,\"address\":9,\"channels\":2,\"part\":true}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":2,\"address\":1,\"channels\":4},{\"fixture\":\"a\",\"universe\":1,\"address\":9,\"channels\":2,\"part\":\"2\"}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":2,\"address\":1,\"channels\":4},{\"fixture\":\"a\",\"universe\":1,\"address\":9,\"channels\":2,\"part\":null}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"fixture\":\"a\",\"universe\":1,\"address\":1,\"channels\":4},{\"fixture\":\"a\",\"universe\":1,\"address\":4,\"channels\":1,\"part\":2}]"
+    },
+    {
       "input": "[{\"fixture\":\"a\",\"universe\":1,\"address\":1,\"channels\":4}]",
       "ok": "[{\"address\":1,\"channels\":4,\"fixture\":\"a\",\"universe\":1}]"
     },

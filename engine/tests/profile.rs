@@ -107,8 +107,9 @@ fn render() {
             let mut patch = Patch::new();
             for a in c["patch"].as_array().unwrap() {
                 patch
-                    .add(
+                    .add_part(
                         a[0].as_str().unwrap(),
+                        a.get(4).map_or(1, |part| part.as_u64().unwrap()),
                         a[1].as_u64().unwrap(),
                         a[2].as_u64().unwrap(),
                         a[3].as_u64().unwrap(),
