@@ -41,29 +41,40 @@ const FRESH_US: i64 = 50_000;
 struct Listed {
     name: Option<String>,
     cues: Arc<CueList>,
+    /// See [`ListEdit::release_us`].
+    release_us: Option<i64>,
     /// Whether the current cue may start the next one by itself.
     follow: bool,
+}
+
+#[derive(Clone)]
+struct LoadedList {
+    number: u64,
+    name: Option<String>,
+    priority: u8,
+    release_us: Option<i64>,
+    cues: Arc<CueList>,
 }
 
 /// The show in a stage. Quick to make, and to be written somewhere else.
 #[derive(Clone)]
 pub struct Loaded {
     patch: Option<Arc<Patched>>,
-    lists: Vec<(u64, Option<String>, u8, Arc<CueList>)>,
+    lists: Vec<LoadedList>,
     fade: FadeSettings,
     routes: Routes,
 }
 
 impl Loaded {
     pub fn edit(&self) -> Edit {
-        let list =
-            |(number, name, priority, cues): &(u64, Option<String>, u8, Arc<CueList>)| ListEdit {
-                number: *number,
-                name: name.clone(),
-                priority: *priority,
-                cues: CueList::clone(cues),
-                ..ListEdit::default()
-            };
+        let list = |l: &LoadedList| ListEdit {
+            number: l.number,
+            name: l.name.clone(),
+            priority: l.priority,
+            release_us: l.release_us,
+            cues: CueList::clone(&l.cues),
+            ..ListEdit::default()
+        };
         Edit {
             whole: true,
             patch: self.patch.as_deref().cloned(),
@@ -108,7 +119,7 @@ pub struct Stage {
     frames: Vec<Frame>,
     output: Option<Output>,
     routes: Routes,
-    /// For release, and for cues without their own timing.
+    /// For release of lists without their own time, and for cues without theirs.
     fade: FadeSettings,
     /// What the last frame showed and when, until something changes.
     drawn: Option<(i64, Drawn)>,
@@ -184,9 +195,12 @@ impl Stage {
 
     pub fn loaded(&self) -> Loaded {
         let lists = self.lists.iter();
-        let lists = lists.map(|(&n, l)| {
-            let priority = self.playback.priority(n);
-            (n, l.name.clone(), priority, l.cues.clone())
+        let lists = lists.map(|(&number, l)| LoadedList {
+            number,
+            name: l.name.clone(),
+            priority: self.playback.priority(number),
+            release_us: l.release_us,
+            cues: l.cues.clone(),
         });
         Loaded {
             patch: self.patch.clone(),
@@ -311,6 +325,18 @@ impl Stage {
         found.ok_or_else(|| format!("no cue list {list}"))
     }
 
+    fn release_time(&self, list: Option<&Listed>) -> FadeSettings {
+        match list.and_then(|l| l.release_us) {
+            None => self.fade,
+            Some(us) => FadeSettings {
+                delay_us: 0,
+                up_us: us,
+                down_us: us,
+                ..self.fade
+            },
+        }
+    }
+
     fn play(&mut self, list: u64, what: Play, now_us: i64) -> Result<(), String> {
         let cues = self.cues(list)?;
         match what {
@@ -327,7 +353,10 @@ impl Stage {
                 self.start(list, &id, now_us, false)
             }
             Play::Goto(id) => self.start(list, &id, now_us, true),
-            Play::Release => self.playback.release(list, now_us, self.fade).map_err(text),
+            Play::Release => {
+                let time = self.release_time(self.lists.get(&list));
+                self.playback.release(list, now_us, time).map_err(text)
+            }
             Play::Level(level) => {
                 self.playback.set_level(list, level);
                 Ok(())
@@ -562,10 +591,11 @@ impl Stage {
             self.values.clear();
         }
         for number in gone {
-            self.lists.remove(&number);
+            let list = self.lists.remove(&number);
+            let time = self.release_time(list.as_ref());
             // Its light fades out as after a release.
             if self.playback.current_cue(number).is_some() {
-                let done = self.playback.release(number, now_us, self.fade);
+                let done = self.playback.release(number, now_us, time);
                 done.map_err(text)?;
             }
         }
@@ -580,6 +610,7 @@ impl Stage {
             }
             let list = self.lists.entry(new.number).or_default();
             list.name = new.name;
+            list.release_us = new.release_us;
             Arc::make_mut(&mut list.cues).update(new.cues, &new.cues_gone);
         }
         for key in &edit.values_gone {

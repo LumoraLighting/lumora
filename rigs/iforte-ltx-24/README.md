@@ -189,6 +189,7 @@ r 2
 | `r all` | Release every list |
 | `level 50 2` | Dim what list 2 does to 50 % |
 | `priority 9 2` | Give list 2 a priority from 1 to 9. 5 is normal |
+| `release 0 2` | List 2 goes out at once when it is released. `release off 2` takes the time away again |
 | `delete list 2` | Delete the list. If it is on stage, its light fades out |
 
 - When two lists want the same thing of a lamp, the one whose cue set it last wins. A cue takes over only what it sets itself, not what stays as it was in its list.
@@ -199,7 +200,8 @@ r 2
 - The level works on dimmers. It is not saved in the show. The master is on top of all levels.
 - Pause, tempo, master and blackout are for all lists.
 - Groups and presets are shared. A preset that changes does so in all lists.
-- On the control page, make one in **Cue lists**. Each has its own Go, Release and level there, and the priority is for the list you press. The other parts for cues are each for one list, which you choose with Edit.
+- A list without a time of its own for release fades out in the time from `--fade`. The time is for release and for deleting the list, not for its cues. A show with such a time cannot be opened with an older Lumora.
+- On the control page, make one in **Cue lists**. Each has its own Go, Release and level there, and the priority and the seconds to fade out are for the list you press. The other parts for cues are each for one list, which you choose with Edit.
 - Shows from before open as they were, with their cues in list 1. A show with several lists cannot be opened by older versions of Lumora.
 
 ### More lamps and other types
@@ -358,7 +360,7 @@ A plugin can have parts of its own. Turn the plugin on, press **Edit** on the ca
 
 - A part can do no more than its plugin may. It cannot load anything from elsewhere or see the rest of the page.
 - When the plugin is off, the part says so and nothing of it runs.
-- `cues` comes with Lumora and has three. **Cue button** starts one cue: press **Edit**, press the button, and choose the cue, your own words and a colour just above it. With **Press again to release**, a press while the cue is live releases its cue list, in the time for release. That suits a cue in a list of its own, such as a blinder. **Cue buttons** has a button for each cue of one list or all. **Now and next** has the live cue and the next one in large letters, for a list that you choose or the one you last pressed in Cue lists.
+- `cues` comes with Lumora and has three. **Cue button** starts one cue: press **Edit**, press the button, and choose the cue, your own words and a colour just above it. With **Press again to release**, a press while the cue is live releases its cue list, which fades out in its time for release. That suits a cue in a list of its own, such as a blinder. **Cue buttons** has a button for each cue of one list or all. **Now and next** has the live cue and the next one in large letters, for a list that you choose or the one you last pressed in Cue lists.
 - What is chosen while the canvas is edited is for that copy of the part only. Undo at the top takes it back, and Copy takes it along.
 - A part can see the cues of all lists, and start a certain one if its plugin may run cues. `plugins/cues` shows how.
 - To make one, see `plugins/breathe`: `parts` in `plugin.json` has the name, the size and the file, and `breath.html` is the part. `desk/ui/part.js` says what it can do. It gets the colours and buttons of Lumora by itself. Press Edit and Done to see a change in the file.

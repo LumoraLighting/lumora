@@ -32,7 +32,7 @@ speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is a
 name NUMBER TEXT: name a cue, without TEXT the name is removed | tempo NUMBER BPM (or off): the tempo when a cue starts
 patch 25 thru 30 TYPE 4.1: add units from universe 4, address 1, or change them. A type with two start addresses needs both, such as 4.1 5.1 | unpatch 25 thru 30 | patch: list | types
 output: where the universes go | output 1 thru 4 sacn (or all, for multicast) | output 1 sacn ADDRESS [UNIVERSE] | output 5 artnet ADDRESS [UNIVERSE]: UNIVERSE is the number there of the first one, and Art-Net counts from 0 | output 1 add artnet ADDRESS: send there too | output 5 off | output 5 default: as all
-list: show the cues | list NUMBER: work with another cue list | list NUMBER NAME: name a list, or make one | delete list NUMBER | lists | priority 1 to 9 [LIST]: a list with a higher one wins, 5 is normal | groups | presets | undo | redo";
+list: show the cues | list NUMBER: work with another cue list | list NUMBER NAME: name a list, or make one | delete list NUMBER | lists | priority 1 to 9 [LIST]: a list with a higher one wins, 5 is normal | release SECONDS (or off) [LIST]: how long a list fades out | groups | presets | undo | redo";
 
 /// Effects in the cues: where their values are going.
 pub type Running = BTreeMap<Key, u16>;
@@ -647,6 +647,8 @@ impl Editor {
             ("priority", [priority, list]) => {
                 self.edit(|s, _, _| s.priority(priority, s.find_list(list)?))
             }
+            ("release", [time]) => self.edit(|s, _, _| s.release(time, s.list)),
+            ("release", [time, list]) => self.edit(|s, _, _| s.release(time, s.find_list(list)?)),
             ("time", [number, times @ ..])
                 if (1..=3).contains(&times.len())
                     && times[0].starts_with(|c: char| !c.is_alphabetic()) =>
@@ -685,8 +687,8 @@ impl Editor {
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
             (
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
-                | "stop" | "store" | "priority" | "time" | "shift" | "mib" | "follow" | "group"
-                | "preset" | "use" | "delete" | "renumber",
+                | "stop" | "store" | "priority" | "release" | "time" | "shift" | "mib" | "follow"
+                | "group" | "preset" | "use" | "delete" | "renumber",
                 _,
             ) => Err(format!("wrong use of {word}\n{HELP}")),
             _ if self.types.values().any(|p| rig::reaches(p, word))
@@ -1198,8 +1200,11 @@ impl Editor {
                 NORMAL => String::new(),
                 p => format!(", priority {p}"),
             };
+            let release = list.release_us.map_or(String::new(), |us| {
+                format!(", release in {} s", us as f64 / 1e6)
+            });
             format!(
-                "{}: {} cues{priority}{here}",
+                "{}: {} cues{priority}{release}{here}",
                 list_name(*n, list),
                 list.cues.order().len()
             )
@@ -1293,6 +1298,20 @@ impl State {
         let list = self.show.lists.entry(number).or_default();
         list.priority = priority.ok_or("priority goes from 1 to 9, and 5 is normal")?;
         Ok(format!("{} has priority {word}", list_name(number, list)))
+    }
+
+    fn release(&mut self, word: &str, number: u64) -> Result<String, String> {
+        let time = match word {
+            "off" => None,
+            time => Some(seconds(time)?),
+        };
+        let list = self.show.lists.entry(number).or_default();
+        list.release_us = time;
+        let name = list_name(number, list);
+        Ok(match time {
+            None => format!("{name} has no time of its own for release"),
+            Some(_) => format!("{name} fades out in {word} s after a release"),
+        })
     }
 
     fn find_list(&self, word: &str) -> Result<u64, String> {

@@ -233,6 +233,7 @@ fn a_stage_goes_on_from_what_was_kept() {
                 number: 2,
                 cues: other,
                 priority: 6,
+                release_us: Some(5 * S),
                 ..ListEdit::default()
             },
         ];
