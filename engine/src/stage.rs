@@ -19,6 +19,7 @@ use std::sync::Arc;
 use crate::cues::{self, CueList, MAX_TEMPO, MIN_TEMPO};
 use crate::effects::{self, Param, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
+use crate::news::Snapshot;
 use crate::output::{self, Output};
 use crate::playback::{self, Key, Playback, Saved};
 use crate::profile::{Frame, Renderer, Values, FRAME_SIZE};
@@ -243,18 +244,19 @@ impl Stage {
             }
             Ask::Rig => Answer::Rig(self.rig.clone()),
             Ask::Cues => Answer::Cues(cues_of(self.cues(MAIN)?)?),
-            Ask::Lists => {
-                let list = |(&number, list): (&u64, &Listed)| {
-                    Ok(List {
-                        number,
-                        name: list.name.clone(),
-                        cues: cues_of(&list.cues)?,
-                    })
-                };
-                let lists = self.lists.iter().map(list);
-                Answer::Lists(lists.collect::<Result<_, String>>()?)
-            }
+            Ask::Lists => Answer::Lists(self.lists()?),
         })
+    }
+
+    fn lists(&self) -> Result<Vec<List>, String> {
+        let list = |(&number, list): (&u64, &Listed)| {
+            Ok(List {
+                number,
+                name: list.name.clone(),
+                cues: cues_of(&list.cues)?,
+            })
+        };
+        self.lists.iter().map(list).collect()
     }
 
     /// One that fails changes nothing.
@@ -462,6 +464,27 @@ impl Stage {
                 Ok(Arc::new(by_unit(output)))
             }
         }
+    }
+
+    /// How it is after the frame at `now_us`. `last` is an earlier one, and the
+    /// count that [`Stage::changes`] had then.
+    pub fn snapshot(
+        &self,
+        now_us: i64,
+        last: Option<&(u64, Snapshot)>,
+    ) -> Result<Snapshot, String> {
+        let same = last.filter(|(changes, _)| *changes == self.changes.0);
+        let (rig, lists) = match same {
+            Some((_, last)) => (last.rig.clone(), last.lists.clone()),
+            None => (Arc::new(self.rig.clone()), Arc::new(self.lists()?)),
+        };
+        Ok(Snapshot {
+            now_us,
+            look: Arc::new(self.look(now_us)?),
+            values: self.shown(now_us)?,
+            rig,
+            lists,
+        })
     }
 
     fn unit(&self, id: &str, now_us: i64) -> Result<Answer, String> {

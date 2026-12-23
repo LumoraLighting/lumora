@@ -10,6 +10,11 @@
 //! [`Rights`]. What a plugin sets lies over the cues and under the programmer,
 //! and is gone as soon as the plugin is.
 //!
+//! A client that shows what goes on need not ask again and again: after a
+//! [`Request::Follow`] the engine sends lines `{"News": News}` by itself when
+//! something changes. They can come between a request and its answer, but only
+//! to clients that follow.
+//!
 //! The engine keeps the time, so nothing here says when something is to happen:
 //! it happens on arrival. Change [`VERSION`] when a client or an engine from
 //! before the change would misunderstand something.
@@ -28,7 +33,7 @@ use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 use crate::route::Routes;
 
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -151,6 +156,51 @@ pub enum Request {
         gone: Vec<(String, String)>,
     },
     Plugins(Plugins),
+    /// Tell what changes from now on, starting with how it is.
+    Follow(Follow),
+}
+
+/// This takes the place of what was followed before. Without topics it ends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Follow {
+    pub topics: Vec<Topic>,
+    /// The shortest time between two news of a topic, at least 25. What changes
+    /// faster is left out, but never the last change.
+    #[serde(default)]
+    pub every_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Topic {
+    Look,
+    Values,
+    Rig,
+    Lists,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum News {
+    /// Not sent only because time goes by. While it is not paused, `beat` goes on
+    /// with `tempo`, and `follow_left_us` goes down.
+    Look(Look),
+    /// What is sent to the lamps, with effects and master. Attributes that are not
+    /// there are at the default of their type.
+    Values {
+        /// Forget all from before.
+        whole: bool,
+        set: Values,
+        gone: Vec<(String, String)>,
+    },
+    Rig(Vec<RigUnit>),
+    Lists(Vec<List>),
+}
+
+/// A line from the engine, after the [`Welcome`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Line {
+    Ok(Answer),
+    Err(String),
+    News(News),
 }
 
 /// Questions change nothing.

@@ -15,6 +15,7 @@ pub mod fixtures;
 pub mod guard;
 pub mod link;
 pub mod merge;
+pub mod news;
 pub mod output;
 pub mod patch;
 pub mod playback;

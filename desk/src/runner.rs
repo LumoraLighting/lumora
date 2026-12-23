@@ -78,7 +78,7 @@ pub enum Reply {
 /// The engine: a program of its own, or one in here that is given the time.
 enum Link {
     Here(Box<Stage>),
-    There(Client),
+    There(Box<Client>),
 }
 
 /// Everything that is said to an engine in here is also written and read once
@@ -220,7 +220,7 @@ impl Runner {
     pub fn connect(&mut self, client: Client) -> Result<(), String> {
         let tempo = self.tempo(0);
         let loaded = client.welcome.loaded;
-        self.link = Link::There(client);
+        self.link = Link::There(Box::new(client));
         self.sent = Sent::default();
         if loaded {
             let Answer::Programmer(values) = self.link.ask(Ask::Programmer, 0)? else {
@@ -246,7 +246,7 @@ impl Runner {
         let Some(client) = client.is_lost().then(|| client.again()).flatten() else {
             return false;
         };
-        self.link = Link::There(client);
+        self.link = Link::There(Box::new(client));
         self.sent = Sent::default();
         self.tell(0).is_ok()
     }

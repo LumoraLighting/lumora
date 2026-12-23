@@ -1,6 +1,7 @@
 //! Talks to an engine that runs as a program of its own.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
@@ -10,7 +11,9 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 
 use crate::server::{read_address, write_address};
-use crate::wire::{decode, encode, Address, Answer, Config, Hello, Request, Welcome, VERSION};
+use crate::wire::{
+    decode, encode, Address, Answer, Config, Hello, Line, News, Request, Welcome, VERSION,
+};
 
 /// An engine that takes longer than this to answer is lost.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -25,8 +28,49 @@ pub struct Client {
     address: Address,
     /// `None` after a failure, because later answers could belong to earlier
     /// requests. See [`Client::again`].
-    stream: RefCell<Option<BufReader<TcpStream>>>,
+    stream: RefCell<Option<Lines>>,
     pub welcome: Welcome,
+}
+
+/// What comes from the engine.
+struct Lines {
+    from: BufReader<TcpStream>,
+    /// The begin of a line that is still on its way.
+    part: Vec<u8>,
+    /// News that came while waiting for an answer.
+    news: VecDeque<News>,
+}
+
+impl Lines {
+    /// The next line, or `None` if it takes longer than `wait`.
+    fn next(&mut self, wait: Duration) -> Result<Option<Line>, String> {
+        use io::ErrorKind::{TimedOut, WouldBlock};
+        let failed = |e: io::Error| e.to_string();
+        let wait = wait.max(Duration::from_millis(1));
+        let stream = self.from.get_ref();
+        stream.set_read_timeout(Some(wait)).map_err(failed)?;
+        match self.from.read_until(b'\n', &mut self.part) {
+            Err(e) if matches!(e.kind(), WouldBlock | TimedOut) => return Ok(None),
+            Err(e) => return Err(failed(e)),
+            Ok(_) if self.part.last() != Some(&b'\n') => return Err("it hung up".into()),
+            Ok(_) => {}
+        }
+        let line = decode(&String::from_utf8_lossy(&self.part));
+        self.part.clear();
+        line.map(Some)
+    }
+
+    fn answer(&mut self, request: &str) -> Result<Result<Answer, String>, String> {
+        let sent = self.from.get_mut().write_all(request.as_bytes());
+        sent.map_err(|e| e.to_string())?;
+        loop {
+            match self.next(PATIENCE)?.ok_or("it does not answer")? {
+                Line::Ok(answer) => return Ok(Ok(answer)),
+                Line::Err(why) => return Ok(Err(why)),
+                Line::News(news) => self.news.push_back(news),
+            }
+        }
+    }
 }
 
 fn line<T: DeserializeOwned>(from: &mut impl BufRead) -> Result<T, String> {
@@ -82,7 +126,11 @@ impl Client {
         let welcome = line::<Result<Welcome, String>>(&mut stream)??;
         Ok(Client {
             address: address.clone(),
-            stream: RefCell::new(Some(stream)),
+            stream: RefCell::new(Some(Lines {
+                from: stream,
+                part: Vec::new(),
+                news: VecDeque::new(),
+            })),
             welcome,
         })
     }
@@ -162,12 +210,31 @@ impl Client {
             return Err(LOST.into());
         };
         let text = encode(request)? + "\n";
-        let sent = open.get_mut().write_all(text.as_bytes());
-        let answer = sent.map_err(|e| e.to_string()).and_then(|_| line(open));
-        answer.unwrap_or_else(|_| {
+        open.answer(&text).unwrap_or_else(|_| {
             *stream = None;
             Err(LOST.into())
         })
+    }
+
+    /// The next news, after a [`Request::Follow`]. `None` if there are none within
+    /// this time.
+    pub fn news(&self, wait: Duration) -> Result<Option<News>, String> {
+        let mut stream = self.stream.borrow_mut();
+        let Some(open) = stream.as_mut() else {
+            return Err(LOST.into());
+        };
+        if let Some(news) = open.news.pop_front() {
+            return Ok(Some(news));
+        }
+        match open.next(wait) {
+            Ok(None) => Ok(None),
+            Ok(Some(Line::News(news))) => Ok(Some(news)),
+            // Nothing was asked.
+            Ok(Some(_)) | Err(_) => {
+                *stream = None;
+                Err(LOST.into())
+            }
+        }
     }
 }
 

@@ -254,3 +254,44 @@ fn program_with_page_plays_while_it_is_asked() {
     drop(stdin);
     assert!(program.0.wait().unwrap().success());
 }
+
+#[test]
+fn pages_get_only_what_has_changed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let looks = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let count = looks.clone();
+    let level = std::sync::atomic::AtomicU64::new(0);
+    use std::sync::atomic::Ordering::SeqCst;
+    serve(listener, move |call| match call {
+        Call::State => {
+            count.fetch_add(1, SeqCst);
+            let units = [json!({"dimmer": 1}), json!({"dimmer": level.load(SeqCst)})];
+            Ok(json!({"cue": 1, "master": level.load(SeqCst), "units": units}))
+        }
+        _ => Ok(json!(level.fetch_add(1, SeqCst))),
+    })
+    .unwrap();
+    let since = |n: u64| -> Value {
+        let reply = get(port, &format!("/state?since={n}"));
+        serde_json::from_str(reply.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    let first = since(0);
+    assert_eq!(first["whole"]["units"][1]["dimmer"], 0);
+    let n = first["count"].as_u64().unwrap();
+    assert_eq!(since(n), json!({"count": n, "set": {}, "units": {}}));
+    // A command shows at once.
+    post(port, r#"{"lines":[]}"#);
+    let want = json!({"count": n + 1, "set": {"master": 1}, "units": {"1": {"dimmer": 1}}});
+    assert_eq!(since(n), want);
+    assert!(since(12)["whole"].is_object());
+    // Many pages, but few looks at the show.
+    let before = looks.load(SeqCst);
+    let start = std::time::Instant::now();
+    for _ in 0..40 {
+        since(n);
+    }
+    let most = start.elapsed().as_millis() as u64 / 40 + 1;
+    assert!(looks.load(SeqCst) - before <= most);
+    assert!(get(port, "/state?since=x").contains(" 400 "));
+}
