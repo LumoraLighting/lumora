@@ -4,9 +4,10 @@
 Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh. No production console exists. Separate project [Coordinator](https://github.com/LumoraLighting/coordinator/pull/4) handles task routing.
 
 ### Status
-- Claude dispatch works. [PR 5](https://github.com/LumoraLighting/lumora/pull/5) added .github/workflows/claude.yml. The Claude GitHub App and the CLAUDE_CODE_OAUTH_TOKEN Actions secret are verified by live runs on LUM-001 to LUM-004. Subscription OAuth only, no paid fallback. Usage limits have not been tested.
-- Merged offline modules: lumora/fixtures.py (LUM-001, stable IDs, [PR 7](https://github.com/LumoraLighting/lumora/pull/7)), lumora/patch.py (LUM-002, virtual patch, [PR 9](https://github.com/LumoraLighting/lumora/pull/9)). LUM-003 added coarse/fine and 24-fixture vectors in tests ([PR 8](https://github.com/LumoraLighting/lumora/pull/8)).
-- LUM-004 frame computation is in [PR 10](https://github.com/LumoraLighting/lumora/pull/10). Check whether it is merged and [issue 4](https://github.com/LumoraLighting/lumora/issues/4) closed.
+- Claude dispatch works through .github/workflows/claude.yml, verified by live runs. Subscription OAuth only, no paid fallback. Usage limits have not been tested.
+- LUM-001 to LUM-006 and LUM-008 to LUM-014 are merged. All modules under lumora/ are offline Python reference implementations: fixtures (stable IDs), patch, link (patch against registry), engine (frames from a patch), selection (selections and groups), eventlog (undo and redo), merge (priority, HTP, LTP, lowest, programmer), cues (tracking, block, Cue Only), fade, profile (attributes to channels, frames from values), sacn and artnet (packet encoding). tests/test_profile.py covers the path from cue to frame.
+- sACN and Art-Net packets matched the PyPI packages sacn 1.11.0 and stupidArtnet byte for byte on random input. They were not checked against the published standards or real devices.
+- LUM-007 sACN output ([issue 13](https://github.com/LumoraLighting/lumora/issues/13)) is not started. It is written in Rust only and depends on LUM-016 and LUM-019.
 - Main requires a pull request and green verify, but zero approvals, since the project has a single maintainer. Never merge without the maintainer's explicit approval.
 
 ### Dispatch a task
@@ -15,11 +16,13 @@ Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh. No produc
 3. After merge close the issue as completed. Pull requests use "Refs", so issues do not close themselves, and Coordinator only unblocks dependants of completed issues.
 
 ### Known gaps and next steps
-- Patch does not check that fixture IDs exist in FixtureRegistry. The two are not linked yet.
-- compute_frames in PR 10 reads Patch._entries. Add a public iterator on Patch.
-- Universes count from 1 as in sACN. Convert for Art-Net, which starts at 0.
-- Fixture tests use synthetic channel counts. Verify the actual Robe Forte LTX mode and addresses before an isolated Depence test with 24 units. Never transmit to a live rig by default.
-- No issues exist yet beyond LUM-004. Next for milestone 0.1 is sACN output on an isolated network.
+- Decided by the maintainer on 2026-12-23: the engine is written in Rust. The Python modules and their tests stay as the reference that the Rust version must match.
+- Start with LUM-015 (workspace, shared test vectors, fixtures and patch). LUM-016 to LUM-019 port the other modules and can run in parallel once LUM-015 is merged.
+- The modules are not connected into a running engine. There is no playback, clock or output loop.
+- Fades are not connected to cues, and the event log is not used by any module yet.
+- merge defaults to HTP for attributes without a mode. Set LTP explicitly for attributes such as pan and tilt.
+- Universes count from 1 as in sACN. artnet.universe_to_port_address converts to Art-Net port addresses.
+- Profiles are synthetic. Verify the actual Robe Forte LTX mode and addresses before an isolated Depence test with 24 units. Never transmit to a live rig by default.
 
 ## Proposed architecture and milestones
 Rust deterministic headless engine with separate clients, persisted event log and snapshots, versioned public commands and subscriptions. Evaluate SQLite, protobuf/gRPC, WebSocket, Tauri/React/TypeScript, wgpu, Lua and sandboxed Wasm. These are candidates, not fixed requirements. Validate on macOS, Linux and Windows. Keep core independent of GUI, AI, network services and vendors. Plugins cannot block output. Prototype failure behaviour and timing before scaling.
