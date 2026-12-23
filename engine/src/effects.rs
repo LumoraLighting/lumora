@@ -122,6 +122,8 @@ pub struct Beat {
     /// Still to be added, evenly over the next beat. Less than a beat, so time
     /// never runs backwards.
     correction: f64,
+    /// How many beats earlier the count was until [`Beat::restart`].
+    moved: f64,
 }
 
 pub const DEFAULT_TEMPO: u16 = 12_000;
@@ -133,6 +135,7 @@ impl Beat {
             at_us: 0,
             tempo: tempo.max(1),
             correction: 0.0,
+            moved: 0.0,
         }
     }
 
@@ -168,6 +171,24 @@ impl Beat {
         self.at_us = now_us;
         self.correction = self.position.round() - self.position;
     }
+
+    /// This is beat one: every cycle starts here.
+    pub fn restart(&mut self, now_us: i64) {
+        *self = Beat {
+            at_us: now_us,
+            moved: self.position_at(now_us),
+            ..Beat::new(self.tempo)
+        };
+    }
+
+    /// Where a cycle of so many beats is, in cycles. After a restart it gets to
+    /// its new place during the first beat, by the shortest way.
+    fn cycles_at(&self, now_us: i64, beats: f64) -> f64 {
+        let position = self.position_at(now_us);
+        let ahead = self.moved / beats;
+        let left = 1.0 - position.clamp(0.0, 1.0);
+        position / beats + (ahead - ahead.round()) * left
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -182,7 +203,7 @@ struct Clock {
 impl Clock {
     fn phase_at(&self, now_us: i64, beat: &Beat) -> f64 {
         if self.beats > 0 {
-            let cycles = beat.position_at(now_us) * 100.0 / f64::from(self.beats);
+            let cycles = beat.cycles_at(now_us, f64::from(self.beats) / 100.0);
             return cycles.rem_euclid(1.0);
         }
         let minutes = now_us.saturating_sub(self.at_us) as f64 / 60e6;

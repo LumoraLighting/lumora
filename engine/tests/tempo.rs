@@ -222,3 +222,115 @@ fn the_show_remembers_the_tempo() {
         );
     }
 }
+
+#[test]
+fn a_cue_sets_the_tempo_when_it_starts() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 100",
+            "store 1",
+            "store 2",
+            "store 3",
+            "clear",
+        ],
+    );
+    let said = run(&mut r, 0, &["tempo 1 96,5"]);
+    assert_eq!(said, "cue 1 sets the tempo to 96.5 BPM");
+    run(&mut r, 0, &["tempo 3 140", "follow 2 2"]);
+    // An edit alone changes nothing that plays, and undo takes it back.
+    assert_eq!(tempo(&r, 0), 120.0);
+    run(&mut r, 0, &["tempo 1 off"]);
+    assert_eq!(
+        r.view(0).unwrap()["cues"][0]["tempo"],
+        serde_json::Value::Null
+    );
+    run(&mut r, 0, &["undo"]);
+    assert!(run(&mut r, 0, &["list"]).starts_with("cue 1: 1 values, 96.5 BPM\n"));
+    assert_eq!(r.view(0).unwrap()["cues"][0]["tempo"], 96.5);
+
+    let mut again = load(&r.show());
+    for r in [&mut r, &mut again] {
+        run(r, 0, &["g"]);
+        assert_eq!(tempo(r, 0), 96.5);
+        // A cue without a tempo leaves it, also one that was set by hand.
+        run(r, S, &["tempo 100", "g"]);
+        assert_eq!(tempo(r, S), 100.0);
+        // Cue 3 starts by itself at 3 s, however late that is seen.
+        let beats = |r: &Runner, t| r.view(t).unwrap()["beat"].as_f64().unwrap();
+        let before = beats(r, S);
+        r.tick(5 * S).unwrap();
+        assert_eq!(tempo(r, 5 * S), 140.0);
+        let want = before + 2.0 * 100.0 / 60.0 + 2.0 * 140.0 / 60.0;
+        assert!((beats(r, 5 * S) - want).abs() < 1e-6);
+        run(r, 6 * S, &["b"]);
+        assert_eq!(tempo(r, 6 * S), 140.0);
+        run(r, 6 * S, &["b"]);
+        assert_eq!(tempo(r, 6 * S), 96.5);
+    }
+    // A tap after the cue starts a new row.
+    run(&mut r, 7 * S, &["tap", "c 1"]);
+    run(&mut r, 15 * S / 2, &["tap"]);
+    assert_eq!(tempo(&r, 15 * S / 2), 96.5);
+    let before = r.show();
+    for bad in [
+        "tempo 1 19",
+        "tempo 1 x",
+        "tempo 9 120",
+        "tempo 1 120 2",
+        "one 2",
+    ] {
+        assert!(r.command(bad, 8 * S).is_err(), "{bad}");
+    }
+    assert_eq!(r.show(), before);
+}
+
+#[test]
+fn beat_one_starts_every_cycle() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "tempo 60",
+            "f 1",
+            "ramp dimmer 100",
+            "beats 4",
+            "f 2",
+            "wave dimmer 100",
+            "beats 8",
+            "f 3",
+            "wave dimmer 100",
+            "speed 6",
+        ],
+    );
+    let own = |r: &mut Runner| [1, 2].map(|n| dimmer(r, 6_700_000, n));
+    let before = own(&mut r);
+    run(&mut r, 6_700_000, &["one"]);
+    // No jump, and in place one beat later.
+    assert_eq!(own(&mut r), before);
+    assert_eq!(r.view(6_700_000).unwrap()["beat"], 0.0);
+    let mut last = before[1];
+    for ms in (0..1000).step_by(25) {
+        let now = dimmer(&mut r, 6_700_000 + ms * 1000, 2);
+        assert!((now - last).abs() < 0.06, "{ms}: {last} {now}");
+        last = now;
+    }
+    for (t, want) in [(1, 0.25), (3, 0.75), (4, 0.0), (9, 0.25)] {
+        let at = 6_700_000 + t * S;
+        assert!((dimmer(&mut r, at, 1) - want).abs() < 0.001, "{t}");
+    }
+    // The wave of 8 beats is at its top after 4.
+    assert!((dimmer(&mut r, 6_700_000 + 12 * S, 2) - 1.0).abs() < 0.001);
+    // Its own speed does not care: two cycles of 10 s since the first frame.
+    assert!(dimmer(&mut r, 26_700_000, 3) < 0.001);
+    // Taps move the beat but not the count.
+    run(&mut r, 6_700_000 + 26 * S - 100_000, &["tap"]);
+    let beat = r.view(6_700_000 + 27 * S).unwrap()["beat"]
+        .as_f64()
+        .unwrap();
+    assert!((beat - 27.1).abs() < 0.001, "{beat}");
+}

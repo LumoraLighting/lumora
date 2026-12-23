@@ -29,7 +29,7 @@ use crate::rig::{self, Rig, Types, Units};
 use crate::show::{Show, MAX_TEMPO, MIN_TEMPO};
 
 pub const HELP: &str =
-    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release | s: status | tap, or tempo BPM: the beat for effects | blackout: off or back on | master PERCENT | save [FILE] | q: quit | help: editing commands";
+    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release | s: status | tap, or tempo BPM: the beat for effects | one: this is the first beat | blackout: off or back on | master PERCENT | save [FILE] | q: quit | help: editing commands";
 
 /// Taps further apart than this start over.
 const TAP_PAUSE_US: i64 = 3_000_000;
@@ -241,16 +241,15 @@ impl Runner {
             ("p", "") => self.playback.pause(now_us).map_err(text)?,
             ("s", "") => {}
             ("tap", "") => return self.tap(now_us).map(Reply::Text),
-            ("tempo", bpm) => {
-                let bpm: Option<f64> = bpm.replace(',', ".").parse().ok();
-                let tempo = bpm.map(|b| (b * SPEED_UNIT).round());
-                let range = f64::from(MIN_TEMPO)..=f64::from(MAX_TEMPO);
-                let tempo = tempo.filter(|t| range.contains(t));
-                let tempo = tempo.ok_or("tempo goes from 20 to 300, for example tempo 128")?;
+            ("one", "") => {
+                self.playback.restart_beat(now_us).map_err(text)?;
+                return Ok(Reply::Text("this is beat 1".into()));
+            }
+            // With a cue number first, it is an edit.
+            ("tempo", bpm) if !bpm.contains(' ') => {
+                let tempo = editor::tempo(bpm)?;
                 self.taps.clear();
-                self.playback
-                    .set_tempo(tempo as u16, now_us)
-                    .map_err(text)?;
+                self.playback.set_tempo(tempo, now_us).map_err(text)?;
                 return Ok(Reply::Text(self.tempo()));
             }
             ("save", "") => return Ok(Reply::Save(None)),
@@ -410,6 +409,7 @@ impl Runner {
                 "current": status.current.as_ref() == Some(id),
                 "next": next.as_ref() == Some(id),
                 "time": time,
+                "tempo": cues.tempo(id).ok().flatten().map(|t| f64::from(t) / SPEED_UNIT),
                 "follow": cues.follow_us(id).ok().flatten().map(|us| us as f64 / 1e6),
             })
         };
@@ -558,6 +558,10 @@ impl Runner {
             .goto(self.editor.cues(), id, now_us, fade)
             .map_err(text)?;
         self.follow = follow;
+        if let Some(tempo) = self.cues().tempo(id).map_err(text)? {
+            self.taps.clear();
+            self.playback.set_tempo(tempo, now_us).map_err(text)?;
+        }
         Ok(())
     }
 

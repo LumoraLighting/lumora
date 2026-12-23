@@ -70,7 +70,9 @@
       <button id="release">Release</button>
     </div>
     <div id="tempo" class="row">
-      <button id="tap">Tap tempo</button>
+      <button id="tap" title="Press on every beat to set the tempo">Tap</button>
+      <button id="one" title="Press on the first beat of the bar. Effects that follow the tempo start there">Beat 1</button>
+      <div id="bar" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
       <label><input id="bpm" inputmode="decimal" autocomplete="off" size="5"> BPM</label>
     </div>
     <form id="edit-cue">
@@ -82,11 +84,12 @@
       </div>
       <label id="name-row">Name <input id="cue-name" autocomplete="off" maxlength="60"></label>
       <fieldset id="times">
-        <legend>Times in seconds</legend>
+        <legend>Times in seconds, and tempo</legend>
         <label>Up <input id="up" inputmode="decimal" autocomplete="off" size="4"></label>
         <label>Down <input id="down" inputmode="decimal" autocomplete="off" size="4"></label>
         <label>Delay <input id="delay" inputmode="decimal" autocomplete="off" size="4"></label>
         <label>Next cue after <input id="follow" inputmode="decimal" autocomplete="off" size="4" placeholder="off"></label>
+        <label>Tempo at start <input id="cue-tempo" inputmode="decimal" autocomplete="off" size="6" placeholder="off"> BPM</label>
         <button id="set-times" type="button">Save changes</button>
       </fieldset>
     </form>

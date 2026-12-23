@@ -25,6 +25,10 @@ pub type State = BTreeMap<Key, (u16, String)>;
 /// One stored change: `None` means "release this attribute".
 pub type Changes = BTreeMap<Key, Option<u16>>;
 
+/// 20 to 300 beats per minute.
+pub const MIN_TEMPO: u16 = 2_000;
+pub const MAX_TEMPO: u16 = 30_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// A required text (cue id, fixture id, attribute) was empty.
@@ -36,6 +40,7 @@ pub enum Error {
     DuplicateChange,
     /// A time outside 0..=[`MAX_TIME_US`].
     InvalidTime,
+    InvalidTempo,
     /// The cue has no value that could be linked to a preset.
     NothingToLink,
     UnknownCue,
@@ -54,6 +59,7 @@ impl fmt::Display for Error {
             Error::DuplicateNumber => write!(f, "duplicate cue number"),
             Error::DuplicateChange => write!(f, "duplicate change in cue"),
             Error::InvalidTime => write!(f, "time must be an integer from 0 to one day"),
+            Error::InvalidTempo => write!(f, "tempo must be 2000 to 30000"),
             Error::NothingToLink => write!(f, "no value to link"),
             Error::UnknownCue => write!(f, "unknown cue id"),
             Error::Parse(m) => write!(f, "invalid cue list text: {m}"),
@@ -124,6 +130,8 @@ struct Cue {
     /// have a value in `changes`.
     links: BTreeMap<Key, String>,
     name: Option<String>,
+    /// Hundredths of a beat per minute, from the start of the cue.
+    tempo: Option<u16>,
 }
 
 fn time(us: i64) -> Result<i64, Error> {
@@ -262,6 +270,7 @@ impl CueList {
                 follow_us: None,
                 links: BTreeMap::new(),
                 name: None,
+                tempo: None,
             },
         );
         Ok(())
@@ -323,6 +332,24 @@ impl CueList {
         let name = name.map(|n| text(n, "name")).transpose()?;
         let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
         cue.name = name.map(str::to_string);
+        Ok(())
+    }
+
+    pub fn tempo(&self, cue_id: &str) -> Result<Option<u16>, Error> {
+        let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
+        Ok(cue.tempo)
+    }
+
+    /// `None` leaves the tempo as it is when the cue starts.
+    pub fn set_tempo(&mut self, cue_id: &str, tempo: Option<i64>) -> Result<(), Error> {
+        let check = |t: i64| {
+            let t = u16::try_from(t).ok();
+            t.filter(|t| (MIN_TEMPO..=MAX_TEMPO).contains(t))
+                .ok_or(Error::InvalidTempo)
+        };
+        let tempo = tempo.map(check).transpose()?;
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        cue.tempo = tempo;
         Ok(())
     }
 
@@ -553,6 +580,9 @@ impl CueList {
             }
             out.push_str(",\"number\":");
             write_json_string(&mut out, &cue.number);
+            if let Some(tempo) = cue.tempo {
+                out.push_str(&format!(",\"tempo\":{tempo}"));
+            }
             if let Some(t) = cue.timing {
                 out.push_str(&format!(
                     ",\"timing\":{{\"curve\":\"{}\",\"delay_us\":{},\"down_us\":{},\"up_us\":{}}}",
@@ -643,6 +673,11 @@ impl CueList {
                 Some(v) => Some(v.as_str().ok_or(Error::EmptyText("name"))?),
             };
             list.set_name(id, name)?;
+            let tempo = match obj.get("tempo") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_i64().ok_or(Error::InvalidTempo)?),
+            };
+            list.set_tempo(id, tempo)?;
         }
         Ok(list)
     }

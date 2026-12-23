@@ -265,6 +265,8 @@ def vectors():
         '"name":1',
         '"name":[]',
         '"follow_us":"1"',
+        '"tempo":2000', '"tempo":30000,"name":"x"', '"tempo":null', '"tempo":1999',
+        '"tempo":30001', '"tempo":12000.0', '"tempo":"12000"', '"tempo":true',
         '"timing":{}',
         '"timing":{"up_us":1}',
         '"timing":{"down_us":1}',

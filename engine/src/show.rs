@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 
 use crate::cells;
 use crate::cues::CueList;
+pub use crate::cues::{MAX_TEMPO, MIN_TEMPO};
 use crate::effects::{self, DEFAULT_TEMPO};
 use crate::playback::Key;
 use crate::rig::{self, Units};
@@ -31,10 +32,6 @@ impl Level {
         }
     }
 }
-
-/// 20 to 300 beats per minute.
-pub const MIN_TEMPO: u16 = 2_000;
-pub const MAX_TEMPO: u16 = 30_000;
 
 /// Attribute name to level.
 pub type Preset = BTreeMap<String, Level>;
