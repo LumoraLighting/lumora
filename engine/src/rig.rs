@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
+use crate::cells;
 use crate::effects;
 use crate::fixtures::FixtureRegistry;
 use crate::link::unregistered_fixtures;
@@ -144,6 +145,12 @@ pub fn takes(profile: &Profile, name: &str) -> bool {
         (None, Some((attribute, _))) => profile.transition(attribute) == Some(Transition::Fade),
         (None, None) => false,
     }
+}
+
+/// Whether `name` is such a value of the unit or of its cells.
+pub fn reaches(profile: &Profile, name: &str) -> bool {
+    let mut cells = profile.cells().iter();
+    takes(profile, name) || cells.any(|&c| takes(profile, &cells::of(name, Some(c))))
 }
 
 pub fn dumps(units: &Units) -> String {

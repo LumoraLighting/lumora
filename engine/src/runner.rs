@@ -12,18 +12,19 @@
 //! Editing commands go to the [`Editor`]. Programmer values show at once, and
 //! so does an edit that changes the current cue.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Display;
 
 use serde_json::{json, Value};
 
+use crate::cells;
 use crate::cues::{self, CueList};
-use crate::editor::{self, Editor};
+use crate::editor::{self, Editor, Target};
 use crate::effects::{self, Param, SPEED_UNIT};
 use crate::fade::Curve;
 use crate::output::{self, Output};
 use crate::playback::{self, FadeSettings, Playback};
-use crate::profile::{Frame, Profile, Transition, FRAME_SIZE};
+use crate::profile::{Frame, Profile, Transition, Values, FRAME_SIZE};
 use crate::rig::{self, Rig, Types, Units};
 use crate::show::{Show, MAX_TEMPO, MIN_TEMPO};
 
@@ -33,6 +34,9 @@ pub const HELP: &str =
 /// Taps further apart than this start over.
 const TAP_PAUSE_US: i64 = 3_000_000;
 const TAPS: usize = 8;
+
+/// A control page may show a frame that is this old.
+const FRESH_US: i64 = 50_000;
 
 /// Attributes that a control page draws on each unit, where it has them.
 const ON_UNIT: [&str; 11] = [
@@ -48,6 +52,9 @@ const ON_UNIT: [&str; 11] = [
     "tilt",
     "zoom",
 ];
+
+/// The first ones are what is drawn on a cell.
+const CELL_COLOURS: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
@@ -71,6 +78,8 @@ pub struct Runner {
     follow: bool,
     /// The patch that plays, to see when the editor has another one.
     patch: Units,
+    /// What the last frame showed and when, until something changes.
+    drawn: Option<(i64, Values)>,
     /// Times of the latest taps in one row.
     taps: Vec<i64>,
 }
@@ -103,7 +112,7 @@ impl Runner {
         let patch = show.patch.clone().unwrap_or_else(|| rig.units.clone());
         rig::check(&patch, &rig.types)?;
         for (name, preset) in &show.presets {
-            let known = |a: &String| rig.types.values().any(|p| rig::takes(p, a));
+            let known = |a: &String| rig.types.values().any(|p| rig::reaches(p, a));
             if let Some(a) = preset.keys().find(|a| !known(a)) {
                 return Err(format!("preset {name}: {a} cannot be set"));
             }
@@ -136,6 +145,7 @@ impl Runner {
             fade,
             follow: false,
             patch,
+            drawn: None,
             taps: Vec::new(),
         })
     }
@@ -204,6 +214,7 @@ impl Runner {
 
     /// Run one command line. A failed command changes nothing.
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
+        self.drawn = None;
         let line = line.trim();
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         // First of all, so that no other problem can stand in the way.
@@ -285,54 +296,85 @@ impl Runner {
     /// Everything a control page shows. Levels are 0 to 65535.
     pub fn view(&self, now_us: i64) -> Result<Value, String> {
         let status = self.playback.status(now_us).map_err(text)?;
-        let mut values = self.playback.values_at(now_us).map_err(text)?;
-        values.extend(self.editor.programmer().map(|(k, v)| (k.clone(), v)));
-        let output = self.playback.output(values.clone(), now_us);
-        let output = output.map_err(text)?;
+        let shown = self.playback.plain_values_at(now_us).map_err(text)?;
+        // The last frame will do, and saves calculating all of it again.
+        let fresh = |at: i64| (0..FRESH_US).contains(&(now_us - at));
+        let new;
+        let output = match &self.drawn {
+            Some((at, output)) if fresh(*at) => output,
+            _ => {
+                let mut values = self.playback.values_at(now_us).map_err(text)?;
+                values.extend(self.editor.programmer().map(|(k, v)| (k.clone(), v)));
+                let output = self.playback.output(values, now_us).map_err(text)?;
+                new = by_unit(output.into_iter());
+                &new
+            }
+        };
         let running = self.playback.effect_targets();
-        let level_in = |values: &BTreeMap<playback::Key, u16>, unit: &str, attribute: &str| {
-            let set = values.get(&(unit.to_string(), attribute.to_string()));
+        let values = by_unit(shown.into_iter());
+        let level_in = |values: &Values, unit: &str, attribute: &str| {
+            let set = values.get(unit).and_then(|v| v.get(attribute));
             let default = || self.playback.renderer().default_of(unit, attribute);
-            set.map(|&v| u64::from(v)).or_else(default)
+            set.copied().or_else(default)
         };
         let mut held: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for ((unit, attribute), _) in self.editor.programmer() {
             held.entry(unit).or_default().insert(attribute);
         }
         let selection = self.editor.selection();
-        let numbers: BTreeMap<&str, u64> = self
-            .editor
-            .units()
-            .iter()
-            .map(|(&n, id)| (id.as_str(), n))
-            .collect();
+        let selected: HashSet<&str> = selection.iter().map(String::as_str).collect();
+        let numbers = |ids: &[String]| -> Vec<Value> {
+            let numbers = ids.iter().filter_map(|id| self.editor.number(id));
+            // A unit is a number and a cell is text such as "25.3".
+            let value = |n: String| n.parse::<u64>().map_or(json!(n), |n| json!(n));
+            numbers.map(value).collect()
+        };
 
         let unit = |(number, u): (&u64, &rig::Unit)| {
             let id = &u.fixture;
-            let mut levels = serde_json::Map::new();
-            for a in ON_UNIT {
-                if let Some(v) = level_in(&output, id, a) {
-                    levels.insert(a.to_string(), json!(v));
-                }
-            }
+            let levels = |cell: Option<u64>| {
+                let names = if cell.is_some() {
+                    &ON_UNIT[..CELL_COLOURS]
+                } else {
+                    &ON_UNIT[..]
+                };
+                let level = |a: &str| level_in(output, id, &cells::of(a, cell));
+                let found = names.iter().filter_map(|a| Some((a, level(a)?)));
+                let found = found.map(|(a, v)| (a.to_string(), json!(v)));
+                found.collect::<serde_json::Map<_, _>>()
+            };
+            let held = held.get(id.as_str());
+            let cell = |&c: &u64| {
+                let mine = |name: &&str| cells::plain(name).1 == Some(c);
+                json!({
+                    "number": c,
+                    "selected": selected.contains(&*cells::id(id, Some(c))),
+                    "programmer": held.is_some_and(|h| h.iter().any(mine)),
+                    "levels": levels(Some(c)),
+                })
+            };
             json!({
                 "number": number,
                 "type": u.kind,
                 "universe": u.universe,
                 "address": u.address,
-                "selected": selection.contains(id),
-                "programmer": held.contains_key(id.as_str()),
-                "levels": levels,
+                "selected": selected.contains(id.as_str()),
+                "programmer": held.is_some(),
+                "levels": levels(None),
+                "cells": self.editor.cells(id).iter().map(cell).collect::<Vec<_>>(),
             })
         };
         let attribute = |name: &String| {
             let renderer = self.playback.renderer();
             let having = self.editor.having(name, false);
             let first = having.first();
-            let of = |id: &String| level_in(&values, id, name);
-            let mut units = self.editor.units().values();
-            let shown = first.or_else(|| units.find(|u| renderer.default_of(u, name).is_some()));
-            let snap = shown.and_then(|id| renderer.transition_of(id, name));
+            let of = |t: &Target| level_in(&values, &t.unit, &t.name(name));
+            let example = match first {
+                None => self.editor.example(name),
+                Some(_) => None,
+            };
+            let shown = first.or(example.as_ref());
+            let snap = shown.and_then(|t| renderer.transition_of(&t.unit, &t.name(name)));
             json!({
                 "name": name,
                 // Nothing selected shows what there is.
@@ -348,9 +390,10 @@ impl Runner {
                 "moves": snap != Some(Transition::Snap),
                 "value": shown.and_then(of),
                 "mixed": having.iter().any(|id| Some(of(id)) != first.map(of)),
-                "programmer": selection
-                    .iter()
-                    .any(|id| held.get(id.as_str()).is_some_and(|h| h.contains(name.as_str()))),
+                "programmer": having.iter().any(|t| {
+                    let held = held.get(t.unit.as_str());
+                    held.is_some_and(|h| h.contains(t.name(name).as_str()))
+                }),
             })
         };
         let cues = self.cues();
@@ -373,11 +416,7 @@ impl Runner {
         let show = self.editor.show();
         let group = |name: String| {
             let ids = show.groups.get(&name).unwrap_or_default();
-            let units: Vec<u64> = ids
-                .iter()
-                .filter_map(|id| numbers.get(id.as_str()).copied())
-                .collect();
-            json!({ "name": name, "units": units })
+            json!({ "name": name, "units": numbers(&ids) })
         };
         let left = self.following(now_us)?.map(|(_, left)| left.max(0) as f64);
         Ok(json!({
@@ -387,10 +426,7 @@ impl Runner {
                 "channels": p.channels(),
             })).collect::<Vec<_>>(),
             "units": self.editor.patch().iter().map(unit).collect::<Vec<_>>(),
-            "selection": selection
-                .iter()
-                .filter_map(|id| numbers.get(id.as_str()))
-                .collect::<Vec<_>>(),
+            "selection": numbers(selection),
             "attributes": self.editor.attributes().iter().map(attribute).collect::<Vec<_>>(),
             "cues": cues.order().iter().map(cue).collect::<Vec<_>>(),
             "groups": show.groups.names().into_iter().map(group).collect::<Vec<_>>(),
@@ -610,6 +646,7 @@ impl Runner {
     pub fn tick(&mut self, now_us: i64) -> Result<(), String> {
         let advanced = self.advance(now_us);
         let rendered = self.playback.render_into(now_us, &mut self.frames);
+        let rendered = rendered.map(|out| self.drawn = Some((now_us, out)));
         let universes = self.universes();
         let failed = match &mut self.output {
             None => Vec::new(),
@@ -630,6 +667,14 @@ impl Runner {
     pub fn stop(&mut self) -> Result<(), String> {
         report(self.output.as_mut().map(Output::stop).unwrap_or_default())
     }
+}
+
+fn by_unit(values: impl Iterator<Item = (playback::Key, u16)>) -> Values {
+    let mut out = Values::new();
+    for ((unit, attribute), v) in values {
+        out.entry(unit).or_default().insert(attribute, v.into());
+    }
+    out
 }
 
 fn report(failed: Vec<(i64, output::Error)>) -> Result<(), String> {

@@ -4,11 +4,12 @@
 //! Attributes get the names that the other profiles use, so colours, presets and
 //! effects work on them. What a profile cannot hold is told in `notes`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::{Cursor, Read};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
+use crate::cells;
 use crate::patch::UNIVERSE_SIZE;
 use crate::profile::{Attribute, Profile, Transition, DIMMER};
 
@@ -19,13 +20,14 @@ const MAX_INSTANCES: usize = 4096;
 const MAX_DEPTH: usize = 32;
 
 /// Commands. An attribute with such a name could not be set.
-const RESERVED: [&str; 45] = [
+const RESERVED: [&str; 46] = [
     "attributes",
     "b",
     "back",
     "beats",
     "blackout",
     "c",
+    "cells",
     "chase",
     "circle",
     "clear",
@@ -156,19 +158,29 @@ pub fn modes(description: &str) -> Result<Vec<Mode>, String> {
 /// reference to a geometry, with an offset for each DMX break.
 struct Place {
     geometry: String,
+    /// Numbers of the geometries that it is inside of, and its own.
+    path: Vec<usize>,
+    /// The number of the reference that it comes from.
+    reference: Option<usize>,
     breaks: Option<Vec<(u64, u64)>>,
 }
 
-fn walk(
-    node: Node,
-    all: &[Node],
-    breaks: Option<&Vec<(u64, u64)>>,
-    depth: usize,
-    out: &mut Vec<Place>,
-) -> Result<(), String> {
-    if depth > MAX_DEPTH || out.len() > MAX_INSTANCES {
+/// The outer places of the one that is walked to.
+#[derive(Clone, Default)]
+struct Outer {
+    path: Vec<usize>,
+    reference: Option<usize>,
+    breaks: Option<Vec<(u64, u64)>>,
+}
+
+fn walk(node: Node, all: &[Node], outer: &Outer, out: &mut Vec<Place>) -> Result<(), String> {
+    if outer.path.len() > MAX_DEPTH || out.len() > MAX_INSTANCES {
         return Err("its geometry is too large".into());
     }
+    let mut inner = outer.clone();
+    // Not the number of a place inside, because this one comes first.
+    inner.path.push(out.len());
+    let mut node = node;
     if node.tag_name().name() == "GeometryReference" {
         let wanted = node.attribute("Geometry").unwrap_or("");
         let Some(target) = all.iter().find(|g| g.attribute("Name") == Some(wanted)) else {
@@ -179,20 +191,22 @@ fn walk(
             let number = number.unwrap_or(1);
             let offset = address(b.attribute("DMXOffset").unwrap_or("1"));
             // A reference inside a reference starts where the outer one is.
-            let outer = breaks.and_then(|o| o.iter().find(|(n, _)| *n == number));
+            let outer = outer.breaks.iter().flatten().find(|(n, _)| *n == number);
             (number, offset + outer.map_or(0, |(_, o)| *o))
         });
-        let own = Some(own.collect());
-        return walk(*target, all, own.as_ref(), depth + 1, out);
+        inner.breaks = Some(own.collect());
+        inner.reference = Some(out.len());
+        node = *target;
     }
-    if let Some(name) = node.attribute("Name") {
-        out.push(Place {
-            geometry: name.to_string(),
-            breaks: breaks.cloned(),
-        });
-    }
-    for inner in node.children().filter(Node::is_element) {
-        walk(inner, all, breaks, depth + 1, out)?;
+    out.push(Place {
+        geometry: node.attribute("Name").unwrap_or("").to_string(),
+        path: inner.path.clone(),
+        reference: inner.reference,
+        breaks: inner.breaks.clone(),
+    });
+    let geometry = |n: &Node| n.is_element() && n.tag_name().name() != "Break";
+    for child in node.children().filter(geometry) {
+        walk(child, all, &inner, out)?;
     }
     Ok(())
 }
@@ -418,10 +432,48 @@ fn logical_of<'a, 'i>(channel: Node<'a, 'i>) -> Option<(Node<'a, 'i>, &'a str)> 
 struct Channel<'a> {
     gdtf: &'a str,
     base: String,
-    cell: bool,
+    path: Vec<usize>,
+    reference: Option<usize>,
     offsets: Vec<u64>,
     default: u64,
     transition: Transition,
+}
+
+/// The number of the cell that each channel belongs to, in DMX order. `None` is
+/// for the whole fixture.
+///
+/// Each reference to a geometry is a cell. So are different geometries that have
+/// the same attribute, where the parts of the fixture split up.
+fn cells_of(channels: &[Channel]) -> Vec<Option<u64>> {
+    let free = |c: &&Channel| c.transition != Transition::Locked;
+    let count = |c: &Channel, inside: bool| {
+        let same = |o: &&Channel| o.base == c.base && (!inside || o.reference == c.reference);
+        channels.iter().filter(free).filter(same).count()
+    };
+    let repeats = |c: &Channel| free(&c) && count(c, false) > 1;
+    let loose = |c: &Channel| c.reference.is_none() && repeats(c) && count(c, true) > 1;
+    let paths: Vec<&[usize]> = channels
+        .iter()
+        .filter(|c| loose(c))
+        .map(|c| &*c.path)
+        .collect();
+    let shared = paths.first().map_or(0, |first| {
+        let same = |depth: &usize| paths.iter().all(|p| p.get(*depth) == first.get(*depth));
+        (0..first.len()).take_while(same).count()
+    });
+    let part = |c: &Channel| match c.reference {
+        Some(r) if repeats(c) => Some(r),
+        None if loose(c) => c.path.get(shared).copied(),
+        _ => None,
+    };
+    let mut order: Vec<usize> = Vec::new();
+    for part in channels.iter().filter_map(part) {
+        if !order.contains(&part) {
+            order.push(part);
+        }
+    }
+    let number = |part| order.iter().position(|&o| o == part).map(|i| i as u64 + 1);
+    channels.iter().map(|c| part(c).and_then(number)).collect()
 }
 
 fn import(
@@ -441,15 +493,17 @@ fn import(
         .iter()
         .find(|g| g.attribute("Name") == Some(root));
     match root.or(geometries.first().filter(|_| geometries.len() == 1)) {
-        Some(root) => walk(*root, geometries, None, 0, &mut places)?,
+        Some(root) => walk(*root, geometries, &Outer::default(), &mut places)?,
         None => {
             // Without a geometry, every channel is there once.
             let names: BTreeSet<&str> = nodes
                 .iter()
                 .filter_map(|n| n.attribute("Geometry"))
                 .collect();
-            places.extend(names.into_iter().map(|n| Place {
+            places.extend(names.into_iter().enumerate().map(|(i, n)| Place {
                 geometry: n.to_string(),
+                path: vec![i],
+                reference: None,
                 breaks: None,
             }));
         }
@@ -536,7 +590,8 @@ fn import(
             let channel = Channel {
                 gdtf,
                 base: attribute_name(gdtf, inks),
-                cell: place.breaks.is_some(),
+                path: place.path.clone(),
+                reference: place.reference,
                 offsets: offsets.iter().map(|o| o + before).collect(),
                 default,
                 transition,
@@ -572,37 +627,33 @@ fn import(
         ));
     }
 
-    // One of a kind keeps its name. The others are numbered in DMX order.
+    // One of a kind keeps its name, also if the rest of it is in cells. What is
+    // left in the same place is numbered in DMX order.
     channels.sort_by_key(|c| c.offsets[0]);
-    let mut bases: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (i, c) in channels.iter().enumerate() {
-        bases.entry(c.base.clone()).or_default().push(i);
-    }
-    let mut names = vec![String::new(); channels.len()];
-    let mut taken: BTreeSet<String> = bases.keys().cloned().collect();
+    let cell = cells_of(&channels);
+    let mut names: Vec<String> = Vec::new();
     let mut many = BTreeSet::new();
-    for (base, group) in &bases {
-        let whole: Vec<&usize> = group.iter().filter(|&&i| !channels[i].cell).collect();
-        let plain = match whole[..] {
-            _ if group.len() == 1 => Some(group[0]),
-            [i] => Some(*i),
-            _ => None,
-        };
-        let mut n = 0;
-        for &i in group {
-            names[i] = base.clone();
-            if Some(i) == plain {
-                continue;
-            }
-            many.insert(base.as_str());
-            loop {
+    let bases: BTreeSet<&str> = channels.iter().map(|c| c.base.as_str()).collect();
+    for (i, c) in channels.iter().enumerate() {
+        let twins =
+            (0..channels.len()).filter(|&k| channels[k].base == c.base && cell[k] == cell[i]);
+        let twins: Vec<usize> = twins.collect();
+        let mut base = c.base.clone();
+        if twins.len() > 1 {
+            many.insert(c.base.as_str());
+            let mut n = 1 + twins.iter().filter(|&&k| k < i).count();
+            base = format!("{}_{n}", c.base);
+            while bases.contains(base.as_str()) || names.contains(&cells::of(&base, cell[i])) {
                 n += 1;
-                names[i] = format!("{base}_{n}");
-                if taken.insert(names[i].clone()) {
-                    break;
-                }
+                base = format!("{}_{n}", c.base);
             }
         }
+        names.push(cells::of(&base, cell[i]));
+    }
+    if let Some(count) = cell.iter().flatten().max() {
+        notes.push(format!(
+            "It has {count} cells. A unit sets all of them, and 25.1 is the first cell of unit 25"
+        ));
     }
     if !many.is_empty() {
         let list: Vec<&str> = many.iter().copied().collect();
@@ -612,21 +663,26 @@ fn import(
         ));
     }
 
+    // Every cell has a dimmer, and there is one for all of them.
+    let whole = names.iter().any(|n| n == DIMMER);
     let mut dimmed = Vec::new();
-    if !names.iter().any(|n| n == DIMMER) {
-        let dimmers = channels.iter().any(|c| c.base == DIMMER);
-        for (c, name) in channels.iter_mut().zip(&names) {
-            if dimmers && c.base == DIMMER {
-                // One dimmer for all of them, which are open themselves.
-                c.default = 0xFFFF;
+    for ((c, name), cell) in channels.iter_mut().zip(&names).zip(&cell) {
+        if c.base == DIMMER && name != DIMMER {
+            c.default = 0xFFFF;
+            if !whole {
                 dimmed.push(name.clone());
-            } else if !dimmers && emits(c.gdtf) {
+            }
+        } else if emits(c.gdtf) {
+            let own = cells::of(DIMMER, *cell);
+            let made = cell.is_some() && !names.contains(&own);
+            let alone = cell.is_none() && !whole;
+            if made || alone {
                 dimmed.push(name.clone());
             }
         }
-        if dimmed.is_empty() {
-            notes.push("It has no dimmer. The master and Blackout do not work on it".into());
-        }
+    }
+    if !whole && dimmed.is_empty() {
+        notes.push("It has no dimmer. The master and Blackout do not work on it".into());
     }
     let inverted: Vec<String> = channels
         .iter()

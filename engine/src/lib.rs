@@ -3,6 +3,7 @@
 
 pub mod artnet;
 pub mod autosave;
+pub mod cells;
 pub mod cues;
 pub mod editor;
 pub mod effects;

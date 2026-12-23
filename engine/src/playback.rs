@@ -1,6 +1,6 @@
 //! Cue playback with fades. Runs one cue list and produces DMX frames.
 //!
-//! Built from [`CueList`], [`Fade`], [`Merger`] and [`Renderer`]; nothing is
+//! Built from [`CueList`], [`Fade`] and [`Renderer`]; nothing is
 //! reimplemented here. Time is always an argument in microseconds and no clock
 //! is read. Reading values never changes what later commands or reads return.
 //!
@@ -41,18 +41,15 @@
 //!   that has one, whatever cues, effects and the programmer say, and they work
 //!   while paused. No stored value changes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::cues::{self, CueList};
 use crate::effects::{self, Beat, Clocks, Param, DEFAULT_TEMPO};
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
-use crate::merge::{self, Merger};
+use crate::merge;
 use crate::profile::{self, Frame, Renderer, Transition, Values, DIMMER};
-
-/// Source id and priority of cue values in the internal merger.
-const SOURCE: &str = "playback";
 
 pub type Key = (String, String);
 
@@ -150,8 +147,6 @@ struct Track {
     default: u16,
     /// Goes straight to the target after the delay.
     snap: bool,
-    /// Command sequence number when the target last changed (LTP order).
-    activation: i64,
 }
 
 impl Track {
@@ -162,7 +157,6 @@ impl Track {
         s: FadeSettings,
         released: bool,
         (default, snap): (u16, bool),
-        seq: i64,
     ) -> Result<Track, Error> {
         // A fade without duration steps to its target after the delay.
         let s = if snap {
@@ -195,7 +189,6 @@ impl Track {
             released,
             default,
             snap,
-            activation: seq,
         })
     }
 
@@ -216,9 +209,8 @@ fn position(order: &[String], cue_id: &str) -> Result<usize, Error> {
 
 pub struct Playback {
     renderer: Renderer,
-    merger: Merger,
-    /// Keys currently written to the merger by `render_into`.
-    written: BTreeSet<Key>,
+    /// These override the cues.
+    programmer: BTreeMap<Key, u16>,
     current: Option<String>,
     /// Virtual time at which the last fade command was given.
     started_us: Option<i64>,
@@ -228,7 +220,6 @@ pub struct Playback {
     /// Total time spent paused. Virtual time is real time minus this.
     offset_us: i64,
     paused_at: Option<i64>,
-    seq: i64,
     clocks: Clocks,
     beat: Beat,
     /// 65535 is full.
@@ -238,20 +229,15 @@ pub struct Playback {
 
 impl Playback {
     pub fn new(renderer: Renderer) -> Self {
-        let mut merger = Merger::new();
-        // Cannot fail: the id is non-empty and not reserved.
-        let _ = merger.add_source(SOURCE, 0);
         Playback {
             renderer,
-            merger,
-            written: BTreeSet::new(),
+            programmer: BTreeMap::new(),
             current: None,
             started_us: None,
             tracks: BTreeMap::new(),
             last_us: None,
             offset_us: 0,
             paused_at: None,
-            seq: 0,
             clocks: Clocks::default(),
             beat: Beat::new(DEFAULT_TEMPO),
             master: u16::MAX,
@@ -313,12 +299,17 @@ impl Playback {
         value: i64,
     ) -> Result<(), Error> {
         self.settable(fixture, attribute)?;
-        Ok(self.merger.set_programmer(fixture, attribute, value)?)
+        let value = u16::try_from(value).map_err(|_| merge::Error::InvalidValue)?;
+        let key = (fixture.to_string(), attribute.to_string());
+        self.programmer.insert(key, value);
+        Ok(())
     }
 
     /// Clear matching programmer values. `None` matches everything.
     pub fn clear_programmer(&mut self, fixture: Option<&str>, attribute: Option<&str>) {
-        self.merger.clear_programmer(fixture, attribute);
+        self.programmer.retain(|(f, a), _| {
+            fixture.is_some_and(|x| x != f) || attribute.is_some_and(|x| x != a)
+        });
     }
 
     fn check_time(&self, now_us: i64) -> Result<(), Error> {
@@ -365,6 +356,19 @@ impl Playback {
                 .any(|t| i128::from(vt) < t.end_us && !t.gone(vt)),
             paused: self.is_paused(),
         })
+    }
+
+    /// [`Playback::values_at`] without the values that describe effects, and with
+    /// the programmer.
+    pub fn plain_values_at(&self, now_us: i64) -> Result<BTreeMap<Key, u16>, Error> {
+        let vt = self.virtual_time(now_us)?;
+        let plain = |k: &Key| effects::split(&k.1).is_none();
+        let tracks = self.tracks.iter().filter(|(k, t)| plain(k) && !t.gone(vt));
+        let programmer = self.programmer.iter().filter(|(k, _)| plain(k));
+        let tracks = tracks.map(|(k, t)| (k.clone(), t.value(vt)));
+        Ok(tracks
+            .chain(programmer.map(|(k, &v)| (k.clone(), v)))
+            .collect())
     }
 
     /// Playback values at `now_us` (programmer values excluded). Released
@@ -461,22 +465,18 @@ impl Playback {
     /// Merge playback values with programmer values and render one frame per
     /// universe into `frames` (in `renderer().universes()` order). On error
     /// the buffers are untouched.
-    pub fn render_into(&mut self, now_us: i64, frames: &mut [Frame]) -> Result<(), Error> {
-        let values = self.values_at(now_us)?;
-        self.written.retain(|k| {
-            let keep = values.contains_key(k);
-            if !keep {
-                self.merger.clear_value(SOURCE, &k.0, &k.1);
-            }
-            keep
-        });
-        for (k, &v) in &values {
-            self.merger
-                .set_value(SOURCE, &k.0, &k.1, i64::from(v), self.activation(k))?;
-            self.written.insert(k.clone());
-        }
-        let merged = self.merger.resolve().into_iter().map(|(k, (v, _))| (k, v));
-        let merged: BTreeMap<Key, u16> = merged.collect();
+    /// Returns what was rendered.
+    pub fn render_into(&mut self, now_us: i64, frames: &mut [Frame]) -> Result<Values, Error> {
+        let out = self.values_out(now_us)?;
+        self.renderer.render_into(&out, frames)?;
+        Ok(out)
+    }
+
+    /// What `render_into` renders, by fixture. Effects start and stop here.
+    fn values_out(&mut self, now_us: i64) -> Result<Values, Error> {
+        let mut merged = self.values_at(now_us)?;
+        let programmer = self.programmer.iter();
+        merged.extend(programmer.map(|(k, &v)| (k.clone(), v)));
         let vt = self.virtual_time(now_us)?;
         self.clocks.update(&merged, vt, &self.beat);
         let mut out = Values::new();
@@ -485,11 +485,7 @@ impl Playback {
                 .or_default()
                 .insert(attribute, u64::from(v));
         }
-        Ok(self.renderer.render_into(&out, frames)?)
-    }
-
-    fn activation(&self, k: &Key) -> i64 {
-        self.tracks.get(k).map_or(0, |t| t.activation)
+        Ok(out)
     }
 
     /// The cue that `go` would start (the first one when none is current).
@@ -568,7 +564,6 @@ impl Playback {
             curve: fade::Curve::Linear,
         };
         self.tracks = self.retarget(&cues.state_at(id)?, vt, at_once)?;
-        self.seq = self.seq.saturating_add(1);
         self.last_us = Some(now_us);
         Ok(())
     }
@@ -613,7 +608,6 @@ impl Playback {
         vt: i64,
         s: FadeSettings,
     ) -> Result<BTreeMap<Key, Track>, Error> {
-        let seq = self.seq.saturating_add(1);
         let mut out = BTreeMap::new();
         for (k, t) in &self.tracks {
             if t.gone(vt) {
@@ -625,7 +619,7 @@ impl Playback {
                     released: false,
                     ..t.clone()
                 },
-                Some(&(v, _)) => Track::start(now, v, vt, s, false, (t.default, t.snap), seq)?,
+                Some(&(v, _)) => Track::start(now, v, vt, s, false, (t.default, t.snap))?,
                 None if t.target == t.default => Track {
                     released: true,
                     ..t.clone()
@@ -638,9 +632,9 @@ impl Playback {
                         down_us: 0,
                         ..s
                     };
-                    Track::start(now, t.default, vt, s, true, (t.default, t.snap), seq)?
+                    Track::start(now, t.default, vt, s, true, (t.default, t.snap))?
                 }
-                None => Track::start(now, t.default, vt, s, true, (t.default, t.snap), seq)?,
+                None => Track::start(now, t.default, vt, s, true, (t.default, t.snap))?,
             };
             out.insert(k.clone(), track);
         }
@@ -656,7 +650,7 @@ impl Playback {
             };
             out.insert(
                 k.clone(),
-                Track::start(from, v, vt, s, false, (default, snap), seq)?,
+                Track::start(from, v, vt, s, false, (default, snap))?,
             );
         }
         Ok(out)
@@ -672,7 +666,6 @@ impl Playback {
         self.last_us = Some(now_us);
         self.offset_us = offset;
         self.paused_at = None;
-        self.seq = self.seq.saturating_add(1);
         self.current = current;
         // The caller has already computed this difference without overflow.
         self.started_us = now_us.checked_sub(offset);

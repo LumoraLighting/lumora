@@ -13,6 +13,11 @@ yellow like any other, listed in `inverted`: the channel is full when the
 attribute is zero. One without a dimmer channel lists the attributes that its
 "dimmer" scales in `dimmed`. It then has that attribute, with default 0.
 
+The attributes of the cells of an LED bar are called cyan.1, cyan.2 and so on.
+If `dimmed` lists one of cell 3, that cell gets a "dimmer.3", full by default.
+The "dimmer" of the whole bar scales it too, unless that is a channel, because
+then the fixture does it.
+
 `render_frames` turns a Patch, profiles and values into 512-byte frames.
 Values use the key shape {(fixture_id, attribute): value}. Results from
 other modules carry a source as well, so strip it first:
@@ -21,6 +26,7 @@ other modules carry a source as well, so strip it first:
     values = {k: v for k, (v, _src) in cues.state_at(cue_id).items()}
 """
 import json
+import re
 
 from lumora.patch import UNIVERSE_SIZE
 
@@ -29,6 +35,12 @@ TRANSITIONS = ("fade", "snap", "locked")
 
 
 DIMMER = "dimmer"  # made by profiles with `dimmed`
+
+
+def _cell(name):
+    """(attribute, cell number as text), or (name, None)."""
+    found = re.fullmatch(r"(.+)\.([1-9][0-9]*)", name, re.DOTALL)
+    return found.groups() if found else (name, None)
 
 
 def _int(value, name):
@@ -85,8 +97,20 @@ class Profile:
             self._transitions[name] = transition
         self.inverted = self._names(inverted)
         self.dimmed = self._names(dimmed)
-        if self.dimmed and DIMMER in self._attrs:
-            raise ValueError("a dimmed profile has no dimmer channel")
+        self._made = {}  # dimmers without a channel -> default
+        self._scaled = {}  # dimmed name -> dimmer of its cell or None
+        whole = bool(self.dimmed) and DIMMER not in self._attrs
+        if whole:
+            self._made[DIMMER] = 0
+        for name in self.dimmed:
+            attribute, cell = _cell(name)
+            dimmer = None
+            if cell and attribute != DIMMER:
+                dimmer = "%s.%s" % (DIMMER, cell)
+                self._made[dimmer] = MAX_VALUE
+            if dimmer in self._attrs or not (dimmer or whole):
+                raise ValueError("dimmed attributes have no dimmer channel")
+            self._scaled[name] = dimmer
 
     def _names(self, names):
         if not isinstance(names, (list, tuple)):
@@ -99,7 +123,7 @@ class Profile:
         return sorted(names)
 
     def _makes(self, attribute):
-        return attribute == DIMMER and bool(self.dimmed)
+        return attribute in self._made
 
     def attributes(self):
         """Sorted list of (name, coarse, fine, default), those with channels."""
@@ -109,7 +133,9 @@ class Profile:
         return self._makes(attribute) or attribute in self._attrs
 
     def default(self, attribute):
-        return 0 if self._makes(attribute) else self._attrs[attribute][2]
+        if self._makes(attribute):
+            return self._made[attribute]
+        return self._attrs[attribute][2]
 
     def transition(self, attribute):
         if self._makes(attribute):
@@ -148,8 +174,11 @@ class Profile:
             v = values.get(name, default)
             if name in self.inverted:
                 v = MAX_VALUE - v
-            if name in self.dimmed:
-                v = v * values.get(DIMMER, 0) // MAX_VALUE
+            if name in self._scaled:
+                cell = self._scaled[name]
+                v = v * values.get(cell, MAX_VALUE) // MAX_VALUE
+                if DIMMER in self._made:
+                    v = v * values.get(DIMMER, 0) // MAX_VALUE
             if fine is None:
                 buf[base + coarse - 1] = v >> 8
             else:
