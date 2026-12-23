@@ -7,7 +7,7 @@
 //!
 //! A dry run unless both `--send` and `--interface` are given.
 
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -156,6 +156,140 @@ fn save_path(current: Option<&PathBuf>, file: Option<String>) -> Result<PathBuf,
     }
 }
 
+/// How the engine knows a show.
+fn id_of(file: &Path) -> String {
+    let id = std::path::absolute(file).unwrap_or(file.to_path_buf());
+    id.display().to_string()
+}
+
+/// What stays the same from show to show.
+struct Base {
+    /// For shows without a patch of their own.
+    units: Units,
+    profile: Option<PathBuf>,
+    fade_us: i64,
+}
+
+impl Base {
+    fn load(&self, show: &str) -> Result<Runner, String> {
+        let rig = Rig {
+            units: self.units.clone(),
+            // Some may have been imported since the last time.
+            types: load_types(self.profile.as_ref())?,
+        };
+        Runner::open(rig, show, self.fade_us)
+    }
+}
+
+/// Go over to the show in `file`. If that fails, the one that is open stays.
+fn open_show(
+    base: &Base,
+    runner: &mut Runner,
+    current: &mut Option<PathBuf>,
+    changes: &mut Changes,
+    file: String,
+) -> Result<String, String> {
+    let path = PathBuf::from(file);
+    if !path.is_file() {
+        return Err(format!("there is no show {}", path.display()));
+    }
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let same = current.as_ref().is_some_and(|c| real(c) == real(&path));
+    let mut next = base.load(&read(path.clone())?)?;
+    // An autosave that is about to go must not come back.
+    changes.writer.wait();
+    let (kept, note) = match same {
+        // The user does not want what is in it.
+        true => (false, None),
+        false => recover(&mut next, &path, |text| base.load(text).map(|_| ()))?,
+    };
+    runner.change_show(next, &id_of(&path), 0)?;
+    changes.forget(current.as_deref());
+    changes.follow(kept);
+    let reply = format!("opened {}. It waits for go", path.display());
+    *current = Some(path);
+    Ok(match note {
+        Some(note) => format!("{reply}. {note}"),
+        None => reply,
+    })
+}
+
+/// Make an empty show in `file` and go over to it.
+fn new_show(
+    base: &Base,
+    runner: &mut Runner,
+    current: &mut Option<PathBuf>,
+    changes: &mut Changes,
+    file: String,
+    lamps: bool,
+) -> Result<String, String> {
+    let path = PathBuf::from(file);
+    if path.exists() {
+        return Err(format!("{} already exists, choose another", path.display()));
+    }
+    let text = runner.blank(lamps).dumps();
+    let next = base.load(&text)?;
+    let failed = |e| format!("not made: {}: {e}", path.display());
+    write_file(&path, &text).map_err(failed)?;
+    if let Err(e) = runner.change_show(next, &id_of(&path), 0) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    changes.forget(current.as_deref());
+    changes.writer.wait();
+    // Changes to a show that had this name before. Usually there are none.
+    let _ = autosave::set_aside(&autosave::path_for(&path));
+    changes.follow(false);
+    let reply = match lamps {
+        true => format!("new show {} with the same lamps", path.display()),
+        false => format!("new show {}. Patch some lamps to begin", path.display()),
+    };
+    *current = Some(path);
+    Ok(reply)
+}
+
+/// The shows next to the one that is open, the latest first.
+fn list_shows(current: Option<&PathBuf>) -> Value {
+    let folder = match current.and_then(|c| c.parent()) {
+        Some(folder) if folder == Path::new("") => Path::new("."),
+        Some(folder) => folder,
+        None => Path::new("shows"),
+    };
+    // Other files can be there too, such as a patch.
+    let is_show = |path: &Path| {
+        let mut begin = String::new();
+        let file = std::fs::File::open(path).map(|f| f.take(200));
+        let read = file.and_then(|mut f| f.read_to_string(&mut begin));
+        // The end can be in the middle of a letter.
+        let begin: String = begin.split_whitespace().collect();
+        read.is_ok() && (begin.starts_with("{\"cues\":") || begin.starts_with("[]"))
+    };
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut found = Vec::new();
+    for file in files {
+        let path = file.path();
+        if path.extension().is_none_or(|e| e != "json") || !is_show(&path) {
+            continue;
+        }
+        let at = file.metadata().and_then(|m| m.modified()).ok();
+        let at = at.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        found.push((at.map_or(0, |t| t.as_secs()), path));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let show = |(at, path): &(u64, PathBuf)| {
+        json!({
+            "file": path.display().to_string(),
+            "name": path.file_stem().unwrap_or_default().to_string_lossy(),
+            "changed": at,
+            "open": current.is_some_and(|c| c.file_name() == path.file_name()),
+        })
+    };
+    json!({
+        "folder": folder.display().to_string(),
+        "shows": found.iter().map(show).collect::<Vec<_>>(),
+    })
+}
+
 /// Save the show and return the reply. `current` is the file it belongs to.
 fn save_show(
     runner: &mut Runner,
@@ -166,6 +300,7 @@ fn save_show(
     let path = save_path(current.as_ref(), file)?;
     write_file(&path, &runner.show()).map_err(|e| format!("not saved: {}: {e}", path.display()))?;
     runner.saved();
+    runner.set_id(&id_of(&path));
     let reply = format!("saved {}", path.display());
     changes.forget(current.as_deref());
     if current.as_ref() != Some(&path) {
@@ -225,7 +360,7 @@ fn begin(runner: &mut Runner, show: String, rate: u32, send: Option<Send>) -> Re
         }
         Some(client) => client,
         None => launch(Config {
-            show,
+            show: show.clone(),
             rate,
             send: Some(send.clone()),
             file: Some(file),
@@ -233,6 +368,7 @@ fn begin(runner: &mut Runner, show: String, rate: u32, send: Option<Send>) -> Re
     };
     let now = client.welcome.send.clone().unwrap_or(send.clone());
     runner.connect(client)?;
+    runner.set_id(&show);
     if resumed {
         println!("The engine was still running, and the light went on");
     }
@@ -288,6 +424,13 @@ impl Changes {
         }
     }
 
+    /// Look after another show. `kept` says whether it has an autosave.
+    fn follow(&mut self, kept: bool) {
+        self.kept = kept;
+        self.revision = u64::MAX;
+        self.next = Instant::now();
+    }
+
     fn forget(&mut self, show: Option<&Path>) {
         self.kept = false;
         if let Some(show) = show {
@@ -297,33 +440,30 @@ impl Changes {
 }
 
 /// Take up the changes from an earlier run that did not end well. `check` says
-/// whether they fit this rig. Returns whether there is an autosave.
+/// whether they fit this rig. Returns whether there is an autosave, and what the
+/// user should know.
 fn recover(
     runner: &mut Runner,
     show: &Path,
     check: impl Fn(&str) -> Result<(), String>,
-) -> Result<bool, String> {
+) -> Result<(bool, Option<String>), String> {
     let path = autosave::path_for(show);
     let failed = |e: std::io::Error| format!("{}: {e}", path.display());
     let why = match autosave::find(show).map_err(failed)? {
-        Found::Nothing => return Ok(false),
+        Found::Nothing => return Ok((false, None)),
         Found::Older => "the show was written later".to_string(),
         Found::Changes(text) => match check(&text).and_then(|_| runner.recover(&text, 0)) {
             Ok(()) => {
-                if !runner.is_saved() {
-                    println!("RECOVERED changes that were not saved. save keeps them, undo goes back to the saved show, except for the canvas and plugins");
-                }
-                return Ok(true);
+                let note = "RECOVERED changes that were not saved. save keeps them, undo goes back to the saved show, except for the canvas and plugins";
+                return Ok((true, (!runner.is_saved()).then(|| note.to_string())));
             }
             Err(e) => e,
         },
     };
     let kept = autosave::set_aside(&path).map_err(failed)?;
-    println!(
-        "Unsaved changes from earlier are not used: {why}. They are in {}",
-        kept.display()
-    );
-    Ok(false)
+    let kept = kept.display();
+    let note = format!("Unsaved changes from earlier are not used: {why}. They are in {kept}");
+    Ok((false, Some(note)))
 }
 
 /// Store an imported type in `folder`. Another type is never overwritten: if the
@@ -541,30 +681,35 @@ fn run(args: Args) -> Result<(), String> {
         Some(file) => read(file.clone())?,
         None => read(args.rig.clone().unwrap_or_default().join("cues.json"))?,
     };
-    let types = load_types(args.profile.as_ref())?;
     let units = match (&args.rig, &args.profile) {
         (Some(rig), Some(profile)) => {
             let (patch, fixtures) = (rig.join("patch.json"), rig.join("fixtures.json"));
             let kind = type_name(profile);
-            Rig::of_one_type(&read(patch)?, &read(fixtures)?, &kind, types.clone())?.units
+            Rig::of_one_type(
+                &read(patch)?,
+                &read(fixtures)?,
+                &kind,
+                load_types(Some(profile))?,
+            )?
+            .units
         }
         _ => Units::new(),
     };
-    let load = |show: &str| {
-        let rig = Rig {
-            units: units.clone(),
-            types: types.clone(),
-        };
-        Runner::open(rig, show, args.fade_us)
+    let base = Base {
+        units,
+        profile: args.profile,
+        fade_us: args.fade_us,
     };
-    let mut runner = load(&cues)?;
-    let kept = match &show {
-        Some(file) => recover(&mut runner, file, |text| load(text).map(|_| ()))?,
-        None => false,
+    let mut runner = base.load(&cues)?;
+    let (kept, note) = match &show {
+        Some(file) => recover(&mut runner, file, |text| base.load(text).map(|_| ()))?,
+        None => (false, None),
     };
+    if let Some(note) = note {
+        println!("{note}");
+    }
     let id = show.clone().or(args.rig.map(|r| r.join("cues.json")));
-    let id = id.map(|f| std::path::absolute(&f).unwrap_or(f));
-    let id = id.unwrap_or_default().display().to_string();
+    let id = id_of(&id.unwrap_or_default());
     let send = args.interface.filter(|_| args.send);
     let send = send.map(|interface| Send {
         interface,
@@ -596,7 +741,7 @@ fn run(args: Args) -> Result<(), String> {
         writer: Writer::new(|problem| println!("error: {problem}")),
     };
     if let Some(port) = args.ui {
-        let types = types_folder(args.profile.as_ref()).join(IMPORTED);
+        let types = types_folder(base.profile.as_ref()).join(IMPORTED);
         serve(port, tx.clone(), types, own)?;
     }
     std::thread::spawn(move || {
@@ -641,12 +786,19 @@ fn run(args: Args) -> Result<(), String> {
                             Reply::Save(file) => {
                                 save_show(&mut runner, &mut show, &mut changes, file)
                             }
+                            Reply::Open(file) => {
+                                open_show(&base, &mut runner, &mut show, &mut changes, file)
+                            }
+                            Reply::New { file, lamps } => {
+                                new_show(&base, &mut runner, &mut show, &mut changes, file, lamps)
+                            }
                             Reply::Plugins(order) => host.order(&runner, order),
                         };
                         let replies: Result<Vec<String>, String> =
                             lines.iter().map(&mut run).collect();
                         replies.map(|r| json!({ "reply": r.last() }))
                     }
+                    Call::Shows => Ok(list_shows(show.as_ref())),
                     Call::Pages { known, pages } => runner.set_pages(known, pages),
                     Call::PartPage { plugin, part } => {
                         host.page(&plugin, &part).map(|page| json!(page))
@@ -685,6 +837,18 @@ fn run(args: Args) -> Result<(), String> {
                     },
                     Ok(Reply::Save(file)) => {
                         match save_show(&mut runner, &mut show, &mut changes, file) {
+                            Ok(reply) => println!("{reply}"),
+                            Err(e) => println!("error: {e}"),
+                        }
+                    }
+                    Ok(Reply::Open(file)) => {
+                        match open_show(&base, &mut runner, &mut show, &mut changes, file) {
+                            Ok(reply) => println!("{reply}"),
+                            Err(e) => println!("error: {e}"),
+                        }
+                    }
+                    Ok(Reply::New { file, lamps }) => {
+                        match new_show(&base, &mut runner, &mut show, &mut changes, file, lamps) {
                             Ok(reply) => println!("{reply}"),
                             Err(e) => println!("error: {e}"),
                         }

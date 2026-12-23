@@ -49,6 +49,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Call {
     State,
+    /// The shows that can be opened.
+    Shows,
     /// Commands to run in order until one fails. Those with the same gesture
     /// are one undo step.
     Command {
@@ -177,7 +179,7 @@ pub fn serve(
         let states = || states.lock().unwrap_or_else(PoisonError::into_inner);
         match ask {
             Ask::Since(known) => states().since(known, || handle(Call::State)),
-            Ask::Call(Call::State) => handle(Call::State),
+            Ask::Call(call @ (Call::State | Call::Shows)) => handle(call),
             Ask::Call(call) => {
                 let result = handle(call);
                 states().at = None;
@@ -340,6 +342,7 @@ fn respond(
                 Err(_) => refuse("400 Bad Request"),
             }
         }
+        ["GET", "/shows", _] => result(handle(Ask::Call(Call::Shows))),
         ["GET", path, _] if path.starts_with("/part/") => {
             let Some((plugin, name)) = path["/part/".len()..].split_once('/') else {
                 return Ok(refuse("404 Not Found"));

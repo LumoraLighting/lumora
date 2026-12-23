@@ -72,20 +72,35 @@ pub fn find(show: &Path) -> io::Result<Found> {
 
 type Text = Box<dyn FnOnce() -> String + Send>;
 
+enum Job {
+    /// Without a text, the file goes.
+    Write(PathBuf, Option<Text>),
+    Tell(mpsc::Sender<()>),
+}
+
 /// Writes from a thread of its own, so a slow disk cannot delay the lights.
 pub struct Writer {
-    jobs: mpsc::Sender<(PathBuf, Option<Text>)>,
+    jobs: mpsc::Sender<Job>,
     thread: JoinHandle<()>,
 }
 
 impl Writer {
     /// `report` gets each new problem once.
     pub fn new(report: impl Fn(String) + Send + 'static) -> Writer {
-        let (jobs, rx) = mpsc::channel::<(PathBuf, Option<Text>)>();
+        let (jobs, rx) = mpsc::channel::<Job>();
         let thread = std::thread::spawn(move || {
             let mut problem = None;
             let mut written = None;
-            for (path, text) in rx {
+            for job in rx {
+                let (path, text) = match job {
+                    Job::Write(path, text) => (path, text),
+                    Job::Tell(done) => {
+                        // Somebody else may change the files now.
+                        written = None;
+                        let _ = done.send(());
+                        continue;
+                    }
+                };
                 let text = text.map(|make| make());
                 let new = Some((path.clone(), text.clone()));
                 if written == new {
@@ -116,11 +131,20 @@ impl Writer {
     /// `text` is called in the thread, since a large show takes time to turn
     /// into text. The same text is not written twice in a row.
     pub fn write(&self, show: &Path, text: impl FnOnce() -> String + Send + 'static) {
-        let _ = self.jobs.send((path_for(show), Some(Box::new(text))));
+        let _ = self
+            .jobs
+            .send(Job::Write(path_for(show), Some(Box::new(text))));
     }
 
     pub fn remove(&self, show: &Path) {
-        let _ = self.jobs.send((path_for(show), None));
+        let _ = self.jobs.send(Job::Write(path_for(show), None));
+    }
+
+    /// Wait until everything so far is written, and go on.
+    pub fn wait(&self) {
+        let (tx, done) = mpsc::channel();
+        let _ = self.jobs.send(Job::Tell(tx));
+        let _ = done.recv();
     }
 
     /// Wait until everything is written.

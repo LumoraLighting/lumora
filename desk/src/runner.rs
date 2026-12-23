@@ -38,7 +38,7 @@ use crate::plugins::{self, Order};
 use crate::show::{List, Show};
 
 pub const HELP: &str =
-    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release, r all: every list | level PERCENT: the dimmers of the list | with a list number after it, g, b, c NUMBER, r and level PERCENT are for that list | s: status | tap, or tempo BPM: the beat for effects | one: this is the first beat | blackout: off or back on | master PERCENT | save [FILE] | q: quit | plugins | help: editing commands";
+    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release, r all: every list | level PERCENT: the dimmers of the list | with a list number after it, g, b, c NUMBER, r and level PERCENT are for that list | s: status | tap, or tempo BPM: the beat for effects | one: this is the first beat | blackout: off or back on | master PERCENT | save [FILE] | open FILE | new FILE, or new with lamps FILE: an empty show | q: quit | plugins | help: editing commands";
 
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
@@ -78,6 +78,13 @@ pub enum Reply {
     /// [`Runner::saved`] when that worked.
     Save(Option<String>),
     Quit,
+    /// Go over to the show in this file, see [`Runner::change_show`].
+    Open(String),
+    /// Go over to a new one, with this file. See [`Runner::blank`].
+    New {
+        file: String,
+        lamps: bool,
+    },
     /// For [`crate::plugins::Host::order`].
     Plugins(Order),
 }
@@ -141,6 +148,8 @@ struct Sent {
 
 pub struct Runner {
     link: Link,
+    /// Which show it is, for the engine.
+    id: Option<String>,
     sent: Sent,
     /// As the engine last told.
     universes: Vec<i64>,
@@ -230,13 +239,14 @@ impl Runner {
             pages,
             pages_count: since.map_or(1, |t| t.as_millis() as u64),
             link: Link::Here(Box::new(Stage::new()?)),
+            id: None,
             sent: Sent::default(),
             universes: Vec::new(),
             saved: show.clone(),
             editor: Editor::new(rig, show),
             fade,
         };
-        runner.tell(0)?;
+        runner.tell(0, false)?;
         runner.link.act(Do::Tempo(tempo), 0)?;
         Ok(runner)
     }
@@ -255,7 +265,7 @@ impl Runner {
             let values = values.into_iter().map(|(u, a, v)| ((u, a), v));
             self.editor.hold(values);
         }
-        self.tell(0)?;
+        self.tell(0, false)?;
         if !loaded {
             self.link.act(Do::Tempo(tempo), 0)?;
         }
@@ -276,7 +286,55 @@ impl Runner {
         self.link = Link::There(Box::new(client));
         self.sent = Sent::default();
         self.tell_settings();
-        self.tell(0).is_ok()
+        self.tell(0, false).is_ok()
+    }
+
+    /// Say which show it is, so that nobody takes over the engine with another.
+    pub fn set_id(&mut self, id: &str) {
+        self.id = Some(id.to_string());
+        let edit = Edit {
+            show: self.id.clone(),
+            ..Edit::default()
+        };
+        // One that does not answer now is told with the whole show later.
+        let _ = self.link.act(Do::Edit(Box::new(edit)), 0);
+    }
+
+    /// Go over to the show in `next`, with the same engine. What is on stage
+    /// fades out, and nothing plays until somebody says so. If it fails, this
+    /// show stays.
+    pub fn change_show(&mut self, mut next: Runner, id: &str, now_us: i64) -> Result<(), String> {
+        std::mem::swap(&mut self.link, &mut next.link);
+        next.id = Some(id.to_string());
+        next.sent = Sent::default();
+        if let Err(e) = next.tell(now_us, true) {
+            std::mem::swap(&mut self.link, &mut next.link);
+            // It may have got it all the same.
+            self.sent = Sent::default();
+            return Err(e);
+        }
+        let tempo = Do::Tempo(next.editor.show().tempo);
+        // The show has come, so there is no way back.
+        let _ = next.link.act(tempo, now_us);
+        next.tell_settings();
+        *self = next;
+        Ok(())
+    }
+
+    /// A show without cues, for the same network. With `lamps`, it also has the
+    /// patch and the groups of this one.
+    pub fn blank(&self, lamps: bool) -> Show {
+        let now = self.editor.show();
+        let mut show = Show {
+            patch: Some(Units::new()),
+            outputs: now.outputs.clone(),
+            ..Show::default()
+        };
+        if lamps {
+            show.patch = Some(self.editor.patch().clone());
+            show.groups = now.groups.clone();
+        }
+        show
     }
 
     pub fn universes(&self) -> &[i64] {
@@ -406,7 +464,7 @@ impl Runner {
         self.tell_settings();
         self.link.act(Do::Tempo(show.tempo), now_us)?;
         self.editor.replace(show);
-        self.tell(now_us)
+        self.tell(now_us, false)
     }
 
     pub fn is_saved(&self) -> bool {
@@ -468,6 +526,22 @@ impl Runner {
             ("plugins", "") => return Ok(Reply::Plugins(Order::List)),
             ("plugin", words) => return order(words).map(Reply::Plugins),
             ("help", "") => return Ok(Reply::Text(format!("{HELP}\n{}", editor::HELP))),
+            ("open" | "new", _) if !self.is_saved() => {
+                return Err(format!(
+                    "the show is not saved. Use save, or {word}! to go on without saving"
+                ))
+            }
+            ("open" | "open!", file) if !file.is_empty() => return Ok(Reply::Open(file.into())),
+            ("new" | "new!", file) if !file.is_empty() => {
+                let with = file.strip_prefix("with lamps ").map(str::trim);
+                return Ok(Reply::New {
+                    file: with.unwrap_or(file).into(),
+                    lamps: with.is_some(),
+                });
+            }
+            ("open" | "open!" | "new" | "new!", _) => {
+                return Err("give a file name, for example open shows/my-show.json".into())
+            }
             ("q", "") if !self.is_saved() => {
                 return Err("the show is not saved. Use save, or q! to quit without saving".into())
             }
@@ -607,7 +681,7 @@ impl Runner {
         };
         let mut reply = result?;
         let before = self.universes.clone();
-        self.tell(now_us)?;
+        self.tell(now_us, false)?;
         if word == "store" {
             reply += &self.not_on_top(now_us)?;
         }
@@ -673,7 +747,8 @@ impl Runner {
     }
 
     /// Tell the engine what has changed in the show and the programmer.
-    fn tell(&mut self, now_us: i64) -> Result<(), String> {
+    /// `fresh` if the engine has had another one.
+    fn tell(&mut self, now_us: i64, fresh: bool) -> Result<(), String> {
         let revision = Some(self.editor.revision());
         let mut stored = self.editor.take_stored();
         if self.sent.revision == revision && stored.is_none() {
@@ -722,6 +797,8 @@ impl Runner {
         let outputs = &self.editor.show().outputs;
         let edit = Edit {
             whole,
+            show: self.id.clone().filter(|_| whole),
+            fresh,
             fade: whole.then_some(self.fade),
             lists,
             lists_gone,

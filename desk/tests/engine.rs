@@ -322,3 +322,56 @@ fn a_show_says_where_its_universes_go() {
     desk.until(&format!("universe 1: Art-Net to {to}"));
     desk.say("q!\n");
 }
+
+#[test]
+fn another_show_goes_on_with_the_same_engine() {
+    let stage = Stage::new("another show");
+    let mut desk = Desk::open(stage.send("a.json"));
+    desk.say("f all\ndimmer 100\nstore 1\nclear\nrelease 1.5\nsave\ng\n");
+    stage.wait_for(DIMMER, 255);
+    let b = stage.home.join("b.json");
+    stage.drain();
+    let mut last = stage.packet().0[111];
+    desk.say(&format!("new with lamps {}\n", b.display()));
+    // It fades out, with no frame missing and no jump.
+    let (mut before, mut between) = (255, 0);
+    let start = Instant::now();
+    while before > 0 {
+        let (packet, ended) = stage.packet();
+        assert!(!ended && start.elapsed() < Duration::from_secs(10));
+        assert_eq!(packet[111], last.wrapping_add(1));
+        last = packet[111];
+        let now = packet[DIMMER];
+        assert!(now <= before && before - now < 60, "{before} {now}");
+        between += u32::from(now > 0 && now < 255);
+        before = now;
+    }
+    assert!(between > 20, "{between}");
+    desk.say("f all\ndimmer 40\nstore 1\nclear\nsave\ng\n");
+    stage.wait_for(DIMMER, 102);
+
+    // The engine knows which show it has, also when it has crashed.
+    signal(worker(&stage), "-KILL");
+    desk.until("started again");
+    stage.wait_for(DIMMER, 102);
+    desk.child.kill().unwrap();
+    drop(desk);
+    let old = stage.send("a.json").output().unwrap();
+    assert!(!old.status.success());
+    let why = String::from_utf8(old.stderr).unwrap();
+    assert!(why.contains("b.json"), "{why}");
+    let mut desk = Desk::open(stage.send("b.json"));
+    desk.until("still running");
+
+    // And when it is saved under another name.
+    let c = stage.home.join("c.json");
+    desk.say(&format!("save {}\n", c.display()));
+    desk.until("saved");
+    desk.child.kill().unwrap();
+    drop(desk);
+    let mut desk = Desk::open(stage.send("c.json"));
+    desk.until("still running");
+    assert_eq!(stage.packet().0[DIMMER], 102);
+    desk.say("q\n");
+    while !stage.packet().1 {}
+}

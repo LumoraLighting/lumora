@@ -39,7 +39,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -287,6 +287,12 @@ pub enum Play {
 pub struct Edit {
     /// Forget the cues and values from before.
     pub whole: bool,
+    /// Which show it is from now on, as in [`Config`].
+    pub show: Option<String>,
+    /// This is another show, and `whole`: what the one before holds fades out,
+    /// and no cue is current.
+    #[serde(default)]
+    pub fresh: bool,
     pub patch: Option<Patched>,
     /// New lists, and lists that have changed.
     pub lists: Vec<ListEdit>,

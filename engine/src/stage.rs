@@ -59,6 +59,7 @@ struct LoadedList {
 /// The show in a stage. Quick to make, and to be written somewhere else.
 #[derive(Clone)]
 pub struct Loaded {
+    show: Option<String>,
     patch: Option<Arc<Patched>>,
     lists: Vec<LoadedList>,
     fade: FadeSettings,
@@ -77,6 +78,7 @@ impl Loaded {
         };
         Edit {
             whole: true,
+            show: self.show.clone(),
             patch: self.patch.as_deref().cloned(),
             lists: self.lists.iter().map(list).collect(),
             fade: Some(self.fade),
@@ -103,6 +105,8 @@ impl Live {
 }
 
 pub struct Stage {
+    /// Which one it is, if somebody has said.
+    show: Option<String>,
     playback: Playback,
     patch: Option<Arc<Patched>>,
     /// How often the show has changed, and everything.
@@ -137,6 +141,7 @@ impl Stage {
     pub fn new() -> Result<Stage, String> {
         let renderer = rig::renderer(&Units::new(), &Types::new())?;
         Ok(Stage {
+            show: None,
             playback: Playback::new(renderer),
             patch: None,
             changes: (0, 0),
@@ -162,6 +167,11 @@ impl Stage {
 
     pub fn universes(&self) -> Vec<i64> {
         universes(self.playback.renderer())
+    }
+
+    /// Which show it is, if an edit has said.
+    pub fn show(&self) -> Option<&str> {
+        self.show.as_deref()
     }
 
     pub fn frames(&self) -> &[Frame] {
@@ -203,6 +213,7 @@ impl Stage {
             cues: l.cues.clone(),
         });
         Loaded {
+            show: self.show.clone(),
             patch: self.patch.clone(),
             lists: lists.collect(),
             fade: self.fade,
@@ -529,6 +540,24 @@ impl Stage {
         Ok(Answer::Unit { values, moving })
     }
 
+    /// Fade everything out, and begin without lists.
+    fn let_go(&mut self, now_us: i64) -> Result<(), String> {
+        if self.playback.is_paused() {
+            self.playback.resume(now_us).map_err(text)?;
+        }
+        for (&number, list) in &self.lists {
+            if self.playback.current_cue(number).is_some() {
+                let time = self.release_time(Some(list));
+                let done = self.playback.release(number, now_us, time);
+                done.map_err(text)?;
+            }
+        }
+        self.playback.retire();
+        self.lists = BTreeMap::from([(MAIN, Listed::default())]);
+        self.taps.clear();
+        Ok(())
+    }
+
     fn edit(&mut self, edit: Edit, now_us: i64) -> Result<(), String> {
         // This can fail, so it comes before everything that changes something.
         let renderer = match &edit.patch {
@@ -541,6 +570,9 @@ impl Stage {
         if new_patch || new_routes {
             let renderer = renderer.as_ref().unwrap_or(self.playback.renderer());
             routes.targets(&universes(renderer))?;
+        }
+        if edit.fresh {
+            self.let_go(now_us)?;
         }
         self.routes = routes;
         if let Some(patch) = &edit.patch {
@@ -561,11 +593,13 @@ impl Stage {
         if edit.patch.is_some()
             || new_routes
             || edit.whole
+            || edit.show.is_some()
             || !edit.lists.is_empty()
             || !edit.lists_gone.is_empty()
         {
             self.changes.0 += 1;
         }
+        self.show = edit.show.or(self.show.take());
         if let Some(patch) = edit.patch {
             self.patch = Some(Arc::new(patch));
         }

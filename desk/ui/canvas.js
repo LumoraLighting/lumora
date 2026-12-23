@@ -51,7 +51,7 @@ function say(text, error, key) {
   // An open menu covers the hint, so it has the answer too.
   for (const old of document.querySelectorAll(".menu .reply")) old.remove();
   const reply = make("p", `reply${error ? " error" : ""}`, text);
-  document.querySelector(".menu[data-stays]:not([hidden])")?.append(reply);
+  document.querySelector(".menu:not(.master):not([hidden])")?.append(reply);
   clearTimeout(quiet);
   quiet = setTimeout(() => { $("hint").textContent = ""; reply.remove(); }, 9000);
 }
@@ -71,13 +71,14 @@ function takePages() {
   const first = pages === null;
   const now = copy(state.pages.pages.length ? state.pages.pages : FIRST);
   count = state.pages.count;
+  history = [];
   if (JSON.stringify(now) === JSON.stringify(pages)) return;
   pages = now;
-  history = [];
+  const moved = !pages.some((q) => q.id === page?.id); // another show
   page = pages.find((q) => q.id === page?.id) ?? pages[0];
   chosen = null;
   show();
-  if (first) stand(page, page.areas[0]);
+  if (first || moved) stand(page, page.areas[0]);
 }
 
 async function savePages() {
@@ -668,6 +669,64 @@ function openMenu(from, name, content) {
   e.style.left = `${within(from.offsetLeft, 10, Math.max(10, innerWidth - e.offsetWidth - 10))}px`;
 }
 
+/** What can be opened, and a form for a new one. */
+async function listShows(e) {
+  let there;
+  try {
+    there = await (await fetch("shows")).json();
+    if (there.error) throw new Error(there.error);
+  } catch {
+    return e.replaceChildren(make("p", "", "The shows could not be listed. Open the menu again."));
+  }
+  const others = there.shows.filter((s) => !s.open);
+  const rows = make("ul");
+  for (const s of others) {
+    const row = make("li");
+    const b = button(s.name, () => leave(e, `Open ${s.name}`, `open! ${s.file}`));
+    const when = new Date(s.changed * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    b.append(make("span", "", `Saved ${when}`));
+    b.title = s.file;
+    row.append(b);
+    rows.append(row);
+  }
+  const form = make("form");
+  const name = field("Name of a new show", { spellcheck: false, size: 24 });
+  const label = make("label");
+  const lamps = Object.assign(make("input"), { type: "checkbox", checked: true });
+  label.append(lamps, "With the lamps and groups from this show");
+  form.append(name, make("button", "", "New show"), label);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const word = name.value.trim().replace(/\.json$/i, "");
+    if (!word) return say("Give the new show a name first.", true);
+    if (/[\\/:*?"<>|]/.test(word) || word.startsWith(".")) return say("A name cannot begin with a dot or have any of \\ / : * ? \" < > | in it.", true);
+    if (there.shows.some((s) => s.name.toLowerCase() === word.toLowerCase())) return say(`There is already a show with the name ${word}.`, true);
+    leave(e, `Make ${word}`, `new! ${lamps.checked ? "with lamps " : ""}${there.folder}/${word}.json`);
+  });
+  e.replaceChildren(
+    make("h3", "", "Open"),
+    others.length ? rows : make("p", "", `There are no other shows in ${there.folder}.`),
+    make("h3", "", "New"), form,
+  );
+}
+
+/** Go over to another show with `line`. First ask, if something would be lost. */
+function leave(e, what, line) {
+  const go = (...lines) => { send([...lines, line], null, "typed"); closeAll(); };
+  const lit = state.lists.some((l) => l.active);
+  if (state.saved && !lit) return go();
+  const lines = [];
+  if (!state.saved) lines.push(state.file
+    ? "This show has changes that are not saved."
+    : "This show is not saved. To keep it, cancel and save it under a name first.");
+  if (lit) lines.push("The light that is on fades out, and the stage is dark until you press Go in the other show.");
+  const row = make("div", "row");
+  if (!state.saved && state.file) row.append(button(`Save, then ${what[0].toLowerCase()}${what.slice(1)}`, () => go("save")));
+  row.append(button(state.saved ? what : `${what} without saving`, () => go()), button("Cancel", () => listShows(e)));
+  e.replaceChildren(make("h3", "", what), ...lines.map((text) => make("p", "", text)), row);
+  row.querySelector("button").focus();
+}
+
 const menus = {
   File() {
     const form = make("form");
@@ -680,7 +739,13 @@ const menus = {
       send([file === state?.file ? "save" : `save ${file}`], null, "typed");
       closeAll();
     });
-    return [form, make("p", "", "The pages of the canvas are saved in the show too.")];
+    const save = form.querySelector("button");
+    const draw = () => setText(save, name.value.trim() === state?.file ? "Save" : "Save as");
+    name.addEventListener("input", draw);
+    draw();
+    const found = make("div", "shows");
+    listShows(found);
+    return [form, make("p", "", "The pages of the canvas are saved in the show too."), found];
   },
   Patch: () => $("patch"),
   Network: () => $("network"),
