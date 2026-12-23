@@ -240,6 +240,19 @@ Turn them on and off under Plugins on the control page, or with commands:
 
 To use a program that you start yourself, let it in with `plugin NAME` and what it may do: `play`, `values`, `master`, or nothing to only look. `plugin NAME off` puts it out. Do that again after each `q`.
 
+### Stream Deck with Bitfocus Companion
+Companion 4.0 or later, on the same computer as Lumora, can run the show from a Stream Deck or anything else that it supports.
+
+1. Turn on `companion` under Plugins on the control page, or with `plugin companion on`. It says that it waits for its program.
+2. In Companion, open Modules, choose Import module package, and take `plugins/companion/lumora.tgz`.
+3. Add a connection to Lumora under Connections. It says OK when it has found Lumora.
+4. On the Buttons page, open Presets and Lumora, and drag the buttons you want onto your surface.
+
+- There are buttons for go, back, pause, release, tap, blackout and the master, and one for each cue. Go shows the next cue. The cue on stage is green. Pause, blackout and a master button that has dimmed the light are yellow.
+- `Master dial` is for a Stream Deck with dials: turn it to dim everything, and press it for blackout.
+- The buttons are dark while Lumora is not there. They work again by themselves when it comes back.
+- Buttons that you make yourself can use the same actions, and variables such as `$(lumora:cue_name)`.
+
 ## Control page
 Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on the same computer. The terminal must stay open, and its commands still work.
 

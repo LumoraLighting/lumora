@@ -21,6 +21,7 @@ fn the_light_goes_on_without_the_desk() {
     desk.say(SHOW);
     assert!(!stage.packet().1);
     desk.say("tempo 90\nf 2\ndimmer 40\nc 1\n");
+    desk.until("cue 1, next cue");
     stage.wait_for(DIMMER, 255);
     desk.child.kill().unwrap();
     drop(desk);
@@ -70,6 +71,7 @@ fn an_engine_that_was_left_is_found_and_stopped() {
     let mut desk = Desk::open(stage.send("a.json"));
     desk.say(SHOW);
     desk.say("c 1\n");
+    desk.until("cue 1, next cue");
     stage.wait_for(DIMMER, 255);
 
     // One desk at a time.
@@ -93,7 +95,8 @@ fn an_engine_that_was_left_is_found_and_stopped() {
     drop(dry);
     stage.drain();
     let (packet, ended) = stage.packet();
-    assert!(!ended && packet[DIMMER] == 255);
+    assert!(!ended, "the engine stopped");
+    assert_eq!(packet[DIMMER], 255);
 
     // Whoever does not have the key gets nothing, and nothing happens.
     use std::os::unix::fs::PermissionsExt;
@@ -132,6 +135,7 @@ fn work_is_safe_when_the_engine_is_lost() {
     let mut desk = Desk::open(stage.send("a.json"));
     desk.say(SHOW);
     desk.say("c 1\n");
+    desk.until("cue 1, next cue");
     stage.wait_for(DIMMER, 255);
     let address = std::fs::read_to_string(stage.home.join("engine.json")).unwrap();
     let address: serde_json::Value = serde_json::from_str(&address).unwrap();

@@ -5,10 +5,10 @@
 //! rebinding, and a command must come from its own page (`Origin`).
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -112,7 +112,14 @@ fn answer(
         r.body.len()
     )?;
     stream.write_all(r.body.as_bytes())?;
-    stream.flush()
+    stream.flush()?;
+    // Closing with something unread would throw away the answer on its way, so
+    // read what is left of a request that was refused, but not for ever.
+    stream.shutdown(Shutdown::Write)?;
+    let end = Instant::now() + TIMEOUT;
+    let mut part = [0; 65536];
+    while Instant::now() < end && stream.read(&mut part)? > 0 {}
+    Ok(())
 }
 
 fn respond(
