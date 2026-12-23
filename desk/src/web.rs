@@ -40,7 +40,7 @@ const FILES: [(&str, &str, &str); 12] = [
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 16 * 1024;
 const MAX_PAGES: usize = 4 * 1024 * 1024;
-/// A GDTF file also holds pictures and 3D models.
+/// A GDTF file also holds pictures and 3D models, and a plugin can hold programs.
 const MAX_FILE: usize = 128 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -75,6 +75,13 @@ pub enum Call {
     Gdtf {
         file: Vec<u8>,
         mode: Option<usize>,
+    },
+    /// Say what the plugin in a .zip file is, or install it. `name` is that of
+    /// the file.
+    Plugin {
+        file: Vec<u8>,
+        name: String,
+        install: bool,
     },
 }
 
@@ -352,7 +359,7 @@ fn respond(
         },
         ["POST", path, _]
             if ["/command", "/pages", "/part"].contains(&path)
-                || path.split('?').next() == Some("/gdtf") =>
+                || ["/gdtf", "/plugin"].contains(&path.split('?').next().unwrap_or("")) =>
         {
             if header("origin") != Some(&format!("http://{host}")) {
                 return Ok(refuse("403 Forbidden"));
@@ -416,6 +423,18 @@ struct Wish {
 }
 
 fn parse_file(path: &str, file: Vec<u8>) -> Option<Call> {
+    if let Some(query) = path.strip_prefix("/plugin") {
+        let name = query.strip_prefix("?name=")?;
+        let (name, install) = match name.strip_suffix("&install") {
+            Some(name) => (name, true),
+            None => (name, false),
+        };
+        return Some(Call::Plugin {
+            file,
+            name: name.to_string(),
+            install,
+        });
+    }
     let mode = match path.split_once('?') {
         None => None,
         Some((_, query)) => Some(query.strip_prefix("mode=")?.parse().ok()?),

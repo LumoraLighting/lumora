@@ -40,7 +40,7 @@ use crate::show::{List, Show};
 pub const HELP: &str =
     "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release, r all: every list | level PERCENT: the dimmers of the list | with a list number after it, g, b, c NUMBER, r and level PERCENT are for that list | s: status | tap, or tempo BPM: the beat for effects | one: this is the first beat | blackout: off or back on | master PERCENT | save [FILE] | q: quit | plugins | help: editing commands";
 
-const PLUGIN: &str = "plugin NAME on or off for an installed one. For another: plugin NAME, and what it may do: play, values, master, or look";
+const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
 /// Commands that depend on the effects in the cues that are playing.
 const EFFECTS: [&str; 9] = [
@@ -1045,7 +1045,7 @@ impl Runner {
     }
 }
 
-/// `NAME on`, `NAME off`, or `NAME` and what it may do.
+/// `NAME on`, `NAME off`, `NAME remove`, or `NAME` and what it may do.
 fn order(words: &str) -> Result<Order, String> {
     let mut words = words.split_whitespace();
     let name = words.next().ok_or(PLUGIN)?.to_lowercase();
@@ -1056,6 +1056,7 @@ fn order(words: &str) -> Result<Order, String> {
     Ok(match words[..] {
         ["on"] => Order::On(name),
         ["off"] => Order::Off(name),
+        ["remove"] => Order::Remove(name),
         _ => Order::Let(name, plugins::rights(words).ok_or(PLUGIN)?),
     })
 }
