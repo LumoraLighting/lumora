@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::canvas::{self, Page};
+use crate::objects::{Objects, Register};
 use crate::selection::NamedGroups;
 use lumora_engine::cells;
 use lumora_engine::cues::CueList;
@@ -113,8 +114,10 @@ impl Default for List {
 pub struct Show {
     /// By number. [`MAIN`] is always there.
     pub lists: BTreeMap<u64, List>,
-    pub groups: NamedGroups,
-    pub presets: BTreeMap<String, Preset>,
+    /// Ids of units and cells, in order.
+    pub groups: Objects<Vec<String>>,
+    /// Cues point to a preset by its id.
+    pub presets: Objects<Preset>,
     /// The tempo to start with, in hundredths of a beat per minute.
     pub tempo: u16,
     /// `None` until the patch is changed: the show uses the rig it is opened with.
@@ -133,8 +136,8 @@ impl Default for Show {
     fn default() -> Show {
         Show {
             lists: BTreeMap::from([(MAIN, List::default())]),
-            groups: NamedGroups::default(),
-            presets: BTreeMap::new(),
+            groups: Objects::new("group"),
+            presets: Objects::new("preset"),
             tempo: DEFAULT_TEMPO,
             patch: None,
             outputs: Routes::default(),
@@ -150,42 +153,56 @@ impl Show {
     }
 
     /// Take units out of the groups and presets. A group without units goes too.
-    pub fn remove_units(&mut self, units: &[String]) -> Result<(), String> {
-        for name in self.groups.names() {
-            let mut ids = self.groups.get(&name).unwrap_or_default();
-            let before = ids.len();
-            let gone = |id: &str| units.iter().any(|u| u == id);
-            ids.retain(|id| !gone(id) && !cells::from_id(id).is_some_and(|(u, _)| gone(u)));
-            if ids.is_empty() && before > 0 {
-                self.groups.remove(&name).map_err(|e| e.to_string())?;
-            } else if ids.len() < before {
-                self.groups.set(&name, &ids).map_err(|e| e.to_string())?;
-            }
+    pub fn remove_units(&mut self, units: &[String]) {
+        // One that was empty before stays.
+        let had = |ids: &Vec<String>| !ids.is_empty();
+        let gone = |id: &str| units.iter().any(|u| u == id);
+        let stays = |id: &String| !gone(id) && !cells::from_id(id).is_some_and(|(u, _)| gone(u));
+        self.groups.retain(|ids| !had(ids) || ids.iter().any(stays));
+        for group in self.groups.all_mut() {
+            group.holds.retain(stays);
         }
         for list in self.lists.values_mut() {
             list.cues.forget_units(units);
         }
-        for level in self.presets.values_mut().flat_map(|p| p.values_mut()) {
+        for level in self.presets.all_mut().flat_map(|p| p.holds.values_mut()) {
             if let Level::Each(each) = level {
                 each.retain(|id, _| !units.contains(id));
             }
         }
-        Ok(())
     }
 
     pub fn dumps(&self) -> String {
         let mut presets = Map::new();
-        for (name, preset) in &self.presets {
+        for (id, preset) in self.presets.iter() {
             let mut attributes = Map::new();
-            for (attribute, level) in preset {
+            for (attribute, level) in &preset.holds {
                 let value = match level {
                     Level::All(v) => json!(v),
                     Level::Each(m) => json!(m),
                 };
                 attributes.insert(attribute.clone(), value);
             }
-            presets.insert(name.clone(), Value::Object(attributes));
+            presets.insert(id.clone(), Value::Object(attributes));
         }
+        let groups = self
+            .groups
+            .iter()
+            .map(|(id, g)| (id.clone(), json!(g.holds)));
+        let groups: Map<String, Value> = groups.collect();
+        let mut objects = Map::new();
+        for (kind, register) in [
+            ("groups", self.groups.register()),
+            ("presets", self.presets.register()),
+        ] {
+            if let Some(register) = register {
+                objects.insert(kind.into(), json!(register));
+            }
+        }
+        let objects = match objects.is_empty() {
+            true => String::new(),
+            false => format!(",\"objects\":{}", Value::Object(objects)),
+        };
         // Left out where it says nothing, so older versions can read the show.
         let tempo = match self.tempo {
             DEFAULT_TEMPO => String::new(),
@@ -232,9 +249,9 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{lists}{tempo}{patch}{outputs}{pages}{plugins}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}}}",
             self.lists[&MAIN].cues.dumps(),
-            self.groups.dumps(),
+            Value::Object(groups),
             Value::Object(presets)
         )
     }
@@ -249,6 +266,8 @@ impl Show {
             return Ok(show);
         };
         let mut show = Show::default();
+        let (mut groups, mut presets) = (NamedGroups::default(), BTreeMap::new());
+        let mut objects = Registers::default();
         for (key, value) in &data {
             match key.as_str() {
                 "cues" => {
@@ -256,11 +275,14 @@ impl Show {
                         CueList::loads(&value.to_string()).map_err(|e| format!("cues: {e}"))?
                 }
                 "groups" => {
-                    show.groups = NamedGroups::loads(&value.to_string())
+                    groups = NamedGroups::loads(&value.to_string())
                         .map_err(|e| format!("groups: {e}"))?
                 }
                 "lists" => load_lists(value, &mut show.lists)?,
-                "presets" => show.presets = load_presets(value)?,
+                "presets" => presets = load_presets(value)?,
+                "objects" => {
+                    objects = Registers::deserialize(value).map_err(|e| format!("objects: {e}"))?;
+                }
                 "patch" => show.patch = Some(rig::loads(value)?),
                 "outputs" => {
                     show.outputs =
@@ -283,19 +305,32 @@ impl Show {
                 other => return Err(format!("unknown part {other}, from a newer version?")),
             }
         }
-        for name in show.lists.values().flat_map(|l| l.cues.linked_presets()) {
-            if !show.presets.contains_key(&name) {
-                return Err(format!("a cue uses preset {name}, which does not exist"));
+        let held = |name: String| groups.get(&name).ok().map(|ids| (name, ids));
+        let held = groups.names().into_iter().filter_map(held);
+        show.groups = Objects::load("group", held, objects.groups)?;
+        show.presets = Objects::load("preset", presets, objects.presets)?;
+        for id in show.lists.values().flat_map(|l| l.cues.linked_presets()) {
+            if show.presets.get(&id).is_none() {
+                return Err(format!("a cue uses preset {id}, which does not exist"));
             }
         }
         // The preset decides if a file was edited by hand.
-        for (name, preset) in &show.presets {
+        for (id, preset) in show.presets.iter() {
             for list in show.lists.values_mut() {
-                list.cues.update_links(name, |k| preset_value(preset, k));
+                list.cues
+                    .update_links(id, |k| preset_value(&preset.holds, k));
             }
         }
         Ok(show)
     }
+}
+
+/// The names, numbers and colours of what is in other parts, by id.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Registers {
+    groups: Register,
+    presets: Register,
 }
 
 /// The cues of the main list are in the part `cues`, where they always were.

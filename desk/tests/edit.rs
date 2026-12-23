@@ -354,7 +354,7 @@ fn groups_select_units_in_order() {
         0,
         &["f 3 thru 1", "group Left", "f 9", "group right"],
     );
-    assert_eq!(run(&mut r, 0, &["groups"]), "left: 3 2 1\nright: 9");
+    assert_eq!(run(&mut r, 0, &["groups"]), "1 Left: 3 2 1\n2 right: 9");
     run(&mut r, 0, &["f left 5 RIGHT", "dimmer 100"]);
     assert_eq!(lit(&mut r, 0), [1, 2, 3, 5, 9]);
     run(&mut r, 0, &["clear", "f left", "pan 0 thru 100"]);
@@ -365,13 +365,21 @@ fn groups_select_units_in_order() {
         "f left",
         "delete group left",
         "group",
-        "group 5",
+        "group 0",
+        "group 5x",
         "group all",
+        "group None",
         "group thru",
-        "group a-b",
-        "group a b",
-        "group _x",
-        "preset 1",
+        "group 1-4 x",
+        "group 100000 x",
+        "preset 0",
+        "use 9",
+        "name group 2",
+        "name group 9 x",
+        "renumber group 2 x",
+        "colour group 2 0",
+        "colour group 2 red",
+        "f group 9",
         "preset",
         "use",
         "use nothing",
@@ -460,7 +468,10 @@ fn position_presets_belong_to_each_unit() {
     );
     // Values that come from one preset do not go into the next.
     run(&mut r, 0, &["cyan 100", "preset blue"]);
-    assert_eq!(run(&mut r, 0, &["presets"]), "blue: cyan\ncentre: pan tilt");
+    assert_eq!(
+        run(&mut r, 0, &["presets"]),
+        "1 centre: pan tilt\n2 blue: cyan"
+    );
 }
 
 #[test]

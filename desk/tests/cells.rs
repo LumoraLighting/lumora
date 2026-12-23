@@ -222,10 +222,13 @@ fn cues_groups_and_presets_know_cells() {
     assert_eq!(say(&mut again, "f left"), "4 cells selected");
     // The cells go with the unit.
     say(&mut again, "unpatch 1");
-    assert_eq!(say(&mut again, "groups"), "wash: 2");
+    assert_eq!(say(&mut again, "groups"), "2 wash: 2");
     assert_eq!(again.view(0).unwrap()["selection"], json!([]));
     say(&mut again, "undo");
-    assert_eq!(say(&mut again, "groups"), "left: 1.1 1.2 1.3 1.4\nwash: 2");
+    assert_eq!(
+        say(&mut again, "groups"),
+        "1 left: 1.1 1.2 1.3 1.4\n2 wash: 2"
+    );
 }
 
 #[test]

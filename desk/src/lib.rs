@@ -7,6 +7,7 @@ pub mod canvas;
 pub mod earlier;
 pub mod editor;
 pub mod gdtf;
+pub mod objects;
 pub mod package;
 pub mod plugins;
 pub mod runner;

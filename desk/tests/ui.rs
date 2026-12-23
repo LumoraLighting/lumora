@@ -48,7 +48,10 @@ fn view_shows_what_is_sent() {
     run(&mut r, 0, &["time 1 2 4 0", "follow 1 9"]);
     let v = r.view(0).unwrap();
     assert_eq!(v["selection"], json!([2, 1]));
-    assert_eq!(v["groups"], json!([{"name": "pair", "units": [2, 1]}]));
+    assert_eq!(
+        v["groups"],
+        json!([{"id": "group-1", "number": 1, "name": "pair", "colour": null, "units": [2, 1]}])
+    );
     let dimmer = attribute(&v, "dimmer");
     assert_eq!(
         (&dimmer["value"], &dimmer["mixed"]),
