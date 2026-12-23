@@ -747,6 +747,8 @@ function pluginPart(type) {
     name: part?.name ?? plugin,
     group: PLUGINS,
     size: part?.size,
+    bare: part?.bare,
+    choose: part?.choose,
     why() {
       const p = now();
       if (!p) return `The plugin ${plugin} is not installed.`;
@@ -754,7 +756,7 @@ function pluginPart(type) {
       if (p.state === "stopped") return `The plugin ${plugin} has stopped. Plugins says why.`;
       return p.parts?.some((q) => q.id === id) ? null : `The plugin ${plugin} does not have this part any more.`;
     },
-    make: (body) => pluginFrame(body, plugin, id, part.name),
+    make: (body, o) => pluginFrame(body, plugin, id, part.name, o.own ?? {}),
   };
 }
 
@@ -764,7 +766,7 @@ addEventListener("message", (event) => {
   if (event.data?.lumora === 1) frames.get(event.source)?.(event.data);
 });
 
-function pluginFrame(body, plugin, id, name) {
+function pluginFrame(body, plugin, id, name, own) {
   const e = Object.assign(make("iframe", "frame"), { title: name, src: `part/${plugin}/${id}` });
   e.sandbox = "allow-scripts allow-forms";
   body.append(e);
@@ -788,7 +790,7 @@ function pluginFrame(body, plugin, id, name) {
     if (!ready) return;
     const now = {
       plugin: { name: plugin, may: p.may, running: p.state === "running" },
-      settings: {}, shows: null, ...state.parts[plugin],
+      own, settings: {}, shows: null, ...state.parts[plugin],
       ...Object.fromEntries(["master", "blackout", "tempo", "beat", "paused", "sending"].map((key) => [key, state[key]])),
       lists: state.lists.map(({ number, name: called, active, cue, cue_name, level, can_go, chosen: with_, follow_left }) => ({ number, name: called, active, cue, cue_name, level, can_go, chosen: with_, follow_left })),
     };

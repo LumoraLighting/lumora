@@ -35,7 +35,10 @@
     if (!buttons.length) main.append(Object.assign(document.createElement("p"), { textContent: "No cues yet." }));
   }
 
-  lumora.on(({ lists, cues }) => {
+  lumora.on((now) => {
+    const wanted = (number) => !now.own.list || number === now.own.list;
+    const lists = now.lists.filter((l) => wanted(l.number));
+    const cues = now.cues.filter((c) => wanted(c.list));
     // Only when there is something new, so that no button goes away under a finger.
     const what = JSON.stringify([lists.map((l) => [l.number, l.name]), cues.map((c) => [c.list, c.id, c.number, c.name])]);
     if (what !== shown) build(lists, cues);

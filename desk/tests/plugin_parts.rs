@@ -210,6 +210,33 @@ fn parts_that_do_not_fit_are_refused() {
         (part("a", "A", "a.txt", "[100,100]"), "must be an .html"),
         (part("a", "A", "a.html", "[100,9]"), "from 40 to 2000"),
         ("[]".into(), "parts: "),
+        (
+            part(
+                "a",
+                "A",
+                "a.html",
+                r#"[99,99],"choose":[{"id":"x","type":"file","name":"X"}]"#,
+            ),
+            "unknown variant",
+        ),
+        (
+            part(
+                "a",
+                "A",
+                "a.html",
+                r#"[99,99],"choose":[{"id":"x","type":"cue","name":" "}]"#,
+            ),
+            "choose of the part",
+        ),
+        (
+            part(
+                "a",
+                "A",
+                "a.html",
+                r#"[99,99],"choose":[{"id":"x","type":"cue","name":"X"},{"id":"x","type":"text","name":"Y"}]"#,
+            ),
+            "choose of the part",
+        ),
     ] {
         install(&stage, &parts);
         let mut desk = Desk::open(stage.play("a.json", &[]));
