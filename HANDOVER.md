@@ -19,7 +19,7 @@ Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh (Python 3.
 
 ### Known gaps and next steps
 - Decided by the maintainer on 2026-12-23: the engine is written in Rust. The Python modules and their tests stay as the reference that the Rust version must match.
-- Nothing runs playback on a clock or sends its frames yet. That program is LUM-022.
+- LUM-022 adds the program lumora-play (engine/src/bin, logic in engine/src/runner.rs). It plays a cue list from the keyboard at a fixed rate and sends sACN only with both --send and --interface. The Depence test in rigs/iforte-ltx-24/README.md is the next step and is done by the maintainer.
 - Cues hold no fade times; each playback command takes them. The event log is not used by any module yet.
 - merge defaults to HTP for attributes without a mode. Set LTP explicitly for attributes such as pan and tilt.
 - Universes count from 1 as in sACN. artnet.universe_to_port_address converts to Art-Net port addresses.

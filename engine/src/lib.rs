@@ -12,6 +12,7 @@ pub mod output;
 pub mod patch;
 pub mod playback;
 pub mod profile;
+pub mod runner;
 pub mod sacn;
 pub mod selection;
 mod text;
