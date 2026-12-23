@@ -7,7 +7,8 @@ tracked state and stops earlier edits passing through.
 A cue may have its own timing, {"up_us", "down_us", "delay_us", "curve"}, and a
 follow time: how long after its start the next cue starts by itself. Times are
 integer microseconds. This module only stores them. A cue may also have a name;
-names need not be unique.
+names need not be unique. A cue may set a tempo when it starts, in hundredths of
+a beat per minute. One without a tempo leaves it as it is.
 
 A value may be linked to a named preset. The cue keeps the value itself, and
 `update_links` rewrites it when the preset changes. Recording another value or
@@ -20,6 +21,7 @@ from decimal import Decimal
 from lumora.fade import CURVES
 
 MAX_TIME_US = 86_400_000_000  # one day
+MIN_TEMPO, MAX_TEMPO = 2000, 30000  # 20 to 300 beats per minute
 RELEASE = None  # stored change meaning "release this attribute"
 _NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?\Z")
 
@@ -48,6 +50,12 @@ def _time(value, name):
     return value
 
 
+def _tempo(value):
+    if type(value) is not int or not MIN_TEMPO <= value <= MAX_TEMPO:
+        raise ValueError("tempo must be an integer 2000..30000")
+    return value
+
+
 def _timing(value):
     """A checked copy. up_us and down_us are required; None means no timing."""
     if value is None:
@@ -71,7 +79,7 @@ class CueList:
     def __init__(self):
         self._cues = {}  # id -> {"number": str, "block": bool, "changes": {key: int|None},
         #       "timing": dict|None, "follow_us": int|None,
-        #       "links": {key: preset name}, "name": str|None}
+        #       "links": {key: preset name}, "name": str|None, "tempo": int|None}
 
     # -- structure ---------------------------------------------------------
     def _check_number(self, number, ignore_id=None):
@@ -98,7 +106,7 @@ class CueList:
             clean[_key(fixture, attribute)] = value if value is RELEASE else _value(value)
         self._cues[cue_id] = {"number": number, "block": False, "changes": clean,
                               "timing": None, "follow_us": None, "links": {},
-                              "name": None}
+                              "name": None, "tempo": None}
 
     def renumber(self, cue_id, number):
         self._cues[cue_id]  # KeyError if unknown
@@ -127,6 +135,13 @@ class CueList:
     def set_name(self, cue_id, name):
         """None removes the name."""
         self._cues[cue_id]["name"] = None if name is None else _text(name, "name")
+
+    def tempo(self, cue_id):
+        return self._cues[cue_id]["tempo"]
+
+    def set_tempo(self, cue_id, tempo):
+        """None leaves the tempo as it is when the cue starts."""
+        self._cues[cue_id]["tempo"] = None if tempo is None else _tempo(tempo)
 
     # -- editing -----------------------------------------------------------
     def _next_id(self, cue_id):
@@ -254,7 +269,7 @@ class CueList:
                 key = (change["fixture"], change["attribute"])
                 if key in cue["links"]:
                     change["preset"] = cue["links"][key]
-            for name in ("timing", "follow_us", "name"):
+            for name in ("timing", "follow_us", "name", "tempo"):
                 if cue[name] is not None:
                     rows[-1][name] = cue[name]
         return json.dumps(rows, sort_keys=True, separators=(",", ":"))
@@ -277,4 +292,5 @@ class CueList:
             result.set_timing(row["id"], row.get("timing"))
             result.set_follow(row["id"], row.get("follow_us"))
             result.set_name(row["id"], row.get("name"))
+            result.set_tempo(row["id"], row.get("tempo"))
         return result

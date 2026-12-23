@@ -549,6 +549,7 @@ function cueRow(cue) {
   if (cue.follow !== null) time += `, next cue at ${seconds(cue.follow)}`;
   const about = make("div");
   if (cue.name) about.append(make("span", "name", cue.name));
+  if (cue.tempo !== null) time += `, ${cue.tempo} BPM`;
   about.append(make("span", "time", time));
   b.append(make("b", "", cue.number), about,
     make("span", "mark", cue.current ? "Live" : cue.next ? "Next" : ""));
@@ -566,6 +567,7 @@ function choose(cue) {
   $("down").value = down;
   $("delay").value = delay;
   $("follow").value = cue.follow ?? "";
+  $("cue-tempo").value = cue.tempo ?? "";
   $("cue-name").value = cue.name ?? "";
   draw();
 }
@@ -789,9 +791,15 @@ click("save", () => {
 });
 const number = () => $("cue-number").value.trim();
 const cueName = () => $("cue-name").value.trim();
+// Enter in a field below the number saves that field. Only Store records values.
+// A browser does not submit a form while its button, Store, is disabled.
+$("edit-cue").addEventListener("keydown", (event) => {
+  const field = event.target.matches("input") && event.target !== $("cue-number");
+  if (event.key !== "Enter" || !field || !cueCalled(number())) return;
+  event.preventDefault();
+  if (!event.repeat) saveCue();
+});
 submit("edit-cue", () => {
-  // Enter in a field below saves that field. Only Store records values.
-  if (document.activeElement !== $("store") && document.activeElement !== $("cue-number") && cueCalled(number())) return saveCue();
   if ($("store").disabled) return;
   const lines = [`store ${number()}`];
   if (cueName() !== (cueCalled(number())?.name ?? "")) lines.push(`name ${number()} ${cueName()}`);
@@ -813,6 +821,8 @@ function saveCue() {
   if (cueName() !== (cue.name ?? "")) lines.push(`name ${number()} ${cueName()}`);
   if (up !== up0 || down !== down0 || delay !== delay0) lines.push(`time ${number()} ${up} ${down} ${delay}`);
   if (follow !== String(cue.follow ?? "off")) lines.push(`follow ${number()} ${follow}`);
+  const tempo = value("cue-tempo", "off");
+  if (tempo !== String(cue.tempo ?? "off")) lines.push(`tempo ${number()} ${tempo}`);
   if (!lines.length) return say("Nothing was changed.", false);
   send(lines, newGesture());
 }
@@ -822,10 +832,12 @@ click("set-times", saveCue);
 // pointer comes from the keyboard.
 $("tap").addEventListener("pointerdown", (event) => { if (event.button === 0) run("tap"); });
 click("tap", (event) => { if (event.detail === 0) run("tap"); });
+$("one").addEventListener("pointerdown", (event) => { if (event.button === 0) run("one"); });
+click("one", (event) => { if (event.detail === 0) run("one"); });
 document.addEventListener("keydown", (event) => {
   if (event.key.toLowerCase() !== "t" || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
   if (event.target.matches("input:not([type=range]), select")) return;
-  run("tap");
+  run(event.shiftKey ? "one" : "tap");
 });
 $("bpm").addEventListener("change", () => run(`tempo ${$("bpm").value.trim()}`));
 $("bpm").addEventListener("keydown", (event) => { if (event.key === "Enter") $("bpm").blur(); });
@@ -836,6 +848,8 @@ function beat() {
     const minutes = state.paused ? 0 : (performance.now() - heard) / 60000;
     const at = state.beat + minutes * state.tempo;
     $("tap").classList.toggle("beat", at - Math.floor(at) < 0.25);
+    const now = ((Math.floor(at) % 4) + 4) % 4;
+    [...$("bar").children].forEach((dot, i) => dot.classList.toggle("on", i === now));
   }
   requestAnimationFrame(beat);
 }

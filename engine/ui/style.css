@@ -135,6 +135,11 @@ main > section { background: var(--panel); border-radius: 8px; padding: 12px 16p
 #pause.on { background: var(--standby); color: #2c1d00; }
 #tempo input { width: 64px; padding: 0 8px; }
 #tap { flex: 1; min-height: 44px; touch-action: manipulation; }
+#one { min-height: 44px; touch-action: manipulation; }
+#bar { display: flex; gap: 5px; }
+#bar i { width: 9px; height: 9px; border-radius: 50%; background: var(--raised); }
+#bar i.on { background: var(--muted); }
+#bar i:first-child.on { background: var(--text); }
 #tap.beat { background: var(--line); border-color: var(--text); }
 #name-row { display: flex; align-items: center; gap: 4px; }
 #edit-cue #cue-name { flex: 1; min-width: 0; }

@@ -419,6 +419,14 @@ impl Playback {
         Ok(())
     }
 
+    /// This is the first beat of the bar, and of all effects that follow it.
+    pub fn restart_beat(&mut self, now_us: i64) -> Result<(), Error> {
+        let vt = self.virtual_time(now_us)?;
+        self.beat.restart(vt);
+        self.last_us = Some(now_us);
+        Ok(())
+    }
+
     pub fn master(&self) -> u16 {
         self.master
     }

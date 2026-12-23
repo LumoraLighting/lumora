@@ -120,6 +120,10 @@ Type `tap` on the beat, or `tempo 128`. The second tap sets the tempo, and more 
 - Effects with the same number of beats are always together. A new tempo does not make them jump.
 - One tap alone, after a pause of 3 seconds, only moves the beat to the tap.
 - Lumora does not know which beat is the first in a bar.
+- `tempo 3 128` makes cue 3 set the tempo to 128 when it starts, and `tempo 3 off` takes it away again. On the control page it is in the fields for the cue.
+- A cue without a tempo leaves the tempo as it is, also when you jump to it. So your taps stay until a cue with a tempo starts.
+- Type `one` on the first beat of the bar. All effects with `beats` then start their cycle there. They move to it during one beat, so that they do not jump. On the control page it is **Beat 1**, or Shift and T. The four dots show the beats of the bar.
+- A cue with a tempo does not move the beat. Tap or mark beat 1 for that.
 - `save` keeps the tempo in the show, but a new tempo alone does not count as unsaved.
 - Pause holds the beat too, so tap again afterwards.
 

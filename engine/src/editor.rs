@@ -24,7 +24,7 @@ group NAME: name the selected units, then f NAME | preset NAME: name the program
 delete cue NUMBER (or group NAME, preset NAME) | renumber OLD NEW
 wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
 speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
-name NUMBER TEXT: name a cue, without TEXT the name is removed
+name NUMBER TEXT: name a cue, without TEXT the name is removed | tempo NUMBER BPM (or off): the tempo when a cue starts
 patch 25 thru 30 TYPE 4.1: add units from universe 4, address 1, or change them | unpatch 25 thru 30 | patch: list | types
 list: show the cues | groups | presets | undo | redo";
 
@@ -242,6 +242,16 @@ fn decimal(word: &str, max: f64) -> Result<f64, String> {
 
 fn percent(word: &str) -> Result<f64, String> {
     decimal(word.strip_suffix('%').unwrap_or(word), 100.0)
+}
+
+/// Beats per minute, as hundredths.
+pub fn tempo(word: &str) -> Result<u16, String> {
+    let bpm: Option<f64> = word.replace(',', ".").parse().ok();
+    let tempo = bpm.map(|b| (b * SPEED_UNIT).round());
+    let range = f64::from(show::MIN_TEMPO)..=f64::from(show::MAX_TEMPO);
+    let tempo = tempo.filter(|t| range.contains(t));
+    let tempo = tempo.ok_or("tempo goes from 20 to 300, for example tempo 128")?;
+    Ok(tempo as u16)
 }
 
 fn seconds(word: &str) -> Result<i64, String> {
@@ -501,6 +511,7 @@ impl Editor {
                 let name = rest.trim_start().strip_prefix(number).unwrap_or("").trim();
                 self.edit(|s, _, _| s.name(number, name))
             }
+            ("tempo", [number, bpm]) => self.edit(|s, _, _| s.tempo(number, bpm)),
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
             (
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
@@ -903,6 +914,9 @@ impl Editor {
             }
             if let Ok(Some(us)) = cues.follow_us(&id) {
                 line += &format!(", next cue after {} s", s(us));
+            }
+            if let Ok(Some(tempo)) = cues.tempo(&id) {
+                line += &format!(", {} BPM", f64::from(tempo) / SPEED_UNIT);
             }
             out.push(line);
         }
@@ -1335,6 +1349,23 @@ impl State {
         Ok(match name {
             Some(name) => format!("cue {number} is named {name}"),
             None => format!("cue {number} has no name"),
+        })
+    }
+
+    fn tempo(&mut self, number: &str, bpm: &str) -> Result<String, String> {
+        let id = self.cue(number)?;
+        let tempo = match bpm {
+            "off" => None,
+            bpm => Some(tempo(bpm)?),
+        };
+        let cues = &mut self.show.cues;
+        cues.set_tempo(&id, tempo.map(i64::from)).map_err(text)?;
+        Ok(match tempo {
+            Some(t) => format!(
+                "cue {number} sets the tempo to {} BPM",
+                f64::from(t) / SPEED_UNIT
+            ),
+            None => format!("cue {number} leaves the tempo as it is"),
         })
     }
 
