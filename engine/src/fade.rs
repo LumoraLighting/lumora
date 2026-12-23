@@ -203,7 +203,7 @@ pub fn fade_value(
 }
 
 /// Immutable running fade; `retarget` returns a new `Fade`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fade {
     start: i64,
     end: i64,

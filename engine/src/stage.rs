@@ -8,6 +8,9 @@
 //! a follow time starts the next cue by itself, exactly that long after its own
 //! start however often `tick` is called. Pausing holds that time too. After
 //! [`Play::Back`] nothing follows until the next go, so going back stays there.
+//!
+//! [`Stage::keep`] gives all that another stage needs to go on with
+//! [`Stage::resume`], except for what plugins have set.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
@@ -17,10 +20,13 @@ use crate::cues::{self, CueList, MAX_TEMPO, MIN_TEMPO};
 use crate::effects::{self, Param, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
 use crate::output::{self, Output};
-use crate::playback::{self, Key, Playback};
+use crate::playback::{self, Key, Playback, Saved};
 use crate::profile::{Frame, Values, FRAME_SIZE};
 use crate::rig::{self, Types, Unit, Units};
-use crate::wire::{Answer, Ask, Cue, Do, Edit, List, ListLook, Look, Play, RigUnit, MAIN};
+use crate::wire::{
+    Answer, Ask, Cue, Do, Edit, List, ListEdit, ListLook, Look, Patched, Play, RigUnit, MAIN,
+};
+use serde::{Deserialize, Serialize};
 
 /// Taps further apart than this start over.
 const TAP_PAUSE_US: i64 = 3_000_000;
@@ -32,13 +38,60 @@ const FRESH_US: i64 = 50_000;
 #[derive(Default)]
 struct Listed {
     name: Option<String>,
-    cues: CueList,
+    cues: Arc<CueList>,
     /// Whether the current cue may start the next one by itself.
     follow: bool,
 }
 
+/// The show in a stage. Quick to make, and to be written somewhere else.
+#[derive(Clone)]
+pub struct Loaded {
+    patch: Option<Arc<Patched>>,
+    lists: Vec<(u64, Option<String>, u8, Arc<CueList>)>,
+    fade: FadeSettings,
+}
+
+impl Loaded {
+    pub fn edit(&self) -> Edit {
+        let list =
+            |(number, name, priority, cues): &(u64, Option<String>, u8, Arc<CueList>)| ListEdit {
+                number: *number,
+                name: name.clone(),
+                priority: *priority,
+                cues: CueList::clone(cues),
+                ..ListEdit::default()
+            };
+        Edit {
+            whole: true,
+            patch: self.patch.as_deref().cloned(),
+            lists: self.lists.iter().map(list).collect(),
+            fade: Some(self.fade),
+            ..Edit::default()
+        }
+    }
+}
+
+/// What goes on in a stage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Live {
+    playback: Saved,
+    /// The lists where the current cue may start the next one.
+    follow: Vec<u64>,
+    values: Vec<(String, String, u16)>,
+}
+
+impl Live {
+    /// Of the last command. No time may be earlier.
+    pub fn last_us(&self) -> i64 {
+        self.playback.last_us()
+    }
+}
+
 pub struct Stage {
     playback: Playback,
+    patch: Option<Arc<Patched>>,
+    /// How often the show has changed, and everything.
+    changes: (u64, u64),
     lists: BTreeMap<u64, Listed>,
     /// Values that override the cues.
     values: BTreeMap<Key, u16>,
@@ -69,6 +122,8 @@ impl Stage {
         let renderer = rig::renderer(&Units::new(), &Types::new())?;
         Ok(Stage {
             playback: Playback::new(renderer),
+            patch: None,
+            changes: (0, 0),
             lists: BTreeMap::from([(MAIN, Listed::default())]),
             values: BTreeMap::new(),
             plugins: BTreeMap::new(),
@@ -107,6 +162,63 @@ impl Stage {
         Ok(())
     }
 
+    /// Two counts that go up: when the show changes, and when anything does that
+    /// [`Stage::keep`] gives.
+    pub fn changes(&self) -> (u64, u64) {
+        self.changes
+    }
+
+    /// Whether effects run. Where they are changes all the time.
+    pub fn has_effects(&self) -> bool {
+        self.playback.has_effects()
+    }
+
+    /// The number of the next packet.
+    pub fn sequence(&self) -> u8 {
+        self.output.as_ref().map_or(0, Output::sequence)
+    }
+
+    pub fn loaded(&self) -> Loaded {
+        let lists = self.lists.iter();
+        let lists = lists.map(|(&n, l)| {
+            let priority = self.playback.priority(n);
+            (n, l.name.clone(), priority, l.cues.clone())
+        });
+        Loaded {
+            patch: self.patch.clone(),
+            lists: lists.collect(),
+            fade: self.fade,
+        }
+    }
+
+    pub fn keep(&self) -> Live {
+        let follow = self.lists.iter().filter(|(_, l)| l.follow);
+        let values = self.values.iter();
+        Live {
+            playback: self.playback.save(),
+            follow: follow.map(|(&n, _)| n).collect(),
+            values: values
+                .map(|((u, a), &v)| (u.clone(), a.clone(), v))
+                .collect(),
+        }
+    }
+
+    /// Go on where another stage was. It must have got the show already, with
+    /// [`Loaded::edit`].
+    pub fn resume(&mut self, live: Live) -> Result<(), String> {
+        self.drawn = None;
+        self.playback.restore(live.playback);
+        for (number, list) in &mut self.lists {
+            list.follow = live.follow.contains(number);
+        }
+        let playback = &self.playback;
+        let values = live.values.into_iter();
+        // The patch may have changed since.
+        let values = values.filter(|(u, a, _)| playback.can_set(u, a).is_ok());
+        self.values = values.map(|(u, a, v)| ((u, a), v)).collect();
+        self.override_cues()
+    }
+
     pub fn ask(&self, ask: &Ask, now_us: i64) -> Result<Answer, String> {
         Ok(match ask {
             Ask::Look => Answer::Look(self.look(now_us)?),
@@ -140,6 +252,7 @@ impl Stage {
     /// One that fails changes nothing.
     pub fn act(&mut self, what: Do, now_us: i64) -> Result<Answer, String> {
         self.drawn = None;
+        self.changes.1 += 1;
         match what {
             // First of all, so that no other problem can stand in the way.
             Do::Blackout(on) => {
@@ -182,7 +295,7 @@ impl Stage {
     }
 
     fn cues(&self, list: u64) -> Result<&CueList, String> {
-        let found = self.lists.get(&list).map(|l| &l.cues);
+        let found = self.lists.get(&list).map(|l| &*l.cues);
         found.ok_or_else(|| format!("no cue list {list}"))
     }
 
@@ -381,6 +494,16 @@ impl Stage {
             };
             self.rig = patch.units.iter().map(unit).collect();
         }
+        if edit.patch.is_some()
+            || edit.whole
+            || !edit.lists.is_empty()
+            || !edit.lists_gone.is_empty()
+        {
+            self.changes.0 += 1;
+        }
+        if let Some(patch) = edit.patch {
+            self.patch = Some(Arc::new(patch));
+        }
         if let Some(renderer) = renderer {
             self.playback.set_renderer(renderer);
             let universes = self.universes();
@@ -396,7 +519,7 @@ impl Stage {
             let kept = |n: &u64| *n == MAIN || edit.lists.iter().any(|l| l.number == *n);
             gone.extend(self.lists.keys().filter(|n| !kept(n)));
             for list in self.lists.values_mut() {
-                list.cues = CueList::new();
+                list.cues = Arc::default();
             }
             self.values.clear();
         }
@@ -419,7 +542,7 @@ impl Stage {
             }
             let list = self.lists.entry(new.number).or_default();
             list.name = new.name;
-            list.cues.update(new.cues, &new.cues_gone);
+            Arc::make_mut(&mut list.cues).update(new.cues, &new.cues_gone);
         }
         for key in &edit.values_gone {
             self.values.remove(key);
@@ -492,6 +615,7 @@ impl Stage {
     fn start(&mut self, number: u64, id: &str, now_us: i64, follow: bool) -> Result<(), String> {
         let list = self.lists.get_mut(&number);
         let list = list.ok_or_else(|| format!("no cue list {number}"))?;
+        self.changes.1 += 1;
         let fade = list.cues.timing(id).map_err(text)?.unwrap_or(self.fade);
         self.playback
             .goto(number, &list.cues, id, now_us, fade)

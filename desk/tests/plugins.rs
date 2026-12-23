@@ -119,6 +119,19 @@ fn what_a_plugin_sets_goes_with_it() {
     midi.request(&dim(0x6000)).unwrap();
     stage.wait_for(DIMMER, 0x60);
 
+    // Also when the engine has crashed, with the same file as before.
+    let address = std::fs::read_to_string(stage.home.join("engine.json")).unwrap();
+    let address: serde_json::Value = serde_json::from_str(&address).unwrap();
+    let pid = address["pid"].to_string();
+    let killed = Command::new("pkill").args(["-9", "-P", &pid]).status();
+    assert!(killed.unwrap().success());
+    stage.wait_for(DIMMER, 255);
+    assert!(midi.request(&dim(0x6000)).is_err());
+    let midi = Client::join(&file(&stage, "midi")).unwrap();
+    midi.request(&dim(0x6000)).unwrap();
+    stage.wait_for(DIMMER, 0x60);
+    desk.until("was started again");
+
     // Not when the desk has put it out.
     desk.say("plugin midi off\n");
     desk.until("is out");

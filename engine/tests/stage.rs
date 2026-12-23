@@ -1,11 +1,12 @@
 //! The engine without a desk: only messages. Nothing is sent.
 
 use lumora_engine::cues::CueList;
+use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Types, Unit, Units};
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
-    decode, encode, Answer, Ask, Do, Edit, ListEdit, Patched, Request, MAIN,
+    decode, encode, Answer, Ask, Do, Edit, ListEdit, Patched, Play, Request, MAIN,
 };
 
 const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
@@ -180,4 +181,105 @@ fn values_of_plugins_lie_between_cues_and_programmer() {
     assert_eq!(dimmer(&mut stage, 0), 0);
     stage.leave(b).unwrap();
     assert_eq!(dimmer(&mut stage, 0), 255);
+}
+
+/// After a crash another stage goes on from what was kept, and nobody can see a
+/// difference: fades, effects, follow, pause, priorities and values.
+#[test]
+fn a_stage_goes_on_from_what_was_kept() {
+    let show = || {
+        let mut main = CueList::new();
+        let value = |name, v| ("one", name, Some(v));
+        main.add_cue("a", "1", &[value("dimmer", 60_000), value("pan", 10_000)])
+            .unwrap();
+        main.add_cue(
+            "b",
+            "2",
+            &[
+                value("dimmer", 20_000),
+                value("pan", 50_000),
+                value("cyan.amount", 65_535),
+                value("cyan.to", 65_535),
+                value("cyan.speed", 6_000),
+            ],
+        )
+        .unwrap();
+        main.add_cue("c", "3", &[value("dimmer", 5_000)]).unwrap();
+        main.set_follow("b", Some(4 * S)).unwrap();
+        let mut other = CueList::new();
+        other
+            .add_cue("x", "1", &[value("dimmer", 40_000), value("zoom", 9_000)])
+            .unwrap();
+        let mut show = edit();
+        show.fade = Some(FadeSettings {
+            delay_us: 0,
+            up_us: 3 * S,
+            down_us: 3 * S,
+            curve: Curve::EaseInOut,
+        });
+        show.lists = vec![
+            ListEdit {
+                cues: main,
+                ..self::main(CueList::new(), &[]).remove(0)
+            },
+            ListEdit {
+                number: 2,
+                cues: other,
+                priority: 6,
+                ..ListEdit::default()
+            },
+        ];
+        show
+    };
+    let commands = [
+        (0, Do::Go),
+        (S, Do::List(2, Play::Go)),
+        (2 * S, Do::Go),
+        (3 * S, Do::List(2, Play::Level(30_000))),
+        (3 * S, Do::Tempo(9_000)),
+        (4 * S, Do::Pause),
+        (5 * S, Do::Pause),
+        (5 * S, Do::Master(50_000)),
+        (
+            6 * S,
+            Do::Edit(Box::new(Edit {
+                values: vec![("one".into(), "tilt".into(), 7_000)],
+                ..Edit::default()
+            })),
+        ),
+        (7 * S, Do::List(2, Play::Release)),
+    ];
+    // Without a crash, and with one after each command.
+    let run = |crash: Option<usize>| {
+        let mut stage = Stage::new().unwrap();
+        act(&mut stage, Do::Edit(Box::new(show())), 0).unwrap();
+        let mut commands = commands.iter().enumerate().peekable();
+        let mut frames = Vec::new();
+        for n in 0..500 {
+            let t = n * S / 40;
+            let mut now = None;
+            while let Some((i, (_, what))) = commands.next_if(|(_, (at, _))| *at <= t) {
+                act(&mut stage, what.clone(), t).unwrap();
+                now = Some(i);
+            }
+            stage.tick(t).unwrap();
+            frames.push(stage.frames()[0]);
+            if now.is_some() && now == crash {
+                let show = encode(&stage.loaded().edit()).unwrap();
+                let live = encode(&stage.keep()).unwrap();
+                stage = Stage::new().unwrap();
+                let show = Do::Edit(Box::new(decode(&show).unwrap()));
+                stage.act(show, 0).unwrap();
+                stage.resume(decode(&live).unwrap()).unwrap();
+            }
+        }
+        frames
+    };
+    let expected = run(None);
+    assert_ne!(expected[80], expected[499]);
+    for crash in [1, 2, 4, 5, 7, 8, 9] {
+        let found = run(Some(crash));
+        let wrong = (0..500).find(|&i| found[i] != expected[i]);
+        assert_eq!(wrong, None, "after command {crash}");
+    }
 }

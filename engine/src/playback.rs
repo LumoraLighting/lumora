@@ -52,6 +52,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cells;
 use crate::cues::{self, CueList};
@@ -60,6 +63,7 @@ pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
 use crate::merge;
 use crate::profile::{self, Frame, Renderer, Transition, Values, DIMMER};
+use crate::text::pairs;
 
 pub type Key = (String, String);
 
@@ -140,6 +144,12 @@ impl From<profile::Error> for Error {
     }
 }
 
+impl Saved {
+    pub fn last_us(&self) -> i64 {
+        self.last_us.unwrap_or(0)
+    }
+}
+
 /// Playback state at a given time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -148,7 +158,7 @@ pub struct Status {
     pub paused: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Track {
     /// The value, and how much this covers what is under it, where 65535 is
     /// all. Only needed until `settled_us`, so they are not in the way of the
@@ -274,7 +284,7 @@ impl Track {
 }
 
 /// What one list wants for an attribute.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Layer {
     list: u64,
     /// The higher one wins: the priority of its list, and then which command put
@@ -285,6 +295,30 @@ struct Layer {
 
 /// The layers of each attribute, with the one that wins last.
 type Tracks = BTreeMap<Key, Vec<Layer>>;
+
+/// All that goes on, for a playback that carries on from here. Quick to make.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Saved {
+    lists: BTreeMap<u64, Playing>,
+    #[serde(serialize_with = "write_tracks", deserialize_with = "read_tracks")]
+    tracks: Arc<Tracks>,
+    count: u64,
+    last_us: Option<i64>,
+    offset_us: i64,
+    paused_at: Option<i64>,
+    clocks: Clocks,
+    beat: Beat,
+    master: u16,
+    blackout: bool,
+}
+
+fn write_tracks<S: Serializer>(tracks: &Arc<Tracks>, s: S) -> Result<S::Ok, S::Error> {
+    pairs::serialize(tracks, s)
+}
+
+fn read_tracks<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Tracks>, D::Error> {
+    pairs::deserialize(d).map(Arc::new)
+}
 
 /// The last layer of a pile and the result.
 #[derive(Clone, Copy)]
@@ -299,7 +333,7 @@ struct Pile {
 }
 
 /// One cue list.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Playing {
     current: Option<String>,
     /// Virtual time at which the last fade command was given.
@@ -398,7 +432,7 @@ pub struct Playback {
     /// These override the cues.
     programmer: BTreeMap<Key, u16>,
     lists: BTreeMap<u64, Playing>,
-    tracks: Tracks,
+    tracks: Arc<Tracks>,
     /// Counts the commands that start or release cues.
     count: u64,
     /// Time of the last command; nothing may be earlier.
@@ -419,7 +453,7 @@ impl Playback {
             renderer,
             programmer: BTreeMap::new(),
             lists: BTreeMap::new(),
-            tracks: Tracks::new(),
+            tracks: Arc::default(),
             count: 0,
             last_us: None,
             offset_us: 0,
@@ -431,6 +465,43 @@ impl Playback {
         }
     }
 
+    pub fn save(&self) -> Saved {
+        Saved {
+            lists: self.lists.clone(),
+            tracks: self.tracks.clone(),
+            count: self.count,
+            last_us: self.last_us,
+            offset_us: self.offset_us,
+            paused_at: self.paused_at,
+            clocks: self.clocks.clone(),
+            beat: self.beat,
+            master: self.master,
+            blackout: self.blackout,
+        }
+    }
+
+    /// Carry on from there, except for the programmer. Nothing may ask for an
+    /// earlier time than [`Saved::last_us`].
+    pub fn restore(&mut self, saved: Saved) {
+        self.lists = saved.lists;
+        self.tracks = saved.tracks;
+        self.count = saved.count;
+        self.last_us = saved.last_us;
+        self.offset_us = saved.offset_us;
+        self.paused_at = saved.paused_at;
+        self.clocks = saved.clocks;
+        self.beat = saved.beat;
+        self.master = saved.master;
+        self.blackout = saved.blackout;
+        // The patch may have changed since.
+        self.fit();
+    }
+
+    /// Whether effects run, so that they are somewhere in their cycle.
+    pub fn has_effects(&self) -> bool {
+        !self.clocks.is_empty()
+    }
+
     pub fn renderer(&self) -> &Renderer {
         &self.renderer
     }
@@ -439,7 +510,13 @@ impl Playback {
     /// [`Playback::refresh`] with cues that fit it.
     pub fn set_renderer(&mut self, renderer: Renderer) {
         self.renderer = renderer;
-        let mut tracks = std::mem::take(&mut self.tracks);
+        self.fit();
+        self.clear_programmer(None, None);
+    }
+
+    /// Drop what the patch has no place for.
+    fn fit(&mut self) {
+        let mut tracks = Arc::unwrap_or_clone(std::mem::take(&mut self.tracks));
         tracks.retain(|k, pile| {
             let Ok((default, snap)) = self.settable(&k.0, &k.1) else {
                 return false;
@@ -457,8 +534,7 @@ impl Playback {
             });
             !pile.is_empty()
         });
-        self.tracks = tracks;
-        self.clear_programmer(None, None);
+        self.tracks = Arc::new(tracks);
     }
 
     /// Default value, and whether the attribute snaps. Fails if it cannot be set.
@@ -550,7 +626,7 @@ impl Playback {
         self.lists.entry(list).or_default().level = level;
     }
 
-    fn priority(&self, list: u64) -> u8 {
+    pub fn priority(&self, list: u64) -> u8 {
         self.lists.get(&list).map_or(NORMAL, |l| l.priority)
     }
 
@@ -567,7 +643,7 @@ impl Playback {
             return Ok(());
         }
         let vt = self.virtual_time(now_us)?;
-        let mut tracks = self.tracks.clone();
+        let mut tracks = Tracks::clone(&self.tracks);
         for (k, layers) in &mut tracks {
             let mine = |l: &Layer| l.list == list && !l.track.released;
             // The attribute that an effect moves, and whether it is this one.
@@ -609,7 +685,7 @@ impl Playback {
             self.sink(k, layers, i, vt, s)?;
         }
         self.lists.entry(list).or_default().priority = priority;
-        self.tracks = tracks;
+        self.tracks = Arc::new(tracks);
         self.last_us = Some(now_us);
         Ok(())
     }
@@ -1043,7 +1119,7 @@ impl Playback {
         self.tracks = {
             let stored = stored.filter(|(cue, _)| cue == id);
             let set = |k: &Key, _| stored.is_some_and(|(_, keys)| keys.contains(k));
-            self.retarget(list, &cues.state_at(id)?, set, vt, |_| at_once)?
+            Arc::new(self.retarget(list, &cues.state_at(id)?, set, vt, |_| at_once)?)
         };
         self.count += 1;
         self.last_us = Some(now_us);
@@ -1104,7 +1180,7 @@ impl Playback {
         // Over all those that have a lower one.
         let place = |layers: &[Layer]| layers.iter().take_while(|l| l.rank < rank).count();
         let mut out = Tracks::new();
-        for (k, pile) in &self.tracks {
+        for (k, pile) in self.tracks.iter() {
             let s = time(k);
             let mut layers = pile.clone();
             let fits = |i: usize| self.pile(k, &pile[..=i], vt).held;
@@ -1221,7 +1297,7 @@ impl Playback {
         playing.current = current;
         // The caller has already computed this difference without overflow.
         playing.started_us = now_us.checked_sub(offset);
-        self.tracks = tracks;
+        self.tracks = Arc::new(tracks);
         self.count += 1;
     }
 }

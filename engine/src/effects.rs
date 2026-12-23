@@ -17,6 +17,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::cells;
 use crate::playback::Key;
 
@@ -112,7 +114,7 @@ impl Form {
 }
 
 /// The tempo that effects can follow.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Beat {
     /// Beats since the start, at `at_us`.
     position: f64,
@@ -191,7 +193,7 @@ impl Beat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct Clock {
     /// Position in the cycle at `at_us`, 0 to 1.
     phase: f64,
@@ -212,8 +214,14 @@ impl Clock {
 }
 
 /// The running effects and where they are in their cycle.
-#[derive(Debug, Clone, Default)]
-pub struct Clocks(BTreeMap<Key, Clock>);
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Clocks(#[serde(with = "crate::text::pairs")] BTreeMap<Key, Clock>);
+
+impl Clocks {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 
 /// The values of the effects that are in some values.
 #[derive(Debug, Clone, Default)]

@@ -231,6 +231,21 @@ impl Runner {
         Ok(())
     }
 
+    /// Go over to the engine that has started again after a crash, if that is
+    /// what has happened. It has gone on by itself; here it gets what it may have
+    /// missed. Call this now and then.
+    pub fn reconnect(&mut self) -> bool {
+        let Link::There(client) = &self.link else {
+            return false;
+        };
+        let Some(client) = client.is_lost().then(|| client.again()).flatten() else {
+            return false;
+        };
+        self.link = Link::There(client);
+        self.sent = Sent::default();
+        self.tell(0).is_ok()
+    }
+
     pub fn universes(&self) -> &[i64] {
         &self.universes
     }
@@ -267,7 +282,19 @@ impl Runner {
 
     /// End the engine and what it sends.
     pub fn stop(&mut self) -> Result<(), String> {
-        self.link.act(Do::Stop, 0).map(|_| ())
+        let mut done = self.link.act(Do::Stop, 0);
+        // One that has just crashed comes back, and must not stay.
+        for _ in 0..20 {
+            let lost = matches!(&self.link, Link::There(client) if client.is_lost());
+            if done.is_ok() || !lost {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if self.reconnect() {
+                done = self.link.act(Do::Stop, 0);
+            }
+        }
+        done.map(|_| ())
     }
 
     pub fn look(&self, now_us: i64) -> Result<Look, String> {
