@@ -13,14 +13,19 @@ use std::time::{Duration, Instant};
 
 use lumora_engine::autosave::{self, write_file, Found, Writer};
 use lumora_engine::output::{Config, Destination, Output, SACN_PORT};
+use lumora_engine::profile::Profile;
+use lumora_engine::rig::{Rig, Types, Units};
 use lumora_engine::runner::{Reply, Runner, HELP};
 use lumora_engine::web::{self, Call};
 use serde_json::{json, Value};
 
-const USAGE: &str = "usage: lumora-play --rig DIR --profile FILE [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT]
+const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT]
                    [--send --interface ADDRESS [--unicast ADDRESS[:PORT]]]
 
-DIR holds patch.json, fixtures.json and cues.json. Nothing is sent without --send.
+Nothing is sent without --send.
+--rig is a folder with patch.json, fixtures.json and cues.json, where all units have the type in --profile.
+A show with a patch of its own does not use it. Without --rig, a new show has no units until you patch some.
+All types in the folder of --profile can be patched. Without --profile that is the folder profiles.
 --cues is your own show, used instead of cues.json. A new file starts empty.
 Unsaved changes to it are kept in FILE.autosave and come back after a crash.
 --interface is the IPv4 address of the network card to send from.
@@ -29,8 +34,8 @@ Unsaved changes to it are kept in FILE.autosave and come back after a crash.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.";
 
 struct Args {
-    rig: PathBuf,
-    profile: PathBuf,
+    rig: Option<PathBuf>,
+    profile: Option<PathBuf>,
     cues: Option<PathBuf>,
     fade_us: i64,
     rate: u32,
@@ -101,9 +106,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     if send && interface.is_none() {
         return Err("--send needs --interface".into());
     }
+    if rig.is_some() != profile.is_some() {
+        return Err("--rig and --profile belong together".into());
+    }
+    if rig.is_none() && cues.is_none() {
+        return Err("give a show with --cues, or --rig and --profile".into());
+    }
     Ok(Args {
-        rig: rig.ok_or("--rig is missing")?,
-        profile: profile.ok_or("--profile is missing")?,
+        rig,
+        profile,
         cues,
         fade_us,
         rate,
@@ -245,9 +256,48 @@ fn serve(port: u16, events: mpsc::Sender<Event>) -> Result<(), String> {
     Ok(())
 }
 
+fn read(path: PathBuf) -> Result<String, String> {
+    std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The name of a type is that of its file.
+fn type_name(file: &Path) -> String {
+    let name = file.file_stem().unwrap_or_default().to_string_lossy();
+    name.to_lowercase()
+}
+
+/// All profiles next to `chosen`, or in the folder `profiles`.
+fn load_types(chosen: Option<&PathBuf>) -> Result<Types, String> {
+    let load = |file: &Path| {
+        let profile = Profile::loads(&read(file.to_path_buf())?);
+        profile.map_err(|e| format!("{}: {e}", file.display()))
+    };
+    let mut types = Types::new();
+    let folder = match chosen.map(|f| f.parent()) {
+        None => Path::new("profiles"),
+        Some(Some(p)) if p != Path::new("") => p,
+        Some(_) => Path::new("."),
+    };
+    let failed = |e| format!("{}: {e}", folder.display());
+    for file in std::fs::read_dir(folder).map_err(failed)? {
+        let file = file.map_err(failed)?.path();
+        if file.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        match load(&file) {
+            Ok(profile) => {
+                types.insert(type_name(&file), profile);
+            }
+            Err(e) => println!("This type cannot be used: {e}"),
+        }
+    }
+    if let Some(file) = chosen {
+        types.insert(type_name(file), load(file)?);
+    }
+    Ok(types)
+}
+
 fn run(args: Args) -> Result<(), String> {
-    let read =
-        |p: PathBuf| std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
     // The rig's own cues are an example, so `save` does not go there.
     let mut show = args.cues;
     let cues = match &show {
@@ -256,12 +306,24 @@ fn run(args: Args) -> Result<(), String> {
             "[]".to_string()
         }
         Some(file) => read(file.clone())?,
-        None => read(args.rig.join("cues.json"))?,
+        None => read(args.rig.clone().unwrap_or_default().join("cues.json"))?,
     };
-    let patch = read(args.rig.join("patch.json"))?;
-    let fixtures = read(args.rig.join("fixtures.json"))?;
-    let profile = read(args.profile)?;
-    let load = |show: &str| Runner::load(&patch, &fixtures, &profile, show, args.fade_us);
+    let types = load_types(args.profile.as_ref())?;
+    let units = match (&args.rig, &args.profile) {
+        (Some(rig), Some(profile)) => {
+            let (patch, fixtures) = (rig.join("patch.json"), rig.join("fixtures.json"));
+            let kind = type_name(profile);
+            Rig::of_one_type(&read(patch)?, &read(fixtures)?, &kind, types.clone())?.units
+        }
+        _ => Units::new(),
+    };
+    let load = |show: &str| {
+        let rig = Rig {
+            units: units.clone(),
+            types: types.clone(),
+        };
+        Runner::open(rig, show, args.fade_us)
+    };
     let mut runner = load(&cues)?;
     let kept = match &show {
         Some(file) => recover(&mut runner, file, |text| load(text).map(|_| ()))?,
@@ -270,7 +332,12 @@ fn run(args: Args) -> Result<(), String> {
     let universes = runner.universes();
     match args.interface {
         Some(interface) if args.send => {
-            let mut config = Config::new(interface, universes.clone(), cid());
+            // Without units there is nothing to send yet.
+            let first = match universes.is_empty() {
+                true => vec![1],
+                false => universes.clone(),
+            };
+            let mut config = Config::new(interface, first, cid());
             let to = match args.unicast {
                 Some(to) => {
                     config.destination = Destination::Unicast(to);
@@ -280,7 +347,7 @@ fn run(args: Args) -> Result<(), String> {
             };
             let mut output = Output::new(config).map_err(|e| e.to_string())?;
             output.enable();
-            runner.attach(output);
+            runner.attach(output)?;
             println!("SENDING sACN universes {universes:?} from {interface} to {to}");
         }
         _ => println!("Dry run: universes {universes:?}, nothing is sent"),

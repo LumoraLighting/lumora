@@ -173,6 +173,39 @@ impl Output {
         })
     }
 
+    /// Send these universes from now on. Streams that go on keep their
+    /// sequence, and those that end are terminated.
+    pub fn set_universes(&mut self, universes: &[i64]) -> Result<(), Error> {
+        for &u in universes {
+            sacn::multicast_address(u).map_err(|_| Error::Universe(u))?;
+        }
+        let old: Vec<i64> = self.streams.iter().map(|s| s.universe).collect();
+        for &u in old.iter().filter(|u| !universes.contains(u)) {
+            if self.enabled {
+                // Receivers that do not get it time out by themselves.
+                let _ = self.terminate(u);
+            }
+        }
+        self.streams.retain(|s| universes.contains(&s.universe));
+        for &universe in universes {
+            if !self.streams.iter().any(|s| s.universe == universe) {
+                self.streams.push(Stream {
+                    universe,
+                    sequence: 0,
+                });
+            }
+        }
+        self.config.universes = universes.to_vec();
+        Ok(())
+    }
+
+    fn terminate(&mut self, universe: i64) -> Result<(), Error> {
+        for _ in 0..TERMINATION_PACKETS {
+            self.send_packet(universe, &[0; sacn::UNIVERSE_SIZE], OPTION_TERMINATED)?;
+        }
+        Ok(())
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -246,15 +279,11 @@ impl Output {
             return Vec::new();
         }
         self.enabled = false;
-        let zeros = [0u8; sacn::UNIVERSE_SIZE];
         let universes: Vec<i64> = self.streams.iter().map(|s| s.universe).collect();
         let mut failed = Vec::new();
         for u in universes {
-            for _ in 0..TERMINATION_PACKETS {
-                if let Err(e) = self.send_packet(u, &zeros, OPTION_TERMINATED) {
-                    failed.push((u, e));
-                    break;
-                }
+            if let Err(e) = self.terminate(u) {
+                failed.push((u, e));
             }
         }
         failed
@@ -335,6 +364,28 @@ mod tests {
         assert!(matches!(Output::new(c), Err(Error::NoUniverses)));
         let c = Config::new(LO, vec![0], CID);
         assert!(matches!(Output::new(c), Err(Error::Universe(0))));
+    }
+
+    #[test]
+    fn universes_can_change_while_sending() {
+        let (rx, addr) = receiver();
+        let mut out = unicast(vec![1, 2], addr);
+        out.enable();
+        out.send_all(&[(1, &[0; 512]), (2, &[0; 512])]);
+        let _ = (recv(&rx), recv(&rx));
+        assert!(out.set_universes(&[0]).is_err());
+        out.set_universes(&[2, 3]).unwrap();
+        for _ in 0..TERMINATION_PACKETS {
+            let p = recv(&rx);
+            assert_eq!((universe_of(&p), i64::from(p[112])), (1, OPTION_TERMINATED));
+        }
+        assert!(out.send(1, &[0; 512]).is_err());
+        out.send_all(&[(2, &[0; 512]), (3, &[0; 512])]);
+        let (two, three) = (recv(&rx), recv(&rx));
+        assert_eq!((universe_of(&two), two[111]), (2, 1));
+        assert_eq!((universe_of(&three), three[111]), (3, 0));
+        out.set_universes(&[]).unwrap();
+        assert!(out.send_all(&[]).is_empty());
     }
 
     #[test]

@@ -1,0 +1,14 @@
+{
+  "manufacturer": "Generic",
+  "model": "RGBW with dimmer",
+  "mode": "dimmer, red, green, blue, white",
+  "channels": 5,
+  "inverted": ["cyan", "magenta", "yellow"],
+  "attributes": [
+    {"name": "dimmer", "coarse": 1, "fine": null, "default": 0},
+    {"name": "cyan", "coarse": 2, "fine": null, "default": 0},
+    {"name": "magenta", "coarse": 3, "fine": null, "default": 0},
+    {"name": "yellow", "coarse": 4, "fine": null, "default": 0},
+    {"name": "white", "coarse": 5, "fine": null, "default": 0}
+  ]
+}

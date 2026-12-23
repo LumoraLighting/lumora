@@ -8,6 +8,11 @@ An attribute also has a transition, which says how it may change:
 "fade" (the default), "snap" (goes straight to a new value, never through the
 values between) or "locked" (always renders the default; values are rejected).
 
+A fixture that mixes red, green and blue has the attributes cyan, magenta and
+yellow like any other, listed in `inverted`: the channel is full when the
+attribute is zero. One without a dimmer channel lists the attributes that its
+"dimmer" scales in `dimmed`. It then has that attribute, with default 0.
+
 `render_frames` turns a Patch, profiles and values into 512-byte frames.
 Values use the key shape {(fixture_id, attribute): value}. Results from
 other modules carry a source as well, so strip it first:
@@ -21,6 +26,9 @@ from lumora.patch import UNIVERSE_SIZE
 
 MAX_VALUE = 65535
 TRANSITIONS = ("fade", "snap", "locked")
+
+
+DIMMER = "dimmer"  # made by profiles with `dimmed`
 
 
 def _int(value, name):
@@ -42,7 +50,8 @@ def _level(value, name="value"):
 
 
 class Profile:
-    def __init__(self, manufacturer, model, mode, channels, attributes):
+    def __init__(self, manufacturer, model, mode, channels, attributes,
+                 inverted=(), dimmed=()):
         """attributes: list of (name, coarse, fine or None, default).
 
         A fifth value, the transition, is optional.
@@ -74,18 +83,37 @@ class Profile:
                 used.add(off)
             self._attrs[name] = (coarse, fine, _level(default, "default"))
             self._transitions[name] = transition
+        self.inverted = self._names(inverted)
+        self.dimmed = self._names(dimmed)
+        if self.dimmed and DIMMER in self._attrs:
+            raise ValueError("a dimmed profile has no dimmer channel")
+
+    def _names(self, names):
+        if not isinstance(names, (list, tuple)):
+            raise ValueError("inverted and dimmed must be lists")
+        for name in names:
+            if _text(name, "attribute name") not in self._attrs:
+                raise ValueError("unknown attribute: " + name)
+        if len(set(names)) != len(names):
+            raise ValueError("attribute listed twice")
+        return sorted(names)
+
+    def _makes(self, attribute):
+        return attribute == DIMMER and bool(self.dimmed)
 
     def attributes(self):
-        """Sorted list of (name, coarse, fine, default); a snapshot."""
+        """Sorted list of (name, coarse, fine, default), those with channels."""
         return [(n,) + self._attrs[n] for n in sorted(self._attrs)]
 
     def has(self, attribute):
-        return attribute in self._attrs
+        return self._makes(attribute) or attribute in self._attrs
 
     def default(self, attribute):
-        return self._attrs[attribute][2]
+        return 0 if self._makes(attribute) else self._attrs[attribute][2]
 
     def transition(self, attribute):
+        if self._makes(attribute):
+            return "fade"
         return self._transitions[attribute]
 
     def _row(self, name, coarse, fine, default):
@@ -96,7 +124,9 @@ class Profile:
 
     def dumps(self):
         """Deterministic JSON, attributes sorted by name; "fade" is left out."""
+        mixing = {"inverted": self.inverted, "dimmed": self.dimmed}
         return json.dumps({
+            **{k: v for k, v in mixing.items() if v},
             "manufacturer": self.manufacturer, "model": self.model,
             "mode": self.mode, "channels": self.channels,
             "attributes": [self._row(*a) for a in self.attributes()]},
@@ -109,12 +139,17 @@ class Profile:
                  r.get("transition", "fade"))
                 for r in data["attributes"]]
         return cls(data["manufacturer"], data["model"], data["mode"],
-                   data["channels"], rows)
+                   data["channels"], rows,
+                   data.get("inverted", []), data.get("dimmed", []))
 
     def write(self, buf, base, values):
         """Write this fixture's channels into buf at 0-based index base."""
         for name, (coarse, fine, default) in self._attrs.items():
             v = values.get(name, default)
+            if name in self.inverted:
+                v = MAX_VALUE - v
+            if name in self.dimmed:
+                v = v * values.get(DIMMER, 0) // MAX_VALUE
             if fine is None:
                 buf[base + coarse - 1] = v >> 8
             else:

@@ -161,6 +161,42 @@
       "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"transition\":[]}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
     },
     {
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[\"cyan\"],\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}",
+      "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[\"cyan\"],\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+    },
+    {
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[],\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}",
+      "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[\"nope\"],\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[\"cyan\",\"cyan\"],\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[\"dimmer\"],\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":\"cyan\",\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[1],\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":null,\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"dimmer\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[\"cyan\"],\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+    },
+    {
       "error": true,
       "input": "[]"
     },
@@ -526,6 +562,143 @@
     }
   ],
   "render": [
+    {
+      "ok": {
+        "1": "0000000000ffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "patch": [
+        [
+          "f1",
+          1,
+          1,
+          5
+        ],
+        [
+          "f2",
+          1,
+          6,
+          5
+        ]
+      ],
+      "profiles": {
+        "f1": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[\"cyan\",\"magenta\",\"white\",\"yellow\"],\"inverted\":[\"cyan\",\"magenta\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}",
+        "f2": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"inverted\":[\"cyan\",\"magenta\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+      },
+      "values": []
+    },
+    {
+      "ok": {
+        "1": "edffffcb00edffffcb0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "patch": [
+        [
+          "f1",
+          1,
+          1,
+          5
+        ],
+        [
+          "f2",
+          1,
+          6,
+          5
+        ]
+      ],
+      "profiles": {
+        "f1": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[\"cyan\",\"magenta\",\"white\",\"yellow\"],\"inverted\":[\"cyan\",\"magenta\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}",
+        "f2": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"inverted\":[\"cyan\",\"magenta\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+      },
+      "values": [
+        [
+          "f1",
+          "dimmer",
+          65535
+        ],
+        [
+          "f1",
+          "cyan",
+          4660
+        ],
+        [
+          "f2",
+          "cyan",
+          4660
+        ]
+      ]
+    },
+    {
+      "ok": {
+        "1": "8080000021ffff00ff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "patch": [
+        [
+          "f1",
+          1,
+          1,
+          5
+        ],
+        [
+          "f2",
+          1,
+          6,
+          5
+        ]
+      ],
+      "profiles": {
+        "f1": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[\"cyan\",\"magenta\",\"white\",\"yellow\"],\"inverted\":[\"cyan\",\"magenta\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}",
+        "f2": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"inverted\":[\"cyan\",\"magenta\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+      },
+      "values": [
+        [
+          "f1",
+          "dimmer",
+          32768
+        ],
+        [
+          "f1",
+          "yellow",
+          65535
+        ],
+        [
+          "f1",
+          "white",
+          17185
+        ],
+        [
+          "f2",
+          "yellow",
+          65535
+        ]
+      ]
+    },
+    {
+      "error": true,
+      "patch": [
+        [
+          "f1",
+          1,
+          1,
+          5
+        ],
+        [
+          "f2",
+          1,
+          6,
+          5
+        ]
+      ],
+      "profiles": {
+        "f1": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[\"cyan\",\"magenta\",\"white\",\"yellow\"],\"inverted\":[\"cyan\",\"magenta\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}",
+        "f2": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"inverted\":[\"cyan\",\"magenta\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
+      },
+      "values": [
+        [
+          "f2",
+          "dimmer",
+          1
+        ]
+      ]
+    },
     {
       "ok": {},
       "patch": [],

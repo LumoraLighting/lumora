@@ -123,6 +123,27 @@ Type `tap` on the beat, or `tempo 128`. The second tap sets the tempo, and more 
 - `save` keeps the tempo in the show, but a new tempo alone does not count as unsaved.
 - Pause holds the beat too, so tap again afterwards.
 
+### More lamps and other types
+Open **Patch** on the control page, or use these commands:
+
+| Command | Does |
+|---|---|
+| `types` | List the types you can patch |
+| `patch 25 thru 28 generic-rgbw 4.1` | Add units 25 to 28, one after the other from universe 4, address 1 |
+| `patch 25 5.1` | Move a unit. Its cues stay |
+| `patch 25 generic-rgb 4.1` | Change the type. Values that the new type does not have go out of the cues |
+| `unpatch 25 thru 28` | Remove units, also from cues, groups and presets |
+| `patch` | List the patch |
+
+- `undo` works for all of it. Units may not overlap. When a universe is full, the next unit starts at address 1 of the next one.
+- With `--send`, a universe is sent as soon as something is patched in it.
+- Colours, presets and effects work across types. A command skips the selected units that do not have the attribute, and the reply says how many got it.
+- RGB lamps have `cyan`, `magenta` and `yellow` like the others, so `cyan 100` turns red off. The white LED is `white`, and the colour picker does not use it.
+- `generic-rgb` and `generic-rgbw` are for lamps without a dimmer channel. Lumora dims the colours. Use `generic-dimmer-rgb` and `generic-dimmer-rgbw` if the first channel is a dimmer. Patch an LED bar with several cells as one unit per cell.
+- The channel order must match the manual of the lamp. Otherwise, copy a file in `profiles/` under a new name and change it.
+- The first change to the patch puts the whole patch in the show. From then on the show does not use `--rig`. Older versions of Lumora cannot open it.
+- To start with no lamps at all, leave out `--rig` and `--profile` and give only `--cues`.
+
 ### During a show
 | Command | Does |
 |---|---|

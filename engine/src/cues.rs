@@ -415,6 +415,19 @@ impl CueList {
         changed
     }
 
+    /// Forget changes for keys that `keep` says no to, in every cue. Returns how
+    /// many there were.
+    pub fn retain(&mut self, keep: impl Fn(&Key) -> bool) -> usize {
+        let mut gone = 0;
+        for cue in self.cues.values_mut() {
+            let before = cue.changes.len();
+            cue.changes.retain(|k, _| keep(k));
+            cue.links.retain(|k, _| keep(k));
+            gone += before - cue.changes.len();
+        }
+        gone
+    }
+
     /// Names of all presets that cues are linked to.
     pub fn linked_presets(&self) -> BTreeSet<String> {
         let links = self.cues.values().flat_map(|c| c.links.values());

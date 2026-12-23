@@ -1,4 +1,4 @@
-//! A show: cues, named groups, presets and the tempo in one file.
+//! A show: cues, named groups, presets, the tempo and the patch in one file.
 //!
 //! A cue keeps the value of a preset as well as its name, so cues play without
 //! looking presets up. Changing a preset rewrites the cues that use it.
@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use crate::cues::CueList;
 use crate::effects::{self, DEFAULT_TEMPO};
 use crate::playback::Key;
+use crate::rig::{self, Units};
 use crate::selection::NamedGroups;
 
 /// What a preset holds for one attribute.
@@ -81,6 +82,8 @@ pub struct Show {
     pub presets: BTreeMap<String, Preset>,
     /// The tempo to start with, in hundredths of a beat per minute.
     pub tempo: u16,
+    /// `None` until the patch is changed: the show uses the rig it is opened with.
+    pub patch: Option<Units>,
 }
 
 impl Default for Show {
@@ -90,11 +93,32 @@ impl Default for Show {
             groups: NamedGroups::default(),
             presets: BTreeMap::new(),
             tempo: DEFAULT_TEMPO,
+            patch: None,
         }
     }
 }
 
 impl Show {
+    /// Take units out of the groups and presets. A group without units goes too.
+    pub fn remove_units(&mut self, units: &[String]) -> Result<(), String> {
+        for name in self.groups.names() {
+            let mut ids = self.groups.get(&name).unwrap_or_default();
+            let before = ids.len();
+            ids.retain(|id| !units.contains(id));
+            if ids.is_empty() && before > 0 {
+                self.groups.remove(&name).map_err(|e| e.to_string())?;
+            } else if ids.len() < before {
+                self.groups.set(&name, &ids).map_err(|e| e.to_string())?;
+            }
+        }
+        for level in self.presets.values_mut().flat_map(|p| p.values_mut()) {
+            if let Level::Each(each) = level {
+                each.retain(|id, _| !units.contains(id));
+            }
+        }
+        Ok(())
+    }
+
     pub fn dumps(&self) -> String {
         let mut presets = Map::new();
         for (name, preset) in &self.presets {
@@ -113,8 +137,12 @@ impl Show {
             DEFAULT_TEMPO => String::new(),
             t => format!(",\"tempo\":{t}"),
         };
+        let patch = match &self.patch {
+            None => String::new(),
+            Some(units) => format!(",\"patch\":{}", rig::dumps(units)),
+        };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{tempo}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{tempo}{patch}}}",
             self.cues.dumps(),
             self.groups.dumps(),
             Value::Object(presets)
@@ -143,6 +171,7 @@ impl Show {
                         .map_err(|e| format!("groups: {e}"))?
                 }
                 "presets" => show.presets = load_presets(value)?,
+                "patch" => show.patch = Some(rig::loads(value)?),
                 "tempo" => {
                     let tempo = value.as_u64().and_then(|t| u16::try_from(t).ok());
                     let tempo = tempo.filter(|t| (MIN_TEMPO..=MAX_TEMPO).contains(t));

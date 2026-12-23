@@ -23,8 +23,15 @@ def good():
     return prof().dumps()
 
 
+def mixing(**lists):
+    rows = [("cyan", 1, 4, 0), ("magenta", 2, None, 0), ("yellow", 3, None, 0),
+            ("white", 5, None, 0)]
+    return Profile("A", "RGBW", "m", 5, rows, **lists).dumps()
+
+
 def loads_inputs():
     g = good()
+    m = mixing(inverted=["yellow", "cyan"], dimmed=["cyan"])
     return [
         g,
         '{"manufacturer":"a","model":"b","mode":"c","channels":1,"attributes":[]}',
@@ -64,6 +71,15 @@ def loads_inputs():
         *(g.replace('"name":"shutter"', '"name":"shutter","transition":' + t)
           for t in ('"fade"', '"snap"', '"locked"', '"Snap"', '""', "null", "1",
                     "[]")),
+        m,
+        m.replace('["cyan"]', "[]"),
+        m.replace('["cyan"]', '["nope"]'),
+        m.replace('["cyan"]', '["cyan","cyan"]'),
+        m.replace('["cyan"]', '["dimmer"]'),
+        m.replace('["cyan"]', '"cyan"'),
+        m.replace('["cyan"]', "[1]"),
+        m.replace('["cyan"]', "null"),
+        m.replace('"white"', '"dimmer"'),
         "[]",
         "null",
         "",
@@ -113,7 +129,19 @@ def render_cases():
     mixed = Profile("A", "B", "C", 2, [("s", 1, None, 0x1200, "snap"),
                                        ("l", 2, None, 0x3400, "locked")]).dumps()
     five = Profile("A", "B", "C", 5, [("x", 1, None, 0)]).dumps()
+    ink = ["cyan", "magenta", "yellow"]
+    rgbw = mixing(inverted=ink, dimmed=ink + ["white"])
+    plain = mixing(inverted=ink)
+    five_two = [("f1", 1, 1, 5), ("f2", 1, 6, 5)]
     cases = [
+        # Colour mixing with and without a dimmer of its own.
+        (five_two, {"f1": rgbw, "f2": plain}, []),
+        (five_two, {"f1": rgbw, "f2": plain},
+         [["f1", "dimmer", 65535], ["f1", "cyan", 0x1234], ["f2", "cyan", 0x1234]]),
+        (five_two, {"f1": rgbw, "f2": plain},
+         [["f1", "dimmer", 0x8000], ["f1", "yellow", 65535], ["f1", "white", 0x4321],
+          ["f2", "yellow", 65535]]),
+        (five_two, {"f1": rgbw, "f2": plain}, [["f2", "dimmer", 1]]),
         # (patch adds, {fixture: profile text}, [[fixture, attr, value]])
         ([], {}, []),
         (two, {"f1": good(), "f2": good()}, []),

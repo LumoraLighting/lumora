@@ -1,0 +1,13 @@
+{
+  "manufacturer": "Generic",
+  "model": "RGB",
+  "mode": "red, green, blue",
+  "channels": 3,
+  "inverted": ["cyan", "magenta", "yellow"],
+  "dimmed": ["cyan", "magenta", "yellow"],
+  "attributes": [
+    {"name": "cyan", "coarse": 1, "fine": null, "default": 0},
+    {"name": "magenta", "coarse": 2, "fine": null, "default": 0},
+    {"name": "yellow", "coarse": 3, "fine": null, "default": 0}
+  ]
+}

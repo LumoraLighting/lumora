@@ -1,5 +1,10 @@
 //! Fixture profiles and frame rendering. Port of `lumora/profile.py`.
 //!
+//! A fixture that mixes red, green and blue has the attributes cyan, magenta
+//! and yellow like any other, listed as `inverted`: the channel is full when the
+//! attribute is zero. One without a dimmer channel lists the attributes that its
+//! `dimmer` scales as `dimmed`. It then has that attribute, with default 0.
+//!
 //! A [`Renderer`] validates a patch and its profiles once; `render_into` then
 //! fills caller-owned buffers without allocating.
 
@@ -33,6 +38,8 @@ pub enum Error {
     UnknownAttribute,
     LockedAttribute,
     UnknownTransition,
+    /// `inverted` or `dimmed` names something it cannot.
+    InvalidMixing,
     ChannelMismatch,
     BufferSize,
     Parse(String),
@@ -52,6 +59,7 @@ impl fmt::Display for Error {
             Error::UnknownAttribute => write!(f, "unknown attribute"),
             Error::LockedAttribute => write!(f, "attribute is locked"),
             Error::UnknownTransition => write!(f, "transition must be fade, snap or locked"),
+            Error::InvalidMixing => write!(f, "inverted and dimmed must list attributes once, and a dimmed profile has no dimmer channel"),
             Error::ChannelMismatch => write!(f, "channel count differs from patch"),
             Error::BufferSize => write!(f, "frame buffer count differs from universe count"),
             Error::Parse(m) => write!(f, "invalid profile text: {m}"),
@@ -68,6 +76,9 @@ fn text(value: &str, name: &'static str) -> Result<(), Error> {
         Ok(())
     }
 }
+
+/// The attribute that `dimmed` profiles make themselves.
+pub const DIMMER: &str = "dimmer";
 
 /// How an attribute may change.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -119,6 +130,8 @@ pub struct Profile {
     channels: u64,
     // name -> (coarse, fine, default, transition)
     attrs: BTreeMap<String, (u64, Option<u64>, u64, Transition)>,
+    inverted: BTreeSet<String>,
+    dimmed: BTreeSet<String>,
 }
 
 impl Profile {
@@ -161,14 +174,49 @@ impl Profile {
             mode: mode.to_string(),
             channels,
             attrs,
+            inverted: BTreeSet::new(),
+            dimmed: BTreeSet::new(),
         })
+    }
+
+    /// The same profile with inverted and dimmed attributes.
+    pub fn with_mixing(mut self, inverted: &[String], dimmed: &[String]) -> Result<Self, Error> {
+        let set = |names: &[String]| {
+            let set: BTreeSet<String> = names.iter().cloned().collect();
+            let known = set.iter().all(|n| self.attrs.contains_key(n));
+            (known && set.len() == names.len())
+                .then_some(set)
+                .ok_or(Error::InvalidMixing)
+        };
+        let (inverted, dimmed) = (set(inverted)?, set(dimmed)?);
+        if !dimmed.is_empty() && self.attrs.contains_key(DIMMER) {
+            return Err(Error::InvalidMixing);
+        }
+        (self.inverted, self.dimmed) = (inverted, dimmed);
+        Ok(self)
+    }
+
+    /// Whether `dimmer` is made by scaling other attributes.
+    fn makes(&self, attribute: &str) -> bool {
+        attribute == DIMMER && !self.dimmed.is_empty()
+    }
+
+    /// Manufacturer, model and mode.
+    pub fn label(&self) -> String {
+        format!("{} {}, {}", self.manufacturer, self.model, self.mode)
+    }
+
+    /// Everything that has a value: the rows, and a dimmer without a channel.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let made = self.makes(DIMMER).then_some(DIMMER);
+        self.attrs.keys().map(String::as_str).chain(made)
     }
 
     pub fn channels(&self) -> u64 {
         self.channels
     }
 
-    /// Snapshot sorted by name.
+    /// The attributes with channels, a snapshot sorted by name.
     pub fn attributes(&self) -> Vec<Attribute> {
         self.attrs
             .iter()
@@ -183,14 +231,20 @@ impl Profile {
     }
 
     pub fn has(&self, attribute: &str) -> bool {
-        self.attrs.contains_key(attribute)
+        self.makes(attribute) || self.attrs.contains_key(attribute)
     }
 
     pub fn default(&self, attribute: &str) -> Option<u64> {
+        if self.makes(attribute) {
+            return Some(0);
+        }
         self.attrs.get(attribute).map(|a| a.2)
     }
 
     pub fn transition(&self, attribute: &str) -> Option<Transition> {
+        if self.makes(attribute) {
+            return Some(Transition::Fade);
+        }
         self.attrs.get(attribute).map(|a| a.3)
     }
 
@@ -220,6 +274,19 @@ impl Profile {
         }
         out.push_str("],\"channels\":");
         out.push_str(&self.channels.to_string());
+        for (key, names) in [("dimmed", &self.dimmed), ("inverted", &self.inverted)] {
+            for (i, name) in names.iter().enumerate() {
+                if i == 0 {
+                    out.push_str(&format!(",\"{key}\":["));
+                } else {
+                    out.push(',');
+                }
+                write_json_string(&mut out, name);
+            }
+            if !names.is_empty() {
+                out.push(']');
+            }
+        }
         for (key, value) in [
             ("manufacturer", &self.manufacturer),
             ("mode", &self.mode),
@@ -276,6 +343,15 @@ impl Profile {
                 transition,
             });
         }
+        let names = |k: &str| match obj.get(k) {
+            None => Ok(Vec::new()),
+            Some(Value::Array(names)) => names
+                .iter()
+                .map(|n| n.as_str().map(str::to_string).ok_or(Error::InvalidMixing))
+                .collect(),
+            Some(_) => Err(Error::InvalidMixing),
+        };
+        let (inverted, dimmed) = (names("inverted")?, names("dimmed")?);
         let channels = int(field(obj, "channels")?, "channels must be an integer")?;
         Self::new(
             &string(obj, "manufacturer")?,
@@ -283,14 +359,22 @@ impl Profile {
             &string(obj, "mode")?,
             channels,
             &attributes,
-        )
+        )?
+        .with_mixing(&inverted, &dimmed)
     }
 
     /// Write this fixture's channels into `frame` at 0-based index `base`.
     /// The caller has checked `base + channels <= FRAME_SIZE` and the values.
     fn write(&self, frame: &mut Frame, base: usize, values: Option<&BTreeMap<String, u64>>) {
+        let dimmer = values.and_then(|m| m.get(DIMMER)).copied().unwrap_or(0);
         for (name, &(coarse, fine, default, _)) in &self.attrs {
-            let v = values.and_then(|m| m.get(name)).copied().unwrap_or(default);
+            let mut v = values.and_then(|m| m.get(name)).copied().unwrap_or(default);
+            if self.inverted.contains(name) {
+                v = MAX_VALUE - v;
+            }
+            if self.dimmed.contains(name) {
+                v = v * dimmer / MAX_VALUE;
+            }
             // Offsets were checked against `channels` and the patch range.
             frame[base + coarse as usize - 1] = (v >> 8) as u8;
             if let Some(fine) = fine {
