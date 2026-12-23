@@ -454,6 +454,36 @@ fn apply(state: &mut State, cue_id: &str, cue: &Cue) {
     }
 }
 
+/// What a cue wants for an attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Aim<'a> {
+    pub key: &'a Key,
+    pub value: u16,
+    /// The cue itself says so, and not an earlier one.
+    pub set: bool,
+}
+
+/// What these changes come to, one after another. Both halves on their own first,
+/// so that no change is looked at more often than it must be.
+fn all_of<'a>(changes: &[&'a Changes]) -> Vec<(&'a Key, Option<u16>)> {
+    let (first, second) = match changes {
+        [] => return Vec::new(),
+        [one] => return one.iter().map(|(k, v)| (k, *v)).collect(),
+        more => more.split_at(more.len() / 2),
+    };
+    let (first, second) = (all_of(first), all_of(second));
+    let mut out = Vec::with_capacity(first.len().max(second.len()));
+    let mut second = second.into_iter().peekable();
+    for old in first {
+        while let Some(new) = second.next_if(|(k, _)| *k < old.0) {
+            out.push(new);
+        }
+        out.push(second.next_if(|(k, _)| *k == old.0).unwrap_or(old));
+    }
+    out.extend(second);
+    out
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CueList {
     cues: BTreeMap<String, Cue>,
@@ -887,13 +917,6 @@ impl CueList {
         Ok(new)
     }
 
-    /// [`CueList::step`] in place.
-    pub fn step_in(&self, state: &mut State, cue_id: &str) -> Result<(), Error> {
-        let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
-        apply(state, cue_id, cue);
-        Ok(())
-    }
-
     /// Full state at a cue: (fixture, attribute) -> (value, source cue id).
     pub fn state_at(&self, cue_id: &str) -> Result<State, Error> {
         if !self.cues.contains_key(cue_id) {
@@ -907,6 +930,32 @@ impl CueList {
             }
         }
         Ok(state)
+    }
+
+    /// [`CueList::state_at`] in order and without copies, for big shows.
+    pub fn aims(&self, cue_id: &str) -> Result<Vec<Aim<'_>>, Error> {
+        if !self.cues.contains_key(cue_id) {
+            return Err(Error::UnknownCue);
+        }
+        let mut cues: Vec<(&String, &Cue)> = self.cues.iter().collect();
+        cues.sort_by_key(|(_, cue)| &cue.parsed);
+        let last = cues.iter().position(|(id, _)| *id == cue_id);
+        let last = last.ok_or(Error::UnknownCue)?;
+        // Nothing from before a block cue is left.
+        let block = cues[..=last].iter().rposition(|(_, cue)| cue.block);
+        let changes = cues[block.unwrap_or(0)..=last]
+            .iter()
+            .map(|(_, c)| &c.changes);
+        let all = all_of(&changes.collect::<Vec<_>>());
+        let own = &cues[last].1.changes;
+        let mut own = own.keys().peekable();
+        let mut aims = Vec::with_capacity(all.len());
+        for (key, value) in all {
+            while own.next_if(|k| *k < key).is_some() {}
+            let set = own.next_if(|k| *k == key).is_some();
+            aims.extend(value.map(|value| Aim { key, value, set }));
+        }
+        Ok(aims)
     }
 
     /// Same bytes as Python `json.dumps(rows, sort_keys=True, separators=(",", ":"))`.

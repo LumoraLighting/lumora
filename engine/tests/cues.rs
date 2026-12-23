@@ -22,6 +22,14 @@ fn summary(cl: &CueList) -> Value {
     let order = cl.order();
     let mut states = serde_json::Map::new();
     for id in &order {
+        let changes = cl.changes(id).unwrap();
+        let aims = cl.aims(id).unwrap();
+        let aims = aims.iter().map(|a| (a.key.clone(), a.value, a.set));
+        let state = cl.state_at(id).unwrap().into_iter();
+        assert!(aims.eq(state.map(|(k, (v, _))| {
+            let set = changes.contains_key(&k);
+            (k, v, set)
+        })));
         let rows: Vec<Value> = cl
             .state_at(id)
             .unwrap()

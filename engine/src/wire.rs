@@ -22,7 +22,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -32,6 +31,7 @@ use crate::fade::FadeSettings;
 use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 use crate::route::Routes;
+use crate::shown::Shown;
 
 pub const VERSION: u32 = 8;
 /// Plugins from this version on still mean what they say.
@@ -319,9 +319,9 @@ pub enum Answer {
     Look(Look),
     Values {
         /// What is sent, with effects and master.
-        output: Arc<Values>,
+        output: Shown,
         /// The same without them.
-        plain: Values,
+        plain: Shown,
     },
     Targets(BTreeMap<String, BTreeMap<String, u16>>),
     Unit {

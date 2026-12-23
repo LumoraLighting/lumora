@@ -19,9 +19,10 @@ use lumora_engine::effects::SPEED_UNIT;
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::output::Output;
 use lumora_engine::playback::{Key, Playback};
-use lumora_engine::profile::{Frame, Profile, Transition, Values};
+use lumora_engine::profile::{Frame, Profile, Transition};
 use lumora_engine::rig::{self, Rig, Types, Units};
 use lumora_engine::route::Routes;
+use lumora_engine::shown::Shown;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
     decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Patched, Play,
@@ -647,10 +648,10 @@ impl Runner {
             return Err(ODD.into());
         };
         let running = self.running(now_us)?;
-        let level_in = |values: &Values, unit: &str, attribute: &str| {
-            let set = values.get(unit).and_then(|v| v.get(attribute));
+        let level_in = |values: &Shown, unit: &str, attribute: &str| {
+            let set = values.get(unit, attribute).map(u64::from);
             let default = || self.editor.profile(unit)?.default(attribute);
-            set.copied().or_else(default)
+            set.or_else(default)
         };
         let mut held: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for ((unit, attribute), _) in self.editor.programmer() {
