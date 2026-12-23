@@ -1,4 +1,4 @@
-//! A show: cues, named groups and presets in one file.
+//! A show: cues, named groups, presets and the tempo in one file.
 //!
 //! A cue keeps the value of a preset as well as its name, so cues play without
 //! looking presets up. Changing a preset rewrites the cues that use it.
@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 
 use crate::cues::CueList;
-use crate::effects;
+use crate::effects::{self, DEFAULT_TEMPO};
 use crate::playback::Key;
 use crate::selection::NamedGroups;
 
@@ -29,6 +29,10 @@ impl Level {
         }
     }
 }
+
+/// 20 to 300 beats per minute.
+pub const MIN_TEMPO: u16 = 2_000;
+pub const MAX_TEMPO: u16 = 30_000;
 
 /// Attribute name to level.
 pub type Preset = BTreeMap<String, Level>;
@@ -70,11 +74,24 @@ pub fn merge(preset: &mut Preset, values: &BTreeMap<Key, u16>, units: &[String])
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Show {
     pub cues: CueList,
     pub groups: NamedGroups,
     pub presets: BTreeMap<String, Preset>,
+    /// The tempo to start with, in hundredths of a beat per minute.
+    pub tempo: u16,
+}
+
+impl Default for Show {
+    fn default() -> Show {
+        Show {
+            cues: CueList::default(),
+            groups: NamedGroups::default(),
+            presets: BTreeMap::new(),
+            tempo: DEFAULT_TEMPO,
+        }
+    }
 }
 
 impl Show {
@@ -91,8 +108,13 @@ impl Show {
             }
             presets.insert(name.clone(), Value::Object(attributes));
         }
+        // Left out where it says nothing, so older versions can read the show.
+        let tempo = match self.tempo {
+            DEFAULT_TEMPO => String::new(),
+            t => format!(",\"tempo\":{t}"),
+        };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{tempo}}}",
             self.cues.dumps(),
             self.groups.dumps(),
             Value::Object(presets)
@@ -121,6 +143,11 @@ impl Show {
                         .map_err(|e| format!("groups: {e}"))?
                 }
                 "presets" => show.presets = load_presets(value)?,
+                "tempo" => {
+                    let tempo = value.as_u64().and_then(|t| u16::try_from(t).ok());
+                    let tempo = tempo.filter(|t| (MIN_TEMPO..=MAX_TEMPO).contains(t));
+                    show.tempo = tempo.ok_or("tempo must be 2000 to 30000")?;
+                }
                 // Dropping it would lose data at the next save.
                 other => return Err(format!("unknown part {other}, from a newer version?")),
             }

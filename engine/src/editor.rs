@@ -19,7 +19,8 @@ store NUMBER: save the programmer in a cue | time NUMBER UP [DOWN [DELAY]] | fol
 group NAME: name the selected units, then f NAME | preset NAME: name the programmer values, then use NAME
 delete cue NUMBER (or group NAME, preset NAME) | renumber OLD NEW
 wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
-speed BPM | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
+speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
+name NUMBER TEXT: name a cue, without TEXT the name is removed
 list: show the cues | groups | presets | undo | redo";
 
 /// Effects in the cues: where their values are going.
@@ -28,6 +29,7 @@ pub type Running = BTreeMap<Key, u16>;
 const NEW_SPEED: f64 = 30.0;
 /// Faster movement cannot be seen as a cycle at 40 frames per second.
 const MAX_SPEED: f64 = 300.0;
+const MAX_NAME: usize = 60;
 
 /// The effect that an attribute has on the selected units.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +38,8 @@ pub struct Effect {
     /// Percent: the value it moves to, or the size for pan and tilt.
     pub to: f64,
     pub bpm: f64,
+    /// Beats for a cycle, if it follows the tempo.
+    pub beats: Option<f64>,
     pub spread: f64,
 }
 
@@ -207,7 +211,7 @@ impl Editor {
                 self.effect(running, word, &[attribute], to)
             }
             ("circle", [size]) => self.effect(running, word, &["pan", "tilt"], size),
-            ("speed" | "spread", [attribute @ .., n]) if attribute.len() <= 1 => {
+            ("speed" | "beats" | "spread", [attribute @ .., n]) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
                 self.edit(|s, units, _| s.adjust(running, units, word, only, n))
             }
@@ -243,10 +247,15 @@ impl Editor {
             ("time", [number, times @ ..]) if (1..=3).contains(&times.len()) => {
                 self.edit(|s, _, _| s.time(number, times))
             }
+            ("name", [number, ..]) => {
+                let name = rest.trim_start().strip_prefix(number).unwrap_or("").trim();
+                self.edit(|s, _, _| s.name(number, name))
+            }
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
             (
-                "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "spread" | "stop"
-                | "store" | "time" | "follow" | "group" | "preset" | "use" | "delete" | "renumber",
+                "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
+                | "stop" | "store" | "time" | "follow" | "group" | "preset" | "use" | "delete"
+                | "renumber",
                 _,
             ) => Err(format!("wrong use of {word}\n{HELP}")),
             _ if self.attributes.iter().any(|a| a == word) => {
@@ -294,6 +303,9 @@ impl Editor {
                 part(Param::To)
             },
             bpm: f64::from(get(0, Param::Speed).unwrap_or(0)) / SPEED_UNIT,
+            beats: get(0, Param::Beats)
+                .filter(|&b| b > 0)
+                .map(|b| f64::from(b) / 100.0),
             spread: match units.len() {
                 0 | 1 => 0.0,
                 n => (turn(0) - turn(1)).rem_euclid(1.0) * n as f64 * 100.0,
@@ -421,6 +433,9 @@ impl Editor {
         let mut out: Vec<String> = Vec::new();
         for id in cues.order() {
             let mut line = format!("cue {}", cues.number(&id).unwrap_or(&id));
+            if let Ok(Some(name)) = cues.name(&id) {
+                line += &format!(" {name}");
+            }
             line += &format!(
                 ": {}",
                 cues.changes(&id).map_or(String::new(), |c| count(c.keys()))
@@ -514,6 +529,9 @@ impl State {
                 let speed = old(self, Param::Speed).unwrap_or(speed);
                 self.put(unit, a, Param::Phase, phase);
                 self.put(unit, a, Param::Speed, speed);
+                if let Some(beats) = old(self, Param::Beats) {
+                    self.put(unit, a, Param::Beats, beats);
+                }
             }
         }
         Ok(format!(
@@ -559,25 +577,41 @@ impl State {
         only: Option<&str>,
         number: &str,
     ) -> Result<String, String> {
-        let speed = word == "speed";
-        let n = decimal(number, if speed { MAX_SPEED } else { 1000.0 })?;
-        if speed && n < 0.1 {
-            return Err("the slowest speed is 0.1. Use stop to end an effect".into());
+        let (min, max) = match word {
+            "speed" => (0.1, MAX_SPEED),
+            // At the fastest tempo, one beat is the fastest speed.
+            "beats" => (1.0, 64.0),
+            _ => (0.0, 1000.0),
+        };
+        let n = decimal(number, max)?;
+        if n < min {
+            return Err(format!("{word} goes from {min} to {max}"));
         }
+        let value = (n * SPEED_UNIT).round() as u16;
         let found = self.effects(running, units, only)?;
         for (attribute, units) in &found {
             for (i, unit) in units.iter().enumerate() {
-                if speed {
-                    let value = (n * SPEED_UNIT).round() as u16;
-                    self.put(unit, attribute, Param::Speed, value);
-                } else {
-                    let value = phase(i, units.len(), n);
-                    self.put(unit, attribute, Param::Phase, value);
+                match word {
+                    "beats" => self.put(unit, attribute, Param::Beats, value),
+                    "speed" => {
+                        self.put(unit, attribute, Param::Speed, value);
+                        if self.param(running, unit, attribute, Param::Beats).is_some() {
+                            self.put(unit, attribute, Param::Beats, 0);
+                        }
+                    }
+                    _ => {
+                        let value = phase(i, units.len(), n);
+                        self.put(unit, attribute, Param::Phase, value);
+                    }
                 }
             }
         }
         let names: Vec<&str> = found.keys().map(String::as_str).collect();
-        let unit = if speed { " BPM" } else { "%" };
+        let unit = match word {
+            "speed" => " BPM",
+            "beats" => "",
+            _ => "%",
+        };
         Ok(format!("{word} {n}{unit} on {}", names.join(" and ")))
     }
 
@@ -790,6 +824,19 @@ impl State {
         };
         self.show.cues.set_timing(&id, Some(timing)).map_err(text)?;
         Ok(format!("time set for cue {number}"))
+    }
+
+    fn name(&mut self, number: &str, name: &str) -> Result<String, String> {
+        let id = self.cue(number)?;
+        if name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+            return Err(format!("a name has at most {MAX_NAME} characters"));
+        }
+        let name = Some(name).filter(|n| !n.is_empty());
+        self.show.cues.set_name(&id, name).map_err(text)?;
+        Ok(match name {
+            Some(name) => format!("cue {number} is named {name}"),
+            None => format!("cue {number} has no name"),
+        })
     }
 
     fn follow(&mut self, number: &str, time: &str) -> Result<String, String> {

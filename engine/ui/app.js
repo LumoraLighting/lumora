@@ -68,6 +68,7 @@ async function poll() {
     const next = await response.json();
     if (next.error) throw new Error(next.error);
     state = next;
+    heard = performance.now();
     draw();
     alertText(state.problem ? `Output problem: ${state.problem}` : "");
   } catch (e) {
@@ -265,6 +266,12 @@ const toBpm = (v) => {
 };
 const fromBpm = (bpm) => (1000 * Math.log(Math.max(bpm, 0.5) / 0.5)) / Math.log(600);
 
+function addPace(row, beats) {
+  const o = make("option", "", `Every ${beats === 1 ? "beat" : `${beats} beats`}`);
+  o.value = beats;
+  row.pace.append(o);
+}
+
 const effectRows = new Map();
 function effectRow(on, attributes) {
   const position = on === "circle" || POSITION.includes(on);
@@ -296,10 +303,20 @@ function effectRow(on, attributes) {
   const each = (word, v) => attributes.map((a) => `${word} ${a} ${v}`);
   row.speed = slider("Speed", `speed ${on}`, { min: 0, max: 1000, step: 1 },
     (v) => each("speed", toBpm(v)), (v) => `${toBpm(v)} BPM`);
+  row.pace = make("select");
+  row.pace.setAttribute("aria-label", "Follow the tempo");
+  const own = make("option", "", "Own speed");
+  own.value = 0;
+  row.pace.append(own);
+  for (const n of [1, 2, 4, 8, 16, 32]) addPace(row, n);
+  row.pace.addEventListener("change", () => {
+    const beats = Number(row.pace.value);
+    send(beats ? each("beats", beats) : each("speed", toBpm(Number(row.speed.input.value))));
+  });
   row.spread = slider("Spread", `spread ${on}`, { min: 0, max: 400, step: 5 }, (v) => each("spread", v), percent);
   const stop = make("button", "", "Stop");
   stop.addEventListener("click", () => run(...attributes.map((a) => `stop ${a}`)));
-  row.e.append(row.name, row.to.e, row.speed.e, row.spread.e, stop);
+  row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop);
   $("running").append(row.e);
   return row;
 }
@@ -323,7 +340,12 @@ function drawEffects(attributes, enabled) {
     row.shape = effect.name;
     row.name.textContent = on === "circle" ? "Circle" : `${TOGETHER[on]?.[0] ?? title(on)} ${effect.name}`;
     row.to.set(on === "colour" ? hexOf((c) => found.get(c).to / 100) : effect.to);
-    row.speed.set(fromBpm(effect.bpm), `${Number(effect.bpm.toFixed(1))} BPM`);
+    const pace = effect.beats ?? 0;
+    if (![...row.pace.options].some((o) => Number(o.value) === pace)) addPace(row, pace);
+    if (document.activeElement !== row.pace || row.paceShown !== pace) row.pace.value = pace;
+    row.paceShown = pace;
+    row.speed.input.disabled = pace > 0;
+    row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
     row.spread.set(effect.spread);
   }
 }
@@ -394,7 +416,10 @@ function cueRow(cue) {
   let time = up === down ? seconds(up) : `${seconds(up)} up, ${seconds(down)} down`;
   if (delay) time += `, after ${seconds(delay)}`;
   if (cue.follow !== null) time += `, next cue at ${seconds(cue.follow)}`;
-  b.append(make("b", "", cue.number), make("span", "", time),
+  const about = make("div");
+  if (cue.name) about.append(make("span", "name", cue.name));
+  about.append(make("span", "time", time));
+  b.append(make("b", "", cue.number), about,
     make("span", "mark", cue.current ? "Live" : cue.next ? "Next" : ""));
   b.setAttribute("aria-pressed", cue.number === chosen);
   b.addEventListener("click", () => choose(cue));
@@ -410,6 +435,7 @@ function choose(cue) {
   $("down").value = down;
   $("delay").value = delay;
   $("follow").value = cue.follow ?? "";
+  $("cue-name").value = cue.name ?? "";
   draw();
 }
 
@@ -461,7 +487,7 @@ function draw() {
   $("no-cues").hidden = s.cues.length > 0;
 
   const live = s.cues.find((c) => c.current);
-  let status = live ? `Cue ${live.number}` : "No cue is live";
+  let status = live ? `Cue ${live.number}${live.name ? ` ${live.name}` : ""}` : "No cue is live";
   if (s.paused) status += " is paused";
   else if (s.fading) status += live ? " is fading" : ", fading out";
   else if (live) status += " is live";
@@ -470,10 +496,15 @@ function draw() {
   $("go").disabled = !s.cues.some((c) => c.next);
   $("back").disabled = !live;
   $("release").disabled = !live;
+  if (document.activeElement !== $("bpm")) $("bpm").value = Number(s.tempo.toFixed(1));
   $("pause").textContent = s.paused ? "Resume" : "Pause";
   $("pause").classList.toggle("on", s.paused);
 
-  const known = Boolean(cueCalled($("cue-number").value));
+  // A cue that was just stored is the chosen one; one that is gone is not.
+  const called = cueCalled($("cue-number").value);
+  if (chosen === null && called) return choose(called);
+  if (!called) chosen = null;
+  const known = Boolean(called);
   $("store").textContent = known ? "Update" : "Store";
   $("store").disabled = !s.programmer;
   $("goto").disabled = $("delete").disabled = $("times").disabled = !known;
@@ -502,18 +533,66 @@ click("save", () => {
   say("Choose a file name and press Enter.", false);
 });
 const number = () => $("cue-number").value.trim();
-submit("edit-cue", () => { if (!$("store").disabled) run(`store ${number()}`); });
+const cueName = () => $("cue-name").value.trim();
+submit("edit-cue", () => {
+  // Enter in a field below saves that field. Only Store records values.
+  if (document.activeElement !== $("store") && document.activeElement !== $("cue-number") && cueCalled(number())) return saveCue();
+  if ($("store").disabled) return;
+  const lines = [`store ${number()}`];
+  if (cueName() !== (cueCalled(number())?.name ?? "")) lines.push(`name ${number()} ${cueName()}`);
+  send(lines, newGesture());
+});
 click("goto", () => run(`c ${number()}`));
 click("delete", () => run(`delete cue ${number()}`));
-click("set-times", () => {
+// Only what was changed is sent, and it is one step for Undo.
+function saveCue() {
+  const cue = cueCalled(number());
+  if (!cue) return;
+  const [up0, down0, delay0] = (cue.time ?? [state.default_time, state.default_time, 0]).map(String);
   const value = (id, other) => $(id).value.trim() || other;
-  const up = value("up", String(state.default_time));
-  run(`time ${number()} ${up} ${value("down", up)} ${value("delay", "0")}`,
-    `follow ${number()} ${value("follow", "off")}`);
+  const up = value("up", up0);
+  const down = value("down", up);
+  const delay = value("delay", "0");
+  const follow = value("follow", "off");
+  const lines = [];
+  if (cueName() !== (cue.name ?? "")) lines.push(`name ${number()} ${cueName()}`);
+  if (up !== up0 || down !== down0 || delay !== delay0) lines.push(`time ${number()} ${up} ${down} ${delay}`);
+  if (follow !== String(cue.follow ?? "off")) lines.push(`follow ${number()} ${follow}`);
+  if (!lines.length) return say("Nothing was changed.", false);
+  send(lines, newGesture());
+}
+click("set-times", saveCue);
+
+// The tap counts when the finger lands, not when it lifts. A click without a
+// pointer comes from the keyboard.
+$("tap").addEventListener("pointerdown", (event) => { if (event.button === 0) run("tap"); });
+click("tap", (event) => { if (event.detail === 0) run("tap"); });
+document.addEventListener("keydown", (event) => {
+  if (event.key.toLowerCase() !== "t" || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.target.matches("input:not([type=range]), select")) return;
+  run("tap");
 });
+$("bpm").addEventListener("change", () => run(`tempo ${$("bpm").value.trim()}`));
+$("bpm").addEventListener("keydown", (event) => { if (event.key === "Enter") $("bpm").blur(); });
+let heard = 0;
+function beat() {
+  // Between two states the beat goes on by itself, so it does not stutter.
+  if (state) {
+    const minutes = state.paused ? 0 : (performance.now() - heard) / 60000;
+    const at = state.beat + minutes * state.tempo;
+    $("tap").classList.toggle("beat", at - Math.floor(at) < 0.25);
+  }
+  requestAnimationFrame(beat);
+}
+beat();
+
 $("cue-number").addEventListener("input", () => {
   const cue = cueCalled(number());
-  if (!cue) chosen = null;
+  if (!cue) {
+    // The name belongs to the cue that was shown.
+    if (chosen !== null) $("cue-name").value = "";
+    chosen = null;
+  }
   else {
     const typed = $("cue-number").value;
     choose(cue);

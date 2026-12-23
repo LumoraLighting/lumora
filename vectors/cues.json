@@ -560,6 +560,42 @@
       "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"follow_us\":true}]"
     },
     {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"name\":\"Vers \\u00e6 \\\"1\\\"\",\"follow_us\":5}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"follow_us\":5,\"id\":\"a\",\"name\":\"Vers \\u00e6 \\\"1\\\"\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"name\":null}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"name\":\"\"}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"name\":1}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"name\":[]}]"
+    },
+    {
       "error": true,
       "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"follow_us\":\"1\"}]"
     },

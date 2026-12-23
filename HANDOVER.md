@@ -27,6 +27,9 @@ Read AGENTS.md, CONTRIBUTING.md and REQUIREMENTS.md. Run bash test.sh (Python 3.
 - LUM-026 adds a control page to lumora-play, with --ui PORT (engine/src/web.rs, engine/ui). It is a first step and can be replaced: it only sends text commands and reads one JSON state (Runner::view). It listens on loopback only, checks Host and Origin, and has no login, so do not open it to a network without one.
 - The maintainer reported on 2026-12-23 that the control page works on a Mac.
 - LUM-027 adds effects (engine/src/effects.rs). An effect is a set of ordinary values such as dimmer.amount and dimmer.speed, so cues, tracking, presets and undo need no special cases. The numbers of the forms are stored in shows and must not change. There is no Python reference for it.
+- The maintainer reported on 2026-12-23 that effects work on a Mac.
+- LUM-028 adds cue names (in the cue list, in both Python and Rust) and a tempo that effects can follow (Beat in engine/src/effects.rs). The tempo is live: it is saved with the show, but it is not an undo step and does not make the show unsaved.
+- The maintainer decided on 2026-12-23 that access from an iPad or phone is for much later. Do not propose it as the next task.
 - The test rig is 24 Robe iForte LTX WB units in mode 1, patched back to back from universe 1 address 1 (maintainer, 2026-12-23). The profile in profiles/ follows Robe's DMX protocol version 1.7. The patch is in rigs/iforte-ltx-24. Confirm in Depence that units 10 and 19 start at 2.1 and 3.1. All other profiles are synthetic.
 - Each profile attribute is `fade` (default), `snap` or `locked` (LUM-021). Snap attributes change after the cue delay without passing through other functions. Locked ones, special_functions and max_light_intensity on the iForte LTX, always render the default, and cues and the programmer cannot set them.
 - Test with Depence on an isolated network first. Never transmit to a live rig by default.

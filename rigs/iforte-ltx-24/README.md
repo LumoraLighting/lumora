@@ -49,6 +49,7 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `attributes` | List the names that can be set |
 | `clear` | Empty the programmer, so the cues show again |
 | `store 1` | Save the programmer in cue 1, new or existing |
+| `name 1 First verse` | Name a cue. `name 1` removes the name |
 | `time 1 3`, `time 1 3 5 1` | Fade up, and optionally down and delay, in seconds |
 | `follow 1 10`, `follow 1 off` | Start the next cue by itself 10 seconds after cue 1 |
 | `group left` | Name the selected units. `f left` selects them again |
@@ -103,6 +104,7 @@ An effect moves an attribute on the selected units until you stop it. It is stor
 | `step`, `ramp` | Half the time on and half off, or a slide that starts over |
 | `circle 20`, `wave pan 20` | Move around the position now. The size is a percentage of the range |
 | `speed 30` | 30 BPM, that is 30 cycles per minute. From 0.1 to 300 |
+| `beats 4` | One cycle takes 4 beats of the tempo, from 1 to 64. `speed` gives the effect its own speed again |
 | `spread 100` | One wave over the selected units. 0 is all together, 200 is two waves |
 | `stop` | End the effects on the selected units. Store it to end them in a cue |
 
@@ -112,12 +114,22 @@ An effect moves an attribute on the selected units until you stop it. It is stor
 - A circle is even in DMX values. How round it looks on stage depends on where the unit points.
 - Fast steps and chases flash. Flashing light can trigger epileptic seizures.
 
+### Tempo
+Type `tap` on the beat, or `tempo 128`. The second tap sets the tempo, and more taps make it more precise. All effects with `beats` follow, also those in cues that are playing.
+
+- Effects with the same number of beats are always together. A new tempo does not make them jump.
+- One tap alone, after a pause of 3 seconds, only moves the beat to the tap.
+- Lumora does not know which beat is the first in a bar.
+- `save` keeps the tempo in the show, but a new tempo alone does not count as unsaved.
+- Pause holds the beat too, so tap again afterwards.
+
 ## Control page
 Add `--ui 7070` to the command and open http://127.0.0.1:7070/ in a browser on the same computer. The terminal must stay open, and its commands still work.
 
 - Click units to select them. Shift-click selects a range. The beams show dimmer, colour, zoom and where the dot is on the pan and tilt pad. They are a drawing, not a simulation of the stage.
 - Choose what to move under Effects and start it. Each running effect gets its own faders for value or size, speed and spread. They show the first selected unit.
 - Colour wheels, gobos, shutter and other attributes are not drawn. A dashed ring on a unit means that a colour wheel is in use.
+- Tap with the button or the T key. The button lights up on the beat. Choose how many beats an effect takes in its row.
 - One drag of a fader is one step for Undo.
 - Values you set are pink until you press Clear. Then the cues show again.
 - The command line at the bottom takes the same commands as the terminal, except that an empty line does nothing and `q` works only in the terminal.

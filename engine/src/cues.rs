@@ -123,6 +123,7 @@ struct Cue {
     /// Preset names for values that come from a preset. Only for keys that
     /// have a value in `changes`.
     links: BTreeMap<Key, String>,
+    name: Option<String>,
 }
 
 fn time(us: i64) -> Result<i64, Error> {
@@ -260,6 +261,7 @@ impl CueList {
                 timing: None,
                 follow_us: None,
                 links: BTreeMap::new(),
+                name: None,
             },
         );
         Ok(())
@@ -308,6 +310,19 @@ impl CueList {
         let follow_us = follow_us.map(time).transpose()?;
         let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
         cue.follow_us = follow_us;
+        Ok(())
+    }
+
+    pub fn name(&self, cue_id: &str) -> Result<Option<&str>, Error> {
+        let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
+        Ok(cue.name.as_deref())
+    }
+
+    /// `None` removes the name. Names need not be unique.
+    pub fn set_name(&mut self, cue_id: &str, name: Option<&str>) -> Result<(), Error> {
+        let name = name.map(|n| text(n, "name")).transpose()?;
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        cue.name = name.map(str::to_string);
         Ok(())
     }
 
@@ -519,6 +534,10 @@ impl CueList {
             }
             out.push_str(",\"id\":");
             write_json_string(&mut out, cid);
+            if let Some(name) = &cue.name {
+                out.push_str(",\"name\":");
+                write_json_string(&mut out, name);
+            }
             out.push_str(",\"number\":");
             write_json_string(&mut out, &cue.number);
             if let Some(t) = cue.timing {
@@ -606,6 +625,11 @@ impl CueList {
                 Some(v) => Some(v.as_i64().ok_or(Error::InvalidTime)?),
             };
             list.set_follow(id, follow)?;
+            let name = match obj.get("name") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_str().ok_or(Error::EmptyText("name"))?),
+            };
+            list.set_name(id, name)?;
         }
         Ok(list)
     }
