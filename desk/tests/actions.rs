@@ -115,6 +115,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "X" | "Y" | "Z" | "RX" | "RY" | "RZ" => "2",
         "ATTRIBUTE" if form.contains("DEGREES") => "pan",
         "ATTRIBUTE" if form.contains("KELVIN") => "cto",
+        "RADIUS" => "2",
         "DEGREES" => "45deg",
         "KELVIN" => "4000K",
         "AMOUNT" => "-10",

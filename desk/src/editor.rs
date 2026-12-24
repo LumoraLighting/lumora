@@ -11,7 +11,7 @@ use std::net::SocketAddrV4;
 use std::sync::Arc;
 
 use crate::actions;
-use crate::aim::{aim, Angles, Lamp, Travel};
+use crate::aim::{aim, floor, Angles, Lamp, Travel};
 use crate::earlier;
 use crate::families::{self, Families};
 use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
@@ -3152,6 +3152,63 @@ impl Editor {
             }
             Ok(reply)
         })
+    }
+
+    /// `select floor X Y RADIUS` selects the units whose beam meets the floor
+    /// within RADIUS metres of the point, in unit order. `now` is what is sent;
+    /// what it does not have is at the default of the type.
+    pub fn select_floor(
+        &mut self,
+        rest: &str,
+        now: impl Fn(&str, &str) -> Option<u16>,
+    ) -> Result<String, String> {
+        let args: Vec<&str> = rest.split_whitespace().collect();
+        let ["floor", x, y, radius] = args[..] else {
+            return Err(actions::wrong_use("select"));
+        };
+        let [x, y, _] = point([x, y, "0"])?;
+        let radius = decimal(radius, show::FARTHEST_M)?;
+        let within = |unit: &&String| {
+            let spot = self.floor_spot(unit, &now);
+            spot.is_some_and(|[a, b, _]| (a - x).hypot(b - y) <= radius)
+        };
+        let found = self.units.values().filter(within);
+        self.selection = found.cloned().collect();
+        Ok(match self.selection.is_empty() {
+            true => "no units selected".into(),
+            false => format!("{} selected", amount(&self.selected())),
+        })
+    }
+
+    /// Where the beam of a unit comes down on the floor. `None` if it has no
+    /// place, it is not known where it points, or the beam does not go down.
+    fn floor_spot(&self, unit: &str, now: impl Fn(&str, &str) -> Option<u16>) -> Option<[f64; 3]> {
+        let place = self.state.show.place(unit)?;
+        // From under the floor, a beam could only meet it going up.
+        if place.z < 0.0 {
+            return None;
+        }
+        let profile = self.kinds.profile(unit)?;
+        // A unit that cannot turn this way is in the middle.
+        let angle = |axis: &str| {
+            if !profile.names().any(|name| cells::plain(name).0 == axis) {
+                return Some(0.0);
+            }
+            let travel = Travel::new(profile.physical(axis)?)?;
+            let default = || u16::try_from(profile.default(axis)?).ok();
+            Some(travel.angle(now(unit, axis).or_else(default)?))
+        };
+        let angles = Angles {
+            pan: angle("pan")?,
+            tilt: angle("tilt")?,
+        };
+        let lamp = Lamp {
+            position: [place.x, place.y, place.z],
+            rx: place.rx,
+            ry: place.ry,
+            rz: place.rz,
+        };
+        floor(&lamp, angles)
     }
 
     /// `output 1 thru 4 artnet 10.0.0.5`

@@ -123,6 +123,11 @@ pub const ACTIONS: &[Action] = &[
         "sort x|y|z [down]",
         "Sort the selection by where units hang",
     ),
+    a(
+        Select,
+        "select floor X Y RADIUS",
+        "Select units by where their beam meets the floor",
+    ),
     a(Values, "ATTRIBUTE PERCENT", "Set a value"),
     a(
         Values,
@@ -580,6 +585,7 @@ pub const ACTIONS: &[Action] = &[
 const MORE: &[(&str, &str)] = &[
     ("f", "for example f 1 thru 12, f 1 5 9, f Front, f group 2, or f 25.1 thru 25.4 for cells"),
     ("sort", "from the lowest x, y or z to the highest, and with down the other way. Those at the same place keep their order, and units without a place come last. A cell hangs where its unit does. FIRST thru LAST and effects that are started after it follow the new order. A running effect takes it with spread"),
+    ("select", "the units whose beam meets the floor, z = 0, at most RADIUS metres from X Y, in place of the selection and in unit order. The beam is taken from what is sent now, with effects and offsets. A unit without pan and tilt points down as it is turned. Units without a place, with pan or tilt that are not in degrees, under the floor or with a beam that does not go down are not selected. X and Y are metres, from -1000 to 1000, and RADIUS from 0 to 1000. How bright a unit is does not matter"),
     ("why", "what sets each value, what it covers, and what is sent. The one that wins comes first"),
     ("preset", "as says which layer the new values go into: selective keeps one for each unit, global one for the type of each unit, family one for its family, or its type if it has none, and universal one for all units. Without as it is the type of the last save, which is family for a new preset and universal for an old one with a value for all units. The saved units lose narrower values of what is saved, and where they differ, the unit with the lowest number gives the shared value and the others keep their own. Pan and tilt are kept for each unit"),
     ("update", "each value set by hand goes into the cue that the current cue has it from, which is the current one or one before it. What no cue up to there has stays in the programmer. In a list with tracking off, the cues after the current one stay as they are. With preset, each value that the current cue has from a preset goes into that preset, into the layer that it comes from: the unit's own, its type, its family or universal. All cues that are linked to it follow. A preset from before layers that has one value for all units gives all of them the new one, and keeps a value for each unit if there are two. Other values are left"),
