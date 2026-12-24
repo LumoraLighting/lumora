@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::cells;
-use crate::effects;
+use crate::effects::{self, Param};
 use crate::fixtures::FixtureRegistry;
 use crate::link::unregistered_fixtures;
 use crate::patch::{Patch, UNIVERSE_SIZE};
@@ -178,6 +178,7 @@ pub fn renderer(units: &Units, types: &Types) -> Result<Renderer, String> {
 pub fn takes(profile: &Profile, name: &str) -> bool {
     match (profile.transition(name), effects::split(name)) {
         (Some(t), _) => t != Transition::Locked,
+        (None, Some((attribute, Param::Offset))) => takes(profile, attribute),
         (None, Some((attribute, _))) => profile.transition(attribute) == Some(Transition::Fade),
         (None, None) => false,
     }

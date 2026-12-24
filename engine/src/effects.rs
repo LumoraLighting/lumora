@@ -14,6 +14,10 @@
 //! * With `beats`, an effect follows the shared [`Beat`] instead of its own
 //!   speed: one cycle takes that many beats, and effects with the same number
 //!   are always together.
+//!
+//! `dimmer.offset` is no effect, but lies next to the attribute in the same way. It
+//! is added to the value, before effects. [`NO_OFFSET`] is nothing, 0 takes the
+//! whole range away and 65535 adds it. Those of several cue lists are added up.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -41,9 +45,29 @@ pub enum Param {
     Beats,
     /// The part of the cycle that a step is on, of 65536.
     Width,
+    /// What is added to the value, see [`offset_of`].
+    Offset,
 }
 
-const PARAMS: [(Param, &str); 7] = [
+/// The value of [`Param::Offset`] that adds nothing.
+pub const NO_OFFSET: u16 = 1 << 15;
+
+/// How much an offset adds. The whole range is 65535.
+pub fn offset_of(value: u16) -> i32 {
+    (i32::from(value) - i32::from(NO_OFFSET)) * 2
+}
+
+/// The value for an offset by this part of the range, from -1 to 1.
+pub fn offset_by(part: f64) -> u16 {
+    let value = f64::from(NO_OFFSET) + part * FULL / 2.0;
+    value.round().clamp(0.0, FULL) as u16
+}
+
+pub fn is_offset(name: &str) -> bool {
+    name.ends_with(".offset")
+}
+
+const PARAMS: [(Param, &str); 8] = [
     (Param::Amount, "amount"),
     (Param::To, "to"),
     (Param::Form, "form"),
@@ -51,6 +75,7 @@ const PARAMS: [(Param, &str); 7] = [
     (Param::Phase, "phase"),
     (Param::Beats, "beats"),
     (Param::Width, "width"),
+    (Param::Offset, "offset"),
 ];
 
 impl Param {
@@ -62,7 +87,7 @@ impl Param {
 
     /// Whether a change of this value fades. The others change at once.
     pub fn fades(self) -> bool {
-        matches!(self, Param::Amount | Param::To)
+        matches!(self, Param::Amount | Param::To | Param::Offset)
     }
 }
 
@@ -247,6 +272,25 @@ impl<'de> Deserialize<'de> for Kept {
 
 /// The values that describe an effect, by [`Param`].
 pub type Params = [u16; PARAMS.len()];
+
+/// Of an attribute that nothing moves.
+pub const STILL: Params = {
+    let mut params = [0; PARAMS.len()];
+    params[Param::Offset as usize] = NO_OFFSET;
+    params
+};
+
+/// Add the offsets to the values, both by place.
+pub fn shift(values: &mut [Option<u16>], running: &Running, defaults: &[u16]) {
+    for (place, params) in running {
+        let by = offset_of(params[Param::Offset as usize]);
+        if by != 0 {
+            let at = *place as usize;
+            let now = i32::from(values[at].unwrap_or(defaults[at]));
+            values[at] = Some((now + by).clamp(0, i32::from(u16::MAX)) as u16);
+        }
+    }
+}
 
 /// Effects in order of the place of the attribute that they move, which is first.
 pub type Running = [(u32, Params)];

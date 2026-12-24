@@ -19,7 +19,7 @@ use crate::show::{self, preset_value, Level, List, Show, PRIORITIES};
 use crate::trash::{Thrown, What};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS};
-use lumora_engine::effects::{self, Form, Param, SPEED_UNIT};
+use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::playback::{Key, NORMAL};
 use lumora_engine::profile::{Physical, Profile, Transition, Unit as Real};
@@ -165,7 +165,7 @@ fn count<'a>(keys: impl Iterator<Item = &'a Key>) -> String {
     let (mut values, mut running) = (0, 0);
     for (_, name) in keys {
         match effects::split(name) {
-            None => values += 1,
+            None | Some((_, Param::Offset)) => values += 1,
             Some((_, Param::Amount)) => running += 1,
             Some(_) => {}
         }
@@ -284,6 +284,69 @@ fn real(word: &str) -> Option<(&str, Real)> {
     Some((number, unit))
 }
 
+/// A unit can stand by itself: `45 deg` becomes `45deg`.
+fn join_units(args: &[&str]) -> Vec<String> {
+    let mut joined: Vec<String> = Vec::new();
+    for word in args {
+        match joined.last_mut() {
+            Some(n) if real(n).is_none() && real(word).is_some_and(|r| r.0.is_empty()) => {
+                n.push_str(word)
+            }
+            _ => joined.push(word.to_string()),
+        }
+    }
+    joined
+}
+
+fn number(word: &str) -> Result<f64, String> {
+    let n: Option<f64> = word.replace(',', ".").parse().ok();
+    n.filter(|n| n.is_finite())
+        .ok_or_else(|| format!("{word} is not a number"))
+}
+
+/// How much to add on each unit, as a part of the range from -1 to 1: `10`, `-5%`,
+/// `10deg` or `-10 thru 10`. `physical` is what the attribute is on each.
+fn amounts(
+    attribute: &str,
+    args: &[&str],
+    physical: &[Option<Physical>],
+) -> Result<Vec<f64>, String> {
+    let joined = join_units(args);
+    let words: Vec<&str> = joined.iter().map(String::as_str).collect();
+    let (first, last) = match words[..] {
+        [one] => (one, one),
+        [first, "thru", last] => (first, last),
+        _ => return Err(format!("for example: {attribute} 10, -10 or -10 thru 10")),
+    };
+    let unit = match (real(first), real(last)) {
+        (Some((_, a)), Some((_, b))) if a != b => {
+            return Err(format!("{first} and {last} are not in the same unit"))
+        }
+        (a, b) => a.or(b).map(|(_, unit)| unit),
+    };
+    let bare = |word: &str| match real(word) {
+        Some((n, _)) => number(n),
+        None => number(word.strip_suffix('%').unwrap_or(word)),
+    };
+    let (a, b) = (bare(first)?, bare(last)?);
+    let steps = (physical.len().max(2) - 1) as f64;
+    let each = physical.iter().enumerate().map(|(i, physical)| {
+        let n = a + (b - a) * i as f64 / steps;
+        let (part, most) = match unit {
+            None => (n / 100.0, "100%".to_string()),
+            Some(unit) => {
+                let (from, to) = physical_in(attribute, unit, *physical)?.ends();
+                (n / (to - from), real_text((to - from).abs(), unit))
+            }
+        };
+        match part.abs() <= 1.0 {
+            true => Ok(part),
+            false => Err(format!("{attribute} can change by {most} at most there")),
+        }
+    });
+    each.collect()
+}
+
 /// Such as `-22.5°` or `4000 K`.
 pub fn real_text(value: f64, unit: Real) -> String {
     match unit {
@@ -293,6 +356,21 @@ pub fn real_text(value: f64, unit: Real) -> String {
     }
 }
 
+/// What the attribute is in the real world, if it is in this unit.
+fn physical_in(
+    attribute: &str,
+    unit: Real,
+    physical: Option<Physical>,
+) -> Result<Physical, String> {
+    physical.filter(|p| p.unit() == unit).ok_or_else(|| {
+        let unit = match unit {
+            Real::Degrees => "degrees",
+            Real::Kelvin => "kelvin",
+        };
+        format!("not every selected type tells what {attribute} is in {unit}, so use percent")
+    })
+}
+
 /// The value of an attribute in this unit, on a type that has these ends.
 fn real_level(
     attribute: &str,
@@ -300,13 +378,7 @@ fn real_level(
     unit: Real,
     physical: Option<Physical>,
 ) -> Result<u16, String> {
-    let physical = physical.filter(|p| p.unit() == unit).ok_or_else(|| {
-        let unit = match unit {
-            Real::Degrees => "degrees",
-            Real::Kelvin => "kelvin",
-        };
-        format!("not every selected type tells what {attribute} is in {unit}, so use percent")
-    })?;
+    let physical = physical_in(attribute, unit, physical)?;
     physical.level(value).ok_or_else(|| {
         let (a, b) = physical.ends();
         let end = |v| real_text(v, unit);
@@ -822,6 +894,17 @@ impl Editor {
                 let units = self.selected();
                 self.edit(|s, _, _| s.stop(running, &units, only))
             }
+            ("offset", ["off"]) => {
+                let units = self.selected();
+                self.edit(|s, _, _| s.no_offset(running, &units, None))
+            }
+            ("offset", [attribute, "off"]) => {
+                let units = self.selected();
+                self.edit(|s, _, _| s.no_offset(running, &units, Some(attribute)))
+            }
+            ("offset", [attribute, amount @ ..]) if !amount.is_empty() => {
+                self.offset(attribute, amount)
+            }
             ("list", []) => Ok(self.cue_lines()),
             ("lists", []) => Ok(self.list_lines()),
             ("list", [number]) => self.state.find_list(number).map(|n| {
@@ -1033,10 +1116,10 @@ impl Editor {
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
             (
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
-                | "stop" | "store" | "priority" | "release" | "time" | "shift" | "mib" | "follow"
-                | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note" | "tag"
-                | "history" | "insert" | "macro" | "macros" | "record" | "add" | "cut" | "run"
-                | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
+                | "stop" | "offset" | "store" | "priority" | "release" | "time" | "shift" | "mib"
+                | "follow" | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note"
+                | "tag" | "history" | "insert" | "macro" | "macros" | "record" | "add" | "cut"
+                | "run" | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -1079,6 +1162,74 @@ impl Editor {
             }
         }
         self.edit(|s, _, _| s.effect(running, &units, word, attributes, to))
+    }
+
+    /// The selected units and cells that have the attribute, with what it is in the
+    /// real world.
+    fn targets(&self, attribute: &str) -> Result<(Vec<Target>, Vec<Option<Physical>>), String> {
+        if !self.sets(attribute) || effects::split(attribute).is_some() {
+            return Err(format!("no unit has {attribute}"));
+        }
+        if self.selection.is_empty() {
+            return Err("select units first, for example f 1 thru 12".into());
+        }
+        let units = self.having(attribute, false);
+        if units.is_empty() {
+            return Err(format!("the selected units have no {attribute}"));
+        }
+        let real = |t: &Target| self.kinds.profile(&t.unit)?.physical(&t.name(attribute));
+        let physical = units.iter().map(real).collect();
+        Ok((units, physical))
+    }
+
+    /// Lay something on top of the value, wherever that goes.
+    fn offset(&mut self, attribute: &str, amount: &[&str]) -> Result<String, String> {
+        let (units, physical) = self.targets(attribute)?;
+        let each = amounts(attribute, amount, &physical)?;
+        let levels = each.into_iter().map(effects::offset_by).collect();
+        let name = Param::Offset.of(attribute);
+        let many = crate::editor::amount(&units);
+        let amount = amount.join(" ");
+        self.edit(|s, _, _| {
+            s.put_all(&name, &units, levels);
+            Ok(format!("offset {attribute} {amount} on {many}"))
+        })
+    }
+
+    /// Change values once, from what `now` says they are.
+    pub fn change_by(
+        &mut self,
+        attribute: &str,
+        amount: &[&str],
+        now: impl Fn(&Target) -> Option<u16>,
+    ) -> Result<String, String> {
+        let (units, physical) = self.targets(attribute)?;
+        let each = amounts(attribute, amount, &physical)?;
+        let full = f64::from(u16::MAX);
+        let level = |(t, by): (&Target, f64)| {
+            let level = f64::from(now(t).unwrap_or(0)) + by * full;
+            level.round().clamp(0.0, full) as u16
+        };
+        let levels = units.iter().zip(each).map(level).collect();
+        let many = crate::editor::amount(&units);
+        let amount = amount.join(" ");
+        self.edit(|s, _, _| {
+            s.put_all(attribute, &units, levels);
+            Ok(format!("{attribute} by {amount} on {many}"))
+        })
+    }
+
+    /// What is laid on top of the attribute on the first selected unit, and whether
+    /// others have something else. The whole range is 65535.
+    pub fn offset_on(&self, running: &Running, attribute: &str) -> Option<(i32, bool)> {
+        let units = self.having(attribute, false);
+        let get = |t: &Target| {
+            let name = t.name(attribute);
+            let value = self.state.param(running, &t.unit, &name, Param::Offset);
+            effects::offset_of(value.unwrap_or(NO_OFFSET))
+        };
+        let first = get(units.first()?);
+        Some((first, units.iter().any(|t| get(t) != first)))
     }
 
     fn selected(&self) -> Vec<Target> {
@@ -2089,7 +2240,8 @@ impl State {
             for target in units {
                 let (unit, attribute) = &target.key(attribute);
                 self.programmer.retain(|(u, name), _| {
-                    u != unit || effects::split(name).is_none_or(|(a, _)| a != attribute)
+                    let its = |(a, p)| a == attribute && p != Param::Offset;
+                    u != unit || !effects::split(name).is_some_and(its)
                 });
                 let key = (unit.clone(), Param::Amount.of(attribute));
                 if running.get(&key).is_some_and(|&v| v > 0) {
@@ -2099,6 +2251,61 @@ impl State {
         }
         let names: Vec<&str> = found.keys().map(String::as_str).collect();
         Ok(format!("stopped {}", names.join(" and ")))
+    }
+
+    /// Take away offsets. One that is only in the programmer is taken out of it.
+    fn no_offset(
+        &mut self,
+        running: &Running,
+        units: &[Target],
+        only: Option<&str>,
+    ) -> Result<String, String> {
+        let on = running.iter().filter(|(_, v)| **v != NO_OFFSET);
+        let all = self.programmer.keys().chain(on.map(|(k, _)| k));
+        let found: BTreeSet<Key> = all
+            .filter(|(unit, name)| {
+                let Some((attribute, Param::Offset)) = effects::split(name) else {
+                    return false;
+                };
+                let (plain, cell) = match cells::split(attribute) {
+                    Some((plain, cell)) => (plain, Some(cell)),
+                    None => (attribute, None),
+                };
+                only.is_none_or(|o| o == plain || o == attribute)
+                    && units
+                        .iter()
+                        .any(|t| t.unit == *unit && (t.cell.is_none() || t.cell == cell))
+            })
+            .cloned()
+            .collect();
+        if found.is_empty() {
+            return Err("the selected units have no such offset".into());
+        }
+        let mut names = BTreeSet::new();
+        for key in found {
+            let entry = Entry {
+                value: NO_OFFSET,
+                preset: None,
+            };
+            names.extend(effects::split(&cells::plain(&key.1).0).map(|(a, _)| a.to_string()));
+            match running.get(&key).is_some_and(|v| *v != NO_OFFSET) {
+                true => self.programmer.insert(key, entry),
+                false => self.programmer.remove(&key),
+            };
+        }
+        let names: Vec<String> = names.into_iter().collect();
+        Ok(format!("no offset on {}", names.join(" and ")))
+    }
+
+    /// Put these values in the programmer.
+    fn put_all(&mut self, attribute: &str, units: &[Target], levels: Vec<u16>) {
+        for (target, value) in units.iter().zip(levels) {
+            let entry = Entry {
+                value,
+                preset: None,
+            };
+            self.programmer.insert(target.key(attribute), entry);
+        }
     }
 
     /// `physical` is what the attribute is in the real world, on each of the units.
@@ -2112,21 +2319,8 @@ impl State {
         if units.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
         }
-        // A unit can stand by itself: pan 45 deg.
-        let mut joined: Vec<String> = Vec::new();
-        for word in args {
-            match joined.last_mut() {
-                Some(n) if real(n).is_none() && real(word).is_some_and(|r| r.0.is_empty()) => {
-                    n.push_str(word)
-                }
-                _ => joined.push(word.to_string()),
-            }
-        }
+        let joined = join_units(args);
         let words: Vec<&str> = joined.iter().map(String::as_str).collect();
-        let number = |word: &str| -> Result<f64, String> {
-            let n: Option<f64> = word.replace(',', ".").parse().ok();
-            n.ok_or_else(|| format!("{word} is not a number"))
-        };
         let dmx = |n: &str| -> Result<u8, String> {
             let wrong = |_| format!("{n} is not a DMX value from 0 to 255");
             n.parse().map_err(wrong)
@@ -2175,13 +2369,7 @@ impl State {
                 ))
             }
         };
-        for (target, level) in units.iter().zip(levels) {
-            let entry = Entry {
-                value: level,
-                preset: None,
-            };
-            self.programmer.insert(target.key(attribute), entry);
-        }
+        self.put_all(attribute, units, levels);
         Ok(format!(
             "{attribute} {} on {}",
             args.join(" "),

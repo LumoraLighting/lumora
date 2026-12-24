@@ -121,6 +121,17 @@ pub const ACTIONS: &[Action] = &[
     a(Values, "ATTRIBUTE DEGREES", "Set degrees, such as 45deg"),
     a(Values, "ATTRIBUTE KELVIN", "Set kelvin, such as 4000K"),
     a(Values, "ATTRIBUTE dmx NUMBER", "Set a DMX value"),
+    a(
+        Values,
+        "ATTRIBUTE by AMOUNT",
+        "Change a value from what it is now",
+    ),
+    a(
+        Values,
+        "offset ATTRIBUTE AMOUNT",
+        "Lay something on top of a value, which stays there",
+    ),
+    a(Values, "offset [ATTRIBUTE] off", "Take offsets away"),
     a(Values, "clear", "Clear the values set by hand"),
     a(Values, "undo", "Undo"),
     a(Values, "redo", "Redo"),

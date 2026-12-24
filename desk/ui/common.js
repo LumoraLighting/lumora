@@ -29,6 +29,15 @@ function nice(physical, level) {
   const v = Number((Math.round(realOf(physical, level) / FINE[unit]) * FINE[unit]).toFixed(1));
   return Math.min(Math.max(from, to), Math.max(Math.min(from, to), v));
 }
+const signedText = (n) => (n > 0 ? `+${n}` : `${n}`);
+/** An offset in real units: `by` is a part of 65535. */
+const realBy = ({ from, to, unit }, by) => Number((Math.round((((to - from) * by) / FULL) / FINE[unit]) * FINE[unit]).toFixed(1)) + 0;
+/** An offset in words. */
+function offsetText(by, physical) {
+  if (showing === "dmx") return `dmx ${signedText(Math.round(by / 256))}`;
+  if (showing === "real" && physical) return `${signedText(realBy(physical, by))}${physical.unit === "K" ? " K" : "°"}`;
+  return `${signedText(Number(((by / FULL) * 100).toFixed(1)) + 0)}%`;
+}
 /** A value from 0 to 65535 in words. */
 function valueText(level, physical, digits = 1) {
   if (showing === "dmx") return `dmx ${level >> 8}`;

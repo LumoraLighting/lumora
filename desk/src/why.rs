@@ -4,6 +4,7 @@
 //! [`lumora_engine::wire::Why`], and the show knows what those things are called.
 
 use lumora_engine::cells;
+use lumora_engine::effects::{offset_of, Param};
 use lumora_engine::playback::{Key, NORMAL};
 use lumora_engine::profile::{Physical, DIMMER};
 use lumora_engine::wire::{Look, Origin, Source, Why};
@@ -107,6 +108,23 @@ impl Teller<'_> {
             })
         };
         let mut then = Vec::new();
+        for offset in &why.offset {
+            let from = self.source(&Param::Offset.of(&why.attribute), offset);
+            let by = f64::from(offset_of(offset.value)) / f64::from(FULL);
+            if by == 0.0 {
+                then.push(format!("an offset goes away: {from}"));
+                continue;
+            }
+            let percent = (by * 1000.0).round() / 10.0;
+            let real = self.physical(&why.attribute).map(|p| {
+                let (from, to) = p.ends();
+                let by = by * (to - from);
+                let sign = if by > 0.0 { "+" } else { "" };
+                format!(", {sign}{}", real_text(by, p.unit()))
+            });
+            let real = real.unwrap_or_default();
+            then.push(format!("an offset of {percent:+}%{real}: {from}"));
+        }
         if let Some(effect) = why.effect.last() {
             let from = self.source(&format!("{}.amount", why.attribute), effect);
             then.push(format!("an effect moves it: {from}"));

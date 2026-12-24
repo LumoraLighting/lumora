@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lumora_engine::cells;
 use lumora_engine::client::Client;
 use lumora_engine::cues::{CueList, Shift};
-use lumora_engine::effects::SPEED_UNIT;
+use lumora_engine::effects::{Param, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::output::Output;
 use lumora_engine::playback::{Key, Playback};
@@ -49,8 +49,8 @@ const APP: &str = "app NAME look, play or change lets a program in. app NAME key
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
 /// Commands that depend on the effects in the cues that are playing.
-const EFFECTS: [&str; 9] = [
-    "wave", "ramp", "step", "chase", "circle", "speed", "beats", "spread", "stop",
+const EFFECTS: [&str; 10] = [
+    "wave", "ramp", "step", "chase", "circle", "speed", "beats", "spread", "stop", "offset",
 ];
 
 /// An engine that speaks the same version never gives another kind of answer.
@@ -1032,16 +1032,46 @@ impl Runner {
         }
     }
 
+    /// `dimmer by -10`: from what cues and hands say now, without offsets.
+    fn change_by(
+        &mut self,
+        attribute: &str,
+        amount: &[&str],
+        now_us: i64,
+    ) -> Result<String, String> {
+        let Answer::Values { plain, .. } = self.link.ask(Ask::Values, now_us)? else {
+            return Err(ODD.into());
+        };
+        let units = self.editor.having(attribute, false);
+        let level = |t: &Target| {
+            let name = t.name(attribute);
+            let default = || {
+                let default = self.editor.profile(&t.unit)?.default(&name)?;
+                u16::try_from(default).ok()
+            };
+            Some((t.clone(), plain.get(&t.unit, &name).or_else(default)?))
+        };
+        let now: BTreeMap<Target, u16> = units.iter().filter_map(level).collect();
+        self.editor
+            .change_by(attribute, amount, |t| now.get(t).copied())
+    }
+
     fn change(&mut self, word: &str, rest: &str, now_us: i64) -> Result<String, String> {
         // Only commands about effects ask what is running.
         let running = match EFFECTS.contains(&word) {
             true => self.running(now_us)?,
             false => BTreeMap::new(),
         };
-        let Some(result) = self.editor.command(word, rest, &running) else {
-            return Err(actions::unknown(word));
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let mut reply = match words[..] {
+            ["by", ref amount @ ..] if self.editor.sets(word) => {
+                self.change_by(word, amount, now_us)?
+            }
+            _ => match self.editor.command(word, rest, &running) {
+                Some(result) => result?,
+                None => return Err(actions::unknown(word)),
+            },
         };
-        let mut reply = result?;
         let before = self.universes.clone();
         self.tell(now_us, false)?;
         if word == "store" {
@@ -1340,9 +1370,17 @@ impl Runner {
             let real = |t: &Target| self.editor.profile(&t.unit)?.physical(&t.name(name));
             let physical = shown.and_then(real);
             let physical = physical.filter(|p| having.iter().all(|t| real(t) == Some(*p)));
+            let offset = self.editor.offset_on(&running, name);
             json!({
                 "name": name,
                 "physical": physical.map(why::physical),
+                "offset": offset.map(|(by, _)| by),
+                "offset_mixed": offset.is_some_and(|(_, mixed)| mixed),
+                "offset_held": having.iter().any(|t| {
+                    let held = held.get(t.unit.as_str());
+                    let name = Param::Offset.of(&t.name(name));
+                    held.is_some_and(|h| h.contains(name.as_str()))
+                }),
                 // Nothing selected shows what there is.
                 "available": selection.is_empty() || first.is_some(),
                 "snap": snap == Some(Transition::Snap),

@@ -39,7 +39,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -390,6 +390,8 @@ pub struct Why {
     pub sources: Vec<Source>,
     /// The same for how much its effect moves it, if one does.
     pub effect: Vec<Source>,
+    /// What is added to it, see [`crate::effects::offset_of`]. All of them are.
+    pub offset: Vec<Source>,
     /// What comes of the sources, and that with effects, master and blackout.
     pub plain: u16,
     pub output: u16,

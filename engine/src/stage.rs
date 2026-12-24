@@ -17,7 +17,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use crate::cues::{self, CueList, MAX_TEMPO, MIN_TEMPO};
-use crate::effects::{self, Param, SPEED_UNIT};
+use crate::effects::{self, Param, NO_OFFSET, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
 use crate::news::Snapshot;
 use crate::output::{self, Output};
@@ -623,11 +623,19 @@ impl Stage {
                 if moves == 0 {
                     effect.clear();
                 }
+                let mut offset = sources(&Param::Offset.of(attribute));
+                // One that is set by hand or by a plugin goes before the lists.
+                let over = |s: &Source| !matches!(s.from, Origin::List { .. });
+                if offset.last().is_some_and(over) {
+                    offset.drain(..offset.len() - 1);
+                }
+                offset.retain(|s| s.value != NO_OFFSET || s.moving);
                 Why {
                     attribute: attribute.to_string(),
                     default: renderer.defaults()[place],
                     sources: sources(attribute),
                     effect,
+                    offset,
                     plain: level(&plain, place),
                     output: level(&output, place),
                     scaled_by: Vec::new(),

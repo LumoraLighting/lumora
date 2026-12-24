@@ -46,6 +46,9 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `dimmer 100`, `cyan 50` | Set percent on the selected units |
 | `pan 40 thru 60` | Spread the values over the selected units, in the order they were selected |
 | `pan 45deg`, `zoom 20deg`, `cto 4000K` | Set degrees or kelvin. Pan and tilt are 0 in the middle. `pan -30 thru 30deg` spreads them. Each type gets the value that is right for it |
+| `offset pan 10deg`, `offset dimmer -20` | Lay something on top of the value, wherever that goes. `offset pan -5 thru 5` spreads it. Store it in cues and presets like all else. Offsets of several cue lists are added together, and one set by hand replaces them while it is held |
+| `offset pan off`, `offset off` | Take offsets away on the selected units |
+| `dimmer by -10`, `pan by 10deg` | Change each unit once, from what it is now |
 | `colour_wheel_1 dmx 43` | Set the DMX value from Robe's chart, for wheels and the shutter |
 | `attributes` | List the names that can be set |
 | `clear` | Empty the programmer, so the cues show again |

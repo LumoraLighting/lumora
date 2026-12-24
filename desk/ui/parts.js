@@ -32,21 +32,27 @@ function dragging(e, move) {
   };
 }
 
-/** A fader from 0 to `most`. `lines` turns its position into commands. */
-function upright(name, key, most, lines, show = percent, by = 1) {
+/** A fader from `least` to `most`. `lines` turns its position into commands. */
+function upright(name, key, most, lines, show = percent, by = 1, least = 0) {
   const e = make("div", "fader");
   const track = make("div", "track");
   const fill = make("i");
   const out = make("span");
   track.append(fill, out);
   e.append(track, make("b", "", name));
-  Object.assign(track, { tabIndex: 0, role: "slider", ariaLabel: name, ariaOrientation: "vertical", ariaValueMin: 0, ariaValueMax: most });
+  Object.assign(track, { tabIndex: 0, role: "slider", ariaLabel: name, ariaOrientation: "vertical", ariaValueMin: least, ariaValueMax: most });
   let now = 0;
   let allowed = true;
   const place = (value, text = show(value)) => {
     now = value;
-    const height = `${(value / most) * 100}%`;
+    // From zero, which can be in the middle.
+    const part = (v) => (Math.min(most, Math.max(least, v)) - least) / (most - least);
+    const height = `${Math.abs(part(value) - part(0)) * 100}%`;
     if (fill.style.height !== height) fill.style.height = height;
+    if (least < 0) {
+      fill.style.bottom = `${Math.min(part(value), part(0)) * 100}%`;
+      fill.classList.toggle("down", value < 0);
+    }
     if (out.textContent !== text) out.textContent = text;
     track.ariaValueNow = Math.round(value);
     track.ariaValueText = text;
@@ -58,7 +64,7 @@ function upright(name, key, most, lines, show = percent, by = 1) {
   };
   const step = most > 100 ? 1 : Math.min(0.1, by / 10);
   const round = (v) => Number((Math.round(v / step) * step).toFixed(step < 0.1 ? 3 : 1));
-  const hand = dragging(track, (_, y, gesture) => put(round((1 - y) * most), gesture));
+  const hand = dragging(track, (_, y, gesture) => put(round(least + (1 - y) * (most - least)), gesture));
   let keys = null; // holding a key down is one gesture
   track.addEventListener("keydown", (event) => {
     const up = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 }[event.key];
@@ -66,7 +72,7 @@ function upright(name, key, most, lines, show = percent, by = 1) {
     event.preventDefault();
     keys ??= newGesture();
     hand.keep();
-    put(Math.min(most, Math.max(0, now + up * (event.shiftKey ? 10 : 1) * by)), keys);
+    put(Math.min(most, Math.max(least, now + up * (event.shiftKey ? 10 : 1) * by)), keys);
   });
   track.addEventListener("keyup", () => { keys = null; });
   return {
@@ -81,8 +87,8 @@ function upright(name, key, most, lines, show = percent, by = 1) {
   };
 }
 
-/** The name of a fader. Press it to type a value. */
-function typedName(name, snap, physical) {
+/** The name of a fader. Press it to type a value, or with `offset` an offset. */
+function typedName(name, snap, physical, offset = false) {
   const b = button(title(name), () => {
     const input = field(`${title(name)} value`, { placeholder: "" });
     let open = true; // taking the field away blurs it too
@@ -98,15 +104,16 @@ function typedName(name, snap, physical) {
       if (event.key === "Escape" || !text) return;
       // A plain number is in the unit that is shown.
       if (/^[-+\d.,]+(\s+thru\s+[-+\d.,]+)?$/i.test(text)) {
-        if (snap || showing === "dmx") text = `dmx ${text}`;
+        if (offset ? false : snap || showing === "dmx") text = `dmx ${text}`;
         else if (showing === "real" && physical) text += physical.unit;
       }
-      send([`${name} ${text}`], null, "typed");
+      send([`${offset ? "offset " : ""}${name} ${text}`], null, "typed");
     });
     b.replaceWith(input);
     input.focus();
   }, "name");
-  b.title = physical ? `Type a value, such as ${physical.unit === "K" ? "4000K" : "20deg"} or 50%` : "Type a value";
+  if (offset) b.title = `Type an offset, such as ${physical ? (physical.unit === "K" ? "-500K" : "-20deg") : "-20"} or off`;
+  else b.title = physical ? `Type a value, such as ${physical.unit === "K" ? "4000K" : "20deg"} or 50%` : "Type a value";
   return b;
 }
 
@@ -673,6 +680,8 @@ const parts = {
           : upright(title(name), name, 100, (v) => [`${name} ${real ? nice(physical, level(v)) + physical.unit : v}`],
             (v) => valueText(level(v), physical, 0), by);
         f.e.querySelector("b").replaceWith(typedName(name, snap, physical));
+        f.over = make("em");
+        f.e.firstChild.append(f.over);
         faders.set(name, f);
         return f.e;
       });
@@ -687,8 +696,57 @@ const parts = {
             fill(names);
           }
           const off = !state.selection.length;
-          for (const a of all)
+          for (const a of all) {
+            const over = faders.get(a.name).over;
+            setText(over, off || !a.offset ? "" : a.offset_mixed ? "offset" : offsetText(a.offset, a.physical));
+            over.title = "An offset lies on top";
             faders.get(a.name).set(a.snap ? a.value >> 8 : (a.value / FULL) * 100, { off, held: a.programmer, text: a.mixed ? "mixed" : undefined });
+          }
+        },
+      };
+    },
+  },
+
+  offsets: {
+    name: "Offsets", about: "What lies on top of the values of what is selected", group: LIGHT, size: [420, 300],
+    make(body) {
+      const MOST = 50; // percent of the range, up and down
+      const whole = make("div", "offsets");
+      const box = make("div", "faders");
+      const none = button("Take all away", () => run("offset off"));
+      whole.append(box, none);
+      body.append(whole);
+      let faders = new Map();
+      const order = [...MAIN, ...POSITION];
+      const place = (a) => (order.includes(a.name) ? order.indexOf(a.name) : order.length);
+      const fill = filled(box, ([name, physical]) => {
+        const real = showing === "real" && physical;
+        const by = (v) => (v / 100) * FULL;
+        // One that is nearly nothing is nothing.
+        const near = (v) => (Math.abs(v) < 0.5 ? 0 : v);
+        const step = real ? ((physical.unit === "K" ? 50 : 1) / Math.abs(physical.to - physical.from)) * 100 : 1;
+        const f = upright(title(name), `offset ${name}`, MOST,
+          (v) => [`offset ${name} ${real ? realBy(physical, by(near(v))) + physical.unit : near(v)}`],
+          (v) => offsetText(by(near(v)), physical), Math.max(step, 0.5), -MOST);
+        f.e.querySelector("b").replaceWith(typedName(name, false, physical, true));
+        faders.set(name, f);
+        return f.e;
+      });
+      let last = "";
+      return {
+        draw() {
+          // Wheels have positions, and nothing between them.
+          const all = state.attributes.filter((a) => a.available && !a.snap).sort((a, b) => place(a) - place(b));
+          const names = all.map((a) => [a.name, a.physical, showing]);
+          if (JSON.stringify(names) !== last) {
+            last = JSON.stringify(names);
+            faders = new Map();
+            fill(names);
+          }
+          const off = !state.selection.length;
+          none.disabled = off || !state.attributes.some((a) => a.available && (a.offset || a.offset_mixed));
+          for (const a of all)
+            faders.get(a.name).set(((a.offset ?? 0) / FULL) * 100, { off, held: a.offset_held, text: a.offset_mixed ? "mixed" : offsetText(a.offset ?? 0, a.physical) });
         },
       };
     },
