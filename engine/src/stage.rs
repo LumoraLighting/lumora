@@ -6,8 +6,11 @@
 //!
 //! A cue uses its own timing, or the default fade when it has none. A cue with
 //! a follow time starts the next cue by itself, exactly that long after its own
-//! start however often `tick` is called. Pausing holds that time too. After
-//! [`Play::Back`] nothing follows until the next go, so going back stays there.
+//! start however often `tick` is called. A cue with a hang starts the next one
+//! that long after it is complete instead, which is when the last fade that its
+//! start began has arrived, or that much before if the hang is negative, but not
+//! before the cue itself. Pausing holds both times too. After [`Play::Back`]
+//! nothing follows until the next go, so going back stays there.
 //!
 //! [`Stage::keep`] gives all that another stage needs to go on with
 //! [`Stage::resume`], except for what plugins have set.
@@ -962,9 +965,20 @@ impl Stage {
         };
         // The current cue may have been removed; then nothing follows it.
         let follow = list.cues.follow_us(id).unwrap_or(None);
+        let hang = list.cues.hang_us(id).unwrap_or(None);
+        let paced = |us| self.playback.paced_us(number, us);
+        // From the start of the current cue. A time that cannot be worked out
+        // starts nothing.
+        let after = match follow {
+            Some(follow) => Some(paced(follow)),
+            None => hang
+                .zip(self.playback.cue_complete_us(number))
+                .and_then(|(hang, complete)| complete.checked_add(paced(hang)))
+                .map(|after| after.max(0)),
+        };
         // The last cue has nothing to follow it.
         let next = self.playback.next_cue(number, &list.cues).ok();
-        Ok(next.zip(follow.map(|f| self.playback.paced_us(number, f) - elapsed)))
+        Ok(next.zip(after.and_then(|after| after.checked_sub(elapsed))))
     }
 
     /// Start the cues that were due by `now_us`, each at its exact time.
@@ -982,7 +996,10 @@ impl Stage {
             let Some((left, number, next)) = first else {
                 break;
             };
-            self.start(number, &next, now_us + left, true)?;
+            // An edit can make a cue due before the last command, and time does
+            // not run backwards.
+            let at = now_us.saturating_add(left).max(self.playback.last_us());
+            self.start(number, &next, at, true)?;
         }
         for (&number, list) in &self.lists {
             let done = self.playback.prepare(number, &list.cues, now_us);
