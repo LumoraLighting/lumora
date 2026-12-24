@@ -338,6 +338,7 @@ function cueExtras(c) {
     ...(c.block ? ["blocked"] : []),
     ...(c.assert ? ["asserts"] : []),
     ...(c.follow !== null ? [`next cue at ${seconds(c.follow)}`] : []),
+    ...(c.hang !== null ? [c.hang < 0 ? `next cue ${seconds(-c.hang)} before the fades` : `next cue ${seconds(c.hang)} after the fades`] : []),
     ...(c.tempo !== null ? [`${c.tempo} BPM`] : []),
   ].join(", ");
 }
@@ -643,6 +644,9 @@ function cueTimes(body, o) {
   const shift = input("Shift", { placeholder: "off" });
   shift.row.title = "The selected units start one after another, in the order you selected them. The last one starts this much after the first";
   const follow = input("Next cue after", { placeholder: "off" });
+  // A negative hang must be typeable: a phone's decimal keypad has no minus sign.
+  const hang = input("Hang", { placeholder: "off", inputMode: "text" });
+  hang.row.title = "Seconds from the end of this cue's fades to the next cue's start. Negative: the next cue starts this long before the fades end";
   const tempo = input("BPM at start", { placeholder: "off" });
   const from = make("select");
   for (const [value, text] of [["start", "first to last"], ["reverse", "last to first"], ["middle", "from the middle"], ["ends", "from the ends"]]) from.add(new Option(text, value));
@@ -673,13 +677,15 @@ function cueTimes(body, o) {
   buttons.append(save, reshift);
   const pick = make("label", "", "Cue");
   pick.append(which);
-  form.append(pick, name.row, up.row, down.row, delay.row, shift.row, fromRow, follow.row, tempo.row, checks, table, buttons);
+  form.append(pick, name.row, up.row, down.row, delay.row, shift.row, fromRow, follow.row, hang.row, tempo.row, checks, table, buttons);
   const none = make("p", "none", "No cues yet.");
   body.append(none, form);
 
   let number = null; // of the cue in the fields
   let loaded = null; // the cue as it was put there
   let typedIn = false;
+  let loadedFollow = ""; // what the follow and hang fields showed when they were filled in
+  let loadedHang = "";
   let rows = new Map();
   const cues = () => cuesOf(theList(o));
   const cue = () => cues().find((c) => c.number === number);
@@ -694,6 +700,9 @@ function cueTimes(body, o) {
     shift.value = c.shifts.all?.time ?? "";
     from.value = order(c);
     follow.value = c.follow ?? "";
+    hang.value = c.hang ?? "";
+    loadedFollow = follow.value;
+    loadedHang = hang.value;
     tempo.value = c.tempo ?? "";
     mib.checked = c.mib;
     block.box.checked = c.block;
@@ -755,7 +764,16 @@ function cueTimes(body, o) {
     if (mib.checked !== c.mib) lines.push(`mib ${number} ${mib.checked ? "on" : "off"}`);
     if (block.box.checked !== c.block) lines.push(`${block.box.checked ? "block" : "unblock"} ${number}`);
     if (assert.box.checked !== c.assert) lines.push(`assert ${number} ${assert.box.checked ? "on" : "off"}`);
-    for (const [word, f, old] of [["follow", follow, c.follow], ["tempo", tempo, c.tempo]])
+    // A follow and a hang replace each other, so only one of them can be set in a Save.
+    // Offs go first: a set takes the other away, and an off after it would not undo it.
+    // Only a field that the person changed, against what it showed when it was filled in.
+    const changed = [["follow", follow, loadedFollow], ["hang", hang, loadedHang]].filter(([, f, shown]) => text(f) !== shown);
+    const set = changed.filter(([, f]) => text(f));
+    // A set takes the other one away, so one set is sent alone, and a refused one leaves the other.
+    if (set.length === 2) return say("A cue has a follow or a hang, not both. Nothing was saved. Set one, and clear the other.", true);
+    if (set.length === 1) lines.push(`${set[0][0]} ${number} ${text(set[0][1])}`);
+    else lines.push(...changed.map(([word]) => `${word} ${number} off`));
+    for (const [word, f, old] of [["tempo", tempo, c.tempo]])
       if ((text(f) || "off") !== String(old ?? "off")) lines.push(`${word} ${number} ${text(f) || "off"}`);
     if (!lines.length) return say("Nothing was changed.", false, "typed");
     send(inList(o, lines), newGesture());
@@ -1285,7 +1303,7 @@ const parts = {
   },
 
   times: {
-    name: "Cue times", about: "Fade, delay, shift, follow and name of a cue", group: CUES, size: [500, 480], list: true,
+    name: "Cue times", about: "Fade, delay, shift, follow, hang and name of a cue", group: CUES, size: [500, 480], list: true,
     make: cueTimes,
   },
 
