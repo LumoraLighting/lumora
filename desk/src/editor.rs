@@ -621,23 +621,30 @@ fn keep_borrowed(preset: &Preset, layers: &mut Layers, sources: &Sources) {
 
 /// The values for all units from before the layers, of the attributes that are
 /// saved now. Universal holds them just as well, also for units that are patched
-/// later. Pan and tilt can only stay as one value for each unit.
+/// later. Pan and tilt can only stay as one value for each unit, and for
+/// `before_layers` all of them do, as layers have none for all units.
 fn keep_common(
     preset: &mut Preset,
     layers: &mut Layers,
     saved: &BTreeSet<String>,
+    before_layers: bool,
     sources: &Sources,
 ) {
     let old = preset.iter().filter_map(|(name, level)| match level {
-        Level::All(v) if saved.contains(&cells::plain(name).0) => Some((name.clone(), *v)),
+        Level::All(v)
+            if saved.contains(&cells::plain(name).0) || before_layers && per_unit(name) =>
+        {
+            Some((name.clone(), *v))
+        }
         _ => None,
     });
     let old: Vec<(String, u16)> = old.collect();
+    let there = layers.universal.clone();
     for (name, value) in old {
         preset.remove(&name);
         if !per_unit(&name) {
-            // One for all cells there would go before one for a cell here.
-            if !layers.universal.contains_key(&cells::plain(&name).0) {
+            // One that was there for all cells goes before this one for a cell.
+            if !there.contains_key(&cells::plain(&name).0) {
                 layers.universal.entry(name).or_insert(value);
             }
             continue;
@@ -650,6 +657,42 @@ fn keep_common(
         }
         preset.insert(name, Level::Each(each));
     }
+}
+
+/// A value from before the layers for one cell of all units went before what a
+/// unit or its type had for all cells. In layers it is the other way round, so it
+/// is also kept beside each of those. Returns where it is now a unit's own.
+fn keep_cells(preset: &mut Preset, layers: &mut Layers, sources: &Sources) -> Vec<Key> {
+    let old = preset.iter().filter_map(|(name, level)| {
+        let (plain, cell) = cells::plain(name);
+        let each = matches!(preset.get(&plain), Some(Level::Each(_)));
+        match level {
+            Level::All(v) if cell.is_some() && each && !per_unit(name) => {
+                Some((name.clone(), plain, *v))
+            }
+            _ => None,
+        }
+    });
+    let old: Vec<(String, String, u16)> = old.collect();
+    let mut kept = Vec::new();
+    for (name, plain, value) in old {
+        preset.remove(&name);
+        layers.universal.insert(name.clone(), value);
+        for values in layers.types.values_mut() {
+            if values.contains_key(&plain) {
+                values.entry(name.clone()).or_insert(value);
+            }
+        }
+        for unit in &sources.kinds.order {
+            let key = (unit.clone(), plain.clone());
+            let cell = !sources.places(unit, &name).is_empty();
+            if cell && own_value(preset, &key).is_some() {
+                put_own(preset, unit, name.clone(), value);
+                kept.push((unit.clone(), name.clone()));
+            }
+        }
+    }
+    kept
 }
 
 fn put_own(preset: &mut Preset, unit: &str, name: String, value: u16) {
@@ -698,14 +741,49 @@ fn drop_shared(values: &mut show::Shared, name: &str, shared: impl FnOnce() -> B
         values.retain(|held, _| cells::plain(held).0 != plain);
         return;
     };
+    let shared = shared();
+    // What no unit here has as a cell takes nothing away.
+    if !shared.contains(&cell) {
+        return;
+    }
     let Some(value) = values.remove(&plain) else {
         return;
     };
-    for other in shared().into_iter().filter(|&c| c != cell) {
+    for other in shared.into_iter().filter(|&c| c != cell) {
         values
             .entry(cells::of(&plain, Some(other)))
             .or_insert(value);
     }
+}
+
+/// [`drop_shared`] for the values of a family. The types in it without cells
+/// keep what was for all cells as values of their own type.
+fn drop_family(
+    layers: &mut Layers,
+    family: &str,
+    name: &str,
+    patched: &BTreeSet<&str>,
+    sources: &Sources,
+) {
+    let Some(values) = layers.families.get_mut(family) else {
+        return;
+    };
+    let (plain, cell) = cells::plain(name);
+    let members = patched.iter().copied();
+    let members: Vec<&str> = members
+        .filter(|k| sources.family(k) == Some(family))
+        .collect();
+    let shared = sources.cells_of(members.iter().copied());
+    let splits = cell.is_some_and(|c| shared.contains(&c));
+    if let Some(&value) = values.get(&plain).filter(|_| splits) {
+        for kind in members {
+            if sources.cells_of([kind].into_iter()).is_empty() {
+                let own = layers.types.entry(kind.to_string()).or_default();
+                own.entry(plain.clone()).or_insert(value);
+            }
+        }
+    }
+    drop_shared(values, name, || shared);
 }
 
 /// Write `new` values, each into its layer. The units of `new` lose narrower
@@ -719,11 +797,13 @@ fn save_layered(
     before_layers: bool,
     sources: &Sources,
 ) {
+    let mut cells_for_all = Vec::new();
     if before_layers {
         keep_borrowed(preset, layers, sources);
+        cells_for_all = keep_cells(preset, layers, sources);
     }
     let saved = new.keys().map(|(_, name)| cells::plain(name).0).collect();
-    keep_common(preset, layers, &saved, sources);
+    keep_common(preset, layers, &saved, before_layers, sources);
     let patched: BTreeSet<&str> = sources.kinds.of.values().map(String::as_str).collect();
     for ((unit, name), (_, at)) in new {
         drop_own(preset, unit, name, sources);
@@ -756,11 +836,7 @@ fn save_layered(
             }
         }
         if let Some(family) = families {
-            if let Some(values) = layers.families.get_mut(family) {
-                let of = patched.iter().copied();
-                let of = of.filter(|k| sources.family(k) == Some(family));
-                drop_shared(values, name, || sources.cells_of(of));
-            }
+            drop_family(layers, family, name, &patched, sources);
         }
         // A whole value is not hidden by one for a cell in its own layer.
         let (plain, cell) = cells::plain(name);
@@ -796,6 +872,17 @@ fn save_layered(
         let sees = |place: &String| layers.value(kind, family, place) == Some(*value);
         if *at == At::Own || places.is_empty() || !places.iter().all(sees) {
             put_own(preset, unit, name.clone(), *value);
+        }
+    }
+    // A cell that is saved for all units changes for all of them, as it did.
+    for (unit, name) in cells_for_all {
+        let all = new
+            .iter()
+            .any(|((_, n), (_, at))| *n == name && *at == At::Universal);
+        let value = layers.universal.get(&name).filter(|_| all);
+        let key = (unit, name);
+        if let Some(&value) = value.filter(|_| !new.contains_key(&key)) {
+            put_own(preset, &key.0, key.1, value);
         }
     }
     preset.retain(|_, level| !matches!(level, Level::Each(each) if each.is_empty()));

@@ -1,5 +1,7 @@
 //! Values in degrees and kelvin. Nothing is sent.
 
+use std::collections::BTreeMap;
+
 use lumora_desk::editor::Editor;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::{Layers, PresetType, Shared, Show};
@@ -844,7 +846,7 @@ fn with_layers(show: &str, layers: Layers) -> (String, String) {
     (show.dumps(), id)
 }
 
-fn of(name: &str, all: &[(&str, u16)]) -> std::collections::BTreeMap<String, Shared> {
+fn of(name: &str, all: &[(&str, u16)]) -> BTreeMap<String, Shared> {
     [(name.to_string(), values(all))].into()
 }
 
@@ -1471,5 +1473,188 @@ fn a_word_that_is_no_type_of_preset_is_refused() {
     assert_eq!(show.preset_type("preset-1"), PresetType::Global);
     for name in ["Same as above", "Bright as day in June", "Preset 7"] {
         assert!(names.contains(&name), "{names:?}");
+    }
+}
+
+/// What Mix gives every lamp and cell that it has something for.
+fn everywhere(show: &str) -> BTreeMap<(String, String), u64> {
+    let mut r = family_desk(show);
+    say(&mut r, "f all");
+    say(&mut r, "use Mix");
+    let file: Value = serde_json::from_str(&r.show()).unwrap();
+    let values = file["programmers"]["1"]["values"].as_array().unwrap();
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let one = |v: &Value| ((text(&v[0]), text(&v[1])), v[2].as_u64().unwrap());
+    values.iter().map(one).collect()
+}
+
+/// A show where Mix is from before layers and holds this.
+fn old_mix(holds: Value) -> String {
+    let mut r = patched();
+    save(&mut r, "31", 10, "preset Mix as selective");
+    let mut file: Value = serde_json::from_str(&r.show()).unwrap();
+    let file_of = file.as_object_mut().unwrap();
+    file_of.remove("preset_shared");
+    file_of.remove("preset_types");
+    let id = Show::loads(&r.show()).unwrap();
+    file["presets"][id.presets.find("Mix").unwrap()] = holds;
+    file.to_string()
+}
+
+/// Values for all units and per unit, of all cells and of cell 3, also with a T1
+/// and a bar that others borrow from.
+fn old_mixes() -> Vec<Value> {
+    let each = json!({ "unit-31": 12000, "unit-41": 10000 });
+    let cell = json!({ "unit-41": 20000, "unit-43": 21000 });
+    vec![
+        json!({ "cyan": 10000, "cyan.3": 40000 }),
+        json!({ "cyan": each, "cyan.3": 40000 }),
+        json!({ "cyan.3": 40000 }),
+        json!({ "cyan": 10000, "cyan.3": cell }),
+        json!({ "cyan": each, "cyan.3": cell }),
+        json!({ "cyan": each }),
+        json!({ "cyan": each, "cyan.3": 40000, "pan": 30000 }),
+        json!({ "cyan": each, "pan": { "unit-31": 7 }, "tilt": 30000 }),
+    ]
+}
+
+#[test]
+fn saving_in_a_preset_from_before_changes_no_other_lamp_or_cell() {
+    for holds in old_mixes() {
+        let old = old_mix(holds.clone());
+        let before = everywhere(&old);
+        for to in ["selective", "global", "family", "universal"] {
+            // Another attribute changes nothing that was there.
+            let mut r = family_desk(&old);
+            say(&mut r, "f 31");
+            say(&mut r, "magenta 50");
+            say(&mut r, &format!("preset Mix as {to}"));
+            say(&mut r, "clear");
+            let mut now = everywhere(&r.show());
+            now.retain(|(_, attribute), _| !attribute.starts_with("magenta"));
+            assert_eq!(now, before, "magenta {to}: {holds}");
+
+            // A colour from a lamp without cells reaches no further than its
+            // layer, so bars and RGB lamps stay.
+            if to == "universal" {
+                continue;
+            }
+            let mut r = family_desk(&old);
+            save(&mut r, "31", 90, &format!("preset Mix as {to}"));
+            let mut now = everywhere(&r.show());
+            let mut was = before.clone();
+            let reached = |unit: &str| match to {
+                "selective" => unit == "unit-31",
+                "global" => ["unit-31", "unit-32", "unit-33", "unit-99"]
+                    .iter()
+                    .chain(&["unit-100", "unit-101"])
+                    .any(|u| *u == unit),
+                _ => !["unit-4", "iforte"].iter().any(|u| unit.starts_with(u)),
+            };
+            for values in [&mut now, &mut was] {
+                values.retain(|(unit, attribute), _| {
+                    !(reached(unit) && attribute.starts_with("cyan"))
+                });
+            }
+            assert_eq!(now, was, "cyan {to}: {holds}");
+        }
+    }
+}
+
+#[test]
+fn a_cell_saved_for_all_units_leaves_the_rest_of_a_preset_from_before() {
+    for holds in old_mixes() {
+        let old = old_mix(holds.clone());
+        let before = everywhere(&old);
+        let mut r = family_desk(&old);
+        let fifty = sent(&mut r, 50);
+        say(&mut r, "f 41.3");
+        say(&mut r, "cyan 50");
+        say(&mut r, "preset Mix as universal");
+        say(&mut r, "clear");
+        let mut now = everywhere(&r.show());
+        assert_eq!(now.get(&("unit-41".into(), "cyan.3".into())), Some(&fifty));
+        let mut was = before.clone();
+        for values in [&mut now, &mut was] {
+            values.retain(|(_, attribute), _| attribute != "cyan.3");
+        }
+        assert_eq!(now, was, "{holds}");
+    }
+}
+
+#[test]
+fn a_cell_saved_for_all_leaves_the_lamps_without_cells_of_a_family() {
+    let layers = Layers {
+        families: of("LEDs", &[("cyan", 10000)]),
+        ..Layers::default()
+    };
+    let (mut r, _) = shared_mix(layers);
+    say(&mut r, "family bar LEDs");
+    say(&mut r, "family other LEDs");
+    let before = everywhere(&r.show());
+    say(&mut r, "f 41.2");
+    say(&mut r, "cyan 50");
+    say(&mut r, "preset Mix as universal");
+    say(&mut r, "clear");
+    let mut now = everywhere(&r.show());
+    let mut was = before;
+    for values in [&mut now, &mut was] {
+        values.retain(|(_, attribute), _| attribute != "cyan.2");
+    }
+    // The bars have the other cells as before, and unit 40 its cyan.
+    was.retain(|key, _| now.contains_key(key));
+    assert_eq!(now, was);
+    assert_eq!(now[&("unit-40".into(), "cyan".into())], 10000);
+    assert_eq!(now[&("unit-41".into(), "cyan.1".into())], 10000);
+}
+
+#[test]
+fn update_preset_changes_cells_in_the_layer_they_come_from() {
+    let layers = Layers {
+        types: of("bar", &[("cyan", 10000)]),
+        universal: values(&[("cyan", 30000)]),
+        ..Layers::default()
+    };
+    // Also a preset from before that got layers by a save of another colour.
+    let converted = {
+        let mut r = family_desk(&old_mix(json!({
+            "cyan": { "unit-41": 10000 },
+            "cyan.3": 40000,
+        })));
+        say(&mut r, "f 31");
+        say(&mut r, "magenta 50");
+        say(&mut r, "preset Mix as selective");
+        say(&mut r, "clear");
+        r.show()
+    };
+    for show in [shared_mix(layers).0.show(), converted] {
+        let mut r = family_desk(&show);
+        let fifty = sent(&mut r, 50);
+        say(&mut r, "f 41 42");
+        say(&mut r, "use Mix");
+        say(&mut r, "store 1");
+        say(&mut r, "clear");
+        say(&mut r, "g");
+        let before = everywhere(&r.show());
+        say(&mut r, "f 42.2 42.3");
+        say(&mut r, "cyan 50");
+        let typed = r.show();
+        say(&mut r, "update preset");
+        say(&mut r, "undo");
+        assert_eq!(r.show(), typed);
+        say(&mut r, "redo");
+        say(&mut r, "clear");
+        for cell in ["cyan.2", "cyan.3"] {
+            assert_eq!(level(&r, 42, cell), fifty, "{cell}");
+        }
+        assert_eq!(level(&r, 42, "cyan.1"), 10000);
+        let mut now = everywhere(&r.show());
+        let mut was = before;
+        // Cell 3 of the converted one is for all units, so it changes for all.
+        for values in [&mut now, &mut was] {
+            values.retain(|(_, attribute), _| attribute != "cyan.2" && attribute != "cyan.3");
+        }
+        assert_eq!(now, was);
+        opens_as_saved(&r);
     }
 }
