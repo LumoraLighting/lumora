@@ -945,6 +945,29 @@ const NO_PLACE = { x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0 };
 // Lumora takes only so much at once.
 const PLACE_LINES = 100;
 
+/**
+ * Sends the lines of one Save as one undo step, and says whether all of them were
+ * done. `send` does not tell that, and a Save has to know it.
+ */
+async function savePlaces(lines) {
+  const gesture = newGesture();
+  let done = true;
+  for (let from = 0; from < lines.length; from += PLACE_LINES) {
+    try {
+      const body = JSON.stringify({ lines: lines.slice(from, from + PLACE_LINES), gesture });
+      const response = await fetch("command", { method: "POST", body });
+      if (!response.ok) throw new Error(response.status);
+      const result = await response.json();
+      say(result.error || result.reply || "", Boolean(result.error));
+      done &&= !result.error;
+    } catch {
+      say("Not sent. Lumora is not answering.", true);
+      return false;
+    }
+  }
+  return done;
+}
+
 /** The places of the selected units, and fields that keep what is typed until it is saved. */
 function placesPart(body) {
   const form = make("form", "places");
@@ -957,14 +980,18 @@ function placesPart(body) {
   table.append(head, rows);
   const list = make("div", "list");
   list.append(table);
+  /** The field follows the state again. */
+  const release = (f) => { f.edited = false; f.input.value = f.shown; };
   const fields = PLACE_FIELDS.map(([key, name]) => {
     const label = make("label", "", name);
     // Not a number pad: it has no minus sign, and no letters for thru.
     const input = Object.assign(make("input"), { autocomplete: "off", inputMode: "text", spellcheck: false });
     label.append(input);
-    const f = { key, label, input, shown: "" };
+    // `edited` from the first key, also while the text is what the field showed.
+    const f = { key, label, input, shown: "", edited: false };
+    input.addEventListener("input", () => { f.edited = true; });
     // Left empty it changes nothing, so it shows again what there is.
-    input.addEventListener("blur", () => { if (!input.value.trim()) input.value = f.shown; });
+    input.addEventListener("blur", () => { if (!input.value.trim()) release(f); });
     return f;
   });
   const inputs = make("div", "fields");
@@ -972,8 +999,8 @@ function placesPart(body) {
   const stale = make("div", "stale");
   stale.setAttribute("role", "alert");
   const staleText = make("p");
-  const here = button("Use it for the units selected now", () => { bound = chosen(); sent = null; draw(); });
-  const discard = button("Discard what I typed", () => { for (const f of fields) f.input.value = f.shown; sent = null; draw(); });
+  const here = button("Use it for the units selected now", () => { bound = chosen(); draw(); });
+  const discard = button("Discard what I typed", () => { fields.forEach(release); draw(); });
   const choice = make("div", "row");
   choice.append(here, discard);
   stale.append(staleText, choice);
@@ -982,12 +1009,12 @@ function placesPart(body) {
   body.append(about, none, form);
 
   let bound = []; // the units that the fields are for
-  let sent = null; // what was saved last, until the state has it
+  let saving = false;
 
   /** The numbers of the selected units, in the order of the selection. A cell stands for its unit. */
   const chosen = () => [...new Set(state.selection.map(unitOf))];
   const text = (f) => f.input.value.trim().replaceAll(",", ".").replace(/\s+thru\s+/i, " thru ");
-  const typed = (f) => f.input.value.trim() !== "" && text(f) !== f.shown;
+  const typed = (f) => f.edited && f.input.value.trim() !== "";
   const unitList = (numbers) => `${numbers.length === 1 ? "unit" : "units"} ${some(numbers)}`;
   const found = (numbers) => {
     const all = new Map(state.units.map((u) => [u.number, u]));
@@ -1008,8 +1035,9 @@ function placesPart(body) {
     return [Number(parts[0]), Number(parts.at(-1))];
   };
 
-  form.addEventListener("submit", (event) => {
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (saving) return;
     const units = found(bound);
     // The selection may have changed since the part was drawn.
     if (bound.join() !== chosen().join() || units.length !== bound.length) {
@@ -1034,11 +1062,9 @@ function placesPart(body) {
     const at = ([a, b], i) => (i > 0 && i === last ? b : a + ((b - a) * i) / Math.max(last, 1));
     const value = (u, i, key) => (spreads.has(key) ? at(spreads.get(key), i) : (u.place ?? NO_PLACE)[key]);
     const lines = [];
-    const expected = [];
     for (const [word, three] of PLACE_COMMANDS) {
       const keys = three.map(([key]) => key);
       if (!keys.some((key) => spreads.has(key))) continue;
-      units.forEach((u, i) => keys.forEach((key) => expected.push([u.number, key, value(u, i, key)])));
       // One line for all, if what was not typed is the same for all of them.
       const words = keys.map((key) => {
         const f = changed.find((q) => q.key === key);
@@ -1050,9 +1076,19 @@ function placesPart(body) {
       // Otherwise one for each, so that each keeps its own.
       else units.forEach((u, i) => lines.push(`${word} ${u.number} ${keys.map((key) => value(u, i, key)).join(" ")}`));
     }
-    sent = { expected, fields: changed.map((f) => [f, f.input.value]) };
-    const gesture = newGesture();
-    for (let from = 0; from < lines.length; from += PLACE_LINES) send(lines.slice(from, from + PLACE_LINES), gesture);
+    const sent = changed.map((f) => [f, f.input.value]);
+    saving = save.disabled = true;
+    const done = await savePlaces(lines);
+    saving = false;
+    // After a refusal the text stays. So does what was typed while this was on its way.
+    if (!done) return;
+    for (const [f, words] of sent) {
+      if (f.input.value !== words) continue;
+      // What was saved, until the next state says what there is.
+      const [a, b] = spreads.get(f.key);
+      f.shown = a === b || units.length === 1 ? number(a) : "";
+      release(f);
+    }
   });
 
   const fill = filled(rows, ([n, ...values]) => {
@@ -1061,18 +1097,9 @@ function placesPart(body) {
     return row;
   });
   function draw() {
-    // What was saved is in the state, so those fields follow it again. After a
-    // command that was refused it never is, and they keep their text.
-    if (sent) {
-      const has = new Map(found(bound).map((u) => [u.number, u.place]));
-      if (sent.expected.every(([n, key, v]) => Math.abs((has.get(n)?.[key] ?? Infinity) - v) < 1e-9)) {
-        for (const [f, words] of sent.fields) if (f.input.value === words) f.input.value = f.shown;
-        sent = null;
-      }
-    }
     const now = chosen();
-    // Fields with typed text stay with the units it was typed for.
-    const dirty = fields.some(typed);
+    // Fields that were typed in stay with the units they were typed for.
+    const dirty = fields.some((f) => f.edited);
     if (!dirty) bound = now;
     const units = found(bound);
     const moved = dirty && (bound.join() !== now.join() || units.length !== bound.length);
@@ -1083,7 +1110,7 @@ function placesPart(body) {
       const all = common(units, f.key);
       const shown = all === undefined ? "" : number(all);
       // What was typed stays, whatever else is changed.
-      if (f.input.value === f.shown && f.input.value !== shown) f.input.value = shown;
+      if (!f.edited && f.input.value !== shown) f.input.value = shown;
       f.shown = shown;
       const differ = units.some((u) => u.place?.[f.key] !== units[0].place?.[f.key]);
       f.input.placeholder = differ ? "mixed" : "none";
@@ -1091,7 +1118,7 @@ function placesPart(body) {
     stale.hidden = !moved;
     here.hidden = !now.length;
     setText(staleText, `What you typed is for ${unitList(bound)}. ${now.length ? `Selected now: ${unitList(now)}.` : "Nothing is selected now."}`);
-    save.disabled = moved;
+    save.disabled = moved || saving;
     setText(save, units.length ? `Save for ${units.length === 1 ? `unit ${units[0].number}` : `${units.length} units`}` : "Save");
   }
   return { draw };
