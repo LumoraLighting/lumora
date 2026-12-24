@@ -10,7 +10,8 @@ use lumora_engine::profile::{Physical, DIMMER};
 use lumora_engine::wire::{Look, Origin, Source, Why};
 use serde_json::{json, Value};
 
-use crate::editor::{call_cue, call_list, real_text, Editor};
+use crate::editor::{call_cue, call_hand, call_list, real_text, Editor};
+use crate::hands::{Entry, Hand};
 
 const FULL: u16 = u16::MAX;
 
@@ -43,10 +44,25 @@ impl Teller<'_> {
         about.unwrap_or_default()
     }
 
+    fn hand(&self, (number, hand, entry): &(u64, &Hand, &Entry)) -> String {
+        let mut out = match self.editor.hands().0.len() > 1 || hand.name.is_some() {
+            true => format!("set by hand in {}", call_hand(*number, hand)),
+            false => "set by hand".to_string(),
+        };
+        out += &self.preset(entry.preset.clone());
+        if hand.priority != NORMAL {
+            out += &format!(", priority {}", hand.priority);
+        }
+        out
+    }
+
     fn source(&self, attribute: &str, s: &Source) -> String {
         let key: Key = (self.unit.to_string(), attribute.to_string());
         let mut out = match &s.from {
-            Origin::Hand => "set by hand".to_string() + &self.preset(self.editor.preset_held(&key)),
+            Origin::Hand => match self.editor.holders(&key).first() {
+                Some(held) => self.hand(held),
+                None => "a programmer fades out".into(),
+            },
             Origin::Plugin(name) => format!("plugin {name}"),
             Origin::List {
                 number,
@@ -94,9 +110,10 @@ impl Teller<'_> {
     }
 
     fn row(&self, why: &Why, all: &[Why]) -> Value {
+        let key: Key = (self.unit.to_string(), why.attribute.clone());
         let source = |s: &Source| {
             let (from, released) = match &s.from {
-                Origin::Hand => ("hand", false),
+                Origin::Hand => ("hand", self.editor.holders(&key).is_empty()),
                 Origin::Plugin(_) => ("plugin", false),
                 Origin::List { released, .. } => ("list", *released),
             };
@@ -144,12 +161,30 @@ impl Teller<'_> {
         if why.inverted {
             then.push("the lamp counts it the other way".into());
         }
+        // The engine only knows the programmer that wins.
+        let covered = |s: &Source| {
+            let holders = match s.from {
+                Origin::Hand => self.editor.holders(&key),
+                _ => Vec::new(),
+            };
+            let row = |held: &(u64, &Hand, &Entry)| {
+                json!({
+                    "from": "hand",
+                    "text": self.hand(held),
+                    "value": held.2.value,
+                    "cover": FULL,
+                })
+            };
+            holders.iter().skip(1).map(row).collect::<Vec<_>>()
+        };
+        let sources = why.sources.iter().rev();
+        let sources = sources.flat_map(|s| [vec![source(s)], covered(s)].concat());
         json!({
             "attribute": why.attribute,
             "default": why.default,
             "physical": self.physical(&why.attribute).map(physical),
             // The one that wins first.
-            "sources": why.sources.iter().rev().map(source).collect::<Vec<_>>(),
+            "sources": sources.collect::<Vec<_>>(),
             "plain": why.plain,
             "then": then,
             "output": why.output,

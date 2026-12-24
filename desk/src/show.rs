@@ -5,11 +5,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::canvas::{self, Page};
+use crate::hands::{Entry, Hand, Hands};
 use crate::keys::{self, Keys, Line};
 use crate::objects::{Marks, Objects, Register};
 use crate::selection::NamedGroups;
@@ -148,6 +150,8 @@ pub struct Show {
     /// What was set in the parts of plugins, by plugin. As with the pages, the
     /// runner has those of the show that is open.
     pub plugins: BTreeMap<String, Settings>,
+    /// As with the pages, the editor has those of the show that is open.
+    pub hands: Hands,
     /// What keys of the keyboard do.
     pub keys: Keys,
     /// What was deleted and can be brought back.
@@ -167,6 +171,7 @@ impl Default for Show {
             outputs: Routes::default(),
             pages: Vec::new(),
             plugins: BTreeMap::new(),
+            hands: Hands::default(),
             keys: Keys::default(),
             deleted: Trash::default(),
         }
@@ -280,6 +285,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"plugins\":{}", json!(self.plugins)),
         };
+        let hands = match self.hands.0.is_empty() {
+            true => String::new(),
+            false => format!(",\"programmers\":{}", json!(self.hands)),
+        };
         let deleted = match self.deleted.is_empty() {
             true => String::new(),
             false => format!(",\"deleted\":{}", self.deleted.dumps()),
@@ -332,11 +341,28 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{macros}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
         )
+    }
+
+    /// Take out of a programmer what does not fit, and links to presets that are gone.
+    pub fn fit(&self, hand: &mut Hand, takes: impl Fn(&Key) -> bool) {
+        let gone = |e: &Entry| {
+            e.preset
+                .as_ref()
+                .is_some_and(|p| self.presets.get(p).is_none())
+        };
+        if hand.values.iter().all(|(k, e)| takes(k) && !gone(e)) {
+            return;
+        }
+        let values = Arc::make_mut(&mut hand.values);
+        values.retain(|k, _| takes(k));
+        for entry in values.values_mut().filter(|e| gone(e)) {
+            entry.preset = None;
+        }
     }
 
     /// Parse `dumps` output, or a plain cue list without groups and presets.
@@ -395,6 +421,11 @@ impl Show {
                 "keys" => {
                     show.keys = Keys::deserialize(value).map_err(|e| format!("keys: {e}"))?;
                     show.keys.check()?;
+                }
+                "programmers" => {
+                    let hands = Hands::deserialize(value);
+                    show.hands = hands.map_err(|e| format!("programmers: {e}"))?;
+                    show.hands.check()?;
                 }
                 "deleted" => show.deleted = Trash::load(value)?,
                 "outputs" => {

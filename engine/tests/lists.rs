@@ -491,3 +491,78 @@ fn a_unit_with_light_from_an_offset_is_not_dark() {
     assert!(p.prepare(1, &list, 12 * S).unwrap());
     assert_eq!(sent(&mut p, 20 * S)[..2], [0, 255]);
 }
+
+fn hand(set: Set) -> BTreeMap<(String, String), u16> {
+    let key = |a: &str| ("f".to_string(), a.to_string());
+    set.iter().map(|(a, v)| (key(a), *v)).collect()
+}
+
+#[test]
+fn programmers_fade_into_each_other_and_to_the_cues() {
+    let mut p = playback();
+    let base = cues(&[&[("dimmer", 100 << 8)], &[("dimmer", 200 << 8)]]);
+    p.go(1, &base, 0, NOW).unwrap();
+    let one = hand(&[("dimmer", 200 << 8), ("red", 100 << 8), ("gobo", 9 << 8)]);
+    let two = hand(&[("red", 50 << 8)]);
+    p.change_programmer(&one, Some((10 * S, 0))).unwrap();
+    assert_eq!(sent(&mut p, 0), [100, 0, 9]);
+    assert_eq!(sent(&mut p, 5 * S), [150, 50, 9]);
+    assert_eq!(sent(&mut p, 10 * S), [200, 100, 9]);
+    p.change_programmer(&two, Some((10 * S, 10 * S))).unwrap();
+    assert_eq!(sent(&mut p, 10 * S), [200, 100, 0]);
+    assert_eq!(sent(&mut p, 15 * S), [150, 75, 0]);
+    // The other way from where it is, without a jump. A pause of the cues does
+    // not hold it, and it goes to where they are.
+    p.change_programmer(&one, Some((10 * S, 15 * S))).unwrap();
+    assert_eq!(sent(&mut p, 15 * S), [150, 75, 9]);
+    p.goto(1, &base, "2", 15 * S, NOW).unwrap();
+    p.pause(15 * S).unwrap();
+    assert_eq!(sent(&mut p, 20 * S)[..2], [175, 87]);
+    p.change_programmer(&hand(&[]), Some((10 * S, 25 * S)))
+        .unwrap();
+    p.resume(25 * S).unwrap();
+    assert_eq!(sent(&mut p, 35 * S), [200, 0, 0]);
+}
+
+#[test]
+fn a_value_that_is_set_ends_only_its_own_fade() {
+    let mut p = playback();
+    let one = hand(&[("dimmer", 200 << 8), ("red", 100 << 8)]);
+    p.change_programmer(&one, Some((10 * S, 0))).unwrap();
+    p.set_programmer("f", "red", 30 << 8).unwrap();
+    assert_eq!(sent(&mut p, 5 * S), [100, 30, 0]);
+    // Another change at once leaves what goes to the same value alone.
+    let two = hand(&[("dimmer", 200 << 8), ("red", 40 << 8)]);
+    p.change_programmer(&two, None).unwrap();
+    assert_eq!(sent(&mut p, 6 * S), [120, 40, 0]);
+    p.change_programmer(&hand(&[]), None).unwrap();
+    assert_eq!(sent(&mut p, 6 * S), [0, 0, 0]);
+    let wrong = BTreeMap::from([(("f".to_string(), "x".to_string()), 1)]);
+    assert!(p.change_programmer(&wrong, None).is_err());
+}
+
+#[test]
+fn an_effect_of_a_programmer_fades_out_while_it_moves() {
+    let mut p = playback();
+    let wave = hand(&[
+        ("dimmer", 0),
+        ("dimmer.amount", 65_535),
+        ("dimmer.to", 65_535),
+        ("dimmer.speed", 6000),
+    ]);
+    p.change_programmer(&wave, None).unwrap();
+    let width = |p: &mut Playback, from: i64| {
+        let mut seen: Vec<u8> = (0..40).map(|i| sent(p, from + i * S / 40)[0]).collect();
+        seen.sort_unstable();
+        seen[39] - seen[0]
+    };
+    assert!(width(&mut p, 0) > 245);
+    p.change_programmer(&hand(&[]), Some((10 * S, S))).unwrap();
+    let later = [width(&mut p, S), width(&mut p, 5 * S), width(&mut p, 9 * S)];
+    assert!(
+        later[0] > 200 && later[1] < 170 && later[1] > 40 && later[2] < 80,
+        "{later:?}"
+    );
+    assert!(later[2] > 5);
+    assert_eq!(width(&mut p, 11 * S), 0);
+}

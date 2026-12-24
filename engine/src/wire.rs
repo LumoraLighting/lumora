@@ -39,7 +39,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -303,6 +303,9 @@ pub struct Edit {
     /// Unit, attribute and value. They override the cues.
     pub values: Vec<(String, String, u16)>,
     pub values_gone: Vec<(String, String)>,
+    /// How long the change of these values takes, if not at once.
+    #[serde(default)]
+    pub values_us: Option<i64>,
     /// Where the universes go.
     pub routes: Option<Routes>,
     /// For release of lists without their own time, and for cues without theirs.

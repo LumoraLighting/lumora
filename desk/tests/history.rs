@@ -15,6 +15,15 @@ fn open(show: &str) -> Runner {
     r
 }
 
+/// The show without the programmers, which undo leaves as they are.
+fn content(show: &str) -> Value {
+    let mut show: Value = serde_json::from_str(show).unwrap();
+    if let Some(all) = show.as_object_mut() {
+        all.remove("programmers");
+    }
+    show
+}
+
 fn say_in(r: &mut Runner, gesture: Option<u64>, line: &str) -> String {
     match r.command_in(gesture, line, 0) {
         Ok(Reply::Text(text)) => text,
@@ -57,12 +66,12 @@ const WORK: [&str; 14] = [
 #[test]
 fn each_step_goes_back_and_forth_after_a_restart() {
     let mut r = open("[]");
-    let mut shows = vec![r.show()];
+    let mut shows = vec![content(&r.show())];
     for line in WORK {
         // Some of them cannot be done here, and change nothing.
         let _ = r.command(line, 0);
-        if *shows.last().unwrap() != r.show() {
-            shows.push(r.show());
+        if *shows.last().unwrap() != content(&r.show()) {
+            shows.push(content(&r.show()));
         }
     }
     assert!(shows.len() > 8, "{}", shows.len());
@@ -70,7 +79,7 @@ fn each_step_goes_back_and_forth_after_a_restart() {
     let mut r = again(&r);
     for i in (0..last).rev() {
         assert!(say(&mut r, "undo").starts_with("undone: "));
-        assert_eq!(r.show(), shows[i]);
+        assert_eq!(content(&r.show()), shows[i]);
         // Also with a restart at any place.
         if i % 3 == 0 {
             r = again(&r);
@@ -79,7 +88,7 @@ fn each_step_goes_back_and_forth_after_a_restart() {
     assert_eq!(r.command("undo", 0).unwrap_err(), "nothing to undo");
     for show in &shows[1..] {
         say(&mut r, "redo");
-        assert_eq!(r.show(), *show);
+        assert_eq!(content(&r.show()), *show);
     }
     assert_eq!(r.command("redo", 0).unwrap_err(), "nothing to redo");
     // Something new after an undo takes the place of what was undone.
@@ -89,7 +98,7 @@ fn each_step_goes_back_and_forth_after_a_restart() {
     assert!(r.command("redo", 0).is_err());
     let mut r = again(&r);
     assert_eq!(say(&mut r, "undo"), "undone: name 1 Doors");
-    assert_eq!(r.show(), shows[last - 1]);
+    assert_eq!(content(&r.show()), shows[last - 1]);
 }
 
 #[test]
@@ -107,7 +116,7 @@ fn what_was_not_saved_has_its_place() {
     let mut r = open(&saved);
     assert_eq!(r.remember(&history), Ok(true));
     r.recover(&now, 0).unwrap();
-    assert_eq!(r.show(), now);
+    assert_eq!(content(&r.show()), content(&now));
     assert!(!r.is_saved());
     assert_eq!(say(&mut r, "undo"), "undone: store 2");
     assert_eq!(say(&mut r, "undo"), "undone: name 1 House");

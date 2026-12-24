@@ -115,7 +115,9 @@ fn one_colour_on_every_type() {
     let cyan = all.iter().find(|a| a["name"] == "cyan").unwrap();
     assert_eq!(cyan["available"], false);
 
-    // The show can be opened without the rig it was made on.
+    // The show can be opened without the rig it was made on. What is set by hand
+    // would wait in a programmer that is paused.
+    run(&mut r, &["clear"]);
     let show = r.show();
     let again = Runner::open(
         Rig {

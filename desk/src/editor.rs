@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::actions;
 use crate::earlier;
+use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
 use crate::history::{self, History, Log, Made, Snapshot, Step};
 use crate::keys::{self, Line, Piece};
 use crate::macros::{wait, Recording};
@@ -179,19 +180,14 @@ fn count<'a>(keys: impl Iterator<Item = &'a Key>) -> String {
 
 const MAX_UNDO: usize = 200;
 
-/// A programmer value and the id of the preset it came from.
-#[derive(Clone, PartialEq)]
-pub(crate) struct Entry {
-    value: u16,
-    preset: Option<String>,
-}
-
 #[derive(Clone, PartialEq)]
 pub(crate) struct State {
     pub(crate) show: Show,
     /// The cue list that is worked with. Undo goes back to the one it was in.
     pub(crate) list: u64,
-    programmer: BTreeMap<Key, Entry>,
+    /// The one that is worked in is always there.
+    hands: Hands,
+    hand: u64,
 }
 
 /// What is worked with: the selected units and the cue list.
@@ -240,6 +236,10 @@ pub struct Editor {
     steps: u64,
     recording: Option<Recording>,
     stored: Option<Stored>,
+    /// How long the last change of programmers takes, in microseconds.
+    hands_us: Option<i64>,
+    /// As they were saved, before they were paused at the start.
+    asleep: Hands,
 }
 
 const MAX_STEPS: usize = 200;
@@ -503,6 +503,8 @@ fn route(words: &[&str], from: i64) -> Result<Route, String> {
 impl Editor {
     pub fn new(rig: Rig, show: Show) -> Editor {
         let types = Arc::new(rig.types);
+        let mut show = show;
+        let hands = std::mem::take(&mut show.hands);
         let mut editor = Editor {
             kinds: Kinds {
                 of: BTreeMap::new(),
@@ -516,7 +518,8 @@ impl Editor {
             state: State {
                 show,
                 list: MAIN,
-                programmer: BTreeMap::new(),
+                hands: Hands(BTreeMap::from([(1, Hand::new(1))])),
+                hand: 1,
             },
             undo: Vec::new(),
             redo: Vec::new(),
@@ -531,8 +534,11 @@ impl Editor {
             recording: None,
             revision: 0,
             stored: None,
+            hands_us: None,
+            asleep: Hands::default(),
         };
         editor.patched();
+        editor.set_hands(hands);
         editor
     }
 
@@ -604,20 +610,45 @@ impl Editor {
         self.kinds.profile(unit)
     }
 
-    /// Take over values that are not cleared yet, where they still fit.
-    pub fn hold(&mut self, values: impl IntoIterator<Item = (Key, u16)>) {
-        let values = values.into_iter().filter(|(key, _)| self.kinds.takes(key));
-        let entry = |(key, value)| {
-            (
-                key,
-                Entry {
-                    value,
-                    preset: None,
-                },
-            )
-        };
-        let values: BTreeMap<_, _> = values.map(entry).collect();
-        self.state.programmer = values;
+    /// Take the programmers of a show. They wait, so that opening it changes no
+    /// light, and there is a new one to work in.
+    pub fn set_hands(&mut self, mut hands: Hands) {
+        for hand in hands.0.values_mut() {
+            self.state.show.fit(hand, |key| self.kinds.takes(key));
+        }
+        hands.0.retain(|_, h| h.matters());
+        self.asleep = hands.clone();
+        hands.0.values_mut().for_each(|h| h.on = false);
+        let new = hands.free();
+        hands.0.insert(new, Hand::new(hands.next_since()));
+        self.state.hands = hands;
+        self.state.hand = new;
+        self.revision += 1;
+    }
+
+    /// Take over what an engine that goes on still holds. If that is what the
+    /// programmers of the show were, they go on too.
+    pub fn hold(&mut self, values: BTreeMap<Key, u16>) {
+        let last = self.asleep.active(0).last().map(|(n, _)| *n);
+        let same = self.asleep.together(0);
+        let same =
+            same.len() == values.len() && same.iter().all(|(k, (v, _))| values.get(*k) == Some(v));
+        if let Some(last) = last.filter(|_| same && !values.is_empty()) {
+            self.state.hands = self.asleep.clone();
+            self.state.hand = last;
+        } else {
+            let values = values.into_iter().filter(|(key, _)| self.kinds.takes(key));
+            let entry = |(key, value)| {
+                (
+                    key,
+                    Entry {
+                        value,
+                        preset: None,
+                    },
+                )
+            };
+            *self.state.own_mut() = values.map(entry).collect();
+        }
         self.revision += 1;
     }
 
@@ -853,14 +884,54 @@ impl Editor {
         self.gesture = gesture;
     }
 
-    /// Values set but not cleared. They override the cues.
+    /// What is set and not cleared in the programmer that is worked in.
     pub fn programmer(&self) -> impl ExactSizeIterator<Item = (&Key, u16)> {
-        self.state.programmer.iter().map(|(k, e)| (k, e.value))
+        self.state.own().iter().map(|(k, e)| (k, e.value))
     }
 
-    /// The preset that a value set by hand comes from.
-    pub fn preset_held(&self, key: &Key) -> Option<String> {
-        self.state.programmer.get(key)?.preset.clone()
+    /// What the programmer that is worked in says.
+    pub fn own(&self, unit: &str, attribute: &str) -> Option<u16> {
+        let key = (unit.to_string(), attribute.to_string());
+        self.state.own().get(&key).map(|e| e.value)
+    }
+
+    /// The number of the programmer that is worked in.
+    pub fn hand(&self) -> u64 {
+        self.state.hand
+    }
+
+    pub fn hands(&self) -> &Hands {
+        &self.state.hands
+    }
+
+    /// As they are saved: without empty ones, and in an order that still holds
+    /// when none is worked in.
+    pub fn hands_to_keep(&self) -> Hands {
+        let mut hands = self.state.hands.clone();
+        let since = hands.next_since();
+        if let Some(hand) = hands.0.get_mut(&self.state.hand).filter(|h| h.on) {
+            hand.since = since;
+        }
+        hands.0.retain(|_, h| h.matters());
+        hands
+    }
+
+    /// What all programmers that are on set over the cues.
+    pub fn over_cues(&self) -> BTreeMap<Key, u16> {
+        let all = self.state.hands.together(self.state.hand).into_iter();
+        all.map(|(k, (v, _))| (k.clone(), v)).collect()
+    }
+
+    /// How long the change of programmers since the last time takes.
+    pub fn take_hands_us(&mut self) -> Option<i64> {
+        self.hands_us.take()
+    }
+
+    /// The programmers that are on and set this, the one that wins first.
+    pub fn holders(&self, key: &Key) -> Vec<(u64, &Hand, &Entry)> {
+        let active = self.state.hands.active(self.state.hand).into_iter();
+        let holds = active.filter_map(|(n, h)| Some((n, h, h.values.get(key)?)));
+        holds.rev().collect()
     }
 
     /// Whether this is something that a unit can do, so that it can be set.
@@ -1060,14 +1131,16 @@ impl Editor {
                 done.map(|what| format!("done again: {what}"))
             }
             ("clear", []) => self.edit(|s, _, _| {
-                s.programmer.clear();
+                s.own_mut().clear();
                 Ok("programmer is empty".into())
             }),
+            ("programmers", []) => Ok(self.hand_lines()),
+            ("programmer", [_, ..]) => self.hand_command(&args),
             ("store", [number]) => {
                 let reply = self.edit(|s, _, _| s.store(number));
                 if reply.is_ok() {
                     let cue = self.state.cue(number);
-                    let what = self.state.programmer.keys().cloned().collect();
+                    let what = self.state.own().keys().cloned().collect();
                     self.stored = cue.ok().map(|cue| (self.state.list, cue, what));
                 }
                 reply
@@ -1116,10 +1189,10 @@ impl Editor {
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
             (
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
-                | "stop" | "offset" | "store" | "priority" | "release" | "time" | "shift" | "mib"
-                | "follow" | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note"
-                | "tag" | "history" | "insert" | "macro" | "macros" | "record" | "add" | "cut"
-                | "run" | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
+                | "stop" | "offset" | "programmer" | "store" | "priority" | "release" | "time"
+                | "shift" | "mib" | "follow" | "group" | "preset" | "use" | "delete" | "renumber"
+                | "colour" | "note" | "tag" | "history" | "insert" | "macro" | "macros" | "record"
+                | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -1180,6 +1253,66 @@ impl Editor {
         let real = |t: &Target| self.kinds.profile(&t.unit)?.physical(&t.name(attribute));
         let physical = units.iter().map(real).collect();
         Ok((units, physical))
+    }
+
+    fn hand_command(&mut self, args: &[&str]) -> Result<String, String> {
+        match args {
+            [word @ ("on" | "pause" | "only"), which @ ..] if !which.is_empty() => {
+                let (number, us) = hand_and_time(&self.state.hands, which)?;
+                let reply = self.edit(|s, _, _| Ok(s.hand_on(word, number)))?;
+                self.hands_us = Some(us);
+                Ok(reply)
+            }
+            ["new", name @ ..] => {
+                let name = name.join(" ");
+                self.edit(|s, _, _| s.new_hand(&name, None))
+            }
+            ["copy", from, name @ ..] => {
+                let from = find_hand(&self.state.hands, from)?;
+                let name = name.join(" ");
+                self.edit(|s, _, _| s.new_hand(&name, Some(from)))
+            }
+            ["priority", which @ .., priority] if !which.is_empty() => {
+                let number = find_hand(&self.state.hands, &which.join(" "))?;
+                let priority = priority.parse().ok().filter(|p| PRIORITIES.contains(p));
+                let priority = priority.ok_or("a priority is a number from 1 to 9, 5 is normal")?;
+                self.edit(|s, _, _| {
+                    let hand = s.hands.0.get_mut(&number).ok_or("it is gone")?;
+                    hand.priority = priority;
+                    Ok(format!(
+                        "{} has priority {priority}",
+                        call_hand(number, hand)
+                    ))
+                })
+            }
+            ["delete", which @ ..] if !which.is_empty() => {
+                let number = find_hand(&self.state.hands, &which.join(" "))?;
+                self.edit(|s, _, _| Ok(s.delete_hand(number)))
+            }
+            ["on" | "pause" | "only" | "copy" | "priority" | "delete", ..] => {
+                Err(actions::wrong_use("programmer"))
+            }
+            _ => self.edit(|s, _, _| s.choose_hand(args)),
+        }
+    }
+
+    fn hand_lines(&self) -> String {
+        let line = |(n, h): (&u64, &Hand)| {
+            let mut out = call_hand(*n, h) + if h.on { ": on" } else { ": paused" };
+            if h.priority != NORMAL {
+                out += &format!(", priority {}", h.priority);
+            }
+            out += &match h.values.is_empty() {
+                true => ", empty".to_string(),
+                false => format!(", {}", count(h.values.keys())),
+            };
+            if *n == self.state.hand {
+                out += ", worked in";
+            }
+            out
+        };
+        let lines: Vec<String> = self.state.hands.0.iter().map(line).collect();
+        lines.join("\n")
     }
 
     /// Lay something on top of the value, wherever that goes.
@@ -1541,7 +1674,9 @@ impl Editor {
             .collect();
         self.edit(|s, _, _| {
             let fits = |key: &Key| kinds.takes(key);
-            s.programmer.retain(|k, _| fits(k));
+            for hand in s.hands.0.values_mut() {
+                s.show.fit(hand, fits);
+            }
             let lists = s.show.lists.values_mut();
             let gone: usize = lists.map(|l| l.cues.retain(fits)).sum();
             s.show.remove_units(&removed);
@@ -1607,10 +1742,9 @@ impl Editor {
                 rig::check(patch, &self.types)?;
                 let kinds = Kinds::new(patch, &self.types);
                 // Values set by hand are of this run, and stay as far as they fit.
-                let mut programmer = self.state.programmer.clone();
-                programmer.retain(|key, _| kinds.takes(key));
-                for entry in programmer.values_mut() {
-                    entry.preset.take_if(|p| show.presets.get(p).is_none());
+                let mut hands = self.state.hands.clone();
+                for hand in hands.0.values_mut() {
+                    show.fit(hand, |key| kinds.takes(key));
                 }
                 let made = step.made.clone();
                 old.pop();
@@ -1618,7 +1752,8 @@ impl Editor {
                     state: Arc::new(State {
                         show,
                         list,
-                        programmer,
+                        hands,
+                        hand: self.state.hand,
                     }),
                     made,
                     show: true,
@@ -2002,7 +2137,139 @@ fn check_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// `[SECONDS]` after the programmer that is meant, which can be a name.
+fn hand_and_time(hands: &Hands, words: &[&str]) -> Result<(u64, i64), String> {
+    if let Ok(number) = find_hand(hands, &words.join(" ")) {
+        return Ok((number, 0));
+    }
+    match words {
+        [which @ .., time] if !which.is_empty() => {
+            Ok((find_hand(hands, &which.join(" "))?, seconds(time)?))
+        }
+        _ => find_hand(hands, &words.join(" ")).map(|n| (n, 0)),
+    }
+}
+
+fn find_hand(hands: &Hands, word: &str) -> Result<u64, String> {
+    let found = match word.parse() {
+        Ok(number) => Some(number).filter(|n| hands.0.contains_key(n)),
+        Err(_) => {
+            let wanted = objects::plain(word);
+            let named = |h: &Hand| h.name.as_ref().is_some_and(|n| objects::plain(n) == wanted);
+            hands.0.iter().find(|(_, h)| named(h)).map(|(n, _)| *n)
+        }
+    };
+    found.ok_or_else(|| format!("no programmer {word}. programmer new makes one"))
+}
+
+pub fn call_hand(number: u64, hand: &Hand) -> String {
+    let name = hand.name.as_ref().map(|n| format!(" {n}"));
+    format!("programmer {number}{}", name.unwrap_or_default())
+}
+
 impl State {
+    /// The values of the programmer that is worked in.
+    fn own(&self) -> &Values {
+        &self.hands.0[&self.hand].values
+    }
+
+    fn own_mut(&mut self) -> &mut Values {
+        let since = self.hands.next_since();
+        let hand = self.hands.0.entry(self.hand);
+        Arc::make_mut(&mut hand.or_insert_with(|| Hand::new(since)).values)
+    }
+
+    /// Work in this one. One that was empty and without a name goes.
+    fn work_in(&mut self, number: u64) -> &mut Hand {
+        let since = self.hands.next_since();
+        self.hand = number;
+        self.hands.0.retain(|n, h| *n == number || h.matters());
+        let hand = self.hands.0.entry(number);
+        hand.or_insert_with(|| Hand::new(since))
+    }
+
+    /// `programmer 2`, `programmer 2 Blue` or `programmer Blue`.
+    fn choose_hand(&mut self, words: &[&str]) -> Result<String, String> {
+        let (number, name) = match words {
+            [first, name @ ..] if first.parse::<u64>().is_ok() => {
+                let number = first.parse().ok().filter(|n| (1..=MAX_NUMBER).contains(n));
+                let number =
+                    number.ok_or(format!("programmers have numbers from 1 to {MAX_NUMBER}"))?;
+                (number, name.join(" "))
+            }
+            _ => (find_hand(&self.hands, &words.join(" "))?, String::new()),
+        };
+        check_name(&name)?;
+        let hand = self.work_in(number);
+        if !name.is_empty() {
+            hand.name = Some(name);
+        }
+        let paused = if hand.on { "" } else { ", which is paused" };
+        Ok(format!("work in {}{paused}", call_hand(number, hand)))
+    }
+
+    /// A new programmer with a free number, with what `like` holds.
+    fn new_hand(&mut self, name: &str, like: Option<u64>) -> Result<String, String> {
+        check_name(name)?;
+        let since = self.hands.next_since();
+        let mut hand = match like {
+            Some(number) => self.hands.0[&number].clone(),
+            None => Hand::new(since),
+        };
+        hand.name = Some(name.to_string()).filter(|n| !n.is_empty());
+        hand.since = since;
+        // One that is empty now makes room.
+        let old = self.hand;
+        self.hands.0.retain(|n, h| h.matters() || Some(*n) == like);
+        let number = self.hands.free();
+        if number > MAX_NUMBER {
+            return Err(format!("there are {MAX_NUMBER} programmers"));
+        }
+        let what = call_hand(number, &hand);
+        self.hands.0.insert(number, hand);
+        self.work_in(number);
+        Ok(match like {
+            Some(from) => format!("{what} is a copy of programmer {from}"),
+            None if old == number => format!("work in {what}"),
+            None => format!("work in {what}, which is new"),
+        })
+    }
+
+    fn hand_on(&mut self, word: &str, number: u64) -> String {
+        let since = self.hands.next_since();
+        for (n, hand) in &mut self.hands.0 {
+            let on = match (*n == number, word) {
+                (true, _) => word != "pause",
+                (false, "only") => false,
+                (false, _) => hand.on,
+            };
+            if on && !hand.on {
+                hand.since = since;
+            }
+            hand.on = on;
+        }
+        if word == "only" {
+            self.work_in(number);
+        }
+        let what = call_hand(number, &self.hands.0[&number]);
+        match word {
+            "pause" => format!("{what} is paused, and keeps its values"),
+            "only" => format!("only {what} is on"),
+            _ => format!("{what} is on"),
+        }
+    }
+
+    fn delete_hand(&mut self, number: u64) -> String {
+        let gone = self.hands.0.remove(&number);
+        let what = gone.map_or(String::new(), |h| call_hand(number, &h));
+        if number == self.hand {
+            let on = self.hands.active(0).last().map(|(n, _)| *n);
+            let next = on.or(self.hands.0.keys().next().copied());
+            self.work_in(next.unwrap_or(1));
+        }
+        format!("{what} deleted")
+    }
+
     /// By id.
     fn the_list(&mut self, id: u64) -> &mut List {
         let lists = &mut self.show.lists;
@@ -2065,7 +2332,7 @@ impl State {
     /// An effect value as it is now, from the programmer or the cues.
     fn param(&self, running: &Running, unit: &str, attribute: &str, p: Param) -> Option<u16> {
         let key = (unit.to_string(), p.of(attribute));
-        let own = self.programmer.get(&key).map(|e| e.value);
+        let own = self.own().get(&key).map(|e| e.value);
         own.or_else(|| running.get(&key).copied())
     }
 
@@ -2074,7 +2341,7 @@ impl State {
             value,
             preset: None,
         };
-        self.programmer
+        self.own_mut()
             .insert((unit.to_string(), p.of(attribute)), entry);
     }
 
@@ -2155,7 +2422,7 @@ impl State {
     ) -> Result<BTreeMap<String, Vec<Target>>, String> {
         let mut out: BTreeMap<String, Vec<Target>> = BTreeMap::new();
         for Target { unit, cell } in units {
-            let own = self.programmer.keys().chain(running.keys());
+            let own = self.own().keys().chain(running.keys());
             let names = own.filter(|(u, _)| u == unit).filter_map(|(_, name)| {
                 let (attribute, p) = effects::split(name)?;
                 (p == Param::Amount).then(|| cells::plain(attribute))
@@ -2239,7 +2506,7 @@ impl State {
         for (attribute, units) in &found {
             for target in units {
                 let (unit, attribute) = &target.key(attribute);
-                self.programmer.retain(|(u, name), _| {
+                self.own_mut().retain(|(u, name), _| {
                     let its = |(a, p)| a == attribute && p != Param::Offset;
                     u != unit || !effects::split(name).is_some_and(its)
                 });
@@ -2261,7 +2528,7 @@ impl State {
         only: Option<&str>,
     ) -> Result<String, String> {
         let on = running.iter().filter(|(_, v)| **v != NO_OFFSET);
-        let all = self.programmer.keys().chain(on.map(|(k, _)| k));
+        let all = self.own().keys().chain(on.map(|(k, _)| k));
         let found: BTreeSet<Key> = all
             .filter(|(unit, name)| {
                 let Some((attribute, Param::Offset)) = effects::split(name) else {
@@ -2289,8 +2556,8 @@ impl State {
             };
             names.extend(effects::split(&cells::plain(&key.1).0).map(|(a, _)| a.to_string()));
             match running.get(&key).is_some_and(|v| *v != NO_OFFSET) {
-                true => self.programmer.insert(key, entry),
-                false => self.programmer.remove(&key),
+                true => self.own_mut().insert(key, entry),
+                false => self.own_mut().remove(&key),
             };
         }
         let names: Vec<String> = names.into_iter().collect();
@@ -2304,7 +2571,7 @@ impl State {
                 value,
                 preset: None,
             };
-            self.programmer.insert(target.key(attribute), entry);
+            self.own_mut().insert(target.key(attribute), entry);
         }
     }
 
@@ -2393,7 +2660,8 @@ impl State {
     /// a preset. They are then linked to it, so a cue stored from the
     /// programmer follows later changes.
     fn preset(&mut self, text: &str, units: &[String], kinds: &Kinds) -> Result<String, String> {
-        let new = self.programmer.iter().filter(|(_, e)| e.preset.is_none());
+        let own = self.own().clone();
+        let new = own.iter().filter(|(_, e)| e.preset.is_none());
         let new: BTreeMap<Key, u16> = new.map(|(k, e)| (k.clone(), e.value)).collect();
         if new.is_empty() {
             return Err("no new values in the programmer, set some first".into());
@@ -2418,10 +2686,17 @@ impl State {
             whole.insert((unit.clone(), name), value);
         }
         show::merge(preset, &whole, units);
-        for (key, entry) in &mut self.programmer {
-            if entry.preset.as_ref().is_none_or(|p| *p == id) {
-                entry.value = preset_value(preset, key).unwrap_or(entry.value);
-                entry.preset = Some(id.clone());
+        for (number, hand) in &mut self.hands.0 {
+            let linked = |e: &Entry| e.preset.as_ref() == Some(&id);
+            // Only what is stored now, and what already comes from the preset.
+            let mine = |e: &Entry| linked(e) || (*number == self.hand && e.preset.is_none());
+            if hand.values.values().any(mine) {
+                for (key, entry) in Arc::make_mut(&mut hand.values) {
+                    if mine(entry) {
+                        entry.value = preset_value(preset, key).unwrap_or(entry.value);
+                        entry.preset = Some(id.clone());
+                    }
+                }
             }
         }
         let lists = self.show.lists.values_mut();
@@ -2444,6 +2719,7 @@ impl State {
             return Err("select units first, for example f 1 thru 12".into());
         }
         let mut hit = 0;
+        let mut new = Values::new();
         let targets: Vec<Target> = units.iter().filter_map(|id| kinds.target(id)).collect();
         for (id, target) in units.iter().zip(&targets) {
             let mut any = false;
@@ -2466,7 +2742,7 @@ impl State {
                 for key in keys {
                     if let Some(value) = preset_value(preset, &key) {
                         let preset = Some(from.clone());
-                        self.programmer.insert(key, Entry { value, preset });
+                        new.insert(key, Entry { value, preset });
                         any = true;
                     }
                 }
@@ -2478,7 +2754,9 @@ impl State {
                 "preset {name} has no values for the selected units"
             ));
         }
-        Ok(format!("{name} on {hit} of {}", amount(&targets)))
+        let reply = format!("{name} on {hit} of {}", amount(&targets));
+        self.own_mut().extend(new);
+        Ok(reply)
     }
 
     fn delete(&mut self, what: &str, word: &str) -> Result<String, String> {
@@ -2560,8 +2838,8 @@ impl State {
                 for list in self.show.lists.values_mut() {
                     list.cues.update_links(&id, |_| None);
                 }
-                for entry in self.programmer.values_mut() {
-                    entry.preset.take_if(|p| *p == id);
+                for hand in self.hands.0.values_mut() {
+                    self.show.fit(hand, |_| true);
                 }
                 Ok(format!(
                     "preset {} deleted, cues keep their values",
@@ -3206,7 +3484,7 @@ impl State {
     }
 
     fn store(&mut self, number: &str) -> Result<String, String> {
-        if self.programmer.is_empty() {
+        if self.own().is_empty() {
             return Err("the programmer is empty, set some values first".into());
         }
         let found = self.cues().find_number(number).map_err(text)?;
@@ -3226,7 +3504,8 @@ impl State {
         };
         let list = self.show.lists.get_mut(&self.list);
         let cues = &mut list.ok_or("the list is gone")?.cues;
-        for ((unit, attribute), entry) in &self.programmer {
+        let own = self.hands.0[&self.hand].values.clone();
+        for ((unit, attribute), entry) in &*own {
             cues.set_value(&id, unit, attribute, i64::from(entry.value), false)
                 .map_err(text)?;
             if let Some(preset) = &entry.preset {
@@ -3234,8 +3513,12 @@ impl State {
             }
         }
         Ok(format!(
-            "cue {number} {what} with {}. The programmer still overrides the cues until clear",
-            count(self.programmer.keys())
+            "cue {number} {what} with {}. The programmer {}",
+            count(own.keys()),
+            match self.hands.0[&self.hand].on {
+                true => "still overrides the cues until clear",
+                false => "is paused",
+            }
         ))
     }
 

@@ -133,6 +133,37 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(Values, "offset [ATTRIBUTE] off", "Take offsets away"),
     a(Values, "clear", "Clear the values set by hand"),
+    a(
+        Values,
+        "programmer NUMBER [NAME]",
+        "Work in another programmer, or make or name it",
+    ),
+    a(Values, "programmer new [NAME]", "Make a programmer"),
+    a(
+        Values,
+        "programmer copy PROGRAMMER [NAME]",
+        "Make a copy of a programmer and work in it",
+    ),
+    a(
+        Values,
+        "programmer only PROGRAMMER [SECONDS]",
+        "Work in this programmer and pause the others",
+    ),
+    a(
+        Values,
+        "programmer on|pause PROGRAMMER [SECONDS]",
+        "Turn a programmer on, or pause it",
+    ),
+    a(
+        Values,
+        "programmer priority PROGRAMMER PRIORITY",
+        "Which programmer wins",
+    ),
+    a(
+        Values,
+        "programmer delete PROGRAMMER",
+        "Delete a programmer",
+    ),
     a(Values, "undo", "Undo"),
     a(Values, "redo", "Redo"),
     a(
@@ -322,6 +353,7 @@ pub const ACTIONS: &[Action] = &[
         "uses cue|group|preset|macro NUMBER",
         "Where it is used",
     ),
+    a(Tell, "programmers", "The programmers and what they hold"),
     a(Tell, "macros", "The macros and their steps"),
     a(Tell, "keys", "What the keys do"),
     a(Tell, "history", "What was changed, when and by whom"),
@@ -345,6 +377,7 @@ const MORE: &[(&str, &str)] = &[
     ("patch", "for example patch 25 thru 30 TYPE 4.1 for universe 4, address 1. A type with two start addresses needs both, such as 4.1 5.1"),
     ("output", "for example output 1 thru 4 sacn, or output all artnet 10.0.0.5. UNIVERSE is the number there of the first one, and Art-Net counts from 0"),
     ("release", "off is as cues without a time"),
+    ("programmer", "each holds its own values. A paused one keeps them and changes no light. With SECONDS the light fades. The one with the highest priority wins, then the one that is worked in"),
     ("priority", "a list with a higher one wins, 5 is normal"),
     ("beats", "a cycle takes that many beats of the tempo"),
     ("spread", "0 is all units together"),

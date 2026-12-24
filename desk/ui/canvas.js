@@ -948,13 +948,19 @@ addEventListener("resize", () => { if (pages) look(); });
 
 // -- drawing --------------------------------------------------------------------------------
 
+/** What is set now is not seen on the lamps. */
+function blind() {
+  const at = state.programmers.find((p) => p.chosen);
+  return at && !at.on ? `, programmer ${at.number} is paused` : "";
+}
+
 function draw() {
   takePages();
   const sent = state.sending ? "sending to lights" : "nothing is sent, dry run";
   // They lie over the cues, so it must be easy to see why the light is not as stored.
   const over = state.plugins.map(([name, n]) => `, ${name} sets ${n} value${n === 1 ? "" : "s"}`).join("");
   $("file").title = `${state.file ?? "Example show"}${over}`;
-  setText($("file"), `${state.file?.split(/[\\/]/).pop() ?? "Example show"}, ${state.saved ? "" : "not saved, "}${sent}${over}`);
+  setText($("file"), `${state.file?.split(/[\\/]/).pop() ?? "Example show"}, ${state.saved ? "" : "not saved, "}${sent}${over}${blind()}`);
   $("blackout").ariaPressed = state.blackout;
   if (turn.gesture === null && performance.now() > turn.until) {
     if (!masterFader?.e.isConnected || masterFader.free()) drawMaster(state.master);

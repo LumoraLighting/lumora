@@ -257,7 +257,7 @@ impl Stage {
         // The patch may have changed since.
         let values = values.filter(|(u, a, _)| playback.can_set(u, a).is_ok());
         self.values = values.map(|(u, a, v)| ((u, a), v)).collect();
-        self.override_cues()
+        self.override_cues(None)
     }
 
     pub fn ask(&self, ask: &Ask, now_us: i64) -> Result<Answer, String> {
@@ -416,7 +416,7 @@ impl Stage {
             all.push((id, v));
         }
         if !gone.is_empty() {
-            self.override_cues()?;
+            self.override_cues(None)?;
         }
         Ok(Answer::Done)
     }
@@ -430,7 +430,7 @@ impl Stage {
         for all in self.plugin_values.values_mut() {
             all.retain(|(of, _)| *of != id);
         }
-        self.override_cues()
+        self.override_cues(None)
     }
 
     /// What overrides the cues: values of plugins, and over them the others.
@@ -440,19 +440,15 @@ impl Stage {
         plugins.chain(self.values.iter().map(|(k, &v)| (k, v)))
     }
 
-    /// Give the playback all of [`Stage::overriding`] anew.
-    fn override_cues(&mut self) -> Result<(), String> {
+    /// Give the playback all of [`Stage::overriding`] anew. With a time, the
+    /// change fades.
+    fn override_cues(&mut self, fade: Option<(i64, i64)>) -> Result<(), String> {
         // Plugins do not know of a new patch.
         let playback = &self.playback;
         self.plugin_values
             .retain(|(unit, a), all| !all.is_empty() && playback.can_set(unit, a).is_ok());
-        let all: Vec<(Key, u16)> = self.overriding().map(|(k, v)| (k.clone(), v)).collect();
-        self.playback.clear_programmer(None, None);
-        for ((unit, attribute), v) in all {
-            let set = self.playback.set_programmer(&unit, &attribute, v.into());
-            set.map_err(text)?;
-        }
-        Ok(())
+        let all: BTreeMap<Key, u16> = self.overriding().map(|(k, v)| (k.clone(), v)).collect();
+        self.playback.change_programmer(&all, fade).map_err(text)
     }
 
     /// The id of the cue that the list started last.
@@ -596,7 +592,17 @@ impl Stage {
                 let name = self.plugins.get(plugin)?.clone();
                 Some(over(Origin::Plugin(name), *v))
             }));
-            all.extend(self.values.get(&key).map(|v| over(Origin::Hand, *v)));
+            let glide = self.playback.glide(&key, now_us);
+            all.extend(self.values.get(&key).map(|v| Source {
+                moving: glide.is_some(),
+                ..over(Origin::Hand, *v)
+            }));
+            if let Some((v, true)) = glide {
+                all.push(Source {
+                    moving: true,
+                    ..over(Origin::Hand, v)
+                });
+            }
             all
         };
         let Drawn { plain, output } = self.shown(now_us)?;
@@ -773,8 +779,11 @@ impl Stage {
             let key = (unit.clone(), attribute.clone());
             self.values.insert(key, *v);
         }
-        if edit.whole || new_patch || !edit.values_gone.is_empty() {
-            self.override_cues()?;
+        let fade = edit.values_us.map(|us| (us, now_us));
+        if fade.is_some() {
+            self.override_cues(fade)?;
+        } else if edit.whole || new_patch || !edit.values_gone.is_empty() {
+            self.override_cues(None)?;
         } else {
             for (unit, attribute, v) in &edit.values {
                 let set = self.playback.set_programmer(unit, attribute, (*v).into());

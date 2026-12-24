@@ -1,0 +1,280 @@
+//! Several programmers. Nothing is sent.
+
+use lumora_desk::runner::{Reply, Runner};
+use serde_json::Value;
+
+const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
+const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
+const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+const S: i64 = 1_000_000;
+
+fn load(show: &str) -> Runner {
+    Runner::load(PATCH, FIXTURES, PROFILE, show, 0).unwrap()
+}
+
+fn run(r: &mut Runner, t: i64, lines: &[&str]) -> String {
+    let mut last = String::new();
+    for line in lines {
+        match r.command(line, t) {
+            Ok(Reply::Text(text)) => last = text,
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+    last
+}
+
+fn of(r: &Runner, t: i64, attribute: &str) -> Value {
+    let view = r.why("1", t).unwrap();
+    let mut all = view["attributes"].as_array().unwrap().iter();
+    all.find(|a| a["attribute"] == attribute).unwrap().clone()
+}
+
+/// What goes out from unit 1, in percent.
+fn out(r: &Runner, t: i64, attribute: &str) -> f64 {
+    let level = of(r, t, attribute)["output"].as_f64().unwrap();
+    (level / 65.535).round() / 10.0
+}
+
+/// What the page shows for the selection, and whether it is set by hand.
+fn fader(r: &Runner, attribute: &str) -> (f64, bool) {
+    let view = r.view(0).unwrap();
+    let mut all = view["attributes"].as_array().unwrap().iter();
+    let found = all.find(|a| a["name"] == attribute).unwrap();
+    let level = found["value"].as_f64().unwrap();
+    ((level / 65.535).round() / 10.0, found["programmer"] == true)
+}
+
+fn hands(r: &mut Runner) -> String {
+    run(r, 0, &["programmers"])
+}
+
+/// Three versions of a scene, of which the last is on.
+fn three() -> Runner {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["f 1 2", "dimmer 100", "cyan 100", "programmer 1 Cold"],
+    );
+    run(
+        &mut r,
+        0,
+        &["programmer copy 1 Warm", "cyan 0", "yellow 60"],
+    );
+    run(&mut r, 0, &["programmer copy Warm Dim", "dimmer 20"]);
+    run(&mut r, 0, &["programmer only 3"]);
+    r
+}
+
+#[test]
+fn three_versions_of_a_scene_can_be_compared() {
+    let mut r = three();
+    assert_eq!(
+        hands(&mut r),
+        "programmer 1 Cold: paused, 4 values\nprogrammer 2 Warm: paused, 6 values\nprogrammer 3 Dim: on, 6 values, worked in"
+    );
+    assert_eq!((out(&r, 0, "dimmer"), out(&r, 0, "yellow")), (20.0, 60.0));
+    assert_eq!(
+        run(&mut r, 0, &["programmer only Cold 4"]),
+        "only programmer 1 Cold is on"
+    );
+    let at = |r: &mut Runner, t| {
+        r.tick(t).unwrap();
+        (out(r, t, "dimmer"), out(r, t, "cyan"), out(r, t, "yellow"))
+    };
+    assert_eq!(at(&mut r, 0), (20.0, 0.0, 60.0));
+    assert_eq!(at(&mut r, 2 * S), (60.0, 50.0, 30.0));
+    let why = run(&mut r, 2 * S, &["why 1 yellow"]);
+    assert!(why.contains("a programmer fades out"), "{why}");
+    assert_eq!(at(&mut r, 4 * S), (100.0, 100.0, 0.0));
+    assert_eq!(
+        run(&mut r, 5 * S, &["programmer pause 1 2"]),
+        "programmer 1 Cold is paused, and keeps its values"
+    );
+    assert_eq!(at(&mut r, 6 * S), (50.0, 50.0, 0.0));
+    assert_eq!(at(&mut r, 7 * S), (0.0, 0.0, 0.0));
+    // Undo is at once.
+    run(&mut r, 7 * S, &["undo"]);
+    assert_eq!(at(&mut r, 7 * S), (100.0, 100.0, 0.0));
+}
+
+#[test]
+fn a_paused_one_can_be_worked_in_without_light() {
+    let mut r = three();
+    let reply = run(&mut r, 0, &["programmer 2", "dimmer 70"]);
+    assert!(
+        reply.ends_with("programmer 2 Warm is paused, so no lamp shows it"),
+        "{reply}"
+    );
+    assert_eq!(out(&r, 0, "dimmer"), 20.0);
+    assert_eq!(fader(&r, "dimmer"), (70.0, true));
+    run(&mut r, 0, &["dimmer by -10"]);
+    assert_eq!(fader(&r, "dimmer"), (60.0, true));
+    // It can be stored, and only what it holds is.
+    let reply = run(&mut r, 0, &["store 1"]);
+    assert!(
+        reply.contains("with 6 values. The programmer is paused"),
+        "{reply}"
+    );
+    run(&mut r, 0, &["clear", "programmer pause 3", "time 1 0", "g"]);
+    assert_eq!((out(&r, 0, "dimmer"), out(&r, 0, "yellow")), (60.0, 60.0));
+    assert!(hands(&mut r).contains("programmer 1 Cold: paused, 4 values"));
+}
+
+#[test]
+fn the_priority_decides_and_then_the_one_worked_in() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 10", "programmer 2", "dimmer 20"],
+    );
+    assert_eq!(out(&r, 0, "dimmer"), 20.0);
+    run(&mut r, 0, &["programmer 1"]);
+    assert_eq!(out(&r, 0, "dimmer"), 10.0);
+    run(&mut r, 0, &["programmer priority 2 7"]);
+    assert_eq!(out(&r, 0, "dimmer"), 20.0);
+    let dimmer = of(&r, 0, "dimmer");
+    let texts: Vec<&str> = dimmer["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "set by hand in programmer 2, priority 7",
+            "set by hand in programmer 1"
+        ]
+    );
+    // Off and on again changes who came last.
+    run(&mut r, 0, &["programmer priority 2 5", "programmer 3"]);
+    assert_eq!(out(&r, 0, "dimmer"), 20.0);
+    run(&mut r, 0, &["programmer pause 1", "programmer on 1"]);
+    assert_eq!(out(&r, 0, "dimmer"), 10.0);
+    // What one does not have comes from the other, also parts of effects.
+    run(
+        &mut r,
+        0,
+        &["cyan 30", "programmer 2", "wave dimmer 100", "speed 60"],
+    );
+    run(&mut r, 0, &["programmer 1", "speed 30"]);
+    let view = r.view(0).unwrap();
+    let found = view["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "dimmer")
+        .unwrap()["effect"]
+        .clone();
+    assert_eq!(
+        (&found["name"], &found["bpm"]),
+        (&"wave".into(), &30.0.into())
+    );
+}
+
+#[test]
+fn they_are_saved_and_wait_when_the_show_is_opened() {
+    let mut r = three();
+    run(&mut r, 0, &["preset Look", "programmer priority Warm 8"]);
+    assert!(!r.is_saved());
+    r.saved();
+    // Which is on is no change of the show, but what they hold is.
+    run(&mut r, 0, &["programmer only 1"]);
+    assert!(r.is_saved());
+    let mut next = load(&r.show());
+    assert!(next.is_saved());
+    assert_eq!(out(&next, 0, "dimmer"), 0.0);
+    assert_eq!(
+        hands(&mut next),
+        "programmer 1 Cold: paused, 4 values\nprogrammer 2 Warm: paused, 6 values, priority 8\nprogrammer 3 Dim: paused, 6 values\nprogrammer 4: on, empty, worked in".replace("6 values, priority 8", "priority 8, 6 values")
+    );
+    // One that is empty and has no name is not kept.
+    run(&mut next, 0, &["programmer only 3"]);
+    assert_eq!(out(&next, 0, "dimmer"), 20.0);
+    assert!(!hands(&mut next).contains("programmer 4"));
+    // A preset still changes what came from it.
+    run(
+        &mut next,
+        0,
+        &["programmer 4", "f 1 2", "dimmer 35", "preset Look"],
+    );
+    run(&mut next, 0, &["programmer 3"]);
+    assert_eq!(fader(&next, "dimmer").0, 35.0);
+    run(&mut next, 0, &["delete preset Look"]);
+    assert!(load(&next.show()).is_saved());
+}
+
+#[test]
+fn a_single_one_does_not_make_the_show_unsaved() {
+    let mut r = load("[]");
+    run(&mut r, 0, &["f 1", "dimmer 50"]);
+    assert!(r.is_saved());
+    // It is saved all the same.
+    let mut next = load(&r.show());
+    assert_eq!(
+        hands(&mut next),
+        "programmer 1: paused, 1 values\nprogrammer 2: on, empty, worked in"
+    );
+    run(&mut r, 0, &["clear"]);
+    assert!(!r.show().contains("programmers"));
+}
+
+#[test]
+fn deleting_and_undo() {
+    let mut r = three();
+    assert_eq!(
+        run(&mut r, 0, &["programmer delete Dim"]),
+        "programmer 3 Dim deleted"
+    );
+    assert_eq!(out(&r, 0, "dimmer"), 0.0);
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(out(&r, 0, "dimmer"), 20.0);
+    run(
+        &mut r,
+        0,
+        &[
+            "programmer delete 1",
+            "programmer delete 2",
+            "programmer delete 3",
+        ],
+    );
+    assert_eq!(hands(&mut r), "programmer 1: on, empty, worked in");
+    run(&mut r, 0, &["programmer delete 1", "dimmer 40"]);
+    assert_eq!(out(&r, 0, "dimmer"), 40.0);
+}
+
+#[test]
+fn what_does_not_fit_changes_nothing() {
+    let mut r = three();
+    let before = hands(&mut r);
+    for (line, text) in [
+        ("programmer", "wrong use of programmer"),
+        ("programmer on", "wrong use of programmer"),
+        ("programmer 0", "from 1 to 9999"),
+        ("programmer 10000", "from 1 to 9999"),
+        ("programmer Blue", "no programmer Blue"),
+        ("programmer only 9", "no programmer 9"),
+        ("programmer only 2 x", "x is not"),
+        ("programmer only 2 -1", "-1 is not"),
+        ("programmer priority 2 10", "from 1 to 9"),
+        ("programmer copy 9", "no programmer 9"),
+        ("programmer delete 9", "no programmer 9"),
+    ] {
+        let error = r.command(line, 0).unwrap_err();
+        assert!(error.contains(text), "{line}: {error}");
+    }
+    assert_eq!(hands(&mut r), before);
+    for bad in [
+        r#"{"0":{"on":true,"priority":5,"since":1,"values":[]}}"#,
+        r#"{"1":{"on":true,"priority":0,"since":1,"values":[]}}"#,
+        r#"{"1":{"on":true,"priority":5,"since":1,"values":[["a","b",70000,null]]}}"#,
+    ] {
+        let show = format!(r#"{{"cues":[],"programmers":{bad}}}"#);
+        assert!(
+            Runner::load(PATCH, FIXTURES, PROFILE, &show, 0).is_err(),
+            "{bad}"
+        );
+    }
+}
