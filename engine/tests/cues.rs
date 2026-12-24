@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use lumora_engine::cues::{CueList, Error, MAX_TIME_US};
+use lumora_engine::cues::{CueList, Error, Key, MAX_TIME_US};
 use lumora_engine::fade::{Curve, FadeSettings};
 use serde_json::{json, Value};
 
@@ -45,6 +45,11 @@ fn s(v: &Value) -> Result<&str, Error> {
     v.as_str().ok_or(Error::EmptyText("string"))
 }
 
+fn keys(v: &Value) -> Result<Vec<Key>, Error> {
+    let one = |k: &Value| Ok((s(&k[0])?.to_string(), s(&k[1])?.to_string()));
+    v.as_array().unwrap().iter().map(one).collect()
+}
+
 fn run_op(cl: &mut CueList, op: &Value) -> Result<(), Error> {
     let int = |v: &Value| v.as_i64().ok_or(Error::InvalidValue);
     match op[0].as_str().unwrap() {
@@ -68,6 +73,25 @@ fn run_op(cl: &mut CueList, op: &Value) -> Result<(), Error> {
         ),
         "release" => cl.release(s(&op[1])?, s(&op[2])?, s(&op[3])?),
         "block" => cl.make_block(s(&op[1])?),
+        "part_time" => {
+            let time = &op[3];
+            let us = |name: &str| match time.get(name) {
+                None if name == "delay_us" => Ok(0),
+                v => v.and_then(Value::as_i64).ok_or(Error::InvalidTime),
+            };
+            let time = FadeSettings {
+                up_us: us("up_us")?,
+                down_us: us("down_us")?,
+                delay_us: us("delay_us")?,
+                curve: time["curve"]
+                    .as_str()
+                    .map_or(Curve::Linear, |c| c.parse().unwrap()),
+            };
+            cl.set_part_time(s(&op[1])?, int(&op[2])?, time)
+        }
+        "put" => cl.put_in_part(s(&op[1])?, int(&op[2])?, &keys(&op[3])?),
+        "take" => cl.take_from_parts(s(&op[1])?, &keys(&op[2])?).map(drop),
+        "remove_part" => cl.remove_part(s(&op[1])?, int(&op[2])?).map(drop),
         "renumber" => cl.renumber(s(&op[1])?, s(&op[2])?),
         "link" => cl.link(s(&op[1])?, s(&op[2])?, s(&op[3])?, s(&op[4])?),
         "update" => {
@@ -377,4 +401,209 @@ fn a_block_ends_with_the_same_light() {
     again.make_block("2").unwrap();
     again.end_block("2").unwrap();
     assert_eq!(again, before);
+}
+
+const fn seconds(up_us: i64) -> FadeSettings {
+    FadeSettings {
+        delay_us: 0,
+        up_us,
+        down_us: up_us,
+        curve: Curve::Linear,
+    }
+}
+
+fn key(unit: &str) -> Key {
+    (unit.to_string(), "pan".to_string())
+}
+
+/// The units in each part of a cue.
+fn units(list: &CueList, cue: &str) -> Vec<(u8, Vec<String>)> {
+    let parts = list.parts(cue).unwrap().iter();
+    parts
+        .map(|(n, p)| (*n, p.keys.iter().map(|(u, _)| u.clone()).collect()))
+        .collect()
+}
+
+fn has(n: u8, names: &[&str]) -> (u8, Vec<String>) {
+    (n, names.iter().map(|u| u.to_string()).collect())
+}
+
+/// Cue 1 sets p, q and r. Cue 2 sets p and releases q. Part 1 of cue 2 has
+/// both, part 2 is empty.
+fn parted() -> CueList {
+    let mut list = CueList::new();
+    let pan = |unit, v| (unit, "pan", v);
+    list.add_cue(
+        "1",
+        "1",
+        &[pan("p", Some(1)), pan("q", Some(2)), pan("r", Some(3))],
+    )
+    .unwrap();
+    list.add_cue("2", "2", &[pan("p", Some(4)), pan("q", None)])
+        .unwrap();
+    list.set_part_time("2", 1, seconds(1)).unwrap();
+    list.set_part_time("2", 2, seconds(2)).unwrap();
+    list.put_in_part("2", 1, &[key("p"), key("q")]).unwrap();
+    list
+}
+
+#[test]
+fn parts_have_a_time_and_some_changes() {
+    let mut list = parted();
+    assert_eq!(units(&list, "2"), [has(1, &["p", "q"]), has(2, &[])]);
+    assert!(list.parts("1").unwrap().is_empty());
+    // Another time, the same keys.
+    list.set_part_time("2", 1, seconds(9)).unwrap();
+    assert_eq!(list.parts("2").unwrap()[&1].time, seconds(9));
+    assert_eq!(units(&list, "2")[0], has(1, &["p", "q"]));
+    // A key moves, and the part it leaves stays when empty.
+    list.put_in_part("2", 2, &[key("q")]).unwrap();
+    assert_eq!(units(&list, "2"), [has(1, &["p"]), has(2, &["q"])]);
+    list.put_in_part("2", 2, &[key("p"), key("q")]).unwrap();
+    assert_eq!(units(&list, "2"), [has(1, &[]), has(2, &["p", "q"])]);
+    let keys = [key("p"), key("r")];
+    assert_eq!(list.take_from_parts("2", &keys), Ok(1));
+    assert_eq!(units(&list, "2"), [has(1, &[]), has(2, &["q"])]);
+    assert_eq!(list.changes("2").unwrap().len(), 2);
+    assert_eq!(list.remove_part("2", 2), Ok(true));
+    assert_eq!(list.remove_part("2", 2), Ok(false));
+    assert_eq!(units(&list, "2"), [has(1, &[])]);
+    assert_eq!(list.changes("2").unwrap().len(), 2);
+}
+
+#[test]
+fn bad_part_edits_change_nothing() {
+    let mut list = parted();
+    let before = list.clone();
+    for n in [0, 100, -1, 257] {
+        assert_eq!(
+            list.set_part_time("2", n, seconds(1)),
+            Err(Error::InvalidPart)
+        );
+        assert_eq!(list.put_in_part("2", n, &[]), Err(Error::InvalidPart));
+        assert_eq!(list.remove_part("2", n), Err(Error::InvalidPart));
+    }
+    assert_eq!(
+        list.set_part_time("2", 1, seconds(-1)),
+        Err(Error::InvalidTime)
+    );
+    assert_eq!(
+        list.put_in_part("2", 3, &[key("p")]),
+        Err(Error::UnknownPart)
+    );
+    // Cue 2 has no change of r, so p does not move either.
+    assert_eq!(
+        list.put_in_part("2", 2, &[key("p"), key("r")]),
+        Err(Error::NotInCue)
+    );
+    assert_eq!(
+        list.set_part_time("zz", 1, seconds(1)),
+        Err(Error::UnknownCue)
+    );
+    assert_eq!(list.put_in_part("zz", 1, &[]), Err(Error::UnknownCue));
+    assert_eq!(list.take_from_parts("zz", &[]), Err(Error::UnknownCue));
+    assert_eq!(list.remove_part("zz", 1), Err(Error::UnknownCue));
+    assert_eq!(list.parts("zz"), Err(Error::UnknownCue));
+    assert_eq!(list, before);
+}
+
+#[test]
+fn a_change_that_leaves_the_cue_leaves_its_part() {
+    let one = |names: &[&str]| [has(1, names), has(2, &[])];
+    let mut list = parted();
+    list.unset("2", &key("p")).unwrap();
+    assert_eq!(units(&list, "2"), one(&["q"]));
+    // Put back, it is in no part.
+    list.set_value("2", "p", "pan", 4, false).unwrap();
+    assert_eq!(units(&list, "2"), one(&["q"]));
+
+    let mut list = parted();
+    assert_eq!(list.retain(|k| k.0 != "p"), 2);
+    assert_eq!(units(&list, "2"), one(&["q"]));
+
+    // A release is still a change, but not in a block cue.
+    let mut list = parted();
+    list.release("2", "p", "pan").unwrap();
+    assert_eq!(units(&list, "2"), one(&["p", "q"]));
+    list.make_block("2").unwrap();
+    assert_eq!(units(&list, "2"), one(&[]));
+    let mut list = parted();
+    list.make_block("2").unwrap();
+    assert_eq!(units(&list, "2"), one(&["p"]));
+    list.release("2", "p", "pan").unwrap();
+    assert_eq!(units(&list, "2"), one(&[]));
+
+    // What is the same as before goes with unblock and end_block.
+    let mut list = parted();
+    list.set_value("1", "p", "pan", 4, false).unwrap();
+    let mut blocked = list.clone();
+    assert_eq!(list.unblock("2", |_| true), Ok(1));
+    assert_eq!(units(&list, "2"), one(&["q"]));
+    blocked.make_block("2").unwrap();
+    blocked.end_block("2").unwrap();
+    assert_eq!(units(&blocked, "2"), one(&[]));
+
+    // hold releases in a block cue.
+    let mut list = parted();
+    list.make_block("2").unwrap();
+    list.hold("2", &[key("p")], vec![None]).unwrap();
+    assert_eq!(units(&list, "2"), one(&[]));
+}
+
+#[test]
+fn delete_cue_keeps_the_parts_of_the_next_cue() {
+    // The parts of the deleted cue go with it.
+    let mut list = parted();
+    list.add_cue("3", "3", &[]).unwrap();
+    list.delete_cue("2").unwrap();
+    assert_eq!(list.changes("3").unwrap().len(), 2);
+    assert!(list.parts("3").unwrap().is_empty());
+
+    // The next cue becomes a block, without its release.
+    let mut list = parted();
+    list.make_block("1").unwrap();
+    let whole = list.clone();
+    let cue = list.only("1").unwrap();
+    let next = list.only("2").unwrap();
+    list.delete_cue("1").unwrap();
+    assert_eq!(units(&list, "2"), [has(1, &["p"]), has(2, &[])]);
+    let mut changed = list.clone();
+    list.bring_back(&cue, Some(&next)).unwrap();
+    assert_eq!(list, whole);
+    // Parts changed in between stay changed.
+    changed.put_in_part("2", 2, &[key("p")]).unwrap();
+    changed.bring_back(&cue, Some(&next)).unwrap();
+    assert_eq!(units(&changed, "2"), [has(1, &[]), has(2, &["p"])]);
+}
+
+#[test]
+fn parts_stay_with_their_cue() {
+    let mut list = parted();
+    let before = list.clone();
+    list.renumber("2", "0.5").unwrap();
+    assert_eq!(list.parts("2"), before.parts("2"));
+    list.forget_units(&["p".to_string()]);
+    assert_eq!(list.parts("2"), before.parts("2"));
+    assert_eq!(list.only("2").unwrap().parts("2"), before.parts("2"));
+    // A change of parts alone is a change of the list.
+    let mut new = before.clone();
+    new.take_from_parts("2", &[key("p")]).unwrap();
+    let (cues, gone) = new.since(&before);
+    let mut old = before.clone();
+    old.update(cues, &gone);
+    assert_eq!(old, new);
+}
+
+#[test]
+fn parts_round_trip() {
+    let mut list = parted();
+    list.set_part_time("2", 10, seconds(10)).unwrap();
+    list.set_part_time("2", 99, seconds(99)).unwrap();
+    let text = list.dumps();
+    assert_eq!(CueList::loads(&text), Ok(list.clone()));
+    assert!(text.find("\"10\":").unwrap() < text.find("\"2\":").unwrap());
+    for n in [1, 2, 10, 99] {
+        list.remove_part("2", n).unwrap();
+    }
+    assert!(!list.dumps().contains("parts"));
 }

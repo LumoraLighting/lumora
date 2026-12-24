@@ -23,6 +23,11 @@ from the cues before as if it set it itself. All are for playback to carry out.
 A value may be linked to a named preset. The cue keeps the value itself, and
 `update_links` rewrites it when the preset changes. Recording another value or
 a release removes the link; copies made for cue-only and block cues keep it.
+
+A cue may have parts, numbered 1 to 99, each with its own time and some of the
+cue's changes, {(fixture id, attribute)}. A change is in one part at most, and
+what takes it out of the cue takes it out of its part. An empty part stays until
+it is removed. Nothing plays parts yet.
 """
 import json
 import re
@@ -33,6 +38,7 @@ from lumora.fade import CURVES
 MAX_TIME_US = 86_400_000_000  # one day
 MIN_TEMPO, MAX_TEMPO = 2000, 30000  # 20 to 300 beats per minute
 ALL = "all"  # the name of a shift for the whole cue
+MAX_PART = 99
 DIRECTIONS = ("start", "reverse", "middle", "ends")
 RELEASE = None  # stored change meaning "release this attribute"
 _NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?\Z")
@@ -141,13 +147,25 @@ def _key(fixture, attribute):
     return (_text(fixture, "fixture id"), _text(attribute, "attribute"))
 
 
+def _part(value):
+    if type(value) is not int or not 1 <= value <= MAX_PART:
+        raise ValueError("part number must be 1 to 99")
+    return value
+
+
+def _trim_parts(cue):
+    """Take what is no longer a change of the cue out of its parts."""
+    for part in cue["parts"].values():
+        part["keys"] &= cue["changes"].keys()
+
+
 class CueList:
     def __init__(self):
         self._cues = {}  # id -> {"number": str, "block": bool, "changes": {key: int|None},
         #       "timing": dict|None, "follow_us": int|None, "hang_us": int|None,
         #       "links": {key: preset name}, "name": str|None, "tempo": int|None,
         #       "times": {name: timing}, "shifts": {name: shift}, "mib": bool,
-        #       "assert": bool}
+        #       "assert": bool, "parts": {number: {"time": timing, "keys": set}}}
 
     # -- structure ---------------------------------------------------------
     def _check_number(self, number, ignore_id=None):
@@ -176,7 +194,7 @@ class CueList:
                               "timing": None, "follow_us": None, "hang_us": None,
                               "links": {},
                               "name": None, "tempo": None, "times": {},
-                              "shifts": {}, "mib": False, "assert": False}
+                              "shifts": {}, "mib": False, "assert": False, "parts": {}}
 
     def renumber(self, cue_id, number):
         self._cues[cue_id]  # KeyError if unknown
@@ -270,6 +288,63 @@ class CueList:
         """None leaves the tempo as it is when the cue starts."""
         self._cues[cue_id]["tempo"] = None if tempo is None else _tempo(tempo)
 
+    # -- parts -------------------------------------------------------------
+    def parts(self, cue_id):
+        """A copy of {number: {"time": timing, "keys": set}}, by number."""
+        return {n: {"time": dict(p["time"]), "keys": set(p["keys"])}
+                for n, p in sorted(self._cues[cue_id]["parts"].items())}
+
+    def set_part_time(self, cue_id, part, time):
+        """A part that is not there is added, empty."""
+        part, time = _part(part), _timing(time)
+        if time is None:
+            raise ValueError("a part must have a time")
+        parts = self._cues[cue_id]["parts"]
+        parts.setdefault(part, {"keys": set()})["time"] = time
+
+    def put_in_part(self, cue_id, part, keys):
+        """Put changes of the cue in a part that is there, taking them from any
+        other. Nothing is moved on error."""
+        cue = self._cues[cue_id]
+        target = cue["parts"][_part(part)]  # KeyError if unknown
+        keys = {_key(*k) for k in keys}
+        if not keys <= cue["changes"].keys():
+            raise ValueError("the cue has no change for the part")
+        for other in cue["parts"].values():
+            other["keys"] -= keys
+        target["keys"] |= keys
+
+    def take_from_parts(self, cue_id, keys):
+        """Returns how many of the keys were in a part."""
+        keys, count = set(keys), 0
+        for part in self._cues[cue_id]["parts"].values():
+            count += len(part["keys"] & keys)
+            part["keys"] -= keys
+        return count
+
+    def remove_part(self, cue_id, part):
+        """Its changes stay in the cue. Returns whether it was there."""
+        return self._cues[cue_id]["parts"].pop(_part(part), None) is not None
+
+    def _load_parts(self, cue_id, value):
+        if value is None:
+            return
+        if not isinstance(value, dict):
+            raise ValueError("parts must be an object")
+        placed = set()
+        for name, part in value.items():
+            number = int(name)
+            if str(number) != name:
+                raise ValueError("part number must be 1 to 99")
+            if not isinstance(part, dict) or not isinstance(part["keys"], list):
+                raise ValueError("keys must be a list")
+            keys = [_key(k["fixture"], k["attribute"]) for k in part["keys"]]
+            if len(set(keys)) != len(keys) or placed & set(keys):
+                raise ValueError("a key is in a part twice")
+            placed |= set(keys)
+            self.set_part_time(cue_id, number, part["time"])
+            self.put_in_part(cue_id, number, keys)
+
     # -- editing -----------------------------------------------------------
     def _next_id(self, cue_id):
         order = self.order()
@@ -299,6 +374,7 @@ class CueList:
         cue["links"].pop(key, None)
         if cue["block"]:
             cue["changes"].pop(key, None)  # absent from a block means released
+            _trim_parts(cue)
         else:
             cue["changes"][key] = RELEASE
 
@@ -310,6 +386,7 @@ class CueList:
                         if k in self._cues[src]["links"]}
         cue["changes"] = {k: v for k, (v, _src) in state.items()}
         cue["block"] = True
+        _trim_parts(cue)
 
     def delete_cue(self, cue_id):
         """Remove a cue. The next cue takes over what it set, so the state of
@@ -326,6 +403,7 @@ class CueList:
                 nxt["block"] = True
                 nxt["changes"] = {k: v for k, v in nxt["changes"].items()
                                   if v is not RELEASE}
+                _trim_parts(nxt)
         del self._cues[cue_id]
 
     # -- presets -----------------------------------------------------------
@@ -407,6 +485,13 @@ class CueList:
                 rows[-1]["mib"] = True
             if cue["assert"]:
                 rows[-1]["assert"] = True
+            if cue["parts"]:
+                # names as text, so that they sort as such
+                rows[-1]["parts"] = {
+                    str(n): {"time": p["time"],
+                             "keys": [{"fixture": f, "attribute": a}
+                                      for f, a in sorted(p["keys"])]}
+                    for n, p in cue["parts"].items()}
         return json.dumps(rows, sort_keys=True, separators=(",", ":"))
 
     @classmethod
@@ -435,4 +520,5 @@ class CueList:
             result.set_hang(row["id"], row.get("hang_us"))
             result.set_name(row["id"], row.get("name"))
             result.set_tempo(row["id"], row.get("tempo"))
+            result._load_parts(row["id"], row.get("parts"))
         return result
