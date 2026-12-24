@@ -261,3 +261,232 @@ fn robe_is_known_as_its_files_write_it() {
         assert_eq!(editor.family("t1"), family, "{manufacturer}");
     }
 }
+
+const BAR: &str = include_str!("../../profiles/generic-bar-8-rgb.json");
+const RGB: &str = include_str!("../../profiles/generic-rgb.json");
+
+/// A desk with T1 lamps at 31, 32, 33, 99, 100 and 101, T2 lamps at 34 and 35
+/// that have no yellow, a T1 of another maker at 40, bars at 41 and 42 and
+/// RGB lamps at 43 and 44. Units 1 to 24 have no family.
+fn family_desk(show: &str) -> Runner {
+    let load = |text: &str| Profile::loads(text).unwrap();
+    let t2 = PROFILE.replace("\"yellow\"", "\"amber\"");
+    let t2 = t2.replace("Robin iForte LTX", "Robin T2 Profile");
+    let types = Types::from([
+        ("unit".to_string(), load(PROFILE)),
+        ("t1".to_string(), made_up("Robe", "Robin T1 Profile", "1")),
+        ("t2".to_string(), load(&t2)),
+        (
+            "other".to_string(),
+            made_up("Acme", "Robin T1 Profile", "1"),
+        ),
+        ("bar".to_string(), load(BAR)),
+        ("rgb".to_string(), load(RGB)),
+    ]);
+    let rig = Rig::of_one_type(PATCH, FIXTURES, "unit", types).unwrap();
+    Runner::open(rig, show, 0).unwrap()
+}
+
+fn patched() -> Runner {
+    let mut r = family_desk("[]");
+    for line in [
+        "patch 31 t1 7.1",
+        "patch 32 t1 7.101",
+        "patch 33 t1 7.201",
+        "patch 34 t2 7.301",
+        "patch 35 t2 7.401",
+        "patch 40 other 8.1",
+        "patch 100 t1 8.101",
+        "patch 99 t1 8.201",
+        "patch 101 t1 8.301",
+        "patch 41 bar 9.1",
+        "patch 42 bar 9.101",
+        "patch 43 rgb 9.201",
+        "patch 44 rgb 9.301",
+    ] {
+        say(&mut r, line);
+    }
+    r
+}
+
+/// What a value of a percent is sent as.
+fn sent(r: &mut Runner, percent: u64) -> u64 {
+    say(r, "f 24");
+    say(r, &format!("cyan {percent}"));
+    let value = level(r, 24, "cyan");
+    say(r, "clear");
+    value
+}
+
+fn has(r: &Runner, unit: u64, attribute: &str) -> bool {
+    let view = r.why(&unit.to_string(), 0).unwrap();
+    let mut all = view["attributes"].as_array().unwrap().iter();
+    all.any(|a| a["attribute"] == attribute)
+}
+
+/// The units that have a value of their own in any preset.
+fn in_presets(r: &Runner) -> Vec<String> {
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    let presets = show["presets"].as_object().unwrap().values();
+    let levels = presets.flat_map(|p| p.as_object().unwrap().values());
+    let units = levels.filter_map(Value::as_object);
+    units.flat_map(|u| u.keys().cloned()).collect()
+}
+
+/// Preset Mix, made on the T1 lamps 31 and 32 with a colour each.
+fn mix(r: &mut Runner) {
+    say(r, "f 31");
+    say(r, "cyan 10");
+    say(r, "yellow 20");
+    say(r, "pan 80");
+    say(r, "f 32");
+    say(r, "cyan 60");
+    say(r, "yellow 70");
+    say(r, "pan 90");
+    say(r, "preset Mix");
+    say(r, "clear");
+}
+
+#[test]
+fn a_lamp_that_is_not_in_a_preset_takes_from_its_type_and_family() {
+    let mut r = patched();
+    let (ten, sixty) = (sent(&mut r, 10), sent(&mut r, 60));
+    let twenty = sent(&mut r, 20);
+    mix(&mut r);
+    let shown = r.show();
+
+    say(&mut r, "f 33 34 32");
+    say(&mut r, "use Mix");
+    assert_eq!(level(&r, 33, "cyan"), ten);
+    assert_eq!(level(&r, 34, "cyan"), ten);
+    // Its own value stays.
+    assert_eq!(level(&r, 32, "cyan"), sixty);
+    // Pan is where it was.
+    assert_eq!(level(&r, 33, "pan"), 32768);
+    assert_eq!(level(&r, 34, "pan"), 32768);
+    // A T2 has no yellow.
+    assert!(!has(&r, 34, "yellow"));
+    assert_eq!(level(&r, 33, "yellow"), twenty);
+    // Using it puts nothing into the preset.
+    say(&mut r, "clear");
+    assert_eq!(r.show(), shown);
+
+    // No family, and then another family, with the same colour attributes.
+    say(&mut r, "f 1 40");
+    assert!(wrong(&mut r, "use Mix").contains("no values for the selected units"));
+    say(&mut r, "family other Acme T");
+    say(&mut r, "family unit Washes");
+    assert!(wrong(&mut r, "use Mix").contains("no values for the selected units"));
+}
+
+#[test]
+fn the_same_type_goes_before_the_family_and_the_lowest_number_first() {
+    let mut r = patched();
+    let (ten, thirty, fifty) = (sent(&mut r, 10), sent(&mut r, 30), sent(&mut r, 50));
+    say(&mut r, "f 100");
+    say(&mut r, "cyan 50");
+    say(&mut r, "f 99");
+    say(&mut r, "cyan 30");
+    say(&mut r, "preset Blue");
+    say(&mut r, "clear");
+    // 99 is the lowest number, though its id comes after that of 100.
+    say(&mut r, "f 101 35");
+    say(&mut r, "use Blue");
+    assert_eq!(level(&r, 101, "cyan"), thirty);
+    assert_eq!(level(&r, 35, "cyan"), thirty);
+    say(&mut r, "clear");
+
+    say(&mut r, "f 34");
+    say(&mut r, "cyan 10");
+    say(&mut r, "preset Blue");
+    say(&mut r, "clear");
+    say(&mut r, "f 101 35");
+    say(&mut r, "use Blue");
+    assert_eq!(level(&r, 101, "cyan"), thirty);
+    assert_eq!(level(&r, 35, "cyan"), ten);
+    assert_ne!(ten, fifty);
+}
+
+#[test]
+fn cues_and_programmers_follow_what_was_taken() {
+    let mut r = patched();
+    let [ten, thirty, forty, fifty] = [10, 30, 40, 50].map(|p| sent(&mut r, p));
+    mix(&mut r);
+    say(&mut r, "f 33 34");
+    say(&mut r, "use Mix");
+    say(&mut r, "store 1");
+    say(&mut r, "clear");
+    say(&mut r, "g");
+    assert_eq!(level(&r, 34, "cyan"), ten);
+
+    // The links are there after the show is opened again.
+    let mut r = family_desk(&r.show());
+    say(&mut r, "g");
+    say(&mut r, "f 35");
+    say(&mut r, "use Mix");
+    say(&mut r, "f 31");
+    say(&mut r, "cyan 30");
+    say(&mut r, "preset Mix");
+    // The programmer too, and it is not stored as a value of 35.
+    assert_eq!(level(&r, 35, "cyan"), thirty);
+    say(&mut r, "clear");
+    assert_eq!(level(&r, 33, "cyan"), thirty);
+    assert_eq!(level(&r, 34, "cyan"), thirty);
+
+    // A preset that was deleted and is back has the cues again.
+    say(&mut r, "delete preset Mix");
+    say(&mut r, "restore");
+    say(&mut r, "f 31");
+    say(&mut r, "cyan 40");
+    say(&mut r, "preset Mix");
+    say(&mut r, "clear");
+    assert_eq!(level(&r, 33, "cyan"), forty);
+    assert_eq!(level(&r, 34, "cyan"), forty);
+    let own = in_presets(&r);
+    for unit in ["unit-33", "unit-34", "unit-35"] {
+        assert!(!own.iter().any(|u| u == unit), "{own:?}");
+    }
+
+    // A value of its own goes first from then on.
+    say(&mut r, "f 34");
+    say(&mut r, "cyan 50");
+    say(&mut r, "update preset");
+    say(&mut r, "clear");
+    assert_eq!(level(&r, 34, "cyan"), fifty);
+    assert_eq!(level(&r, 33, "cyan"), forty);
+}
+
+#[test]
+fn cells_take_from_cells_and_from_whole_units() {
+    let mut r = patched();
+    let [ten, sixty] = [10, 60].map(|p| sent(&mut r, p));
+    say(&mut r, "f 41");
+    say(&mut r, "cells");
+    say(&mut r, "cyan 10 thru 60");
+    say(&mut r, "preset Steps");
+    say(&mut r, "clear");
+    say(&mut r, "f 42");
+    say(&mut r, "use Steps");
+    assert_eq!(
+        (level(&r, 42, "cyan.1"), level(&r, 42, "cyan.8")),
+        (ten, sixty)
+    );
+    say(&mut r, "clear");
+
+    // Another type takes nothing until it is in the family of the bar.
+    say(&mut r, "f 43");
+    say(&mut r, "cyan 60");
+    say(&mut r, "f 44");
+    say(&mut r, "cyan 10");
+    say(&mut r, "preset Red");
+    say(&mut r, "clear");
+    say(&mut r, "f 42");
+    assert!(wrong(&mut r, "use Red").contains("no values"));
+    say(&mut r, "family bar LEDs");
+    say(&mut r, "family rgb LEDs");
+    say(&mut r, "use Red");
+    assert_eq!(
+        (level(&r, 42, "cyan.1"), level(&r, 42, "cyan.8")),
+        (sixty, sixty)
+    );
+}
