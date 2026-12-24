@@ -300,6 +300,17 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .places .fields label { display: grid; gap: 2px; color: var(--muted); font-size: var(--size-small); }
 .places .fields input { width: 100%; padding: 0 8px; color: var(--text); font-size: var(--size); }
 .places .stale { display: grid; gap: var(--gap); color: var(--held); }
+/* The plan from above. A finger that drags in it does not scroll. */
+.plan { display: grid; gap: var(--gap); margin-bottom: var(--gap); }
+.plan-box { position: relative; height: max(150px, 55cqh); background: var(--well); border-radius: var(--round); overflow: clip; touch-action: none; user-select: none; -webkit-user-select: none; cursor: crosshair; }
+.plan-up { position: absolute; top: 2px; left: 0; right: 0; text-align: center; color: var(--muted); font-size: var(--size-small); pointer-events: none; }
+.plan-unit { position: absolute; width: var(--dot); height: var(--dot); min-height: 0; padding: 0; translate: -50% -50%; border: 2px solid var(--line); border-radius: 50%; display: grid; place-items: center; }
+.plan-unit b { background: var(--dark); border-radius: var(--round); padding: 0 2px; font-size: calc(var(--dot) * .4); line-height: 1.2; }
+.plan-unit.wheel { border-style: dashed; border-color: var(--text); }
+.plan-unit[aria-pressed=true] { border-color: var(--text); outline: 3px solid var(--text); }
+.plan-unit[aria-pressed=mixed] { outline: 2px dashed var(--text); }
+.plan-unit[aria-pressed=true], .plan-unit[aria-pressed=mixed], .plan-unit:focus-visible { z-index: 1; }
+.plan-band { position: absolute; border: 1px dashed var(--text); pointer-events: none; z-index: 2; }
 
 /* Times and lists */
 .times { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: var(--gap) 10px; align-items: end; }
