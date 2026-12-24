@@ -6,7 +6,8 @@
 //!
 //! * Every command (`go`, `back`, `goto`, `pause`, `resume`, `release`) takes
 //!   the current time and, where it starts a fade, [`FadeSettings`]. Own times in
-//!   a cue go before those. A command
+//!   a cue go before those, and the time of a part ([`cues::Part`]) before them for
+//!   the values in it. A command
 //!   that fails changes nothing. Time going backwards is an error, for
 //!   commands and for reads.
 //! * The target state is taken from the cue list when the command is given.
@@ -1475,7 +1476,7 @@ impl Playback {
         self.lists.entry(list).or_default().faders = faders;
         self.course = None;
         self.last_us = Some(now_us);
-        self.settle(seen, now_us, s)?;
+        self.settle(seen, now_us, |_, _| (0, s.down_us))?;
         Ok(())
     }
 
@@ -1615,7 +1616,8 @@ impl Playback {
         (playing.priority, playing.priorities) = (whole, parts);
         self.replace(tracks);
         self.last_us = Some(now_us);
-        self.smooth(mixed, now_us, s)?;
+        let mixed = mixed.into_iter().map(|(k, was)| (k, was, (0, s.down_us)));
+        self.smooth(mixed.collect(), now_us)?;
         self.hand_over(before, &BTreeMap::new(), now_us, |_| s)?;
         Ok(())
     }
@@ -1665,7 +1667,8 @@ impl Playback {
         self.lists.entry(list).or_default().mix = mix;
         self.replace(tracks);
         self.last_us = Some(now_us);
-        self.smooth(mixed, now_us, s)?;
+        let mixed = mixed.into_iter().map(|(k, was)| (k, was, (0, s.down_us)));
+        self.smooth(mixed.collect(), now_us)?;
         Ok(())
     }
 
@@ -1693,36 +1696,35 @@ impl Playback {
     }
 
     /// [`Playback::smooth`] where a command has made a jump, as when there is nothing
-    /// left for a list to mix with.
+    /// left for a list to mix with. `time` gives the delay and the time for a
+    /// value that goes up, or down.
     fn settle(
         &mut self,
         before: Vec<(Key, u16)>,
         now_us: i64,
-        s: FadeSettings,
+        time: impl Fn(&Key, bool) -> (i64, i64),
     ) -> Result<i64, Error> {
         let vt = self.virtual_time(now_us)?;
         let mut jumps = Vec::new();
         for (k, was) in before {
-            if self.seen(&k, now_us, vt)?.1.abs_diff(was) > 1 {
-                jumps.push((k, was));
+            let is = self.seen(&k, now_us, vt)?.1;
+            if is.abs_diff(was) > 1 {
+                let time = time(&k, is > was);
+                jumps.push((k, was, time));
             }
         }
-        self.smooth(jumps, now_us, s)
+        self.smooth(jumps, now_us)
     }
 
     /// Fade from what was seen to what the lists give, where the programmer has
-    /// nothing. Returns how long that takes, 0 if there is nothing to fade.
-    fn smooth(
-        &mut self,
-        seen: Vec<(Key, u16)>,
-        now_us: i64,
-        s: FadeSettings,
-    ) -> Result<i64, Error> {
+    /// nothing, each after its delay and in its time. Returns how long that takes,
+    /// 0 if there is nothing to fade.
+    fn smooth(&mut self, seen: Vec<(Key, u16, (i64, i64))>, now_us: i64) -> Result<i64, Error> {
         let mut longest = 0;
-        if s.down_us <= 0 {
-            return Ok(longest);
-        }
-        for (k, from) in seen {
+        for (k, from, (delay_us, us)) in seen {
+            if delay_us <= 0 && us <= 0 {
+                continue;
+            }
             let own = self.programmer.get(&k).and_then(Own::shown);
             let (_, snap) = self.settable(&k.0, &k.1)?;
             if own.is_some() || snap {
@@ -1735,11 +1737,11 @@ impl Playback {
                 fades: true,
                 from: Some(from),
                 to: None,
-                start_us: now_us,
-                us: s.down_us,
+                start_us: now_us.saturating_add(delay_us),
+                us,
             };
             self.glides.insert(k, glide);
-            longest = s.down_us;
+            longest = longest.max(delay_us.saturating_add(us));
         }
         Ok(longest)
     }
@@ -2498,7 +2500,7 @@ impl Playback {
         self.commit(list, now_us, offset, None, tracks);
         self.expect(list, Plan::new(), BTreeSet::new());
         self.hand_over(before, &none, now_us, |_| s)?;
-        self.settle(mixed, now_us, s)?;
+        self.settle(mixed, now_us, |_, _| (0, s.down_us))?;
         Ok(())
     }
 
@@ -2587,6 +2589,16 @@ impl Playback {
         let rate = self.rate(list);
         let times = cues.own_times(cue_id)?;
         let delays = Delays::new(cues.shifts(cue_id)?);
+        // Looked up once for all of them. A time for the whole list goes before.
+        let parts = cues.parts(cue_id)?.values().filter(|_| whole.is_none());
+        let parts: BTreeMap<&Key, FadeSettings> = parts
+            .flat_map(|p| p.keys.iter().map(|k| (k, p.time)))
+            .collect();
+        let late = |k: &Key, s: FadeSettings| {
+            let delay_us = s.delay_us.saturating_add(delays.of(&k.0, &k.1));
+            paced(FadeSettings { delay_us, ..s }, rate)
+        };
+        let of_part = |k: &Key| parts.get(k).map(|s| late(k, *s));
         let time = |k: &Key| {
             if ready.contains(&k.0) && !is_light(&k.1) {
                 return PREPARE;
@@ -2594,9 +2606,7 @@ impl Playback {
             if let Some(s) = whole {
                 return paced(s, rate);
             }
-            let s = cues::time_of(times, &k.1, s);
-            let delay_us = s.delay_us.saturating_add(delays.of(&k.0, &k.1));
-            paced(FadeSettings { delay_us, ..s }, rate)
+            of_part(k).unwrap_or_else(|| late(k, cues::time_of(times, &k.1, s)))
         };
         let before = self.before(now_us)?;
         let mixed = self.seen_mixed(now_us)?;
@@ -2608,9 +2618,13 @@ impl Playback {
         self.lists.entry(list).or_default().rate = rate;
         self.expect(list, plan, ready);
         let s = paced(s, rate);
-        // One that lets go has no time of its own.
-        let handed = self.hand_over(before, &seen, now_us, |_| s)?;
-        let settled = self.settle(mixed, now_us, s)?;
+        // One that lets go has no time of its own, unless a part holds it.
+        let handed = self.hand_over(before, &seen, now_us, |k| of_part(k).unwrap_or(s))?;
+        // A value in a part is smoothed with the time of that part.
+        let settled = self.settle(mixed, now_us, |k, rises| match of_part(k) {
+            Some(p) => (p.delay_us, if rises { p.up_us } else { p.down_us }),
+            None => (0, s.down_us),
+        })?;
         let complete = faded.zip(handed).map(|(a, b)| a.max(b).max(settled));
         self.lists.entry(list).or_default().complete_us = complete;
         Ok(())
@@ -2811,6 +2825,7 @@ impl Playback {
     ) -> Result<Tracks, Error> {
         // Parts of both that go together, cut where the longer one is.
         const PART: usize = 1000;
+        let all_aims = target;
         let held = &self.tracks.0;
         let cuts = match held.len() > target.len() {
             true => held.iter().step_by(PART).map(|h| &*h.key).collect(),
@@ -2832,7 +2847,8 @@ impl Playback {
         let done: Vec<Result<Vec<Held>, Error>> = crew::split(&parts, 2, |parts| {
             let mut out = Vec::new();
             for (held, target) in parts {
-                self.retarget_part(&mut out, list, (held, target), (new_wins, seen), vt, &time)?;
+                let aims = (*target, all_aims);
+                self.retarget_part(&mut out, list, (held, aims), (new_wins, seen), vt, &time)?;
             }
             Ok(out)
         });
@@ -2847,12 +2863,13 @@ impl Playback {
         Ok(Tracks(all))
     }
 
-    /// `held` and `target` are for the same part of the rig.
+    /// `held` and `target` are for the same part of the rig, `all` is all of the
+    /// target.
     fn retarget_part(
         &self,
         out: &mut Vec<Held>,
         list: u64,
-        (held, target): (&[Held], &[Aim]),
+        (held, (target, all)): (&[Held], (&[Aim], &[Aim])),
         (new_wins, seen): (bool, &BTreeMap<Key, u16>),
         vt: i64,
         time: impl Fn(&Key) -> FadeSettings,
@@ -2970,7 +2987,15 @@ impl Playback {
                 None if t.released => t,
                 None if t.target == here.under && t.base == here.under => t.released(vt, s)?,
                 None if effects::split(&k.1).is_some_and(|(_, p)| p != Param::Amount) => {
-                    // Hold it until the amount has faded out.
+                    // Hold it until the amount has faded out. If that is let go
+                    // too, a part may give it another time.
+                    let attribute = effects::split(&k.1).map_or("", |(a, _)| a);
+                    let amount = (k.0.clone(), Param::Amount.of(attribute));
+                    let on = |l: &Layer| l.list == list && !l.track.released;
+                    let held = self.tracks.get(&amount.0, &amount.1);
+                    let goes = held.is_some_and(|p| p.iter().any(on))
+                        && all.binary_search_by(|a| a.key.cmp(&amount)).is_err();
+                    let s = if goes { time(&amount) } else { s };
                     let s = FadeSettings {
                         delay_us: s.delay_us.saturating_add(s.down_us),
                         up_us: 0,
