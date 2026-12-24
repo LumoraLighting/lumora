@@ -1925,9 +1925,6 @@ impl Editor {
             ("unpatch", args) => self.unpatch(args),
             ("place", [units @ .., "off"]) if !units.is_empty() => self.unhang(units),
             ("place" | "turn", [_, _, _, _, ..]) => self.hang_up(word, &args),
-            ("aim", [units @ .., "at", x, y, z]) if !units.is_empty() => {
-                self.aim_at(units, [x, y, z])
-            }
             ("output", []) => Ok(self.output_list()),
             ("output", args) => self.output(args),
             ("cells", _) => {
@@ -2257,7 +2254,7 @@ impl Editor {
                 | "tag" | "history" | "insert" | "macro" | "macros" | "record" | "submaster"
                 | "holds" | "scope" | "under" | "exempt" | "masters" | "add" | "cut" | "run"
                 | "key" | "keys" | "untag" | "uses" | "deleted" | "restore" | "update" | "family"
-                | "families" | "cuepart" | "place" | "turn" | "aim",
+                | "families" | "cuepart" | "place" | "turn",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -2954,9 +2951,17 @@ impl Editor {
 
     /// `aim UNITS at X Y Z` puts the pan and tilt in the programmer that point
     /// each unit at this point. Of the ways to do that, it takes the one nearest
-    /// to what the programmer that is worked in has, or else another that is on,
-    /// or else the default of the type. What cues give is not known here.
-    fn aim_at(&mut self, words: &[&str], point: [&str; 3]) -> Result<String, String> {
+    /// to what `now` says the unit is doing.
+    pub fn aim_at(
+        &mut self,
+        rest: &str,
+        now: impl Fn(&Key) -> Option<u16>,
+    ) -> Result<String, String> {
+        let args: Vec<&str> = rest.split_whitespace().collect();
+        let (words, point) = match &args[..] {
+            [words @ .., "at", x, y, z] if !words.is_empty() => (words, [*x, *y, *z]),
+            _ => return Err(actions::wrong_use("aim")),
+        };
         // Such as `1 thru 4, at 0 0 0`: a unit was forgotten.
         if let Some(before) = words.last().filter(|w| w.ends_with([',', '+'])) {
             return Err(format!("the units end in {before}, so a unit is missing"));
@@ -2967,7 +2972,6 @@ impl Editor {
             *to = between(word, -far, far)?;
         }
         let ids = self.whole_units(words, "aim 1 thru 4 at 0 2 0")?;
-        let others = self.state.hands.together(self.state.hand);
         let mut values: Vec<(Key, u16)> = Vec::new();
         let mut aimed = 0;
         // The numbers of the units that are left, by why.
@@ -2987,11 +2991,8 @@ impl Editor {
                 let profile = profile?;
                 let travel = Travel::new(profile.physical(name)?)?;
                 let key = (unit.clone(), name.to_string());
-                let own = self.state.own().get(&key).map(|e| e.value);
-                let on = own.or_else(|| others.get(&key).map(|v| v.0));
-                let default = || u16::try_from(profile.default(name)?).ok();
-                let now = on.or_else(default)?;
-                Some((key, travel, travel.angle(now)))
+                let angle = travel.angle(now(&key)?);
+                Some((key, travel, angle))
             };
             let (Some(pan), Some(tilt)) = (axis("pan"), axis("tilt")) else {
                 left[1].0.push(number);

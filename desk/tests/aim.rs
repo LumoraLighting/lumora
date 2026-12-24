@@ -476,6 +476,51 @@ fn the_answer_is_the_nearest_to_what_the_unit_has() {
     near(&r, 180.0, -tilt);
 }
 
+/// Unit 1 hangs over the middle, and cue 1 holds it at pan 170, tilt -20.
+fn held_by_a_cue() -> Runner {
+    let mut r = rigged();
+    for line in [
+        "place 1 0 0 6",
+        "f 1",
+        "pan 170deg",
+        "tilt -20deg",
+        "store 1",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    r
+}
+
+/// Of the two ways to 0 3 0, the one next to pan 170, tilt -20.
+fn behind(r: &Runner) {
+    let a = has(r, 1);
+    let tilt = 0.5_f64.atan().to_degrees();
+    assert!(
+        (a.pan - 180.0).abs() < 0.01 && (a.tilt + tilt).abs() < 0.01,
+        "{a:?}"
+    );
+}
+
+#[test]
+fn the_answer_is_the_nearest_to_what_a_cue_holds() {
+    let mut r = held_by_a_cue();
+    run(&mut r, "g");
+    run(&mut r, "aim 1 at 0 3 0");
+    behind(&r);
+}
+
+#[test]
+fn a_value_that_a_cue_has_taken_does_not_count() {
+    let mut r = held_by_a_cue();
+    run(&mut r, "pan -170deg");
+    run(&mut r, "g");
+    // The cue has taken it, so the lamp is at 170.
+    assert!((has(&r, 1).pan - 170.0).abs() < 0.01);
+    run(&mut r, "aim 1 at 0 3 0");
+    behind(&r);
+}
+
 #[test]
 fn a_cell_stands_for_its_unit() {
     let mut r = rigged();
