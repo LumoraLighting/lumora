@@ -106,6 +106,60 @@ fn the_sheet_has_what_each_cue_sets() {
 }
 
 #[test]
+fn offsets_and_effects_are_there_too() {
+    let mut r = four();
+    let before = r.track(1, "dimmer").unwrap();
+    assert_eq!(before["also"], json!([]));
+    assert_eq!(before["only_shown"], false);
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "offset dimmer -20",
+            "store 6",
+            "clear",
+            "f 2",
+            "wave dimmer 50",
+            "store 7",
+            "clear",
+            "f none",
+        ],
+    );
+    // A plain attribute has what it had, and nothing in the two new cues.
+    let plain = r.track(1, "dimmer").unwrap();
+    assert_eq!(plain["units"], before["units"]);
+    assert_eq!(plain["only_shown"], false);
+    for i in 0..4 {
+        assert_eq!(plain["cues"][i], before["cues"][i], "{i}");
+    }
+    assert_eq!(set(&plain, 4), json!([]));
+    assert_eq!(set(&plain, 5), json!([]));
+    let also = plain["also"].as_array().unwrap();
+    for name in [
+        "dimmer.offset",
+        "dimmer.amount",
+        "dimmer.to",
+        "dimmer.speed",
+    ] {
+        assert!(also.contains(&json!(name)), "{name}");
+    }
+    let offset = r.track(1, "dimmer.offset").unwrap();
+    assert_eq!(offset["only_shown"], true);
+    assert_eq!(offset["units"][0]["number"], "1");
+    assert_eq!(set(&offset, 4), json!([[0, 26215, null]]));
+    assert_eq!(set(&offset, 5), json!([]));
+    let amount = r.track(1, "dimmer.amount").unwrap();
+    assert_eq!(amount["only_shown"], true);
+    assert_eq!(amount["units"][0]["number"], "2");
+    assert_eq!(set(&amount, 4), json!([]));
+    assert_eq!(set(&amount, 5), json!([[0, 65535, null]]));
+    for line in ["in 6 dimmer.offset 5 for 1", "in 7 dimmer.amount off for 2"] {
+        assert!(r.command(line, 0).is_err(), "{line}");
+    }
+}
+
+#[test]
 fn cells_are_there_too() {
     let mut r = four();
     let bar = Profile::loads(include_str!("../../profiles/generic-bar-12-rgb.json"));

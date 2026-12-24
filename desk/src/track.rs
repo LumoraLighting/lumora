@@ -1,10 +1,13 @@
 //! The track sheet: what each cue of a list sets for one attribute. What goes on
 //! from the cues before is left to the page, so that a long list stays small.
+//! Offsets and the values of effects can be seen in the same way, see
+//! [`effects::split`].
 
 use std::collections::BTreeSet;
 
 use lumora_engine::cells;
 use lumora_engine::cues::{CueList, Key};
+use lumora_engine::effects::{self, Param};
 use serde_json::{json, Value};
 
 use crate::editor::{Editor, Target};
@@ -47,6 +50,20 @@ fn columns(editor: &Editor, cues: &CueList, attribute: &str) -> Vec<(String, Tar
     found.into_iter().map(name).collect()
 }
 
+/// The offsets and effect values that the list sets, such as `dimmer.amount`.
+/// Those of cells are under the same name.
+fn besides(cues: &CueList) -> BTreeSet<String> {
+    let changes = cues
+        .order()
+        .into_iter()
+        .filter_map(|id| cues.changes(&id).ok());
+    let names = changes.flat_map(|c| {
+        let names = c.keys().map(|(_, name)| cells::plain(name).0);
+        names.collect::<Vec<_>>()
+    });
+    names.filter(|n| effects::split(n).is_some()).collect()
+}
+
 pub fn view(editor: &Editor, list: u64, attribute: &str) -> Result<Value, String> {
     let show = editor.show();
     let cues = &show.lists.get(&list).ok_or("the list is gone")?.cues;
@@ -72,14 +89,22 @@ pub fn view(editor: &Editor, list: u64, attribute: &str) -> Result<Value, String
             "set": set.collect::<Vec<_>>(),
         }))
     };
+    let part = effects::split(attribute);
+    // An offset and where an effect goes are in the same terms as the attribute.
+    let measured = match part {
+        Some((of, Param::Offset | Param::To)) => of,
+        _ => attribute,
+    };
     let unit = |(number, t): &(String, Target)| {
         let real = editor.profile(&t.unit);
-        let real = real.and_then(|p| p.physical(&t.name(attribute)));
+        let real = real.and_then(|p| p.physical(&t.name(measured)));
         json!({ "number": number, "physical": real.map(physical) })
     };
     Ok(json!({
         "units": columns.iter().map(unit).collect::<Vec<_>>(),
         "more": more,
+        "also": besides(cues),
+        "only_shown": part.is_some(),
         "cues": cues.order().iter().filter_map(row).collect::<Vec<_>>(),
     }))
 }
