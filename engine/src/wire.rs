@@ -39,7 +39,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -116,7 +116,7 @@ pub struct Rights {
     pub play: bool,
     /// Set values, see [`Request::Set`].
     pub values: bool,
-    /// Master and blackout.
+    /// Master, blackout and freeze.
     pub master: bool,
 }
 
@@ -266,6 +266,9 @@ pub enum Do {
     Blackout(Option<bool>),
     /// 65535 is full.
     Master(u16),
+    /// Hold the light as it is, or let it follow again in so many microseconds.
+    /// Without a word it is the other one.
+    Freeze(Option<bool>, i64),
     Edit(Box<Edit>),
     /// End the streams and the engine.
     Stop,
@@ -395,6 +398,8 @@ pub struct Why {
     pub effect: Vec<Source>,
     /// What is added to it, see [`crate::effects::offset_of`]. All of them are.
     pub offset: Vec<Source>,
+    /// Where it is held while the light is frozen, before the master.
+    pub frozen: Option<u16>,
     /// What comes of the sources, and that with effects, master and blackout.
     pub plain: u16,
     pub output: u16,
@@ -487,6 +492,8 @@ pub struct Look {
     pub beat: f64,
     pub master: u16,
     pub blackout: bool,
+    /// The light is held, see [`Do::Freeze`].
+    pub frozen: bool,
     pub sending: bool,
     pub universes: Vec<i64>,
     /// Plugins that have set values, and how many.

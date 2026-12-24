@@ -566,3 +566,54 @@ fn an_effect_of_a_programmer_fades_out_while_it_moves() {
     assert!(later[2] > 5);
     assert_eq!(width(&mut p, 11 * S), 0);
 }
+
+#[test]
+fn frozen_light_stays_while_all_goes_on_under_it() {
+    let mut p = playback();
+    let list = cues(&[
+        &[
+            ("dimmer", 0),
+            ("dimmer.amount", 65_535),
+            ("dimmer.to", 65_535),
+            ("dimmer.speed", 6000),
+            ("gobo", 7 << 8),
+        ],
+        &[
+            ("dimmer", 200 << 8),
+            ("dimmer.amount", 0),
+            ("red", 100 << 8),
+            ("gobo", 9 << 8),
+        ],
+    ]);
+    p.go(1, &list, 0, NOW).unwrap();
+    sent(&mut p, 0);
+    let held = sent(&mut p, S / 5);
+    assert!(held[0] > 5 && held[0] < 250);
+    p.freeze(S / 5).unwrap();
+    assert!((8..60).all(|i| sent(&mut p, i * S / 40) == held));
+    p.go(1, &list, 2 * S, NOW).unwrap();
+    p.set_programmer("f", "red", 50 << 8).unwrap();
+    assert_eq!(sent(&mut p, 2 * S), held);
+    assert_eq!(p.current_cue(1), Some("2"));
+    // Again changes nothing, and the master still works.
+    p.freeze(2 * S).unwrap();
+    p.set_master(0);
+    assert_eq!(sent(&mut p, 2 * S), [0, 0, 7]);
+    p.set_master(65_535);
+    // It is still held after a crash.
+    let mut next = playback();
+    next.restore(p.save());
+    assert_eq!(sent(&mut next, 2 * S), held);
+    assert!(next.is_frozen());
+    // It goes to what is there by then. What cannot fade goes at once.
+    p.thaw(10 * S, 2 * S);
+    assert!(!p.is_frozen());
+    let half = sent(&mut p, 7 * S);
+    assert!(half[0].abs_diff(held[0] / 2 + 100) <= 1, "{half:?}");
+    assert_eq!(half[1..], [25, 9]);
+    // Frozen again on the way.
+    p.freeze(7 * S).unwrap();
+    assert_eq!(sent(&mut p, 20 * S), half);
+    p.thaw(0, 20 * S);
+    assert_eq!(sent(&mut p, 20 * S), [200, 50, 9]);
+}

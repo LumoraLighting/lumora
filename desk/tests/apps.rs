@@ -109,6 +109,7 @@ fn each_command_needs_a_right() {
         ("g 2", Right::Play),
         ("run 1", Right::Play),
         ("blackout on", Right::Play),
+        ("freeze off 2", Right::Play),
         ("store 1", Right::Change),
         ("cyan 20", Right::Change),
         ("nonsense", Right::Change),

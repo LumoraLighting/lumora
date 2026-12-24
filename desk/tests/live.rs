@@ -473,3 +473,49 @@ fn undo_goes_on_in_a_show_that_was_saved_and_closed() {
     assert!(out.contains("Undo cannot go back to before now"), "{out}");
     assert!(dir.join("a.json.history.old1").exists());
 }
+
+#[test]
+fn the_light_can_be_frozen() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 40", "store 1", "dimmer 80", "store 2"],
+    );
+    run(&mut r, 0, &["clear", "time 1 0", "time 2 0", "g"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 102);
+    assert_eq!(
+        run(&mut r, 0, &["freeze"]),
+        "FROZEN, the light stays as it is"
+    );
+    run(&mut r, 0, &["g"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 102);
+    let view = r.view(0).unwrap();
+    assert_eq!(
+        (&view["frozen"], &view["saved"]),
+        (&true.into(), &false.into())
+    );
+    // What it would be is still told.
+    let why = run(&mut r, 0, &["why 1 dimmer"]);
+    assert!(
+        why.contains("cue 2") && why.contains("the light is frozen at 40%"),
+        "{why}"
+    );
+    assert!(run(&mut r, 0, &["s"]).contains("FROZEN"));
+    run(&mut r, 0, &["master 50"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 51);
+    run(&mut r, 0, &["master 100"]);
+    assert_eq!(run(&mut r, 0, &["freeze off 2"]), "the light follows again");
+    assert_eq!(out(&mut r, S, DIMMER), 153);
+    assert_eq!(out(&mut r, 2 * S, DIMMER), 204);
+    for bad in [
+        "freeze x",
+        "freeze on 2",
+        "freeze off x",
+        "freeze off -1",
+        "freeze 2",
+    ] {
+        assert!(r.command(bad, 2 * S).is_err(), "{bad}");
+    }
+    assert_eq!(r.view(2 * S).unwrap()["frozen"], false);
+}

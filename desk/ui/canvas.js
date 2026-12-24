@@ -896,6 +896,8 @@ for (const [name, content] of Object.entries(menus)) {
   $("menus").append(b);
 }
 
+$("freeze").append(symbol("freeze"));
+$("freeze").addEventListener("click", () => run(state?.frozen ? "freeze off" : "freeze on"));
 $("blackout").append(symbol("blackout"));
 // Says what is wanted, so two presses in a hurry cannot cancel each other.
 $("blackout").addEventListener("click", () => run(state?.blackout ? "blackout off" : "blackout on"));
@@ -960,7 +962,8 @@ function draw() {
   // They lie over the cues, so it must be easy to see why the light is not as stored.
   const over = state.plugins.map(([name, n]) => `, ${name} sets ${n} value${n === 1 ? "" : "s"}`).join("");
   $("file").title = `${state.file ?? "Example show"}${over}`;
-  setText($("file"), `${state.file?.split(/[\\/]/).pop() ?? "Example show"}, ${state.saved ? "" : "not saved, "}${sent}${over}${blind()}`);
+  setText($("file"), `${state.file?.split(/[\\/]/).pop() ?? "Example show"}, ${state.saved ? "" : "not saved, "}${sent}${state.frozen ? ", the light is frozen" : ""}${over}${blind()}`);
+  $("freeze").ariaPressed = state.frozen;
   $("blackout").ariaPressed = state.blackout;
   if (turn.gesture === null && performance.now() > turn.until) {
     if (!masterFader?.e.isConnected || masterFader.free()) drawMaster(state.master);

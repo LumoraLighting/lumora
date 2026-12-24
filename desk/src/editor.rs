@@ -401,7 +401,7 @@ pub fn tempo(word: &str) -> Result<u16, String> {
     Ok(tempo as u16)
 }
 
-fn seconds(word: &str) -> Result<i64, String> {
+pub fn seconds(word: &str) -> Result<i64, String> {
     Ok((decimal(word, 86_400.0)? * 1e6).round() as i64)
 }
 

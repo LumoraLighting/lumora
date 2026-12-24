@@ -146,6 +146,12 @@ impl Teller<'_> {
             let from = self.source(&format!("{}.amount", why.attribute), effect);
             then.push(format!("an effect moves it: {from}"));
         }
+        if let Some(held) = why.frozen {
+            let real = self.physical(&why.attribute);
+            let real = real.map(|p| format!(", {}", real_text(p.at(held), p.unit())));
+            let real = real.unwrap_or_default();
+            then.push(format!("the light is frozen at {}{real}", percent(held)));
+        }
         if why.attribute == DIMMER {
             if self.look.blackout {
                 then.push("blackout holds it at 0%".into());

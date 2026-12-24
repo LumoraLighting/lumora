@@ -831,6 +831,18 @@ impl Runner {
             let dark = dark(blackout, master);
             return Ok(Reply::Text(dark.unwrap_or("full light".into())));
         }
+        if word == "freeze" {
+            self.link.act(freeze(rest.trim())?, now_us)?;
+            let on = self.look(now_us)?.frozen;
+            return Ok(Reply::Text(
+                if on {
+                    FROZEN
+                } else {
+                    "the light follows again"
+                }
+                .into(),
+            ));
+        }
         // An empty line is go.
         if !(word.is_empty() || actions::known(word) || self.editor.sets(word)) {
             return Err(actions::unknown(word));
@@ -1603,6 +1615,7 @@ impl Runner {
             "default_time": self.fade.up_us as f64 / 1e6,
             "master": master(look.master),
             "blackout": look.blackout,
+            "frozen": look.frozen,
             "tempo": f64::from(look.tempo) / SPEED_UNIT,
             "beat": look.beat,
             "outputs": show.outputs.describe(&editor::universes(self.editor.patch())),
@@ -1695,6 +1708,9 @@ impl Runner {
         if moving > 0 {
             out.push_str(&format!(" | effects on {moving} units"));
         }
+        if look.frozen {
+            out.push_str(&format!(" | {FROZEN}"));
+        }
         if let Some(dark) = dark(look.blackout, look.master) {
             out.push_str(&format!(" | {dark}"));
         }
@@ -1735,6 +1751,19 @@ fn percent(level: &str) -> Option<u16> {
     let level = level.parse::<f64>().ok();
     let level = level.filter(|l| (0.0..=100.0).contains(l));
     level.map(|l| (l * 655.35).round() as u16)
+}
+
+const FROZEN: &str = "FROZEN, the light stays as it is";
+
+fn freeze(rest: &str) -> Result<Do, String> {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    match words[..] {
+        [] => Ok(Do::Freeze(None, 0)),
+        ["on"] => Ok(Do::Freeze(Some(true), 0)),
+        ["off"] => Ok(Do::Freeze(Some(false), 0)),
+        ["off", time] => Ok(Do::Freeze(Some(false), editor::seconds(time)?)),
+        _ => Err(actions::wrong_use("freeze")),
+    }
 }
 
 fn darken(word: &str, rest: &str) -> Option<Result<Do, String>> {

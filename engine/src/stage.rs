@@ -312,6 +312,13 @@ impl Stage {
                 self.playback.set_master(level);
                 return Ok(self.dark());
             }
+            Do::Freeze(on, us) => {
+                match on.unwrap_or(!self.playback.is_frozen()) {
+                    true => self.playback.freeze(now_us).map_err(text)?,
+                    false => self.playback.thaw(us, now_us),
+                }
+                return Ok(Answer::Done);
+            }
             Do::Stop => {
                 self.stop()?;
                 return Ok(Answer::Done);
@@ -337,7 +344,7 @@ impl Stage {
                 self.edit(*edit, now_us)?;
                 return Ok(Answer::Universes(self.universes()));
             }
-            Do::Blackout(_) | Do::Master(_) | Do::Stop => {}
+            Do::Blackout(_) | Do::Master(_) | Do::Freeze(..) | Do::Stop => {}
         }
         Ok(Answer::Done)
     }
@@ -496,6 +503,7 @@ impl Stage {
             beat: self.playback.beat_at(now_us).map_err(text)?,
             master: self.playback.master(),
             blackout: self.playback.is_blackout(),
+            frozen: self.playback.is_frozen(),
             sending: self.output.is_some(),
             universes: self.universes(),
             problem: self.problem.clone(),
@@ -642,6 +650,7 @@ impl Stage {
                     sources: sources(attribute),
                     effect,
                     offset,
+                    frozen: self.playback.frozen_at(place),
                     plain: level(&plain, place),
                     output: level(&output, place),
                     scaled_by: Vec::new(),

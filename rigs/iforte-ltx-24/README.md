@@ -51,6 +51,7 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `programmer 2`, `programmer new Blue`, `programmer copy 1 Warm` | Work in another version of what is set by hand. Each holds its own values, and `clear` and `store` are for the one that is worked in. `programmers` lists them |
 | `programmer only 2 3` | Show this version and pause the others, with a fade of 3 seconds. `programmer pause 2` and `programmer on 2` do it for one |
 | `programmer priority 2 7` | Where several are on and set the same, the highest priority wins, then the one that is worked in |
+| `freeze`, `freeze off 3` | Hold the light as it is, also where effects are, while cues, effects and what is set go on without being seen. Off again at once, or with a fade of 3 seconds. Master and blackout still work |
 | `dimmer by -10`, `pan by 10deg` | Change each unit once, from what it is now |
 | `colour_wheel_1 dmx 43` | Set the DMX value from Robe's chart, for wheels and the shutter |
 | `attributes` | List the names that can be set |

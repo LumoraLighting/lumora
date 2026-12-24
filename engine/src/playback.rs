@@ -56,6 +56,8 @@
 //!   cue. The others change at once, or after `amount` has faded out when the
 //!   effect is released, so an effect keeps its movement while it fades.
 //!   Pausing holds effects too.
+//! * [`Playback::freeze`] holds the light with its effects as it is. Cues, effects and
+//!   the programmer go on under it, which is the difference from a pause.
 //! * The master and blackout come last. They scale `dimmer` on every fixture
 //!   that has one, whatever cues, effects and the programmer say, and they work
 //!   while paused. No stored value changes.
@@ -439,6 +441,7 @@ pub struct Saved {
     beat: Beat,
     master: u16,
     blackout: bool,
+    ice: Option<Ice>,
 }
 
 fn write_tracks<S: Serializer>(tracks: &Arc<Tracks>, s: S) -> Result<S::Ok, S::Error> {
@@ -621,6 +624,34 @@ impl Glide {
     }
 }
 
+/// Light that is held as it was, or that goes back to what the playback says.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Ice {
+    /// With effects, and without the master and blackout.
+    values: Arc<BTreeMap<Key, u16>>,
+    /// Since when it goes, and how long that takes. It takes real time.
+    thaw: Option<(i64, i64)>,
+    /// By place, and whether it can fade. Empty until it is known for this rig.
+    #[serde(skip)]
+    places: Vec<Option<(u16, bool)>>,
+}
+
+impl Ice {
+    /// What there is of it now, or nothing if it is gone.
+    fn at(&self, place: usize, live: u16, now_us: i64) -> Option<u16> {
+        let (held, fades) = self.places.get(place).copied().flatten()?;
+        let Some((start, us)) = self.thaw else {
+            return Some(held);
+        };
+        let gone = now_us.saturating_sub(start).max(0);
+        if !fades || gone >= us {
+            return None;
+        }
+        let (from, to) = (i128::from(held), i128::from(live));
+        Some((from + (to - from) * i128::from(gone) / i128::from(us)) as u16)
+    }
+}
+
 pub struct Playback {
     renderer: Renderer,
     /// These override the cues.
@@ -645,6 +676,7 @@ pub struct Playback {
     /// 65535 is full.
     master: u16,
     blackout: bool,
+    ice: Option<Ice>,
 }
 
 impl Playback {
@@ -665,6 +697,7 @@ impl Playback {
             beat: Beat::new(DEFAULT_TEMPO),
             master: u16::MAX,
             blackout: false,
+            ice: None,
         }
     }
 
@@ -680,6 +713,7 @@ impl Playback {
             beat: self.beat,
             master: self.master,
             blackout: self.blackout,
+            ice: self.ice.clone(),
         }
     }
 
@@ -697,6 +731,7 @@ impl Playback {
         self.beat = saved.beat;
         self.master = saved.master;
         self.blackout = saved.blackout;
+        self.ice = saved.ice;
         // The patch may have changed since.
         self.fit();
     }
@@ -724,6 +759,7 @@ impl Playback {
     /// Drop what the patch has no place for.
     fn fit(&mut self) {
         self.course = None;
+        self.fit_ice();
         let mut tracks = Arc::unwrap_or_clone(std::mem::take(&mut self.tracks));
         tracks.0.retain_mut(|held| {
             let (k, pile) = (&held.key, Arc::make_mut(&mut held.layers));
@@ -1324,6 +1360,70 @@ impl Playback {
         self.blackout
     }
 
+    /// Whether the light is held by [`Playback::freeze`].
+    pub fn is_frozen(&self) -> bool {
+        self.ice.as_ref().is_some_and(|ice| ice.thaw.is_none())
+    }
+
+    /// What a value is held at, while the light is frozen.
+    pub fn frozen_at(&self, place: usize) -> Option<u16> {
+        let ice = self.ice.as_ref().filter(|ice| ice.thaw.is_none())?;
+        ice.places.get(place).copied().flatten().map(|(v, _)| v)
+    }
+
+    /// Hold the light as it is now, also where effects are. Everything goes on
+    /// under it, and the master and blackout still work.
+    pub fn freeze(&mut self, now_us: i64) -> Result<(), Error> {
+        if self.is_frozen() {
+            return Ok(());
+        }
+        let vt = self.virtual_time(now_us)?;
+        let mut course = self.course();
+        self.go_on(&mut course, vt);
+        let (plain, running) = self.override_with(&course, now_us);
+        let light = self.light(plain, &running, vt, now_us);
+        let defaults = self.renderer.defaults();
+        let names = self.renderer.places();
+        let each = light.into_iter().zip(defaults).enumerate();
+        let values = each.filter_map(|(i, (v, default))| {
+            let (unit, attribute) = names.at(i)?;
+            let key = (unit.to_string(), attribute.to_string());
+            Some((key, v.unwrap_or(*default)))
+        });
+        self.ice = Some(Ice {
+            values: Arc::new(values.collect()),
+            thaw: None,
+            places: Vec::new(),
+        });
+        self.fit_ice();
+        Ok(())
+    }
+
+    /// Let the light follow again, from where it is held.
+    pub fn thaw(&mut self, us: i64, now_us: i64) {
+        if us <= 0 {
+            self.ice = None;
+        } else if let Some(ice) = self.ice.as_mut().filter(|ice| ice.thaw.is_none()) {
+            ice.thaw = Some((now_us, us));
+        }
+    }
+
+    /// Find the places of what is held.
+    fn fit_ice(&mut self) {
+        let Some(mut ice) = self.ice.take() else {
+            return;
+        };
+        let names = self.renderer.places();
+        ice.places = vec![None; names.len()];
+        for ((unit, attribute), v) in ice.values.iter() {
+            let snap = self.settable(unit, attribute).map(|(_, snap)| snap);
+            if let (Some(at), Ok(snap)) = (names.find(unit, attribute), snap) {
+                ice.places[at] = Some((*v, !snap));
+            }
+        }
+        self.ice = Some(ice);
+    }
+
     pub fn set_blackout(&mut self, on: bool) {
         self.blackout = on;
     }
@@ -1447,14 +1547,33 @@ impl Playback {
         (values, effects)
     }
 
-    /// With effects, the master and blackout.
-    fn finish(&self, plain: Vec<Option<u16>>, running: &Running, vt: i64) -> Drawn {
+    /// With offsets and effects, and what is frozen.
+    fn light(
+        &self,
+        plain: Vec<Option<u16>>,
+        running: &Running,
+        vt: i64,
+        now_us: i64,
+    ) -> Vec<Option<u16>> {
         let names = self.renderer.places();
         let defaults = self.renderer.defaults();
-        let mut out = plain.clone();
+        let mut out = plain;
         effects::shift(&mut out, running, defaults);
         self.clocks
             .apply(&mut out, running, (names, defaults), vt, &self.beat);
+        if let Some(ice) = &self.ice {
+            for (i, v) in out.iter_mut().enumerate() {
+                *v = ice.at(i, v.unwrap_or(defaults[i]), now_us).or(*v);
+            }
+        }
+        out
+    }
+
+    /// With effects, the master and blackout.
+    fn finish(&self, plain: Vec<Option<u16>>, running: &Running, vt: i64, now_us: i64) -> Drawn {
+        let names = self.renderer.places();
+        let defaults = self.renderer.defaults();
+        let mut out = self.light(plain.clone(), running, vt, now_us);
         let master = if self.blackout { 0 } else { self.master };
         if master < u16::MAX {
             for &at in self.renderer.dimmers() {
@@ -1475,7 +1594,7 @@ impl Playback {
         let mut course = self.course();
         self.go_on(&mut course, vt);
         let (plain, running) = self.override_with(&course, now_us);
-        Ok(self.finish(plain, &running, vt))
+        Ok(self.finish(plain, &running, vt, now_us))
     }
 
     /// Merge playback values with programmer values and render one frame per
@@ -1492,7 +1611,9 @@ impl Playback {
         self.course = Some(course);
         let names = self.renderer.places();
         self.clocks.update(&running, names, vt, &self.beat);
-        let drawn = self.finish(plain, &running, vt);
+        let drawn = self.finish(plain, &running, vt, now_us);
+        let over = |ice: &mut Ice| ice.thaw.is_some_and(|(start, us)| now_us - start >= us);
+        self.ice.take_if(over);
         self.renderer.draw(drawn.output.values(), frames)?;
         Ok(drawn)
     }

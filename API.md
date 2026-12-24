@@ -9,7 +9,7 @@ Other programs on the same computer can see what Lumora does and use the same co
 | It may | Command | Which means |
 |---|---|---|
 | See everything | `app NAME look` | Look at the show and at what happens now |
-| Run cues and macros | `app NAME play` | Also go, back, release, levels, master, blackout and macros, whatever the macros do |
+| Run cues and macros | `app NAME play` | Also go, back, release, levels, master, blackout, freeze and macros, whatever the macros do |
 | Program the show | `app NAME change` | Also everything else that you can undo |
 
 No program can save, open or make a show, turn on plugins, let others in, or change where the light is sent. `app all off` shuts all of them out at once, also one that is at work.
