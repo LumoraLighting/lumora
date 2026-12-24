@@ -129,13 +129,25 @@ fn added(old: u16, part: f64) -> u16 {
     (f64::from(old) + part * full).round().clamp(0.0, full) as u16
 }
 
-/// Whether a cue up to this one says something about this. Without a value
-/// there, it is then released.
-fn spoken_of(cues: &cues::CueList, id: &str, key: &Key) -> bool {
-    let order = cues.order();
-    let so_far = order.iter().position(|c| c == id).map_or(0, |at| at + 1);
-    let speaks = |c: &String| cues.changes(c).is_ok_and(|all| all.contains_key(key));
-    order[..so_far].iter().any(speaks)
+/// For each cue of `ids`, which follow each other in the list: whether a cue up
+/// to it says something about each of `keys`. Without a value there, it is then
+/// released.
+fn spoken_of(cues: &CueList, ids: &[String], keys: &[Key]) -> Vec<Vec<bool>> {
+    let mut spoken = BTreeSet::new();
+    let mut out = Vec::new();
+    // One pass, as this is asked about many cues and units at once.
+    for id in cues.order() {
+        if out.len() == ids.len() {
+            break;
+        }
+        if let Ok(changes) = cues.changes(&id) {
+            spoken.extend(changes.keys());
+        }
+        if ids.get(out.len()) == Some(&id) {
+            out.push(keys.iter().map(|key| spoken.contains(key)).collect());
+        }
+    }
+    out
 }
 
 /// `4 units`, `8 cells` or both.
@@ -1690,10 +1702,10 @@ impl Editor {
         let keys: Vec<Key> = units.iter().map(|t| t.key(attribute)).collect();
         // Those that have a value in one of the cues, or are not released there.
         let mut there = vec![false; keys.len()];
-        for id in &ids {
+        for (id, spoken) in ids.iter().zip(spoken_of(cues, &ids, &keys)) {
             let held = cues.held(id, &keys).map_err(text)?;
-            for ((there, key), held) in there.iter_mut().zip(&keys).zip(held) {
-                *there |= held.is_some() || !spoken_of(cues, id, key);
+            for ((there, held), spoken) in there.iter_mut().zip(held).zip(spoken) {
+                *there |= held.is_some() || !spoken;
             }
         }
         let mut changed = Vec::new();
@@ -4644,16 +4656,16 @@ impl State {
             Say::By(by) => {
                 // All are read before the first is changed.
                 let mut new = Vec::new();
-                for id in &ids {
+                for (id, spoken) in ids.iter().zip(spoken_of(cues, &ids, keys)) {
                     let held = cues.held(id, keys).map_err(text)?;
-                    let each = keys.iter().zip(held).zip(&by);
-                    let each = each.map(|((key, held), &(part, default))| match held {
+                    let each = spoken.into_iter().zip(held).zip(&by);
+                    let each = each.map(|((spoken, held), &(part, default))| match held {
                         Some((old, preset)) => {
                             let new = added(old, part);
                             // A value that is the same still comes from its preset.
                             Some((new, preset.filter(|_| new == old)))
                         }
-                        None if spoken_of(cues, id, key) => None,
+                        None if spoken => None,
                         None => Some((added(default, part), None)),
                     });
                     new.push(each.collect::<Vec<cues::Held>>());

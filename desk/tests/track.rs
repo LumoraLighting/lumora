@@ -691,10 +691,10 @@ fn a_block_among_several_cues_sets_its_own() {
     assert_eq!(has(&r, 3), json!([]));
     run(&mut r, 0, &["undo"]);
     assert_eq!(r.show(), start);
-    // The cue after a range is a block, so it is left as it is.
-    let said = run(&mut r, 0, &["in 1 thru 2 dimmer 20 only for 1"]);
+    // The cue after the range is a block, so nothing goes on into it.
+    let said = run(&mut r, 0, &["in 1 thru 2 dimmer 20 for 2"]);
     assert_eq!(said, "dimmer 20 on 1 units in cues 1 to 2");
-    assert_eq!(has(&r, 2)[0], json!([0, P80, null]));
+    assert_eq!(has(&r, 2)[1], json!([1, P50, null]));
 }
 
 #[test]
