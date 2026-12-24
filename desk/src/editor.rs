@@ -19,6 +19,7 @@ use crate::history::{self, History, Log, Made, Snapshot, Step};
 use crate::keys::{self, Line, Piece};
 use crate::macros::{wait, Recording};
 use crate::masters::{Hold, Scope};
+use crate::mvr;
 use crate::objects::{self, About, Marks};
 use crate::show::{
     self, common_value, is_curve, own_value, preset_value, Layers, Level, List, Preset, PresetType,
@@ -1305,6 +1306,49 @@ fn whole(level: u16) -> f64 {
 
 fn level(percent: f64) -> u16 {
     (percent / 100.0 * 65535.0).round() as u16
+}
+
+/// A file can have thousands of fixtures, and a reply must still be read.
+const MOST_RUNS: usize = 20;
+const MOST_NAMES: usize = 10;
+const LONGEST_NAME: usize = 40;
+
+/// Numbers from low to high, such as `3, 5-8 and 12 more`.
+fn number_list(numbers: &[u32]) -> String {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &n in numbers {
+        match runs.last_mut() {
+            Some((_, last)) if last.checked_add(1) == Some(n) => *last = n,
+            _ => runs.push((n, n)),
+        }
+    }
+    let shown = runs.iter().take(MOST_RUNS);
+    let words = shown.map(|&(a, b)| match a == b {
+        true => a.to_string(),
+        false => format!("{a}-{b}"),
+    });
+    let mut out = words.collect::<Vec<_>>().join(", ");
+    let rest = runs.iter().skip(MOST_RUNS);
+    let more: u64 = rest.map(|&(a, b)| u64::from(b - a) + 1).sum();
+    if more > 0 {
+        out += &format!(" and {more} more");
+    }
+    out
+}
+
+/// The first of these names, and how many more there are.
+fn name_list(names: &[&str]) -> String {
+    let short = |name: &&str| match name.char_indices().nth(LONGEST_NAME) {
+        _ if name.is_empty() => "(no name)".to_string(),
+        Some((end, _)) => format!("{}...", &name[..end]),
+        None => name.to_string(),
+    };
+    let shown = names.iter().take(MOST_NAMES).map(short);
+    let mut out = shown.collect::<Vec<_>>().join(", ");
+    if names.len() > MOST_NAMES {
+        out += &format!(" and {} more", names.len() - MOST_NAMES);
+    }
+    out
 }
 
 /// More than this in one command is a typing mistake.
@@ -3023,6 +3067,57 @@ impl Editor {
             }
             Ok(reply)
         })
+    }
+
+    /// Hang each unit whose number is in an MVR file where the file says, as one
+    /// undo step. Gives what was done, and notes about what was not. A number
+    /// that is in the file more than once says nothing about its unit.
+    pub fn places_from(
+        &mut self,
+        fixtures: &[mvr::Fixture],
+    ) -> Result<(String, Vec<String>), String> {
+        let mut numbers: BTreeMap<u32, Vec<show::Place>> = BTreeMap::new();
+        let mut nameless = Vec::new();
+        for fixture in fixtures {
+            match fixture.number {
+                Some(n) => numbers.entry(n).or_default().push(fixture.place),
+                None => nameless.push(fixture.name.as_str()),
+            }
+        }
+        let (mut places, mut unpatched, mut twice) = (Vec::new(), Vec::new(), Vec::new());
+        for (number, found) in numbers {
+            match (&found[..], self.units.get(&u64::from(number))) {
+                ([place], Some(id)) => places.push((id.clone(), *place)),
+                ([_], None) => unpatched.push(number),
+                _ => twice.push(number),
+            }
+        }
+        let reply = match places.len() {
+            0 => "No unit got a place".to_string(),
+            1 => "1 unit got a place".to_string(),
+            n => format!("{n} units got a place"),
+        };
+        let mut notes = Vec::new();
+        if fixtures.is_empty() {
+            notes.push("The file has no fixtures".to_string());
+        }
+        if !unpatched.is_empty() {
+            notes.push(format!("Not patched: {}", number_list(&unpatched)));
+        }
+        if !twice.is_empty() {
+            let twice = number_list(&twice);
+            notes.push(format!("In the file more than once, so not used: {twice}"));
+        }
+        if !nameless.is_empty() {
+            notes.push(format!("Without a number: {}", name_list(&nameless)));
+        }
+        let reply = self.edit(|s, _, _| {
+            for (id, place) in places {
+                s.show.set_place(&id, Some(place))?;
+            }
+            Ok(reply)
+        })?;
+        Ok((reply, notes))
     }
 
     /// `place UNITS off`

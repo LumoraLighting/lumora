@@ -54,7 +54,8 @@ const MAX_BODY: usize = 16 * 1024;
 /// For other programs, which can do much at once.
 const MAX_WORK: usize = 256 * 1024;
 const MAX_PAGES: usize = 4 * 1024 * 1024;
-/// A GDTF file also holds pictures and 3D models, and a plugin can hold programs.
+/// A GDTF or MVR file also holds pictures and 3D models, and a plugin can hold
+/// programs.
 const MAX_FILE: usize = 128 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -104,6 +105,10 @@ pub enum Call {
     Gdtf {
         file: Vec<u8>,
         mode: Option<usize>,
+    },
+    /// Give the units the places that an MVR file has for their numbers.
+    Mvr {
+        file: Vec<u8>,
     },
     /// Say what the plugin in a .zip file is, or install it. `name` is that of
     /// the file.
@@ -436,7 +441,7 @@ fn respond(
             None => refuse("404 Not Found"),
         },
         ["POST", path, _]
-            if ["/command", "/action", "/pages", "/part"].contains(&path)
+            if ["/command", "/action", "/pages", "/part", "/mvr"].contains(&path)
                 || ["/gdtf", "/plugin"].contains(&path.split('?').next().unwrap_or("")) =>
         {
             if header("origin") != Some(&format!("http://{host}")) {
@@ -471,6 +476,7 @@ fn respond(
                     Ok(Wish { plugin, set, act }) => Some(Call::Part { plugin, set, act }),
                     Err(_) => None,
                 },
+                "/mvr" => Some(Call::Mvr { file: body }),
                 _ => parse_file(path, body),
             };
             match call {

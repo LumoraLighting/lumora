@@ -45,6 +45,7 @@ use crate::history::{History, Made, Snapshot};
 use crate::keys::{Line, Piece};
 use crate::macros;
 use crate::masters::Scope;
+use crate::mvr::Fixture;
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
 use crate::show::{List, Point, Show, CURVES};
@@ -547,6 +548,15 @@ impl Runner {
             }
         }
         all.iter().map(|line| self.does(line)).collect()
+    }
+
+    /// Hang the units where an MVR file says, see [`Editor::places_from`]. It
+    /// is not a command, so no macro or other program can do it.
+    pub fn places_from_mvr(&mut self, fixtures: &[Fixture], now_us: i64) -> Result<Value, String> {
+        self.editor.set_what("places from an MVR file");
+        let (reply, notes) = self.editor.places_from(fixtures)?;
+        self.tell(now_us, false)?;
+        Ok(json!({ "reply": reply, "notes": notes }))
     }
 
     /// Put other pages on the canvas. `known` is the count of those that were
