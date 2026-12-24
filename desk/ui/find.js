@@ -17,6 +17,7 @@ function thingsToFind() {
   return [
     ...state.groups.map((o) => ({ name: o.name, is: `Group ${o.number}`, verb: "Select", colour: o.colour, also: marks(o), ...does(`f group ${o.number}`) })),
     ...state.presets.map((o) => ({ name: o.name, is: `Preset ${o.number}`, verb: "Use", colour: o.colour, also: marks(o), ...does(`use ${o.number}`) })),
+    ...state.macros.map((o) => ({ name: o.name, is: `Macro ${o.number}`, verb: "Run", colour: o.colour, also: marks(o), ...does(`run ${o.number}`) })),
     ...state.lists.flatMap((l) => [
       ...(several ? [{ name: listName(l), is: `Cue list ${l.shown}`, verb: "Work with it", colour: l.colour, also: marks(l), ...does(`list ${l.number}`) }] : []),
       ...cuesOf(l).map((c) => ({ name: c.name || `Cue ${c.number}`, is: `Cue ${c.number}${several ? ` in ${listName(l)}` : ""}`, verb: "Start", colour: c.colour, also: marks(c), ...does(`c ${c.number} ${l.number}`) })),

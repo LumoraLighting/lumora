@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::actions;
 use crate::keys::{self, Line, Piece};
+use crate::macros::Recording;
 use crate::objects::{self, About, Marks};
 use crate::show::{self, preset_value, Level, List, Show, PRIORITIES};
 use crate::trash::{Thrown, What};
@@ -211,8 +212,13 @@ pub struct Editor {
     last_gesture: Option<u64>,
     /// Counts changes, also undo and redo.
     revision: u64,
+    /// How many undo steps there were, also those that are forgotten.
+    steps: u64,
+    recording: Option<Recording>,
     stored: Option<Stored>,
 }
+
+const MAX_STEPS: usize = 200;
 
 /// What the last `store` was: the list, the cue, and what it stored.
 pub type Stored = (u64, String, BTreeSet<Key>);
@@ -364,6 +370,8 @@ impl Editor {
             redo: Vec::new(),
             gesture: None,
             last_gesture: None,
+            steps: 0,
+            recording: None,
             revision: 0,
             stored: None,
         };
@@ -491,6 +499,55 @@ impl Editor {
         (self.state.command_of(line).ok(), self.state.key_does(line))
     }
 
+    pub fn gesture(&self) -> Option<u64> {
+        self.gesture
+    }
+
+    /// Keep a command that was done just now, if a macro is recorded. `before`
+    /// is the revision before it.
+    pub fn record(&mut self, line: &str, before: u64) {
+        let Some(recording) = &mut self.recording else {
+            return;
+        };
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let line = match &words[..] {
+            ["undo"] => return recording.undone(self.steps + 1),
+            ["redo"] => return recording.redone(self.steps),
+            [] => "g".to_string(),
+            words => words.join(" "),
+        };
+        if !actions::is_step(&line) {
+            return;
+        }
+        let kept = self.state.keep_ids(&line);
+        let kept = kept.unwrap_or_else(|_| vec![Piece::Text(line.clone())]);
+        let sets = self
+            .types
+            .values()
+            .any(|p| rig::reaches(p, words.first().unwrap_or(&"")));
+        let step = (self.revision != before).then_some(self.steps);
+        recording.put(&line, kept, sets, self.gesture, step);
+    }
+
+    /// What was recorded until now, or nothing if no macro is.
+    pub fn recorded(&self) -> Option<Vec<Line>> {
+        self.recording.as_ref().map(Recording::lines)
+    }
+
+    /// The id, the name and the commands of a macro.
+    pub fn steps_of(&self, which: &str) -> Result<(String, String, Vec<String>), String> {
+        let macros = &self.state.show.macros;
+        let id = macros.find(which)?;
+        let found = macros.get(&id).ok_or("the macro is gone")?;
+        let name = format!("macro {} {}", found.about.number, found.about.name);
+        let steps = found.holds.iter().enumerate().map(|(i, line)| {
+            let command = self.state.command_of(line);
+            command.map_err(|e| format!("step {} of {name}: {e}. Nothing was done", i + 1))
+        });
+        let steps = steps.collect::<Result<_, String>>()?;
+        Ok((id, name, steps))
+    }
+
     /// The keys: name, the command now or nothing if what it is for is gone,
     /// what that does, and the things in it.
     pub fn keys(&self) -> Vec<(&String, Option<String>, String, &Line)> {
@@ -518,6 +575,7 @@ impl Editor {
 
     /// Take another version of the show, as one undo step.
     pub fn replace(&mut self, show: Show) {
+        self.recording = None;
         let _ = self.edit(|s, _, _| {
             s.show = show;
             if !s.show.lists.contains_key(&s.list) {
@@ -644,6 +702,45 @@ impl Editor {
                 let which = args[1..].join(" ");
                 self.edit(|s, _, _| s.delete(what, &which))
             }
+            ("macros", []) => Ok(self.state.macro_lines()),
+            ("record", []) => match self.recording {
+                Some(_) => Err("this is recorded already. macro NAME saves it".into()),
+                None => {
+                    self.recording = Some(Recording::default());
+                    Ok("recording. Do what the macro should do, and then macro NAME".into())
+                }
+            },
+            ("record", ["off"]) => match self.recording.take() {
+                Some(_) => Ok("stopped, and nothing was kept".into()),
+                None => Err("nothing is recorded".into()),
+            },
+            ("macro", [_, ..]) => {
+                let lines = self.recording.as_ref().map(Recording::lines);
+                match lines {
+                    None => Err("nothing is recorded. Start with record".into()),
+                    Some(lines) if lines.is_empty() => {
+                        Err("nothing was done yet that a macro can do".into())
+                    }
+                    Some(lines) => {
+                        let reply = self.edit(|s, _, _| s.save_macro(rest, lines));
+                        if reply.is_ok() {
+                            self.recording = None;
+                        }
+                        reply
+                    }
+                }
+            }
+            ("add", [which, _, ..]) => {
+                let line = args[1..].join(" ");
+                if let Err(e) = self.can_wait(&line) {
+                    return Some(Err(e));
+                }
+                if !actions::is_step(&line) {
+                    return Some(Err(format!("a macro cannot do {line}")));
+                }
+                self.edit(|s, _, _| s.add_step(which, &line))
+            }
+            ("cut", [which, step]) => self.edit(|s, _, _| s.cut_step(which, step)),
             ("keys", []) => Ok(self.state.key_lines()),
             ("key", [key, _, ..]) => {
                 let line = args[1..].join(" ");
@@ -667,18 +764,18 @@ impl Editor {
                 let name = args[2..].join(" ");
                 self.edit(|s, _, _| s.rename_list(number, &name))
             }
-            ("name", [kind @ ("group" | "preset"), which, _, ..]) => {
+            ("name", [kind @ ("group" | "preset" | "macro"), which, _, ..]) => {
                 let name = args[2..].join(" ");
                 self.edit(|s, _, _| s.rename_object(kind, which, &name))
             }
             ("renumber", ["cue", old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
-            ("renumber", [kind @ ("group" | "preset" | "list"), old, new]) => {
+            ("renumber", [kind @ ("group" | "preset" | "macro" | "list"), old, new]) => {
                 self.edit(|s, _, _| s.renumber_object(kind, old, new))
             }
-            ("colour", [kind @ ("group" | "preset" | "list" | "cue"), which, colour]) => {
+            ("colour", [kind @ ("group" | "preset" | "macro" | "list" | "cue"), which, colour]) => {
                 self.edit(|s, _, _| s.colour_object(kind, which, colour))
             }
-            ("note", [kind @ ("group" | "preset" | "list" | "cue"), which, ..]) => {
+            ("note", [kind @ ("group" | "preset" | "macro" | "list" | "cue"), which, ..]) => {
                 // As it was written, with its lines.
                 let after =
                     |s: &'_ str| s.trim_start().find(char::is_whitespace).unwrap_or(s.len());
@@ -690,11 +787,14 @@ impl Editor {
                     note => self.edit(|s, _, _| s.set_note(kind, which, note)),
                 }
             }
-            ("tag" | "untag", [kind @ ("group" | "preset" | "list" | "cue"), which, _, ..]) => {
+            (
+                "tag" | "untag",
+                [kind @ ("group" | "preset" | "macro" | "list" | "cue"), which, _, ..],
+            ) => {
                 let tags = args[2..].join(" ");
                 self.edit(|s, _, _| s.tag(kind, which, &tags, word == "tag"))
             }
-            ("uses", [kind @ ("group" | "preset" | "cue"), _, ..]) => {
+            ("uses", [kind @ ("group" | "preset" | "macro" | "cue"), _, ..]) => {
                 self.state.uses(kind, &args[1..].join(" "))
             }
             ("tags", _) => self.state.tags(&args.join(" ")),
@@ -704,6 +804,7 @@ impl Editor {
                 self.revision += 1;
                 let done = Self::swap(&mut self.state, &mut self.undo, &mut self.redo);
                 self.patched();
+                self.steps -= u64::from(done.is_some());
                 done.map(|_| "undone".into())
                     .ok_or("nothing to undo".into())
             }
@@ -712,6 +813,7 @@ impl Editor {
                 self.revision += 1;
                 let done = Self::swap(&mut self.state, &mut self.redo, &mut self.undo);
                 self.patched();
+                self.steps += u64::from(done.is_some());
                 done.map(|_| "done again".into())
                     .ok_or("nothing to redo".into())
             }
@@ -774,7 +876,8 @@ impl Editor {
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
                 | "stop" | "store" | "priority" | "release" | "time" | "shift" | "mib" | "follow"
                 | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note" | "tag"
-                | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
+                | "macro" | "macros" | "record" | "add" | "cut" | "run" | "key" | "keys" | "untag"
+                | "uses" | "deleted" | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -898,6 +1001,7 @@ impl Editor {
             }
             if self.gesture.is_none() || self.gesture != self.last_gesture {
                 self.undo.push(old);
+                self.steps += 1;
             }
             self.last_gesture = self.gesture;
             if self.undo.len() > MAX_UNDO {
@@ -1865,6 +1969,16 @@ impl State {
                 self.show.deleted.put(What::Group(id), alone)?;
                 Ok(format!("group {} deleted", gone.about.name))
             }
+            "macro" => {
+                let id = self.show.macros.find(word)?;
+                let alone = Show {
+                    macros: self.show.macros.only(&id),
+                    ..Show::default()
+                };
+                let gone = self.show.macros.remove(&id).ok_or("the macro is gone")?;
+                self.show.deleted.put(What::Macro(id), alone)?;
+                Ok(format!("macro {} deleted", gone.about.name))
+            }
             "preset" => {
                 let id = self.show.presets.find(word)?;
                 let alone = Show {
@@ -1894,7 +2008,7 @@ impl State {
                 ))
             }
             _ => Err(
-                "delete cue NUMBER, delete list NUMBER, delete group NAME or delete preset NAME. A number works for all"
+                "delete cue NUMBER, delete list NUMBER, delete group NAME, delete preset NAME or delete macro NAME. A number works for all"
                     .into(),
             ),
         }
@@ -1928,6 +2042,12 @@ impl State {
                     Piece::Preset(show.presets.find(&rest.join(" "))?),
                 ]
             }
+            ["run", rest @ ..] if !rest.is_empty() => {
+                vec![
+                    say(&["run"]),
+                    Piece::Macro(show.macros.find(&rest.join(" "))?),
+                ]
+            }
             ["f", "group", number] => vec![say(&["f"]), Piece::Group(show.groups.find(number)?)],
             ["f", rest @ ..]
                 if rest.first().is_some_and(|w| w.parse::<f64>().is_err())
@@ -1955,6 +2075,7 @@ impl State {
                 }
                 Piece::Group(id) => format!("group {}", show.groups.get(id)?.about.number),
                 Piece::Preset(id) => show.presets.get(id)?.about.number.to_string(),
+                Piece::Macro(id) => show.macros.get(id)?.about.number.to_string(),
             })
         };
         let words: Option<Vec<String>> = line.iter().map(word).collect();
@@ -1975,6 +2096,7 @@ impl State {
             }
             Piece::Group(id) => show.groups.get(id).map(|g| of("group", &g.about)),
             Piece::Preset(id) => show.presets.get(id).map(|p| of("preset", &p.about)),
+            Piece::Macro(id) => show.macros.get(id).map(|m| of("macro", &m.about)),
         };
         let Ok(command) = self.command_of(line) else {
             return "what it is for was deleted".into();
@@ -1985,6 +2107,63 @@ impl State {
             true if actions::ACTIONS.iter().any(|a| a.start() == command) => name.to_string(),
             true => format!("{name}: {command}"),
             false => format!("{name}: {}", things.join(", ")),
+        }
+    }
+
+    fn save_macro(&mut self, text: &str, lines: Vec<Line>) -> Result<String, String> {
+        let steps = lines.len();
+        if steps > MAX_STEPS {
+            return Err(format!("a macro has at most {MAX_STEPS} steps"));
+        }
+        let id = self.show.macros.make(text)?;
+        let object = self.show.macros.get_mut(&id).ok_or("the macro is gone")?;
+        object.holds = lines;
+        let About { number, name, .. } = &object.about;
+        Ok(format!("macro {number} {name} has {steps} steps"))
+    }
+
+    fn add_step(&mut self, which: &str, line: &str) -> Result<String, String> {
+        let kept = self.keep_ids(line)?;
+        if !keys::fits(&kept) {
+            return Err("the command is too long".into());
+        }
+        let does = self.key_does(&kept);
+        let id = self.show.macros.find(which)?;
+        let object = self.show.macros.get_mut(&id).ok_or("the macro is gone")?;
+        if object.holds.len() == MAX_STEPS {
+            return Err(format!("a macro has at most {MAX_STEPS} steps"));
+        }
+        object.holds.push(kept);
+        let (name, step) = (&object.about.name, object.holds.len());
+        Ok(format!("step {step} of {name}: {does}"))
+    }
+
+    fn cut_step(&mut self, which: &str, step: &str) -> Result<String, String> {
+        let id = self.show.macros.find(which)?;
+        let object = self.show.macros.get_mut(&id).ok_or("the macro is gone")?;
+        let name = object.about.name.clone();
+        let at = step.parse::<usize>().ok();
+        let at = at.filter(|n| (1..=object.holds.len()).contains(n));
+        let at = at.ok_or_else(|| format!("{name} has no step {step}"))?;
+        let gone = object.holds.remove(at - 1);
+        Ok(format!("no longer in {name}: {}", self.key_does(&gone)))
+    }
+
+    fn macro_lines(&self) -> String {
+        let mut lines = Vec::new();
+        for (_, m) in self.show.macros.iter() {
+            lines.push(format!("{} {}", m.about.number, m.about.name));
+            for (i, line) in m.holds.iter().enumerate() {
+                let what = match self.command_of(line) {
+                    Ok(command) => format!("{command} ({})", self.key_does(line)),
+                    Err(e) => e,
+                };
+                lines.push(format!("  {}. {what}", i + 1));
+            }
+        }
+        match lines.is_empty() {
+            true => "no macros".into(),
+            false => lines.join("\n"),
         }
     }
 
@@ -2020,15 +2199,22 @@ impl State {
         }
     }
 
-    /// Which keys are for this, to put after an answer.
+    /// Which keys and macros are for this, to put after an answer.
     fn on_keys(&self, is: impl Fn(&Piece) -> bool) -> String {
         let keys = self.show.keys.0.iter();
         let keys = keys.filter(|(_, line)| line.iter().any(&is));
         let keys: Vec<&str> = keys.map(|(key, _)| key.as_str()).collect();
-        match keys.is_empty() {
-            true => String::new(),
-            false => format!(". On the key {}", keys.join(", ")),
+        let macros = self.show.macros.iter();
+        let macros = macros.filter(|(_, m)| m.holds.iter().flatten().any(&is));
+        let macros: Vec<&str> = macros.map(|(_, m)| m.about.name.as_str()).collect();
+        let mut found = String::new();
+        if !keys.is_empty() {
+            found += &format!(". On the key {}", keys.join(", "));
         }
+        if !macros.is_empty() {
+            found += &format!(". In the macro {}", macros.join(", "));
+        }
+        found
     }
 
     /// What was deleted, newest first, with what to ask for it by.
@@ -2040,6 +2226,7 @@ impl State {
             match &t.what {
                 What::Group(id) => of("group", t.alone.groups.get(id).map(|o| &o.about)),
                 What::Preset(id, _) => of("preset", t.alone.presets.get(id).map(|o| &o.about)),
+                What::Macro(id) => of("macro", t.alone.macros.get(id).map(|o| &o.about)),
                 What::List(id) => t.alone.lists.get(id).map_or(String::new(), call_list),
                 What::Cue(list, id, _) => {
                     let kept = t.alone.lists.get(list);
@@ -2134,6 +2321,12 @@ impl State {
                 let about = &self.show.presets.get(id).ok_or(lost)?.about;
                 format!("preset {} {}", about.number, about.name)
             }
+            What::Macro(id) => {
+                let kept = alone.macros.get(id).ok_or(lost)?.clone();
+                self.show.macros.put(id, kept)?;
+                let about = &self.show.macros.get(id).ok_or(lost)?.about;
+                format!("macro {} {}", about.number, about.name)
+            }
             What::List(id) => {
                 let mut list = alone.lists.get(id).ok_or(lost)?.clone();
                 if self.show.lists.contains_key(id) {
@@ -2195,6 +2388,7 @@ impl State {
     fn rename_object(&mut self, kind: &str, which: &str, name: &str) -> Result<String, String> {
         let show = &mut self.show;
         match kind {
+            "macro" => show.macros.rename(&show.macros.find(which)?, name)?,
             "group" => show.groups.rename(&show.groups.find(which)?, name)?,
             _ => show.presets.rename(&show.presets.find(which)?, name)?,
         }
@@ -2204,6 +2398,7 @@ impl State {
     fn renumber_object(&mut self, kind: &str, old: &str, new: &str) -> Result<String, String> {
         let show = &mut self.show;
         match kind {
+            "macro" => show.macros.renumber(&show.macros.find(old)?, new)?,
             "group" => show.groups.renumber(&show.groups.find(old)?, new)?,
             "list" => {
                 let id = self.find_list(old)?;
@@ -2228,6 +2423,7 @@ impl State {
     ) -> Result<(), String> {
         let show = &mut self.show;
         match kind {
+            "macro" => change(show.macros.marks(&show.macros.find(which)?)?),
             "group" => change(show.groups.marks(&show.groups.find(which)?)?),
             "preset" => change(show.presets.marks(&show.presets.find(which)?)?),
             "list" => {
@@ -2303,6 +2499,9 @@ impl State {
         for (_, o) in self.show.presets.iter() {
             all.push((call("preset", &o.about), &o.about.marks));
         }
+        for (_, o) in self.show.macros.iter() {
+            all.push((call("macro", &o.about), &o.about.marks));
+        }
         for (_, list) in self.show.ordered() {
             for id in list.cues.order() {
                 if let Some(marks) = list.cue_marks.get(&id) {
@@ -2326,6 +2525,14 @@ impl State {
     fn uses(&self, kind: &str, which: &str) -> Result<String, String> {
         let show = &self.show;
         let of = |a: &About| format!("{} {}", a.number, a.name);
+        if kind == "macro" {
+            let id = show.macros.find(which)?;
+            let found = self.on_keys(|p| *p == Piece::Macro(id.clone()));
+            return Ok(match found.strip_prefix(". ") {
+                None => format!("macro {which} is on no key and in no other macro"),
+                Some(found) => found.to_string(),
+            });
+        }
         if kind == "group" {
             let id = show.groups.find(which)?;
             let group = show.groups.get(&id);

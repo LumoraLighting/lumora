@@ -21,13 +21,14 @@ const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 15] = [
+const FILES: [(&str, &str, &str); 16] = [
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
     // Where it was at first.
     ("/canvas", HTML, include_str!("../ui/canvas.html")),
     ("/press.js", SCRIPT, include_str!("../ui/press.js")),
+    ("/macros.js", SCRIPT, include_str!("../ui/macros.js")),
     ("/keys.js", SCRIPT, include_str!("../ui/keys.js")),
     ("/find.js", SCRIPT, include_str!("../ui/find.js")),
     ("/canvas.js", SCRIPT, include_str!("../ui/canvas.js")),

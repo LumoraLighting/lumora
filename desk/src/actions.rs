@@ -104,6 +104,7 @@ pub const ACTIONS: &[Action] = &[
     a(Play, "r [LIST]", "Release a cue list"),
     a(Play, "r all", "Release every cue list"),
     a(Play, "level PERCENT [LIST]", "Level of a cue list"),
+    a(Play, "run MACRO", "Run a macro"),
     a(Play, "master PERCENT", "Master"),
     a(Play, "blackout [on|off]", "Blackout on or off"),
     a(Select, "f UNITS", "Select units, a group or cells"),
@@ -187,33 +188,46 @@ pub const ACTIONS: &[Action] = &[
     a(Things, "name CUE [NAME]", "Name a cue"),
     a(
         Things,
-        "name cue|list|group|preset NUMBER NAME",
+        "name cue|list|group|preset|macro NUMBER NAME",
         "Give another name",
     ),
     a(Things, "renumber CUE FREE", "Give a cue another number"),
     a(
         Things,
-        "renumber cue|list|group|preset NUMBER FREE",
+        "renumber cue|list|group|preset|macro NUMBER FREE",
         "Give another number",
     ),
     a(
         Things,
-        "colour cue|list|group|preset NUMBER COLOUR|off",
+        "colour cue|list|group|preset|macro NUMBER COLOUR|off",
         "Mark with a colour, 1 to 6",
     ),
     a(
         Things,
-        "note cue|list|group|preset NUMBER [TEXT|off]",
+        "note cue|list|group|preset|macro NUMBER [TEXT|off]",
         "Write or read a note",
     ),
-    a(Things, "tag cue|list|group|preset NUMBER TAGS", "Add tags"),
     a(
         Things,
-        "untag cue|list|group|preset NUMBER TAGS",
+        "tag cue|list|group|preset|macro NUMBER TAGS",
+        "Add tags",
+    ),
+    a(
+        Things,
+        "untag cue|list|group|preset|macro NUMBER TAGS",
         "Take tags away",
     ),
-    a(Things, "delete cue|list|group|preset OLD", "Delete"),
+    a(Things, "delete cue|list|group|preset|macro OLD", "Delete"),
     a(Things, "restore [DELETED]", "Bring back what was deleted"),
+    a(Things, "record", "Record a macro"),
+    a(Things, "record off", "Stop recording and keep nothing"),
+    a(
+        Things,
+        "macro [NUMBER] NAME",
+        "Save what was recorded as a macro",
+    ),
+    a(Things, "add MACRO COMMAND", "Add a step to a macro"),
+    a(Things, "cut MACRO STEP", "Take a step out of a macro"),
     a(Things, "key KEY COMMAND", "Give a key something to do"),
     a(Things, "key KEY off", "Take away what a key does"),
     a(Rig, "patch UNITS TYPE ADDRESS", "Patch units"),
@@ -274,7 +288,12 @@ pub const ACTIONS: &[Action] = &[
     a(Tell, "presets", "The presets"),
     a(Tell, "attributes", "The names of what units can do"),
     a(Tell, "tags [TAG]", "What has which tag"),
-    a(Tell, "uses cue|group|preset NUMBER", "Where it is used"),
+    a(
+        Tell,
+        "uses cue|group|preset|macro NUMBER",
+        "Where it is used",
+    ),
+    a(Tell, "macros", "The macros and their steps"),
     a(Tell, "keys", "What the keys do"),
     a(Tell, "deleted", "What can be brought back"),
     a(Tell, "patch", "The patch"),
@@ -298,6 +317,9 @@ const MORE: &[(&str, &str)] = &[
     ("beats", "a cycle takes that many beats of the tempo"),
     ("spread", "0 is all units together"),
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),
+    ("record", "everything that changes the light, the selection or the show is a step. Files and what only tells something are not"),
+    ("run", "all steps at once. One undo takes back what it changed"),
+    ("add", "for example add 2 g 1"),
     ("delete", "a name works as well as a number"),
     ("plugin", "what a plugin of your own may do can be more than one of them"),
 ];
@@ -359,6 +381,16 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         }
     }
     best.map(|a| a.name)
+}
+
+/// Whether a macro can do this: all but what is about files or only tells
+/// something, and what changes a macro or goes back.
+pub fn is_step(line: &str) -> bool {
+    let word = line.split(' ').next().unwrap_or_default();
+    let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
+    let not = ["undo", "redo", "record", "macro", "add", "cut", "key"].contains(&word);
+    let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);
+    !(not || tells || same.any(|a| a.kind == File || (a.kind == Tell && a.form == line)))
 }
 
 /// For the page.

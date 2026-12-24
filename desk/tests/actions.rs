@@ -49,6 +49,16 @@ fn show() -> Runner {
         "tag group 2 slow, blue",
         "tag preset 2 slow, blue",
         "tag cue 1 store",
+        "record",
+        "f 1",
+        "cyan 30",
+        "macro Blue",
+        "record",
+        "f 2",
+        "macro Two",
+        "tag macro 2 slow, blue",
+        "record",
+        "f 1",
         "g",
         "g",
         "f 1 2",
@@ -62,7 +72,7 @@ fn show() -> Runner {
 /// Something that fits a word in capitals.
 fn fill(form: &str, blank: &str) -> &'static str {
     match blank {
-        "LIST" | "CUE" | "PRESET" | "NUMBER" | "OLD" => "2",
+        "LIST" | "CUE" | "PRESET" | "NUMBER" | "OLD" | "MACRO" => "2",
         "PERCENT" => "50",
         "UNITS" if form.contains("TYPE") => "31 thru 32",
         "UNITS" => "1 thru 2",
@@ -83,6 +93,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "IP" => "127.0.0.1",
         "FILE" => "shows/x.json",
         "VERSION" => "1",
+        "STEP" => "1",
         "KEY" => "T",
         "COMMAND" => "g 2",
         "PLUGIN" => "mine",
@@ -135,6 +146,9 @@ fn every_action_can_be_done_as_it_says() {
             if ["open", "new", "earlier", "q"].contains(&action.word()) {
                 r.saved();
             }
+            if line == "record" {
+                r.command("record off", 0).unwrap();
+            }
             if line == "redo" {
                 r.command("undo", 0).unwrap();
             }
@@ -184,7 +198,7 @@ fn the_page_knows_what_to_fill_in() {
     let find = |form: &str| ACTIONS.iter().find(|a| a.form == form).unwrap();
     let a = find("time CUE UP [DOWN [DELAY]]");
     assert_eq!((a.start(), a.asks()), ("time", true));
-    let a = find("name cue|list|group|preset NUMBER NAME");
+    let a = find("name cue|list|group|preset|macro NUMBER NAME");
     assert_eq!((a.start(), a.asks()), ("name", true));
     let a = find("g [LIST]");
     assert_eq!((a.start(), a.asks()), ("g", false));

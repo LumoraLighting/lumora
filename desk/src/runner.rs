@@ -174,6 +174,9 @@ pub struct Runner {
     pages: Vec<Page>,
     /// Goes up with every change of the pages, also over a restart.
     pages_count: u64,
+    /// The macros that run now, each started by the one before.
+    inside: Vec<String>,
+    macros_run: u64,
     /// Of the plugins, by name. The show in the editor has none.
     settings: BTreeMap<String, Settings>,
     saved_settings: BTreeMap<String, Settings>,
@@ -251,6 +254,8 @@ impl Runner {
             settings,
             settings_count: 0,
             pages,
+            inside: Vec::new(),
+            macros_run: 0,
             pages_count: since.map_or(1, |t| t.as_millis() as u64),
             link: Link::Here(Box::new(Stage::new()?)),
             id: None,
@@ -523,6 +528,46 @@ impl Runner {
 
     /// Run one command line. A failed command changes nothing.
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
+        let before = self.editor.revision();
+        let reply = self.one(line, now_us)?;
+        if matches!(reply, Reply::Text(_)) {
+            self.editor.record(line, before);
+        }
+        Ok(reply)
+    }
+
+    /// Do all steps of a macro. They are one undo step.
+    fn run_macro(&mut self, which: &str, now_us: i64) -> Result<Reply, String> {
+        let (id, name, steps) = self.editor.steps_of(which)?;
+        if self.inside.contains(&id) {
+            return Err(format!("{name} runs itself"));
+        }
+        let gesture = self.editor.gesture();
+        if gesture.is_none() {
+            // Unlike those of a page, which are smaller.
+            self.macros_run += 1;
+            self.editor.set_gesture(Some((1 << 63) + self.macros_run));
+        }
+        self.inside.push(id);
+        let mut result = Ok(());
+        for (i, step) in steps.iter().enumerate() {
+            let done = match self.one(step, now_us) {
+                Ok(Reply::Text(_)) => Ok(()),
+                Ok(_) => Err("a macro cannot do this".to_string()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = done {
+                result = Err(format!("{name} stopped at step {} ({step}): {e}", i + 1));
+                break;
+            }
+        }
+        self.inside.pop();
+        self.editor.set_gesture(gesture);
+        result.map(|()| Reply::Text(format!("{name} is done, {} steps", steps.len())))
+    }
+
+    /// [`Runner::command`] without recording it.
+    fn one(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         let line = line.trim();
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         // First of all, so that no other problem can stand in the way.
@@ -555,6 +600,7 @@ impl Runner {
                 }
                 None
             }
+            ("run", which) if !which.is_empty() => return self.run_macro(which, now_us),
             ("p", "") => Some(Do::Pause),
             ("s", "") => None,
             ("tap", "") => {
@@ -1078,6 +1124,15 @@ impl Runner {
         };
         let presets = show.presets.iter().map(|(id, p)| object(id, &p.about));
         let presets: Vec<Value> = presets.collect();
+        let macros = show.macros.iter().map(|(id, m)| {
+            let mut all = object(id, &m.about);
+            let steps = m.holds.iter().map(|line| self.does(line));
+            all["steps"] = steps.collect::<Vec<_>>().into();
+            all
+        });
+        let macros: Vec<Value> = macros.collect();
+        let recorded = self.editor.recorded();
+        let recorded = recorded.map(|all| all.iter().map(|l| self.does(l)).collect::<Vec<_>>());
         let left = |l: &ListLook| l.follow_left_us.map(|left| left.max(0) as f64 / 1e6);
         let list = |(at, list): (&u64, &List)| {
             let now = playing(&look, *at)?;
@@ -1140,6 +1195,8 @@ impl Runner {
             "lists": lists,
             "groups": show.groups.iter().map(group).collect::<Vec<_>>(),
             "presets": presets,
+            "macros": macros,
+            "recording": recorded,
             "deleted": self.editor.deleted(),
             "keys": self.editor.keys().into_iter().map(|(key, line, does, pieces)| json!({
                 "key": key,

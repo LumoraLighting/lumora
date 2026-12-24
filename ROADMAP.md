@@ -28,7 +28,8 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-063 one list of all actions, and one field that finds them and everything in the show
    - LUM-064 keys for actions
    - LUM-065 buttons with actions, for a press, letting go, two presses, holding and Shift
-   - Macros that are recorded
+   - LUM-066 macros that are recorded
+   - Waits in macros
    - Undo after a restart, and who did what when
    - The list for other programs and AI
 3. **Values and sources** (13–15, 40–45, 104–106, 121–126, 131–137, 366–372). Real units, relative values, several programmers with pause, freeze and masters. Done when three versions of a scene can be compared, and pressing a unit tells why it looks as it does.

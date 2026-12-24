@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::canvas::{self, Page};
-use crate::keys::Keys;
+use crate::keys::{self, Keys, Line};
 use crate::objects::{Marks, Objects, Register};
 use crate::selection::NamedGroups;
 use crate::trash::Trash;
@@ -134,6 +134,8 @@ pub struct Show {
     pub groups: Objects<Vec<String>>,
     /// Cues point to a preset by its id.
     pub presets: Objects<Preset>,
+    /// Commands that run together.
+    pub macros: Objects<Vec<Line>>,
     /// The tempo to start with, in hundredths of a beat per minute.
     pub tempo: u16,
     /// `None` until the patch is changed: the show uses the rig it is opened with.
@@ -159,6 +161,7 @@ impl Default for Show {
             lists_gone: BTreeSet::new(),
             groups: Objects::new("group"),
             presets: Objects::new("preset"),
+            macros: Objects::new("macro"),
             tempo: DEFAULT_TEMPO,
             patch: None,
             outputs: Routes::default(),
@@ -243,6 +246,7 @@ impl Show {
         for (kind, register) in [
             ("groups", self.groups.register()),
             ("presets", self.presets.register()),
+            ("macros", self.macros.register()),
         ] {
             if let Some(register) = register {
                 objects.insert(kind.into(), json!(register));
@@ -284,6 +288,13 @@ impl Show {
             true => String::new(),
             false => format!(",\"keys\":{}", json!(self.keys)),
         };
+        let macros = self.macros.iter();
+        let macros: Map<String, Value> =
+            macros.map(|(id, m)| (id.clone(), json!(m.holds))).collect();
+        let macros = match macros.is_empty() {
+            true => String::new(),
+            false => format!(",\"macros\":{}", Value::Object(macros)),
+        };
         let mut lists = Map::new();
         for (id, list) in &self.lists {
             let mut out = match json!(list.marks) {
@@ -321,7 +332,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{macros}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -358,6 +369,7 @@ impl Show {
         let mut show = Show::default();
         let (mut groups, mut presets) = (NamedGroups::default(), BTreeMap::new());
         let mut objects = Registers::default();
+        let mut macros: BTreeMap<String, Vec<Line>> = BTreeMap::new();
         for (key, value) in &data {
             match key.as_str() {
                 "cues" => {
@@ -374,6 +386,12 @@ impl Show {
                     objects = Registers::deserialize(value).map_err(|e| format!("objects: {e}"))?;
                 }
                 "patch" => show.patch = Some(rig::loads(value)?),
+                "macros" => {
+                    macros = BTreeMap::deserialize(value).map_err(|e| format!("macros: {e}"))?;
+                    if !macros.values().flatten().all(keys::fits) {
+                        return Err("macros: a step is empty or too long".into());
+                    }
+                }
                 "keys" => {
                     show.keys = Keys::deserialize(value).map_err(|e| format!("keys: {e}"))?;
                     show.keys.check()?;
@@ -405,6 +423,7 @@ impl Show {
         show.lists_gone = objects.lists_gone;
         show.groups = Objects::load("group", held, objects.groups)?;
         show.presets = Objects::load("preset", presets, objects.presets)?;
+        show.macros = Objects::load("macro", macros, objects.macros)?;
         Ok(show)
     }
 }
@@ -415,6 +434,7 @@ impl Show {
 struct Registers {
     groups: Register,
     presets: Register,
+    macros: Register,
     lists_gone: BTreeSet<u64>,
 }
 

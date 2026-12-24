@@ -9,6 +9,7 @@ pub mod earlier;
 pub mod editor;
 pub mod gdtf;
 pub mod keys;
+pub mod macros;
 pub mod objects;
 pub mod package;
 pub mod plugins;
