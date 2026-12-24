@@ -64,6 +64,7 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `note cue 2 Wait for the singer` | Something to remember, or `off`. `note cue 2` shows it. Also for `group`, `preset` and `list` |
 | `tag cue 2 ballad, act one` | Tags to find things by. `untag cue 2 ballad` takes one off, and `tags` shows what has which |
 | `uses preset 3` | The cues that a preset is in. `uses cue 2` shows the presets in a cue |
+| `help`, `help store` | All that can be done, or more about one command. **Find** at the top of the page (Ctrl or Cmd and K) finds the same, and everything in the show by name, number, tag or note |
 | `deleted` | What was deleted and can be brought back, newest first. Also under File |
 | `restore`, `restore 3` | Bring back the last thing that was deleted, or number 3 from `deleted` |
 | `renumber list 2 5`, `name list 5 Song`, `colour list 5 3` | Another number, name or colour for a cue list. Buttons for it go on working |

@@ -14,18 +14,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::actions;
 use crate::canvas::Page;
 
 const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 12] = [
+const FILES: [(&str, &str, &str); 13] = [
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
     // Where it was at first.
     ("/canvas", HTML, include_str!("../ui/canvas.html")),
+    ("/find.js", SCRIPT, include_str!("../ui/find.js")),
     ("/canvas.js", SCRIPT, include_str!("../ui/canvas.js")),
     ("/canvas.css", STYLE, include_str!("../ui/canvas.css")),
     ("/base.css", STYLE, include_str!("../ui/base.css")),
@@ -342,6 +344,7 @@ fn respond(
                 Err(_) => refuse("400 Bad Request"),
             }
         }
+        ["GET", "/actions", _] => result(Ok(actions::json())),
         ["GET", "/shows", _] => result(handle(Ask::Call(Call::Shows))),
         ["GET", path, _] if path.starts_with("/part/") => {
             let Some((plugin, name)) = path["/part/".len()..].split_once('/') else {

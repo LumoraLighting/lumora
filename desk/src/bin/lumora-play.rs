@@ -20,7 +20,7 @@ use lumora_desk::earlier;
 use lumora_desk::gdtf::{self, Imported};
 use lumora_desk::package::Package;
 use lumora_desk::plugins::Host;
-use lumora_desk::runner::{Reply, Runner, HELP};
+use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::web::{self, Call};
 use lumora_engine::client::{Client, LOST};
 use lumora_engine::guard;
@@ -782,7 +782,7 @@ fn run(args: Args) -> Result<(), String> {
         to: args.unicast,
     });
     let resumed = begin(&mut runner, id, args.rate, send)?;
-    println!("{HELP}");
+    println!("{START}");
     if resumed {
         if let Ok(Reply::Text(t)) = runner.command("s", 0) {
             println!("{t}");
@@ -1001,6 +1001,8 @@ fn run(args: Args) -> Result<(), String> {
     // One that was lost has been reported, and the show is safe.
     stopped.or_else(|e| if e == LOST { Ok(()) } else { Err(e) })
 }
+
+const START: &str = "Enter or g: go | b: back | c CUE: start a cue | p: pause or resume | r: release | blackout | save | q: quit | help: all that can be done";
 
 fn main() -> ExitCode {
     let only: Vec<String> = std::env::args().skip(1).collect();

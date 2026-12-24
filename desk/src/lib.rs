@@ -2,6 +2,7 @@
 //! comes from `lumora-engine`, which runs as a program of its own.
 #![forbid(unsafe_code)]
 
+pub mod actions;
 pub mod autosave;
 pub mod canvas;
 pub mod earlier;
