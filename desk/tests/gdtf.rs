@@ -390,3 +390,36 @@ fn import_patch_and_open_again() {
     assert!(child.wait().unwrap().success());
     assert!(out.contains(&format!("unit 30: 9.1 {second}")), "{out}");
 }
+
+#[test]
+fn real_units_come_along() {
+    let f = |a: &str, more: &str| {
+        let ends = format!(r#"<ChannelFunction Attribute="{a}" {more}/>"#);
+        made(&file(BODY, &[channel("1,2", "", a, &ends)])).profile
+    };
+    let of = |a: &str, name: &str, from: &str, to: &str| {
+        let profile = f(a, &format!(r#"PhysicalFrom="{from}" PhysicalTo="{to}""#));
+        let found = profile.physical(name);
+        found.map(|p| (p.ends(), p.unit().name()))
+    };
+    let pan = of("Pan", "pan", "-270.000000", "270.000000");
+    assert_eq!(pan, Some(((-270.0, 270.0), "deg")));
+    let zoom = of("Zoom", "zoom", "52", "3.5");
+    assert_eq!(zoom, Some(((52.0, 3.5), "deg")));
+    let warm = of("CTO", "cto", "6700", "3000");
+    assert_eq!(warm, Some(((6700.0, 3000.0), "K")));
+    // Not filled in, or not an angle.
+    assert_eq!(of("Pan", "pan", "0", "1"), None);
+    assert_eq!(of("CTO", "cto", "0", "1"), None);
+    assert_eq!(of("Dimmer", "dimmer", "0", "100"), None);
+    assert_eq!(f("Pan", "").physical("pan"), None);
+    // Only a part of the channel.
+    let real = r#"PhysicalFrom="-270" PhysicalTo="270""#;
+    let part = f("Pan", &format!(r#"DMXFrom="10/1" {real}"#));
+    assert_eq!(part.physical("pan"), None);
+    let sets = format!(
+        r#"<ChannelFunction Attribute="Zoom" PhysicalFrom="5" PhysicalTo="50"/><ChannelFunction Attribute="Zoom" DMXFrom="9/2" {real}/>"#
+    );
+    let two = made(&file(BODY, &[channel("1,2", "", "Zoom", &sets)])).profile;
+    assert_eq!(two.physical("zoom"), None);
+}

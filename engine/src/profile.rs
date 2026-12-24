@@ -14,6 +14,10 @@
 //! them in `parts`. The offsets go on from one part to the next: with parts
 //! `[24, 1]`, offset 25 is the first channel at the second address.
 //!
+//! An attribute can tell what it is in real life with `physical`: what the values 0
+//! and 65535 stand for, in degrees (`deg`) or kelvin (`K`). What is between them
+//! follows a straight line. Nothing that is sent depends on it.
+//!
 //! A [`Renderer`] validates a patch and its profiles once; `draw` then fills
 //! caller-owned buffers from numbers alone.
 
@@ -55,6 +59,8 @@ pub enum Error {
     UnknownTransition,
     /// `inverted` or `dimmed` names something it cannot.
     InvalidMixing,
+    /// `physical` is not two different numbers and a unit that is known.
+    InvalidPhysical,
     ChannelMismatch,
     BufferSize,
     Parse(String),
@@ -76,6 +82,7 @@ impl fmt::Display for Error {
             Error::LockedAttribute => write!(f, "attribute is locked"),
             Error::UnknownTransition => write!(f, "transition must be fade, snap or locked"),
             Error::InvalidMixing => write!(f, "inverted and dimmed must list attributes once, and dimmed ones have no dimmer channel"),
+            Error::InvalidPhysical => write!(f, "physical must have different numbers in from and to, up to 100000, and the unit deg or K"),
             Error::ChannelMismatch => write!(f, "channel count differs from patch"),
             Error::BufferSize => write!(f, "frame buffer count differs from universe count"),
             Error::Parse(m) => write!(f, "invalid profile text: {m}"),
@@ -127,6 +134,75 @@ impl std::str::FromStr for Transition {
     }
 }
 
+/// A unit of the real world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Degrees,
+    Kelvin,
+}
+
+impl Unit {
+    pub fn name(self) -> &'static str {
+        match self {
+            Unit::Degrees => "deg",
+            Unit::Kelvin => "K",
+        }
+    }
+}
+
+/// What the ends of an attribute are in the real world. The first can be the
+/// higher one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Physical {
+    // Thousandths.
+    from: i64,
+    to: i64,
+    unit: Unit,
+}
+
+impl Physical {
+    pub fn new(from: f64, to: f64, unit: Unit) -> Result<Self, Error> {
+        let whole = |v: f64| (v.abs() <= 100_000.0).then(|| (v * 1000.0 + 0.5).floor() as i64);
+        match (whole(from), whole(to)) {
+            (Some(from), Some(to)) if from != to => Ok(Self { from, to, unit }),
+            _ => Err(Error::InvalidPhysical),
+        }
+    }
+
+    /// At the values 0 and 65535.
+    pub fn ends(&self) -> (f64, f64) {
+        (self.from as f64 / 1000.0, self.to as f64 / 1000.0)
+    }
+
+    pub fn unit(&self) -> Unit {
+        self.unit
+    }
+
+    pub fn at(&self, level: u16) -> f64 {
+        let (from, to) = self.ends();
+        from + (to - from) * f64::from(level) / MAX_VALUE as f64
+    }
+
+    /// The value that comes closest, or `None` outside the range.
+    pub fn level(&self, real: f64) -> Option<u16> {
+        let (from, to) = self.ends();
+        let part = (real - from) / (to - from);
+        let inside = (0.0..=1.0).contains(&part);
+        inside.then(|| (part * MAX_VALUE as f64).round() as u16)
+    }
+
+    fn loads(value: &Value) -> Result<Self, Error> {
+        let number = |k: &str| value.get(k).and_then(Value::as_f64);
+        let unit = [Unit::Degrees, Unit::Kelvin]
+            .into_iter()
+            .find(|u| value.get("unit").and_then(Value::as_str) == Some(u.name()));
+        match (number("from"), number("to"), unit) {
+            (Some(from), Some(to), Some(unit)) => Self::new(from, to, unit),
+            _ => Err(Error::InvalidPhysical),
+        }
+    }
+}
+
 /// An attribute row: coarse offset, optional fine offset (both 1-based) and a
 /// 16-bit default, and how it may change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +230,7 @@ pub struct Profile {
     /// Dimmers without a channel, and their defaults.
     made: BTreeMap<String, u64>,
     cells: Vec<u64>,
+    physical: BTreeMap<String, Physical>,
 }
 
 impl Profile {
@@ -219,7 +296,21 @@ impl Profile {
             dimmed: BTreeMap::new(),
             made: BTreeMap::new(),
             cells: cells.into_iter().collect(),
+            physical: BTreeMap::new(),
         })
+    }
+
+    /// The same profile, with what these attributes are in the real world.
+    pub fn with_physical(mut self, all: BTreeMap<String, Physical>) -> Result<Self, Error> {
+        if !all.keys().all(|n| self.attrs.contains_key(n)) {
+            return Err(Error::UnknownAttribute);
+        }
+        self.physical = all;
+        Ok(self)
+    }
+
+    pub fn physical(&self, attribute: &str) -> Option<Physical> {
+        self.physical.get(attribute).copied()
     }
 
     /// The same profile with inverted and dimmed attributes.
@@ -338,6 +429,13 @@ impl Profile {
             }
             out.push_str(",\"name\":");
             write_json_string(&mut out, name);
+            if let Some(physical) = self.physical.get(name) {
+                let (from, to) = physical.ends();
+                let unit = physical.unit.name();
+                out.push_str(&format!(
+                    ",\"physical\":{{\"from\":{from},\"to\":{to},\"unit\":\"{unit}\"}}"
+                ));
+            }
             if transition != Transition::Fade {
                 out.push_str(",\"transition\":");
                 write_json_string(&mut out, transition.name());
@@ -400,6 +498,7 @@ impl Profile {
             _ => return Err(parse("attributes must be an array")),
         };
         let mut attributes = Vec::with_capacity(rows.len());
+        let mut physical = BTreeMap::new();
         for row in rows {
             let r = row
                 .as_object()
@@ -413,8 +512,12 @@ impl Profile {
                 Some(Value::String(t)) => t.parse()?,
                 Some(_) => return Err(Error::UnknownTransition),
             };
+            let name = string(r, "name")?;
+            if let Some(real) = r.get("physical").filter(|p| !p.is_null()) {
+                physical.insert(name.clone(), Physical::loads(real)?);
+            }
             attributes.push(Attribute {
-                name: string(r, "name")?,
+                name,
                 coarse: int(field(r, "coarse")?, "coarse must be an integer")?,
                 fine,
                 default: int(field(r, "default")?, "default must be an integer")?,
@@ -453,7 +556,8 @@ impl Profile {
             &parts,
             &attributes,
         )?
-        .with_mixing(&inverted, &dimmed)
+        .with_mixing(&inverted, &dimmed)?
+        .with_physical(physical)
     }
 
     /// What this fixture's channels come from. Its attributes have the places

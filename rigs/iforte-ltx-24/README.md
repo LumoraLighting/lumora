@@ -45,6 +45,7 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `f 1 thru 12`, `f 1 5 9`, `f all` | Select units |
 | `dimmer 100`, `cyan 50` | Set percent on the selected units |
 | `pan 40 thru 60` | Spread the values over the selected units, in the order they were selected |
+| `pan 45deg`, `zoom 20deg`, `cto 4000K` | Set degrees or kelvin. Pan and tilt are 0 in the middle. `pan -30 thru 30deg` spreads them. Each type gets the value that is right for it |
 | `colour_wheel_1 dmx 43` | Set the DMX value from Robe's chart, for wheels and the shutter |
 | `attributes` | List the names that can be set |
 | `clear` | Empty the programmer, so the cues show again |
@@ -289,6 +290,7 @@ Many manufacturers publish GDTF files, for example on gdtf-share.com.
 3. Read the notes below the button, and try one lamp before you use the type in a show.
 
 - Lumora reads the channels, their defaults and the modes. It does not use the pictures, 3D models, wheel slots or physical values in the file.
+- If the file says what the ends of pan, tilt, zoom or CTO are, these can be set in degrees or kelvin. Import a file again to get this for a type from before.
 - Pan, tilt, dimmer, zoom, CMY, RGB and the other common attributes get the same names as on the other lamps. Other attributes get the GDTF name, such as `iris_pulse_open`.
 - Dimmers and LED colours start at 0. The shutter starts open if the file says where that is. Reset, lamp and control channels are locked at their default.
 - LED bars and lamps with several heads get cells, see above. Types with cells that were imported before LUM-032 must be imported again.

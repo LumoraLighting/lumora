@@ -33,7 +33,7 @@ function dragging(e, move) {
 }
 
 /** A fader from 0 to `most`. `lines` turns its position into commands. */
-function upright(name, key, most, lines, show = percent) {
+function upright(name, key, most, lines, show = percent, by = 1) {
   const e = make("div", "fader");
   const track = make("div", "track");
   const fill = make("i");
@@ -56,8 +56,8 @@ function upright(name, key, most, lines, show = percent) {
     place(value);
     send(lines(value), gesture, key);
   };
-  const step = most > 100 ? 1 : 0.1;
-  const round = (v) => Number((Math.round(v / step) * step).toFixed(1));
+  const step = most > 100 ? 1 : Math.min(0.1, by / 10);
+  const round = (v) => Number((Math.round(v / step) * step).toFixed(step < 0.1 ? 3 : 1));
   const hand = dragging(track, (_, y, gesture) => put(round((1 - y) * most), gesture));
   let keys = null; // holding a key down is one gesture
   track.addEventListener("keydown", (event) => {
@@ -66,7 +66,7 @@ function upright(name, key, most, lines, show = percent) {
     event.preventDefault();
     keys ??= newGesture();
     hand.keep();
-    put(Math.min(most, Math.max(0, now + up * (event.shiftKey ? 10 : 1))), keys);
+    put(Math.min(most, Math.max(0, now + up * (event.shiftKey ? 10 : 1) * by)), keys);
   });
   track.addEventListener("keyup", () => { keys = null; });
   return {
@@ -79,6 +79,35 @@ function upright(name, key, most, lines, show = percent) {
       if (hand.free()) place(value, off ? "" : text);
     },
   };
+}
+
+/** The name of a fader. Press it to type a value. */
+function typedName(name, snap, physical) {
+  const b = button(title(name), () => {
+    const input = field(`${title(name)} value`, { placeholder: "" });
+    let open = true; // taking the field away blurs it too
+    const back = () => { if (open) { open = false; input.replaceWith(b); } };
+    input.addEventListener("blur", back);
+    input.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.key !== "Enter" && event.key !== "Escape") return;
+      event.preventDefault(); // or it presses the button that comes back
+      let text = input.value.trim();
+      back();
+      b.focus();
+      if (event.key === "Escape" || !text) return;
+      // A plain number is in the unit that is shown.
+      if (/^[-+\d.,]+(\s+thru\s+[-+\d.,]+)?$/i.test(text)) {
+        if (snap || showing === "dmx") text = `dmx ${text}`;
+        else if (showing === "real" && physical) text += physical.unit;
+      }
+      send([`${name} ${text}`], null, "typed");
+    });
+    b.replaceWith(input);
+    input.focus();
+  }, "name");
+  b.title = physical ? `Type a value, such as ${physical.unit === "K" ? "4000K" : "20deg"} or 50%` : "Type a value";
+  return b;
 }
 
 /** A field to set two things at once, with a dot where they are. */
@@ -634,10 +663,16 @@ const parts = {
       let faders = new Map();
       const order = [...MAIN, ...POSITION];
       const place = (a) => (order.includes(a.name) ? order.indexOf(a.name) : order.length);
-      const fill = filled(box, ([name, snap]) => {
+      const fill = filled(box, ([name, snap, physical]) => {
+        const real = showing === "real" && physical;
+        const level = (v) => (v / 100) * FULL;
+        // The keys go one degree or 50 kelvin at a time.
+        const by = real ? ((physical.unit === "K" ? 50 : 1) / Math.abs(physical.to - physical.from)) * 100 : 1;
         const f = snap
           ? upright(title(name), name, 255, (v) => [`${name} dmx ${v}`], (v) => `dmx ${v}`)
-          : upright(title(name), name, 100, (v) => [`${name} ${v}`]);
+          : upright(title(name), name, 100, (v) => [`${name} ${real ? nice(physical, level(v)) + physical.unit : v}`],
+            (v) => valueText(level(v), physical, 0), by);
+        f.e.querySelector("b").replaceWith(typedName(name, snap, physical));
         faders.set(name, f);
         return f.e;
       });
@@ -645,7 +680,7 @@ const parts = {
       return {
         draw() {
           const all = state.attributes.filter((a) => a.available).sort((a, b) => place(a) - place(b));
-          const names = all.map((a) => [a.name, a.snap]);
+          const names = all.map((a) => [a.name, a.snap, a.physical, showing]);
           if (JSON.stringify(names) !== last) {
             last = JSON.stringify(names);
             faders = new Map();
@@ -664,8 +699,13 @@ const parts = {
     make(body) {
       const p = pad("position", "Pan and tilt", "pad", (x, y) => [`pan ${(x * 100).toFixed(2)}`, `tilt ${((1 - y) * 100).toFixed(2)}`]);
       body.append(p.e);
+      const at = make("span");
+      p.e.append(at);
       return { draw() {
-        p.e.classList.toggle("off", !state.selection.length || !POSITION.some(attribute));
+        const off = !state.selection.length || !POSITION.some(attribute);
+        p.e.classList.toggle("off", off);
+        const told = (a) => `${title(a.name)} ${a.mixed ? "mixed" : valueText(a.value, a.physical)}`;
+        setText(at, off ? "" : POSITION.map(attribute).filter(Boolean).map(told).join(", "));
         p.set(levelOf("pan"), 1 - levelOf("tilt"));
       } };
     },

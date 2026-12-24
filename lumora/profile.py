@@ -22,6 +22,10 @@ A fixture with several start addresses lists the number of channels at each of
 them in `parts`. The offsets go on from one part to the next: with parts [24, 1],
 offset 25 is the first channel at the second address.
 
+An attribute can tell what it is in real life with `physical`: what the values 0
+and 65535 stand for, in degrees (deg) or kelvin (K). What is between them follows
+a straight line. Nothing that is sent depends on it.
+
 `render_frames` turns a Patch, profiles and values into 512-byte frames.
 Values use the key shape {(fixture_id, attribute): value}. Results from
 other modules carry a source as well, so strip it first:
@@ -30,14 +34,14 @@ other modules carry a source as well, so strip it first:
     values = {k: v for k, (v, _src) in cues.state_at(cue_id).items()}
 """
 import json
+import math
 import re
 
 from lumora.patch import UNIVERSE_SIZE
 
 MAX_VALUE = 65535
 TRANSITIONS = ("fade", "snap", "locked")
-
-
+UNITS = ("deg", "K")  # of `physical`
 DIMMER = "dimmer"  # made by profiles with `dimmed`
 
 
@@ -65,12 +69,33 @@ def _level(value, name="value"):
     return value
 
 
+def _real(real):
+    if not isinstance(real, dict) or real.get("unit") not in UNITS:
+        raise ValueError("physical must have the unit deg or K")
+    ends = []
+    for key in ("from", "to"):
+        n = real.get(key)
+        if isinstance(n, bool) or not isinstance(n, (int, float)) \
+                or not abs(n) <= 100000:
+            raise ValueError("physical goes up to 100000")
+        ends.append(math.floor(n * 1000 + 0.5))
+    if ends[0] == ends[1]:
+        raise ValueError("physical must have two different ends")
+    return (*ends, real["unit"])
+
+
+def _short(thousandths):
+    whole, rest = divmod(thousandths, 1000)
+    return thousandths / 1000 if rest else whole
+
+
 class Profile:
     def __init__(self, manufacturer, model, mode, channels, attributes,
-                 inverted=(), dimmed=(), parts=None):
+                 inverted=(), dimmed=(), parts=None, physical=None):
         """attributes: list of (name, coarse, fine or None, default).
 
-        A fifth value, the transition, is optional.
+        A fifth value, the transition, is optional. physical: {name: {"from",
+        "to", "unit"}}, what the values 0 and 65535 are in the real world.
         """
         self.manufacturer = _text(manufacturer, "manufacturer")
         self.model = _text(model, "model")
@@ -122,6 +147,11 @@ class Profile:
             if dimmer in self._attrs or not (dimmer or whole):
                 raise ValueError("dimmed attributes have no dimmer channel")
             self._scaled[name] = dimmer
+        self._physical = {}  # name -> (from, to, unit), in thousandths
+        for name, real in (physical or {}).items():
+            if name not in self._attrs:
+                raise ValueError("unknown attribute: " + name)
+            self._physical[name] = _real(real)
 
     def _names(self, names):
         if not isinstance(names, (list, tuple)):
@@ -155,6 +185,10 @@ class Profile:
 
     def _row(self, name, coarse, fine, default):
         row = {"name": name, "coarse": coarse, "fine": fine, "default": default}
+        if name in self._physical:
+            start, end, unit = self._physical[name]
+            row["physical"] = {"from": _short(start), "to": _short(end),
+                               "unit": unit}
         if self._transitions[name] != "fade":
             row["transition"] = self._transitions[name]
         return row
@@ -179,7 +213,9 @@ class Profile:
         return cls(data["manufacturer"], data["model"], data["mode"],
                    data["channels"], rows,
                    data.get("inverted", []), data.get("dimmed", []),
-                   data.get("parts"))
+                   data.get("parts"),
+                   {r["name"]: r["physical"] for r in data["attributes"]
+                    if r.get("physical") is not None})
 
     def write(self, places, values):
         """Write this fixture's channels. places: (frame, 0-based index) of the

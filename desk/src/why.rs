@@ -5,17 +5,23 @@
 
 use lumora_engine::cells;
 use lumora_engine::playback::{Key, NORMAL};
-use lumora_engine::profile::DIMMER;
+use lumora_engine::profile::{Physical, DIMMER};
 use lumora_engine::wire::{Look, Origin, Source, Why};
 use serde_json::{json, Value};
 
-use crate::editor::{call_cue, call_list, Editor};
+use crate::editor::{call_cue, call_list, real_text, Editor};
 
 const FULL: u16 = u16::MAX;
 
 pub fn percent(level: u16) -> String {
     let tenths = (f64::from(level) / 65.535).round();
     format!("{}%", tenths / 10.0)
+}
+
+/// For the page.
+pub fn physical(p: Physical) -> Value {
+    let (from, to) = p.ends();
+    json!({"from": from, "to": to, "unit": p.unit().name()})
 }
 
 struct Teller<'a> {
@@ -25,6 +31,10 @@ struct Teller<'a> {
 }
 
 impl Teller<'_> {
+    fn physical(&self, attribute: &str) -> Option<Physical> {
+        self.editor.profile(self.unit)?.physical(attribute)
+    }
+
     /// `, preset 3 Blue` if the value is from one.
     fn preset(&self, id: Option<String>) -> String {
         let preset = id.and_then(|id| self.editor.show().presets.get(&id));
@@ -119,6 +129,7 @@ impl Teller<'_> {
         json!({
             "attribute": why.attribute,
             "default": why.default,
+            "physical": self.physical(&why.attribute).map(physical),
             // The one that wins first.
             "sources": why.sources.iter().rev().map(source).collect::<Vec<_>>(),
             "plain": why.plain,
@@ -148,7 +159,7 @@ pub fn view(
 
 /// One line for each attribute that something holds, or for the one that is
 /// asked for.
-pub fn text(rows: &[Value], only: Option<&str>) -> Vec<String> {
+pub fn text(editor: &Editor, unit: &str, rows: &[Value], only: Option<&str>) -> Vec<String> {
     let level = |v: &Value| v.as_u64().map_or(0, |v| v as u16);
     let texts = |v: &Value| -> Vec<String> {
         let all = v.as_array().into_iter().flatten();
@@ -164,11 +175,17 @@ pub fn text(rows: &[Value], only: Option<&str>) -> Vec<String> {
         if !wanted {
             return None;
         }
+        let physical = editor.profile(unit).and_then(|p| p.physical(name));
+        let shown = |v: &Value| {
+            let level = level(v);
+            let real = physical.map(|p| format!(", {}", real_text(p.at(level), p.unit())));
+            percent(level) + &real.unwrap_or_default()
+        };
         let mut parts: Vec<String> = Vec::new();
         for (i, s) in sources.iter().enumerate() {
             let mut part = s["text"].as_str()?.to_string();
             if !s["value"].is_null() {
-                part += &format!(" ({})", percent(level(&s["value"])));
+                part += &format!(" ({})", shown(&s["value"]));
             }
             parts.push(match i {
                 0 => part,
@@ -188,7 +205,7 @@ pub fn text(rows: &[Value], only: Option<&str>) -> Vec<String> {
         }
         Some(format!(
             "{name} {}: {}",
-            percent(level(&row["output"])),
+            shown(&row["output"]),
             parts.join("; ")
         ))
     };

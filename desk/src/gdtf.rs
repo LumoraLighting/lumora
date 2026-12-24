@@ -12,7 +12,7 @@ use roxmltree::{Document, Node, ParsingOptions};
 use crate::actions;
 use lumora_engine::cells;
 use lumora_engine::patch::UNIVERSE_SIZE;
-use lumora_engine::profile::{Attribute, Profile, Transition, DIMMER};
+use lumora_engine::profile::{Attribute, Physical, Profile, Transition, Unit, DIMMER};
 
 /// Limits for files that are broken or made to do harm.
 const MAX_XML: u64 = 64 * 1024 * 1024;
@@ -375,6 +375,32 @@ fn default_of(channel: Node, logical: Node, bytes: usize) -> u64 {
     found.next().unwrap_or(0)
 }
 
+/// What the ends of the channel are in the real world, if one function has all of it.
+fn physical_of(channel: Node, plain: &str) -> Option<Physical> {
+    let unit = match plain {
+        "Pan" | "Tilt" | "Zoom" => Unit::Degrees,
+        "CTO" | "CTC" | "CTB" => Unit::Kelvin,
+        _ => return None,
+    };
+    let all = channel.descendants();
+    let mut functions = all.filter(|n| n.tag_name().name() == "ChannelFunction");
+    let (only, more) = (functions.next()?, functions.next());
+    let start = level(only.attribute("DMXFrom").unwrap_or("0/1"), 1);
+    // Sets with values of their own need not follow a straight line.
+    let bent = children(only, "ChannelSet").any(|s| s.has_attribute("PhysicalFrom"));
+    if more.is_some() || start != Some(0) || bent {
+        return None;
+    }
+    let end = |name| only.attribute(name)?.trim().parse::<f64>().ok();
+    let (from, to) = (end("PhysicalFrom")?, end("PhysicalTo")?);
+    // Many files have 0 to 1 where nobody filled it in.
+    let likely = match unit {
+        Unit::Degrees => (from - to).abs() > 1.0,
+        Unit::Kelvin => from.min(to) >= 1000.0,
+    };
+    likely.then(|| Physical::new(from, to, unit).ok())?
+}
+
 /// The first logical channel and its GDTF attribute.
 fn logical_of<'a, 'i>(channel: Node<'a, 'i>) -> Option<(Node<'a, 'i>, &'a str)> {
     let logical = child(channel, "LogicalChannel")?;
@@ -395,6 +421,7 @@ struct Channel<'a> {
     offsets: Vec<u64>,
     default: u64,
     transition: Transition,
+    physical: Option<Physical>,
 }
 
 /// The number of the cell that each channel belongs to, in DMX order. `None` is
@@ -552,6 +579,7 @@ fn import(
                 offsets: offsets.iter().map(|o| o + before).collect(),
                 default,
                 transition,
+                physical: physical_of(*node, &plain),
             };
             // Cells may share their channels.
             let same = |c: &Channel| {
@@ -655,9 +683,13 @@ fn import(
         .collect();
     let mut shut: Vec<&str> = Vec::new();
     let mut attributes = Vec::new();
+    let mut physical = BTreeMap::new();
     for (c, name) in channels.iter().zip(&names) {
         if c.transition == Transition::Locked {
             shut.push(name);
+        }
+        if let Some(real) = c.physical {
+            physical.insert(name.clone(), real);
         }
         attributes.push(Attribute {
             name: name.clone(),
@@ -676,6 +708,7 @@ fn import(
     notes.dedup();
     let profile = Profile::in_parts(manufacturer, model, mode_name, &parts, &attributes)
         .and_then(|p| p.with_mixing(&inverted, &dimmed))
+        .and_then(|p| p.with_physical(physical))
         .map_err(|e| e.to_string())?;
     if parts.len() > 1 {
         let (count, size) = (parts.len(), profile.size());

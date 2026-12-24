@@ -876,7 +876,17 @@ const menus = {
       document.body.classList.toggle("still", still);
     });
     label.append(box, "Hold the canvas still on this screen");
-    return [label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do."), keysThatDo(), otherPrograms()];
+    const units = make("label", "units", "Show values as ");
+    const choice = make("select");
+    for (const [name, text] of Object.entries(SHOWN)) choice.append(Object.assign(make("option", "", text), { value: name }));
+    choice.value = showing;
+    choice.addEventListener("change", () => {
+      showing = choice.value;
+      localStorage.setItem(SHOWS, showing);
+      if (state) draw();
+    });
+    units.append(choice);
+    return [units, label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do."), keysThatDo(), otherPrograms()];
   },
 };
 for (const [name, content] of Object.entries(menus)) {
