@@ -20,6 +20,7 @@ pub mod keys;
 pub mod macros;
 pub mod masters;
 pub mod mcp;
+pub mod mvr;
 pub mod objects;
 pub mod package;
 pub mod plugins;

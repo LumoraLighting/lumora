@@ -1,0 +1,368 @@
+//! Fixtures from MVR files. The files are made here.
+
+use std::io::{Cursor, Write};
+
+use lumora_desk::mvr::{read, Address, Fixture};
+use lumora_desk::show::Place;
+
+const NAME: &str = "GeneralSceneDescription.xml";
+const IDENTITY: &str = "{1,0,0}{0,1,0}{0,0,1}{0,0,0}";
+
+fn zipped(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file(name, options).unwrap();
+    zip.write_all(data).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+fn scene(layers: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><GeneralSceneDescription verMajor="1" verMinor="6">
+        <Scene><Layers>{layers}</Layers></Scene></GeneralSceneDescription>"#
+    )
+}
+
+fn mvr(layers: &str) -> Vec<u8> {
+    zipped(NAME, scene(layers).as_bytes())
+}
+
+fn node(kind: &str, name: &str, inside: &str) -> String {
+    format!(r#"<{kind} name="{name}">{inside}</{kind}>"#)
+}
+
+fn list(inside: &str) -> String {
+    format!("<ChildList>{inside}</ChildList>")
+}
+
+fn matrix(text: &str) -> String {
+    format!("<Matrix>{text}</Matrix>")
+}
+
+/// A layer with these objects.
+fn layer(inside: &str) -> String {
+    node("Layer", "Layer", &list(inside))
+}
+
+/// A file with one fixture that has this inside of it.
+fn one(inside: &str) -> Result<Fixture, String> {
+    let mut all = read(&mvr(&layer(&node("Fixture", "Spot", inside))))?;
+    assert_eq!(all.len(), 1);
+    Ok(all.remove(0))
+}
+
+fn placed(text: &str) -> Place {
+    one(&matrix(text)).unwrap().place
+}
+
+fn refused(text: &str) -> String {
+    one(&matrix(text)).unwrap_err()
+}
+
+fn place(at: [f64; 3], turn: [f64; 3]) -> Place {
+    let ([x, y, z], [rx, ry, rz]) = (at, turn);
+    Place {
+        x,
+        y,
+        z,
+        rx,
+        ry,
+        rz,
+    }
+}
+
+type Turn = [[f64; 3]; 3];
+
+/// The columns of Rz * Ry * Rx, made by turning the axes one step at a time.
+fn axes(rx: f64, ry: f64, rz: f64) -> Turn {
+    // Turns the part of `v` in the plane from axis `a` to axis `b`.
+    let turn = |v: &mut [f64; 3], a: usize, b: usize, degrees: f64| {
+        let (s, c) = degrees.to_radians().sin_cos();
+        (v[a], v[b]) = (c * v[a] - s * v[b], s * v[a] + c * v[b]);
+    };
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|mut v| {
+        turn(&mut v, 1, 2, rx);
+        turn(&mut v, 2, 0, ry);
+        turn(&mut v, 0, 1, rz);
+        v
+    })
+}
+
+/// As programs write it, with six decimals.
+fn written(axes: Turn) -> String {
+    let row = |r: [f64; 3]| format!("{{{:.6},{:.6},{:.6}}}", r[0], r[1], r[2]);
+    let axes: String = axes.into_iter().map(row).collect();
+    axes + "{0,0,0}"
+}
+
+#[test]
+fn a_fixture_has_all_that_the_file_says() {
+    let got = one(r#"<Matrix>{1,0,0}{0,1,0}{0,0,1}{1500,-2000.5,6000}</Matrix>
+        <GDTFSpec>Robe@Spot.gdtf</GDTFSpec><GDTFMode>Mode 1</GDTFMode>
+        <FixtureID>101</FixtureID><UnitNumber>7</UnitNumber>
+        <Addresses><Address break="0">45</Address><Address break="1">513</Address>
+        <Address break="2">3.512</Address><Address break="3">1024</Address>
+        <Address break="4">0</Address><Network geometry="x"/></Addresses>"#)
+    .unwrap();
+    let at = |dmx_break, universe, channel| Address {
+        dmx_break,
+        universe,
+        channel,
+    };
+    let want = Fixture {
+        number: Some(101),
+        name: "Spot".into(),
+        addresses: vec![at(0, 1, 45), at(1, 2, 1), at(2, 3, 512), at(3, 2, 512)],
+        gdtf: Some("Robe@Spot.gdtf".into()),
+        mode: Some("Mode 1".into()),
+        place: place([1.5, -2.0005, 6.0], [0.0; 3]),
+    };
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_fixture_without_number_or_matrix() {
+    let number = |inside: &str| one(inside).unwrap().number;
+    let got = one("").unwrap();
+    assert_eq!(got.number, None);
+    assert_eq!(got.addresses, []);
+    assert_eq!((got.gdtf, got.mode), (None, None));
+    assert_eq!(got.place, Place::default());
+    assert_eq!(number("<UnitNumber>7</UnitNumber>"), Some(7));
+    assert_eq!(number("<FixtureID/><UnitNumber>7</UnitNumber>"), Some(7));
+    // Not a number, so the unit number counts.
+    for id in ["", "A12", "1.5", "+5", "-3", "0", "99999999999"] {
+        let id = format!("<FixtureID>{id}</FixtureID>");
+        assert_eq!(number(&id), None, "{id}");
+        let both = format!("{id}<UnitNumber>7</UnitNumber>");
+        assert_eq!(number(&both), Some(7), "{id}");
+    }
+    assert_eq!(number("<UnitNumber>0</UnitNumber>"), None);
+}
+
+#[test]
+fn turns_about_each_axis() {
+    let turned = |turn| place([0.0; 3], turn);
+    // x goes to y: a quarter turn about z.
+    let got = placed("{0,1,0}{-1,0,0}{0,0,1}{0,0,0}");
+    assert_eq!(got, turned([0.0, 0.0, 90.0]));
+    // y goes to z: about x.
+    let got = placed("{1,0,0}{0,0,1}{0,-1,0}{0,0,0}");
+    assert_eq!(got, turned([90.0, 0.0, 0.0]));
+    // z goes to x: about y.
+    let got = placed("{0,0,-1}{0,1,0}{1,0,0}{0,0,0}");
+    assert_eq!(got, turned([0.0, 90.0, 0.0]));
+    for angle in [-135.0, -90.0, -30.0, 45.0, 89.0, 180.0] {
+        assert_eq!(
+            placed(&written(axes(angle, 0.0, 0.0))),
+            turned([angle, 0.0, 0.0])
+        );
+        assert_eq!(
+            placed(&written(axes(0.0, 0.0, angle))),
+            turned([0.0, 0.0, angle])
+        );
+    }
+    let got = placed(&written(axes(0.0, -40.0, 0.0)));
+    assert_eq!(got, turned([0.0, -40.0, 0.0]));
+    // -180 and -0 read as other turns than they are.
+    let got = placed("{1,-0.0,0}{-0.0,-1,-0.0}{0,0,-1}{-0.0,0,-0.0}");
+    assert_eq!(
+        format!("{got:?}"),
+        format!("{:?}", turned([180.0, 0.0, 0.0]))
+    );
+    let got = placed("{1,0,0}{0,0.000000001,1}{0,-1,0.000000001}{0,0,0}");
+    assert_eq!(got.rx, 90.0);
+}
+
+/// Whether the angles of a place give these axes again.
+fn same_turn(got: Place, want: Turn) {
+    let made = axes(got.rx, got.ry, got.rz);
+    let all = made.iter().flatten().zip(want.iter().flatten());
+    for (a, b) in all {
+        assert!((a - b).abs() < 1e-5, "{got:?}: {made:?} {want:?}");
+    }
+}
+
+#[test]
+fn turns_about_all_axes_and_straight_up_or_down() {
+    for rx in [-170.0, -45.0, 0.0, 30.0, 100.0] {
+        for ry in [-90.0, -89.999, -60.0, 0.0, 20.0, 89.999, 90.0, 120.0] {
+            for rz in [-120.0, 0.0, 15.0, 90.0] {
+                let want = axes(rx, ry, rz);
+                same_turn(placed(&written(want)), want);
+            }
+        }
+    }
+    let got = placed(&written(axes(30.0, 90.0, 50.0)));
+    assert_eq!(got, place([0.0; 3], [0.0, 90.0, 20.0]));
+    let got = placed(&written(axes(30.0, -90.0, 50.0)));
+    assert_eq!(got, place([0.0; 3], [0.0, -90.0, 80.0]));
+}
+
+#[test]
+fn the_groups_and_layers_around_count() {
+    // A truss a quarter turned about z, in a group, on a raised layer.
+    let spot = node(
+        "Fixture",
+        "Spot",
+        &(matrix("{1,0,0}{0,0,1}{0,-1,0}{1000,0,0}")
+            // A fixture on a fixture.
+            + &list(&node(
+                "Fixture",
+                "Cell",
+                &matrix("{1,0,0}{0,1,0}{0,0,1}{0,200,0}"),
+            ))),
+    );
+    let truss = node(
+        "Truss",
+        "Truss",
+        &(matrix("{0,1,0}{-1,0,0}{0,0,1}{0,3000,0}") + &list(&spot)),
+    );
+    let group = node(
+        "GroupObject",
+        "Group",
+        &(matrix("{1,0,0}{0,1,0}{0,0,1}{2000,0,500}") + &list(&truss)),
+    );
+    let raised = node(
+        "Layer",
+        "Raised",
+        &(matrix("{1,0,0}{0,1,0}{0,0,1}{0,0,4000}") + &list(&group)),
+    );
+    // The next layer and object start from nothing again.
+    let other = layer(&node("Fixture", "Floor", ""));
+    let all = read(&mvr(&(raised + &other))).unwrap();
+    let got: Vec<_> = all.iter().map(|f| (f.name.as_str(), f.place)).collect();
+    let turned = [90.0, 0.0, 90.0];
+    let want = [
+        ("Spot", place([2.0, 4.0, 4.5], turned)),
+        // Its y axis points up.
+        ("Cell", place([2.0, 4.0, 4.7], turned)),
+        ("Floor", Place::default()),
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn scale_is_left_out_but_mirrors_are_refused() {
+    let got = placed("{0,2,0}{-3,0,0}{0,0,0.5}{1000,0,0}");
+    assert_eq!(got, place([1.0, 0.0, 0.0], [0.0, 0.0, 90.0]));
+    // The scale of a group moves what is inside.
+    let spot = node(
+        "Fixture",
+        "Spot",
+        &matrix("{1,0,0}{0,1,0}{0,0,1}{1000,0,0}"),
+    );
+    let group = node(
+        "GroupObject",
+        "Group",
+        &(matrix("{2,0,0}{0,2,0}{0,0,2}{0,0,0}") + &list(&spot)),
+    );
+    let all = read(&mvr(&layer(&group))).unwrap();
+    assert_eq!(all[0].place, place([2.0, 0.0, 0.0], [0.0; 3]));
+
+    assert!(refused("{-1,0,0}{0,1,0}{0,0,1}{0,0,0}").contains("mirrored"));
+    assert!(refused("{0,0,0}{0,0,0}{0,0,0}{0,0,0}").contains("flat"));
+    assert!(refused("{1,0,0}{0,1,0}{0,0,0}{0,0,0}").contains("flat"));
+    assert!(refused("{1,0,0}{1,1,0}{0,0,1}{0,0,0}").contains("skewed"));
+    assert!(refused("{1,0,0}{1,0,0}{0,0,1}{0,0,0}").contains("skewed"));
+}
+
+#[test]
+fn places_beyond_the_limits_are_refused() {
+    let at = |o: &str| format!("{{1,0,0}}{{0,1,0}}{{0,0,1}}{{{o}}}");
+    let got = placed(&at("1000000,-1000000,0"));
+    assert_eq!((got.x, got.y), (1000.0, -1000.0));
+    let error = refused(&at("0,0,1000001"));
+    assert!(
+        error.contains("Spot") && error.contains("1000 metres"),
+        "{error}"
+    );
+    // Each is near enough, but not the two together.
+    let spot = node("Fixture", "Spot", &matrix(&at("600000,0,0")));
+    let group = node(
+        "GroupObject",
+        "Group",
+        &(matrix(&at("600000,0,0")) + &list(&spot)),
+    );
+    assert!(read(&mvr(&layer(&group))).is_err());
+    // Numbers that stop being numbers when they are put together.
+    let huge = "{1e300,0,0}{0,1e300,0}{0,0,1e300}{0,0,0}";
+    let spot = node("Fixture", "Spot", &matrix(huge));
+    let group = node("GroupObject", "Group", &(matrix(huge) + &list(&spot)));
+    assert!(read(&mvr(&layer(&group))).is_err());
+}
+
+#[test]
+fn broken_files_are_refused_with_a_reason() {
+    let error = |file: &[u8]| read(file).unwrap_err();
+    for bad in [&b""[..], b"PK", b"hello", &zipped("other.xml", b"x")] {
+        assert!(error(bad).contains("not an MVR file"));
+    }
+    let good = mvr("");
+    assert!(error(&good[..good.len() / 2]).contains("not an MVR file"));
+    let inner = |data: &[u8]| error(&zipped(NAME, data));
+    assert!(inner(b"<GeneralSceneDescription>").contains("cannot be read"));
+    assert!(inner(b"<GDTF/>").contains("no scene description"));
+    assert!(inner(b"<GeneralSceneDescription/>").contains("no layers"));
+    assert!(inner(&[0xff, 0xfe]).contains("UTF-8"));
+    // Entities can make a small file enormous, so they are not allowed.
+    let bomb = br#"<!DOCTYPE a [<!ENTITY b "bbbb">]><GeneralSceneDescription>&b;</GeneralSceneDescription>"#;
+    assert!(inner(bomb).contains("cannot be read"));
+
+    for bad in [
+        "",
+        "1,0,0",
+        "{1,0,0}{0,1,0}{0,0,1}",
+        "{1,0,0}{0,1,0}{0,0,1}{0,0}",
+        "{1,0,0}{0,1,0}{0,0,1}{0,0,0,0}",
+        "{1,0,0}{0,1,0}{0,0,1}{0,0,0}{0,0,0}",
+        "{1,0,0}{0,1,0}{0,0,1}{0,0,x}",
+        "{1,0,0}{0,1,0}{0,0,1}{0,0,NaN}",
+        "{inf,0,0}{0,1,0}{0,0,1}{0,0,0}",
+    ] {
+        assert!(refused(bad).contains("matrix"), "{bad}");
+    }
+    let spaced = format!(" {} ", IDENTITY.replace('}', "} \n").replace(',', " , "));
+    assert_eq!(placed(&spaced), Place::default());
+
+    let address = |more: &str, text: &str| {
+        one(&format!(
+            "<Addresses><Address {more}>{text}</Address></Addresses>"
+        ))
+    };
+    for bad in ["", "x", "-1", "1.0", "1.513", "0.1", "1.2.3", "4294967296"] {
+        let error = address("", bad).unwrap_err();
+        assert!(error.contains("DMX address"), "{bad}: {error}");
+    }
+    assert!(address(r#"break="x""#, "1")
+        .unwrap_err()
+        .contains("DMX break"));
+    let two = "<Addresses><Address>1</Address><Address break=\"0\">9</Address></Addresses>";
+    assert!(one(two).unwrap_err().contains("two addresses"));
+}
+
+#[test]
+fn files_made_to_do_harm_are_refused() {
+    let large = zipped(NAME, &vec![b' '; 64 * 1024 * 1024 + 1]);
+    assert!(large.len() < 1_000_000);
+    assert!(read(&large).unwrap_err().contains("too large"));
+
+    // The layer is the first of the levels.
+    let nested = |levels: usize| {
+        let mut inside = node("Fixture", "Spot", "");
+        for _ in 2..levels {
+            inside = node("GroupObject", "Group", &list(&inside));
+        }
+        read(&mvr(&layer(&inside)))
+    };
+    assert_eq!(nested(32).unwrap().len(), 1);
+    assert!(nested(33).unwrap_err().contains("too deeply"));
+    let deep = "<a>".repeat(200_000) + &"</a>".repeat(200_000);
+    assert_eq!(read(&mvr(&deep)).unwrap(), []);
+    let deep = layer(&("<a><ChildList>".repeat(100_000) + &"</ChildList></a>".repeat(100_000)));
+    assert!(read(&mvr(&deep)).unwrap_err().contains("too deeply"));
+
+    let many = |n: usize| read(&mvr(&layer(&"<Fixture/>".repeat(n))));
+    assert_eq!(many(4096).unwrap().len(), 4096);
+    assert!(many(4097).unwrap_err().contains("too many fixtures"));
+}
