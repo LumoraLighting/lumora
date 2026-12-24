@@ -249,6 +249,66 @@
       "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"transition\":[]}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
     },
     {
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":-270,\"to\":270,\"unit\":\"deg\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}",
+      "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":-270,\"to\":270,\"unit\":\"deg\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"unit\":\"K\",\"to\":3000.0,\"from\":6700,\"x\":1}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}",
+      "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":6700,\"to\":3000,\"unit\":\"K\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":52,\"to\":3.5,\"unit\":\"deg\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}",
+      "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":52,\"to\":3.5,\"unit\":\"deg\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":0.0004,\"to\":-0.0126,\"unit\":\"deg\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}",
+      "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":0,\"to\":-0.013,\"unit\":\"deg\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":100000,\"to\":-1e5,\"unit\":\"K\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}",
+      "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":100000,\"to\":-100000,\"unit\":\"K\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":100001,\"to\":0,\"unit\":\"K\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":1,\"to\":1.0001,\"unit\":\"K\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":0,\"to\":1,\"unit\":\"k\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":0,\"to\":1}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":0,\"unit\":\"deg\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":true,\"to\":2,\"unit\":\"K\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":{\"from\":\"0\",\"to\":2,\"unit\":\"K\"}}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":null}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}",
+      "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\"}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":1}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
+      "error": true,
+      "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":5,\"name\":\"dim\"},{\"coarse\":2,\"default\":32768,\"fine\":4,\"name\":\"pan\"},{\"coarse\":3,\"default\":4608,\"fine\":null,\"name\":\"shutter\",\"physical\":[]}],\"channels\":6,\"manufacturer\":\"Acme\",\"mode\":\"Mode A\",\"model\":\"Synth\"}"
+    },
+    {
       "input": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[\"cyan\"],\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}",
       "ok": "{\"attributes\":[{\"coarse\":1,\"default\":0,\"fine\":4,\"name\":\"cyan\"},{\"coarse\":2,\"default\":0,\"fine\":null,\"name\":\"magenta\"},{\"coarse\":5,\"default\":0,\"fine\":null,\"name\":\"white\"},{\"coarse\":3,\"default\":0,\"fine\":null,\"name\":\"yellow\"}],\"channels\":5,\"dimmed\":[\"cyan\"],\"inverted\":[\"cyan\",\"yellow\"],\"manufacturer\":\"A\",\"mode\":\"m\",\"model\":\"RGBW\"}"
     },

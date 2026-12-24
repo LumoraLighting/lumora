@@ -118,6 +118,8 @@ pub const ACTIONS: &[Action] = &[
         "ATTRIBUTE PERCENT thru PERCENT",
         "Spread values over the units",
     ),
+    a(Values, "ATTRIBUTE DEGREES", "Set degrees, such as 45deg"),
+    a(Values, "ATTRIBUTE KELVIN", "Set kelvin, such as 4000K"),
     a(Values, "ATTRIBUTE dmx NUMBER", "Set a DMX value"),
     a(Values, "clear", "Clear the values set by hand"),
     a(Values, "undo", "Undo"),

@@ -59,9 +59,10 @@ function askWhy(number) {
   box.append(top, about, rows, label);
   box.addEventListener("keydown", (event) => { if (event.key === "Escape") { event.stopPropagation(); closeWhy(); } });
 
-  const level = (v) => `${Number(((v / FULL) * 100).toFixed(1))}%`;
+  const percentOf = (v) => `${(v / FULL) * 100}%`;
   const upper = (text) => text[0].toUpperCase() + text.slice(1);
-  const fill = filled(rows, ({ attribute, sources, then, output, channels }) => {
+  const fill = filled(rows, ({ attribute, physical, sources, then, output, channels }) => {
+    const level = (v) => valueText(v, physical);
     const row = make("li");
     const head = make("h3", "", title(attribute.replace(/\.(\d+)$/, " of cell $1")));
     head.append(make("b", "", level(output)));
@@ -71,10 +72,10 @@ function askWhy(number) {
       // What lies under one that covers all has no say.
       const hidden = sources.slice(0, i).some((s) => s.cover === FULL);
       const e = make("li", `${from}${hidden ? " under" : ""}`);
-      e.style.setProperty("--level", value === null ? "0%" : level(value));
+      e.style.setProperty("--level", value === null ? "0%" : percentOf(value));
       e.append(make("span", "", upper(text)), make("b", "", value === null ? "" : level(value)));
       if (hidden) e.title = "Covered by what is over it";
-      else if (cover < FULL) e.title = `Covers ${level(cover)} of what is under it`;
+      else if (cover < FULL) e.title = `Covers ${percent((cover / FULL) * 100)} of what is under it`;
       stack.append(e);
     });
     if (!sources.length) stack.append(make("li", "rest", "Nothing sets it, so it is as the lamp starts"));

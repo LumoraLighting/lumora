@@ -160,6 +160,9 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .fader i { position: absolute; inset: auto 0 0; background: var(--line); border-top: 3px solid var(--text); }
 .fader span { position: absolute; inset: 5px 0 auto; font-size: var(--size-small); }
 .fader b { font-size: var(--size-small); font-weight: var(--weight); padding-top: 4px; overflow: hidden; text-overflow: ellipsis; line-height: 1.2; overflow-wrap: anywhere; max-height: 2.8em; }
+.fader .name { background: none; min-height: 0; padding: 4px 0 0; font-size: var(--size-small); line-height: 1.2; overflow: hidden; overflow-wrap: anywhere; max-height: 2.8em; }
+.fader > input { min-height: 0; min-width: 0; width: 100%; padding: 2px 4px; font-size: var(--size-small); text-align: center; }
+.pad span { position: absolute; left: 8px; bottom: 6px; font-size: var(--size-small); pointer-events: none; }
 .fader.held span { color: var(--held); }
 .fader.off, .pad.off { opacity: .45; }
 .pad { position: relative; height: 100%; border-radius: var(--round); touch-action: none; cursor: crosshair; background: var(--well); overflow: hidden; }

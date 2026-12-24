@@ -1252,7 +1252,10 @@ impl Runner {
         };
         let view = self.why(which, now_us)?;
         let rows = view["attributes"].as_array().map_or(&[][..], Vec::as_slice);
-        let lines = why::text(rows, only);
+        let number = which.split('.').next().and_then(|n| n.parse().ok());
+        let unit = number.and_then(|n: u64| self.editor.units().get(&n));
+        let unit = unit.map_or("", String::as_str);
+        let lines = why::text(&self.editor, unit, rows, only);
         match (lines.is_empty(), only) {
             (false, _) => Ok(lines.join("\n")),
             (true, Some(name)) => Err(format!("unit {which} has no {name}")),
@@ -1333,8 +1336,13 @@ impl Runner {
                 let profile = self.editor.profile(&t.unit)?;
                 profile.transition(&t.name(name))
             });
+            // Only if it is the same on all of them.
+            let real = |t: &Target| self.editor.profile(&t.unit)?.physical(&t.name(name));
+            let physical = shown.and_then(real);
+            let physical = physical.filter(|p| having.iter().all(|t| real(t) == Some(*p)));
             json!({
                 "name": name,
+                "physical": physical.map(why::physical),
                 // Nothing selected shows what there is.
                 "available": selection.is_empty() || first.is_some(),
                 "snap": snap == Some(Transition::Snap),

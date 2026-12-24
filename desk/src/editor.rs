@@ -22,7 +22,7 @@ use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS};
 use lumora_engine::effects::{self, Form, Param, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::playback::{Key, NORMAL};
-use lumora_engine::profile::{Profile, Transition};
+use lumora_engine::profile::{Physical, Profile, Transition, Unit as Real};
 use lumora_engine::rig::{self, places, Rig, Types, Unit, Units};
 use lumora_engine::route::{Protocol, Route, Routes, ARTNET_PORT, SACN_PORT};
 use lumora_engine::wire::MAIN;
@@ -270,6 +270,53 @@ fn decimal(word: &str, max: f64) -> Result<f64, String> {
 
 fn percent(word: &str) -> Result<f64, String> {
     decimal(word.strip_suffix('%').unwrap_or(word), 100.0)
+}
+
+/// `45deg`, `45°` or `4000K`, or `None` without a unit.
+fn real(word: &str) -> Option<(&str, Real)> {
+    let start = word.find(|c: char| !(c.is_ascii_digit() || "+-.,".contains(c)))?;
+    let (number, unit) = word.split_at(start);
+    let unit = match unit.to_lowercase().as_str() {
+        "°" | "deg" | "degrees" => Real::Degrees,
+        "k" | "kelvin" => Real::Kelvin,
+        _ => return None,
+    };
+    Some((number, unit))
+}
+
+/// Such as `-22.5°` or `4000 K`.
+pub fn real_text(value: f64, unit: Real) -> String {
+    match unit {
+        // Adding zero takes the sign from -0.
+        Real::Degrees => format!("{}°", (value * 10.0).round() / 10.0 + 0.0),
+        Real::Kelvin => format!("{} K", (value / 10.0).round() * 10.0),
+    }
+}
+
+/// The value of an attribute in this unit, on a type that has these ends.
+fn real_level(
+    attribute: &str,
+    value: f64,
+    unit: Real,
+    physical: Option<Physical>,
+) -> Result<u16, String> {
+    let physical = physical.filter(|p| p.unit() == unit).ok_or_else(|| {
+        let unit = match unit {
+            Real::Degrees => "degrees",
+            Real::Kelvin => "kelvin",
+        };
+        format!("not every selected type tells what {attribute} is in {unit}, so use percent")
+    })?;
+    physical.level(value).ok_or_else(|| {
+        let (a, b) = physical.ends();
+        let end = |v| real_text(v, unit);
+        format!(
+            "{attribute} goes from {} to {} there, not {}",
+            end(a.min(b)),
+            end(a.max(b)),
+            end(value)
+        )
+    })
 }
 
 /// Beats per minute, as hundredths.
@@ -1000,7 +1047,9 @@ impl Editor {
                 if units.is_empty() && !self.selection.is_empty() {
                     return Some(Err(format!("the selected units have no {word}")));
                 }
-                self.edit(|s, _, _| s.set(&units, word, &args))
+                let real = |t: &Target| self.kinds.profile(&t.unit)?.physical(&t.name(word));
+                let real: Vec<_> = units.iter().map(real).collect();
+                self.edit(|s, _, _| s.set(&units, word, &args, &real))
             }
             _ => return None,
         };
@@ -2052,21 +2101,70 @@ impl State {
         Ok(format!("stopped {}", names.join(" and ")))
     }
 
-    fn set(&mut self, units: &[Target], attribute: &str, args: &[&str]) -> Result<String, String> {
+    /// `physical` is what the attribute is in the real world, on each of the units.
+    fn set(
+        &mut self,
+        units: &[Target],
+        attribute: &str,
+        args: &[&str],
+        physical: &[Option<Physical>],
+    ) -> Result<String, String> {
         if units.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
         }
-        let levels: Vec<u16> = match args {
-            ["dmx", n] => {
-                let n: u8 = n
-                    .parse()
-                    .map_err(|_| format!("{n} is not a DMX value from 0 to 255"))?;
-                vec![u16::from(n) << 8; units.len()]
+        // A unit can stand by itself: pan 45 deg.
+        let mut joined: Vec<String> = Vec::new();
+        for word in args {
+            match joined.last_mut() {
+                Some(n) if real(n).is_none() && real(word).is_some_and(|r| r.0.is_empty()) => {
+                    n.push_str(word)
+                }
+                _ => joined.push(word.to_string()),
+            }
+        }
+        let words: Vec<&str> = joined.iter().map(String::as_str).collect();
+        let number = |word: &str| -> Result<f64, String> {
+            let n: Option<f64> = word.replace(',', ".").parse().ok();
+            n.ok_or_else(|| format!("{word} is not a number"))
+        };
+        let dmx = |n: &str| -> Result<u8, String> {
+            let wrong = |_| format!("{n} is not a DMX value from 0 to 255");
+            n.parse().map_err(wrong)
+        };
+        let steps = (units.len() - 1).max(1) as f64;
+        let levels: Vec<u16> = match words[..] {
+            [one] if real(one).is_some() => {
+                let (n, unit) = real(one).unwrap_or((one, Real::Degrees));
+                let n = number(n)?;
+                let each = physical.iter().map(|p| real_level(attribute, n, unit, *p));
+                each.collect::<Result<_, _>>()?
+            }
+            // One unit is enough: pan -30 thru 30deg.
+            [first, "thru", last] if real(first).or(real(last)).is_some() => {
+                let (a, b) = (real(first), real(last));
+                let unit = match (a, b) {
+                    (Some((_, a)), Some((_, b))) if a != b => {
+                        return Err(format!("{first} and {last} are not in the same unit"))
+                    }
+                    (Some((_, unit)), _) | (_, Some((_, unit))) => unit,
+                    (None, None) => Real::Degrees,
+                };
+                let a = number(a.map_or(first, |a| a.0))?;
+                let b = number(b.map_or(last, |b| b.0))?;
+                let each = physical.iter().enumerate();
+                let each = each
+                    .map(|(i, p)| real_level(attribute, a + (b - a) * i as f64 / steps, unit, *p));
+                each.collect::<Result<_, _>>()?
+            }
+            ["dmx", n] => vec![u16::from(dmx(n)?) << 8; units.len()],
+            ["dmx", first, "thru", last] => {
+                let (a, b) = (f64::from(dmx(first)?), f64::from(dmx(last)?));
+                let each = (0..units.len()).map(|i| (a + (b - a) * i as f64 / steps).round());
+                each.map(|n| (n as u16) << 8).collect()
             }
             [one] => vec![level(percent(one)?); units.len()],
             [first, "thru", last] => {
                 let (a, b) = (percent(first)?, percent(last)?);
-                let steps = (units.len() - 1).max(1) as f64;
                 (0..units.len())
                     .map(|i| level(a + (b - a) * i as f64 / steps))
                     .collect()

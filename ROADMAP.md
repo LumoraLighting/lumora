@@ -34,7 +34,7 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-069 the list for other programs and AI
 3. **Values and sources** (13–15, 40–45, 104–106, 121–126, 131–137, 366–372). Real units, relative values, several programmers with pause, freeze and masters. Done when three versions of a scene can be compared, and pressing a unit tells why it looks as it does.
    - LUM-070 why a unit looks as it does: every source, what wins, and what is sent (104–106)
-   - Real units, such as degrees and kelvin, beside percent and DMX (367, 368)
+   - LUM-071 real units: degrees and kelvin beside percent and DMX (367, 368). Metres and lux wait for step 5, as they need to know where the lamps hang
    - Relative values (371, 372)
    - Several programmers, with pause, priority and fades between them, saved with the show (13–15, 40–43, 45)
    - Freeze (44)

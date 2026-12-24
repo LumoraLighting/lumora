@@ -99,6 +99,17 @@ def loads_inputs():
         *(g.replace('"name":"shutter"', '"name":"shutter","transition":' + t)
           for t in ('"fade"', '"snap"', '"locked"', '"Snap"', '""', "null", "1",
                     "[]")),
+        *(g.replace('"name":"shutter"', '"name":"shutter","physical":' + t)
+          for t in ('{"from":-270,"to":270,"unit":"deg"}',
+                    '{"unit":"K","to":3000.0,"from":6700,"x":1}',
+                    '{"from":52,"to":3.5,"unit":"deg"}',
+                    '{"from":0.0004,"to":-0.0126,"unit":"deg"}',
+                    '{"from":100000,"to":-1e5,"unit":"K"}',
+                    '{"from":100001,"to":0,"unit":"K"}',
+                    '{"from":1,"to":1.0001,"unit":"K"}',
+                    '{"from":0,"to":1,"unit":"k"}', '{"from":0,"to":1}',
+                    '{"from":0,"unit":"deg"}', '{"from":true,"to":2,"unit":"K"}',
+                    '{"from":"0","to":2,"unit":"K"}', "null", "1", "[]")),
         m,
         m.replace('["cyan"]', "[]"),
         m.replace('["cyan"]', '["nope"]'),

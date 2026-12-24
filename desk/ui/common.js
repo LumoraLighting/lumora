@@ -12,6 +12,30 @@ const COLOUR = ["cyan", "magenta", "yellow"];
 
 let state = null;
 
+// -- units ------------------------------------------------------------------
+
+// How values are shown. That is for each screen.
+const SHOWS = "lumora-shows";
+const SHOWN = { real: "Degrees and kelvin where the lamp tells them", percent: "Percent", dmx: "DMX values" };
+let showing = localStorage.getItem(SHOWS);
+if (!Object.hasOwn(SHOWN, showing)) showing = "real";
+
+/** `physical` is what a value is in the real world: from, to and unit. */
+const realOf = (physical, level) => physical.from + ((physical.to - physical.from) * level) / FULL;
+const FINE = { deg: 0.1, K: 10 };
+/** The nearest that is nice to read, inside the range. */
+function nice(physical, level) {
+  const { from, to, unit } = physical;
+  const v = Number((Math.round(realOf(physical, level) / FINE[unit]) * FINE[unit]).toFixed(1));
+  return Math.min(Math.max(from, to), Math.max(Math.min(from, to), v));
+}
+/** A value from 0 to 65535 in words. */
+function valueText(level, physical, digits = 1) {
+  if (showing === "dmx") return `dmx ${level >> 8}`;
+  if (showing === "real" && physical) return `${nice(physical, level)}${physical.unit === "K" ? " K" : "°"}`;
+  return `${Number(((level / FULL) * 100).toFixed(digits))}%`;
+}
+
 function make(tag, name, text) {
   const e = document.createElement(tag);
   if (name) e.className = name;
