@@ -3,6 +3,7 @@
 use lumora_engine::cues::{CueList, Direction, Shift};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::masters::{Does, Master, Masters};
+use lumora_engine::playback::Mix;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Types, Unit, Units};
 use lumora_engine::stage::Stage;
@@ -1148,4 +1149,96 @@ fn a_hang_made_shorter_while_it_runs_does_not_block_anything() {
     };
     act(&mut stage, Do::Edit(Box::new(change)), 10 * S).unwrap();
     assert_eq!(look(&mut stage, 11 * S), (Some("b".into()), None));
+}
+
+/// Like [`hanging`], in a list that mixes its dimmers, and where the dimmer
+/// itself changes at once although the cues take 5 s.
+fn hanging_mixed(change: impl FnOnce(&mut CueList)) -> Stage {
+    let mut cues = CueList::new();
+    cues.add_cue("a", "1", &[("one", "dimmer", Some(65_535))])
+        .unwrap();
+    cues.add_cue("b", "2", &[("one", "dimmer", Some(0))])
+        .unwrap();
+    for id in ["a", "b"] {
+        cues.set_timing(id, Some(seconds(5))).unwrap();
+        cues.set_own_time(id, "dimmer", Some(seconds(0))).unwrap();
+    }
+    change(&mut cues);
+    with(vec![ListEdit {
+        mix: Mix::Highest,
+        ..main(cues, &[]).remove(0)
+    }])
+}
+
+#[test]
+fn a_hang_counts_the_fade_that_takes_over_from_the_programmer() {
+    let mut stage = hanging_mixed(|cues| cues.set_hang("a", Some(2 * S)).unwrap());
+    let own = Edit {
+        values: vec![("one".into(), "dimmer".into(), 0)],
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(own)), 0).unwrap();
+    act(&mut stage, Do::Go, 0).unwrap();
+    // Only the way from the programmer to the cue takes time.
+    assert_eq!(dimmer(&mut stage, 5 * S / 2), 127);
+    starts_b_at(&mut stage, 7 * S);
+}
+
+#[test]
+fn a_hang_counts_the_fade_that_smooths_a_jump_of_a_mixing_list() {
+    let mut stage = hanging_mixed(|cues| {
+        cues.add_cue("c", "3", &[]).unwrap();
+        cues.set_hang("b", Some(2 * S)).unwrap();
+    });
+    act(&mut stage, Do::Go, 0).unwrap();
+    act(&mut stage, Do::Go, 10 * S).unwrap();
+    assert_eq!(dimmer(&mut stage, 25 * S / 2), 128);
+    let (current, left) = look(&mut stage, 17 * S - 1);
+    assert_eq!((current.as_deref(), left), (Some("b"), Some(1)));
+    assert_eq!(look(&mut stage, 17 * S).0.as_deref(), Some("c"));
+}
+
+#[test]
+fn a_follow_made_shorter_than_the_cue_has_been_up_does_not_block_anything() {
+    let show = |follow| {
+        let mut cues = CueList::new();
+        cues.add_cue("a", "1", &[("one", "dimmer", Some(65_535))])
+            .unwrap();
+        cues.add_cue("b", "2", &[("one", "dimmer", Some(0))])
+            .unwrap();
+        cues.add_cue("c", "3", &[]).unwrap();
+        cues.set_follow("a", Some(follow)).unwrap();
+        main(cues, &[])
+    };
+    let mut stage = with(show(20 * S));
+    act(&mut stage, Do::Go, 0).unwrap();
+    let change = Edit {
+        lists: show(S),
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(change)), 10 * S).unwrap();
+    // The follow is long due. The go comes after it.
+    act(&mut stage, Do::Go, 11 * S).unwrap();
+    assert_eq!(look(&mut stage, 11 * S), (Some("c".into()), None));
+    act(&mut stage, Do::Back, 12 * S).unwrap();
+    assert_eq!(look(&mut stage, 12 * S).0.as_deref(), Some("b"));
+}
+
+#[test]
+fn a_hang_counts_the_time_in_which_a_list_fades_in() {
+    let mut cues = CueList::new();
+    cues.add_cue("a", "1", &[("one", "dimmer", Some(65_535))])
+        .unwrap();
+    cues.add_cue("b", "2", &[("one", "dimmer", Some(0))])
+        .unwrap();
+    cues.set_timing("a", Some(seconds(5))).unwrap();
+    // The time in which the list fades in goes before this one too.
+    cues.set_own_time("a", "dimmer", Some(seconds(9))).unwrap();
+    cues.set_hang("a", Some(2 * S)).unwrap();
+    let mut stage = with(vec![ListEdit {
+        fade_us: Some(S),
+        ..main(cues, &[]).remove(0)
+    }]);
+    act(&mut stage, Do::Go, 0).unwrap();
+    starts_b_at(&mut stage, 3 * S);
 }
