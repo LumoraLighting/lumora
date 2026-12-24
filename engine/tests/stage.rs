@@ -6,7 +6,7 @@ use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Types, Unit, Units};
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
-    decode, encode, Answer, Ask, Do, Edit, ListEdit, Patched, Play, Request, MAIN,
+    decode, encode, Answer, Ask, Do, Edit, ListEdit, Origin, Patched, Play, Request, MAIN,
 };
 
 const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
@@ -678,4 +678,98 @@ fn lists_come_in_the_order_that_people_see() {
     act(&mut other, Do::Edit(Box::new(edit)), 0).unwrap();
     assert_eq!(seen(&mut other), [(2, None), (1, Some(7))]);
     act(&mut other, Do::List(1, Play::Go), 0).unwrap();
+}
+
+#[test]
+fn it_tells_where_a_value_comes_from() {
+    let mut stage = Stage::new().unwrap();
+    let mut first = edit();
+    let mut over = CueList::new();
+    over.add_cue("x", "1", &[("one", "dimmer", Some(20000))])
+        .unwrap();
+    over.add_cue("y", "2", &[("one", "cyan", Some(65535))])
+        .unwrap();
+    first.lists.push(ListEdit {
+        number: 7,
+        cues: over,
+        priority: 5,
+        ..ListEdit::default()
+    });
+    act(&mut stage, Do::Edit(Box::new(first)), 0).unwrap();
+    let why = |stage: &Stage, attribute: &str, t: i64| {
+        let answer = stage.ask(&Ask::Why("one".into()), t).unwrap();
+        let answer: Answer = decode(&encode(&answer).unwrap()).unwrap();
+        let Answer::Why(all) = answer else { panic!() };
+        all.into_iter().find(|w| w.attribute == attribute).unwrap()
+    };
+    let list = |number, cue: Option<&str>, released, level| Origin::List {
+        number,
+        cue: cue.map(str::to_string),
+        released,
+        level,
+    };
+    let rest = why(&stage, "dimmer", 0);
+    assert_eq!((rest.sources.len(), rest.output), (0, rest.default));
+    assert!(stage.ask(&Ask::Why("two".into()), 0).is_err());
+
+    act(&mut stage, Do::Go, 0).unwrap();
+    act(&mut stage, Do::List(7, Play::Go), S).unwrap();
+    act(&mut stage, Do::List(7, Play::Go), S).unwrap();
+    act(&mut stage, Do::List(7, Play::Level(32768)), S).unwrap();
+    stage
+        .set(
+            1,
+            "breathe",
+            vec![("one".into(), "dimmer".into(), 40000)],
+            vec![],
+        )
+        .unwrap();
+    let hand = Edit {
+        values: vec![("one".into(), "dimmer".into(), 50000)],
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(hand)), S).unwrap();
+    act(&mut stage, Do::Master(32768), S).unwrap();
+    stage.tick(S).unwrap();
+    let dimmer = why(&stage, "dimmer", S);
+    let from: Vec<_> = dimmer.sources.iter().map(|s| (&s.from, s.value)).collect();
+    // The dimmer is still that of the first cue in list 7.
+    assert_eq!(
+        from,
+        [
+            (&list(1, Some("a"), false, 65535), 65535),
+            (&list(7, Some("x"), false, 32768), 20000),
+            (&Origin::Plugin("breathe".into()), 40000),
+            (&Origin::Hand, 50000),
+        ]
+    );
+    assert_eq!((dimmer.plain, dimmer.output), (50000, 25000));
+    // What it says was sent is what was sent.
+    assert_eq!(dimmer.channels.len(), 2);
+    for &(universe, address, value) in &dimmer.channels {
+        assert_eq!(universe, 1);
+        assert_eq!(stage.frames()[0][usize::from(address) - 1], value);
+    }
+    let both = dimmer.channels.iter().map(|c| u16::from(c.2));
+    assert_eq!(both.fold(0, |all, v| all << 8 | v), 25000);
+    let cyan = why(&stage, "cyan", S);
+    assert_eq!(cyan.sources[0].from, list(7, Some("y"), false, 65535));
+
+    // One that lets go is there until it is done.
+    let slow = Edit {
+        fade: Some(FadeSettings {
+            delay_us: 0,
+            up_us: 2 * S,
+            down_us: 2 * S,
+            curve: Curve::Linear,
+        }),
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(slow)), S).unwrap();
+    act(&mut stage, Do::List(7, Play::Release), S).unwrap();
+    let cyan = why(&stage, "cyan", 2 * S);
+    assert_eq!(cyan.sources[0].from, list(7, None, true, 65535));
+    assert!((30000..36000).contains(&cyan.sources[0].cover), "{cyan:?}");
+    assert!(why(&stage, "cyan", 4 * S).sources.is_empty());
+    assert_eq!(why(&stage, "dimmer", 4 * S).sources.len(), 3);
 }

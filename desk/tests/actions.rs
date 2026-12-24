@@ -72,7 +72,7 @@ fn show() -> Runner {
 /// Something that fits a word in capitals.
 fn fill(form: &str, blank: &str) -> &'static str {
     match blank {
-        "LIST" | "CUE" | "PRESET" | "NUMBER" | "OLD" | "MACRO" => "2",
+        "LIST" | "CUE" | "PRESET" | "NUMBER" | "OLD" | "MACRO" | "UNIT" => "2",
         "PERCENT" => "50",
         "UNITS" if form.contains("TYPE") => "31 thru 32",
         "UNITS" => "1 thru 2",

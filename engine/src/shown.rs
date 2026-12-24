@@ -76,6 +76,12 @@ impl Names {
             .map_or(place..place, |u| u.first..u.first + u.attributes.len())
     }
 
+    /// The places of a unit, in order of attribute.
+    pub fn of_unit(&self, id: &str) -> Option<Range<usize>> {
+        let u = self.unit(id)?;
+        Some(u.first..u.first + u.attributes.len())
+    }
+
     /// Unit and attribute.
     pub fn at(&self, place: usize) -> Option<(&str, &str)> {
         let unit = self.unit_at(place)?;

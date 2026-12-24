@@ -25,7 +25,7 @@ const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 17] = [
+const FILES: [(&str, &str, &str); 18] = [
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
@@ -33,6 +33,7 @@ const FILES: [(&str, &str, &str); 17] = [
     ("/canvas", HTML, include_str!("../ui/canvas.html")),
     ("/press.js", SCRIPT, include_str!("../ui/press.js")),
     ("/apps.js", SCRIPT, include_str!("../ui/apps.js")),
+    ("/why.js", SCRIPT, include_str!("../ui/why.js")),
     ("/macros.js", SCRIPT, include_str!("../ui/macros.js")),
     ("/keys.js", SCRIPT, include_str!("../ui/keys.js")),
     ("/find.js", SCRIPT, include_str!("../ui/find.js")),
@@ -65,6 +66,8 @@ pub enum Call {
     Shows,
     /// What was changed in the show.
     Changes,
+    /// Why this unit looks as it does.
+    Why(String),
     /// Commands to run in order until one fails. Those with the same gesture
     /// are one undo step.
     Command {
@@ -200,7 +203,7 @@ pub fn serve(
         let states = || states.lock().unwrap_or_else(PoisonError::into_inner);
         match ask {
             Ask::Since(known) => states().since(known, || handle(Call::State)),
-            Ask::Call(call @ (Call::State | Call::Shows)) => handle(call),
+            Ask::Call(call @ (Call::State | Call::Shows | Call::Why(_))) => handle(call),
             Ask::Call(call) => {
                 let result = handle(call);
                 states().at = None;
@@ -398,6 +401,10 @@ fn respond(
         ["GET", "/actions", _] => result(Ok(actions::json())),
         ["GET", "/changes", _] => result(handle(Ask::Call(Call::Changes))),
         ["GET", "/shows", _] => result(handle(Ask::Call(Call::Shows))),
+        ["GET", path, _] if path.starts_with("/why/") => {
+            let unit = path["/why/".len()..].to_string();
+            result(handle(Ask::Call(Call::Why(unit))))
+        }
         ["GET", path, _] if path.starts_with("/part/") => {
             let Some((plugin, name)) = path["/part/".len()..].split_once('/') else {
                 return Ok(refuse("404 Not Found"));

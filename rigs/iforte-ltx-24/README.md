@@ -68,6 +68,7 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `record`, `macro 1 Intro`, `run Intro` | Record what you do, save it as a macro, and do it all again. `record off` stops and keeps nothing |
 | `macros`, `add 1 c 2`, `cut 1 3` | The macros and their steps, one more step for macro 1, and its third step out |
 | `wait 2`, `add 1 wait 4 beats`, `insert 1 3 wait 2` | Wait in a macro: while it is recorded, last in macro 1, or before its third step |
+| `why 3`, `why 3 dimmer` | Why unit 3 looks as it does: what sets each value, what that covers, and what is sent. On the page, hold a unit down, press it with the other mouse button, or use Why? above the units |
 | `apps`, `app claude look` | Other programs and AI that are let in, and let one in. See [API.md](../../API.md) |
 | `halt`, `halt 1` | Stop the macros that wait, or only macro 1 |
 | `key F5 c 2`, `key F5 off` | Give a key something to do, or take it away. In Find, Set key does the same. F5 stays with that cue when it gets another number |

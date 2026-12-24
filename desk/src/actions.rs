@@ -297,6 +297,7 @@ pub const ACTIONS: &[Action] = &[
     a(File, "q!", "Quit without saving"),
     a(Tell, "help [WORD]", "What can be done"),
     a(Tell, "s", "What the cue list does now"),
+    a(Tell, "why UNIT [ATTRIBUTE]", "Why a unit looks as it does"),
     a(Tell, "list", "The cues"),
     a(Tell, "lists", "The cue lists"),
     a(Tell, "groups", "The groups"),
@@ -323,6 +324,7 @@ pub const ACTIONS: &[Action] = &[
 /// More about some of the words.
 const MORE: &[(&str, &str)] = &[
     ("f", "for example f 1 thru 12, f 1 5 9, f Front, f group 2, or f 25.1 thru 25.4 for cells"),
+    ("why", "what sets each value, what it covers, and what is sent. The one that wins comes first"),
     ("store", "it takes the values set by hand"),
     ("time", "a part is dimmer, position, colour, beam or an attribute. It can have UP DOWN DELAY too"),
     ("shift", "the last unit starts SECONDS after the first. dimmer, position and so on can come before SECONDS"),

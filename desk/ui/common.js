@@ -166,7 +166,7 @@ function tile(number) {
   const level = make("span", "level");
   label.append(make("b", "", number), level);
   e.append(art, label);
-  e.addEventListener("click", (event) => pick(number, event.shiftKey));
+  asksWhy(e, number, (event) => pick(number, event.shiftKey));
   return { e, beam, pool, lens, level, grid, cells: [] };
 }
 

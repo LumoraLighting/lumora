@@ -739,6 +739,11 @@ impl Editor {
         self.state.programmer.iter().map(|(k, e)| (k, e.value))
     }
 
+    /// The preset that a value set by hand comes from.
+    pub fn preset_held(&self, key: &Key) -> Option<String> {
+        self.state.programmer.get(key)?.preset.clone()
+    }
+
     /// Whether this is something that a unit can do, so that it can be set.
     pub fn sets(&self, word: &str) -> bool {
         self.types.values().any(|p| rig::reaches(p, word))
@@ -1770,7 +1775,7 @@ pub fn list_name(list: &List) -> String {
     }
 }
 
-fn call_cue(list: &List, id: &str) -> String {
+pub(crate) fn call_cue(list: &List, id: &str) -> String {
     let number = list.cues.number(id).unwrap_or(id);
     match list.cues.name(id) {
         Ok(Some(name)) => format!("cue {number} {name}"),
@@ -1778,7 +1783,7 @@ fn call_cue(list: &List, id: &str) -> String {
     }
 }
 
-fn call_list(list: &List) -> String {
+pub(crate) fn call_list(list: &List) -> String {
     match &list.name {
         Some(name) => format!("list {} {name}", list.number),
         None => format!("list {}", list.number),
