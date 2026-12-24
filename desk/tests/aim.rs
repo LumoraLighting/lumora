@@ -1,3 +1,4 @@
+use lumora_desk::actions::name_of;
 use lumora_desk::aim::{aim, direction, floor, Angles, Lamp, Travel};
 use lumora_desk::runner::{Reply, Runner};
 use lumora_engine::profile::{Physical, Profile, Unit};
@@ -577,4 +578,260 @@ fn what_is_written_wrong_changes_nothing() {
         assert!(error.starts_with("wrong use of aim\n"), "{line}: {error}");
     }
     assert_eq!(r.show(), show);
+}
+
+/// The targets as the state lists them: number, name and point.
+fn targets(r: &Runner) -> Vec<(u64, String, [f64; 3])> {
+    let view = r.view(0).unwrap();
+    let all = view["targets"].as_array().unwrap().iter();
+    let of = |t: &Value| {
+        let name = t["name"].as_str().unwrap().to_string();
+        let point = ["x", "y", "z"].map(|a| t[a].as_f64().unwrap());
+        (t["number"].as_u64().unwrap(), name, point)
+    };
+    all.map(of).collect()
+}
+
+fn target(number: u64, name: &str, point: [f64; 3]) -> (u64, String, [f64; 3]) {
+    (number, name.to_string(), point)
+}
+
+#[test]
+fn a_target_is_saved_and_aimed_at_by_name_and_number() {
+    let mut r = rigged();
+    assert!(targets(&r).is_empty());
+    assert_eq!(
+        run(&mut r, "target Mic 2 0,5 2 -0,5"),
+        "target Mic 2 is at 0.5 2 -0.5"
+    );
+    assert_eq!(targets(&r), [target(1, "Mic 2", [0.5, 2.0, -0.5])]);
+    let before = sent(&r);
+    for line in ["aim 1 thru 2 at target mic 2", "aim 1 thru 2 at target 1"] {
+        assert_eq!(run(&mut r, line), "2 units aimed", "{line}");
+        points(&r, 1, [-3.0, 0.0, 6.0], [0.5, 2.0, -0.5]);
+        points(&r, 2, [3.0, 1.0, 5.0], [0.5, 2.0, -0.5]);
+        run(&mut r, "undo");
+        assert_eq!(sent(&r), before);
+    }
+    // One step for the target too.
+    run(&mut r, "undo");
+    assert!(targets(&r).is_empty());
+    run(&mut r, "redo");
+    assert_eq!(targets(&r).len(), 1);
+}
+
+#[test]
+fn a_moved_target_leaves_the_values_as_they_are() {
+    let mut r = rigged();
+    run(&mut r, "target Mic 0 2 0");
+    run(&mut r, "aim 1 at target Mic");
+    let first = sent(&r);
+    assert_eq!(run(&mut r, "target mic 2 3 1"), "target Mic is at 2 3 1");
+    assert_eq!(targets(&r), [target(1, "Mic", [2.0, 3.0, 1.0])]);
+    assert_eq!(sent(&r), first);
+    assert_eq!(held(&r), [1]);
+    run(&mut r, "aim 1 at target Mic");
+    points(&r, 1, [-3.0, 0.0, 6.0], [2.0, 3.0, 1.0]);
+    run(&mut r, "undo");
+    run(&mut r, "undo");
+    assert_eq!(targets(&r), [target(1, "Mic", [0.0, 2.0, 0.0])]);
+    assert_eq!(sent(&r), first);
+}
+
+#[test]
+fn a_target_is_named_marked_deleted_and_brought_back() {
+    let mut r = rigged();
+    run(&mut r, "target 3 0 0 1");
+    assert_eq!(targets(&r), [target(3, "Target 3", [0.0, 0.0, 1.0])]);
+    assert_eq!(
+        run(&mut r, "target 3 Drums 1 0 0"),
+        "target Drums is at 1 0 0"
+    );
+    for (line, reply) in [
+        ("name target 3 Kit", "target 3 is now called Kit"),
+        ("renumber target Kit 5", "target Kit is now target 5"),
+        ("colour target 5 2", "target 5 has colour 2"),
+        ("tag target 5 band", "target 5 is tagged band"),
+        ("tags", "band: target 5 Kit"),
+        ("untag target 5 band", "target 5 is no longer tagged band"),
+        ("tag target 5 band", "target 5 is tagged band"),
+    ] {
+        assert_eq!(run(&mut r, line), reply, "{line}");
+    }
+    let view = r.view(0).unwrap();
+    assert_eq!(view["targets"][0]["colour"], 2);
+    assert_eq!(view["targets"][0]["tags"][0], "band");
+    run(&mut r, "aim 1 at target Kit");
+    let aimed = sent(&r);
+    assert_eq!(run(&mut r, "delete target kit"), "target Kit deleted");
+    assert!(targets(&r).is_empty());
+    assert_eq!(sent(&r), aimed);
+    assert_eq!(
+        r.command("aim 1 at target Kit", 0).unwrap_err(),
+        "no target Kit"
+    );
+    assert_eq!(run(&mut r, "restore"), "target 5 Kit is back");
+    assert_eq!(targets(&r), [target(5, "Kit", [1.0, 0.0, 0.0])]);
+    assert_eq!(run(&mut r, "aim 1 at target 5"), "1 unit aimed");
+    assert_eq!(sent(&r), aimed);
+    // Deleting is one step.
+    run(&mut r, "delete target 5");
+    run(&mut r, "undo");
+    assert_eq!(targets(&r).len(), 1);
+}
+
+#[test]
+fn names_can_be_words_of_the_command() {
+    let mut r = rigged();
+    for (name, z) in [("target", 1), ("at", 2), ("Wall at 2 0 0", 3)] {
+        run(&mut r, &format!("target {name} 0 2 {z}"));
+        assert_eq!(
+            run(&mut r, &format!("aim 1 at target {name}")),
+            "1 unit aimed"
+        );
+        points(&r, 1, [-3.0, 0.0, 6.0], [0.0, 2.0, f64::from(z)]);
+    }
+    // A group can have them too, before a point.
+    run(&mut r, "f 1");
+    run(&mut r, "group Look at target");
+    assert_eq!(run(&mut r, "aim Look at target at 0 2 0"), "1 unit aimed");
+    points(&r, 1, [-3.0, 0.0, 6.0], [0.0, 2.0, 0.0]);
+    assert_eq!(
+        run(&mut r, "aim Look at target at target at"),
+        "1 unit aimed"
+    );
+    points(&r, 1, [-3.0, 0.0, 6.0], [0.0, 2.0, 2.0]);
+}
+
+#[test]
+fn a_key_and_a_macro_keep_the_target() {
+    let mut r = rigged();
+    run(&mut r, "target Mic 0 2 0");
+    assert_eq!(
+        run(&mut r, "key F5 aim 1 thru 2 at target Mic"),
+        "F5 is for: Aim units at a target: 1 thru 2 at target 1 Mic"
+    );
+    run(&mut r, "record");
+    run(&mut r, "aim 1 at target 1");
+    run(&mut r, "macro Sing");
+    run(&mut r, "name target 1 Voice");
+    run(&mut r, "renumber target 1 7");
+    // Another one takes the old number.
+    run(&mut r, "target 1 Other 5 5 0");
+    let keys = run(&mut r, "keys");
+    assert!(keys.contains("F5: aim 1 thru 2 at target 7 ("), "{keys}");
+    run(&mut r, "clear");
+    run(&mut r, "run Sing");
+    points(&r, 1, [-3.0, 0.0, 6.0], [0.0, 2.0, 0.0]);
+}
+
+#[test]
+fn a_target_written_wrong_changes_nothing() {
+    let mut r = rigged();
+    run(&mut r, "target Mic 0 2 0");
+    let show = r.show();
+    for (line, error) in [
+        (
+            "target Mic 0 0 1001",
+            "1001 is not a number from -1000 to 1000",
+        ),
+        ("target Mic x 0 0", "x is not a number from -1000 to 1000"),
+        (
+            "target all 0 0 0",
+            "all cannot be a name. Start with a letter",
+        ),
+        ("aim 1 at target Drums", "no target Drums"),
+        // Three numbers after the word are no point.
+        ("aim 1 at target 2 0 1", "no target 2 0 1"),
+        (
+            "aim 1, at target Mic",
+            "the units end in 1,, so a unit is missing",
+        ),
+        ("delete target Drums", "no target Drums"),
+        ("key F5 aim 1 at target Drums", "no target Drums"),
+    ] {
+        assert_eq!(r.command(line, 0).unwrap_err(), error, "{line}");
+    }
+    for line in ["target", "target Mic", "target 0 0 0"] {
+        let error = r.command(line, 0).unwrap_err();
+        assert!(
+            error.starts_with("wrong use of target\n"),
+            "{line}: {error}"
+        );
+    }
+    for line in ["aim 1 at target", "aim at target Mic"] {
+        let error = r.command(line, 0).unwrap_err();
+        assert!(error.starts_with("wrong use of aim\n"), "{line}: {error}");
+    }
+    assert_eq!(r.show(), show);
+}
+
+#[test]
+fn a_key_and_a_macro_keep_the_group_that_is_aimed() {
+    let mut r = rigged();
+    for line in [
+        "f 1",
+        "group Front",
+        "f 2",
+        "group Back",
+        "target Mic 0 2 0",
+    ] {
+        run(&mut r, line);
+    }
+    for (line, reply) in [
+        (
+            "key F5 aim group 1 at target Mic",
+            "F5 is for: Aim units at a target: group 1 Front at target 1 Mic",
+        ),
+        (
+            "key F6 aim front at 0 2 0",
+            "F6 is for: Aim units at a point: group 1 Front at 0 2 0",
+        ),
+        (
+            "key F7 aim group 1, Back at 0 2 0",
+            "F7 is for: Aim units at a point: group 1 Front group 2 Back at 0 2 0",
+        ),
+    ] {
+        assert_eq!(run(&mut r, line), reply, "{line}");
+    }
+    run(&mut r, "record");
+    run(&mut r, "aim group 1 at target Mic");
+    run(&mut r, "macro Sing");
+    run(&mut r, "record");
+    run(&mut r, "aim Front at 2 3 0");
+    run(&mut r, "macro Point");
+    // Another group takes the old number and name.
+    run(&mut r, "renumber group 1 7");
+    run(&mut r, "name group 7 Kit");
+    run(&mut r, "f 2");
+    run(&mut r, "group 1 Front");
+    let keys = run(&mut r, "keys");
+    for kept in [
+        "F5: aim group 7 at target 1 (",
+        "F6: aim group 7 at 0 2 0 (",
+        "F7: aim group 7 group 2 at 0 2 0 (",
+    ] {
+        assert!(keys.contains(kept), "{kept}: {keys}");
+    }
+    for (name, to) in [("Sing", [0.0, 2.0, 0.0]), ("Point", [2.0, 3.0, 0.0])] {
+        run(&mut r, "clear");
+        run(&mut r, &format!("run {name}"));
+        assert_eq!(held(&r), [1], "{name}");
+        points(&r, 1, [-3.0, 0.0, 6.0], to);
+    }
+}
+
+#[test]
+fn a_point_after_a_group_is_not_called_a_target() {
+    let mut r = rigged();
+    run(&mut r, "f 1");
+    run(&mut r, "group Look at target");
+    assert_eq!(
+        run(&mut r, "key F5 aim Look at target at 0 2 0"),
+        "F5 is for: Aim units at a point: group 1 Look at target at 0 2 0"
+    );
+    assert_eq!(
+        name_of("aim Look at target at 0 2 0"),
+        Some("Aim units at a point")
+    );
 }

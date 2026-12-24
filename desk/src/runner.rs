@@ -47,7 +47,7 @@ use crate::macros;
 use crate::masters::Scope;
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
-use crate::show::{List, Show, CURVES};
+use crate::show::{List, Point, Show, CURVES};
 use crate::track;
 use crate::why;
 
@@ -409,7 +409,7 @@ impl Runner {
         // Hands know their keys. Those for what is not there would do nothing.
         let here = |p: &Piece| match p {
             Piece::Text(_) => true,
-            Piece::Group(_) => lamps,
+            Piece::Group(_) | Piece::Target(_) => lamps,
             _ => false,
         };
         show.keys = now.keys.clone();
@@ -1689,6 +1689,12 @@ impl Runner {
             out["units"] = json!(numbers(&group.holds));
             out
         };
+        let target = |(id, target): (&String, &Object<Point>)| {
+            let mut out = object(id, &target.about);
+            let Point { x, y, z } = target.holds;
+            (out["x"], out["y"], out["z"]) = (json!(x), json!(y), json!(z));
+            out
+        };
         let scopes = |over: &BTreeSet<Scope>| show.scopes(over, |id| self.editor.number(id));
         let presets = show.presets.iter().map(|(id, p)| {
             let mut out = object(id, &p.about);
@@ -1795,6 +1801,7 @@ impl Runner {
             "lists": lists,
             "groups": show.groups.iter().map(group).collect::<Vec<_>>(),
             "presets": presets,
+            "targets": show.targets.iter().map(target).collect::<Vec<_>>(),
             "macros": macros,
             "features": show.features,
             "curves": curves,
