@@ -684,6 +684,8 @@ function cueTimes(body, o) {
   let number = null; // of the cue in the fields
   let loaded = null; // the cue as it was put there
   let typedIn = false;
+  let loadedFollow = ""; // what the follow and hang fields showed when they were filled in
+  let loadedHang = "";
   let rows = new Map();
   const cues = () => cuesOf(theList(o));
   const cue = () => cues().find((c) => c.number === number);
@@ -699,6 +701,8 @@ function cueTimes(body, o) {
     from.value = order(c);
     follow.value = c.follow ?? "";
     hang.value = c.hang ?? "";
+    loadedFollow = follow.value;
+    loadedHang = hang.value;
     tempo.value = c.tempo ?? "";
     mib.checked = c.mib;
     block.box.checked = c.block;
@@ -762,12 +766,13 @@ function cueTimes(body, o) {
     if (assert.box.checked !== c.assert) lines.push(`assert ${number} ${assert.box.checked ? "on" : "off"}`);
     // A follow and a hang replace each other, so only one of them can be set in a Save.
     // Offs go first: a set takes the other away, and an off after it would not undo it.
-    const pair = [["follow", follow, c.follow], ["hang", hang, c.hang]]
-      .filter(([, f, old]) => (text(f) || "off") !== String(old ?? "off"))
-      .map(([word, f]) => `${word} ${number} ${text(f) || "off"}`);
-    if (pair.length === 2 && !pair.some((line) => line.endsWith(" off")))
-      return say("A cue has a follow or a hang, not both. Set one, and clear the other.", true);
-    lines.push(...pair.filter((line) => line.endsWith(" off")), ...pair.filter((line) => !line.endsWith(" off")));
+    // Only a field that the person changed, against what it showed when it was filled in.
+    const changed = [["follow", follow, loadedFollow], ["hang", hang, loadedHang]].filter(([, f, shown]) => text(f) !== shown);
+    const set = changed.filter(([, f]) => text(f));
+    // A set takes the other one away, so one set is sent alone, and a refused one leaves the other.
+    if (set.length === 2) return say("A cue has a follow or a hang, not both. Nothing was saved. Set one, and clear the other.", true);
+    if (set.length === 1) lines.push(`${set[0][0]} ${number} ${text(set[0][1])}`);
+    else lines.push(...changed.map(([word]) => `${word} ${number} off`));
     for (const [word, f, old] of [["tempo", tempo, c.tempo]])
       if ((text(f) || "off") !== String(old ?? "off")) lines.push(`${word} ${number} ${text(f) || "off"}`);
     if (!lines.length) return say("Nothing was changed.", false, "typed");
