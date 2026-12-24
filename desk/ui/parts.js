@@ -674,7 +674,7 @@ function cueTimes(body, o) {
   partHead.append(...["Part", "Up", "Down", "Delay", "Values", ""].map((t) => make("th", "", t)));
   partHead.children[4].title = "How many values are in the part. It does not say which units they are of";
   partTable.append(partHead);
-  const partNote = make("p", "none", "A part's time goes before a lamp's own time in this cue.");
+  const partNote = make("p", "none", "A part's time goes before the Own times above.");
   const into = make("select");
   into.ariaLabel = "Which part";
   const put = button("Put the selected units in a part", () => {
@@ -706,6 +706,7 @@ function cueTimes(body, o) {
   let number = null; // of the cue in the fields
   let loaded = null; // the cue as it was put there
   let typedIn = false;
+  let loadedOwn = ""; // what the fields outside the parts showed when they were filled in
   let loadedFollow = ""; // what the follow and hang fields showed when they were filled in
   let loadedHang = "";
   let rows = new Map();
@@ -715,6 +716,10 @@ function cueTimes(body, o) {
   const times = (c) => c.time ?? [state.default_time, state.default_time, 0];
   const text = (e) => e.value.trim().replace(",", ".");
   const order = (c) => Object.values(c.shifts)[0]?.from ?? "start";
+
+  const own = () => JSON.stringify([...form.elements].filter((e) => e !== which && e !== into && !partTable.contains(e))
+    .map((e) => (e.type === "checkbox" ? e.checked : e.value)));
+  const typedInRow = (r) => r.fields.some((f, i) => text(f) !== r.shown[i]);
 
   // A row keeps what was typed in it, also when the rest of the part changes.
   const partRow = (n) => {
@@ -728,11 +733,18 @@ function cueTimes(body, o) {
     return { row, fields, values, shown: ["", "", ""] };
   };
   const drawParts = (c) => {
+    const lost = [];
     for (const [n, r] of partRows)
       if (!c.parts.some((p) => p.number === n)) {
+        if (typedInRow(r)) lost.push(n);
         r.row.remove();
         partRows.delete(n);
       }
+    if (lost.length) {
+      say(lost.map((n) => `Part ${n} was removed, so what you typed for it was not saved.`).join(" "), true);
+      // With nothing else typed, the form follows the cue again.
+      if (own() === loadedOwn && ![...partRows.values()].some(typedInRow)) typedIn = false;
+    }
     c.parts.forEach((p, at) => {
       if (!partRows.has(p.number)) partRows.set(p.number, partRow(p.number));
       const r = partRows.get(p.number);
@@ -796,6 +808,7 @@ function cueTimes(body, o) {
       rows.set(part, fields);
       return row;
     }));
+    loadedOwn = own();
   };
 
   // Only what was changed is sent.
@@ -837,7 +850,7 @@ function cueTimes(body, o) {
     if (!c) return;
     const lines = [];
     if (name.value.trim() !== (c.name ?? "")) lines.push(`name ${number} ${name.value.trim()}`);
-    lines.push(...timeLines(c), ...shiftLines(c), ...partLines(c));
+    lines.push(...timeLines(c), ...shiftLines(c));
     if (mib.checked !== c.mib) lines.push(`mib ${number} ${mib.checked ? "on" : "off"}`);
     if (block.box.checked !== c.block) lines.push(`${block.box.checked ? "block" : "unblock"} ${number}`);
     if (assert.box.checked !== c.assert) lines.push(`assert ${number} ${assert.box.checked ? "on" : "off"}`);
@@ -852,6 +865,8 @@ function cueTimes(body, o) {
     else lines.push(...changed.map(([word]) => `${word} ${number} off`));
     for (const [word, f, old] of [["tempo", tempo, c.tempo]])
       if ((text(f) || "off") !== String(old ?? "off")) lines.push(`${word} ${number} ${text(f) || "off"}`);
+    // Last, so that a refused time of a part stops nothing else.
+    lines.push(...partLines(c));
     if (!lines.length) return say("Nothing was changed.", false, "typed");
     send(inList(o, lines), newGesture());
     typedIn = false;
