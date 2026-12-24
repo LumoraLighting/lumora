@@ -80,6 +80,14 @@ impl Target {
     }
 }
 
+/// What a cue is to say about something.
+enum Say {
+    /// As it was in the cue before.
+    Nothing,
+    Release,
+    Values(Vec<u16>),
+}
+
 /// `4 units`, `8 cells` or both.
 fn amount<'a>(targets: impl IntoIterator<Item = &'a Target>) -> String {
     let (mut units, mut cells) = (0, 0);
@@ -356,6 +364,65 @@ fn amounts(
         }
     });
     each.collect()
+}
+
+/// What `50`, `40 thru 60`, `45deg` or `dmx 128` is on each. `physical` is what the
+/// attribute is there.
+fn levels(
+    attribute: &str,
+    args: &[&str],
+    physical: &[Option<Physical>],
+) -> Result<Vec<u16>, String> {
+    let joined = join_units(args);
+    let words: Vec<&str> = joined.iter().map(String::as_str).collect();
+    let dmx = |n: &str| -> Result<u8, String> {
+        let wrong = |_| format!("{n} is not a DMX value from 0 to 255");
+        n.parse().map_err(wrong)
+    };
+    let steps = (physical.len() - 1).max(1) as f64;
+    Ok(match words[..] {
+        [one] if real(one).is_some() => {
+            let (n, unit) = real(one).unwrap_or((one, Real::Degrees));
+            let n = number(n)?;
+            let each = physical.iter().map(|p| real_level(attribute, n, unit, *p));
+            each.collect::<Result<_, _>>()?
+        }
+        // One unit is enough: pan -30 thru 30deg.
+        [first, "thru", last] if real(first).or(real(last)).is_some() => {
+            let (a, b) = (real(first), real(last));
+            let unit = match (a, b) {
+                (Some((_, a)), Some((_, b))) if a != b => {
+                    return Err(format!("{first} and {last} are not in the same unit"))
+                }
+                (Some((_, unit)), _) | (_, Some((_, unit))) => unit,
+                (None, None) => Real::Degrees,
+            };
+            let a = number(a.map_or(first, |a| a.0))?;
+            let b = number(b.map_or(last, |b| b.0))?;
+            let each = physical.iter().enumerate();
+            let each =
+                each.map(|(i, p)| real_level(attribute, a + (b - a) * i as f64 / steps, unit, *p));
+            each.collect::<Result<_, _>>()?
+        }
+        ["dmx", n] => vec![u16::from(dmx(n)?) << 8; physical.len()],
+        ["dmx", first, "thru", last] => {
+            let (a, b) = (f64::from(dmx(first)?), f64::from(dmx(last)?));
+            let each = (0..physical.len()).map(|i| (a + (b - a) * i as f64 / steps).round());
+            each.map(|n| (n as u16) << 8).collect()
+        }
+        [one] => vec![level(percent(one)?); physical.len()],
+        [first, "thru", last] => {
+            let (a, b) = (percent(first)?, percent(last)?);
+            (0..physical.len())
+                .map(|i| level(a + (b - a) * i as f64 / steps))
+                .collect()
+        }
+        _ => {
+            return Err(format!(
+                "for example: {attribute} 50, or {attribute} 40 thru 60"
+            ))
+        }
+    })
 }
 
 /// Such as `-22.5°` or `4000 K`.
@@ -1247,6 +1314,9 @@ impl Editor {
                 }
                 reply
             }
+            ("in", [number, attribute, words @ ..]) if !words.is_empty() => {
+                self.edit_in(number, attribute, words)
+            }
             ("mixes", []) => Ok(self.mix_lines()),
             ("mix", [mix, list @ ..]) if list.len() < 2 => match self.find_mix(mix) {
                 Ok(mix) => self.edit(|s, _, _| {
@@ -1403,7 +1473,7 @@ impl Editor {
             ("tempo", [number, bpm]) => self.edit(|s, _, _| s.tempo(number, bpm)),
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
             (
-                "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
+                "in" | "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
                 | "stop" | "offset" | "programmer" | "store" | "fadein" | "fader" | "curve"
                 | "curves" | "feature" | "features" | "priority" | "mix" | "mixes" | "release"
                 | "time" | "shift" | "mib" | "follow" | "group" | "preset" | "use" | "delete"
@@ -1453,6 +1523,52 @@ impl Editor {
             }
         }
         self.edit(|s, _, _| s.effect(running, &units, word, attributes, to))
+    }
+
+    /// `in 2 dimmer 50 for 1 thru 4`: change a cue without the programmer.
+    fn edit_in(&mut self, number: &str, attribute: &str, words: &[&str]) -> Result<String, String> {
+        if !self.sets(attribute) || effects::split(attribute).is_some() {
+            return Err(format!("no unit has {attribute}"));
+        }
+        let (words, ids) = match words.iter().position(|w| *w == "for") {
+            Some(at) => (&words[..at], self.find_units(&words[at + 1..].join(" "))?),
+            None => (words, self.selection.clone()),
+        };
+        if ids.is_empty() {
+            return Err("which units? Select some, or put for and the units at the end".into());
+        }
+        let units = self.kinds.having(&ids, attribute);
+        if units.is_empty() {
+            return Err(format!("those units have no {attribute}"));
+        }
+        let real = |t: &Target| self.kinds.profile(&t.unit)?.physical(&t.name(attribute));
+        let real: Vec<Option<Physical>> = units.iter().map(real).collect();
+        let what = match words {
+            ["off"] => Say::Nothing,
+            ["release"] => Say::Release,
+            words => Say::Values(levels(attribute, words, &real)?),
+        };
+        let keys: Vec<Key> = units.iter().map(|t| t.key(attribute)).collect();
+        let words = words.join(" ");
+        self.edit(|s, _, _| {
+            s.edit_in(number, &keys, what).map(|goes| match goes {
+                (false, _) => format!("cue {number} says nothing about {attribute} there already"),
+                (true, goes) => match words.as_str() {
+                    "off" => format!(
+                        "cue {number} leaves {attribute} as before on {}{goes}",
+                        amount(&units)
+                    ),
+                    "release" => format!(
+                        "cue {number} lets go of {attribute} on {}{goes}",
+                        amount(&units)
+                    ),
+                    words => format!(
+                        "{attribute} {words} on {} in cue {number}{goes}",
+                        amount(&units)
+                    ),
+                },
+            })
+        })
     }
 
     /// The selected units and cells that have the attribute, with what it is in the
@@ -2179,11 +2295,19 @@ impl Editor {
     }
 
     fn select(&mut self, rest: &str) -> Result<String, String> {
+        self.selection = self.find_units(rest)?;
+        Ok(match self.selection.is_empty() {
+            true => "no units selected".into(),
+            false => format!("{} selected", amount(&self.selected())),
+        })
+    }
+
+    /// The units and cells that these words stand for, in the order they are given.
+    fn find_units(&self, rest: &str) -> Result<Vec<String>, String> {
         let spaced = rest.replace([',', '+'], " ").replace('-', " thru ");
         let words: Vec<&str> = spaced.split_whitespace().collect();
         if words == ["none"] {
-            self.selection.clear();
-            return Ok("no units selected".into());
+            return Ok(Vec::new());
         }
         // A unit, or a unit and a cell.
         let number = |w: &str| -> Result<(u64, Option<u64>), String> {
@@ -2252,8 +2376,7 @@ impl Editor {
         }
         let mut seen = BTreeSet::new();
         found.retain(|id| seen.insert(id.clone()));
-        self.selection = found;
-        Ok(format!("{} selected", amount(&self.selected())))
+        Ok(found)
     }
 
     /// The group that these words begin with, as `group NUMBER` or its name, and
@@ -3181,56 +3304,7 @@ impl State {
         if units.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
         }
-        let joined = join_units(args);
-        let words: Vec<&str> = joined.iter().map(String::as_str).collect();
-        let dmx = |n: &str| -> Result<u8, String> {
-            let wrong = |_| format!("{n} is not a DMX value from 0 to 255");
-            n.parse().map_err(wrong)
-        };
-        let steps = (units.len() - 1).max(1) as f64;
-        let levels: Vec<u16> = match words[..] {
-            [one] if real(one).is_some() => {
-                let (n, unit) = real(one).unwrap_or((one, Real::Degrees));
-                let n = number(n)?;
-                let each = physical.iter().map(|p| real_level(attribute, n, unit, *p));
-                each.collect::<Result<_, _>>()?
-            }
-            // One unit is enough: pan -30 thru 30deg.
-            [first, "thru", last] if real(first).or(real(last)).is_some() => {
-                let (a, b) = (real(first), real(last));
-                let unit = match (a, b) {
-                    (Some((_, a)), Some((_, b))) if a != b => {
-                        return Err(format!("{first} and {last} are not in the same unit"))
-                    }
-                    (Some((_, unit)), _) | (_, Some((_, unit))) => unit,
-                    (None, None) => Real::Degrees,
-                };
-                let a = number(a.map_or(first, |a| a.0))?;
-                let b = number(b.map_or(last, |b| b.0))?;
-                let each = physical.iter().enumerate();
-                let each = each
-                    .map(|(i, p)| real_level(attribute, a + (b - a) * i as f64 / steps, unit, *p));
-                each.collect::<Result<_, _>>()?
-            }
-            ["dmx", n] => vec![u16::from(dmx(n)?) << 8; units.len()],
-            ["dmx", first, "thru", last] => {
-                let (a, b) = (f64::from(dmx(first)?), f64::from(dmx(last)?));
-                let each = (0..units.len()).map(|i| (a + (b - a) * i as f64 / steps).round());
-                each.map(|n| (n as u16) << 8).collect()
-            }
-            [one] => vec![level(percent(one)?); units.len()],
-            [first, "thru", last] => {
-                let (a, b) = (percent(first)?, percent(last)?);
-                (0..units.len())
-                    .map(|i| level(a + (b - a) * i as f64 / steps))
-                    .collect()
-            }
-            _ => {
-                return Err(format!(
-                    "for example: {attribute} 50, or {attribute} 40 thru 60"
-                ))
-            }
-        };
+        let levels = levels(attribute, args, physical)?;
         self.put_all(attribute, units, levels);
         Ok(format!(
             "{attribute} {} on {}",
@@ -4141,6 +4215,42 @@ impl State {
                 true => "still has them, clear empties it",
                 false => "is paused",
             }
+        ))
+    }
+
+    /// Whether anything is another now, and how far that goes on.
+    fn edit_in(&mut self, number: &str, keys: &[Key], what: Say) -> Result<(bool, String), String> {
+        let id = self.cue(number)?;
+        let cues = self.cues();
+        let mut done = true;
+        match what {
+            Say::Nothing => {
+                done = false;
+                for key in keys {
+                    done |= cues.unset(&id, key).map_err(text)?;
+                }
+            }
+            Say::Release => {
+                for (unit, name) in keys {
+                    cues.release(&id, unit, name).map_err(text)?;
+                }
+            }
+            Say::Values(levels) => {
+                for ((unit, name), v) in keys.iter().zip(levels) {
+                    let v = i64::from(v);
+                    cues.set_value(&id, unit, name, v, false).map_err(text)?;
+                }
+            }
+        }
+        let last = cues.reach(&id, keys).map_err(text)?;
+        let is_end = cues.order().last() == Some(&last);
+        Ok((
+            done,
+            match (last == id, is_end) {
+                (true, _) => String::new(),
+                (_, true) => ". It goes on to the end of the list".into(),
+                _ => format!(". It goes on to cue {}", cues.number(&last).map_err(text)?),
+            },
         ))
     }
 

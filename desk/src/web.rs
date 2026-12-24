@@ -25,7 +25,7 @@ const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 18] = [
+const FILES: [(&str, &str, &str); 19] = [
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
@@ -34,6 +34,7 @@ const FILES: [(&str, &str, &str); 18] = [
     ("/press.js", SCRIPT, include_str!("../ui/press.js")),
     ("/apps.js", SCRIPT, include_str!("../ui/apps.js")),
     ("/why.js", SCRIPT, include_str!("../ui/why.js")),
+    ("/track.js", SCRIPT, include_str!("../ui/track.js")),
     ("/macros.js", SCRIPT, include_str!("../ui/macros.js")),
     ("/keys.js", SCRIPT, include_str!("../ui/keys.js")),
     ("/find.js", SCRIPT, include_str!("../ui/find.js")),
@@ -68,6 +69,8 @@ pub enum Call {
     Changes,
     /// Why this unit looks as it does.
     Why(String),
+    /// The track sheet of a list, by its id, for an attribute.
+    Track(u64, String),
     /// Commands to run in order until one fails. Those with the same gesture
     /// are one undo step.
     Command {
@@ -203,7 +206,9 @@ pub fn serve(
         let states = || states.lock().unwrap_or_else(PoisonError::into_inner);
         match ask {
             Ask::Since(known) => states().since(known, || handle(Call::State)),
-            Ask::Call(call @ (Call::State | Call::Shows | Call::Why(_))) => handle(call),
+            Ask::Call(call @ (Call::State | Call::Shows | Call::Why(_) | Call::Track(..))) => {
+                handle(call)
+            }
             Ask::Call(call) => {
                 let result = handle(call);
                 states().at = None;
@@ -404,6 +409,14 @@ fn respond(
         ["GET", path, _] if path.starts_with("/why/") => {
             let unit = path["/why/".len()..].to_string();
             result(handle(Ask::Call(Call::Why(unit))))
+        }
+        ["GET", path, _] if path.starts_with("/track/") => {
+            let asked = path["/track/".len()..].split_once('/');
+            let asked = asked.and_then(|(list, name)| Some((list.parse().ok()?, name)));
+            match asked {
+                Some((list, name)) => result(handle(Ask::Call(Call::Track(list, name.into())))),
+                None => refuse("404 Not Found"),
+            }
         }
         ["GET", path, _] if path.starts_with("/part/") => {
             let Some((plugin, name)) = path["/part/".len()..].split_once('/') else {

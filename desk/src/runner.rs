@@ -48,6 +48,7 @@ use crate::masters::Scope;
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
 use crate::show::{List, Show, CURVES};
+use crate::track;
 use crate::why;
 
 const APP: &str = "app NAME look, play or change lets a program in. app NAME key, app NAME remove, app all on or app all off";
@@ -1369,6 +1370,11 @@ impl Runner {
         }))
     }
 
+    /// See [`track::view`].
+    pub fn track(&self, list: u64, attribute: &str) -> Result<Value, String> {
+        track::view(&self.editor, list, attribute)
+    }
+
     fn why_text(&self, words: &str, now_us: i64) -> Result<String, String> {
         let words: Vec<&str> = words.split_whitespace().collect();
         let (which, only) = match words[..] {
@@ -1665,6 +1671,8 @@ impl Runner {
                 "parts": p.parts(),
             })).collect::<Vec<_>>(),
             "units": self.editor.patch().iter().map(unit).collect::<Vec<_>>(),
+            // Another each time something was edited.
+            "edits": self.editor.revision(),
             "selection": numbers(selection),
             "attributes": self.editor.attributes().iter().map(attribute).collect::<Vec<_>>(),
             "cues": cues,

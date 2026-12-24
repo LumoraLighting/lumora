@@ -202,6 +202,25 @@ Type `tap` on the beat, or `tempo 128`. The second tap sets the tempo, and more 
 - `save` keeps the tempo in the show, but a new tempo alone does not count as unsaved.
 - Pause holds the beat too, so tap again afterwards.
 
+### Change a cue without loading it
+The **Track sheet** on the control page has a row for each cue and a column for each unit, for one kind of value at a time. Press **Edit** on the canvas and add it under Cues.
+
+- What a cue sets itself is bright. What goes on from a cue before is dimmed. A line under it means that it comes from a preset, and – that the cue lets go of it.
+- It has the units that are selected, or without any all that the list sets.
+- Press a value, or drag over several, write a new one and press Enter. The values below that turn blue are where the change goes on. The up and down arrows go to the next cue.
+- **As before** takes the value out of the cue, so that it goes on as in the cue before. **Release** lets go of it from that cue on.
+
+The same with commands, also in macros:
+
+| Command | Does |
+|---|---|
+| `in 2 dimmer 50 for 1 thru 4` | Units 1 to 4 have the dimmer at 50 in cue 2, and on until a cue sets it again. The reply says how far that is |
+| `in 2 dimmer 20 thru 80` | The selected units, spread. `45deg`, `4000K` and `dmx 128` work too |
+| `in 2 dimmer off for 1` | Cue 2 says nothing about it, so it is as in the cue before |
+| `in 2 dimmer release for 1` | Cue 2 lets go of it |
+
+It is for the cue list that you work with, and changes neither the programmer nor the selection. If the change is in what is on stage, the light follows. Effects and offsets are not in the sheet yet.
+
 ### Several cue lists
 A show starts with one cue list. Make more when parts of the light should run on their own, for example one for the song, one for light on the audience and one for effects.
 
