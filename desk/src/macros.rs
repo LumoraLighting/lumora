@@ -78,7 +78,7 @@ impl Recording {
         undo: Option<u64>,
     ) {
         if undo.is_some() {
-            self.undone.clear();
+            self.forget_undone();
         }
         let shape = shape(line, sets);
         // A fader that is moved sends many, and only the last counts.
@@ -105,6 +105,11 @@ impl Recording {
             Some(old) => *old = step,
             None => self.steps.push(step),
         }
+    }
+
+    /// A change was made, so Redo cannot bring back what Undo took.
+    pub fn forget_undone(&mut self) {
+        self.undone.clear();
     }
 
     /// Undo went back over this step.

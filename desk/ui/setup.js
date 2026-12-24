@@ -123,11 +123,11 @@ async function sendFile(path, body = $("gdtf-file").files[0]) {
   }
 }
 
-function importResult(text, notes = [], error = false) {
+function importResult(text, notes = [], error = false, into = "import-result") {
   const about = make("ul");
   about.append(...notes.map((n) => make("li", "", `${n}.`)));
-  $("import-result").replaceChildren(text, ...(notes.length ? [about] : []));
-  $("import-result").classList.toggle("error", error);
+  $(into).replaceChildren(text, ...(notes.length ? [about] : []));
+  $(into).classList.toggle("error", error);
 }
 
 $("gdtf-file").addEventListener("change", async () => {
@@ -161,6 +161,21 @@ submit("import", async () => {
   if (result.error) return importResult(result.error, [], true);
   importedType = result.type;
   importResult(`Imported ${result.label}, ${result.channels} channels. It is chosen above, ready to patch.`, result.notes);
+});
+
+// Choosing a file is enough, as Undo takes the places back.
+$("mvr-file").addEventListener("change", async () => {
+  const input = $("mvr-file");
+  const file = input.files[0];
+  if (!file) return;
+  input.disabled = true;
+  importResult("Reading the file.", [], false, "mvr-result");
+  const result = await sendFile("mvr", file);
+  // So that the same file can be chosen again.
+  input.value = "";
+  input.disabled = false;
+  if (result.error) return importResult(result.error, [], true, "mvr-result");
+  importResult(`${result.reply}.`, result.notes, false, "mvr-result");
 });
 
 // -- installing a plugin --------------------------------------------------
