@@ -20,7 +20,7 @@ use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList};
 pub use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
 use lumora_engine::effects::{self, DEFAULT_TEMPO};
-use lumora_engine::playback::{Key, Mix, NORMAL};
+use lumora_engine::playback::{Key, Mix, Shape, NORMAL};
 use lumora_engine::rig::{self, Units};
 use lumora_engine::route::Routes;
 use lumora_engine::wire::{Settings, MAIN};
@@ -88,6 +88,39 @@ pub fn merge(preset: &mut Preset, values: &BTreeMap<Key, u16>, units: &[String])
     }
 }
 
+/// The most points in a curve.
+pub const MAX_POINTS: usize = 20;
+/// Curves that are always there.
+pub const CURVES: [&str; 5] = ["linear", "slow", "fast", "smooth", "full"];
+
+fn ready_made(name: &str) -> Option<Shape> {
+    let of: fn(f64) -> f64 = match name {
+        "linear" => return Some(straight()),
+        // Whatever the fader does.
+        "full" => return Some(Shape(vec![(0, u16::MAX)])),
+        "slow" => |x| x * x,
+        "fast" => |x| 1.0 - (1.0 - x) * (1.0 - x),
+        "smooth" => |x| x * x * (3.0 - 2.0 * x),
+        _ => return None,
+    };
+    let point = |i: u16| {
+        let x = f64::from(i) / 32.0;
+        let to = |v: f64| (v * f64::from(u16::MAX)).round() as u16;
+        (to(x), to(of(x)))
+    };
+    Some(Shape((0..=32).map(point).collect()))
+}
+
+fn straight() -> Shape {
+    Shape(vec![(0, 0), (u16::MAX, u16::MAX)])
+}
+
+/// Whether it can be one that people have made.
+pub fn is_curve(shape: &Shape) -> bool {
+    let rises = shape.0.windows(2).all(|p| p[0].0 < p[1].0);
+    (2..=MAX_POINTS).contains(&shape.0.len()) && rises
+}
+
 /// A cue list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct List {
@@ -102,6 +135,11 @@ pub struct List {
     pub priorities: BTreeMap<String, u8>,
     /// How its dimmers go together with those of other lists.
     pub mix: Mix,
+    /// How long its light fades in when it starts. Without it, as the cue says.
+    pub fade_us: Option<i64>,
+    /// The curves by which its fader moves parts of the values, by what the part is
+    /// called. The dimmers are straight if they have none, and the rest stays.
+    pub faders: BTreeMap<String, String>,
     /// How long its light takes to fade out. Without it, as cues without a time.
     pub release_us: Option<i64>,
     pub cues: CueList,
@@ -126,6 +164,8 @@ impl List {
             priority: NORMAL,
             priorities: BTreeMap::new(),
             mix: Mix::Latest,
+            fade_us: None,
+            faders: BTreeMap::new(),
             release_us: None,
             cues: CueList::default(),
         }
@@ -146,6 +186,8 @@ pub struct Show {
     /// Groups of attributes that people have made, by name. An attribute is in no
     /// more than one.
     pub features: BTreeMap<String, BTreeSet<String>>,
+    /// Curves for faders that people have made, by name.
+    pub curves: BTreeMap<String, Shape>,
     /// Commands that run together.
     pub macros: Objects<Vec<Line>>,
     /// The tempo to start with, in hundredths of a beat per minute.
@@ -176,6 +218,7 @@ impl Default for Show {
             groups: Objects::new("group"),
             presets: Objects::new("preset"),
             features: BTreeMap::new(),
+            curves: BTreeMap::new(),
             macros: Objects::new("macro"),
             tempo: DEFAULT_TEMPO,
             patch: None,
@@ -210,16 +253,39 @@ impl Show {
 
     /// The priorities of a list, with the attributes in place of [`Show::features`].
     pub fn priorities(&self, list: &List) -> BTreeMap<String, u8> {
+        self.each(&list.priorities, |p| *p)
+    }
+
+    /// What the fader of a list does, with the attributes in place of
+    /// [`Show::features`].
+    pub fn faders(&self, list: &List) -> BTreeMap<String, Shape> {
+        self.each(&list.faders, |name| {
+            self.curve(name).unwrap_or_else(straight)
+        })
+    }
+
+    /// One that was made here, or one that is always there.
+    pub fn curve(&self, name: &str) -> Option<Shape> {
+        let own = self.curves.get(name).cloned();
+        own.or_else(|| ready_made(name))
+    }
+
+    fn each<T, U: Clone>(
+        &self,
+        parts: &BTreeMap<String, T>,
+        of: impl Fn(&T) -> U,
+    ) -> BTreeMap<String, U> {
         let mut out = BTreeMap::new();
-        for (part, &priority) in &list.priorities {
+        for (part, v) in parts {
             if let Some(attributes) = self.features.get(part) {
-                out.extend(attributes.iter().map(|a| (a.clone(), priority)));
+                let v = of(v);
+                out.extend(attributes.iter().map(|a| (a.clone(), v.clone())));
             }
         }
         // What is said for one attribute goes before that.
-        let own = list.priorities.iter();
+        let own = parts.iter();
         let own = own.filter(|(part, _)| !self.features.contains_key(*part));
-        out.extend(own.map(|(part, &priority)| (part.clone(), priority)));
+        out.extend(own.map(|(part, v)| (part.clone(), of(v))));
         out
     }
 
@@ -339,6 +405,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"features\":{}", json!(self.features)),
         };
+        let curves = match self.curves.is_empty() {
+            true => String::new(),
+            false => format!(",\"curves\":{}", json!(self.curves)),
+        };
         let mut lists = Map::new();
         for (id, list) in &self.lists {
             let mut out = match json!(list.marks) {
@@ -366,6 +436,12 @@ impl Show {
             if list.mix != Mix::Latest {
                 out.insert("mix".into(), json!(list.mix));
             }
+            if let Some(us) = list.fade_us {
+                out.insert("fade_us".into(), json!(us));
+            }
+            if !list.faders.is_empty() {
+                out.insert("faders".into(), json!(list.faders));
+            }
             if let Some(us) = list.release_us {
                 out.insert("release_us".into(), json!(us));
             }
@@ -382,7 +458,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{features}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{features}{curves}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -472,6 +548,13 @@ impl Show {
                     let features = BTreeMap::deserialize(value);
                     show.features = features.map_err(|e| format!("features: {e}"))?;
                 }
+                "curves" => {
+                    let curves = BTreeMap::deserialize(value);
+                    show.curves = curves.map_err(|e| format!("curves: {e}"))?;
+                    if !show.curves.values().all(is_curve) {
+                        return Err("curves: the points must go from left to right".into());
+                    }
+                }
                 "deleted" => show.deleted = Trash::load(value)?,
                 "outputs" => {
                     show.outputs =
@@ -517,7 +600,7 @@ struct Registers {
 /// The cues of the main list are in the part `cues`, where they always were.
 fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), String> {
     let wrong =
-        "lists must have ids from 1, and number, name, colour, note, tags, priority and priorities from 1 to 9, mix, release_us, marks, gone and cues";
+        "lists must have ids from 1, and number, name, colour, note, tags, priority and priorities from 1 to 9, mix, fade_us, faders, release_us, marks, gone and cues";
     let marks = |v: Value| {
         let marks = Marks::deserialize(v).map_err(|_| wrong.to_string())?;
         marks.check().map(|()| marks)
@@ -563,6 +646,13 @@ fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), Stri
                     list.priorities = all;
                 }
                 ("mix", value) => list.mix = Mix::deserialize(value).map_err(|_| wrong)?,
+                ("fade_us", value) => {
+                    let us = value.as_i64().filter(|us| (0..=LONGEST_US).contains(us));
+                    list.fade_us = Some(us.ok_or(wrong)?);
+                }
+                ("faders", value) => {
+                    list.faders = BTreeMap::deserialize(value).map_err(|_| wrong)?;
+                }
                 ("release_us", value) => {
                     let us = value.as_i64().filter(|us| (0..=LONGEST_US).contains(us));
                     list.release_us = Some(us.ok_or(wrong)?);

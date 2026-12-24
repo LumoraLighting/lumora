@@ -21,7 +21,7 @@ use crate::effects::{self, Param, NO_OFFSET, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
 use crate::news::Snapshot;
 use crate::output::{self, Output};
-use crate::playback::{self, Drawn, Key, Mix, Playback, Saved};
+use crate::playback::{self, Drawn, Key, Mix, Playback, Saved, Shape};
 use crate::profile::{Frame, Renderer, FRAME_SIZE};
 use crate::rig::{self, Types, Unit, Units};
 use crate::route::Routes;
@@ -59,6 +59,8 @@ struct LoadedList {
     priority: u8,
     priorities: BTreeMap<String, u8>,
     mix: Mix,
+    fade_us: Option<i64>,
+    faders: BTreeMap<String, Shape>,
     release_us: Option<i64>,
     cues: Arc<CueList>,
 }
@@ -82,6 +84,8 @@ impl Loaded {
             priority: l.priority,
             priorities: l.priorities.clone(),
             mix: l.mix,
+            fade_us: l.fade_us,
+            faders: l.faders.clone(),
             release_us: l.release_us,
             cues: CueList::clone(&l.cues),
             ..ListEdit::default()
@@ -222,6 +226,8 @@ impl Stage {
             priority: self.playback.priority(number),
             priorities: self.playback.priorities(number),
             mix: self.playback.mix(number),
+            fade_us: self.playback.fade_in(number),
+            faders: self.playback.faders(number),
             release_us: l.release_us,
             cues: l.cues.clone(),
         });
@@ -810,6 +816,11 @@ impl Stage {
                 .playback
                 .set_mix(new.number, new.mix, now_us, self.fade);
             mix.map_err(text)?;
+            self.playback.set_fade_in(new.number, new.fade_us);
+            let faders = self
+                .playback
+                .set_faders(new.number, new.faders, now_us, self.fade);
+            faders.map_err(text)?;
             if let Some(what) = new.stored {
                 stored.insert(new.number, what);
             }

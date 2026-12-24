@@ -35,13 +35,13 @@ use serde_json::Value;
 
 use crate::cues::CueList;
 use crate::fade::FadeSettings;
-use crate::playback::Mix;
+use crate::playback::{Mix, Shape};
 use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -335,6 +335,13 @@ pub struct ListEdit {
     /// How its dimmers go together with those of other lists.
     #[serde(default)]
     pub mix: Mix,
+    /// How long its light fades in when it starts, if not as the cue says.
+    #[serde(default)]
+    pub fade_us: Option<i64>,
+    /// What its level does to attributes and groups of them. Without any it scales the
+    /// dimmers.
+    #[serde(default)]
+    pub faders: BTreeMap<String, Shape>,
     /// How long its light takes to fade out when it is released, if not as
     /// `fade` in [`Edit`].
     pub release_us: Option<i64>,

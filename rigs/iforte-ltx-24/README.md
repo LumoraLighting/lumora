@@ -227,6 +227,9 @@ r 2
 | `priority 9 2` | Give list 2 a priority from 1 to 9. 5 is normal |
 | `priority 8 2 colour` | Give only the colours in list 2 another priority. `priority off 2 colour` takes it away |
 | `feature gobos gobo_wheel gobo_rotation` | Make a feature group, a part of the values with a name. `feature gobos off` deletes it, and `features` shows them |
+| `fadein 4 2` | List 2 fades in for 4 seconds when it starts, whatever its first cue says. `fadein off 2` is as the cue says |
+| `curve late 0 0 50 0 100 100` | Make a curve for faders, as points of fader and value in percent. `curve late off` deletes it, and `curves` shows them |
+| `fader late 2` | The level of list 2 moves its dimmers by this curve. `fader linear 2 colour` lets it move the colours too, and `fader off 2 colour` stops that |
 | `mix highest 2` | How the dimmers of list 2 go together with those of other lists: `latest` (LTP, as they start), `highest` (HTP), `lowest`, `add`, `subtract` or `multiply` |
 | `release 0 2` | List 2 goes out at once when it is released. `release off 2` takes the time away again |
 | `delete list 2` | Delete the list. If it is on stage, its light fades out |
@@ -234,6 +237,8 @@ r 2
 - When two lists want the same thing of a lamp, the one whose cue set it last wins. A cue takes over only what it sets itself, not what stays as it was in its list.
 - A list with a higher priority goes before that: it wins whatever is started last. A new priority on stage fades in. It is saved in the show, and Undo takes it back.
 - A part of the values is `dimmer`, `position`, `colour`, `beam`, one attribute such as `zoom`, or a feature group of your own. It can have its own priority in a list, and a time or shift in a cue (`time 1 gobos 3`). One attribute goes before its feature group, and that goes before the four. A time or shift is put on what is in the group now, while a priority follows the group when you change it. On the control page there is a part for them, **Feature groups**.
+- The level of a list can move several parts of the values at once, each by its own curve. A dimmer is scaled, and other values go from what is under the list to what the list says. A value that does not fade, such as a gobo, changes when its curve passes half. `linear`, `slow`, `fast`, `smooth` and `full` are always there, and `full` stays whatever the level is. On the control page, draw your own in **Fader curves** and choose them in **Cue lists**.
+- The time to fade in goes for everything in the cue that starts the list, in place of its own times and shifts. The cues after that are as they say.
 - A list that mixes lies over all lists with the same priority that do not, whatever is started last. Only dimmers mix, and all else is as before. With `multiply`, a dimmer at 50 halves what the other lists give. The level of the list is how much it does.
 - When you store in the cue that is on stage, its list takes over what you stored, so the light stays after `clear`. A list with a higher priority still wins, and the reply then says so.
 - Release fades to what the other lists say, and not to dark.

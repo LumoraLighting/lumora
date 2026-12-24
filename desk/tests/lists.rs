@@ -391,3 +391,77 @@ fn feature_groups_have_priorities_and_times() {
     run(&mut r, 9 * S, &["undo"]);
     assert_eq!(list(&open(&r.show()), 0)["priorities"]["optics"], 8);
 }
+
+#[test]
+fn a_list_has_its_time_to_fade_in() {
+    let mut r = two();
+    run(&mut r, 0, &["fadein 4 2", "g 2"]);
+    assert_eq!(dimmer(&mut r, 2 * S), 25);
+    assert_eq!(dimmer(&mut r, 4 * S), 51);
+    let mut again = open(&r.show());
+    assert_eq!(list(&again, 1)["fade_in"], 4.0);
+    assert!(run(&mut again, 0, &["lists"]).contains("fade in 4 s"));
+    run(&mut again, 0, &["fadein off 2"]);
+    assert!(!again.show().contains("fade_us"));
+    for wrong in ["fadein", "fadein x", "fadein 4 9"] {
+        assert!(again.command(wrong, 0).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn faders_have_curves() {
+    let mut r = open("[]");
+    let lines = [
+        "f all",
+        "dimmer 100",
+        "cyan 100",
+        "store 1",
+        "clear",
+        "time 1 0",
+        "g",
+        "curve late 0 0 50 0 100 100",
+        "fader late 1",
+        "fader linear 1 colour",
+        "level 75 1",
+    ];
+    run(&mut r, 0, &lines);
+    let cyan = |r: &mut Runner, t| run(r, t, &["why 1 cyan"]);
+    assert_eq!(dimmer(&mut r, 9 * S), 127);
+    assert!(
+        cyan(&mut r, 9 * S).contains("75%"),
+        "{}",
+        cyan(&mut r, 9 * S)
+    );
+    let text = run(&mut r, 9 * S, &["curves"]);
+    assert_eq!(
+        text,
+        "always there: linear, slow, fast, smooth, full\nlate: 0 0, 50 0, 100 100"
+    );
+    assert!(run(&mut r, 9 * S, &["lists"]).contains("dimmer by late on the fader"));
+    let again = open(&r.show());
+    assert_eq!(list(&again, 0)["faders"]["dimmer"], "late");
+    // Another shape for it is there at once for the list.
+    run(&mut r, 9 * S, &["curve late 0 0 100 20"]);
+    assert_eq!(dimmer(&mut r, 19 * S), 38);
+    run(&mut r, 19 * S, &["curve late off"]);
+    assert_eq!(dimmer(&mut r, 29 * S), 191);
+    run(&mut r, 29 * S, &["fader off 1 colour", "fader off 1"]);
+    assert!(!r.show().contains("faders"));
+    for wrong in [
+        "curve",
+        "curve x 0 0",
+        "curve x 0 0 100",
+        "curve x 50 0 20 100",
+        "curve x 0 0 101 100",
+        "curve linear 0 0 100 100",
+        "curve linear off",
+        "fader nothing 1",
+        "fader off 1",
+        "fader linear 9",
+        "fader linear 1 nothing",
+    ] {
+        assert!(r.command(wrong, 29 * S).is_err(), "{wrong}");
+    }
+    let bad = r#"{"curves":{"x":[[5,0],[5,1]]}}"#;
+    assert!(Show::loads(bad).is_err());
+}

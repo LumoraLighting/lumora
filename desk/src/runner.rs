@@ -20,7 +20,7 @@ use lumora_engine::cues::{CueList, Shift};
 use lumora_engine::effects::{self, Param, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::output::Output;
-use lumora_engine::playback::{Key, Playback};
+use lumora_engine::playback::{Key, Playback, Shape};
 use lumora_engine::profile::{Frame, Profile, Transition};
 use lumora_engine::rig::{self, Rig, Types, Units};
 use lumora_engine::route::Routes;
@@ -43,7 +43,7 @@ use crate::keys::{Line, Piece};
 use crate::macros;
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
-use crate::show::{List, Show};
+use crate::show::{List, Show, CURVES};
 use crate::why;
 
 const APP: &str = "app NAME look, play or change lets a program in. app NAME key, app NAME remove, app all on or app all off";
@@ -158,6 +158,7 @@ struct Sent {
     revision: Option<u64>,
     lists: BTreeMap<u64, List>,
     features: BTreeMap<String, BTreeSet<String>>,
+    curves: BTreeMap<String, Shape>,
     patch: Option<Units>,
     outputs: Option<Routes>,
     values: BTreeMap<Key, u16>,
@@ -1201,13 +1202,15 @@ impl Runner {
         let whole = self.sent.revision.is_none();
         let now = &self.editor.show().lists;
         let features = &self.editor.show().features;
+        let curves = &self.editor.show().curves;
         let mut lists = Vec::new();
         let nothing = List::new(MAIN);
         for (&number, list) in now {
             let sent = self.sent.lists.get(&number);
             let stored = stored.take_if(|(n, ..)| *n == number);
-            // Its priorities go by them.
-            let same = *features == self.sent.features || list.priorities.is_empty();
+            // Its priorities and faders go by them.
+            let plain = list.priorities.is_empty() && list.faders.is_empty();
+            let same = plain || *features == self.sent.features && *curves == self.sent.curves;
             if sent != Some(list) || stored.is_some() || !same {
                 let (cues, cues_gone) = list.cues.since(&sent.unwrap_or(&nothing).cues);
                 lists.push(ListEdit {
@@ -1217,6 +1220,8 @@ impl Runner {
                     priority: list.priority,
                     priorities: self.editor.show().priorities(list),
                     mix: list.mix,
+                    fade_us: list.fade_us,
+                    faders: self.editor.show().faders(list),
                     release_us: list.release_us,
                     stored: stored.map(|(_, cue, what)| (cue, what)),
                     cues,
@@ -1266,6 +1271,7 @@ impl Runner {
         self.universes = universes;
         self.sent.lists = self.editor.show().lists.clone();
         self.sent.features = self.editor.show().features.clone();
+        self.sent.curves = self.editor.show().curves.clone();
         self.sent.patch = Some(self.editor.patch().clone());
         self.sent.outputs = Some(self.editor.show().outputs.clone());
         self.sent.values = over;
@@ -1583,6 +1589,8 @@ impl Runner {
                 "priority": list.priority,
                 "priorities": list.priorities,
                 "mix": list.mix,
+                "fade_in": list.fade_us.map(|us| us as f64 / 1e6),
+                "faders": list.faders,
                 "release": list.release_us.map(|us| us as f64 / 1e6),
                 "chosen": *at == self.editor.list(),
                 "active": id.is_some(),
@@ -1602,6 +1610,22 @@ impl Runner {
             .collect::<Result<_, String>>()?;
         // Apart, as the lists change more often than the cues that are worked on.
         let mut order = show.ordered().into_iter();
+        // In percent, those that are always there first.
+        let points = |shape: &Shape| -> Vec<[f64; 2]> {
+            let part = |v: u16| (f64::from(v) / 6.5535).round() / 100.0;
+            shape.0.iter().map(|&(x, y)| [part(x), part(y)]).collect()
+        };
+        let ready = CURVES
+            .iter()
+            .filter_map(|&n| Some((n, show.curve(n)?, false)));
+        let own = show
+            .curves
+            .iter()
+            .map(|(n, c)| (n.as_str(), c.clone(), true));
+        let curves: Vec<Value> = ready
+            .chain(own)
+            .map(|(name, c, own)| json!({ "name": name, "points": points(&c), "own": own }))
+            .collect();
         let chosen_at = order.position(|(id, _)| *id == self.editor.list());
         let cues = chosen_at.map(|i| lists[i]["cues"].take());
         Ok(json!({
@@ -1620,6 +1644,7 @@ impl Runner {
             "presets": presets,
             "macros": macros,
             "features": show.features,
+            "curves": curves,
             "undo": self.editor.next().0,
             "redo": self.editor.next().1,
             "changes": self.editor.log().0.last(),
