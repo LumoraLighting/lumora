@@ -20,7 +20,7 @@ fn the_light_goes_on_without_the_desk() {
     let mut desk = Desk::open(stage.send("a.json"));
     desk.say(SHOW);
     assert!(!stage.packet().1);
-    desk.say("tempo 90\nf 2\ndimmer 40\nc 1\n");
+    desk.say("tempo 90\nfreeze on\nf 2\ndimmer 40\nc 1\n");
     desk.until("cue 1, next cue");
     stage.wait_for(DIMMER, 255);
     desk.child.kill().unwrap();
@@ -47,7 +47,10 @@ fn the_light_goes_on_without_the_desk() {
     let mut desk = Desk::open(stage.send("a.json"));
     let out = desk.until("cue 2");
     assert!(out.contains("still running"), "{out}");
-    assert!(out.contains("programmer: 1 values"), "{out}");
+    assert!(
+        out.contains("freeze is on") && out.contains("programmer: 1 values"),
+        "{out}"
+    );
     // Undo goes on too, and leaves the light and the values alone.
     desk.say("tempo 90\nundo\nredo\n");
     desk.until("done again: ");
@@ -235,7 +238,7 @@ fn a_crashed_engine_goes_on_where_it_was() {
     let stage = Stage::new("a crashed engine");
     let mut desk = Desk::open(stage.send("a.json"));
     desk.say("f all\ndimmer 100\nstore 1\ncyan 100\nstore 2\nclear\ntime 2 10\nfollow 2 11\n");
-    desk.say("f 3\ndimmer 0\nstore 3\nclear\nf 2\ndimmer 40\nmaster 50\nc 1\nc 2\nsave\n");
+    desk.say("f 3\ndimmer 0\nstore 3\nclear\nmaster 50\nc 1\nc 2\nf 2\ndimmer 40\nsave\n");
     desk.until("saved");
     stage.wait_until(CYAN, |v| v > 25);
     let old = worker(&stage);

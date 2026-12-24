@@ -473,3 +473,64 @@ fn undo_goes_on_in_a_show_that_was_saved_and_closed() {
     assert!(out.contains("Undo cannot go back to before now"), "{out}");
     assert!(dir.join("a.json.history.old1").exists());
 }
+
+#[test]
+fn a_cue_takes_what_it_sets_unless_freeze_is_on() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 40", "store 1", "dimmer 80", "store 2"],
+    );
+    run(&mut r, 0, &["dimmer 60", "store 3", "clear"]);
+    run(
+        &mut r,
+        0,
+        &["time 1 0", "time 2 0", "time 3 0", "g", "dimmer 100"],
+    );
+    assert_eq!(out(&mut r, 0, DIMMER), 255);
+    let held = |r: &Runner| {
+        let view = r.view(0).unwrap();
+        let unit = view["units"][0]["programmer"].as_bool().unwrap();
+        (view["passed"].as_u64().unwrap(), unit)
+    };
+    assert_eq!(held(&r), (0, true));
+    run(&mut r, 0, &["g"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 204);
+    assert_eq!(held(&r), (1, false));
+    assert!(run(&mut r, 0, &["s"]).contains("cues have taken 1 values"));
+    let why = run(&mut r, 0, &["why 1 dimmer"]);
+    assert!(
+        why.contains("cue 2") && why.contains("over set by hand (100%)"),
+        "{why}"
+    );
+    // The same value again takes it back, and a change counts from what is seen.
+    run(&mut r, 0, &["dimmer 100"]);
+    assert_eq!((out(&mut r, 0, DIMMER), held(&r)), (255, (0, true)));
+    run(&mut r, 0, &["c 2", "dimmer by -10"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 179);
+    // With freeze it stays.
+    let on = run(&mut r, 0, &["freeze", "c 3"]);
+    assert!(on.contains("cue 3"), "{on}");
+    let on = run(&mut r, 0, &["freeze on"]);
+    assert_eq!(on, "freeze is on, no cue takes what is set by hand");
+    assert_eq!((out(&mut r, 0, DIMMER), held(&r)), (179, (0, true)));
+    run(&mut r, 0, &["c 1", "c 2"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 179);
+    assert_eq!(r.view(0).unwrap()["freeze"], true);
+    assert!(run(&mut r, 0, &["s"]).contains("freeze is on"));
+    run(&mut r, 0, &["freeze off"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 204);
+    run(&mut r, 0, &["r"]);
+    // It does not come back when the cue lets go, only when it is set again. It can
+    // still be stored.
+    assert_eq!(out(&mut r, 100 * S, DIMMER), 0);
+    let stored = run(&mut r, 100 * S, &["store 4"]);
+    assert!(stored.contains("stored with 1 values"), "{stored}");
+    assert_eq!(out(&mut r, 100 * S, DIMMER), 0);
+    run(&mut r, 100 * S, &["dimmer 70"]);
+    assert_eq!(out(&mut r, 100 * S, DIMMER), 179);
+    for bad in ["freeze x", "freeze on 2", "freeze off 2"] {
+        assert!(r.command(bad, 100 * S).is_err(), "{bad}");
+    }
+}

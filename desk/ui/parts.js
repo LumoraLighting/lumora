@@ -1292,7 +1292,7 @@ function pluginFrame(body, plugin, id, name, own) {
     const now = {
       plugin: { name: plugin, may: p.may, running: p.state === "running" },
       own, settings: {}, shows: null, ...state.parts[plugin],
-      ...Object.fromEntries(["master", "blackout", "tempo", "beat", "paused", "sending"].map((key) => [key, state[key]])),
+      ...Object.fromEntries(["master", "blackout", "freeze", "tempo", "beat", "paused", "sending"].map((key) => [key, state[key]])),
       lists: state.lists.map(({ id: at, number, name: called, colour, note, tags, active, cue, cue_name, level, can_go, chosen: with_, follow_left }) => ({ number: at, shown: number, name: called, colour, note, tags, active, cue, cue_name, level, can_go, chosen: with_, follow_left })),
     };
     if (wantsCues) {

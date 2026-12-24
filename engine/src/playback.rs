@@ -56,6 +56,12 @@
 //!   cue. The others change at once, or after `amount` has faded out when the
 //!   effect is released, so an effect keeps its movement while it fades.
 //!   Pausing holds effects too.
+//! * The programmer goes together with the lists, as one with [`NORMAL`] priority that
+//!   sets a value when it is set by hand: the last one wins. So a cue that sets an
+//!   attribute takes it from the programmer, and what a cue only tracks does not. It
+//!   stays lost to the programmer until it is set by hand again, also when the cue
+//!   lets go. With
+//!   [`Playback::set_freeze`] the programmer goes before all lists.
 //! * The master and blackout come last. They scale `dimmer` on every fixture
 //!   that has one, whatever cues, effects and the programmer say, and they work
 //!   while paused. No stored value changes.
@@ -63,7 +69,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -439,6 +445,10 @@ pub struct Saved {
     beat: Beat,
     master: u16,
     blackout: bool,
+    freeze: bool,
+    /// See [`Playback::pass`]. The rest of the programmer is not in here.
+    pub passed: Vec<Key>,
+    lost: BTreeSet<Key>,
 }
 
 fn write_tracks<S: Serializer>(tracks: &Arc<Tracks>, s: S) -> Result<S::Ok, S::Error> {
@@ -621,10 +631,38 @@ impl Glide {
     }
 }
 
+/// A value of the programmer.
+#[derive(Debug, Clone, Copy)]
+struct Own {
+    place: Place,
+    value: u16,
+    /// The count of commands when it was set. Its rank among the layers.
+    at: u64,
+    /// A cue has taken the attribute since.
+    passed: bool,
+}
+
+impl Own {
+    /// What it does to the light.
+    fn shown(&self) -> Option<u16> {
+        (!self.passed).then_some(self.value)
+    }
+}
+
+/// A value of the programmer before a command: whether a cue had it, and what was seen.
+type Before = Vec<(Key, bool, u16)>;
+
 pub struct Playback {
     renderer: Renderer,
-    /// These override the cues.
-    programmer: BTreeMap<Key, (Place, u16)>,
+    programmer: BTreeMap<Key, Own>,
+    /// What cues have taken for good.
+    lost: BTreeSet<Key>,
+    /// What [`Playback::passed`] gives, until that changes. It is asked for in every frame.
+    taken: OnceLock<Arc<Vec<Key>>>,
+    /// No cue takes these from the programmer.
+    pins: BTreeSet<Key>,
+    /// No cue takes anything from the programmer.
+    freeze: bool,
     /// Those of them that are on their way, and those that fade out.
     glides: BTreeMap<Key, Glide>,
     lists: BTreeMap<u64, Playing>,
@@ -652,6 +690,10 @@ impl Playback {
         Playback {
             renderer,
             programmer: BTreeMap::new(),
+            lost: BTreeSet::new(),
+            taken: OnceLock::new(),
+            pins: BTreeSet::new(),
+            freeze: false,
             glides: BTreeMap::new(),
             lists: BTreeMap::new(),
             plans: BTreeMap::new(),
@@ -680,6 +722,9 @@ impl Playback {
             beat: self.beat,
             master: self.master,
             blackout: self.blackout,
+            freeze: self.freeze,
+            passed: self.passed_keys(),
+            lost: self.lost.clone(),
         }
     }
 
@@ -697,6 +742,9 @@ impl Playback {
         self.beat = saved.beat;
         self.master = saved.master;
         self.blackout = saved.blackout;
+        self.freeze = saved.freeze;
+        self.lost = saved.lost;
+        self.taken = OnceLock::new();
         // The patch may have changed since.
         self.fit();
     }
@@ -781,7 +829,7 @@ impl Playback {
         self.settable(fixture, attribute).map(|_| ())
     }
 
-    /// Programmer values override playback until cleared.
+    /// Programmer values override playback until a cue takes them or they are cleared.
     pub fn set_programmer(
         &mut self,
         fixture: &str,
@@ -791,10 +839,22 @@ impl Playback {
         self.settable(fixture, attribute)?;
         let value = u16::try_from(value).map_err(|_| merge::Error::InvalidValue)?;
         let key = (fixture.to_string(), attribute.to_string());
-        let place = Place::find(self.renderer.places(), fixture, attribute);
-        let place = place.ok_or(Error::UnknownAttribute)?;
         self.glides.retain(|k, g| *k != key || g.to == Some(value));
-        self.programmer.insert(key, (place, value));
+        self.enter(key, value, self.count)
+    }
+
+    fn enter(&mut self, key: Key, value: u16, at: u64) -> Result<(), Error> {
+        let place = Place::find(self.renderer.places(), &key.0, &key.1);
+        let place = place.ok_or(Error::UnknownAttribute)?;
+        let mut own = Own {
+            place,
+            value,
+            at,
+            passed: false,
+        };
+        own.passed = self.takes(&key, &own);
+        self.taken = OnceLock::new();
+        self.programmer.insert(key, own);
         let course = self.course.as_ref();
         if place.param.is_some() && course.is_some_and(|c| c.row(place.at).is_none()) {
             // It needs a row for this effect.
@@ -803,8 +863,232 @@ impl Playback {
         Ok(())
     }
 
+    /// Whether a list has set the attribute since the programmer did, or has a
+    /// higher priority. One that sets what an effect moves takes the effect too.
+    fn outranks(&self, k: &Key, own: &Own) -> bool {
+        self.over(k, own, |_| true)
+    }
+
+    /// The same, only for layers with such a rank.
+    fn over(&self, k: &Key, own: &Own, is: impl Fn((u8, u64)) -> bool) -> bool {
+        let over = |name: &str| {
+            let layers = self.tracks.get(&k.0, name).into_iter().flatten();
+            let mut on = layers.filter(|l| !l.track.released);
+            on.any(|l| l.rank > (NORMAL, own.at) && is(l.rank))
+        };
+        let moved = || match effects::split(&k.1) {
+            Some((attribute, p)) if own.place.param.is_some() => {
+                p != Param::Offset && over(attribute)
+            }
+            _ => false,
+        };
+        over(&k.1) || moved()
+    }
+
+    fn takes(&self, k: &Key, own: &Own) -> bool {
+        !self.freeze && !self.pins.contains(k) && self.outranks(k, own)
+    }
+
+    /// Whether a cue has taken this for good. The programmer does not have it.
+    pub fn is_lost(&self, key: &Key) -> bool {
+        self.lost.contains(key)
+    }
+
+    /// Forget which of these are lost, as they are set by hand again or cleared.
+    pub fn find_again(&mut self, is: impl Fn(&Key) -> bool) {
+        self.taken = OnceLock::new();
+        self.lost.retain(|k| !is(k));
+    }
+
+    /// The values of the programmer that do not show, as lists go before them or
+    /// have taken them.
+    pub fn passed(&self) -> Arc<Vec<Key>> {
+        let find = || {
+            let passed = self.programmer.iter().filter(|(_, own)| own.passed);
+            let passed = passed.map(|(k, _)| k);
+            Arc::new(passed.chain(&self.lost).cloned().collect())
+        };
+        self.taken.get_or_init(find).clone()
+    }
+
+    /// Whether this is one of them.
+    pub fn is_passed(&self, key: &Key) -> bool {
+        self.is_lost(key) || self.programmer.get(key).is_some_and(|own| own.passed)
+    }
+
+    /// Those that lists go before, or would without freeze.
+    pub fn passed_keys(&self) -> Vec<Key> {
+        let all = self.programmer.iter();
+        let passed = all.filter(|(k, own)| self.outranks(k, own));
+        passed.map(|(k, _)| k.clone()).collect()
+    }
+
+    /// Let cues have these again, after the programmer was given anew.
+    pub fn pass(&mut self, keys: &[Key]) {
+        for k in keys {
+            if let Some(own) = self.programmer.get_mut(k) {
+                own.at = 0;
+            }
+        }
+        self.look_again();
+    }
+
+    /// The programmer takes this back, as if it was set now.
+    pub fn touch(&mut self, key: &Key) {
+        if let Some(own) = self.programmer.get_mut(key) {
+            own.at = self.count;
+            let mut own = *own;
+            let was = own.passed;
+            own.passed = self.takes(key, &own);
+            if was != own.passed {
+                self.glides.remove(key);
+            }
+            self.taken = OnceLock::new();
+            self.programmer.insert(key.clone(), own);
+        }
+    }
+
+    /// Say which values of the programmer no cue takes.
+    pub fn set_pins(&mut self, keys: BTreeSet<Key>) {
+        if keys != self.pins {
+            self.pins = keys;
+            self.look_again();
+        }
+    }
+
+    pub fn is_freeze(&self) -> bool {
+        self.freeze
+    }
+
+    /// Put the programmer before all lists, or back to where it was.
+    pub fn set_freeze(&mut self, on: bool) {
+        self.freeze = on;
+        self.look_again();
+    }
+
+    /// Find out again what cues have taken from the programmer. It is seen at once.
+    fn look_again(&mut self) {
+        self.taken = OnceLock::new();
+        let mut all = std::mem::take(&mut self.programmer);
+        for (k, own) in &mut all {
+            let now = self.takes(k, own);
+            if own.passed != now {
+                own.passed = now;
+                self.glides.remove(k);
+            }
+        }
+        self.programmer = all;
+    }
+
+    /// After a command that is no reason to take anything from the programmer.
+    fn keep_over(&mut self) {
+        for own in self.programmer.values_mut().filter(|own| !own.passed) {
+            own.at = self.count;
+        }
+        let all = self.programmer.iter();
+        let gone = all.filter(|(k, own)| own.passed && !self.takes(k, own));
+        let gone: Vec<Key> = gone.map(|(k, _)| k.clone()).collect();
+        for k in gone {
+            self.programmer.remove(&k);
+            self.lost.insert(k);
+        }
+        self.look_again();
+    }
+
+    /// What is seen where the programmer has values.
+    fn before(&self, now_us: i64) -> Result<Before, Error> {
+        let vt = self.virtual_time(now_us)?;
+        let each = self.programmer.iter().map(|(k, own)| {
+            let glide = self.glides.get(k).filter(|g| !g.is_over(now_us));
+            if let (None, Some(v)) = (glide, own.shown()) {
+                return Ok((k.clone(), own.passed, v));
+            }
+            let (default, _) = self.settable(&k.0, &k.1)?;
+            let layers = self.tracks.get(&k.0, &k.1);
+            let under = layers.map_or(default, |l| self.pile(k, l, vt).value);
+            let now = glide.map_or(under, |g| g.at(under, now_us));
+            Ok((k.clone(), own.passed, now))
+        });
+        each.collect()
+    }
+
+    /// What a cue of this list would take from the programmer, with what is seen.
+    fn takeable(&self, list: u64, before: &Before) -> BTreeMap<Key, u16> {
+        if self.freeze || self.priority(list) < NORMAL {
+            return BTreeMap::new();
+        }
+        let open = before
+            .iter()
+            .filter(|(k, passed, _)| !passed && !self.pins.contains(k));
+        open.map(|(k, _, v)| (k.clone(), *v)).collect()
+    }
+
+    /// Where an effect goes to stays while the effect fades out, if no list has
+    /// another place for it.
+    fn lasts(&self, k: &Key, to: Option<u16>) -> bool {
+        let goal = effects::split(&k.1).is_some_and(|(_, p)| p == Param::To);
+        goal && to.is_none() && self.tracks.get(&k.0, &k.1).is_none()
+    }
+
+    /// Fade where the light goes over from the programmer to a list. What a command
+    /// has set is lost to the programmer until it is set by hand again. The tracks of `begun` already start from what was seen.
+    fn hand_over(
+        &mut self,
+        before: Before,
+        begun: &BTreeMap<Key, u16>,
+        now_us: i64,
+        time: impl Fn(&Key) -> FadeSettings,
+    ) -> Result<(), Error> {
+        self.taken = OnceLock::new();
+        for (k, was, seen) in before {
+            let Some(mut own) = self.programmer.get(&k).copied() else {
+                continue;
+            };
+            let passed = self.takes(&k, &own);
+            // A list that lets go does not give it back.
+            let lost = match passed {
+                true => self.over(&k, &own, |rank| rank.1 == self.count),
+                false => was,
+            };
+            if lost {
+                self.programmer.remove(&k);
+                self.lost.insert(k.clone());
+            } else {
+                own.passed = passed;
+                self.programmer.insert(k.clone(), own);
+            }
+            if was || !passed {
+                continue;
+            }
+            self.glides.remove(&k);
+            let layers = self.tracks.get(&k.0, &k.1).into_iter().flatten();
+            let mut on = layers.filter(|l| !l.track.released);
+            if begun.contains_key(&k) && on.any(|l| l.rank > (NORMAL, own.at)) {
+                continue;
+            }
+            let (_, snap) = self.settable(&k.0, &k.1)?;
+            let s = time(&k);
+            let us = s.down_us;
+            if us > 0 {
+                let glide = Glide {
+                    place: own.place,
+                    fades: !snap && !self.lasts(&k, None),
+                    from: Some(seen),
+                    to: None,
+                    start_us: now_us.saturating_add(s.delay_us),
+                    us,
+                };
+                self.glides.insert(k, glide);
+            }
+        }
+        // Its effects may have got or lost a row.
+        self.course = None;
+        Ok(())
+    }
+
     /// Clear matching programmer values. `None` matches everything.
     pub fn clear_programmer(&mut self, fixture: Option<&str>, attribute: Option<&str>) {
+        self.taken = OnceLock::new();
         self.programmer.retain(|(f, a), _| {
             fixture.is_some_and(|x| x != f) || attribute.is_some_and(|x| x != a)
         });
@@ -821,12 +1105,17 @@ impl Playback {
         for (unit, attribute) in values.keys() {
             self.settable(unit, attribute)?;
         }
+        self.taken = OnceLock::new();
         let old = std::mem::take(&mut self.programmer);
         let mut before = std::mem::take(&mut self.glides);
-        for ((unit, attribute), v) in values {
-            self.set_programmer(unit, attribute, i64::from(*v))?;
+        for (k, &v) in values {
+            // One that stays is not set anew.
+            let same = old.get(k).filter(|own| own.value == v);
+            self.enter(k.clone(), v, same.map_or(self.count, |own| own.at))?;
         }
-        let goes_on = |k: &Key, g: &Glide| g.to == values.get(k).copied();
+        let new = self.programmer.clone();
+        let goal = |k: &Key| new.get(k).and_then(Own::shown);
+        let goes_on = |k: &Key, g: &Glide| g.to == goal(k);
         let Some((us, now_us)) = fade.filter(|(us, _)| *us > 0) else {
             before.retain(|k, g| goes_on(k, g));
             self.glides = before;
@@ -839,7 +1128,7 @@ impl Playback {
             .chain(before.keys())
             .collect();
         for k in keys {
-            let to = values.get(k).copied();
+            let to = goal(k);
             let glide = before.get(k).filter(|g| !g.is_over(now_us));
             if let Some(g) = glide.filter(|g| goes_on(k, g)) {
                 self.glides.insert(k.clone(), *g);
@@ -852,7 +1141,7 @@ impl Playback {
                     let under = layers.map_or(default, |l| self.pile(k, l, vt).value);
                     Some(g.at(under, now_us))
                 }
-                None => old.get(k).map(|(_, v)| *v),
+                None => old.get(k).and_then(Own::shown),
             };
             if from == to {
                 continue;
@@ -860,7 +1149,7 @@ impl Playback {
             let place = Place::find(self.renderer.places(), &k.0, &k.1);
             let glide = Glide {
                 place: place.ok_or(Error::UnknownAttribute)?,
-                fades: !snap,
+                fades: !snap && !self.lasts(k, to),
                 from,
                 to,
                 start_us: now_us,
@@ -959,6 +1248,7 @@ impl Playback {
             return Ok(());
         }
         let vt = self.virtual_time(now_us)?;
+        let before = self.before(now_us)?;
         let mut tracks = Tracks::clone(&self.tracks);
         for Held { key: k, layers, .. } in &mut tracks.0 {
             let layers = Arc::make_mut(layers);
@@ -1007,7 +1297,7 @@ impl Playback {
         self.lists.entry(list).or_default().priority = priority;
         self.replace(tracks);
         self.last_us = Some(now_us);
-        Ok(())
+        self.hand_over(before, &BTreeMap::new(), now_us, |_| s)
     }
 
     /// Let the layers under number `i` that rank higher go up past it, the lowest
@@ -1048,14 +1338,15 @@ impl Playback {
         s: FadeSettings,
     ) -> Result<(), Error> {
         let target = layers[from].track.target;
-        self.lift_to(target, k, layers, (from, to), rank, vt, s)
+        self.lift_to((target, None), k, layers, (from, to), rank, vt, s)
     }
 
-    /// [`Playback::lift`] with a new target.
+    /// [`Playback::lift`] with a new target, and from what is seen if the lists do
+    /// not have it.
     #[allow(clippy::too_many_arguments)]
     fn lift_to(
         &self,
-        target: u16,
+        (target, seen): (u16, Option<u16>),
         k: &Key,
         layers: &mut Vec<Layer>,
         (from, to): (usize, usize),
@@ -1070,7 +1361,7 @@ impl Playback {
             _ => self.pile(k, &layers[..to], vt).value,
         };
         let begin = Begin {
-            from: old,
+            from: seen.unwrap_or(old),
             cover: 0,
             base,
             shared: !layers.is_empty(),
@@ -1332,7 +1623,7 @@ impl Playback {
     fn course(&self) -> Course {
         let names = self.renderer.places();
         let places = self.tracks.0.iter().map(|h| h.place);
-        let places = places.chain(self.programmer.values().map(|(place, _)| *place));
+        let places = places.chain(self.programmer.values().map(|own| own.place));
         let places = places.chain(self.glides.values().map(|g| g.place));
         let effects = places.filter(|p| p.param.is_some()).map(|p| p.at);
         let mut effects: Vec<u32> = effects.collect();
@@ -1417,7 +1708,8 @@ impl Playback {
     ) -> (Vec<Option<u16>>, Vec<(u32, Params)>) {
         let mut values = course.values.clone();
         let mut effects = course.effects.clone();
-        for &(Place { at, param }, v) in self.programmer.values() {
+        for own in self.programmer.values().filter(|own| !own.passed) {
+            let (Place { at, param }, v) = (own.place, own.value);
             match param {
                 None => values[at as usize] = Some(v),
                 Some(param) => {
@@ -1577,10 +1869,12 @@ impl Playback {
     pub fn release(&mut self, list: u64, now_us: i64, s: FadeSettings) -> Result<(), Error> {
         let offset = self.resumed_offset(now_us)?;
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
-        let tracks = self.retarget(list, &[], false, vt, |_| s)?;
+        let before = self.before(now_us)?;
+        let none = BTreeMap::new();
+        let tracks = self.retarget(list, &[], (false, &none), vt, |_| s)?;
         self.commit(list, now_us, offset, None, tracks);
         self.expect(list, Plan::new(), BTreeSet::new());
-        Ok(())
+        self.hand_over(before, &none, now_us, |_| s)
     }
 
     /// Take edits of the cue list into the current cue at once, without a
@@ -1619,10 +1913,12 @@ impl Playback {
         for aim in &mut target {
             aim.set = stored.is_some_and(|(_, keys)| keys.contains(aim.key));
         }
-        let tracks = self.retarget(list, &target, false, vt, |_| at_once)?;
+        let none = BTreeMap::new();
+        let tracks = self.retarget(list, &target, (false, &none), vt, |_| at_once)?;
         self.replace(tracks);
         self.expect(list, plan, ready);
         self.count += 1;
+        self.keep_over();
         self.last_us = Some(now_us);
         Ok(())
     }
@@ -1667,10 +1963,13 @@ impl Playback {
             let delay_us = s.delay_us.saturating_add(delays.of(&k.0, &k.1));
             FadeSettings { delay_us, ..s }
         };
-        let tracks = self.retarget(list, &target, true, vt, time)?;
+        let before = self.before(now_us)?;
+        let seen = self.takeable(list, &before);
+        let tracks = self.retarget(list, &target, (true, &seen), vt, time)?;
         self.commit(list, now_us, offset, Some(cue_id.to_string()), tracks);
         self.expect(list, plan, ready);
-        Ok(())
+        // One that lets go has no time of its own.
+        self.hand_over(before, &seen, now_us, |_| s)
     }
 
     /// What dark units can get ready for in this cue, and those that already are.
@@ -1829,10 +2128,12 @@ impl Playback {
         ready.extend(now);
         let mut target = ahead(cues.aims(id)?, cues.changes(id)?, plan, &ready);
         target.iter_mut().for_each(|aim| aim.set = false);
-        let tracks = self.retarget(list, &target, false, vt, |_| PREPARE)?;
+        let none = BTreeMap::new();
+        let tracks = self.retarget(list, &target, (false, &none), vt, |_| PREPARE)?;
         self.replace(tracks);
         self.lists.entry(list).or_default().ready = ready;
         self.count += 1;
+        self.keep_over();
         self.last_us = Some(now_us);
         Ok(true)
     }
@@ -1844,7 +2145,8 @@ impl Playback {
                 Some(layers) => self.pile(k, layers, vt).value,
                 None => 0,
             };
-            let now = self.programmer.get(k).map_or_else(on_stage, |(_, v)| *v);
+            let own = self.programmer.get(k).and_then(Own::shown);
+            let now = own.unwrap_or_else(on_stage);
             !glows(&k.1, now) && !self.glides.contains_key(k)
         };
         let mut layers = self.tracks.unit(unit).iter().flat_map(|h| &*h.layers);
@@ -1854,12 +2156,12 @@ impl Playback {
     /// New tracks where `list` goes to `target` at virtual time `vt`. Does not
     /// change `self`. What `target` sets, what the list did not hold and, with
     /// `new_wins`, what gets another value goes over the other lists with the same
-    /// priority.
+    /// priority. It starts from what is `seen` where it takes that from the programmer.
     fn retarget(
         &self,
         list: u64,
         target: &[Aim],
-        new_wins: bool,
+        (new_wins, seen): (bool, &BTreeMap<Key, u16>),
         vt: i64,
         time: impl Fn(&Key) -> FadeSettings + Sync,
     ) -> Result<Tracks, Error> {
@@ -1886,7 +2188,7 @@ impl Playback {
         let done: Vec<Result<Vec<Held>, Error>> = crew::split(&parts, 2, |parts| {
             let mut out = Vec::new();
             for (held, target) in parts {
-                self.retarget_part(&mut out, list, (held, target), new_wins, vt, &time)?;
+                self.retarget_part(&mut out, list, (held, target), (new_wins, seen), vt, &time)?;
             }
             Ok(out)
         });
@@ -1907,7 +2209,7 @@ impl Playback {
         out: &mut Vec<Held>,
         list: u64,
         (held, target): (&[Held], &[Aim]),
-        new_wins: bool,
+        (new_wins, seen): (bool, &BTreeMap<Key, u16>),
         vt: i64,
         time: impl Fn(&Key) -> FadeSettings,
     ) -> Result<(), Error> {
@@ -1919,7 +2221,7 @@ impl Playback {
             let Held { key: k, place, .. } = old;
             let pile = &old.layers;
             while let Some(aim) = target.next_if(|a| *a.key < **k) {
-                out.push(self.new_track(list, aim, Vec::new(), rank, vt, time(aim.key))?);
+                out.push(self.new_track(list, (aim, seen), Vec::new(), rank, vt, time(aim.key))?);
             }
             let aim = target.next_if(|a| *a.key == **k);
             // Mostly, nothing happens to it.
@@ -1938,7 +2240,8 @@ impl Playback {
             let s = time(k);
             let mut layers = Vec::clone(pile);
             if is_offset(&k.1) {
-                self.offset(&mut layers, k, (list, rank), aim.map(|a| a.value), vt, s)?;
+                let to = aim.map(|a| (a.value, a.set));
+                self.offset(&mut layers, k, (list, rank), (to, seen), vt, s)?;
                 if !layers.is_empty() {
                     out.push(keep(layers));
                 }
@@ -1952,7 +2255,9 @@ impl Playback {
             }
             let Some(i) = layers.iter().position(|l| l.list == list) else {
                 match aim {
-                    Some(aim) => out.push(self.new_track(list, aim, layers, rank, vt, s)?),
+                    Some(aim) => {
+                        out.push(self.new_track(list, (aim, seen), layers, rank, vt, s)?)
+                    }
                     None if layers.is_empty() => {}
                     None => out.push(keep(layers)),
                 }
@@ -1975,15 +2280,20 @@ impl Playback {
                     let same = t.target == v && !(t.released && shared);
                     // The rank of one that was let go may be an old one.
                     let set = set || new_wins && t.target != v || t.released;
+                    let seen = seen.get(k).copied().filter(|_| set);
                     if set && to > i {
-                        self.lift_to(v, k, &mut layers, (i, to), rank, vt, s)?;
+                        self.lift_to((v, seen), k, &mut layers, (i, to), rank, vt, s)?;
                         out.push(keep(layers));
                         continue;
                     }
                     if set {
                         layers[i].rank = rank;
                     }
-                    match (same, t.released) {
+                    let begin = Begin {
+                        from: seen.unwrap_or(begin.from),
+                        ..begin
+                    };
+                    match (same && seen.is_none(), t.released) {
                         (true, false) => t,
                         (true, true) => {
                             let new = Track::start(begin, v, vt, s, false, form)?;
@@ -2016,7 +2326,7 @@ impl Playback {
             out.push(keep(layers));
         }
         for aim in target {
-            out.push(self.new_track(list, aim, Vec::new(), rank, vt, time(aim.key))?);
+            out.push(self.new_track(list, (aim, seen), Vec::new(), rank, vt, time(aim.key))?);
         }
         Ok(())
     }
@@ -2027,11 +2337,12 @@ impl Playback {
         layers: &mut Vec<Layer>,
         k: &Key,
         (list, rank): (u64, (u8, u64)),
-        to: Option<u16>,
+        (aim, seen): (Option<(u16, bool)>, &BTreeMap<Key, u16>),
         vt: i64,
         s: FadeSettings,
     ) -> Result<(), Error> {
         layers.retain(|l| !l.track.gone(vt));
+        let to = aim.map(|(v, _)| v);
         let at = layers.iter().position(|l| l.list == list);
         let old = at.map(|i| &layers[i].track);
         let released = to.is_none();
@@ -2039,11 +2350,24 @@ impl Playback {
             Some(t) => t.released == released && to.is_none_or(|v| v == t.target),
             None => released,
         };
-        if same {
+        if same && !aim.is_some_and(|(_, set)| set) {
             return Ok(());
         }
+        // All together it starts from what is seen.
+        let extra = match seen.get(k).filter(|_| aim.is_some()) {
+            Some(v) if layers.is_empty() => i64::from(*v) - i64::from(NO_OFFSET),
+            Some(v) => i64::from(*v) - i64::from(self.pile(k, layers, vt).value),
+            None => 0,
+        };
+        if same && extra == 0 {
+            if let Some(i) = at {
+                layers[i].rank = rank;
+            }
+            return Ok(());
+        }
+        let from = i64::from(old.map_or(NO_OFFSET, |t| t.value(vt))) + extra;
         let begin = Begin {
-            from: old.map_or(NO_OFFSET, |t| t.value(vt)),
+            from: from.clamp(0, i64::from(FULL)) as u16,
             cover: old.map_or(0, |t| t.covers(vt)),
             base: NO_OFFSET,
             shared: false,
@@ -2063,9 +2387,12 @@ impl Playback {
     fn new_track(
         &self,
         list: u64,
-        &Aim {
-            key: k, value: v, ..
-        }: &Aim,
+        (
+            &Aim {
+                key: k, value: v, ..
+            },
+            seen,
+        ): (&Aim, &BTreeMap<Key, u16>),
         mut pile: Vec<Layer>,
         rank: (u8, u64),
         vt: i64,
@@ -2075,7 +2402,7 @@ impl Playback {
         let place = Place::find(self.renderer.places(), &k.0, &k.1);
         let place = place.ok_or(Error::UnknownAttribute)?;
         if is_offset(&k.1) {
-            self.offset(&mut pile, k, (list, rank), Some(v), vt, s)?;
+            self.offset(&mut pile, k, (list, rank), (Some((v, true)), seen), vt, s)?;
             return Ok(Held {
                 key: Arc::new(k.clone()),
                 place,
@@ -2091,7 +2418,7 @@ impl Playback {
         // A new effect has its form and speed from the start of its fade.
         let from = match effects::split(&k.1) {
             Some((_, p)) if p != Param::Amount && !shared => v,
-            _ => old,
+            _ => seen.get(k).copied().unwrap_or(old),
         };
         let begin = Begin {
             from,

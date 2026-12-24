@@ -17,7 +17,7 @@
 //              and a colour n is var(--mark-n)
 //   shows      what the program last gave with {"Show": ...}, or null
 //   plugin     { name, may, running }
-//   master, blackout, tempo, beat, paused, sending
+//   master, blackout, freeze, tempo, beat, paused, sending
 //   lists      [{ number, shown, name, colour, note, tags, active, cue, cue_name, level,
 //                can_go, chosen, follow_left }]. `number` is for orders and never changes.
 //                `shown` is the number that people see. follow_left is in seconds,

@@ -4,10 +4,10 @@ Condensed by original question range. Target behaviour unless explicitly deferre
 
 ## Programming
 - 1–12 Professional theatre and concerts, headless and multiuser. Free with no parameter cap. Existing hardware, no in-house hardware program. Extensible engine and integrated optional AI. No required command line, legacy show import or commercial venture. Whole UI replacement initially undecided, replaceable components confirmed later.
-- 13–21 Active programmer overrides until clear. Multiple pausable alternatives, edit cues directly, persistent undo across reopen. Tracking default, per-sequence cue only, parts and nested cue/sequence references.
+- 13–21 As on grandMA3, a cue takes what it sets from the active programmer, unless freeze is on (changed by Matias on 24 December 2026, before that it won until clear). Multiple pausable alternatives, edit cues directly, persistent undo across reopen. Tracking default, per-sequence cue only, parts and nested cue/sequence references.
 - 22–29 Timeline editing via plugin. Optional auto mark/MIB. Individual curves/delay/timing. Selective, global, universal and compatible engine presets across models (verify T1/T2 compatibility per attribute). Dynamic groups, nested presets, recipe equivalent, tags, colours, images and notes.
 - 30–39 Step/phaser equivalent plus first-class node editor. Modulate parameters from audio, sensors, math, data and 3D. Reusable controls. Selectable models, show context, approved plugin generation and learning from authorized shows. No mandatory preview for authorized live AI.
-- 40–45 No arbitrary programmer limit. Simultaneous priorities, crossfade, transfer, MA3-style freeze, save with show. Define exact freeze semantics separately from pause.
+- 40–45 No arbitrary programmer limit. Simultaneous priorities, crossfade, transfer, MA3-style freeze (no cue takes anything from the programmer), save with show.
 - 46–53 GDTF community versioning, local overrides, shared modules, AI PDF builder and hot profile repair. Exclude individual photometric calibration and serial-number history.
 - 54–60 Multiple physical addresses, virtual fixtures, venue variants, type conversion with loss reporting, per-parameter routing, RDM/RDMnet, virtual parameters.
 - 61–70 Spatial model in core, independent visualizer feed per programmer including Depence option, MVR both ways, XYZ, targets, relative scenery, moving truss/stage, avoidance regions, physical beam diameter, lux when data permits, geometric calibration from known points. Avoidance is not a safety interlock.

@@ -244,6 +244,7 @@ impl Stage {
     /// [`Loaded::edit`].
     pub fn resume(&mut self, live: Live) -> Result<(), String> {
         self.drawn = None;
+        let passed = live.playback.passed.clone();
         self.playback.restore(live.playback);
         for (&number, list) in &self.lists {
             // Without the current cue there is nothing to get ready for.
@@ -257,7 +258,9 @@ impl Stage {
         // The patch may have changed since.
         let values = values.filter(|(u, a, _)| playback.can_set(u, a).is_ok());
         self.values = values.map(|(u, a, v)| ((u, a), v)).collect();
-        self.override_cues(None)
+        self.override_cues(None)?;
+        self.playback.pass(&passed);
+        Ok(())
     }
 
     pub fn ask(&self, ask: &Ask, now_us: i64) -> Result<Answer, String> {
@@ -312,6 +315,11 @@ impl Stage {
                 self.playback.set_master(level);
                 return Ok(self.dark());
             }
+            Do::Freeze(on) => {
+                let on = on.unwrap_or(!self.playback.is_freeze());
+                self.playback.set_freeze(on);
+                return Ok(Answer::Done);
+            }
             Do::Stop => {
                 self.stop()?;
                 return Ok(Answer::Done);
@@ -337,7 +345,7 @@ impl Stage {
                 self.edit(*edit, now_us)?;
                 return Ok(Answer::Universes(self.universes()));
             }
-            Do::Blackout(_) | Do::Master(_) | Do::Stop => {}
+            Do::Blackout(_) | Do::Master(_) | Do::Freeze(_) | Do::Stop => {}
         }
         Ok(Answer::Done)
     }
@@ -407,7 +415,7 @@ impl Stage {
         }
         for (unit, attribute, v) in values {
             let key = (unit, attribute);
-            if !self.values.contains_key(&key) {
+            if !self.values.contains_key(&key) || self.playback.is_lost(&key) {
                 let set = self.playback.set_programmer(&key.0, &key.1, v.into());
                 set.map_err(text)?;
             }
@@ -415,8 +423,9 @@ impl Stage {
             all.retain(|(of, _)| *of != id);
             all.push((id, v));
         }
-        if !gone.is_empty() {
-            self.override_cues(None)?;
+        match gone.is_empty() {
+            true => self.pin(),
+            false => self.override_cues(None)?,
         }
         Ok(Answer::Done)
     }
@@ -437,7 +446,18 @@ impl Stage {
     fn overriding(&self) -> impl Iterator<Item = (&Key, u16)> {
         let plugins = self.plugin_values.iter();
         let plugins = plugins.filter_map(|(k, all)| Some((k, all.last()?.1)));
-        plugins.chain(self.values.iter().map(|(k, &v)| (k, v)))
+        let own = self
+            .values
+            .iter()
+            .filter(|(k, _)| !self.playback.is_lost(k));
+        plugins.chain(own.map(|(k, &v)| (k, v)))
+    }
+
+    /// No cue takes what a plugin sets.
+    fn pin(&mut self) {
+        let held = self.plugin_values.iter().filter(|(_, all)| !all.is_empty());
+        let pins = held.map(|(k, _)| k.clone()).collect();
+        self.playback.set_pins(pins);
     }
 
     /// Give the playback all of [`Stage::overriding`] anew. With a time, the
@@ -447,6 +467,7 @@ impl Stage {
         let playback = &self.playback;
         self.plugin_values
             .retain(|(unit, a), all| !all.is_empty() && playback.can_set(unit, a).is_ok());
+        self.pin();
         let all: BTreeMap<Key, u16> = self.overriding().map(|(k, v)| (k.clone(), v)).collect();
         self.playback.change_programmer(&all, fade).map_err(text)
     }
@@ -496,6 +517,8 @@ impl Stage {
             beat: self.playback.beat_at(now_us).map_err(text)?,
             master: self.playback.master(),
             blackout: self.playback.is_blackout(),
+            freeze: self.playback.is_freeze(),
+            passed: self.playback.passed(),
             sending: self.output.is_some(),
             universes: self.universes(),
             problem: self.problem.clone(),
@@ -593,10 +616,19 @@ impl Stage {
                 Some(over(Origin::Plugin(name), *v))
             }));
             let glide = self.playback.glide(&key, now_us);
-            all.extend(self.values.get(&key).map(|v| Source {
-                moving: glide.is_some(),
+            let hand = self.values.get(&key).map(|v| Source {
+                moving: glide.is_some_and(|(_, out)| !out),
                 ..over(Origin::Hand, *v)
-            }));
+            });
+            match self.playback.is_passed(&key) {
+                false => all.extend(hand),
+                // Under the list that has it. An effect can also be gone because of
+                // what it moves, and offsets of lists are not over each other.
+                true if !all.is_empty() && !attribute.ends_with(".offset") => {
+                    all.splice(all.len() - 1..all.len() - 1, hand);
+                }
+                true => {}
+            }
             if let Some((v, true)) = glide {
                 all.push(Source {
                     moving: true,
@@ -727,6 +759,7 @@ impl Stage {
         if let Some(patch) = edit.patch {
             self.patch = Some(Arc::new(patch));
         }
+        let passed = self.playback.passed_keys();
         if let Some(renderer) = renderer {
             self.playback.set_renderer(renderer);
             self.frames = vec![[0; FRAME_SIZE]; self.universes().len()];
@@ -779,6 +812,17 @@ impl Stage {
             let key = (unit.clone(), attribute.clone());
             self.values.insert(key, *v);
         }
+        // What cues have taken comes back where it is set now.
+        let set: BTreeSet<Key> = match edit.whole {
+            true => BTreeSet::new(),
+            false => {
+                let set = edit.values.iter();
+                set.map(|(u, a, _)| (u.clone(), a.clone())).collect()
+            }
+        };
+        let values = &self.values;
+        self.playback
+            .find_again(|k| set.contains(k) || !values.contains_key(k));
         let fade = edit.values_us.map(|us| (us, now_us));
         if fade.is_some() {
             self.override_cues(fade)?;
@@ -789,6 +833,13 @@ impl Stage {
                 let set = self.playback.set_programmer(unit, attribute, (*v).into());
                 set.map_err(text)?;
             }
+        }
+        // Cues keep what they have taken, except for what is set now.
+        if edit.whole || new_patch {
+            self.playback.pass(&passed);
+        }
+        for key in &set {
+            self.playback.touch(key);
         }
         if !new_cues && !new_patch {
             return Ok(());

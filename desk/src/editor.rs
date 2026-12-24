@@ -188,6 +188,8 @@ pub(crate) struct State {
     /// The one that is worked in is always there.
     hands: Hands,
     hand: u64,
+    /// What a command has set, until [`Editor::edit`] takes it.
+    touched: BTreeSet<Key>,
 }
 
 /// What is worked with: the selected units and the cue list.
@@ -238,6 +240,8 @@ pub struct Editor {
     stored: Option<Stored>,
     /// How long the last change of programmers takes, in microseconds.
     hands_us: Option<i64>,
+    /// Set by hand since the last time, also to what it was.
+    touched: BTreeSet<Key>,
     /// As they were saved, before they were paused at the start.
     asleep: Hands,
 }
@@ -401,7 +405,7 @@ pub fn tempo(word: &str) -> Result<u16, String> {
     Ok(tempo as u16)
 }
 
-fn seconds(word: &str) -> Result<i64, String> {
+pub fn seconds(word: &str) -> Result<i64, String> {
     Ok((decimal(word, 86_400.0)? * 1e6).round() as i64)
 }
 
@@ -520,6 +524,7 @@ impl Editor {
                 list: MAIN,
                 hands: Hands(BTreeMap::from([(1, Hand::new(1))])),
                 hand: 1,
+                touched: BTreeSet::new(),
             },
             undo: Vec::new(),
             redo: Vec::new(),
@@ -535,6 +540,7 @@ impl Editor {
             revision: 0,
             stored: None,
             hands_us: None,
+            touched: BTreeSet::new(),
             asleep: Hands::default(),
         };
         editor.patched();
@@ -925,6 +931,15 @@ impl Editor {
     /// How long the change of programmers since the last time takes.
     pub fn take_hands_us(&mut self) -> Option<i64> {
         self.hands_us.take()
+    }
+
+    /// What the programmer that is worked in was given since the last time, if it
+    /// is the one that wins there.
+    pub fn take_touched(&mut self) -> BTreeSet<Key> {
+        let mut all = std::mem::take(&mut self.touched);
+        let hand = self.state.hand;
+        all.retain(|k| self.holders(k).first().is_some_and(|(n, ..)| *n == hand));
+        all
     }
 
     /// The programmers that are on and set this, the one that wins first.
@@ -1439,6 +1454,7 @@ impl Editor {
         let mut new = self.state.clone();
         let units: Vec<String> = self.units.values().cloned().collect();
         let reply = change(&mut new, &self.selection, &units)?;
+        self.touched.append(&mut new.touched);
         if new != self.state {
             let old = std::mem::replace(&mut self.state, new);
             if old.show.patch != self.state.show.patch {
@@ -1754,6 +1770,7 @@ impl Editor {
                         list,
                         hands,
                         hand: self.state.hand,
+                        touched: BTreeSet::new(),
                     }),
                     made,
                     show: true,
@@ -2337,12 +2354,16 @@ impl State {
     }
 
     fn put(&mut self, unit: &str, attribute: &str, p: Param, value: u16) {
+        self.enter((unit.to_string(), p.of(attribute)), value);
+    }
+
+    fn enter(&mut self, key: Key, value: u16) {
         let entry = Entry {
             value,
             preset: None,
         };
-        self.own_mut()
-            .insert((unit.to_string(), p.of(attribute)), entry);
+        self.touched.insert(key.clone());
+        self.own_mut().insert(key, entry);
     }
 
     /// Start an effect or change what it does. If it already runs on all the
@@ -2550,15 +2571,11 @@ impl State {
         }
         let mut names = BTreeSet::new();
         for key in found {
-            let entry = Entry {
-                value: NO_OFFSET,
-                preset: None,
-            };
             names.extend(effects::split(&cells::plain(&key.1).0).map(|(a, _)| a.to_string()));
             match running.get(&key).is_some_and(|v| *v != NO_OFFSET) {
-                true => self.own_mut().insert(key, entry),
-                false => self.own_mut().remove(&key),
-            };
+                true => self.enter(key, NO_OFFSET),
+                false => drop(self.own_mut().remove(&key)),
+            }
         }
         let names: Vec<String> = names.into_iter().collect();
         Ok(format!("no offset on {}", names.join(" and ")))
@@ -2567,11 +2584,7 @@ impl State {
     /// Put these values in the programmer.
     fn put_all(&mut self, attribute: &str, units: &[Target], levels: Vec<u16>) {
         for (target, value) in units.iter().zip(levels) {
-            let entry = Entry {
-                value,
-                preset: None,
-            };
-            self.own_mut().insert(target.key(attribute), entry);
+            self.enter(target.key(attribute), value);
         }
     }
 
@@ -2755,6 +2768,7 @@ impl State {
             ));
         }
         let reply = format!("{name} on {hit} of {}", amount(&targets));
+        self.touched.extend(new.keys().cloned());
         self.own_mut().extend(new);
         Ok(reply)
     }
@@ -3516,7 +3530,7 @@ impl State {
             "cue {number} {what} with {}. The programmer {}",
             count(own.keys()),
             match self.hands.0[&self.hand].on {
-                true => "still overrides the cues until clear",
+                true => "still has them, clear empties it",
                 false => "is paused",
             }
         ))

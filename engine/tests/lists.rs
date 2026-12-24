@@ -515,6 +515,7 @@ fn programmers_fade_into_each_other_and_to_the_cues() {
     // not hold it, and it goes to where they are.
     p.change_programmer(&one, Some((10 * S, 15 * S))).unwrap();
     assert_eq!(sent(&mut p, 15 * S), [150, 75, 9]);
+    p.set_freeze(true);
     p.goto(1, &base, "2", 15 * S, NOW).unwrap();
     p.pause(15 * S).unwrap();
     assert_eq!(sent(&mut p, 20 * S)[..2], [175, 87]);
@@ -565,4 +566,144 @@ fn an_effect_of_a_programmer_fades_out_while_it_moves() {
     );
     assert!(later[2] > 5);
     assert_eq!(width(&mut p, 11 * S), 0);
+}
+
+#[test]
+fn a_cue_takes_what_it_sets_from_the_programmer() {
+    let mut p = playback();
+    let base = cues(&[
+        &[("dimmer", 100 << 8), ("red", 100 << 8), ("gobo", 1 << 8)],
+        &[("dimmer", 200 << 8)],
+        &[("dimmer", 200 << 8), ("gobo", 2 << 8)],
+    ]);
+    p.go(1, &base, 0, NOW).unwrap();
+    for (attribute, v) in [("dimmer", 40), ("red", 50), ("gobo", 9)] {
+        p.set_programmer("f", attribute, v << 8).unwrap();
+    }
+    assert_eq!(sent(&mut p, 0), [40, 50, 9]);
+    // From what is seen, in the time of the cue. What it only tracks stays.
+    p.go(1, &base, 0, TEN).unwrap();
+    assert_eq!(sent(&mut p, 0), [40, 50, 9]);
+    assert_eq!(sent(&mut p, 5 * S), [120, 50, 9]);
+    assert_eq!(sent(&mut p, 10 * S), [200, 50, 9]);
+    assert_eq!(p.passed().len(), 1);
+    // Set by hand again, it is over the cue, and the same value is taken too.
+    p.find_again(|_| true);
+    p.set_programmer("f", "dimmer", 40 << 8).unwrap();
+    assert_eq!(sent(&mut p, 10 * S)[0], 40);
+    p.go(1, &base, 10 * S, TEN).unwrap();
+    assert_eq!(sent(&mut p, 15 * S), [120, 50, 2]);
+    assert_eq!(sent(&mut p, 20 * S), [200, 50, 2]);
+    // It does not come back when the cues let go, and not with freeze.
+    p.release(1, 20 * S, TEN).unwrap();
+    assert_eq!(sent(&mut p, 20 * S), [200, 50, 0]);
+    assert_eq!(sent(&mut p, 25 * S), [100, 50, 0]);
+    p.set_freeze(true);
+    assert_eq!(sent(&mut p, 30 * S), [0, 50, 0]);
+    assert_eq!(p.passed().len(), 2);
+    p.clear_programmer(None, None);
+    assert_eq!(sent(&mut p, 30 * S), [0, 0, 0]);
+}
+
+#[test]
+fn freeze_puts_the_programmer_before_all_cues() {
+    let mut p = playback();
+    let base = cues(&[&[("dimmer", 100 << 8)], &[("dimmer", 200 << 8)]]);
+    p.set_freeze(true);
+    p.set_programmer("f", "dimmer", 40 << 8).unwrap();
+    p.set_priority(2, 9, 0, NOW).unwrap();
+    p.go(1, &base, 0, TEN).unwrap();
+    p.go(2, &base, 0, NOW).unwrap();
+    assert!((0..12).all(|i| sent(&mut p, i * S)[0] == 40));
+    // It is over the cues again until freeze is off, also after a crash.
+    let mut next = playback();
+    let saved = p.save();
+    let passed = saved.passed.clone();
+    next.restore(saved);
+    next.set_programmer("f", "dimmer", 40 << 8).unwrap();
+    next.pass(&passed);
+    assert_eq!(sent(&mut next, 12 * S)[0], 40);
+    next.set_freeze(false);
+    assert_eq!(sent(&mut next, 12 * S)[0], 100);
+    p.set_freeze(false);
+    assert_eq!(sent(&mut p, 12 * S)[0], 100);
+    p.set_freeze(true);
+    assert_eq!(sent(&mut p, 12 * S)[0], 40);
+}
+
+#[test]
+fn the_programmer_has_normal_priority_among_the_lists() {
+    let mut p = playback();
+    let base = cues(&[&[("dimmer", 100 << 8)], &[("dimmer", 200 << 8)]]);
+    p.set_programmer("f", "dimmer", 40 << 8).unwrap();
+    // A low one never takes it, and a high one has it whatever is set.
+    p.set_priority(1, 4, 0, NOW).unwrap();
+    p.go(1, &base, 0, NOW).unwrap();
+    assert_eq!(sent(&mut p, 0)[0], 40);
+    p.set_priority(1, 6, 0, TEN).unwrap();
+    assert_eq!(sent(&mut p, 5 * S)[0], 70);
+    p.set_programmer("f", "dimmer", 50 << 8).unwrap();
+    assert_eq!(sent(&mut p, 10 * S)[0], 100);
+    // What only lies under a list shows with freeze.
+    p.set_freeze(true);
+    assert_eq!(sent(&mut p, 10 * S)[0], 50);
+    p.set_freeze(false);
+    p.set_priority(1, 4, 10 * S, TEN).unwrap();
+    assert_eq!(sent(&mut p, 20 * S)[0], 100);
+    p.set_programmer("f", "dimmer", 50 << 8).unwrap();
+    assert_eq!(sent(&mut p, 20 * S)[0], 50);
+    // No cue takes what a plugin sets.
+    p.set_priority(1, 5, 20 * S, NOW).unwrap();
+    let key = ("f".to_string(), "dimmer".to_string());
+    p.set_pins([key].into());
+    p.go(1, &base, 20 * S, NOW).unwrap();
+    assert_eq!(sent(&mut p, 20 * S)[0], 50);
+    // An edit of the cue is no reason to take it either.
+    p.set_pins(Default::default());
+    p.set_programmer("f", "dimmer", 60 << 8).unwrap();
+    p.refresh(
+        1,
+        &cues(&[&[], &[("dimmer", 9 << 8), ("red", 9 << 8)]]),
+        None,
+        20 * S,
+    )
+    .unwrap();
+    assert_eq!(sent(&mut p, 20 * S), [60, 9, 0]);
+}
+
+#[test]
+fn a_cue_takes_effects_and_offsets_from_the_programmer() {
+    let mut p = playback();
+    let base = cues(&[
+        &[
+            ("dimmer", 100 << 8),
+            ("red", 100 << 8),
+            ("red.offset", by(10 << 8)),
+        ],
+        &[("dimmer", 150 << 8), ("red.offset", by(20 << 8))],
+    ]);
+    p.go(1, &base, 0, NOW).unwrap();
+    for (k, v) in hand(&[
+        ("dimmer.amount", 65_535),
+        ("dimmer.to", 65_535),
+        ("dimmer.speed", 6000),
+        ("red.offset", by(50 << 8)),
+    ]) {
+        p.set_programmer(&k.0, &k.1, v.into()).unwrap();
+    }
+    let width = |p: &mut Playback, from: i64| {
+        let mut seen: Vec<u8> = (0..40).map(|i| sent(p, from + i * S / 40)[0]).collect();
+        seen.sort_unstable();
+        seen[39] - seen[0]
+    };
+    assert!(width(&mut p, 0) > 100);
+    assert_eq!(sent(&mut p, S)[1], 150);
+    p.go(1, &base, S, TEN).unwrap();
+    assert_eq!(sent(&mut p, S)[1], 150);
+    assert_eq!(sent(&mut p, 6 * S)[1], 135);
+    // The effect fades out with the cue that sets what it moves.
+    let half = width(&mut p, 6 * S);
+    assert!((20..140).contains(&half), "{half}");
+    assert!(width(&mut p, 12 * S) == 0);
+    assert_eq!(sent(&mut p, 13 * S), [150, 120, 0]);
 }

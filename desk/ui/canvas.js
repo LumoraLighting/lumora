@@ -896,6 +896,8 @@ for (const [name, content] of Object.entries(menus)) {
   $("menus").append(b);
 }
 
+$("freeze").append(symbol("freeze"));
+$("freeze").addEventListener("click", () => run(state?.freeze ? "freeze off" : "freeze on"));
 $("blackout").append(symbol("blackout"));
 // Says what is wanted, so two presses in a hurry cannot cancel each other.
 $("blackout").addEventListener("click", () => run(state?.blackout ? "blackout off" : "blackout on"));
@@ -948,6 +950,9 @@ addEventListener("resize", () => { if (pages) look(); });
 
 // -- drawing --------------------------------------------------------------------------------
 
+/** Cues have come over what was set by hand. */
+const taken = () => (state.passed ? `, cues have taken ${state.passed} value${state.passed === 1 ? "" : "s"} from you` : "");
+
 /** What is set now is not seen on the lamps. */
 function blind() {
   const at = state.programmers.find((p) => p.chosen);
@@ -960,7 +965,8 @@ function draw() {
   // They lie over the cues, so it must be easy to see why the light is not as stored.
   const over = state.plugins.map(([name, n]) => `, ${name} sets ${n} value${n === 1 ? "" : "s"}`).join("");
   $("file").title = `${state.file ?? "Example show"}${over}`;
-  setText($("file"), `${state.file?.split(/[\\/]/).pop() ?? "Example show"}, ${state.saved ? "" : "not saved, "}${sent}${over}${blind()}`);
+  setText($("file"), `${state.file?.split(/[\\/]/).pop() ?? "Example show"}, ${state.saved ? "" : "not saved, "}${sent}${state.freeze ? ", freeze is on" : ""}${taken()}${over}${blind()}`);
+  $("freeze").ariaPressed = state.freeze;
   $("blackout").ariaPressed = state.blackout;
   if (turn.gesture === null && performance.now() > turn.until) {
     if (!masterFader?.e.isConnected || masterFader.free()) drawMaster(state.master);

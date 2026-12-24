@@ -20,7 +20,7 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 #master b { position: absolute; font-size: var(--size-small); }
 #ring { stroke: var(--text); }
 .low #ring { stroke: var(--next); }
-#blackout[aria-pressed=true] { background: var(--held); color: var(--on-held); }
+#freeze[aria-pressed=true], #blackout[aria-pressed=true] { background: var(--held); color: var(--on-held); }
 #alert { background: var(--held); color: var(--on-held); padding: 8px 14px; }
 #tabs { padding-top: 2px; min-height: 38px; }
 #pages { display: flex; gap: 2px; overflow-x: auto; }
