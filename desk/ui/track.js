@@ -2,10 +2,23 @@
 // The track sheet: a row for each cue of a list and a column for each unit, for one
 // attribute. Lumora tells what each cue sets, see desk/src/track.rs. What goes on from
 // the cues before, and how far a change would go, is found here. A range of cues and a
-// range of units can be chosen at once.
+// range of units can be chosen at once. Offsets and effect values that the list sets are
+// only shown.
 
 const ROW = 30; // px, as in canvas.css
 const FRESH = 250; // ms between questions while something changes
+const NOT_HERE = "Offsets and effects are not changed here";
+const FORMS = ["Sine", "Ramp", "Step", "Cosine"]; // by code, see engine/src/effects.rs
+/** How the parts of an effect that are not a level are told. */
+const PART_WORDS = {
+  form: (v) => FORMS[v] ?? FORMS[0],
+  speed: (v) => `${v / 100} BPM`,
+  beats: (v) => (v ? `${v / 100} beats` : "no beat"),
+  phase: (v) => `${Number(((v / 65536) * 100).toFixed(0))}%`,
+  width: (v) => `${Number(((v / 65536) * 100).toFixed(0))}%`,
+  // As `offset_of` there.
+  offset: (v, physical) => offsetText((v - 32768) * 2, physical),
+};
 
 function trackSheet(body, o) {
   const which = make("select");
@@ -25,13 +38,17 @@ function trackSheet(body, o) {
   goes.ariaLabel = "How far a change goes on";
   goes.title = "How far a change goes on. A cue that sets the same itself always stops it";
   const value = field("Value", { size: 8, placeholder: "50" });
-  value.title = "Percent, 45deg, 4000K or dmx 128. 20 thru 80 spreads over the units";
+  const TYPE = "Percent, 45deg, 4000K or dmx 128. 20 thru 80 spreads over the units";
+  value.title = TYPE;
   const set = make("button", "", "Set");
   const off = button("As before", () => change("off"));
   off.title = "The cue says nothing about it, so it goes on as in the cue before";
   const release = button("Release", () => change("release"));
   release.title = "This cue lets go of it";
-  const block = button("Block", () => send(inList(o, [`${block.dataset.word} ${sheet.cues[span()[0]].number} ${name} for ${chosenUnits()}`]), newGesture()));
+  const block = button("Block", () => {
+    if (sheet.only_shown) return say(NOT_HERE, true);
+    send(inList(o, [`${block.dataset.word} ${sheet.cues[span()[0]].number} ${name} for ${chosenUnits()}`]), newGesture());
+  });
   const row = make("div", "row");
   row.append(value, set, off, release, block);
   const what = make("div", "about");
@@ -43,6 +60,7 @@ function trackSheet(body, o) {
 
   let name = "dimmer";
   let sheet = null; // what Lumora told
+  let also = []; // offsets and effect values that the list sets
   let states = []; // for each cue and unit: [value, is it set there, preset], or null
   let picked = null; // { cue: id, last: id, from, to }: from cue to last, and columns
   let shown = "";
@@ -84,16 +102,21 @@ function trackSheet(body, o) {
     const [from, to] = columns();
     return sheet.units.slice(from, to + 1).map((u) => u.number).join(" ");
   };
-  const words = (v, i) => (v === null ? "–" : valueText(v, sheet.units[i].physical, 0).replace("dmx ", ""));
+  const words = (v, i) => {
+    if (v === null) return "–";
+    const { physical } = sheet.units[i];
+    const told = sheet.only_shown && PART_WORDS[name.slice(name.lastIndexOf(".") + 1)];
+    return (told ? told(v, physical) : valueText(v, physical, 0)).replace("dmx ", "");
+  };
   const paint = () => {
     if (!sheet) return;
     const [upper, lower] = span() ?? [-1, -1];
-    const lasts = upper < 0 ? [] : sheet.units.map((_, i) => (isIn(i) ? Math.min(end(lower), reach(lower, i)) : -1));
+    const lasts = upper < 0 || sheet.only_shown ? [] : sheet.units.map((_, i) => (isIn(i) ? Math.min(end(lower), reach(lower, i)) : -1));
     // Only what is in sight, as a show can have many cues.
     const first = Math.max(0, Math.floor(scroll.scrollTop / ROW) - 4);
     const last = Math.min(states.length, first + Math.ceil(scroll.clientHeight / ROW) + 8);
     const now = l().cue;
-    const all = JSON.stringify([first, last, picked, now, showing, far, l().cue_only, sheet]);
+    const all = JSON.stringify([first, last, picked, now, showing, far, l().cue_only, name, sheet]);
     if (all === shown) return;
     shown = all;
     scroll.style.setProperty("--units", sheet.units.length);
@@ -126,7 +149,22 @@ function trackSheet(body, o) {
     const [from, to] = columns();
     const units = from === to ? `unit ${sheet.units[from].number}` : `units ${sheet.units[from].number} to ${sheet.units[to].number}`;
     const cues = several ? `Cues ${cueWords(sheet.cues[upper])} to ${cueWords(sheet.cues[lower])}` : `Cue ${cueWords(sheet.cues[upper])}`;
-    setText(about, `${cues}, ${units}`);
+    const only = sheet.only_shown;
+    setText(about, `${cues}, ${units}${only ? `. ${NOT_HERE}` : ""}`);
+    // The field keeps the focus, so that the arrows and Escape still work.
+    value.readOnly = only;
+    value.placeholder = only ? "–" : "50";
+    value.title = only ? NOT_HERE : TYPE;
+    if (only) value.value = "";
+    goes.hidden = only;
+    set.disabled = release.disabled = only;
+    if (only) {
+      off.disabled = block.disabled = true;
+      block.dataset.word = "block";
+      setText(block, "Block");
+      block.title = NOT_HERE;
+      return;
+    }
     drawGoes(upper, lower, from, to);
     const chosen_ = states.slice(upper, lower + 1).flatMap((row) => row.slice(from, to + 1));
     off.disabled = !chosen_.some((s) => s?.[1]);
@@ -171,7 +209,7 @@ function trackSheet(body, o) {
 
   /** Choose the cues from row `anchor` to row `r`, and show row `r`. */
   const choose = (r, from, to = from, anchor = r) => {
-    if (!sheet.cues[r] || !sheet.units[from] || !sheet.units[to]) return;
+    if (!sheet?.cues[r] || !sheet.units[from] || !sheet.units[to]) return;
     const [cue, last] = [sheet.cues[anchor].id, sheet.cues[r].id];
     if ((cue !== last || picked?.cue !== cue || picked.last !== last) && far !== "only" && far !== "track") far = "";
     picked = { cue, last, from, to };
@@ -188,6 +226,7 @@ function trackSheet(body, o) {
   const change = (to) => {
     const chosen = span();
     if (!chosen) return;
+    if (sheet.only_shown) return say(NOT_HERE, true);
     const [first, end_] = chosen.map((r) => sheet.cues[r].number);
     const cues = chosen[0] === chosen[1] ? first : `${first} thru ${end_}`;
     const last = sheet.cues.find((c) => c.id === far);
@@ -196,6 +235,7 @@ function trackSheet(body, o) {
   };
   form.addEventListener("submit", (event) => {
     event.preventDefault();
+    if (sheet?.only_shown) return say(NOT_HERE, true);
     if (!value.value.trim()) return say("Write a value first, such as 50.", true);
     change(value.value.trim());
     value.select();
@@ -244,7 +284,15 @@ function trackSheet(body, o) {
     if (r !== rowOf(picked.last) || to !== picked.to) choose(r, picked.from, to, rowOf(picked.cue));
   });
   scroll.addEventListener("scroll", paint);
-  which.addEventListener("change", () => { name = which.value; picked = null; sheet = null; draw(); which.blur(); });
+  /** Show another attribute. Nothing of the one before stays to be pressed. */
+  const look = (other) => {
+    name = other;
+    picked = sheet = null;
+    asked = shown = "";
+    form.hidden = true;
+    rows.replaceChildren();
+  };
+  which.addEventListener("change", () => { look(which.value); draw(); which.blur(); });
 
   let asked = ""; // what the sheet is of
   let busy = false;
@@ -252,9 +300,12 @@ function trackSheet(body, o) {
   const get = async (key) => {
     busy = true;
     since = performance.now();
+    const of = name;
     try {
       const answer = await (await fetch(`track/${l().id}/${name}`)).json();
-      if (!answer.error) {
+      // Another attribute may have been chosen since.
+      if (!answer.error && of === name) {
+        also = answer.also;
         // The same units stay chosen when columns come and go.
         const old = picked && [picked.from, picked.to].map((i) => sheet?.units[i]?.number);
         sheet = answer;
@@ -271,8 +322,10 @@ function trackSheet(body, o) {
   };
   const fill = filled(which, (a) => new Option(title(a), a));
   const draw = () => {
-    const all = state.attributes.map((a) => a.name);
-    if (all.length && !all.includes(name)) [name] = all;
+    const all = [...state.attributes.map((a) => a.name), ...also];
+    // When the list no longer sets an offset or effect value, back to what it is of.
+    const [of] = name.split(".");
+    if (all.length && !all.includes(name)) look(all.includes(of) ? of : all[0]);
     fill(all);
     if (which.value !== name) which.value = name;
     const key = JSON.stringify([l().id, name, state.edits, state.selection]);
@@ -281,7 +334,7 @@ function trackSheet(body, o) {
     const chosen = state.selection.length > 0;
     setText(whose, `${chosen ? "What is selected" : "All that the list sets"}${sheet.more ? `, the first ${sheet.units.length}` : ""}`);
     none.hidden = sheet.cues.length > 0 && sheet.units.length > 0;
-    setText(none, !sheet.cues.length ? "No cues yet." : chosen ? `What is selected has no ${title(name).toLowerCase()}.` : `No cue sets ${title(name).toLowerCase()}. Select units to see and set it.`);
+    setText(none, !sheet.cues.length ? "No cues yet." : chosen ? `What is selected has no ${title(name).toLowerCase()}.` : `No cue sets ${title(name).toLowerCase()}. Select units to see ${sheet.only_shown ? "it" : "and set it"}.`);
     head.hidden = rows.hidden = !none.hidden;
     if (!none.hidden) { picked = null; form.hidden = true; }
     paint();
