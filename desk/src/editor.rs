@@ -253,6 +253,18 @@ fn count<'a>(keys: impl Iterator<Item = &'a Key>) -> String {
     }
 }
 
+/// [`count`], which leaves out the settings of effects, also when there is
+/// nothing else.
+fn tally(keys: &[Key]) -> String {
+    let plain =
+        |(_, name): &Key| effects::split(name).is_none_or(|(_, param)| param == Param::Offset);
+    match count(keys.iter()) {
+        _ if keys.iter().all(plain) => values(keys.len()),
+        text if text == "0 values" => "settings of effects".into(),
+        text => text,
+    }
+}
+
 const MAX_UNDO: usize = 200;
 
 #[derive(Clone, PartialEq)]
@@ -283,6 +295,8 @@ struct Past {
 }
 
 pub struct Editor {
+    /// The current cue of the chosen list, as the runner last gave it.
+    current: Option<String>,
     types: Arc<Types>,
     /// The patch of a show without its own.
     rig: Units,
@@ -686,6 +700,7 @@ impl Editor {
         let mut show = show;
         let hands = std::mem::take(&mut show.hands);
         let mut editor = Editor {
+            current: None,
             kinds: Kinds {
                 of: BTreeMap::new(),
                 types: types.clone(),
@@ -1170,6 +1185,26 @@ impl Editor {
         self.types.values().any(|p| rig::reaches(p, word))
     }
 
+    /// The current cue of the chosen list, for `update`.
+    pub fn set_current(&mut self, cue: Option<String>) {
+        self.current = cue;
+    }
+
+    fn update(&mut self) -> Result<String, String> {
+        let current = self.current.clone();
+        let mut written = BTreeSet::new();
+        let reply = self.edit(|s, _, _| {
+            let (reply, keys) = s.update(current.as_deref())?;
+            written = keys;
+            Ok(reply)
+        });
+        if reply.is_ok() {
+            // As after `store`, so that the light stays at `clear`.
+            self.stored = current.map(|cue| (self.state.list, cue, written));
+        }
+        reply
+    }
+
     /// Run a command, or return `None` if it is not an editing command. A
     /// failed command changes nothing.
     pub fn command(
@@ -1380,6 +1415,8 @@ impl Editor {
                 }
                 reply
             }
+            // A word after it says what else to update.
+            ("update", []) => self.update(),
             ("in", [first, "thru", last, attribute, words @ ..]) if !words.is_empty() => {
                 self.edit_in(first, Some(last), attribute, words)
             }
@@ -1564,7 +1601,7 @@ impl Editor {
                 | "hang" | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note"
                 | "tag" | "history" | "insert" | "macro" | "macros" | "record" | "submaster"
                 | "holds" | "scope" | "under" | "exempt" | "masters" | "add" | "cut" | "run"
-                | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
+                | "key" | "keys" | "untag" | "uses" | "deleted" | "restore" | "update",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -2658,6 +2695,11 @@ impl Editor {
     }
 
     /// The last `store`, if this is the first time it is asked for.
+    /// What the last `store` or `update` wrote, until the engine is told.
+    pub fn stored(&self) -> Option<&Stored> {
+        self.stored.as_ref()
+    }
+
     pub fn take_stored(&mut self) -> Option<Stored> {
         self.stored.take()
     }
@@ -4445,6 +4487,97 @@ impl State {
                 false => "is paused",
             }
         ))
+    }
+
+    /// Write each value of the programmer into the cue that `current` has it
+    /// from. Returns what to say, and what was written.
+    fn update(&mut self, current: Option<&str>) -> Result<(String, BTreeSet<Key>), String> {
+        let own = self.hands.0[&self.hand].values.clone();
+        if own.is_empty() {
+            return Err("the programmer is empty, set some values first".into());
+        }
+        let list = self.show.lists.get(&self.list);
+        let list = list.ok_or("the list is gone")?;
+        let Some(current) = current else {
+            return Err(format!(
+                "{} is not running, so there is no cue to update. Start a cue first",
+                list_name(list)
+            ));
+        };
+        let cues = &list.cues;
+        let Ok(number) = cues.number(current).map(str::to_string) else {
+            return Err("the current cue was deleted, so start another cue first".into());
+        };
+        let state = cues.state_at(current).map_err(text)?;
+        let order = cues.order();
+        let at = |id: &str| order.iter().position(|o| o == id);
+        let now = at(current).ok_or("the current cue is gone")?;
+        // The cue that a value goes into, if the current cue has it.
+        let from = |key: &Key| -> Option<String> {
+            if let Some((_, from)) = state.get(key) {
+                return Some(from.clone());
+            }
+            // A setting that an effect did not have yet goes where the effect is,
+            // unless a cue since then has let go of it.
+            let (attribute, param) = effects::split(&key.1)?;
+            if matches!(param, Param::Amount | Param::Offset) {
+                return None;
+            }
+            let amount = (key.0.clone(), Param::Amount.of(attribute));
+            let (_, from) = state.get(&amount)?;
+            let mut since = order[at(from)? + 1..=now].iter();
+            let released = since.any(|id| cues.changes(id).is_ok_and(|c| c.contains_key(key)));
+            (!released).then(|| from.clone())
+        };
+        let found = own.iter().filter_map(|(k, e)| Some((from(k)?, k, e)));
+        let found: Vec<(String, &Key, &Entry)> = found.collect();
+        let keys: Vec<Key> = found.iter().map(|(_, k, _)| (*k).clone()).collect();
+        let written: BTreeSet<Key> = keys.iter().cloned().collect();
+        let left: Vec<Key> = own
+            .keys()
+            .filter(|k| !written.contains(*k))
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return Err(format!(
+                "no cue up to cue {number} has what is in the programmer ({}), so nothing is updated. store {number} puts it in that cue",
+                tally(&left)
+            ));
+        }
+        let into: BTreeSet<usize> = found.iter().filter_map(|(id, ..)| at(id)).collect();
+        let into = into.into_iter().map(|i| cues.number(&order[i]));
+        let into = into.collect::<Result<Vec<_>, _>>().map_err(text)?;
+        let into = match into.split_last() {
+            Some((last, rest)) if !rest.is_empty() => {
+                format!("cues {} and {last}", rest.join(", "))
+            }
+            _ => format!("cue {}", into.concat()),
+        };
+        // In a list with tracking off, the cues after the current one stay.
+        let stop = self.stops(current, Goes::Usual, &keys)?;
+        let cues = self.cues();
+        for (id, (unit, attribute), entry) in found {
+            cues.set_value(&id, unit, attribute, i64::from(entry.value), false)
+                .map_err(text)?;
+            if let Some(preset) = &entry.preset {
+                cues.link(&id, unit, attribute, preset).map_err(text)?;
+            }
+        }
+        if let Some((after, held)) = stop {
+            cues.hold(&after, &keys, held).map_err(text)?;
+        }
+        let mut reply = format!("{into} updated with {}", tally(&keys));
+        if !left.is_empty() {
+            reply += &format!(
+                ". No cue up to cue {number} has the rest ({}), which stays only in the programmer",
+                tally(&left)
+            );
+        }
+        reply += match self.hands.0[&self.hand].on {
+            true => ". The programmer still has all, clear empties it",
+            false => ". The programmer is paused",
+        };
+        Ok((reply, written))
     }
 
     /// Where a change of these in a cue is to stop. For before the change.

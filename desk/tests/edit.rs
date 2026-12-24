@@ -4,8 +4,11 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use lumora_desk::actions::ACTIONS;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Show;
+use lumora_engine::profile::Profile;
+use lumora_engine::rig::{Rig, Units};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -654,4 +657,287 @@ fn shifts_and_moving_in_black_are_set_with_commands() {
     );
     let list = run(&mut r, 0, &["list"]);
     assert!(!list.contains("shifted") && !list.contains("black"));
+}
+
+/// Unit 1 with a dimmer from cue 1 and a pan from cue 3, on cue 3.
+fn on_cue_3() -> Runner {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "dimmer 50", "store 1", "clear"]);
+    run(&mut r, 0, &["f 2", "dimmer 50", "store 2", "clear"]);
+    run(&mut r, 0, &["f 1", "pan 20", "store 3", "clear"]);
+    run(&mut r, 0, &["c 3"]);
+    r
+}
+
+/// The number of each cue that sets the attribute of unit 1 in list 1, what it
+/// sets in percent, and the preset that it has it from.
+fn set_in(r: &Runner, attribute: &str) -> Vec<(String, i64, Option<String>)> {
+    let sheet = r.track(1, attribute).unwrap();
+    let units = sheet["units"].as_array().unwrap();
+    let column = units.iter().position(|u| u["number"] == "1");
+    let mut found = Vec::new();
+    for cue in sheet["cues"].as_array().unwrap() {
+        for set in cue["set"].as_array().unwrap() {
+            if set[0].as_u64() == column.map(|c| c as u64) {
+                let percent = set[1].as_f64().map_or(-1, |v| (v / 655.35).round() as i64);
+                let number = cue["number"].as_str().unwrap().to_string();
+                found.push((number, percent, set[2].as_str().map(str::to_string)));
+            }
+        }
+    }
+    found
+}
+
+fn plain(all: &[(&str, i64)]) -> Vec<(String, i64, Option<String>)> {
+    let own = |&(cue, v): &(&str, i64)| (cue.to_string(), v, None);
+    all.iter().map(own).collect()
+}
+
+#[test]
+fn update_writes_into_the_cues_that_the_light_comes_from() {
+    let mut r = on_cue_3();
+    run(&mut r, 0, &["f 1", "dimmer 100", "pan 80", "tilt 70"]);
+    let before = r.show();
+    let out = run(&mut r, 0, &["update"]);
+    assert_eq!(
+        out,
+        "cues 1 and 3 updated with 2 values. No cue up to cue 3 has the rest (1 value), which stays only in the programmer. The programmer still has all, clear empties it"
+    );
+    assert_eq!(set_in(&r, "dimmer"), plain(&[("1", 100)]));
+    assert_eq!(set_in(&r, "pan"), plain(&[("3", 80)]));
+    assert_eq!(set_in(&r, "tilt"), plain(&[]));
+    // The programmer is as it was, and the cues show the same without it.
+    assert_eq!(channel(&mut r, 0, 1, 3), 0xb3);
+    run(&mut r, 0, &["clear"]);
+    assert_eq!(channel(&mut r, 0, 1, 53), 255);
+    assert_eq!(channel(&mut r, 0, 1, 1), 0xcc);
+    assert_eq!(channel(&mut r, 0, 1, 3), 0x80);
+    // One step brings both back.
+    run(&mut r, 0, &["undo", "undo"]);
+    assert_eq!(set_in(&r, "dimmer"), plain(&[("1", 50)]));
+    assert_eq!(set_in(&r, "pan"), plain(&[("3", 20)]));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&r.show()).unwrap()["lists"],
+        serde_json::from_str::<serde_json::Value>(&before).unwrap()["lists"]
+    );
+}
+
+#[test]
+fn update_is_refused_without_a_current_cue_or_something_to_write() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "dimmer 50", "store 1", "clear"]);
+    let refused = |r: &mut Runner, why: &str| {
+        let before = r.show();
+        let e = r.command("update", 0).unwrap_err();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(r.show(), before);
+    };
+    refused(&mut r, "the programmer is empty");
+    run(&mut r, 0, &["f 1", "dimmer 100"]);
+    refused(&mut r, "is not running");
+    run(&mut r, 0, &["g", "r"]);
+    refused(&mut r, "is not running");
+    // Another list is running, but not the one that is chosen.
+    run(&mut r, 0, &["g", "list 2 Accent"]);
+    refused(&mut r, "Accent is not running");
+    run(&mut r, 0, &["list 1", "clear", "f 1", "tilt 70"]);
+    refused(&mut r, "no cue up to cue 1 has");
+    run(&mut r, 0, &["clear", "dimmer 100", "delete cue 1"]);
+    refused(&mut r, "the current cue was deleted");
+    for bad in ["update 1", "update preset 1"] {
+        assert!(
+            r.command(bad, 0).unwrap_err().contains("wrong use"),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn update_keeps_the_link_of_the_programmer_alone() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "dimmer 40", "preset 1 Low", "clear"]);
+    run(&mut r, 0, &["f 1", "use 1", "store 1", "clear"]);
+    run(&mut r, 0, &["g", "f 1", "dimmer 60", "update"]);
+    assert_eq!(set_in(&r, "dimmer"), plain(&[("1", 60)]));
+    run(&mut r, 0, &["use 1", "update"]);
+    let low = Some("Low".to_string());
+    assert_eq!(set_in(&r, "dimmer"), [("1".to_string(), 40, low)]);
+}
+
+#[test]
+fn update_does_not_go_past_a_release_or_a_block() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 50", "pan 20", "store 1", "clear"],
+    );
+    run(&mut r, 0, &["f 2", "dimmer 50", "store 2", "clear"]);
+    run(&mut r, 0, &["in 2 dimmer release for 1", "c 2"]);
+    run(&mut r, 0, &["f 1", "dimmer 100", "pan 80"]);
+    let out = run(&mut r, 0, &["update"]);
+    assert!(
+        out.starts_with("cue 1 updated with 1 value. No cue up to cue 2"),
+        "{out}"
+    );
+    assert_eq!(set_in(&r, "dimmer")[0].1, 50);
+    assert_eq!(set_in(&r, "pan"), plain(&[("1", 80)]));
+    // A block has nothing from before it, only what it sets itself.
+    run(&mut r, 0, &["block 2", "dimmer 100", "pan 60", "update"]);
+    assert_eq!(set_in(&r, "pan"), plain(&[("1", 80), ("2", 60)]));
+    run(&mut r, 0, &["clear", "in 2 pan off for 1", "f 1", "pan 30"]);
+    let e = r.command("update", 0).unwrap_err();
+    assert!(e.contains("no cue up to cue 2"), "{e}");
+}
+
+#[test]
+fn update_leaves_the_cues_after_as_they_are_with_tracking_off() {
+    for (tracking, later) in [("tracking off", vec![("4", 50)]), ("tracking on", vec![])] {
+        let mut r = on_cue_3();
+        run(&mut r, 0, &["f 2", "dimmer 20", "store 4", "clear"]);
+        run(&mut r, 0, &[tracking, "f 1", "dimmer 100", "update"]);
+        let mut want = vec![("1", 100)];
+        want.extend(later);
+        assert_eq!(set_in(&r, "dimmer"), plain(&want), "{tracking}");
+    }
+}
+
+#[test]
+fn update_takes_the_values_of_a_paused_programmer() {
+    let mut r = on_cue_3();
+    run(&mut r, 0, &["f 1", "dimmer 100", "programmer pause 1"]);
+    assert_eq!(channel(&mut r, 0, 1, 53), 0x80);
+    let out = run(&mut r, 0, &["update"]);
+    assert!(out.ends_with("The programmer is paused"), "{out}");
+    assert_eq!(channel(&mut r, 0, 1, 53), 255);
+}
+
+#[test]
+fn update_writes_offsets_and_effects() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1 thru 4", "dimmer 50", "offset pan 10"]);
+    run(&mut r, 0, &["wave dimmer 100", "store 1", "clear"]);
+    run(&mut r, 0, &["f 5", "dimmer 50", "store 2", "clear", "c 2"]);
+    run(&mut r, 0, &["f 1 thru 4", "speed 60", "offset pan 20"]);
+    let out = run(&mut r, 0, &["update"]);
+    assert!(out.starts_with("cue 1 updated with "), "{out}");
+    assert!(!out.contains("rest"), "{out}");
+    // A chase has a width, which the wave of cue 1 did not have.
+    run(&mut r, 0, &["clear", "chase dimmer 100"]);
+    let out = run(&mut r, 0, &["update"]);
+    assert!(out.starts_with("cue 1 updated with "), "{out}");
+    assert!(!out.contains("rest"), "{out}");
+    assert_eq!(set_in(&r, "dimmer.width").len(), 1);
+    assert_eq!(set_in(&r, "dimmer.speed")[0].0, "1");
+    // An offset that no cue has stays in the programmer.
+    run(&mut r, 0, &["clear", "offset tilt 20"]);
+    let e = r.command("update", 0).unwrap_err();
+    assert!(e.contains("(4 values)"), "{e}");
+}
+
+#[test]
+fn update_writes_the_values_of_cells() {
+    let bar = include_str!("../../profiles/generic-bar-8-rgb.json");
+    let bar = Profile::loads(bar).unwrap();
+    let rig = Rig {
+        units: Units::new(),
+        types: [("bar".to_string(), bar)].into(),
+    };
+    let mut r = Runner::open(rig, "[]", 0).unwrap();
+    run(&mut r, 0, &["patch 1 bar 1.1", "f 1", "dimmer 100"]);
+    run(&mut r, 0, &["f 1.1 1.2", "cyan 50", "store 1", "clear"]);
+    run(&mut r, 0, &["g", "f 1.2 1.3", "cyan 100"]);
+    let out = run(&mut r, 0, &["update"]);
+    assert!(
+        out.starts_with("cue 1 updated with 1 value. No cue up to cue 1 has the rest (1 value)"),
+        "{out}"
+    );
+    run(&mut r, 0, &["clear"]);
+    r.tick(0).unwrap();
+    let frame = &r.frames()[0];
+    assert_eq!([frame[0], frame[3], frame[6]], [0x7f, 0, 255]);
+}
+
+#[test]
+fn update_needs_the_same_right_as_store() {
+    let of = |word| ACTIONS.iter().find(|a| a.word() == word).unwrap().kind;
+    assert!(of("update") == of("store"));
+}
+
+#[test]
+fn update_says_what_gets_ready_from_a_later_cue() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 50", "pan 10", "store 1", "clear"],
+    );
+    run(&mut r, 0, &["f 1", "dimmer 0", "store 2", "clear"]);
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 100", "pan 90", "store 3", "clear"],
+    );
+    run(&mut r, 0, &["mib 3 on", "c 2"]);
+    run(&mut r, 0, &["f 1", "pan 40"]);
+    let out = run(&mut r, 0, &["update"]);
+    assert!(out.starts_with("cue 1 updated with 1 value"), "{out}");
+    let ahead =
+        "pan of unit 1 is now getting ready from cue 3, so the light does not show what cue 2 has";
+    assert!(out.contains(ahead), "{out}");
+    run(&mut r, 0, &["clear"]);
+    // Getting ready takes a moment.
+    assert_eq!(channel(&mut r, 10 * S, 1, 1), 0xe6);
+    // Without moving in black there is nothing to say.
+    run(&mut r, 10 * S, &["mib 3 off", "c 2", "f 1", "pan 30"]);
+    let out = run(&mut r, 10 * S, &["update"]);
+    assert!(!out.contains("getting ready"), "{out}");
+}
+
+#[test]
+fn update_leaves_a_setting_that_an_effect_has_let_go_of() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1 thru 4", "dimmer 50", "wave dimmer 100"]);
+    run(
+        &mut r,
+        0,
+        &["store 1", "clear", "f 5", "dimmer 50", "store 3"],
+    );
+    // Cue 3 lets go of the width, as the wave of cue 1 had none.
+    run(&mut r, 0, &["clear", "f 1 thru 4", "step dimmer 100"]);
+    run(&mut r, 0, &["store 2 only", "clear", "c 3"]);
+    let width = set_in(&r, "dimmer.width");
+    assert_eq!(width, plain(&[("2", 50), ("3", -1)]));
+    run(&mut r, 0, &["f 1 thru 4", "chase dimmer 100"]);
+    let out = run(&mut r, 0, &["update"]);
+    assert!(out.contains("has the rest (settings of effects)"), "{out}");
+    assert_eq!(set_in(&r, "dimmer.width"), width);
+}
+
+/// Unit 1 in cue 1 of the first list and of list 2, which was started last.
+fn two_lists() -> Runner {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "dimmer 50", "store 1", "clear"]);
+    run(&mut r, 0, &["list 2 Accent", "f 1", "dimmer 20", "store 1"]);
+    run(
+        &mut r,
+        0,
+        &["clear", "list 1", "g", "g 2", "f 1", "dimmer 80"],
+    );
+    r
+}
+
+#[test]
+fn update_keeps_the_light_at_clear_over_another_list() {
+    let mut r = two_lists();
+    run(&mut r, 0, &["update", "clear"]);
+    assert_eq!(channel(&mut r, 0, 1, 53), 0xcc);
+}
+
+#[test]
+fn update_says_that_a_list_with_a_higher_priority_goes_first() {
+    let mut r = two_lists();
+    run(&mut r, 0, &["priority 8 2"]);
+    let out = run(&mut r, 0, &["update"]);
+    assert!(out.contains("Accent has a higher priority"), "{out}");
 }
