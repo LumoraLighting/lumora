@@ -8,6 +8,7 @@ const SYMBOLS = {
   closer: "M12 5v14M5 12h14",
   farther: "M5 12h14",
   all: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
+  find: "M15.5 15.5L21 21M4 10.5a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0-13 0",
   copy: "M9 9h11v11H9zM5 15H4V4h11v1",
   remove: "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13",
 };

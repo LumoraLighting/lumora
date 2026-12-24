@@ -1,0 +1,193 @@
+//! Every action in the list can be done as it says. Nothing is sent.
+
+use lumora_desk::actions::{help, is_blank, known, ACTIONS};
+use lumora_desk::runner::{Reply, Runner};
+use lumora_engine::profile::Profile;
+use lumora_engine::rig::{Rig, Types};
+
+const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
+const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
+const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+const BAR: &str = include_str!("../../profiles/generic-bar-12-rgb.json");
+
+/// A show with something of each kind.
+fn show() -> Runner {
+    let load = |text| Profile::loads(text).unwrap();
+    let types = Types::from([
+        ("unit".to_string(), load(PROFILE)),
+        ("bar-12-rgb".to_string(), load(BAR)),
+    ]);
+    let rig = Rig::of_one_type(PATCH, FIXTURES, "unit", types).unwrap();
+    let mut r = Runner::open(rig, "[]", 0).unwrap();
+    for line in [
+        // Two of each, and tagged, so that 2 is always there.
+        "f 1 2",
+        "group Front",
+        "group Back",
+        "cyan 100",
+        "preset Warm",
+        "clear",
+        "f 1 2",
+        "cyan 50",
+        "preset Cold",
+        "store 1",
+        "store 2",
+        "store 3",
+        "clear",
+        "undo",
+        "delete cue 3",
+        "list 2 Song",
+        "f 1 2",
+        "use 1",
+        "store 1",
+        "store 2",
+        "store 3",
+        "time 2 colour 4",
+        "shift 2 3",
+        "tag cue 2 slow, blue",
+        "tag list 2 slow, blue",
+        "tag group 2 slow, blue",
+        "tag preset 2 slow, blue",
+        "tag cue 1 store",
+        "g",
+        "g",
+        "f 1 2",
+        "wave dimmer 100",
+    ] {
+        r.command(line, 0).unwrap_or_else(|e| panic!("{line}: {e}"));
+    }
+    r
+}
+
+/// Something that fits a word in capitals.
+fn fill(form: &str, blank: &str) -> &'static str {
+    match blank {
+        "LIST" | "CUE" | "PRESET" | "NUMBER" | "OLD" => "2",
+        "PERCENT" => "50",
+        "UNITS" if form.contains("TYPE") => "31 thru 32",
+        "UNITS" => "1 thru 2",
+        "ATTRIBUTE" => "dimmer",
+        "PART" => "colour",
+        "BPM" => "100",
+        "UP" | "DOWN" | "DELAY" | "SECONDS" => "1.5",
+        "LEVEL" => "7",
+        "NAME" | "TEXT" | "TAG" | "WORD" => "store",
+        "TAGS" => "slow, blue",
+        "FREE" => "8",
+        "COLOUR" => "3",
+        "DELETED" => "1",
+        "TYPE" => "bar-12-rgb",
+        "ADDRESS" => "9.1",
+        "UNIVERSES" => "1",
+        "UNIVERSE" => "5",
+        "IP" => "127.0.0.1",
+        "FILE" => "shows/x.json",
+        "VERSION" => "1",
+        "PLUGIN" => "mine",
+        other => panic!("nothing for {other} in {form}"),
+    }
+}
+
+/// All ways to write it: with and without what can be left out, and with each
+/// of the words to choose from.
+fn ways(form: &str) -> Vec<String> {
+    if let Some(open) = form.find('[') {
+        let mut deep = 0;
+        let close = form[open..].char_indices().find(|(_, c)| {
+            deep += i32::from(*c == '[') - i32::from(*c == ']');
+            deep == 0
+        });
+        let close = open + close.unwrap().0;
+        let (before, after) = (&form[..open], &form[close + 1..]);
+        let without = format!("{}{after}", before.trim_end());
+        let with = format!("{before}{}{after}", &form[open + 1..close]);
+        return [ways(&without), ways(&with)].concat();
+    }
+    let mut all = vec![String::new()];
+    for word in form.split(' ') {
+        let words: Vec<&str> = word.split('|').collect();
+        all = all
+            .iter()
+            .flat_map(|start| words.iter().map(move |w| format!("{start} {w}")))
+            .collect();
+    }
+    all.iter().map(|w| w.trim().to_string()).collect()
+}
+
+#[test]
+fn every_action_can_be_done_as_it_says() {
+    for action in ACTIONS {
+        for way in ways(action.form) {
+            let words = way.split(' ').map(|w| match is_blank(w) {
+                true => fill(action.form, w),
+                false => w,
+            });
+            let line = words.collect::<Vec<_>>().join(" ");
+            let mut r = show();
+            if line == "cells" {
+                for line in ["patch 31 bar-12-rgb 9.1", "f 31"] {
+                    r.command(line, 0).unwrap();
+                }
+            }
+            // These ask about a show that is not saved.
+            if ["open", "new", "earlier", "q"].contains(&action.word()) {
+                r.saved();
+            }
+            if line == "redo" {
+                r.command("undo", 0).unwrap();
+            }
+            if let Err(e) = r.command(&line, 0) {
+                panic!("{}: {line}: {e}", action.form);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_not_in_the_list_is_refused() {
+    let mut r = show();
+    for word in ["fly", "back", "STORE"] {
+        assert!(!known(word));
+        let e = r.command(word, 0).unwrap_err();
+        assert_eq!(
+            e,
+            format!("unknown command {word}. help shows what there is")
+        );
+    }
+    // First, so that nothing can stand in the way. They must be here as well.
+    assert!(known("blackout") && known("master"));
+    // What units can do is not in the list by name.
+    assert!(r.command("cyan 20", 0).is_ok());
+}
+
+#[test]
+fn the_help_is_made_of_the_list() {
+    let mut r = show();
+    let Ok(Reply::Text(all)) = r.command("help", 0) else {
+        panic!("no help");
+    };
+    assert!(ACTIONS.iter().all(|a| all.contains(a.form)));
+    let one = help("store").unwrap();
+    assert_eq!(
+        one,
+        "  store CUE: Store a cue\n  it takes the values set by hand"
+    );
+    assert!(help("fly").is_err());
+    let e = r.command("store", 0).unwrap_err();
+    assert_eq!(e, format!("wrong use of store\n{one}"));
+}
+
+#[test]
+fn the_page_knows_what_to_fill_in() {
+    let find = |form: &str| ACTIONS.iter().find(|a| a.form == form).unwrap();
+    let a = find("time CUE UP [DOWN [DELAY]]");
+    assert_eq!((a.start(), a.asks()), ("time", true));
+    let a = find("name cue|list|group|preset NUMBER NAME");
+    assert_eq!((a.start(), a.asks()), ("name", true));
+    let a = find("g [LIST]");
+    assert_eq!((a.start(), a.asks()), ("g", false));
+    let a = find("ATTRIBUTE PERCENT");
+    assert_eq!((a.start(), a.asks()), ("", true));
+    let a = find("f all");
+    assert_eq!((a.start(), a.asks()), ("f all", false));
+}

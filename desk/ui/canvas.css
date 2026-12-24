@@ -258,6 +258,20 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .shows summary { cursor: pointer; padding: 6px 0; }
 details.shows > ul, .shows details > * + * { margin-top: 8px; }
 .shows .row { display: flex; flex-wrap: wrap; gap: 8px; }
+/* The field that finds things */
+#find { display: flex; align-items: center; gap: var(--gap); background: none; white-space: nowrap; }
+#find[aria-expanded=true] { background: var(--button); }
+.menu.find { width: min(620px, 100vw - 20px); grid-template-columns: minmax(0, 1fr); }
+.find ul { max-height: 52vh; overflow-y: auto; }
+.find li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 6.5em; gap: 14px; align-items: center; min-height: var(--press); padding: 4px 10px; border-radius: var(--round); cursor: pointer; }
+.find li b { font-weight: var(--weight); }
+.find li b, .find li span { overflow-wrap: anywhere; }
+.find li span, .find li em { color: var(--muted); font-size: var(--size-small); font-style: normal; }
+.find li em { text-align: right; }
+.find li:hover { background: var(--chosen); }
+.find li[aria-selected=true] { background: var(--button); }
+.find li[aria-selected=true] em { color: var(--text); }
+.find li.marked { border-left: var(--tape) solid var(--mark); }
 .menu a { color: var(--muted); }
 #gdtf-file, #plugin-file { padding: 4px; max-width: 100%; }
 #gdtf-file::file-selector-button, #plugin-file::file-selector-button { font: inherit; color: inherit; background: var(--button); border: 0; border-radius: var(--round); padding: 3px 10px; margin-right: 10px; cursor: pointer; }

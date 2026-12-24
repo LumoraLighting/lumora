@@ -9,6 +9,7 @@ use std::io::{Cursor, Read};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
+use crate::actions;
 use lumora_engine::cells;
 use lumora_engine::patch::UNIVERSE_SIZE;
 use lumora_engine::profile::{Attribute, Profile, Transition, DIMMER};
@@ -19,55 +20,8 @@ const MAX_NODES: u32 = 4_000_000;
 const MAX_INSTANCES: usize = 4096;
 const MAX_DEPTH: usize = 32;
 
-/// Commands. An attribute with such a name could not be set.
-const RESERVED: [&str; 46] = [
-    "attributes",
-    "b",
-    "back",
-    "beats",
-    "blackout",
-    "c",
-    "cells",
-    "chase",
-    "circle",
-    "clear",
-    "delete",
-    "f",
-    "follow",
-    "g",
-    "go",
-    "group",
-    "groups",
-    "help",
-    "list",
-    "master",
-    "name",
-    "p",
-    "patch",
-    "preset",
-    "presets",
-    "q",
-    "r",
-    "ramp",
-    "redo",
-    "renumber",
-    "s",
-    "save",
-    "speed",
-    "spread",
-    "step",
-    "stop",
-    "store",
-    "tap",
-    "tempo",
-    "time",
-    "types",
-    "undo",
-    "unpatch",
-    "use",
-    "wave",
-    "x",
-];
+/// Not commands now, but they were kept free from the start.
+const RESERVED: [&str; 3] = ["back", "go", "x"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Imported {
@@ -294,7 +248,9 @@ fn attribute_name(gdtf: &str, inks: bool) -> String {
         "LEDFrequency" => "led_frequency".into(),
         _ => snake(gdtf),
     };
-    if name.is_empty() || RESERVED.contains(&name.as_str()) {
+    // An attribute with the name of a command could not be set.
+    let taken = actions::known(&name) || RESERVED.contains(&name.as_str());
+    if name.is_empty() || taken {
         return format!("{name}_value");
     }
     name

@@ -1,0 +1,353 @@
+//! Everything the desk can do, in one list.
+//!
+//! Buttons, keys, the command line and later macros and AI all use these. A
+//! command that is not here is refused, so that nothing can be left out. The help
+//! and the field that finds things are made from the list.
+
+use serde_json::{json, Value};
+
+/// What an action is for. The help and the page show them by this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Play,
+    Select,
+    Values,
+    Effects,
+    Cues,
+    Things,
+    Rig,
+    File,
+    /// It only tells something.
+    Tell,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 9] = [
+        Kind::Play,
+        Kind::Select,
+        Kind::Values,
+        Kind::Effects,
+        Kind::Cues,
+        Kind::Things,
+        Kind::Rig,
+        Kind::File,
+        Kind::Tell,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Play => "Play",
+            Kind::Select => "Select",
+            Kind::Values => "Values",
+            Kind::Effects => "Effects and tempo",
+            Kind::Cues => "Cues and lists",
+            Kind::Things => "Names, notes and tags",
+            Kind::Rig => "Patch and network",
+            Kind::File => "File and plugins",
+            Kind::Tell => "Look up",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Action {
+    pub kind: Kind,
+    /// How it is written. Words in capitals are to be filled in, what is in
+    /// brackets can be left out, and `|` is between words to choose from.
+    pub form: &'static str,
+    pub name: &'static str,
+}
+
+impl Action {
+    /// Its first word, which says what is done.
+    pub fn word(&self) -> &'static str {
+        let end = self.form.find(' ').unwrap_or(self.form.len());
+        &self.form[..end]
+    }
+
+    /// The part that is the same each time.
+    pub fn start(&self) -> &'static str {
+        let blank = |w: &str| w.starts_with('[') || w.contains('|') || is_blank(w);
+        let mut end = 0;
+        for word in self.form.split(' ') {
+            if blank(word) {
+                break;
+            }
+            end += word.len() + usize::from(end > 0);
+        }
+        &self.form[..end]
+    }
+
+    /// Whether something must be filled in.
+    pub fn asks(&self) -> bool {
+        let rest = self.form[self.start().len()..].trim();
+        !rest.is_empty() && !rest.starts_with('[')
+    }
+}
+
+/// Whether this word of a form is to be filled in.
+pub fn is_blank(word: &str) -> bool {
+    let word = word.trim_matches(|c| "[],".contains(c));
+    !word.is_empty() && word.chars().all(|c| c.is_ascii_uppercase())
+}
+
+const fn a(kind: Kind, form: &'static str, name: &'static str) -> Action {
+    Action { kind, form, name }
+}
+
+use Kind::*;
+pub const ACTIONS: &[Action] = &[
+    a(Play, "g [LIST]", "Go: start the next cue"),
+    a(Play, "b [LIST]", "Back: the cue before"),
+    a(Play, "c CUE [LIST]", "Start a cue"),
+    a(Play, "p", "Pause or resume"),
+    a(Play, "r [LIST]", "Release a cue list"),
+    a(Play, "r all", "Release every cue list"),
+    a(Play, "level PERCENT [LIST]", "Level of a cue list"),
+    a(Play, "master PERCENT", "Master"),
+    a(Play, "blackout [on|off]", "Blackout on or off"),
+    a(Select, "f UNITS", "Select units, a group or cells"),
+    a(Select, "f all", "Select all units"),
+    a(Select, "f none", "Select nothing"),
+    a(Select, "cells", "Select all cells of the selected units"),
+    a(Values, "ATTRIBUTE PERCENT", "Set a value"),
+    a(
+        Values,
+        "ATTRIBUTE PERCENT thru PERCENT",
+        "Spread values over the units",
+    ),
+    a(Values, "ATTRIBUTE dmx NUMBER", "Set a DMX value"),
+    a(Values, "clear", "Clear the values set by hand"),
+    a(Values, "undo", "Undo"),
+    a(Values, "redo", "Redo"),
+    a(
+        Values,
+        "group [NUMBER] NAME",
+        "Save the selection as a group",
+    ),
+    a(
+        Values,
+        "preset [NUMBER] NAME",
+        "Save the values as a preset",
+    ),
+    a(Values, "use PRESET", "Use a preset"),
+    a(
+        Effects,
+        "wave ATTRIBUTE PERCENT",
+        "Wave between the value now and another",
+    ),
+    a(Effects, "chase ATTRIBUTE PERCENT", "Chase"),
+    a(Effects, "step ATTRIBUTE PERCENT", "Step"),
+    a(Effects, "ramp ATTRIBUTE PERCENT", "Ramp"),
+    a(Effects, "circle PERCENT", "Circle"),
+    a(Effects, "speed [ATTRIBUTE] BPM", "Speed of the effects"),
+    a(
+        Effects,
+        "beats [ATTRIBUTE] NUMBER",
+        "Beats for a cycle of the effects",
+    ),
+    a(
+        Effects,
+        "spread [ATTRIBUTE] PERCENT",
+        "Spread the effects over the units",
+    ),
+    a(Effects, "stop [ATTRIBUTE]", "Stop the effects on the units"),
+    a(Effects, "tap", "Tap the tempo"),
+    a(Effects, "one", "This is the first beat"),
+    a(Effects, "tempo BPM", "Tempo"),
+    a(Cues, "store CUE", "Store a cue"),
+    a(Cues, "list LIST", "Work with another cue list"),
+    a(Cues, "list NUMBER NAME", "Make a cue list, or name it"),
+    a(Cues, "time CUE UP [DOWN [DELAY]]", "Fade times of a cue"),
+    a(Cues, "time CUE PART UP|off", "Own time for a part of a cue"),
+    a(
+        Cues,
+        "follow CUE SECONDS|off",
+        "Start the next cue by itself",
+    ),
+    a(
+        Cues,
+        "shift CUE SECONDS [reverse|middle|ends]",
+        "Start the units one after another",
+    ),
+    a(Cues, "shift CUE off", "Start the units together"),
+    a(Cues, "mib CUE on|off", "Move in black before a cue"),
+    a(Cues, "mib all on|off", "Move in black for all cues"),
+    a(Cues, "tempo CUE BPM|off", "Tempo when a cue starts"),
+    a(
+        Cues,
+        "priority LEVEL [LIST]",
+        "Priority of a cue list, 1 to 9",
+    ),
+    a(
+        Cues,
+        "release SECONDS|off [LIST]",
+        "How long a cue list fades out",
+    ),
+    a(Things, "name CUE [NAME]", "Name a cue"),
+    a(
+        Things,
+        "name cue|list|group|preset NUMBER NAME",
+        "Give another name",
+    ),
+    a(Things, "renumber CUE FREE", "Give a cue another number"),
+    a(
+        Things,
+        "renumber cue|list|group|preset NUMBER FREE",
+        "Give another number",
+    ),
+    a(
+        Things,
+        "colour cue|list|group|preset NUMBER COLOUR|off",
+        "Mark with a colour, 1 to 6",
+    ),
+    a(
+        Things,
+        "note cue|list|group|preset NUMBER [TEXT|off]",
+        "Write or read a note",
+    ),
+    a(Things, "tag cue|list|group|preset NUMBER TAGS", "Add tags"),
+    a(
+        Things,
+        "untag cue|list|group|preset NUMBER TAGS",
+        "Take tags away",
+    ),
+    a(Things, "delete cue|list|group|preset OLD", "Delete"),
+    a(Things, "restore [DELETED]", "Bring back what was deleted"),
+    a(Rig, "patch UNITS TYPE ADDRESS", "Patch units"),
+    a(Rig, "patch UNITS ADDRESS", "Move units to another address"),
+    a(Rig, "unpatch UNITS", "Remove units from the patch"),
+    a(Rig, "output UNIVERSES sacn", "Send as sACN multicast"),
+    a(
+        Rig,
+        "output UNIVERSES sacn|artnet IP [UNIVERSE]",
+        "Send to one receiver",
+    ),
+    a(
+        Rig,
+        "output UNIVERSES add sacn|artnet IP [UNIVERSE]",
+        "Send to one more receiver",
+    ),
+    a(
+        Rig,
+        "output UNIVERSES off|default",
+        "Do not send, or send as the others",
+    ),
+    a(File, "save [FILE]", "Save the show"),
+    a(File, "open FILE", "Open a show"),
+    a(File, "open! FILE", "Open a show without saving this one"),
+    a(File, "new [with lamps] FILE", "Make a new show"),
+    a(
+        File,
+        "new! [with lamps] FILE",
+        "Make a new show without saving this one",
+    ),
+    a(
+        File,
+        "earlier VERSION FILE",
+        "Open a copy of an earlier version",
+    ),
+    a(
+        File,
+        "earlier! VERSION FILE",
+        "Open an earlier version without saving",
+    ),
+    a(
+        File,
+        "plugin PLUGIN on|off|remove",
+        "Turn a plugin on or off",
+    ),
+    a(
+        File,
+        "plugin PLUGIN play|values|master|look",
+        "Let in a plugin of your own",
+    ),
+    a(File, "q", "Quit"),
+    a(File, "q!", "Quit without saving"),
+    a(Tell, "help [WORD]", "What can be done"),
+    a(Tell, "s", "What the cue list does now"),
+    a(Tell, "list", "The cues"),
+    a(Tell, "lists", "The cue lists"),
+    a(Tell, "groups", "The groups"),
+    a(Tell, "presets", "The presets"),
+    a(Tell, "attributes", "The names of what units can do"),
+    a(Tell, "tags [TAG]", "What has which tag"),
+    a(Tell, "uses cue|group|preset NUMBER", "Where it is used"),
+    a(Tell, "deleted", "What can be brought back"),
+    a(Tell, "patch", "The patch"),
+    a(Tell, "types", "The types of units"),
+    a(Tell, "output", "Where the universes go"),
+    a(Tell, "earlier", "The versions before the last saves"),
+    a(Tell, "plugins", "The plugins"),
+];
+
+/// More about some of the words.
+const MORE: &[(&str, &str)] = &[
+    ("f", "for example f 1 thru 12, f 1 5 9, f Front, f group 2, or f 25.1 thru 25.4 for cells"),
+    ("store", "it takes the values set by hand"),
+    ("time", "a part is dimmer, position, colour, beam or an attribute. It can have UP DOWN DELAY too"),
+    ("shift", "the last unit starts SECONDS after the first. dimmer, position and so on can come before SECONDS"),
+    ("mib", "lamps that are dark before the cue move to their place in it"),
+    ("patch", "for example patch 25 thru 30 TYPE 4.1 for universe 4, address 1. A type with two start addresses needs both, such as 4.1 5.1"),
+    ("output", "for example output 1 thru 4 sacn, or output all artnet 10.0.0.5. UNIVERSE is the number there of the first one, and Art-Net counts from 0"),
+    ("release", "off is as cues without a time"),
+    ("priority", "a list with a higher one wins, 5 is normal"),
+    ("beats", "a cycle takes that many beats of the tempo"),
+    ("spread", "0 is all units together"),
+    ("delete", "a name works as well as a number"),
+    ("plugin", "what a plugin of your own may do can be more than one of them"),
+];
+
+/// Whether there is an action with this first word.
+pub fn known(word: &str) -> bool {
+    ACTIONS.iter().any(|a| a.word() == word && !is_blank(word))
+}
+
+/// All of them, or those with this first word.
+pub fn help(word: &str) -> Result<String, String> {
+    let line = |a: &Action| format!("  {}: {}", a.form, a.name);
+    if word.is_empty() {
+        let all = Kind::ALL.map(|kind| {
+            let of = ACTIONS.iter().filter(|a| a.kind == kind).map(line);
+            format!("{}\n{}", kind.name(), of.collect::<Vec<_>>().join("\n"))
+        });
+        return Ok(all.join("\n") + "\nhelp WORD tells more about one of them");
+    }
+    let mut lines: Vec<String> = ACTIONS
+        .iter()
+        .filter(|a| a.word() == word)
+        .map(line)
+        .collect();
+    if lines.is_empty() {
+        return Err(unknown(word));
+    }
+    let more = MORE.iter().filter(|(of, _)| *of == word);
+    lines.extend(more.map(|(_, text)| format!("  {text}")));
+    Ok(lines.join("\n"))
+}
+
+pub fn unknown(word: &str) -> String {
+    format!("unknown command {word}. help shows what there is")
+}
+
+/// What to say when `word` was not used as it can be.
+pub fn wrong_use(word: &str) -> String {
+    format!("wrong use of {word}\n{}", help(word).unwrap_or_default())
+}
+
+/// For the page.
+pub fn json() -> Value {
+    // Quitting is for the terminal.
+    let here = ACTIONS.iter().filter(|a| !a.word().starts_with('q'));
+    let all = here.map(|a| {
+        json!({
+            "kind": a.kind.name(),
+            "form": a.form,
+            "start": a.start(),
+            "asks": a.asks(),
+            "tells": a.kind == Tell,
+            "name": a.name,
+        })
+    });
+    Value::Array(all.collect())
+}

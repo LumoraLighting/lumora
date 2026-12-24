@@ -33,14 +33,12 @@ use lumora_engine::wire::{
 };
 use serde_json::{json, Value};
 
+use crate::actions;
 use crate::canvas::{self, Page};
 use crate::editor::{self, Editor, Target};
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
 use crate::show::{List, Show};
-
-pub const HELP: &str =
-    "Enter or g: go | b: back | c NUMBER: go to cue | p: pause or resume | r: release, r all: every list | level PERCENT: the dimmers of the list | with a list number after it, g, b, c NUMBER, r and level PERCENT are for that list | s: status | tap, or tempo BPM: the beat for effects | one: this is the first beat | blackout: off or back on | master PERCENT | save [FILE] | open FILE | new FILE, or new with lamps FILE: an empty show | earlier: list the versions before the last save | earlier NUMBER FILE: open a copy of one | q: quit | plugins | help: editing commands";
 
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
@@ -501,6 +499,10 @@ impl Runner {
             let dark = dark(blackout, master);
             return Ok(Reply::Text(dark.unwrap_or("full light".into())));
         }
+        // An empty line is go.
+        if !(word.is_empty() || actions::known(word) || self.editor.sets(word)) {
+            return Err(actions::unknown(word));
+        }
         if let Link::Here(stage) = &mut self.link {
             stage.advance(now_us)?;
         }
@@ -541,7 +543,7 @@ impl Runner {
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
             ("plugins", "") => return Ok(Reply::Plugins(Order::List)),
             ("plugin", words) => return order(words).map(Reply::Plugins),
-            ("help", "") => return Ok(Reply::Text(format!("{HELP}\n{}", editor::HELP))),
+            ("help", word) => return actions::help(word).map(Reply::Text),
             ("earlier", "") => return Ok(Reply::Versions),
             ("open" | "new" | "earlier", _) if !self.is_saved() => {
                 return Err(format!(
@@ -703,7 +705,7 @@ impl Runner {
             false => BTreeMap::new(),
         };
         let Some(result) = self.editor.command(word, rest, &running) else {
-            return Err(format!("unknown command. {HELP}"));
+            return Err(actions::unknown(word));
         };
         let mut reply = result?;
         let before = self.universes.clone();

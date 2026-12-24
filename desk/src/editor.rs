@@ -9,6 +9,7 @@ use std::fmt::Display;
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 
+use crate::actions;
 use crate::objects::{self, About, Marks};
 use crate::show::{self, preset_value, Level, List, Show, PRIORITIES};
 use crate::trash::{Thrown, What};
@@ -21,22 +22,6 @@ use lumora_engine::profile::{Profile, Transition};
 use lumora_engine::rig::{self, places, Rig, Types, Unit, Units};
 use lumora_engine::route::{Protocol, Route, Routes, ARTNET_PORT, SACN_PORT};
 use lumora_engine::wire::MAIN;
-
-pub const HELP: &str = "f 1 thru 12: select units (also f all, f 1 5 9) | f 25.1 thru 25.4: select cells of a unit | cells: all cells of the selected units | dimmer 50: set percent | pan 40 thru 60: spread
-colour_wheel_1 dmx 43: set a DMX value | attributes: list names | clear: empty the programmer
-store NUMBER: save the programmer in a cue | time NUMBER UP [DOWN [DELAY]], also for dimmer, position, colour, beam or an attribute: time NUMBER colour UP (or off) | follow NUMBER SECONDS (or off)
-shift NUMBER SECONDS: the selected units start one after another, the last one SECONDS after the first. Add reverse, middle or ends for another order, or dimmer, position and so on before SECONDS | shift NUMBER off
-mib NUMBER on (or off, or mib all on): lamps that are dark before the cue move to their place in it
-group NAME: name the selected units, then f NAME, or f group NUMBER | preset NAME: name the programmer values, then use NAME, or use NUMBER | group NUMBER NAME and preset NUMBER NAME say the number too
-name preset NUMBER NAME: give it another name | renumber preset OLD NEW | colour preset NUMBER 1 to 6 (or off). The same for group, list and cue
-note cue NUMBER TEXT (or off): something to remember. Without TEXT it is shown | tag cue NUMBER TAG, TAG | untag cue NUMBER TAG | also for group, preset and list | tags: what has which tag | tags TAG | uses preset NUMBER: the cues it is in | uses cue NUMBER: the presets in it
-delete cue NUMBER (or group and preset, by NUMBER or NAME) | deleted: what can be brought back | restore [NUMBER]: bring back the last one, or NUMBER from deleted | renumber OLD NEW: for cues
-wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
-speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
-name NUMBER TEXT: name a cue, without TEXT the name is removed | tempo NUMBER BPM (or off): the tempo when a cue starts
-patch 25 thru 30 TYPE 4.1: add units from universe 4, address 1, or change them. A type with two start addresses needs both, such as 4.1 5.1 | unpatch 25 thru 30 | patch: list | types
-output: where the universes go | output 1 thru 4 sacn (or all, for multicast) | output 1 sacn ADDRESS [UNIVERSE] | output 5 artnet ADDRESS [UNIVERSE]: UNIVERSE is the number there of the first one, and Art-Net counts from 0 | output 1 add artnet ADDRESS: send there too | output 5 off | output 5 default: as all
-list: show the cues | list NUMBER: work with another cue list | list NUMBER NAME: name a list, or make one | delete list NUMBER | lists | priority 1 to 9 [LIST]: a list with a higher one wins, 5 is normal | release SECONDS (or off) [LIST]: how long a list fades out | groups | presets | undo | redo";
 
 /// Effects in the cues: where their values are going.
 pub type Running = BTreeMap<Key, u16>;
@@ -547,6 +532,11 @@ impl Editor {
         self.state.programmer.iter().map(|(k, e)| (k, e.value))
     }
 
+    /// Whether this is something that a unit can do, so that it can be set.
+    pub fn sets(&self, word: &str) -> bool {
+        self.types.values().any(|p| rig::reaches(p, word))
+    }
+
     /// Run a command, or return `None` if it is not an editing command. A
     /// failed command changes nothing.
     pub fn command(
@@ -739,8 +729,8 @@ impl Editor {
                 | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note" | "tag"
                 | "untag" | "uses" | "deleted" | "restore",
                 _,
-            ) => Err(format!("wrong use of {word}\n{HELP}")),
-            _ if self.types.values().any(|p| rig::reaches(p, word))
+            ) => Err(actions::wrong_use(word)),
+            _ if self.sets(word)
                 && effects::split(word)
                     .is_none_or(|_| self.attributes.iter().any(|a| a == word)) =>
             {
