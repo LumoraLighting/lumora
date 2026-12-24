@@ -910,15 +910,15 @@ fn cues_follow_the_layers_and_get_no_values_of_their_own_from_them() {
     let file: Value = serde_json::from_str(&stored).unwrap();
     assert_eq!(file["presets"][&id]["cyan"].as_object().unwrap().len(), 1);
 
+    // The cues follow when the preset is saved again.
     let (changed, _) = with_layers(&stored, each_layer(21000, 31000, 41000));
-    let want = [ten, 21000, 31000, 41000];
-    // Opened, and as changes that were not saved.
-    let mut opened = family_desk(&changed);
-    say(&mut opened, "g");
-    assert_eq!(cyans(&opened), want);
-    r.recover(&changed, 0).unwrap();
+    let mut r = family_desk(&changed);
+    say(&mut r, "f 33");
+    say(&mut r, "cyan 10");
+    say(&mut r, "preset Mix");
+    say(&mut r, "clear");
     say(&mut r, "g");
-    assert_eq!(cyans(&r), want);
+    assert_eq!(cyans(&r), [ten, 21000, 31000, 41000]);
 
     // A cue that was away follows them when it is back.
     say(&mut r, "delete cue 1");
@@ -1033,4 +1033,73 @@ fn unpatching_a_unit_leaves_the_shared_values() {
     say(&mut r, "f 32");
     say(&mut r, "use Mix");
     assert_eq!(level(&r, 32, "cyan"), 20000);
+}
+
+/// The show opens as it was saved, and as it is.
+fn opens_as_saved(r: &Runner) {
+    let text = r.show();
+    let again = family_desk(&text);
+    assert_eq!(again.show(), text);
+    assert!(again.is_saved());
+}
+
+/// [`shared_mix`] on 31, 32, 34 and 40 in cue 1, which is running.
+fn playing_mix(layers: Layers) -> (Runner, String) {
+    let (mut r, id) = shared_mix(layers);
+    say(&mut r, "f 31 32 34 40");
+    say(&mut r, "use Mix");
+    say(&mut r, "store 1");
+    say(&mut r, "clear");
+    say(&mut r, "g");
+    (r, id)
+}
+
+/// What cue 1 has for the cyan of a unit.
+fn in_cue(r: &Runner, id: &str) -> Value {
+    let file: Value = serde_json::from_str(&r.show()).unwrap();
+    let changes = file["cues"][0]["changes"].as_array().unwrap();
+    let is = |c: &&Value| c["fixture"] == id && c["attribute"] == "cyan";
+    changes.iter().find(is).unwrap()["value"].clone()
+}
+
+#[test]
+fn cues_follow_the_layers_at_once_when_a_family_or_type_changes() {
+    let (mut r, _) = playing_mix(each_layer(20000, 30000, 40000));
+    for (line, unit, want) in [
+        ("family t2 off", 34, 40000),
+        ("family other Robe T", 40, 30000),
+        // By now a T2 has no family.
+        ("patch 32 t2 7.101", 32, 40000),
+    ] {
+        let before = r.show();
+        let id = format!("unit-{unit}");
+        let old = in_cue(&r, &id);
+        say(&mut r, line);
+        assert_eq!(in_cue(&r, &id), want, "{line}");
+        opens_as_saved(&r);
+        // One step takes it all back.
+        say(&mut r, "undo");
+        assert_eq!(in_cue(&r, &id), old, "{line}");
+        assert_eq!(r.show(), before, "{line}");
+        say(&mut r, "redo");
+        assert_eq!(in_cue(&r, &id), want, "{line}");
+    }
+}
+
+#[test]
+fn a_value_that_no_layer_gives_any_more_stays_linked() {
+    let layers = Layers {
+        families: of("Robe T", &[("cyan", 30000)]),
+        ..Layers::default()
+    };
+    let (mut r, _) = shared_mix(layers);
+    say(&mut r, "f 34");
+    say(&mut r, "use Mix");
+    say(&mut r, "store 1");
+    say(&mut r, "clear");
+    say(&mut r, "family t2 off");
+    assert_eq!(in_cue(&r, "unit-34"), 30000);
+    assert!(say(&mut r, "uses preset Mix").contains("cue 1"));
+    opens_as_saved(&r);
+    assert!(say(&mut family_desk(&r.show()), "uses preset Mix").contains("cue 1"));
 }

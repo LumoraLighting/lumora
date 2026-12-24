@@ -517,24 +517,6 @@ fn take_into_own(
     take_own(preset, layers, &values, sources);
 }
 
-/// Give the cues what presets in layers have today. Only the editor knows the
-/// types, so this cannot be done when the show is read.
-fn follow_layers(show: &mut Show, kinds: &Kinds) {
-    if show.preset_shared.is_empty() {
-        return;
-    }
-    let sources = Sources::new(kinds, &show.families);
-    for (id, layers) in &show.preset_shared {
-        let Some(object) = show.presets.get(id) else {
-            continue;
-        };
-        let taking = sources.of(&object.holds, Some(layers));
-        for list in show.lists.values_mut() {
-            list.cues.update_links(id, |key| taking.value(key));
-        }
-    }
-}
-
 const MAX_UNDO: usize = 200;
 
 #[derive(Clone, PartialEq)]
@@ -1019,7 +1001,6 @@ impl Editor {
             asleep: Hands::default(),
         };
         editor.patched();
-        follow_layers(&mut editor.state.show, &editor.kinds);
         editor.set_hands(hands);
         editor
     }
@@ -1356,14 +1337,9 @@ impl Editor {
             self.state.show = Show { tempo, ..show };
             self.revision += 1;
             self.patched();
-            follow_layers(&mut self.state.show, &self.kinds);
             return;
         }
         self.set_what("changes that were not saved");
-        let patch = show.patch.as_ref().unwrap_or(&self.rig);
-        let kinds = Kinds::new(patch, &self.types);
-        let mut show = show;
-        follow_layers(&mut show, &kinds);
         let _ = self.edit(|s, _, _| {
             s.show = show;
             if !s.show.lists.contains_key(&s.list) {
@@ -2598,6 +2574,7 @@ impl Editor {
             let gone: usize = lists.map(|l| l.cues.retain(fits)).sum();
             s.show.remove_units(&removed);
             s.show.patch = Some(units.clone());
+            s.follow_layers(&kinds);
             Ok(match gone {
                 0 => String::new(),
                 n => format!(". {n} values are gone from the cues, undo brings them back"),
@@ -2763,8 +2740,10 @@ impl Editor {
             [word] if word.eq_ignore_ascii_case("off") => None,
             words => Some(families::name(said, &kind, &words.join(" "))?),
         };
+        let kinds = self.kinds.clone();
         self.edit(|s, _, _| {
             s.show.families.insert(kind.clone(), family.clone());
+            s.follow_layers(&kinds);
             Ok(match &family {
                 Some(family) => format!("{kind} is in family {family}"),
                 None => format!("{kind} is in no family"),
@@ -4064,6 +4043,35 @@ impl State {
         lists
             .map(|l| l.cues.update_links(id, |k| taking.value(k)))
             .sum()
+    }
+
+    /// Give programmers and cues what presets in layers have now that a unit can
+    /// have another type or family. A value that no layer gives any more stays,
+    /// and so does its link, so that opening the show changes nothing.
+    fn follow_layers(&mut self, kinds: &Kinds) {
+        let ids: Vec<String> = self.show.preset_shared.keys().cloned().collect();
+        for id in ids {
+            let Some(object) = self.show.presets.get(&id) else {
+                continue;
+            };
+            let sources = Sources::new(kinds, &self.show.families);
+            let taking = sources.of(&object.holds, self.show.preset_shared.get(&id));
+            let mut without = Vec::new();
+            for (&at, list) in &self.show.lists {
+                for cue in list.cues.order() {
+                    let linked = list.cues.linked(&cue, &id).unwrap_or_default();
+                    let none = linked.into_iter().filter(|k| taking.value(k).is_none());
+                    without.extend(none.map(|k| (at, cue.clone(), k)));
+                }
+            }
+            self.follow_preset(&id, kinds);
+            for (at, cue, (unit, attribute)) in without {
+                if let Some(list) = self.show.lists.get_mut(&at) {
+                    // It was linked just now, so it can be again.
+                    let _ = list.cues.link(&cue, &unit, &attribute, &id);
+                }
+            }
+        }
     }
 
     /// Put a preset in the programmer for the selected units.
