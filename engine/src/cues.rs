@@ -195,17 +195,21 @@ pub fn group_of(attribute: &str) -> &'static str {
     }
 }
 
-/// The time for an attribute, also in a cell and for all values of its effect:
-/// its own, or that of its group, or `other`.
-pub fn time_of(times: &Times, attribute: &str, other: FadeSettings) -> FadeSettings {
-    if times.is_empty() {
-        return other;
+/// What there is for an attribute, also in a cell and for all values of its effect:
+/// its own, or that of its group.
+pub fn part_of<'a, T>(parts: &'a BTreeMap<String, T>, attribute: &str) -> Option<&'a T> {
+    if parts.is_empty() {
+        return None;
     }
     let attribute = effects::split(attribute).map_or(attribute, |(a, _)| a);
     let attribute = cells::split(attribute).map_or(attribute, |(a, _)| a);
-    let own = times.get(attribute);
-    *own.or_else(|| times.get(group_of(attribute)))
-        .unwrap_or(&other)
+    let own = parts.get(attribute);
+    own.or_else(|| parts.get(group_of(attribute)))
+}
+
+/// The time for an attribute, or `other`.
+pub fn time_of(times: &Times, attribute: &str, other: FadeSettings) -> FadeSettings {
+    *part_of(times, attribute).unwrap_or(&other)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -157,6 +157,7 @@ struct Sent {
     /// The revision of the editor that this was.
     revision: Option<u64>,
     lists: BTreeMap<u64, List>,
+    features: BTreeMap<String, BTreeSet<String>>,
     patch: Option<Units>,
     outputs: Option<Routes>,
     values: BTreeMap<Key, u16>,
@@ -1150,8 +1151,13 @@ impl Runner {
             return Ok(format!(". Press go in {name} to see it on stage"));
         }
         let over = |l: &&ListLook| {
-            let priority = lists.get(&l.number).map_or(0, |l| l.priority);
-            l.current.is_some() && priority > lists[&chosen].priority
+            let show = self.editor.show();
+            let of = |list, attribute: &str| show.priority_for(list, attribute);
+            let mut set = self.editor.programmer().map(|((_, a), _)| a);
+            let over = lists
+                .get(&l.number)
+                .is_some_and(|l| set.any(|a| of(l, a) > of(&lists[&chosen], a)));
+            l.current.is_some() && over
         };
         Ok(match look.lists.iter().find(over) {
             Some(l) => {
@@ -1194,18 +1200,22 @@ impl Runner {
         let hands_us = self.editor.take_hands_us();
         let whole = self.sent.revision.is_none();
         let now = &self.editor.show().lists;
+        let features = &self.editor.show().features;
         let mut lists = Vec::new();
         let nothing = List::new(MAIN);
         for (&number, list) in now {
             let sent = self.sent.lists.get(&number);
             let stored = stored.take_if(|(n, ..)| *n == number);
-            if sent != Some(list) || stored.is_some() {
+            // Its priorities go by them.
+            let same = *features == self.sent.features || list.priorities.is_empty();
+            if sent != Some(list) || stored.is_some() || !same {
                 let (cues, cues_gone) = list.cues.since(&sent.unwrap_or(&nothing).cues);
                 lists.push(ListEdit {
                     number,
                     shown: Some(list.number).filter(|n| *n != number),
                     name: list.name.clone(),
                     priority: list.priority,
+                    priorities: self.editor.show().priorities(list),
                     mix: list.mix,
                     release_us: list.release_us,
                     stored: stored.map(|(_, cue, what)| (cue, what)),
@@ -1255,6 +1265,7 @@ impl Runner {
         };
         self.universes = universes;
         self.sent.lists = self.editor.show().lists.clone();
+        self.sent.features = self.editor.show().features.clone();
         self.sent.patch = Some(self.editor.patch().clone());
         self.sent.outputs = Some(self.editor.show().outputs.clone());
         self.sent.values = over;
@@ -1570,6 +1581,7 @@ impl Runner {
                 "note": list.marks.note,
                 "tags": list.marks.tags,
                 "priority": list.priority,
+                "priorities": list.priorities,
                 "mix": list.mix,
                 "release": list.release_us.map(|us| us as f64 / 1e6),
                 "chosen": *at == self.editor.list(),
@@ -1607,6 +1619,7 @@ impl Runner {
             "groups": show.groups.iter().map(group).collect::<Vec<_>>(),
             "presets": presets,
             "macros": macros,
+            "features": show.features,
             "undo": self.editor.next().0,
             "redo": self.editor.next().1,
             "changes": self.editor.log().0.last(),

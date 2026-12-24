@@ -94,8 +94,9 @@ impl Teller<'_> {
                     (None, Some(_)) => format!("{name} gets ready for a later cue"),
                     (None, None) => format!("{name}, from a cue that is gone"),
                 };
-                if list.priority != NORMAL {
-                    out += &format!(", priority {}", list.priority);
+                let priority = self.editor.show().priority_for(list, attribute);
+                if priority != NORMAL {
+                    out += &format!(", priority {priority}");
                 }
                 if list.mix != Mix::Latest && Mix::is_for(attribute) {
                     out += match list.mix {

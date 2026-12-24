@@ -1094,7 +1094,7 @@ const parts = {
   },
 
   lists: {
-    name: "Cue lists", about: "All cue lists. Make them, and press Edit to change or delete one", group: CUES, size: [360, 450],
+    name: "Cue lists", about: "All cue lists. Make them, and press Edit to change or delete one", group: CUES, size: [360, 500],
     make(body) {
       const rows = make("ul", "lists");
       const form = make("form", "new-list");
@@ -1104,6 +1104,31 @@ const parts = {
       const priority = make("select");
       for (let n = 9; n >= 1; n--) priority.add(new Option({ 9: "9 highest", 5: "5 normal", 1: "1 lowest" }[n] ?? n, n));
       label.append(labelText, priority);
+      const partly = make("div", "partly");
+      const part = make("select");
+      part.ariaLabel = "Values with another priority";
+      const partPriority = make("select");
+      partPriority.add(new Option("as the list", "off"));
+      for (let n = 9; n >= 1; n--) partPriority.add(new Option(n, n));
+      partly.title = "Let some of the values have another priority than the rest of the list";
+      partly.append(make("span", "", "Other priority for"), part, partPriority);
+      const drawParts = (l) => {
+        const names = [...new Set([...OWN, ...Object.keys(state.features), ...Object.keys(l.priorities)])];
+        if (document.activeElement !== part && [...part.options].map((o) => o.value).join() !== names.join()) {
+          const was = part.value;
+          part.replaceChildren(...names.map((n) => new Option(title(n), n)));
+          if (names.includes(was)) part.value = was;
+        }
+        partPriority.ariaLabel = `Priority of ${title(part.value)} in ${listName(l)}`;
+        if (document.activeElement !== partPriority) partPriority.value = l.priorities[part.value] ?? "off";
+      };
+      part.addEventListener("change", () => { part.blur(); draw(); });
+      partPriority.addEventListener("change", () => {
+        const l = chosen();
+        const to = partPriority.value;
+        partPriority.blur();
+        if (to !== "off" || l.priorities[part.value]) run(`priority ${to} ${l.number} ${part.value}`);
+      });
       const how = make("label");
       const howText = make("span");
       const mix = make("select");
@@ -1123,7 +1148,7 @@ const parts = {
       const turn = (on) => { editing = on; draw(); };
       const edit = button("Edit", () => turn(true));
       const change = changer({ word: "list", plain: true, done: () => turn(false) });
-      form.append(name, add, edit, label, how, fade);
+      form.append(name, add, edit, label, partly, how, fade);
       form.addEventListener("submit", (event) => {
         event.preventDefault();
         if (!name.value.trim()) return say("Give the cue list a name first.", true);
@@ -1152,6 +1177,7 @@ const parts = {
         change.draw(l, { fixed: l.id === 1 });
         setText(labelText, `Priority of ${listName(l)}`);
         if (document.activeElement !== priority) priority.value = l.priority;
+        drawParts(l);
         setText(howText, `Dimmers of ${listName(l)}`);
         if (document.activeElement !== mix) mix.value = l.mix;
         // What is being typed is for the list that it was begun for.
@@ -1160,6 +1186,75 @@ const parts = {
         setText(fadeText, `Fade out of ${listName(l)}, seconds`);
         seconds.placeholder = state.default_time;
         seconds.value = l.release ?? "";
+      };
+      return { draw };
+    },
+  },
+
+  features: {
+    name: "Feature groups", about: "Parts of the values with a name, such as all gobos. A cue list can give each its own priority", group: CUES, size: [360, 330],
+    make(body) {
+      const rows = make("ul", "features");
+      const none = make("p", "none", "No feature groups yet. Give one a name and press what is in it.");
+      const form = make("form", "feature");
+      const name = field("Name", { maxLength: 30 });
+      const picks = make("div", "picks");
+      const save = make("button", "", "Save");
+      let picked = new Set();
+      let changing = null; // the name of the one in the form
+      const start = (at) => {
+        changing = at;
+        name.value = at ? title(at) : "";
+        picked = new Set(at ? state.features[at] : []);
+        draw();
+      };
+      const stop = button("Cancel", () => start(null));
+      const gone = button("Delete", () => { run(`feature ${changing} off`); start(null); });
+      const row = make("div", "row");
+      row.append(name, save, stop, gone);
+      form.append(row);
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const word = changing ?? name.value.trim().toLowerCase().replace(/\s+/g, "_");
+        if (!word) return say("Give the feature group a name first.", true);
+        if (!picked.size) return say("Press what is in the feature group first.", true);
+        if (!changing && state.features[word]) return say(`${title(word)} is there already. Press it to change it.`, true);
+        run(`feature ${word} ${[...picked].join(" ")}`);
+        start(null);
+      });
+      const scroll = make("div", "scroll");
+      scroll.append(none, rows, picks);
+      const box = make("div", "many");
+      box.append(scroll, form);
+      body.append(box);
+      const fillRows = filled(rows, ([at, has, now]) => {
+        const li = make("li");
+        const b = button("", () => start(at), "choose");
+        b.append(title(at), make("span", "", has.map(title).join(", ")));
+        b.ariaPressed = now;
+        li.append(b);
+        return li;
+      });
+      const fillPicks = filled(picks, ([at, on]) => {
+        const b = button(title(at), () => { picked[on ? "delete" : "add"](at); draw(); });
+        b.ariaPressed = on;
+        return b;
+      });
+      const draw = () => {
+        const all = Object.entries(state.features);
+        if (changing && !state.features[changing]) return start(null);
+        none.hidden = all.length > 0;
+        fillRows(all.map(([at, has]) => [at, has, at === changing]));
+        // An attribute is in one of them at most.
+        const taken = new Set(all.filter(([at]) => at !== changing).flatMap(([, has]) => has));
+        const free = state.attributes.map((a) => a.name).filter((a) => !taken.has(a));
+        for (const a of picked) if (!free.includes(a)) free.push(a);
+        // What it has so far comes first.
+        const has = new Set(state.features[changing]);
+        free.sort((a, b) => has.has(b) - has.has(a));
+        fillPicks(free.map((a) => [a, picked.has(a)]));
+        name.disabled = !!changing;
+        stop.hidden = gone.hidden = !changing;
       };
       return { draw };
     },

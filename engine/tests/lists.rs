@@ -868,3 +868,38 @@ fn nothing_that_mixes_jumps_or_ends_wrong() {
         assert!(!p.status(t).unwrap().fading, "{round}");
     }
 }
+
+#[test]
+fn a_part_of_a_list_can_have_another_priority() {
+    let of = |parts: &[(&str, u8)]| {
+        let parts = parts.iter().map(|(name, p)| (name.to_string(), *p));
+        parts.collect::<std::collections::BTreeMap<String, u8>>()
+    };
+    let at = |v: u16| cues(&[&[("dimmer", v), ("red", v), ("gobo", v)]]);
+    let seen = |p: &Playback, t| ["dimmer", "red", "gobo"].map(|a| get(p, t, a).unwrap());
+    let mut p = playback();
+    p.set_priorities(1, 5, of(&[("colour", 7)]), 0, NOW)
+        .unwrap();
+    p.go(1, &at(1000), 0, NOW).unwrap();
+    p.go(2, &at(30_000), 0, NOW).unwrap();
+    assert_eq!(seen(&p, 0), [30_000, 1000, 30_000]);
+    // What the whole list has does not touch the part, and the other way around.
+    p.set_priority(1, 6, 0, TEN).unwrap();
+    // A gobo does not fade.
+    assert_eq!(seen(&p, 0), [30_000, 1000, 1000]);
+    assert_eq!(seen(&p, 10 * S), [1000, 1000, 1000]);
+    // An attribute goes before its group.
+    let parts = of(&[("colour", 7), ("red", 4), ("beam", 3)]);
+    p.set_priorities(1, 6, parts.clone(), 10 * S, TEN).unwrap();
+    assert_eq!(seen(&p, 10 * S), [1000, 1000, 30_000]);
+    assert_eq!(seen(&p, 20 * S), [1000, 30_000, 30_000]);
+    assert_eq!(p.priorities(1), parts);
+    // It holds for what comes later, and over the programmer.
+    p.set_programmer("f", "dimmer", 5 << 8).unwrap();
+    p.set_programmer("f", "red", 5 << 8).unwrap();
+    p.goto(1, &at(2000), "1", 20 * S, NOW).unwrap();
+    assert_eq!(sent(&mut p, 20 * S), [7, 5, 117]);
+    let mut next = playback();
+    next.restore(p.save());
+    assert_eq!(next.priorities(1), parts);
+}

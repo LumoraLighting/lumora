@@ -41,7 +41,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -328,6 +328,10 @@ pub struct ListEdit {
     pub name: Option<String>,
     /// Lists with a higher one win, whatever is started last.
     pub priority: u8,
+    /// Those of attributes, and of groups of them as in [`crate::cues::GROUPS`],
+    /// that have another one.
+    #[serde(default)]
+    pub priorities: BTreeMap<String, u8>,
     /// How its dimmers go together with those of other lists.
     #[serde(default)]
     pub mix: Mix,
