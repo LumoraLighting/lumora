@@ -80,20 +80,80 @@ pub struct Layers {
     pub universal: Shared,
 }
 
+impl Layers {
+    /// What a unit can take from, the narrowest first. `kind` is its type.
+    fn of<'a>(&'a self, kind: &str, family: Option<&str>) -> impl Iterator<Item = &'a Shared> {
+        let family = family.and_then(|f| self.families.get(f));
+        let narrow = self.types.get(kind).into_iter().chain(family);
+        narrow.chain([&self.universal])
+    }
+
+    /// What a unit of this type and family takes for an attribute. A narrower
+    /// layer wins, also with what it has for all cells over a cell of a wider one.
+    pub fn value(&self, kind: &str, family: Option<&str>, attribute: &str) -> Option<u16> {
+        let mut layers = self.of(kind, family);
+        layers.find_map(|values| for_cell(attribute, |name| values.get(name).copied()))
+    }
+
+    /// The attributes that such a unit can take something for.
+    pub fn names<'a>(
+        &'a self,
+        kind: &str,
+        family: Option<&str>,
+    ) -> impl Iterator<Item = &'a String> {
+        self.of(kind, family).flat_map(Shared::keys)
+    }
+
+    /// The attributes of all shared values.
+    pub fn all_names(&self) -> impl Iterator<Item = &String> {
+        let narrow = self.types.values().chain(self.families.values());
+        narrow.chain([&self.universal]).flat_map(Shared::keys)
+    }
+}
+
 /// A cell without a value of its own has the one that is for all cells.
-pub fn preset_value(preset: &Preset, (unit, attribute): &Key) -> Option<u16> {
-    let level = |name: &str| preset.get(name)?.get(unit);
-    level(attribute).or_else(|| match cells::plain(attribute) {
-        (name, Some(_)) => level(&name),
+fn for_cell(attribute: &str, value: impl Fn(&str) -> Option<u16>) -> Option<u16> {
+    value(attribute).or_else(|| match cells::plain(attribute) {
+        (name, Some(_)) => value(&name),
         _ => None,
     })
 }
 
-/// Whether a unit without a value of its own may take one from another unit.
-fn may_take(preset: &Preset, key: &Key) -> bool {
+/// What a preset without layers has for a unit or cell.
+pub fn preset_value(preset: &Preset, (unit, attribute): &Key) -> Option<u16> {
+    for_cell(attribute, |name| preset.get(name)?.get(unit))
+}
+
+/// What a unit or cell has for itself in a preset that is recorded in layers.
+pub fn own_value(preset: &Preset, (unit, attribute): &Key) -> Option<u16> {
+    for_cell(attribute, |name| match preset.get(name)? {
+        Level::Each(each) => each.get(unit).copied(),
+        Level::All(_) => None,
+    })
+}
+
+/// The value for all units that a preset had before it got layers. A unit takes
+/// it only if no layer has something for it.
+pub fn common_value(preset: &Preset, (_, attribute): &Key) -> Option<u16> {
+    for_cell(attribute, |name| match preset.get(name)? {
+        Level::All(v) => Some(*v),
+        Level::Each(_) => None,
+    })
+}
+
+/// Whether a unit without a value of its own may take one from another unit, or
+/// from a shared layer.
+fn may_take(preset: &Preset, layers: Option<&Layers>, key: &Key) -> bool {
     let name = effects::split(&key.1).map_or(key.1.as_str(), |(a, _)| a);
-    let held = preset.contains_key(&key.1) || preset.contains_key(&cells::plain(&key.1).0);
-    held && !effects::is_position(name) && preset_value(preset, key).is_none()
+    let plain = cells::plain(&key.1).0;
+    let is = |n: &String| *n == key.1 || *n == plain;
+    let held = preset.contains_key(&key.1) || preset.contains_key(&plain);
+    let held = held || layers.is_some_and(|l| l.all_names().any(is));
+    let own = match layers {
+        Some(_) => own_value(preset, key),
+        None => preset_value(preset, key),
+    };
+    held && !effects::is_position(name) && own.is_none()
 }
 
 /// Take new values into a preset. Attributes that are not mentioned stay.
@@ -633,17 +693,23 @@ impl Show {
         }
         // The preset decides if a file was edited by hand.
         for (id, preset) in show.presets.iter() {
+            let layers = show.preset_shared.get(id);
             for list in show.lists.values_mut() {
-                // A unit without a value of its own takes one from another. Only
-                // the editor knows the types, so what the cue has stays.
+                // A unit without a value of its own takes one from another or
+                // from a layer. Only the editor knows the types, so what the cue
+                // has stays.
                 let mut taken = Vec::new();
                 for cue in list.cues.order() {
                     let linked = list.cues.linked(&cue, id).map_err(|e| e.to_string())?;
-                    let may = linked.into_iter().filter(|k| may_take(&preset.holds, k));
+                    let may = linked
+                        .into_iter()
+                        .filter(|k| may_take(&preset.holds, layers, k));
                     taken.extend(may.map(|k| (cue.clone(), k)));
                 }
-                list.cues
-                    .update_links(id, |k| preset_value(&preset.holds, k));
+                list.cues.update_links(id, |k| match layers {
+                    Some(_) => own_value(&preset.holds, k),
+                    None => preset_value(&preset.holds, k),
+                });
                 for (cue, (unit, attribute)) in taken {
                     let linked = list.cues.link(&cue, &unit, &attribute, id);
                     linked.map_err(|e| e.to_string())?;
