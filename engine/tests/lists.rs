@@ -2,8 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use std::sync::Arc;
+
 use lumora_engine::cues::{time_of, CueList, Times};
 use lumora_engine::fade::{Curve, FadeSettings};
+use lumora_engine::formula::Formula;
 use lumora_engine::patch::Patch;
 use lumora_engine::playback::{Mix, Playback, Shape};
 use lumora_engine::profile::{Attribute, Profile, Renderer, Transition, FRAME_SIZE};
@@ -720,7 +723,7 @@ fn lists_mix_their_dimmers() {
         (Mix::Multiply, 0, 78, 19),
     ] {
         let mut p = playback();
-        p.set_mix(2, mix, 0, NOW).unwrap();
+        p.set_mix(2, mix.clone(), 0, NOW).unwrap();
         p.go(2, &at(100), 0, NOW).unwrap();
         assert_eq!(sent(&mut p, 0)[..2], [alone, 100], "{mix:?}");
         p.go(1, &at(200), 0, NOW).unwrap();
@@ -788,6 +791,36 @@ fn what_mixes_fades_in_and_out_and_has_a_level() {
     assert_eq!(get(&p, 40 * S, "dimmer.amount"), Some(65_535));
 }
 
+fn own(formula: &str) -> Mix {
+    Mix::Own(Arc::new(Formula::new("test/own", "Own", formula).unwrap()))
+}
+
+#[test]
+fn a_plugin_can_say_how_lists_mix() {
+    let at = |v: u16| cues(&[&[("dimmer", v), ("red", v)]]);
+    let mut p = playback();
+    p.set_mix(2, own("1 - (1 - under) * (1 - own)"), 0, NOW)
+        .unwrap();
+    p.go(1, &at(32_768), 0, NOW).unwrap();
+    p.go(2, &at(32_768), 0, TEN).unwrap();
+    assert_eq!(sent(&mut p, 0)[0], 128);
+    assert_eq!(sent(&mut p, 10 * S)[..2], [192, 128]);
+    // The level is how much it does.
+    p.set_level(2, u16::MAX / 2);
+    assert_eq!(sent(&mut p, 10 * S)[0], 160);
+    p.set_level(2, u16::MAX);
+    // Another formula fades, and is there after a crash.
+    p.set_mix(2, own("abs(under - own)"), 10 * S, TEN).unwrap();
+    assert_eq!(sent(&mut p, 10 * S)[0], 192);
+    let saved = serde_json::to_string(&p.save()).unwrap();
+    let mut next = playback();
+    next.restore(serde_json::from_str(&saved).unwrap());
+    assert_eq!(next.mix(2), own("abs(under - own)"));
+    assert_eq!(sent(&mut next, 20 * S)[0], 0);
+    next.release(1, 20 * S, NOW).unwrap();
+    assert_eq!(sent(&mut next, 20 * S)[0], 128);
+}
+
 /// Random orders of everything that changes how lists mix.
 #[test]
 fn nothing_that_mixes_jumps_or_ends_wrong() {
@@ -812,7 +845,11 @@ fn nothing_that_mixes_jumps_or_ends_wrong() {
             match what {
                 0 => p.set_priority(list, 4 + random(3) as u8, t, s).unwrap(),
                 1 => {
-                    let mix = Mix::ALL[random(6) as usize];
+                    let mix = match random(8) as usize {
+                        6 => own("own + (under - own) / 2 * there"),
+                        7 => own("abs(under - own)"),
+                        i => Mix::ALL[i].clone(),
+                    };
                     p.set_mix(list, mix, t, s).unwrap();
                 }
                 2 => {
@@ -860,6 +897,8 @@ fn nothing_that_mixes_jumps_or_ends_wrong() {
                 Mix::Add => (under + v).min(65_535.0),
                 Mix::Subtract => (under - v).max(0.0),
                 Mix::Multiply => under * v / 65_535.0,
+                Mix::Own(f) if f.text().starts_with("abs") => (under - v).abs(),
+                Mix::Own(_) => out.map_or(v, |under| (under + v) / 2.0),
             });
         }
         let end = f64::from(sent(&mut p, t)[0]);

@@ -231,6 +231,7 @@ r 2
 | `curve late 0 0 50 0 100 100` | Make a curve for faders, as points of fader and value in percent. `curve late off` deletes it, and `curves` shows them |
 | `fader late 2` | The level of list 2 moves its dimmers by this curve. `fader linear 2 colour` lets it move the colours too, and `fader off 2 colour` stops that |
 | `mix highest 2` | How the dimmers of list 2 go together with those of other lists: `latest` (LTP, as they start), `highest` (HTP), `lowest`, `add`, `subtract` or `multiply` |
+| `mix blends/screen 2` | List 2 mixes as a plugin says, here `blends`. `mixes` shows the ways there are |
 | `release 0 2` | List 2 goes out at once when it is released. `release off 2` takes the time away again |
 | `delete list 2` | Delete the list. If it is on stage, its light fades out |
 
@@ -240,6 +241,7 @@ r 2
 - The level of a list can move several parts of the values at once, each by its own curve. A dimmer is scaled, and other values go from what is under the list to what the list says. A value that does not fade, such as a gobo, changes when its curve passes half. `linear`, `slow`, `fast`, `smooth` and `full` are always there, and `full` stays whatever the level is. On the control page, draw your own in **Fader curves** and choose them in **Cue lists**.
 - The time to fade in goes for everything in the cue that starts the list, in place of its own times and shifts. The cues after that are as they say.
 - A list that mixes lies over all lists with the same priority that do not, whatever is started last. Only dimmers mix, and all else is as before. With `multiply`, a dimmer at 50 halves what the other lists give. The level of the list is how much it does.
+- A way to mix from a plugin is copied into the list when you choose it. The list then goes on in the same way when the plugin is turned off, changed or missing, also on another computer. Choose it again to get a changed one. A show with one cannot be opened with an older Lumora.
 - When you store in the cue that is on stage, its list takes over what you stored, so the light stays after `clear`. A list with a higher priority still wins, and the reply then says so.
 - Release fades to what the other lists say, and not to dark.
 - Go in a list with only one cue starts that cue again, so it can take back what another list took.
@@ -427,6 +429,27 @@ A plugin can have parts of its own. Turn the plugin on, press **Edit** on the ca
 - A part can see the cues of all lists, and start a certain one if its plugin may run cues. `plugins/cues` shows how.
 - To make one, see `plugins/breathe`: `parts` in `plugin.json` has the name, the size and the file, and `breath.html` is the part. `desk/ui/part.js` says what it can do. It gets the colours and buttons of Lumora by itself. Press Edit and Done to see a change in the file.
 - Without `run` in `plugin.json`, a plugin can be only a part, such as a large Go button.
+
+### Ways to mix from a plugin
+A plugin can have its own ways to mix the dimmers of cue lists. Turn it on, and they are in **Cue lists** beside "Dimmers of" and in `mix`. `blends` comes with Lumora and has four:
+
+| Way | Does |
+|---|---|
+| `blends/screen` | Both lists give light, but never more than full: 50 and 50 become 75 |
+| `blends/power` | Added as power: 50 and 50 become 71 |
+| `blends/average` | Halfway between the two. Alone, the list is as it is |
+| `blends/difference` | How far they are from each other: 50 and 50 become 0 |
+
+To make one, write a formula in `plugin.json`. No program is needed:
+
+```json
+{ "about": "My ways to mix.", "may": [],
+  "mixes": { "screen": { "name": "Screen", "formula": "1 - (1 - under) * (1 - own)" } } }
+```
+
+- `under` is what the other lists give and `own` is what this one says, both from 0 to 1. `there` is 1 where another list holds the dimmer and 0 where none does.
+- It can use `+ - * /`, parentheses, numbers, `min(a, b)`, `max(a, b)`, `abs(a)` and `sqrt(a)`. What comes out is cut off at 0 and 1, and dividing by 0 gives 0.
+- The engine does the sums itself, so a plugin cannot delay the light. A formula that makes no sense is refused with the reason.
 
 ### Stream Deck with Bitfocus Companion
 Companion 4.0 or later, on the same computer as Lumora, can run the show from a Stream Deck or anything else that it supports.

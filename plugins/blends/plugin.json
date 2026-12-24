@@ -1,0 +1,10 @@
+{
+  "about": "More ways to mix the dimmers of cue lists.",
+  "may": [],
+  "mixes": {
+    "screen": { "name": "Screen", "formula": "1 - (1 - under) * (1 - own)" },
+    "power": { "name": "Power sum", "formula": "sqrt(under * under + own * own)" },
+    "average": { "name": "Halfway between", "formula": "own + (under - own) / 2 * there" },
+    "difference": { "name": "Difference", "formula": "abs(under - own)" }
+  }
+}

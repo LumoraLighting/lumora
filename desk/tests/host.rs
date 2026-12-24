@@ -191,3 +191,32 @@ fn plugins_that_misbehave_are_ended_or_given_up() {
     desk.until("only until you quit");
     assert_eq!(std::fs::read_to_string(&list).unwrap(), "{");
 }
+
+/// `blends` comes with Lumora, and has no program.
+#[test]
+fn a_way_to_mix_stays_when_its_plugin_is_off() {
+    let stage = Stage::new("host mixes");
+    let mut desk = Desk::open(stage.send("a.json"));
+    desk.say("f all\ndimmer 50\nstore 1\nlist 2 Song\nf all\ndimmer 50\nstore 1\nclear\n");
+    desk.say("mix blends/screen 2\n");
+    desk.until("must be on");
+    desk.say("plugin blends on\n");
+    desk.until("blends is on");
+    desk.say("plugins\nmixes\nmix blends/screen 2\n");
+    desk.until("blends: ready");
+    desk.until("mix as Screen");
+    desk.say("c 1\nlist 1\nc 1\n");
+    stage.wait_for(DIMMER, 192);
+    desk.say("plugin blends off\n");
+    desk.until("blends is off");
+    desk.say("save\n");
+    desk.until("saved");
+    std::thread::sleep(Duration::from_millis(200));
+    stage.drain();
+    assert_eq!(stage.packet().0[DIMMER], 192);
+    quit(desk);
+    let mut desk = Desk::open(stage.send("a.json"));
+    desk.say("list 1\nc 1\nlist 2\nc 1\n");
+    stage.wait_for(DIMMER, 192);
+    quit(desk);
+}

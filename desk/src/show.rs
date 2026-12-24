@@ -672,7 +672,10 @@ fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), Stri
                     }
                     list.priorities = all;
                 }
-                ("mix", value) => list.mix = Mix::deserialize(value).map_err(|_| wrong)?,
+                ("mix", value) => {
+                    let mix = Mix::deserialize(value);
+                    list.mix = mix.map_err(|e| format!("{wrong}. mix: {e}"))?;
+                }
                 ("fade_us", value) => {
                     let us = value.as_i64().filter(|us| (0..=LONGEST_US).contains(us));
                     list.fade_us = Some(us.ok_or(wrong)?);

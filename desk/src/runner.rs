@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::net::SocketAddrV4;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumora_engine::cells;
@@ -19,9 +20,10 @@ use lumora_engine::client::Client;
 use lumora_engine::cues::{CueList, Shift};
 use lumora_engine::effects::{self, Param, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
+use lumora_engine::formula::Formula;
 use lumora_engine::masters::Masters;
 use lumora_engine::output::Output;
-use lumora_engine::playback::{Key, Playback, Shape};
+use lumora_engine::playback::{Key, Mix, Playback, Shape};
 use lumora_engine::profile::{Frame, Profile, Transition};
 use lumora_engine::rig::{self, Rig, Types, Units};
 use lumora_engine::route::Routes;
@@ -425,6 +427,11 @@ impl Runner {
     }
 
     /// Add a type that units can be patched as.
+    /// See [`Editor::set_mixes`].
+    pub fn set_mixes(&mut self, mixes: Vec<Arc<Formula>>) {
+        self.editor.set_mixes(mixes);
+    }
+
     pub fn add_type(&mut self, name: &str, profile: Profile) -> Result<(), String> {
         self.editor.add_type(name, profile)
     }
@@ -1231,7 +1238,7 @@ impl Runner {
                     name: list.name.clone(),
                     priority: list.priority,
                     priorities: self.editor.show().priorities(list),
-                    mix: list.mix,
+                    mix: list.mix.clone(),
                     fade_us: list.fade_us,
                     faders: self.editor.show().faders(list),
                     release_us: list.release_us,
@@ -1605,7 +1612,12 @@ impl Runner {
                 "tags": list.marks.tags,
                 "priority": list.priority,
                 "priorities": list.priorities,
-                "mix": list.mix,
+                "mix": list.mix.word(),
+                // The formula that it has. One from a plugin can be another by now.
+                "mix_own": match &list.mix {
+                    Mix::Own(f) => json!({ "name": f.name(), "formula": f.text() }),
+                    _ => json!(null),
+                },
                 "fade_in": list.fade_us.map(|us| us as f64 / 1e6),
                 "faders": list.faders,
                 "release": list.release_us.map(|us| us as f64 / 1e6),
@@ -1662,6 +1674,11 @@ impl Runner {
             "macros": macros,
             "features": show.features,
             "curves": curves,
+            "mixes": self.editor.mixes().iter().map(|f| json!({
+                "id": f.id(),
+                "name": f.name(),
+                "formula": f.text(),
+            })).collect::<Vec<_>>(),
             "undo": self.editor.next().0,
             "redo": self.editor.next().1,
             "changes": self.editor.log().0.last(),

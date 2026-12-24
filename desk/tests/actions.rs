@@ -2,6 +2,7 @@
 
 use lumora_desk::actions::{help, is_blank, known, ACTIONS};
 use lumora_desk::runner::{Reply, Runner};
+use lumora_engine::formula::Formula;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types};
 
@@ -19,6 +20,8 @@ fn show() -> Runner {
     ]);
     let rig = Rig::of_one_type(PATCH, FIXTURES, "unit", types).unwrap();
     let mut r = Runner::open(rig, "[]", 0).unwrap();
+    let way = Formula::new("blends/screen", "Screen", "max(under, own)").unwrap();
+    r.set_mixes(vec![way.into()]);
     for line in [
         // Two of each, and tagged, so that 2 is always there.
         "f 1 2",
@@ -132,6 +135,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "FILE" => "shows/x.json",
         "VERSION" => "1",
         "STEP" => "1",
+        "WAY" => "blends/screen",
         "KEY" => "T",
         "COMMAND" => "g 2",
         "PLUGIN" | "APP" => "mine",

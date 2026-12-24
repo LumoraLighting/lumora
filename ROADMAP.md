@@ -42,7 +42,7 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-076 priority for a part of the values in a cue list, and feature groups of your own (123, 366)
    - LUM-077 a time to fade in for each list, curves of your own for faders, and one fader for several parts of the values (124–126)
    - LUM-078 any number of masters, for values, effects, cue lists, speed and rate, over what you choose and under each other, and units that the grand master and blackout leave alone (131–137)
-   - Ways to mix from plugins (122)
+   - LUM-079 ways to mix from plugins, as formulas that the engine does the sums of (122)
 
 ### B. The first real desk
 

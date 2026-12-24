@@ -28,6 +28,7 @@ function drawInstalled(plugins) {
     about.append(make("p", "", p.about ?? ""));
     if (p.may) about.append(make("p", "may", `It may ${may}.`));
     if (p.parts?.length) about.append(make("p", "may", `For the canvas: ${p.parts.map((part) => part.name).join(", ")}.`));
+    if (p.mixes?.length) about.append(make("p", "may", `Ways to mix cue lists: ${p.mixes.join(", ")}.`));
     if (p.why) about.append(make("p", "why", `${p.why[0].toUpperCase()}${p.why.slice(1)}`));
     row.append(make("b", "", p.name), make("span", p.state, STATES[p.state]), about, buttons);
     return row;
@@ -189,8 +190,9 @@ $("plugin-file").addEventListener("change", async () => {
   const p = (text) => make("p", "", text);
   const lines = [make("b", "", name), p(what.about), p(`It may ${what.may.map((r) => RIGHTS[r]).join(", ") || "only look"}.`)];
   if (what.parts.length) lines.push(p(`For the canvas: ${what.parts.join(", ")}.`));
+  if (what.mixes.length) lines.push(p(`Ways to mix cue lists: ${what.mixes.join(", ")}.`));
   if (what.run.length) lines.push(p(`It runs a program: ${what.run.join(" ")}. A program can do anything on this computer, so install it only if you trust whoever made it.`));
-  else lines.push(p(what.parts.length ? "It has no program, only parts for the canvas." : "Another program connects to it, such as the app of a device."));
+  else lines.push(p(what.parts.length || what.mixes.length ? "It has no program." : "Another program connects to it, such as the app of a device."));
   if (there.before) {
     const had = there.before.may;
     const more = had && what.may.filter((r) => !had.includes(r)).map((r) => RIGHTS[r]);

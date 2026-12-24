@@ -895,6 +895,8 @@ fn run(args: Args) -> Result<(), String> {
         for wrong in runner.go_on(Instant::now(), 0) {
             println!("error: {wrong}");
         }
+        // Plugins can have been turned on or off.
+        runner.set_mixes(host.mixes());
         let until = runner.due().map_or(next, |due| due.min(next));
         let event = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
         match event {
@@ -945,7 +947,12 @@ fn run(args: Args) -> Result<(), String> {
                                 version,
                                 file,
                             ),
-                            Reply::Plugins(order) => host.order(&runner, order),
+                            Reply::Plugins(order) => {
+                                let done = host.order(&runner, order);
+                                // For the lines after this one.
+                                runner.set_mixes(host.mixes());
+                                done
+                            }
                             Reply::Apps(order) => {
                                 let (text, new) = apps.order(order)?;
                                 key = new;
