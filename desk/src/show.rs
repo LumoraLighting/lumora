@@ -27,6 +27,45 @@ use lumora_engine::rig::{self, Units};
 use lumora_engine::route::Routes;
 use lumora_engine::wire::{Settings, MAIN};
 
+/// The furthest that a unit hangs from the middle along an axis, in metres.
+pub const FARTHEST_M: f64 = 1000.0;
+/// The most that a unit is turned around an axis, in degrees.
+pub const FULL_TURN: f64 = 360.0;
+
+/// Where a unit hangs, in metres, and how it is turned, in degrees.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Place {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub rx: f64,
+    pub ry: f64,
+    pub rz: f64,
+}
+
+/// For [`Show`]. [`Show::set_place`] lets in no number that differs from itself.
+impl Eq for Place {}
+
+impl Place {
+    /// The place as a show keeps it, if its numbers can be right.
+    fn checked(mut self) -> Result<Place, String> {
+        let metres = [&mut self.x, &mut self.y, &mut self.z];
+        let degrees = [&mut self.rx, &mut self.ry, &mut self.rz];
+        let metres = metres.map(|v| (v, FARTHEST_M, "metres"));
+        let degrees = degrees.map(|v| (v, FULL_TURN, "degrees"));
+        for (v, most, unit) in metres.into_iter().chain(degrees) {
+            // Also refuses what is not a number.
+            if !(-most..=most).contains(v) {
+                return Err(format!("{v} is not from -{most} to {most} {unit}"));
+            }
+            // -0 is the same place, and would read as another one in the file.
+            *v += 0.0;
+        }
+        Ok(self)
+    }
+}
+
 /// What a preset holds for one attribute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Level {
@@ -311,6 +350,9 @@ pub struct Show {
     pub tempo: u16,
     /// `None` until the patch is changed: the show uses the rig it is opened with.
     pub patch: Option<Units>,
+    /// By the id of the unit, for those that have been given a place. Changed
+    /// with [`Show::set_place`].
+    pub(crate) places: BTreeMap<String, Place>,
     /// Where the universes go.
     pub outputs: Routes,
     /// The canvas. Empty until it is changed. [`crate::runner::Runner`] has the
@@ -344,6 +386,7 @@ impl Default for Show {
             macros: Objects::new("macro"),
             tempo: DEFAULT_TEMPO,
             patch: None,
+            places: BTreeMap::new(),
             outputs: Routes::default(),
             pages: Vec::new(),
             plugins: BTreeMap::new(),
@@ -408,6 +451,21 @@ impl Show {
         layers.types.retain(|_, values| !values.is_empty());
         layers.families.retain(|_, values| !values.is_empty());
         self.preset_shared.insert(id.to_string(), layers);
+        Ok(())
+    }
+
+    /// Where the unit with this id hangs, if that has been said.
+    pub fn place(&self, unit: &str) -> Option<Place> {
+        self.places.get(unit).copied()
+    }
+
+    /// Say where the unit with this id hangs, or with `None` that nothing is
+    /// known. As with groups, the unit does not have to be in the patch.
+    pub fn set_place(&mut self, unit: &str, to: Option<Place>) -> Result<(), String> {
+        match to {
+            None => self.places.remove(unit),
+            Some(place) => self.places.insert(unit.to_string(), place.checked()?),
+        };
         Ok(())
     }
 
@@ -545,6 +603,10 @@ impl Show {
             None => String::new(),
             Some(units) => format!(",\"patch\":{}", rig::dumps(units)),
         };
+        let places = match self.places.is_empty() {
+            true => String::new(),
+            false => format!(",\"places\":{}", json!(self.places)),
+        };
         let outputs = match self.outputs == Routes::default() {
             true => String::new(),
             false => format!(",\"outputs\":{}", json!(self.outputs)),
@@ -659,7 +721,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{families}{curves}{masters}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{places}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{families}{curves}{masters}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -750,6 +812,14 @@ impl Show {
                     objects = Registers::deserialize(value).map_err(|e| format!("objects: {e}"))?;
                 }
                 "patch" => show.patch = Some(rig::loads(value)?),
+                "places" => {
+                    let all: BTreeMap<String, Place> =
+                        BTreeMap::deserialize(value).map_err(|e| format!("places: {e}"))?;
+                    for (unit, place) in all {
+                        let set = show.set_place(&unit, Some(place));
+                        set.map_err(|e| format!("places: {unit}: {e}"))?;
+                    }
+                }
                 "macros" => {
                     macros = BTreeMap::deserialize(value).map_err(|e| format!("macros: {e}"))?;
                     if !macros.values().flatten().all(keys::fits) {
