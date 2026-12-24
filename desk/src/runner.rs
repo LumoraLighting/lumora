@@ -1125,7 +1125,8 @@ impl Runner {
         };
         let now = self.editor.hands().0.get(&self.editor.hand());
         if let (Some(old), Some(now)) = (held, now) {
-            if word != "programmer"
+            // `update` can link values to a preset, which changes none.
+            if !matches!(word, "programmer" | "update")
                 && !now.on
                 && now.values.len() >= set
                 && old.values != now.values
