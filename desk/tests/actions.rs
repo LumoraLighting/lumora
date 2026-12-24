@@ -83,6 +83,8 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "IP" => "127.0.0.1",
         "FILE" => "shows/x.json",
         "VERSION" => "1",
+        "KEY" => "T",
+        "COMMAND" => "g 2",
         "PLUGIN" => "mine",
         other => panic!("nothing for {other} in {form}"),
     }

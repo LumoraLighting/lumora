@@ -11,23 +11,23 @@ const FOUND = 40; // rows at most
 
 /** Everything that is not an action: what it is called, what it is, what a press does, and how. */
 function thingsToFind() {
-  const does = (...lines) => () => send(lines, null, "typed");
+  const does = (line) => ({ line, act: () => send([line], null, "typed") });
   const marks = (o) => `${o.tags.join(" ")} ${o.note}`;
   const several = state.lists.length > 1;
   return [
-    ...state.groups.map((o) => ({ name: o.name, is: `Group ${o.number}`, verb: "Select", colour: o.colour, also: marks(o), act: does(`f group ${o.number}`) })),
-    ...state.presets.map((o) => ({ name: o.name, is: `Preset ${o.number}`, verb: "Use", colour: o.colour, also: marks(o), act: does(`use ${o.number}`) })),
+    ...state.groups.map((o) => ({ name: o.name, is: `Group ${o.number}`, verb: "Select", colour: o.colour, also: marks(o), ...does(`f group ${o.number}`) })),
+    ...state.presets.map((o) => ({ name: o.name, is: `Preset ${o.number}`, verb: "Use", colour: o.colour, also: marks(o), ...does(`use ${o.number}`) })),
     ...state.lists.flatMap((l) => [
-      ...(several ? [{ name: listName(l), is: `Cue list ${l.shown}`, verb: "Work with it", colour: l.colour, also: marks(l), act: does(`list ${l.number}`) }] : []),
-      ...cuesOf(l).map((c) => ({ name: c.name || `Cue ${c.number}`, is: `Cue ${c.number}${several ? ` in ${listName(l)}` : ""}`, verb: "Start", colour: c.colour, also: marks(c), act: does(`c ${c.number} ${l.number}`) })),
+      ...(several ? [{ name: listName(l), is: `Cue list ${l.shown}`, verb: "Work with it", colour: l.colour, also: marks(l), ...does(`list ${l.number}`) }] : []),
+      ...cuesOf(l).map((c) => ({ name: c.name || `Cue ${c.number}`, is: `Cue ${c.number}${several ? ` in ${listName(l)}` : ""}`, verb: "Start", colour: c.colour, also: marks(c), ...does(`c ${c.number} ${l.number}`) })),
     ]),
-    ...state.units.map((u) => ({ name: `Unit ${u.number}`, is: state.types.find((t) => t.name === u.type)?.label ?? u.type, verb: "Select", act: does(`f ${u.number}`) })),
+    ...state.units.map((u) => ({ name: `Unit ${u.number}`, is: state.types.find((t) => t.name === u.type)?.label ?? u.type, verb: "Select", ...does(`f ${u.number}`) })),
     ...pages.flatMap((q) => [
       { name: q.name, is: "Page", verb: "Go there", act: () => go(q) },
       ...q.areas.map((a) => ({ name: a.name, is: `Area on ${q.name}`, verb: "Go there", colour: a.colour, act: () => go(q, a) })),
     ]),
     ...Object.keys(menus).map((name) => ({ name, is: "Menu", verb: "Open", act: () => document.querySelector(`[data-menu="${name}"]`).click() })),
-    ...state.deleted.map(([number, what]) => ({ name: what[0].toUpperCase() + what.slice(1), is: "Deleted", verb: "Bring back", act: does(`restore ${number}`) })),
+    ...state.deleted.map(([number, what]) => ({ name: what[0].toUpperCase() + what.slice(1), is: "Deleted", verb: "Bring back", act: () => send([`restore ${number}`], null, "typed") })),
   ];
 }
 
@@ -66,7 +66,7 @@ function find(from) {
     const command = words.length > 1 && (actions.some((a) => a.start.split(" ")[0] === first) || state.attributes.some((a) => a.name === first));
     const put = (a) => () => { line.value = `${a.start} `.trimStart(); line.focus(); look(); };
     const does = actions.map((a) => ({
-      name: a.name, is: a.form, verb: a.asks ? "Fill in" : a.tells ? "Show" : "Do it", stays: a.asks || a.tells,
+      name: a.name, is: a.form, verb: a.asks ? "Fill in" : a.tells ? "Show" : "Do it", stays: a.asks || a.tells, line: a.asks ? null : a.start,
       act: a.asks ? put(a) : () => send([a.start], null, "typed"),
       of: command && a.start.split(" ")[0] === first,
     }));
@@ -74,13 +74,24 @@ function find(from) {
     scored.sort((a, b) => a[0] - b[0]);
     found = scored.map(([, o]) => o);
     // As it is written, unless something is called that.
-    if (command) found.splice(scored[0]?.[0] < 2 ? 1 : 0, 0, { name: text, is: "Command", verb: "Do it", stays: true, act: () => { send([text], null, "typed"); line.select(); } });
+    if (command) found.splice(scored[0]?.[0] < 2 ? 1 : 0, 0, { name: text, is: "Command", verb: "Do it", stays: true, line: text, act: () => { send([text], null, "typed"); line.select(); } });
     found = found.slice(0, FOUND);
     rows.replaceChildren(...found.map((o, i) => {
       const row = make("li");
       row.id = `found-${i}`;
       row.role = "option";
-      row.append(make("b", "", o.name), make("span", "", o.is), make("em", "", o.verb));
+      const keys = make("i");
+      if (o.line) {
+        keys.append(...keyFor(o.line).map((key) => make("kbd", "", key)));
+        const b = button("Set key", (event) => {
+          event.stopPropagation();
+          askForKey(b, o.line, () => line.focus());
+        });
+        b.title = "Press it, and then a key on the keyboard";
+        b.tabIndex = -1;
+        keys.append(b);
+      }
+      row.append(make("b", "", o.name), make("span", "", o.is), keys, make("em", "", o.verb));
       marked(row, o.colour ?? null);
       row.addEventListener("click", () => choose(o));
       return row;

@@ -36,6 +36,7 @@ use serde_json::{json, Value};
 use crate::actions;
 use crate::canvas::{self, Page};
 use crate::editor::{self, Editor, Target};
+use crate::keys::Piece;
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
 use crate::show::{List, Show};
@@ -348,6 +349,14 @@ impl Runner {
             show.patch = Some(self.editor.patch().clone());
             show.groups = now.groups.clone();
         }
+        // Hands know their keys. Those for what is not there would do nothing.
+        let here = |p: &Piece| match p {
+            Piece::Text(_) => true,
+            Piece::Group(_) => lamps,
+            _ => false,
+        };
+        show.keys = now.keys.clone();
+        show.keys.0.retain(|_, line| line.iter().all(here));
         show
     }
 
@@ -1107,6 +1116,12 @@ impl Runner {
             "groups": show.groups.iter().map(group).collect::<Vec<_>>(),
             "presets": presets,
             "deleted": self.editor.deleted(),
+            "keys": self.editor.keys().into_iter().map(|(key, line, does, pieces)| json!({
+                "key": key,
+                "line": line,
+                "does": does,
+                "for": pieces,
+            })).collect::<Vec<_>>(),
             "active": chosen.current.is_some(),
             "paused": look.paused,
             "fading": look.fading,

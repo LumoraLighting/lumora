@@ -173,23 +173,28 @@ function placesOf(list, id = null) {
     if (holdsCue(settings ?? {}, list, id)) found.push([`Settings of the plugin ${name}`]);
   return found;
 }
+/** A line with the keys that are for this, as in ["cue", [1, "cue-2"]]. */
+const keysOf = (kind, id) => {
+  const keys = state.keys.filter((k) => k.for.some((piece) => JSON.stringify(piece[kind]) === JSON.stringify(id)));
+  return keys.length ? [`Key: ${keys.map((k) => k.key).join(", ")}`] : [];
+};
 /** What to say about where `o` is used, and the places on the canvas. */
 const usesOf = {
   preset(o) {
     const several = state.lists.length > 1;
     const cues = state.lists.flatMap((l) => cuesOf(l).filter((c) => c.presets.includes(o.id))
       .map((c) => cueWords(c) + (several ? ` in ${listName(l)}` : "")));
-    return [cues.length ? `Used in cue ${some(cues)}` : "No cue uses it"];
+    return [[cues.length ? `Used in cue ${some(cues)}` : "No cue uses it", ...keysOf("preset", o.id)].join("\n")];
   },
-  group: () => ["Cues have the units themselves, so they do not change with the group"],
+  group: (o) => [["Cues have the units themselves, so they do not change with the group", ...keysOf("group", o.id)].join("\n")],
   cue(o, list) {
     const presets = state.presets.filter((p) => o.presets.includes(p.id)).map((p) => p.name);
     const places = placesOf(list, o.id);
-    return [[...(presets.length ? [`Presets in it: ${some(presets)}`] : []), places.length ? "Used here:" : "No button is for this cue"].join("\n"), ...(places.length ? [places] : [])];
+    return [[...keysOf("cue", [list, o.id]), ...(presets.length ? [`Presets in it: ${some(presets)}`] : []), places.length ? "Used here:" : "No button is for this cue"].join("\n"), ...(places.length ? [places] : [])];
   },
   list(o) {
     const places = placesOf(o.id);
-    return [places.length ? "Used here:" : "Nothing on the canvas is for this list", ...(places.length ? [places] : [])];
+    return [[...keysOf("list", o.id), places.length ? "Used here:" : "Nothing on the canvas is for this list"].join("\n"), ...(places.length ? [places] : [])];
   },
 };
 
@@ -1079,6 +1084,8 @@ function pluginFrame(body, plugin, id, name, own) {
     // Nothing on the canvas does anything while it is edited.
     if (body.inert) return;
     if (message.set && typeof message.set === "object") wish(plugin, { set: message.set });
+    // It was pressed, and needs no keys. So they are for the canvas again.
+    if (message.back && document.activeElement === e) { e.blur(); window.focus(); }
     if (message.do !== undefined) wish(plugin, { do: message.do });
   });
   return { draw };

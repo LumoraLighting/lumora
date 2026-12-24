@@ -816,7 +816,7 @@ const menus = {
       document.body.classList.toggle("still", still);
     });
     label.append(box, "Hold the canvas still on this screen");
-    return [label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do.")];
+    return [label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do."), keysThatDo()];
   },
 };
 for (const [name, content] of Object.entries(menus)) {
@@ -870,10 +870,7 @@ document.addEventListener("pointerdown", (event) => {
   if (!event.target.closest(".menu, #picker, #bar")) closeAll();
 });
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") return closeAll();
-  if (event.key.toLowerCase() !== "t" || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
-  if (event.target.matches("input, select, textarea")) return;
-  run(event.shiftKey ? "one" : "tap");
+  if (event.key === "Escape") closeAll();
 });
 // A page of a plugin has the press for itself, but a menu must close all the same.
 addEventListener("blur", () => { if (document.activeElement?.matches("iframe")) closeAll(); });
@@ -894,6 +891,7 @@ function draw() {
     masterFader?.set(state.master, { held: state.master < 100 });
   }
   if (bin?.isConnected) drawDeleted();
+  if (keyList?.isConnected) drawKeys();
   drawMenus();
   for (const part of shown) part.draw();
 }

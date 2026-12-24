@@ -263,11 +263,20 @@ details.shows > ul, .shows details > * + * { margin-top: 8px; }
 #find[aria-expanded=true] { background: var(--button); }
 .menu.find { width: min(620px, 100vw - 20px); grid-template-columns: minmax(0, 1fr); }
 .find ul { max-height: 52vh; overflow-y: auto; }
-.find li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 6.5em; gap: 14px; align-items: center; min-height: var(--press); padding: 4px 10px; border-radius: var(--round); cursor: pointer; }
+.find li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto 5.5em; gap: 14px; align-items: center; min-height: var(--press); padding: 4px 10px; border-radius: var(--round); cursor: pointer; }
 .find li b { font-weight: var(--weight); }
 .find li b, .find li span { overflow-wrap: anywhere; }
 .find li span, .find li em { color: var(--muted); font-size: var(--size-small); font-style: normal; }
 .find li em { text-align: right; }
+.find li i { font-style: normal; display: flex; gap: var(--gap); align-items: center; }
+.find li button { min-height: 28px; font-size: var(--size-small); visibility: hidden; background: var(--panel); }
+.find li:hover button, .find li[aria-selected=true] button, .find li .asking { visibility: visible; }
+.asking { color: var(--next); }
+kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line); border-radius: var(--round); padding: 1px 7px; white-space: nowrap; justify-self: start; }
+.keys { max-width: none; }
+.keys li { display: grid; grid-template-columns: 7em minmax(0, 1fr) auto; gap: 10px; align-items: center; }
+.keys li button { width: auto; }
+.keys li .gone { color: var(--held); }
 .find li:hover { background: var(--chosen); }
 .find li[aria-selected=true] { background: var(--button); }
 .find li[aria-selected=true] em { color: var(--text); }
