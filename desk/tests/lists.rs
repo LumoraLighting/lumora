@@ -1,7 +1,10 @@
 //! Several cue lists on the desk. Nothing is sent.
 
+use std::sync::Arc;
+
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Show;
+use lumora_engine::formula::Formula;
 use serde_json::Value;
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
@@ -308,6 +311,43 @@ fn how_a_list_mixes_belongs_to_the_show() {
         assert!(r.command(wrong, 200 * S).is_err(), "{wrong}");
     }
     assert!(Show::loads(r#"{"lists":{"1":{"mix":"x"}}}"#).is_err());
+}
+
+#[test]
+fn a_list_keeps_the_way_to_mix_of_a_plugin() {
+    let way = |formula: &str| {
+        let way = Formula::new("blends/screen", "Screen", formula);
+        vec![Arc::new(way.unwrap())]
+    };
+    let mut r = two();
+    run(&mut r, 0, &["g 2", "g 1"]);
+    // Only while the plugin is on.
+    let wrong = r.command("mix blends/screen 1", 0).unwrap_err();
+    assert!(wrong.contains("must be on"), "{wrong}");
+    r.set_mixes(way("abs(under - own)"));
+    assert!(run(&mut r, 0, &["mixes"]).contains("blends/screen: Screen, abs(under - own)"));
+    let reply = run(&mut r, 0, &["mix blends/screen 1"]);
+    assert!(reply.contains("mix as Screen"), "{reply}");
+    let after = dimmer(&mut r, 100 * S);
+    assert_eq!(after, 204);
+    let why = run(&mut r, 100 * S, &["why 1 dimmer"]);
+    assert!(why.contains("mixes as Screen"), "{why}");
+    assert_eq!(r.view(100 * S).unwrap()["mixes"][0]["id"], "blends/screen");
+    // Neither a new formula nor none changes the show.
+    for mixes in [way("0"), Vec::new()] {
+        r.set_mixes(mixes);
+        run(&mut r, 100 * S, &["level 100 1"]);
+        assert_eq!(dimmer(&mut r, 200 * S), after);
+    }
+    let mut again = open(&r.show());
+    run(&mut again, 0, &["g 2", "g 1"]);
+    assert_eq!(dimmer(&mut again, 0), after);
+    assert_eq!(list(&again, 0)["mix"], "blends/screen");
+    assert_eq!(list(&again, 0)["mix_own"]["formula"], "abs(under - own)");
+    run(&mut r, 200 * S, &["undo", "undo"]);
+    let bad = r#"{"lists":{"1":{"mix":{"own":{"id":"a/b","name":"B","formula":"under +"}}}}}"#;
+    let e = Show::loads(bad).unwrap_err();
+    assert!(e.contains("missing at the end"), "{e}");
 }
 
 #[test]

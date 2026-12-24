@@ -84,6 +84,14 @@ fn bad_files_are_refused() {
     assert!(problem(&zipped(&two)).contains("several"));
     let part = r#"{"may":[],"parts":{"p":{"name":"P","page":"p.html","size":[99,99]}}}"#;
     assert!(problem(&zipped(&[("a/plugin.json", part)])).contains("p.html"));
+    let mix = |id: &str, formula: &str| {
+        let way =
+            format!(r#"{{"may":[],"mixes":{{"{id}":{{"name":"M","formula":"{formula}"}}}}}}"#);
+        zipped(&[("a/plugin.json", &way)])
+    };
+    assert!(Package::open(&mix("m", "under * own"), "called").is_ok());
+    assert!(problem(&mix("m", "under *")).contains("the mix m: something is missing"));
+    assert!(problem(&mix("M M", "own")).contains("needs an id"));
     for bad in [
         "../out",
         "a/../../out",

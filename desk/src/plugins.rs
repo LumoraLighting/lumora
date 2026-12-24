@@ -29,6 +29,13 @@
 //! The types are `cue`, `list`, `text`, `colour` and `switch`. `empty` stands there before
 //! something is chosen, for a cue or a list.
 //!
+//! And it can have ways to mix the dimmers of cue lists, as formulas that the engine
+//! does the sums of, see [`lumora_engine::formula`]:
+//!
+//! ```json
+//! "mixes": { "screen": { "name": "Screen", "formula": "1 - (1 - under) * (1 - own)" } }
+//! ```
+//!
 //! `page` is a file in the folder of the plugin: what goes in the body of an HTML
 //! page, with its scripts and styles in it. `desk/ui/part.js` says what such a
 //! page can do. It never has more rights than the plugin.
@@ -42,9 +49,11 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumora_engine::client;
+use lumora_engine::formula::Formula;
 use lumora_engine::wire::{encode, Address, Do, Plugin, Rights, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -67,6 +76,8 @@ const STEADY: Duration = Duration::from_secs(60);
 const MAX_PAGE: u64 = 1024 * 1024;
 /// Things to choose for one part.
 const MAX_CHOICES: usize = 8;
+/// Ways to mix from one plugin.
+const MAX_MIXES: usize = 16;
 const SIZES: std::ops::RangeInclusive<u32> = 40..=2000;
 
 /// What the user wants with plugins.
@@ -182,6 +193,26 @@ impl Part {
     }
 }
 
+/// A way to mix dimmers.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Way {
+    name: String,
+    formula: String,
+}
+
+impl Way {
+    fn of(&self, plugin: &str, id: &str) -> Result<Formula, String> {
+        let fits = !self.name.trim().is_empty() && self.name.chars().count() <= 40;
+        if !is_name(id) || !fits {
+            return Err(
+                "it needs an id of a-z, 0-9, - and _, and a name of 1 to 40 letters".into(),
+            );
+        }
+        Formula::new(&format!("{plugin}/{id}"), &self.name, &self.formula)
+    }
+}
+
 #[derive(Clone)]
 pub struct Manifest {
     about: String,
@@ -189,9 +220,16 @@ pub struct Manifest {
     run: Vec<String>,
     may: Rights,
     parts: BTreeMap<String, Part>,
+    /// By their own ids. What people choose them by has the name of the plugin too.
+    mixes: BTreeMap<String, Way>,
 }
 
 impl Manifest {
+    /// Whether it is of use without a program.
+    fn is_enough(&self) -> bool {
+        !self.parts.is_empty() || !self.mixes.is_empty()
+    }
+
     /// The files of its parts.
     pub fn pages(&self) -> impl Iterator<Item = &str> {
         self.parts.values().map(|p| p.page.as_str())
@@ -204,6 +242,7 @@ impl Manifest {
             "run": self.run,
             "may": words(self.may),
             "parts": self.parts.values().map(|p| &p.name).collect::<Vec<_>>(),
+            "mixes": self.mixes.values().map(|m| &m.name).collect::<Vec<_>>(),
         })
     }
 
@@ -212,7 +251,7 @@ impl Manifest {
         let doc = doc.as_object().ok_or("it must be an object")?;
         if let Some(other) = doc
             .keys()
-            .find(|k| !["about", "run", "may", "parts"].contains(&k.as_str()))
+            .find(|k| !["about", "run", "may", "parts", "mixes"].contains(&k.as_str()))
         {
             return Err(format!("{other} is not known. A newer Lumora may know it"));
         }
@@ -236,6 +275,16 @@ impl Manifest {
             Some(parts) => BTreeMap::deserialize(parts).map_err(|e| format!("parts: {e}"))?,
         };
         parts.iter().try_for_each(|(id, part)| part.check(id))?;
+        let mixes: BTreeMap<String, Way> = match doc.get("mixes") {
+            None => BTreeMap::new(),
+            Some(mixes) => BTreeMap::deserialize(mixes).map_err(|e| format!("mixes: {e}"))?,
+        };
+        if mixes.len() > MAX_MIXES {
+            return Err(format!("a plugin has at most {MAX_MIXES} mixes"));
+        }
+        for (id, way) in &mixes {
+            way.of("", id).map_err(|e| format!("the mix {id}: {e}"))?;
+        }
         Ok(Manifest {
             about: doc
                 .get("about")
@@ -245,6 +294,7 @@ impl Manifest {
             run,
             may: may.ok_or("may takes play, values and master")?,
             parts,
+            mixes,
         })
     }
 }
@@ -797,6 +847,16 @@ impl Host {
         Ok(())
     }
 
+    /// The ways to mix of plugins that are on, for [`Runner::set_mixes`].
+    pub fn mixes(&self) -> Vec<Arc<Formula>> {
+        let with = self
+            .on
+            .keys()
+            .filter_map(|name| Some((name, self.working(name).ok()?.2)));
+        let ways = with.flat_map(|(name, m)| m.mixes.iter().map(move |(id, w)| w.of(name, id)));
+        ways.flatten().map(Arc::new).collect()
+    }
+
     /// For the parts of plugins that are on.
     pub fn view_parts(&self, runner: &Runner) -> Value {
         let with =
@@ -825,9 +885,7 @@ impl Host {
                 State::Stopped(why) => ("stopped", Some(why)),
                 State::Running { .. } | State::Outside(_) if on.connected => ("running", None),
                 // It may well have no program.
-                State::Outside(_) if manifest.is_some_and(|m| !m.parts.is_empty()) => {
-                    ("ready", None)
-                }
+                State::Outside(_) if manifest.is_some_and(|m| m.is_enough()) => ("ready", None),
                 State::Outside(_) => ("waiting", None),
                 _ => ("starting", None),
             },
@@ -890,6 +948,7 @@ impl Host {
                     "bare": p.bare,
                     "choose": p.choose,
                 })).collect::<Vec<_>>()),
+                "mixes": manifest.map(|m| m.mixes.values().map(|w| &w.name).collect::<Vec<_>>()),
             })
         };
         self.all().into_iter().map(row).collect()

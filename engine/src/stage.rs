@@ -85,7 +85,7 @@ impl Loaded {
             name: l.name.clone(),
             priority: l.priority,
             priorities: l.priorities.clone(),
-            mix: l.mix,
+            mix: l.mix.clone(),
             fade_us: l.fade_us,
             faders: l.faders.clone(),
             release_us: l.release_us,

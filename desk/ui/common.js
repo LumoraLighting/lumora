@@ -572,7 +572,7 @@ function listRow(id) {
     let now = l.active ? `Cue ${l.cue ?? "deleted"}${l.cue_name ? ` ${l.cue_name}` : ""}` : l.empty ? "No cues yet" : "Off";
     if (l.priority !== NORMAL) now += `, priority ${l.priority}`;
     for (const [part, p] of Object.entries(l.priorities)) now += `, ${title(part)} priority ${p}`;
-    if (l.mix !== "latest") now += `, ${MIXES[l.mix].toLowerCase()}`;
+    if (l.mix !== "latest") now += `, ${(l.mix_own?.name ?? MIXES[l.mix]).toLowerCase()}`;
     if (l.follow_left !== null) now += `, next in ${l.follow_left.toFixed(1)} s`;
     if (name.textContent !== called) {
       name.textContent = called;

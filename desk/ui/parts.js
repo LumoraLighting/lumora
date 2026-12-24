@@ -1315,7 +1315,17 @@ const parts = {
       const how = make("label");
       const howText = make("span");
       const mix = make("select");
-      for (const [word, about] of Object.entries(MIXES)) mix.add(new Option(about, word));
+      const fillMix = filled(mix, ([word, about]) => new Option(about, word));
+      /** Those that are always there, those of plugins, and the one of `l` if its plugin is off or has changed it. */
+      const ways = (l) => {
+        const own = l.mix_own;
+        const same = own && state.mixes.some((m) => m.id === l.mix && m.formula === own.formula);
+        return [
+          ...Object.entries(MIXES),
+          ...(own && !same ? [["as it is", `${own.name}, as saved`]] : []),
+          ...state.mixes.map((m) => [m.id, m.name]),
+        ];
+      };
       how.title = "How its dimmers go together with those of other lists";
       how.append(howText, mix);
       mix.addEventListener("change", () => { run(`mix ${mix.value} ${chosen().number}`); mix.blur(); });
@@ -1374,7 +1384,11 @@ const parts = {
           intoSeconds.value = l.fade_in ?? "";
         }
         setText(howText, `Dimmers of ${listName(l)}`);
-        if (document.activeElement !== mix) mix.value = l.mix;
+        if (document.activeElement !== mix) {
+          const all = ways(l);
+          fillMix(all);
+          mix.value = all.some(([word]) => word === "as it is") ? "as it is" : l.mix;
+        }
         // What is being typed is for the list that it was begun for.
         if (document.activeElement === seconds && shown) return;
         shown = { number: l.number };

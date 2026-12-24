@@ -85,6 +85,7 @@ use crate::effects::{
 };
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
+use crate::formula::Formula;
 use crate::masters::{Does, Holding, Levels, Masters, AS_IT_IS};
 use crate::merge;
 use crate::profile::{self, Frame, Renderer, Transition, DIMMER};
@@ -371,7 +372,7 @@ impl Shape {
 }
 
 /// How the dimmers of a list go together with what is under it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mix {
     /// The one that was started last wins (LTP).
@@ -384,9 +385,12 @@ pub enum Mix {
     Add,
     Subtract,
     Multiply,
+    /// As a plugin says.
+    Own(Arc<Formula>),
 }
 
 impl Mix {
+    /// Those that are always there.
     pub const ALL: [Mix; 6] = [
         Mix::Latest,
         Mix::Highest,
@@ -396,7 +400,7 @@ impl Mix {
         Mix::Multiply,
     ];
 
-    pub fn word(self) -> &'static str {
+    pub fn word(&self) -> &str {
         match self {
             Mix::Latest => "latest",
             Mix::Highest => "highest",
@@ -404,6 +408,7 @@ impl Mix {
             Mix::Add => "add",
             Mix::Subtract => "subtract",
             Mix::Multiply => "multiply",
+            Mix::Own(formula) => formula.id(),
         }
     }
 
@@ -414,7 +419,7 @@ impl Mix {
 
     /// `there` is how much there is under it at all, and `level` that of the list.
     /// 65535 is all.
-    fn of(self, under: u16, v: u16, there: u16, level: u16) -> u16 {
+    fn of(&self, under: u16, v: u16, there: u16, level: u16) -> u16 {
         let part = between(0, v, level);
         match self {
             Mix::Latest => part,
@@ -423,6 +428,7 @@ impl Mix {
             Mix::Add => under.saturating_add(part),
             Mix::Subtract => under.saturating_sub(part),
             Mix::Multiply => between(under, between(0, under, v), level),
+            Mix::Own(formula) => between(under, formula.at(under, v, there), level),
         }
     }
 }
@@ -447,7 +453,10 @@ struct Layer {
 impl Layer {
     /// Its priority, and which command set it.
     fn set_at(&self) -> (u8, u64) {
-        (self.rank.0, self.mix.map_or(self.rank.1, |(_, at)| at))
+        (
+            self.rank.0,
+            self.mix.as_ref().map_or(self.rank.1, |(_, at)| *at),
+        )
     }
 
     /// It mixes, and has let go.
@@ -1575,7 +1584,7 @@ impl Playback {
     }
 
     pub fn mix(&self, list: u64) -> Mix {
-        self.lists.get(&list).map_or(Mix::Latest, |l| l.mix)
+        self.lists.get(&list).map_or(Mix::Latest, |l| l.mix.clone())
     }
 
     /// Change how the dimmers of a list mix with others. What that changes on stage
@@ -1602,7 +1611,7 @@ impl Playback {
             layers.retain(|l| l.list != list || !l.track.released);
             for l in layers.iter_mut().filter(|l| l.list == list) {
                 let (priority, at) = l.set_at();
-                (l.rank, l.mix) = rank_of(list, mix, (priority, at));
+                (l.rank, l.mix) = rank_of(list, mix.clone(), (priority, at));
                 let there = Begin {
                     from: l.track.target,
                     cover: FULL,
@@ -1899,7 +1908,7 @@ impl Playback {
             let t = &layer.track;
             let (under, v) = (out.value, t.value(vt));
             out.under = under;
-            if let Some((mix, _)) = layer.mix {
+            if let Some((mix, _)) = &layer.mix {
                 if layer.is_over(vt) {
                     out.own = under;
                     continue;

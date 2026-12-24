@@ -249,6 +249,11 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Cues,
+        "mix WAY [LIST]",
+        "Mix as a plugin says, such as blends/screen",
+    ),
+    a(
+        Cues,
         "fadein SECONDS|off [LIST]",
         "How long a cue list fades in when it starts",
     ),
@@ -426,6 +431,7 @@ pub const ACTIONS: &[Action] = &[
     a(Tell, "lists", "The cue lists"),
     a(Tell, "groups", "The groups"),
     a(Tell, "masters", "The masters and what they are over"),
+    a(Tell, "mixes", "The ways to mix cue lists"),
     a(Tell, "curves", "The curves for faders"),
     a(Tell, "features", "The feature groups and what is in them"),
     a(Tell, "presets", "The presets"),

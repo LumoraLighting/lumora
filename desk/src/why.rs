@@ -99,14 +99,16 @@ impl Teller<'_> {
                 if priority != NORMAL {
                     out += &format!(", priority {priority}");
                 }
-                if list.mix != Mix::Latest && Mix::is_for(attribute) {
-                    out += match list.mix {
+                if let (Mix::Own(f), true) = (&list.mix, Mix::is_for(attribute)) {
+                    out += &format!(", mixes as {}", f.name());
+                } else if Mix::is_for(attribute) {
+                    out += match &list.mix {
                         Mix::Highest => ", the highest wins",
                         Mix::Lowest => ", the lowest wins",
                         Mix::Add => ", added to what is under it",
                         Mix::Subtract => ", taken from what is under it",
                         Mix::Multiply => ", scales what is under it",
-                        Mix::Latest => "",
+                        Mix::Latest | Mix::Own(_) => "",
                     };
                 }
                 if *level < FULL {

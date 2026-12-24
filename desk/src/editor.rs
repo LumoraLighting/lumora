@@ -25,6 +25,7 @@ use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
+use lumora_engine::formula::Formula;
 use lumora_engine::masters::Does;
 use lumora_engine::playback::{Key, Mix, Shape, NORMAL};
 use lumora_engine::profile::{Physical, Profile, Transition, Unit as Real};
@@ -241,6 +242,8 @@ pub struct Editor {
     /// How many undo steps there were, also those that are forgotten.
     steps: u64,
     recording: Option<Recording>,
+    /// Ways to mix from the plugins that are on.
+    mixes: Vec<Arc<Formula>>,
     stored: Option<Stored>,
     /// How long the last change of programmers takes, in microseconds.
     hands_us: Option<i64>,
@@ -577,6 +580,7 @@ impl Editor {
             // Undo can go back further than this run.
             steps: 1 << 32,
             recording: None,
+            mixes: Vec::new(),
             revision: 0,
             stored: None,
             hands_us: None,
@@ -586,6 +590,45 @@ impl Editor {
         editor.patched();
         editor.set_hands(hands);
         editor
+    }
+
+    /// What the plugins that are on can do. A list that mixes in one of these ways has
+    /// its formula, so it goes on without the plugin and does not change with it.
+    pub fn set_mixes(&mut self, mixes: Vec<Arc<Formula>>) {
+        self.mixes = mixes;
+    }
+
+    pub fn mixes(&self) -> &[Arc<Formula>] {
+        &self.mixes
+    }
+
+    fn find_mix(&self, word: &str) -> Result<Mix, String> {
+        if let Some(mix) = Mix::ALL.into_iter().find(|m| m.word() == word) {
+            return Ok(mix);
+        }
+        let own = self.mixes.iter().find(|f| f.id() == word);
+        own.cloned().map(Mix::Own).ok_or_else(|| {
+            let ready = Mix::ALL;
+            let own = self.mixes.iter().map(|f| f.id());
+            let words: Vec<&str> = ready.iter().map(Mix::word).chain(own).collect();
+            let more = match word.contains('/') {
+                true => ". For one of a plugin, the plugin must be on",
+                false => "",
+            };
+            format!("a list mixes as one of {}{more}", words.join(", "))
+        })
+    }
+
+    fn mix_lines(&self) -> String {
+        let own = self.mixes.iter();
+        let own = own.map(|f| format!("{}: {}, {}", f.id(), f.name(), f.text()));
+        let ready = Mix::ALL;
+        let ready: Vec<&str> = ready.iter().map(Mix::word).collect();
+        let first = format!("always there: {}", ready.join(", "));
+        std::iter::once(first)
+            .chain(own)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Look at the patch again after it changed.
@@ -1204,8 +1247,14 @@ impl Editor {
                 }
                 reply
             }
-            ("mix", [mix]) => self.edit(|s, _, _| s.mix(mix, s.list)),
-            ("mix", [mix, list]) => self.edit(|s, _, _| s.mix(mix, s.find_list(list)?)),
+            ("mixes", []) => Ok(self.mix_lines()),
+            ("mix", [mix, list @ ..]) if list.len() < 2 => match self.find_mix(mix) {
+                Ok(mix) => self.edit(|s, _, _| {
+                    let list = list.first().map(|l| s.find_list(l)).transpose()?;
+                    s.mix(mix, list.unwrap_or(s.list))
+                }),
+                Err(e) => Err(e),
+            },
             ("priority", [priority]) => self.edit(|s, _, _| s.priority(priority, s.list)),
             ("priority", [priority, list]) => {
                 self.edit(|s, _, _| s.priority(priority, s.find_list(list)?))
@@ -1356,11 +1405,12 @@ impl Editor {
             (
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
                 | "stop" | "offset" | "programmer" | "store" | "fadein" | "fader" | "curve"
-                | "curves" | "feature" | "features" | "priority" | "mix" | "release" | "time"
-                | "shift" | "mib" | "follow" | "group" | "preset" | "use" | "delete" | "renumber"
-                | "colour" | "note" | "tag" | "history" | "insert" | "macro" | "macros" | "record"
-                | "submaster" | "holds" | "scope" | "under" | "exempt" | "masters" | "add" | "cut"
-                | "run" | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
+                | "curves" | "feature" | "features" | "priority" | "mix" | "mixes" | "release"
+                | "time" | "shift" | "mib" | "follow" | "group" | "preset" | "use" | "delete"
+                | "renumber" | "colour" | "note" | "tag" | "history" | "insert" | "macro"
+                | "macros" | "record" | "submaster" | "holds" | "scope" | "under" | "exempt"
+                | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
+                | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -2295,7 +2345,7 @@ impl Editor {
             for (part, p) in &list.priorities {
                 priority += &format!(", priority {p} for {part}");
             }
-            let mix = match list.mix {
+            let mix = match &list.mix {
                 Mix::Latest => String::new(),
                 mix => format!(", mixes as {}", mix.word()),
             };
@@ -2758,18 +2808,14 @@ impl State {
         }
     }
 
-    fn mix(&mut self, word: &str, number: u64) -> Result<String, String> {
-        let mix = Mix::ALL.into_iter().find(|m| m.word() == word);
-        let mix = mix.ok_or_else(|| {
-            let words = Mix::ALL.map(Mix::word).join(", ");
-            format!("a list mixes as one of {words}")
-        })?;
+    fn mix(&mut self, mix: Mix, number: u64) -> Result<String, String> {
         let list = self.the_list(number);
         list.mix = mix;
+        let name = list_name(list);
         Ok(format!(
-            "the dimmers of {} {}",
-            list_name(list),
-            match mix {
+            "the dimmers of {name} {}",
+            match &list.mix {
+                Mix::Own(f) => return Ok(format!("the dimmers of {name} mix as {}", f.name())),
                 Mix::Latest => "win if they are the latest",
                 Mix::Highest => "win where they are the highest",
                 Mix::Lowest => "win where they are the lowest",
