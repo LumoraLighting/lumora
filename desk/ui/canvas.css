@@ -287,6 +287,20 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .bar .cell[aria-pressed=true] { border-bottom-color: var(--light, var(--dark)); }
 .bar .held { color: var(--held); }
 
+/* Places */
+.places { display: grid; gap: var(--gap); margin-top: var(--gap); }
+.places-about { color: var(--muted); font-size: var(--size-small); }
+.places .list { overflow: auto; max-height: 40cqh; }
+.places table { width: 100%; border-collapse: collapse; font-size: var(--size-small); }
+.places th, .places td { text-align: right; padding: 2px 4px; white-space: nowrap; }
+.places th { font-weight: var(--weight); color: var(--muted); }
+.places table > tr th { position: sticky; top: 0; background: var(--panel); }
+.places th:first-child { text-align: left; }
+.places .fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap); }
+.places .fields label { display: grid; gap: 2px; color: var(--muted); font-size: var(--size-small); }
+.places .fields input { width: 100%; padding: 0 8px; color: var(--text); font-size: var(--size); }
+.places .stale { display: grid; gap: var(--gap); color: var(--held); }
+
 /* Times and lists */
 .times { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: var(--gap) 10px; align-items: end; }
 .times > label:not(.check) { display: grid; gap: 2px; color: var(--muted); font-size: var(--size-small); }
