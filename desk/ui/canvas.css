@@ -305,7 +305,7 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .plan-box { position: relative; height: max(150px, 55cqh); background: var(--well); border-radius: var(--round); overflow: clip; touch-action: none; user-select: none; -webkit-user-select: none; cursor: crosshair; }
 .plan-up { position: absolute; top: 2px; left: 0; right: 0; text-align: center; color: var(--muted); font-size: var(--size-small); pointer-events: none; }
 .plan-unit { position: absolute; width: var(--dot); height: var(--dot); min-height: 0; padding: 0; translate: -50% -50%; border: 2px solid var(--line); border-radius: 50%; display: grid; place-items: center; }
-.plan-unit b { background: var(--dark); border-radius: var(--round); padding: 0 2px; font-size: calc(var(--dot) * .4); line-height: 1.2; }
+.plan-unit b { background: var(--dark); border-radius: var(--round); padding: 0 2px; font-size: max(9px, calc(var(--dot) * .4)); line-height: 1.2; }
 .plan-unit.wheel { border-style: dashed; border-color: var(--text); }
 .plan-unit[aria-pressed=true] { border-color: var(--text); outline: 3px solid var(--text); }
 .plan-unit[aria-pressed=mixed] { outline: 2px dashed var(--text); }

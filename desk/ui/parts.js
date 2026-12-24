@@ -968,48 +968,90 @@ async function savePlaces(lines) {
   return done;
 }
 
-// How large a unit is in the plan, in the pixels of the part.
+// How large a unit is in the plan, in the pixels of the part. Dots get smaller
+// when they are close, but not smaller than can be pressed.
 const PLAN_DOT = 28;
-const PLAN_SMALL = 22; // when there are many
+const PLAN_SMALL = 16;
 // The plan shows at least so many metres, so one unit or one line of them fits too.
 const PLAN_LEAST = 4;
+// Units this close in X and Y, in metres, hang above each other.
+const PLAN_STACK = 0.1;
 // A pointer that moves less than this on the screen is a press and not a drag.
 const PLAN_SLOP = 6;
 
-/** Where the dots go, in the order of `units`, in a plan of `w` by `h`: X to the
- *  right and Y upwards, with the same scale. A dot that would cover another one,
- *  as for units that hang above each other, goes to the nearest free spot. */
-function planSpots(units, w, h, size) {
+/** Looks up what is near a point, among points filed in squares of `side`. */
+function planNear(side) {
+  const squares = new Map();
+  const cell = (v) => Math.floor(v / side);
+  return {
+    add(x, y, what) {
+      const key = `${cell(x)},${cell(y)}`;
+      if (!squares.has(key)) squares.set(key, []);
+      squares.get(key).push(what);
+    },
+    /** All within `side` of the point, and some a little further. */
+    around(x, y) {
+      const found = [];
+      for (let i = -1; i <= 1; i++)
+        for (let j = -1; j <= 1; j++) found.push(...(squares.get(`${cell(x) + i},${cell(y) + j}`) ?? []));
+      return found;
+    },
+  };
+}
+
+/** Where the units go in a plan of `w` by `h`: X to the right and Y upwards, with
+ *  the same scale. `at` is the true place of each, in the order of `units`, and
+ *  `spot` is where its dot is drawn. They differ only for units that hang above
+ *  each other, which are spread around their place. */
+function planSpots(units, w, h) {
   const range = (key) => {
-    const all = units.map((u) => u.place[key]);
-    const [low, high] = [Math.min(...all), Math.max(...all)];
+    let [low, high] = [Infinity, -Infinity];
+    for (const u of units) [low, high] = [Math.min(low, u.place[key]), Math.max(high, u.place[key])];
     return [(low + high) / 2, Math.max(high - low, PLAN_LEAST)];
   };
   const [[x, wide], [y, deep]] = [range("x"), range("y")];
-  const edge = size / 2 + 3;
+  const edge = PLAN_DOT / 2 + 3;
   const top = edge + 14; // the word Upstage is above them
   const scale = Math.max(0, Math.min((w - 2 * edge) / wide, (h - top - edge) / deep));
-  const apart = size * 0.85;
-  const far = Math.ceil(Math.max(w, h) / apart);
-  const near = [];
-  for (let i = -far; i <= far; i++) for (let j = -far; j <= far; j++) near.push([i * apart, j * apart]);
-  // Beside before above, and to the right before the left.
-  near.sort(([a, b], [c, d]) => Math.hypot(a, b) - Math.hypot(c, d) || Math.abs(b) - Math.abs(d) || c - a || b - d);
-  const taken = [];
-  return units.map((u) => {
-    const at = [w / 2 + (u.place.x - x) * scale, (top + h - edge) / 2 - (u.place.y - y) * scale];
-    const free = ([a, b]) => a >= edge && a <= w - edge && b >= top && b <= h - edge
-      && taken.every(([c, d]) => Math.hypot(a - c, b - d) >= apart - 0.01);
-    let spot = at;
-    for (const [dx, dy] of near) {
-      const to = [at[0] + dx, at[1] + dy];
-      if (!free(to)) continue;
-      spot = to;
-      break;
+  const at = units.map((u) => [w / 2 + (u.place.x - x) * scale, (top + h - edge) / 2 - (u.place.y - y) * scale]);
+
+  const stacks = [];
+  const filed = planNear(PLAN_STACK);
+  units.forEach(({ place }, i) => {
+    let stack = filed.around(place.x, place.y).find((s) => Math.hypot(s.x - place.x, s.y - place.y) <= PLAN_STACK);
+    if (!stack) {
+      stack = { x: place.x, y: place.y, of: [] };
+      stacks.push(stack);
+      filed.add(place.x, place.y, stack);
     }
-    taken.push(spot);
-    return spot;
+    stack.of.push(i);
   });
+
+  // As large as the two closest places allow. It stops at the smallest, so that
+  // only a few places are ever near each other.
+  let size = PLAN_DOT;
+  const seen = planNear(PLAN_DOT);
+  for (const { of: [i] } of stacks) {
+    const [a, b] = at[i];
+    for (const [c, d] of seen.around(a, b)) size = Math.min(size, Math.hypot(a - c, b - d));
+    if (size <= PLAN_SMALL) break;
+    seen.add(a, b, at[i]);
+  }
+  size = Math.max(PLAN_SMALL, size);
+
+  const spot = [...at];
+  for (const { of } of stacks) {
+    if (of.length < 2) continue;
+    const across = Math.ceil(Math.sqrt(of.length));
+    const down = Math.ceil(of.length / across);
+    const step = Math.min(size * 0.75, (w - size) / Math.max(across - 1, 1), (h - size) / Math.max(down - 1, 1));
+    // The whole stack stays inside the plan.
+    const first = (middle, n, least, most) => Math.max(least, Math.min(middle - ((n - 1) * step) / 2, most - (n - 1) * step));
+    const left = first(at[of[0]][0], across, size / 2, w - size / 2);
+    const upper = first(at[of[0]][1], down, size / 2, h - size / 2);
+    of.forEach((i, n) => { spot[i] = [left + (n % across) * step, upper + Math.floor(n / across) * step]; });
+  }
+  return { at, spot, size };
 }
 
 /** The colour of a unit as `drawTile` has it. A unit with cells shows them side
@@ -1040,15 +1082,32 @@ function planView() {
   let laid = "";
   let hand = null; // the pointer that is down on the plan
 
+  const there = () => new Set(state.units.map((u) => u.number));
+  /** Of dots that overlap, a press takes the one whose centre is nearest. */
+  const nearest = (event, number) => {
+    if (!event.detail) return number; // from the keyboard
+    const [x, y] = within(event);
+    const units = there();
+    let [best, least] = [number, Infinity];
+    for (const [n, { spot: [a, b] }] of dots) {
+      const far = Math.hypot(a - x, b - y);
+      if (far < least && units.has(n)) [best, least] = [n, far];
+    }
+    return best;
+  };
+
   const dot = (number) => {
     const b = button("", (event) => {
-      pick(number, event.shiftKey);
-      if (whyBox) askWhy(number);
+      const meant = nearest(event, number);
+      // Another client may have unpatched it while it was held.
+      if (!there().has(meant)) return;
+      pick(meant, event.shiftKey);
+      if (whyBox) askWhy(meant);
     }, "plan-unit");
     const label = make("b", "", number);
     b.append(label);
     b.ariaLabel = `Unit ${number}`;
-    return { e: b, at: [0, 0], shown: null };
+    return { e: b, at: [0, 0], spot: [0, 0], shown: null };
   };
 
   function draw() {
@@ -1070,15 +1129,15 @@ function planView() {
         box.append(...[...dots.values()].map((d) => d.e));
       }
       const [w, h] = [box.clientWidth, box.clientHeight];
-      const size = units.length > 30 ? PLAN_SMALL : PLAN_DOT;
       const key = JSON.stringify([w, h, units.map((u) => [u.place.x, u.place.y])]);
       if (w && h && units.length && key !== laid) {
         laid = key;
+        const { at, spot, size } = planSpots(units, w, h);
         box.style.setProperty("--dot", `${size}px`);
-        planSpots(units, w, h, size).forEach((spot, i) => {
-          const d = dots.get(units[i].number);
-          d.at = spot;
-          Object.assign(d.e.style, { left: `${spot[0]}px`, top: `${spot[1]}px` });
+        units.forEach((u, i) => {
+          const d = dots.get(u.number);
+          [d.at, d.spot] = [at[i], spot[i]];
+          Object.assign(d.e.style, { left: `${spot[i][0]}px`, top: `${spot[i][1]}px` });
         });
       }
     }
@@ -1104,8 +1163,10 @@ function planView() {
   const corners = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
 
   function choose([left, top, right, bottom]) {
+    // By the true place. A unit may have been unpatched while the box was drawn.
+    const [units, chosen] = [there(), new Set(state.selection)];
     const caught = [...dots].filter(([, { at: [x, y] }]) => x >= left && x <= right && y >= top && y <= bottom)
-      .map(([n]) => n).filter((n) => !state.selection.includes(n)).sort((a, b) => a - b);
+      .map(([n]) => n).filter((n) => units.has(n) && !chosen.has(n)).sort((a, b) => a - b);
     // The whole unit takes the place of its cells, as with a press.
     if (caught.length) choosing((now) => [...now.filter((s) => !caught.includes(unitOf(s))), ...caught]);
   }
