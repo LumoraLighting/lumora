@@ -1107,6 +1107,10 @@ impl Runner {
             true => self.running(now_us)?,
             false => BTreeMap::new(),
         };
+        if word == "update" {
+            let current = self.current_cue(now_us)?;
+            self.editor.set_current(current);
+        }
         let words: Vec<&str> = rest.split_whitespace().collect();
         let set = self.editor.programmer().len();
         let held = self.editor.hands().0.get(&self.editor.hand()).cloned();
@@ -1132,7 +1136,7 @@ impl Runner {
         }
         let before = self.universes.clone();
         self.tell(now_us, false)?;
-        if word == "store" {
+        if matches!(word, "store" | "update") {
             reply += &self.not_on_top(now_us)?;
         }
         if word == "output" {
@@ -1159,7 +1163,7 @@ impl Runner {
         self.editor.output_list()
     }
 
-    /// Why the light may change at `clear` after a store, though it is stored.
+    /// Why the light may change at `clear` after a store or update, though it is stored.
     fn not_on_top(&self, now_us: i64) -> Result<String, String> {
         let lists = &self.editor.show().lists;
         let chosen = self.editor.list();
@@ -1765,14 +1769,20 @@ impl Runner {
 
     /// Number of the current cue in the list that is worked with.
     pub fn cue(&self) -> Option<String> {
-        let id = match &self.link {
-            Link::Here(stage) => stage.current_cue(self.editor.list())?.to_string(),
-            Link::There(_) => {
-                let look = self.look(0).ok()?;
-                playing(&look, self.editor.list()).ok()?.current.clone()?
-            }
-        };
+        let id = self.current_cue(0).ok()??;
         self.cues().number(&id).ok().map(str::to_string)
+    }
+
+    /// Id of the current cue in the list that is worked with. It can be one that
+    /// was deleted.
+    fn current_cue(&self, now_us: i64) -> Result<Option<String>, String> {
+        Ok(match &self.link {
+            Link::Here(stage) => stage.current_cue(self.editor.list()).map(str::to_string),
+            // A list that the engine has not been told of has none.
+            Link::There(_) => playing(&self.look(now_us)?, self.editor.list())
+                .ok()
+                .and_then(|list| list.current.clone()),
+        })
     }
 
     /// How it goes, with this list first.
