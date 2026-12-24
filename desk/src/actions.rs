@@ -295,6 +295,7 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(Tell, "macros", "The macros and their steps"),
     a(Tell, "keys", "What the keys do"),
+    a(Tell, "history", "What was changed, when and by whom"),
     a(Tell, "deleted", "What can be brought back"),
     a(Tell, "patch", "The patch"),
     a(Tell, "types", "The types of units"),

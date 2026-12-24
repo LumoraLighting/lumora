@@ -10,6 +10,8 @@ use std::net::SocketAddrV4;
 use std::sync::Arc;
 
 use crate::actions;
+use crate::earlier;
+use crate::history::{self, History, Log, Made, Snapshot, Step};
 use crate::keys::{self, Line, Piece};
 use crate::macros::Recording;
 use crate::objects::{self, About, Marks};
@@ -179,17 +181,25 @@ const MAX_UNDO: usize = 200;
 
 /// A programmer value and the id of the preset it came from.
 #[derive(Clone, PartialEq)]
-struct Entry {
+pub(crate) struct Entry {
     value: u16,
     preset: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
-struct State {
-    show: Show,
+pub(crate) struct State {
+    pub(crate) show: Show,
     /// The cue list that is worked with. Undo goes back to the one it was in.
-    list: u64,
+    pub(crate) list: u64,
     programmer: BTreeMap<Key, Entry>,
+}
+
+/// The state on the other side of a step.
+struct Past {
+    state: Arc<State>,
+    made: Made,
+    /// Whether the show was changed, and not only values set by hand.
+    show: bool,
 }
 
 pub struct Editor {
@@ -204,8 +214,15 @@ pub struct Editor {
     /// Selected ids in the order they were given.
     selection: Vec<String>,
     state: State,
-    undo: Vec<State>,
-    redo: Vec<State>,
+    undo: Vec<Past>,
+    redo: Vec<Past>,
+    /// Steps of earlier runs before the first of these, and after the last. The
+    /// nearest is last.
+    older: Vec<Arc<Step>>,
+    newer: Vec<Arc<Step>>,
+    log: Log,
+    /// Who does what now.
+    made: Made,
     /// The mouse or touch movement that edits belong to now, and the one the
     /// last undo step was made for. One movement is one undo step.
     gesture: Option<u64>,
@@ -219,6 +236,15 @@ pub struct Editor {
 }
 
 const MAX_STEPS: usize = 200;
+
+/// Of the history, in the terminal.
+const MAX_LINES: usize = 30;
+
+fn newest<'a>(past: &'a [Past], old: &'a [Arc<Step>]) -> Option<&'a str> {
+    let made = past.last().map(|p| &p.made);
+    let made = made.or(old.last().map(|s| &s.made));
+    made.map(|m| m.what.as_str())
+}
 
 /// What the last `store` was: the list, the cue, and what it stored.
 pub type Stored = (u64, String, BTreeSet<Key>);
@@ -368,9 +394,14 @@ impl Editor {
             },
             undo: Vec::new(),
             redo: Vec::new(),
+            older: Vec::new(),
+            newer: Vec::new(),
+            log: Log::default(),
+            made: Made::default(),
             gesture: None,
             last_gesture: None,
-            steps: 0,
+            // Undo can go back further than this run.
+            steps: 1 << 32,
             recording: None,
             revision: 0,
             stored: None,
@@ -576,6 +607,19 @@ impl Editor {
     /// Take another version of the show, as one undo step.
     pub fn replace(&mut self, show: Show) {
         self.recording = None;
+        // It can be a place in the history. Then Undo goes on from there.
+        let history = History::from_parts(&self.older, &self.newer);
+        let known = self.undo.is_empty() && self.redo.is_empty();
+        let place = known.then(|| history.around(&history::print_of(&show)));
+        if let Some((older, newer)) = place.flatten() {
+            (self.older, self.newer) = (older, newer);
+            let tempo = self.state.show.tempo;
+            self.state.show = Show { tempo, ..show };
+            self.revision += 1;
+            self.patched();
+            return;
+        }
+        self.set_what("changes that were not saved");
         let _ = self.edit(|s, _, _| {
             s.show = show;
             if !s.show.lists.contains_key(&s.list) {
@@ -751,6 +795,7 @@ impl Editor {
                 }
                 self.edit(|s, _, _| s.set_key(key, &line))
             }
+            ("history", []) => Ok(self.log_lines()),
             ("deleted", []) => Ok(self.state.deleted()),
             ("restore", [] | [_]) => {
                 let kinds = Kinds::new(self.patch(), &self.types);
@@ -800,22 +845,12 @@ impl Editor {
             ("tags", _) => self.state.tags(&args.join(" ")),
             ("renumber", [old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
             ("undo", []) => {
-                self.last_gesture = None;
-                self.revision += 1;
-                let done = Self::swap(&mut self.state, &mut self.undo, &mut self.redo);
-                self.patched();
-                self.steps -= u64::from(done.is_some());
-                done.map(|_| "undone".into())
-                    .ok_or("nothing to undo".into())
+                let done = self.go(true);
+                done.map(|what| format!("undone: {what}"))
             }
             ("redo", []) => {
-                self.last_gesture = None;
-                self.revision += 1;
-                let done = Self::swap(&mut self.state, &mut self.redo, &mut self.undo);
-                self.patched();
-                self.steps += u64::from(done.is_some());
-                done.map(|_| "done again".into())
-                    .ok_or("nothing to redo".into())
+                let done = self.go(false);
+                done.map(|what| format!("done again: {what}"))
             }
             ("clear", []) => self.edit(|s, _, _| {
                 s.programmer.clear();
@@ -876,8 +911,8 @@ impl Editor {
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
                 | "stop" | "store" | "priority" | "release" | "time" | "shift" | "mib" | "follow"
                 | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note" | "tag"
-                | "macro" | "macros" | "record" | "add" | "cut" | "run" | "key" | "keys" | "untag"
-                | "uses" | "deleted" | "restore",
+                | "history" | "macro" | "macros" | "record" | "add" | "cut" | "run" | "key"
+                | "keys" | "untag" | "uses" | "deleted" | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -999,15 +1034,46 @@ impl Editor {
             if old.show.patch != self.state.show.patch {
                 self.patched();
             }
-            if self.gesture.is_none() || self.gesture != self.last_gesture {
-                self.undo.push(old);
-                self.steps += 1;
+            let changed = old.show != self.state.show;
+            let what = self.made.what.clone();
+            let mut made = self.made.clone();
+            made.at = history::now();
+            made.shorten();
+            let same = self.gesture.is_some() && self.gesture == self.last_gesture;
+            match self.undo.last_mut().filter(|_| same) {
+                Some(past) => {
+                    let begun = past.show;
+                    if past.made.what != what {
+                        past.made.also(&what);
+                    }
+                    past.show |= changed;
+                    match self.log.0.last_mut() {
+                        Some(last) if begun => *last = past.made.clone(),
+                        _ if changed => self.log.put(past.made.clone()),
+                        _ => {}
+                    }
+                }
+                None => {
+                    if changed {
+                        self.log.put(made.clone());
+                    }
+                    self.undo.push(Past {
+                        state: Arc::new(old),
+                        made,
+                        show: changed,
+                    });
+                    self.steps += 1;
+                }
             }
             self.last_gesture = self.gesture;
-            if self.undo.len() > MAX_UNDO {
-                self.undo.remove(0);
+            if self.older.len() + self.undo.len() > MAX_UNDO {
+                match self.older.is_empty() {
+                    true => drop(self.undo.remove(0)),
+                    false => drop(self.older.remove(0)),
+                }
             }
             self.redo.clear();
+            self.newer.clear();
             self.revision += 1;
         }
         Ok(reply)
@@ -1249,9 +1315,141 @@ impl Editor {
         lines.join("\n")
     }
 
-    fn swap(state: &mut State, from: &mut Vec<State>, to: &mut Vec<State>) -> Option<()> {
-        to.push(std::mem::replace(state, from.pop()?));
-        Some(())
+    /// Undo, or redo. Gives what that was.
+    fn go(&mut self, back: bool) -> Result<String, String> {
+        self.last_gesture = None;
+        let (from, old) = match back {
+            true => (&mut self.undo, &mut self.older),
+            false => (&mut self.redo, &mut self.newer),
+        };
+        let past = match (from.pop(), old.last()) {
+            (Some(past), _) => past,
+            (None, Some(step)) => {
+                let (show, list) = step.go(&self.state.show, back)?;
+                let patch = show.patch.as_ref().unwrap_or(&self.rig);
+                rig::check(patch, &self.types)?;
+                let kinds = Kinds::new(patch, &self.types);
+                // Values set by hand are of this run, and stay as far as they fit.
+                let mut programmer = self.state.programmer.clone();
+                programmer.retain(|key, _| kinds.takes(key));
+                for entry in programmer.values_mut() {
+                    entry.preset.take_if(|p| show.presets.get(p).is_none());
+                }
+                let made = step.made.clone();
+                old.pop();
+                Past {
+                    state: Arc::new(State {
+                        show,
+                        list,
+                        programmer,
+                    }),
+                    made,
+                    show: true,
+                }
+            }
+            (None, None) if back => return Err("nothing to undo".into()),
+            (None, None) => return Err("nothing to redo".into()),
+        };
+        let state = std::mem::replace(&mut self.state, Arc::unwrap_or_clone(past.state));
+        let what = past.made.what.clone();
+        if past.show {
+            let word = if back { "undo" } else { "redo" };
+            let mut made = self.made.clone();
+            made.at = history::now();
+            made.what = format!("{word}: {what}");
+            self.log.put(made);
+        }
+        let to = if back { &mut self.redo } else { &mut self.undo };
+        to.push(Past {
+            state: Arc::new(state),
+            ..past
+        });
+        self.revision += 1;
+        self.steps = if back { self.steps - 1 } else { self.steps + 1 };
+        self.patched();
+        Ok(what)
+    }
+
+    /// Who makes the changes from now on.
+    pub fn set_who(&mut self, who: &str) {
+        self.made.who = who.to_string();
+    }
+
+    /// Where they do it.
+    pub fn set_from(&mut self, from: &str) {
+        self.made.from = from.to_string();
+    }
+
+    /// The command that is done now.
+    pub fn set_what(&mut self, what: &str) {
+        self.made.what = what.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+
+    /// What Undo and Redo would do.
+    pub fn next(&self) -> (Option<&str>, Option<&str>) {
+        (
+            newest(&self.undo, &self.older),
+            newest(&self.redo, &self.newer),
+        )
+    }
+
+    pub fn log(&self) -> &Log {
+        &self.log
+    }
+
+    fn log_lines(&self) -> String {
+        let now = std::time::SystemTime::now();
+        let line = |m: &Made| {
+            let by: Vec<&str> = [&*m.who, &*m.from]
+                .into_iter()
+                .filter(|w| !w.is_empty())
+                .collect();
+            format!(
+                "{}: {} ({})",
+                earlier::ago(m.at, now),
+                m.what,
+                by.join(", ")
+            )
+        };
+        let last = self.log.0.iter().rev().take(MAX_LINES);
+        let lines: Vec<String> = last.map(line).collect();
+        match lines.is_empty() {
+            true => "nothing was changed yet".into(),
+            false => lines.join("\n"),
+        }
+    }
+
+    /// Go on with the steps of an earlier run. `false` if the show was never like
+    /// it is now, and then only the list of changes is taken.
+    pub fn remember(&mut self, history: History) -> bool {
+        let place = history.around(&history::print_of(&self.state.show));
+        self.log = history.log;
+        self.revision += 1;
+        let Some((older, newer)) = place else {
+            return false;
+        };
+        (self.older, self.newer) = (older, newer);
+        true
+    }
+
+    pub fn history(&self) -> Snapshot {
+        let made = |p: &Past| p.show.then(|| p.made.clone());
+        let before = self.undo.iter().map(|p| p.state.clone());
+        let after = self.redo.iter().rev().map(|p| p.state.clone());
+        let now = Arc::new(self.state.clone());
+        Snapshot {
+            older: self.older.clone(),
+            states: before.chain([now]).chain(after).collect(),
+            made: self
+                .undo
+                .iter()
+                .chain(self.redo.iter().rev())
+                .map(made)
+                .collect(),
+            now: self.undo.len(),
+            newer: self.newer.clone(),
+            log: self.log.clone(),
+        }
     }
 
     fn select(&mut self, rest: &str) -> Result<String, String> {

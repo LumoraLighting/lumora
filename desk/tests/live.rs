@@ -315,9 +315,10 @@ fn another_show_is_opened_without_a_restart() {
     p.say(&format!("open! {}\nlist\n", a.display()));
     p.until("cue 1");
     wait_for(|| !path_for(&b).exists());
-    // Undo stays in the show.
-    p.say("undo\n");
-    p.until("error: ");
+    // Undo stays in the show, and has its steps from before.
+    p.say("undo\nundo\nredo\n");
+    let out = p.until("done again: store 1");
+    assert!(out.contains("nothing to undo"), "{out}");
     // Changes to the open show can be thrown away by opening it again.
     p.say("name 1 wrong\n");
     wait_for(|| path_for(&a).exists());
@@ -429,4 +430,37 @@ fn an_earlier_version_opens_as_a_copy() {
     assert!(p.until("was not kept").contains("saved"));
     assert_ne!(std::fs::read_to_string(&copy).unwrap(), first);
     assert!(!p.end().contains("not saved"));
+}
+
+#[test]
+fn undo_goes_on_in_a_show_that_was_saved_and_closed() {
+    let dir = folder("undo later");
+    let (a, b) = (dir.join("a.json"), dir.join("b.json"));
+    let mut p = Program::open(&a);
+    p.say("f 1\ndimmer 100\nstore 1\nname 1 House\nsave\nq\n");
+    p.until("saved");
+    p.end();
+    let mut p = Program::open(&a);
+    p.say("undo\n");
+    p.until("undone: name 1 House");
+    // Each show has its own, also without a restart.
+    p.say(&format!("new! with lamps {}\nundo\n", b.display()));
+    p.until("nothing to undo");
+    p.say(&format!(
+        "open! {}\nredo\nundo\nundo\nhistory\n",
+        a.display()
+    ));
+    let out = p.until("undone: store 1");
+    assert!(!out.contains("cannot go back"), "{out}");
+    p.until("undo: store 1");
+    p.say("q!\n");
+    p.end();
+
+    // The show was changed by something else.
+    std::fs::copy(&b, &a).unwrap();
+    let mut p = Program::open(&a);
+    p.say("undo\n");
+    let out = p.until("nothing to undo");
+    assert!(out.contains("Undo cannot go back to before now"), "{out}");
+    assert!(dir.join("a.json.history.old1").exists());
 }

@@ -36,6 +36,7 @@ use serde_json::{json, Value};
 use crate::actions;
 use crate::canvas::{self, Page};
 use crate::editor::{self, Editor, Target};
+use crate::history::{History, Snapshot};
 use crate::keys::{Line, Piece};
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
@@ -520,6 +521,30 @@ impl Runner {
         self.tell(now_us, false)
     }
 
+    /// Go on with the undo steps of an earlier run, from [`crate::history`]. Call
+    /// this before [`Runner::recover`]. `false` if they are not for this show.
+    pub fn remember(&mut self, history: &str) -> Result<bool, String> {
+        Ok(self.editor.remember(History::load(history)?))
+    }
+
+    pub fn history(&self) -> Snapshot {
+        self.editor.history()
+    }
+
+    /// What was changed, the latest first, for the page.
+    pub fn changes(&self) -> Value {
+        json!(self.editor.log().0.iter().rev().collect::<Vec<_>>())
+    }
+
+    /// Who uses Lumora, and where they do what comes next.
+    pub fn set_who(&mut self, who: &str) {
+        self.editor.set_who(who);
+    }
+
+    pub fn set_from(&mut self, from: &str) {
+        self.editor.set_from(from);
+    }
+
     pub fn is_saved(&self) -> bool {
         self.saved == *self.editor.show()
             && self.saved_pages == self.pages
@@ -529,6 +554,7 @@ impl Runner {
     /// Run one command line. A failed command changes nothing.
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         let before = self.editor.revision();
+        self.editor.set_what(line);
         let reply = self.one(line, now_us)?;
         if matches!(reply, Reply::Text(_)) {
             self.editor.record(line, before);
@@ -1196,6 +1222,9 @@ impl Runner {
             "groups": show.groups.iter().map(group).collect::<Vec<_>>(),
             "presets": presets,
             "macros": macros,
+            "undo": self.editor.next().0,
+            "redo": self.editor.next().1,
+            "changes": self.editor.log().0.last(),
             "recording": recorded,
             "deleted": self.editor.deleted(),
             "keys": self.editor.keys().into_iter().map(|(key, line, does, pieces)| json!({

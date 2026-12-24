@@ -4,13 +4,14 @@
 //! crash or a power cut it holds them for the next start. The show itself is
 //! never touched here.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
-fn with_ending(path: &Path, ending: &str) -> PathBuf {
+pub(crate) fn with_ending(path: &Path, ending: &str) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(ending);
     name.into()
@@ -90,30 +91,33 @@ impl Writer {
         let (jobs, rx) = mpsc::channel::<Job>();
         let thread = std::thread::spawn(move || {
             let mut problem = None;
-            let mut written = None;
+            // What each file has now.
+            let mut written: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
             for job in rx {
                 let (path, text) = match job {
                     Job::Write(path, text) => (path, text),
                     Job::Tell(done) => {
                         // Somebody else may change the files now.
-                        written = None;
+                        written.clear();
                         let _ = done.send(());
                         continue;
                     }
                 };
                 let text = text.map(|make| make());
-                let new = Some((path.clone(), text.clone()));
-                if written == new {
+                if written.get(&path) == Some(&text) {
                     continue;
                 }
-                let result = match text {
-                    Some(text) => write_file(&path, &text),
+                let result = match &text {
+                    Some(text) => write_file(&path, text),
                     None => std::fs::remove_file(&path).or_else(|e| match e.kind() {
                         io::ErrorKind::NotFound => Ok(()),
                         _ => Err(e),
                     }),
                 };
-                written = new.filter(|_| result.is_ok());
+                match result {
+                    Ok(()) => written.insert(path.clone(), text),
+                    Err(_) => written.remove(&path),
+                };
                 let now = result
                     .err()
                     .map(|e| format!("autosave: {}: {e}", path.display()));
@@ -134,6 +138,12 @@ impl Writer {
         let _ = self
             .jobs
             .send(Job::Write(path_for(show), Some(Box::new(text))));
+    }
+
+    /// The history of a show, see [`crate::history`].
+    pub fn write_history(&self, show: &Path, text: impl FnOnce() -> String + Send + 'static) {
+        let path = crate::history::path_for(show);
+        let _ = self.jobs.send(Job::Write(path, Some(Box::new(text))));
     }
 
     pub fn remove(&self, show: &Path) {

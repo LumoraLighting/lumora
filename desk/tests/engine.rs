@@ -48,8 +48,9 @@ fn the_light_goes_on_without_the_desk() {
     let out = desk.until("cue 2");
     assert!(out.contains("still running"), "{out}");
     assert!(out.contains("programmer: 1 values"), "{out}");
-    desk.say("tempo 90\nundo\n");
-    desk.until("nothing to undo");
+    // Undo goes on too, and leaves the light and the values alone.
+    desk.say("tempo 90\nundo\nredo\n");
+    desk.until("done again: ");
     let before = stage.packet().0;
     assert_eq!((before[DIMMER], before[CYAN]), (255, 255));
     assert_eq!(before[DIMMER + 54], 102);

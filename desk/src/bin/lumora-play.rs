@@ -12,12 +12,13 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lumora_desk::autosave::{self, write_file, Found, Writer};
 use lumora_desk::earlier;
 use lumora_desk::gdtf::{self, Imported};
+use lumora_desk::history::{self, Packer};
 use lumora_desk::package::Package;
 use lumora_desk::plugins::Host;
 use lumora_desk::runner::{Reply, Runner};
@@ -39,7 +40,7 @@ Nothing is sent without --send.
 A show with a patch of its own does not use it. Without --rig, a new show has no units until you patch some.
 All types in the folder of --profile can be patched. Without --profile that is the folder profiles.
 --cues is your own show, used instead of cues.json. A new file starts empty.
-Unsaved changes to it are kept in FILE.autosave and come back after a crash.
+Unsaved changes to it are kept in FILE.autosave and come back after a crash. What Undo needs, and who changed what, is in FILE.history.
 --interface is the IPv4 address of the network card to send from.
 Without --unicast, the show says where each universe goes, see output. In a new show that is sACN multicast.
 --unicast sends everything to one receiver only, as sACN, whatever the show says.
@@ -169,6 +170,8 @@ struct Base {
     units: Units,
     profile: Option<PathBuf>,
     fade_us: i64,
+    /// For the list of what was changed.
+    who: String,
 }
 
 impl Base {
@@ -178,7 +181,9 @@ impl Base {
             // Some may have been imported since the last time.
             types: load_types(self.profile.as_ref())?,
         };
-        Runner::open(rig, show, self.fade_us)
+        let mut runner = Runner::open(rig, show, self.fade_us)?;
+        runner.set_who(&self.who);
+        Ok(runner)
     }
 }
 
@@ -196,9 +201,11 @@ fn open_show(
     }
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let same = current.as_ref().is_some_and(|c| real(c) == real(&path));
-    let mut next = base.load(&read(path.clone())?)?;
+    changes.remember(runner, current.as_deref());
     // An autosave that is about to go must not come back.
     changes.writer.wait();
+    let mut next = base.load(&read(path.clone())?)?;
+    let lost = recall(&mut next, &path);
     let (kept, note) = match same {
         // The user does not want what is in it.
         true => (false, None),
@@ -209,10 +216,8 @@ fn open_show(
     changes.follow(kept);
     let reply = format!("opened {}. It waits for go", path.display());
     *current = Some(path);
-    Ok(match note {
-        Some(note) => format!("{reply}. {note}"),
-        None => reply,
-    })
+    let notes = [Some(reply), lost, note];
+    Ok(notes.into_iter().flatten().collect::<Vec<_>>().join(". "))
 }
 
 /// Make an empty show in `file` and go over to it.
@@ -288,6 +293,7 @@ fn begin_show(
     if path.exists() {
         return Err(format!("{} already exists, choose another", path.display()));
     }
+    changes.remember(runner, current.as_deref());
     let next = base.load(text)?;
     let failed = |e| format!("not made: {}: {e}", path.display());
     write_file(&path, text).map_err(failed)?;
@@ -297,8 +303,9 @@ fn begin_show(
     }
     changes.forget(current.as_deref());
     changes.writer.wait();
-    // Changes to a show that had this name before. Usually there are none.
+    // Of a show that had this name before. Usually there are none.
     let _ = autosave::set_aside(&autosave::path_for(&path));
+    let _ = autosave::set_aside(&history::path_for(&path));
     changes.follow(false);
     *current = Some(path.clone());
     Ok(path)
@@ -357,6 +364,13 @@ fn save_show(
     let path = save_path(current.as_ref(), file)?;
     let text = runner.show();
     let kept = earlier::keep(&path, &text);
+    if current.as_ref() != Some(&path) {
+        // Of a show that had this name before. Usually there is none.
+        let _ = autosave::set_aside(&history::path_for(&path));
+    }
+    // On the disk before the show, so that a crash now cannot part them.
+    changes.remember(runner, Some(&path));
+    changes.writer.wait();
     write_file(&path, &text).map_err(|e| format!("not saved: {}: {e}", path.display()))?;
     runner.saved();
     runner.set_id(&id_of(&path));
@@ -460,6 +474,7 @@ const AUTOSAVE: Duration = Duration::from_secs(2);
 
 /// Keeps the changes that are not saved in the autosave.
 struct Changes {
+    packer: Arc<Mutex<Packer>>,
     writer: Writer,
     /// Whether there is an autosave.
     kept: bool,
@@ -468,7 +483,17 @@ struct Changes {
 }
 
 impl Changes {
+    /// Keep the undo steps, so that they are there the next time.
+    fn remember(&self, runner: &Runner, show: Option<&Path>) {
+        let Some(show) = show else { return };
+        let (now, packer) = (runner.history(), self.packer.clone());
+        let pack = move || packer.lock().unwrap_or_else(|e| e.into_inner()).pack(now);
+        self.writer.write_history(show, pack);
+    }
+
     fn keep(&mut self, runner: &Runner, show: Option<&Path>) {
+        // First, as what is not saved must have its place in it.
+        self.remember(runner, show);
         let Some(show) = show else { return };
         self.revision = runner.revision();
         if runner.is_saved() {
@@ -505,6 +530,38 @@ impl Changes {
     }
 }
 
+/// Whose changes they are.
+fn who() -> String {
+    let name = ["USER", "USERNAME"]
+        .iter()
+        .find_map(|n| std::env::var(n).ok());
+    name.unwrap_or_default().chars().take(60).collect()
+}
+
+/// Take up the undo steps from the last time. Returns what the user should know.
+fn recall(runner: &mut Runner, show: &Path) -> Option<String> {
+    let path = history::path_for(show);
+    // Of a show that is gone or was never saved.
+    if !path.exists() || !(show.exists() || autosave::path_for(show).exists()) {
+        return None;
+    }
+    let why = match read(path.clone()).and_then(|text| runner.remember(&text)) {
+        Ok(true) => return None,
+        Ok(false) => "the show was changed somewhere else".to_string(),
+        Err(e) => e,
+    };
+    Some(match autosave::set_aside(&path) {
+        Ok(kept) => format!(
+            "Undo cannot go back to before now: {why}. The steps are in {}",
+            kept.display()
+        ),
+        Err(e) => format!(
+            "Undo cannot go back to before now: {why}. {}: {e}",
+            path.display()
+        ),
+    })
+}
+
 /// Take up the changes from an earlier run that did not end well. `check` says
 /// whether they fit this rig. Returns whether there is an autosave, and what the
 /// user should know.
@@ -520,7 +577,7 @@ fn recover(
         Found::Older => "the show was written later".to_string(),
         Found::Changes(text) => match check(&text).and_then(|_| runner.recover(&text, 0)) {
             Ok(()) => {
-                let note = "RECOVERED changes that were not saved. save keeps them, undo goes back to the saved show, except for the canvas and plugins";
+                let note = "RECOVERED changes that were not saved. save keeps them, undo takes them back, except for the canvas and plugins";
                 return Ok((true, (!runner.is_saved()).then(|| note.to_string())));
             }
             Err(e) => e,
@@ -765,13 +822,15 @@ fn run(args: Args) -> Result<(), String> {
         units,
         profile: args.profile,
         fade_us: args.fade_us,
+        who: who(),
     };
     let mut runner = base.load(&cues)?;
+    let lost = show.as_ref().and_then(|file| recall(&mut runner, file));
     let (kept, note) = match &show {
         Some(file) => recover(&mut runner, file, |text| base.load(text).map(|_| ()))?,
         None => (false, None),
     };
-    if let Some(note) = note {
+    for note in lost.into_iter().chain(note) {
         println!("{note}");
     }
     let id = show.clone().or(args.rig.map(|r| r.join("cues.json")));
@@ -800,6 +859,7 @@ fn run(args: Args) -> Result<(), String> {
 
     let (tx, rx) = mpsc::channel();
     let mut changes = Changes {
+        packer: Arc::default(),
         // Also one that says the same as the show is looked at soon.
         revision: u64::MAX,
         kept,
@@ -845,7 +905,9 @@ fn run(args: Args) -> Result<(), String> {
                         }
                         Err(e) => Err(e),
                     },
+                    Call::Changes => Ok(runner.changes()),
                     Call::Command { lines, gesture } => {
+                        runner.set_from("page");
                         let mut run = |line: &String| match runner.command_in(gesture, line, 0)? {
                             Reply::Quit => Err("quit in the terminal".to_string()),
                             Reply::Text(t) => Ok(t),
@@ -880,6 +942,7 @@ fn run(args: Args) -> Result<(), String> {
                         host.page(&plugin, &part).map(|page| json!(page))
                     }
                     Call::Part { plugin, set, act } => {
+                        runner.set_from(&format!("plugin {plugin}"));
                         let done = host.wish(&mut runner, &plugin, set, act);
                         done.map(|_| json!({}))
                     }
@@ -900,8 +963,10 @@ fn run(args: Args) -> Result<(), String> {
                 let _ = reply.send(done.map(|text| json!({ "reply": text })));
             }
             Ok(Event::Line(line)) => {
+                runner.set_from("terminal");
                 match runner.command(&line, 0) {
                     Ok(Reply::Quit) => {
+                        changes.remember(&runner, show.as_deref());
                         // Saved, or not wanted.
                         changes.forget(show.as_deref());
                         break;
@@ -982,6 +1047,7 @@ fn run(args: Args) -> Result<(), String> {
                 next = Instant::now() + LOOK;
             }
             Ok(Event::EndOfInput) | Err(RecvTimeoutError::Disconnected) => {
+                changes.remember(&runner, show.as_deref());
                 if !runner.is_saved() {
                     println!("warning: the show was not saved");
                     changes.keep(&runner, show.as_deref());

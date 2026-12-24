@@ -789,6 +789,58 @@ function deletedThings() {
   return box;
 }
 
+/** Who changed what and when, also before the last start. */
+let changed = null;
+let drawChanged = () => {};
+function changesMade() {
+  const box = make("details", "shows");
+  const title = make("summary", "", "Changes");
+  const back = signed("undo", "", () => run("undo"));
+  const again = signed("redo", "", () => run("redo"));
+  const row = make("div", "row");
+  row.append(back, again);
+  const rows = make("ul", "changes");
+  let seen = null;
+  const list = async () => {
+    const now = JSON.stringify(state.changes ?? null);
+    if (!box.open || now === seen) return;
+    seen = now;
+    let all;
+    try {
+      all = await (await fetch("changes")).json();
+      if (all.error) throw new Error(all.error);
+    } catch {
+      seen = null;
+      return rows.replaceChildren(make("li", "", "The changes could not be listed. Open the menu again."));
+    }
+    let day = "";
+    const lines = [];
+    for (const c of all) {
+      const at = new Date(c.at);
+      const its = at.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" });
+      if (its !== day) lines.push(make("li", "day", day = its));
+      const li = make("li");
+      const by = [c.who, c.from].filter(Boolean).join(", ");
+      li.append(make("time", "", at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })), make("b", "", c.what), make("span", "", by));
+      lines.push(li);
+    }
+    rows.replaceChildren(...lines.length ? lines : [make("li", "", "Nothing was changed yet.")]);
+  };
+  const say = (b, word, what) => {
+    b.disabled = !what;
+    setText(b.lastChild, what ? `${word} ${what}` : word);
+    b.title = what ?? "";
+  };
+  box.addEventListener("toggle", list);
+  box.append(title, make("p", "", "Undo goes on where you left off, also after the show was saved and Lumora was closed. The canvas has its own."), row, rows);
+  drawChanged = () => {
+    say(back, "Undo", state.undo);
+    say(again, "Redo", state.redo);
+    list();
+  };
+  return changed = box;
+}
+
 const menus = {
   File() {
     const form = make("form");
@@ -808,8 +860,9 @@ const menus = {
     const found = make("div", "shows");
     listShows(found);
     bin = deletedThings();
-    if (state) drawDeleted();
-    return [form, make("p", "", "The pages of the canvas are saved in the show too."), found, bin];
+    const made = changesMade();
+    if (state) { drawDeleted(); drawChanged(); }
+    return [form, make("p", "", "The pages of the canvas are saved in the show too."), found, made, bin];
   },
   Patch: () => $("patch"),
   Network: () => $("network"),
@@ -898,6 +951,7 @@ function draw() {
     masterFader?.set(state.master, { held: state.master < 100 });
   }
   if (bin?.isConnected) drawDeleted();
+  if (changed?.isConnected) drawChanged();
   if (keyList?.isConnected) drawKeys();
   drawRecording();
   drawMenus();
