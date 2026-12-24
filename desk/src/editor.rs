@@ -2667,38 +2667,28 @@ impl Editor {
     }
 
     /// `sort x`, `sort y` or `sort z`: put the selection in the order of where
-    /// the units hang, those without a place last. Equal places keep their
-    /// order, and so do the cells of a unit, which stay together.
+    /// the units hang, those without a place last. A cell hangs where its unit
+    /// does. Equal places keep their order.
     fn sort(&mut self, axis: &str, down: bool) -> Result<String, String> {
         if self.selection.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
         }
-        // Each unit with what is selected of it.
-        let mut units: Vec<(String, Vec<String>)> = Vec::new();
-        for id in &self.selection {
-            let Some(t) = self.kinds.target(id) else {
-                continue;
-            };
-            match units.iter_mut().find(|(unit, _)| *unit == t.unit) {
-                Some((_, ids)) => ids.push(id.clone()),
-                None => units.push((t.unit, vec![id.clone()])),
-            }
-        }
-        let along = |unit: &str| {
-            let place = self.state.show.place(unit)?;
+        let along = |id: &String| {
+            let place = self.state.show.place(&self.kinds.target(id)?.unit)?;
             Some(match axis {
                 "x" => place.x,
                 "y" => place.y,
                 _ => place.z,
             })
         };
+        let mut sorted = self.selection.clone();
         // This sort keeps the order of what is equal, also with down.
-        units.sort_by(|(a, _), (b, _)| match (along(a), along(b)) {
+        sorted.sort_by(|a, b| match (along(a), along(b)) {
             (Some(a), Some(b)) if down => b.total_cmp(&a),
             (Some(a), Some(b)) => a.total_cmp(&b),
             (a, b) => b.is_some().cmp(&a.is_some()),
         });
-        self.selection = units.into_iter().flat_map(|(_, ids)| ids).collect();
+        self.selection = sorted;
         let down = if down { " down" } else { "" };
         let many = amount(&self.selected());
         Ok(format!("{many} sorted by {axis}{down}"))

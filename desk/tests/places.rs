@@ -373,6 +373,18 @@ fn a_macro_and_a_key_can_place_units() {
     assert_eq!(state(&r)[0], at(1.0, 2.0, 3.0, 0.0, 0.0, 0.0));
 }
 
+/// The show with cue 1 stored after these lines, with units 1 to 4 hung from
+/// right to left.
+fn stored(lines: &[&str]) -> String {
+    let mut r = patched();
+    run(&mut r, "place 1 thru 4 3 thru -3 0 6");
+    for line in lines {
+        run(&mut r, line);
+    }
+    run(&mut r, "store 1");
+    r.show()
+}
+
 /// The selection, as the page gets it.
 fn selected(r: &Runner) -> Value {
     r.view(0).unwrap()["selection"].clone()
@@ -427,7 +439,7 @@ fn equal_places_keep_their_order_and_no_place_comes_last() {
 }
 
 #[test]
-fn the_cells_of_a_unit_stay_together_and_in_their_order() {
+fn cells_are_sorted_by_where_their_unit_hangs() {
     let mut r = patched();
     run(&mut r, "place 1 3 0 0");
     run(&mut r, "place 7 -3 0 0");
@@ -436,22 +448,39 @@ fn the_cells_of_a_unit_stay_together_and_in_their_order() {
     assert_eq!(selected(&r), json!(["7.3", "7.1", "7.2", 1, 5]));
     run(&mut r, "sort x down");
     assert_eq!(selected(&r), json!([1, "7.3", "7.1", "7.2", 5]));
+    // At one place, or without one, they stay as they were selected.
+    run(&mut r, "patch 8 bar 3.1");
+    run(&mut r, "place 8 -3 0 0");
+    for line in ["sort x", "sort x down"] {
+        run(&mut r, "f 7.1 8.1 7.2 8.2");
+        run(&mut r, line);
+        assert_eq!(selected(&r), json!(["7.1", "8.1", "7.2", "8.2"]), "{line}");
+    }
+    run(&mut r, "f 7.1 8.1 1 7.2 8.2");
+    run(&mut r, "sort x");
+    assert_eq!(selected(&r), json!(["7.1", "8.1", "7.2", "8.2", 1]));
+    run(&mut r, "place 7 thru 8 off");
+    run(&mut r, "f 7.1 8.1 1 7.2 8.2");
+    run(&mut r, "sort x");
+    assert_eq!(selected(&r), json!([1, "7.1", "8.1", "7.2", "8.2"]));
 }
 
 #[test]
 fn first_thru_last_follows_the_sorted_order() {
-    let hung = |lines: &[&str]| {
-        let mut r = patched();
-        run(&mut r, "place 1 thru 4 3 thru -3 0 6");
-        for line in lines {
-            run(&mut r, line);
-        }
-        run(&mut r, "store 1");
-        r.show()
-    };
-    let sorted = hung(&["f 1 thru 4", "sort x", "pan 0deg thru 90deg"]);
-    assert_eq!(sorted, hung(&["f 4 3 2 1", "pan 0deg thru 90deg"]));
-    assert_ne!(sorted, hung(&["f 1 thru 4", "pan 0deg thru 90deg"]));
+    let sorted = stored(&["f 1 thru 4", "sort x", "pan 0deg thru 90deg"]);
+    assert_eq!(sorted, stored(&["f 4 3 2 1", "pan 0deg thru 90deg"]));
+    assert_ne!(sorted, stored(&["f 1 thru 4", "pan 0deg thru 90deg"]));
+}
+
+#[test]
+fn effects_follow_the_sorted_order() {
+    let new = ["wave dimmer 100", "spread 100"];
+    let fresh = stored(&["f 1 thru 4", "sort x", new[0], new[1]]);
+    assert_eq!(fresh, stored(&["f 4 3 2 1", new[0], new[1]]));
+    assert_ne!(fresh, stored(&["f 1 thru 4", new[0], new[1]]));
+    // One that runs already takes the new order with spread.
+    let running = stored(&["f 1 thru 4", new[0], new[1], "sort x", new[1]]);
+    assert_eq!(running, fresh);
 }
 
 #[test]
