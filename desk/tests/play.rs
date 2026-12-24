@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use lumora_desk::runner::{Reply, Runner};
 use lumora_engine::output::{Config, Destination, Output};
+use serde_json::json;
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -300,4 +301,111 @@ fn the_demo_cues_load() {
     assert_eq!(r.cue().as_deref(), Some("2"));
     r.tick(60 * S).unwrap();
     assert_eq!(r.cue().as_deref(), Some("2"));
+}
+
+/// The `key` of each cue in the state.
+fn in_state(r: &mut Runner, t: i64, key: &str) -> Vec<serde_json::Value> {
+    let view = r.view(t).unwrap();
+    let cues = view["cues"].as_array().unwrap();
+    cues.iter().map(|c| c[key].clone()).collect()
+}
+
+fn say(r: &mut Runner, t: i64, line: &str) -> String {
+    match r.command(line, t) {
+        Ok(Reply::Text(text)) => text,
+        other => panic!("{line}: {other:?}"),
+    }
+}
+
+#[test]
+fn hang_is_set_shown_and_saved() {
+    let mut r = runner();
+    let before = r.show();
+    assert_eq!(in_state(&mut r, 0, "hang"), vec![json!(null); 4]);
+
+    assert_eq!(say(&mut r, 0, "hang 1 2.5"), "hang set for cue 1");
+    assert_eq!(say(&mut r, 0, "hang 2 -0,5"), "hang set for cue 2");
+    let hangs = [json!(2.5), json!(-0.5), json!(null), json!(null)];
+    assert_eq!(in_state(&mut r, 0, "hang"), hangs);
+    let list = say(&mut r, 0, "list");
+    let lines: Vec<&str> = list.lines().collect();
+    assert!(
+        lines[0].ends_with(", next cue 2.5 s after the fades are complete"),
+        "{list}"
+    );
+    assert!(
+        lines[1].ends_with(", next cue 0.5 s before the fades are complete"),
+        "{list}"
+    );
+    assert!(!lines[2].contains("next cue"), "{list}");
+
+    let mut again = Runner::load(PATCH, FIXTURES, PROFILE, &r.show(), 2 * S).unwrap();
+    assert_eq!(in_state(&mut again, 0, "hang"), hangs);
+    assert_eq!(say(&mut again, 0, "list"), list);
+
+    for bad in [
+        "hang 1",
+        "hang 1 x",
+        "hang 9 1",
+        "hang 1 90000",
+        "hang 1 -90000",
+    ] {
+        assert!(r.command(bad, 0).is_err(), "{bad}");
+    }
+    assert_eq!(in_state(&mut r, 0, "hang"), hangs);
+
+    // Each is one undo step.
+    say(&mut r, 0, "hang 1 off");
+    assert_eq!(in_state(&mut r, 0, "hang")[0], json!(null));
+    say(&mut r, 0, "undo");
+    assert_eq!(in_state(&mut r, 0, "hang"), hangs);
+    say(&mut r, 0, "undo");
+    say(&mut r, 0, "undo");
+    assert_eq!(r.show(), before);
+}
+
+#[test]
+fn hang_and_follow_take_each_others_place() {
+    let mut r = runner();
+    say(&mut r, 0, "follow 1 4");
+    assert_eq!(
+        say(&mut r, 0, "hang 1 -1"),
+        "hang set for cue 1, in place of its follow"
+    );
+    assert_eq!(in_state(&mut r, 0, "follow")[0], json!(null));
+    assert_eq!(in_state(&mut r, 0, "hang")[0], json!(-1.0));
+    // One undo brings back what was there.
+    say(&mut r, 0, "undo");
+    assert_eq!(in_state(&mut r, 0, "follow")[0], json!(4.0));
+    assert_eq!(in_state(&mut r, 0, "hang")[0], json!(null));
+    say(&mut r, 0, "redo");
+
+    // Taking away what is not there leaves the other.
+    assert_eq!(say(&mut r, 0, "follow 1 off"), "follow set for cue 1");
+    assert_eq!(in_state(&mut r, 0, "hang")[0], json!(-1.0));
+    assert_eq!(
+        say(&mut r, 0, "follow 1 3"),
+        "follow set for cue 1, in place of its hang"
+    );
+    assert_eq!(in_state(&mut r, 0, "hang")[0], json!(null));
+    assert_eq!(say(&mut r, 0, "hang 1 off"), "hang set for cue 1");
+    assert_eq!(in_state(&mut r, 0, "follow")[0], json!(3.0));
+    say(&mut r, 0, "follow 1 off");
+    say(&mut r, 0, "undo");
+    say(&mut r, 0, "undo");
+    assert_eq!(in_state(&mut r, 0, "hang")[0], json!(-1.0));
+}
+
+#[test]
+fn the_next_cue_starts_by_a_hang() {
+    // The fades of the cues take 2 s.
+    for (hang, at) in [("1.5", 3 * S + S / 2), ("-0.5", S + S / 2)] {
+        let mut r = runner();
+        say(&mut r, 0, &format!("hang 1 {hang}"));
+        r.command("", 0).unwrap();
+        r.tick(at - 1).unwrap();
+        assert_eq!(r.cue().as_deref(), Some("1"), "{hang}");
+        r.tick(at).unwrap();
+        assert_eq!(r.cue().as_deref(), Some("2"), "{hang}");
+    }
 }

@@ -1562,6 +1562,7 @@ impl Runner {
                     "times": own,
                     "tempo": cues.tempo(id).ok().flatten().map(|t| f64::from(t) / SPEED_UNIT),
                     "follow": cues.follow_us(id).ok().flatten().map(|us| us as f64 / 1e6),
+                    "hang": cues.hang_us(id).ok().flatten().map(|us| us as f64 / 1e6),
                 })
             };
         let show = self.editor.show();
