@@ -17,7 +17,7 @@ use crate::objects::{Marks, Objects, Register};
 use crate::selection::NamedGroups;
 use crate::trash::Trash;
 use lumora_engine::cells;
-use lumora_engine::cues::CueList;
+use lumora_engine::cues::{self, CueList};
 pub use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
 use lumora_engine::effects::{self, DEFAULT_TEMPO};
 use lumora_engine::playback::{Key, Mix, NORMAL};
@@ -97,6 +97,9 @@ pub struct List {
     pub name: Option<String>,
     /// 1 to 9. Lists with a higher one win, whatever is started last.
     pub priority: u8,
+    /// Those of attributes, of [`cues::GROUPS`] and of [`Show::features`] that have
+    /// another one.
+    pub priorities: BTreeMap<String, u8>,
     /// How its dimmers go together with those of other lists.
     pub mix: Mix,
     /// How long its light takes to fade out. Without it, as cues without a time.
@@ -121,6 +124,7 @@ impl List {
             gone: BTreeSet::new(),
             name: None,
             priority: NORMAL,
+            priorities: BTreeMap::new(),
             mix: Mix::Latest,
             release_us: None,
             cues: CueList::default(),
@@ -139,6 +143,9 @@ pub struct Show {
     pub groups: Objects<Vec<String>>,
     /// Cues point to a preset by its id.
     pub presets: Objects<Preset>,
+    /// Groups of attributes that people have made, by name. An attribute is in no
+    /// more than one.
+    pub features: BTreeMap<String, BTreeSet<String>>,
     /// Commands that run together.
     pub macros: Objects<Vec<Line>>,
     /// The tempo to start with, in hundredths of a beat per minute.
@@ -168,6 +175,7 @@ impl Default for Show {
             lists_gone: BTreeSet::new(),
             groups: Objects::new("group"),
             presets: Objects::new("preset"),
+            features: BTreeMap::new(),
             macros: Objects::new("macro"),
             tempo: DEFAULT_TEMPO,
             patch: None,
@@ -198,6 +206,26 @@ impl Show {
         let mut lists = self.lists.iter();
         let found = lists.find(|(_, list)| list.number == number);
         found.map(|(id, _)| *id)
+    }
+
+    /// The priorities of a list, with the attributes in place of [`Show::features`].
+    pub fn priorities(&self, list: &List) -> BTreeMap<String, u8> {
+        let mut out = BTreeMap::new();
+        for (part, &priority) in &list.priorities {
+            if let Some(attributes) = self.features.get(part) {
+                out.extend(attributes.iter().map(|a| (a.clone(), priority)));
+            }
+        }
+        // What is said for one attribute goes before that.
+        let own = list.priorities.iter();
+        let own = own.filter(|(part, _)| !self.features.contains_key(*part));
+        out.extend(own.map(|(part, &priority)| (part.clone(), priority)));
+        out
+    }
+
+    pub fn priority_for(&self, list: &List, attribute: &str) -> u8 {
+        let all = self.priorities(list);
+        *cues::part_of(&all, attribute).unwrap_or(&list.priority)
     }
 
     /// Make a list, and give its id.
@@ -307,6 +335,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"macros\":{}", Value::Object(macros)),
         };
+        let features = match self.features.is_empty() {
+            true => String::new(),
+            false => format!(",\"features\":{}", json!(self.features)),
+        };
         let mut lists = Map::new();
         for (id, list) in &self.lists {
             let mut out = match json!(list.marks) {
@@ -328,6 +360,9 @@ impl Show {
             if list.priority != NORMAL {
                 out.insert("priority".into(), json!(list.priority));
             }
+            if !list.priorities.is_empty() {
+                out.insert("priorities".into(), json!(list.priorities));
+            }
             if list.mix != Mix::Latest {
                 out.insert("mix".into(), json!(list.mix));
             }
@@ -347,7 +382,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{features}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -433,6 +468,10 @@ impl Show {
                     show.hands = hands.map_err(|e| format!("programmers: {e}"))?;
                     show.hands.check()?;
                 }
+                "features" => {
+                    let features = BTreeMap::deserialize(value);
+                    show.features = features.map_err(|e| format!("features: {e}"))?;
+                }
                 "deleted" => show.deleted = Trash::load(value)?,
                 "outputs" => {
                     show.outputs =
@@ -478,7 +517,7 @@ struct Registers {
 /// The cues of the main list are in the part `cues`, where they always were.
 fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), String> {
     let wrong =
-        "lists must have ids from 1, and number, name, colour, note, tags, priority from 1 to 9, mix, release_us, marks, gone and cues";
+        "lists must have ids from 1, and number, name, colour, note, tags, priority and priorities from 1 to 9, mix, release_us, marks, gone and cues";
     let marks = |v: Value| {
         let marks = Marks::deserialize(v).map_err(|_| wrong.to_string())?;
         marks.check().map(|()| marks)
@@ -514,6 +553,14 @@ fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), Stri
                     let priority = value.as_u64().and_then(|p| u8::try_from(p).ok());
                     let priority = priority.filter(|p| PRIORITIES.contains(p));
                     list.priority = priority.ok_or(wrong)?;
+                }
+                ("priorities", value) => {
+                    let all: BTreeMap<String, u8> =
+                        BTreeMap::deserialize(value).map_err(|_| wrong)?;
+                    if !all.values().all(|p| PRIORITIES.contains(p)) {
+                        return Err(wrong.into());
+                    }
+                    list.priorities = all;
                 }
                 ("mix", value) => list.mix = Mix::deserialize(value).map_err(|_| wrong)?,
                 ("release_us", value) => {

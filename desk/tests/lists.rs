@@ -309,3 +309,85 @@ fn how_a_list_mixes_belongs_to_the_show() {
     }
     assert!(Show::loads(r#"{"lists":{"1":{"mix":"x"}}}"#).is_err());
 }
+
+#[test]
+fn a_part_of_the_values_has_its_own_priority() {
+    let mut r = two();
+    run(&mut r, 0, &["g 2", "g 1"]);
+    assert_eq!(dimmer(&mut r, 0), 255);
+    run(&mut r, 0, &["priority 7 2 dimmer"]);
+    assert_eq!(dimmer(&mut r, 100 * S), 51);
+    assert_eq!(list(&r, 1)["priorities"]["dimmer"], 7);
+    let why = run(&mut r, 100 * S, &["why 1 dimmer"]);
+    assert!(why.contains("priority 7"), "{why}");
+    assert!(run(&mut r, 100 * S, &["lists"]).contains("priority 7 for dimmer"));
+    let mut again = open(&r.show());
+    run(&mut again, 0, &["g 2", "g 1"]);
+    assert_eq!(dimmer(&mut again, 0), 51);
+    run(&mut r, 100 * S, &["priority off 2 dimmer"]);
+    assert_eq!(dimmer(&mut r, 200 * S), 255);
+    assert!(!r.show().contains("priorities"));
+    for wrong in [
+        "priority 0 2 dimmer",
+        "priority 7 2 nothing",
+        "priority 7 9 dimmer",
+        "priority off 2 dimmer",
+    ] {
+        assert!(r.command(wrong, 200 * S).is_err(), "{wrong}");
+    }
+    assert!(Show::loads(r#"{"lists":{"1":{"priorities":{"dimmer":10}}}}"#).is_err());
+}
+
+#[test]
+fn feature_groups_have_priorities_and_times() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "f all",
+            "zoom 20",
+            "pan 20",
+            "store 1",
+            "clear",
+            "time 1 0",
+            "list 2 Two",
+        ],
+    );
+    run(
+        &mut r,
+        0,
+        &["zoom 80", "pan 80", "store 1", "clear", "time 1 0"],
+    );
+    let text = run(&mut r, 0, &["feature Optics zoom", "features"]);
+    assert_eq!(text, "optics: zoom");
+    run(&mut r, 0, &["priority 8 1 Optics", "g 1", "g 2"]);
+    let why = |r: &mut Runner, t, a: &str| run(r, t, &[&format!("why 1 {a}")]);
+    assert!(why(&mut r, 0, "zoom").contains("priority 8"));
+    // The dimmer can be in one too, though a part has that name.
+    run(&mut r, 0, &["feature light dimmer shutter"]);
+    // What is put in it follows on stage.
+    run(&mut r, 0, &["feature optics zoom pan"]);
+    assert!(why(&mut r, 9 * S, "pan").contains("priority 8"));
+    let text = run(&mut r, 9 * S, &["time 1 optics 4"]);
+    assert_eq!(text, "time set for optics in cue 1");
+    assert_eq!(list(&open(&r.show()), 0)["priorities"]["optics"], 8);
+    // One attribute goes before the group.
+    run(&mut r, 9 * S, &["priority 3 1 pan"]);
+    assert!(why(&mut r, 9 * S, "pan").contains("priority 3"));
+    for wrong in [
+        "feature",
+        "feature zoom pan",
+        "feature colour pan",
+        "feature x nothing",
+        "feature 1a tilt",
+        "feature other zoom",
+        "feature other off",
+    ] {
+        assert!(r.command(wrong, 9 * S).is_err(), "{wrong}");
+    }
+    run(&mut r, 9 * S, &["feature optics off"]);
+    assert!(!r.show().contains("optics"));
+    run(&mut r, 9 * S, &["undo"]);
+    assert_eq!(list(&open(&r.show()), 0)["priorities"]["optics"], 8);
+}

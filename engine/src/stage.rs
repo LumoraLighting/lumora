@@ -57,6 +57,7 @@ struct LoadedList {
     shown: Option<u64>,
     name: Option<String>,
     priority: u8,
+    priorities: BTreeMap<String, u8>,
     mix: Mix,
     release_us: Option<i64>,
     cues: Arc<CueList>,
@@ -79,6 +80,7 @@ impl Loaded {
             shown: l.shown,
             name: l.name.clone(),
             priority: l.priority,
+            priorities: l.priorities.clone(),
             mix: l.mix,
             release_us: l.release_us,
             cues: CueList::clone(&l.cues),
@@ -218,6 +220,7 @@ impl Stage {
             shown: l.shown,
             name: l.name.clone(),
             priority: self.playback.priority(number),
+            priorities: self.playback.priorities(number),
             mix: self.playback.mix(number),
             release_us: l.release_us,
             cues: l.cues.clone(),
@@ -795,9 +798,13 @@ impl Stage {
         }
         let mut stored = BTreeMap::new();
         for new in edit.lists {
-            let priority = self
-                .playback
-                .set_priority(new.number, new.priority, now_us, self.fade);
+            let priority = self.playback.set_priorities(
+                new.number,
+                new.priority,
+                new.priorities,
+                now_us,
+                self.fade,
+            );
             priority.map_err(text)?;
             let mix = self
                 .playback

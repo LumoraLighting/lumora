@@ -22,7 +22,8 @@
 //!   whose cue set it last wins; what a cue only tracks from earlier cues does
 //!   not take anything back. A new value fades from what is on stage, and a
 //!   released one fades to what the lists under it say by then. A list
-//!   with a higher priority goes before that.
+//!   with a higher priority goes before that. A list can have other priorities for
+//!   some attributes or groups of them.
 //! * A list that wins an attribute also hides the effects that other lists had
 //!   on it from before.
 //! * A list can mix its dimmers with what is under it instead, see [`Mix`]. It lies
@@ -77,7 +78,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cells;
 use crate::crew;
-use crate::cues::{self, Aim, Changes, CueList, Delays};
+use crate::cues::{self, part_of, Aim, Changes, CueList, Delays};
 use crate::effects::{
     self, is_offset, Beat, Clocks, Param, Params, Running, DEFAULT_TEMPO, NO_OFFSET,
 };
@@ -624,6 +625,9 @@ struct Playing {
     started_us: Option<i64>,
     level: u16,
     priority: u8,
+    /// For attributes and groups of them that have another one.
+    #[serde(default)]
+    priorities: BTreeMap<String, u8>,
     #[serde(default)]
     mix: Mix,
     /// Units that are dark and have gone ahead to a later cue.
@@ -638,6 +642,7 @@ impl Default for Playing {
             started_us: None,
             level: FULL,
             priority: NORMAL,
+            priorities: BTreeMap::new(),
             mix: Mix::Latest,
             ready: BTreeSet::new(),
         }
@@ -1121,12 +1126,13 @@ impl Playback {
 
     /// What a cue of this list would take from the programmer, with what is seen.
     fn takeable(&self, list: u64, before: &Before) -> BTreeMap<Key, u16> {
-        if self.freeze || self.priority(list) < NORMAL {
+        if self.freeze {
             return BTreeMap::new();
         }
         let open = before
             .iter()
-            .filter(|(k, passed, _)| !passed && !self.pins.contains(k));
+            .filter(|(k, passed, _)| !passed && !self.pins.contains(k))
+            .filter(|(k, ..)| self.priority_for(list, &k.1) >= NORMAL);
         open.map(|(k, _, v)| (k.clone(), *v)).collect()
     }
 
@@ -1329,6 +1335,18 @@ impl Playback {
         self.lists.get(&list).map_or(NORMAL, |l| l.priority)
     }
 
+    /// Those for attributes and groups of them that have another one.
+    pub fn priorities(&self, list: u64) -> BTreeMap<String, u8> {
+        let list = self.lists.get(&list);
+        list.map_or_else(BTreeMap::new, |l| l.priorities.clone())
+    }
+
+    fn priority_for(&self, list: u64, attribute: &str) -> u8 {
+        self.lists.get(&list).map_or(NORMAL, |l| {
+            *part_of(&l.priorities, attribute).unwrap_or(&l.priority)
+        })
+    }
+
     /// Go on without lists. What the ones so far hold stays as it is, with their
     /// levels, under numbers that no list has. Release them first.
     pub fn retire(&mut self) {
@@ -1352,12 +1370,24 @@ impl Playback {
     pub fn set_priority(
         &mut self,
         list: u64,
-        priority: u8,
+        whole: u8,
         now_us: i64,
         s: FadeSettings,
     ) -> Result<(), Error> {
-        let old = self.priority(list);
-        if old == priority {
+        self.set_priorities(list, whole, self.priorities(list), now_us, s)
+    }
+
+    /// `parts` are for attributes and groups of them that do not have that of the
+    /// `whole` list.
+    pub fn set_priorities(
+        &mut self,
+        list: u64,
+        whole: u8,
+        parts: BTreeMap<String, u8>,
+        now_us: i64,
+        s: FadeSettings,
+    ) -> Result<(), Error> {
+        if self.priority(list) == whole && self.priorities(list) == parts {
             return Ok(());
         }
         let vt = self.virtual_time(now_us)?;
@@ -1367,6 +1397,12 @@ impl Playback {
         for Held { key: k, layers, .. } in &mut tracks.0 {
             if is_offset(&k.1) {
                 continue; // They are added up, so none is over another.
+            }
+            // An effect has the same as the attribute that it moves.
+            let old = self.priority_for(list, &k.1);
+            let priority = *part_of(&parts, &k.1).unwrap_or(&whole);
+            if old == priority {
+                continue;
             }
             if layers.iter().any(|l| l.mix.is_some()) {
                 if layers.iter().any(|l| l.list == list) {
@@ -1418,7 +1454,8 @@ impl Playback {
             layers[i].rank = rank;
             self.sink(k, layers, i, vt, s)?;
         }
-        self.lists.entry(list).or_default().priority = priority;
+        let playing = self.lists.entry(list).or_default();
+        (playing.priority, playing.priorities) = (whole, parts);
         self.replace(tracks);
         self.last_us = Some(now_us);
         self.smooth(mixed, now_us, s)?;
@@ -2485,14 +2522,13 @@ impl Playback {
         vt: i64,
         time: impl Fn(&Key) -> FadeSettings,
     ) -> Result<(), Error> {
-        let rank = (self.priority(list), self.count + 1);
-        // Over all those that have a lower one.
-        let over = |layers: &[Layer]| layers.iter().take_while(|l| l.rank < rank).count();
+        let rank_for = |k: &Key| (self.priority_for(list, &k.1), self.count + 1);
         let mut target = target.iter().peekable();
         for old in held {
             let Held { key: k, place, .. } = old;
             let pile = &old.layers;
             while let Some(aim) = target.next_if(|a| *a.key < **k) {
+                let rank = rank_for(aim.key);
                 out.push(self.new_track(list, (aim, seen), Vec::new(), rank, vt, time(aim.key))?);
             }
             let aim = target.next_if(|a| *a.key == **k);
@@ -2510,6 +2546,9 @@ impl Playback {
                 layers: Arc::new(layers),
             };
             let s = time(k);
+            let rank = rank_for(k);
+            // Over all those that have a lower one.
+            let over = |layers: &[Layer]| layers.iter().take_while(|l| l.rank < rank).count();
             let mut layers = Vec::clone(pile);
             if is_offset(&k.1) {
                 let to = aim.map(|a| (a.value, a.set));
@@ -2606,7 +2645,14 @@ impl Playback {
             out.push(keep(layers));
         }
         for aim in target {
-            out.push(self.new_track(list, (aim, seen), Vec::new(), rank, vt, time(aim.key))?);
+            out.push(self.new_track(
+                list,
+                (aim, seen),
+                Vec::new(),
+                rank_for(aim.key),
+                vt,
+                time(aim.key),
+            )?);
         }
         Ok(())
     }

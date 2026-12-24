@@ -1166,6 +1166,27 @@ impl Editor {
             ("priority", [priority, list]) => {
                 self.edit(|s, _, _| s.priority(priority, s.find_list(list)?))
             }
+            ("priority", [priority, list, part]) => {
+                let part = part.to_lowercase();
+                if !self.state.show.features.contains_key(&part) {
+                    if let Err(e) = self.check_part(&part) {
+                        return Some(Err(e));
+                    }
+                }
+                self.edit(|s, _, _| s.own_priority(priority, s.find_list(list)?, &part))
+            }
+            ("features", []) => Ok(self.state.feature_lines()),
+            ("feature", [name, "off"]) => {
+                let name = name.to_lowercase();
+                self.edit(|s, _, _| s.delete_feature(&name))
+            }
+            ("feature", [name, attributes @ ..]) if !attributes.is_empty() => {
+                let name = name.to_lowercase();
+                match self.check_feature(&name, attributes) {
+                    Ok(has) => self.edit(|s, _, _| s.feature(&name, has.clone())),
+                    Err(e) => Err(e),
+                }
+            }
             ("release", [time]) => self.edit(|s, _, _| s.release(time, s.list)),
             ("release", [time, list]) => self.edit(|s, _, _| s.release(time, s.find_list(list)?)),
             ("time", [number, times @ ..])
@@ -1175,6 +1196,10 @@ impl Editor {
                 self.edit(|s, _, _| s.time(number, times))
             }
             ("time", [number, what, times @ ..]) if (1..=3).contains(&times.len()) => {
+                if let Some(has) = self.state.show.features.get(*what).cloned() {
+                    let each = |s: &mut State, a: &str| s.own_time(number, a, times);
+                    return Some(self.edit(|s, _, _| for_each(s, what, &has, each)));
+                }
                 if let Err(e) = self.check_part(what) {
                     return Some(Err(e));
                 }
@@ -1186,6 +1211,13 @@ impl Editor {
                     true => (words[0], &words[1..]),
                     false => (cues::ALL, words),
                 };
+                if let Some(has) = self.state.show.features.get(what).cloned() {
+                    return Some(self.edit(|s, selection, units| {
+                        let each =
+                            |s: &mut State, a: &str| s.shift(number, a, words, selection, units);
+                        for_each(s, what, &has, each)
+                    }));
+                }
                 let part = match what {
                     cues::ALL => Ok(()),
                     what => self.check_part(what),
@@ -1206,11 +1238,11 @@ impl Editor {
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
             (
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
-                | "stop" | "offset" | "programmer" | "store" | "priority" | "mix" | "release"
-                | "time" | "shift" | "mib" | "follow" | "group" | "preset" | "use" | "delete"
-                | "renumber" | "colour" | "note" | "tag" | "history" | "insert" | "macro"
-                | "macros" | "record" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses"
-                | "deleted" | "restore",
+                | "stop" | "offset" | "programmer" | "store" | "feature" | "features" | "priority"
+                | "mix" | "release" | "time" | "shift" | "mib" | "follow" | "group" | "preset"
+                | "use" | "delete" | "renumber" | "colour" | "note" | "tag" | "history" | "insert"
+                | "macro" | "macros" | "record" | "add" | "cut" | "run" | "key" | "keys" | "untag"
+                | "uses" | "deleted" | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -1707,18 +1739,43 @@ impl Editor {
         })
     }
 
+    fn is_attribute(&self, what: &str) -> bool {
+        effects::split(what).is_none()
+            && cells::split(what).is_none()
+            && self.types.values().any(|p| rig::reaches(p, what))
+    }
+
     /// Whether a part of a cue can have times of its own by this name.
     fn check_part(&self, what: &str) -> Result<(), String> {
-        let known = effects::split(what).is_none()
-            && cells::split(what).is_none()
-            && self.types.values().any(|p| rig::reaches(p, what));
+        let known = self.is_attribute(what);
         match known || GROUPS.contains(&what) {
             true => Ok(()),
             false => Err(format!(
-                "no {what} to give a time. Use {} or an attribute",
+                "no {what} in the lamps. Use {} or an attribute",
                 GROUPS.join(", ")
             )),
         }
+    }
+
+    /// The attributes for a feature group, if it can be called that.
+    fn check_feature(&self, name: &str, words: &[&str]) -> Result<BTreeSet<String>, String> {
+        let fits = |c: char| c.is_alphanumeric() || c == '_';
+        let starts = name.starts_with(char::is_alphabetic);
+        if !starts || !name.chars().all(fits) || name.chars().count() > 30 || name == cues::ALL {
+            return Err("the name must be one word of letters and numbers, up to 30".into());
+        }
+        if self.check_part(name).is_ok() {
+            return Err(format!("{name} is the name of something else"));
+        }
+        let mut has = BTreeSet::new();
+        for word in words {
+            let word = word.to_lowercase();
+            if !self.is_attribute(&word) {
+                return Err(format!("no attribute {word}, see attributes"));
+            }
+            has.insert(word);
+        }
+        Ok(has)
     }
 
     /// The name of a type. `generic-` may be left out.
@@ -2044,10 +2101,13 @@ impl Editor {
             } else {
                 ""
             };
-            let priority = match list.priority {
+            let mut priority = match list.priority {
                 NORMAL => String::new(),
                 p => format!(", priority {p}"),
             };
+            for (part, p) in &list.priorities {
+                priority += &format!(", priority {p} for {part}");
+            }
             let mix = match list.mix {
                 Mix::Latest => String::new(),
                 mix => format!(", mixes as {}", mix.word()),
@@ -2309,6 +2369,64 @@ impl State {
         let list = self.the_list(number);
         list.priority = priority.ok_or("priority goes from 1 to 9, and 5 is normal")?;
         Ok(format!("{} has priority {word}", list_name(list)))
+    }
+
+    /// For an attribute or a group of them alone.
+    fn own_priority(&mut self, word: &str, number: u64, part: &str) -> Result<String, String> {
+        let priority = match word {
+            "off" => None,
+            word => {
+                let priority = word.parse().ok().filter(|p| PRIORITIES.contains(p));
+                Some(
+                    priority
+                        .ok_or("priority goes from 1 to 9, and 5 is normal. off takes it away")?,
+                )
+            }
+        };
+        let list = self.the_list(number);
+        let name = list_name(list);
+        Ok(match priority {
+            Some(p) => {
+                list.priorities.insert(part.to_string(), p);
+                format!("{part} in {name} has priority {p}")
+            }
+            None if list.priorities.remove(part).is_none() => {
+                return Err(format!("{part} in {name} has no priority of its own"))
+            }
+            None => format!("{part} in {name} has the priority of the list"),
+        })
+    }
+
+    fn feature(&mut self, name: &str, attributes: BTreeSet<String>) -> Result<String, String> {
+        for (other, has) in self.show.features.iter().filter(|(n, _)| *n != name) {
+            if let Some(a) = attributes.iter().find(|a| has.contains(*a)) {
+                return Err(format!("{a} is in feature group {other} already"));
+            }
+        }
+        let list = attributes.iter().cloned().collect::<Vec<_>>().join(", ");
+        self.show.features.insert(name.to_string(), attributes);
+        Ok(format!("feature group {name} has {list}"))
+    }
+
+    fn delete_feature(&mut self, name: &str) -> Result<String, String> {
+        let gone = self.show.features.remove(name);
+        gone.ok_or_else(|| format!("no feature group {name}"))?;
+        for list in self.show.lists.values_mut() {
+            list.priorities.remove(name);
+        }
+        Ok(format!("feature group {name} deleted"))
+    }
+
+    fn feature_lines(&self) -> String {
+        let line = |(name, has): (&String, &BTreeSet<String>)| {
+            let has: Vec<&str> = has.iter().map(String::as_str).collect();
+            format!("{name}: {}", has.join(", "))
+        };
+        let lines: Vec<String> = self.show.features.iter().map(line).collect();
+        match lines.is_empty() {
+            true => "no feature groups yet, for example feature gobos gobo_wheel_1".into(),
+            false => lines.join("\n"),
+        }
     }
 
     fn mix(&mut self, word: &str, number: u64) -> Result<String, String> {
@@ -2906,6 +3024,9 @@ impl State {
         let list = |word: &str| self.find_list(word).map(Piece::List);
         Ok(match &words[..] {
             [w @ ("g" | "b" | "r"), at] if *at != "all" => vec![say(&[w]), list(at)?],
+            ["priority", much, at, part] => {
+                vec![say(&["priority", much]), list(at)?, say(&[part])]
+            }
             [w @ ("level" | "priority" | "mix" | "release"), much, at] => {
                 vec![say(&[w, much]), list(at)?]
             }
@@ -3687,4 +3808,22 @@ impl State {
         self.cues().set_follow(&id, follow).map_err(text)?;
         Ok(format!("follow set for cue {number}"))
     }
+}
+
+/// Do the same for each attribute in a feature group. Those that it does not fit, such
+/// as one that has nothing to take away, stay as they are.
+fn for_each(
+    s: &mut State,
+    name: &str,
+    attributes: &BTreeSet<String>,
+    each: impl Fn(&mut State, &str) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut said = Err(format!("feature group {name} is empty"));
+    for a in attributes {
+        let now = each(s, a).map(|text| text.replacen(a.as_str(), name, 1));
+        if said.is_err() {
+            said = now;
+        }
+    }
+    said
 }
