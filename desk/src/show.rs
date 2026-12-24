@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use crate::canvas::{self, Page};
 use crate::objects::{Marks, Objects, Register};
 use crate::selection::NamedGroups;
+use crate::trash::Trash;
 use lumora_engine::cells;
 use lumora_engine::cues::CueList;
 pub use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
@@ -144,6 +145,8 @@ pub struct Show {
     /// What was set in the parts of plugins, by plugin. As with the pages, the
     /// runner has those of the show that is open.
     pub plugins: BTreeMap<String, Settings>,
+    /// What was deleted and can be brought back.
+    pub deleted: Trash,
 }
 
 impl Default for Show {
@@ -158,6 +161,7 @@ impl Default for Show {
             outputs: Routes::default(),
             pages: Vec::new(),
             plugins: BTreeMap::new(),
+            deleted: Trash::default(),
         }
     }
 }
@@ -268,6 +272,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"plugins\":{}", json!(self.plugins)),
         };
+        let deleted = match self.deleted.is_empty() {
+            true => String::new(),
+            false => format!(",\"deleted\":{}", self.deleted.dumps()),
+        };
         let mut lists = Map::new();
         for (id, list) in &self.lists {
             let mut out = match json!(list.marks) {
@@ -305,7 +313,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -314,6 +322,24 @@ impl Show {
 
     /// Parse `dumps` output, or a plain cue list without groups and presets.
     pub fn loads(text: &str) -> Result<Show, String> {
+        let mut show = Show::loads_part(text)?;
+        for id in show.lists.values().flat_map(|l| l.cues.linked_presets()) {
+            if show.presets.get(&id).is_none() {
+                return Err(format!("a cue uses preset {id}, which does not exist"));
+            }
+        }
+        // The preset decides if a file was edited by hand.
+        for (id, preset) in show.presets.iter() {
+            for list in show.lists.values_mut() {
+                list.cues
+                    .update_links(id, |k| preset_value(&preset.holds, k));
+            }
+        }
+        Ok(show)
+    }
+
+    /// Without looking whether the presets in its cues are there too.
+    pub fn loads_part(text: &str) -> Result<Show, String> {
         let data: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let Value::Object(data) = data else {
             let cues = CueList::loads(text).map_err(|e| format!("cues: {e}"))?;
@@ -340,6 +366,7 @@ impl Show {
                     objects = Registers::deserialize(value).map_err(|e| format!("objects: {e}"))?;
                 }
                 "patch" => show.patch = Some(rig::loads(value)?),
+                "deleted" => show.deleted = Trash::load(value)?,
                 "outputs" => {
                     show.outputs =
                         Routes::deserialize(value).map_err(|e| format!("outputs: {e}"))?;
@@ -366,18 +393,6 @@ impl Show {
         show.lists_gone = objects.lists_gone;
         show.groups = Objects::load("group", held, objects.groups)?;
         show.presets = Objects::load("preset", presets, objects.presets)?;
-        for id in show.lists.values().flat_map(|l| l.cues.linked_presets()) {
-            if show.presets.get(&id).is_none() {
-                return Err(format!("a cue uses preset {id}, which does not exist"));
-            }
-        }
-        // The preset decides if a file was edited by hand.
-        for (id, preset) in show.presets.iter() {
-            for list in show.lists.values_mut() {
-                list.cues
-                    .update_links(id, |k| preset_value(&preset.holds, k));
-            }
-        }
         Ok(show)
     }
 }

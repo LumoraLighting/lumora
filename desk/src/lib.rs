@@ -13,4 +13,5 @@ pub mod plugins;
 pub mod runner;
 pub mod selection;
 pub mod show;
+pub mod trash;
 pub mod web;

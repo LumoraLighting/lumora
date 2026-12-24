@@ -1104,6 +1104,7 @@ impl Runner {
             "lists": lists,
             "groups": show.groups.iter().map(group).collect::<Vec<_>>(),
             "presets": presets,
+            "deleted": self.editor.deleted(),
             "active": chosen.current.is_some(),
             "paused": look.paused,
             "fading": look.fading,

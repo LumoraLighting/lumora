@@ -181,3 +181,65 @@ fn timing_is_checked_and_a_bad_edit_changes_nothing() {
     assert_eq!(cl.timing("a"), Ok(Some(good)));
     assert_eq!(cl.follow_us("a"), Ok(Some(5)));
 }
+
+/// Every other cue looks the same when a cue is deleted and brought back, and
+/// the list is as it was if nothing else was changed.
+#[test]
+fn a_cue_comes_back_without_changing_the_others() {
+    let mut seed = 7u64;
+    let mut dice = |n: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let looks = |list: &CueList, but: &str| -> Vec<(String, Vec<_>)> {
+        let ids = list.order().into_iter().filter(|id| id != but);
+        ids.map(|id| {
+            let state = list.state_at(&id).unwrap();
+            let levels = state.into_iter().map(|(key, (v, _))| (key, v));
+            (id, levels.collect())
+        })
+        .collect()
+    };
+    for _ in 0..2000 {
+        let mut list = CueList::new();
+        for n in 1..=5 {
+            let id = format!("c{n}");
+            list.add_cue(&id, &n.to_string(), &[]).unwrap();
+            for attribute in ["a", "b", "c"] {
+                match dice(4) {
+                    0 => list.release(&id, "u", attribute).unwrap(),
+                    1 => list
+                        .set_value(&id, "u", attribute, dice(3) as i64, false)
+                        .unwrap(),
+                    _ => {}
+                }
+            }
+            if dice(5) == 0 {
+                list.make_block(&id).unwrap();
+            }
+        }
+        let whole = list.clone();
+        let id = format!("c{}", 1 + dice(5));
+        let cue = list.only(&id).unwrap();
+        let next = list.after(&id).map(|n| list.only(&n).unwrap());
+        let before = looks(&list, &id);
+        list.delete_cue(&id).unwrap();
+        assert_eq!(looks(&list, &id), before);
+        let mut same = list.clone();
+        same.bring_back(&cue, next.as_ref()).unwrap();
+        assert_eq!(same, whole);
+        // Also when the others were changed, or another cue came between.
+        let other = list.order()[dice(4) as usize].clone();
+        list.set_value(&other, "u", "b", 9, false).unwrap();
+        if dice(2) == 0 {
+            let number = format!("{}.5", 1 + dice(5));
+            list.add_cue("new", &number, &[("u", "a", Some(5))])
+                .unwrap();
+        }
+        let before = looks(&list, &id);
+        list.bring_back(&cue, next.as_ref()).unwrap();
+        assert_eq!(looks(&list, &id), before);
+    }
+}

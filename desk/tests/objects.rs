@@ -383,3 +383,159 @@ fn the_desk_tells_where_a_preset_is_used() {
     say(&mut r, "group Front");
     assert!(say(&mut r, "uses group 1").contains("1 Front"));
 }
+
+/// The show as it is saved.
+fn file(r: &Runner) -> String {
+    r.snapshot().dumps()
+}
+
+#[test]
+fn what_was_deleted_can_be_brought_back() {
+    let mut r = open("[]").unwrap();
+    for line in [
+        "f 1",
+        "group Front",
+        "cyan 100",
+        "preset Warm",
+        "store 1",
+        "clear",
+        "f 1",
+        "cyan 50",
+        "store 2",
+        "name 2 Night",
+        "tag cue 2 slow",
+        "clear",
+        "f 2",
+        "use warm",
+        "store 3",
+        "clear",
+        "colour group 1 3",
+    ] {
+        say(&mut r, line);
+    }
+    let before = file(&r);
+    assert_eq!(say(&mut r, "deleted"), "nothing was deleted");
+    assert!(error(&mut r, "restore").contains("nothing was deleted"));
+    for line in ["delete group front", "delete cue 2", "delete preset 1"] {
+        say(&mut r, line);
+    }
+    assert_eq!(say(&mut r, "uses cue 1"), "no presets in cue 1");
+    // Saved, and opened again.
+    let mut r = open(&file(&r)).unwrap();
+    assert_eq!(
+        say(&mut r, "deleted"),
+        "3: preset 1 Warm\n2: cue 2 Night\n1: group 1 Front"
+    );
+    assert_eq!(r.view(0).unwrap()["deleted"][1][1], "cue 2 Night");
+    assert_eq!(say(&mut r, "restore"), "preset 1 Warm is back");
+    assert_eq!(
+        say(&mut r, "uses preset 1"),
+        "preset 1 Warm is in cue 1, cue 3"
+    );
+    assert_eq!(say(&mut r, "restore 1"), "group 1 Front is back");
+    assert_eq!(say(&mut r, "restore 2"), "cue 2 Night is back");
+    assert_eq!(file(&r), before);
+    // One step for undo.
+    say(&mut r, "undo");
+    assert_eq!(say(&mut r, "deleted"), "2: cue 2 Night");
+    assert!(error(&mut r, "restore 1").contains("nothing deleted has number 1"));
+}
+
+#[test]
+fn a_thing_comes_back_beside_what_took_its_place() {
+    let mut r = open("[]").unwrap();
+    for line in [
+        "f 1 2",
+        "group Front",
+        "cyan 100",
+        "preset Warm",
+        "store 1",
+        "store 2",
+        "clear",
+        "delete group 1",
+        "delete preset 1",
+        "delete cue 2",
+        "f 3",
+        "group Front",
+        "cyan 10",
+        "preset Warm",
+        "store 2",
+        "clear",
+    ] {
+        say(&mut r, line);
+    }
+    assert_eq!(say(&mut r, "restore 3"), "cue 2.1 is back");
+    assert_eq!(say(&mut r, "restore 2"), "preset 2 Warm 2 is back");
+    assert_eq!(say(&mut r, "restore 1"), "group 2 Front 2 is back");
+    assert_eq!(
+        say(&mut r, "uses preset 2"),
+        "preset 2 Warm 2 is in cue 1, cue 2.1"
+    );
+    // The last 50 are kept.
+    for _ in 0..60 {
+        for line in ["f 1", "group Many", "delete group many"] {
+            say(&mut r, line);
+        }
+    }
+    assert_eq!(say(&mut r, "deleted").lines().count(), 50);
+}
+
+#[test]
+fn a_list_comes_back_with_its_cues() {
+    let mut r = open("[]").unwrap();
+    for line in [
+        "list 2 Song",
+        "f 1",
+        "cyan 100",
+        "preset Warm",
+        "store 1",
+        "store 2",
+        "clear",
+        "delete cue 2",
+        "renumber list 1 9",
+        "renumber list 2 1",
+        "delete list 1",
+    ] {
+        say(&mut r, line);
+    }
+    let mut r = open(&file(&r)).unwrap();
+    assert!(error(&mut r, "restore 1").contains("Bring that back first"));
+    // Presets go on changing while it is away.
+    for line in ["f 1", "cyan 0", "preset Warm", "clear", "list 1 New"] {
+        say(&mut r, line);
+    }
+    assert_eq!(say(&mut r, "restore 2"), "list 2 Song is back");
+    assert_eq!(say(&mut r, "restore 1"), "cue 2 in list 2 Song is back");
+    say(&mut r, "c 2");
+    assert_eq!(cyan(&mut r), 0);
+    assert_eq!(say(&mut r, "deleted"), "nothing was deleted");
+}
+
+#[test]
+fn units_that_are_gone_do_not_come_back() {
+    let mut r = open("[]").unwrap();
+    for line in [
+        "f 1",
+        "group One",
+        "f 1 2",
+        "group Two",
+        "cyan 100",
+        "store 1",
+        "store 2",
+        "clear",
+        "delete cue 1",
+        "delete cue 2",
+        "delete group one",
+        "delete group two",
+        "unpatch 1",
+    ] {
+        say(&mut r, line);
+    }
+    assert!(error(&mut r, "restore 3").contains("not in the patch"));
+    assert_eq!(say(&mut r, "restore 4"), "group 2 Two is back");
+    say(&mut r, "restore 1");
+    let show: serde_json::Value = serde_json::from_str(&file(&r)).unwrap();
+    assert_eq!(show["cues"][0]["changes"].as_array().unwrap().len(), 1);
+    // The show can be opened with it.
+    open(&file(&r)).unwrap();
+}

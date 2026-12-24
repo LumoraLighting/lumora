@@ -1,0 +1,158 @@
+//! What was deleted, so that it can be brought back.
+//!
+//! It is a part of the show and of its undo. A thing keeps its id here, so that
+//! a button for it works again when it is back.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, value::RawValue, Value};
+
+use lumora_engine::cues::CueList;
+use lumora_engine::playback::Key;
+
+use crate::show::Show;
+
+/// The oldest go when there are more.
+const MOST: usize = 50;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum What {
+    Group(String),
+    /// Also the list, cue and values that it was used for.
+    Preset(String, Vec<(u64, String, Vec<Key>)>),
+    List(u64),
+    /// The list that it was in, its id, and the cue after it as that was before
+    /// it took over what this one set.
+    Cue(u64, String, Option<CueList>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Thrown {
+    /// To ask for it by.
+    pub number: u64,
+    pub what: What,
+    /// A show with this alone.
+    pub alone: Show,
+    /// As it is in a file. It never changes, and can be long.
+    text: String,
+}
+
+/// Oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Trash(Vec<Arc<Thrown>>);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry<'a> {
+    number: u64,
+    kind: String,
+    id: Value,
+    #[serde(borrow)]
+    show: &'a RawValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    list: Option<u64>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    next: Option<&'a RawValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    used: Vec<(u64, String, Vec<Key>)>,
+}
+
+impl Thrown {
+    fn new(number: u64, what: What, alone: Show) -> Result<Thrown, String> {
+        let raw = |text: String| RawValue::from_string(text).map_err(|e| e.to_string());
+        let show = raw(alone.dumps())?;
+        let next = match &what {
+            What::Cue(_, _, Some(next)) => Some(raw(next.dumps())?),
+            _ => None,
+        };
+        let (kind, id, list, used) = match &what {
+            What::Group(id) => ("group", json!(id), None, vec![]),
+            What::Preset(id, used) => ("preset", json!(id), None, used.clone()),
+            What::List(id) => ("list", json!(id), None, vec![]),
+            What::Cue(list, id, _) => ("cue", json!(id), Some(*list), vec![]),
+        };
+        let text = serde_json::to_string(&Entry {
+            number,
+            kind: kind.into(),
+            id,
+            show: &show,
+            list,
+            next: next.as_deref(),
+            used,
+        });
+        Ok(Thrown {
+            number,
+            what,
+            alone,
+            text: text.map_err(|e| e.to_string())?,
+        })
+    }
+
+    fn load(text: &str) -> Result<Thrown, String> {
+        let e: Entry = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let alone = Show::loads_part(e.show.get())?;
+        let next = e.next.map(|n| CueList::loads(n.get())).transpose();
+        let next = next.map_err(|e| e.to_string())?;
+        let name = e.id.as_str().map(str::to_string);
+        let what = match (e.kind.as_str(), name, e.id.as_u64(), e.list) {
+            ("group", Some(id), ..) if alone.groups.get(&id).is_some() => What::Group(id),
+            ("preset", Some(id), ..) if alone.presets.get(&id).is_some() => {
+                What::Preset(id, e.used)
+            }
+            ("list", _, Some(id), _) if alone.lists.contains_key(&id) => What::List(id),
+            ("cue", Some(id), _, Some(list))
+                if alone
+                    .lists
+                    .get(&list)
+                    .is_some_and(|l| l.cues.number(&id).is_ok()) =>
+            {
+                What::Cue(list, id, next)
+            }
+            _ => return Err("it is not in its own part".into()),
+        };
+        Thrown::new(e.number, what, alone)
+    }
+}
+
+impl Trash {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Newest first.
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<Thrown>> {
+        self.0.iter().rev()
+    }
+
+    pub fn put(&mut self, what: What, alone: Show) -> Result<(), String> {
+        let number = self.0.last().map_or(0, |t| t.number) + 1;
+        self.0.push(Arc::new(Thrown::new(number, what, alone)?));
+        if self.0.len() > MOST {
+            self.0.remove(0);
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, number: u64) {
+        self.0.retain(|t| t.number != number);
+    }
+
+    pub fn dumps(&self) -> String {
+        let all: Vec<&str> = self.0.iter().map(|t| t.text.as_str()).collect();
+        format!("[{}]", all.join(","))
+    }
+
+    pub fn load(value: &Value) -> Result<Trash, String> {
+        let all = value.as_array().ok_or("deleted must be an array")?;
+        let mut trash = Trash::default();
+        for value in all {
+            let thrown = Thrown::load(&value.to_string()).map_err(|e| format!("deleted: {e}"))?;
+            if trash.0.last().is_some_and(|t| t.number >= thrown.number) {
+                return Err("deleted: the numbers must go up".into());
+            }
+            trash.0.push(Arc::new(thrown));
+        }
+        Ok(trash)
+    }
+}

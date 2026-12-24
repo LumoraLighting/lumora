@@ -10,5 +10,5 @@ publish = false
 lumora-engine = { path = "../engine" }
 roxmltree = "0.21.3"
 serde = "1"
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

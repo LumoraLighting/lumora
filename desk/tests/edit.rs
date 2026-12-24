@@ -440,7 +440,9 @@ fn changing_a_preset_changes_the_cues_that_use_it() {
     // Without the preset the cues keep their look.
     run(&mut again, 0, &["delete preset blue"]);
     assert_eq!(channel(&mut again, 0, 12, 14), 102);
-    assert!(!again.show().contains("\"preset\""));
+    assert_eq!(run(&mut again, 0, &["uses cue 1"]), "no presets in cue 1");
+    // How a cue points to one. What was deleted is in the file too.
+    assert!(!again.show().contains("\"preset\":"));
 }
 
 #[test]

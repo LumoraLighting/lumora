@@ -424,6 +424,56 @@ impl<T> Objects<T> {
         Ok(&mut self.about(id)?.marks)
     }
 
+    /// This object alone.
+    pub fn only(&self, id: &str) -> Self
+    where
+        T: Clone,
+    {
+        let all = self.all.get_key_value(id);
+        Objects {
+            kind: self.kind,
+            made: self.made,
+            all: all
+                .map(|(id, o)| (id.clone(), o.clone()))
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// Put back an object that was removed. If its number or name is taken, it
+    /// gets another one.
+    pub fn put(&mut self, id: &str, mut object: Object<T>) -> Result<(), String> {
+        if self.all.contains_key(id) {
+            return Err(format!(
+                "{} {} is here already",
+                self.kind, object.about.name
+            ));
+        }
+        let mut others = self.all.values();
+        if others.any(|o| o.about.number == object.about.number) {
+            object.about.number = self.next_number();
+            if object.about.number > MAX_NUMBER {
+                return Err(format!("numbers go to {MAX_NUMBER}"));
+            }
+        }
+        let name = object.about.name.clone();
+        let taken = |name: &str| {
+            self.all
+                .values()
+                .any(|o| plain(&o.about.name) == plain(name))
+        };
+        let mut n = 2;
+        while taken(&object.about.name) {
+            let end = format!(" {n}");
+            let room = MAX_NAME - end.chars().count();
+            let start: String = name.chars().take(room).collect();
+            object.about.name = start.trim_end().to_string() + &end;
+            n += 1;
+        }
+        self.all.insert(id.to_string(), object);
+        Ok(())
+    }
+
     pub fn remove(&mut self, id: &str) -> Option<Object<T>> {
         self.all.remove(id)
     }
