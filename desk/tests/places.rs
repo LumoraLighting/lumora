@@ -1,7 +1,7 @@
-//! Where lamps hang, in the show file.
+//! Where lamps hang and what they can be aimed at, in the show file.
 
 use lumora_desk::runner::{Reply, Runner};
-use lumora_desk::show::{Place, Show};
+use lumora_desk::show::{Place, Point, Show};
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
 use serde_json::{json, Value};
@@ -497,4 +497,180 @@ fn a_sort_that_cannot_be_leaves_the_selection() {
         assert!(e.starts_with("wrong use of sort"), "{line}: {e}");
         assert_eq!(selected(&r), json!([1, 2, 3]), "{line}");
     }
+}
+
+/// A show with one target, 2 `Lead singer`, in blue and with a tag.
+fn aimed_at() -> (Show, String) {
+    let mut show = Show::default();
+    let point = Point {
+        x: -3.5,
+        y: 1.0 / 3.0,
+        z: 0.1 + 0.2,
+    };
+    let id = show.set_target("2 Lead singer", point).unwrap();
+    let marks = show.targets.marks(&id).unwrap();
+    marks.colour = Some(3);
+    marks.tag("Front").unwrap();
+    (show, id)
+}
+
+#[test]
+fn targets_are_saved_and_opened() {
+    let (show, id) = aimed_at();
+    let text = show.dumps();
+    let saved: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        saved["targets"],
+        json!({ "target-1": { "x": -3.5, "y": 1.0 / 3.0, "z": 0.1 + 0.2 } })
+    );
+    assert_eq!(
+        saved["objects"]["targets"],
+        json!({ "made": 1, "about": { "target-1": {
+            "number": 2, "name": "Lead singer", "colour": 3, "tags": ["Front"],
+        }}})
+    );
+    let opened = Show::loads(&text).unwrap();
+    assert_eq!(opened.targets, show.targets);
+    assert_eq!(opened.targets.find("lead singer"), Ok(id));
+    assert_eq!(opened, show);
+    assert_eq!(opened.dumps(), text);
+}
+
+#[test]
+fn a_target_is_moved_by_its_name_or_number() {
+    let (mut show, id) = aimed_at();
+    let to = Point {
+        x: 1.0,
+        y: -0.0,
+        z: 2.0,
+    };
+    for word in ["lead singer", "2"] {
+        assert_eq!(show.set_target(word, to), Ok(id.clone()));
+    }
+    assert_eq!(show.targets.len(), 1);
+    assert_eq!(show.targets.get(&id).unwrap().holds, to);
+    assert!(!show.dumps().contains("-0.0"));
+}
+
+#[test]
+fn a_wrong_point_changes_nothing() {
+    let (mut show, _) = aimed_at();
+    let before = show.clone();
+    for wrong in [1000.001, -1000.001, f64::INFINITY, f64::NAN] {
+        for axis in 0..3 {
+            let mut at = [0.0; 3];
+            at[axis] = wrong;
+            let [x, y, z] = at;
+            // Neither a new one, nor another name for the one that is there.
+            for word in ["Drums", "2 Drums"] {
+                assert!(show.set_target(word, Point { x, y, z }).is_err());
+                assert_eq!(show, before);
+            }
+        }
+    }
+    let edge = Point {
+        x: 1000.0,
+        y: -1000.0,
+        z: 0.0,
+    };
+    show.set_target("Drums", edge).unwrap();
+}
+
+#[test]
+fn a_file_with_wrong_targets_does_not_open() {
+    let good = json!({ "x": 0.0, "y": 0.0, "z": 0.0 });
+    let file = |targets: Value, about: Value| {
+        json!({
+            "cues": [], "groups": {}, "presets": {}, "targets": targets,
+            "objects": { "targets": { "made": 2, "about": about } },
+        })
+        .to_string()
+    };
+    let one = |point: Value| file(json!({ "target-1": point }), json!({}));
+    assert!(Show::loads(&one(good.clone())).is_ok());
+    for wrong in [
+        json!({ "x": 1000.5, "y": 0, "z": 0 }),
+        json!({ "x": 0, "y": 0 }),
+        json!({ "x": 0, "y": 0, "z": 0, "rx": 0 }),
+        json!({ "x": "1", "y": 0, "z": 0 }),
+        json!({ "x": null, "y": 0, "z": 0 }),
+    ] {
+        let e = Show::loads(&one(wrong)).unwrap_err();
+        assert!(e.starts_with("targets: "), "{e}");
+    }
+    let two = json!({ "target-1": good, "target-2": good });
+    let about = |number: u64, name: &str| {
+        json!({
+            "target-1": { "number": 1, "name": "Drums" },
+            "target-2": { "number": number, "name": name },
+        })
+    };
+    assert!(Show::loads(&file(two.clone(), about(2, "Bass"))).is_ok());
+    for (number, name) in [(1, "Bass"), (2, "drums"), (0, "Bass"), (2, "7")] {
+        let wrong = file(two.clone(), about(number, name));
+        assert!(Show::loads(&wrong).is_err(), "{number} {name}");
+    }
+    // A name for a target that is not there.
+    let wrong = file(json!({ "target-1": good }), about(2, "Bass"));
+    assert!(Show::loads(&wrong).is_err());
+}
+
+#[test]
+fn a_show_without_targets_stays_as_it_is() {
+    let old = r#"{"cues":[],"groups":{},"presets":{}}"#;
+    let show = Show::loads(old).unwrap();
+    assert!(show.targets.is_empty());
+    assert!(!show.dumps().contains("targets"));
+}
+
+#[test]
+fn a_deleted_target_is_kept_and_can_be_brought_back() {
+    let (show, id) = aimed_at();
+    let mut r = open(&show.dumps());
+    let mut gone = r.snapshot();
+    assert_eq!(gone.delete_target(&id), Ok("Lead singer".to_string()));
+    assert!(gone.delete_target(&id).is_err());
+    let text = gone.dumps();
+    let saved: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(saved.get("targets"), None);
+    assert_eq!(saved["deleted"][0]["kind"], "target");
+    assert_eq!(Show::loads(&text).unwrap(), gone);
+    r.recover(&text, 0).unwrap();
+    assert!(r.snapshot().targets.is_empty());
+    assert_eq!(run(&mut r, "deleted"), "1: target 2 Lead singer");
+    assert_eq!(run(&mut r, "restore"), "target 2 Lead singer is back");
+    assert_eq!(r.snapshot().targets, show.targets);
+    assert!(r.snapshot().deleted.is_empty());
+    // Each is one step.
+    run(&mut r, "undo");
+    assert!(r.snapshot().targets.is_empty());
+    run(&mut r, "undo");
+    assert_eq!(r.snapshot().targets, show.targets);
+}
+
+#[test]
+fn a_target_that_comes_back_makes_room() {
+    let (mut show, id) = aimed_at();
+    show.delete_target(&id).unwrap();
+    // Its number and name are taken now, and its id is not used again.
+    let new = show.set_target("2 Lead singer", Point::default()).unwrap();
+    assert_ne!(new, id);
+    let mut r = open(&show.dumps());
+    assert_eq!(run(&mut r, "restore"), "target 3 Lead singer 2 is back");
+    assert!(r.snapshot().targets.get(&id).is_some());
+}
+
+#[test]
+fn a_new_show_with_the_same_lamps_keeps_the_targets() {
+    let (mut show, id) = aimed_at();
+    let gone = show.set_target("Drums", Point::default()).unwrap();
+    show.delete_target(&gone).unwrap();
+    let r = open(&show.dumps());
+    let mut same = Show::loads(&r.blank(true).dumps()).unwrap();
+    assert_eq!(same.targets, show.targets);
+    // As with groups, what was deleted stays behind, and its id is not used again.
+    assert!(same.deleted.is_empty());
+    let new = same.set_target("Bass", Point::default()).unwrap();
+    assert!(new != id && new != gone);
+    assert!(r.blank(false).targets.is_empty());
 }

@@ -392,7 +392,7 @@ impl Runner {
     }
 
     /// A show without cues, for the same network. With `lamps`, it also has the
-    /// patch, the places and the groups of this one.
+    /// patch, the places, the targets and the groups of this one.
     pub fn blank(&self, lamps: bool) -> Show {
         let now = self.editor.show();
         let mut show = Show {
@@ -404,6 +404,7 @@ impl Runner {
             show.patch = Some(self.editor.patch().clone());
             show.groups = now.groups.clone();
             show.places = now.places.clone();
+            show.targets = now.targets.clone();
         }
         // Hands know their keys. Those for what is not there would do nothing.
         let here = |p: &Piece| match p {
