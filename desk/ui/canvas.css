@@ -151,7 +151,8 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 @container (max-width: 330px) { .playback { grid-template: 2fr 1fr / 1fr 1fr 1fr; } .playback .go { grid-column: 1 / -1; } }
 .store { display: grid; grid-template-columns: 5em 1fr; gap: var(--gap); align-content: start; }
 .store input { width: 100%; }
-.store div { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr auto; gap: var(--gap); }
+.store div { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr auto auto; gap: var(--gap); }
+.store .check { white-space: nowrap; }
 
 /* Values */
 .faders { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(62px, 1fr); gap: var(--gap); height: 100%; }
@@ -190,7 +191,7 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .many .top > .row { flex: 1; }
 .many .change textarea { resize: vertical; min-height: 48px; padding: 6px 12px; line-height: 1.25; }
 .track { grid-template-rows: auto minmax(60px, 1fr) auto; overflow: visible; }
-.track .about { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 16px; }
+.track .about { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 16px; }
 .track .row { display: flex; align-items: center; gap: var(--gap); }
 .track .row > span { color: var(--muted); font-size: var(--size-small); }
 /* 30px is ROW in track.js. */
@@ -205,6 +206,7 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .sheet .head .cue { display: flex; align-items: center; color: var(--muted); }
 .sheet .live .cue { background: var(--live); }
 .sheet .set { background: var(--button); color: var(--text); font-weight: var(--weight-strong); }
+.sheet .block button { box-shadow: inset 0 2px var(--text); } /* nothing goes on into it */
 .sheet .preset { text-decoration: underline; text-underline-offset: 3px; }
 .sheet .reached { background: var(--chosen); }
 .sheet .on { border-color: var(--text); }
@@ -315,7 +317,8 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .hands .turn[aria-pressed=false] { color: var(--muted); background: none; }
 .new-list { display: flex; flex-wrap: wrap; gap: var(--gap); padding-top: 12px; }
 .new-list input { flex: 1 1 100%; }
-.new-list label input { flex: none; width: 5em; }
+.new-list label input:not([type=checkbox]) { flex: none; width: 5em; }
+.new-list label [type=checkbox] { flex: none; }
 .new-list label { justify-content: space-between; flex: 1 1 100%; }
 .curves { display: flex; flex-direction: column; gap: var(--gap); height: 100%; }
 /* Always as high, so that the curve does not move under a finger. */

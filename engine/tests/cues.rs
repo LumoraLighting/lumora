@@ -243,3 +243,67 @@ fn a_cue_comes_back_without_changing_the_others() {
         assert_eq!(looks(&list, &id), before);
     }
 }
+
+#[test]
+fn an_edit_can_stop_at_any_cue() {
+    let mut list = CueList::new();
+    let (a, b) = (("p", "pan"), ("q", "pan"));
+    list.add_cue("1", "1", &[(a.0, a.1, Some(10))]).unwrap();
+    list.link("1", a.0, a.1, "home").unwrap();
+    list.add_cue("2", "2", &[]).unwrap();
+    list.add_cue("3", "3", &[]).unwrap();
+    let keys = [a, b].map(|(u, n)| (u.to_string(), n.to_string()));
+    let before = list.clone();
+    let held = list.held("3", &keys).unwrap();
+    assert_eq!(held, [Some((10, Some("home".into()))), None]);
+    // The same value, but no longer from the preset, is another one too.
+    list.set_value("2", a.0, a.1, 10, false).unwrap();
+    list.set_value("2", b.0, b.1, 5, false).unwrap();
+    list.hold("3", &keys, held.clone()).unwrap();
+    assert_eq!(list.held("3", &keys).unwrap(), held);
+    assert_eq!(list.reach("2", &keys).unwrap(), "2");
+    // Nothing is written where nothing is another.
+    let mut same = before.clone();
+    same.hold("3", &keys, held).unwrap();
+    assert_eq!(same, before);
+}
+
+#[test]
+fn a_block_ends_with_the_same_light() {
+    let mut list = CueList::new();
+    list.add_cue("1", "1", &[("p", "pan", Some(1)), ("q", "pan", Some(2))])
+        .unwrap();
+    list.link("1", "q", "pan", "home").unwrap();
+    list.add_cue("2", "2", &[("p", "tilt", Some(3))]).unwrap();
+    let before = list.clone();
+    list.make_block("2").unwrap();
+    // It has no pan for p now, and one from before for r.
+    list.release("2", "p", "pan").unwrap();
+    list.set_value("1", "r", "pan", 9, false).unwrap();
+    let light = |l: &CueList| {
+        let state = l.state_at("2").unwrap();
+        state
+            .into_iter()
+            .map(|(k, (v, _))| (k, v))
+            .collect::<Vec<_>>()
+    };
+    let blocked = light(&list);
+    list.end_block("2").unwrap();
+    assert_eq!(light(&list), blocked);
+    assert!(!list.is_block("2").unwrap());
+    // What is the same as before is not in it, and only that.
+    let own = list.changes("2").unwrap();
+    let own: Vec<_> = own.iter().map(|((u, a), v)| (&u[..], &a[..], *v)).collect();
+    assert_eq!(
+        own,
+        [
+            ("p", "pan", None),
+            ("p", "tilt", Some(3)),
+            ("r", "pan", None)
+        ]
+    );
+    let mut again = before.clone();
+    again.make_block("2").unwrap();
+    again.end_block("2").unwrap();
+    assert_eq!(again, before);
+}

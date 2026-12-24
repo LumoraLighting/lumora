@@ -335,6 +335,8 @@ function cueExtras(c) {
     ...Object.entries(c.shifts).map(([name, { time, from, units }]) =>
       `${name === "all" ? "" : `${of(name)} `}shifted ${seconds(time)} over ${units.length} units${SHIFTED[from]}`),
     ...(c.mib ? ["move in black"] : []),
+    ...(c.block ? ["blocked"] : []),
+    ...(c.assert ? ["asserts"] : []),
     ...(c.follow !== null ? [`next cue at ${seconds(c.follow)}`] : []),
     ...(c.tempo !== null ? [`${c.tempo} BPM`] : []),
   ].join(", ");
@@ -650,6 +652,17 @@ function cueTimes(body, o) {
   const mibRow = make("label", "check");
   mibRow.append(mib, "Move in black");
   mibRow.title = "Lamps that are dark before this cue get ready for it";
+  const check = (text, about) => {
+    const box = Object.assign(make("input"), { type: "checkbox" });
+    const row = make("label", "check");
+    row.append(box, text);
+    row.title = about;
+    return { box, row };
+  };
+  const block = check("Block", "Nothing goes on into this cue. It sets all it has itself, so changes in the cues before stop here");
+  const assert = check("Assert", "What goes on into this cue starts as if the cue set it: with its times, and over other lists");
+  const checks = make("div", "row");
+  checks.append(mibRow, block.row, assert.row);
   const table = make("table");
   const save = make("button", "", "Save");
   const reshift = button("Shift the selected units instead", () => {
@@ -660,7 +673,7 @@ function cueTimes(body, o) {
   buttons.append(save, reshift);
   const pick = make("label", "", "Cue");
   pick.append(which);
-  form.append(pick, name.row, up.row, down.row, delay.row, shift.row, fromRow, follow.row, tempo.row, mibRow, table, buttons);
+  form.append(pick, name.row, up.row, down.row, delay.row, shift.row, fromRow, follow.row, tempo.row, checks, table, buttons);
   const none = make("p", "none", "No cues yet.");
   body.append(none, form);
 
@@ -683,6 +696,8 @@ function cueTimes(body, o) {
     follow.value = c.follow ?? "";
     tempo.value = c.tempo ?? "";
     mib.checked = c.mib;
+    block.box.checked = c.block;
+    assert.box.checked = c.assert;
     const head = make("tr");
     head.append(...["Own times", "Up", "Down", "Delay", "Shift"].map((t) => make("th", "", t)));
     rows = new Map();
@@ -738,6 +753,8 @@ function cueTimes(body, o) {
     if (name.value.trim() !== (c.name ?? "")) lines.push(`name ${number} ${name.value.trim()}`);
     lines.push(...timeLines(c), ...shiftLines(c));
     if (mib.checked !== c.mib) lines.push(`mib ${number} ${mib.checked ? "on" : "off"}`);
+    if (block.box.checked !== c.block) lines.push(`${block.box.checked ? "block" : "unblock"} ${number}`);
+    if (assert.box.checked !== c.assert) lines.push(`assert ${number} ${assert.box.checked ? "on" : "off"}`);
     for (const [word, f, old] of [["follow", follow, c.follow], ["tempo", tempo, c.tempo]])
       if ((text(f) || "off") !== String(old ?? "off")) lines.push(`${word} ${number} ${text(f) || "off"}`);
     if (!lines.length) return say("Nothing was changed.", false, "typed");
@@ -1230,8 +1247,14 @@ const parts = {
         if (c) send(inList(o, [`delete cue ${c.number}`]), newGesture());
         number.value = "";
       });
+      const only = Object.assign(make("input"), { type: "checkbox" });
+      const onlyRow = make("label", "check");
+      onlyRow.append(only, "Cue only");
+      onlyRow.title = "The cues after it stay as they are";
+      let turned = false; // or else it is as the list has it
+      only.addEventListener("change", () => { turned = true; });
       const row = make("div");
-      row.append(store, remove);
+      row.append(store, onlyRow, remove);
       form.append(number, name, row);
       body.append(form);
       const cues = () => cuesOf(theList(o));
@@ -1246,11 +1269,13 @@ const parts = {
         setText(store, `${old ? "Update" : "Store"} cue ${wanted()}`);
         store.disabled = !state.programmer;
         remove.disabled = !old;
+        if (!turned) only.checked = theList(o).cue_only;
       };
       number.addEventListener("input", draw);
       form.addEventListener("submit", (event) => {
         event.preventDefault();
-        const lines = [`store ${wanted()}`];
+        const lines = [`store ${wanted()}${turned ? (only.checked ? " only" : " track") : ""}`];
+        turned = false;
         if (name.value.trim()) lines.push(`name ${wanted()} ${name.value.trim()}`);
         send(inList(o, lines), newGesture());
         number.value = name.value = "";
@@ -1334,6 +1359,12 @@ const parts = {
       how.title = "How its dimmers go together with those of other lists";
       how.append(howText, mix);
       mix.addEventListener("change", () => { run(`mix ${mix.value} ${chosen().number}`); mix.blur(); });
+      const cueOnly = Object.assign(make("input"), { type: "checkbox" });
+      const onlyRow = make("label", "check");
+      const onlyText = make("span");
+      onlyRow.append(onlyText, cueOnly);
+      onlyRow.title = "Changes in a cue leave the cues after it as they are";
+      cueOnly.addEventListener("change", () => run(`tracking ${cueOnly.checked ? "off" : "on"} ${chosen().number}`));
       const fade = make("label");
       const fadeText = make("span");
       const seconds = field("Seconds", { inputMode: "decimal", size: 5 });
@@ -1347,7 +1378,7 @@ const parts = {
       const turn = (on) => { editing = on; draw(); };
       const edit = button("Edit", () => turn(true));
       const change = changer({ word: "list", plain: true, done: () => turn(false) });
-      form.append(name, add, edit, label, own.e, how, moves.e, into, fade);
+      form.append(name, add, edit, label, own.e, how, onlyRow, moves.e, into, fade);
       form.addEventListener("submit", (event) => {
         event.preventDefault();
         if (!name.value.trim()) return say("Give the cue list a name first.", true);
@@ -1389,6 +1420,8 @@ const parts = {
           intoSeconds.value = l.fade_in ?? "";
         }
         setText(howText, `Dimmers of ${listName(l)}`);
+        setText(onlyText, `Cue only in ${listName(l)}`);
+        cueOnly.checked = l.cue_only;
         if (document.activeElement !== mix) {
           const all = ways(l);
           fillMix(all);

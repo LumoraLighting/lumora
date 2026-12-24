@@ -80,6 +80,38 @@ impl Target {
     }
 }
 
+/// How far a change in a cue goes on.
+#[derive(Clone, Copy)]
+enum Goes<'a> {
+    /// As the list has it.
+    Usual,
+    /// Until a cue says something else.
+    On,
+    Only,
+    /// To the cue with this number at most.
+    To(&'a str),
+}
+
+fn values(n: usize) -> String {
+    match n {
+        1 => "1 value".into(),
+        n => format!("{n} values"),
+    }
+}
+
+/// `only`, `track` or `to CUE` at the end, and the words before it.
+fn goes<'a, 'b>(words: &'b [&'a str]) -> (Goes<'a>, &'b [&'a str]) {
+    match words {
+        [rest @ .., "only"] => (Goes::Only, rest),
+        [rest @ .., "track"] => (Goes::On, rest),
+        [rest @ .., "to", cue] => (Goes::To(cue), rest),
+        words => (Goes::Usual, words),
+    }
+}
+
+/// Where a change is to stop: the cue after it, and what that has now.
+type Stop = Option<(String, Vec<cues::Held>)>;
+
 /// What a cue is to say about something.
 enum Say {
     /// As it was in the cue before.
@@ -1305,8 +1337,8 @@ impl Editor {
             }),
             ("programmers", []) => Ok(self.hand_lines()),
             ("programmer", [_, ..]) => self.hand_command(&args),
-            ("store", [number]) => {
-                let reply = self.edit(|s, _, _| s.store(number));
+            ("store", [number, words @ ..]) if goes(words).1.is_empty() => {
+                let reply = self.edit(|s, _, _| s.store(number, goes(words).0));
                 if reply.is_ok() {
                     let cue = self.state.cue(number);
                     let what = self.state.own().keys().cloned().collect();
@@ -1463,6 +1495,18 @@ impl Editor {
                 }
                 self.edit(|s, selection, units| s.shift(number, what, words, selection, units))
             }
+            ("tracking", [on @ ("on" | "off"), list @ ..]) if list.len() < 2 => {
+                self.edit(|s, _, _| {
+                    let list = list.first().map(|l| s.find_list(l)).transpose()?;
+                    Ok(s.tracking(*on == "on", list.unwrap_or(s.list)))
+                })
+            }
+            ("block" | "unblock", [number, words @ ..]) => {
+                self.block(word == "block", number, words)
+            }
+            ("assert", [number, on @ ("on" | "off")]) => {
+                self.edit(|s, _, _| s.assert(number, *on == "on"))
+            }
             ("mib", [number, on @ ("on" | "off")]) => {
                 self.edit(|s, _, _| s.mib(number, *on == "on"))
             }
@@ -1476,11 +1520,11 @@ impl Editor {
                 "in" | "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
                 | "stop" | "offset" | "programmer" | "store" | "fadein" | "fader" | "curve"
                 | "curves" | "feature" | "features" | "priority" | "mix" | "mixes" | "release"
-                | "time" | "shift" | "mib" | "follow" | "group" | "preset" | "use" | "delete"
-                | "renumber" | "colour" | "note" | "tag" | "history" | "insert" | "macro"
-                | "macros" | "record" | "submaster" | "holds" | "scope" | "under" | "exempt"
-                | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
-                | "restore",
+                | "tracking" | "block" | "unblock" | "assert" | "time" | "shift" | "mib" | "follow"
+                | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note" | "tag"
+                | "history" | "insert" | "macro" | "macros" | "record" | "submaster" | "holds"
+                | "scope" | "under" | "exempt" | "masters" | "add" | "cut" | "run" | "key" | "keys"
+                | "untag" | "uses" | "deleted" | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -1534,6 +1578,10 @@ impl Editor {
             Some(at) => (&words[..at], self.find_units(&words[at + 1..].join(" "))?),
             None => (words, self.selection.clone()),
         };
+        let (goes, words) = goes(words);
+        if words.is_empty() {
+            return Err("which value? For example in 2 dimmer 50 only".into());
+        }
         if ids.is_empty() {
             return Err("which units? Select some, or put for and the units at the end".into());
         }
@@ -1551,7 +1599,7 @@ impl Editor {
         let keys: Vec<Key> = units.iter().map(|t| t.key(attribute)).collect();
         let words = words.join(" ");
         self.edit(|s, _, _| {
-            s.edit_in(number, &keys, what).map(|goes| match goes {
+            s.edit_in(number, &keys, what, goes).map(|goes| match goes {
                 (false, _) => format!("cue {number} says nothing about {attribute} there already"),
                 (true, goes) => match words.as_str() {
                     "off" => format!(
@@ -1569,6 +1617,44 @@ impl Editor {
                 },
             })
         })
+    }
+
+    /// `block` or `unblock`, for the cue as a whole, or for `[PART] [for UNITS]`.
+    fn block(&mut self, on: bool, number: &str, words: &[&str]) -> Result<String, String> {
+        if words.is_empty() {
+            return self.edit(|s, _, _| s.block_all(on, number));
+        }
+        let (part, ids) = match words {
+            ["for", units @ ..] => (None, Some(units)),
+            [part] => (Some(*part), None),
+            [part, "for", units @ ..] => (Some(*part), Some(units)),
+            _ => return Err(actions::wrong_use(if on { "block" } else { "unblock" })),
+        };
+        let part = match part.filter(|p| *p != "all") {
+            Some(part) => Some(self.part(part)?),
+            None => None,
+        };
+        let ids = ids.map(|units| self.find_units(&units.join(" ")));
+        let ids = ids.transpose()?;
+        if ids.as_ref().is_some_and(Vec::is_empty) {
+            return Err("which units? Put them after for".into());
+        }
+        let ids: Option<BTreeSet<String>> = ids.map(|ids| ids.into_iter().collect());
+        let has = part.as_ref().and_then(|p| self.state.show.features.get(p));
+        let has = has.cloned();
+        let which = |(unit, name): &Key| {
+            let attribute = effects::split(name).map_or(name.as_str(), |(a, _)| a);
+            let (plain, cell) = cells::plain(attribute);
+            let is_part = part.as_ref().is_none_or(|part| match &has {
+                Some(has) => has.contains(&plain),
+                None => plain == *part || cues::group_of(&plain) == part,
+            });
+            let is_unit = ids.as_ref().is_none_or(|ids| {
+                ids.contains(unit) || cell.is_some() && ids.contains(&cells::id(unit, cell))
+            });
+            is_part && is_unit
+        };
+        self.edit(|s, _, _| s.block(on, number, which))
     }
 
     /// The selected units and cells that have the attribute, with what it is in the
@@ -2472,6 +2558,7 @@ impl Editor {
                 Mix::Latest => String::new(),
                 mix => format!(", mixes as {}", mix.word()),
             };
+            let only = if list.cue_only { ", cue only" } else { "" };
             let mut fade = list.fade_us.map_or(String::new(), |us| {
                 format!(", fade in {} s", us as f64 / 1e6)
             });
@@ -2482,7 +2569,7 @@ impl Editor {
                 format!(", release in {} s", us as f64 / 1e6)
             });
             format!(
-                "{}: {} cues{priority}{mix}{fade}{release}{here}",
+                "{}: {} cues{priority}{mix}{only}{fade}{release}{here}",
                 list_name(list),
                 list.cues.order().len()
             )
@@ -2520,6 +2607,12 @@ impl Editor {
                     what => &format!("{what} "),
                 };
                 line += &format!(", {what}{}", shifted(shift));
+            }
+            if cues.is_block(&id) == Ok(true) {
+                line += ", blocked";
+            }
+            if cues.asserts(&id) == Ok(true) {
+                line += ", asserts";
             }
             if cues.mib(&id) == Ok(true) {
                 line += ", move in black";
@@ -3546,7 +3639,8 @@ impl State {
             [w @ ("priority" | "fader"), much, at, part] => {
                 vec![say(&[w, much]), list(at)?, say(&[part])]
             }
-            [w @ ("level" | "priority" | "mix" | "fadein" | "fader" | "release"), much, at] => {
+            [w @ ("level" | "priority" | "mix" | "tracking" | "fadein" | "fader" | "release"), much, at] =>
+            {
                 vec![say(&[w, much]), list(at)?]
             }
             ["c", number, at @ ..] if at.len() < 2 => {
@@ -4179,7 +4273,7 @@ impl State {
         id.ok_or_else(|| format!("no cue {number}"))
     }
 
-    fn store(&mut self, number: &str) -> Result<String, String> {
+    fn store(&mut self, number: &str, goes: Goes) -> Result<String, String> {
         if self.own().is_empty() {
             return Err("the programmer is empty, set some values first".into());
         }
@@ -4198,9 +4292,11 @@ impl State {
                 id
             }
         };
+        let own = self.hands.0[&self.hand].values.clone();
+        let keys: Vec<Key> = own.keys().cloned().collect();
+        let stop = self.stops(&id, goes, &keys)?;
         let list = self.show.lists.get_mut(&self.list);
         let cues = &mut list.ok_or("the list is gone")?.cues;
-        let own = self.hands.0[&self.hand].values.clone();
         for ((unit, attribute), entry) in &*own {
             cues.set_value(&id, unit, attribute, i64::from(entry.value), false)
                 .map_err(text)?;
@@ -4208,8 +4304,9 @@ impl State {
                 cues.link(&id, unit, attribute, preset).map_err(text)?;
             }
         }
+        let far = self.reaches(&id, &keys, stop)?;
         Ok(format!(
-            "cue {number} {what} with {}. The programmer {}",
+            "cue {number} {what} with {}{far}. The programmer {}",
             count(own.keys()),
             match self.hands.0[&self.hand].on {
                 true => "still has them, clear empties it",
@@ -4218,9 +4315,124 @@ impl State {
         ))
     }
 
-    /// Whether anything is another now, and how far that goes on.
-    fn edit_in(&mut self, number: &str, keys: &[Key], what: Say) -> Result<(bool, String), String> {
+    /// Where a change of these in a cue is to stop. For before the change.
+    fn stops(&mut self, id: &str, goes: Goes, keys: &[Key]) -> Result<Stop, String> {
+        let only = self.the_list(self.list).cue_only;
+        let last = match goes {
+            Goes::On => return Ok(None),
+            Goes::Usual if !only => return Ok(None),
+            Goes::Usual | Goes::Only => id.to_string(),
+            Goes::To(number) => {
+                let last = self.cue(number)?;
+                let order = self.cues().order();
+                let at = |id: &str| order.iter().position(|o| o == id);
+                if at(&last) < at(id) {
+                    return Err(format!("cue {number} is before that cue"));
+                }
+                last
+            }
+        };
+        let cues = self.cues();
+        let Some(after) = cues.after(&last) else {
+            return Ok(None);
+        };
+        let held = cues.held(&after, keys).map_err(text)?;
+        Ok(Some((after, held)))
+    }
+
+    /// Stop a change there, and say how far it goes on.
+    fn reaches(&mut self, id: &str, keys: &[Key], stop: Stop) -> Result<String, String> {
+        let cues = self.cues();
+        if let Some((after, held)) = stop {
+            cues.hold(&after, keys, held).map_err(text)?;
+        }
+        let last = cues.reach(id, keys).map_err(text)?;
+        let is_end = cues.order().last() == Some(&last);
+        Ok(match (last == id, is_end) {
+            (true, _) => String::new(),
+            (_, true) => ". It goes on to the end of the list".into(),
+            _ => format!(". It goes on to cue {}", cues.number(&last).map_err(text)?),
+        })
+    }
+
+    fn tracking(&mut self, on: bool, number: u64) -> String {
+        let list = self.the_list(number);
+        list.cue_only = !on;
+        let name = list_name(list);
+        match on {
+            true => format!("changes in a cue of {name} go on to the cues after it"),
+            false => format!("changes in a cue of {name} are for that cue only"),
+        }
+    }
+
+    fn assert(&mut self, number: &str, on: bool) -> Result<String, String> {
         let id = self.cue(number)?;
+        self.cues().set_assert(&id, on).map_err(text)?;
+        Ok(match on {
+            true => format!("cue {number} starts all it has as if it set it itself"),
+            false => format!("cue {number} starts only what it sets itself"),
+        })
+    }
+
+    fn block_all(&mut self, on: bool, number: &str) -> Result<String, String> {
+        let id = self.cue(number)?;
+        let cues = self.cues();
+        if on {
+            cues.make_block(&id).map_err(text)?;
+            return Ok(format!(
+                "cue {number} is blocked, so changes before it stop there"
+            ));
+        }
+        cues.end_block(&id).map_err(text)?;
+        Ok(format!("cue {number} is not blocked"))
+    }
+
+    fn block(
+        &mut self,
+        on: bool,
+        number: &str,
+        which: impl Fn(&Key) -> bool,
+    ) -> Result<String, String> {
+        let id = self.cue(number)?;
+        let cues = self.cues();
+        if cues.is_block(&id).map_err(text)? {
+            let help = if on {
+                ""
+            } else {
+                ". unblock it as a whole first"
+            };
+            return Err(format!("cue {number} is blocked as a whole{help}"));
+        }
+        if !on {
+            return match cues.unblock(&id, which).map_err(text)? {
+                0 => Ok(format!(
+                    "cue {number} has nothing that is the same before it"
+                )),
+                n => Ok(format!("cue {number} leaves {} as before", values(n))),
+            };
+        }
+        let state = cues.state_at(&id).map_err(text)?;
+        let keys: Vec<Key> = state.into_keys().filter(which).collect();
+        match cues.block(&id, &keys).map_err(text)? {
+            0 if keys.is_empty() => Err(format!("cue {number} has nothing of that")),
+            0 => Ok(format!("cue {number} sets all of that already")),
+            n => Ok(format!(
+                "cue {number} sets {} itself, so changes before it stop there",
+                values(n)
+            )),
+        }
+    }
+
+    /// Whether anything is another now, and how far that goes on.
+    fn edit_in(
+        &mut self,
+        number: &str,
+        keys: &[Key],
+        what: Say,
+        goes: Goes,
+    ) -> Result<(bool, String), String> {
+        let id = self.cue(number)?;
+        let stop = self.stops(&id, goes, keys)?;
         let cues = self.cues();
         let mut done = true;
         match what {
@@ -4242,16 +4454,7 @@ impl State {
                 }
             }
         }
-        let last = cues.reach(&id, keys).map_err(text)?;
-        let is_end = cues.order().last() == Some(&last);
-        Ok((
-            done,
-            match (last == id, is_end) {
-                (true, _) => String::new(),
-                (_, true) => ". It goes on to the end of the list".into(),
-                _ => format!(". It goes on to cue {}", cues.number(&last).map_err(text)?),
-            },
-        ))
+        Ok((done, self.reaches(&id, keys, stop)?))
     }
 
     fn time(&mut self, number: &str, times: &[&str]) -> Result<String, String> {

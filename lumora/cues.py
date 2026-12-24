@@ -15,7 +15,8 @@ a beat per minute. One without a tempo leaves it as it is.
 A cue may shift its values from unit to unit: the last of the "units" starts
 "us" later than the first, in the order that "from" says. Shifts have names like
 own times, or "all" for the whole cue. A cue with "mib" lets units that are dark
-before it get ready for it (move in black). Both are for playback to carry out.
+before it get ready for it (move in black). One with "assert" starts what goes on
+from the cues before as if it set it itself. All are for playback to carry out.
 
 A value may be linked to a named preset. The cue keeps the value itself, and
 `update_links` rewrites it when the preset changes. Recording another value or
@@ -137,7 +138,8 @@ class CueList:
         self._cues = {}  # id -> {"number": str, "block": bool, "changes": {key: int|None},
         #       "timing": dict|None, "follow_us": int|None,
         #       "links": {key: preset name}, "name": str|None, "tempo": int|None,
-        #       "times": {name: timing}, "shifts": {name: shift}, "mib": bool}
+        #       "times": {name: timing}, "shifts": {name: shift}, "mib": bool,
+        #       "assert": bool}
 
     # -- structure ---------------------------------------------------------
     def _check_number(self, number, ignore_id=None):
@@ -165,7 +167,7 @@ class CueList:
         self._cues[cue_id] = {"number": number, "block": False, "changes": clean,
                               "timing": None, "follow_us": None, "links": {},
                               "name": None, "tempo": None, "times": {},
-                              "shifts": {}, "mib": False}
+                              "shifts": {}, "mib": False, "assert": False}
 
     def renumber(self, cue_id, number):
         self._cues[cue_id]  # KeyError if unknown
@@ -214,6 +216,14 @@ class CueList:
         if type(on) is not bool:
             raise ValueError("mib must be a boolean")
         self._cues[cue_id]["mib"] = on
+
+    def asserts(self, cue_id):
+        return self._cues[cue_id]["assert"]
+
+    def set_assert(self, cue_id, on):
+        if type(on) is not bool:
+            raise ValueError("assert must be a boolean")
+        self._cues[cue_id]["assert"] = on
 
     def follow_us(self, cue_id):
         return self._cues[cue_id]["follow_us"]
@@ -372,6 +382,8 @@ class CueList:
                 rows[-1]["shifts"] = cue["shifts"]
             if cue["mib"]:
                 rows[-1]["mib"] = True
+            if cue["assert"]:
+                rows[-1]["assert"] = True
         return json.dumps(rows, sort_keys=True, separators=(",", ":"))
 
     @classmethod
@@ -393,6 +405,7 @@ class CueList:
             result._cues[row["id"]]["times"] = _own_times(row.get("times"))
             result._cues[row["id"]]["shifts"] = _shifts(row.get("shifts"))
             result.set_mib(row["id"], row.get("mib", False))
+            result.set_assert(row["id"], row.get("assert", False))
             result.set_follow(row["id"], row.get("follow_us"))
             result.set_name(row["id"], row.get("name"))
             result.set_tempo(row["id"], row.get("tempo"))

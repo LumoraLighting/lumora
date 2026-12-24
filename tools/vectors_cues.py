@@ -284,6 +284,7 @@ def vectors():
         '"shifts":{"":{"from":"start","units":["p"],"us":1}}',
         '"shifts":{"all":null}', '"shifts":null', '"shifts":{}', '"shifts":[]',
         '"mib":false', '"mib":null', '"mib":1',
+        '"assert":true,"mib":true', '"assert":false', '"assert":null', '"assert":1',
         '"timing":{}',
         '"timing":{"up_us":1}',
         '"timing":{"down_us":1}',

@@ -180,6 +180,12 @@ class Cues(unittest.TestCase):
                 c.set_shift("a", "all", bad)
         with self.assertRaises(ValueError):
             c.set_mib("a", 1)
+        with self.assertRaises(ValueError):
+            c.set_assert("a", 1)
+        c.set_assert("a", True)
+        again = CueList.loads(c.dumps())
+        self.assertEqual((again.asserts("a"), again.asserts("b")), (True, False))
+        c.set_assert("a", False)
         c.set_shift("a", "all", None)
         c.set_mib("a", False)
         self.assertEqual(c.dumps(), basic().dumps())

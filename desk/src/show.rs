@@ -136,6 +136,9 @@ pub struct List {
     pub priorities: BTreeMap<String, u8>,
     /// How its dimmers go together with those of other lists.
     pub mix: Mix,
+    /// Whether a change in a cue leaves the cues after it as they are, unless
+    /// something else is said.
+    pub cue_only: bool,
     /// How long its light fades in when it starts. Without it, as the cue says.
     pub fade_us: Option<i64>,
     /// The curves by which its fader moves parts of the values, by what the part is
@@ -165,6 +168,7 @@ impl List {
             priority: NORMAL,
             priorities: BTreeMap::new(),
             mix: Mix::Latest,
+            cue_only: false,
             fade_us: None,
             faders: BTreeMap::new(),
             release_us: None,
@@ -454,6 +458,9 @@ impl Show {
             if list.mix != Mix::Latest {
                 out.insert("mix".into(), json!(list.mix));
             }
+            if list.cue_only {
+                out.insert("cue_only".into(), json!(true));
+            }
             if let Some(us) = list.fade_us {
                 out.insert("fade_us".into(), json!(us));
             }
@@ -627,7 +634,7 @@ struct Registers {
 /// The cues of the main list are in the part `cues`, where they always were.
 fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), String> {
     let wrong =
-        "lists must have ids from 1, and number, name, colour, note, tags, priority and priorities from 1 to 9, mix, fade_us, faders, release_us, marks, gone and cues";
+        "lists must have ids from 1, and number, name, colour, note, tags, priority and priorities from 1 to 9, mix, cue_only, fade_us, faders, release_us, marks, gone and cues";
     let marks = |v: Value| {
         let marks = Marks::deserialize(v).map_err(|_| wrong.to_string())?;
         marks.check().map(|()| marks)
@@ -676,6 +683,7 @@ fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), Stri
                     let mix = Mix::deserialize(value);
                     list.mix = mix.map_err(|e| format!("{wrong}. mix: {e}"))?;
                 }
+                ("cue_only", value) => list.cue_only = value.as_bool().ok_or(wrong)?,
                 ("fade_us", value) => {
                     let us = value.as_i64().filter(|us| (0..=LONGEST_US).contains(us));
                     list.fade_us = Some(us.ok_or(wrong)?);

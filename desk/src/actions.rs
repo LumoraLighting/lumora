@@ -210,6 +210,41 @@ pub const ACTIONS: &[Action] = &[
     a(Cues, "store CUE", "Store a cue"),
     a(
         Cues,
+        "store CUE only",
+        "Store a cue, and leave those after it as they are",
+    ),
+    a(
+        Cues,
+        "store CUE to CUE",
+        "Store a cue, and let it go on to another at most",
+    ),
+    a(
+        Cues,
+        "tracking on|off [LIST]",
+        "Whether changes in a cue go on to those after it",
+    ),
+    a(
+        Cues,
+        "block CUE",
+        "Let nothing from before go on into a cue",
+    ),
+    a(
+        Cues,
+        "block CUE PART [for UNITS]",
+        "Let a cue itself set what goes on into it",
+    ),
+    a(
+        Cues,
+        "unblock CUE [PART] [for UNITS]",
+        "Take out of a cue what is the same before it",
+    ),
+    a(
+        Cues,
+        "assert CUE on|off",
+        "Start what goes on into a cue as if the cue set it",
+    ),
+    a(
+        Cues,
         "in CUE ATTRIBUTE PERCENT [for UNITS]",
         "Change a value in a cue",
     ),
@@ -474,8 +509,8 @@ pub const ACTIONS: &[Action] = &[
 const MORE: &[(&str, &str)] = &[
     ("f", "for example f 1 thru 12, f 1 5 9, f Front, f group 2, or f 25.1 thru 25.4 for cells"),
     ("why", "what sets each value, what it covers, and what is sent. The one that wins comes first"),
-    ("store", "it takes the values set by hand"),
-    ("in", "changes the cue without what is set by hand. It takes the selected units if there is no for. PERCENT can be 40 thru 60, 45deg or dmx 128 too"),
+    ("store", "it takes the values set by hand. only, track or to CUE at the end says how far the change goes on"),
+    ("in", "changes the cue without what is set by hand. It takes the selected units if there is no for. PERCENT can be 40 thru 60, 45deg or dmx 128 too. only, track or to CUE before for says how far it goes on"),
     ("time", "a part is dimmer, position, colour, beam or an attribute. It can have UP DOWN DELAY too"),
     ("shift", "the last unit starts SECONDS after the first. dimmer, position and so on can come before SECONDS"),
     ("mib", "lamps that are dark before the cue move to their place in it"),
@@ -487,6 +522,10 @@ const MORE: &[(&str, &str)] = &[
     ("priority", "a list with a higher one wins, 5 is normal. PART is dimmer, position, colour, beam, an attribute or a feature group"),
     ("feature", "for example feature gobos gobo_wheel_1. It can then have a priority in a list, and a time or shift in a cue"),
     ("mix", "a list that mixes lies over all others with the same priority. highest is HTP and latest is LTP. multiply with a dimmer at 50 halves the others"),
+    ("tracking", "with off, store and in change that cue alone. only, track or to CUE after them is for one time"),
+    ("block", "a part is dimmer, position, colour, beam, an attribute or all. Changes in the cues before stop there"),
+    ("unblock", "the light is the same after it"),
+    ("assert", "it gets the times of this cue, and goes over what other lists have taken"),
     ("fadein", "goes for all that the first cue sets, in place of its times and shifts. off is as the cue says"),
     ("fader", "PART is the dimmer if left out. A part with a curve fades in over what is under it. CURVE is linear, slow, fast, smooth, full or one of your own, and full stays whatever the fader does"),
     ("curve", "points as fader and value in percent, for example curve late 0 0 50 0 100 100"),
