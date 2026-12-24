@@ -141,18 +141,24 @@ function cueExtras(c) {
 const inList = (o, lines) => (theList(o).chosen ? lines : [`list ${theList(o).number}`, ...lines]);
 const cueWords = (c) => `${c.number}${c.name ? ` ${c.name}` : ""}`;
 
+const tagsIn = (text) => text.split(",").map((t) => t.trim()).filter(Boolean);
+/** What is put on a thing, to show when it is pointed at. */
+const marksOn = (o) => [o.note, o.tags.length ? `Tags: ${o.tags.join(", ")}` : ""].filter(Boolean).join("\n");
+
 /**
- * The fields for one object: its number, name and colour. `renew` gives the lines
+ * The fields for one object: its number, name, colour, tags and note. `renew` gives the lines
  * that put something else in it, for the button `again`. Its name can be empty
  * if it is `plain`, and `within` makes lines ready for sending.
  */
 function changer({ word, again, renew, done, plain = false, within = (lines) => lines }) {
   const e = make("form", "change");
   let chosen = null;
-  let loaded = "";
+  let loaded = { id: null, values: [] }; // what was put in the fields
   const tell = (lines) => send(within(lines), newGesture());
   const number = field("Number", { ariaLabel: `Number of the ${word}`, inputMode: "decimal", size: 4 });
   const called = field("Name", { ariaLabel: `Name of the ${word}`, maxLength: 60 });
+  const tags = field("Tags, with commas", { ariaLabel: `Tags of the ${word}` });
+  const note = Object.assign(make("textarea"), { rows: 2, maxLength: 1000, ariaLabel: `Note on the ${word}`, placeholder: "Note" });
   const colours = make("div", "row");
   const marks = [null, ...Array.from({ length: MARKS }, (_, i) => i + 1)].map((n) => {
     const b = button("", () => tell([`colour ${word} ${chosen.number} ${n ?? "off"}`]));
@@ -165,15 +171,31 @@ function changer({ word, again, renew, done, plain = false, within = (lines) => 
   const buttons = make("div", "row");
   const fresh = button(again, () => tell(renew(chosen.number)));
   const remove = button("Delete", () => tell([`delete ${word} ${chosen.number}`]));
-  buttons.append(...(renew ? [fresh] : []), remove, button("Done", done));
+  buttons.append(...(renew ? [fresh] : []), remove);
+  // Beside the colours, where it is in sight in a small part too.
+  const top = make("div", "row top");
+  top.append(colours, button("Done", done));
   const names = make("div", "row");
   names.append(number, called);
   const hint = make("p", "none", `Press the ${word} you want to change.`);
-  e.append(hint, names, colours, buttons);
+  e.append(hint, names, top, tags, note, buttons);
   const lines = () => {
     const [to, text] = [number.value.trim().replace(",", "."), called.value.trim()];
-    if (!chosen || !to || (!text && !plain)) return [];
+    if (!chosen) return [];
+    const now = `${word} ${chosen.number}`;
+    const had = chosen.tags;
+    const wanted = tagsIn(tags.value);
+    const without = (all, others) => all.filter((t) => !others.some((o) => o.toLowerCase() === t.toLowerCase()));
+    const [on, off] = [without(wanted, had), without(had, wanted)];
+    const put = note.value.trim();
+    const marking = [
+      ...(off.length ? [`untag ${now} ${off.join(", ")}`] : []),
+      ...(on.length ? [`tag ${now} ${on.join(", ")}`] : []),
+      ...(put !== chosen.note ? [`note ${now} ${put || "off"}`] : []),
+    ];
+    if (!to || (!text && !plain)) return marking;
     return [
+      ...marking,
       ...(text !== (chosen.name ?? "") ? [`name ${word} ${chosen.number} ${text}`] : []),
       ...(to !== String(chosen.number) ? [`renumber ${word} ${chosen.number} ${to}`] : []),
     ];
@@ -181,19 +203,23 @@ function changer({ word, again, renew, done, plain = false, within = (lines) => 
   // A field is kept when it is left, so nothing has to be saved.
   const keep = () => { const all = lines(); if (all.length) tell(all); };
   e.addEventListener("submit", (event) => { event.preventDefault(); document.activeElement.blur(); });
-  for (const f of [number, called]) f.addEventListener("change", keep);
+  const fields = [number, called, tags, note];
+  for (const f of fields) f.addEventListener("change", keep);
   /** `o` is what is changed now, if anything. `fixed` cannot be deleted. */
   const draw = (o, { fixed = false } = {}) => {
     chosen = o;
     hint.hidden = o !== null;
-    names.hidden = colours.hidden = fresh.hidden = remove.hidden = !o;
-    if (!o) { loaded = ""; return; }
+    names.hidden = colours.hidden = tags.hidden = note.hidden = fresh.hidden = remove.hidden = !o;
+    if (!o) { loaded = { id: null, values: [] }; return; }
     remove.disabled = fixed;
     for (const [n, b] of marks) b.setAttribute("aria-pressed", n === o.colour);
-    const words = JSON.stringify([o.id, o.number, o.name]);
-    if (words === loaded) return;
-    loaded = words;
-    [number.value, called.value] = [o.number, o.name ?? ""];
+    const other = loaded.id !== o.id;
+    loaded.id = o.id;
+    [String(o.number), o.name ?? "", o.tags.join(", "), o.note].forEach((value, i) => {
+      // What is being typed stays, whatever else is changed.
+      if (!other && (value === loaded.values[i] || document.activeElement === fields[i])) return;
+      loaded.values[i] = fields[i].value = value;
+    });
   };
   return { e, draw, fresh };
 }
@@ -221,13 +247,21 @@ function objects(body, { word, first = [], use, again, none }) {
     word, again, renew: (n) => [`${word} ${n}`],
     done: () => { editing = false; chosen = null; draw(all); },
   });
-  box.append(tiles, form, change.e);
+  // Those with one tag, for this part only and until Lumora is opened again.
+  const filter = make("div", "row tags");
+  let only = null;
+  const fillTags = filled(filter, ([tag, on]) => {
+    const b = button(tag, () => { only = on ? null : tag; draw(all); });
+    b.ariaPressed = on;
+    return b;
+  });
+  box.append(filter, tiles, form, change.e);
   body.append(box);
 
   let editing = false;
   let chosen = null; // the object that is being changed
   let all = [];
-  const fill = filled(tiles, ([own, id, n, text, colour, on]) => {
+  const fill = filled(tiles, ([own, id, n, text, colour, on, about]) => {
     if (own === null) return make("p", "none", none);
     if (own) return button(text, () => run(own));
     const b = button("", () => {
@@ -236,6 +270,7 @@ function objects(body, { word, first = [], use, again, none }) {
       draw(all);
     });
     b.append(make("small", "", n), text);
+    b.title = about;
     const long = text.split(" ").some((part) => part.length > 9);
     b.className = `object${long ? " long" : ""}${on ? " on" : ""}`;
     marked(b, colour);
@@ -245,8 +280,13 @@ function objects(body, { word, first = [], use, again, none }) {
     all = now;
     chosen = all.find((o) => o.id === chosen?.id) ?? null;
     if (!all.length) editing = false;
+    const tags = [...new Map(all.flatMap((o) => o.tags).map((t) => [t.toLowerCase(), t])).values()].sort();
+    if (!tags.includes(only)) only = null;
+    fillTags(tags.map((t) => [t, t === only]));
+    filter.hidden = editing || !tags.length;
     const own = editing ? [] : first.map(([text, line]) => [line, null, null, text]);
-    const those = all.map((o) => [false, o.id, o.number, o.name, o.colour, o === chosen]);
+    const shown = editing || only === null ? all : all.filter((o) => o.tags.includes(only));
+    const those = shown.map((o) => [false, o.id, o.number, o.name, o.colour, o === chosen, marksOn(o)]);
     fill([...own, ...those, ...(own.length || those.length ? [] : [[null]])]);
     form.hidden = editing;
     edit.hidden = !all.length;
@@ -617,7 +657,7 @@ const parts = {
       scroll.append(all, none);
       box.append(scroll, edit, change.e);
       body.append(box);
-      const fill = filled(all, ([id, number, name, time, extras, colour]) => {
+      const fill = filled(all, ([id, number, name, time, extras, colour, tags, note]) => {
         const row = make("li");
         const b = button("", () => {
           if (!editing) return run(`c ${number} ${theList(o).number}`);
@@ -627,6 +667,8 @@ const parts = {
         marked(b, colour);
         const about = make("div", "", name ?? "");
         if (extras) about.append(make("small", "", extras));
+        if (tags) about.append(make("small", "", tags));
+        if (note) about.append(make("small", "note", note));
         b.append(make("b", "", number), about, make("span", "", time));
         row.append(b);
         return row;
@@ -641,7 +683,7 @@ const parts = {
         change.draw(on);
         change.fresh.disabled = !state.programmer;
         const time = (c) => duration(...(c.time ?? [state.default_time, state.default_time, 0]));
-        if (fill(cues.map((c) => [c.id, c.number, c.name, time(c), cueExtras(c), c.colour]))) current = null;
+        if (fill(cues.map((c) => [c.id, c.number, c.name, time(c), cueExtras(c), c.colour, c.tags.join(", "), c.note]))) current = null;
         none.hidden = cues.length > 0;
         cues.forEach((c, i) => {
           const b = all.children[i].firstChild;
@@ -942,10 +984,10 @@ function pluginFrame(body, plugin, id, name, own) {
       plugin: { name: plugin, may: p.may, running: p.state === "running" },
       own, settings: {}, shows: null, ...state.parts[plugin],
       ...Object.fromEntries(["master", "blackout", "tempo", "beat", "paused", "sending"].map((key) => [key, state[key]])),
-      lists: state.lists.map(({ id: at, number, name: called, colour, active, cue, cue_name, level, can_go, chosen: with_, follow_left }) => ({ number: at, shown: number, name: called, colour, active, cue, cue_name, level, can_go, chosen: with_, follow_left })),
+      lists: state.lists.map(({ id: at, number, name: called, colour, note, tags, active, cue, cue_name, level, can_go, chosen: with_, follow_left }) => ({ number: at, shown: number, name: called, colour, note, tags, active, cue, cue_name, level, can_go, chosen: with_, follow_left })),
     };
     if (wantsCues) {
-      const all = state.lists.flatMap((l) => cuesOf(l).map((c) => ({ list: l.id, id: c.id, number: c.number, name: c.name, colour: c.colour, current: c.current, next: c.next })));
+      const all = state.lists.flatMap((l) => cuesOf(l).map((c) => ({ list: l.id, id: c.id, number: c.number, name: c.name, colour: c.colour, note: c.note, tags: c.tags, current: c.current, next: c.next })));
       const text = JSON.stringify(all);
       // Together with the lists, so that they never tell different things.
       if (text !== cues) now.cues = all;

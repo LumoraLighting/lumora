@@ -1,6 +1,6 @@
 //! What the things in a show have in common.
 //!
-//! Each has an id that never changes, and a number, a name and a colour that
+//! Each has an id that never changes, and a number, a name and [`Marks`] that
 //! people can change as they like. Everything else in the show points to the id,
 //! so another name or number breaks nothing. Groups and presets are [`Objects`].
 //! Cue lists and cues have the same, but the engine knows their ids and numbers
@@ -11,17 +11,145 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 const MAX_NAME: usize = 60;
+const MAX_NOTE: usize = 1000;
+const MAX_TAG: usize = 40;
+const MAX_TAGS: usize = 20;
 pub const MAX_NUMBER: u64 = 99_999;
 pub const MAX_COLOUR: u8 = 99;
 
+/// What people put on a thing to find it and to remember something. It changes
+/// nothing in the light.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Marks {
+    /// Which of the marking colours, whatever those are. From 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colour: Option<u8>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+impl Marks {
+    pub fn is_empty(&self) -> bool {
+        *self == Marks::default()
+    }
+
+    /// Whether they could have been made with the methods here.
+    pub fn check(&self) -> Result<(), String> {
+        let mut same = Marks::default();
+        if self.colour.is_some_and(|c| !(1..=MAX_COLOUR).contains(&c)) {
+            return Err("colours are numbers from 1".into());
+        }
+        same.colour = self.colour;
+        same.set_note(&self.note)?;
+        for tag in &self.tags {
+            same.tag(&tag_name(tag)?)?;
+        }
+        match same == *self {
+            true => Ok(()),
+            false => Err("a note or a tag is written in a wrong way".into()),
+        }
+    }
+
+    /// Lines are kept. An empty one removes it.
+    pub fn set_note(&mut self, text: &str) -> Result<(), String> {
+        let text = text.replace("\r\n", "\n").replace('\t', " ");
+        let text = text.trim();
+        let wrong = |c: char| c.is_control() && c != '\n';
+        if text.chars().count() > MAX_NOTE || text.chars().any(wrong) {
+            return Err(format!("a note has at most {MAX_NOTE} characters"));
+        }
+        self.note = text.to_string();
+        Ok(())
+    }
+
+    /// `name` is from [`tag_name`].
+    pub fn tag(&mut self, name: &str) -> Result<(), String> {
+        if self.has(name) {
+            return Ok(());
+        }
+        if self.tags.len() == MAX_TAGS {
+            return Err(format!("more than {MAX_TAGS} tags on one thing"));
+        }
+        self.tags.push(name.to_string());
+        Ok(())
+    }
+
+    /// `false` if it was not there.
+    pub fn untag(&mut self, name: &str) -> bool {
+        let before = self.tags.len();
+        self.tags.retain(|t| !same_tag(t, name));
+        self.tags.len() < before
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.tags.iter().any(|t| same_tag(t, name))
+    }
+}
+
+pub fn same_tag(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// With single spaces, if it can be a tag. Commas are between tags.
+pub fn tag_name(text: &str) -> Result<String, String> {
+    let name = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let wrong = |c: char| c.is_control() || c == ',';
+    match name.is_empty() || name.chars().count() > MAX_TAG || name.chars().any(wrong) {
+        true => Err(format!("a tag has 1 to {MAX_TAG} characters")),
+        false => Ok(name),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "Entry", into = "Entry")]
 pub struct About {
     pub number: u64,
     pub name: String,
-    /// Which of the marking colours, whatever those are. From 1.
+    pub marks: Marks,
+}
+
+/// [`About`] in a file. All in one, as `flatten` lets unknown fields through.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    number: u64,
+    name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub colour: Option<u8>,
+    colour: Option<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    note: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+}
+
+impl From<Entry> for About {
+    fn from(e: Entry) -> About {
+        let marks = Marks {
+            colour: e.colour,
+            note: e.note,
+            tags: e.tags,
+        };
+        About {
+            number: e.number,
+            name: e.name,
+            marks,
+        }
+    }
+}
+
+impl From<About> for Entry {
+    fn from(a: About) -> Entry {
+        Entry {
+            number: a.number,
+            name: a.name,
+            colour: a.marks.colour,
+            note: a.marks.note,
+            tags: a.marks.tags,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,11 +242,12 @@ impl<T> Objects<T> {
             match about.remove(&id) {
                 Some(about) => {
                     let known = check(&about.name)? == about.name
-                        && (1..=MAX_NUMBER).contains(&about.number)
-                        && about.colour.is_none_or(|c| (1..=MAX_COLOUR).contains(&c));
+                        && (1..=MAX_NUMBER).contains(&about.number);
                     if !known {
-                        return Err(format!("{kind} {id} has a wrong name, number or colour"));
+                        return Err(format!("{kind} {id} has a wrong name or number"));
                     }
+                    let marks = about.marks.check();
+                    marks.map_err(|e| format!("{kind} {id}: {e}"))?;
                     objects.free(&about.name, about.number, None)?;
                     objects.all.insert(id, Object { about, holds });
                 }
@@ -132,7 +261,7 @@ impl<T> Objects<T> {
             let about = About {
                 number: objects.next_number(),
                 name: id.clone(),
-                colour: None,
+                marks: Marks::default(),
             };
             objects.all.insert(id, Object { about, holds });
         }
@@ -143,7 +272,7 @@ impl<T> Objects<T> {
     pub fn register(&self) -> Option<Register> {
         let same = |(i, (id, o)): (usize, (&String, &Object<T>))| {
             let a = &o.about;
-            a.number == i as u64 + 1 && a.name == *id && a.colour.is_none()
+            a.number == i as u64 + 1 && a.name == *id && a.marks.is_empty()
         };
         if self.made == 0 && self.all.iter().enumerate().all(same) {
             return None;
@@ -263,7 +392,7 @@ impl<T> Objects<T> {
         let about = About {
             number,
             name,
-            colour: None,
+            marks: Marks::default(),
         };
         let holds = T::default();
         self.all.insert(id.clone(), Object { about, holds });
@@ -291,10 +420,8 @@ impl<T> Objects<T> {
         Ok(())
     }
 
-    /// `off` or a number.
-    pub fn colour(&mut self, id: &str, word: &str) -> Result<(), String> {
-        self.about(id)?.colour = colour(word)?;
-        Ok(())
+    pub fn marks(&mut self, id: &str) -> Result<&mut Marks, String> {
+        Ok(&mut self.about(id)?.marks)
     }
 
     pub fn remove(&mut self, id: &str) -> Option<Object<T>> {

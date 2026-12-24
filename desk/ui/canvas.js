@@ -847,7 +847,7 @@ document.addEventListener("pointerdown", (event) => {
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") return closeAll();
   if (event.key.toLowerCase() !== "t" || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
-  if (event.target.matches("input, select")) return;
+  if (event.target.matches("input, select, textarea")) return;
   run(event.shiftKey ? "one" : "tap");
 });
 // A page of a plugin has the press for itself, but a menu must close all the same.

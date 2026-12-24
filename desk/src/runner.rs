@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 
 use crate::canvas::{self, Page};
 use crate::editor::{self, Editor, Target};
-use crate::objects::{About, Object};
+use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
 use crate::show::{List, Show};
 
@@ -952,8 +952,10 @@ impl Runner {
             })
         };
         let chosen = playing(&look, self.editor.list())?;
+        let unmarked = Marks::default();
         let cue = |list: &List, id: &String, current: Option<&String>, next: Option<&String>| {
             let cues = &list.cues;
+            let marks = list.cue_marks.get(id).unwrap_or(&unmarked);
             let timing = cues.timing(id).ok().flatten();
             let seconds = |t: &FadeSettings| {
                 let s = |us: i64| us as f64 / 1e6;
@@ -976,7 +978,9 @@ impl Runner {
                 "mib": cues.mib(id).unwrap_or(false),
                 "number": cues.number(id).unwrap_or(id),
                 "name": cues.name(id).ok().flatten(),
-                "colour": list.colours.get(id),
+                "colour": marks.colour,
+                "note": marks.note,
+                "tags": marks.tags,
                 "current": current == Some(id),
                 "next": next == Some(id),
                 "time": timing.as_ref().map(seconds),
@@ -991,7 +995,9 @@ impl Runner {
                 "id": id,
                 "number": about.number,
                 "name": about.name,
-                "colour": about.colour,
+                "colour": about.marks.colour,
+                "note": about.marks.note,
+                "tags": about.marks.tags,
             })
         };
         let group = |(id, group): (&String, &Object<Vec<String>>)| {
@@ -1024,7 +1030,9 @@ impl Runner {
                 "id": at,
                 "number": list.number,
                 "name": list.name,
-                "colour": list.colour,
+                "colour": list.marks.colour,
+                "note": list.marks.note,
+                "tags": list.marks.tags,
                 "priority": list.priority,
                 "release": list.release_us.map(|us| us as f64 / 1e6),
                 "chosen": *at == self.editor.list(),
