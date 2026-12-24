@@ -49,7 +49,27 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
 4. **Theatre** (16, 18–21, 25, 57, 336–355). Editing in a cue, track sheet, parts, Hang and Wait, Block and Assert, what a change will affect, and presets across types with the same colour engine. Done when a whole performance can be programmed and run.
    - LUM-080 the track sheet, and changing a value in a cue without the programmer, with how far it goes on (16, 336, 341)
    - LUM-081 cue only for a change or a list, how far a change goes on, Block and Assert (19, 338–340)
-   - Next: several cues at once and relative changes (337), and updating the cue or the preset that a value comes from (342)
+   - LUM-082 change a cue by an amount, `in CUE ATTRIBUTE by AMOUNT`
+   - LUM-083 change several cues at once, `in FIRST thru LAST`
+   - LUM-084 several cues chosen in the track sheet
+   - LUM-085 effects and offsets shown in the track sheet, not changed there
+   - LUM-086 hang in cue lists, stored in Rust and Python
+   - LUM-087 the engine plays a hang from the end of the fades
+   - LUM-088 `hang CUE SECONDS|off` on the desk
+   - LUM-089 the hang field in the cue times on the page
+   - LUM-090 `update` writes values into the cue they come from
+   - LUM-091 `update preset` writes values into the presets they come from
+   - LUM-092 a preset without layers gives a unit with no value of its own the value of the lowest unit of its type or family, never pan or tilt
+   - LUM-093 cue parts 1 to 99 in cue lists, stored in Rust and Python
+   - LUM-094 the engine plays cue parts with their own times
+   - LUM-095 `cuepart` on the desk
+   - LUM-096 cue parts table on the page
+   - LUM-098 families of lamps with `family TYPE NAME`, Robe T1 and T2 in Robe T from the start
+   - LUM-099 the type of each preset kept in the show file
+   - LUM-100 shared preset values kept in layers in the show file
+   - LUM-101 lamps look through the layers of a preset: own value, then type, family, universal, without borrowing from another lamp
+   - LUM-102 the page chooses how a preset is recorded when saved
+   - LUM-103 `preset NAME as selective|global|family|universal`
 
 ### C. What makes Lumora different
 
