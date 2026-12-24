@@ -355,6 +355,22 @@ const inSight = (box, e) => {
 /** What is put on a thing, to show when it is pointed at. */
 const marksOn = (o) => [o.note, o.tags.length ? `Tags: ${o.tags.join(", ")}` : ""].filter(Boolean).join("\n");
 
+/** The types of a preset, as `preset NAME as TYPE` says them, and as people read them. */
+const PRESET_TYPES = [["selective", "Selective"], ["global", "Global"], ["family", "Colour family"], ["universal", "Universal"]];
+const typeName = (type) => PRESET_TYPES.find(([value]) => value === type)?.[1] ?? type;
+/**
+ * A choice of the type a preset is saved as. Its first choice adds nothing, so the
+ * type stays as it is. The others are kept in step with it, in `same`.
+ */
+function typeChoice(same) {
+  const e = make("select");
+  e.ariaLabel = "Type of preset when it is saved";
+  e.title = "Type of preset when it is saved";
+  e.append(new Option("As it is (new: Colour family)", ""), ...PRESET_TYPES.map(([value, text]) => new Option(text, value)));
+  e.addEventListener("change", () => { for (const o of same) o.value = e.value; });
+  return e;
+}
+
 // Where things are used. Of the canvas only what is known here: buttons in other
 // programs, such as Companion, are not.
 const MOST = 12;
@@ -406,7 +422,7 @@ const usesOf = {
     const several = state.lists.length > 1;
     const cues = state.lists.flatMap((l) => cuesOf(l).filter((c) => c.presets.includes(o.id))
       .map((c) => cueWords(c) + (several ? ` in ${listName(l)}` : "")));
-    return [[cues.length ? `Used in cue ${some(cues)}` : "No cue uses it", ...keysOf("preset", o.id)].join("\n"), ...buttonsOf("preset", o.id)];
+    return [[`Type: ${typeName(o.type)}`, cues.length ? `Used in cue ${some(cues)}` : "No cue uses it", ...keysOf("preset", o.id)].join("\n"), ...buttonsOf("preset", o.id)];
   },
   group: (o) => [["Cues have the units themselves, so they do not change with the group", ...keysOf("group", o.id)].join("\n"), ...buttonsOf("group", o.id)],
   cue(o, list) {
@@ -426,7 +442,7 @@ const usesOf = {
  * if it is `plain`, and `within` makes lines ready for sending. `list` gives the
  * id of the list that a cue is in.
  */
-function changer({ word, again, renew, done, plain = false, within = (lines) => lines, list }) {
+function changer({ word, again, renew, done, plain = false, within = (lines) => lines, list, pick = null }) {
   const e = make("form", "change");
   let chosen = null;
   let loaded = { id: null, values: [] }; // what was put in the fields
@@ -447,7 +463,7 @@ function changer({ word, again, renew, done, plain = false, within = (lines) => 
   const buttons = make("div", "row");
   const fresh = button(again, () => tell(renew(chosen.number)));
   const remove = button("Delete", () => tell([`delete ${word} ${chosen.number}`]));
-  buttons.append(...(renew ? [fresh] : []), remove);
+  buttons.append(...(pick ? [pick] : []), ...(renew ? [fresh] : []), remove);
   // Beside the colours, where it is in sight in a small part too.
   const top = make("div", "row top");
   top.append(colours, button("Done", done));
@@ -511,6 +527,7 @@ function changer({ word, again, renew, done, plain = false, within = (lines) => 
     chosen = o;
     hint.hidden = o !== null;
     names.hidden = colours.hidden = tags.hidden = note.hidden = uses.hidden = fresh.hidden = remove.hidden = !o;
+    if (pick) pick.hidden = !o;
     if (wait) wait.hidden = !o;
     if (!o) { loaded = { id: null, values: [] }; return; }
     remove.disabled = fixed;
@@ -554,22 +571,29 @@ function waitForm(add) {
  * buttons that are always there, `use` is the line for a number. While they are
  * edited, a press chooses one to change instead.
  */
-function objects(body, { word, first = [], use, again, none }) {
+function objects(body, { word, first = [], use, again, none, types = false }) {
   const box = make("div", "many");
   const tiles = make("div", "tiles");
   const form = make("form");
   const name = field(`New ${word}`, { maxLength: 60 });
+  // Presets are saved as a type. The two choices are kept the same, whichever is used.
+  const same = [];
+  const pick = types ? typeChoice(same) : null;
+  const pickAgain = types ? typeChoice(same) : null;
+  same.push(...[pick, pickAgain].filter(Boolean));
+  // Only a type that is chosen is sent, so `as` is added to the command for it alone.
+  const as = () => (pick?.value ? ` as ${pick.value}` : "");
   const edit = button("Edit", () => { editing = !editing; chosen = null; draw(all); });
-  form.append(name, make("button", "", "Save"), edit);
+  form.append(name, ...(pick ? [pick] : []), make("button", "", "Save"), edit);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     if (!name.value.trim()) return say(`Give the ${word} a name first.`, true);
-    run(`${word} ${name.value.trim()}`);
+    run(`${word} ${name.value.trim()}${as()}`);
     name.value = "";
   });
 
   const change = changer({
-    word, again, renew: (n) => [`${word} ${n}`],
+    word, again, renew: (n) => [`${word} ${n}${as()}`], pick: pickAgain,
     done: () => { editing = false; chosen = null; draw(all); },
   });
   // Those with one tag, for this part only and until Lumora is opened again.
@@ -1130,7 +1154,7 @@ const parts = {
     make(body) {
       const draw = objects(body, {
         word: "preset", use: (n) => `use ${n}`, again: "Save the values here",
-        none: "No presets yet. Set some values, and save them here.",
+        none: "No presets yet. Set some values, and save them here.", types: true,
       });
       return { draw: () => draw(state.presets) };
     },
