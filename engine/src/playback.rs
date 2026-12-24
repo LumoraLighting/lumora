@@ -6,7 +6,8 @@
 //!
 //! * Every command (`go`, `back`, `goto`, `pause`, `resume`, `release`) takes
 //!   the current time and, where it starts a fade, [`FadeSettings`]. Own times in
-//!   a cue go before those. A command
+//!   a cue go before those, and the time of a part ([`cues::Part`]) before them for
+//!   the values in it. A command
 //!   that fails changes nothing. Time going backwards is an error, for
 //!   commands and for reads.
 //! * The target state is taken from the cue list when the command is given.
@@ -2587,6 +2588,16 @@ impl Playback {
         let rate = self.rate(list);
         let times = cues.own_times(cue_id)?;
         let delays = Delays::new(cues.shifts(cue_id)?);
+        // Looked up once for all of them. A time for the whole list goes before.
+        let parts = cues.parts(cue_id)?.values().filter(|_| whole.is_none());
+        let parts: BTreeMap<&Key, FadeSettings> = parts
+            .flat_map(|p| p.keys.iter().map(|k| (k, p.time)))
+            .collect();
+        let late = |k: &Key, s: FadeSettings| {
+            let delay_us = s.delay_us.saturating_add(delays.of(&k.0, &k.1));
+            paced(FadeSettings { delay_us, ..s }, rate)
+        };
+        let of_part = |k: &Key| parts.get(k).map(|s| late(k, *s));
         let time = |k: &Key| {
             if ready.contains(&k.0) && !is_light(&k.1) {
                 return PREPARE;
@@ -2594,9 +2605,7 @@ impl Playback {
             if let Some(s) = whole {
                 return paced(s, rate);
             }
-            let s = cues::time_of(times, &k.1, s);
-            let delay_us = s.delay_us.saturating_add(delays.of(&k.0, &k.1));
-            paced(FadeSettings { delay_us, ..s }, rate)
+            of_part(k).unwrap_or_else(|| late(k, cues::time_of(times, &k.1, s)))
         };
         let before = self.before(now_us)?;
         let mixed = self.seen_mixed(now_us)?;
@@ -2608,8 +2617,8 @@ impl Playback {
         self.lists.entry(list).or_default().rate = rate;
         self.expect(list, plan, ready);
         let s = paced(s, rate);
-        // One that lets go has no time of its own.
-        let handed = self.hand_over(before, &seen, now_us, |_| s)?;
+        // One that lets go has no time of its own, unless a part holds it.
+        let handed = self.hand_over(before, &seen, now_us, |k| of_part(k).unwrap_or(s))?;
         let settled = self.settle(mixed, now_us, s)?;
         let complete = faded.zip(handed).map(|(a, b)| a.max(b).max(settled));
         self.lists.entry(list).or_default().complete_us = complete;
@@ -2970,7 +2979,10 @@ impl Playback {
                 None if t.released => t,
                 None if t.target == here.under && t.base == here.under => t.released(vt, s)?,
                 None if effects::split(&k.1).is_some_and(|(_, p)| p != Param::Amount) => {
-                    // Hold it until the amount has faded out.
+                    // Hold it until the amount has faded out, which a part may
+                    // give another time.
+                    let attribute = effects::split(&k.1).map_or("", |(a, _)| a);
+                    let s = time(&(k.0.clone(), Param::Amount.of(attribute)));
                     let s = FadeSettings {
                         delay_us: s.delay_us.saturating_add(s.down_us),
                         up_us: 0,
