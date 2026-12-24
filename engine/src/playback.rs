@@ -2512,7 +2512,10 @@ impl Playback {
         let offset = self.resumed_offset(now_us)?;
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
         let (plan, ready) = self.ahead(list, cues, cue_id)?;
-        let target = ahead(cues.aims(cue_id)?, cues.changes(cue_id)?, &plan, &ready);
+        let mut target = ahead(cues.aims(cue_id)?, cues.changes(cue_id)?, &plan, &ready);
+        if cues.asserts(cue_id)? {
+            target.iter_mut().for_each(|aim| aim.set = true);
+        }
         // A list that starts can have a time for all.
         let first = self.lists.get(&list).filter(|l| l.current.is_none());
         let whole = first.and_then(|l| l.fade_us).map(|us| FadeSettings {

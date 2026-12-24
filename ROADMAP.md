@@ -48,7 +48,8 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
 
 4. **Theatre** (16, 18–21, 25, 57, 336–355). Editing in a cue, track sheet, parts, Hang and Wait, Block and Assert, what a change will affect, and presets across types with the same colour engine. Done when a whole performance can be programmed and run.
    - LUM-080 the track sheet, and changing a value in a cue without the programmer, with how far it goes on (16, 336, 341)
-   - Next: cue only, how far a change tracks, Block and Assert (19, 338–340), several cues at once (337)
+   - LUM-081 cue only for a change or a list, how far a change goes on, Block and Assert (19, 338–340)
+   - Next: several cues at once and relative changes (337), and updating the cue or the preset that a value comes from (342)
 
 ### C. What makes Lumora different
 

@@ -228,7 +228,10 @@ fn the_help_is_made_of_the_list() {
     let one = help("store").unwrap();
     assert_eq!(
         one,
-        "  store CUE: Store a cue\n  it takes the values set by hand"
+        "  store CUE: Store a cue\n  \
+         store CUE only: Store a cue, and leave those after it as they are\n  \
+         store CUE to CUE: Store a cue, and let it go on to another at most\n  \
+         it takes the values set by hand. only, track or to CUE at the end says how far the change goes on"
     );
     assert!(help("fly").is_err());
     let e = r.command("store", 0).unwrap_err();

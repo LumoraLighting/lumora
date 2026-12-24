@@ -848,6 +848,38 @@
       "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"mib\":1}]"
     },
     {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"assert\":true,\"mib\":true}]",
+      "ok": {
+        "dumps": "[{\"assert\":true,\"block\":false,\"changes\":[],\"id\":\"a\",\"mib\":true,\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"assert\":false}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"assert\":null}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"assert\":1}]"
+    },
+    {
       "error": true,
       "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"timing\":{}}]"
     },

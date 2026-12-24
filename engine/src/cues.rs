@@ -314,6 +314,8 @@ struct Cue {
     shifts: Shifts,
     /// Units that are dark before it get ready for it.
     mib: bool,
+    /// What goes on from the cues before counts as set by this one when it starts.
+    assert: bool,
     follow_us: Option<i64>,
     /// Preset names for values that come from a preset. Only for keys that
     /// have a value in `changes`.
@@ -457,6 +459,9 @@ fn apply(state: &mut State, cue_id: &str, cue: &Cue) {
         }
     }
 }
+
+/// What a cue has for something, and the preset it comes from. `None` is nothing.
+pub type Held = Option<(u16, Option<String>)>;
 
 /// What a cue wants for an attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -613,6 +618,7 @@ impl CueList {
                 timing: None,
                 times: Times::new(),
                 shifts: Shifts::new(),
+                assert: false,
                 mib: false,
                 follow_us: None,
                 links: BTreeMap::new(),
@@ -721,6 +727,19 @@ impl CueList {
     pub fn set_mib(&mut self, cue_id: &str, on: bool) -> Result<(), Error> {
         let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
         cue.mib = on;
+        Ok(())
+    }
+
+    /// Whether what goes on from the cues before starts with this cue as if the cue
+    /// set it: with its times, and over other lists.
+    pub fn asserts(&self, cue_id: &str) -> Result<bool, Error> {
+        let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
+        Ok(cue.assert)
+    }
+
+    pub fn set_assert(&mut self, cue_id: &str, on: bool) -> Result<(), Error> {
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        cue.assert = on;
         Ok(())
     }
 
@@ -997,6 +1016,105 @@ impl CueList {
         Ok(cue.changes.remove(key).is_some())
     }
 
+    /// What a cue has for each of `keys`, set there or before, and the preset that
+    /// it comes from.
+    pub fn held(&self, cue_id: &str, keys: &[Key]) -> Result<Vec<Held>, Error> {
+        let state = self.state_at(cue_id)?;
+        let held = |k| {
+            let (value, from) = state.get(k)?;
+            Some((*value, self.link_in(from, k)))
+        };
+        Ok(keys.iter().map(held).collect())
+    }
+
+    /// Let a cue have this again, from [`CueList::held`] before an edit, so that
+    /// the edit stops there. The cue sets only what became something else.
+    pub fn hold(&mut self, cue_id: &str, keys: &[Key], held: Vec<Held>) -> Result<(), Error> {
+        let now = self.held(cue_id, keys)?;
+        for ((key, old), now) in keys.iter().zip(held).zip(now) {
+            if old == now {
+                continue;
+            }
+            let Some((value, preset)) = old else {
+                self.release(cue_id, &key.0, &key.1)?;
+                continue;
+            };
+            self.set_value(cue_id, &key.0, &key.1, i64::from(value), false)?;
+            if let Some(preset) = preset {
+                self.link(cue_id, &key.0, &key.1, &preset)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Let the cue itself set what goes on from the cues before, for `keys`.
+    /// Returns how many were not set there already.
+    pub fn block(&mut self, cue_id: &str, keys: &[Key]) -> Result<usize, Error> {
+        let held = self.held(cue_id, keys)?;
+        let mut count = 0;
+        for (key, held) in keys.iter().zip(held) {
+            let own = self.changes(cue_id)?.contains_key(key);
+            let Some((value, preset)) = held.filter(|_| !own) else {
+                continue;
+            };
+            self.set_value(cue_id, &key.0, &key.1, i64::from(value), false)?;
+            if let Some(preset) = preset {
+                self.link(cue_id, &key.0, &key.1, &preset)?;
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Take out of the cue what would be the same without it, for those of its
+    /// changes that `which` says yes to. Returns how many there were.
+    pub fn unblock(&mut self, cue_id: &str, which: impl Fn(&Key) -> bool) -> Result<usize, Error> {
+        let order = self.order();
+        let at = order.iter().position(|id| id == cue_id);
+        let at = at.ok_or(Error::UnknownCue)?;
+        let before = match at {
+            0 => State::new(),
+            at => self.state_at(&order[at - 1])?,
+        };
+        let has = |k: &Key| {
+            let (value, from) = before.get(k)?;
+            Some((*value, self.link_in(from, k)))
+        };
+        let own = &self.cues[cue_id];
+        let same = |(k, v): &(&Key, &Option<u16>)| {
+            which(k) && has(k) == v.map(|v| (v, own.links.get(*k).cloned()))
+        };
+        let same: Vec<Key> = own
+            .changes
+            .iter()
+            .filter(same)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in &same {
+            self.unset(cue_id, key)?;
+        }
+        Ok(same.len())
+    }
+
+    /// Let a block cue be as others again, with the same light.
+    pub fn end_block(&mut self, cue_id: &str) -> Result<(), Error> {
+        let order = self.order();
+        let at = order.iter().position(|id| id == cue_id);
+        let at = at.ok_or(Error::UnknownCue)?;
+        let before = match at {
+            0 => State::new(),
+            at => self.state_at(&order[at - 1])?,
+        };
+        if let Some(cue) = self.cues.get_mut(cue_id).filter(|c| c.block) {
+            cue.block = false;
+            for key in before.into_keys() {
+                cue.changes.entry(key).or_insert(None);
+            }
+        }
+        self.unblock(cue_id, |_| true)?;
+        Ok(())
+    }
+
     /// The last cue that has what this cue has for any of `keys`, as no cue
     /// before it says something else.
     pub fn reach(&self, cue_id: &str, keys: &[Key]) -> Result<String, Error> {
@@ -1115,7 +1233,11 @@ impl CueList {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str("{\"block\":");
+            out.push('{');
+            if cue.assert {
+                out.push_str("\"assert\":true,");
+            }
+            out.push_str("\"block\":");
             out.push_str(if cue.block { "true" } else { "false" });
             out.push_str(",\"changes\":[");
             for (j, ((f, a), v)) in cue.changes.iter().enumerate() {
@@ -1237,10 +1359,13 @@ impl CueList {
                 cue.block = block;
                 cue.times = load_times(obj.get("times"))?;
                 cue.shifts = load_shifts(obj.get("shifts"))?;
-                cue.mib = match obj.get("mib") {
-                    None => false,
-                    Some(v) => v.as_bool().ok_or_else(|| parse("mib must be a boolean"))?,
+                let flag = |name: &str| match obj.get(name) {
+                    None => Ok(false),
+                    Some(Value::Bool(on)) => Ok(*on),
+                    Some(_) => Err(Error::Parse(format!("{name} must be a boolean"))),
                 };
+                cue.mib = flag("mib")?;
+                cue.assert = flag("assert")?;
             }
             for (fixture, attribute, preset) in links {
                 list.link(id, fixture, attribute, preset)?;

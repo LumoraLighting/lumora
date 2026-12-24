@@ -221,6 +221,22 @@ The same with commands, also in macros:
 
 It is for the cue list that you work with, and changes neither the programmer nor the selection. If the change is in what is on stage, the light follows. Effects and offsets are not in the sheet yet.
 
+### How far a change goes on
+A change in a cue goes on to the cues after it, until one of them sets the same. That can be another way for one change, or always for a list. The light in all other cues stays as it was.
+
+| Command | Does |
+|---|---|
+| `store 2 only`, `in 2 dimmer 50 only for 1` | Changes cue 2 alone |
+| `store 105 to 125`, `in 105 dimmer 50 to 125 for 1` | Goes on to cue 125 at most. A cue between them that sets the same still stops it |
+| `tracking off`, `tracking off 2` | Changes in this list, or in list 2, are for one cue only from now on |
+| `store 2 track` | Goes on, this one time |
+| `block 5` | Nothing goes on into cue 5. It sets all it has itself |
+| `block 5 colour`, `block 5 dimmer for 1 thru 4` | The same for a part, and for some units. What other units get later still goes on into it |
+| `unblock 5`, `unblock 5 colour` | Takes out of cue 5 what is the same in the cue before. The light does not change |
+| `assert 5 on` | What goes on into cue 5 starts as if the cue set it: with its times, and over what other lists have taken |
+
+On the control page it is **Cue only** in **Store** and in **Cue lists**, and **Block** and **Assert** in **Cue times**. In the **Track sheet**, choose beside the units how far the change goes on, and see it in blue before you make it. Block there is for the values you have chosen. A line over a cue shows that all of it is blocked.
+
 ### Several cue lists
 A show starts with one cue list. Make more when parts of the light should run on their own, for example one for the song, one for light on the audience and one for effects.
 
