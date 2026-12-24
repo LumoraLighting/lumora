@@ -34,6 +34,7 @@ use lumora_engine::wire::{
 use serde_json::{json, Value};
 
 use crate::actions;
+use crate::apps;
 use crate::canvas::{self, Page};
 use crate::editor::{self, Editor, Place, Target};
 use crate::history::{History, Made, Snapshot};
@@ -43,6 +44,7 @@ use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
 use crate::show::{List, Show};
 
+const APP: &str = "app NAME look, play or change lets a program in. app NAME key, app NAME remove, app all on or app all off";
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
 /// Commands that depend on the effects in the cues that are playing.
@@ -97,6 +99,8 @@ pub enum Reply {
     },
     /// For [`crate::plugins::Host::order`].
     Plugins(Order),
+    /// For [`crate::apps::Apps::order`].
+    Apps(apps::Order),
 }
 
 /// The engine: a program of its own, or one in here that is given the time.
@@ -626,6 +630,49 @@ impl Runner {
         }))
     }
 
+    /// Do commands for another program, until one fails. It works in a `place` of
+    /// its own, so that the user keeps theirs.
+    pub fn work_for(
+        &mut self,
+        name: &str,
+        place: &mut Option<Place>,
+        gesture: u64,
+        lines: &[String],
+        may: impl Fn(&str) -> Result<(), String>,
+    ) -> Value {
+        // Nothing is done if something in it cannot be.
+        for (i, line) in lines.iter().enumerate() {
+            if let Err(e) = may(line) {
+                let e = format!("command {} ({line}): {e}. Nothing was done", i + 1);
+                return json!({ "done": [], "error": e });
+            }
+        }
+        let (here, made) = (self.editor.place(), self.editor.made().clone());
+        let there = place.take().unwrap_or_else(|| self.editor.nowhere());
+        self.editor.set_place(there);
+        self.editor.set_from(&format!("app {name}"));
+        let mut done = Vec::new();
+        let mut error = None;
+        for (i, line) in lines.iter().enumerate() {
+            let reply = match self.command_in(Some(gesture), line, 0) {
+                Ok(Reply::Text(text)) => Ok(text),
+                Ok(_) => Err("only the user can do this".to_string()),
+                Err(e) => Err(e),
+            };
+            match reply {
+                Ok(reply) => done.push(json!({ "command": line, "reply": reply })),
+                Err(e) => {
+                    error = Some(format!("command {} ({line}): {e}", i + 1));
+                    break;
+                }
+            }
+        }
+        *place = Some(self.editor.place());
+        self.editor.set_place(here);
+        self.editor.set_made(made);
+        json!({ "done": done, "error": error })
+    }
+
     fn frame(&self, which: &str) -> Result<Begun, String> {
         let (id, name, lines) = self.editor.steps_of(which)?;
         Ok(Begun {
@@ -824,6 +871,8 @@ impl Runner {
             }
             ("save", "") => return Ok(Reply::Save(None)),
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
+            ("apps", "") => return Ok(Reply::Apps(apps::Order::List)),
+            ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
             ("plugins", "") => return Ok(Reply::Plugins(Order::List)),
             ("plugin", words) => return order(words).map(Reply::Plugins),
             ("help", word) => return actions::help(word).map(Reply::Text),

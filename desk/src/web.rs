@@ -3,6 +3,8 @@
 //! It must listen on a loopback address. A web page from elsewhere cannot
 //! control the lights either: `Host` must be this server, which stops DNS
 //! rebinding, and a command must come from its own page (`Origin`).
+//!
+//! Other programs come in at `/api/` and `/mcp`, with a key, see [`crate::apps`].
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -15,19 +17,22 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::actions;
+use crate::apps::{Want, NOBODY};
 use crate::canvas::Page;
+use crate::mcp;
 
 const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 16] = [
+const FILES: [(&str, &str, &str); 17] = [
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
     // Where it was at first.
     ("/canvas", HTML, include_str!("../ui/canvas.html")),
     ("/press.js", SCRIPT, include_str!("../ui/press.js")),
+    ("/apps.js", SCRIPT, include_str!("../ui/apps.js")),
     ("/macros.js", SCRIPT, include_str!("../ui/macros.js")),
     ("/keys.js", SCRIPT, include_str!("../ui/keys.js")),
     ("/find.js", SCRIPT, include_str!("../ui/find.js")),
@@ -44,6 +49,8 @@ const FILES: [(&str, &str, &str); 16] = [
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 16 * 1024;
+/// For other programs, which can do much at once.
+const MAX_WORK: usize = 256 * 1024;
 const MAX_PAGES: usize = 4 * 1024 * 1024;
 /// A GDTF file also holds pictures and 3D models, and a plugin can hold programs.
 const MAX_FILE: usize = 128 * 1024 * 1024;
@@ -81,6 +88,11 @@ pub enum Call {
         plugin: String,
         set: Map<String, Value>,
         act: Option<Value>,
+    },
+    /// What another program wants, which has this key.
+    App {
+        key: String,
+        want: Want,
     },
     /// List the modes in a GDTF file, or import the one with this index.
     Gdtf {
@@ -343,6 +355,38 @@ fn respond(
     };
     let json = |v: Value| ok("application/json", &v.to_string());
     let result = |r: Result<Value, String>| json(r.unwrap_or_else(|e| json!({ "error": e })));
+    if let ["GET" | "POST" | "DELETE", path, _] = request[..] {
+        if path == "/mcp" || path.starts_with("/api/") {
+            // No page from elsewhere, also one that knows a key.
+            let own = format!("http://{host}");
+            if header("origin").is_some_and(|o| o != own) {
+                return Ok(refuse("403 Forbidden"));
+            }
+            let key = header("authorization").and_then(|h| h.split_once(' '));
+            let key = key.filter(|(how, _)| how.eq_ignore_ascii_case("bearer"));
+            let key = key.map_or("", |(_, key)| key.trim()).to_string();
+            let ask = |want| {
+                let key = key.clone();
+                handle(Ask::Call(Call::App { key, want }))
+            };
+            let mut body = Vec::new();
+            if request[0] == "POST" {
+                // Before it is read, so that only those with a key can send much.
+                if ask(Want::Hello).is_err() {
+                    return Ok(refuse("401 Unauthorized"));
+                }
+                let length = header("content-length").and_then(|l| l.parse::<usize>().ok());
+                let Some(length) = length else {
+                    return Ok(refuse("411 Length Required"));
+                };
+                if length > MAX_WORK {
+                    return Ok(refuse("413 Content Too Large"));
+                }
+                body = read_body(stream, data.split_off(end + 4), length)?;
+            }
+            return Ok(for_app(request[0], path, &body, &ask));
+        }
+    }
     Ok(match request[..] {
         ["GET", "/state", _] => result(handle(Ask::Call(Call::State))),
         ["GET", path, _] if path.starts_with("/state?since=") => {
@@ -390,14 +434,7 @@ fn respond(
             if length > most {
                 return Ok(refuse("413 Content Too Large"));
             }
-            let mut body = data.split_off(end + 4);
-            body.truncate(length);
-            let left = (length - body.len()) as u64;
-            // Grows as it arrives, whatever length was promised.
-            stream.take(left).read_to_end(&mut body)?;
-            if body.len() < length {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
+            let body = read_body(stream, data.split_off(end + 4), length)?;
             let call = match path {
                 "/command" => parse_command(&body),
                 "/action" => match parse_command(&body) {
@@ -424,6 +461,61 @@ fn respond(
         [_, _, _] => refuse("404 Not Found"),
         _ => refuse("400 Bad Request"),
     })
+}
+
+/// `body` is what has come already.
+fn read_body(stream: &mut TcpStream, mut body: Vec<u8>, length: usize) -> io::Result<Vec<u8>> {
+    body.truncate(length);
+    let left = (length - body.len()) as u64;
+    // Grows as it arrives, whatever length was promised.
+    stream.take(left).read_to_end(&mut body)?;
+    if body.len() < length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(body)
+}
+
+/// The answer to another program, see `API.md`.
+fn for_app(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    ask: &dyn Fn(Want) -> Result<Value, String>,
+) -> Response {
+    let give = |answer: Result<Value, String>| match answer {
+        Err(e) if e == NOBODY => refuse("401 Unauthorized"),
+        other => {
+            let value = other.unwrap_or_else(|e| json!({ "error": e }));
+            ok("application/json", &value.to_string())
+        }
+    };
+    match (method, path) {
+        ("POST", "/mcp") => {
+            let Ok(message @ Value::Object(_)) = serde_json::from_slice(body) else {
+                return refuse("400 Bad Request");
+            };
+            match mcp::answer(&message, ask) {
+                Ok(Some(answer)) => give(Ok(answer)),
+                Ok(None) => refuse("202 Accepted"),
+                Err(e) => give(Err(e)),
+            }
+        }
+        (_, "/mcp") => refuse("405 Method Not Allowed"),
+        ("GET", "/api/me") => give(ask(Want::Hello)),
+        ("GET", "/api/actions") => give(ask(Want::Actions)),
+        ("GET", path) if path == "/api/look" || path.starts_with("/api/look/") => {
+            give(ask(Want::Look(path["/api/look".len()..].to_string())))
+        }
+        ("POST", "/api/run") => {
+            let task = serde_json::from_slice::<Value>(body).ok();
+            let task = task.and_then(|b| Some(b.get("task")?.as_str()?.to_string()));
+            match parse_command(body) {
+                Some(Call::Command { lines, .. }) => give(ask(Want::Run { lines, task })),
+                _ => refuse("400 Bad Request"),
+            }
+        }
+        _ => refuse("404 Not Found"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -462,16 +554,17 @@ fn parse_file(path: &str, file: Vec<u8>) -> Option<Call> {
     Some(Call::Gdtf { file, mode })
 }
 
+/// Whether it can be a command.
+pub(crate) fn is_line(line: &str) -> bool {
+    // Only a note can have more than one line.
+    let note = line.starts_with("note ");
+    !line.contains(|c: char| c.is_control() && !(note && c == '\n'))
+}
+
 fn parse_command(body: &[u8]) -> Option<Call> {
     let body: Value = serde_json::from_slice(body).ok()?;
     let lines = body.get("lines")?.as_array()?.iter();
-    let lines = lines.map(|l| {
-        let line = l.as_str()?;
-        // Only a note can have more than one line.
-        let note = line.starts_with("note ");
-        let wrong = |c: char| c.is_control() && !(note && c == '\n');
-        (!line.contains(wrong)).then(|| line.to_string())
-    });
+    let lines = lines.map(|l| Some(l.as_str().filter(|l| is_line(l))?.to_string()));
     let gesture = match body.get("gesture") {
         None | Some(Value::Null) => None,
         Some(g) => Some(g.as_u64()?),

@@ -30,6 +30,26 @@ pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
     std::fs::rename(&temporary, path)
 }
 
+/// Like [`write_file`], for what only this user may read.
+pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Such from the first, as write_file fills the one that is there.
+        let temporary = with_ending(path, ".tmp");
+        let _ = std::fs::remove_file(&temporary);
+        let mut new = std::fs::OpenOptions::new();
+        new.write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(temporary)?;
+    }
+    write_file(path, text)
+}
+
 /// The autosave of a show.
 pub fn path_for(show: &Path) -> PathBuf {
     with_ending(show, ".autosave")

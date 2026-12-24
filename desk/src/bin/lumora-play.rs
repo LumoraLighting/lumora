@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use lumora_desk::apps::Apps;
 use lumora_desk::autosave::{self, write_file, Found, Writer};
 use lumora_desk::earlier;
 use lumora_desk::gdtf::{self, Imported};
@@ -852,6 +853,10 @@ fn run(args: Args) -> Result<(), String> {
     let folder = std::path::absolute(PLUGINS).map_err(|e| e.to_string())?;
     let home = home()?;
     let own = Host::own(&home);
+    let (mut apps, wrong) = Apps::open(&home);
+    if let Some(e) = wrong {
+        println!("No other programs are let in: {e}");
+    }
     let (mut host, wrong) = Host::open(vec![folder, own.clone()], home, &runner);
     if let Some(e) = wrong {
         println!("No plugins are started: {e}");
@@ -899,6 +904,7 @@ fn run(args: Args) -> Result<(), String> {
                         Ok(mut view) => {
                             view["file"] = json!(show.as_ref().map(|p| p.display().to_string()));
                             view["installed"] = host.view();
+                            view["apps"] = apps.view();
                             view["parts"] = host.view_parts(&runner);
                             last = view.clone();
                             Ok(view)
@@ -910,8 +916,13 @@ fn run(args: Args) -> Result<(), String> {
                         Err(e) => Err(e),
                     },
                     Call::Changes => Ok(runner.changes()),
+                    Call::App { key, want } => {
+                        apps.answer(&key, want, &mut runner, show.as_deref())
+                    }
                     Call::Command { lines, gesture } => {
                         runner.set_from("page");
+                        // Of a program that was let in now.
+                        let mut key = None;
                         let mut run = |line: &String| match runner.command_in(gesture, line, 0)? {
                             Reply::Quit => Err("quit in the terminal".to_string()),
                             Reply::Text(t) => Ok(t),
@@ -934,10 +945,15 @@ fn run(args: Args) -> Result<(), String> {
                                 file,
                             ),
                             Reply::Plugins(order) => host.order(&runner, order),
+                            Reply::Apps(order) => {
+                                let (text, new) = apps.order(order)?;
+                                key = new;
+                                Ok(text)
+                            }
                         };
                         let replies: Result<Vec<String>, String> =
                             lines.iter().map(&mut run).collect();
-                        replies.map(|r| json!({ "reply": r.last() }))
+                        replies.map(|r| json!({ "reply": r.last(), "key": key }))
                     }
                     Call::Shows => Ok(list_shows(show.as_ref())),
                     Call::Pages { known, pages } => runner.set_pages(known, pages),
@@ -978,6 +994,10 @@ fn run(args: Args) -> Result<(), String> {
                     Ok(Reply::Text(t)) => println!("{t}"),
                     Ok(Reply::Plugins(order)) => match host.order(&runner, order) {
                         Ok(reply) => println!("{reply}"),
+                        Err(e) => println!("error: {e}"),
+                    },
+                    Ok(Reply::Apps(order)) => match apps.order(order) {
+                        Ok((reply, _)) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
                     },
                     Ok(Reply::Save(file)) => {

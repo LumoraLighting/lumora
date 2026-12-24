@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actions;
+pub mod apps;
 pub mod autosave;
 pub mod canvas;
 pub mod earlier;
@@ -11,6 +12,7 @@ pub mod gdtf;
 pub mod history;
 pub mod keys;
 pub mod macros;
+pub mod mcp;
 pub mod objects;
 pub mod package;
 pub mod plugins;

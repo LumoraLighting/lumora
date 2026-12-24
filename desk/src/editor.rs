@@ -573,6 +573,14 @@ impl Editor {
         }
     }
 
+    /// The same list with nothing selected.
+    pub fn nowhere(&self) -> Place {
+        Place {
+            selection: Vec::new(),
+            list: self.state.list,
+        }
+    }
+
     /// Go there, as far as it still exists.
     pub fn set_place(&mut self, place: Place) {
         self.selection = place.selection;
