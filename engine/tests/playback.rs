@@ -1,9 +1,10 @@
 //! Playback tests with a synthetic profile and literal expected values.
 
-use lumora_engine::cues::CueList;
+use lumora_engine::cues::{CueList, Direction, Shift};
 use lumora_engine::fade::Curve;
+use lumora_engine::masters::{Does, Master, Masters};
 use lumora_engine::patch::Patch;
-use lumora_engine::playback::{Error, FadeSettings, Playback};
+use lumora_engine::playback::{Error, FadeSettings, Mix, Playback};
 use lumora_engine::profile::{Attribute, Frame, Profile, Renderer, Transition, FRAME_SIZE};
 use std::collections::BTreeMap;
 
@@ -393,4 +394,304 @@ fn locked_attributes_cannot_be_set() {
     );
     assert_eq!(p.current_cue(1), Some("d"));
     assert_eq!(frame(&mut p, 0), [0xFF, 0x10, 0x0A]);
+}
+
+/// f1 and f2, each with dimmer, pan and tilt (8-bit, default 0).
+fn pair() -> Playback {
+    let rows = [
+        attr("dimmer", 1, None, 0),
+        attr("pan", 2, None, 0),
+        attr("tilt", 3, None, 0),
+    ];
+    let profile = Profile::new("Synth", "Test", "pair", 3, &rows).unwrap();
+    let mut patch = Patch::new();
+    patch.add("f1", 1, 1, 3).unwrap();
+    patch.add("f2", 1, 4, 3).unwrap();
+    let profiles = BTreeMap::from([
+        ("f1".to_string(), profile.clone()),
+        ("f2".to_string(), profile),
+    ]);
+    Playback::new(Renderer::new(&patch, &profiles).unwrap())
+}
+
+fn key(unit: &str, attribute: &str) -> (String, String) {
+    (unit.into(), attribute.into())
+}
+
+fn at(p: &Playback, t: i64, unit: &str, attribute: &str) -> u16 {
+    let values = p.values_at(t).unwrap();
+    values.get(&key(unit, attribute)).copied().unwrap_or(0)
+}
+
+const TOP: i64 = 60_000;
+
+/// One cue with all of f1 and the dimmer of f2.
+fn one_cue() -> CueList {
+    let mut c = CueList::new();
+    let changes = [
+        ("f1", "dimmer", Some(TOP)),
+        ("f1", "pan", Some(TOP)),
+        ("f1", "tilt", Some(TOP)),
+        ("f2", "dimmer", Some(TOP)),
+    ];
+    c.add_cue("a", "1", &changes).unwrap();
+    c
+}
+
+fn part(c: &mut CueList, cue: &str, number: i64, time: FadeSettings, keys: &[(&str, &str)]) {
+    c.set_part_time(cue, number, time).unwrap();
+    let keys: Vec<_> = keys.iter().map(|(u, a)| key(u, a)).collect();
+    c.put_in_part(cue, number, &keys).unwrap();
+}
+
+/// Where it is 0 until `delay` and at `TOP` after `up`, going straight.
+fn arrives(p: &Playback, unit: &str, attribute: &str, delay: i64, up: i64) {
+    let value = |t| at(p, t, unit, attribute);
+    assert_eq!(value(delay * S), 0, "{unit} {attribute}");
+    assert_eq!(value(delay * S + up * S / 2), 30_000, "{unit} {attribute}");
+    assert!(value((delay + up) * S - S / 10) < 60_000);
+    assert_eq!(value((delay + up) * S), 60_000, "{unit} {attribute}");
+}
+
+#[test]
+fn parts_fade_with_their_times_and_the_rest_with_that_of_the_cue() {
+    let (mut p, mut c) = (pair(), one_cue());
+    part(&mut c, "a", 1, fs(S, 2 * S, 0), &[("f1", "dimmer")]);
+    part(&mut c, "a", 2, fs(3 * S, 4 * S, 0), &[("f1", "pan")]);
+    // The time of a part goes before that of a feature group.
+    let group = Some(fs(0, 8 * S, 8 * S));
+    c.set_own_time("a", "position", group).unwrap();
+    p.go(1, &c, 0, fs(0, 6 * S, 6 * S)).unwrap();
+    arrives(&p, "f1", "dimmer", 1, 2);
+    arrives(&p, "f1", "pan", 3, 4);
+    arrives(&p, "f1", "tilt", 0, 8);
+    arrives(&p, "f2", "dimmer", 0, 6);
+    // The last part is the last to arrive; here the feature group is later.
+    assert_eq!(p.cue_complete_us(1), Some(8 * S));
+}
+
+#[test]
+fn a_cue_is_complete_with_its_last_part() {
+    let (mut p, mut c) = (pair(), one_cue());
+    part(&mut c, "a", 7, fs(5 * S, 4 * S, 0), &[("f2", "dimmer")]);
+    part(&mut c, "a", 8, fs(20 * S, S, 0), &[]);
+    p.go(1, &c, 0, fs(0, 2 * S, 2 * S)).unwrap();
+    assert_eq!(p.cue_complete_us(1), Some(9 * S));
+    assert!(p.status(9 * S - 1).unwrap().fading);
+    assert!(!p.status(9 * S).unwrap().fading);
+}
+
+#[test]
+fn a_shift_adds_to_the_delay_of_a_part_and_rate_applies() {
+    let (mut p, mut c) = (pair(), one_cue());
+    let keys = [("f1", "dimmer"), ("f2", "dimmer")];
+    part(&mut c, "a", 1, fs(S, 2 * S, 0), &keys);
+    let shift = Shift {
+        from: Direction::Start,
+        units: vec!["f1".into(), "f2".into()],
+        us: 3 * S,
+    };
+    c.set_shift("a", "dimmer", Some(shift)).unwrap();
+    p.go(1, &c, 0, fs(0, 6 * S, 6 * S)).unwrap();
+    arrives(&p, "f1", "dimmer", 1, 2);
+    arrives(&p, "f2", "dimmer", 4, 2);
+    assert_eq!(p.cue_complete_us(1), Some(6 * S));
+    // Twice as fast: delays, shift and times are half.
+    let mut p = pair();
+    let rate = Master {
+        does: Does::Rate,
+        ..Master::default()
+    };
+    p.set_masters(Masters {
+        all: BTreeMap::from([("r".to_string(), rate)]),
+        ..Masters::default()
+    });
+    assert!(p.set_master_level("r", 20_000));
+    p.go(1, &c, 0, fs(0, 6 * S, 6 * S)).unwrap();
+    assert_eq!(at(&p, 2 * S, "f2", "dimmer"), 0);
+    assert_eq!(at(&p, 2 * S + S / 2, "f2", "dimmer"), 30_000);
+    assert_eq!(at(&p, 3 * S, "f2", "dimmer"), 60_000);
+    assert_eq!(p.cue_complete_us(1), Some(3 * S));
+}
+
+#[test]
+fn a_cue_without_parts_plays_as_before() {
+    let (mut p, mut c) = (pair(), one_cue());
+    let group = Some(fs(S, 8 * S, 8 * S));
+    c.set_own_time("a", "position", group).unwrap();
+    p.go(1, &c, 0, fs(2 * S, 6 * S, 6 * S)).unwrap();
+    arrives(&p, "f1", "dimmer", 2, 6);
+    arrives(&p, "f1", "pan", 1, 8);
+    arrives(&p, "f2", "dimmer", 2, 6);
+    assert_eq!(p.cue_complete_us(1), Some(9 * S));
+}
+
+#[test]
+fn only_values_in_a_part_take_its_time() {
+    let (mut p, mut c) = (pair(), one_cue());
+    // Cue b lets go of pan, changes tilt and tracks the dimmers.
+    let changes = [("f1", "pan", None), ("f1", "tilt", Some(0))];
+    c.add_cue("b", "2", &changes).unwrap();
+    part(&mut c, "b", 1, fs(S, 2 * S, 2 * S), &[("f1", "pan")]);
+    part(&mut c, "a", 1, fs(0, 20 * S, 20 * S), &[("f1", "dimmer")]);
+    c.set_assert("b", true).unwrap();
+    p.go(1, &c, 0, fs(0, 0, 0)).unwrap();
+    // Cue b asserts the dimmer, which keeps its running fade.
+    p.go(1, &c, 10 * S, fs(0, 4 * S, 4 * S)).unwrap();
+    assert_eq!(at(&p, 10 * S, "f1", "dimmer"), 30_000);
+    assert_eq!(at(&p, 20 * S, "f1", "dimmer"), 60_000);
+    // The release is in a part.
+    assert_eq!(at(&p, 11 * S, "f1", "pan"), 60_000);
+    assert_eq!(at(&p, 12 * S, "f1", "pan"), 30_000);
+    assert_eq!(at(&p, 13 * S, "f1", "pan"), 0);
+    assert_eq!(at(&p, 12 * S, "f1", "tilt"), 30_000);
+    // Back to a: by its parts, and not by those of the cue that is left.
+    p.back(1, &c, 30 * S, fs(0, 4 * S, 4 * S)).unwrap();
+    assert_eq!(at(&p, 32 * S, "f1", "pan"), 30_000);
+    assert_eq!(at(&p, 32 * S, "f1", "tilt"), 30_000);
+    assert_eq!(at(&p, 34 * S, "f1", "tilt"), 60_000);
+    // Going to b again is as going there the first time.
+    p.goto(1, &c, "b", 40 * S, fs(0, 4 * S, 4 * S)).unwrap();
+    assert_eq!(at(&p, 41 * S, "f1", "pan"), 60_000);
+    assert_eq!(at(&p, 43 * S, "f1", "pan"), 0);
+}
+
+#[test]
+fn a_tracked_value_has_the_time_of_the_cue_that_is_started() {
+    let (mut p, mut c) = (pair(), one_cue());
+    c.add_cue("b", "2", &[("f1", "tilt", Some(0))]).unwrap();
+    part(&mut c, "a", 1, fs(5 * S, 20 * S, 0), &[("f1", "dimmer")]);
+    p.goto(1, &c, "b", 0, fs(0, 4 * S, 4 * S)).unwrap();
+    arrives(&p, "f1", "dimmer", 0, 4);
+}
+
+#[test]
+fn a_time_to_fade_in_goes_before_parts() {
+    let (mut p, mut c) = (pair(), one_cue());
+    part(&mut c, "a", 1, fs(5 * S, 20 * S, 0), &[("f1", "dimmer")]);
+    p.set_fade_in(1, Some(2 * S));
+    p.go(1, &c, 0, fs(0, 4 * S, 4 * S)).unwrap();
+    arrives(&p, "f1", "dimmer", 0, 2);
+    assert_eq!(p.cue_complete_us(1), Some(2 * S));
+}
+
+#[test]
+fn getting_ready_in_the_dark_goes_before_parts() {
+    let mut p = pair();
+    let mut c = CueList::new();
+    c.add_cue("a", "1", &[("f1", "tilt", Some(0))]).unwrap();
+    c.add_cue("b", "2", &[("f1", "tilt", Some(100))]).unwrap();
+    let lit = [("f1", "dimmer", Some(TOP)), ("f1", "pan", Some(TOP))];
+    c.add_cue("c", "3", &lit).unwrap();
+    c.set_mib("c", true).unwrap();
+    part(&mut c, "c", 1, fs(5 * S, 20 * S, 20 * S), &[("f1", "pan")]);
+    p.go(1, &c, 0, fs(0, 0, 0)).unwrap();
+    assert!(p.prepare(1, &c, 0).unwrap());
+    // Two seconds, as ever.
+    assert_eq!(at(&p, 2 * S, "f1", "pan"), 60_000);
+}
+
+/// f1 goes over to an effect on its dimmer, which cue b lets go.
+#[test]
+fn an_effect_keeps_moving_while_its_amount_fades_in_a_part() {
+    let mut p = pair();
+    let mut c = CueList::new();
+    let on = [
+        ("f1", "dimmer.amount", Some(TOP)),
+        ("f1", "dimmer.speed", Some(6000)),
+    ];
+    c.add_cue("a", "1", &on).unwrap();
+    let off = [("f1", "dimmer.amount", None), ("f1", "dimmer.speed", None)];
+    c.add_cue("b", "2", &off).unwrap();
+    part(
+        &mut c,
+        "b",
+        1,
+        fs(S, 8 * S, 8 * S),
+        &[("f1", "dimmer.amount")],
+    );
+    p.go(1, &c, 0, fs(0, 0, 0)).unwrap();
+    p.go(1, &c, S, fs(0, 2 * S, 2 * S)).unwrap();
+    assert_eq!(at(&p, 6 * S, "f1", "dimmer.amount"), 30_000);
+    assert_eq!(at(&p, 10 * S - 1, "f1", "dimmer.speed"), 6000);
+    assert_eq!(at(&p, 10 * S, "f1", "dimmer.speed"), 0);
+}
+
+#[test]
+fn a_part_times_taking_over_from_the_programmer_in_a_mixing_list() {
+    let (mut p, mut c) = (pair(), one_cue());
+    part(&mut c, "a", 1, fs(S, 4 * S, 4 * S), &[("f1", "dimmer")]);
+    p.set_mix(1, Mix::Highest, 0, fs(0, 0, 0)).unwrap();
+    p.set_programmer("f1", "dimmer", 20_000).unwrap();
+    p.go(1, &c, 0, fs(0, 20 * S, 20 * S)).unwrap();
+    assert_eq!(p.glide(&key("f1", "dimmer"), 0).map(|g| g.0), Some(20_000));
+    assert!(p.glide(&key("f1", "dimmer"), 5 * S - 1).is_some());
+    assert!(p.glide(&key("f1", "dimmer"), 5 * S).is_none());
+    assert_eq!(at(&p, 5 * S, "f1", "dimmer"), 60_000);
+}
+
+/// List 1 mixes, and goes from cue a to a cue b where the dimmer of f1 is in a
+/// part with this time, 10 s in. The cue has 10 s.
+fn mixing(from: i64, to: Option<i64>, time: FadeSettings) -> Playback {
+    let mut p = pair();
+    let mut c = CueList::new();
+    c.add_cue("a", "1", &[("f1", "dimmer", Some(from))])
+        .unwrap();
+    c.add_cue("b", "2", &[("f1", "dimmer", to)]).unwrap();
+    part(&mut c, "b", 1, time, &[("f1", "dimmer")]);
+    p.set_mix(1, Mix::Highest, 0, fs(0, 0, 0)).unwrap();
+    p.go(1, &c, 0, fs(0, 0, 0)).unwrap();
+    p.go(1, &c, 10 * S, fs(0, 10 * S, 10 * S)).unwrap();
+    p
+}
+
+#[test]
+fn a_mixing_list_goes_to_a_value_in_a_part_with_its_time() {
+    // What is sent for the dimmer of f1, which smoothing is part of.
+    let sent = |p: &mut Playback, t| {
+        let mut f = [[0u8; FRAME_SIZE]; 1];
+        p.render_into(t, &mut f).unwrap();
+        f[0][0]
+    };
+    // At once: down, up, and when the cue lets go.
+    let cases = [
+        (TOP, Some(100), fs(0, 5 * S, 0), 0),
+        (100, Some(TOP), fs(0, 0, 5 * S), 234),
+        (TOP, None, fs(0, 0, 0), 0),
+    ];
+    for (from, to, time, end) in cases {
+        let mut p = mixing(from, to, time);
+        assert_eq!(sent(&mut p, 10 * S), end, "{from} {to:?}");
+        assert_eq!(p.cue_complete_us(1), Some(0), "{from} {to:?}");
+    }
+    let mut p = mixing(TOP, Some(0), fs(S, 0, 4 * S));
+    assert_eq!(sent(&mut p, 11 * S), 234);
+    assert_eq!(sent(&mut p, 13 * S), 117);
+    assert_eq!(sent(&mut p, 15 * S), 0);
+    assert_eq!(p.cue_complete_us(1), Some(5 * S));
+}
+
+#[test]
+fn an_effect_value_let_go_without_its_amount_has_the_time_of_its_part() {
+    let mut p = pair();
+    let mut c = CueList::new();
+    let on = [
+        ("f1", "dimmer.amount", Some(TOP)),
+        ("f1", "dimmer.speed", Some(6000)),
+    ];
+    c.add_cue("a", "1", &on).unwrap();
+    c.add_cue("b", "2", &[("f1", "dimmer.speed", None)])
+        .unwrap();
+    part(
+        &mut c,
+        "b",
+        1,
+        fs(2 * S, 3 * S, 3 * S),
+        &[("f1", "dimmer.speed")],
+    );
+    p.go(1, &c, 0, fs(0, 0, 0)).unwrap();
+    p.go(1, &c, 10 * S, fs(0, S, S)).unwrap();
+    assert_eq!(at(&p, 15 * S - 1, "f1", "dimmer.speed"), 6000);
+    assert_eq!(at(&p, 15 * S, "f1", "dimmer.speed"), 0);
+    assert_eq!(at(&p, 15 * S, "f1", "dimmer.amount"), 60_000);
 }
