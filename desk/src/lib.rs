@@ -11,6 +11,7 @@ pub mod autosave;
 pub mod canvas;
 pub mod earlier;
 pub mod editor;
+pub mod families;
 pub mod gdtf;
 pub mod hands;
 pub mod history;

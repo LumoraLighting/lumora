@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::actions;
 use crate::earlier;
+use crate::families;
 use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
 use crate::history::{self, History, Log, Made, Snapshot, Step};
 use crate::keys::{self, Line, Piece};
@@ -1342,6 +1343,8 @@ impl Editor {
             }
             ("patch", []) => Ok(self.patch_list()),
             ("types", []) => Ok(self.type_list()),
+            ("families", []) => Ok(self.family_lines()),
+            ("family", [_, _, ..]) => self.set_family(&args),
             ("patch", args) => self.repatch(args),
             ("unpatch", args) => self.unpatch(args),
             ("output", []) => Ok(self.output_list()),
@@ -1669,7 +1672,8 @@ impl Editor {
                 | "hang" | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note"
                 | "tag" | "history" | "insert" | "macro" | "macros" | "record" | "submaster"
                 | "holds" | "scope" | "under" | "exempt" | "masters" | "add" | "cut" | "run"
-                | "key" | "keys" | "untag" | "uses" | "deleted" | "restore" | "update",
+                | "key" | "keys" | "untag" | "uses" | "deleted" | "restore" | "update" | "family"
+                | "families",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -2463,6 +2467,68 @@ impl Editor {
     fn type_list(&self) -> String {
         let line = |(name, p): (&String, &Profile)| format!("{name}: {}, {}", p.label(), p.size());
         self.types.iter().map(line).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The family of a type, by its name. See [`families::of`].
+    pub fn family(&self, kind: &str) -> Option<&str> {
+        families::of(&self.state.show.families, kind, self.types.get(kind))
+    }
+
+    /// The family of a unit, by id.
+    pub fn family_of(&self, unit: &str) -> Option<&str> {
+        self.family(self.kinds.of.get(unit)?)
+    }
+
+    /// `family TYPE NAME` or `family TYPE off`. Both can have spaces, so the type
+    /// is as many of the first words as name one.
+    fn set_family(&mut self, args: &[&str]) -> Result<String, String> {
+        let said = &self.state.show.families;
+        let named = |end: usize| {
+            let word = args[..end].join(" ");
+            if self.types.contains_key(&word) {
+                return Some((end, word));
+            }
+            // One that the show says something about can be gone by now.
+            let gone = || Some(word.to_lowercase()).filter(|w| said.contains_key(w));
+            let found = self.kind(&word).ok().or_else(gone);
+            found.map(|kind| (end, kind))
+        };
+        let found = (1..args.len()).rev().find_map(named);
+        let Some((end, kind)) = found else {
+            return Err(self.kind(args[0]).err().unwrap_or_else(|| {
+                format!("give a family or off after the type {}", args.join(" "))
+            }));
+        };
+        let family = match &args[end..] {
+            [word] if word.eq_ignore_ascii_case("off") => None,
+            words => Some(families::name(said, &kind, &words.join(" "))?),
+        };
+        self.edit(|s, _, _| {
+            s.show.families.insert(kind.clone(), family.clone());
+            Ok(match &family {
+                Some(family) => format!("{kind} is in family {family}"),
+                None => format!("{kind} is in no family"),
+            })
+        })
+    }
+
+    /// Also those that are not among the types now, so that nothing is hidden.
+    fn family_lines(&self) -> String {
+        let said = self.state.show.families.keys();
+        let names: BTreeSet<&String> = self.types.keys().chain(said).collect();
+        let line = |name: &String| {
+            let family = self.family(name)?;
+            let gone = match self.types.contains_key(name) {
+                true => "",
+                false => " (no such type now)",
+            };
+            Some(format!("{name}: {family}{gone}"))
+        };
+        let lines: Vec<String> = names.into_iter().filter_map(line).collect();
+        match lines.is_empty() {
+            true => "no type is in a family, see types and family TYPE NAME".into(),
+            false => lines.join("\n"),
+        }
     }
 
     fn patch_list(&self) -> String {

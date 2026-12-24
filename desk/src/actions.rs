@@ -435,6 +435,12 @@ pub const ACTIONS: &[Action] = &[
     a(Rig, "patch UNITS TYPE ADDRESS", "Patch units"),
     a(Rig, "patch UNITS ADDRESS", "Move units to another address"),
     a(Rig, "unpatch UNITS", "Remove units from the patch"),
+    a(Rig, "family TYPE NAME", "Put a type of lamp in a family"),
+    a(
+        Rig,
+        "family TYPE off",
+        "Let a type of lamp belong to no family",
+    ),
     a(Rig, "output UNIVERSES sacn", "Send as sACN multicast"),
     a(
         Rig,
@@ -515,6 +521,7 @@ pub const ACTIONS: &[Action] = &[
     a(Tell, "deleted", "What can be brought back"),
     a(Tell, "patch", "The patch"),
     a(Tell, "types", "The types of units"),
+    a(Tell, "families", "The types of lamps that are in a family"),
     a(Tell, "output", "Where the universes go"),
     a(Tell, "earlier", "The versions before the last saves"),
     a(Tell, "plugins", "The plugins"),
@@ -533,6 +540,7 @@ const MORE: &[(&str, &str)] = &[
     ("hang", "SECONDS count from when the fades of the cue are complete, and before that if negative. It takes the place of a follow"),
     ("mib", "lamps that are dark before the cue move to their place in it"),
     ("patch", "for example patch 25 thru 30 TYPE 4.1 for universe 4, address 1. A type with two start addresses needs both, such as 4.1 5.1"),
+    ("family", "for example family TYPE Robe T, with TYPE as types shows it. It is for that type alone, so each mode has its own. What is said here goes before the families known from the start"),
     ("output", "for example output 1 thru 4 sacn, or output all artnet 10.0.0.5. UNIVERSE is the number there of the first one, and Art-Net counts from 0"),
     ("release", "off is as cues without a time"),
     ("programmer", "each holds its own values. A paused one keeps them and changes no light. With SECONDS the light fades. The one with the highest priority wins, then the one that is worked in"),

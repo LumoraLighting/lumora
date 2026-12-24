@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::canvas::{self, Page};
+use crate::families::{self, Families};
 use crate::hands::{Entry, Hand, Hands};
 use crate::keys::{self, Keys, Line};
 use crate::masters::{Exempt, Hold};
@@ -191,6 +192,9 @@ pub struct Show {
     /// Groups of attributes that people have made, by name. An attribute is in no
     /// more than one.
     pub features: BTreeMap<String, BTreeSet<String>>,
+    /// The families of types of lamps, as far as the show says. See
+    /// [`families::of`] for the family that a type has.
+    pub families: Families,
     /// Curves for faders that people have made, by name.
     pub curves: BTreeMap<String, Shape>,
     /// All but the grand master.
@@ -226,6 +230,7 @@ impl Default for Show {
             groups: Objects::new("group"),
             presets: Objects::new("preset"),
             features: BTreeMap::new(),
+            families: Families::new(),
             curves: BTreeMap::new(),
             masters: Objects::new("master"),
             exempt: Exempt::default(),
@@ -416,6 +421,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"features\":{}", json!(self.features)),
         };
+        let families = match self.families.is_empty() {
+            true => String::new(),
+            false => format!(",\"families\":{}", json!(self.families)),
+        };
         let curves = match self.curves.is_empty() {
             true => String::new(),
             false => format!(",\"curves\":{}", json!(self.curves)),
@@ -483,7 +492,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{features}{curves}{masters}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{features}{families}{curves}{masters}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -573,6 +582,14 @@ impl Show {
                 "features" => {
                     let features = BTreeMap::deserialize(value);
                     show.features = features.map_err(|e| format!("features: {e}"))?;
+                }
+                "families" => {
+                    let all = Families::deserialize(value);
+                    show.families = all.map_err(|e| format!("families: {e}"))?;
+                    let mut names = show.families.values().flatten();
+                    if !names.all(|n| families::fits(n)) {
+                        return Err("families: a name is empty, too long or off".into());
+                    }
                 }
                 "curves" => {
                     let curves = BTreeMap::deserialize(value);
