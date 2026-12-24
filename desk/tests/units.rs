@@ -785,3 +785,252 @@ fn shared_values_that_do_not_fit_are_refused() {
         "preset_shared: no preset preset-99"
     );
 }
+
+/// A show with the preset Mix, made with a cyan of its own on unit 31, and then
+/// given these shared values.
+fn shared_mix(layers: Layers) -> (Runner, String) {
+    let mut r = patched();
+    say(&mut r, "f 31");
+    say(&mut r, "cyan 10");
+    say(&mut r, "preset Mix");
+    say(&mut r, "clear");
+    let (text, id) = with_layers(&own_only(&r.show()), layers);
+    (family_desk(&text), id)
+}
+
+/// Keep what the presets have for all units as the value of unit 31 alone, as it
+/// is in a preset that is recorded in layers.
+fn own_only(show: &str) -> String {
+    let mut file: Value = serde_json::from_str(show).unwrap();
+    for preset in file["presets"].as_object_mut().unwrap().values_mut() {
+        for level in preset.as_object_mut().unwrap().values_mut() {
+            if level.is_u64() {
+                *level = json!({ "unit-31": level.clone() });
+            }
+        }
+    }
+    file.to_string()
+}
+
+fn with_layers(show: &str, layers: Layers) -> (String, String) {
+    let mut show = Show::loads(show).unwrap();
+    let id = show.presets.find("Mix").unwrap();
+    show.set_preset_shared(&id, Some(layers)).unwrap();
+    (show.dumps(), id)
+}
+
+fn of(name: &str, all: &[(&str, u16)]) -> std::collections::BTreeMap<String, Shared> {
+    [(name.to_string(), values(all))].into()
+}
+
+/// A cyan for the T1 lamps, one for their family and one for all.
+fn each_layer(kind: u16, family: u16, universal: u16) -> Layers {
+    Layers {
+        types: of("t1", &[("cyan", kind)]),
+        families: of("Robe T", &[("cyan", family)]),
+        universal: values(&[("cyan", universal)]),
+    }
+}
+
+/// What a value of the preset is on 31, 32, 34 and 40.
+fn cyans(r: &Runner) -> [u64; 4] {
+    [31, 32, 34, 40].map(|unit| level(r, unit, "cyan"))
+}
+
+#[test]
+fn a_unit_takes_from_the_narrowest_layer_that_has_it() {
+    let mut r = patched();
+    let ten = sent(&mut r, 10);
+    let (mut r, _) = shared_mix(each_layer(20000, 30000, 40000));
+    // Its own, its type, its family and another family.
+    say(&mut r, "f 31 32 34 40");
+    say(&mut r, "use Mix");
+    assert_eq!(cyans(&r), [ten, 20000, 30000, 40000]);
+
+    // A universal and a selective value are in one preset.
+    say(&mut r, "clear");
+    say(&mut r, "f 31 1");
+    say(&mut r, "use Mix");
+    assert_eq!((level(&r, 31, "cyan"), level(&r, 1, "cyan")), (ten, 40000));
+}
+
+#[test]
+fn a_unit_takes_nothing_from_another_and_only_what_its_type_has() {
+    let layers = Layers {
+        types: of("t2", &[("magenta", 20000)]),
+        universal: values(&[("yellow", 40000)]),
+        ..Layers::default()
+    };
+    let (mut r, _) = shared_mix(layers);
+    // Only unit 31 has a cyan, and it is of the type of 32.
+    say(&mut r, "f 32");
+    assert_eq!(say(&mut r, "use Mix"), "Mix on 1 of 1 units");
+    assert_eq!(level(&r, 32, "cyan"), 0);
+    assert_eq!(level(&r, 32, "yellow"), 40000);
+    // A T2 has no yellow, and magenta is in the values of its type.
+    say(&mut r, "clear");
+    say(&mut r, "f 34");
+    say(&mut r, "use Mix");
+    assert!(!has(&r, 34, "yellow"));
+    assert_eq!(level(&r, 34, "magenta"), 20000);
+}
+
+#[test]
+fn a_preset_with_only_shared_values_is_used_like_any_other() {
+    let (r, id) = shared_mix(each_layer(20000, 30000, 40000));
+    let mut file: Value = serde_json::from_str(&r.show()).unwrap();
+    file["presets"][&id] = json!({});
+    let mut r = family_desk(&file.to_string());
+    assert!(say(&mut r, "presets").ends_with("Mix: cyan"));
+
+    say(&mut r, "f 31 34 40");
+    assert_eq!(say(&mut r, "use Mix"), "Mix on 3 of 3 units");
+    say(&mut r, "store 1");
+    say(&mut r, "clear");
+    assert!(say(&mut r, "uses preset Mix").contains("cue 1"));
+    say(&mut r, "g");
+    let want = [20000, 30000, 40000];
+    assert_eq!([31, 34, 40].map(|u| level(&r, u, "cyan")), want);
+
+    say(&mut r, "delete preset Mix");
+    say(&mut r, "restore");
+    assert!(say(&mut r, "uses preset Mix").contains("cue 1"));
+}
+
+#[test]
+fn cues_follow_the_layers_and_get_no_values_of_their_own_from_them() {
+    let mut r = patched();
+    let ten = sent(&mut r, 10);
+    let (mut r, id) = shared_mix(each_layer(20000, 30000, 40000));
+    say(&mut r, "f 31 32 34 40");
+    say(&mut r, "use Mix");
+    say(&mut r, "store 1");
+    say(&mut r, "clear");
+    let stored = r.show();
+    let file: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(file["presets"][&id]["cyan"].as_object().unwrap().len(), 1);
+
+    let (changed, _) = with_layers(&stored, each_layer(21000, 31000, 41000));
+    let want = [ten, 21000, 31000, 41000];
+    // Opened, and as changes that were not saved.
+    let mut opened = family_desk(&changed);
+    say(&mut opened, "g");
+    assert_eq!(cyans(&opened), want);
+    r.recover(&changed, 0).unwrap();
+    say(&mut r, "g");
+    assert_eq!(cyans(&r), want);
+
+    // A cue that was away follows them when it is back.
+    say(&mut r, "delete cue 1");
+    let (changed, _) = with_layers(&r.show(), each_layer(22000, 32000, 42000));
+    let mut r = family_desk(&changed);
+    say(&mut r, "restore");
+    say(&mut r, "g");
+    assert_eq!(cyans(&r), [ten, 22000, 32000, 42000]);
+}
+
+#[test]
+fn saving_and_updating_a_layered_preset_leaves_the_shared_values() {
+    let layers = each_layer(20000, 30000, 40000);
+    let mut r = patched();
+    let [fifty, sixty] = [50, 60].map(|p| sent(&mut r, p));
+    let (mut r, id) = shared_mix(layers.clone());
+    let shared = |r: &Runner| Show::loads(&r.show()).unwrap().preset_shared(&id).cloned();
+    say(&mut r, "f 32 34 40");
+    say(&mut r, "use Mix");
+    say(&mut r, "store 1");
+    say(&mut r, "clear");
+    say(&mut r, "g");
+
+    // One value is for that unit alone.
+    say(&mut r, "f 33");
+    say(&mut r, "cyan 50");
+    say(&mut r, "preset Mix");
+    say(&mut r, "clear");
+    assert_eq!(shared(&r), Some(layers.clone()));
+    say(&mut r, "f 33 32");
+    say(&mut r, "use Mix");
+    assert_eq!(level(&r, 32, "cyan"), 20000);
+    assert_eq!(level(&r, 33, "cyan"), fifty);
+    say(&mut r, "clear");
+
+    say(&mut r, "f 34");
+    say(&mut r, "cyan 60");
+    say(&mut r, "update preset");
+    say(&mut r, "clear");
+    assert_eq!(shared(&r), Some(layers));
+    assert_eq!(level(&r, 34, "cyan"), sixty);
+    assert_eq!(level(&r, 32, "cyan"), 20000);
+    assert_eq!(level(&r, 40, "cyan"), 40000);
+    let file: Value = serde_json::from_str(&r.show()).unwrap();
+    let own = file["presets"][&id]["cyan"].as_object().unwrap();
+    let own: Vec<&String> = own.keys().collect();
+    assert_eq!(own, ["unit-31", "unit-33", "unit-34"]);
+}
+
+#[test]
+fn a_value_for_all_units_from_before_goes_after_the_layers() {
+    let mut r = patched();
+    let [ten, fifty] = [10, 50].map(|p| sent(&mut r, p));
+    say(&mut r, "f 31");
+    say(&mut r, "cyan 10");
+    say(&mut r, "preset Mix");
+    say(&mut r, "clear");
+    let layers = Layers {
+        types: of("t2", &[("cyan", 20000)]),
+        ..Layers::default()
+    };
+    let (text, id) = with_layers(&r.show(), layers);
+    let mut r = family_desk(&text);
+    say(&mut r, "f 32 34");
+    say(&mut r, "use Mix");
+    assert_eq!((level(&r, 32, "cyan"), level(&r, 34, "cyan")), (ten, 20000));
+    say(&mut r, "clear");
+
+    // Saving another value leaves every other unit with what it had.
+    say(&mut r, "f 33");
+    say(&mut r, "cyan 50");
+    say(&mut r, "preset Mix");
+    say(&mut r, "clear");
+    say(&mut r, "f 31 32 33 34");
+    say(&mut r, "use Mix");
+    let got = [31, 32, 33, 34].map(|u| level(&r, u, "cyan"));
+    assert_eq!(got, [ten, ten, fifty, 20000]);
+    let file: Value = serde_json::from_str(&r.show()).unwrap();
+    assert_eq!(file["presets"][&id]["cyan"].get("unit-34"), None);
+}
+
+#[test]
+fn a_narrower_layer_wins_for_a_cell() {
+    let layers = Layers {
+        types: of("bar", &[("cyan", 10000), ("cyan.2", 11000)]),
+        families: of("LEDs", &[("cyan.3", 20000), ("magenta.3", 21000)]),
+        universal: values(&[("cyan.4", 30000), ("magenta", 31000)]),
+    };
+    let (mut r, _) = shared_mix(layers);
+    say(&mut r, "family bar LEDs");
+    say(&mut r, "f 41");
+    say(&mut r, "use Mix");
+    for (attribute, want) in [
+        ("cyan.1", 10000),
+        ("cyan.2", 11000),
+        ("cyan.3", 10000),
+        ("cyan.4", 10000),
+        ("magenta.3", 21000),
+        ("magenta.4", 31000),
+    ] {
+        assert_eq!(level(&r, 41, attribute), want, "{attribute}");
+    }
+}
+
+#[test]
+fn unpatching_a_unit_leaves_the_shared_values() {
+    let layers = each_layer(20000, 30000, 40000);
+    let (mut r, id) = shared_mix(layers.clone());
+    say(&mut r, "unpatch 31");
+    let show = Show::loads(&r.show()).unwrap();
+    assert_eq!(show.preset_shared(&id), Some(&layers));
+    say(&mut r, "f 32");
+    say(&mut r, "use Mix");
+    assert_eq!(level(&r, 32, "cyan"), 20000);
+}

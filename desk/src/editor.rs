@@ -20,8 +20,8 @@ use crate::macros::{wait, Recording};
 use crate::masters::{Hold, Scope};
 use crate::objects::{self, About, Marks};
 use crate::show::{
-    self, is_curve, preset_value, Level, List, Preset, PresetType, Show, CURVES, MAX_POINTS,
-    PRIORITIES,
+    self, common_value, is_curve, own_value, preset_value, Layers, Level, List, Preset, PresetType,
+    Show, CURVES, MAX_POINTS, PRIORITIES,
 };
 use crate::trash::{Thrown, What};
 use lumora_engine::cells;
@@ -242,7 +242,8 @@ impl Kinds {
     }
 }
 
-/// What presets give to units that have no value of their own in them.
+/// What presets give to units, also those that have no value of their own in
+/// them.
 struct Sources<'a> {
     kinds: &'a Kinds,
     /// The family of each type in the patch that has one. Looked up once, as it
@@ -261,12 +262,18 @@ impl<'a> Sources<'a> {
         Sources { kinds, families }
     }
 
-    fn of<'p>(&'p self, preset: &'p Preset) -> Taking<'p> {
+    /// `layers` are the shared values, if the preset is recorded in layers.
+    fn of<'p>(&'p self, preset: &'p Preset, layers: Option<&'p Layers>) -> Taking<'p> {
         Taking {
             sources: self,
             preset,
+            layers,
             found: RefCell::default(),
         }
+    }
+
+    fn family(&self, kind: &str) -> Option<&str> {
+        self.families.get(kind).map(String::as_str)
     }
 
     /// The unit that another one takes this attribute from: the one with the
@@ -293,20 +300,32 @@ impl<'a> Sources<'a> {
 struct Taking<'a> {
     sources: &'a Sources<'a>,
     preset: &'a Preset,
+    layers: Option<&'a Layers>,
     /// The source by type and attribute name, so that the patch is looked
     /// through once for each, however many units and cues ask.
     found: RefCell<BTreeMap<&'a str, BTreeMap<String, Option<&'a str>>>>,
 }
 
-impl Taking<'_> {
-    /// What the preset has for a unit or cell: its own value or the one for all
-    /// units, or else what it takes from another unit, for what its type has.
-    /// Pan and tilt, also in effects, belong to each unit, so they come from
-    /// none.
+impl<'a> Taking<'a> {
+    /// The attributes that the preset can have something for on a unit of this
+    /// type. Some of them can come twice.
+    fn names<'s>(&'s self, kind: Option<&'s str>) -> impl Iterator<Item = &'a String> + 's {
+        let shared = self.layers.zip(kind);
+        let shared = shared.map(|(l, kind)| l.names(kind, self.sources.family(kind)));
+        self.preset.keys().chain(shared.into_iter().flatten())
+    }
+
+    /// What the preset has for a unit or cell: its own value, or else one that
+    /// is not its own, for what its type has. Without layers that is the one for
+    /// all units or that of another unit. With layers it is that of its type, its
+    /// family or all, and never that of another unit. Pan and tilt, also in
+    /// effects, belong to each unit, so they are never taken.
     fn value(&self, key: &Key) -> Option<u16> {
-        // What has a value of its own gives one, so no unit that gets this far
-        // can be its own source, and the answer is the same for all of its type.
-        preset_value(self.preset, key).or_else(|| {
+        let own = match self.layers {
+            Some(_) => own_value(self.preset, key),
+            None => preset_value(self.preset, key),
+        };
+        own.or_else(|| {
             let (unit, name) = key;
             let attribute = effects::split(name).map_or(name.as_str(), |(a, _)| a);
             let kinds = self.sources.kinds;
@@ -314,6 +333,13 @@ impl Taking<'_> {
                 return None;
             }
             let kind = kinds.of.get(unit)?.as_str();
+            if let Some(layers) = self.layers {
+                let shared = layers.value(kind, self.sources.family(kind), name);
+                return shared.or_else(|| common_value(self.preset, key));
+            }
+            // What has a value of its own gives one, so no unit that gets this
+            // far can be its own source, and the answer is the same for all of
+            // its type.
             let mut found = self.found.borrow_mut();
             let names = found.entry(kind).or_default();
             let source = match names.get(name) {
@@ -421,6 +447,90 @@ fn take_into(
         let level = preset.entry(name.clone());
         if let Level::Each(each) = level.or_insert_with(|| Level::Each(BTreeMap::new())) {
             each.insert(unit.clone(), value);
+        }
+    }
+}
+
+/// Write `new` values into a preset that is recorded in layers. Each is the value
+/// of that unit alone, so that no other unit gets it, and the shared values stay.
+fn take_own(preset: &mut Preset, layers: &Layers, new: &BTreeMap<Key, u16>, sources: &Sources) {
+    let kinds = sources.kinds;
+    let written: BTreeSet<&String> = new.keys().map(|(_, name)| name).collect();
+    for &name in &written {
+        let Some(&Level::All(common)) = preset.get(name) else {
+            continue;
+        };
+        // From before the layers. It can only stay as one value for each unit,
+        // for those that no layer gives something else.
+        preset.insert(name.clone(), Level::Each(BTreeMap::new()));
+        for unit in &kinds.order {
+            let kind = kinds.of.get(unit).map_or("", String::as_str);
+            let family = sources.family(kind);
+            let places: Vec<String> = match cells::plain(name) {
+                (_, Some(_)) => {
+                    let takes = kinds.takes(&(unit.clone(), name.clone()));
+                    takes.then(|| name.clone()).into_iter().collect()
+                }
+                _ => {
+                    let having = kinds.having(std::slice::from_ref(unit), name);
+                    having.iter().map(|t| t.name(name)).collect()
+                }
+            };
+            let all = places.len();
+            let bare = places.into_iter();
+            let mut bare: Vec<String> = bare
+                .filter(|p| layers.value(kind, family, p).is_none())
+                .collect();
+            if !bare.is_empty() && bare.len() == all {
+                bare = vec![name.clone()];
+            }
+            for place in bare {
+                let level = preset.entry(place);
+                if let Level::Each(each) = level.or_insert_with(|| Level::Each(BTreeMap::new())) {
+                    each.entry(unit.clone()).or_insert(common);
+                }
+            }
+        }
+    }
+    for ((unit, name), &value) in new {
+        let level = preset.entry(name.clone());
+        if let Level::Each(each) = level.or_insert_with(|| Level::Each(BTreeMap::new())) {
+            each.insert(unit.clone(), value);
+        }
+    }
+}
+
+/// [`take_into`] for a preset that is recorded in layers.
+fn take_into_own(
+    preset: &mut Preset,
+    layers: &Layers,
+    new: &BTreeMap<Key, u16>,
+    sources: &Sources,
+) {
+    let mut values: BTreeMap<Key, u16> = BTreeMap::new();
+    for ((unit, name), &value) in new {
+        let plain = one_for_cells(preset, sources.kinds, new, (unit, name));
+        let plain = plain.filter(|p| preset.contains_key(p));
+        let name = plain.unwrap_or_else(|| name.clone());
+        values.insert((unit.clone(), name), value);
+    }
+    take_own(preset, layers, &values, sources);
+}
+
+/// Give the cues what presets in layers have today. Only the editor knows the
+/// types, so this cannot be done when the show is read.
+fn follow_layers(show: &mut Show, kinds: &Kinds) {
+    if show.preset_shared.is_empty() {
+        return;
+    }
+    let sources = Sources::new(kinds, &show.families);
+    for (id, layers) in &show.preset_shared {
+        let Some(object) = show.presets.get(id) else {
+            continue;
+        };
+        let taking = sources.of(&object.holds, Some(layers));
+        for list in show.lists.values_mut() {
+            list.cues.update_links(id, |key| taking.value(key));
         }
     }
 }
@@ -909,6 +1019,7 @@ impl Editor {
             asleep: Hands::default(),
         };
         editor.patched();
+        follow_layers(&mut editor.state.show, &editor.kinds);
         editor.set_hands(hands);
         editor
     }
@@ -1245,9 +1356,14 @@ impl Editor {
             self.state.show = Show { tempo, ..show };
             self.revision += 1;
             self.patched();
+            follow_layers(&mut self.state.show, &self.kinds);
             return;
         }
         self.set_what("changes that were not saved");
+        let patch = show.patch.as_ref().unwrap_or(&self.rig);
+        let kinds = Kinds::new(patch, &self.types);
+        let mut show = show;
+        follow_layers(&mut show, &kinds);
         let _ = self.edit(|s, _, _| {
             s.show = show;
             if !s.show.lists.contains_key(&s.list) {
@@ -2960,8 +3076,11 @@ impl Editor {
     }
 
     fn presets(&self) -> String {
-        let line = |(_, preset): (_, &objects::Object<show::Preset>)| {
-            let attributes: Vec<&str> = preset.holds.keys().map(String::as_str).collect();
+        let line = |(id, preset): (&String, &objects::Object<show::Preset>)| {
+            let shared = self.state.show.preset_shared(id).into_iter();
+            let shared = shared.flat_map(Layers::all_names);
+            let attributes: BTreeSet<&String> = preset.holds.keys().chain(shared).collect();
+            let attributes: Vec<&str> = attributes.into_iter().map(String::as_str).collect();
             let about = &preset.about;
             format!("{} {}: {}", about.number, about.name, attributes.join(" "))
         };
@@ -3897,7 +4016,13 @@ impl State {
             };
             whole.insert((unit.clone(), name), value);
         }
-        show::merge(preset, &whole, units);
+        match self.show.preset_shared.get(&id) {
+            Some(layers) => {
+                let sources = Sources::new(kinds, &self.show.families);
+                take_own(preset, layers, &whole, &sources);
+            }
+            None => show::merge(preset, &whole, units),
+        }
         let name = object.about.name.clone();
         self.link_own(new.keys(), &id);
         let changed = self.follow_preset(&id, kinds);
@@ -3924,7 +4049,7 @@ impl State {
         };
         let preset = &object.holds;
         let sources = Sources::new(kinds, &self.show.families);
-        let taking = sources.of(preset);
+        let taking = sources.of(preset, self.show.preset_shared.get(id));
         let linked = |e: &Entry| e.preset.as_deref() == Some(id);
         for hand in self.hands.0.values_mut() {
             if hand.values.values().any(linked) {
@@ -3951,13 +4076,14 @@ impl State {
             return Err("select units first, for example f 1 thru 12".into());
         }
         let sources = Sources::new(kinds, &self.show.families);
-        let taking = sources.of(preset);
+        let taking = sources.of(preset, self.show.preset_shared.get(&from));
         let mut hit = 0;
         let mut new = Values::new();
         let targets: Vec<Target> = units.iter().filter_map(|id| kinds.target(id)).collect();
         for (id, target) in units.iter().zip(&targets) {
             let mut any = false;
-            for attribute in preset.keys() {
+            let kind = kinds.of.get(&target.unit).map(String::as_str);
+            for attribute in taking.names(kind) {
                 // Values for a cell go only there, the others where they fit.
                 let keys: Vec<Key> = match cells::plain(attribute) {
                     (_, Some(c)) => {
@@ -4375,7 +4501,8 @@ impl State {
         let sources = Sources::new(kinds, &self.show.families);
         for id in cues.linked_presets() {
             let preset = self.show.presets.get(&id);
-            let taking = preset.map(|p| sources.of(&p.holds));
+            let shared = self.show.preset_shared.get(&id);
+            let taking = preset.map(|p| sources.of(&p.holds, shared));
             cues.update_links(&id, |key| taking.as_ref()?.value(key));
         }
         Ok(())
@@ -4420,7 +4547,7 @@ impl State {
                 self.show
                     .set_preset_shared(id, alone.preset_shared(id).cloned())?;
                 let sources = Sources::new(kinds, &self.show.families);
-                let taking = sources.of(&holds);
+                let taking = sources.of(&holds, self.show.preset_shared.get(id));
                 // The cues that still have its values use it again.
                 for (at, cue, keys) in used {
                     let Some(list) = self.show.lists.get_mut(at) else {
@@ -4866,6 +4993,7 @@ impl State {
         for (id, values) in new {
             let object = self.show.presets.get_mut(&id).ok_or("the preset is gone")?;
             let preset = &mut object.holds;
+            let layers = self.show.preset_shared.get(&id);
             // What the programmer has from this preset and is not written keeps
             // its value, also where the current cue has it from elsewhere. Other
             // programmers follow the preset, as the cues do.
@@ -4873,7 +5001,13 @@ impl State {
             let own = own.filter(|(_, e)| e.preset.as_ref() == Some(&id));
             let held = own.filter_map(|(k, _)| Some((k.clone(), preset_value(preset, k)?)));
             let held: BTreeMap<Key, u16> = held.collect();
-            take_into(preset, &values, &held, kinds, units);
+            match layers {
+                Some(layers) => {
+                    let sources = Sources::new(kinds, &self.show.families);
+                    take_into_own(preset, layers, &values, &sources);
+                }
+                None => take_into(preset, &values, &held, kinds, units),
+            }
             names.push(object.about.name.clone());
             self.link_own(values.keys(), &id);
             changed += self.follow_preset(&id, kinds);
