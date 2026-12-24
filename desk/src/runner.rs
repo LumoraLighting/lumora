@@ -1103,6 +1103,26 @@ impl Runner {
             .change_by(attribute, amount, |t| now.get(t).copied())
     }
 
+    /// `aim`, which starts from what each lamp is doing, as `change_by` does.
+    fn aim(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
+        let Answer::Values { plain, .. } = self.link.ask(Ask::Values, now_us)? else {
+            return Err(ODD.into());
+        };
+        let look = self.look(now_us)?;
+        let passed = self.passed(&look);
+        let level = |key: &Key| {
+            let (unit, name) = key;
+            let own = self.editor.own(unit, name);
+            let own = own.filter(|_| !passed.contains(key));
+            let default = || u16::try_from(self.editor.profile(unit)?.default(name)?).ok();
+            own.or_else(|| plain.get(unit, name)).or_else(default)
+        };
+        let units = self.editor.units().values();
+        let keys = units.flat_map(|u| ["pan", "tilt"].map(|a| (u.clone(), a.to_string())));
+        let now: BTreeMap<Key, u16> = keys.filter_map(|k| Some((k.clone(), level(&k)?))).collect();
+        self.editor.aim_at(rest, |key| now.get(key).copied())
+    }
+
     fn change(&mut self, word: &str, rest: &str, now_us: i64) -> Result<String, String> {
         // Only commands about effects ask what is running.
         let running = match EFFECTS.contains(&word) {
@@ -1120,6 +1140,7 @@ impl Runner {
             ["by", ref amount @ ..] if self.editor.sets(word) => {
                 self.change_by(word, amount, now_us)?
             }
+            _ if word == "aim" => self.aim(rest, now_us)?,
             _ => match self.editor.command(word, rest, &running) {
                 Some(result) => result?,
                 None => return Err(actions::unknown(word)),

@@ -1,5 +1,8 @@
 use lumora_desk::aim::{aim, direction, floor, Angles, Lamp, Travel};
-use lumora_engine::profile::{Physical, Unit};
+use lumora_desk::runner::{Reply, Runner};
+use lumora_engine::profile::{Physical, Profile, Unit};
+use lumora_engine::rig::{Rig, Types, Units};
+use serde_json::Value;
 
 fn travel(from: f64, to: f64) -> Travel {
     Travel::new(Physical::new(from, to, Unit::Degrees).unwrap()).unwrap()
@@ -289,4 +292,289 @@ fn where_a_beam_meets_the_floor() {
         close(floor(&on, Angles::default()).unwrap(), [1.0, 2.0, 0.0]);
         assert_eq!(floor(&on, angles(0.0, 180.0)), None);
     }
+}
+
+/// A moving head with these attributes, each on two channels, and `more` after
+/// them on one each.
+fn head(pan: bool, tilt: bool, more: &[&str]) -> Profile {
+    let degrees = |on: bool, most: u16| match on {
+        true => format!(r#", "physical": {{"from": -{most}, "to": {most}, "unit": "deg"}}"#),
+        false => String::new(),
+    };
+    let mut attributes = vec![
+        format!(
+            r#"{{"name": "pan", "coarse": 1, "fine": 2, "default": 32768{}}}"#,
+            degrees(pan, 270)
+        ),
+        format!(
+            r#"{{"name": "tilt", "coarse": 3, "fine": 4, "default": 32768{}}}"#,
+            degrees(tilt, 135)
+        ),
+    ];
+    for (i, name) in more.iter().enumerate() {
+        attributes.push(format!(
+            r#"{{"name": "{name}", "coarse": {}, "fine": null, "default": 0}}"#,
+            5 + i
+        ));
+    }
+    let text = format!(
+        r#"{{"manufacturer": "Test", "model": "head", "mode": "test", "channels": {}, "attributes": [{}]}}"#,
+        4 + more.len(),
+        attributes.join(", ")
+    );
+    Profile::loads(&text).unwrap()
+}
+
+/// Units 1 to 3 are moving heads and 1 and 2 hang. 4 is a bar, 5 has only pan in
+/// degrees, and 6 is a head with two cells.
+fn rigged() -> Runner {
+    let load = |text| Profile::loads(text).unwrap();
+    let types = Types::from([
+        (
+            "ltx".to_string(),
+            load(include_str!("../../profiles/robe-iforte-ltx-mode-1.json")),
+        ),
+        (
+            "bar".to_string(),
+            load(include_str!("../../profiles/generic-bar-8-rgb.json")),
+        ),
+        ("half".to_string(), head(true, false, &[])),
+        ("cells".to_string(), head(true, true, &["cyan.1", "cyan.2"])),
+    ]);
+    let rig = Rig {
+        units: Units::new(),
+        types,
+    };
+    let mut r = Runner::open(rig, "[]", 0).unwrap();
+    for line in [
+        "patch 1 thru 3 ltx 1.1",
+        "patch 4 bar 2.1",
+        "patch 5 half 3.1",
+        "patch 6 cells 4.1",
+        "place 1 -3 0 6",
+        "place 2 3 1 5",
+    ] {
+        run(&mut r, line);
+    }
+    r
+}
+
+fn run(r: &mut Runner, line: &str) -> String {
+    match r.command(line, 0) {
+        Ok(Reply::Text(text)) => text,
+        other => panic!("{line}: {other:?}"),
+    }
+}
+
+/// Pan and tilt of each unit as sent, by its number.
+fn sent(r: &Runner) -> Vec<(Value, Value)> {
+    let view = r.view(0).unwrap();
+    let units = view["units"].as_array().unwrap().iter();
+    let of = |u: &Value| (u["levels"]["pan"].clone(), u["levels"]["tilt"].clone());
+    units.map(of).collect()
+}
+
+/// Which units have something in the programmer.
+fn held(r: &Runner) -> Vec<u64> {
+    let view = r.view(0).unwrap();
+    let units = view["units"].as_array().unwrap().iter();
+    let held = units.filter(|u| u["programmer"] == true);
+    held.map(|u| u["number"].as_u64().unwrap()).collect()
+}
+
+/// The angles that unit `n` has now.
+fn has(r: &Runner, n: usize) -> Angles {
+    let (p, t) = sent(r)[n - 1].clone();
+    let angle = |v: Value, most: f64| travel(-most, most).angle(v.as_u64().unwrap() as u16);
+    angles(angle(p, 270.0), angle(t, 135.0))
+}
+
+/// The beam of unit `n` goes to `target`, as close as 16 bits allow.
+fn points(r: &Runner, n: usize, position: [f64; 3], target: [f64; 3]) {
+    let to = [0, 1, 2].map(|i| target[i] - position[i]);
+    let length = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
+    let beam = direction(&lamp(position, 0.0, 0.0, 0.0), has(r, n)).unwrap();
+    for i in 0..3 {
+        assert!(
+            (beam[i] - to[i] / length).abs() < 2e-4,
+            "unit {n}: {beam:?} is not towards {target:?}"
+        );
+    }
+}
+
+#[test]
+fn two_units_are_aimed_and_undone() {
+    let mut r = rigged();
+    let before = sent(&r);
+    assert_eq!(held(&r), Vec::<u64>::new());
+    assert_eq!(run(&mut r, "aim 1 thru 2 at 0,5 2 -0,5"), "2 units aimed");
+    points(&r, 1, [-3.0, 0.0, 6.0], [0.5, 2.0, -0.5]);
+    points(&r, 2, [3.0, 1.0, 5.0], [0.5, 2.0, -0.5]);
+    assert_eq!(held(&r), [1, 2]);
+    let aimed = sent(&r);
+    assert_eq!(aimed[2..], before[2..]);
+    // One step for both.
+    run(&mut r, "undo");
+    assert_eq!(sent(&r), before);
+    assert_eq!(held(&r), Vec::<u64>::new());
+    run(&mut r, "redo");
+    assert_eq!(sent(&r), aimed);
+}
+
+#[test]
+fn each_unit_that_is_left_is_named_and_unchanged() {
+    let mut r = rigged();
+    for line in ["place 4 thru 5 0 0 6", "f 1 thru 6", "pan 10", "tilt 20"] {
+        run(&mut r, line);
+    }
+    let before = sent(&r);
+    // Over unit 1, higher than it hangs: its tilt does not go so far.
+    assert_eq!(
+        run(&mut r, "aim 1 thru 5 at -3 0 9"),
+        "1 unit aimed. Left unchanged: unit 3 has no place; \
+         units 4, 5 have no pan and tilt in degrees; unit 1 cannot reach it"
+    );
+    let after = sent(&r);
+    for n in [1, 3, 4, 5, 6] {
+        assert_eq!(after[n - 1], before[n - 1], "unit {n}");
+    }
+    assert_ne!(after[1], before[1]);
+    // Where a unit hangs there is no way to point.
+    assert_eq!(
+        run(&mut r, "aim 1 at -3 0 6"),
+        "0 units aimed. Left unchanged: unit 1 cannot reach it"
+    );
+    assert_eq!(sent(&r), after);
+    // Which made no step: this takes back the aim before it.
+    run(&mut r, "undo");
+    assert_eq!(sent(&r), before);
+}
+
+#[test]
+fn the_answer_is_the_nearest_to_what_the_unit_has() {
+    let mut r = rigged();
+    run(&mut r, "place 1 0 0 6");
+    let tilt = 0.5_f64.atan().to_degrees();
+    let near = |r: &Runner, pan: f64, tilt: f64| {
+        let a = has(r, 1);
+        assert!(
+            (a.pan - pan).abs() < 0.01 && (a.tilt - tilt).abs() < 0.01,
+            "{a:?} is not {pan} {tilt}"
+        );
+    };
+    // From the default of the type.
+    run(&mut r, "aim 1 at 0 3 0");
+    near(&r, 0.0, tilt);
+    // From the programmer.
+    for line in ["f 1", "pan 170deg", "tilt -20deg", "aim 1 at 0 3 0"] {
+        run(&mut r, line);
+    }
+    near(&r, 180.0, -tilt);
+    // From another programmer that is on.
+    run(&mut r, "programmer 2");
+    run(&mut r, "aim 1 at 0 3 0");
+    near(&r, 180.0, -tilt);
+}
+
+/// Unit 1 hangs over the middle, and cue 1 holds it at pan 170, tilt -20.
+fn held_by_a_cue() -> Runner {
+    let mut r = rigged();
+    for line in [
+        "place 1 0 0 6",
+        "f 1",
+        "pan 170deg",
+        "tilt -20deg",
+        "store 1",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    r
+}
+
+/// Of the two ways to 0 3 0, the one next to pan 170, tilt -20.
+fn behind(r: &Runner) {
+    let a = has(r, 1);
+    let tilt = 0.5_f64.atan().to_degrees();
+    assert!(
+        (a.pan - 180.0).abs() < 0.01 && (a.tilt + tilt).abs() < 0.01,
+        "{a:?}"
+    );
+}
+
+#[test]
+fn the_answer_is_the_nearest_to_what_a_cue_holds() {
+    let mut r = held_by_a_cue();
+    run(&mut r, "g");
+    run(&mut r, "aim 1 at 0 3 0");
+    behind(&r);
+}
+
+#[test]
+fn a_value_that_a_cue_has_taken_does_not_count() {
+    let mut r = held_by_a_cue();
+    run(&mut r, "pan -170deg");
+    run(&mut r, "g");
+    // The cue has taken it, so the lamp is at 170.
+    assert!((has(&r, 1).pan - 170.0).abs() < 0.01);
+    run(&mut r, "aim 1 at 0 3 0");
+    behind(&r);
+}
+
+#[test]
+fn a_cell_stands_for_its_unit() {
+    let mut r = rigged();
+    run(&mut r, "place 6 0 0 4");
+    assert_eq!(run(&mut r, "aim 6.1 + 6.2 at 1 1 0"), "1 unit aimed");
+    points(&r, 6, [0.0, 0.0, 4.0], [1.0, 1.0, 0.0]);
+}
+
+#[test]
+fn cues_and_update_take_the_values_as_typed_ones() {
+    let mut r = rigged();
+    run(&mut r, "aim 1 at 0 0 0");
+    let first = sent(&r)[0].clone();
+    run(&mut r, "store 1");
+    run(&mut r, "clear");
+    run(&mut r, "g");
+    assert_eq!(sent(&r)[0], first);
+    run(&mut r, "aim 1 at 2 3 0");
+    let second = sent(&r)[0].clone();
+    assert_ne!(second, first);
+    run(&mut r, "update");
+    run(&mut r, "clear");
+    assert_eq!(sent(&r)[0], second);
+}
+
+#[test]
+fn what_is_written_wrong_changes_nothing() {
+    let mut r = rigged();
+    let show = r.show();
+    for (line, error) in [
+        (
+            "aim 1, at 0 0 0",
+            "the units end in 1,, so a unit is missing",
+        ),
+        (
+            "aim 1 + at 0 0 0",
+            "the units end in +, so a unit is missing",
+        ),
+        (
+            "aim 1 at 0 0 1001",
+            "1001 is not a number from -1000 to 1000",
+        ),
+        ("aim 1 at x 0 0", "x is not a number from -1000 to 1000"),
+        ("aim 9 at 0 0 0", "no unit 9"),
+        (
+            "aim none at 0 0 0",
+            "which units? For example aim 1 thru 4 at 0 2 0",
+        ),
+    ] {
+        assert_eq!(r.command(line, 0).unwrap_err(), error, "{line}");
+    }
+    for line in ["aim", "aim at 0 0 0", "aim 1 at 0 0", "aim 1 0 0 0"] {
+        let error = r.command(line, 0).unwrap_err();
+        assert!(error.starts_with("wrong use of aim\n"), "{line}: {error}");
+    }
+    assert_eq!(r.show(), show);
 }
