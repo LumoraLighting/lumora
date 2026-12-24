@@ -182,6 +182,8 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .tiles button { min-height: 0; padding: 0 4px; overflow: hidden; overflow-wrap: anywhere; line-height: 1.2; }
 .tiles button:has(.symbol) { display: flex; align-items: center; justify-content: center; gap: var(--gap); }
 .many form { display: grid; grid-template-columns: 1fr auto auto; gap: var(--gap); }
+/* The type of a preset has a row of its own, so the name keeps its room. */
+.many form.typed > select.type { order: 1; grid-column: 1 / -1; min-width: 0; }
 .many .scroll { position: relative; overflow: auto; min-height: 0; }
 .many:has(> .tags:not([hidden])) { grid-template-rows: auto minmax(48px, 1fr) auto; }
 .many .tags { flex-wrap: nowrap; overflow-x: auto; }

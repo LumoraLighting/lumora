@@ -360,14 +360,13 @@ const PRESET_TYPES = [["selective", "Selective"], ["global", "Global"], ["family
 const typeName = (type) => PRESET_TYPES.find(([value]) => value === type)?.[1] ?? type;
 /**
  * A choice of the type a preset is saved as. Its first choice adds nothing, so the
- * type stays as it is. The others are kept in step with it, in `same`.
+ * type stays as it is.
  */
-function typeChoice(same) {
-  const e = make("select");
+function typeChoice() {
+  const e = make("select", "type");
   e.ariaLabel = "Type of preset when it is saved";
   e.title = "Type of preset when it is saved";
   e.append(new Option("As it is (new: Colour family)", ""), ...PRESET_TYPES.map(([value, text]) => new Option(text, value)));
-  e.addEventListener("change", () => { for (const o of same) o.value = e.value; });
   return e;
 }
 
@@ -539,6 +538,8 @@ function changer({ word, again, renew, done, plain = false, within = (lines) => 
     fillUses(usesOf[word](o, list?.()));
     for (const [n, b] of marks) b.setAttribute("aria-pressed", n === o.colour);
     const other = loaded.id !== o.id;
+    // Another preset is chosen, so its type is not the one that was chosen before.
+    if (pick && other) pick.value = "";
     loaded.id = o.id;
     [String(o.number), o.name ?? "", o.tags.join(", "), o.note].forEach((value, i) => {
       // What is being typed stays, whatever else is changed.
@@ -576,25 +577,30 @@ function objects(body, { word, first = [], use, again, none, types = false }) {
   const tiles = make("div", "tiles");
   const form = make("form");
   const name = field(`New ${word}`, { maxLength: 60 });
-  // Presets are saved as a type. The two choices are kept the same, whichever is used.
-  const same = [];
-  const pick = types ? typeChoice(same) : null;
-  const pickAgain = types ? typeChoice(same) : null;
-  same.push(...[pick, pickAgain].filter(Boolean));
-  // Only a type that is chosen is sent, so `as` is added to the command for it alone.
-  const as = () => (pick?.value ? ` as ${pick.value}` : "");
+  // Presets are saved as a type. Each save has its own choice, which goes back to
+  // "as it is" once it is used. Only a type that is chosen is sent, as ` as TYPE`.
+  const as = (choice) => (choice?.value ? ` as ${choice.value}` : "");
+  const pick = types ? typeChoice() : null;
+  const pickAgain = types ? typeChoice() : null;
   const edit = button("Edit", () => { editing = !editing; chosen = null; draw(all); });
   form.append(name, ...(pick ? [pick] : []), make("button", "", "Save"), edit);
+  if (pick) form.classList.add("typed");
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     if (!name.value.trim()) return say(`Give the ${word} a name first.`, true);
-    run(`${word} ${name.value.trim()}${as()}`);
+    run(`${word} ${name.value.trim()}${as(pick)}`);
     name.value = "";
+    if (pick) pick.value = "";
   });
 
   const change = changer({
-    word, again, renew: (n) => [`${word} ${n}${as()}`], pick: pickAgain,
-    done: () => { editing = false; chosen = null; draw(all); },
+    word, again, pick: pickAgain,
+    renew: (n) => {
+      const line = `${word} ${n}${as(pickAgain)}`;
+      if (pickAgain) pickAgain.value = "";
+      return [line];
+    },
+    done: () => { editing = false; chosen = null; if (pickAgain) pickAgain.value = ""; draw(all); },
   });
   // Those with one tag, for this part only and until Lumora is opened again.
   const filter = make("div", "row tags");
