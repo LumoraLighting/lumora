@@ -364,6 +364,13 @@ fn save_show(
     let path = save_path(current.as_ref(), file)?;
     let text = runner.show();
     let kept = earlier::keep(&path, &text);
+    if current.as_ref() != Some(&path) {
+        // Of a show that had this name before. Usually there is none.
+        let _ = autosave::set_aside(&history::path_for(&path));
+    }
+    // On the disk before the show, so that a crash now cannot part them.
+    changes.remember(runner, Some(&path));
+    changes.writer.wait();
     write_file(&path, &text).map_err(|e| format!("not saved: {}: {e}", path.display()))?;
     runner.saved();
     runner.set_id(&id_of(&path));
@@ -379,9 +386,7 @@ fn save_show(
     if current.as_ref() != Some(&path) {
         // Changes to a show that had this name before. Usually there are none.
         let _ = autosave::set_aside(&autosave::path_for(&path));
-        let _ = autosave::set_aside(&history::path_for(&path));
     }
-    changes.remember(runner, Some(&path));
     *current = Some(path);
     Ok(reply)
 }
