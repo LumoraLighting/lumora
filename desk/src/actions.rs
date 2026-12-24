@@ -118,6 +118,11 @@ pub const ACTIONS: &[Action] = &[
     a(Select, "f all", "Select all units"),
     a(Select, "f none", "Select nothing"),
     a(Select, "cells", "Select all cells of the selected units"),
+    a(
+        Select,
+        "sort x|y|z [down]",
+        "Sort the selection by where units hang",
+    ),
     a(Values, "ATTRIBUTE PERCENT", "Set a value"),
     a(
         Values,
@@ -550,6 +555,7 @@ pub const ACTIONS: &[Action] = &[
 /// More about some of the words.
 const MORE: &[(&str, &str)] = &[
     ("f", "for example f 1 thru 12, f 1 5 9, f Front, f group 2, or f 25.1 thru 25.4 for cells"),
+    ("sort", "from the lowest x, y or z to the highest, and with down the other way. Units at the same place keep their order, and units without a place come last. The cells of a unit stay together. Effects and FIRST thru LAST follow the new order"),
     ("why", "what sets each value, what it covers, and what is sent. The one that wins comes first"),
     ("preset", "as says which layer the new values go into: selective keeps one for each unit, global one for the type of each unit, family one for its family, or its type if it has none, and universal one for all units. Without as it is the type of the last save, which is family for a new preset and universal for an old one with a value for all units. The saved units lose narrower values of what is saved, and where they differ, the unit with the lowest number gives the shared value and the others keep their own. Pan and tilt are kept for each unit"),
     ("update", "each value set by hand goes into the cue that the current cue has it from, which is the current one or one before it. What no cue up to there has stays in the programmer. In a list with tracking off, the cues after the current one stay as they are. With preset, each value that the current cue has from a preset goes into that preset, into the layer that it comes from: the unit's own, its type, its family or universal. All cues that are linked to it follow. A preset from before layers that has one value for all units gives all of them the new one, and keeps a value for each unit if there are two. Other values are left"),

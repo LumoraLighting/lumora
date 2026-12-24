@@ -372,3 +372,100 @@ fn a_macro_and_a_key_can_place_units() {
     run(&mut r, "run Hang");
     assert_eq!(state(&r)[0], at(1.0, 2.0, 3.0, 0.0, 0.0, 0.0));
 }
+
+/// The selection, as the page gets it.
+fn selected(r: &Runner) -> Value {
+    r.view(0).unwrap()["selection"].clone()
+}
+
+#[test]
+fn a_selection_is_sorted_along_each_axis_and_both_ways() {
+    let mut r = patched();
+    run(&mut r, "place 1 3 0 5");
+    run(&mut r, "place 2 -1 2 6");
+    run(&mut r, "place 3 2 1 4");
+    run(&mut r, "place 4 -2 3 7");
+    let show = r.show();
+    for (line, order) in [
+        ("sort x", [4, 2, 3, 1, 6, 5]),
+        ("sort x down", [1, 3, 2, 4, 6, 5]),
+        ("sort y", [1, 3, 2, 4, 6, 5]),
+        ("sort y down", [4, 2, 3, 1, 6, 5]),
+        ("sort z", [3, 1, 2, 4, 6, 5]),
+        ("sort z down", [4, 2, 1, 3, 6, 5]),
+    ] {
+        // Units 6 and 5 have no place.
+        run(&mut r, "f 6 1 2 5 3 4");
+        assert_eq!(
+            run(&mut r, line),
+            format!("6 units {}", line.replace("sort", "sorted by"))
+        );
+        assert_eq!(selected(&r), json!(order), "{line}");
+    }
+    // It is the selection that changes, not the show.
+    assert_eq!(r.show(), show);
+}
+
+#[test]
+fn equal_places_keep_their_order_and_no_place_comes_last() {
+    let mut r = patched();
+    run(&mut r, "place 1, 3 1 0 0");
+    run(&mut r, "place 2, 4 0 0 0");
+    for (line, order) in [
+        ("sort x", [4, 2, 3, 1, 6, 5]),
+        ("sort x down", [3, 1, 4, 2, 6, 5]),
+        ("sort y", [6, 3, 4, 1, 2, 5]),
+    ] {
+        run(&mut r, "f 6 3 4 1 2 5");
+        if line == "sort y" {
+            // All that have a place are at the same y.
+            run(&mut r, "place 6 0 0 0");
+        }
+        run(&mut r, line);
+        assert_eq!(selected(&r), json!(order), "{line}");
+    }
+}
+
+#[test]
+fn the_cells_of_a_unit_stay_together_and_in_their_order() {
+    let mut r = patched();
+    run(&mut r, "place 1 3 0 0");
+    run(&mut r, "place 7 -3 0 0");
+    run(&mut r, "f 7.3 1 7.1 5 7.2");
+    assert_eq!(run(&mut r, "sort x"), "2 units and 3 cells sorted by x");
+    assert_eq!(selected(&r), json!(["7.3", "7.1", "7.2", 1, 5]));
+    run(&mut r, "sort x down");
+    assert_eq!(selected(&r), json!([1, "7.3", "7.1", "7.2", 5]));
+}
+
+#[test]
+fn first_thru_last_follows_the_sorted_order() {
+    let hung = |lines: &[&str]| {
+        let mut r = patched();
+        run(&mut r, "place 1 thru 4 3 thru -3 0 6");
+        for line in lines {
+            run(&mut r, line);
+        }
+        run(&mut r, "store 1");
+        r.show()
+    };
+    let sorted = hung(&["f 1 thru 4", "sort x", "pan 0deg thru 90deg"]);
+    assert_eq!(sorted, hung(&["f 4 3 2 1", "pan 0deg thru 90deg"]));
+    assert_ne!(sorted, hung(&["f 1 thru 4", "pan 0deg thru 90deg"]));
+}
+
+#[test]
+fn a_sort_that_cannot_be_leaves_the_selection() {
+    let mut r = patched();
+    assert_eq!(
+        r.command("sort x", 0).unwrap_err(),
+        "select units first, for example f 1 thru 12"
+    );
+    run(&mut r, "place 1 thru 3 3 thru 1 0 0");
+    run(&mut r, "f 1 thru 3");
+    for line in ["sort", "sort w", "sort x up", "sort down", "sort x y"] {
+        let e = r.command(line, 0).unwrap_err();
+        assert!(e.starts_with("wrong use of sort"), "{line}: {e}");
+        assert_eq!(selected(&r), json!([1, 2, 3]), "{line}");
+    }
+}
