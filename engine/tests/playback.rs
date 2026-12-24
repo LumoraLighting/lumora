@@ -629,3 +629,69 @@ fn a_part_times_taking_over_from_the_programmer_in_a_mixing_list() {
     assert!(p.glide(&key("f1", "dimmer"), 5 * S).is_none());
     assert_eq!(at(&p, 5 * S, "f1", "dimmer"), 60_000);
 }
+
+/// List 1 mixes, and goes from cue a to a cue b where the dimmer of f1 is in a
+/// part with this time, 10 s in. The cue has 10 s.
+fn mixing(from: i64, to: Option<i64>, time: FadeSettings) -> Playback {
+    let mut p = pair();
+    let mut c = CueList::new();
+    c.add_cue("a", "1", &[("f1", "dimmer", Some(from))])
+        .unwrap();
+    c.add_cue("b", "2", &[("f1", "dimmer", to)]).unwrap();
+    part(&mut c, "b", 1, time, &[("f1", "dimmer")]);
+    p.set_mix(1, Mix::Highest, 0, fs(0, 0, 0)).unwrap();
+    p.go(1, &c, 0, fs(0, 0, 0)).unwrap();
+    p.go(1, &c, 10 * S, fs(0, 10 * S, 10 * S)).unwrap();
+    p
+}
+
+#[test]
+fn a_mixing_list_goes_to_a_value_in_a_part_with_its_time() {
+    // What is sent for the dimmer of f1, which smoothing is part of.
+    let sent = |p: &mut Playback, t| {
+        let mut f = [[0u8; FRAME_SIZE]; 1];
+        p.render_into(t, &mut f).unwrap();
+        f[0][0]
+    };
+    // At once: down, up, and when the cue lets go.
+    let cases = [
+        (TOP, Some(100), fs(0, 5 * S, 0), 0),
+        (100, Some(TOP), fs(0, 0, 5 * S), 234),
+        (TOP, None, fs(0, 0, 0), 0),
+    ];
+    for (from, to, time, end) in cases {
+        let mut p = mixing(from, to, time);
+        assert_eq!(sent(&mut p, 10 * S), end, "{from} {to:?}");
+        assert_eq!(p.cue_complete_us(1), Some(0), "{from} {to:?}");
+    }
+    let mut p = mixing(TOP, Some(0), fs(S, 0, 4 * S));
+    assert_eq!(sent(&mut p, 11 * S), 234);
+    assert_eq!(sent(&mut p, 13 * S), 117);
+    assert_eq!(sent(&mut p, 15 * S), 0);
+    assert_eq!(p.cue_complete_us(1), Some(5 * S));
+}
+
+#[test]
+fn an_effect_value_let_go_without_its_amount_has_the_time_of_its_part() {
+    let mut p = pair();
+    let mut c = CueList::new();
+    let on = [
+        ("f1", "dimmer.amount", Some(TOP)),
+        ("f1", "dimmer.speed", Some(6000)),
+    ];
+    c.add_cue("a", "1", &on).unwrap();
+    c.add_cue("b", "2", &[("f1", "dimmer.speed", None)])
+        .unwrap();
+    part(
+        &mut c,
+        "b",
+        1,
+        fs(2 * S, 3 * S, 3 * S),
+        &[("f1", "dimmer.speed")],
+    );
+    p.go(1, &c, 0, fs(0, 0, 0)).unwrap();
+    p.go(1, &c, 10 * S, fs(0, S, S)).unwrap();
+    assert_eq!(at(&p, 15 * S - 1, "f1", "dimmer.speed"), 6000);
+    assert_eq!(at(&p, 15 * S, "f1", "dimmer.speed"), 0);
+    assert_eq!(at(&p, 15 * S, "f1", "dimmer.amount"), 60_000);
+}
