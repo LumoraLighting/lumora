@@ -701,6 +701,11 @@ struct Playing {
     /// Units that are dark and have gone ahead to a later cue.
     #[serde(default)]
     ready: BTreeSet<String>,
+    /// How long after `started_us` the last fade that the start of the current
+    /// cue began arrives. `None` if that is not known, as in a state kept by an
+    /// engine from before.
+    #[serde(default)]
+    complete_us: Option<i64>,
 }
 
 impl Default for Playing {
@@ -716,6 +721,7 @@ impl Default for Playing {
             mix: Mix::Latest,
             rate: None,
             ready: BTreeSet::new(),
+            complete_us: None,
         }
     }
 }
@@ -766,6 +772,29 @@ fn dims<'a>(name: &str, list: u64, near: impl Fn(&str) -> Option<&'a [Layer]>) -
         Some((DIMMER, _)) => !near(DIMMER).is_some_and(|p| p.iter().any(|l| l.list == list)),
         _ => attribute == DIMMER,
     }
+}
+
+/// How long after `vt` the last of the fades arrives that are in `new` and were
+/// not in `old`, both in order. A fade that goes on is not new.
+fn longest_fade(old: &Tracks, new: &Tracks, vt: i64) -> Option<i64> {
+    let mut old = old.0.iter().peekable();
+    let mut longest = 0;
+    for held in &new.0 {
+        while old.next_if(|o| o.key < held.key).is_some() {}
+        let was = old.next_if(|o| o.key == held.key);
+        if was.is_some_and(|w| Arc::ptr_eq(&w.layers, &held.layers)) {
+            continue;
+        }
+        let was = was.map_or(&[][..], |w| &w.layers[..]);
+        for layer in held.layers.iter() {
+            let goes_on =
+                |l: &Layer| l.list == layer.list && l.track.fades.0 == layer.track.fades.0;
+            if !was.iter().any(goes_on) {
+                longest = longest.max(layer.track.end_us - i128::from(vt));
+            }
+        }
+    }
+    i64::try_from(longest).ok()
 }
 
 fn position(order: &[String], cue_id: &str) -> Result<usize, Error> {
@@ -1221,14 +1250,17 @@ impl Playback {
 
     /// Fade where the light goes over from the programmer to a list. What a command
     /// has set is lost to the programmer until it is set by hand again. The tracks of `begun` already start from what was seen.
+    /// Returns how long the longest of these fades takes to arrive, if that can be
+    /// worked out.
     fn hand_over(
         &mut self,
         before: Before,
         begun: &BTreeMap<Key, u16>,
         now_us: i64,
         time: impl Fn(&Key) -> FadeSettings,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<i64>, Error> {
         self.taken = OnceLock::new();
+        let mut longest = Some(0);
         for (k, was, seen) in before {
             let Some(mut own) = self.programmer.get(&k).copied() else {
                 continue;
@@ -1269,12 +1301,15 @@ impl Playback {
                     start_us: now_us.saturating_add(s.delay_us),
                     us,
                 };
+                // One that does not fade is there when its delay is over.
+                let arrives = s.delay_us.checked_add(if glide.fades { us } else { 0 });
+                longest = longest.zip(arrives).map(|(a, b)| a.max(b));
                 self.glides.insert(k, glide);
             }
         }
         // Its effects may have got or lost a row.
         self.course = None;
-        Ok(())
+        Ok(longest)
     }
 
     /// Clear matching programmer values. `None` matches everything.
@@ -1440,7 +1475,8 @@ impl Playback {
         self.lists.entry(list).or_default().faders = faders;
         self.course = None;
         self.last_us = Some(now_us);
-        self.settle(seen, now_us, s)
+        self.settle(seen, now_us, s)?;
+        Ok(())
     }
 
     pub fn priority(&self, list: u64) -> u8 {
@@ -1580,7 +1616,8 @@ impl Playback {
         self.replace(tracks);
         self.last_us = Some(now_us);
         self.smooth(mixed, now_us, s)?;
-        self.hand_over(before, &BTreeMap::new(), now_us, |_| s)
+        self.hand_over(before, &BTreeMap::new(), now_us, |_| s)?;
+        Ok(())
     }
 
     pub fn mix(&self, list: u64) -> Mix {
@@ -1628,7 +1665,8 @@ impl Playback {
         self.lists.entry(list).or_default().mix = mix;
         self.replace(tracks);
         self.last_us = Some(now_us);
-        self.smooth(mixed, now_us, s)
+        self.smooth(mixed, now_us, s)?;
+        Ok(())
     }
 
     /// What the lists and glides give now.
@@ -1661,7 +1699,7 @@ impl Playback {
         before: Vec<(Key, u16)>,
         now_us: i64,
         s: FadeSettings,
-    ) -> Result<(), Error> {
+    ) -> Result<i64, Error> {
         let vt = self.virtual_time(now_us)?;
         let mut jumps = Vec::new();
         for (k, was) in before {
@@ -1673,10 +1711,16 @@ impl Playback {
     }
 
     /// Fade from what was seen to what the lists give, where the programmer has
-    /// nothing.
-    fn smooth(&mut self, seen: Vec<(Key, u16)>, now_us: i64, s: FadeSettings) -> Result<(), Error> {
+    /// nothing. Returns how long that takes, 0 if there is nothing to fade.
+    fn smooth(
+        &mut self,
+        seen: Vec<(Key, u16)>,
+        now_us: i64,
+        s: FadeSettings,
+    ) -> Result<i64, Error> {
+        let mut longest = 0;
         if s.down_us <= 0 {
-            return Ok(());
+            return Ok(longest);
         }
         for (k, from) in seen {
             let own = self.programmer.get(&k).and_then(Own::shown);
@@ -1695,8 +1739,9 @@ impl Playback {
                 us: s.down_us,
             };
             self.glides.insert(k, glide);
+            longest = s.down_us;
         }
-        Ok(())
+        Ok(longest)
     }
 
     /// Let the layers under number `i` that rank higher go up past it, the lowest
@@ -2380,6 +2425,19 @@ impl Playback {
         }
     }
 
+    /// How long after its start the current cue is complete: when the last fade
+    /// that its start began has arrived. As [`Playback::cue_elapsed_us`], it does
+    /// not count pauses.
+    pub fn cue_complete_us(&self, list: u64) -> Option<i64> {
+        let playing = self.lists.get(&list).filter(|l| l.current.is_some());
+        playing.and_then(|l| l.complete_us)
+    }
+
+    /// Of the last command; no later one may be earlier.
+    pub fn last_us(&self) -> i64 {
+        self.last_us.unwrap_or(0)
+    }
+
     /// How fast the cues of a list go, if not as they say.
     fn rate(&self, list: u64) -> Option<u16> {
         let rate = self.holding.for_list(Does::Rate, list);
@@ -2440,7 +2498,8 @@ impl Playback {
         self.commit(list, now_us, offset, None, tracks);
         self.expect(list, Plan::new(), BTreeSet::new());
         self.hand_over(before, &none, now_us, |_| s)?;
-        self.settle(mixed, now_us, s)
+        self.settle(mixed, now_us, s)?;
+        Ok(())
     }
 
     /// Take edits of the cue list into the current cue at once, without a
@@ -2543,13 +2602,18 @@ impl Playback {
         let mixed = self.seen_mixed(now_us)?;
         let seen = self.takeable(list, &before);
         let tracks = self.retarget(list, &target, (true, &seen), vt, time)?;
+        // Now, so that nothing that changes the stage later counts.
+        let faded = longest_fade(&self.tracks, &tracks, vt);
         self.commit(list, now_us, offset, Some(cue_id.to_string()), tracks);
         self.lists.entry(list).or_default().rate = rate;
         self.expect(list, plan, ready);
         let s = paced(s, rate);
         // One that lets go has no time of its own.
-        self.hand_over(before, &seen, now_us, |_| s)?;
-        self.settle(mixed, now_us, s)
+        let handed = self.hand_over(before, &seen, now_us, |_| s)?;
+        let settled = self.settle(mixed, now_us, s)?;
+        let complete = faded.zip(handed).map(|(a, b)| a.max(b).max(settled));
+        self.lists.entry(list).or_default().complete_us = complete;
+        Ok(())
     }
 
     /// What dark units can get ready for in this cue, and those that already are.
@@ -3141,6 +3205,7 @@ impl Playback {
         self.paused_at = None;
         let playing = self.lists.entry(list).or_default();
         playing.current = current;
+        playing.complete_us = None;
         // The caller has already computed this difference without overflow.
         playing.started_us = now_us.checked_sub(offset);
         self.replace(tracks);

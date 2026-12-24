@@ -2,7 +2,7 @@
 
 use lumora_engine::cues::{CueList, Direction, Shift};
 use lumora_engine::fade::{Curve, FadeSettings};
-use lumora_engine::masters::{Master, Masters};
+use lumora_engine::masters::{Does, Master, Masters};
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Types, Unit, Units};
 use lumora_engine::stage::Stage;
@@ -901,4 +901,251 @@ fn what_cues_have_taken_is_told_and_kept() {
     // The same value, set again.
     act(&mut stage, Do::Edit(Box::new(light(false))), S).unwrap();
     assert_eq!((passed(&mut stage), last(&mut stage).2), (0, 65_535));
+}
+
+/// A main list where `a` fades the dimmer up and `b` takes it out again, both
+/// with the default fade of the show, after `change`.
+fn hanging(fade_s: i64, hang_us: i64, change: impl FnOnce(&mut CueList)) -> Stage {
+    let mut cues = CueList::new();
+    cues.add_cue("a", "1", &[("one", "dimmer", Some(65_535))])
+        .unwrap();
+    cues.add_cue("b", "2", &[("one", "dimmer", Some(0))])
+        .unwrap();
+    cues.set_timing("a", Some(seconds(fade_s))).unwrap();
+    cues.set_hang("a", Some(hang_us)).unwrap();
+    change(&mut cues);
+    with(main(cues, &[]))
+}
+
+fn look(stage: &mut Stage, t: i64) -> (Option<String>, Option<i64>) {
+    stage.tick(t).unwrap();
+    let Answer::Look(look) = stage.ask(&Ask::Look, t).unwrap() else {
+        panic!()
+    };
+    (look.current, look.follow_left_us)
+}
+
+/// The cue `a` was started at 0, and `b` must start exactly at `at`.
+fn starts_b_at(stage: &mut Stage, at: i64) {
+    let (current, left) = look(stage, at - 1);
+    assert_eq!((current.as_deref(), left), (Some("a"), Some(1)));
+    let (current, left) = look(stage, at);
+    assert_eq!((current.as_deref(), left), (Some("b"), None));
+}
+
+#[test]
+fn a_hang_starts_the_next_cue_after_the_fades() {
+    let mut stage = hanging(5, 2 * S, |_| {});
+    act(&mut stage, Do::Go, 0).unwrap();
+    assert_eq!(look(&mut stage, 0).1, Some(7 * S));
+    starts_b_at(&mut stage, 7 * S);
+    // The next one begins at that time however late the tick comes.
+    let mut late = hanging(5, 2 * S, |_| {});
+    act(&mut late, Do::Go, 0).unwrap();
+    assert_eq!(dimmer(&mut late, 7 * S + S / 2), 127);
+}
+
+#[test]
+fn delays_own_times_and_shifts_count_into_a_hang() {
+    let delayed = FadeSettings {
+        delay_us: S,
+        ..seconds(5)
+    };
+    let mut stage = hanging(5, 2 * S, |cues| {
+        cues.set_timing("a", Some(delayed)).unwrap();
+    });
+    act(&mut stage, Do::Go, 0).unwrap();
+    starts_b_at(&mut stage, 8 * S);
+
+    // The dimmer has a time of its own, longer than that of the cue.
+    let mut stage = hanging(5, 2 * S, |cues| {
+        cues.set_own_time("a", "dimmer", Some(seconds(9))).unwrap();
+    });
+    act(&mut stage, Do::Go, 0).unwrap();
+    starts_b_at(&mut stage, 11 * S);
+
+    let mut stage = hanging(5, 2 * S, |cues| {
+        let shift = Shift {
+            from: Direction::Start,
+            units: vec!["none".into(), "one".into()],
+            us: 3 * S,
+        };
+        cues.set_shift("a", "all", Some(shift)).unwrap();
+    });
+    act(&mut stage, Do::Go, 0).unwrap();
+    starts_b_at(&mut stage, 10 * S);
+}
+
+#[test]
+fn a_negative_hang_is_early_but_never_before_the_cue() {
+    let mut stage = hanging(5, -2 * S, |_| {});
+    act(&mut stage, Do::Go, 0).unwrap();
+    starts_b_at(&mut stage, 3 * S);
+
+    let mut stage = hanging(5, -9 * S, |_| {});
+    act(&mut stage, Do::Go, 10 * S).unwrap();
+    // Not before it was started, and at once.
+    stage.advance(10 * S).unwrap();
+    let (current, left) = look(&mut stage, 10 * S);
+    assert_eq!((current.as_deref(), left), (Some("b"), None));
+    // `b` began its fade from where `a` was at its start, which was dark.
+    assert_eq!(dimmer(&mut stage, 10 * S), 0);
+}
+
+#[test]
+fn a_cue_that_starts_no_fade_is_complete_at_once() {
+    let mut stage = hanging(5, 2 * S, |cues| {
+        cues.add_cue("a2", "1.5", &[]).unwrap();
+        cues.set_hang("a2", Some(3 * S)).unwrap();
+    });
+    act(&mut stage, Do::Go, 0).unwrap();
+    assert_eq!(look(&mut stage, 7 * S).0.as_deref(), Some("a2"));
+    assert_eq!(look(&mut stage, 7 * S).1, Some(3 * S));
+    assert_eq!(look(&mut stage, 10 * S - 1).0.as_deref(), Some("a2"));
+    assert_eq!(look(&mut stage, 10 * S).0.as_deref(), Some("b"));
+
+    // Also while what the cue before began is still fading.
+    let mut stage = hanging(5, -5 * S, |cues| {
+        cues.add_cue("a2", "1.5", &[]).unwrap();
+        cues.set_hang("a2", Some(S)).unwrap();
+    });
+    act(&mut stage, Do::Go, 0).unwrap();
+    assert_eq!(look(&mut stage, 0), (Some("a2".into()), Some(S)));
+    assert_eq!(look(&mut stage, S).0.as_deref(), Some("b"));
+}
+
+#[test]
+fn nothing_hangs_after_back_and_pause_holds_a_hang() {
+    let mut stage = hanging(5, 2 * S, |cues| {
+        cues.set_hang("b", Some(0)).unwrap();
+        cues.add_cue("c", "3", &[]).unwrap();
+    });
+    act(&mut stage, Do::Go, 0).unwrap();
+    act(&mut stage, Do::Go, S).unwrap();
+    act(&mut stage, Do::Back, S).unwrap();
+    assert_eq!(look(&mut stage, S), (Some("a".into()), None));
+    assert_eq!(look(&mut stage, 100 * S), (Some("a".into()), None));
+    // The next go starts it again.
+    act(&mut stage, Do::Go, 100 * S).unwrap();
+    assert_eq!(look(&mut stage, 100 * S).0.as_deref(), Some("b"));
+
+    // Pause in the fade, and in the hang after it.
+    let mut stage = hanging(5, 2 * S, |_| {});
+    act(&mut stage, Do::Go, 0).unwrap();
+    act(&mut stage, Do::Pause, 3 * S).unwrap();
+    assert_eq!(look(&mut stage, 50 * S), (Some("a".into()), Some(4 * S)));
+    act(&mut stage, Do::Pause, 50 * S).unwrap();
+    act(&mut stage, Do::Pause, 53 * S).unwrap();
+    assert_eq!(look(&mut stage, 90 * S), (Some("a".into()), Some(S)));
+    act(&mut stage, Do::Pause, 90 * S).unwrap();
+    starts_b_at(&mut stage, 91 * S);
+}
+
+#[test]
+fn a_rate_master_applies_to_a_hang() {
+    let mut stage = hanging(5, 2 * S, |_| {});
+    let rate = Master {
+        does: Does::Rate,
+        ..Master::default()
+    };
+    let masters = Edit {
+        masters: Some(Masters {
+            all: [("rate".to_string(), rate)].into(),
+            ..Masters::default()
+        }),
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(masters)), 0).unwrap();
+    // Twice as fast.
+    act(&mut stage, Do::Submaster("rate".into(), 20_000), 0).unwrap();
+    act(&mut stage, Do::Go, 0).unwrap();
+    starts_b_at(&mut stage, 7 * S / 2);
+}
+
+#[test]
+fn a_hang_counts_only_what_its_cue_began() {
+    let mut other = CueList::new();
+    other
+        .add_cue("x", "1", &[("one", "pan", Some(65_535))])
+        .unwrap();
+    other.set_timing("x", Some(seconds(60))).unwrap();
+    let mut cues = CueList::new();
+    cues.add_cue("a", "1", &[("one", "dimmer", Some(65_535))])
+        .unwrap();
+    cues.add_cue("b", "2", &[("one", "dimmer", Some(0))])
+        .unwrap();
+    cues.set_timing("a", Some(seconds(5))).unwrap();
+    cues.set_hang("a", Some(2 * S)).unwrap();
+    let mut lists = main(cues, &[]);
+    lists.push(ListEdit {
+        number: 2,
+        cues: other,
+        priority: 5,
+        ..ListEdit::default()
+    });
+    let mut stage = with(lists);
+    // Another list fades before, and it and the programmer take over later.
+    act(&mut stage, Do::List(2, Play::Go), 0).unwrap();
+    act(&mut stage, Do::Go, 0).unwrap();
+    let own = Edit {
+        values: vec![("one".into(), "dimmer".into(), 100)],
+        values_us: Some(30 * S),
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(own)), S).unwrap();
+    act(&mut stage, Do::List(2, Play::Release), 2 * S).unwrap();
+    starts_b_at(&mut stage, 7 * S);
+}
+
+#[test]
+fn a_hang_goes_on_after_a_crash() {
+    let mut stage = hanging(5, 2 * S, |_| {});
+    act(&mut stage, Do::Go, 0).unwrap();
+    stage.tick(S).unwrap();
+    let show = encode(&stage.loaded().edit()).unwrap();
+    let live = encode(&stage.keep()).unwrap();
+    let again = |live: &str| {
+        let mut stage = Stage::new().unwrap();
+        stage.act(Do::Edit(decode(&show).unwrap()), 0).unwrap();
+        stage.resume(decode(live).unwrap()).unwrap();
+        stage
+    };
+    starts_b_at(&mut again(&live), 7 * S);
+
+    // A state without the time, as from an engine before, starts nothing.
+    assert!(live.contains(",\"complete_us\":5000000"), "{live}");
+    let mut old = again(&live.replace(",\"complete_us\":5000000", ""));
+    assert_eq!(look(&mut old, 100 * S), (Some("a".into()), None));
+    act(&mut old, Do::Go, 100 * S).unwrap();
+}
+
+#[test]
+fn cues_that_hang_for_no_time_start_one_after_another_and_end() {
+    let mut cues = CueList::new();
+    for n in 1..=200 {
+        let id = n.to_string();
+        cues.add_cue(&id, &id, &[]).unwrap();
+        cues.set_hang(&id, Some(-S)).unwrap();
+    }
+    let mut stage = with(main(cues, &[]));
+    act(&mut stage, Do::Go, 0).unwrap();
+    assert_eq!(look(&mut stage, 0), (Some("200".into()), None));
+}
+
+/// An edit can make the current cue due before the edit itself. The next one
+/// starts then, and go still works.
+#[test]
+fn a_hang_made_shorter_while_it_runs_does_not_block_anything() {
+    let mut stage = hanging(5, 20 * S, |_| {});
+    act(&mut stage, Do::Go, 0).unwrap();
+    let mut cues = CueList::new();
+    cues.add_cue("a", "1", &[("one", "dimmer", Some(65_535))])
+        .unwrap();
+    cues.set_hang("a", Some(0)).unwrap();
+    let change = Edit {
+        lists: main(cues, &[]),
+        ..Edit::default()
+    };
+    act(&mut stage, Do::Edit(Box::new(change)), 10 * S).unwrap();
+    assert_eq!(look(&mut stage, 11 * S), (Some("b".into()), None));
 }
