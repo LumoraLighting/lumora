@@ -16,13 +16,15 @@ use crate::history::{self, History, Log, Made, Snapshot, Step};
 use crate::keys::{self, Line, Piece};
 use crate::macros::{wait, Recording};
 use crate::objects::{self, About, Marks};
-use crate::show::{self, preset_value, Level, List, Show, PRIORITIES};
+use crate::show::{
+    self, is_curve, preset_value, Level, List, Show, CURVES, MAX_POINTS, PRIORITIES,
+};
 use crate::trash::{Thrown, What};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
-use lumora_engine::playback::{Key, Mix, NORMAL};
+use lumora_engine::playback::{Key, Mix, Shape, NORMAL};
 use lumora_engine::profile::{Physical, Profile, Transition, Unit as Real};
 use lumora_engine::rig::{self, places, Rig, Types, Unit, Units};
 use lumora_engine::route::{Protocol, Route, Routes, ARTNET_PORT, SACN_PORT};
@@ -418,6 +420,41 @@ fn timing(times: &[&str], old: Option<FadeSettings>) -> Result<FadeSettings, Str
         delay_us: *times.get(2).unwrap_or(&old.map_or(0, |t| t.delay_us)),
         curve: old.map_or(Curve::Linear, |t| t.curve),
     })
+}
+
+/// Of something that is called by a name in commands.
+fn check_word(name: &str) -> Result<(), String> {
+    let fits = |c: char| c.is_alphanumeric() || c == '_';
+    let starts = name.starts_with(char::is_alphabetic);
+    if !starts || !name.chars().all(fits) || name.chars().count() > 30 || name == cues::ALL {
+        return Err("the name must be one word of letters and numbers, up to 30".into());
+    }
+    Ok(())
+}
+
+/// Points in percent: where the fader is, and what that gives.
+fn curve(name: &str, words: &[&str]) -> Result<Shape, String> {
+    check_word(name)?;
+    if CURVES.contains(&name) || name == "off" {
+        return Err(format!("{name} is always there, use another name"));
+    }
+    let all: Result<Vec<u16>, String> = words
+        .iter()
+        .map(|w| Ok(level(decimal(w.trim_end_matches(','), 100.0)?)))
+        .collect();
+    let all = all?;
+    let shape = Shape(all.chunks_exact(2).map(|p| (p[0], p[1])).collect());
+    match all.len() % 2 == 0 && is_curve(&shape) {
+        true => Ok(shape),
+        false => Err(format!(
+            "give 2 to {MAX_POINTS} points from left to right, each as fader and value in percent, for example 0 0 50 20 100 100"
+        )),
+    }
+}
+
+/// Percent, with a tenth if there is one.
+fn whole(level: u16) -> f64 {
+    (f64::from(level) / 65.535).round() / 10.0
 }
 
 fn level(percent: f64) -> u16 {
@@ -1167,13 +1204,36 @@ impl Editor {
                 self.edit(|s, _, _| s.priority(priority, s.find_list(list)?))
             }
             ("priority", [priority, list, part]) => {
-                let part = part.to_lowercase();
-                if !self.state.show.features.contains_key(&part) {
-                    if let Err(e) = self.check_part(&part) {
-                        return Some(Err(e));
-                    }
-                }
+                let part = match self.part(part) {
+                    Ok(part) => part,
+                    Err(e) => return Some(Err(e)),
+                };
                 self.edit(|s, _, _| s.own_priority(priority, s.find_list(list)?, &part))
+            }
+            ("fader", [curve, list, part @ ..]) if part.len() < 2 => {
+                let part = match self.part(part.first().unwrap_or(&"dimmer")) {
+                    Ok(part) => part,
+                    Err(e) => return Some(Err(e)),
+                };
+                let curve = curve.to_lowercase();
+                self.edit(|s, _, _| s.fader(&curve, s.find_list(list)?, &part))
+            }
+            ("fadein", [time]) => self.edit(|s, _, _| s.fade_in(time, s.list)),
+            ("fadein", [time, list]) => self.edit(|s, _, _| s.fade_in(time, s.find_list(list)?)),
+            ("curves", []) => Ok(self.state.curve_lines()),
+            ("curve", [name, "off"]) => {
+                let name = name.to_lowercase();
+                self.edit(|s, _, _| s.delete_curve(&name))
+            }
+            ("curve", [name, points @ ..]) if !points.is_empty() => {
+                let name = name.to_lowercase();
+                match curve(&name, points) {
+                    Err(e) => Err(e),
+                    Ok(shape) => self.edit(|s, _, _| {
+                        s.show.curves.insert(name.clone(), shape.clone());
+                        Ok(format!("curve {name} has {} points", shape.0.len()))
+                    }),
+                }
             }
             ("features", []) => Ok(self.state.feature_lines()),
             ("feature", [name, "off"]) => {
@@ -1238,11 +1298,11 @@ impl Editor {
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
             (
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
-                | "stop" | "offset" | "programmer" | "store" | "feature" | "features" | "priority"
-                | "mix" | "release" | "time" | "shift" | "mib" | "follow" | "group" | "preset"
-                | "use" | "delete" | "renumber" | "colour" | "note" | "tag" | "history" | "insert"
-                | "macro" | "macros" | "record" | "add" | "cut" | "run" | "key" | "keys" | "untag"
-                | "uses" | "deleted" | "restore",
+                | "stop" | "offset" | "programmer" | "store" | "fadein" | "fader" | "curve"
+                | "curves" | "feature" | "features" | "priority" | "mix" | "release" | "time"
+                | "shift" | "mib" | "follow" | "group" | "preset" | "use" | "delete" | "renumber"
+                | "colour" | "note" | "tag" | "history" | "insert" | "macro" | "macros" | "record"
+                | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -1757,13 +1817,18 @@ impl Editor {
         }
     }
 
+    /// An attribute, or a group of them.
+    fn part(&self, word: &str) -> Result<String, String> {
+        let part = word.to_lowercase();
+        if !self.state.show.features.contains_key(&part) {
+            self.check_part(&part)?;
+        }
+        Ok(part)
+    }
+
     /// The attributes for a feature group, if it can be called that.
     fn check_feature(&self, name: &str, words: &[&str]) -> Result<BTreeSet<String>, String> {
-        let fits = |c: char| c.is_alphanumeric() || c == '_';
-        let starts = name.starts_with(char::is_alphabetic);
-        if !starts || !name.chars().all(fits) || name.chars().count() > 30 || name == cues::ALL {
-            return Err("the name must be one word of letters and numbers, up to 30".into());
-        }
+        check_word(name)?;
         if self.check_part(name).is_ok() {
             return Err(format!("{name} is the name of something else"));
         }
@@ -2112,11 +2177,17 @@ impl Editor {
                 Mix::Latest => String::new(),
                 mix => format!(", mixes as {}", mix.word()),
             };
+            let mut fade = list.fade_us.map_or(String::new(), |us| {
+                format!(", fade in {} s", us as f64 / 1e6)
+            });
+            for (part, curve) in &list.faders {
+                fade += &format!(", {part} by {curve} on the fader");
+            }
             let release = list.release_us.map_or(String::new(), |us| {
                 format!(", release in {} s", us as f64 / 1e6)
             });
             format!(
-                "{}: {} cues{priority}{mix}{release}{here}",
+                "{}: {} cues{priority}{mix}{fade}{release}{here}",
                 list_name(list),
                 list.cues.order().len()
             )
@@ -2449,6 +2520,66 @@ impl State {
                 Mix::Multiply => "scale those of other lists",
             }
         ))
+    }
+
+    fn fade_in(&mut self, word: &str, number: u64) -> Result<String, String> {
+        let time = match word {
+            "off" => None,
+            time => Some(seconds(time)?),
+        };
+        let list = self.the_list(number);
+        list.fade_us = time;
+        let name = list_name(list);
+        Ok(match time {
+            None => format!("{name} fades in as its cues say"),
+            Some(_) => format!("{name} fades in for {word} s when it starts"),
+        })
+    }
+
+    /// What the fader of a list does to a part of the values.
+    fn fader(&mut self, curve: &str, number: u64, part: &str) -> Result<String, String> {
+        if curve != "off" && self.show.curve(curve).is_none() {
+            return Err(format!("no curve {curve}, see curves"));
+        }
+        let list = self.the_list(number);
+        let name = list_name(list);
+        if curve != "off" {
+            list.faders.insert(part.to_string(), curve.to_string());
+            return Ok(format!("the fader of {name} moves {part} by {curve}"));
+        }
+        if list.faders.remove(part).is_none() {
+            return Err(format!("the fader of {name} has no curve for {part}"));
+        }
+        Ok(match part {
+            "dimmer" => format!("the fader of {name} moves {part} as usual"),
+            _ => format!("the fader of {name} does not move {part}"),
+        })
+    }
+
+    fn delete_curve(&mut self, name: &str) -> Result<String, String> {
+        let gone = self.show.curves.remove(name);
+        gone.ok_or_else(|| format!("no curve {name} of your own"))?;
+        let faders = self.show.lists.values_mut();
+        for used in faders.flat_map(|l| l.faders.values_mut()) {
+            if used == name {
+                *used = CURVES[0].into();
+            }
+        }
+        Ok(format!("curve {name} deleted, linear is in its place"))
+    }
+
+    fn curve_lines(&self) -> String {
+        let line = |(name, shape): (&String, &Shape)| {
+            let point = |(x, y): &(u16, u16)| format!("{} {}", whole(*x), whole(*y));
+            let points: Vec<String> = shape.0.iter().map(point).collect();
+            format!("{name}: {}", points.join(", "))
+        };
+        let own = self.show.curves.iter().map(line);
+        let ready = format!("always there: {}", CURVES.join(", "));
+        std::iter::once(ready)
+            .chain(own)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn release(&mut self, word: &str, number: u64) -> Result<String, String> {
@@ -3024,10 +3155,10 @@ impl State {
         let list = |word: &str| self.find_list(word).map(Piece::List);
         Ok(match &words[..] {
             [w @ ("g" | "b" | "r"), at] if *at != "all" => vec![say(&[w]), list(at)?],
-            ["priority", much, at, part] => {
-                vec![say(&["priority", much]), list(at)?, say(&[part])]
+            [w @ ("priority" | "fader"), much, at, part] => {
+                vec![say(&[w, much]), list(at)?, say(&[part])]
             }
-            [w @ ("level" | "priority" | "mix" | "release"), much, at] => {
+            [w @ ("level" | "priority" | "mix" | "fadein" | "fader" | "release"), much, at] => {
                 vec![say(&[w, much]), list(at)?]
             }
             ["c", number, at @ ..] if at.len() < 2 => {

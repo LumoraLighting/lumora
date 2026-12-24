@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use lumora_engine::cues::{time_of, CueList, Times};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::patch::Patch;
-use lumora_engine::playback::{Mix, Playback};
+use lumora_engine::playback::{Mix, Playback, Shape};
 use lumora_engine::profile::{Attribute, Profile, Renderer, Transition, FRAME_SIZE};
 
 const S: i64 = 1_000_000;
@@ -902,4 +902,188 @@ fn a_part_of_a_list_can_have_another_priority() {
     let mut next = playback();
     next.restore(p.save());
     assert_eq!(next.priorities(1), parts);
+}
+
+#[test]
+fn a_list_that_is_down_shows_nothing_on_its_way() {
+    let at = |v: u16| cues(&[&[("dimmer", v)]]);
+    for under in [0, 30_000] {
+        let mut p = playback();
+        p.go(2, &at(under), 0, NOW).unwrap();
+        p.set_level(1, 0);
+        p.go(1, &at(60_000), 0, TEN).unwrap();
+        for t in 0..=10 {
+            let straight = i64::from(under) * (10 - t) / 10;
+            let v = i64::from(dimmer(&p, t * S).unwrap());
+            assert!((v - straight).abs() <= 1, "{t}: {v} {straight}");
+        }
+        p.release(1, 10 * S, TEN).unwrap();
+        for t in 0..=10 {
+            let straight = i64::from(under) * t / 10;
+            let v = i64::from(dimmer(&p, (10 + t) * S).unwrap());
+            assert!((v - straight).abs() <= 1, "{t}: {v} {straight}");
+        }
+    }
+}
+
+#[test]
+fn a_list_has_its_time_to_fade_in() {
+    let mut p = playback();
+    let mut list = cues(&[&[("dimmer", 60_000), ("red", 60_000)], &[("dimmer", 0)]]);
+    list.set_own_time("1", "colour", Some(fade(2 * S))).unwrap();
+    p.set_fade_in(1, Some(4 * S));
+    p.go(1, &list, 0, TEN).unwrap();
+    assert_eq!(dimmer(&p, 2 * S), Some(30_000));
+    assert_eq!(get(&p, 2 * S, "red"), Some(30_000));
+    // The next ones are as the cues say.
+    p.go(1, &list, 10 * S, TEN).unwrap();
+    assert_eq!(dimmer(&p, 15 * S), Some(30_000));
+    p.release(1, 20 * S, NOW).unwrap();
+    p.go(1, &list, 20 * S, TEN).unwrap();
+    assert_eq!(dimmer(&p, 24 * S), Some(60_000));
+}
+
+#[test]
+fn a_shape_goes_straight_between_its_points() {
+    let shape = Shape(vec![(0, 0), (32_768, 13_107), (65_535, 60_000)]);
+    let at = [0, 16_384, 32_768, 65_535].map(|v| shape.of(v));
+    assert_eq!(at, [0, 6553, 13_107, 60_000]);
+    // Outside of them it is flat.
+    let shape = Shape(vec![(20_000, 100), (40_000, 65_535)]);
+    assert_eq!([0, 20_000, 50_000].map(|v| shape.of(v)), [100, 100, 65_535]);
+}
+
+/// Up to half of the fader the colour comes, and the dimmer is from there on.
+fn split() -> std::collections::BTreeMap<String, Shape> {
+    let shape = |points: &[(u16, u16)]| Shape(points.to_vec());
+    std::collections::BTreeMap::from([
+        ("dimmer".into(), shape(&[(30_000, 0), (60_000, 65_535)])),
+        ("colour".into(), shape(&[(0, 0), (30_000, 65_535)])),
+        ("beam".into(), shape(&[(0, 0), (60_000, 65_535)])),
+    ])
+}
+
+#[test]
+fn a_fader_moves_several_parts_by_curves_of_their_own() {
+    let at = |v: u16| cues(&[&[("dimmer", v), ("red", v), ("gobo", v)]]);
+    let mut p = playback();
+    p.go(1, &at(10_000), 0, NOW).unwrap();
+    p.go(2, &at(50_000), 0, NOW).unwrap();
+    p.set_faders(2, split(), 0, NOW).unwrap();
+    let mut seen = |level| {
+        p.set_level(2, level);
+        ["dimmer", "red", "gobo"].map(|a| get(&p, 0, a).unwrap())
+    };
+    // The dimmer is scaled, and the rest goes from what is under it.
+    assert_eq!(seen(0), [0, 10_000, 10_000]);
+    assert_eq!(seen(15_000), [0, 30_000, 10_000]);
+    assert_eq!(seen(29_000)[2], 10_000);
+    assert_eq!(seen(45_000), [25_000, 50_000, 50_000]);
+    assert_eq!(seen(65_535), [50_000, 50_000, 50_000]);
+    // A new curve fades.
+    p.set_level(2, 15_000);
+    p.set_faders(2, Default::default(), 0, TEN).unwrap();
+    assert!(sent(&mut p, 0)[1].abs_diff((30_000 >> 8) as u8) <= 1);
+    assert_eq!(sent(&mut p, 10 * S)[1], (50_000 >> 8) as u8);
+    let mut next = playback();
+    p.set_faders(2, split(), 10 * S, NOW).unwrap();
+    p.set_fade_in(2, Some(5));
+    next.restore(p.save());
+    assert_eq!((next.faders(2), next.fade_in(2)), (split(), Some(5)));
+}
+
+#[test]
+fn an_effect_follows_the_fader_too() {
+    let mut p = playback();
+    let effect = cues(&[&[("red.amount", 60_000), ("red.to", 65_535)]]);
+    let still = cues(&[&[("red", 20_000)]]);
+    p.go(1, &effect, 0, NOW).unwrap();
+    p.set_faders(1, split(), 0, NOW).unwrap();
+    p.set_level(1, 15_000);
+    assert_eq!(get(&p, 0, "red.amount"), Some(30_000));
+    p.set_level(1, 65_535);
+    // What is over it hides it only as far as its fader is up.
+    p.set_faders(2, split(), 0, NOW).unwrap();
+    p.set_level(2, 0);
+    p.go(2, &still, 0, NOW).unwrap();
+    assert_eq!(get(&p, 0, "red.amount"), Some(60_000));
+    p.set_level(2, 65_535);
+    assert_eq!(get(&p, 0, "red.amount"), Some(0));
+}
+
+/// Random orders with faders that are part of the way up.
+#[test]
+fn nothing_with_a_fader_jumps_or_ends_wrong() {
+    let mut seed = 0x0FED_CBA9_8765_4321_u64;
+    let mut random = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for round in 0..2000 {
+        let mut p = playback();
+        let mut levels = [65_535; 4];
+        for list in 1..4 {
+            levels[list as usize] = [0, 65_535, random(65_536) as u16][random(3) as usize];
+            p.set_level(list, levels[list as usize]);
+            if random(2) == 0 {
+                p.set_faders(list, split(), 0, NOW).unwrap();
+            }
+        }
+        let mut order: Vec<(u64, u16)> = Vec::new();
+        let mut priority = [5; 4];
+        let mut t = 0;
+        let both = |p: &Playback, t| ["dimmer", "red"].map(|a| get(p, t, a).unwrap_or(0));
+        for step in 0..12 {
+            let list = 1 + random(3);
+            let before = both(&p, t);
+            let s = fade(S + random(5) as i64 * S);
+            let what = random(4);
+            match what {
+                0 => {
+                    priority[list as usize] = 4 + random(3) as u8;
+                    p.set_priority(list, priority[list as usize], t, s).unwrap();
+                }
+                1 => {
+                    order.retain(|(l, _)| *l != list);
+                    p.release(list, t, s).unwrap();
+                }
+                _ => {
+                    order.retain(|(l, _)| *l != list);
+                    let v = random(65_536) as u16;
+                    let cues = cues(&[&[("dimmer", v), ("red", v)]]);
+                    p.goto(list, &cues, "1", t, s).unwrap();
+                    order.push((list, v));
+                }
+            }
+            for (a, b) in before.into_iter().zip(both(&p, t)) {
+                assert!(a.abs_diff(b) <= 4, "{round} {step} {what}: {a} {b}");
+            }
+            t += random(4) as i64 * S + random(1000) as i64;
+            let (a, b) = (both(&p, t), both(&p, t + 1000));
+            for (a, b) in a.into_iter().zip(b) {
+                assert!(a.abs_diff(b) < 1000, "{round} {step} {what}: {a} {b}");
+            }
+        }
+        t += 20 * S;
+        order.sort_by_key(|(l, _)| priority[*l as usize]);
+        let mut expected = [0.0, 0.0];
+        for (l, v) in order {
+            let (level, v) = (levels[l as usize], f64::from(v));
+            let faders = p.faders(l);
+            let part = |name: &str, other: u16| {
+                f64::from(faders.get(name).map_or(other, |s| s.of(level))) / 65_535.0
+            };
+            let up = part("colour", 65_535);
+            expected = [
+                v * part("dimmer", level),
+                expected[1] + (v - expected[1]) * up,
+            ];
+        }
+        for (v, want) in both(&p, t).into_iter().zip(expected) {
+            assert!((f64::from(v) - want).abs() < 3.0, "{round}: {v} {want}");
+        }
+        assert!(!p.status(t).unwrap().fading, "{round}");
+    }
 }

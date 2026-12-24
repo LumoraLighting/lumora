@@ -500,7 +500,7 @@ fn another_show_begins_while_the_light_fades_out() {
     assert_eq!((look.lists.len(), look.lists[0].level), (1, 65_535));
     // The old light goes out from where it was, without a jump.
     assert_eq!(dimmer(&mut stage, S), 128);
-    assert_eq!(dimmer(&mut stage, 6 * S), 96);
+    assert_eq!(dimmer(&mut stage, 6 * S), 64);
     // Also over a crash, and the name comes along.
     let kept = encode(&stage.loaded().edit()).unwrap();
     let live = encode(&stage.keep()).unwrap();
@@ -508,7 +508,7 @@ fn another_show_begins_while_the_light_fades_out() {
     stage.act(Do::Edit(decode(&kept).unwrap()), 0).unwrap();
     stage.resume(decode(&live).unwrap()).unwrap();
     assert_eq!(stage.show(), Some("b"));
-    assert_eq!(dimmer(&mut stage, 6 * S), 96);
+    assert_eq!(dimmer(&mut stage, 6 * S), 64);
     assert_eq!(dimmer(&mut stage, 11 * S), 0);
     act(&mut stage, Do::Go, 12 * S).unwrap();
     assert_eq!(dimmer(&mut stage, 12 * S), 51);

@@ -1,5 +1,8 @@
 //! Lumora desk: programming, show files and the control page. The light itself
 //! comes from `lumora-engine`, which runs as a program of its own.
+
+// The state for the control page is one large `json!`.
+#![recursion_limit = "256"]
 #![forbid(unsafe_code)]
 
 pub mod actions;

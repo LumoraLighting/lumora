@@ -40,8 +40,8 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-074 freeze as on grandMA3 (44): a cue takes what it sets from the programmer, unless freeze is on. This replaces answer 13, that the programmer wins until it is cleared
    - LUM-075 more ways to mix the dimmers of cue lists: highest, lowest, add, subtract and multiply (121)
    - LUM-076 priority for a part of the values in a cue list, and feature groups of your own (123, 366)
+   - LUM-077 a time to fade in for each list, curves of your own for faders, and one fader for several parts of the values (124–126)
    - Ways to mix from plugins (122)
-   - Fades in and out, and curves, for lists and faders (124–126)
    - Masters of all kinds (131–137)
 
 ### B. The first real desk

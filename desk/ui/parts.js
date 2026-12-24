@@ -1094,7 +1094,7 @@ const parts = {
   },
 
   lists: {
-    name: "Cue lists", about: "All cue lists. Make them, and press Edit to change or delete one", group: CUES, size: [360, 500],
+    name: "Cue lists", about: "All cue lists. Make them, and press Edit to change or delete one", group: CUES, size: [360, 600],
     make(body) {
       const rows = make("ul", "lists");
       const form = make("form", "new-list");
@@ -1104,31 +1104,48 @@ const parts = {
       const priority = make("select");
       for (let n = 9; n >= 1; n--) priority.add(new Option({ 9: "9 highest", 5: "5 normal", 1: "1 lowest" }[n] ?? n, n));
       label.append(labelText, priority);
-      const partly = make("div", "partly");
-      const part = make("select");
-      part.ariaLabel = "Values with another priority";
-      const partPriority = make("select");
-      partPriority.add(new Option("as the list", "off"));
-      for (let n = 9; n >= 1; n--) partPriority.add(new Option(n, n));
-      partly.title = "Let some of the values have another priority than the rest of the list";
-      partly.append(make("span", "", "Other priority for"), part, partPriority);
-      const drawParts = (l) => {
-        const names = [...new Set([...OWN, ...Object.keys(state.features), ...Object.keys(l.priorities)])];
-        if (document.activeElement !== part && [...part.options].map((o) => o.value).join() !== names.join()) {
-          const was = part.value;
-          part.replaceChildren(...names.map((n) => new Option(title(n), n)));
-          if (names.includes(was)) part.value = was;
-        }
-        partPriority.ariaLabel = `Priority of ${title(part.value)} in ${listName(l)}`;
-        if (document.activeElement !== partPriority) partPriority.value = l.priorities[part.value] ?? "off";
+      // A setting for a part of the values: which part, and what it has.
+      const partly = (text, about, first, has, choices, command) => {
+        const e = make("div", "partly");
+        e.title = about;
+        const part = make("select");
+        part.ariaLabel = text;
+        const to = make("select");
+        e.append(make("span", "", text), part, to);
+        const fill = (select, options) => {
+          const now = options.map(([value, called]) => `${value} ${called}`).join();
+          if (document.activeElement === select || select.dataset.has === now) return;
+          const was = select.value;
+          select.dataset.has = now;
+          select.replaceChildren(...options.map(([value, called]) => new Option(called, value)));
+          if (options.some(([value]) => value === was)) select.value = was;
+        };
+        const show = () => {
+          const l = chosen();
+          const names = [...new Set([...first, ...Object.keys(state.features), ...Object.keys(l[has])])];
+          fill(part, names.map((n) => [n, title(n)]));
+          fill(to, choices(part.value));
+          to.ariaLabel = `${text} ${title(part.value)} in ${listName(l)}`;
+          if (document.activeElement !== to) to.value = l[has][part.value] ?? "off";
+        };
+        part.addEventListener("change", () => { part.blur(); show(); });
+        to.addEventListener("change", () => {
+          const l = chosen();
+          const value = to.value;
+          to.blur();
+          if (value !== "off" || l[has][part.value]) run(`${command} ${value} ${l.number} ${part.value}`);
+        });
+        return { e, draw: show };
       };
-      part.addEventListener("change", () => { part.blur(); draw(); });
-      partPriority.addEventListener("change", () => {
-        const l = chosen();
-        const to = partPriority.value;
-        partPriority.blur();
-        if (to !== "off" || l.priorities[part.value]) run(`priority ${to} ${l.number} ${part.value}`);
-      });
+      const own = partly("Other priority for", "Let some of the values have another priority than the rest of the list", OWN, "priorities",
+        () => [["off", "as the list"], ...[9, 8, 7, 6, 5, 4, 3, 2, 1].map((n) => [String(n), n])], "priority");
+      const moves = partly("Fader moves", "What the level does to each part of the values, and by which curve", OWN, "faders",
+        (part) => [["off", part === "dimmer" ? "As usual" : "Not at all"], ...state.curves.map((c) => [c.name, title(c.name)])], "fader");
+      const into = make("label");
+      const intoText = make("span");
+      const intoSeconds = field("Seconds to fade in", { inputMode: "decimal", size: 5, placeholder: "as cue" });
+      into.title = "How long its light fades in when it starts. Empty is as the first cue says";
+      into.append(intoText, intoSeconds);
       const how = make("label");
       const howText = make("span");
       const mix = make("select");
@@ -1142,13 +1159,14 @@ const parts = {
       fade.title = "How long its light fades out when it is released. Empty is as cues without a time";
       fade.append(fadeText, seconds);
       let shown = null; // the list and time in the field
+      let intoFor = null; // the same for fading in
       const chosen = () => state.lists.find((l) => l.chosen);
       const add = make("button", "", "New list");
       let editing = false;
       const turn = (on) => { editing = on; draw(); };
       const edit = button("Edit", () => turn(true));
       const change = changer({ word: "list", plain: true, done: () => turn(false) });
-      form.append(name, add, edit, label, partly, how, fade);
+      form.append(name, add, edit, label, own.e, how, moves.e, into, fade);
       form.addEventListener("submit", (event) => {
         event.preventDefault();
         if (!name.value.trim()) return say("Give the cue list a name first.", true);
@@ -1158,6 +1176,11 @@ const parts = {
       priority.addEventListener("change", () => { run(`priority ${priority.value} ${chosen().number}`); priority.blur(); });
       // Enter would make a new list.
       seconds.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); seconds.blur(); } });
+      intoSeconds.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); intoSeconds.blur(); } });
+      intoSeconds.addEventListener("change", () => {
+        run(`fadein ${intoSeconds.value.trim().replace(",", ".") || "off"} ${(intoFor ?? chosen()).number}`);
+        intoFor = null;
+      });
       seconds.addEventListener("change", () => {
         run(`release ${seconds.value.trim().replace(",", ".") || "off"} ${shown.number}`);
         shown = null;
@@ -1177,7 +1200,13 @@ const parts = {
         change.draw(l, { fixed: l.id === 1 });
         setText(labelText, `Priority of ${listName(l)}`);
         if (document.activeElement !== priority) priority.value = l.priority;
-        drawParts(l);
+        own.draw();
+        moves.draw();
+        if (document.activeElement !== intoSeconds || !intoFor) {
+          intoFor = { number: l.number };
+          setText(intoText, `Fade in of ${listName(l)}, seconds`);
+          intoSeconds.value = l.fade_in ?? "";
+        }
         setText(howText, `Dimmers of ${listName(l)}`);
         if (document.activeElement !== mix) mix.value = l.mix;
         // What is being typed is for the list that it was begun for.
@@ -1186,6 +1215,139 @@ const parts = {
         setText(fadeText, `Fade out of ${listName(l)}, seconds`);
         seconds.placeholder = state.default_time;
         seconds.value = l.release ?? "";
+      };
+      return { draw };
+    },
+  },
+
+  curves: {
+    name: "Fader curves", about: "Draw how a fader goes from down to up. Choose the curve for a list in Cue lists", group: CUES, size: [360, 400],
+    make(body) {
+      const which = make("select");
+      which.ariaLabel = "Curve";
+      const name = field("Name of a new curve", { maxLength: 30 });
+      const add = make("button", "", "New curve");
+      const gone = button("Delete", () => run(`curve ${which.value} off`));
+      const hint = make("p", "none");
+      const well = make("div", "curve");
+      const drawing = svg("svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none" });
+      const line = svg("polyline", {});
+      drawing.append(line);
+      well.append(drawing);
+      const form = make("form", "row");
+      form.append(name, add);
+      const top = make("div", "row");
+      top.append(which, gone);
+      const box = make("div", "curves");
+      box.append(top, well, hint, form);
+      body.append(box);
+
+      let points = [];
+      let held = null; // number of the point under the finger
+      let last = {}; // the last one that was pressed, and when
+      let wanted = null; // a new one, chosen when it is there
+      const now = () => state.curves.find((c) => c.name === which.value) ?? state.curves[0];
+      const round = (v) => Math.round(v * 10) / 10;
+      const save = () => run(`curve ${which.value} ${points.map(([x, y]) => `${round(x)} ${round(y)}`).join(" ")}`);
+      const drawPoints = () => {
+        const all = [[0, points[0][1]], ...points, [100, points.at(-1)[1]]];
+        line.setAttribute("points", all.map(([x, y]) => `${x},${100 - y}`).join(" "));
+        const own = now().own;
+        const dots = own ? points : [];
+        while (well.querySelectorAll("button").length > dots.length) well.querySelector("button:last-of-type").remove();
+        dots.forEach(([x, y], i) => {
+          let dot = well.querySelectorAll("button")[i];
+          if (!dot) {
+            dot = make("button");
+            dot.type = "button";
+            dot.addEventListener("keydown", (event) => key(event, i));
+            well.append(dot);
+          }
+          Object.assign(dot.style, { left: `${x}%`, top: `${100 - y}%` });
+          dot.ariaLabel = `Point ${i + 1}, fader at ${percent(x)} gives ${percent(y)}`;
+        });
+      };
+      // A point stays between those beside it.
+      const move = (i, x, y) => {
+        const low = i ? points[i - 1][0] + 0.5 : 0;
+        const high = i < points.length - 1 ? points[i + 1][0] - 0.5 : 100;
+        points[i] = [Math.min(high, Math.max(low, x)), Math.min(100, Math.max(0, y))];
+        drawPoints();
+        setText(hint, `Fader at ${percent(points[i][0])} gives ${percent(points[i][1])}`);
+      };
+      const drop = (i) => {
+        if (points.length < 3) return say("A curve has at least two points.", true);
+        points.splice(i, 1);
+        drawPoints();
+        save();
+      };
+      const key = (event, i) => {
+        const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[event.key];
+        if (event.key === "Delete" || event.key === "Backspace") { event.preventDefault(); return drop(i); }
+        if (!step) return;
+        event.preventDefault();
+        event.stopPropagation();
+        move(i, points[i][0] + step[0], points[i][1] + step[1]);
+        save();
+      };
+      const at = (event) => {
+        const r = well.getBoundingClientRect();
+        return [((event.clientX - r.left) / r.width) * 100, 100 - ((event.clientY - r.top) / r.height) * 100];
+      };
+      well.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 || !now().own) return;
+        event.stopPropagation();
+        const dot = event.target.closest("button");
+        held = dot ? [...well.querySelectorAll("button")].indexOf(dot) : null;
+        // The well has the pointer, so a double click does not tell which point.
+        const twice = held !== null && held === last.i && event.timeStamp - last.at < 400;
+        last = { i: held, at: event.timeStamp };
+        if (twice) {
+          const i = held;
+          held = null;
+          last = {};
+          return drop(i);
+        }
+        if (held === null) {
+          if (points.length >= 20) return say("A curve has at most 20 points.", true);
+          const [x, y] = at(event);
+          const next = points.findIndex((p) => p[0] > x);
+          held = next < 0 ? points.length : next;
+          points.splice(held, 0, [x, y]);
+          move(held, x, y);
+        }
+        well.setPointerCapture(event.pointerId);
+      });
+      well.addEventListener("pointermove", (event) => { if (held !== null) move(held, ...at(event)); });
+      const lift = () => { if (held !== null) { held = null; save(); } };
+      well.addEventListener("pointerup", lift);
+      well.addEventListener("pointercancel", () => { held = null; draw(); });
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const word = name.value.trim().toLowerCase().replace(/\s+/g, "_");
+        if (!word) return say("Give the curve a name first.", true);
+        if (state.curves.some((c) => c.name === word)) return say(`${title(word)} is there already.`, true);
+        wanted = word;
+        run(`curve ${word} 0 0 50 50 100 100`);
+        name.value = "";
+      });
+      which.addEventListener("change", () => { which.blur(); draw(); });
+      const draw = () => {
+        if (held !== null) return;
+        const names = state.curves.map((c) => c.name);
+        if (document.activeElement !== which && which.dataset.has !== names.join()) {
+          const was = which.value;
+          which.dataset.has = names.join();
+          which.replaceChildren(...names.map((n) => new Option(title(n), n)));
+          if (names.includes(was)) which.value = was;
+        }
+        if (names.includes(wanted)) { which.value = wanted; wanted = null; }
+        const c = now();
+        points = c.points.map((p) => [...p]);
+        gone.disabled = !c.own;
+        well.classList.toggle("own", c.own);
+        setText(hint, c.own ? "Drag a point. Press next to it for a new one, twice on it to remove it." : "This one is always there. Make a new curve to draw your own.");
+        drawPoints();
       };
       return { draw };
     },

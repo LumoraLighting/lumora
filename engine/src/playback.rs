@@ -199,7 +199,7 @@ struct Track {
     /// The value, and how much this covers what is under it, where 65535 is
     /// all. Only needed until `settled_us`, so they are not in the way of the
     /// rest, which is read for every frame.
-    fades: Box<(Fade, Fade)>,
+    fades: Box<(Fade, Fade, Fade)>,
     /// What was under it when the fade began. The fade counts on that, so only
     /// what has changed there since is added, as far as it is not covered.
     base: u16,
@@ -220,6 +220,8 @@ struct Track {
 struct Begin {
     from: u16,
     cover: u16,
+    /// How much of `from` is of the list itself, for its level.
+    mine: u16,
     base: u16,
     /// Whether other lists hold the attribute too.
     shared: bool,
@@ -271,8 +273,17 @@ impl Track {
             time,
             s.curve,
         )?;
+        let mine = Fade::new(
+            i64::from(begin.mine),
+            if released { 0 } else { i64::from(to) },
+            vt,
+            s.delay_us,
+            time,
+            time,
+            s.curve,
+        )?;
         Ok(Track {
-            fades: Box::new((fade, cover)),
+            fades: Box::new((fade, cover, mine)),
             base: begin.base,
             target: to,
             end_us: i128::from(vt) + span,
@@ -298,6 +309,15 @@ impl Track {
         }
     }
 
+    /// How much of the value is of the list, and not of what was there before.
+    fn mine(&self, vt: i64) -> u16 {
+        match i128::from(vt) < self.settled_us {
+            true => self.fades.2.value_at(vt),
+            false if self.released => 0,
+            false => self.target,
+        }
+    }
+
     /// It has not reached its target.
     fn moving(&self, vt: i64) -> bool {
         i128::from(vt) < self.end_us && !(self.released && self.value(vt) == self.target)
@@ -314,13 +334,37 @@ impl Track {
             .fades
             .1
             .retarget(vt, 0, s.delay_us, s.up_us, s.down_us, s.curve)?;
+        let mine = self
+            .fades
+            .2
+            .retarget(vt, 0, s.delay_us, s.up_us, s.down_us, s.curve)?;
         let end = i128::from(vt) + i128::from(s.delay_us) + i128::from(s.down_us);
         Ok(Track {
             released: true,
             settled_us: self.settled_us.max(end),
-            fades: Box::new((self.fades.0.clone(), cover)),
+            fades: Box::new((self.fades.0.clone(), cover, mine)),
             ..self.clone()
         })
+    }
+}
+
+/// A curve for a fader: where it is, and what that gives. In between it goes
+/// straight. The first are in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Shape(pub Vec<(u16, u16)>);
+
+impl Shape {
+    pub fn of(&self, at: u16) -> u16 {
+        let next = self.0.partition_point(|(x, _)| *x < at);
+        match (next.checked_sub(1).map(|i| self.0[i]), self.0.get(next)) {
+            (Some((x0, y0)), Some(&(x1, y1))) => {
+                let part = u32::from(at - x0) * u32::from(FULL) / u32::from(x1 - x0).max(1);
+                between(y0, y1, part.min(u32::from(FULL)) as u16)
+            }
+            (None, Some(&(_, y))) | (Some((_, y)), None) => y,
+            (None, None) => at,
+        }
     }
 }
 
@@ -624,6 +668,12 @@ struct Playing {
     /// Virtual time at which the last fade command was given.
     started_us: Option<i64>,
     level: u16,
+    /// How long its light fades in when it starts, in place of the times of the cue.
+    #[serde(default)]
+    fade_us: Option<i64>,
+    /// What its level does to attributes and groups of them.
+    #[serde(default)]
+    faders: BTreeMap<String, Shape>,
     priority: u8,
     /// For attributes and groups of them that have another one.
     #[serde(default)]
@@ -641,6 +691,8 @@ impl Default for Playing {
             current: None,
             started_us: None,
             level: FULL,
+            fade_us: None,
+            faders: BTreeMap::new(),
             priority: NORMAL,
             priorities: BTreeMap::new(),
             mix: Mix::Latest,
@@ -677,31 +729,6 @@ fn dims<'a>(name: &str, list: u64, near: impl Fn(&str) -> Option<&'a [Layer]>) -
         Some((DIMMER, _)) => !near(DIMMER).is_some_and(|p| p.iter().any(|l| l.list == list)),
         _ => attribute == DIMMER,
     }
-}
-
-/// How much of an effect shows, after what other lists have set since for the
-/// attribute that it moves. 65535 for all that is not an effect.
-fn shows<'a>(
-    name: &str,
-    layer: &Layer,
-    vt: i64,
-    near: impl Fn(&str) -> Option<&'a [Layer]>,
-) -> u16 {
-    let Some((attribute, Param::Amount)) = effects::split(name) else {
-        return FULL;
-    };
-    near(attribute)
-        .into_iter()
-        .flatten()
-        .fold(FULL, |shows, over| {
-            let cover = over.track.covers(vt);
-            match over.list == layer.list {
-                true => between(shows, FULL, cover),
-                // One that mixes takes nothing away.
-                false if over.mix.is_none() && over.rank > layer.rank => between(shows, 0, cover),
-                false => shows,
-            }
-        })
 }
 
 fn position(order: &[String], cue_id: &str) -> Result<usize, Error> {
@@ -1331,6 +1358,42 @@ impl Playback {
         self.course = None;
     }
 
+    pub fn fade_in(&self, list: u64) -> Option<i64> {
+        self.lists.get(&list)?.fade_us
+    }
+
+    /// `None` is as the cues say.
+    pub fn set_fade_in(&mut self, list: u64, us: Option<i64>) {
+        self.lists.entry(list).or_default().fade_us = us;
+    }
+
+    pub fn faders(&self, list: u64) -> BTreeMap<String, Shape> {
+        let list = self.lists.get(&list);
+        list.map_or_else(BTreeMap::new, |l| l.faders.clone())
+    }
+
+    /// What the level of a list does to attributes and groups of them. Without any it
+    /// scales the dimmers. What that changes on stage fades.
+    pub fn set_faders(
+        &mut self,
+        list: u64,
+        faders: BTreeMap<String, Shape>,
+        now_us: i64,
+        s: FadeSettings,
+    ) -> Result<(), Error> {
+        if self.faders(list) == faders {
+            return Ok(());
+        }
+        let vt = self.virtual_time(now_us)?;
+        let held = self.tracks.0.iter().filter(|h| !is_offset(&h.key.1));
+        let seen: Result<Vec<_>, Error> = held.map(|h| self.seen(&h.key, now_us, vt)).collect();
+        let seen = seen?;
+        self.lists.entry(list).or_default().faders = faders;
+        self.course = None;
+        self.last_us = Some(now_us);
+        self.settle(seen, now_us, s)
+    }
+
     pub fn priority(&self, list: u64) -> u8 {
         self.lists.get(&list).map_or(NORMAL, |l| l.priority)
     }
@@ -1494,6 +1557,7 @@ impl Playback {
                 let there = Begin {
                     from: l.track.target,
                     cover: FULL,
+                    mine: l.track.target,
                     base: l.track.default,
                     shared: false,
                 };
@@ -1645,6 +1709,7 @@ impl Playback {
         let begin = Begin {
             from: seen.unwrap_or(old),
             cover: 0,
+            mine: 0,
             base,
             shared: !layers.is_empty(),
         };
@@ -1675,10 +1740,9 @@ impl Playback {
             }
             held = true;
             let by = i64::from(track.value(vt)) - none;
-            let level = self.level(*list);
-            sum += match level < FULL && dims(name, *list, &near) {
-                true => by * i64::from(level) / i64::from(FULL),
-                false => by,
+            sum += match self.fader(name, *list, &near).0 {
+                FULL => by,
+                level => by * i64::from(level) / i64::from(FULL),
             };
         }
         let value = sum.clamp(0, i64::from(FULL)) as u16;
@@ -1688,6 +1752,70 @@ impl Playback {
             value,
             held,
         }
+    }
+
+    /// How far up a list is for an attribute, by its level and curves. And whether
+    /// that scales the value, as for a dimmer, or fades it in over what is under it.
+    fn fader<'a>(
+        &self,
+        name: &str,
+        list: u64,
+        near: impl Fn(&str) -> Option<&'a [Layer]>,
+    ) -> (u16, bool) {
+        let Some(playing) = self.lists.get(&list) else {
+            return (FULL, true);
+        };
+        let (level, faders) = (playing.level, &playing.faders);
+        if faders.is_empty() {
+            return match level < FULL && dims(name, list, near) {
+                true => (level, true),
+                false => (FULL, true),
+            };
+        }
+        if dims(name, list, near) {
+            let shape = part_of(faders, name);
+            return (shape.map_or(level, |s| s.of(level)), true);
+        }
+        let attribute = match effects::split(name) {
+            Some((attribute, Param::Amount | Param::Offset)) => attribute,
+            Some(_) => return (FULL, true),
+            None => name,
+        };
+        match part_of(faders, attribute).filter(|_| !is_light(attribute)) {
+            Some(shape) => (shape.of(level), is_offset(name)),
+            None => (FULL, true),
+        }
+    }
+
+    /// How much of an effect shows, after what other lists have set since for the
+    /// attribute that it moves. 65535 for all that is not an effect.
+    fn shows<'a>(
+        &self,
+        name: &str,
+        layer: &Layer,
+        vt: i64,
+        near: impl Fn(&str) -> Option<&'a [Layer]>,
+    ) -> u16 {
+        let Some((attribute, Param::Amount)) = effects::split(name) else {
+            return FULL;
+        };
+        near(attribute)
+            .into_iter()
+            .flatten()
+            .fold(FULL, |shows, over| {
+                let mut cover = over.track.covers(vt);
+                if let (level, false) = self.fader(attribute, over.list, &near) {
+                    cover = between(0, cover, level);
+                }
+                match over.list == layer.list {
+                    true => between(shows, FULL, cover),
+                    // One that mixes takes nothing away.
+                    false if over.mix.is_none() && over.rank > layer.rank => {
+                        between(shows, 0, cover)
+                    }
+                    false => shows,
+                }
+            })
     }
 
     /// The result of these layers of `key`, of which there is at least one.
@@ -1726,10 +1854,7 @@ impl Playback {
                     out.own = under;
                     continue;
                 }
-                let level = match dims(name, layer.list, &near) {
-                    true => self.level(layer.list),
-                    false => FULL,
-                };
+                let level = self.fader(name, layer.list, &near).0;
                 let cover = t.covers(vt);
                 out = Pile {
                     under,
@@ -1751,13 +1876,24 @@ impl Playback {
             let open = moved * i64::from(FULL - cover) / i64::from(FULL);
             let own = (i64::from(v) + open).clamp(0, i64::from(FULL)) as u16;
             let mut value = own;
-            let level = self.level(layer.list);
-            if level < FULL && dims(name, layer.list, &near) {
-                value = between(value, between(0, value, level), cover);
+            let (mut level, scales) = self.fader(name, layer.list, &near);
+            if level < FULL {
+                if t.snap && !scales {
+                    level = if level > FULL / 2 { FULL } else { 0 };
+                }
+                // Only of what is of this list, so that nothing shows on the way in
+                // or out of a list that is down.
+                let mut take = i64::from(t.mine(vt));
+                if !scales {
+                    take -= i64::from(between(0, under, cover));
+                }
+                let (full, off) = (i64::from(FULL), i64::from(FULL - level));
+                let less = (2 * take * off + full).div_euclid(2 * full);
+                value = (i64::from(own) - less).clamp(0, full) as u16;
             }
             let shows = match self.lists.len() {
                 0 | 1 => FULL,
-                _ => shows(name, layer, vt, &near),
+                _ => self.shows(name, layer, vt, &near),
             };
             if shows < FULL {
                 value = between(under, value, shows);
@@ -1834,10 +1970,7 @@ impl Playback {
             let claim = |l: &Layer| Claim {
                 list: l.list,
                 target: l.track.target,
-                level: match dims(name, l.list, near) {
-                    true => self.level(l.list),
-                    false => FULL,
-                },
+                level: self.fader(name, l.list, near).0,
                 cover: l.track.covers(vt),
                 moving: l.moving(vt),
                 released: l.track.released,
@@ -2260,11 +2393,23 @@ impl Playback {
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
         let (plan, ready) = self.ahead(list, cues, cue_id)?;
         let target = ahead(cues.aims(cue_id)?, cues.changes(cue_id)?, &plan, &ready);
+        // A list that starts can have a time for all.
+        let first = self.lists.get(&list).filter(|l| l.current.is_none());
+        let whole = first.and_then(|l| l.fade_us).map(|us| FadeSettings {
+            delay_us: 0,
+            up_us: us,
+            down_us: us,
+            ..s
+        });
+        let s = whole.unwrap_or(s);
         let times = cues.own_times(cue_id)?;
         let delays = Delays::new(cues.shifts(cue_id)?);
         let time = |k: &Key| {
             if ready.contains(&k.0) && !is_light(&k.1) {
                 return PREPARE;
+            }
+            if let Some(s) = whole {
+                return s;
             }
             let s = cues::time_of(times, &k.1, s);
             let delay_us = s.delay_us.saturating_add(delays.of(&k.0, &k.1));
@@ -2591,6 +2736,7 @@ impl Playback {
             let begin = Begin {
                 from: here.own,
                 cover: t.covers(vt),
+                mine: t.mine(vt),
                 base: here.under,
                 shared,
             };
@@ -2608,10 +2754,15 @@ impl Playback {
                     if set {
                         layers[i].rank = rank;
                     }
-                    let begin = Begin {
-                        from: seen.unwrap_or(begin.from),
-                        ..begin
-                    };
+                    let mut begin = begin;
+                    if let Some(seen) = seen {
+                        begin.from = seen;
+                        // The level has nothing to do with what the programmer had.
+                        let near = |a: &str| self.tracks.get(&k.0, a);
+                        if self.fader(&k.1, list, near).0 < FULL {
+                            (begin.cover, begin.mine) = (0, 0);
+                        }
+                    }
                     match (same && seen.is_none(), t.released) {
                         (true, false) => t,
                         (true, true) => {
@@ -2619,7 +2770,7 @@ impl Playback {
                             Track {
                                 released: false,
                                 settled_us: t.settled_us.max(new.settled_us),
-                                fades: Box::new((t.fades.0, new.fades.1)),
+                                fades: Box::new((t.fades.0, new.fades.1, new.fades.2)),
                                 ..t
                             }
                         }
@@ -2676,6 +2827,7 @@ impl Playback {
                 let begin = Begin {
                     from: v,
                     cover: l.track.covers(vt),
+                    mine: v,
                     base: l.track.default,
                     shared: true,
                 };
@@ -2703,6 +2855,7 @@ impl Playback {
                 let begin = Begin {
                     from: old.map_or(aim.value, |l| l.track.value(vt)),
                     cover: old.map_or(0, |l| l.track.covers(vt)),
+                    mine: 0,
                     base: form.0,
                     shared: true,
                 };
@@ -2759,6 +2912,7 @@ impl Playback {
         let begin = Begin {
             from: from.clamp(0, i64::from(FULL)) as u16,
             cover: old.map_or(0, |t| t.covers(vt)),
+            mine: 0,
             base: NO_OFFSET,
             shared: false,
         };
@@ -2831,6 +2985,7 @@ impl Playback {
         let begin = Begin {
             from,
             cover: 0,
+            mine: 0,
             base: old,
             shared,
         };
