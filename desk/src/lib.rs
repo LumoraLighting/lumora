@@ -9,6 +9,7 @@ pub mod canvas;
 pub mod earlier;
 pub mod editor;
 pub mod gdtf;
+pub mod hands;
 pub mod history;
 pub mod keys;
 pub mod macros;

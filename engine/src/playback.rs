@@ -590,10 +590,43 @@ fn position(order: &[String], cue_id: &str) -> Result<usize, Error> {
     found.ok_or(Error::CurrentCueMissing)
 }
 
+/// A programmer value that fades. It takes real time, so a pause of the cues does
+/// not hold it.
+#[derive(Debug, Clone, Copy)]
+struct Glide {
+    place: Place,
+    fades: bool,
+    /// Nothing is what lies under the programmer, also while that changes.
+    from: Option<u16>,
+    to: Option<u16>,
+    start_us: i64,
+    us: i64,
+}
+
+impl Glide {
+    fn is_over(&self, now_us: i64) -> bool {
+        now_us.saturating_sub(self.start_us) >= self.us
+    }
+
+    /// The value at a time before it is over.
+    fn at(&self, under: u16, now_us: i64) -> u16 {
+        if !self.fades {
+            // What an effect is like stays until the effect is gone.
+            let stays = self.place.param.and(self.from);
+            return self.to.or(stays).unwrap_or(under);
+        }
+        let [from, to] = [self.from, self.to].map(|v| i128::from(v.unwrap_or(under)));
+        let gone = i128::from(now_us.saturating_sub(self.start_us).max(0));
+        (from + (to - from) * gone / i128::from(self.us.max(1))) as u16
+    }
+}
+
 pub struct Playback {
     renderer: Renderer,
     /// These override the cues.
     programmer: BTreeMap<Key, (Place, u16)>,
+    /// Those of them that are on their way, and those that fade out.
+    glides: BTreeMap<Key, Glide>,
     lists: BTreeMap<u64, Playing>,
     /// Of the lists with units that can get ready.
     plans: BTreeMap<u64, Plan>,
@@ -619,6 +652,7 @@ impl Playback {
         Playback {
             renderer,
             programmer: BTreeMap::new(),
+            glides: BTreeMap::new(),
             lists: BTreeMap::new(),
             plans: BTreeMap::new(),
             tracks: Arc::default(),
@@ -684,6 +718,7 @@ impl Playback {
         self.renderer = renderer;
         self.fit();
         self.clear_programmer(None, None);
+        self.glides.clear();
     }
 
     /// Drop what the patch has no place for.
@@ -758,6 +793,7 @@ impl Playback {
         let key = (fixture.to_string(), attribute.to_string());
         let place = Place::find(self.renderer.places(), fixture, attribute);
         let place = place.ok_or(Error::UnknownAttribute)?;
+        self.glides.retain(|k, g| *k != key || g.to == Some(value));
         self.programmer.insert(key, (place, value));
         let course = self.course.as_ref();
         if place.param.is_some() && course.is_some_and(|c| c.row(place.at).is_none()) {
@@ -772,6 +808,79 @@ impl Playback {
         self.programmer.retain(|(f, a), _| {
             fixture.is_some_and(|x| x != f) || attribute.is_some_and(|x| x != a)
         });
+    }
+
+    /// Put these in place of all programmer values. With `fade`, a time and what it
+    /// is now, what changes fades: from and to what lies under the programmer
+    /// where only one of both has a value. Fades to a value that stays go on.
+    pub fn change_programmer(
+        &mut self,
+        values: &BTreeMap<Key, u16>,
+        fade: Option<(i64, i64)>,
+    ) -> Result<(), Error> {
+        for (unit, attribute) in values.keys() {
+            self.settable(unit, attribute)?;
+        }
+        let old = std::mem::take(&mut self.programmer);
+        let mut before = std::mem::take(&mut self.glides);
+        for ((unit, attribute), v) in values {
+            self.set_programmer(unit, attribute, i64::from(*v))?;
+        }
+        let goes_on = |k: &Key, g: &Glide| g.to == values.get(k).copied();
+        let Some((us, now_us)) = fade.filter(|(us, _)| *us > 0) else {
+            before.retain(|k, g| goes_on(k, g));
+            self.glides = before;
+            return Ok(());
+        };
+        let vt = self.virtual_time(now_us)?;
+        let keys: BTreeSet<&Key> = old
+            .keys()
+            .chain(values.keys())
+            .chain(before.keys())
+            .collect();
+        for k in keys {
+            let to = values.get(k).copied();
+            let glide = before.get(k).filter(|g| !g.is_over(now_us));
+            if let Some(g) = glide.filter(|g| goes_on(k, g)) {
+                self.glides.insert(k.clone(), *g);
+                continue;
+            }
+            let (default, snap) = self.settable(&k.0, &k.1)?;
+            let from = match glide {
+                Some(g) => {
+                    let layers = self.tracks.get(&k.0, &k.1);
+                    let under = layers.map_or(default, |l| self.pile(k, l, vt).value);
+                    Some(g.at(under, now_us))
+                }
+                None => old.get(k).map(|(_, v)| *v),
+            };
+            if from == to {
+                continue;
+            }
+            let place = Place::find(self.renderer.places(), &k.0, &k.1);
+            let glide = Glide {
+                place: place.ok_or(Error::UnknownAttribute)?,
+                fades: !snap,
+                from,
+                to,
+                start_us: now_us,
+                us,
+            };
+            self.glides.insert(k.clone(), glide);
+        }
+        self.course = None;
+        Ok(())
+    }
+
+    /// The programmer value of this that is on its way: where it is now, and
+    /// whether it fades out.
+    pub fn glide(&self, key: &Key, now_us: i64) -> Option<(u16, bool)> {
+        let glide = self.glides.get(key).filter(|g| !g.is_over(now_us))?;
+        let (default, _) = self.settable(&key.0, &key.1).ok()?;
+        let vt = self.virtual_time(now_us).ok()?;
+        let layers = self.tracks.get(&key.0, &key.1);
+        let under = layers.map_or(default, |l| self.pile(key, l, vt).value);
+        Some((glide.at(under, now_us), glide.to.is_none()))
     }
 
     fn check_time(&self, now_us: i64) -> Result<(), Error> {
@@ -1224,6 +1333,7 @@ impl Playback {
         let names = self.renderer.places();
         let places = self.tracks.0.iter().map(|h| h.place);
         let places = places.chain(self.programmer.values().map(|(place, _)| *place));
+        let places = places.chain(self.glides.values().map(|g| g.place));
         let effects = places.filter(|p| p.param.is_some()).map(|p| p.at);
         let mut effects: Vec<u32> = effects.collect();
         effects.sort_unstable();
@@ -1300,7 +1410,11 @@ impl Playback {
 
     /// Put the programmer over it. Returns the values by place without effects,
     /// and the effects.
-    fn override_with(&self, course: &Course) -> (Vec<Option<u16>>, Vec<(u32, Params)>) {
+    fn override_with(
+        &self,
+        course: &Course,
+        now_us: i64,
+    ) -> (Vec<Option<u16>>, Vec<(u32, Params)>) {
         let mut values = course.values.clone();
         let mut effects = course.effects.clone();
         for &(Place { at, param }, v) in self.programmer.values() {
@@ -1309,6 +1423,23 @@ impl Playback {
                 Some(param) => {
                     if let Some(row) = course.row(at) {
                         effects[row].1[param as usize] = v;
+                    }
+                }
+            }
+        }
+        for glide in self.glides.values().filter(|g| !g.is_over(now_us)) {
+            let at = glide.place.at as usize;
+            match glide.place.param {
+                // It goes back to what lies under it at once.
+                None if !glide.fades && glide.to.is_none() => {}
+                None => {
+                    let under = course.values[at].unwrap_or(self.renderer.defaults()[at]);
+                    values[at] = Some(glide.at(under, now_us));
+                }
+                Some(param) => {
+                    if let Some(row) = course.row(glide.place.at) {
+                        let under = course.effects[row].1[param as usize];
+                        effects[row].1[param as usize] = glide.at(under, now_us);
                     }
                 }
             }
@@ -1343,7 +1474,7 @@ impl Playback {
         let vt = self.virtual_time(now_us)?;
         let mut course = self.course();
         self.go_on(&mut course, vt);
-        let (plain, running) = self.override_with(&course);
+        let (plain, running) = self.override_with(&course, now_us);
         Ok(self.finish(plain, &running, vt))
     }
 
@@ -1356,7 +1487,8 @@ impl Playback {
         let course = self.course.take().filter(|c| c.vt <= vt);
         let mut course = course.unwrap_or_else(|| self.course());
         self.go_on(&mut course, vt);
-        let (plain, running) = self.override_with(&course);
+        self.glides.retain(|_, g| !g.is_over(now_us));
+        let (plain, running) = self.override_with(&course, now_us);
         self.course = Some(course);
         let names = self.renderer.places();
         self.clocks.update(&running, names, vt, &self.beat);
@@ -1713,7 +1845,7 @@ impl Playback {
                 None => 0,
             };
             let now = self.programmer.get(k).map_or_else(on_stage, |(_, v)| *v);
-            !glows(&k.1, now)
+            !glows(&k.1, now) && !self.glides.contains_key(k)
         };
         let mut layers = self.tracks.unit(unit).iter().flat_map(|h| &*h.layers);
         next.lights.iter().all(dark) && layers.all(|l| l.list == list || l.track.released)

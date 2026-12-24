@@ -871,18 +871,77 @@ const parts = {
     name: "Set by hand", about: "Clear the values, undo and redo", group: LIGHT, size: [300, 110],
     make(body) {
       const box = make("div", "tiles");
+      const heading = body.parentElement?.querySelector("h2");
       const clear = button("Clear", () => run("clear"));
       const back = signed("undo", "Undo", () => run("undo"));
       const again = signed("redo", "Redo", () => run("redo"));
       box.append(clear, back, again);
       body.append(box);
       return { draw() {
+        const now = state.programmers.find((p) => p.chosen);
+        const one = state.programmers.length === 1 && now.on && !now.name;
+        if (heading) setText(heading, one ? "Set by hand" : `Set by hand in ${[now.number, now.name].filter(Boolean).join(" ")}${now.on ? "" : ", paused"}`);
         clear.disabled = !state.programmer;
         for (const [b, what] of [[back, state.undo], [again, state.redo]]) {
           b.disabled = !what;
           b.title = what ?? "";
         }
         setText(clear, state.programmer ? `Clear ${state.programmer} value${state.programmer === 1 ? "" : "s"}` : "Clear");
+      } };
+    },
+  },
+
+  programmers: {
+    name: "Programmers", about: "Versions of what is set by hand, to compare and fade between", group: LIGHT, size: [420, 330],
+    make(body) {
+      const rows = make("ul", "lists hands");
+      const form = make("form", "hand");
+      const name = field("Name", { maxLength: 60 });
+      const priority = make("select");
+      for (let n = 9; n >= 1; n--) priority.add(new Option({ 9: "9 highest", 5: "5 normal", 1: "1 lowest" }[n] ?? n, n));
+      const seconds = field("Fade in seconds", { inputMode: "decimal", size: 4, placeholder: "0" });
+      const labelled = (text, input) => { const l = make("label"); l.append(make("span", "", text), input); return l; };
+      const chosen = () => state.programmers.find((p) => p.chosen);
+      seconds.value = localStorage.getItem("lumora-hand-fade") ?? "";
+      const time = () => seconds.value.trim().replace(",", ".") || "0";
+      seconds.addEventListener("change", () => localStorage.setItem("lumora-hand-fade", seconds.value.trim()));
+      const buttons = make("div", "row");
+      const gone = button("Delete", () => run(`programmer delete ${chosen().number}`));
+      buttons.append(button("New", () => run("programmer new")), button("Copy", () => run(`programmer copy ${chosen().number}`)), gone);
+      const setName = () => { const text = name.value.trim(); if (text && text !== chosen().name) run(`programmer ${chosen().number} ${text}`); };
+      const own = make("div", "row");
+      own.append(labelled("Name", name), labelled("Priority", priority));
+      buttons.append(labelled("Fade in seconds", seconds));
+      form.append(own, buttons);
+      form.addEventListener("submit", (event) => { event.preventDefault(); document.activeElement.blur(); });
+      name.addEventListener("change", setName);
+      priority.addEventListener("change", () => { run(`programmer priority ${chosen().number} ${priority.value}`); priority.blur(); });
+      const box = make("div", "many");
+      const scroll = make("div", "scroll");
+      scroll.append(rows);
+      box.append(scroll, form);
+      body.append(box);
+      const fill = filled(rows, ([number, called, on, chosen, priority, values]) => {
+        const row = make("li", on ? "live" : "");
+        const about = [`${values || "no"} value${values === 1 ? "" : "s"}`, priority !== 5 && `priority ${priority}`].filter(Boolean).join(", ");
+        const choose = button("", () => run(`programmer ${number}`), "choose");
+        choose.append(make("small", "", number), called ?? "", make("span", "", about));
+        choose.ariaPressed = chosen;
+        choose.title = "Work in this one";
+        const turn = button(on ? "On" : "Paused", () => run(`programmer ${on ? "pause" : "on"} ${number} ${time()}`), "turn");
+        turn.ariaPressed = on;
+        turn.ariaLabel = `Programmer ${number} is ${on ? "on" : "paused"}`;
+        const only = button("Only this", () => run(`programmer only ${number} ${time()}`));
+        only.title = "Pause the others and work in this one";
+        row.append(choose, turn, only);
+        return row;
+      });
+      return { draw() {
+        fill(state.programmers.map((p) => [p.number, p.name, p.on, p.chosen, p.priority, p.values]));
+        const now = chosen();
+        if (document.activeElement !== name) name.value = now.name ?? "";
+        if (document.activeElement !== priority) priority.value = now.priority;
+        gone.disabled = state.programmers.length === 1 && !now.values && !now.name;
       } };
     },
   },

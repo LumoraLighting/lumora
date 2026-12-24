@@ -9,7 +9,7 @@
 //! programmer values show at once, and so does an edit of the current cue.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lumora_engine::cells;
 use lumora_engine::client::Client;
 use lumora_engine::cues::{CueList, Shift};
-use lumora_engine::effects::{Param, SPEED_UNIT};
+use lumora_engine::effects::{self, Param, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::output::Output;
 use lumora_engine::playback::{Key, Playback};
@@ -37,6 +37,7 @@ use crate::actions;
 use crate::apps;
 use crate::canvas::{self, Page};
 use crate::editor::{self, Editor, Place, Target};
+use crate::hands::Hands;
 use crate::history::{History, Made, Snapshot};
 use crate::keys::{Line, Piece};
 use crate::macros;
@@ -195,6 +196,8 @@ pub struct Runner {
     /// The show as last loaded or saved.
     saved: Show,
     saved_pages: Vec<Page>,
+    /// See [`Hands::worth`].
+    saved_hands: Hands,
     /// The canvas. The show in the editor has none.
     pages: Vec<Page>,
     /// Goes up with every change of the pages, also over a restart.
@@ -282,6 +285,7 @@ impl Runner {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let mut runner = Runner {
             saved_pages: pages.clone(),
+            saved_hands: Hands::default(),
             saved_settings: settings.clone(),
             settings,
             settings_count: 0,
@@ -294,11 +298,15 @@ impl Runner {
             id: None,
             sent: Sent::default(),
             universes: Vec::new(),
-            saved: show.clone(),
+            saved: Show {
+                hands: Hands::default(),
+                ..show.clone()
+            },
             editor: Editor::new(rig, show),
             linked: RefCell::new(None),
             fade,
         };
+        runner.saved_hands = runner.editor.hands().worth();
         runner.tell(0, false)?;
         runner.link.act(Do::Tempo(tempo), 0)?;
         Ok(runner)
@@ -316,7 +324,7 @@ impl Runner {
                 return Err(ODD.into());
             };
             let values = values.into_iter().map(|(u, a, v)| ((u, a), v));
-            self.editor.hold(values);
+            self.editor.hold(values.collect());
         }
         self.tell(0, false)?;
         if !loaded {
@@ -483,12 +491,14 @@ impl Runner {
         show.tempo = self.tempo(0);
         show.pages = self.pages.clone();
         show.plugins = self.settings.clone();
+        show.hands = self.editor.hands_to_keep();
         show
     }
 
     pub fn saved(&mut self) {
         self.saved = self.editor.show().clone();
         self.saved_pages = self.pages.clone();
+        self.saved_hands = self.editor.hands().worth();
         self.saved_settings = self.settings.clone();
     }
 
@@ -549,7 +559,9 @@ impl Runner {
         self.settings_count += 1;
         self.tell_settings();
         self.link.act(Do::Tempo(show.tempo), now_us)?;
+        let hands = std::mem::take(&mut show.hands);
         self.editor.replace(show);
+        self.editor.set_hands(hands);
         self.tell(now_us, false)
     }
 
@@ -580,6 +592,7 @@ impl Runner {
     pub fn is_saved(&self) -> bool {
         self.saved == *self.editor.show()
             && self.saved_pages == self.pages
+            && self.saved_hands == self.editor.hands().worth()
             && self.saved_settings == self.settings
     }
 
@@ -1049,7 +1062,9 @@ impl Runner {
                 let default = self.editor.profile(&t.unit)?.default(&name)?;
                 u16::try_from(default).ok()
             };
-            Some((t.clone(), plain.get(&t.unit, &name).or_else(default)?))
+            let own = self.editor.own(&t.unit, &name);
+            let now = own.or_else(|| plain.get(&t.unit, &name));
+            Some((t.clone(), now.or_else(default)?))
         };
         let now: BTreeMap<Target, u16> = units.iter().filter_map(level).collect();
         self.editor
@@ -1063,6 +1078,8 @@ impl Runner {
             false => BTreeMap::new(),
         };
         let words: Vec<&str> = rest.split_whitespace().collect();
+        let set = self.editor.programmer().len();
+        let held = self.editor.hands().0.get(&self.editor.hand()).cloned();
         let mut reply = match words[..] {
             ["by", ref amount @ ..] if self.editor.sets(word) => {
                 self.change_by(word, amount, now_us)?
@@ -1072,6 +1089,17 @@ impl Runner {
                 None => return Err(actions::unknown(word)),
             },
         };
+        let now = self.editor.hands().0.get(&self.editor.hand());
+        if let (Some(old), Some(now)) = (held, now) {
+            if word != "programmer"
+                && !now.on
+                && now.values.len() >= set
+                && old.values != now.values
+            {
+                let what = editor::call_hand(self.editor.hand(), now);
+                reply += &format!(". {what} is paused, so no lamp shows it");
+            }
+        }
         let before = self.universes.clone();
         self.tell(now_us, false)?;
         if word == "store" {
@@ -1135,7 +1163,15 @@ impl Runner {
             let values = values.into_iter();
             values.map(move |(attribute, v)| ((unit.clone(), attribute), v))
         };
-        Ok(units.into_iter().flat_map(of).collect())
+        let mut all: BTreeMap<Key, u16> = units.into_iter().flat_map(of).collect();
+        // For the programmer that is worked in, the others are like cues.
+        let others = self.editor.hands().active(0).into_iter();
+        for (_, hand) in others.filter(|(n, _)| *n != self.editor.hand()) {
+            let parts = hand.values.iter();
+            let parts = parts.filter(|((_, a), _)| effects::split(a).is_some());
+            all.extend(parts.map(|(k, e)| (k.clone(), e.value)));
+        }
+        Ok(all)
     }
 
     /// Tell the engine what has changed in the show and the programmer.
@@ -1146,6 +1182,7 @@ impl Runner {
         if self.sent.revision == revision && stored.is_none() {
             return Ok(());
         }
+        let hands_us = self.editor.take_hands_us();
         let whole = self.sent.revision.is_none();
         let now = &self.editor.show().lists;
         let mut lists = Vec::new();
@@ -1182,7 +1219,8 @@ impl Runner {
         });
         let mut old = self.sent.values.clone();
         let mut values = Vec::new();
-        for (key, v) in self.editor.programmer() {
+        let over = self.editor.over_cues();
+        for (key, &v) in &over {
             if old.remove(key) != Some(v) {
                 values.push((key.0.clone(), key.1.clone(), v));
             }
@@ -1197,6 +1235,7 @@ impl Runner {
             lists_gone,
             values,
             values_gone: old.into_keys().collect(),
+            values_us: hands_us.filter(|us| *us > 0),
             patch,
             routes: (self.sent.outputs.as_ref() != Some(outputs)).then(|| outputs.clone()),
         };
@@ -1207,11 +1246,7 @@ impl Runner {
         self.sent.lists = self.editor.show().lists.clone();
         self.sent.patch = Some(self.editor.patch().clone());
         self.sent.outputs = Some(self.editor.show().outputs.clone());
-        self.sent.values = self
-            .editor
-            .programmer()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
+        self.sent.values = over;
         self.sent.revision = revision;
         Ok(())
     }
@@ -1306,8 +1341,10 @@ impl Runner {
             set.or_else(default)
         };
         let mut held: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for ((unit, attribute), _) in self.editor.programmer() {
+        let mut own: HashMap<(&str, &str), u16> = HashMap::new();
+        for ((unit, attribute), v) in self.editor.programmer() {
             held.entry(unit).or_default().insert(attribute);
+            own.insert((unit, attribute), v);
         }
         let selection = self.editor.selection();
         let selected: HashSet<&str> = selection.iter().map(String::as_str).collect();
@@ -1356,7 +1393,13 @@ impl Runner {
         let attribute = |name: &String| {
             let having = self.editor.having(name, false);
             let first = having.first();
-            let of = |t: &Target| level_in(&plain, &t.unit, &t.name(name));
+            // Also what is set in a programmer that is paused.
+            let of = |t: &Target| {
+                let name = t.name(name);
+                let own = own.get(&(t.unit.as_str(), name.as_str()));
+                own.map(|v| u64::from(*v))
+                    .or_else(|| level_in(&plain, &t.unit, &name))
+            };
             let example = match first {
                 None => self.editor.example(name),
                 Some(_) => None,
@@ -1565,6 +1608,14 @@ impl Runner {
             "outputs": show.outputs.describe(&editor::universes(self.editor.patch())),
             "only_to": self.only_to(),
             "programmer": self.editor.programmer().len(),
+            "programmers": self.editor.hands().0.iter().map(|(n, h)| json!({
+                "number": n,
+                "name": h.name,
+                "on": h.on,
+                "chosen": *n == self.editor.hand(),
+                "priority": h.priority,
+                "values": h.values.len(),
+            })).collect::<Vec<_>>(),
             "saved": self.is_saved(),
             "sending": look.sending,
             "plugins": look.plugins,
@@ -1650,7 +1701,7 @@ impl Runner {
         for (name, n) in &look.plugins {
             out.push_str(&format!(" | plugin {name}: {n} values over the cues"));
         }
-        let values = self.editor.programmer().len();
+        let values = self.editor.over_cues().len();
         if values > 0 {
             out.push_str(&format!(" | programmer: {values} values override the cues"));
         }

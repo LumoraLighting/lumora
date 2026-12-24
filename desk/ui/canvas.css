@@ -282,6 +282,15 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .lists .choose span { color: var(--muted); font-size: var(--size-small); }
 .lists .go { font-size: inherit; padding: 0; }
 .lists .fader { grid-column: 1 / -1; }
+.hands li { grid-template-columns: minmax(0, 1fr) 84px auto; }
+.hand { display: grid; gap: var(--gap); padding-top: 12px; }
+.hand .row { display: flex; gap: var(--gap); align-items: center; }
+.hand label { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.hand label:first-child { flex: 1; }
+.hand label:first-child input { flex: 1; width: 0; }
+.hand .row > label:last-child { margin-left: auto; }
+.hand .row > label:last-child input { width: 3.5em; }
+.hands .turn[aria-pressed=false] { color: var(--muted); background: none; }
 .new-list { display: flex; flex-wrap: wrap; gap: var(--gap); padding-top: 12px; }
 .new-list input { flex: 1 1 100%; }
 .new-list label input { flex: none; width: 5em; }

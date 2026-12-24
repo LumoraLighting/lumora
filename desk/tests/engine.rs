@@ -131,6 +131,34 @@ fn an_engine_that_was_left_is_found_and_stopped() {
 }
 
 #[test]
+fn programmers_go_on_when_a_new_desk_takes_over() {
+    let stage = Stage::new("programmers go on");
+    let mut desk = Desk::open(stage.send("a.json"));
+    desk.say("f 1\ndimmer 100\nprogrammer copy 1 Low\ndimmer 40\nprogrammer only 2\nsave\n");
+    desk.until("saved");
+    stage.wait_for(DIMMER, 102);
+    desk.child.kill().unwrap();
+    drop(desk);
+
+    // They are on as they were, and not once more in a new one.
+    let mut desk = Desk::open(stage.send("a.json"));
+    desk.until("still running");
+    desk.say("programmers\n");
+    let out = desk.until("programmer 2 Low");
+    assert!(out.contains("programmer 1: paused, 1 values"), "{out}");
+    assert!(
+        out.contains("programmer 2 Low: on, 1 values, worked in"),
+        "{out}"
+    );
+    stage.drain();
+    assert_eq!(stage.packet().0[DIMMER], 102);
+    desk.say("programmer only 1\n");
+    stage.wait_for(DIMMER, 255);
+    desk.say("q\n");
+    while !stage.packet().1 {}
+}
+
+#[test]
 fn work_is_safe_when_the_engine_is_lost() {
     let stage = Stage::new("a lost engine");
     let mut desk = Desk::open(stage.send("a.json"));

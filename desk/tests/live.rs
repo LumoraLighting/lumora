@@ -98,6 +98,15 @@ fn master_and_blackout_dim_everything_and_change_nothing() {
     assert_eq!(out(&mut r, 6 * S, DIMMER), 255);
 }
 
+/// The show without the programmers, which undo leaves as they are.
+fn content(show: &str) -> serde_json::Value {
+    let mut show: serde_json::Value = serde_json::from_str(show).unwrap();
+    if let Some(all) = show.as_object_mut() {
+        all.remove("programmers");
+    }
+    show
+}
+
 #[test]
 fn recovered_changes_are_one_undo_step() {
     let mut r = load("[]");
@@ -108,7 +117,7 @@ fn recovered_changes_are_one_undo_step() {
     r.recover(&changed, 0).unwrap();
     assert_ne!(r.revision(), before);
     assert!(!r.is_saved());
-    assert_eq!(r.show(), changed);
+    assert_eq!(content(&r.show()), content(&changed));
     run(&mut r, 0, &["undo"]);
     assert!(r.is_saved());
     assert!(r.recover("{", 0).is_err());
