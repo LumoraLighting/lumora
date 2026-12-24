@@ -410,6 +410,7 @@ The page is a free canvas, where you build your own screens.
 - A show begins with two pages, **Show** and **Program**. Change them as you like. They are saved in the show.
 - Drag the background to move around. Zoom with two fingers, or with Ctrl or Cmd and the wheel. **See all** shows the whole page.
 - An area is a place with a name and coloured corners. A jump button leads to a page, to an area, or back to where you were.
+- A Button does what you choose for it when it is pressed, let go, pressed twice, held, or pressed with Shift, each with one or more actions. Press `Add an action` and look it up as in Find. For light only while it is held: Press starts a cue, and Let go releases its list. A button lights up while its cue is on.
 - Drag up or down on the ring at the top to change the master, or press it for a fader. Blackout is beside it.
 - **Patch**, **Network** and **Plugins** are menus at the top. A menu stays open while you work in it, until you press beside it or Esc.
 - Press a cue to go to it.

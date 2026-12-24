@@ -21,12 +21,13 @@ const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 14] = [
+const FILES: [(&str, &str, &str); 15] = [
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
     // Where it was at first.
     ("/canvas", HTML, include_str!("../ui/canvas.html")),
+    ("/press.js", SCRIPT, include_str!("../ui/press.js")),
     ("/keys.js", SCRIPT, include_str!("../ui/keys.js")),
     ("/find.js", SCRIPT, include_str!("../ui/find.js")),
     ("/canvas.js", SCRIPT, include_str!("../ui/canvas.js")),
@@ -65,6 +66,8 @@ pub enum Call {
         known: u64,
         pages: Vec<Page>,
     },
+    /// How a button keeps this command, and what it does.
+    Action(String),
     /// The page of a part that a plugin has, as text.
     PartPage {
         plugin: String,
@@ -365,7 +368,7 @@ fn respond(
             None => refuse("404 Not Found"),
         },
         ["POST", path, _]
-            if ["/command", "/pages", "/part"].contains(&path)
+            if ["/command", "/action", "/pages", "/part"].contains(&path)
                 || ["/gdtf", "/plugin"].contains(&path.split('?').next().unwrap_or("")) =>
         {
             if header("origin") != Some(&format!("http://{host}")) {
@@ -376,7 +379,7 @@ fn respond(
                 return Ok(refuse("411 Length Required"));
             };
             let most = match path {
-                "/command" | "/part" => MAX_BODY,
+                "/command" | "/action" | "/part" => MAX_BODY,
                 "/pages" => MAX_PAGES,
                 _ => MAX_FILE,
             };
@@ -393,6 +396,12 @@ fn respond(
             }
             let call = match path {
                 "/command" => parse_command(&body),
+                "/action" => match parse_command(&body) {
+                    Some(Call::Command { mut lines, .. }) if lines.len() == 1 => {
+                        lines.pop().map(Call::Action)
+                    }
+                    _ => None,
+                },
                 "/pages" => match serde_json::from_slice(&body) {
                     Ok(NewPages { known, pages }) => Some(Call::Pages { known, pages }),
                     Err(_) => None,

@@ -466,13 +466,38 @@ impl Editor {
         self.kinds.target(id)
     }
 
+    /// Whether a key or a button can do this later.
+    fn can_wait(&self, line: &str) -> Result<(), String> {
+        let word = line.split_whitespace().next().unwrap_or_default();
+        match !["key", "help"].contains(&word) && (actions::known(word) || self.sets(word)) {
+            true => Ok(()),
+            false => Err(format!("there is no action {line}. {}", actions::HOW)),
+        }
+    }
+
+    /// A command as it is kept for a button, and what it does.
+    pub fn action(&self, line: &str) -> Result<(Line, String), String> {
+        self.can_wait(line)?;
+        let kept = self.state.keep_ids(line)?;
+        if !keys::fits(&kept) {
+            return Err("the command is too long".into());
+        }
+        let does = self.state.key_does(&kept);
+        Ok((kept, does))
+    }
+
+    /// The command now, or nothing if what it is for is gone, and what it does.
+    pub fn does(&self, line: &Line) -> (Option<String>, String) {
+        (self.state.command_of(line).ok(), self.state.key_does(line))
+    }
+
     /// The keys: name, the command now or nothing if what it is for is gone,
     /// what that does, and the things in it.
     pub fn keys(&self) -> Vec<(&String, Option<String>, String, &Line)> {
         let keys = self.state.show.keys.0.iter();
         keys.map(|(key, line)| {
-            let command = self.state.command_of(line).ok();
-            (key, command, self.state.key_does(line), line)
+            let (command, does) = self.does(line);
+            (key, command, does, line)
         })
         .collect()
     }
@@ -622,12 +647,10 @@ impl Editor {
             ("keys", []) => Ok(self.state.key_lines()),
             ("key", [key, _, ..]) => {
                 let line = args[1..].join(" ");
-                let word = args[1];
-                let set = line == "off"
-                    || !["key", "help"].contains(&word)
-                        && (actions::known(word) || self.sets(word));
-                if !set {
-                    return Some(Err(format!("a key cannot do {line}. {}", actions::HOW)));
+                if line != "off" {
+                    if let Err(e) = self.can_wait(&line) {
+                        return Some(Err(e));
+                    }
                 }
                 self.edit(|s, _, _| s.set_key(key, &line))
             }
@@ -1959,7 +1982,8 @@ impl State {
         let things: Vec<String> = line.iter().filter_map(thing).collect();
         let name = actions::name_of(&command).unwrap_or(actions::SET);
         match things.is_empty() {
-            true => name.to_string(),
+            true if actions::ACTIONS.iter().any(|a| a.start() == command) => name.to_string(),
+            true => format!("{name}: {command}"),
             false => format!("{name}: {}", things.join(", ")),
         }
     }

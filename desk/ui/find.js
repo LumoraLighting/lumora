@@ -21,6 +21,7 @@ function thingsToFind() {
       ...(several ? [{ name: listName(l), is: `Cue list ${l.shown}`, verb: "Work with it", colour: l.colour, also: marks(l), ...does(`list ${l.number}`) }] : []),
       ...cuesOf(l).map((c) => ({ name: c.name || `Cue ${c.number}`, is: `Cue ${c.number}${several ? ` in ${listName(l)}` : ""}`, verb: "Start", colour: c.colour, also: marks(c), ...does(`c ${c.number} ${l.number}`) })),
     ]),
+    ...state.lists.flatMap((l) => [["Go", "g"], ["Back", "b"], ["Release", "r"]].map(([name, word]) => ({ name: `${name} in ${listName(l)}`, is: `Cue list ${l.shown}`, verb: "Do it", colour: l.colour, ...does(`${word} ${l.number}`) }))),
     ...state.units.map((u) => ({ name: `Unit ${u.number}`, is: state.types.find((t) => t.name === u.type)?.label ?? u.type, verb: "Select", ...does(`f ${u.number}`) })),
     ...pages.flatMap((q) => [
       { name: q.name, is: "Page", verb: "Go there", act: () => go(q) },
@@ -43,8 +44,9 @@ function fits(o, words) {
   return starts(name) ? 2 : starts(all) ? 3 : 4;
 }
 
-function find(from) {
-  const line = field("Find", { placeholder: "A name, a number, a tag, or what you want to do", spellcheck: false, autocapitalize: "off" });
+/** With `take`, what is chosen is not done but given to that as a command. */
+function find(from, take = null, wanted = "A name, a number, a tag, or what you want to do") {
+  const line = field("Find", { placeholder: wanted, spellcheck: false, autocapitalize: "off" });
   const rows = make("ul");
   rows.id = "found";
   rows.role = "listbox";
@@ -70,7 +72,7 @@ function find(from) {
       act: a.asks ? put(a) : () => send([a.start], null, "typed"),
       of: command && a.start.split(" ")[0] === first,
     }));
-    const scored = words.length ? [...thingsToFind(), ...does].map((o) => [fits(o, words) ?? (o.of ? 5 : null), o]).filter(([n]) => n !== null) : [];
+    const scored = words.length ? [...thingsToFind().filter((o) => !take || o.line), ...does].map((o) => [fits(o, words) ?? (o.of ? 5 : null), o]).filter(([n]) => n !== null) : [];
     scored.sort((a, b) => a[0] - b[0]);
     found = scored.map(([, o]) => o);
     // As it is written, unless something is called that.
@@ -81,7 +83,7 @@ function find(from) {
       row.id = `found-${i}`;
       row.role = "option";
       const keys = make("i");
-      if (o.line) {
+      if (o.line && !take) {
         keys.append(...keyFor(o.line).map((key) => make("kbd", "", key)));
         const b = button("Set key", (event) => {
           event.stopPropagation();
@@ -91,7 +93,7 @@ function find(from) {
         b.tabIndex = -1;
         keys.append(b);
       }
-      row.append(make("b", "", o.name), make("span", "", o.is), keys, make("em", "", o.verb));
+      row.append(make("b", "", o.name), make("span", "", o.is), keys, make("em", "", take && o.line ? "Add" : o.verb));
       marked(row, o.colour ?? null);
       row.addEventListener("click", () => choose(o));
       return row;
@@ -101,6 +103,7 @@ function find(from) {
     point(0);
   };
   const choose = (o) => {
+    if (take && o.line) { closeAll(); return take(o.line); }
     if (!o.stays) closeAll();
     o.act();
   };

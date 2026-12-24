@@ -485,6 +485,7 @@ function buildTools() {
   const box = make("div");
   box.id = "tools";
   const set = (action) => { change(action); show(); };
+  let ways = null; // when a button does what
   const text = (value, label, action) => {
     const input = field(label, { value });
     input.addEventListener("change", () => set(() => action(input.value.trim())));
@@ -519,7 +520,7 @@ function buildTools() {
       const to = pages.flatMap((q) => [[q.id, q.name], ...q.areas.map((a) => [a.id, `${q.name}: ${a.name}`])]);
       choice("Leads to", [["", "Leads to"], ["back", "Where I was before"], ...to], target(o.to) ? o.to : "", (id) => { o.to = id || undefined; });
     }
-    if (["jump", "text"].includes(o.type)) text(o.text ?? "", o.type === "jump" ? "Own words" : "Text", (words) => { o.text = words || undefined; });
+    if (["jump", "text", "button"].includes(o.type)) text(o.text ?? "", o.type === "text" ? "Text" : "Own words", (words) => { o.text = words || undefined; });
     for (const { id, type, name, empty } of partOf(o).choose ?? []) {
       const now = o.own?.[id];
       // A copy has the same object until one of them changes.
@@ -542,6 +543,11 @@ function buildTools() {
         choice(name, [["", empty ?? (type === "list" ? "Choose a cue list" : "Choose a cue")], ...all], value, (v) => own(v ? JSON.parse(v) : undefined));
       }
     }
+    if (o.type === "button") {
+      const own = (more) => { o.own = { ...o.own, ...more }; };
+      colours(o.own?.colour, (n) => own({ colour: o.own?.colour === n ? undefined : n }));
+      ways = waysOf(o, (way, lines) => set(() => own({ [way]: lines.length ? lines : undefined })));
+    }
     const another = signed("copy", "", () => add({ ...o, x: o.x + 2 * STEP, y: o.y + 2 * STEP }));
     another.title = another.ariaLabel = "Copy";
     box.append(another);
@@ -549,6 +555,7 @@ function buildTools() {
   const gone = signed("remove", "", () => remove(o));
   gone.title = gone.ariaLabel = "Remove";
   box.append(gone);
+  if (ways) box.append(ways);
   $("view").append(box);
   placeTools();
 }

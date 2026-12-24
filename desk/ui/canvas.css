@@ -184,6 +184,19 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 
 /* Find your way */
 .jump { width: 100%; height: 100%; min-height: 0; font-size: clamp(14px, 28cqmin, 34px); border-left: var(--tape) solid var(--mark, var(--muted)); display: grid; align-content: center; text-align: left; line-height: 1.15; overflow: hidden; }
+.jump.act, .jump.act:hover, .jump.act:focus { border-left-color: var(--mark, transparent); }
+.act.live { background: var(--go); color: var(--on-go); }
+.act.live small { color: inherit; }
+.act.down { background: var(--text); color: var(--ground); }
+.act.down small { color: inherit; }
+.act .gone { color: var(--held); }
+#tools:has(.ways) { width: 500px; }
+.ways { flex-basis: 100%; display: grid; gap: 6px; padding: 6px 2px 2px; border-top: 1px solid var(--line); }
+.ways div { display: flex; flex-wrap: wrap; gap: 4px; }
+.ways ul { list-style: none; padding: 0; }
+.ways li + li { margin-top: 4px; }
+.ways li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; padding-left: 7px; }
+.ways p { color: var(--muted); font-size: var(--size-small); max-width: 46ch; padding: 0 7px; }
 .jump small { font-size: max(12px, .55em); color: var(--muted); }
 .text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--size-title); }
 .command { width: 100%; height: 100%; }

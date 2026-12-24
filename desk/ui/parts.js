@@ -165,13 +165,20 @@ function placesOf(list, id = null) {
     q.parts.forEach((p, i) => {
       const kind = partOf(p);
       const chosen = (kind.choose ?? []).some((c) => c.type === "list" && p.own?.[c.id] === list);
-      if (holdsCue(p.own ?? {}, list, id) || (id === null && ((kind.list && (p.list ?? 1) === list) || chosen)))
-        found.push([`${q.name}: ${p.own?.words || kind.name}`, q.id, i]);
+      const pressed = piecesOf(p).some((piece) => (id === null && piece.list === list) || (piece.cue?.[0] === list && (id === null || piece.cue[1] === id)));
+      if (pressed || holdsCue(p.own ?? {}, list, id) || (id === null && ((kind.list && (p.list ?? 1) === list) || chosen)))
+        found.push([`${q.name}: ${p.own?.words || (p.type === "button" && p.text) || kind.name}`, q.id, i]);
     });
   }
   for (const [name, { settings }] of Object.entries(state.parts))
     if (holdsCue(settings ?? {}, list, id)) found.push([`Settings of the plugin ${name}`]);
   return found;
+}
+/** The buttons that are for a preset or a group. */
+function buttonsOf(kind, id) {
+  const found = pages.flatMap((q) => q.parts.flatMap((p, i) =>
+    (piecesOf(p).some((piece) => piece[kind] === id) ? [[`${q.name}: ${p.text || partOf(p).name}`, q.id, i]] : [])));
+  return found.length ? [found] : [];
 }
 /** A line with the keys that are for this, as in ["cue", [1, "cue-2"]]. */
 const keysOf = (kind, id) => {
@@ -184,9 +191,9 @@ const usesOf = {
     const several = state.lists.length > 1;
     const cues = state.lists.flatMap((l) => cuesOf(l).filter((c) => c.presets.includes(o.id))
       .map((c) => cueWords(c) + (several ? ` in ${listName(l)}` : "")));
-    return [[cues.length ? `Used in cue ${some(cues)}` : "No cue uses it", ...keysOf("preset", o.id)].join("\n")];
+    return [[cues.length ? `Used in cue ${some(cues)}` : "No cue uses it", ...keysOf("preset", o.id)].join("\n"), ...buttonsOf("preset", o.id)];
   },
-  group: (o) => [["Cues have the units themselves, so they do not change with the group", ...keysOf("group", o.id)].join("\n")],
+  group: (o) => [["Cues have the units themselves, so they do not change with the group", ...keysOf("group", o.id)].join("\n"), ...buttonsOf("group", o.id)],
   cue(o, list) {
     const presets = state.presets.filter((p) => o.presets.includes(p.id)).map((p) => p.name);
     const places = placesOf(list, o.id);

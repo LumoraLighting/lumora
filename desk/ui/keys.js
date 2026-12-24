@@ -20,6 +20,8 @@ function keyName(event) {
   return `${event.metaKey ? "Cmd+" : ""}${event.ctrlKey ? "Ctrl+" : ""}${event.altKey ? "Alt+" : ""}${shift}${key}`;
 }
 
+/** Whether the answer is what it is done for. */
+const tells = (line) => actions.some((a) => a.tells && a.start === line);
 const keyFor = (line) => state.keys.filter((k) => k.line === line).map((k) => k.key);
 
 let catching = null; // takes the next key, or null if none is wanted
@@ -67,8 +69,7 @@ document.addEventListener("keydown", (event) => {
   down = event.code;
   if (event.repeat) return;
   if (does.line === null) return say(`${key}: ${does.does}.`, true);
-  const tells = actions.some((a) => a.tells && a.start === does.line);
-  send([does.line], null, tells ? "typed" : null);
+  send([does.line], null, tells(does.line) ? "typed" : null);
 }, true);
 // A button that has the focus is pressed when Space is let go.
 document.addEventListener("keyup", (event) => {

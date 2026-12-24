@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::keys::{self, Line};
+
 /// Far enough in every direction, and still exact when it is drawn.
 const FAR: i32 = 100_000;
 const SMALLEST: i32 = 10;
@@ -65,6 +67,29 @@ pub struct Part {
     pub own: Map<String, Value>,
 }
 
+/// The kind of part that does what was chosen for it, and when: in `own`, each
+/// of these has a list of commands.
+const BUTTON: &str = "button";
+const WAYS: [&str; 5] = ["press", "let_go", "double", "hold", "shift"];
+
+impl Part {
+    /// The commands of a button.
+    pub fn lines(&self) -> Result<Vec<Line>, String> {
+        let mut lines = Vec::new();
+        for way in WAYS.iter().filter(|_| self.kind == BUTTON) {
+            let Some(kept) = self.own.get(*way) else {
+                continue;
+            };
+            let kept = Vec::<Line>::deserialize(kept).map_err(|e| format!("a button: {e}"))?;
+            if !kept.iter().all(keys::fits) {
+                return Err("what a button does is empty or too long".into());
+            }
+            lines.extend(kept);
+        }
+        Ok(lines)
+    }
+}
+
 pub fn check(pages: &[Page]) -> Result<(), String> {
     if pages.len() > MAX_PAGES {
         return Err(format!("there can be {MAX_PAGES} pages"));
@@ -100,6 +125,7 @@ pub fn check(pages: &[Page]) -> Result<(), String> {
             if text.clone().any(|t| t.len() > MAX_TEXT) || own.len() > MAX_TEXT {
                 return Err(format!("a text on page {name} is too long"));
             }
+            part.lines()?;
         }
     }
     Ok(())

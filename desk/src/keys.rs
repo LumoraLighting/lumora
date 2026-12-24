@@ -29,6 +29,16 @@ pub type Line = Vec<Piece>;
 #[serde(transparent)]
 pub struct Keys(pub BTreeMap<String, Line>);
 
+pub fn fits(line: &Line) -> bool {
+    let fits = |p: &Piece| match p {
+        Piece::Text(text) => {
+            text.len() <= MAX_LINE && !text.is_empty() && !text.contains(char::is_control)
+        }
+        _ => true,
+    };
+    !line.is_empty() && line.len() <= MAX_LINE && line.iter().all(fits)
+}
+
 impl Default for Keys {
     fn default() -> Keys {
         let one = |key: &str, line: &str| (key.to_string(), vec![Piece::Text(line.into())]);
@@ -45,13 +55,7 @@ impl Keys {
             if name(key)? != *key {
                 return Err(format!("{key} is not the name of a key"));
             }
-            let fits = |p: &Piece| match p {
-                Piece::Text(text) => {
-                    text.len() <= MAX_LINE && !text.is_empty() && !text.contains(char::is_control)
-                }
-                _ => true,
-            };
-            if line.is_empty() || line.len() > MAX_LINE || !line.iter().all(fits) {
+            if !fits(line) {
                 return Err(format!("what the key {key} does is empty or too long"));
             }
         }
