@@ -668,6 +668,28 @@ function cueTimes(body, o) {
   const checks = make("div", "row");
   checks.append(mibRow, block.row, assert.row);
   const table = make("table");
+  // The parts of the cue: values that have a time together.
+  const partTable = make("table");
+  const partHead = make("tr");
+  partHead.append(...["Part", "Up", "Down", "Delay", "Values", ""].map((t) => make("th", "", t)));
+  partHead.children[4].title = "How many values are in the part. It does not say which units they are of";
+  partTable.append(partHead);
+  const partNote = make("p", "none", "A part's time goes before the Own times above.");
+  const into = make("select");
+  into.ariaLabel = "Which part";
+  const put = button("Put the selected units in a part", () => {
+    const c = cue();
+    if (!c) return;
+    if (!state.selection.length) return say("Select units first.", true);
+    let n = Number(into.value);
+    // A new part gets the lowest number that is free.
+    if (!n) for (n = 1; c.parts.some((p) => p.number === n); n++);
+    send(inList(o, [`cuepart ${number} ${n} for ${state.selection.join(" ")}`]), newGesture(), "typed");
+  });
+  const putRow = make("div", "row");
+  putRow.append(into, put);
+  const partBox = make("div", "cue-parts");
+  partBox.append(partTable, partNote, putRow);
   const save = make("button", "", "Save");
   const reshift = button("Shift the selected units instead", () => {
     const c = cue();
@@ -677,24 +699,91 @@ function cueTimes(body, o) {
   buttons.append(save, reshift);
   const pick = make("label", "", "Cue");
   pick.append(which);
-  form.append(pick, name.row, up.row, down.row, delay.row, shift.row, fromRow, follow.row, hang.row, tempo.row, checks, table, buttons);
+  form.append(pick, name.row, up.row, down.row, delay.row, shift.row, fromRow, follow.row, hang.row, tempo.row, checks, table, partBox, buttons);
   const none = make("p", "none", "No cues yet.");
   body.append(none, form);
 
   let number = null; // of the cue in the fields
   let loaded = null; // the cue as it was put there
   let typedIn = false;
+  let loadedOwn = ""; // what the fields outside the parts showed when they were filled in
   let loadedFollow = ""; // what the follow and hang fields showed when they were filled in
   let loadedHang = "";
   let rows = new Map();
+  const partRows = new Map(); // by the number of the part
   const cues = () => cuesOf(theList(o));
   const cue = () => cues().find((c) => c.number === number);
   const times = (c) => c.time ?? [state.default_time, state.default_time, 0];
   const text = (e) => e.value.trim().replace(",", ".");
   const order = (c) => Object.values(c.shifts)[0]?.from ?? "start";
 
+  const own = () => JSON.stringify([...form.elements].filter((e) => e !== which && e !== into && !partTable.contains(e))
+    .map((e) => (e.type === "checkbox" ? e.checked : e.value)));
+  const typedInRow = (r) => r.fields.some((f, i) => text(f) !== r.shown[i]);
+
+  // A row keeps what was typed in it, also when the rest of the part changes.
+  const partRow = (n) => {
+    const row = make("tr");
+    const fields = ["up", "down", "delay"].map((what) => Object.assign(make("input"), { inputMode: "decimal", autocomplete: "off", ariaLabel: `Part ${n} ${what}` }));
+    const values = make("td");
+    const remove = button("Remove", () => send(inList(o, [`cuepart ${number} ${n} off`]), newGesture(), "typed"));
+    remove.ariaLabel = `Remove part ${n}`;
+    row.append(make("th", "", n), ...[...fields, remove].map((f) => { const cell = make("td"); cell.append(f); return cell; }));
+    row.insertBefore(values, row.lastChild);
+    return { row, fields, values, shown: ["", "", ""] };
+  };
+  const drawParts = (c) => {
+    const lost = [];
+    for (const [n, r] of partRows)
+      if (!c.parts.some((p) => p.number === n)) {
+        if (typedInRow(r)) lost.push(n);
+        r.row.remove();
+        partRows.delete(n);
+      }
+    if (lost.length) {
+      say(lost.map((n) => `Part ${n} was removed, so what you typed for it was not saved.`).join(" "), true);
+      // With nothing else typed, the form follows the cue again.
+      if (own() === loadedOwn && ![...partRows.values()].some(typedInRow)) typedIn = false;
+    }
+    c.parts.forEach((p, at) => {
+      if (!partRows.has(p.number)) partRows.set(p.number, partRow(p.number));
+      const r = partRows.get(p.number);
+      // After the heading. A row that is in its place is not moved, so it keeps the focus.
+      if (partTable.children[at + 1] !== r.row) partTable.insertBefore(r.row, partTable.children[at + 1] ?? null);
+      setText(r.values, String(p.values));
+      p.time.map(String).forEach((value, i) => {
+        if (value === r.shown[i]) return;
+        if (!typedIn || r.fields[i].value === r.shown[i]) r.fields[i].value = value;
+        r.shown[i] = value;
+      });
+    });
+    partTable.hidden = partNote.hidden = into.hidden = !c.parts.length;
+    const chosen = c.parts.some((p) => String(p.number) === into.value) ? into.value : "";
+    fillInto([["", "A new part"], ...c.parts.map((p) => [String(p.number), `Part ${p.number}`])]);
+    into.value = chosen;
+  };
+  const fillInto = filled(into, ([value, words]) => new Option(words, value));
+
+  // Only what was changed in a field is sent. The command takes all three times,
+  // so the others are sent as the part has them now.
+  const partLines = (c) => {
+    const lines = [];
+    for (const [n, r] of partRows) {
+      const typed = r.fields.map(text);
+      const changed = typed.map((t, i) => t !== r.shown[i]);
+      if (!changed.includes(true)) continue;
+      const old = c.parts.find((p) => p.number === n)?.time.map(String) ?? r.shown;
+      const [up, down, delay] = typed.map((t, i) => (changed[i] ? t : old[i]));
+      // As for the cue: an empty down is as up if that was given.
+      lines.push(`cuepart ${number} ${n} time ${up || old[0]} ${down || (changed[0] && up) || old[1]} ${delay || "0"}`);
+    }
+    return lines;
+  };
+
   const load = (c) => {
     typedIn = false;
+    for (const r of partRows.values()) r.row.remove();
+    partRows.clear();
     name.value = c.name ?? "";
     [up.value, down.value, delay.value] = times(c);
     shift.value = c.shifts.all?.time ?? "";
@@ -719,6 +808,7 @@ function cueTimes(body, o) {
       rows.set(part, fields);
       return row;
     }));
+    loadedOwn = own();
   };
 
   // Only what was changed is sent.
@@ -775,12 +865,15 @@ function cueTimes(body, o) {
     else lines.push(...changed.map(([word]) => `${word} ${number} off`));
     for (const [word, f, old] of [["tempo", tempo, c.tempo]])
       if ((text(f) || "off") !== String(old ?? "off")) lines.push(`${word} ${number} ${text(f) || "off"}`);
+    // Last, so that a refused time of a part stops nothing else.
+    lines.push(...partLines(c));
     if (!lines.length) return say("Nothing was changed.", false, "typed");
     send(inList(o, lines), newGesture());
     typedIn = false;
   });
-  form.addEventListener("input", (event) => { if (event.target !== which) typedIn = true; });
-  which.addEventListener("change", () => { number = which.value; loaded = null; typedIn = false; draw(); });
+  // Choosing a cue or a part is not typing in the cue.
+  form.addEventListener("input", (event) => { if (event.target !== which && event.target !== into) typedIn = true; });
+  which.addEventListener("change", () => { number = which.value; loaded = null; typedIn = false; into.value = ""; draw(); });
 
   const fill = filled(which, ([value, words]) => new Option(words, value));
   const draw = () => {
@@ -793,16 +886,19 @@ function cueTimes(body, o) {
       number = (all.find((c) => c.current) ?? all[0]).number;
       loaded = null;
       typedIn = false;
+      into.value = "";
     }
     fill(all.map((c) => [c.number, cueWords(c)]));
     if (which.value !== number) which.value = number;
     const c = cue();
-    const { current, next, ...now } = c;
+    // The parts are drawn by themselves, so that a new one shows in a form that was typed in.
+    const { current, next, parts: _, ...now } = c;
     const words = JSON.stringify(now);
     if (words !== loaded && !typedIn) {
       loaded = words;
       load(c);
     }
+    drawParts(c);
     const same = ({ units }) => units.join() === state.selection.join();
     const shifts = Object.values(c.shifts);
     reshift.hidden = state.selection.length < 2 || shifts.every(same);
@@ -1303,7 +1399,7 @@ const parts = {
   },
 
   times: {
-    name: "Cue times", about: "Fade, delay, shift, follow, hang and name of a cue", group: CUES, size: [500, 480], list: true,
+    name: "Cue times", about: "Fade, delay, shift, follow, hang, name and parts of a cue", group: CUES, size: [500, 480], list: true,
     make: cueTimes,
   },
 

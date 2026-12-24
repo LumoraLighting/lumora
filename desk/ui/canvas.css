@@ -293,6 +293,12 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .times table { width: 100%; border-spacing: 4px; margin: 0 -4px; }
 .times th { text-align: left; font-weight: var(--weight); font-size: var(--size-small); color: var(--muted); }
 .times td input { width: 100%; min-height: 30px; padding: 0 6px; }
+.times .cue-parts { grid-column: 1 / -1; display: grid; gap: var(--gap); }
+.cue-parts p { margin: 0; font-size: var(--size-small); }
+.cue-parts th:first-child, .cue-parts th:nth-child(5), .cue-parts td:nth-child(5), .cue-parts td:last-child { width: 1%; white-space: nowrap; }
+.cue-parts th:first-child { padding-right: 8px; }
+.cue-parts td:last-child button { min-height: 30px; padding: 0 8px; }
+.cue-parts .row > button { flex: 1; }
 .row { display: flex; flex-wrap: wrap; gap: var(--gap); }
 .lists { list-style: none; padding: 0; display: grid; gap: 8px; }
 .lists li { display: grid; grid-template-columns: 1fr 56px auto; gap: 2px var(--gap); border-left: 5px solid transparent; padding-left: 8px; }
