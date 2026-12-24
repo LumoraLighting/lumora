@@ -4,6 +4,7 @@
 //! Units are named by fixture number, values are in percent. Nothing here
 //! plays or sends anything; [`crate::runner`] shows the result.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::net::SocketAddrV4;
@@ -259,35 +260,70 @@ impl<'a> Sources<'a> {
         Sources { kinds, families }
     }
 
-    /// The unit that another one takes this value from: the one with the lowest
-    /// number that has it, of the same type, or else of the same family. Pan and
-    /// tilt, also in effects, belong to each unit, so they come from none.
-    fn source(&self, preset: &Preset, (unit, name): &Key) -> Option<&'a str> {
-        let attribute = effects::split(name).map_or(name.as_str(), |(a, _)| a);
-        if effects::is_position(attribute) {
-            return None;
+    fn of<'p>(&'p self, preset: &'p Preset) -> Taking<'p> {
+        Taking {
+            sources: self,
+            preset,
+            found: RefCell::default(),
         }
-        let kind = self.kinds.of.get(unit)?;
+    }
+
+    /// The unit that another one takes this attribute from: the one with the
+    /// lowest number that has it, of the same type, or else of the same family.
+    fn source(&self, preset: &Preset, kind: &str, name: &str) -> Option<&'a str> {
         let gives =
-            |other: &&String| preset_value(preset, &((*other).clone(), name.clone())).is_some();
-        let lowest = |fits: &dyn Fn(&String) -> bool| {
+            |other: &String| preset_value(preset, &(other.clone(), name.to_string())).is_some();
+        let lowest = |fits: &dyn Fn(&str) -> bool| {
             let mut units = self.kinds.order.iter();
-            units.find(|&other| self.kinds.of.get(other).is_some_and(fits) && gives(&other))
+            units.find(|&other| {
+                let its = self.kinds.of.get(other);
+                its.is_some_and(|k| fits(k)) && gives(other)
+            })
         };
-        let family = |kind: &String| self.families.get(kind.as_str());
         let found = lowest(&|other| other == kind).or_else(|| {
-            let own = family(kind)?;
-            lowest(&|other| family(other) == Some(own))
+            let own = self.families.get(kind)?;
+            lowest(&|other| self.families.get(other) == Some(own))
         });
         found.map(String::as_str)
     }
+}
 
-    /// What a preset has for a unit or cell: its own value or the one for all
+/// What one preset gives while it stays as it is.
+struct Taking<'a> {
+    sources: &'a Sources<'a>,
+    preset: &'a Preset,
+    /// The source by type and attribute name, so that the patch is looked
+    /// through once for each, however many units and cues ask.
+    found: RefCell<BTreeMap<&'a str, BTreeMap<String, Option<&'a str>>>>,
+}
+
+impl Taking<'_> {
+    /// What the preset has for a unit or cell: its own value or the one for all
     /// units, or else what it takes from another unit, for what its type has.
-    fn value(&self, preset: &Preset, key: &Key) -> Option<u16> {
-        preset_value(preset, key).or_else(|| {
-            let source = self.source(preset, key).filter(|_| self.kinds.takes(key))?;
-            preset_value(preset, &(source.to_string(), key.1.clone()))
+    /// Pan and tilt, also in effects, belong to each unit, so they come from
+    /// none.
+    fn value(&self, key: &Key) -> Option<u16> {
+        // What has a value of its own gives one, so no unit that gets this far
+        // can be its own source, and the answer is the same for all of its type.
+        preset_value(self.preset, key).or_else(|| {
+            let (unit, name) = key;
+            let attribute = effects::split(name).map_or(name.as_str(), |(a, _)| a);
+            let kinds = self.sources.kinds;
+            if effects::is_position(attribute) || !kinds.takes(key) {
+                return None;
+            }
+            let kind = kinds.of.get(unit)?.as_str();
+            let mut found = self.found.borrow_mut();
+            let names = found.entry(kind).or_default();
+            let source = match names.get(name) {
+                Some(&source) => source,
+                None => {
+                    let source = self.sources.source(self.preset, kind, name);
+                    names.insert(name.clone(), source);
+                    source
+                }
+            };
+            preset_value(self.preset, &(source?.to_string(), name.clone()))
         })
     }
 }
@@ -3832,19 +3868,20 @@ impl State {
         };
         let preset = &object.holds;
         let sources = Sources::new(kinds, &self.show.families);
+        let taking = sources.of(preset);
         let linked = |e: &Entry| e.preset.as_deref() == Some(id);
         for hand in self.hands.0.values_mut() {
             if hand.values.values().any(linked) {
                 for (key, entry) in Arc::make_mut(&mut hand.values) {
                     if linked(entry) {
-                        entry.value = sources.value(preset, key).unwrap_or(entry.value);
+                        entry.value = taking.value(key).unwrap_or(entry.value);
                     }
                 }
             }
         }
         let lists = self.show.lists.values_mut();
         lists
-            .map(|l| l.cues.update_links(id, |k| sources.value(preset, k)))
+            .map(|l| l.cues.update_links(id, |k| taking.value(k)))
             .sum()
     }
 
@@ -3858,6 +3895,7 @@ impl State {
             return Err("select units first, for example f 1 thru 12".into());
         }
         let sources = Sources::new(kinds, &self.show.families);
+        let taking = sources.of(preset);
         let mut hit = 0;
         let mut new = Values::new();
         let targets: Vec<Target> = units.iter().filter_map(|id| kinds.target(id)).collect();
@@ -3880,7 +3918,7 @@ impl State {
                     }
                 };
                 for key in keys {
-                    if let Some(value) = sources.value(preset, &key) {
+                    if let Some(value) = taking.value(&key) {
                         let preset = Some(from.clone());
                         new.insert(key, Entry { value, preset });
                         any = true;
@@ -4277,7 +4315,8 @@ impl State {
         let sources = Sources::new(kinds, &self.show.families);
         for id in cues.linked_presets() {
             let preset = self.show.presets.get(&id);
-            cues.update_links(&id, |key| sources.value(&preset?.holds, key));
+            let taking = preset.map(|p| sources.of(&p.holds));
+            cues.update_links(&id, |key| taking.as_ref()?.value(key));
         }
         Ok(())
     }
@@ -4318,13 +4357,14 @@ impl State {
                 let holds = preset.holds.clone();
                 self.show.presets.put(id, preset)?;
                 let sources = Sources::new(kinds, &self.show.families);
+                let taking = sources.of(&holds);
                 // The cues that still have its values use it again.
                 for (at, cue, keys) in used {
                     let Some(list) = self.show.lists.get_mut(at) else {
                         continue;
                     };
                     for key in keys {
-                        let value = sources.value(&holds, key);
+                        let value = taking.value(key);
                         let now = list.cues.changes(cue).ok().and_then(|c| c.get(key));
                         let other = list.cues.is_linked(cue, key);
                         if value.is_some() && now == Some(&value) && !other {
