@@ -15,6 +15,7 @@ use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
 use crate::history::{self, History, Log, Made, Snapshot, Step};
 use crate::keys::{self, Line, Piece};
 use crate::macros::{wait, Recording};
+use crate::masters::{Hold, Scope};
 use crate::objects::{self, About, Marks};
 use crate::show::{
     self, is_curve, preset_value, Level, List, Show, CURVES, MAX_POINTS, PRIORITIES,
@@ -24,6 +25,7 @@ use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
+use lumora_engine::masters::Does;
 use lumora_engine::playback::{Key, Mix, Shape, NORMAL};
 use lumora_engine::profile::{Physical, Profile, Transition, Unit as Real};
 use lumora_engine::rig::{self, places, Rig, Types, Unit, Units};
@@ -1140,18 +1142,22 @@ impl Editor {
                 let name = args[2..].join(" ");
                 self.edit(|s, _, _| s.rename_list(number, &name))
             }
-            ("name", [kind @ ("group" | "preset" | "macro"), which, _, ..]) => {
+            ("name", [kind @ ("group" | "preset" | "macro" | "master"), which, _, ..]) => {
                 let name = args[2..].join(" ");
                 self.edit(|s, _, _| s.rename_object(kind, which, &name))
             }
             ("renumber", ["cue", old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
-            ("renumber", [kind @ ("group" | "preset" | "macro" | "list"), old, new]) => {
+            ("renumber", [kind @ ("group" | "preset" | "macro" | "master" | "list"), old, new]) => {
                 self.edit(|s, _, _| s.renumber_object(kind, old, new))
             }
-            ("colour", [kind @ ("group" | "preset" | "macro" | "list" | "cue"), which, colour]) => {
-                self.edit(|s, _, _| s.colour_object(kind, which, colour))
-            }
-            ("note", [kind @ ("group" | "preset" | "macro" | "list" | "cue"), which, ..]) => {
+            (
+                "colour",
+                [kind @ ("group" | "preset" | "macro" | "master" | "list" | "cue"), which, colour],
+            ) => self.edit(|s, _, _| s.colour_object(kind, which, colour)),
+            (
+                "note",
+                [kind @ ("group" | "preset" | "macro" | "master" | "list" | "cue"), which, ..],
+            ) => {
                 // As it was written, with its lines.
                 let after =
                     |s: &'_ str| s.trim_start().find(char::is_whitespace).unwrap_or(s.len());
@@ -1165,7 +1171,7 @@ impl Editor {
             }
             (
                 "tag" | "untag",
-                [kind @ ("group" | "preset" | "macro" | "list" | "cue"), which, _, ..],
+                [kind @ ("group" | "preset" | "macro" | "master" | "list" | "cue"), which, _, ..],
             ) => {
                 let tags = args[2..].join(" ");
                 self.edit(|s, _, _| s.tag(kind, which, &tags, word == "tag"))
@@ -1236,6 +1242,56 @@ impl Editor {
                     }),
                 }
             }
+            ("masters", []) => Ok(self.master_lines()),
+            ("submaster", [_, ..]) => self.edit(|s, _, _| {
+                let id = s.show.masters.make(rest)?;
+                let m = s.show.masters.get(&id).ok_or("the master is gone")?;
+                let (about, what) = (&m.about, m.holds.what());
+                Ok(format!(
+                    "master {} {} holds {what}",
+                    about.number, about.name
+                ))
+            }),
+            ("holds", [which, what @ ..]) if !what.is_empty() => {
+                let (does, parts) = match self.holding(what) {
+                    Ok(new) => new,
+                    Err(e) => return Some(Err(e)),
+                };
+                self.edit(|s, _, _| s.holds(which, does, parts))
+            }
+            ("under", [which, over]) => self.edit(|s, _, _| s.under(which, over)),
+            ("scope", [which, "all"]) => self.edit(|s, _, _| {
+                let m = s.master(which)?;
+                m.holds.over = None;
+                Ok(format!("master {} is over all", m.about.name))
+            }),
+            ("scope", [which, way @ ("add" | "remove"), kind, _, ..]) => {
+                match self.scope(kind, &args[3..].join(" ")) {
+                    Ok(scope) => self.edit(|s, _, _| s.scope(which, *way == "add", scope)),
+                    Err(e) => Err(e),
+                }
+            }
+            ("exempt", [from @ ("grand" | "blackout"), "none"]) => self.edit(|s, _, _| {
+                s.exempt(from).clear();
+                Ok(format!("{} is over all", exempt_from(from)))
+            }),
+            ("exempt", [from @ ("grand" | "blackout"), way @ ("add" | "remove"), kind, _, ..]) => {
+                match self.scope(kind, &args[3..].join(" ")) {
+                    Ok(scope) if scope.iter().any(|s| matches!(s, Scope::List(_))) => {
+                        Err("it is for units, groups and tags".into())
+                    }
+                    Ok(scope) => self.edit(|s, _, _| {
+                        put(s.exempt(from), *way == "add", scope)?;
+                        let all = s.exempt(from).clone();
+                        let which = s.scope_text(&all);
+                        Ok(match all.is_empty() {
+                            true => format!("{} is over all", exempt_from(from)),
+                            false => format!("{} leaves {which} alone", exempt_from(from)),
+                        })
+                    }),
+                    Err(e) => Err(e),
+                }
+            }
             ("features", []) => Ok(self.state.feature_lines()),
             ("feature", [name, "off"]) => {
                 let name = name.to_lowercase();
@@ -1303,7 +1359,8 @@ impl Editor {
                 | "curves" | "feature" | "features" | "priority" | "mix" | "release" | "time"
                 | "shift" | "mib" | "follow" | "group" | "preset" | "use" | "delete" | "renumber"
                 | "colour" | "note" | "tag" | "history" | "insert" | "macro" | "macros" | "record"
-                | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
+                | "submaster" | "holds" | "scope" | "under" | "exempt" | "masters" | "add" | "cut"
+                | "run" | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -1818,6 +1875,70 @@ impl Editor {
         }
     }
 
+    /// What a master does and to which parts.
+    fn holding(&self, words: &[&str]) -> Result<(Does, Option<BTreeSet<String>>), String> {
+        let (does, words) = match words {
+            ["effects", rest @ ..] => (Does::Effects, rest),
+            ["speed", rest @ ..] => (Does::Speed, rest),
+            ["lists"] => return Ok((Does::Lists, None)),
+            ["rate"] => return Ok((Does::Rate, None)),
+            ["lists" | "rate", ..] => return Err("lists and rate take nothing after them".into()),
+            words => (Does::Values, words),
+        };
+        if words.is_empty() || words == ["all"] {
+            return Ok((does, None));
+        }
+        let parts = words.iter().map(|w| self.part(w));
+        Ok((does, Some(parts.collect::<Result<_, _>>()?)))
+    }
+
+    /// Units, a group, a tag or a cue list, for a master.
+    fn scope(&mut self, kind: &str, which: &str) -> Result<BTreeSet<Scope>, String> {
+        let one = |scope| Ok(BTreeSet::from([scope]));
+        match kind {
+            "group" => one(Scope::Group(self.state.show.groups.find(which)?)),
+            "list" => one(Scope::List(self.state.find_list(which)?)),
+            "tag" => one(Scope::Tag(objects::tag_name(which)?)),
+            "unit" => {
+                let kept = self.selection.clone();
+                let done = self.select(which);
+                let units = std::mem::replace(&mut self.selection, kept);
+                done?;
+                Ok(units.into_iter().map(Scope::Unit).collect())
+            }
+            _ => Err("it takes unit, group, tag or list".into()),
+        }
+    }
+
+    fn master_lines(&self) -> String {
+        let show = &self.state.show;
+        let line = |(id, m): (&String, &objects::Object<Hold>)| {
+            let mut out = format!("{} {}: {}", m.about.number, m.about.name, m.holds.what());
+            if let Some(over) = &m.holds.over {
+                out += &format!(", for {}", self.state.scope_text(over));
+            }
+            let over = m.holds.under.as_ref().filter(|o| *o != id);
+            if let Some(over) = over.and_then(|o| show.masters.get(o)) {
+                out += &format!(", under {}", over.about.name);
+            }
+            out
+        };
+        let mut lines: Vec<String> = show.masters.iter().map(line).collect();
+        for (from, all) in [
+            ("grand", &show.exempt.grand),
+            ("blackout", &show.exempt.blackout),
+        ] {
+            if !all.is_empty() {
+                let which = self.state.scope_text(all);
+                lines.push(format!("{} leaves {which} alone", exempt_from(from)));
+            }
+        }
+        match lines.is_empty() {
+            true => "no masters but the grand master. Make one with submaster NAME".into(),
+            false => lines.join("\n"),
+        }
+    }
+
     /// An attribute, or a group of them.
     fn part(&self, word: &str) -> Result<String, String> {
         let part = word.to_lowercase();
@@ -2258,6 +2379,27 @@ fn shifted(shift: &Shift) -> String {
 }
 
 /// `list 2 Effects`
+/// Put more into what a master is over, or take it out.
+fn put(over: &mut BTreeSet<Scope>, add: bool, scope: BTreeSet<Scope>) -> Result<(), String> {
+    if add {
+        over.extend(scope);
+        return Ok(());
+    }
+    let before = over.len();
+    over.retain(|s| !scope.contains(s));
+    match over.len() < before {
+        true => Ok(()),
+        false => Err("that is not in it".into()),
+    }
+}
+
+fn exempt_from(what: &str) -> &'static str {
+    match what {
+        "grand" => "the grand master",
+        _ => "blackout",
+    }
+}
+
 pub fn list_name(list: &List) -> String {
     let number = list.number;
     match &list.name {
@@ -2426,6 +2568,115 @@ impl State {
         format!("{what} deleted")
     }
 
+    fn master(&mut self, which: &str) -> Result<&mut objects::Object<Hold>, String> {
+        let id = self.show.masters.find(which)?;
+        let m = self.show.masters.get_mut(&id);
+        m.ok_or_else(|| "the master is gone".into())
+    }
+
+    fn holds(
+        &mut self,
+        which: &str,
+        does: Does,
+        parts: Option<BTreeSet<String>>,
+    ) -> Result<String, String> {
+        let id = self.show.masters.find(which)?;
+        let m = self.master(which)?;
+        let old = m.holds.does;
+        (m.holds.does, m.holds.parts) = (does, parts);
+        let mut hold = std::mem::take(&mut m.holds);
+        let mut reply = format!("master {} holds {}", m.about.name, hold.what());
+        // It was for units and is now for cue lists, or the other way.
+        if hold
+            .over
+            .as_ref()
+            .is_some_and(|o| !o.iter().all(|s| hold.takes(s)))
+        {
+            hold.over = None;
+            reply += ". It is over all now";
+        }
+        if old.is_pace() != does.is_pace() {
+            let mut cut = hold.under.take().is_some();
+            for other in self.show.masters.all_mut() {
+                if other.holds.under.as_ref() == Some(&id) {
+                    other.holds.under = None;
+                    cut = true;
+                }
+            }
+            if cut {
+                reply += ". It has no other master over or under it any more";
+            }
+        }
+        self.master(which)?.holds = hold;
+        Ok(reply)
+    }
+
+    fn under(&mut self, which: &str, over: &str) -> Result<String, String> {
+        let id = self.show.masters.find(which)?;
+        if over == "off" {
+            let m = self.master(which)?;
+            m.holds.under = None;
+            return Ok(format!("master {} is under no other", m.about.name));
+        }
+        let top = self.show.masters.find(over)?;
+        let mut next = Some(top.clone());
+        // What is above it now, up to the end. There are no rings in a show, but a file
+        // can have been changed by hand.
+        for _ in 0..=self.show.masters.len() {
+            if next.as_ref() == Some(&id) {
+                return Err("a master cannot be under itself".into());
+            }
+            let above = next.and_then(|n| self.show.masters.get(&n)?.holds.under.clone());
+            next = above;
+        }
+        let object = self.show.masters.get(&top).ok_or("the master is gone")?;
+        let (does, name) = (object.holds.does, object.about.name.clone());
+        let m = self.master(which)?;
+        if does.is_pace() != m.holds.does.is_pace() {
+            return Err("masters for speed and rate can only be under each other".into());
+        }
+        m.holds.under = Some(top);
+        Ok(format!("master {} is under {name}", m.about.name))
+    }
+
+    fn scope(&mut self, which: &str, add: bool, scope: BTreeSet<Scope>) -> Result<String, String> {
+        let m = self.master(which)?;
+        if !scope.iter().all(|s| m.holds.takes(s)) {
+            return Err(match m.holds.does.is_for_lists() {
+                true => "this master is for cue lists. It takes list and tag".into(),
+                false => "this master is for units. It takes unit, group and tag".into(),
+            });
+        }
+        let name = m.about.name.clone();
+        put(m.holds.over.get_or_insert_default(), add, scope)?;
+        // Over nothing it would do nothing.
+        m.holds.over.take_if(|over| over.is_empty());
+        let over = m.holds.over.clone();
+        Ok(match over {
+            Some(over) => format!("master {name} is over {}", self.scope_text(&over)),
+            None => format!("master {name} is over all"),
+        })
+    }
+
+    fn exempt(&mut self, from: &str) -> &mut BTreeSet<Scope> {
+        match from {
+            "grand" => &mut self.show.exempt.grand,
+            _ => &mut self.show.exempt.blackout,
+        }
+    }
+
+    fn scope_text(&self, over: &BTreeSet<Scope>) -> String {
+        let units = over.iter().filter(|s| matches!(s, Scope::Unit(_))).count();
+        let units = match units {
+            0 => None,
+            1 => Some("1 unit".to_string()),
+            n => Some(format!("{n} units")),
+        };
+        let rest = over.iter().filter(|s| !matches!(s, Scope::Unit(_)));
+        let rest = rest.map(|s| self.show.call_scope(s));
+        units.into_iter().chain(rest).collect::<Vec<_>>().join(", ")
+    }
+
     /// By id.
     fn the_list(&mut self, id: u64) -> &mut List {
         let lists = &mut self.show.lists;
@@ -2485,6 +2736,12 @@ impl State {
         gone.ok_or_else(|| format!("no feature group {name}"))?;
         for list in self.show.lists.values_mut() {
             list.priorities.remove(name);
+            list.faders.remove(name);
+        }
+        for m in self.show.masters.all_mut() {
+            if let Some(parts) = &mut m.holds.parts {
+                parts.remove(name);
+            }
         }
         Ok(format!("feature group {name} deleted"))
     }
@@ -3101,6 +3358,16 @@ impl State {
                 self.show.deleted.put(What::Group(id), alone)?;
                 Ok(format!("group {} deleted", gone.about.name))
             }
+            "master" => {
+                let id = self.show.masters.find(word)?;
+                let alone = Show {
+                    masters: self.show.masters.only(&id),
+                    ..Show::default()
+                };
+                let gone = self.show.masters.remove(&id).ok_or("the master is gone")?;
+                self.show.deleted.put(What::Master(id), alone)?;
+                Ok(format!("master {} deleted", gone.about.name))
+            }
             "macro" => {
                 let id = self.show.macros.find(word)?;
                 let alone = Show {
@@ -3378,6 +3645,7 @@ impl State {
             match &t.what {
                 What::Group(id) => of("group", t.alone.groups.get(id).map(|o| &o.about)),
                 What::Preset(id, _) => of("preset", t.alone.presets.get(id).map(|o| &o.about)),
+                What::Master(id) => of("master", t.alone.masters.get(id).map(|o| &o.about)),
                 What::Macro(id) => of("macro", t.alone.macros.get(id).map(|o| &o.about)),
                 What::List(id) => t.alone.lists.get(id).map_or(String::new(), call_list),
                 What::Cue(list, id, _) => {
@@ -3473,6 +3741,12 @@ impl State {
                 let about = &self.show.presets.get(id).ok_or(lost)?.about;
                 format!("preset {} {}", about.number, about.name)
             }
+            What::Master(id) => {
+                let kept = alone.masters.get(id).ok_or(lost)?.clone();
+                self.show.masters.put(id, kept)?;
+                let about = &self.show.masters.get(id).ok_or(lost)?.about;
+                format!("master {} {}", about.number, about.name)
+            }
             What::Macro(id) => {
                 let kept = alone.macros.get(id).ok_or(lost)?.clone();
                 self.show.macros.put(id, kept)?;
@@ -3540,6 +3814,7 @@ impl State {
     fn rename_object(&mut self, kind: &str, which: &str, name: &str) -> Result<String, String> {
         let show = &mut self.show;
         match kind {
+            "master" => show.masters.rename(&show.masters.find(which)?, name)?,
             "macro" => show.macros.rename(&show.macros.find(which)?, name)?,
             "group" => show.groups.rename(&show.groups.find(which)?, name)?,
             _ => show.presets.rename(&show.presets.find(which)?, name)?,
@@ -3550,6 +3825,7 @@ impl State {
     fn renumber_object(&mut self, kind: &str, old: &str, new: &str) -> Result<String, String> {
         let show = &mut self.show;
         match kind {
+            "master" => show.masters.renumber(&show.masters.find(old)?, new)?,
             "macro" => show.macros.renumber(&show.macros.find(old)?, new)?,
             "group" => show.groups.renumber(&show.groups.find(old)?, new)?,
             "list" => {
@@ -3575,6 +3851,7 @@ impl State {
     ) -> Result<(), String> {
         let show = &mut self.show;
         match kind {
+            "master" => change(show.masters.marks(&show.masters.find(which)?)?),
             "macro" => change(show.macros.marks(&show.macros.find(which)?)?),
             "group" => change(show.groups.marks(&show.groups.find(which)?)?),
             "preset" => change(show.presets.marks(&show.presets.find(which)?)?),
@@ -3653,6 +3930,9 @@ impl State {
         }
         for (_, o) in self.show.macros.iter() {
             all.push((call("macro", &o.about), &o.about.marks));
+        }
+        for (_, o) in self.show.masters.iter() {
+            all.push((call("master", &o.about), &o.about.marks));
         }
         for (_, list) in self.show.ordered() {
             for id in list.cues.order() {

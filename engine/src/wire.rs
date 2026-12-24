@@ -35,13 +35,14 @@ use serde_json::Value;
 
 use crate::cues::CueList;
 use crate::fade::FadeSettings;
+use crate::masters::{Levels, Masters};
 use crate::playback::{Mix, Shape};
 use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -268,6 +269,9 @@ pub enum Do {
     Blackout(Option<bool>),
     /// 65535 is full.
     Master(u16),
+    /// Another master by its id, see [`crate::masters`]. 65535 is full, and 10000 is as
+    /// it is for speed and rate.
+    Submaster(String, u16),
     /// Whether no cue takes anything from [`Edit::values`]. On, off or the other one.
     Freeze(Option<bool>),
     Edit(Box<Edit>),
@@ -312,6 +316,9 @@ pub struct Edit {
     /// How long the change of these values takes, if not at once.
     #[serde(default)]
     pub values_us: Option<i64>,
+    /// All masters but the grand master, and what is free of that one.
+    #[serde(default)]
+    pub masters: Option<Masters>,
     /// Where the universes go.
     pub routes: Option<Routes>,
     /// For release of lists without their own time, and for cues without theirs.
@@ -506,6 +513,9 @@ pub struct Look {
     /// Beats since beat one.
     pub beat: f64,
     pub master: u16,
+    /// Those of the other masters that change something.
+    #[serde(default)]
+    pub masters: Levels,
     pub blackout: bool,
     /// See [`Do::Freeze`].
     pub freeze: bool,

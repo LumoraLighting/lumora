@@ -2,6 +2,7 @@
 
 use lumora_engine::cues::{CueList, Direction, Shift};
 use lumora_engine::fade::{Curve, FadeSettings};
+use lumora_engine::masters::{Master, Masters};
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Types, Unit, Units};
 use lumora_engine::stage::Stage;
@@ -457,6 +458,72 @@ fn getting_ready_goes_on_after_a_crash() {
     for crash in [45, 60, 75, 110, 125, 165] {
         assert!(run(crash) == expected, "{crash}");
     }
+}
+
+#[test]
+fn masters_hold_on_over_a_crash_and_until_an_old_show_is_out() {
+    let mut cues = CueList::new();
+    let value = [("one", "dimmer", Some(65_535))];
+    cues.add_cue("a", "1", &value).unwrap();
+    let master = |under: Option<&str>| Master {
+        parts: Some(["dimmer".to_string()].into()),
+        under: under.map(str::to_string),
+        ..Master::default()
+    };
+    let show = |name: &str, fresh: bool, all: &[(&str, Option<&str>)]| {
+        let all = all.iter().map(|(id, u)| (id.to_string(), master(*u)));
+        let edit = Edit {
+            show: Some(name.into()),
+            fresh,
+            fade: Some(FadeSettings {
+                delay_us: 0,
+                up_us: 0,
+                down_us: 0,
+                curve: Curve::Linear,
+            }),
+            lists: vec![ListEdit {
+                release_us: Some(10 * S),
+                ..main(cues.clone(), &[]).remove(0)
+            }],
+            masters: Some(Masters {
+                all: all.collect(),
+                ..Masters::default()
+            }),
+            ..edit()
+        };
+        Do::Edit(Box::new(edit))
+    };
+    let mut stage = Stage::new().unwrap();
+    // Two that are under each other, as a broken file could have them.
+    let all = [
+        ("top", None),
+        ("low", Some("top")),
+        ("x", Some("y")),
+        ("y", Some("x")),
+    ];
+    act(&mut stage, show("a", false, &all), 0).unwrap();
+    act(&mut stage, Do::Go, 0).unwrap();
+    act(&mut stage, Do::Submaster("top".into(), 32_768), 0).unwrap();
+    // Both are over it, and the lower one has the level of the upper one too.
+    assert_eq!(dimmer(&mut stage, 0), 64);
+    assert!(act(&mut stage, Do::Submaster("gone".into(), 0), 0).is_err());
+    let kept = encode(&stage.loaded().edit()).unwrap();
+    let live = encode(&stage.keep()).unwrap();
+    let mut stage = Stage::new().unwrap();
+    stage.act(Do::Edit(decode(&kept).unwrap()), 0).unwrap();
+    stage.resume(decode(&live).unwrap()).unwrap();
+    assert_eq!(dimmer(&mut stage, S), 64);
+    // Another show has a master with the same id. It is up, and nothing flashes.
+    act(&mut stage, show("b", true, &[("top", None)]), S).unwrap();
+    let Answer::Look(look) = stage.ask(&Ask::Look, S).unwrap() else {
+        panic!()
+    };
+    assert!(look.masters.is_empty());
+    assert_eq!(dimmer(&mut stage, S), 64);
+    assert_eq!(dimmer(&mut stage, 6 * S), 31);
+    assert_eq!(dimmer(&mut stage, 11 * S), 0);
+    act(&mut stage, Do::Go, 12 * S).unwrap();
+    assert_eq!(dimmer(&mut stage, 12 * S), 255);
 }
 
 #[test]

@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 use crate::canvas::{self, Page};
 use crate::hands::{Entry, Hand, Hands};
 use crate::keys::{self, Keys, Line};
+use crate::masters::{Exempt, Hold};
 use crate::objects::{Marks, Objects, Register};
 use crate::selection::NamedGroups;
 use crate::trash::Trash;
@@ -188,6 +189,9 @@ pub struct Show {
     pub features: BTreeMap<String, BTreeSet<String>>,
     /// Curves for faders that people have made, by name.
     pub curves: BTreeMap<String, Shape>,
+    /// All but the grand master.
+    pub masters: Objects<Hold>,
+    pub exempt: Exempt,
     /// Commands that run together.
     pub macros: Objects<Vec<Line>>,
     /// The tempo to start with, in hundredths of a beat per minute.
@@ -219,6 +223,8 @@ impl Default for Show {
             presets: Objects::new("preset"),
             features: BTreeMap::new(),
             curves: BTreeMap::new(),
+            masters: Objects::new("master"),
+            exempt: Exempt::default(),
             macros: Objects::new("macro"),
             tempo: DEFAULT_TEMPO,
             patch: None,
@@ -349,6 +355,7 @@ impl Show {
             ("groups", self.groups.register()),
             ("presets", self.presets.register()),
             ("macros", self.macros.register()),
+            ("masters", self.masters.register()),
         ] {
             if let Some(register) = register {
                 objects.insert(kind.into(), json!(register));
@@ -409,6 +416,17 @@ impl Show {
             true => String::new(),
             false => format!(",\"curves\":{}", json!(self.curves)),
         };
+        let masters = self.masters.iter();
+        let masters: Map<String, Value> = masters
+            .map(|(id, m)| (id.clone(), json!(m.holds)))
+            .collect();
+        let mut masters = match masters.is_empty() {
+            true => String::new(),
+            false => format!(",\"masters\":{}", Value::Object(masters)),
+        };
+        if !self.exempt.is_empty() {
+            masters += &format!(",\"exempt\":{}", json!(self.exempt));
+        }
         let mut lists = Map::new();
         for (id, list) in &self.lists {
             let mut out = match json!(list.marks) {
@@ -458,7 +476,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{features}{curves}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{features}{curves}{masters}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -513,6 +531,7 @@ impl Show {
         let (mut groups, mut presets) = (NamedGroups::default(), BTreeMap::new());
         let mut objects = Registers::default();
         let mut macros: BTreeMap<String, Vec<Line>> = BTreeMap::new();
+        let mut masters: BTreeMap<String, Hold> = BTreeMap::new();
         for (key, value) in &data {
             match key.as_str() {
                 "cues" => {
@@ -555,6 +574,12 @@ impl Show {
                         return Err("curves: the points must go from left to right".into());
                     }
                 }
+                "masters" => {
+                    masters = BTreeMap::deserialize(value).map_err(|e| format!("masters: {e}"))?;
+                }
+                "exempt" => {
+                    show.exempt = Exempt::deserialize(value).map_err(|e| format!("exempt: {e}"))?;
+                }
                 "deleted" => show.deleted = Trash::load(value)?,
                 "outputs" => {
                     show.outputs =
@@ -583,6 +608,7 @@ impl Show {
         show.groups = Objects::load("group", held, objects.groups)?;
         show.presets = Objects::load("preset", presets, objects.presets)?;
         show.macros = Objects::load("macro", macros, objects.macros)?;
+        show.masters = Objects::load("master", masters, objects.masters)?;
         Ok(show)
     }
 }
@@ -594,6 +620,7 @@ struct Registers {
     groups: Register,
     presets: Register,
     macros: Register,
+    masters: Register,
     lists_gone: BTreeSet<u64>,
 }
 

@@ -90,6 +90,27 @@ fn a_unit_sets_all_its_cells() {
 }
 
 #[test]
+fn a_master_holds_a_bar_back_once_and_can_be_over_one_cell() {
+    let mut r = rig();
+    for line in [
+        "f 1",
+        "dimmer 100",
+        "cells",
+        "dimmer 100",
+        "submaster House",
+        "master 1 50",
+    ] {
+        say(&mut r, line);
+    }
+    assert!(reds(&mut r, 0).iter().all(|v| (126..=128).contains(v)));
+    say(&mut r, "scope 1 add unit 1.2");
+    say(&mut r, "master 1 0");
+    assert_eq!(reds(&mut r, 0), [255, 0, 255, 255, 255, 255, 255, 255]);
+    say(&mut r, "scope 1 add unit 1");
+    assert_eq!(reds(&mut r, 0), [0; 8]);
+}
+
+#[test]
 fn cells_are_selected_by_number() {
     let mut r = rig();
     say(&mut r, "f 1");
