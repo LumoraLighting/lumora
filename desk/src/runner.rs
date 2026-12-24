@@ -31,8 +31,8 @@ use lumora_engine::server::allow;
 use lumora_engine::shown::Shown;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
-    decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Patched, Play,
-    Plugin, Plugins, Request, Rights, Settings, MAIN,
+    decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Origin, Patched,
+    Play, Plugin, Plugins, Request, Rights, Settings, MAIN,
 };
 use serde_json::{json, Value};
 
@@ -1135,7 +1135,14 @@ impl Runner {
             }
         }
         let before = self.universes.clone();
+        let updated = match word {
+            "update" => self.editor.stored().cloned(),
+            _ => None,
+        };
         self.tell(now_us, false)?;
+        if let Some((_, cue, written)) = updated {
+            reply += &self.gone_ahead(&cue, &written, now_us)?;
+        }
         if matches!(word, "store" | "update") {
             reply += &self.not_on_top(now_us)?;
         }
@@ -1161,6 +1168,71 @@ impl Runner {
     /// Where the universes go, one line for those that go together.
     pub fn outputs(&self) -> String {
         self.editor.output_list()
+    }
+
+    /// Which of the `written` values the chosen list does not show, as it gets
+    /// ready for a later cue, by moving in black.
+    fn gone_ahead(
+        &self,
+        current: &str,
+        written: &BTreeSet<Key>,
+        now_us: i64,
+    ) -> Result<String, String> {
+        let chosen = self.editor.list();
+        let cues = self.cues();
+        let order = cues.order();
+        let Some(at) = order.iter().position(|id| id == current) else {
+            return Ok(String::new());
+        };
+        // By the later cue and the attribute.
+        let mut found: BTreeMap<(usize, &str), Vec<&str>> = BTreeMap::new();
+        let units: BTreeSet<&str> = written.iter().map(|(u, _)| u.as_str()).collect();
+        for unit in units {
+            let Answer::Why(all) = self.link.ask(Ask::Why(unit.to_string()), now_us)? else {
+                return Err(ODD.into());
+            };
+            for (_, attribute) in written.iter().filter(|(u, _)| u == unit) {
+                let why = all.iter().find(|w| w.attribute == *attribute);
+                // Without a cue, it is not what the current cue has.
+                let ahead = why.into_iter().flat_map(|w| &w.sources).find_map(|s| {
+                    let own = matches!(
+                        s.from,
+                        Origin::List { number, cue: None, released: false, .. } if number == chosen
+                    );
+                    own.then_some(s.value)
+                });
+                let Some(value) = ahead else {
+                    continue;
+                };
+                let from = order[at + 1..].iter().find_map(|id| {
+                    let state = cues.mib(id).ok()?.then(|| cues.state_of(id, unit).ok())??;
+                    let (there, from) = *state.get(attribute.as_str())?;
+                    let from = order.iter().position(|o| o == from)?;
+                    (there == value && from > at).then_some(from)
+                });
+                if let Some(from) = from {
+                    found.entry((from, attribute)).or_default().push(unit);
+                }
+            }
+        }
+        let mut out = String::new();
+        for ((from, attribute), units) in found {
+            let number = |id: &str| cues.number(id).map_err(text);
+            let which = match units[..] {
+                [unit] => {
+                    let mut all = self.editor.units().iter();
+                    let found = all.find(|(_, id)| *id == unit);
+                    found.map_or("1 unit".into(), |(n, _)| format!("unit {n}"))
+                }
+                _ => format!("{} units", units.len()),
+            };
+            out += &format!(
+                ". {attribute} of {which} is now getting ready from cue {}, so the light does not show what cue {} has",
+                number(&order[from])?,
+                number(current)?
+            );
+        }
+        Ok(out)
     }
 
     /// Why the light may change at `clear` after a store or update, though it is stored.

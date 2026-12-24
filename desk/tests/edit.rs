@@ -863,3 +863,81 @@ fn update_needs_the_same_right_as_store() {
     let of = |word| ACTIONS.iter().find(|a| a.word() == word).unwrap().kind;
     assert!(of("update") == of("store"));
 }
+
+#[test]
+fn update_says_what_gets_ready_from_a_later_cue() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 50", "pan 10", "store 1", "clear"],
+    );
+    run(&mut r, 0, &["f 1", "dimmer 0", "store 2", "clear"]);
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 100", "pan 90", "store 3", "clear"],
+    );
+    run(&mut r, 0, &["mib 3 on", "c 2"]);
+    run(&mut r, 0, &["f 1", "pan 40"]);
+    let out = run(&mut r, 0, &["update"]);
+    assert!(out.starts_with("cue 1 updated with 1 value"), "{out}");
+    let ahead =
+        "pan of unit 1 is now getting ready from cue 3, so the light does not show what cue 2 has";
+    assert!(out.contains(ahead), "{out}");
+    run(&mut r, 0, &["clear"]);
+    // Getting ready takes a moment.
+    assert_eq!(channel(&mut r, 10 * S, 1, 1), 0xe6);
+    // Without moving in black there is nothing to say.
+    run(&mut r, 10 * S, &["mib 3 off", "c 2", "f 1", "pan 30"]);
+    let out = run(&mut r, 10 * S, &["update"]);
+    assert!(!out.contains("getting ready"), "{out}");
+}
+
+#[test]
+fn update_leaves_a_setting_that_an_effect_has_let_go_of() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1 thru 4", "dimmer 50", "wave dimmer 100"]);
+    run(
+        &mut r,
+        0,
+        &["store 1", "clear", "f 5", "dimmer 50", "store 3"],
+    );
+    // Cue 3 lets go of the width, as the wave of cue 1 had none.
+    run(&mut r, 0, &["clear", "f 1 thru 4", "step dimmer 100"]);
+    run(&mut r, 0, &["store 2 only", "clear", "c 3"]);
+    let width = set_in(&r, "dimmer.width");
+    assert_eq!(width, plain(&[("2", 50), ("3", -1)]));
+    run(&mut r, 0, &["f 1 thru 4", "chase dimmer 100"]);
+    let out = run(&mut r, 0, &["update"]);
+    assert!(out.contains("has the rest (settings of effects)"), "{out}");
+    assert_eq!(set_in(&r, "dimmer.width"), width);
+}
+
+/// Unit 1 in cue 1 of the first list and of list 2, which was started last.
+fn two_lists() -> Runner {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "dimmer 50", "store 1", "clear"]);
+    run(&mut r, 0, &["list 2 Accent", "f 1", "dimmer 20", "store 1"]);
+    run(
+        &mut r,
+        0,
+        &["clear", "list 1", "g", "g 2", "f 1", "dimmer 80"],
+    );
+    r
+}
+
+#[test]
+fn update_keeps_the_light_at_clear_over_another_list() {
+    let mut r = two_lists();
+    run(&mut r, 0, &["update", "clear"]);
+    assert_eq!(channel(&mut r, 0, 1, 53), 0xcc);
+}
+
+#[test]
+fn update_says_that_a_list_with_a_higher_priority_goes_first() {
+    let mut r = two_lists();
+    run(&mut r, 0, &["priority 8 2"]);
+    let out = run(&mut r, 0, &["update"]);
+    assert!(out.contains("Accent has a higher priority"), "{out}");
+}

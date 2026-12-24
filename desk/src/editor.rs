@@ -2695,6 +2695,11 @@ impl Editor {
     }
 
     /// The last `store`, if this is the first time it is asked for.
+    /// What the last `store` or `update` wrote, until the engine is told.
+    pub fn stored(&self) -> Option<&Stored> {
+        self.stored.as_ref()
+    }
+
     pub fn take_stored(&mut self) -> Option<Stored> {
         self.stored.take()
     }
