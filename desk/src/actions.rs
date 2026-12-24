@@ -274,6 +274,11 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Cues,
+        "hang CUE SECONDS|off",
+        "Start the next cue by itself, timed from when the fades are complete",
+    ),
+    a(
+        Cues,
         "shift CUE SECONDS [reverse|middle|ends]",
         "Start the units one after another",
     ),
@@ -518,6 +523,7 @@ const MORE: &[(&str, &str)] = &[
     ("in", "changes the cue without what is set by hand. It takes the selected units if there is no for. PERCENT can be 40 thru 60, 45deg or dmx 128 too. AMOUNT can be 10, -5%, 10deg or -10 thru 10. only, track or to CUE before for says how far it goes on, and with by it can be at the end too. thru changes all cues from the first to the second: a value or release is set in the first and goes on through the others, off takes it out of each, by changes what each has, and to CUE is for one cue"),
     ("time", "a part is dimmer, position, colour, beam or an attribute. It can have UP DOWN DELAY too"),
     ("shift", "the last unit starts SECONDS after the first. dimmer, position and so on can come before SECONDS"),
+    ("hang", "SECONDS count from when the fades of the cue are complete, and before that if negative. It takes the place of a follow"),
     ("mib", "lamps that are dark before the cue move to their place in it"),
     ("patch", "for example patch 25 thru 30 TYPE 4.1 for universe 4, address 1. A type with two start addresses needs both, such as 4.1 5.1"),
     ("output", "for example output 1 thru 4 sacn, or output all artnet 10.0.0.5. UNIVERSE is the number there of the first one, and Art-Net counts from 0"),

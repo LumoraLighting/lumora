@@ -343,10 +343,14 @@ fn text(e: impl Display) -> String {
 
 /// A decimal number from 0 to `max`; a comma works as a decimal point.
 fn decimal(word: &str, max: f64) -> Result<f64, String> {
+    between(word, 0.0, max)
+}
+
+fn between(word: &str, min: f64, max: f64) -> Result<f64, String> {
     let n: Result<f64, _> = word.replace(',', ".").parse();
     n.ok()
-        .filter(|n| (0.0..=max).contains(n))
-        .ok_or_else(|| format!("{word} is not a number from 0 to {max}"))
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("{word} is not a number from {min} to {max}"))
 }
 
 fn percent(word: &str) -> Result<f64, String> {
@@ -1551,15 +1555,16 @@ impl Editor {
             }
             ("tempo", [number, bpm]) => self.edit(|s, _, _| s.tempo(number, bpm)),
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
+            ("hang", [number, time]) => self.edit(|s, _, _| s.hang(number, time)),
             (
                 "in" | "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
                 | "stop" | "offset" | "programmer" | "store" | "fadein" | "fader" | "curve"
                 | "curves" | "feature" | "features" | "priority" | "mix" | "mixes" | "release"
                 | "tracking" | "block" | "unblock" | "assert" | "time" | "shift" | "mib" | "follow"
-                | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note" | "tag"
-                | "history" | "insert" | "macro" | "macros" | "record" | "submaster" | "holds"
-                | "scope" | "under" | "exempt" | "masters" | "add" | "cut" | "run" | "key" | "keys"
-                | "untag" | "uses" | "deleted" | "restore",
+                | "hang" | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note"
+                | "tag" | "history" | "insert" | "macro" | "macros" | "record" | "submaster"
+                | "holds" | "scope" | "under" | "exempt" | "masters" | "add" | "cut" | "run"
+                | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -2741,6 +2746,11 @@ impl Editor {
             }
             if let Ok(Some(us)) = cues.follow_us(&id) {
                 line += &format!(", next cue after {} s", s(us));
+            }
+            if let Ok(Some(us)) = cues.hang_us(&id) {
+                let when = if us < 0 { "before" } else { "after" };
+                let long = s(us.abs());
+                line += &format!(", next cue {long} s {when} the fades are complete");
             }
             if let Ok(Some(tempo)) = cues.tempo(&id) {
                 line += &format!(", {} BPM", f64::from(tempo) / SPEED_UNIT);
@@ -4797,8 +4807,28 @@ impl State {
             "off" => None,
             t => Some(seconds(t)?),
         };
+        let had_hang = self.cues().hang_us(&id).map_err(text)?.is_some();
         self.cues().set_follow(&id, follow).map_err(text)?;
-        Ok(format!("follow set for cue {number}"))
+        Ok(match follow.is_some() && had_hang {
+            true => format!("follow set for cue {number}, in place of its hang"),
+            false => format!("follow set for cue {number}"),
+        })
+    }
+
+    /// Like [`State::follow`], but from the end of the fades, and it can be
+    /// negative.
+    fn hang(&mut self, number: &str, time: &str) -> Result<String, String> {
+        let id = self.cue(number)?;
+        let hang = match time {
+            "off" => None,
+            t => Some((between(t, -86_400.0, 86_400.0)? * 1e6).round() as i64),
+        };
+        let had_follow = self.cues().follow_us(&id).map_err(text)?.is_some();
+        self.cues().set_hang(&id, hang).map_err(text)?;
+        Ok(match hang.is_some() && had_follow {
+            true => format!("hang set for cue {number}, in place of its follow"),
+            false => format!("hang set for cue {number}"),
+        })
     }
 }
 
