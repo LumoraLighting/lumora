@@ -1155,3 +1155,42 @@ fn update_preset_needs_the_same_right_as_preset() {
     assert_eq!(needs("update preset"), needs("preset 1 Low"));
     assert_eq!(needs("update preset"), Ok(Right::Change));
 }
+
+#[test]
+fn update_preset_keeps_a_linked_value_that_the_cue_has_without_the_preset() {
+    let mut r = on_a_preset();
+    run(&mut r, 0, &["f 4", "use 1", "f 1", "dimmer 60"]);
+    assert_eq!(dimmers(&mut r)[3], 0x66);
+    let out = run(&mut r, 0, &["update preset"]);
+    assert!(out.contains("without a preset in cue 3: 1 value"), "{out}");
+    assert_eq!(dimmers(&mut r), [0x99, 0x66, 0x66, 0x66]);
+    run(&mut r, 0, &["clear", "f 4", "use 1"]);
+    assert_eq!(channel(&mut r, 0, 4, 53), 0x66);
+}
+
+#[test]
+fn update_preset_keeps_a_linked_value_that_the_cue_has_from_another_preset() {
+    let mut r = on_a_preset();
+    run(&mut r, 0, &["f 2", "dimmer 80", "preset 2 High", "store 3"]);
+    run(&mut r, 0, &["clear", "f 2", "use 1", "f 1", "dimmer 60"]);
+    let out = run(&mut r, 0, &["update preset"]);
+    assert!(
+        out.contains("another preset than in cue 3: 1 value"),
+        "{out}"
+    );
+    assert_eq!(dimmers(&mut r), [0x99, 0x66, 0x66, 0]);
+    // The cue still has the other preset.
+    run(&mut r, 0, &["clear"]);
+    assert_eq!(dimmers(&mut r), [0x99, 0xcc, 0x66, 0]);
+}
+
+#[test]
+fn update_preset_keeps_the_values_of_other_programmers() {
+    let mut r = on_a_preset();
+    run(&mut r, 0, &["f 1 4", "use 1", "programmer new"]);
+    run(&mut r, 0, &["f 1", "dimmer 60", "update preset"]);
+    assert_eq!(dimmers(&mut r), [0x99, 0x66, 0x66, 0x66]);
+    // Unit 1 was written, so the first programmer has its old value as its own.
+    run(&mut r, 0, &["clear", "programmer 1"]);
+    assert_eq!(dimmers(&mut r), [0x66, 0x66, 0x66, 0x66]);
+}

@@ -4600,10 +4600,9 @@ impl State {
         let (current, number) = self.current_in(current)?;
         let cues = &self.show.lists[&self.list].cues;
         let state = cues.state_at(current).map_err(text)?;
-        // By preset: what is new, and what the programmer has from it already.
+        // What is new, by preset.
         let mut new: BTreeMap<String, BTreeMap<Key, u16>> = BTreeMap::new();
-        let mut held: BTreeMap<String, Vec<Key>> = BTreeMap::new();
-        let (mut without, mut other) = (Vec::new(), Vec::new());
+        let (mut without, mut other, mut same) = (Vec::new(), Vec::new(), Vec::new());
         for (key, entry) in &own {
             let there = state.get(key);
             let preset = there.and_then(|(_, from)| cues.link_in(from, key));
@@ -4613,13 +4612,10 @@ impl State {
                     let new = new.entry(there).or_default();
                     new.insert(key.clone(), entry.value);
                 }
-                (Some(there), Some(own)) if there == *own => {
-                    held.entry(there).or_default().push(key.clone());
-                }
+                (Some(there), Some(own)) if there == *own => same.push(key.clone()),
                 _ => other.push(key.clone()),
             }
         }
-        let same: Vec<Key> = held.values().flatten().cloned().collect();
         let mut left = String::new();
         for (keys, why) in [
             (without, format!("without a preset in cue {number}")),
@@ -4641,10 +4637,34 @@ impl State {
         for (id, values) in new {
             let object = self.show.presets.get_mut(&id).ok_or("the preset is gone")?;
             let preset = &mut object.holds;
-            // What the preset gives them now, which they are to keep.
-            let held = held.get(&id).into_iter().flatten();
-            let held = held.filter_map(|k| Some((k.clone(), preset_value(preset, k)?)));
-            let held: BTreeMap<Key, u16> = held.collect();
+            // What a programmer has from this preset and is not written keeps
+            // its value, also where the current cue has it from elsewhere, and
+            // in the other programmers.
+            let mut held = BTreeMap::new();
+            for hand in self.hands.0.values_mut() {
+                let mut unlink = Vec::new();
+                for (key, entry) in &*hand.values {
+                    let linked = entry.preset.as_ref() == Some(&id);
+                    let Some(old) = preset_value(preset, key).filter(|_| linked) else {
+                        continue;
+                    };
+                    match values.get(key) {
+                        None => drop(held.insert(key.clone(), old)),
+                        // Another programmer has what is written now. The
+                        // preset cannot hold both, so it lets go of the preset.
+                        Some(&new) if new != old => unlink.push(key.clone()),
+                        Some(_) => {}
+                    }
+                }
+                if !unlink.is_empty() {
+                    let values = Arc::make_mut(&mut hand.values);
+                    for key in unlink {
+                        if let Some(entry) = values.get_mut(&key) {
+                            entry.preset = None;
+                        }
+                    }
+                }
+            }
             take_into(preset, &values, &held, kinds, units);
             names.push(object.about.name.clone());
             self.link_own(values.keys(), &id);
