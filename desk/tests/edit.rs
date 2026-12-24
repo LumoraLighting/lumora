@@ -1185,12 +1185,14 @@ fn update_preset_keeps_a_linked_value_that_the_cue_has_from_another_preset() {
 }
 
 #[test]
-fn update_preset_keeps_the_values_of_other_programmers() {
+fn update_preset_moves_other_programmers_along() {
     let mut r = on_a_preset();
     run(&mut r, 0, &["f 1 4", "use 1", "programmer new"]);
     run(&mut r, 0, &["f 1", "dimmer 60", "update preset"]);
-    assert_eq!(dimmers(&mut r), [0x99, 0x66, 0x66, 0x66]);
-    // Unit 1 was written, so the first programmer has its old value as its own.
+    assert_eq!(dimmers(&mut r), [0x99, 0x99, 0x99, 0x99]);
+    // The first programmer still has both from the preset.
     run(&mut r, 0, &["clear", "programmer 1"]);
-    assert_eq!(dimmers(&mut r), [0x66, 0x66, 0x66, 0x66]);
+    assert_eq!(dimmers(&mut r), [0x99, 0x99, 0x99, 0x99]);
+    let e = r.command("update preset", 0).unwrap_err();
+    assert!(e.contains("from their preset already: 1 value"), "{e}");
 }

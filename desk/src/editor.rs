@@ -4637,34 +4637,13 @@ impl State {
         for (id, values) in new {
             let object = self.show.presets.get_mut(&id).ok_or("the preset is gone")?;
             let preset = &mut object.holds;
-            // What a programmer has from this preset and is not written keeps
-            // its value, also where the current cue has it from elsewhere, and
-            // in the other programmers.
-            let mut held = BTreeMap::new();
-            for hand in self.hands.0.values_mut() {
-                let mut unlink = Vec::new();
-                for (key, entry) in &*hand.values {
-                    let linked = entry.preset.as_ref() == Some(&id);
-                    let Some(old) = preset_value(preset, key).filter(|_| linked) else {
-                        continue;
-                    };
-                    match values.get(key) {
-                        None => drop(held.insert(key.clone(), old)),
-                        // Another programmer has what is written now. The
-                        // preset cannot hold both, so it lets go of the preset.
-                        Some(&new) if new != old => unlink.push(key.clone()),
-                        Some(_) => {}
-                    }
-                }
-                if !unlink.is_empty() {
-                    let values = Arc::make_mut(&mut hand.values);
-                    for key in unlink {
-                        if let Some(entry) = values.get_mut(&key) {
-                            entry.preset = None;
-                        }
-                    }
-                }
-            }
+            // What the programmer has from this preset and is not written keeps
+            // its value, also where the current cue has it from elsewhere. Other
+            // programmers follow the preset, as the cues do.
+            let own = self.hands.0[&self.hand].values.iter();
+            let own = own.filter(|(_, e)| e.preset.as_ref() == Some(&id));
+            let held = own.filter_map(|(k, _)| Some((k.clone(), preset_value(preset, k)?)));
+            let held: BTreeMap<Key, u16> = held.collect();
             take_into(preset, &values, &held, kinds, units);
             names.push(object.about.name.clone());
             self.link_own(values.keys(), &id);
