@@ -493,3 +493,251 @@ fn what_is_released_stays_released_and_presets_are_let_go() {
     run(&mut r, 0, &["in 2 cyan by 10 for 9"]);
     assert_eq!(cyan(&r), json!([[0, 19661, null]]));
 }
+
+/// Five cues: units 1 to 3 at 50 from cue 1, and unit 1 at 80 from cue 3.
+fn five() -> Runner {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1 thru 3",
+            "dimmer 50",
+            "store 1",
+            "clear",
+            "f 9",
+            "cyan 10",
+            "store 2",
+            "clear",
+            "f 1",
+            "dimmer 80",
+            "store 3",
+            "clear",
+            "f 9",
+            "cyan 20",
+            "store 4",
+            "clear",
+            "f 9",
+            "cyan 30",
+            "store 5",
+            "clear",
+            "f none",
+        ],
+    );
+    r
+}
+
+/// 20, 50 and 80 percent, and 50 and 80 with 10 taken off.
+const P20: u16 = 13107;
+const P40: u16 = 26215;
+const P50: u16 = 32768;
+const P70: u16 = 45875;
+const P80: u16 = 52428;
+
+/// What unit 1 has in the five cues, `"on"` where it only goes on.
+fn row(cues: [Option<u16>; 5]) -> Vec<Value> {
+    cues.iter()
+        .map(|c| c.map_or(json!("on"), |v| json!(v)))
+        .collect()
+}
+
+#[test]
+fn several_cues_get_a_value() {
+    let mut r = five();
+    let start = r.show();
+    assert_eq!(sheet(&r), row([Some(P50), None, Some(P80), None, None]));
+    let said = run(&mut r, 0, &["in 2 thru 4 dimmer 20 only for 1"]);
+    assert_eq!(said, "dimmer 20 on 1 units in cues 2 to 4");
+    // Cue 5 is as before.
+    assert_eq!(
+        sheet(&r),
+        row([Some(P50), Some(P20), None, None, Some(P80)])
+    );
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
+    // Without only it goes on.
+    let said = run(&mut r, 0, &["in 2 thru 4 dimmer 20 for 1"]);
+    assert!(
+        said.ends_with("It goes on to the end of the list"),
+        "{said}"
+    );
+    assert_eq!(sheet(&r), row([Some(P50), Some(P20), None, None, None]));
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
+    // A list that is cue only, and track for one time.
+    run(&mut r, 0, &["tracking off"]);
+    let only = r.show();
+    run(&mut r, 0, &["in 2 thru 4 dimmer 20 for 1"]);
+    assert_eq!(
+        sheet(&r),
+        row([Some(P50), Some(P20), None, None, Some(P80)])
+    );
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), only);
+    run(&mut r, 0, &["in 2 thru 4 dimmer 20 track for 1"]);
+    assert_eq!(sheet(&r), row([Some(P50), Some(P20), None, None, None]));
+}
+
+#[test]
+fn several_cues_are_changed_by_an_amount() {
+    let mut r = five();
+    let start = r.show();
+    let said = run(&mut r, 0, &["in 2 thru 4 dimmer by -10 for 1"]);
+    assert_eq!(
+        said,
+        "dimmer by -10 on 1 units in cues 2 to 4. It goes on to the end of the list"
+    );
+    // Cue 4 tracks, and needs no value of its own.
+    assert_eq!(
+        sheet(&r),
+        row([Some(P50), Some(P40), Some(P70), None, None])
+    );
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
+    for line in [
+        "in 2 thru 4 dimmer by -10 only for 1",
+        "in 2 thru 4 dimmer by -10 for 1 only",
+    ] {
+        run(&mut r, 0, &[line]);
+        assert_eq!(
+            sheet(&r),
+            row([Some(P50), Some(P40), Some(P70), None, Some(P80)]),
+            "{line}"
+        );
+        run(&mut r, 0, &["undo"]);
+        assert_eq!(r.show(), start);
+    }
+    // Spread over the units, the same in each cue.
+    run(
+        &mut r,
+        0,
+        &["in 2 thru 4 dimmer by -10 thru 10 for 1 thru 3"],
+    );
+    let sheet = r.track(1, "dimmer").unwrap();
+    assert_eq!(set(&sheet, 1), json!([[0, P40, null], [2, 39322, null]]));
+    assert_eq!(set(&sheet, 2), json!([[0, P70, null]]));
+    assert_eq!(set(&sheet, 3), json!([]));
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
+    // Where there is nothing, from the default, and it is not added twice.
+    run(&mut r, 0, &["in 2 thru 4 dimmer by 20 for 4"]);
+    let sheet = r.track(1, "dimmer").unwrap();
+    assert_eq!(sheet["units"][3]["number"], "4");
+    assert_eq!(set(&sheet, 0).as_array().unwrap().len(), 3);
+    assert_eq!(set(&sheet, 1), json!([[3, P20, null]]));
+    assert_eq!(set(&sheet, 2), json!([[0, P80, null]]));
+    assert_eq!(set(&sheet, 3), json!([]));
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
+}
+
+#[test]
+fn several_cues_let_values_be() {
+    let mut r = five();
+    let start = r.show();
+    let said = run(&mut r, 0, &["in 2 thru 4 dimmer off for 1"]);
+    assert_eq!(
+        said,
+        "cues 2 to 4 leave dimmer as before on 1 units. It goes on to the end of the list"
+    );
+    assert_eq!(sheet(&r), row([Some(P50), None, None, None, None]));
+    let said = run(&mut r, 0, &["in 2 thru 4 dimmer off for 1"]);
+    assert!(said.contains("already"), "{said}");
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
+    run(&mut r, 0, &["in 2 thru 4 dimmer off only for 1"]);
+    assert_eq!(sheet(&r), row([Some(P50), None, None, None, Some(P80)]));
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
+}
+
+#[test]
+fn a_release_over_several_cues() {
+    let mut r = five();
+    let start = r.show();
+    run(&mut r, 0, &["in 2 thru 4 dimmer release only for 1"]);
+    let has = |r: &Runner, cue: usize| set(&r.track(1, "dimmer").unwrap(), cue);
+    assert_eq!(has(&r, 1), json!([[0, null, null]]));
+    assert_eq!(has(&r, 2), json!([]));
+    assert_eq!(has(&r, 3), json!([]));
+    assert_eq!(has(&r, 4), json!([[0, P80, null]]));
+    // What is released stays released, and nothing is added to it.
+    let released = r.show();
+    let said = run(&mut r, 0, &["in 2 thru 4 dimmer by 10 for 1"]);
+    assert!(said.contains("nothing changes"), "{said}");
+    assert_eq!(r.show(), released);
+    run(&mut r, 0, &["in 1 thru 4 dimmer by 10 only for 1"]);
+    assert_eq!(has(&r, 1), json!([[0, null, null]]));
+    assert_eq!(has(&r, 3), json!([]));
+    run(&mut r, 0, &["undo", "undo"]);
+    assert_eq!(r.show(), start);
+}
+
+#[test]
+fn a_block_among_several_cues_sets_its_own() {
+    let mut r = five();
+    run(&mut r, 0, &["block 3"]);
+    let start = r.show();
+    let has = |r: &Runner, cue: usize| set(&r.track(1, "dimmer").unwrap(), cue);
+    run(&mut r, 0, &["in 2 thru 4 dimmer 20 for 1"]);
+    assert_eq!(has(&r, 1)[0], json!([0, P20, null]));
+    assert_eq!(has(&r, 2)[0], json!([0, P20, null]));
+    assert_eq!(has(&r, 3), json!([]));
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
+    run(&mut r, 0, &["in 2 thru 4 dimmer by -10 for 1"]);
+    assert_eq!(has(&r, 1)[0], json!([0, P40, null]));
+    assert_eq!(has(&r, 2)[0], json!([0, P70, null]));
+    assert_eq!(has(&r, 3), json!([]));
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
+    // The cue after the range is a block, so nothing goes on into it.
+    let said = run(&mut r, 0, &["in 1 thru 2 dimmer 20 for 2"]);
+    assert_eq!(said, "dimmer 20 on 1 units in cues 1 to 2");
+    assert_eq!(has(&r, 2)[1], json!([1, P50, null]));
+}
+
+#[test]
+fn presets_stay_linked_where_nothing_changes() {
+    let mut r = five();
+    run(
+        &mut r,
+        0,
+        &["f 9", "cyan 20", "preset Sea", "store 2", "clear", "f none"],
+    );
+    let start = r.show();
+    let cyan = |r: &Runner, cue: usize| set(&r.track(1, "cyan").unwrap(), cue);
+    assert_eq!(cyan(&r, 1), json!([[0, P20, "Sea"]]));
+    run(&mut r, 0, &["in 2 thru 3 cyan by 0 for 9"]);
+    assert_eq!(r.show(), start);
+    // The cue after the range gets its link back, and those in it lose theirs.
+    run(&mut r, 0, &["in 1 thru 2 cyan 5 only for 9"]);
+    assert_eq!(cyan(&r, 1), json!([]));
+    assert_eq!(cyan(&r, 2), json!([[0, P20, "Sea"]]));
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
+}
+
+#[test]
+fn a_wrong_range_changes_nothing() {
+    let mut r = five();
+    let start = r.show();
+    for (line, why) in [
+        ("in 4 thru 2 dimmer 20 for 1", "cue 2 is before cue 4"),
+        ("in 2 thru 9 dimmer 20 for 1", "no cue 9"),
+        ("in 9 thru 4 dimmer off for 1", "no cue 9"),
+        ("in 4 thru 2 dimmer by -10 for 1", "cue 2 is before cue 4"),
+        ("in 2 thru 9 dimmer by -10 for 1", "no cue 9"),
+        ("in 2 thru 4 dimmer 20 to 5 for 1", "to CUE is for one cue"),
+        (
+            "in 2 thru 4 dimmer by -10 for 1 to 5",
+            "to CUE is for one cue",
+        ),
+        ("in 2 thru 4 dimmer for 1", "which value"),
+        ("in 2 thru 4 dimmer", "wrong use"),
+    ] {
+        let e = r.command(line, 0).unwrap_err();
+        assert!(e.contains(why), "{line}: {e}");
+        assert_eq!(r.show(), start, "{line}");
+    }
+}
