@@ -20,7 +20,7 @@ use lumora_engine::cells;
 use lumora_engine::cues::CueList;
 pub use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
 use lumora_engine::effects::{self, DEFAULT_TEMPO};
-use lumora_engine::playback::{Key, NORMAL};
+use lumora_engine::playback::{Key, Mix, NORMAL};
 use lumora_engine::rig::{self, Units};
 use lumora_engine::route::Routes;
 use lumora_engine::wire::{Settings, MAIN};
@@ -97,6 +97,8 @@ pub struct List {
     pub name: Option<String>,
     /// 1 to 9. Lists with a higher one win, whatever is started last.
     pub priority: u8,
+    /// How its dimmers go together with those of other lists.
+    pub mix: Mix,
     /// How long its light takes to fade out. Without it, as cues without a time.
     pub release_us: Option<i64>,
     pub cues: CueList,
@@ -119,6 +121,7 @@ impl List {
             gone: BTreeSet::new(),
             name: None,
             priority: NORMAL,
+            mix: Mix::Latest,
             release_us: None,
             cues: CueList::default(),
         }
@@ -325,6 +328,9 @@ impl Show {
             if list.priority != NORMAL {
                 out.insert("priority".into(), json!(list.priority));
             }
+            if list.mix != Mix::Latest {
+                out.insert("mix".into(), json!(list.mix));
+            }
             if let Some(us) = list.release_us {
                 out.insert("release_us".into(), json!(us));
             }
@@ -472,7 +478,7 @@ struct Registers {
 /// The cues of the main list are in the part `cues`, where they always were.
 fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), String> {
     let wrong =
-        "lists must have ids from 1, and number, name, colour, note, tags, priority from 1 to 9, release_us, marks, gone and cues";
+        "lists must have ids from 1, and number, name, colour, note, tags, priority from 1 to 9, mix, release_us, marks, gone and cues";
     let marks = |v: Value| {
         let marks = Marks::deserialize(v).map_err(|_| wrong.to_string())?;
         marks.check().map(|()| marks)
@@ -509,6 +515,7 @@ fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), Stri
                     let priority = priority.filter(|p| PRIORITIES.contains(p));
                     list.priority = priority.ok_or(wrong)?;
                 }
+                ("mix", value) => list.mix = Mix::deserialize(value).map_err(|_| wrong)?,
                 ("release_us", value) => {
                     let us = value.as_i64().filter(|us| (0..=LONGEST_US).contains(us));
                     list.release_us = Some(us.ok_or(wrong)?);

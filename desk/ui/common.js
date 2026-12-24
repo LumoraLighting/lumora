@@ -525,6 +525,8 @@ function effectsPanel(e) {
 // -- cue lists --------------------------------------------------------------
 
 const NORMAL = 5;
+/** How the dimmers of a list go together with those of others. */
+const MIXES = { latest: "Latest wins", highest: "Highest wins", lowest: "Lowest wins", add: "Added", subtract: "Taken away", multiply: "Scales others" };
 /** A row for each cue list in `e`. Rows stay, because a level may be under a
  *  finger. */
 function listRows(e) {
@@ -569,6 +571,7 @@ function listRow(id) {
     const called = listName(l);
     let now = l.active ? `Cue ${l.cue ?? "deleted"}${l.cue_name ? ` ${l.cue_name}` : ""}` : l.empty ? "No cues yet" : "Off";
     if (l.priority !== NORMAL) now += `, priority ${l.priority}`;
+    if (l.mix !== "latest") now += `, ${MIXES[l.mix].toLowerCase()}`;
     if (l.follow_left !== null) now += `, next in ${l.follow_left.toFixed(1)} s`;
     if (name.textContent !== called) {
       name.textContent = called;

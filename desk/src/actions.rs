@@ -232,6 +232,11 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Cues,
+        "mix latest|highest|lowest|add|subtract|multiply [LIST]",
+        "How the dimmers of a cue list mix with other lists",
+    ),
+    a(
+        Cues,
         "release SECONDS|off [LIST]",
         "How long a cue list fades out",
     ),
@@ -385,6 +390,7 @@ const MORE: &[(&str, &str)] = &[
     ("programmer", "each holds its own values. A paused one keeps them and changes no light. With SECONDS the light fades. The one with the highest priority wins, then the one that is worked in"),
     ("freeze", "as on grandMA3. Without it, a cue that sets the same as you takes it from the programmer"),
     ("priority", "a list with a higher one wins, 5 is normal"),
+    ("mix", "a list that mixes lies over all others with the same priority. highest is HTP and latest is LTP. multiply with a dimmer at 50 halves the others"),
     ("beats", "a cycle takes that many beats of the tempo"),
     ("spread", "0 is all units together"),
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),

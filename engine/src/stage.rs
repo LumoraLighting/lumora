@@ -21,7 +21,7 @@ use crate::effects::{self, Param, NO_OFFSET, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
 use crate::news::Snapshot;
 use crate::output::{self, Output};
-use crate::playback::{self, Drawn, Key, Playback, Saved};
+use crate::playback::{self, Drawn, Key, Mix, Playback, Saved};
 use crate::profile::{Frame, Renderer, FRAME_SIZE};
 use crate::rig::{self, Types, Unit, Units};
 use crate::route::Routes;
@@ -57,6 +57,7 @@ struct LoadedList {
     shown: Option<u64>,
     name: Option<String>,
     priority: u8,
+    mix: Mix,
     release_us: Option<i64>,
     cues: Arc<CueList>,
 }
@@ -78,6 +79,7 @@ impl Loaded {
             shown: l.shown,
             name: l.name.clone(),
             priority: l.priority,
+            mix: l.mix,
             release_us: l.release_us,
             cues: CueList::clone(&l.cues),
             ..ListEdit::default()
@@ -216,6 +218,7 @@ impl Stage {
             shown: l.shown,
             name: l.name.clone(),
             priority: self.playback.priority(number),
+            mix: self.playback.mix(number),
             release_us: l.release_us,
             cues: l.cues.clone(),
         });
@@ -796,6 +799,10 @@ impl Stage {
                 .playback
                 .set_priority(new.number, new.priority, now_us, self.fade);
             priority.map_err(text)?;
+            let mix = self
+                .playback
+                .set_mix(new.number, new.mix, now_us, self.fade);
+            mix.map_err(text)?;
             if let Some(what) = new.stored {
                 stored.insert(new.number, what);
             }

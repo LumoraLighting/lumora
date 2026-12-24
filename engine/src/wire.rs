@@ -35,12 +35,13 @@ use serde_json::Value;
 
 use crate::cues::CueList;
 use crate::fade::FadeSettings;
+use crate::playback::Mix;
 use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -327,6 +328,9 @@ pub struct ListEdit {
     pub name: Option<String>,
     /// Lists with a higher one win, whatever is started last.
     pub priority: u8,
+    /// How its dimmers go together with those of other lists.
+    #[serde(default)]
+    pub mix: Mix,
     /// How long its light takes to fade out when it is released, if not as
     /// `fade` in [`Edit`].
     pub release_us: Option<i64>,
