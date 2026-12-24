@@ -27,7 +27,7 @@ store NUMBER: save the programmer in a cue | time NUMBER UP [DOWN [DELAY]], also
 shift NUMBER SECONDS: the selected units start one after another, the last one SECONDS after the first. Add reverse, middle or ends for another order, or dimmer, position and so on before SECONDS | shift NUMBER off
 mib NUMBER on (or off, or mib all on): lamps that are dark before the cue move to their place in it
 group NAME: name the selected units, then f NAME, or f group NUMBER | preset NAME: name the programmer values, then use NAME, or use NUMBER | group NUMBER NAME and preset NUMBER NAME say the number too
-name preset NUMBER NAME: give it another name | renumber preset OLD NEW | colour preset NUMBER 1 to 6 (or off). The same for group
+name preset NUMBER NAME: give it another name | renumber preset OLD NEW | colour preset NUMBER 1 to 6 (or off). The same for group, list and cue
 delete cue NUMBER (or group and preset, by NUMBER or NAME) | renumber OLD NEW: for cues
 wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
 speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
@@ -572,6 +572,12 @@ impl Editor {
                 self.state.list = n;
                 self.list_name()
             }),
+            ("list", [first, ..]) if first.parse::<u64>().is_err() => {
+                self.state.find_list(&args.join(" ")).map(|n| {
+                    self.state.list = n;
+                    self.list_name()
+                })
+            }
             ("list", [number, ..]) => {
                 let name = rest.trim_start().strip_prefix(number).unwrap_or("").trim();
                 self.edit(|s, _, _| s.name_list(number, name))
@@ -604,14 +610,23 @@ impl Editor {
                 let which = args[1..].join(" ");
                 self.edit(|s, _, _| s.delete(what, &which))
             }
+            ("name", ["cue", number, ..]) => {
+                let name = args[2..].join(" ");
+                self.edit(|s, _, _| s.name(number, &name))
+            }
+            ("name", ["list", number, ..]) => {
+                let name = args[2..].join(" ");
+                self.edit(|s, _, _| s.rename_list(number, &name))
+            }
             ("name", [kind @ ("group" | "preset"), which, _, ..]) => {
                 let name = args[2..].join(" ");
                 self.edit(|s, _, _| s.rename_object(kind, which, &name))
             }
-            ("renumber", [kind @ ("group" | "preset"), old, new]) => {
+            ("renumber", ["cue", old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
+            ("renumber", [kind @ ("group" | "preset" | "list"), old, new]) => {
                 self.edit(|s, _, _| s.renumber_object(kind, old, new))
             }
-            ("colour", [kind @ ("group" | "preset"), which, colour]) => {
+            ("colour", [kind @ ("group" | "preset" | "list" | "cue"), which, colour]) => {
                 self.edit(|s, _, _| s.colour_object(kind, which, colour))
             }
             ("renumber", [old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
@@ -1215,7 +1230,7 @@ impl Editor {
 
     /// Which list is worked with, for people.
     pub fn list_name(&self) -> String {
-        list_name(self.state.list, &self.state.show.lists[&self.state.list])
+        list_name(&self.state.show.lists[&self.state.list])
     }
 
     fn list_lines(&self) -> String {
@@ -1234,11 +1249,11 @@ impl Editor {
             });
             format!(
                 "{}: {} cues{priority}{release}{here}",
-                list_name(*n, list),
+                list_name(list),
                 list.cues.order().len()
             )
         };
-        let lines = self.state.show.lists.iter().map(line);
+        let lines = self.state.show.ordered().into_iter().map(line);
         lines.collect::<Vec<_>>().join("\n")
     }
 
@@ -1303,11 +1318,17 @@ fn shifted(shift: &Shift) -> String {
 }
 
 /// `list 2 Effects`
-pub fn list_name(number: u64, list: &List) -> String {
+pub fn list_name(list: &List) -> String {
+    let number = list.number;
     match &list.name {
         Some(name) => format!("list {number} {name}"),
         None => format!("list {number}"),
     }
+}
+
+fn list_number(word: &str) -> Result<u64, String> {
+    let number = word.parse().ok().filter(|n| (1..=MAX_LIST).contains(n));
+    number.ok_or_else(|| format!("lists have numbers from 1 to {MAX_LIST}"))
 }
 
 fn check_name(name: &str) -> Result<(), String> {
@@ -1318,15 +1339,21 @@ fn check_name(name: &str) -> Result<(), String> {
 }
 
 impl State {
+    /// By id.
+    fn the_list(&mut self, id: u64) -> &mut List {
+        let lists = &mut self.show.lists;
+        lists.entry(id).or_insert_with(|| List::new(id))
+    }
+
     fn cues(&mut self) -> &mut CueList {
-        &mut self.show.lists.entry(self.list).or_default().cues
+        &mut self.the_list(self.list).cues
     }
 
     fn priority(&mut self, word: &str, number: u64) -> Result<String, String> {
         let priority = word.parse().ok().filter(|p| PRIORITIES.contains(p));
-        let list = self.show.lists.entry(number).or_default();
+        let list = self.the_list(number);
         list.priority = priority.ok_or("priority goes from 1 to 9, and 5 is normal")?;
-        Ok(format!("{} has priority {word}", list_name(number, list)))
+        Ok(format!("{} has priority {word}", list_name(list)))
     }
 
     fn release(&mut self, word: &str, number: u64) -> Result<String, String> {
@@ -1334,30 +1361,41 @@ impl State {
             "off" => None,
             time => Some(seconds(time)?),
         };
-        let list = self.show.lists.entry(number).or_default();
+        let list = self.the_list(number);
         list.release_us = time;
-        let name = list_name(number, list);
+        let name = list_name(list);
         Ok(match time {
             None => format!("{name} has no time of its own for release"),
             Some(_) => format!("{name} fades out in {word} s after a release"),
         })
     }
 
+    /// The id for a number or a name.
     fn find_list(&self, word: &str) -> Result<u64, String> {
-        let known = |n: &u64| self.show.lists.contains_key(n);
-        let found = word.parse().ok().filter(known);
+        let found = match word.parse() {
+            Ok(number) => self.show.list(number),
+            Err(_) => {
+                let wanted = objects::plain(word);
+                let named = |l: &List| l.name.as_ref().is_some_and(|n| objects::plain(n) == wanted);
+                let mut lists = self.show.ordered().into_iter();
+                lists.find(|(_, l)| named(l)).map(|(id, _)| *id)
+            }
+        };
         found.ok_or_else(|| format!("no list {word}. Make one with list NUMBER NAME"))
     }
 
     /// Name a list and work with it. A new number makes a new list.
     fn name_list(&mut self, number: &str, name: &str) -> Result<String, String> {
-        let number = number.parse().ok().filter(|n| (1..=MAX_LIST).contains(n));
-        let number = number.ok_or_else(|| format!("lists have numbers from 1 to {MAX_LIST}"))?;
+        let number = list_number(number)?;
         check_name(name)?;
-        self.list = number;
-        let list = self.show.lists.entry(number).or_default();
+        let id = match self.show.list(number) {
+            Some(id) => id,
+            None => self.show.add_list(number),
+        };
+        self.list = id;
+        let list = self.the_list(id);
         list.name = Some(name.to_string());
-        Ok(list_name(number, list))
+        Ok(list_name(list))
     }
 
     /// An effect value as it is now, from the programmer or the cues.
@@ -1697,19 +1735,24 @@ impl State {
         match what {
             "cue" => {
                 let id = self.cue(word)?;
-                self.cues().delete_cue(&id).map_err(text)?;
+                let list = self.the_list(self.list);
+                list.cues.delete_cue(&id).map_err(text)?;
+                list.colours.remove(&id);
+                list.gone.insert(id);
                 Ok(format!("cue {word} deleted, the other cues look the same"))
             }
             "list" => {
-                let number = self.find_list(word)?;
-                if number == MAIN {
-                    return Err("list 1 is always there. Its cues can be deleted".into());
+                let id = self.find_list(word)?;
+                if id == MAIN {
+                    let name = list_name(&self.show.lists[&id]);
+                    return Err(format!("{name} is always there. Its cues can be deleted"));
                 }
-                self.show.lists.remove(&number);
-                if self.list == number {
+                let gone = self.show.lists.remove(&id).ok_or("the list is gone")?;
+                self.show.lists_gone.insert(id);
+                if self.list == id {
                     self.list = MAIN;
                 }
-                Ok(format!("list {number} deleted"))
+                Ok(format!("list {} deleted", gone.number))
             }
             "group" => {
                 let id = self.show.groups.find(word)?;
@@ -1737,6 +1780,18 @@ impl State {
         }
     }
 
+    /// Without a name it is called by its number.
+    fn rename_list(&mut self, which: &str, name: &str) -> Result<String, String> {
+        check_name(name)?;
+        let id = self.find_list(which)?;
+        let list = self.the_list(id);
+        list.name = Some(name.to_string()).filter(|n| !n.is_empty());
+        Ok(match &list.name {
+            Some(name) => format!("list {} is named {name}", list.number),
+            None => format!("list {} has no name", list.number),
+        })
+    }
+
     fn rename_object(&mut self, kind: &str, which: &str, name: &str) -> Result<String, String> {
         let show = &mut self.show;
         match kind {
@@ -1750,6 +1805,15 @@ impl State {
         let show = &mut self.show;
         match kind {
             "group" => show.groups.renumber(&show.groups.find(old)?, new)?,
+            "list" => {
+                let id = self.find_list(old)?;
+                let number = list_number(new)?;
+                if let Some(other) = self.show.list(number).filter(|other| *other != id) {
+                    let other = list_name(&self.show.lists[&other]);
+                    return Err(format!("there is a {other} already"));
+                }
+                self.the_list(id).number = number;
+            }
             _ => show.presets.renumber(&show.presets.find(old)?, new)?,
         }
         Ok(format!("{kind} {old} is now {kind} {new}"))
@@ -1759,6 +1823,18 @@ impl State {
         let show = &mut self.show;
         match kind {
             "group" => show.groups.colour(&show.groups.find(which)?, to)?,
+            "list" => {
+                let id = self.find_list(which)?;
+                self.the_list(id).colour = objects::colour(to)?;
+            }
+            "cue" => {
+                let id = self.cue(which)?;
+                let colours = &mut self.the_list(self.list).colours;
+                match objects::colour(to)? {
+                    Some(colour) => colours.insert(id, colour),
+                    None => colours.remove(&id),
+                };
+            }
             _ => show.presets.colour(&show.presets.find(which)?, to)?,
         }
         Ok(match to {
@@ -1788,17 +1864,19 @@ impl State {
         let id = match found {
             Some(id) => id,
             None => {
-                // An old cue may have this id after a renumber.
+                // An old cue may have this id after a renumber, or have had it.
                 let mut id = format!("cue-{number}");
-                while self.cues().number(&id).is_ok() {
+                let list = self.the_list(self.list);
+                while list.cues.number(&id).is_ok() || list.gone.contains(&id) {
                     id.push('x');
                 }
                 self.cues().add_cue(&id, number, &[]).map_err(text)?;
                 id
             }
         };
+        let list = self.show.lists.get_mut(&self.list);
+        let cues = &mut list.ok_or("the list is gone")?.cues;
         for ((unit, attribute), entry) in &self.programmer {
-            let cues = &mut self.show.lists.entry(self.list).or_default().cues;
             cues.set_value(&id, unit, attribute, i64::from(entry.value), false)
                 .map_err(text)?;
             if let Some(preset) = &entry.preset {

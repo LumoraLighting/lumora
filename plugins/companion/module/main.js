@@ -32,7 +32,7 @@ const sameCue = (a, b) => String(a).trim() !== "" && Number(a) === Number(b);
 const nameId = (number) => `name_${number.replace(".", "_")}`;
 /** The list that every show has. Buttons from before there were more are for it. */
 const MAIN = 1;
-const listName = ({ number, name }) => name || `List ${number}`;
+const listName = ({ number, shown, name }) => name || `List ${shown ?? number}`;
 
 /** One connection to the engine. Every request gets one answer, in order. */
 class Engine {
@@ -253,7 +253,7 @@ class Lumora extends InstanceBase {
       type: "dropdown",
       id: "list",
       label: "Cue list",
-      choices: this.lists.map((l) => ({ id: l.number, label: l.name ? `${l.number} ${l.name}` : listName(l) })),
+      choices: this.lists.map((l) => ({ id: l.number, label: l.name ? `${l.shown ?? l.number} ${l.name}` : listName(l) })),
       default: MAIN,
     };
     const number = (id, label, min, max, value) => ({ type: "number", id, label, min, max, default: value });

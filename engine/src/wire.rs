@@ -39,7 +39,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -309,7 +309,11 @@ pub struct Edit {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ListEdit {
+    /// This stays the same as long as the list is there.
     pub number: u64,
+    /// The number that people see, if it is another one.
+    #[serde(default)]
+    pub shown: Option<u64>,
     pub name: Option<String>,
     /// Lists with a higher one win, whatever is started last.
     pub priority: u8,
@@ -389,7 +393,11 @@ pub struct Cue {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct List {
+    /// For orders to the list.
     pub number: u64,
+    /// The number that people see, if it is another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<u64>,
     pub name: Option<String>,
     pub cues: Vec<Cue>,
 }

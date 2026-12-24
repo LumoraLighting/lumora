@@ -29,6 +29,12 @@ const FAR = 100000;
 const [LEAST_ZOOM, MOST_ZOOM] = [0.1, 3];
 
 const mark = (colour) => `var(--mark-${((colour - 1) % MARKS) + 1})`;
+/** Marked with a colour, if it has one. */
+function marked(e, colour) {
+  e.classList.toggle("marked", Boolean(colour));
+  if (colour) e.style.setProperty("--mark", mark(colour));
+  else e.style.removeProperty("--mark");
+}
 const newId = () => Math.random().toString(36).slice(2, 12);
 const copy = (value) => JSON.parse(JSON.stringify(value));
 
@@ -299,7 +305,7 @@ const partOf = (o) => parts[o.type] ?? pluginPart(o.type) ?? { name: o.type };
 function partTitle(o) {
   const { name, list } = partOf(o);
   if (!list) return name;
-  const l = state.lists.find((q) => q.number === o.list);
+  const l = state.lists.find((q) => q.id === o.list);
   return `${name}: ${l ? listName(l) : "no list"}`;
 }
 const lay = (e, o) => Object.assign(e.style, { left: `${o.x}px`, top: `${o.y}px`, width: `${o.w}px`, height: `${o.h}px` });
@@ -505,7 +511,7 @@ function buildTools() {
     colours(o.colour, (n) => { o.colour = n; });
   } else {
     if (partOf(o).list) {
-      const lists = state.lists.map((l) => [l.number, listName(l)]);
+      const lists = state.lists.map((l) => [l.id, listName(l)]);
       if (!theList(o)) lists.unshift([o.list, "Choose a cue list"]);
       choice("Cue list", lists, o.list, (n) => { o.list = Number(n); });
     }
@@ -530,8 +536,8 @@ function buildTools() {
         box.append(b);
       }
       else {
-        const all = type === "list" ? state.lists.map((l) => [l.number, listName(l)])
-          : state.lists.flatMap((l) => cuesOf(l).map((c) => [JSON.stringify({ list: l.number, id: c.id }), `${state.lists.length > 1 ? `${listName(l)}: ` : ""}${cueWords(c)}`]));
+        const all = type === "list" ? state.lists.map((l) => [l.id, listName(l)])
+          : state.lists.flatMap((l) => cuesOf(l).map((c) => [JSON.stringify({ list: l.id, id: c.id }), `${state.lists.length > 1 ? `${listName(l)}: ` : ""}${cueWords(c)}`]));
         const value = now === undefined ? "" : JSON.stringify(type === "list" ? now : { list: now.list, id: now.id });
         choice(name, [["", empty ?? (type === "list" ? "Choose a cue list" : "Choose a cue")], ...all], value, (v) => own(v ? JSON.parse(v) : undefined));
       }
@@ -577,7 +583,7 @@ function openPicker(event) {
       return add({ id: newId(), name: `Area ${page.areas.length + 1}`, colour, x, y, w: 900, h: 560 }, true);
     }
     const [w, h] = kind.size;
-    add({ type, x, y, w, h, ...(kind.list && { list: state.lists.find((l) => l.chosen).number }) });
+    add({ type, x, y, w, h, ...(kind.list && { list: state.lists.find((l) => l.chosen).id }) });
   };
   const list = () => {
     const word = search.value.trim().toLowerCase();

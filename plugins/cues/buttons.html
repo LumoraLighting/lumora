@@ -3,7 +3,7 @@
   h2 { font-size: var(--size-small); font-weight: var(--weight); color: var(--muted); margin: 8px 0 4px; }
   h2:first-child { margin-top: 0; }
   div { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: var(--gap); }
-  button { min-height: 64px; padding: 6px 10px; text-align: left; border-left: 5px solid transparent; overflow-wrap: anywhere; }
+  button { min-height: 64px; padding: 6px 10px; text-align: left; border-left: 5px solid var(--mark, transparent); overflow-wrap: anywhere; }
   b { display: block; }
   .next { border-left-color: var(--next); }
   .live { background: var(--go); color: var(--on-go); }
@@ -21,11 +21,12 @@
     for (const list of lists) {
       const mine = cues.filter((cue) => cue.list === list.number);
       if (!mine.length) continue;
-      if (lists.length > 1) main.append(Object.assign(document.createElement("h2"), { textContent: list.name ?? `List ${list.number}` }));
+      if (lists.length > 1) main.append(Object.assign(document.createElement("h2"), { textContent: list.name ?? `List ${list.shown}` }));
       const box = document.createElement("div");
       for (const cue of mine) {
         const button = document.createElement("button");
         button.append(Object.assign(document.createElement("b"), { textContent: cue.number }), cue.name ?? "");
+        if (cue.colour) button.style.setProperty("--mark", `var(--mark-${cue.colour})`);
         button.addEventListener("click", () => lumora.start(cue));
         box.append(button);
         buttons.push(button);
@@ -40,7 +41,7 @@
     const lists = now.lists.filter((l) => wanted(l.number));
     const cues = now.cues.filter((c) => wanted(c.list));
     // Only when there is something new, so that no button goes away under a finger.
-    const what = JSON.stringify([lists.map((l) => [l.number, l.name]), cues.map((c) => [c.list, c.id, c.number, c.name])]);
+    const what = JSON.stringify([lists.map((l) => [l.number, l.shown, l.name]), cues.map((c) => [c.list, c.id, c.number, c.name, c.colour])]);
     if (what !== shown) build(lists, cues);
     shown = what;
     cues.forEach((cue, i) => {

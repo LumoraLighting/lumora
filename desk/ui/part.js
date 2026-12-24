@@ -18,9 +18,11 @@
 //   shows      what the program last gave with {"Show": ...}, or null
 //   plugin     { name, may, running }
 //   master, blackout, tempo, beat, paused, sending
-//   lists      [{ number, name, active, cue, cue_name, level, can_go, chosen,
-//                follow_left }]. follow_left is in seconds, null if no cue comes by itself
-//   cues       [{ list, id, number, name, current, next }], of all lists and in order,
+//   lists      [{ number, shown, name, colour, active, cue, cue_name, level, can_go,
+//                chosen, follow_left }]. `number` is for orders and never changes.
+//                `shown` is the number that people see. follow_left is in seconds,
+//                null if no cue comes by itself
+//   cues       [{ list, id, number, name, colour, current, next }], of all lists and in order,
 //              only after lumora.on(..., { cues: true }). To remember a cue in the
 //              settings, keep its list and id: { list, id } is enough for lumora.start
 //   units      [{ number, selected, levels }], only after lumora.on(..., { units: true })

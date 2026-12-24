@@ -498,36 +498,40 @@ function listRows(e) {
   const rows = new Map();
   return (lists) => {
     for (const [n, row] of rows)
-      if (!lists.some((l) => l.number === n)) {
+      if (!lists.some((l) => l.id === n)) {
         row.e.remove();
         rows.delete(n);
       }
     lists.forEach((l, i) => {
-      let row = rows.get(l.number);
+      let row = rows.get(l.id);
       if (!row) {
-        row = listRow(l.number);
-        rows.set(l.number, row);
-        e.insertBefore(row.e, e.children[i] ?? null);
+        row = listRow(l.id);
+        rows.set(l.id, row);
       }
+      // Another number may have moved it.
+      if (e.children[i] !== row.e) e.insertBefore(row.e, e.children[i] ?? null);
       row.draw(l);
     });
   };
 }
 
-function listRow(n) {
+function listRow(id) {
+  let n; // its number
   const e = make("li");
   const choose = make("button", "choose");
   const name = make("b");
   const cue = make("span");
-  choose.append(name, cue);
+  const number = make("small");
+  choose.append(number, name, cue);
   choose.addEventListener("click", () => run(`list ${n}`));
   const go = make("button", "go", "Go");
   go.addEventListener("click", () => run(`g ${n}`));
   const release = make("button", "", "Release");
   release.addEventListener("click", () => run(`r ${n}`));
-  const level = slider("Level", `level ${n}`, { min: 0, max: 100, step: 0.5 }, (v) => [`level ${v} ${n}`], percent);
+  const level = slider("Level", `level ${id}`, { min: 0, max: 100, step: 0.5 }, (v) => [`level ${v} ${n}`], percent);
   e.append(choose, go, release, level.e);
   const draw = (l) => {
+    n = l.number;
     const called = listName(l);
     let now = l.active ? `Cue ${l.cue ?? "deleted"}${l.cue_name ? ` ${l.cue_name}` : ""}` : l.empty ? "No cues yet" : "Off";
     if (l.priority !== NORMAL) now += `, priority ${l.priority}`;
@@ -538,8 +542,11 @@ function listRow(n) {
       release.setAttribute("aria-label", `Release ${called}`);
       level.input.setAttribute("aria-label", `Level of ${called}`);
     }
+    setText(number, String(n));
+    number.hidden = l.name === null;
     if (cue.textContent !== now) cue.textContent = now;
     choose.setAttribute("aria-pressed", l.chosen);
+    marked(choose, l.colour);
     e.classList.toggle("live", l.active);
     go.disabled = !l.can_go;
     release.disabled = !l.active;

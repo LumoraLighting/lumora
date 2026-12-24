@@ -36,10 +36,10 @@
     button.disabled = !cue;
     button.className = live() ? "live" : "";
     button.ariaCurrent = live();
-    button.style.setProperty("--mark", own.colour ? `var(--mark-${own.colour})` : "");
+    button.style.setProperty("--mark", own.colour || cue?.colour ? `var(--mark-${own.colour || cue.colour})` : "");
     button.firstChild.textContent = own.words || cue?.name || (cue ? `Cue ${cue.number}` : "Cue button");
     button.lastChild.textContent = !own.cue ? "Press Edit and choose a cue" : !cue ? "This cue is gone"
-      : [`Cue ${cue.number}`, lists.length > 1 && (list.name ?? `List ${list.number}`)].filter(Boolean).join(", ");
+      : [`Cue ${cue.number}`, lists.length > 1 && (list.name ?? `List ${list.shown}`)].filter(Boolean).join(", ");
   }
   lumora.on(draw, { cues: true });
 </script>
