@@ -275,6 +275,21 @@ pub const ACTIONS: &[Action] = &[
     a(Cues, "time CUE PART UP|off", "Own time for a part of a cue"),
     a(
         Cues,
+        "cuepart CUE NUMBER [ATTRIBUTE] for UNITS",
+        "Put values of a cue in a numbered part",
+    ),
+    a(
+        Cues,
+        "cuepart CUE NUMBER time UP [DOWN [DELAY]]",
+        "Fade times of a numbered part of a cue",
+    ),
+    a(
+        Cues,
+        "cuepart CUE NUMBER off",
+        "Remove a numbered part of a cue",
+    ),
+    a(
+        Cues,
         "follow CUE SECONDS|off",
         "Start the next cue by itself",
     ),
@@ -536,6 +551,7 @@ const MORE: &[(&str, &str)] = &[
     ("store", "it takes the values set by hand. only, track or to CUE at the end says how far the change goes on"),
     ("in", "changes the cue without what is set by hand. It takes the selected units if there is no for. PERCENT can be 40 thru 60, 45deg or dmx 128 too. AMOUNT can be 10, -5%, 10deg or -10 thru 10. only, track or to CUE before for says how far it goes on, and with by it can be at the end too. thru changes all cues from the first to the second: a value or release is set in the first and goes on through the others, off takes it out of each, by changes what each has, and to CUE is for one cue"),
     ("time", "a part is dimmer, position, colour, beam or an attribute. It can have UP DOWN DELAY too"),
+    ("cuepart", "NUMBER is 1 to 99. It takes the values that the cue sets for the units, all or those of dimmer, position, colour, beam, an attribute or a feature group. A new part has the time of the cue. off leaves the values in the cue, and they go by its time again"),
     ("shift", "the last unit starts SECONDS after the first. dimmer, position and so on can come before SECONDS"),
     ("hang", "SECONDS count from when the fades of the cue are complete, and before that if negative. It takes the place of a follow"),
     ("mib", "lamps that are dark before the cue move to their place in it"),

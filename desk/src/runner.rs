@@ -314,6 +314,7 @@ impl Runner {
             linked: RefCell::new(None),
             fade,
         };
+        runner.editor.fade = fade;
         runner.saved_hands = runner.editor.hands().worth();
         runner.tell(0, false)?;
         runner.link.act(Do::Tempo(tempo), 0)?;
@@ -1621,6 +1622,11 @@ impl Runner {
                     )
                 };
                 let shifts: BTreeMap<&String, Value> = shifts.map(shift).collect();
+                let parts = cues.parts(id).into_iter().flatten().map(|(n, p)| {
+                    let (values, effects) = editor::how_many(p.keys.iter());
+                    json!({ "number": n, "time": seconds(&p.time), "values": values + effects })
+                });
+                let parts: Vec<Value> = parts.collect();
                 json!({
                     "id": id,
                     "shifts": shifts,
@@ -1637,6 +1643,7 @@ impl Runner {
                     "next": next == Some(id),
                     "time": timing.as_ref().map(seconds),
                     "times": own,
+                    "parts": parts,
                     "tempo": cues.tempo(id).ok().flatten().map(|t| f64::from(t) / SPEED_UNIT),
                     "follow": cues.follow_us(id).ok().flatten().map(|us| us as f64 / 1e6),
                     "hang": cues.hang_us(id).ok().flatten().map(|us| us as f64 / 1e6),

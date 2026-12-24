@@ -329,8 +329,8 @@ impl Taking<'_> {
     }
 }
 
-/// Counts for messages, without the many values that make up an effect.
-fn count<'a>(keys: impl Iterator<Item = &'a Key>) -> String {
+/// How many values and how many effects these are.
+pub(crate) fn how_many<'a>(keys: impl Iterator<Item = &'a Key>) -> (usize, usize) {
     let (mut values, mut running) = (0, 0);
     for (_, name) in keys {
         match effects::split(name) {
@@ -339,6 +339,12 @@ fn count<'a>(keys: impl Iterator<Item = &'a Key>) -> String {
             Some(_) => {}
         }
     }
+    (values, running)
+}
+
+/// Counts for messages, without the many values that make up an effect.
+fn count<'a>(keys: impl Iterator<Item = &'a Key>) -> String {
+    let (values, running) = how_many(keys);
     match running {
         0 => format!("{values} values"),
         _ if values == 0 => format!("{running} effects"),
@@ -487,6 +493,8 @@ pub struct Editor {
     hands_us: Option<i64>,
     /// Set by hand since the last time, also to what it was.
     touched: BTreeSet<Key>,
+    /// The time of a cue without its own, for a new part of it.
+    pub(crate) fade: FadeSettings,
     /// As they were saved, before they were paused at the start.
     asleep: Hands,
 }
@@ -728,6 +736,10 @@ fn timing(times: &[&str], old: Option<FadeSettings>) -> Result<FadeSettings, Str
     })
 }
 
+fn no_part(cue: &str, part: u8) -> String {
+    format!("cue {cue} has no part {part}")
+}
+
 /// Of something that is called by a name in commands.
 fn check_word(name: &str) -> Result<(), String> {
     let fits = |c: char| c.is_alphanumeric() || c == '_';
@@ -855,6 +867,12 @@ impl Editor {
         let hands = std::mem::take(&mut show.hands);
         let mut editor = Editor {
             current: None,
+            fade: FadeSettings {
+                delay_us: 0,
+                up_us: 0,
+                down_us: 0,
+                curve: Curve::Linear,
+            },
             kinds: Kinds {
                 of: BTreeMap::new(),
                 order: Vec::new(),
@@ -1744,6 +1762,9 @@ impl Editor {
             ("block" | "unblock", [number, words @ ..]) => {
                 self.block(word == "block", number, words)
             }
+            ("cuepart", [number, part, words @ ..]) if !words.is_empty() => {
+                self.cue_part(number, part, words)
+            }
             ("assert", [number, on @ ("on" | "off")]) => {
                 self.edit(|s, _, _| s.assert(number, *on == "on"))
             }
@@ -1766,7 +1787,7 @@ impl Editor {
                 | "tag" | "history" | "insert" | "macro" | "macros" | "record" | "submaster"
                 | "holds" | "scope" | "under" | "exempt" | "masters" | "add" | "cut" | "run"
                 | "key" | "keys" | "untag" | "uses" | "deleted" | "restore" | "update" | "family"
-                | "families",
+                | "families" | "cuepart",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -1959,11 +1980,21 @@ impl Editor {
             [part, "for", units @ ..] => (Some(*part), Some(units)),
             _ => return Err(actions::wrong_use(if on { "block" } else { "unblock" })),
         };
+        let which = self.picked(part, ids)?;
+        self.edit(|s, _, _| s.block(on, number, which))
+    }
+
+    /// Whether a value is one of `PART` for `UNITS`. Without either it is any.
+    fn picked(
+        &self,
+        part: Option<&str>,
+        units: Option<&[&str]>,
+    ) -> Result<impl Fn(&Key) -> bool, String> {
         let part = match part.filter(|p| *p != "all") {
             Some(part) => Some(self.part(part)?),
             None => None,
         };
-        let ids = ids.map(|units| self.find_units(&units.join(" ")));
+        let ids = units.map(|units| self.find_units(&units.join(" ")));
         let ids = ids.transpose()?;
         if ids.as_ref().is_some_and(Vec::is_empty) {
             return Err("which units? Put them after for".into());
@@ -1971,7 +2002,7 @@ impl Editor {
         let ids: Option<BTreeSet<String>> = ids.map(|ids| ids.into_iter().collect());
         let has = part.as_ref().and_then(|p| self.state.show.features.get(p));
         let has = has.cloned();
-        let which = |(unit, name): &Key| {
+        Ok(move |(unit, name): &Key| {
             let attribute = effects::split(name).map_or(name.as_str(), |(a, _)| a);
             let (plain, cell) = cells::plain(attribute);
             let is_part = part.as_ref().is_none_or(|part| match &has {
@@ -1982,8 +2013,28 @@ impl Editor {
                 ids.contains(unit) || cell.is_some() && ids.contains(&cells::id(unit, cell))
             });
             is_part && is_unit
+        })
+    }
+
+    /// `cuepart CUE N [PART] for UNITS`, `time UP [DOWN [DELAY]]` or `off`.
+    fn cue_part(&mut self, number: &str, part: &str, words: &[&str]) -> Result<String, String> {
+        let n = part
+            .parse()
+            .ok()
+            .filter(|n| (1..=cues::MAX_PART).contains(n));
+        let n = n.ok_or_else(|| text(cues::Error::InvalidPart))?;
+        let (part, units) = match words {
+            ["for", units @ ..] => (None, units),
+            [part, "for", units @ ..] => (Some(*part), units),
+            ["off"] => return self.edit(|s, _, _| s.remove_part(number, n)),
+            ["time", times @ ..] if (1..=3).contains(&times.len()) => {
+                return self.edit(|s, _, _| s.part_time(number, n, times));
+            }
+            _ => return Err(actions::wrong_use("cuepart")),
         };
-        self.edit(|s, _, _| s.block(on, number, which))
+        let which = self.picked(part, Some(units))?;
+        let fade = self.fade;
+        self.edit(|s, _, _| s.put_in_part(number, n, fade, which))
     }
 
     /// The selected units and cells that have the attribute, with what it is in the
@@ -2996,6 +3047,10 @@ impl Editor {
             }
             for (what, t) in cues.own_times(&id).into_iter().flatten() {
                 line += &format!(", {what} {}", times(t));
+            }
+            for (n, part) in cues.parts(&id).into_iter().flatten() {
+                let many = count(part.keys.iter());
+                line += &format!(", part {n} with {many} {}", times(&part.time));
             }
             for (what, shift) in cues.shifts(&id).into_iter().flatten() {
                 let what = match what.as_str() {
@@ -5159,6 +5214,52 @@ impl State {
             }
         }
         Ok((done, self.reaches(end, keys, stop)?))
+    }
+
+    /// Put what the cue sets of `which` in a part. A new part has the time of
+    /// the cue, or without one `fade`.
+    fn put_in_part(
+        &mut self,
+        number: &str,
+        part: u8,
+        fade: FadeSettings,
+        which: impl Fn(&Key) -> bool,
+    ) -> Result<String, String> {
+        let id = self.cue(number)?;
+        let cues = self.cues();
+        let changes = cues.changes(&id).map_err(text)?;
+        let keys: Vec<Key> = changes.keys().filter(|k| which(k)).cloned().collect();
+        if keys.is_empty() {
+            return Err(format!("cue {number} sets nothing of that for those units"));
+        }
+        let n = i64::from(part);
+        if !cues.parts(&id).map_err(text)?.contains_key(&part) {
+            let time = cues.timing(&id).map_err(text)?.unwrap_or(fade);
+            cues.set_part_time(&id, n, time).map_err(text)?;
+        }
+        cues.put_in_part(&id, n, &keys).map_err(text)?;
+        let many = count(keys.iter());
+        Ok(format!("part {part} of cue {number} has got {many}"))
+    }
+
+    fn part_time(&mut self, number: &str, part: u8, times: &[&str]) -> Result<String, String> {
+        let id = self.cue(number)?;
+        let cues = self.cues();
+        let old = cues.parts(&id).map_err(text)?.get(&part).map(|p| p.time);
+        let old = old.ok_or_else(|| no_part(number, part))?;
+        let new = timing(times, Some(old))?;
+        let n = i64::from(part);
+        cues.set_part_time(&id, n, new).map_err(text)?;
+        Ok(format!("time set for part {part} of cue {number}"))
+    }
+
+    fn remove_part(&mut self, number: &str, part: u8) -> Result<String, String> {
+        let id = self.cue(number)?;
+        let cues = self.cues();
+        if !cues.remove_part(&id, i64::from(part)).map_err(text)? {
+            return Err(no_part(number, part));
+        }
+        Ok(format!("part {part} of cue {number} is gone"))
     }
 
     fn time(&mut self, number: &str, times: &[&str]) -> Result<String, String> {

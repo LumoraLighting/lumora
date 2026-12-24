@@ -505,3 +505,116 @@ fn faders_have_curves() {
     let bad = r#"{"curves":{"x":[[5,0],[5,1]]}}"#;
     assert!(Show::loads(bad).is_err());
 }
+
+/// The parts of the first cue in the state.
+fn parts(r: &Runner) -> Value {
+    r.view(0).unwrap()["cues"][0]["parts"].clone()
+}
+
+fn part(number: u8, time: [f64; 3], values: usize) -> Value {
+    serde_json::json!({ "number": number, "time": time, "values": values })
+}
+
+/// Cue 1 in 2 s with unit 1 at full and zoomed, and unit 2 at half.
+fn to_split() -> Runner {
+    let mut r = open("[]");
+    run(&mut r, 0, &["f 1", "dimmer 100", "zoom 40"]);
+    run(&mut r, 0, &["f 2", "dimmer 50", "store 1", "clear"]);
+    run(&mut r, 0, &["time 1 2"]);
+    r
+}
+
+#[test]
+fn a_cue_has_parts_with_their_own_times() {
+    let mut r = to_split();
+    assert_eq!(parts(&r), serde_json::json!([]));
+    let reply = run(&mut r, 0, &["cuepart 1 1 dimmer for 1 thru 2"]);
+    assert_eq!(reply, "part 1 of cue 1 has got 2 values");
+    run(&mut r, 0, &["cuepart 1 2 for 1"]);
+    // A new part has the time of the cue, and takes what another had.
+    let two_s = [2.0, 2.0, 0.0];
+    let both = serde_json::json!([part(1, two_s, 1), part(2, two_s, 2)]);
+    assert_eq!(parts(&r), both);
+    run(&mut r, 0, &["cuepart 1 1 time 4", "cuepart 1 2 time 6 8 1"]);
+    run(&mut r, 0, &["cuepart 1 2 time 5"]);
+    let both = serde_json::json!([part(1, [4.0, 4.0, 0.0], 1), part(2, [5.0, 5.0, 1.0], 2)]);
+    assert_eq!(parts(&r), both);
+    let text = run(&mut r, 0, &["list"]);
+    let line = "part 1 with 1 values up 4 s, down 4 s, delay 0 s";
+    assert!(text.contains(line), "{text}");
+
+    // Saved and opened, and it plays by the time of the part.
+    let show = r.show();
+    let mut again = open(&show);
+    assert_eq!(again.show(), show);
+    assert_eq!(parts(&again), both);
+    run(&mut again, 0, &["g"]);
+    assert_eq!(dimmer(&mut again, S), 0);
+    assert_eq!(dimmer(&mut again, 6 * S), 255);
+
+    // Removed, the values go by the time of the cue again.
+    let reply = run(&mut r, 0, &["cuepart 1 2 off"]);
+    assert_eq!(reply, "part 2 of cue 1 is gone");
+    assert_eq!(parts(&r), serde_json::json!([part(1, [4.0, 4.0, 0.0], 1)]));
+    let mut without = open(&r.show());
+    run(&mut without, 0, &["g"]);
+    assert_eq!(dimmer(&mut without, 2 * S), 255);
+
+    // Each is one step to undo.
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(parts(&r), both);
+    run(&mut r, 0, &["undo", "undo", "undo"]);
+    let first = serde_json::json!([part(1, two_s, 1), part(2, two_s, 2)]);
+    assert_eq!(parts(&r), first);
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(parts(&r), serde_json::json!([part(1, two_s, 2)]));
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(parts(&r), serde_json::json!([]));
+    assert!(!r.show().contains("parts"));
+}
+
+#[test]
+fn a_part_is_of_what_the_cue_sets() {
+    let mut r = to_split();
+    run(&mut r, 0, &["f 1", "dimmer 20", "store 2", "clear"]);
+    let show = r.show();
+    for wrong in [
+        // Not set by the cue, though it goes on into it.
+        "cuepart 2 1 for 2",
+        "cuepart 2 1 position for 1",
+        "cuepart 1 1 for 3",
+        "cuepart 1 1 nothing for 1",
+        "cuepart 3 1 for 1",
+        "cuepart 1 0 for 1",
+        "cuepart 1 100 for 1",
+        "cuepart 1 1 for",
+        "cuepart 1 1",
+        "cuepart 1 1 time 4",
+        "cuepart 1 1 time",
+        "cuepart 1 1 off",
+    ] {
+        assert!(r.command(wrong, 0).is_err(), "{wrong}");
+    }
+    assert_eq!(r.show(), show);
+    assert_eq!(parts(&r), serde_json::json!([]));
+    // What the cue lets go of is set by it too, and so is an effect.
+    run(&mut r, 0, &["in 2 dimmer release for 2"]);
+    let reply = run(&mut r, 0, &["cuepart 2 1 for 2"]);
+    assert_eq!(reply, "part 1 of cue 2 has got 1 values");
+    run(&mut r, 0, &["f 1", "wave dimmer 100", "store 3", "clear"]);
+    let reply = run(&mut r, 0, &["cuepart 3 1 dimmer for 1"]);
+    assert!(reply.ends_with("1 effects"), "{reply}");
+    assert_eq!(r.view(0).unwrap()["cues"][2]["parts"][0]["values"], 1);
+}
+
+#[test]
+fn a_part_of_a_cue_without_a_time_has_that_of_the_desk() {
+    let mut r = Runner::load(PATCH, FIXTURES, PROFILE, "[]", 3 * S).unwrap();
+    run(&mut r, 0, &["f 1", "dimmer 100", "store 1", "clear"]);
+    // On stage, a part changes nothing by itself.
+    run(&mut r, 0, &["g"]);
+    run(&mut r, 9 * S, &["cuepart 1 1 for 1"]);
+    assert_eq!(dimmer(&mut r, 9 * S), 255);
+    let now = &r.view(9 * S).unwrap()["cues"][0]["parts"];
+    assert_eq!(*now, serde_json::json!([part(1, [3.0, 3.0, 0.0], 1)]));
+}

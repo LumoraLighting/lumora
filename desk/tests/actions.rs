@@ -52,6 +52,8 @@ fn show() -> Runner {
         "fader linear 2 dimmer",
         "fader linear 2 colour",
         "shift 2 3",
+        "in 2 dimmer 50 for 1 2",
+        "cuepart 2 2 for 1 2",
         "tag cue 2 slow, blue",
         "tag list 2 slow, blue",
         "tag group 2 slow, blue",
