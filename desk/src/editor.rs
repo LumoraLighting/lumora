@@ -994,6 +994,42 @@ fn between(word: &str, min: f64, max: f64) -> Result<f64, String> {
         .ok_or_else(|| format!("{word} is not a number from {min} to {max}"))
 }
 
+/// X, Y and Z in metres.
+fn point(words: [&str; 3]) -> Result<[f64; 3], String> {
+    let far = show::FARTHEST_M;
+    let mut point = [0.0; 3];
+    for (to, word) in point.iter_mut().zip(words) {
+        *to = between(word, -far, far)?;
+    }
+    Ok(point)
+}
+
+/// The words before `at target NAME`, and the id of that target.
+type AtTarget<'a, 'b> = Result<(&'a [&'b str], String), String>;
+
+/// For words that end in `at target NAME` after some units. `None` if they are
+/// not written so, also for `at X Y Z` after a group whose name has these words.
+fn at_target<'a, 'b>(
+    targets: &objects::Objects<show::Point>,
+    words: &'a [&'b str],
+) -> Option<AtTarget<'a, 'b>> {
+    let mut none = None;
+    // The first place where a target is named, as its name can have them too.
+    for i in 1..words.len().saturating_sub(2) {
+        if words[i..i + 2] != ["at", "target"] {
+            continue;
+        }
+        match targets.find(&words[i + 2..].join(" ")) {
+            Ok(id) => return Some(Ok((&words[..i], id))),
+            Err(e) => {
+                none.get_or_insert(e);
+            }
+        }
+    }
+    let point = matches!(words, [.., "at", _, _, _]);
+    none.filter(|_| !point).map(Err)
+}
+
 fn percent(word: &str) -> Result<f64, String> {
     decimal(word.strip_suffix('%').unwrap_or(word), 100.0)
 }
@@ -1908,6 +1944,12 @@ impl Editor {
                 let kinds = self.kinds.clone();
                 self.edit(|s, selection, _| s.group(rest, selection, &kinds))
             }
+            ("target", [text @ .., x, y, z]) if !text.is_empty() => {
+                let text = text.join(" ");
+                point([x, y, z]).and_then(|[x, y, z]| {
+                    self.edit(|s, _, _| s.target(&text, show::Point { x, y, z }))
+                })
+            }
             ("cells", []) => self.select_cells(),
             ("sort", [axis @ ("x" | "y" | "z")]) => self.sort(axis, false),
             ("sort", [axis @ ("x" | "y" | "z"), "down"]) => self.sort(axis, true),
@@ -2004,17 +2046,21 @@ impl Editor {
                 let name = args[2..].join(" ");
                 self.edit(|s, _, _| s.rename_list(number, &name))
             }
-            ("name", [kind @ ("group" | "preset" | "macro" | "master"), which, _, ..]) => {
+            (
+                "name",
+                [kind @ ("group" | "preset" | "macro" | "master" | "target"), which, _, ..],
+            ) => {
                 let name = args[2..].join(" ");
                 self.edit(|s, _, _| s.rename_object(kind, which, &name))
             }
             ("renumber", ["cue", old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
-            ("renumber", [kind @ ("group" | "preset" | "macro" | "master" | "list"), old, new]) => {
-                self.edit(|s, _, _| s.renumber_object(kind, old, new))
-            }
+            (
+                "renumber",
+                [kind @ ("group" | "preset" | "macro" | "master" | "list" | "target"), old, new],
+            ) => self.edit(|s, _, _| s.renumber_object(kind, old, new)),
             (
                 "colour",
-                [kind @ ("group" | "preset" | "macro" | "master" | "list" | "cue"), which, colour],
+                [kind @ ("group" | "preset" | "macro" | "master" | "list" | "cue" | "target"), which, colour],
             ) => self.edit(|s, _, _| s.colour_object(kind, which, colour)),
             (
                 "note",
@@ -2033,7 +2079,7 @@ impl Editor {
             }
             (
                 "tag" | "untag",
-                [kind @ ("group" | "preset" | "macro" | "master" | "list" | "cue"), which, _, ..],
+                [kind @ ("group" | "preset" | "macro" | "master" | "list" | "cue" | "target"), which, _, ..],
             ) => {
                 let tags = args[2..].join(" ");
                 self.edit(|s, _, _| s.tag(kind, which, &tags, word == "tag"))
@@ -2257,7 +2303,7 @@ impl Editor {
                 | "tag" | "history" | "insert" | "macro" | "macros" | "record" | "submaster"
                 | "holds" | "scope" | "under" | "exempt" | "masters" | "add" | "cut" | "run"
                 | "key" | "keys" | "untag" | "uses" | "deleted" | "restore" | "update" | "family"
-                | "families" | "cuepart" | "place" | "turn",
+                | "families" | "cuepart" | "place" | "turn" | "target",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -2981,27 +3027,34 @@ impl Editor {
     }
 
     /// `aim UNITS at X Y Z` puts the pan and tilt in the programmer that point
-    /// each unit at this point. Of the ways to do that, it takes the one nearest
-    /// to what `now` says the unit is doing.
+    /// each unit at this point, and `aim UNITS at target NAME` at the point that
+    /// the target has now. Of the ways to do that, it takes the one nearest to
+    /// what `now` says the unit is doing.
     pub fn aim_at(
         &mut self,
         rest: &str,
         now: impl Fn(&Key) -> Option<u16>,
     ) -> Result<String, String> {
         let args: Vec<&str> = rest.split_whitespace().collect();
-        let (words, point) = match &args[..] {
-            [words @ .., "at", x, y, z] if !words.is_empty() => (words, [*x, *y, *z]),
-            _ => return Err(actions::wrong_use("aim")),
+        let (words, at) = match at_target(&self.state.show.targets, &args) {
+            Some(found) => {
+                let (words, id) = found?;
+                let kept = self.state.show.targets.get(&id);
+                (words, Ok(kept.ok_or("the target is gone")?.holds))
+            }
+            None => match &args[..] {
+                [words @ .., "at", x, y, z] if !words.is_empty() => (words, Err([*x, *y, *z])),
+                _ => return Err(actions::wrong_use("aim")),
+            },
         };
         // Such as `1 thru 4, at 0 0 0`: a unit was forgotten.
         if let Some(before) = words.last().filter(|w| w.ends_with([',', '+'])) {
             return Err(format!("the units end in {before}, so a unit is missing"));
         }
-        let far = show::FARTHEST_M;
-        let mut target = [0.0; 3];
-        for (to, word) in target.iter_mut().zip(point) {
-            *to = between(word, -far, far)?;
-        }
+        let target = match at {
+            Ok(kept) => [kept.x, kept.y, kept.z],
+            Err(words) => point(words)?,
+        };
         let ids = self.whole_units(words, "aim 1 thru 4 at 0 2 0")?;
         let mut values: Vec<(Key, u16)> = Vec::new();
         let mut aimed = 0;
@@ -4574,6 +4627,14 @@ impl State {
         Ok(format!("group {name} has {}", amount(&targets)))
     }
 
+    /// `target NAME X Y Z`
+    fn target(&mut self, text: &str, to: show::Point) -> Result<String, String> {
+        let id = self.show.set_target(text, to)?;
+        let kept = self.show.targets.get(&id).ok_or("the target is gone")?;
+        let show::Point { x, y, z } = kept.holds;
+        Ok(format!("target {} is at {x} {y} {z}", kept.about.name))
+    }
+
     /// Create or change a preset from the values that do not already come from
     /// a preset. They are then linked to it, so a cue stored from the
     /// programmer follows later changes. `as TYPE` after the name says which
@@ -4780,6 +4841,11 @@ impl State {
                 self.show.deleted.put(What::Group(id), alone)?;
                 Ok(format!("group {} deleted", gone.about.name))
             }
+            "target" => {
+                let id = self.show.targets.find(word)?;
+                let name = self.show.delete_target(&id)?;
+                Ok(format!("target {name} deleted"))
+            }
             "master" => {
                 let id = self.show.masters.find(word)?;
                 let alone = Show {
@@ -4878,6 +4944,11 @@ impl State {
                 ]
             }
             ["f", "group", number] => vec![say(&["f"]), Piece::Group(show.groups.find(number)?)],
+            ["aim", rest @ ..] if at_target(&show.targets, rest).is_some() => {
+                let (units, id) = at_target(&show.targets, rest).ok_or("no target")??;
+                let start = format!("aim {} at target", units.join(" "));
+                vec![Piece::Text(start), Piece::Target(id)]
+            }
             ["f", rest @ ..]
                 if rest.first().is_some_and(|w| w.parse::<f64>().is_err())
                     && show.groups.find(&rest.join(" ")).is_ok() =>
@@ -4904,6 +4975,7 @@ impl State {
                 }
                 Piece::Group(id) => format!("group {}", show.groups.get(id)?.about.number),
                 Piece::Preset(id) => show.presets.get(id)?.about.number.to_string(),
+                Piece::Target(id) => show.targets.get(id)?.about.number.to_string(),
                 Piece::Macro(id) => show.macros.get(id)?.about.number.to_string(),
             })
         };
@@ -4925,6 +4997,7 @@ impl State {
             }
             Piece::Group(id) => show.groups.get(id).map(|g| of("group", &g.about)),
             Piece::Preset(id) => show.presets.get(id).map(|p| of("preset", &p.about)),
+            Piece::Target(id) => show.targets.get(id).map(|t| of("target", &t.about)),
             Piece::Macro(id) => show.macros.get(id).map(|m| of("macro", &m.about)),
         };
         let Ok(command) = self.command_of(line) else {
@@ -4935,6 +5008,12 @@ impl State {
             return format!("Wait: {long}");
         }
         let name = actions::name_of(&command).unwrap_or(actions::SET);
+        // Which units too, as the target alone does not say it.
+        if let ([Piece::Text(start), Piece::Target(_)], [target]) = (&line[..], &things[..]) {
+            let units = start.strip_prefix("aim ");
+            let units = units.and_then(|u| u.strip_suffix(" at target"));
+            return format!("{name}: {} at {target}", units.unwrap_or(start));
+        }
         match things.is_empty() {
             true if actions::ACTIONS.iter().any(|a| a.start() == command) => name.to_string(),
             true => format!("{name}: {command}"),
@@ -5259,6 +5338,7 @@ impl State {
             "master" => show.masters.rename(&show.masters.find(which)?, name)?,
             "macro" => show.macros.rename(&show.macros.find(which)?, name)?,
             "group" => show.groups.rename(&show.groups.find(which)?, name)?,
+            "target" => show.targets.rename(&show.targets.find(which)?, name)?,
             _ => show.presets.rename(&show.presets.find(which)?, name)?,
         }
         Ok(format!("{kind} {which} is now called {name}"))
@@ -5270,6 +5350,7 @@ impl State {
             "master" => show.masters.renumber(&show.masters.find(old)?, new)?,
             "macro" => show.macros.renumber(&show.macros.find(old)?, new)?,
             "group" => show.groups.renumber(&show.groups.find(old)?, new)?,
+            "target" => show.targets.renumber(&show.targets.find(old)?, new)?,
             "list" => {
                 let id = self.find_list(old)?;
                 let number = list_number(new)?;
@@ -5296,6 +5377,7 @@ impl State {
             "master" => change(show.masters.marks(&show.masters.find(which)?)?),
             "macro" => change(show.macros.marks(&show.macros.find(which)?)?),
             "group" => change(show.groups.marks(&show.groups.find(which)?)?),
+            "target" => change(show.targets.marks(&show.targets.find(which)?)?),
             "preset" => change(show.presets.marks(&show.presets.find(which)?)?),
             "list" => {
                 let id = self.find_list(which)?;
@@ -5366,6 +5448,9 @@ impl State {
         let call = |kind: &str, a: &About| format!("{kind} {} {}", a.number, a.name);
         for (_, o) in self.show.groups.iter() {
             all.push((call("group", &o.about), &o.about.marks));
+        }
+        for (_, o) in self.show.targets.iter() {
+            all.push((call("target", &o.about), &o.about.marks));
         }
         for (_, o) in self.show.presets.iter() {
             all.push((call("preset", &o.about), &o.about.marks));

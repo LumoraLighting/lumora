@@ -145,6 +145,7 @@ pub const ACTIONS: &[Action] = &[
     a(Values, "offset [ATTRIBUTE] off", "Take offsets away"),
     a(Values, "clear", "Clear the values set by hand"),
     a(Values, "aim UNITS at X Y Z", "Aim units at a point"),
+    a(Values, "aim UNITS at target NAME", "Aim units at a target"),
     a(
         Values,
         "programmer NUMBER [NAME]",
@@ -435,6 +436,29 @@ pub const ACTIONS: &[Action] = &[
         "delete cue|list|group|preset|macro|master OLD",
         "Delete",
     ),
+    a(Things, "target NAME X Y Z", "Save or move a target"),
+    a(
+        Things,
+        "name target NUMBER NAME",
+        "Give a target another name",
+    ),
+    a(
+        Things,
+        "renumber target NUMBER FREE",
+        "Give a target another number",
+    ),
+    a(
+        Things,
+        "colour target NUMBER COLOUR|off",
+        "Mark a target with a colour",
+    ),
+    a(Things, "tag target NUMBER TAGS", "Add tags to a target"),
+    a(
+        Things,
+        "untag target NUMBER TAGS",
+        "Take tags from a target",
+    ),
+    a(Things, "delete target OLD", "Delete a target"),
     a(Things, "restore [DELETED]", "Bring back what was deleted"),
     a(Things, "record", "Record a macro"),
     a(Things, "record off", "Stop recording and keep nothing"),
@@ -568,7 +592,8 @@ const MORE: &[(&str, &str)] = &[
     ("mib", "lamps that are dark before the cue move to their place in it"),
     ("patch", "for example patch 25 thru 30 TYPE 4.1 for universe 4, address 1. A type with two start addresses needs both, such as 4.1 5.1"),
     ("place", "X, Y and Z are metres, from -1000 to 1000, and each can be FIRST thru LAST, spread over the units in their order, for example place 1 thru 4 -3 thru 3 0 6. The angles stay. off takes away both"),
-    ("aim", "X, Y and Z are metres, from -1000 to 1000, as for place. Pan and tilt go into the programmer, the nearest to what each lamp is doing: its value set by hand unless a cue has taken it, else what is on now, else the default of the type. A unit without a place or without pan and tilt in degrees, or one that cannot reach, is left unchanged and named"),
+    ("aim", "X, Y and Z are metres, from -1000 to 1000, as for place. Pan and tilt go into the programmer, the nearest to what each lamp is doing: its value set by hand unless a cue has taken it, else what is on now, else the default of the type. A unit without a place or without pan and tilt in degrees, or one that cannot reach, is left unchanged and named. NAME is the name or number of a target. The values stay when the target is moved or deleted"),
+    ("target", "a point to aim at. The last three words are X, Y and Z, as for aim. Before them NAME is a name, a number, or a number and a name. A target that is there is moved, and a number with another name gives it that name"),
     ("turn", "RX, RY and RZ are degrees, from -360 to 360, and each can be FIRST thru LAST. The place stays, so a unit needs one first"),
     ("family", "for example family TYPE Robe T, with TYPE as types shows it. It is for that type alone, so each mode has its own. What is said here goes before the families known from the start"),
     ("output", "for example output 1 thru 4 sacn, or output all artnet 10.0.0.5. UNIVERSE is the number there of the first one, and Art-Net counts from 0"),
@@ -651,6 +676,12 @@ pub fn name_of(line: &str) -> Option<&'static str> {
     if line.starts_with("place ") && line.ends_with(" off") {
         let off = ACTIONS.iter().find(|a| a.form == "place UNITS off");
         return off.map(|a| a.name);
+    }
+    if line.starts_with("aim ") && line.contains(" at target ") {
+        let at = ACTIONS
+            .iter()
+            .find(|a| a.form == "aim UNITS at target NAME");
+        return at.map(|a| a.name);
     }
     let fits = |a: &&Action| {
         let start = a.start();
