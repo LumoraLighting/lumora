@@ -659,3 +659,18 @@ fn a_target_that_comes_back_makes_room() {
     assert_eq!(run(&mut r, "restore"), "target 3 Lead singer 2 is back");
     assert!(r.snapshot().targets.get(&id).is_some());
 }
+
+#[test]
+fn a_new_show_with_the_same_lamps_keeps_the_targets() {
+    let (mut show, id) = aimed_at();
+    let gone = show.set_target("Drums", Point::default()).unwrap();
+    show.delete_target(&gone).unwrap();
+    let r = open(&show.dumps());
+    let mut same = Show::loads(&r.blank(true).dumps()).unwrap();
+    assert_eq!(same.targets, show.targets);
+    // As with groups, what was deleted stays behind, and its id is not used again.
+    assert!(same.deleted.is_empty());
+    let new = same.set_target("Bass", Point::default()).unwrap();
+    assert!(new != id && new != gone);
+    assert!(r.blank(false).targets.is_empty());
+}
