@@ -411,19 +411,26 @@ fn a_cue_is_changed_by_an_amount() {
     run(&mut r, 0, &["undo", "in 3 dimmer by 80 for 1"]);
     assert_eq!(has(&r, 2), json!([[0, 65535, null]]));
     run(&mut r, 0, &["undo"]);
-    // Spread over the units, from full.
+    // Spread over the units, from half, so that neither end stops it.
+    run(&mut r, 0, &["in 2 dimmer 50 for 1 thru 3"]);
     run(&mut r, 0, &["in 2 dimmer by -10 thru 10 for 1 thru 3"]);
     assert_eq!(
         has(&r, 1),
-        json!([[0, 58982, null], [1, 65535, null], [2, 65535, null]])
+        json!([[0, 26215, null], [1, 32768, null], [2, 39322, null]])
     );
-    run(&mut r, 0, &["undo"]);
+    run(&mut r, 0, &["undo", "undo"]);
     assert_eq!(r.show(), start);
     // Without anything there, from the default of the profile.
     run(&mut r, 0, &["in 1 dimmer by 20 for 4"]);
     let sheet = r.track(1, "dimmer").unwrap();
     assert_eq!(sheet["cues"][0]["set"][3], json!([3, 13107, null]));
     run(&mut r, 0, &["undo"]);
+    // The default of pan is the middle, not 0.
+    run(&mut r, 0, &["in 1 pan by 10 for 1"]);
+    let pan = r.track(1, "pan").unwrap();
+    assert_eq!(set(&pan, 0), json!([[0, 39322, null]]));
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
     // only, before for as with a value, or at the end.
     for line in [
         "in 1 dimmer by -20 only for 1",
