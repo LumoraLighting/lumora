@@ -19,6 +19,7 @@ use lumora_engine::client::Client;
 use lumora_engine::cues::{CueList, Shift};
 use lumora_engine::effects::{self, Param, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
+use lumora_engine::masters::Masters;
 use lumora_engine::output::Output;
 use lumora_engine::playback::{Key, Playback, Shape};
 use lumora_engine::profile::{Frame, Profile, Transition};
@@ -41,6 +42,7 @@ use crate::hands::Hands;
 use crate::history::{History, Made, Snapshot};
 use crate::keys::{Line, Piece};
 use crate::macros;
+use crate::masters::Scope;
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
 use crate::show::{List, Show, CURVES};
@@ -159,6 +161,7 @@ struct Sent {
     lists: BTreeMap<u64, List>,
     features: BTreeMap<String, BTreeSet<String>>,
     curves: BTreeMap<String, Shape>,
+    masters: Option<Masters>,
     patch: Option<Units>,
     outputs: Option<Routes>,
     values: BTreeMap<Key, u16>,
@@ -826,6 +829,15 @@ impl Runner {
         let line = line.trim();
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         // First of all, so that no other problem can stand in the way.
+        if let ("master", Some((which, level))) = (word, rest.trim().rsplit_once(' ')) {
+            let masters = &self.editor.show().masters;
+            let id = masters.find(which.trim())?;
+            let m = masters.get(&id).ok_or(ODD)?;
+            let level = m.holds.level(level)?;
+            let reply = format!("master {} at {}%", m.about.name, m.holds.percent(level));
+            self.link.act(Do::Submaster(id, level), now_us)?;
+            return Ok(Reply::Text(reply));
+        }
         if let Some(what) = darken(word, rest.trim()) {
             let Answer::Dark { blackout, master } = self.link.act(what?, now_us)? else {
                 return Err(ODD.into());
@@ -1252,6 +1264,8 @@ impl Runner {
             }
         }
         let outputs = &self.editor.show().outputs;
+        let masters = self.editor.show().engine_masters();
+        let new_masters = self.sent.masters.as_ref() != Some(&masters);
         let edit = Edit {
             whole,
             show: self.id.clone().filter(|_| whole),
@@ -1263,6 +1277,7 @@ impl Runner {
             values_gone: old.into_keys().collect(),
             values_us: hands_us.filter(|us| *us > 0),
             patch,
+            masters: new_masters.then(|| masters.clone()),
             routes: (self.sent.outputs.as_ref() != Some(outputs)).then(|| outputs.clone()),
         };
         let Answer::Universes(universes) = self.link.act(Do::Edit(Box::new(edit)), now_us)? else {
@@ -1272,6 +1287,7 @@ impl Runner {
         self.sent.lists = self.editor.show().lists.clone();
         self.sent.features = self.editor.show().features.clone();
         self.sent.curves = self.editor.show().curves.clone();
+        self.sent.masters = Some(masters);
         self.sent.patch = Some(self.editor.patch().clone());
         self.sent.outputs = Some(self.editor.show().outputs.clone());
         self.sent.values = over;
@@ -1549,6 +1565,7 @@ impl Runner {
             out["units"] = json!(numbers(&group.holds));
             out
         };
+        let scopes = |over: &BTreeSet<Scope>| show.scopes(over, |id| self.editor.number(id));
         let presets = show.presets.iter().map(|(id, p)| object(id, &p.about));
         let presets: Vec<Value> = presets.collect();
         let macros = show.macros.iter().map(|(id, m)| {
@@ -1668,6 +1685,25 @@ impl Runner {
             "follow_left": left(chosen),
             "default_time": self.fade.up_us as f64 / 1e6,
             "master": master(look.master),
+            "masters": show.masters.iter().map(|(id, m)| {
+                let mut out = object(id, &m.about);
+                let h = &m.holds;
+                let level = look.masters.get(id).copied().unwrap_or(h.does.rest());
+                let (least, most) = h.range();
+                let under = h.under.as_ref().and_then(|u| show.masters.get(u));
+                out["level"] = json!(h.percent(level));
+                out["least"] = json!(least);
+                out["most"] = json!(most);
+                out["does"] = json!(h.does);
+                out["parts"] = json!(h.parts);
+                out["over"] = json!(h.over.as_ref().map(scopes));
+                out["under"] = json!(under.map(|u| u.about.number));
+                out
+            }).collect::<Vec<_>>(),
+            "exempt": {
+                "grand": scopes(&show.exempt.grand),
+                "blackout": scopes(&show.exempt.blackout),
+            },
             "blackout": look.blackout,
             "freeze": look.freeze,
             // Values set by hand that cues have taken.

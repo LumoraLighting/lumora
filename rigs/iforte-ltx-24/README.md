@@ -243,7 +243,7 @@ r 2
 - When you store in the cue that is on stage, its list takes over what you stored, so the light stays after `clear`. A list with a higher priority still wins, and the reply then says so.
 - Release fades to what the other lists say, and not to dark.
 - Go in a list with only one cue starts that cue again, so it can take back what another list took.
-- The level works on dimmers. It is not saved in the show. The master is on top of all levels.
+- The level works on dimmers. It is not saved in the show. The masters are on top of all levels.
 - Pause, tempo, master and blackout are for all lists.
 - Groups and presets are shared. A preset that changes does so in all lists.
 - A list without a time of its own for release fades out in the time from `--fade`. The time is for release and for deleting the list, not for its cues. A show with such a time cannot be opened with an older Lumora.
@@ -342,6 +342,20 @@ Each universe is sent as sACN multicast until you say something else. Open **Net
 |---|---|
 | `blackout` | All dimmers to 0 at once, or back on. Cues and effects go on in the dark |
 | `master 50` | Dim everything to 50 % of what the cues say |
+| `submaster House` | Make a master of your own. It holds back the dimmers of all units until you say something else |
+| `master House 30` | Move it, by name or number |
+| `holds House colour` | What it holds back: `dimmer`, `colour`, `position`, `beam`, attributes, feature groups or `all`. `effects` is how much effects move, `lists` the level of cue lists, `speed` how fast effects go and `rate` how fast cues go |
+| `scope House add group Hall` | Let it be over this group only. Also `unit 1 thru 4` and `tag audience`, or `list 2` for `lists` and `rate`. `remove` takes something away, and `scope House all` is over all again |
+| `under House Venue` | Let the master Venue hold this one back too. `under House off` ends that |
+| `exempt grand add group Hall` | The grand master leaves these units alone. The same goes for `exempt blackout`, and `exempt grand none` ends it |
+| `masters` | Show them all. `delete master House` deletes one |
+
+- Masters come after cues, effects and what is set by hand. Where several are over the same, all of them count.
+- A dimmer goes to 0, and other values to what the lamp has as its default, so a master for colour takes these lamps to white. A value that does not fade, such as a gobo, changes at half.
+- For house lights with a grand master of their own, make a master over their group and exempt the group from the grand master.
+- `speed` and `rate` go to 400 %, where 100 % is as it is. Speed is for effects with a speed of their own, and 0 stops them where they are. Effects in beats follow the tempo, which is for all. Rate goes from 10 %, and counts when a cue starts: its fades, delays, shifts and follow time.
+- Masters are saved in the show, but not where their faders are. After a new start they change nothing. An older Lumora cannot open a show with masters.
+- On the control page, add the part **Masters** to a page. Press the name of a master to say what it is over, and the name Grand for what the grand master and blackout leave alone.
 
 - Both work while paused, and change nothing in the show. A new start has full light.
 - Blackout is not an emergency stop. Lamps still move, and it needs Lumora and the network to work.

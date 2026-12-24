@@ -54,6 +54,21 @@ fn show() -> Runner {
         "tag group 2 slow, blue",
         "tag preset 2 slow, blue",
         "tag cue 1 store",
+        "submaster Front",
+        "submaster 2 Back",
+        "tag master 2 slow, blue",
+        "submaster 3 Lists",
+        "holds 3 lists",
+        "scope 2 add unit 2",
+        "scope 2 add group 2",
+        "scope 2 add tag 2",
+        "scope 3 add list 2",
+        "exempt grand add unit 2",
+        "exempt grand add group 2",
+        "exempt grand add tag 2",
+        "exempt blackout add unit 2",
+        "exempt blackout add group 2",
+        "exempt blackout add tag 2",
         "record",
         "f 1",
         "cyan 30",
@@ -82,6 +97,10 @@ fn show() -> Runner {
 fn fill(form: &str, blank: &str) -> &'static str {
     match blank {
         "LIST" | "CUE" | "PRESET" | "NUMBER" | "OLD" | "MACRO" | "UNIT" => "2",
+        "MASTER" if form.contains(" list LIST") => "3",
+        "MASTER" | "WHICH" => "2",
+        "OTHER" => "1",
+        "PARTS" => "dimmer colour",
         "PERCENT" => "50",
         "UNITS" if form.contains("TYPE") => "31 thru 32",
         "UNITS" => "1 thru 2",
@@ -217,7 +236,7 @@ fn the_page_knows_what_to_fill_in() {
     let find = |form: &str| ACTIONS.iter().find(|a| a.form == form).unwrap();
     let a = find("time CUE UP [DOWN [DELAY]]");
     assert_eq!((a.start(), a.asks()), ("time", true));
-    let a = find("name cue|list|group|preset|macro NUMBER NAME");
+    let a = find("name cue|list|group|preset|macro|master NUMBER NAME");
     assert_eq!((a.start(), a.asks()), ("name", true));
     let a = find("g [LIST]");
     assert_eq!((a.start(), a.asks()), ("g", false));

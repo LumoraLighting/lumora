@@ -832,7 +832,7 @@ pub fn allow(may: Rights, request: &Request) -> Result_<()> {
     let (allowed, right) = match request {
         Request::Ask(_) | Request::Follow(_) | Request::Show(_) => return Ok(()),
         Request::Set { .. } => (may.values, "values"),
-        Request::Do(Do::Blackout(_) | Do::Master(_)) => (may.master, "master"),
+        Request::Do(Do::Blackout(_) | Do::Master(_) | Do::Submaster(..)) => (may.master, "master"),
         Request::Do(Do::Edit(_) | Do::Stop) | Request::Plugins(_) => {
             return Err("only the desk may do that".into())
         }

@@ -6,6 +6,7 @@ const SYMBOLS = {
   freeze: "M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9M9.5 4.5L12 7l2.5-2.5M9.5 19.5L12 17l2.5 2.5",
   undo: "M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3",
   redo: "M15 14l5-5-5-5M20 9H10a6 6 0 0 0 0 12h3",
+  away: "M6 6l12 12M18 6L6 18",
   closer: "M12 5v14M5 12h14",
   farther: "M5 12h14",
   all: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",

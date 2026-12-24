@@ -87,6 +87,172 @@ function upright(name, key, most, lines, show = percent, by = 1, least = 0) {
   };
 }
 
+/** What a master can do, by what `holds` takes. */
+const HOLDS = {
+  dimmer: "Dimmers", colour: "Colour", position: "Position", beam: "Beam", all: "All values",
+  effects: "Size of effects", speed: "Speed of effects", lists: "Level of cue lists", rate: "Speed of cues",
+};
+
+/** All masters beside each other, and under them what the chosen one is over. */
+function masters(body) {
+  const GRAND = "grand";
+  let chosen = null; // an id, or the grand master
+  const box = make("div", "racked");
+  const rack = make("div", "faders rack");
+  const faders = new Map();
+  const one = (id) => state.masters.find((m) => m.id === id);
+  const fillRack = filled(rack, ([id, name, least, most]) => {
+    const f = upright(name, `master ${id}`, most, (v) => [id === GRAND ? `master ${v}` : `master ${one(id).number} ${v}`], percent, 1, least);
+    const b = button(name, () => { chosen = chosen === id ? null : id; draw(); }, "choose");
+    b.title = `What ${name} is over`;
+    f.e.querySelector("b").replaceWith(b);
+    f.name = b;
+    faders.set(id, f);
+    return f.e;
+  });
+
+  const row = (text, ...what) => {
+    const e = make("div", "over");
+    e.append(make("span", "", text), ...what);
+    return e;
+  };
+  /** Chips for what is in it, and a list to add from. `command` goes before `add` and `remove`. */
+  const over = (text, command) => {
+    const chips = make("div", "chips");
+    const add = make("select");
+    add.ariaLabel = `${text}: add`;
+    const fill = filled(chips, ([name, gone]) => {
+      if (!gone) return make("span", "", name);
+      const b = button(name, () => run(`${command()} remove ${gone}`));
+      b.title = `Take ${name} away`;
+      b.append(symbol("away"));
+      return b;
+    });
+    const fillAdd = filled(add, ([value, name]) => new Option(name, value));
+    add.addEventListener("change", () => {
+      const what = add.value;
+      add.value = "";
+      add.blur();
+      if (what !== "selected") return run(`${command()} add ${what}`);
+      if (!state.selection.length) return say("Select units first.", true);
+      run(`${command()} add unit ${state.selection.join(" ")}`);
+    });
+    return {
+      e: row(text, chips, add),
+      draw(all, nothing, lists) {
+        const units = (all ?? []).filter((o) => o.kind === "unit").map((o) => o.which);
+        const rest = (all ?? []).filter((o) => o.kind !== "unit");
+        fill([
+          ...(units.length ? [[units.length === 1 ? `unit ${units[0]}` : `${units.length} units`, `unit ${units.join(" ")}`]] : []),
+          ...rest.map((o) => [o.name, `${o.kind} ${o.which}`]),
+          ...(all?.length ? [] : [[nothing, null]]),
+        ]);
+        const things = lists ? state.lists : state.groups;
+        const tags = new Map(things.flatMap((o) => o.tags).map((t) => [t.toLowerCase(), t]));
+        const there = new Set(rest.map((o) => `${o.kind} ${o.which}`.toLowerCase()));
+        if (document.activeElement === add) return;
+        fillAdd([
+          ["", "Add"],
+          ...(lists ? [] : [["selected", "Selected units"]]),
+          ...things.map((o) => (lists ? [`list ${o.number}`, listName(o)] : [`group ${o.number}`, `Group ${o.name}`])),
+          ...[...tags.values()].map((t) => [`tag ${t}`, `Tag ${t}`]),
+        ].filter(([value]) => !there.has(value.toLowerCase())));
+        add.value = "";
+      },
+    };
+  };
+
+  const setup = make("div", "master-setup");
+  const name = field("Name", { ariaLabel: "Name of the master", maxLength: 60 });
+  name.addEventListener("keydown", (event) => { if (event.key === "Enter") name.blur(); });
+  name.addEventListener("change", () => { if (name.value.trim()) run(`name master ${one(chosen).number} ${name.value.trim()}`); });
+  const remove = button("Delete", () => { run(`delete master ${one(chosen).number}`); chosen = null; });
+  const holds = make("select");
+  holds.ariaLabel = "Holds back";
+  const fillHolds = filled(holds, ([value, text]) => new Option(text, value));
+  holds.addEventListener("change", () => { run(`holds ${one(chosen).number} ${holds.value}`); holds.blur(); });
+  const under = make("select");
+  under.ariaLabel = "Under";
+  const fillUnder = filled(under, ([value, text]) => new Option(text, value));
+  under.addEventListener("change", () => { run(`under ${one(chosen).number} ${under.value}`); under.blur(); });
+  const top = make("div", "row");
+  top.append(name, remove);
+  const scope = over("Is over", () => `scope ${one(chosen).number}`);
+  const free = over("Leaves alone", () => "exempt grand");
+  const lit = over("Blackout leaves alone", () => "exempt blackout");
+  const what = row("Holds back", holds);
+  const above = row("Under", under);
+  setup.append(top, what, scope.e, above, free.e, lit.e);
+
+  const form = make("form", "row");
+  const fresh = field("Name of a master", { maxLength: 60 });
+  form.append(fresh, make("button", "", "New master"));
+  let made = null; // the name of one that was just made, to choose it
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const text = fresh.value.trim();
+    if (!text) return say("Give the master a name first.", true);
+    if (state.masters.some((m) => m.name.toLowerCase() === text.toLowerCase())) return say(`${text} is there already.`, true);
+    made = text;
+    run(`submaster ${text}`);
+    fresh.value = "";
+  });
+  box.append(rack, setup, form);
+  body.append(box);
+
+  /** What `holds` would take for what it does now. */
+  const doing = (m) => {
+    const parts = m.parts?.join(" ") ?? "";
+    return m.does === "values" ? parts || "all" : `${m.does} ${parts}`.trim();
+  };
+  const pace = (m) => m.does === "speed" || m.does === "rate";
+  const below = (m, id) => {
+    for (let n = 0, at = m; at && n <= state.masters.length; n++) {
+      if (at.id === id) return true;
+      at = state.masters.find((o) => o.number === at.under);
+    }
+    return false;
+  };
+  function draw() {
+    const now = made && state.masters.find((m) => m.name === made);
+    if (now) [chosen, made] = [now.id, null];
+    if (chosen !== GRAND && !one(chosen)) chosen = null;
+    fillRack([[GRAND, "Grand", 0, 100], ...state.masters.map((m) => [m.id, m.name, m.least, m.most])]);
+    for (const [id, f] of faders) {
+      const level = id === GRAND ? state.master : one(id)?.level;
+      if (level === undefined) { faders.delete(id); continue; }
+      f.set(level, { held: level !== 100 });
+      f.name.ariaPressed = id === chosen;
+    }
+    setup.hidden = !chosen;
+    if (!chosen) return;
+    const m = one(chosen);
+    for (const e of [top, what, scope.e, above]) e.hidden = !m;
+    for (const e of [free.e, lit.e]) e.hidden = !!m;
+    if (!m) {
+      free.draw(state.exempt.grand, "Nothing");
+      lit.draw(state.exempt.blackout, "Nothing");
+      return;
+    }
+    if (document.activeElement !== name) name.value = m.name;
+    const lists = m.does === "lists" || m.does === "rate";
+    scope.draw(m.over, lists ? "All cue lists" : "All units", lists);
+    const own = doing(m);
+    if (document.activeElement !== holds) {
+      const ways = { ...HOLDS, ...Object.fromEntries(Object.keys(state.features).map((f) => [f, title(f)])) };
+      ways[own] ??= title(own.replaceAll(" ", ", "));
+      fillHolds(Object.entries(ways));
+      holds.value = own;
+    }
+    if (document.activeElement !== under) {
+      const others = state.masters.filter((o) => pace(o) === pace(m) && !below(o, m.id));
+      fillUnder([["off", "No other master"], ...others.map((o) => [String(o.number), o.name])]);
+      under.value = m.under ?? "off";
+    }
+  }
+  return { draw };
+}
+
 /** The name of a fader. Press it to type a value, or with `offset` an offset. */
 function typedName(name, snap, physical, offset = false) {
   const b = button(title(name), () => {
@@ -1218,6 +1384,11 @@ const parts = {
       };
       return { draw };
     },
+  },
+
+  masters: {
+    name: "Masters", about: "Faders that hold back light, colour, effects, cue lists or tempo. Press a name to say what it is over", group: CUES, size: [440, 480],
+    make: masters,
   },
 
   curves: {

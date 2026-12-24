@@ -22,6 +22,7 @@ pub enum What {
     /// Also the list, cue and values that it was used for.
     Preset(String, Vec<(u64, String, Vec<Key>)>),
     Macro(String),
+    Master(String),
     List(u64),
     /// The list that it was in, its id, and the cue after it as that was before
     /// it took over what this one set.
@@ -71,6 +72,7 @@ impl Thrown {
             What::Group(id) => ("group", json!(id), None, vec![]),
             What::Preset(id, used) => ("preset", json!(id), None, used.clone()),
             What::Macro(id) => ("macro", json!(id), None, vec![]),
+            What::Master(id) => ("master", json!(id), None, vec![]),
             What::List(id) => ("list", json!(id), None, vec![]),
             What::Cue(list, id, _) => ("cue", json!(id), Some(*list), vec![]),
         };
@@ -103,6 +105,7 @@ impl Thrown {
                 What::Preset(id, e.used)
             }
             ("macro", Some(id), ..) if alone.macros.get(&id).is_some() => What::Macro(id),
+            ("master", Some(id), ..) if alone.masters.get(&id).is_some() => What::Master(id),
             ("list", _, Some(id), _) if alone.lists.contains_key(&id) => What::List(id),
             ("cue", Some(id), _, Some(list))
                 if alone

@@ -5,6 +5,7 @@
 
 use lumora_engine::cells;
 use lumora_engine::effects::{offset_of, Param};
+use lumora_engine::masters::Does;
 use lumora_engine::playback::{Key, Mix, NORMAL};
 use lumora_engine::profile::{Physical, DIMMER};
 use lumora_engine::wire::{Look, Origin, Source, Why};
@@ -111,6 +112,9 @@ impl Teller<'_> {
                 if *level < FULL {
                     out += &format!(", its level is {}", percent(*level));
                 }
+                for held in self.editor.show().held_list(self.look, *number) {
+                    out += &format!(", {held}");
+                }
                 out
             }
         };
@@ -157,10 +161,28 @@ impl Teller<'_> {
             let from = self.source(&format!("{}.amount", why.attribute), effect);
             then.push(format!("an effect moves it: {from}"));
         }
+        let show = self.editor.show();
+        for does in [Does::Effects, Does::Speed, Does::Values] {
+            if does == Does::Values || !why.effect.is_empty() {
+                let mut held = show.held(self.look, &key, does);
+                // Those over the dimmer of the whole unit are told there.
+                if does == Does::Values && !why.scaled_by.is_empty() {
+                    let whole = (key.0.clone(), DIMMER.to_string());
+                    let there = show.held(self.look, &whole, does);
+                    held.retain(|h| !there.contains(h));
+                }
+                then.extend(held);
+            }
+        }
         if why.attribute == DIMMER {
-            if self.look.blackout {
+            let masters = show.engine_masters();
+            let (free, lit) = (
+                masters.free.contains(self.unit),
+                masters.lit.contains(self.unit),
+            );
+            if self.look.blackout && !lit {
                 then.push("blackout holds it at 0%".into());
-            } else if self.look.master < FULL {
+            } else if self.look.master < FULL && !free {
                 then.push(format!("the master is at {}", percent(self.look.master)));
             }
         }

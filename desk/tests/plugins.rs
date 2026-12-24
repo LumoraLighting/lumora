@@ -51,6 +51,7 @@ fn plugins_do_only_what_they_may() {
             (Request::Do(Do::Tempo(12_000)), 1),
             (dim(65535), 2),
             (Request::Do(Do::Master(65535)), 3),
+            (Request::Do(Do::Submaster("master-1".into(), 0)), 3),
             (Request::Do(Do::Blackout(Some(false))), 3),
             (Request::Do(Do::Edit(Box::default())), 9),
             (

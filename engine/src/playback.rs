@@ -65,7 +65,8 @@
 //!   stays lost to the programmer until it is set by hand again, also when the cue
 //!   lets go. With
 //!   [`Playback::set_freeze`] the programmer goes before all lists.
-//! * The master and blackout come last. They scale `dimmer` on every fixture
+//! * Then come the masters, see [`crate::masters`].
+//! * The grand master and blackout come last. They scale `dimmer` on every fixture
 //!   that has one, whatever cues, effects and the programmer say, and they work
 //!   while paused. No stored value changes.
 
@@ -84,6 +85,7 @@ use crate::effects::{
 };
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
+use crate::masters::{Does, Holding, Levels, Masters, AS_IT_IS};
 use crate::merge;
 use crate::profile::{self, Frame, Renderer, Transition, DIMMER};
 use crate::shown::{Names, Shown};
@@ -581,6 +583,10 @@ pub struct Saved {
     beat: Beat,
     master: u16,
     blackout: bool,
+    #[serde(default)]
+    masters: Masters,
+    #[serde(default)]
+    levels: Levels,
     freeze: bool,
     /// See [`Playback::pass`]. The rest of the programmer is not in here.
     pub passed: Vec<Key>,
@@ -680,6 +686,9 @@ struct Playing {
     priorities: BTreeMap<String, u8>,
     #[serde(default)]
     mix: Mix,
+    /// How fast its cue goes, see [`Does::Rate`]. `None` is as it says.
+    #[serde(default)]
+    rate: Option<u16>,
     /// Units that are dark and have gone ahead to a later cue.
     #[serde(default)]
     ready: BTreeSet<String>,
@@ -696,6 +705,7 @@ impl Default for Playing {
             priority: NORMAL,
             priorities: BTreeMap::new(),
             mix: Mix::Latest,
+            rate: None,
             ready: BTreeSet::new(),
         }
     }
@@ -715,6 +725,24 @@ fn between(a: u16, b: u16, part: u16) -> u16 {
     let step = (i64::from(b) - i64::from(a)) * i64::from(part);
     let full = i64::from(FULL);
     (i64::from(a) + (step + full / 2).div_euclid(full)) as u16
+}
+
+/// A time, for a cue that goes this fast.
+fn pace(us: i64, rate: Option<u16>) -> i64 {
+    let Some(rate) = rate else { return us };
+    // Never so slow that it does not end.
+    let rate = i128::from(rate.max(AS_IT_IS / 100));
+    let us = i128::from(us) * i128::from(AS_IT_IS) / rate;
+    i64::try_from(us).unwrap_or(i64::MAX)
+}
+
+fn paced(s: FadeSettings, rate: Option<u16>) -> FadeSettings {
+    FadeSettings {
+        delay_us: pace(s.delay_us, rate),
+        up_us: pace(s.up_us, rate),
+        down_us: pace(s.down_us, rate),
+        ..s
+    }
 }
 
 /// Whether the level of a list applies to its value. A cell without a dimmer
@@ -821,6 +849,9 @@ pub struct Playback {
     /// 65535 is full.
     master: u16,
     blackout: bool,
+    holding: Holding,
+    /// That of the show before, until its light has faded out.
+    leaving: Option<(Holding, i128)>,
 }
 
 impl Playback {
@@ -845,6 +876,8 @@ impl Playback {
             beat: Beat::new(DEFAULT_TEMPO),
             master: u16::MAX,
             blackout: false,
+            holding: Holding::default(),
+            leaving: None,
         }
     }
 
@@ -860,6 +893,8 @@ impl Playback {
             beat: self.beat,
             master: self.master,
             blackout: self.blackout,
+            masters: self.holding.masters().clone(),
+            levels: self.holding.levels().clone(),
             freeze: self.freeze,
             passed: self.passed_keys(),
             lost: self.lost.clone(),
@@ -880,6 +915,11 @@ impl Playback {
         self.beat = saved.beat;
         self.master = saved.master;
         self.blackout = saved.blackout;
+        self.holding.set(saved.masters);
+        for (id, level) in saved.levels {
+            self.holding.set_level(&id, level);
+        }
+        self.leaving = None;
         self.freeze = saved.freeze;
         self.lost = saved.lost;
         self.taken = OnceLock::new();
@@ -909,7 +949,7 @@ impl Playback {
 
     /// Drop what the patch has no place for.
     fn fit(&mut self) {
-        self.course = None;
+        self.reach();
         let mut tracks = Arc::unwrap_or_clone(std::mem::take(&mut self.tracks));
         tracks.0.retain_mut(|held| {
             let (k, pile) = (&held.key, Arc::make_mut(&mut held.layers));
@@ -1410,7 +1450,7 @@ impl Playback {
         })
     }
 
-    /// Go on without lists. What the ones so far hold stays as it is, with their
+    /// Go on without lists and masters. What the ones so far hold stays as it is, with their
     /// levels, under numbers that no list has. Release them first.
     pub fn retire(&mut self) {
         const FAR: u64 = 1 << 32;
@@ -1424,7 +1464,16 @@ impl Playback {
         }
         let old = std::mem::take(&mut self.lists).into_iter();
         let old = old.filter(|(n, _)| used.contains(n));
-        self.lists = old.map(|(n, playing)| (n + FAR, playing)).collect();
+        let old = old.map(|(n, mut playing)| {
+            let held = self.holding.for_list(Does::Lists, n);
+            playing.level = between(0, playing.level, held);
+            (n + FAR, playing)
+        });
+        self.lists = old.collect();
+        let layers = tracks.0.iter().flat_map(|held| held.layers.iter());
+        let until = layers.map(|l| l.track.settled_us.max(l.track.end_us)).max();
+        let holding = std::mem::take(&mut self.holding);
+        self.leaving = until.map(|until| (holding, until));
         self.plans.clear();
         self.replace(tracks);
     }
@@ -1765,7 +1814,8 @@ impl Playback {
         let Some(playing) = self.lists.get(&list) else {
             return (FULL, true);
         };
-        let (level, faders) = (playing.level, &playing.faders);
+        let held = self.holding.for_list(Does::Lists, list);
+        let (level, faders) = (between(0, playing.level, held), &playing.faders);
         if faders.is_empty() {
             return match level < FULL && dims(name, list, near) {
                 true => (level, true),
@@ -2055,6 +2105,49 @@ impl Playback {
         self.master = level;
     }
 
+    pub fn masters(&self) -> &Masters {
+        self.holding.masters()
+    }
+
+    /// All but the grand master. Those that stay keep their levels.
+    pub fn set_masters(&mut self, masters: Masters) {
+        if *self.masters() != masters {
+            self.holding.set(masters);
+            self.reach();
+        }
+    }
+
+    /// Of those that change something.
+    pub fn master_levels(&self) -> &Levels {
+        self.holding.levels()
+    }
+
+    /// Whether there is such a master.
+    pub fn set_master_level(&mut self, id: &str, level: u16) -> bool {
+        // It can be over cue lists.
+        self.course = None;
+        self.holding.set_level(id, level)
+    }
+
+    fn reach(&mut self) {
+        self.course = None;
+        let mut holding = std::mem::take(&mut self.holding);
+        let mut leaving = self.leaving.take();
+        let snaps = |unit: &str, name: &str| self.settable(unit, name).is_ok_and(|(_, snap)| snap);
+        let names = self.renderer.places();
+        for all in std::iter::once(&mut holding).chain(leaving.iter_mut().map(|l| &mut l.0)) {
+            all.reach(names, snaps);
+        }
+        (self.holding, self.leaving) = (holding, leaving);
+    }
+
+    /// Those that count now.
+    fn held_by(&self, vt: i64) -> impl Iterator<Item = &Holding> {
+        let old = self.leaving.as_ref();
+        let old = old.filter(|(_, until)| i128::from(vt) < *until);
+        old.map(|(h, _)| h).into_iter().chain([&self.holding])
+    }
+
     pub fn is_blackout(&self) -> bool {
         self.blackout
     }
@@ -2191,14 +2284,14 @@ impl Playback {
         effects::shift(&mut out, running, defaults);
         self.clocks
             .apply(&mut out, running, (names, defaults), vt, &self.beat);
-        let master = if self.blackout { 0 } else { self.master };
-        if master < u16::MAX {
-            for &at in self.renderer.dimmers() {
-                let full = out[at].unwrap_or(defaults[at]);
-                let level = u32::from(full) * u32::from(master) / u32::from(u16::MAX);
-                out[at] = Some(level as u16);
-            }
+        for holding in self.held_by(vt) {
+            holding.hold(&mut out, defaults);
         }
+        self.holding.darken(
+            &mut out,
+            (defaults, self.renderer.dimmers()),
+            (self.master, self.blackout),
+        );
         Drawn {
             plain: Shown::new(names.clone(), plain),
             output: Shown::new(names.clone(), out),
@@ -2210,7 +2303,10 @@ impl Playback {
         let vt = self.virtual_time(now_us)?;
         let mut course = self.course();
         self.go_on(&mut course, vt);
-        let (plain, running) = self.override_with(&course, now_us);
+        let (plain, mut running) = self.override_with(&course, now_us);
+        for holding in self.held_by(vt) {
+            holding.damp(&mut running);
+        }
         Ok(self.finish(plain, &running, vt))
     }
 
@@ -2224,7 +2320,10 @@ impl Playback {
         let mut course = course.unwrap_or_else(|| self.course());
         self.go_on(&mut course, vt);
         self.glides.retain(|_, g| !g.is_over(now_us));
-        let (plain, running) = self.override_with(&course, now_us);
+        let (plain, mut running) = self.override_with(&course, now_us);
+        for holding in self.held_by(vt) {
+            holding.damp(&mut running);
+        }
         self.course = Some(course);
         let names = self.renderer.places();
         self.clocks.update(&running, names, vt, &self.beat);
@@ -2272,6 +2371,17 @@ impl Playback {
         }
     }
 
+    /// How fast the cues of a list go, if not as they say.
+    fn rate(&self, list: u64) -> Option<u16> {
+        let rate = self.holding.for_list(Does::Rate, list);
+        Some(rate).filter(|rate| *rate != AS_IT_IS)
+    }
+
+    /// How long a time of the current cue takes, as fast as that goes.
+    pub fn paced_us(&self, list: u64, us: i64) -> i64 {
+        pace(us, self.lists.get(&list).and_then(|l| l.rate))
+    }
+
     /// Go to the next cue.
     pub fn go(
         &mut self,
@@ -2316,6 +2426,7 @@ impl Playback {
         let before = self.before(now_us)?;
         let mixed = self.seen_mixed(now_us)?;
         let none = BTreeMap::new();
+        let s = paced(s, self.rate(list));
         let tracks = self.retarget(list, &[], (false, &none), vt, |_| s)?;
         self.commit(list, now_us, offset, None, tracks);
         self.expect(list, Plan::new(), BTreeSet::new());
@@ -2402,6 +2513,7 @@ impl Playback {
             ..s
         });
         let s = whole.unwrap_or(s);
+        let rate = self.rate(list);
         let times = cues.own_times(cue_id)?;
         let delays = Delays::new(cues.shifts(cue_id)?);
         let time = |k: &Key| {
@@ -2409,18 +2521,20 @@ impl Playback {
                 return PREPARE;
             }
             if let Some(s) = whole {
-                return s;
+                return paced(s, rate);
             }
             let s = cues::time_of(times, &k.1, s);
             let delay_us = s.delay_us.saturating_add(delays.of(&k.0, &k.1));
-            FadeSettings { delay_us, ..s }
+            paced(FadeSettings { delay_us, ..s }, rate)
         };
         let before = self.before(now_us)?;
         let mixed = self.seen_mixed(now_us)?;
         let seen = self.takeable(list, &before);
         let tracks = self.retarget(list, &target, (true, &seen), vt, time)?;
         self.commit(list, now_us, offset, Some(cue_id.to_string()), tracks);
+        self.lists.entry(list).or_default().rate = rate;
         self.expect(list, plan, ready);
+        let s = paced(s, rate);
         // One that lets go has no time of its own.
         self.hand_over(before, &seen, now_us, |_| s)?;
         self.settle(mixed, now_us, s)

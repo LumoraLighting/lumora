@@ -19,6 +19,7 @@ use std::sync::Arc;
 use crate::cues::{self, CueList, MAX_TEMPO, MIN_TEMPO};
 use crate::effects::{self, Param, NO_OFFSET, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
+use crate::masters::Masters;
 use crate::news::Snapshot;
 use crate::output::{self, Output};
 use crate::playback::{self, Drawn, Key, Mix, Playback, Saved, Shape};
@@ -73,6 +74,7 @@ pub struct Loaded {
     lists: Vec<LoadedList>,
     fade: FadeSettings,
     routes: Routes,
+    masters: Masters,
 }
 
 impl Loaded {
@@ -97,6 +99,7 @@ impl Loaded {
             lists: self.lists.iter().map(list).collect(),
             fade: Some(self.fade),
             routes: Some(self.routes.clone()),
+            masters: Some(self.masters.clone()),
             ..Edit::default()
         }
     }
@@ -237,6 +240,7 @@ impl Stage {
             lists: lists.collect(),
             fade: self.fade,
             routes: self.routes.clone(),
+            masters: self.playback.masters().clone(),
         }
     }
 
@@ -327,6 +331,12 @@ impl Stage {
                 self.playback.set_master(level);
                 return Ok(self.dark());
             }
+            Do::Submaster(id, level) => {
+                return match self.playback.set_master_level(&id, level) {
+                    true => Ok(self.dark()),
+                    false => Err(format!("no master {id}")),
+                };
+            }
             Do::Freeze(on) => {
                 let on = on.unwrap_or(!self.playback.is_freeze());
                 self.playback.set_freeze(on);
@@ -357,7 +367,7 @@ impl Stage {
                 self.edit(*edit, now_us)?;
                 return Ok(Answer::Universes(self.universes()));
             }
-            Do::Blackout(_) | Do::Master(_) | Do::Freeze(_) | Do::Stop => {}
+            Do::Blackout(_) | Do::Master(_) | Do::Submaster(..) | Do::Freeze(_) | Do::Stop => {}
         }
         Ok(Answer::Done)
     }
@@ -528,6 +538,7 @@ impl Stage {
             tempo: self.playback.tempo(),
             beat: self.playback.beat_at(now_us).map_err(text)?,
             master: self.playback.master(),
+            masters: self.playback.master_levels().clone(),
             blackout: self.playback.is_blackout(),
             freeze: self.playback.is_freeze(),
             passed: self.playback.passed(),
@@ -783,6 +794,9 @@ impl Stage {
             }
         }
         self.fade = edit.fade.unwrap_or(self.fade);
+        if let Some(masters) = edit.masters {
+            self.playback.set_masters(masters);
+        }
         let new_cues = edit.whole || !edit.lists.is_empty();
         let mut gone = edit.lists_gone;
         if edit.whole {
@@ -950,7 +964,7 @@ impl Stage {
         let follow = list.cues.follow_us(id).unwrap_or(None);
         // The last cue has nothing to follow it.
         let next = self.playback.next_cue(number, &list.cues).ok();
-        Ok(next.zip(follow.map(|f| f - elapsed)))
+        Ok(next.zip(follow.map(|f| self.playback.paced_us(number, f) - elapsed)))
     }
 
     /// Start the cues that were due by `now_us`, each at its exact time.
