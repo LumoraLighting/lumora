@@ -9,6 +9,9 @@
 //!
 //! A cue has a follow or a hang, not both. Both are times that may start the next
 //! cue by itself. A hang may be negative. They are only stored here.
+//!
+//! A cue may have numbered parts, each with its own time and some of the cue's
+//! changes. They are only stored here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -38,6 +41,20 @@ pub const MAX_TEMPO: u16 = 30_000;
 
 /// Own times of a cue: name -> time.
 pub type Times = BTreeMap<String, FadeSettings>;
+
+/// Highest number of a [`Part`]; the lowest is 1.
+pub const MAX_PART: u8 = 99;
+
+/// A part of a cue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    pub time: FadeSettings,
+    /// Only keys that the cue has a change of, and none that another part has.
+    pub keys: BTreeSet<Key>,
+}
+
+/// Parts of a cue by number.
+pub type Parts = BTreeMap<u8, Part>;
 
 /// Which unit of a [`Shift`] starts first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +247,10 @@ pub enum Error {
     InvalidTempo,
     /// The cue has no value that could be linked to a preset.
     NothingToLink,
+    InvalidPart,
+    UnknownPart,
+    /// The cue has no change that could be in a part.
+    NotInCue,
     UnknownCue,
     Parse(String),
 }
@@ -252,6 +273,9 @@ impl fmt::Display for Error {
             ),
             Error::InvalidTempo => write!(f, "tempo must be 2000 to 30000"),
             Error::NothingToLink => write!(f, "no value to link"),
+            Error::InvalidPart => write!(f, "part number must be 1 to 99"),
+            Error::UnknownPart => write!(f, "unknown part"),
+            Error::NotInCue => write!(f, "the cue has no change for the part"),
             Error::UnknownCue => write!(f, "unknown cue id"),
             Error::Parse(m) => write!(f, "invalid cue list text: {m}"),
         }
@@ -277,6 +301,13 @@ fn key(fixture: &str, attribute: &str) -> Result<Key, Error> {
         text(fixture, "fixture id")?.to_string(),
         text(attribute, "attribute")?.to_string(),
     ))
+}
+
+fn part_number(n: i64) -> Result<u8, Error> {
+    u8::try_from(n)
+        .ok()
+        .filter(|n| (1..=MAX_PART).contains(n))
+        .ok_or(Error::InvalidPart)
 }
 
 /// A cue number compared numerically, so "1", "1.0" and "01" are equal.
@@ -331,6 +362,16 @@ struct Cue {
     name: Option<String>,
     /// Hundredths of a beat per minute, from the start of the cue.
     tempo: Option<u16>,
+    parts: Parts,
+}
+
+impl Cue {
+    /// Take what is no longer a change of the cue out of its parts.
+    fn trim_parts(&mut self) {
+        for part in self.parts.values_mut() {
+            part.keys.retain(|k| self.changes.contains_key(k));
+        }
+    }
 }
 
 fn time(us: i64) -> Result<i64, Error> {
@@ -444,6 +485,64 @@ fn write_shifts(out: &mut String, shifts: &Shifts) {
     }
 }
 
+/// Parts as they are written; the caller checks them against the changes.
+fn load_parts(value: Option<&Value>) -> Result<Vec<(i64, FadeSettings, Vec<Key>)>, Error> {
+    let parse = |m: &str| Error::Parse(m.to_string());
+    let o = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Object(o)) => o,
+        Some(_) => return Err(parse("parts must be an object")),
+    };
+    let mut out = Vec::new();
+    for (name, value) in o {
+        // Only as written by `dumps`: no sign and no leading zero.
+        let number = name.parse::<i64>().ok();
+        let number = number.filter(|n| n.to_string() == *name);
+        let time = load_timing(value.get("time"))?.ok_or(Error::InvalidTime)?;
+        let keys = value.get("keys").and_then(Value::as_array);
+        let one = |k: &Value| {
+            let get = |name: &str| k.get(name).and_then(Value::as_str);
+            key(
+                get("fixture").ok_or(Error::EmptyText("fixture id"))?,
+                get("attribute").ok_or(Error::EmptyText("attribute"))?,
+            )
+        };
+        let keys = keys.ok_or_else(|| parse("keys must be a list"))?;
+        out.push((
+            number.ok_or(Error::InvalidPart)?,
+            time,
+            keys.iter().map(one).collect::<Result<_, _>>()?,
+        ));
+    }
+    Ok(out)
+}
+
+fn write_parts(out: &mut String, parts: &Parts) {
+    // In the order of the names as text, as Python sorts them: "10" before "2".
+    let named: BTreeMap<String, &Part> = parts.iter().map(|(n, p)| (n.to_string(), p)).collect();
+    for (i, (name, part)) in named.iter().enumerate() {
+        out.push_str(if i == 0 { ",\"parts\":{" } else { "," });
+        write_json_string(out, name);
+        out.push_str(":{\"keys\":[");
+        for (i, (f, a)) in part.keys.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"attribute\":");
+            write_json_string(out, a);
+            out.push_str(",\"fixture\":");
+            write_json_string(out, f);
+            out.push('}');
+        }
+        out.push_str("],\"time\":");
+        write_timing(out, &part.time);
+        out.push('}');
+    }
+    if !parts.is_empty() {
+        out.push('}');
+    }
+}
+
 fn check_timing(t: &FadeSettings) -> Result<(), Error> {
     for us in [t.delay_us, t.up_us, t.down_us] {
         time(us)?;
@@ -531,6 +630,7 @@ fn take_over(next: &mut Cue, cue: &Cue) {
     if cue.block {
         next.block = true;
         next.changes.retain(|_, v| v.is_some());
+        next.trim_parts();
     }
 }
 
@@ -642,6 +742,7 @@ impl CueList {
                 links: BTreeMap::new(),
                 name: None,
                 tempo: None,
+                parts: Parts::new(),
             },
         );
         Ok(())
@@ -831,6 +932,70 @@ impl CueList {
         Ok(())
     }
 
+    /// The parts of a cue by number.
+    pub fn parts(&self, cue_id: &str) -> Result<&Parts, Error> {
+        let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
+        Ok(&cue.parts)
+    }
+
+    /// Set the time of a part. A part that is not there is added, empty.
+    pub fn set_part_time(
+        &mut self,
+        cue_id: &str,
+        part: i64,
+        time: FadeSettings,
+    ) -> Result<(), Error> {
+        let part = part_number(part)?;
+        check_timing(&time)?;
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let new = || Part {
+            time,
+            keys: BTreeSet::new(),
+        };
+        cue.parts.entry(part).or_insert_with(new).time = time;
+        Ok(())
+    }
+
+    /// Put changes of the cue in a part that is there, taking them from any
+    /// other. Nothing is moved on error.
+    pub fn put_in_part(&mut self, cue_id: &str, part: i64, keys: &[Key]) -> Result<(), Error> {
+        let part = part_number(part)?;
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        if !cue.parts.contains_key(&part) {
+            return Err(Error::UnknownPart);
+        }
+        if !keys.iter().all(|k| cue.changes.contains_key(k)) {
+            return Err(Error::NotInCue);
+        }
+        for (number, other) in &mut cue.parts {
+            if *number == part {
+                other.keys.extend(keys.iter().cloned());
+            } else {
+                for key in keys {
+                    other.keys.remove(key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Take keys out of the parts they are in. Returns how many were in one.
+    pub fn take_from_parts(&mut self, cue_id: &str, keys: &[Key]) -> Result<usize, Error> {
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let mut count = 0;
+        for part in cue.parts.values_mut() {
+            count += keys.iter().filter(|k| part.keys.remove(*k)).count();
+        }
+        Ok(count)
+    }
+
+    /// Remove a part; its changes stay in the cue. Returns whether it was there.
+    pub fn remove_part(&mut self, cue_id: &str, part: i64) -> Result<bool, Error> {
+        let part = part_number(part)?;
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        Ok(cue.parts.remove(&part).is_some())
+    }
+
     /// Record a value in a cue. With `cue_only`, later cues are unaffected:
     /// the following cue gets the value this cue had before the edit (or a
     /// release), unless it already changes it or is a block.
@@ -929,6 +1094,7 @@ impl CueList {
             let before = cue.changes.len();
             cue.changes.retain(|k, _| keep(k));
             cue.links.retain(|k, _| keep(k));
+            cue.trim_parts();
             gone += before - cue.changes.len();
         }
         gone
@@ -1016,6 +1182,10 @@ impl CueList {
             let mut then = before.clone();
             take_over(&mut then, cue);
             if (&then.changes, &then.links, then.block) == (&now.changes, &now.links, now.block) {
+                // Parts that were changed since are left as they are.
+                if then.parts == now.parts {
+                    now.parts = before.parts.clone();
+                }
                 now.changes = before.changes.clone();
                 now.links = before.links.clone();
                 now.block = before.block;
@@ -1044,6 +1214,7 @@ impl CueList {
         cue.links.remove(&key);
         if cue.block {
             cue.changes.remove(&key); // absent from a block means released
+            cue.trim_parts();
         } else {
             cue.changes.insert(key, None);
         }
@@ -1055,7 +1226,9 @@ impl CueList {
     pub fn unset(&mut self, cue_id: &str, key: &Key) -> Result<bool, Error> {
         let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
         cue.links.remove(key);
-        Ok(cue.changes.remove(key).is_some())
+        let said = cue.changes.remove(key).is_some();
+        cue.trim_parts();
+        Ok(said)
     }
 
     /// What a cue has for each of `keys`, set there or before, and the preset that
@@ -1187,6 +1360,7 @@ impl CueList {
             cue.links = links;
             cue.changes = state.into_iter().map(|(k, (v, _))| (k, Some(v))).collect();
             cue.block = true;
+            cue.trim_parts();
         }
         Ok(())
     }
@@ -1319,6 +1493,7 @@ impl CueList {
             }
             out.push_str(",\"number\":");
             write_json_string(&mut out, &cue.number);
+            write_parts(&mut out, &cue.parts);
             write_shifts(&mut out, &cue.shifts);
             if let Some(tempo) = cue.tempo {
                 out.push_str(&format!(",\"tempo\":{tempo}"));
@@ -1439,6 +1614,15 @@ impl CueList {
                 Some(v) => Some(v.as_i64().ok_or(Error::InvalidTempo)?),
             };
             list.set_tempo(id, tempo)?;
+            for (part, time, keys) in load_parts(obj.get("parts"))? {
+                list.set_part_time(id, part, time)?;
+                let mut placed = list.parts(id)?.values().flat_map(|p| &p.keys);
+                let twice = placed.any(|k| keys.contains(k));
+                if twice || keys.iter().collect::<BTreeSet<_>>().len() != keys.len() {
+                    return Err(parse("a key is in a part twice"));
+                }
+                list.put_in_part(id, part, &keys)?;
+            }
         }
         Ok(list)
     }

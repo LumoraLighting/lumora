@@ -118,6 +118,9 @@ enum Say {
     Nothing,
     Release,
     Values(Vec<u16>),
+    /// Changed from what the cue has: how much, as a part of the range, and the
+    /// default of the profile, for where it has nothing.
+    By(Vec<(f64, u16)>),
 }
 
 /// `4 units`, `8 cells` or both.
@@ -1569,16 +1572,28 @@ impl Editor {
         self.edit(|s, _, _| s.effect(running, &units, word, attributes, to))
     }
 
-    /// `in 2 dimmer 50 for 1 thru 4`: change a cue without the programmer.
+    /// `in 2 dimmer 50 for 1 thru 4`: change a cue without the programmer. With
+    /// `by -10` it changes what the cue has.
     fn edit_in(&mut self, number: &str, attribute: &str, words: &[&str]) -> Result<String, String> {
         if !self.sets(attribute) || effects::split(attribute).is_some() {
             return Err(format!("no unit has {attribute}"));
         }
+        // With `by`, how far it goes can also be told after the units.
+        let (late, words) = match words {
+            ["by", ..] => goes(words),
+            words => (Goes::Usual, words),
+        };
         let (words, ids) = match words.iter().position(|w| *w == "for") {
             Some(at) => (&words[..at], self.find_units(&words[at + 1..].join(" "))?),
             None => (words, self.selection.clone()),
         };
-        let (goes, words) = goes(words);
+        let (mut goes, words) = goes(words);
+        if !matches!(late, Goes::Usual) {
+            if !matches!(goes, Goes::Usual) {
+                return Err("say only once how far it goes on".into());
+            }
+            goes = late;
+        }
         if words.is_empty() {
             return Err("which value? For example in 2 dimmer 50 only".into());
         }
@@ -1591,6 +1606,10 @@ impl Editor {
         }
         let real = |t: &Target| self.kinds.profile(&t.unit)?.physical(&t.name(attribute));
         let real: Vec<Option<Physical>> = units.iter().map(real).collect();
+        if let ["by", by @ ..] = words {
+            let each = amounts(attribute, by, &real)?;
+            return self.change_cue_by(number, attribute, &by.join(" "), units, each, goes);
+        }
         let what = match words {
             ["off"] => Say::Nothing,
             ["release"] => Say::Release,
@@ -1615,6 +1634,55 @@ impl Editor {
                         amount(&units)
                     ),
                 },
+            })
+        })
+    }
+
+    /// `in 2 dimmer by -10`. What the cue has released stays released.
+    fn change_cue_by(
+        &mut self,
+        number: &str,
+        attribute: &str,
+        amount_words: &str,
+        units: Vec<Target>,
+        each: Vec<f64>,
+        goes: Goes,
+    ) -> Result<String, String> {
+        let id = self.state.cue(number)?;
+        let list = self.state.show.lists.get(&self.state.list);
+        let cues = &list.ok_or("the list is gone")?.cues;
+        let keys: Vec<Key> = units.iter().map(|t| t.key(attribute)).collect();
+        let held = cues.held(&id, &keys).map_err(text)?;
+        // Something that a cue up to this one speaks of, but that has no value
+        // here, is released.
+        let order = cues.order();
+        let so_far = order.iter().position(|c| *c == id).map_or(0, |at| at + 1);
+        let released = |key: &Key| {
+            let speaks = |c: &String| cues.changes(c).is_ok_and(|all| all.contains_key(key));
+            order[..so_far].iter().any(speaks)
+        };
+        let mut changed = Vec::new();
+        let mut keys_left = Vec::new();
+        let mut by = Vec::new();
+        for (((unit, key), held), part) in units.into_iter().zip(keys).zip(held).zip(each) {
+            if held.is_none() && released(&key) {
+                continue;
+            }
+            let default = self.kinds.profile(&unit.unit);
+            let default = default.and_then(|p| p.default(&unit.name(attribute)));
+            let default = u16::try_from(default.unwrap_or(0)).unwrap_or(u16::MAX);
+            by.push((part, default));
+            keys_left.push(key);
+            changed.push(unit);
+        }
+        self.edit(|s, _, _| {
+            let (_, goes) = s.edit_in(number, &keys_left, Say::By(by), goes)?;
+            Ok(match changed.is_empty() {
+                true => format!("cue {number} lets go of {attribute} there, so nothing changes"),
+                false => format!(
+                    "{attribute} by {amount_words} on {} in cue {number}{goes}",
+                    amount(&changed)
+                ),
             })
         })
     }
@@ -4451,6 +4519,20 @@ impl State {
                 for ((unit, name), v) in keys.iter().zip(levels) {
                     let v = i64::from(v);
                     cues.set_value(&id, unit, name, v, false).map_err(text)?;
+                }
+            }
+            Say::By(by) => {
+                let full = f64::from(u16::MAX);
+                let held = cues.held(&id, keys).map_err(text)?;
+                for (((unit, name), held), (part, default)) in keys.iter().zip(held).zip(by) {
+                    let (old, preset) = held.unwrap_or((default, None));
+                    let new = (f64::from(old) + part * full).round().clamp(0.0, full) as u16;
+                    let v = i64::from(new);
+                    cues.set_value(&id, unit, name, v, false).map_err(text)?;
+                    // A value that is the same still comes from its preset.
+                    if let Some(preset) = preset.filter(|_| new == old) {
+                        cues.link(&id, unit, name, &preset).map_err(text)?;
+                    }
                 }
             }
         }

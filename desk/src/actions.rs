@@ -250,6 +250,11 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Cues,
+        "in CUE ATTRIBUTE by AMOUNT [for UNITS]",
+        "Change a value in a cue from what it has there",
+    ),
+    a(
+        Cues,
         "in CUE ATTRIBUTE off [for UNITS]",
         "Let a value in a cue be as in the cue before",
     ),
@@ -510,7 +515,7 @@ const MORE: &[(&str, &str)] = &[
     ("f", "for example f 1 thru 12, f 1 5 9, f Front, f group 2, or f 25.1 thru 25.4 for cells"),
     ("why", "what sets each value, what it covers, and what is sent. The one that wins comes first"),
     ("store", "it takes the values set by hand. only, track or to CUE at the end says how far the change goes on"),
-    ("in", "changes the cue without what is set by hand. It takes the selected units if there is no for. PERCENT can be 40 thru 60, 45deg or dmx 128 too. only, track or to CUE before for says how far it goes on"),
+    ("in", "changes the cue without what is set by hand. It takes the selected units if there is no for. PERCENT can be 40 thru 60, 45deg or dmx 128 too. AMOUNT can be 10, -5%, 10deg or -10 thru 10. only, track or to CUE before for says how far it goes on, and with by it can be at the end too"),
     ("time", "a part is dimmer, position, colour, beam or an attribute. It can have UP DOWN DELAY too"),
     ("shift", "the last unit starts SECONDS after the first. dimmer, position and so on can come before SECONDS"),
     ("mib", "lamps that are dark before the cue move to their place in it"),
