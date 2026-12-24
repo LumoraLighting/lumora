@@ -3111,12 +3111,18 @@ impl Editor {
         if !nameless.is_empty() {
             notes.push(format!("Without a number: {}", name_list(&nameless)));
         }
+        let before = self.revision;
         let reply = self.edit(|s, _, _| {
             for (id, place) in places {
                 s.show.set_place(&id, Some(place))?;
             }
             Ok(reply)
         })?;
+        // Not a command, so it is not recorded. But it is a new step, after
+        // which what Undo took back cannot come again.
+        if let Some(recording) = self.recording.as_mut().filter(|_| self.revision != before) {
+            recording.forget_undone();
+        }
         Ok((reply, notes))
     }
 

@@ -567,3 +567,28 @@ fn a_long_reply_stays_short() {
     assert!(notes[1].ends_with("... and 1990 more"), "{}", notes[1]);
     assert!(notes.iter().all(|n| n.len() < 600));
 }
+
+#[test]
+fn places_end_what_a_recording_could_redo() {
+    let mut r = desk();
+    for line in ["record", "f 1", "dimmer 50", "undo"] {
+        text(&mut r, line).unwrap();
+    }
+    get_places(&mut r, &numbered("A", "1", 1));
+    for line in ["undo", "redo", "macro 1 probe"] {
+        text(&mut r, line).unwrap();
+    }
+    let kept = r.snapshot().dumps();
+    assert!(kept.contains("\"probe\""), "{kept}");
+    assert!(!kept.contains("dimmer 50"), "{kept}");
+
+    // A file that changes nothing is no step, so Redo still can.
+    for line in ["record", "f 1", "dimmer 50", "undo"] {
+        text(&mut r, line).unwrap();
+    }
+    get_places(&mut r, &numbered("A", "100", 1));
+    for line in ["redo", "macro 2 again"] {
+        text(&mut r, line).unwrap();
+    }
+    assert!(r.snapshot().dumps().contains("dimmer 50"));
+}
