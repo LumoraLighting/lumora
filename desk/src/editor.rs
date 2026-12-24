@@ -11,6 +11,7 @@ use std::net::SocketAddrV4;
 use std::sync::Arc;
 
 use crate::actions;
+use crate::aim::{aim, Angles, Lamp, Travel};
 use crate::earlier;
 use crate::families::{self, Families};
 use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
@@ -44,6 +45,7 @@ const NEW_SPEED: f64 = 30.0;
 const MAX_SPEED: f64 = 300.0;
 const MAX_NAME: usize = 60;
 const MAX_LIST: u64 = 999;
+const PLACE_EXAMPLE: &str = "place 1 thru 4 -3 thru 3 0 6";
 
 /// The effect that an attribute has on the selected units.
 #[derive(Debug, Clone, PartialEq)]
@@ -2876,7 +2878,7 @@ impl Editor {
                 "the units end in {before}, so a unit or one of the three numbers is missing"
             ));
         }
-        let ids = self.whole_units(rest)?;
+        let ids = self.whole_units(rest, PLACE_EXAMPLE)?;
         let end = ids.len() - 1;
         let steps = end.max(1) as f64;
         let mut places = Vec::new();
@@ -2922,7 +2924,7 @@ impl Editor {
 
     /// `place UNITS off`
     fn unhang(&mut self, words: &[&str]) -> Result<String, String> {
-        let ids = self.whole_units(words)?;
+        let ids = self.whole_units(words, PLACE_EXAMPLE)?;
         self.edit(|s, _, _| {
             for id in &ids {
                 s.show.set_place(id, None)?;
@@ -2933,7 +2935,7 @@ impl Editor {
 
     /// The ids of the units that these words stand for, in their order. A cell
     /// hangs where its unit does.
-    fn whole_units(&self, words: &[&str]) -> Result<Vec<String>, String> {
+    fn whole_units(&self, words: &[&str], example: &str) -> Result<Vec<String>, String> {
         let found = self.find_units(&words.join(" "))?;
         let mut seen = BTreeSet::new();
         let units = found.iter().filter_map(|id| self.kinds.target(id));
@@ -2942,9 +2944,104 @@ impl Editor {
             .filter(|unit| seen.insert(unit.clone()))
             .collect();
         match units.is_empty() {
-            true => Err("which units? For example place 1 thru 4 -3 thru 3 0 6".into()),
+            true => Err(format!("which units? For example {example}")),
             false => Ok(units),
         }
+    }
+
+    /// `aim UNITS at X Y Z` puts the pan and tilt in the programmer that point
+    /// each unit at this point. Of the ways to do that, it takes the one nearest
+    /// to what `now` says the unit is doing.
+    pub fn aim_at(
+        &mut self,
+        rest: &str,
+        now: impl Fn(&Key) -> Option<u16>,
+    ) -> Result<String, String> {
+        let args: Vec<&str> = rest.split_whitespace().collect();
+        let (words, point) = match &args[..] {
+            [words @ .., "at", x, y, z] if !words.is_empty() => (words, [*x, *y, *z]),
+            _ => return Err(actions::wrong_use("aim")),
+        };
+        // Such as `1 thru 4, at 0 0 0`: a unit was forgotten.
+        if let Some(before) = words.last().filter(|w| w.ends_with([',', '+'])) {
+            return Err(format!("the units end in {before}, so a unit is missing"));
+        }
+        let far = show::FARTHEST_M;
+        let mut target = [0.0; 3];
+        for (to, word) in target.iter_mut().zip(point) {
+            *to = between(word, -far, far)?;
+        }
+        let ids = self.whole_units(words, "aim 1 thru 4 at 0 2 0")?;
+        let mut values: Vec<(Key, u16)> = Vec::new();
+        let mut aimed = 0;
+        // The numbers of the units that are left, by why.
+        let mut left: [(Vec<String>, &str, &str); 3] = [
+            (Vec::new(), "has no place", "have no place"),
+            (
+                Vec::new(),
+                "has no pan and tilt in degrees",
+                "have no pan and tilt in degrees",
+            ),
+            (Vec::new(), "cannot reach it", "cannot reach it"),
+        ];
+        for unit in ids {
+            let number = self.number(&unit).unwrap_or_default();
+            let profile = self.kinds.profile(&unit);
+            let axis = |name: &str| {
+                let profile = profile?;
+                let travel = Travel::new(profile.physical(name)?)?;
+                let key = (unit.clone(), name.to_string());
+                let angle = travel.angle(now(&key)?);
+                Some((key, travel, angle))
+            };
+            let (Some(pan), Some(tilt)) = (axis("pan"), axis("tilt")) else {
+                left[1].0.push(number);
+                continue;
+            };
+            let Some(place) = self.state.show.place(&unit) else {
+                left[0].0.push(number);
+                continue;
+            };
+            let lamp = Lamp {
+                position: [place.x, place.y, place.z],
+                rx: place.rx,
+                ry: place.ry,
+                rz: place.rz,
+            };
+            let current = Angles {
+                pan: pan.2,
+                tilt: tilt.2,
+            };
+            let levels = aim(&lamp, target, current, pan.1, tilt.1)
+                .and_then(|a| Some((pan.1.level(a.pan)?, tilt.1.level(a.tilt)?)));
+            let Some(levels) = levels else {
+                left[2].0.push(number);
+                continue;
+            };
+            values.extend([(pan.0, levels.0), (tilt.0, levels.1)]);
+            aimed += 1;
+        }
+        let mut reply = match aimed {
+            1 => "1 unit aimed".to_string(),
+            n => format!("{n} units aimed"),
+        };
+        let left = left
+            .iter()
+            .filter_map(|(numbers, one, many)| match &numbers[..] {
+                [] => None,
+                [number] => Some(format!("unit {number} {one}")),
+                numbers => Some(format!("units {} {many}", numbers.join(", "))),
+            });
+        let left: Vec<String> = left.collect();
+        if !left.is_empty() {
+            reply += &format!(". Left unchanged: {}", left.join("; "));
+        }
+        self.edit(|s, _, _| {
+            for (key, value) in values {
+                s.enter(key, value);
+            }
+            Ok(reply)
+        })
     }
 
     /// `output 1 thru 4 artnet 10.0.0.5`
