@@ -60,6 +60,8 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `groups`, `presets` | List them |
 | `delete cue 2`, `delete group left`, `delete preset blue` | Delete. The other cues keep their look |
 | `renumber 2 5` | Give a cue another number |
+| `colour cue 2 4` | Mark a cue with a colour from 1 to 6, or `off` |
+| `renumber list 2 5`, `name list 5 Song`, `colour list 5 3` | Another number, name or colour for a cue list. Buttons for it go on working |
 | `list`, `undo`, `redo` | Show the cues, take back a change, do it again |
 | `save`, `save shows/other.json` | Save the show. With a new name, you go on in the copy |
 | `open shows/other.json` | Go over to another show |
@@ -212,7 +214,7 @@ r 2
 - Pause, tempo, master and blackout are for all lists.
 - Groups and presets are shared. A preset that changes does so in all lists.
 - A list without a time of its own for release fades out in the time from `--fade`. The time is for release and for deleting the list, not for its cues. A show with such a time cannot be opened with an older Lumora.
-- On the control page, make one in **Cue lists**. Each has its own Go, Release and level there, and the priority and the seconds to fade out are for the list you press. The other parts for cues are each for one list, which you choose with Edit.
+- On the control page, make one in **Cue lists**. Each has its own Go, Release and level there, and the priority and the seconds to fade out are for the list you press. Press Edit in that part to give the list another number, name or colour, or to delete it. The part Cues has the same for its cues. The other parts for cues are each for one list, which you choose with Edit.
 - Shows from before open as they were, with their cues in list 1. A show with several lists cannot be opened by older versions of Lumora.
 
 ### More lamps and other types

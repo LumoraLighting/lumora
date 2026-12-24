@@ -39,6 +39,8 @@ const FRESH_US: i64 = 50_000;
 
 #[derive(Default)]
 struct Listed {
+    /// See [`ListEdit::shown`].
+    shown: Option<u64>,
     name: Option<String>,
     cues: Arc<CueList>,
     /// See [`ListEdit::release_us`].
@@ -50,6 +52,7 @@ struct Listed {
 #[derive(Clone)]
 struct LoadedList {
     number: u64,
+    shown: Option<u64>,
     name: Option<String>,
     priority: u8,
     release_us: Option<i64>,
@@ -70,6 +73,7 @@ impl Loaded {
     pub fn edit(&self) -> Edit {
         let list = |l: &LoadedList| ListEdit {
             number: l.number,
+            shown: l.shown,
             name: l.name.clone(),
             priority: l.priority,
             release_us: l.release_us,
@@ -207,6 +211,7 @@ impl Stage {
         let lists = self.lists.iter();
         let lists = lists.map(|(&number, l)| LoadedList {
             number,
+            shown: l.shown,
             name: l.name.clone(),
             priority: self.playback.priority(number),
             release_us: l.release_us,
@@ -279,11 +284,14 @@ impl Stage {
         let list = |(&number, list): (&u64, &Listed)| {
             Ok(List {
                 number,
+                shown: list.shown,
                 name: list.name.clone(),
                 cues: cues_of(&list.cues)?,
             })
         };
-        self.lists.iter().map(list).collect()
+        let mut lists: Vec<_> = self.lists.iter().collect();
+        lists.sort_by_key(|(&number, list)| list.shown.unwrap_or(number));
+        lists.into_iter().map(list).collect()
     }
 
     /// One that fails changes nothing.
@@ -643,6 +651,7 @@ impl Stage {
                 stored.insert(new.number, what);
             }
             let list = self.lists.entry(new.number).or_default();
+            list.shown = new.shown;
             list.name = new.name;
             list.release_us = new.release_us;
             Arc::make_mut(&mut list.cues).update(new.cues, &new.cues_gone);

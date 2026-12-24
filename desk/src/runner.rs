@@ -28,7 +28,7 @@ use lumora_engine::shown::Shown;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
     decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Patched, Play,
-    Plugin, Plugins, Request, Rights, Settings,
+    Plugin, Plugins, Request, Rights, Settings, MAIN,
 };
 use serde_json::{json, Value};
 
@@ -224,10 +224,10 @@ impl Runner {
             return Err("fade time must not be negative".into());
         }
         let mut trial = playback()?;
-        for (&number, list) in &show.lists {
-            let cues = &list.cues;
+        for (&at, list) in &show.lists {
+            let (cues, number) = (&list.cues, list.number);
             for id in &cues.order() {
-                trial.goto(number, cues, id, 0, fade).map_err(|e| {
+                trial.goto(at, cues, id, 0, fade).map_err(|e| {
                     let cue = cues.number(id).unwrap_or(id);
                     match show.lists.len() {
                         1 => format!("cue {cue}: {e}"),
@@ -736,7 +736,7 @@ impl Runner {
             return Ok(String::new());
         }
         let look = self.look(now_us)?;
-        let name = editor::list_name(chosen, &lists[&chosen]);
+        let name = editor::list_name(&lists[&chosen]);
         if playing(&look, chosen)?.current.is_none() {
             return Ok(format!(". Press go in {name} to see it on stage"));
         }
@@ -746,7 +746,7 @@ impl Runner {
         };
         Ok(match look.lists.iter().find(over) {
             Some(l) => {
-                let over = editor::list_name(l.number, &lists[&l.number]);
+                let over = editor::list_name(&lists[&l.number]);
                 format!(". {over} has a higher priority and goes before {name}")
             }
             None => String::new(),
@@ -776,7 +776,7 @@ impl Runner {
         let whole = self.sent.revision.is_none();
         let now = &self.editor.show().lists;
         let mut lists = Vec::new();
-        let nothing = List::default();
+        let nothing = List::new(MAIN);
         for (&number, list) in now {
             let sent = self.sent.lists.get(&number);
             let stored = stored.take_if(|(n, ..)| *n == number);
@@ -784,6 +784,7 @@ impl Runner {
                 let (cues, cues_gone) = list.cues.since(&sent.unwrap_or(&nothing).cues);
                 lists.push(ListEdit {
                     number,
+                    shown: Some(list.number).filter(|n| *n != number),
                     name: list.name.clone(),
                     priority: list.priority,
                     release_us: list.release_us,
@@ -951,7 +952,8 @@ impl Runner {
             })
         };
         let chosen = playing(&look, self.editor.list())?;
-        let cue = |cues: &CueList, id: &String, current: Option<&String>, next: Option<&String>| {
+        let cue = |list: &List, id: &String, current: Option<&String>, next: Option<&String>| {
+            let cues = &list.cues;
             let timing = cues.timing(id).ok().flatten();
             let seconds = |t: &FadeSettings| {
                 let s = |us: i64| us as f64 / 1e6;
@@ -974,6 +976,7 @@ impl Runner {
                 "mib": cues.mib(id).unwrap_or(false),
                 "number": cues.number(id).unwrap_or(id),
                 "name": cues.name(id).ok().flatten(),
+                "colour": list.colours.get(id),
                 "current": current == Some(id),
                 "next": next == Some(id),
                 "time": timing.as_ref().map(seconds),
@@ -999,8 +1002,8 @@ impl Runner {
         let presets = show.presets.iter().map(|(id, p)| object(id, &p.about));
         let presets: Vec<Value> = presets.collect();
         let left = |l: &ListLook| l.follow_left_us.map(|left| left.max(0) as f64 / 1e6);
-        let list = |(number, list): (&u64, &List)| {
-            let now = playing(&look, *number)?;
+        let list = |(at, list): (&u64, &List)| {
+            let now = playing(&look, *at)?;
             let id = now.current.as_ref();
             let order = list.cues.order();
             let next = match id {
@@ -1010,7 +1013,7 @@ impl Runner {
                     now.and_then(|i| order.get(i + 1))
                 }
             };
-            let cues = order.iter().map(|c| cue(&list.cues, c, id, next));
+            let cues = order.iter().map(|c| cue(list, c, id, next));
             let cues: Vec<Value> = cues.collect();
             let can_go = match id {
                 None => !order.is_empty(),
@@ -1018,11 +1021,13 @@ impl Runner {
                 Some(id) => order.contains(id) && order.last() != Some(id),
             };
             Ok(json!({
-                "number": number,
+                "id": at,
+                "number": list.number,
                 "name": list.name,
+                "colour": list.colour,
                 "priority": list.priority,
                 "release": list.release_us.map(|us| us as f64 / 1e6),
-                "chosen": *number == self.editor.list(),
+                "chosen": *at == self.editor.list(),
                 "active": id.is_some(),
                 "cue": id.and_then(|id| list.cues.number(id).ok()),
                 "cue_name": id.and_then(|id| list.cues.name(id).ok().flatten()),
@@ -1033,9 +1038,14 @@ impl Runner {
                 "cues": cues,
             }))
         };
-        let mut lists: Vec<Value> = show.lists.iter().map(list).collect::<Result<_, String>>()?;
+        let mut lists: Vec<Value> = show
+            .ordered()
+            .into_iter()
+            .map(list)
+            .collect::<Result<_, String>>()?;
         // Apart, as the lists change more often than the cues that are worked on.
-        let chosen_at = show.lists.keys().position(|n| *n == self.editor.list());
+        let mut order = show.ordered().into_iter();
+        let chosen_at = order.position(|(id, _)| *id == self.editor.list());
         let cues = chosen_at.map(|i| lists[i]["cues"].take());
         Ok(json!({
             "types": self.editor.types().iter().map(|(name, p)| json!({
@@ -1095,7 +1105,7 @@ impl Runner {
             let (list, now) = (&lists[&number], playing(&look, number)?);
             let mut out = match lists.len() {
                 1 => String::new(),
-                _ => editor::list_name(number, list) + ": ",
+                _ => editor::list_name(list) + ": ",
             };
             match &now.current {
                 Some(id) => {

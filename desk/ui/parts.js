@@ -121,7 +121,7 @@ const levelOf = (name) => (attribute(name)?.value ?? 0) / FULL;
 
 // -- cue lists ----------------------------------------------------------------
 
-const theList = (o) => state.lists.find((l) => l.number === (o.list ?? 1));
+const theList = (o) => state.lists.find((l) => l.id === (o.list ?? 1));
 // Those of the list that is worked with have a place of their own in the state.
 const cuesOf = (l) => l.cues ?? state.cues;
 const SHIFTED = { start: "", reverse: " in reverse", middle: " from the middle", ends: " from the ends" };
@@ -138,8 +138,65 @@ function cueExtras(c) {
   ].join(", ");
 }
 /** Lines that edit a cue list. An edit is for the list that is worked with. */
-const inList = (o, lines) => (theList(o).chosen ? lines : [`list ${o.list}`, ...lines]);
+const inList = (o, lines) => (theList(o).chosen ? lines : [`list ${theList(o).number}`, ...lines]);
 const cueWords = (c) => `${c.number}${c.name ? ` ${c.name}` : ""}`;
+
+/**
+ * The fields for one object: its number, name and colour. `renew` gives the lines
+ * that put something else in it, for the button `again`. Its name can be empty
+ * if it is `plain`, and `within` makes lines ready for sending.
+ */
+function changer({ word, again, renew, done, plain = false, within = (lines) => lines }) {
+  const e = make("form", "change");
+  let chosen = null;
+  let loaded = "";
+  const tell = (lines) => send(within(lines), newGesture());
+  const number = field("Number", { ariaLabel: `Number of the ${word}`, inputMode: "decimal", size: 4 });
+  const called = field("Name", { ariaLabel: `Name of the ${word}`, maxLength: 60 });
+  const colours = make("div", "row");
+  const marks = [null, ...Array.from({ length: MARKS }, (_, i) => i + 1)].map((n) => {
+    const b = button("", () => tell([`colour ${word} ${chosen.number} ${n ?? "off"}`]));
+    b.className = "mark";
+    b.ariaLabel = b.title = n ? `Colour ${n}` : "No colour";
+    marked(b, n);
+    colours.append(b);
+    return [n, b];
+  });
+  const buttons = make("div", "row");
+  const fresh = button(again, () => tell(renew(chosen.number)));
+  const remove = button("Delete", () => tell([`delete ${word} ${chosen.number}`]));
+  buttons.append(...(renew ? [fresh] : []), remove, button("Done", done));
+  const names = make("div", "row");
+  names.append(number, called);
+  const hint = make("p", "none", `Press the ${word} you want to change.`);
+  e.append(hint, names, colours, buttons);
+  const lines = () => {
+    const [to, text] = [number.value.trim().replace(",", "."), called.value.trim()];
+    if (!chosen || !to || (!text && !plain)) return [];
+    return [
+      ...(text !== (chosen.name ?? "") ? [`name ${word} ${chosen.number} ${text}`] : []),
+      ...(to !== String(chosen.number) ? [`renumber ${word} ${chosen.number} ${to}`] : []),
+    ];
+  };
+  // A field is kept when it is left, so nothing has to be saved.
+  const keep = () => { const all = lines(); if (all.length) tell(all); };
+  e.addEventListener("submit", (event) => { event.preventDefault(); document.activeElement.blur(); });
+  for (const f of [number, called]) f.addEventListener("change", keep);
+  /** `o` is what is changed now, if anything. `fixed` cannot be deleted. */
+  const draw = (o, { fixed = false } = {}) => {
+    chosen = o;
+    hint.hidden = o !== null;
+    names.hidden = colours.hidden = fresh.hidden = remove.hidden = !o;
+    if (!o) { loaded = ""; return; }
+    remove.disabled = fixed;
+    for (const [n, b] of marks) b.setAttribute("aria-pressed", n === o.colour);
+    const words = JSON.stringify([o.id, o.number, o.name]);
+    if (words === loaded) return;
+    loaded = words;
+    [number.value, called.value] = [o.number, o.name ?? ""];
+  };
+  return { e, draw, fresh };
+}
 
 /**
  * Groups or presets as buttons, and a field to make another one. `first` are
@@ -160,45 +217,16 @@ function objects(body, { word, first = [], use, again, none }) {
     name.value = "";
   });
 
-  const change = make("form", "change");
-  const number = field("Number", { ariaLabel: `Number of the ${word}`, inputMode: "numeric", size: 4 });
-  const called = field("Name", { ariaLabel: `Name of the ${word}`, maxLength: 60 });
-  const colours = make("div", "row");
-  const marks = [null, ...Array.from({ length: MARKS }, (_, i) => i + 1)].map((n) => {
-    const b = button("", () => run(`colour ${word} ${chosen.number} ${n ?? "off"}`));
-    b.className = "mark";
-    b.ariaLabel = b.title = n ? `Colour ${n}` : "No colour";
-    if (n) b.style.setProperty("--mark", mark(n));
-    colours.append(b);
-    return [n, b];
+  const change = changer({
+    word, again, renew: (n) => [`${word} ${n}`],
+    done: () => { editing = false; chosen = null; draw(all); },
   });
-  const buttons = make("div", "row");
-  const renew = button(again, () => run(`${word} ${chosen.number}`));
-  const remove = button("Delete", () => { run(`delete ${word} ${chosen.number}`); });
-  buttons.append(renew, remove, button("Done", () => { editing = false; chosen = null; draw(all); }));
-  const names = make("div", "row");
-  names.append(number, called);
-  const hint = make("p", "none", `Press the ${word} you want to change.`);
-  change.append(hint, names, colours, buttons);
-  const lines = () => {
-    const [to, text] = [number.value.trim(), called.value.trim()];
-    if (!chosen || !to || !text) return [];
-    return [
-      ...(text !== chosen.name ? [`name ${word} ${chosen.number} ${text}`] : []),
-      ...(to !== String(chosen.number) ? [`renumber ${word} ${chosen.number} ${to}`] : []),
-    ];
-  };
-  // A field is kept when it is left, so nothing has to be saved.
-  const keep = () => { const all = lines(); if (all.length) send(all, newGesture()); };
-  change.addEventListener("submit", (event) => { event.preventDefault(); document.activeElement.blur(); });
-  for (const f of [number, called]) f.addEventListener("change", keep);
-  box.append(tiles, form, change);
+  box.append(tiles, form, change.e);
   body.append(box);
 
   let editing = false;
   let chosen = null; // the object that is being changed
   let all = [];
-  let loaded = "";
   const fill = filled(tiles, ([own, id, n, text, colour, on]) => {
     if (own === null) return make("p", "none", none);
     if (own) return button(text, () => run(own));
@@ -208,9 +236,9 @@ function objects(body, { word, first = [], use, again, none }) {
       draw(all);
     });
     b.append(make("small", "", n), text);
-    if (colour) b.style.setProperty("--mark", mark(colour));
     const long = text.split(" ").some((part) => part.length > 9);
-    b.className = `object${long ? " long" : ""}${colour ? " marked" : ""}${on ? " on" : ""}`;
+    b.className = `object${long ? " long" : ""}${on ? " on" : ""}`;
+    marked(b, colour);
     return b;
   });
   const draw = (now) => {
@@ -222,15 +250,8 @@ function objects(body, { word, first = [], use, again, none }) {
     fill([...own, ...those, ...(own.length || those.length ? [] : [[null]])]);
     form.hidden = editing;
     edit.hidden = !all.length;
-    change.hidden = !editing;
-    hint.hidden = chosen !== null;
-    names.hidden = colours.hidden = renew.hidden = remove.hidden = !chosen;
-    if (!chosen) { loaded = ""; return; }
-    for (const [n, b] of marks) b.setAttribute("aria-pressed", n === chosen.colour);
-    const words = JSON.stringify([chosen.id, chosen.number, chosen.name]);
-    if (words === loaded) return;
-    loaded = words;
-    [number.value, called.value] = [chosen.number, chosen.name];
+    change.e.hidden = !editing;
+    change.draw(chosen);
   };
   return draw;
 }
@@ -579,14 +600,31 @@ const parts = {
   },
 
   cues: {
-    name: "Cues", about: "The cues of one list. Press one to go to it", group: CUES, size: [340, 320], list: true,
+    name: "Cues", about: "The cues of one list. Press one to go to it, or Edit to change it", group: CUES, size: [340, 320], list: true,
     make(body, o) {
       const all = make("ol", "cues");
       const none = make("p", "none", "No cues yet.");
-      body.append(all, none);
-      const fill = filled(all, ([number, name, time, extras]) => {
+      let editing = false;
+      let chosen = null; // id of the cue that is being changed
+      const turn = (on) => { editing = on; chosen = null; draw(); };
+      const edit = button("Edit", () => turn(true), "edit");
+      const change = changer({
+        word: "cue", plain: true, within: (lines) => inList(o, lines),
+        again: "Store the values here", renew: (n) => [`store ${n}`], done: () => turn(false),
+      });
+      const box = make("div", "many");
+      const scroll = make("div", "scroll");
+      scroll.append(all, none);
+      box.append(scroll, edit, change.e);
+      body.append(box);
+      const fill = filled(all, ([id, number, name, time, extras, colour]) => {
         const row = make("li");
-        const b = button("", () => run(`c ${number} ${o.list}`));
+        const b = button("", () => {
+          if (!editing) return run(`c ${number} ${theList(o).number}`);
+          chosen = id;
+          draw();
+        });
+        marked(b, colour);
         const about = make("div", "", name ?? "");
         if (extras) about.append(make("small", "", extras));
         b.append(make("b", "", number), about, make("span", "", time));
@@ -594,23 +632,31 @@ const parts = {
         return row;
       });
       let current = null;
-      return { draw() {
+      const draw = () => {
         const cues = cuesOf(theList(o));
+        if (!cues.length) editing = false;
+        const on = editing ? cues.find((c) => c.id === chosen) ?? null : null;
+        edit.hidden = editing || !cues.length;
+        change.e.hidden = !editing;
+        change.draw(on);
+        change.fresh.disabled = !state.programmer;
         const time = (c) => duration(...(c.time ?? [state.default_time, state.default_time, 0]));
-        if (fill(cues.map((c) => [c.number, c.name, time(c), cueExtras(c)]))) current = null;
+        if (fill(cues.map((c) => [c.id, c.number, c.name, time(c), cueExtras(c), c.colour]))) current = null;
         none.hidden = cues.length > 0;
         cues.forEach((c, i) => {
           const b = all.children[i].firstChild;
           b.classList.toggle("now", c.current);
           b.classList.toggle("next", c.next);
+          b.classList.toggle("on", c === on);
           if (!c.current || current === c.number) return;
           // Bring the new cue into sight, with one before and one after.
           current = c.number;
           const row = all.children[i];
-          const least = row.offsetTop + row.offsetHeight * 2 - body.clientHeight + 16;
-          body.scrollTop = Math.min(Math.max(body.scrollTop, least), Math.max(0, row.offsetTop - row.offsetHeight));
+          const least = row.offsetTop + row.offsetHeight * 2 - scroll.clientHeight;
+          scroll.scrollTop = Math.min(Math.max(scroll.scrollTop, least), Math.max(0, row.offsetTop - row.offsetHeight));
         });
-      } };
+      };
+      return { draw };
     },
   },
 
@@ -618,7 +664,7 @@ const parts = {
     name: "Go", about: "Go, back, pause and release for one list. Make it as big as you like", group: CUES, size: [420, 150], list: true,
     make(body, o) {
       const box = make("div", "playback");
-      const order = (word) => () => run(`${word} ${o.list}`);
+      const order = (word) => () => run(`${word} ${theList(o).number}`);
       const go = button("", order("g"), "go");
       const next = make("small");
       go.append("Go", next);
@@ -644,7 +690,7 @@ const parts = {
   level: {
     name: "Level", about: "How bright one list is", group: CUES, size: [100, 300], list: true,
     make(body, o) {
-      const f = upright("Level", `level ${o.list}`, 100, (v) => [`level ${v} ${o.list}`]);
+      const f = upright("Level", `level ${o.list}`, 100, (v) => [`level ${v} ${theList(o).number}`]);
       body.append(f.e);
       return { draw() { const l = theList(o); f.set(l.level, { held: l.level < 100 }); } };
     },
@@ -697,7 +743,7 @@ const parts = {
   },
 
   lists: {
-    name: "Cue lists", about: "All cue lists. Make, name and delete them", group: CUES, size: [360, 390],
+    name: "Cue lists", about: "All cue lists. Make them, and press Edit to change or delete one", group: CUES, size: [360, 390],
     make(body) {
       const rows = make("ul", "lists");
       const form = make("form", "new-list");
@@ -714,15 +760,18 @@ const parts = {
       fade.append(fadeText, seconds);
       let shown = null; // the list and time in the field
       const chosen = () => state.lists.find((l) => l.chosen);
-      const call = (n) => {
+      const add = make("button", "", "New list");
+      let editing = false;
+      const turn = (on) => { editing = on; draw(); };
+      const edit = button("Edit", () => turn(true));
+      const change = changer({ word: "list", plain: true, done: () => turn(false) });
+      form.append(name, add, edit, label, fade);
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
         if (!name.value.trim()) return say("Give the cue list a name first.", true);
-        run(`list ${n} ${name.value.trim()}`);
+        run(`list ${Math.max(...state.lists.map((l) => l.number)) + 1} ${name.value.trim()}`);
         name.value = "";
-      };
-      const rename = button("Rename", () => call(chosen().number));
-      const remove = button("Delete", () => run(`delete list ${chosen().number}`));
-      form.append(name, make("button", "", "New list"), rename, remove, label, fade);
-      form.addEventListener("submit", (event) => { event.preventDefault(); call(Math.max(...state.lists.map((l) => l.number)) + 1); });
+      });
       priority.addEventListener("change", () => { run(`priority ${priority.value} ${chosen().number}`); priority.blur(); });
       // Enter would make a new list.
       seconds.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); seconds.blur(); } });
@@ -730,15 +779,20 @@ const parts = {
         run(`release ${seconds.value.trim().replace(",", ".") || "off"} ${shown.number}`);
         shown = null;
       });
-      body.append(rows, form);
-      const draw = listRows(rows);
-      return { draw() {
-        draw(state.lists);
+      const box = make("div", "many");
+      const scroll = make("div", "scroll");
+      scroll.append(rows);
+      box.append(scroll, change.e, form);
+      body.append(box);
+      const drawRows = listRows(rows);
+      const draw = () => {
+        drawRows(state.lists);
         const l = chosen();
+        // The one that is worked with is the one to change.
+        change.e.hidden = !editing;
+        name.hidden = add.hidden = edit.hidden = editing;
+        change.draw(l, { fixed: l.id === 1 });
         setText(labelText, `Priority of ${listName(l)}`);
-        rename.title = `Give ${listName(l)} this name`;
-        remove.title = `Delete ${listName(l)}`;
-        remove.disabled = l.number === 1;
         if (document.activeElement !== priority) priority.value = l.priority;
         // What is being typed is for the list that it was begun for.
         if (document.activeElement === seconds && shown) return;
@@ -746,7 +800,8 @@ const parts = {
         setText(fadeText, `Fade out of ${listName(l)}, seconds`);
         seconds.placeholder = state.default_time;
         seconds.value = l.release ?? "";
-      } };
+      };
+      return { draw };
     },
   },
 
@@ -887,10 +942,10 @@ function pluginFrame(body, plugin, id, name, own) {
       plugin: { name: plugin, may: p.may, running: p.state === "running" },
       own, settings: {}, shows: null, ...state.parts[plugin],
       ...Object.fromEntries(["master", "blackout", "tempo", "beat", "paused", "sending"].map((key) => [key, state[key]])),
-      lists: state.lists.map(({ number, name: called, active, cue, cue_name, level, can_go, chosen: with_, follow_left }) => ({ number, name: called, active, cue, cue_name, level, can_go, chosen: with_, follow_left })),
+      lists: state.lists.map(({ id: at, number, name: called, colour, active, cue, cue_name, level, can_go, chosen: with_, follow_left }) => ({ number: at, shown: number, name: called, colour, active, cue, cue_name, level, can_go, chosen: with_, follow_left })),
     };
     if (wantsCues) {
-      const all = state.lists.flatMap((l) => cuesOf(l).map((c) => ({ list: l.number, id: c.id, number: c.number, name: c.name, current: c.current, next: c.next })));
+      const all = state.lists.flatMap((l) => cuesOf(l).map((c) => ({ list: l.id, id: c.id, number: c.number, name: c.name, colour: c.colour, current: c.current, next: c.next })));
       const text = JSON.stringify(all);
       // Together with the lists, so that they never tell different things.
       if (text !== cues) now.cues = all;

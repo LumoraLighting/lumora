@@ -649,3 +649,33 @@ fn a_big_rig_plays_like_a_small_one() {
         }
     }
 }
+
+/// Orders go by the number that never changes, whatever people see.
+#[test]
+fn lists_come_in_the_order_that_people_see() {
+    let mut lists = main(in_black(), &[]);
+    lists[0].shown = Some(7);
+    lists.push(ListEdit {
+        number: 2,
+        cues: in_black(),
+        priority: 5,
+        ..ListEdit::default()
+    });
+    let mut stage = with(lists);
+    let seen = |stage: &mut Stage| {
+        let Answer::Lists(lists) = stage.ask(&Ask::Lists, 0).unwrap() else {
+            panic!("no lists");
+        };
+        lists
+            .iter()
+            .map(|l| (l.number, l.shown))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(seen(&mut stage), [(2, None), (1, Some(7))]);
+    // The same after a crash.
+    let edit = stage.loaded().edit();
+    let mut other = Stage::new().unwrap();
+    act(&mut other, Do::Edit(Box::new(edit)), 0).unwrap();
+    assert_eq!(seen(&mut other), [(2, None), (1, Some(7))]);
+    act(&mut other, Do::List(1, Play::Go), 0).unwrap();
+}

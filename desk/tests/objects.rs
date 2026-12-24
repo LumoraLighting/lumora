@@ -146,3 +146,103 @@ fn a_damaged_register_is_refused() {
         assert!(open(&show(&bad)).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn cue_lists_keep_their_id_whatever_their_number_is() {
+    let mut r = open("[]").unwrap();
+    for line in ["f 1", "cyan 100", "list 2 Song", "store 1", "clear"] {
+        say(&mut r, line);
+    }
+    assert!(!r.show().contains("number\":2"));
+    say(&mut r, "c 1 2");
+    say(&mut r, "renumber list 2 5");
+    say(&mut r, "name list 5 Second  song");
+    say(&mut r, "colour list 5 3");
+    // It plays on, and is found by its new number and name.
+    assert_eq!(cyan(&mut r), 255);
+    say(&mut r, "level 50 5");
+    assert!(error(&mut r, "g 2").contains("no list 2"));
+    assert!(say(&mut r, "list second song").contains("Second"));
+    let v = r.view(0).unwrap();
+    let list = &v["lists"][1];
+    assert_eq!(list["id"], 2);
+    assert_eq!(list["number"], 5);
+    assert_eq!(list["colour"], 3);
+    assert_eq!(list["active"], true);
+    // Another one with the old number is another list, in order of the numbers.
+    say(&mut r, "list 2 New");
+    let v = r.view(0).unwrap();
+    let ids = |v: &serde_json::Value| {
+        let lists = v["lists"].as_array().unwrap().iter();
+        lists.map(|l| l["id"].as_u64().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&v), [1, 3, 2]);
+    assert_eq!(v["lists"][1]["chosen"], true);
+    // List 1 can have another number too, but it stays.
+    say(&mut r, "renumber list 1 9");
+    assert!(error(&mut r, "delete list 9").contains("always there"));
+    assert!(error(&mut r, "renumber list 9 2").contains("already"));
+    assert!(error(&mut r, "renumber list 9 0").contains("from 1"));
+    let again = open(&r.show()).unwrap();
+    assert_eq!(again.show(), r.show());
+    assert_eq!(ids(&r.view(0).unwrap()), [3, 2, 1]);
+    // An id is not given again, also not after the show is opened.
+    say(&mut r, "delete list 2");
+    let mut r = open(&r.show()).unwrap();
+    say(&mut r, "list 2 Newer");
+    say(&mut r, "list 3 Third");
+    assert_eq!(ids(&r.view(0).unwrap()), [4, 5, 2, 1]);
+}
+
+#[test]
+fn cues_have_a_colour_and_an_id_of_their_own() {
+    let mut r = open("[]").unwrap();
+    for line in [
+        "f 1",
+        "cyan 100",
+        "store 1",
+        "store 2",
+        "colour cue 2 4",
+        "name cue 2 Night train",
+        "renumber cue 2 3",
+    ] {
+        say(&mut r, line);
+    }
+    let mut r = open(&r.show()).unwrap();
+    let cue = r.view(0).unwrap()["cues"][1].clone();
+    assert_eq!(cue["id"], "cue-2");
+    assert_eq!(cue["number"], "3");
+    assert_eq!(cue["name"], "Night train");
+    assert_eq!(cue["colour"], 4);
+    assert!(error(&mut r, "colour cue 3 0").contains("colours are"));
+    assert!(error(&mut r, "colour cue 7 1").contains("no cue 7"));
+    // A new cue 3 does not take the place of the one that was deleted.
+    say(&mut r, "delete cue 3");
+    say(&mut r, "undo");
+    assert_eq!(r.view(0).unwrap()["cues"][1]["colour"], 4);
+    say(&mut r, "delete cue 3");
+    let mut r = open(&r.show()).unwrap();
+    for line in ["f 1", "cyan 100", "store 2"] {
+        say(&mut r, line);
+    }
+    let cue = r.view(0).unwrap()["cues"][1].clone();
+    assert_eq!(cue["id"], "cue-2x");
+    assert_eq!(cue["colour"], serde_json::Value::Null);
+    say(&mut r, "colour cue 1 2");
+    say(&mut r, "colour cue 1 off");
+    assert!(!r.show().contains("colours"));
+}
+
+#[test]
+fn damaged_lists_are_refused() {
+    for bad in [
+        r#"{"2":{"number":1}}"#,
+        r#"{"2":{"number":0}}"#,
+        r#"{"2":{"colour":0}}"#,
+        r#"{"2":{"colours":{"a":100}}}"#,
+        r#"{"2":{"gone":"a"}}"#,
+    ] {
+        assert!(open(&format!(r#"{{"lists":{bad}}}"#)).is_err(), "{bad}");
+    }
+    assert!(open(r#"{"lists":{"2":{"number":1},"1":{"number":2}}}"#).is_ok());
+}

@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::canvas::{self, Page};
-use crate::objects::{Objects, Register};
+use crate::objects::{Objects, Register, MAX_COLOUR};
 use crate::selection::NamedGroups;
 use lumora_engine::cells;
 use lumora_engine::cues::CueList;
@@ -87,21 +87,33 @@ pub fn merge(preset: &mut Preset, values: &BTreeMap<Key, u16>, units: &[String])
 /// A cue list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct List {
+    /// What people call it by. The key in [`Show::lists`] is its id.
+    pub number: u64,
+    /// One of the marking colours.
+    pub colour: Option<u8>,
     pub name: Option<String>,
     /// 1 to 9. Lists with a higher one win, whatever is started last.
     pub priority: u8,
     /// How long its light takes to fade out. Without it, as cues without a time.
     pub release_us: Option<i64>,
     pub cues: CueList,
+    /// The marking colours of cues, by id.
+    pub colours: BTreeMap<String, u8>,
+    /// Ids of cues that were deleted. They are not used again.
+    pub gone: BTreeSet<String>,
 }
 
 /// A day.
 pub const LONGEST_US: i64 = 86_400_000_000;
 pub const PRIORITIES: RangeInclusive<u8> = 1..=9;
 
-impl Default for List {
-    fn default() -> List {
+impl List {
+    pub fn new(number: u64) -> List {
         List {
+            number,
+            colour: None,
+            colours: BTreeMap::new(),
+            gone: BTreeSet::new(),
             name: None,
             priority: NORMAL,
             release_us: None,
@@ -112,8 +124,11 @@ impl Default for List {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Show {
-    /// By number. [`MAIN`] is always there.
+    /// By id, which is the number it was made with, if that was free. The engine
+    /// and what is on the canvas know a list by its id. [`MAIN`] is always there.
     pub lists: BTreeMap<u64, List>,
+    /// Ids of lists that were deleted. They are not used again.
+    pub lists_gone: BTreeSet<u64>,
     /// Ids of units and cells, in order.
     pub groups: Objects<Vec<String>>,
     /// Cues point to a preset by its id.
@@ -135,7 +150,8 @@ pub struct Show {
 impl Default for Show {
     fn default() -> Show {
         Show {
-            lists: BTreeMap::from([(MAIN, List::default())]),
+            lists: BTreeMap::from([(MAIN, List::new(MAIN))]),
+            lists_gone: BTreeSet::new(),
             groups: Objects::new("group"),
             presets: Objects::new("preset"),
             tempo: DEFAULT_TEMPO,
@@ -149,7 +165,33 @@ impl Default for Show {
 
 impl Show {
     pub fn main(&mut self) -> &mut List {
-        self.lists.entry(MAIN).or_default()
+        self.lists.entry(MAIN).or_insert_with(|| List::new(MAIN))
+    }
+
+    /// Ids and lists, by number.
+    pub fn ordered(&self) -> Vec<(&u64, &List)> {
+        let mut lists: Vec<_> = self.lists.iter().collect();
+        lists.sort_by_key(|(_, list)| list.number);
+        lists
+    }
+
+    /// The id of the list with this number.
+    pub fn list(&self, number: u64) -> Option<u64> {
+        let mut lists = self.lists.iter();
+        let found = lists.find(|(_, list)| list.number == number);
+        found.map(|(id, _)| *id)
+    }
+
+    /// Make a list, and give its id.
+    pub fn add_list(&mut self, number: u64) -> u64 {
+        let used = |id: &u64| self.lists.contains_key(id) || self.lists_gone.contains(id);
+        let mut id = number;
+        if used(&id) {
+            let last = self.lists.keys().chain(&self.lists_gone).max();
+            id = last.unwrap_or(&MAIN) + 1;
+        }
+        self.lists.insert(id, List::new(number));
+        id
     }
 
     /// Take units out of the groups and presets. A group without units goes too.
@@ -199,6 +241,9 @@ impl Show {
                 objects.insert(kind.into(), json!(register));
             }
         }
+        if !self.lists_gone.is_empty() {
+            objects.insert("lists_gone".into(), json!(self.lists_gone));
+        }
         let objects = match objects.is_empty() {
             true => String::new(),
             false => format!(",\"objects\":{}", Value::Object(objects)),
@@ -225,8 +270,20 @@ impl Show {
             false => format!(",\"plugins\":{}", json!(self.plugins)),
         };
         let mut lists = Map::new();
-        for (number, list) in &self.lists {
+        for (id, list) in &self.lists {
             let mut out = Map::new();
+            if list.number != *id {
+                out.insert("number".into(), json!(list.number));
+            }
+            if let Some(colour) = list.colour {
+                out.insert("colour".into(), json!(colour));
+            }
+            if !list.colours.is_empty() {
+                out.insert("colours".into(), json!(list.colours));
+            }
+            if !list.gone.is_empty() {
+                out.insert("gone".into(), json!(list.gone));
+            }
             if let Some(name) = &list.name {
                 out.insert("name".into(), json!(name));
             }
@@ -236,13 +293,13 @@ impl Show {
             if let Some(us) = list.release_us {
                 out.insert("release_us".into(), json!(us));
             }
-            if *number != MAIN {
+            if *id != MAIN {
                 let cues = serde_json::from_str(&list.cues.dumps());
                 out.insert("cues".into(), cues.unwrap_or_default());
             } else if out.is_empty() {
                 continue;
             }
-            lists.insert(number.to_string(), Value::Object(out));
+            lists.insert(id.to_string(), Value::Object(out));
         }
         let lists = match lists.is_empty() {
             true => String::new(),
@@ -307,6 +364,7 @@ impl Show {
         }
         let held = |name: String| groups.get(&name).ok().map(|ids| (name, ids));
         let held = groups.names().into_iter().filter_map(held);
+        show.lists_gone = objects.lists_gone;
         show.groups = Objects::load("group", held, objects.groups)?;
         show.presets = Objects::load("preset", presets, objects.presets)?;
         for id in show.lists.values().flat_map(|l| l.cues.linked_presets()) {
@@ -331,18 +389,33 @@ impl Show {
 struct Registers {
     groups: Register,
     presets: Register,
+    lists_gone: BTreeSet<u64>,
 }
 
 /// The cues of the main list are in the part `cues`, where they always were.
 fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), String> {
     let wrong =
-        "lists must have numbers from 1, and name, priority from 1 to 9, release_us, and cues";
-    for (number, value) in value.as_object().ok_or(wrong)? {
-        let number: u64 = number.parse().ok().filter(|n| *n > 0).ok_or(wrong)?;
-        let list = lists.entry(number).or_default();
+        "lists must have ids from 1, and number, name, colour, priority from 1 to 9, release_us, colours, gone and cues";
+    let colour = |v: &Value| {
+        let colour = v.as_u64().and_then(|c| u8::try_from(c).ok());
+        colour.filter(|c| (1..=MAX_COLOUR).contains(c)).ok_or(wrong)
+    };
+    for (id, value) in value.as_object().ok_or(wrong)? {
+        let id: u64 = id.parse().ok().filter(|n| *n > 0).ok_or(wrong)?;
+        let list = lists.entry(id).or_insert_with(|| List::new(id));
         for (key, value) in value.as_object().ok_or(wrong)? {
             match (key.as_str(), value) {
                 ("name", Value::String(name)) => list.name = Some(name.clone()),
+                ("number", value) => {
+                    let number = value.as_u64().filter(|n| *n > 0);
+                    list.number = number.ok_or(wrong)?;
+                }
+                ("colour", value) => list.colour = Some(colour(value)?),
+                ("colours", Value::Object(all)) => {
+                    let all = all.iter().map(|(id, v)| Ok((id.clone(), colour(v)?)));
+                    list.colours = all.collect::<Result<_, String>>()?;
+                }
+                ("gone", value) => list.gone = BTreeSet::deserialize(value).map_err(|_| wrong)?,
                 ("priority", value) => {
                     let priority = value.as_u64().and_then(|p| u8::try_from(p).ok());
                     let priority = priority.filter(|p| PRIORITIES.contains(p));
@@ -352,13 +425,17 @@ fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), Stri
                     let us = value.as_i64().filter(|us| (0..=LONGEST_US).contains(us));
                     list.release_us = Some(us.ok_or(wrong)?);
                 }
-                ("cues", _) if number != MAIN => {
+                ("cues", _) if id != MAIN => {
                     let cues = CueList::loads(&value.to_string());
-                    list.cues = cues.map_err(|e| format!("cues of list {number}: {e}"))?;
+                    list.cues = cues.map_err(|e| format!("cues of list {id}: {e}"))?;
                 }
                 _ => return Err(wrong.into()),
             }
         }
+    }
+    let numbers: BTreeSet<u64> = lists.values().map(|l| l.number).collect();
+    if numbers.len() < lists.len() {
+        return Err("two lists have the same number".into());
     }
     Ok(())
 }

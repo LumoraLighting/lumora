@@ -20,7 +20,7 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
 
 1. **Objects** (29, 91, 230, 361–365, 369, 370). Done when everything can be renamed and renumbered without breaking anything, the desk shows where a preset is used, and something deleted can be brought back.
    - LUM-058 groups and presets: id, number, name, colour
-   - Cue lists and cues in the same way
+   - LUM-059 cue lists and cues in the same way
    - Notes and tags for all of them
    - Where is it used
    - Bringing back what was deleted

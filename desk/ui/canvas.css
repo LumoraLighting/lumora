@@ -110,6 +110,8 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .cues button:hover { background: var(--button); }
 .cues .now { background: var(--live) !important; border-left-color: var(--go); }
 .cues .next { border-left-color: var(--next); }
+.cues .marked { border-right: var(--tape) solid var(--mark); }
+.cues .on { background: var(--chosen) !important; }
 .cues span, .cues small { color: var(--muted); }
 .cues small { display: block; font-size: var(--size-small); line-height: 1.25; }
 .playback { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: var(--gap); height: 100%; }
@@ -142,6 +144,9 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .tiles button { min-height: 0; padding: 0 4px; overflow: hidden; overflow-wrap: anywhere; line-height: 1.2; }
 .tiles button:has(.symbol) { display: flex; align-items: center; justify-content: center; gap: var(--gap); }
 .many form { display: grid; grid-template-columns: 1fr auto auto; gap: var(--gap); }
+.many .scroll { position: relative; overflow: auto; min-height: 0; }
+.many .edit { justify-self: end; }
+.many .new-list { display: flex; }
 .many [hidden] { display: none; }
 .many .change { grid-template-columns: 1fr; }
 .many .change input:last-child { flex: 1; min-width: 90px; }
@@ -208,8 +213,10 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .lists .live { border-left-color: var(--go); }
 .lists button { min-height: 44px; }
 .lists .choose { text-align: left; background: none; border-color: transparent; line-height: 1.2; overflow-wrap: anywhere; min-width: 0; }
+.lists .choose small { color: var(--muted); font-size: inherit; margin-right: 6px; }
 .lists .choose[aria-pressed=true] { background: var(--chosen); border-color: var(--text); }
-.lists .choose b, .lists .choose span { display: block; }
+.lists .choose.marked { border-left: var(--tape) solid var(--mark); }
+.lists .choose span { display: block; }
 .lists .choose span { color: var(--muted); font-size: var(--size-small); }
 .lists .go { font-size: inherit; padding: 0; }
 .lists .fader { grid-column: 1 / -1; }

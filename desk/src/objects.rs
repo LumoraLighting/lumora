@@ -2,8 +2,9 @@
 //!
 //! Each has an id that never changes, and a number, a name and a colour that
 //! people can change as they like. Everything else in the show points to the id,
-//! so another name or number breaks nothing. Groups and presets are kept like
-//! this; cue lists and cues are to follow, see ROADMAP.md.
+//! so another name or number breaks nothing. Groups and presets are [`Objects`].
+//! Cue lists and cues have the same, but the engine knows their ids and numbers
+//! too, so they are in [`crate::show::List`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 const MAX_NAME: usize = 60;
 pub const MAX_NUMBER: u64 = 99_999;
-const MAX_COLOUR: u8 = 99;
+pub const MAX_COLOUR: u8 = 99;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +76,18 @@ fn check(name: &str) -> Result<String, String> {
 fn number(word: &str) -> Result<u64, String> {
     let n = word.parse().ok().filter(|n| (1..=MAX_NUMBER).contains(n));
     n.ok_or_else(|| format!("{word} is not a number from 1 to {MAX_NUMBER}"))
+}
+
+/// A marking colour from a word: `off` or a number.
+pub fn colour(word: &str) -> Result<Option<u8>, String> {
+    let known = |c: &u8| (1..=MAX_COLOUR).contains(c);
+    match word {
+        "off" => Ok(None),
+        word => match word.parse().ok().filter(known) {
+            Some(colour) => Ok(Some(colour)),
+            None => Err("colours are numbers from 1, or off".into()),
+        },
+    }
 }
 
 impl<T> Objects<T> {
@@ -280,17 +293,7 @@ impl<T> Objects<T> {
 
     /// `off` or a number.
     pub fn colour(&mut self, id: &str, word: &str) -> Result<(), String> {
-        let known = |c: &u8| (1..=MAX_COLOUR).contains(c);
-        let colour = match word {
-            "off" => None,
-            word => Some(
-                word.parse()
-                    .ok()
-                    .filter(known)
-                    .ok_or("colours are numbers from 1, or off")?,
-            ),
-        };
-        self.about(id)?.colour = colour;
+        self.about(id)?.colour = colour(word)?;
         Ok(())
     }
 

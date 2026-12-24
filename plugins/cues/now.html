@@ -19,7 +19,7 @@
     const live = mine.find((cue) => cue.current);
     const next = mine.find((cue) => cue.next);
     const left = list.follow_left;
-    say("list", lists.length > 1 ? `Now in ${list.name ?? `List ${list.number}`}` : "Now");
+    say("list", lists.length > 1 ? `Now in ${list.name ?? `List ${list.shown}`}` : "Now");
     say("live", live ? words(live) : "No cue is live");
     say("when", typeof left === "number" ? `Next in ${Math.ceil(left)} s` : "Next");
     say("next", next ? words(next) : mine.length ? "End of the list" : "No cues yet");
