@@ -1124,6 +1124,16 @@ impl Runner {
         self.editor.aim_at(rest, |key| now.get(key).copied())
     }
 
+    /// `select floor`, which goes by what is sent: effects and offsets move a
+    /// beam too, and a paused programmer does not.
+    fn select_floor(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
+        let Answer::Values { output, .. } = self.link.ask(Ask::Values, now_us)? else {
+            return Err(ODD.into());
+        };
+        self.editor
+            .select_floor(rest, |unit, name| output.get(unit, name))
+    }
+
     fn change(&mut self, word: &str, rest: &str, now_us: i64) -> Result<String, String> {
         // Only commands about effects ask what is running.
         let running = match EFFECTS.contains(&word) {
@@ -1142,6 +1152,7 @@ impl Runner {
                 self.change_by(word, amount, now_us)?
             }
             _ if word == "aim" => self.aim(rest, now_us)?,
+            _ if word == "select" => self.select_floor(rest, now_us)?,
             _ => match self.editor.command(word, rest, &running) {
                 Some(result) => result?,
                 None => return Err(actions::unknown(word)),

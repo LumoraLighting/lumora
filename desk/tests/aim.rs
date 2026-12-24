@@ -3,7 +3,7 @@ use lumora_desk::aim::{aim, direction, floor, Angles, Lamp, Travel};
 use lumora_desk::runner::{Reply, Runner};
 use lumora_engine::profile::{Physical, Profile, Unit};
 use lumora_engine::rig::{Rig, Types, Units};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn travel(from: f64, to: f64) -> Travel {
     Travel::new(Physical::new(from, to, Unit::Degrees).unwrap()).unwrap()
@@ -834,4 +834,128 @@ fn a_point_after_a_group_is_not_called_a_target() {
         name_of("aim Look at target at 0 2 0"),
         Some("Aim units at a point")
     );
+}
+
+/// The numbers of the selected units, in the order they are selected.
+fn selected(r: &Runner) -> Value {
+    r.view(0).unwrap()["selection"].clone()
+}
+
+#[test]
+fn units_are_selected_by_where_their_beam_meets_the_floor() {
+    let mut r = rigged();
+    // Heads 1 and 2 point straight down, from -3 0 and from 3 1.
+    run(&mut r, "f 2");
+    assert_eq!(run(&mut r, "select floor -3 0 0,5"), "1 units selected");
+    assert_eq!(selected(&r), json!([1]));
+    // Both are within, and the order is that of the units.
+    run(&mut r, "f 2 1");
+    assert_eq!(run(&mut r, "select floor 0 0,5 3,1"), "2 units selected");
+    assert_eq!(selected(&r), json!([1, 2]));
+    // Just inside and just outside.
+    for (line, found) in [
+        ("select floor -3 -2 2.01", json!([1])),
+        ("select floor -3 -2 1.99", json!([])),
+        ("select floor 3 1 0.01", json!([2])),
+    ] {
+        run(&mut r, line);
+        assert_eq!(selected(&r), found, "{line}");
+    }
+    // Nothing there takes the selection away.
+    run(&mut r, "f 1");
+    assert_eq!(run(&mut r, "select floor 100 100 5"), "no units selected");
+    assert_eq!(selected(&r), json!([]));
+}
+
+#[test]
+fn a_beam_that_does_not_go_down_is_not_selected() {
+    let mut r = rigged();
+    let all = "select floor 0 0 1000";
+    for line in ["f 1", "tilt 100deg"] {
+        run(&mut r, line);
+    }
+    run(&mut r, all);
+    assert_eq!(selected(&r), json!([2]));
+    // Under the floor nothing is selected, also going up to it.
+    for line in ["place 2 3 1 -1", "f 2", "tilt 135deg"] {
+        run(&mut r, line);
+    }
+    assert_eq!(run(&mut r, all), "no units selected");
+    // On the floor and pointing down it is met where the unit is.
+    for line in ["clear", "place 2 3 1 0"] {
+        run(&mut r, line);
+    }
+    run(&mut r, "select floor 3 1 0.01");
+    assert_eq!(selected(&r), json!([2]));
+}
+
+#[test]
+fn a_unit_without_pan_and_tilt_points_down_as_it_is_turned() {
+    let mut r = rigged();
+    // The bar. Unit 5 moves in tilt, but not in degrees.
+    run(&mut r, "place 4 thru 5 0 10 4");
+    run(&mut r, "select floor 0 10 0.1");
+    assert_eq!(selected(&r), json!([4]));
+    run(&mut r, "turn 4 45 0 0");
+    run(&mut r, "select floor 0 10 0.1");
+    assert_eq!(selected(&r), json!([]));
+    run(&mut r, "select floor 0 14 0.1");
+    assert_eq!(selected(&r), json!([4]));
+    run(&mut r, "turn 4 180 0 0");
+    run(&mut r, "select floor 0 10 1000");
+    assert!(!selected(&r).as_array().unwrap().contains(&json!(4)));
+}
+
+#[test]
+fn the_beam_is_where_the_light_is_now() {
+    let mut r = rigged();
+    run(&mut r, "place 1 0 0 6");
+    let at = |r: &mut Runner, y: &str| {
+        run(r, &format!("select floor 0 {y} 0.1"));
+        selected(r)
+    };
+    for line in ["f 1", "tilt 45deg"] {
+        run(&mut r, line);
+    }
+    assert_eq!(at(&mut r, "6"), json!([1]));
+    // What a cue holds counts.
+    for line in ["store 1", "clear", "g"] {
+        run(&mut r, line);
+    }
+    assert_eq!(at(&mut r, "6"), json!([1]));
+    // An offset lies on top.
+    for line in ["f 1", "offset tilt -45deg"] {
+        run(&mut r, line);
+    }
+    assert_eq!(at(&mut r, "0"), json!([1]));
+    run(&mut r, "f 1");
+    run(&mut r, "offset off");
+    assert_eq!(at(&mut r, "6"), json!([1]));
+    // Another programmer moves it while it is on.
+    for line in ["programmer 2", "f 1", "tilt 0deg"] {
+        run(&mut r, line);
+    }
+    assert_eq!(at(&mut r, "0"), json!([1]));
+    run(&mut r, "programmer pause 2");
+    assert_eq!(at(&mut r, "6"), json!([1]));
+}
+
+#[test]
+fn a_selection_by_the_floor_written_wrong_changes_nothing() {
+    let mut r = rigged();
+    run(&mut r, "f 2");
+    for (line, error) in [
+        ("select floor 0 0 -1", "-1 is not a number from 0 to 1000"),
+        ("select floor 0 x 1", "x is not a number from -1000 to 1000"),
+    ] {
+        assert_eq!(r.command(line, 0).unwrap_err(), error, "{line}");
+    }
+    for line in ["select", "select floor 0 0", "select 0 0 1"] {
+        let error = r.command(line, 0).unwrap_err();
+        assert!(
+            error.starts_with("wrong use of select\n"),
+            "{line}: {error}"
+        );
+    }
+    assert_eq!(selected(&r), json!([2]));
 }
