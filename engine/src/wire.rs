@@ -42,7 +42,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 23;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -495,7 +495,7 @@ pub struct ListLook {
     pub number: u64,
     /// The id of the cue that was started last.
     pub current: Option<String>,
-    /// Until the next cue starts by itself.
+    /// Until the next cue starts by itself, by a follow or a hang.
     pub follow_left_us: Option<i64>,
     pub level: u16,
 }
