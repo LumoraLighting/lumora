@@ -443,7 +443,8 @@ fn curve(name: &str, words: &[&str]) -> Result<Shape, String> {
         .map(|w| Ok(level(decimal(w.trim_end_matches(','), 100.0)?)))
         .collect();
     let all = all?;
-    let shape = Shape(all.chunks_exact(2).map(|p| (p[0], p[1])).collect());
+    let (at, gives) = (all.iter().step_by(2), all.iter().skip(1).step_by(2));
+    let shape = Shape(at.copied().zip(gives.copied()).collect());
     match all.len() % 2 == 0 && is_curve(&shape) {
         true => Ok(shape),
         false => Err(format!(
