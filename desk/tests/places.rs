@@ -2,6 +2,7 @@
 
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::{Place, Show};
+use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
 use serde_json::{json, Value};
 
@@ -151,4 +152,223 @@ fn a_change_of_places_is_unsaved_and_can_be_undone() {
     assert!(matches!(r.command("redo", 0), Ok(Reply::Text(_))));
     assert!(!r.is_saved());
     assert!(r.show().contains("\"places\""));
+}
+
+/// Six moving lights, and a bar with cells as unit 7.
+fn patched() -> Runner {
+    let load = |text| Profile::loads(text).unwrap();
+    let types = Types::from([
+        (
+            "ltx".to_string(),
+            load(include_str!("../../profiles/robe-iforte-ltx-mode-1.json")),
+        ),
+        (
+            "bar".to_string(),
+            load(include_str!("../../profiles/generic-bar-8-rgb.json")),
+        ),
+    ]);
+    let rig = Rig {
+        units: Units::new(),
+        types,
+    };
+    let mut r = Runner::open(rig, "[]", 0).unwrap();
+    run(&mut r, "patch 1 thru 6 ltx 1.1");
+    run(&mut r, "patch 7 bar 2.1");
+    r
+}
+
+fn run(r: &mut Runner, line: &str) -> String {
+    match r.command(line, 0) {
+        Ok(Reply::Text(text)) => text,
+        other => panic!("{line}: {other:?}"),
+    }
+}
+
+/// `place` of each unit in the state, by its number.
+fn state(r: &Runner) -> Vec<Value> {
+    let view = r.view(0).unwrap();
+    let units = view["units"].as_array().unwrap();
+    units.iter().map(|u| u["place"].clone()).collect()
+}
+
+fn at(x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64) -> Value {
+    json!({ "x": x, "y": y, "z": z, "rx": rx, "ry": ry, "rz": rz })
+}
+
+/// The x of each unit that has a place.
+fn across(r: &Runner) -> Vec<Option<f64>> {
+    state(r).iter().map(|p| p["x"].as_f64()).collect()
+}
+
+#[test]
+fn units_are_placed_with_a_spread() {
+    let mut r = patched();
+    assert_eq!(state(&r), vec![Value::Null; 7]);
+    assert_eq!(
+        run(&mut r, "place 1 thru 4 -3 thru 3 -1,5 6"),
+        "4 units placed"
+    );
+    let all = state(&r);
+    for (i, x) in [-3.0, -1.0, 1.0, 3.0].into_iter().enumerate() {
+        assert_eq!(all[i], at(x, -1.5, 6.0, 0.0, 0.0, 0.0));
+    }
+    assert_eq!(all[4..], vec![Value::Null; 3]);
+    // In the order that they are given, also back and with a list.
+    run(&mut r, "place 4 thru 1 0 thru 3 0 0");
+    assert_eq!(
+        across(&r)[..4],
+        [Some(3.0), Some(2.0), Some(1.0), Some(0.0)]
+    );
+    run(&mut r, "place 5, 2 + 6 10 thru -10 0 0");
+    let x = across(&r);
+    assert_eq!((x[4], x[1], x[5]), (Some(10.0), Some(0.0), Some(-10.0)));
+    // One unit has the first.
+    run(&mut r, "place 3 2.5 thru 9 0 4");
+    assert_eq!(across(&r)[2], Some(2.5));
+    // A group, by its name, and all.
+    run(&mut r, "f 6 5");
+    run(&mut r, "group Truss 2");
+    run(&mut r, "place Truss 2 1 thru 2 0 0");
+    assert_eq!(across(&r)[4..6], [Some(2.0), Some(1.0)]);
+    assert_eq!(run(&mut r, "place all 0 0 8"), "7 units placed");
+}
+
+#[test]
+fn a_cell_hangs_where_its_unit_does() {
+    let mut r = patched();
+    assert_eq!(run(&mut r, "place 7.1 thru 7.4 1 2 3"), "1 units placed");
+    assert_eq!(state(&r)[6], at(1.0, 2.0, 3.0, 0.0, 0.0, 0.0));
+    run(&mut r, "place 7.2 off");
+    assert_eq!(state(&r)[6], Value::Null);
+}
+
+#[test]
+fn turn_keeps_the_place_and_place_keeps_the_angles() {
+    let mut r = patched();
+    run(&mut r, "place 1 thru 3 -2 thru 2 1 6");
+    assert_eq!(
+        run(&mut r, "turn 1 thru 3 180 -45,5 -10 thru 10"),
+        "3 units turned"
+    );
+    assert_eq!(state(&r)[0], at(-2.0, 1.0, 6.0, 180.0, -45.5, -10.0));
+    assert_eq!(state(&r)[2], at(2.0, 1.0, 6.0, 180.0, -45.5, 10.0));
+    run(&mut r, "place 1 0 0 0");
+    assert_eq!(state(&r)[0], at(0.0, 0.0, 0.0, 180.0, -45.5, -10.0));
+}
+
+#[test]
+fn what_cannot_be_changes_nothing() {
+    let mut r = patched();
+    run(&mut r, "place 1 thru 2 0 0 6");
+    let (before, show) = (state(&r), r.show());
+    for line in [
+        "place 1 thru 2 0 0 1001",
+        "place 1 thru 2 -1001 thru 0 0 0",
+        // Also the end that one unit does not get.
+        "place 1 0 thru 5000 0 0",
+        "place 1 0 0 nan",
+        "place 1 0 0 high",
+        "place 1 0 0",
+        "place 1 thru 4 0 0",
+        "place 0 0 6",
+        "place 9 0 0 6",
+        "place none 0 0 6",
+        "place off",
+        "place 9 off",
+        "turn 1 0 0 361",
+        "turn 1 off",
+        // Unit 3 has no place to keep.
+        "turn 1 thru 3 0 0 90",
+    ] {
+        assert!(r.command(line, 0).is_err(), "{line}");
+        assert_eq!(
+            (state(&r), r.show()),
+            (before.clone(), show.clone()),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        r.command("turn 3 0 0 90", 0).unwrap_err(),
+        "unit 3 has no place. Say first where it hangs, for example place 3 0 0 6"
+    );
+}
+
+#[test]
+fn a_forgotten_number_after_a_list_of_units_is_refused() {
+    let mut r = patched();
+    run(&mut r, "place all 0 0 6");
+    let show = r.show();
+    for (line, end) in [
+        ("place 3, 1 thru 4 5 6", "3,"),
+        ("place 1 thru 4, 6 0 6", "4,"),
+        ("place 1 thru 4 + 6 0 6", "+"),
+        ("turn 1 thru 4, 6 0 90", "4,"),
+        ("turn 1 thru 4 + 6 0 90", "+"),
+    ] {
+        assert_eq!(
+            r.command(line, 0).unwrap_err(),
+            format!("the units end in {end}, so a unit or one of the three numbers is missing"),
+            "{line}"
+        );
+        assert_eq!(r.show(), show, "{line}");
+    }
+    // With all three, a list is as before.
+    assert_eq!(run(&mut r, "place 1, 3 + 5 0 0 7"), "3 units placed");
+}
+
+#[test]
+fn off_takes_both_away_and_each_change_is_one_step() {
+    let mut r = patched();
+    run(&mut r, "place 1 thru 3 0 thru 2 0 6");
+    run(&mut r, "turn 1 thru 3 0 0 90");
+    let hung = state(&r);
+    assert_eq!(
+        run(&mut r, "place 1 thru 3 off"),
+        "3 units have no place now"
+    );
+    assert_eq!(state(&r), vec![Value::Null; 7]);
+    assert!(!r.show().contains("\"places\""));
+    run(&mut r, "undo");
+    assert_eq!(state(&r), hung);
+    run(&mut r, "undo");
+    assert_eq!(state(&r)[2], at(2.0, 0.0, 6.0, 0.0, 0.0, 0.0));
+    run(&mut r, "undo");
+    assert_eq!(state(&r), vec![Value::Null; 7]);
+    run(&mut r, "redo");
+    run(&mut r, "redo");
+    assert_eq!(state(&r), hung);
+}
+
+#[test]
+fn unpatch_takes_the_place_away() {
+    let mut r = patched();
+    run(&mut r, "place 1 thru 2 0 thru 1 0 6");
+    let hung = state(&r);
+    run(&mut r, "unpatch 2");
+    assert!(!r.show().contains("unit-2"));
+    run(&mut r, "patch 2 ltx 3.1");
+    assert_eq!(state(&r)[1], Value::Null);
+    run(&mut r, "undo");
+    run(&mut r, "undo");
+    assert_eq!(state(&r), hung);
+    // Moving it to another address does not take it down.
+    run(&mut r, "patch 2 3.1");
+    assert_eq!(state(&r), hung);
+}
+
+#[test]
+fn a_macro_and_a_key_can_place_units() {
+    let mut r = patched();
+    run(&mut r, "record");
+    run(&mut r, "place 1 1 2 3");
+    run(&mut r, "macro Hang");
+    run(&mut r, "key F5 place 1 off");
+    let does = r.view(0).unwrap()["keys"].to_string();
+    assert!(
+        does.contains("Take away where units hang: place 1 off"),
+        "{does}"
+    );
+    run(&mut r, "place 1 off");
+    run(&mut r, "run Hang");
+    assert_eq!(state(&r)[0], at(1.0, 2.0, 3.0, 0.0, 0.0, 0.0));
 }

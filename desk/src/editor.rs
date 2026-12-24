@@ -1921,6 +1921,8 @@ impl Editor {
             ("family", [_, _, ..]) => self.set_family(&args),
             ("patch", args) => self.repatch(args),
             ("unpatch", args) => self.unpatch(args),
+            ("place", [units @ .., "off"]) if !units.is_empty() => self.unhang(units),
+            ("place" | "turn", [_, _, _, _, ..]) => self.hang_up(word, &args),
             ("output", []) => Ok(self.output_list()),
             ("output", args) => self.output(args),
             ("cells", _) => {
@@ -2250,7 +2252,7 @@ impl Editor {
                 | "tag" | "history" | "insert" | "macro" | "macros" | "record" | "submaster"
                 | "holds" | "scope" | "under" | "exempt" | "masters" | "add" | "cut" | "run"
                 | "key" | "keys" | "untag" | "uses" | "deleted" | "restore" | "update" | "family"
-                | "families" | "cuepart",
+                | "families" | "cuepart" | "place" | "turn",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -2842,6 +2844,107 @@ impl Editor {
         }
         let gone = self.set_patch(units)?;
         Ok(format!("{count} units removed{gone}"))
+    }
+
+    /// `place UNITS X Y Z` says where units hang, and `turn UNITS RX RY RZ` how
+    /// they are turned. Each of the three can be `FIRST thru LAST`.
+    fn hang_up(&mut self, word: &str, args: &[&str]) -> Result<String, String> {
+        let turn = word == "turn";
+        let most = if turn {
+            show::FULL_TURN
+        } else {
+            show::FARTHEST_M
+        };
+        // From the end, as the units can be numbers too.
+        let mut rest = args;
+        let mut spreads = [(0.0, 0.0); 3];
+        for spread in spreads.iter_mut().rev() {
+            let (before, first, last) = match rest {
+                [before @ .., first, "thru", last] => (before, first, last),
+                [before @ .., one] => (before, one, one),
+                [] => return Err(actions::wrong_use(word)),
+            };
+            *spread = (between(first, -most, most)?, between(last, -most, most)?);
+            rest = before;
+        }
+        let Some(before) = rest.last() else {
+            return Err(actions::wrong_use(word));
+        };
+        // Such as `1 thru 4, 6 0 6`: one of the three was forgotten.
+        if before.ends_with([',', '+']) {
+            return Err(format!(
+                "the units end in {before}, so a unit or one of the three numbers is missing"
+            ));
+        }
+        let ids = self.whole_units(rest)?;
+        let end = ids.len() - 1;
+        let steps = end.max(1) as f64;
+        let mut places = Vec::new();
+        for (i, id) in ids.into_iter().enumerate() {
+            let [x, y, z] = spreads.map(|(a, b)| match i > 0 && i == end {
+                // Exactly, so that rounding cannot put it past what is allowed.
+                true => b,
+                false => a + (b - a) * i as f64 / steps,
+            });
+            let old = self.state.show.place(&id);
+            let place = if turn {
+                let Some(old) = old else {
+                    let n = self.number(&id).unwrap_or_default();
+                    return Err(format!(
+                        "unit {n} has no place. Say first where it hangs, for example place {n} 0 0 6"
+                    ));
+                };
+                show::Place {
+                    rx: x,
+                    ry: y,
+                    rz: z,
+                    ..old
+                }
+            } else {
+                show::Place {
+                    x,
+                    y,
+                    z,
+                    ..old.unwrap_or_default()
+                }
+            };
+            places.push((id, place));
+        }
+        let done = if turn { "turned" } else { "placed" };
+        let reply = format!("{} units {done}", places.len());
+        self.edit(|s, _, _| {
+            for (id, place) in places {
+                s.show.set_place(&id, Some(place))?;
+            }
+            Ok(reply)
+        })
+    }
+
+    /// `place UNITS off`
+    fn unhang(&mut self, words: &[&str]) -> Result<String, String> {
+        let ids = self.whole_units(words)?;
+        self.edit(|s, _, _| {
+            for id in &ids {
+                s.show.set_place(id, None)?;
+            }
+            Ok(format!("{} units have no place now", ids.len()))
+        })
+    }
+
+    /// The ids of the units that these words stand for, in their order. A cell
+    /// hangs where its unit does.
+    fn whole_units(&self, words: &[&str]) -> Result<Vec<String>, String> {
+        let found = self.find_units(&words.join(" "))?;
+        let mut seen = BTreeSet::new();
+        let units = found.iter().filter_map(|id| self.kinds.target(id));
+        let units: Vec<String> = units
+            .map(|t| t.unit)
+            .filter(|unit| seen.insert(unit.clone()))
+            .collect();
+        match units.is_empty() {
+            true => Err("which units? For example place 1 thru 4 -3 thru 3 0 6".into()),
+            false => Ok(units),
+        }
     }
 
     /// `output 1 thru 4 artnet 10.0.0.5`

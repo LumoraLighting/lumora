@@ -450,6 +450,9 @@ pub const ACTIONS: &[Action] = &[
     a(Rig, "patch UNITS TYPE ADDRESS", "Patch units"),
     a(Rig, "patch UNITS ADDRESS", "Move units to another address"),
     a(Rig, "unpatch UNITS", "Remove units from the patch"),
+    a(Rig, "place UNITS X Y Z", "Set where units hang"),
+    a(Rig, "place UNITS off", "Take away where units hang"),
+    a(Rig, "turn UNITS RX RY RZ", "Set how units are turned"),
     a(Rig, "family TYPE NAME", "Put a type of lamp in a family"),
     a(
         Rig,
@@ -557,6 +560,8 @@ const MORE: &[(&str, &str)] = &[
     ("hang", "SECONDS count from when the fades of the cue are complete, and before that if negative. It takes the place of a follow"),
     ("mib", "lamps that are dark before the cue move to their place in it"),
     ("patch", "for example patch 25 thru 30 TYPE 4.1 for universe 4, address 1. A type with two start addresses needs both, such as 4.1 5.1"),
+    ("place", "X, Y and Z are metres, from -1000 to 1000, and each can be FIRST thru LAST, spread over the units in their order, for example place 1 thru 4 -3 thru 3 0 6. The angles stay. off takes away both"),
+    ("turn", "RX, RY and RZ are degrees, from -360 to 360, and each can be FIRST thru LAST. The place stays, so a unit needs one first"),
     ("family", "for example family TYPE Robe T, with TYPE as types shows it. It is for that type alone, so each mode has its own. What is said here goes before the families known from the start"),
     ("output", "for example output 1 thru 4 sacn, or output all artnet 10.0.0.5. UNIVERSE is the number there of the first one, and Art-Net counts from 0"),
     ("release", "off is as cues without a time"),
@@ -634,6 +639,11 @@ pub fn wrong_use(word: &str) -> String {
 
 /// What a command does, as the name of its action.
 pub fn name_of(line: &str) -> Option<&'static str> {
+    // It starts as the plain one, and only its end tells them apart.
+    if line.starts_with("place ") && line.ends_with(" off") {
+        let off = ACTIONS.iter().find(|a| a.form == "place UNITS off");
+        return off.map(|a| a.name);
+    }
     let fits = |a: &&Action| {
         let start = a.start();
         let rest = line.strip_prefix(start);

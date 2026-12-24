@@ -109,6 +109,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "PERCENT" => "50",
         "UNITS" if form.contains("TYPE") => "31 thru 32",
         "UNITS" => "1 thru 2",
+        "X" | "Y" | "Z" | "RX" | "RY" | "RZ" => "2",
         "ATTRIBUTE" if form.contains("DEGREES") => "pan",
         "ATTRIBUTE" if form.contains("KELVIN") => "cto",
         "DEGREES" => "45deg",
@@ -185,6 +186,10 @@ fn every_action_can_be_done_as_it_says() {
                 for line in ["patch 31 bar-12-rgb 9.1", "f 31"] {
                     r.command(line, 0).unwrap();
                 }
+            }
+            // A unit is turned where it hangs.
+            if action.word() == "turn" {
+                r.command("place 1 thru 2 0 0 6", 0).unwrap();
             }
             // These ask about a show that is not saved.
             if ["open", "new", "earlier", "q"].contains(&action.word()) {

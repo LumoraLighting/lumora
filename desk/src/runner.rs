@@ -1536,6 +1536,7 @@ impl Runner {
                 "universe": u.universe,
                 "address": u.address,
                 "more": u.more,
+                "place": self.editor.show().place(id),
                 "selected": selected.contains(id.as_str()),
                 "programmer": held.is_some(),
                 "levels": levels(None),
