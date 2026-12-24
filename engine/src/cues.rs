@@ -6,6 +6,9 @@
 //!
 //! A cue may have own times for some of its values, by the name of an attribute
 //! or of one of the [`GROUPS`]. [`time_of`] says which one applies.
+//!
+//! A cue has a follow or a hang, not both. Both are times that may start the next
+//! cue by itself. A hang may be negative. They are only stored here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -222,7 +225,7 @@ pub enum Error {
     DuplicateNumber,
     DuplicateChange,
     DuplicateUnit,
-    /// A time outside 0..=[`MAX_TIME_US`].
+    /// A time outside 0..=[`MAX_TIME_US`], or a hang further than that from 0.
     InvalidTime,
     InvalidTempo,
     /// The cue has no value that could be linked to a preset.
@@ -243,7 +246,10 @@ impl fmt::Display for Error {
             Error::DuplicateNumber => write!(f, "duplicate cue number"),
             Error::DuplicateChange => write!(f, "duplicate change in cue"),
             Error::DuplicateUnit => write!(f, "duplicate unit in shift"),
-            Error::InvalidTime => write!(f, "time must be an integer from 0 to one day"),
+            Error::InvalidTime => write!(
+                f,
+                "time must be an integer from 0 to one day, or for a hang from minus one day"
+            ),
             Error::InvalidTempo => write!(f, "tempo must be 2000 to 30000"),
             Error::NothingToLink => write!(f, "no value to link"),
             Error::UnknownCue => write!(f, "unknown cue id"),
@@ -317,6 +323,8 @@ struct Cue {
     /// What goes on from the cues before counts as set by this one when it starts.
     assert: bool,
     follow_us: Option<i64>,
+    /// Never there together with `follow_us`.
+    hang_us: Option<i64>,
     /// Preset names for values that come from a preset. Only for keys that
     /// have a value in `changes`.
     links: BTreeMap<Key, String>,
@@ -327,6 +335,15 @@ struct Cue {
 
 fn time(us: i64) -> Result<i64, Error> {
     if (0..=MAX_TIME_US).contains(&us) {
+        Ok(us)
+    } else {
+        Err(Error::InvalidTime)
+    }
+}
+
+/// Like [`time`], but also as far the other way.
+fn hang(us: i64) -> Result<i64, Error> {
+    if (-MAX_TIME_US..=MAX_TIME_US).contains(&us) {
         Ok(us)
     } else {
         Err(Error::InvalidTime)
@@ -621,6 +638,7 @@ impl CueList {
                 assert: false,
                 mib: false,
                 follow_us: None,
+                hang_us: None,
                 links: BTreeMap::new(),
                 name: None,
                 tempo: None,
@@ -751,10 +769,34 @@ impl CueList {
             .ok_or(Error::UnknownCue)
     }
 
+    /// Setting a follow takes the hang away. `None` leaves it.
     pub fn set_follow(&mut self, cue_id: &str, follow_us: Option<i64>) -> Result<(), Error> {
         let follow_us = follow_us.map(time).transpose()?;
         let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
         cue.follow_us = follow_us;
+        if follow_us.is_some() {
+            cue.hang_us = None;
+        }
+        Ok(())
+    }
+
+    /// Time from the end of this cue's fades to the automatic start of the next
+    /// cue. Negative is before the end.
+    pub fn hang_us(&self, cue_id: &str) -> Result<Option<i64>, Error> {
+        self.cues
+            .get(cue_id)
+            .map(|c| c.hang_us)
+            .ok_or(Error::UnknownCue)
+    }
+
+    /// Setting a hang takes the follow away. `None` leaves it.
+    pub fn set_hang(&mut self, cue_id: &str, hang_us: Option<i64>) -> Result<(), Error> {
+        let hang_us = hang_us.map(hang).transpose()?;
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        cue.hang_us = hang_us;
+        if hang_us.is_some() {
+            cue.follow_us = None;
+        }
         Ok(())
     }
 
@@ -1263,6 +1305,9 @@ impl CueList {
             if let Some(us) = cue.follow_us {
                 out.push_str(&format!(",\"follow_us\":{us}"));
             }
+            if let Some(us) = cue.hang_us {
+                out.push_str(&format!(",\"hang_us\":{us}"));
+            }
             out.push_str(",\"id\":");
             write_json_string(&mut out, cid);
             if cue.mib {
@@ -1376,6 +1421,14 @@ impl CueList {
                 Some(v) => Some(v.as_i64().ok_or(Error::InvalidTime)?),
             };
             list.set_follow(id, follow)?;
+            let hang = match obj.get("hang_us") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_i64().ok_or(Error::InvalidTime)?),
+            };
+            if follow.is_some() && hang.is_some() {
+                return Err(parse("a cue cannot have both a follow and a hang"));
+            }
+            list.set_hang(id, hang)?;
             let name = match obj.get("name") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(v.as_str().ok_or(Error::EmptyText("name"))?),

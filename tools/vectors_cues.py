@@ -31,6 +31,10 @@ def run_op(cl, op):
         cl.update_links(op[1], {(f, a): v for f, a, v in op[2]})
     elif name == "delete":
         cl.delete_cue(op[1])
+    elif name == "follow":
+        cl.set_follow(op[1], op[2])
+    elif name == "hang":
+        cl.set_hang(op[1], op[2])
     else:
         raise AssertionError(name)
 
@@ -89,6 +93,19 @@ def vectors():
         linked + [["block", "b"], ["delete", "b"]],
         linked + [["block", "b"], ["block", "c"], ["delete", "b"]],
         linked + [["delete", "a"], ["delete", "b"], ["delete", "c"], ["add", "a", "1", []]],
+        # hang: set, also negative, and cleared
+        base + [["hang", "a", 5], ["hang", "b", -5], ["hang", "c", 0]],
+        base + [["hang", "a", -86400000000], ["hang", "b", 86400000000]],
+        base + [["hang", "a", -5], ["hang", "a", None]],
+        # a follow takes the hang away and the other way round, clearing one
+        # leaves the other
+        base + [["follow", "a", 5], ["hang", "a", -5], ["hang", "b", 5], ["follow", "b", 5]],
+        base + [["follow", "a", 5], ["hang", "a", None], ["hang", "b", -5],
+                ["follow", "b", None]],
+        # bad hangs change nothing, also not the follow
+        base + [["follow", "a", 5], ["hang", "a", -86400000001], ["hang", "a", 86400000001],
+                ["hang", "a", 1.0], ["hang", "a", True], ["hang", "a", "1"],
+                ["hang", "zz", 1], ["hang", "zz", None]],
         [],
         base,
         # numeric ordering, not text ordering
@@ -265,6 +282,12 @@ def vectors():
         '"name":1',
         '"name":[]',
         '"follow_us":"1"',
+        '"hang_us":0', '"hang_us":5,"name":"x","mib":true', '"hang_us":-5', '"hang_us":null',
+        '"hang_us":86400000000', '"hang_us":-86400000000',
+        '"hang_us":86400000001', '"hang_us":-86400000001',
+        '"hang_us":1.0', '"hang_us":true', '"hang_us":"1"',
+        '"follow_us":5,"hang_us":5', '"follow_us":0,"hang_us":0',
+        '"follow_us":5,"hang_us":null', '"follow_us":null,"hang_us":-5',
         '"tempo":2000', '"tempo":30000,"name":"x"', '"tempo":null', '"tempo":1999',
         '"tempo":30001', '"tempo":12000.0', '"tempo":"12000"', '"tempo":true',
         '"times":{"pan":{"up_us":1,"down_us":2},"colour":{"up_us":3,"down_us":4,"delay_us":5,"curve":"ease-in"}}',
