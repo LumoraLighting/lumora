@@ -5,7 +5,7 @@
 const touched = { "patch-unit": false, "patch-at": false };
 for (const id of Object.keys(touched)) $(id).addEventListener("input", () => { touched[id] = $(id).value.trim() !== ""; });
 
-const RIGHTS = { play: "run cues and tempo", values: "set values", master: "use master, blackout and freeze" };
+const RIGHTS = { play: "run cues and tempo", values: "set values", master: "use master and blackout" };
 const STATES = { off: "Off", starting: "Starting", waiting: "Waiting for its program", ready: "On", running: "Running", stopped: "Stopped" };
 
 function drawInstalled(plugins) {

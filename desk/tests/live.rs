@@ -475,47 +475,53 @@ fn undo_goes_on_in_a_show_that_was_saved_and_closed() {
 }
 
 #[test]
-fn the_light_can_be_frozen() {
+fn a_cue_takes_what_it_sets_unless_freeze_is_on() {
     let mut r = load("[]");
     run(
         &mut r,
         0,
         &["f 1", "dimmer 40", "store 1", "dimmer 80", "store 2"],
     );
-    run(&mut r, 0, &["clear", "time 1 0", "time 2 0", "g"]);
-    assert_eq!(out(&mut r, 0, DIMMER), 102);
-    assert_eq!(
-        run(&mut r, 0, &["freeze"]),
-        "FROZEN, the light stays as it is"
+    run(&mut r, 0, &["dimmer 60", "store 3", "clear"]);
+    run(
+        &mut r,
+        0,
+        &["time 1 0", "time 2 0", "time 3 0", "g", "dimmer 100"],
     );
+    assert_eq!(out(&mut r, 0, DIMMER), 255);
+    let held = |r: &Runner| {
+        let view = r.view(0).unwrap();
+        let unit = view["units"][0]["programmer"].as_bool().unwrap();
+        (view["passed"].as_u64().unwrap(), unit)
+    };
+    assert_eq!(held(&r), (0, true));
     run(&mut r, 0, &["g"]);
-    assert_eq!(out(&mut r, 0, DIMMER), 102);
-    let view = r.view(0).unwrap();
-    assert_eq!(
-        (&view["frozen"], &view["saved"]),
-        (&true.into(), &false.into())
-    );
-    // What it would be is still told.
+    assert_eq!(out(&mut r, 0, DIMMER), 204);
+    assert_eq!(held(&r), (1, false));
+    assert!(run(&mut r, 0, &["s"]).contains("cues have taken 1 values"));
     let why = run(&mut r, 0, &["why 1 dimmer"]);
     assert!(
-        why.contains("cue 2") && why.contains("the light is frozen at 40%"),
+        why.contains("cue 2") && why.contains("over set by hand (100%)"),
         "{why}"
     );
-    assert!(run(&mut r, 0, &["s"]).contains("FROZEN"));
-    run(&mut r, 0, &["master 50"]);
-    assert_eq!(out(&mut r, 0, DIMMER), 51);
-    run(&mut r, 0, &["master 100"]);
-    assert_eq!(run(&mut r, 0, &["freeze off 2"]), "the light follows again");
-    assert_eq!(out(&mut r, S, DIMMER), 153);
-    assert_eq!(out(&mut r, 2 * S, DIMMER), 204);
-    for bad in [
-        "freeze x",
-        "freeze on 2",
-        "freeze off x",
-        "freeze off -1",
-        "freeze 2",
-    ] {
-        assert!(r.command(bad, 2 * S).is_err(), "{bad}");
+    // The same value again takes it back, and a change counts from what is seen.
+    run(&mut r, 0, &["dimmer 100"]);
+    assert_eq!((out(&mut r, 0, DIMMER), held(&r)), (255, (0, true)));
+    run(&mut r, 0, &["c 2", "dimmer by -10"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 179);
+    // It is still in the programmer.
+    let on = run(&mut r, 0, &["c 3", "freeze"]);
+    assert_eq!(on, "freeze is on, no cue takes what is set by hand");
+    assert_eq!((out(&mut r, 0, DIMMER), held(&r)), (179, (0, true)));
+    run(&mut r, 0, &["c 1", "c 2"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 179);
+    assert_eq!(r.view(0).unwrap()["freeze"], true);
+    assert!(run(&mut r, 0, &["s"]).contains("freeze is on"));
+    run(&mut r, 0, &["freeze off"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 204);
+    run(&mut r, 0, &["r"]);
+    assert_eq!(out(&mut r, 100 * S, DIMMER), 179);
+    for bad in ["freeze x", "freeze on 2", "freeze off 2"] {
+        assert!(r.command(bad, 100 * S).is_err(), "{bad}");
     }
-    assert_eq!(r.view(2 * S).unwrap()["frozen"], false);
 }

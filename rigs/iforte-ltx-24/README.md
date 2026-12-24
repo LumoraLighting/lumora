@@ -51,7 +51,7 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `programmer 2`, `programmer new Blue`, `programmer copy 1 Warm` | Work in another version of what is set by hand. Each holds its own values, and `clear` and `store` are for the one that is worked in. `programmers` lists them |
 | `programmer only 2 3` | Show this version and pause the others, with a fade of 3 seconds. `programmer pause 2` and `programmer on 2` do it for one |
 | `programmer priority 2 7` | Where several are on and set the same, the highest priority wins, then the one that is worked in |
-| `freeze`, `freeze off 3` | Hold the light as it is, also where effects are, while cues, effects and what is set go on without being seen. Off again at once, or with a fade of 3 seconds. Master and blackout still work |
+| `freeze`, `freeze off` | On: no cue takes what you set by hand. Off: a cue that sets the same as you takes it, and you take it back when you set it again |
 | `dimmer by -10`, `pan by 10deg` | Change each unit once, from what it is now |
 | `colour_wheel_1 dmx 43` | Set the DMX value from Robe's chart, for wheels and the shutter |
 | `attributes` | List the names that can be set |
@@ -99,7 +99,7 @@ You can also open, begin and save shows in the menu **File** on the control page
 - If there are changes that are not saved, Lumora asks first. In the terminal, `open!` and `new!` throw them away.
 - A new show sends its universes to the same places as the one before. A show that you open sends to its own.
 
-Programmer values override the cues until `clear`. Use it after each `store`, or the same values also go into the next cue. Values track: a cue keeps what earlier cues set until it is changed.
+What you set by hand lies over the cues until a cue sets the same, or until `clear`. The programmer keeps the values also when a cue has taken them. Use `clear` after each `store`, or the same values also go into the next cue. Values track: a cue keeps what earlier cues set until it is changed.
 
 An example with two cues:
 
@@ -373,7 +373,7 @@ Turn them on and off under Plugins on the control page, or with commands:
 
 `breathe` is an example that makes all dimmers breathe slowly. It needs Python 3. Its part for the canvas sets how fast and how deep.
 
-- What a plugin sets lies over the cues. Your own values win over it until `clear`.
+- What a plugin sets lies over the cues. Your own values win over it until `clear`, and no cue takes either of them.
 - When it stops, crashes or is turned off, what it has set is gone and the cues show again.
 - One that fails is started again after 2 seconds. After three times in a row it is given up, and `plugins` says why. Everything it writes is in `.lumora/plugins/NAME.log`.
 - A slow or greedy plugin cannot hold up the light. All of them share a small part of the engine's time.

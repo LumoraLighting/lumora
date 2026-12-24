@@ -395,6 +395,7 @@ fn units_wait_while_something_else_lights_them() {
         values: vec![(dimmer.0.clone(), dimmer.1.clone(), 65_535)],
         ..Edit::default()
     };
+    act(&mut stage, Do::Freeze(Some(true)), 0).unwrap();
     act(&mut stage, Do::Edit(Box::new(light)), 0).unwrap();
     act(&mut stage, Do::Goto("b".into()), 0).unwrap();
     assert_eq!(pan_and_dimmer(&mut stage, 5 * S), (0, 255));
@@ -772,4 +773,59 @@ fn it_tells_where_a_value_comes_from() {
     assert!((30000..36000).contains(&cyan.sources[0].cover), "{cyan:?}");
     assert!(why(&stage, "cyan", 4 * S).sources.is_empty());
     assert_eq!(why(&stage, "dimmer", 4 * S).sources.len(), 3);
+}
+
+#[test]
+fn what_cues_have_taken_is_told_and_kept() {
+    let list = || {
+        let mut cues = CueList::new();
+        cues.add_cue("a", "1", &[("one", "dimmer", Some(10_000))])
+            .unwrap();
+        cues.add_cue("b", "2", &[("one", "dimmer", Some(20_000))])
+            .unwrap();
+        main(cues, &[])
+    };
+    let mut stage = with(list());
+    let light = |whole| Edit {
+        whole,
+        lists: if whole { list() } else { Vec::new() },
+        values: vec![("one".into(), "dimmer".into(), 65_535)],
+        ..Edit::default()
+    };
+    let passed = |stage: &mut Stage| match stage.ask(&Ask::Look, S) {
+        Ok(Answer::Look(look)) => look.passed.len(),
+        other => panic!("{other:?}"),
+    };
+    let last = |stage: &mut Stage| match stage.ask(&Ask::Why("one".into()), S) {
+        Ok(Answer::Why(all)) => {
+            let dimmer = all.into_iter().find(|w| w.attribute == "dimmer").unwrap();
+            let hand = dimmer.sources.iter().position(|s| s.from == Origin::Hand);
+            (hand, dimmer.sources.len(), dimmer.plain)
+        }
+        other => panic!("{other:?}"),
+    };
+    act(&mut stage, Do::Go, 0).unwrap();
+    act(&mut stage, Do::Edit(Box::new(light(false))), 0).unwrap();
+    assert_eq!(
+        (passed(&mut stage), last(&mut stage)),
+        (0, (Some(1), 2, 65_535))
+    );
+    act(&mut stage, Do::Go, 0).unwrap();
+    assert_eq!(
+        (passed(&mut stage), last(&mut stage)),
+        (1, (Some(0), 2, 20_000))
+    );
+    // Another desk that sends all anew takes nothing back, and a crash does not.
+    act(&mut stage, Do::Edit(Box::new(light(true))), S).unwrap();
+    assert_eq!((passed(&mut stage), last(&mut stage).2), (1, 20_000));
+    let mut next = with(list());
+    next.resume(stage.keep()).unwrap();
+    assert_eq!((passed(&mut next), last(&mut next).2), (1, 20_000));
+    act(&mut stage, Do::Freeze(None), S).unwrap();
+    assert_eq!((passed(&mut stage), last(&mut stage).2), (0, 65_535));
+    act(&mut stage, Do::Freeze(None), S).unwrap();
+    assert_eq!(passed(&mut stage), 1);
+    // The same value, set again.
+    act(&mut stage, Do::Edit(Box::new(light(false))), S).unwrap();
+    assert_eq!((passed(&mut stage), last(&mut stage).2), (0, 65_535));
 }

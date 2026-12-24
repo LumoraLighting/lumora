@@ -833,15 +833,8 @@ impl Runner {
         }
         if word == "freeze" {
             self.link.act(freeze(rest.trim())?, now_us)?;
-            let on = self.look(now_us)?.frozen;
-            return Ok(Reply::Text(
-                if on {
-                    FROZEN
-                } else {
-                    "the light follows again"
-                }
-                .into(),
-            ));
+            let on = self.look(now_us)?.freeze;
+            return Ok(Reply::Text(if on { FREEZE } else { NO_FREEZE }.into()));
         }
         // An empty line is go.
         if !(word.is_empty() || actions::known(word) || self.editor.sets(word)) {
@@ -1067,6 +1060,8 @@ impl Runner {
         let Answer::Values { plain, .. } = self.link.ask(Ask::Values, now_us)? else {
             return Err(ODD.into());
         };
+        let look = self.look(now_us)?;
+        let passed = self.passed(&look);
         let units = self.editor.having(attribute, false);
         let level = |t: &Target| {
             let name = t.name(attribute);
@@ -1075,6 +1070,7 @@ impl Runner {
                 u16::try_from(default).ok()
             };
             let own = self.editor.own(&t.unit, &name);
+            let own = own.filter(|_| !passed.contains(&t.key(attribute)));
             let now = own.or_else(|| plain.get(&t.unit, &name));
             Some((t.clone(), now.or_else(default)?))
         };
@@ -1191,7 +1187,8 @@ impl Runner {
     fn tell(&mut self, now_us: i64, fresh: bool) -> Result<(), String> {
         let revision = Some(self.editor.revision());
         let mut stored = self.editor.take_stored();
-        if self.sent.revision == revision && stored.is_none() {
+        let touched = self.editor.take_touched();
+        if self.sent.revision == revision && stored.is_none() && touched.is_empty() {
             return Ok(());
         }
         let hands_us = self.editor.take_hands_us();
@@ -1233,7 +1230,8 @@ impl Runner {
         let mut values = Vec::new();
         let over = self.editor.over_cues();
         for (key, &v) in &over {
-            if old.remove(key) != Some(v) {
+            // One that is set again goes over the cue that has taken it.
+            if old.remove(key) != Some(v) || touched.contains(key) {
                 values.push((key.0.clone(), key.1.clone(), v));
             }
         }
@@ -1275,6 +1273,16 @@ impl Runner {
         let result = self.command(line, now_us);
         self.editor.set_gesture(None);
         result
+    }
+
+    /// What cues have taken from the programmer that is worked in.
+    fn passed<'a>(&self, look: &'a Look) -> HashSet<&'a Key> {
+        let hand = self.editor.hands().0.get(&self.editor.hand());
+        match hand.is_some_and(|h| h.on) {
+            true => look.passed.iter().collect(),
+            // Cues have nothing to do with one that is paused.
+            false => HashSet::new(),
+        }
     }
 
     /// Bring [`Runner::linked`] up to date.
@@ -1354,7 +1362,13 @@ impl Runner {
         };
         let mut held: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         let mut own: HashMap<(&str, &str), u16> = HashMap::new();
-        for ((unit, attribute), v) in self.editor.programmer() {
+        let passed = self.passed(&look);
+        for (key, v) in self
+            .editor
+            .programmer()
+            .filter(|(k, _)| !passed.contains(k))
+        {
+            let (unit, attribute) = key;
             held.entry(unit).or_default().insert(attribute);
             own.insert((unit, attribute), v);
         }
@@ -1615,7 +1629,9 @@ impl Runner {
             "default_time": self.fade.up_us as f64 / 1e6,
             "master": master(look.master),
             "blackout": look.blackout,
-            "frozen": look.frozen,
+            "freeze": look.freeze,
+            // Values set by hand that cues have taken.
+            "passed": look.passed.len(),
             "tempo": f64::from(look.tempo) / SPEED_UNIT,
             "beat": look.beat,
             "outputs": show.outputs.describe(&editor::universes(self.editor.patch())),
@@ -1708,8 +1724,8 @@ impl Runner {
         if moving > 0 {
             out.push_str(&format!(" | effects on {moving} units"));
         }
-        if look.frozen {
-            out.push_str(&format!(" | {FROZEN}"));
+        if look.freeze {
+            out.push_str(&format!(" | {FREEZE}"));
         }
         if let Some(dark) = dark(look.blackout, look.master) {
             out.push_str(&format!(" | {dark}"));
@@ -1717,9 +1733,14 @@ impl Runner {
         for (name, n) in &look.plugins {
             out.push_str(&format!(" | plugin {name}: {n} values over the cues"));
         }
-        let values = self.editor.over_cues().len();
-        if values > 0 {
+        let all = self.editor.over_cues().len();
+        let passed = look.passed.len().min(all);
+        if all > passed {
+            let values = all - passed;
             out.push_str(&format!(" | programmer: {values} values override the cues"));
+        }
+        if passed > 0 {
+            out.push_str(&format!(" | cues have taken {passed} values set by hand"));
         }
         Ok(out)
     }
@@ -1753,15 +1774,13 @@ fn percent(level: &str) -> Option<u16> {
     level.map(|l| (l * 655.35).round() as u16)
 }
 
-const FROZEN: &str = "FROZEN, the light stays as it is";
+const FREEZE: &str = "freeze is on, no cue takes what is set by hand";
+const NO_FREEZE: &str = "freeze is off, a cue takes what it sets from the programmer";
 
 fn freeze(rest: &str) -> Result<Do, String> {
-    let words: Vec<&str> = rest.split_whitespace().collect();
-    match words[..] {
-        [] => Ok(Do::Freeze(None, 0)),
-        ["on"] => Ok(Do::Freeze(Some(true), 0)),
-        ["off"] => Ok(Do::Freeze(Some(false), 0)),
-        ["off", time] => Ok(Do::Freeze(Some(false), editor::seconds(time)?)),
+    match rest {
+        "" => Ok(Do::Freeze(None)),
+        "on" | "off" => Ok(Do::Freeze(Some(rest == "on"))),
         _ => Err(actions::wrong_use("freeze")),
     }
 }

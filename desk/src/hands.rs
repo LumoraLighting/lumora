@@ -1,6 +1,7 @@
 //! Programmers: what is set by hand, in as many versions as needed.
 //!
-//! Each holds values of its own. Those that are on lie over the cues. Where more
+//! Each holds values of its own. Those that are on lie over the cues, until a cue
+//! sets the same after them (see the playback of the engine). Where more
 //! than one has the same value, the one with the highest priority wins, then the
 //! one that is worked in, and then the one that was turned on last. One that is
 //! paused keeps its values and does nothing to the light, also while it is

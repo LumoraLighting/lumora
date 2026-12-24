@@ -7,7 +7,7 @@
 //!
 //! The one desk may do everything. Programs beside it are plugins: the desk lets
 //! each of them in with a key of its own and says what it may do, see
-//! [`Rights`]. What a plugin sets lies over the cues and under the programmer,
+//! [`Rights`]. What a plugin sets lies over all cues and under the programmer,
 //! and is gone as soon as the plugin is.
 //!
 //! A client that shows what goes on need not ask again and again: after a
@@ -27,6 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -116,7 +117,7 @@ pub struct Rights {
     pub play: bool,
     /// Set values, see [`Request::Set`].
     pub values: bool,
-    /// Master, blackout and freeze.
+    /// Master and blackout.
     pub master: bool,
 }
 
@@ -266,9 +267,8 @@ pub enum Do {
     Blackout(Option<bool>),
     /// 65535 is full.
     Master(u16),
-    /// Hold the light as it is, or let it follow again in so many microseconds.
-    /// Without a word it is the other one.
-    Freeze(Option<bool>, i64),
+    /// Whether no cue takes anything from [`Edit::values`]. On, off or the other one.
+    Freeze(Option<bool>),
     Edit(Box<Edit>),
     /// End the streams and the engine.
     Stop,
@@ -303,7 +303,9 @@ pub struct Edit {
     pub lists: Vec<ListEdit>,
     /// What they hold is released.
     pub lists_gone: Vec<u64>,
-    /// Unit, attribute and value. They override the cues.
+    /// Unit, attribute and value. They override the cues until a cue sets the same,
+    /// see [`Do::Freeze`]. If not `whole`, these are set now, also where the value is
+    /// the one from before.
     pub values: Vec<(String, String, u16)>,
     pub values_gone: Vec<(String, String)>,
     /// How long the change of these values takes, if not at once.
@@ -398,8 +400,6 @@ pub struct Why {
     pub effect: Vec<Source>,
     /// What is added to it, see [`crate::effects::offset_of`]. All of them are.
     pub offset: Vec<Source>,
-    /// Where it is held while the light is frozen, before the master.
-    pub frozen: Option<u16>,
     /// What comes of the sources, and that with effects, master and blackout.
     pub plain: u16,
     pub output: u16,
@@ -492,8 +492,10 @@ pub struct Look {
     pub beat: f64,
     pub master: u16,
     pub blackout: bool,
-    /// The light is held, see [`Do::Freeze`].
-    pub frozen: bool,
+    /// See [`Do::Freeze`].
+    pub freeze: bool,
+    /// Unit and attribute of what cues have taken from [`Edit::values`].
+    pub passed: Arc<Vec<(String, String)>>,
     pub sending: bool,
     pub universes: Vec<i64>,
     /// Plugins that have set values, and how many.
