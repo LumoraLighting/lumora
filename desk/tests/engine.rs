@@ -329,6 +329,8 @@ fn another_show_goes_on_with_the_same_engine() {
     let stage = Stage::new("another show");
     let mut desk = Desk::open(stage.send("a.json"));
     desk.say("f all\ndimmer 100\nstore 1\nclear\nrelease 1.5\nsave\ng\n");
+    // Until then, the light is from the value set by hand.
+    desk.until("cue 1 |");
     stage.wait_for(DIMMER, 255);
     let b = stage.home.join("b.json");
     stage.drain();
@@ -349,9 +351,12 @@ fn another_show_goes_on_with_the_same_engine() {
     }
     assert!(between > 20, "{between}");
     desk.say("f all\ndimmer 40\nstore 1\nclear\nsave\ng\n");
+    desk.until("cue 1 |");
     stage.wait_for(DIMMER, 102);
 
-    // The engine knows which show it has, also when it has crashed.
+    // The engine knows which show it has, also when it has crashed. What was done
+    // within the last 0.1 s may be lost.
+    std::thread::sleep(Duration::from_secs(1));
     signal(worker(&stage), "-KILL");
     desk.until("started again");
     stage.wait_for(DIMMER, 102);
