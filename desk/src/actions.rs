@@ -275,7 +275,7 @@ pub const ACTIONS: &[Action] = &[
     a(
         Cues,
         "hang CUE SECONDS|off",
-        "Start the next cue by itself after the fades",
+        "Start the next cue by itself, timed from when the fades are complete",
     ),
     a(
         Cues,
