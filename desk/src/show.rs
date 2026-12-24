@@ -556,6 +556,7 @@ impl Show {
                 each.retain(|id, _| !units.contains(id));
             }
         }
+        self.places.retain(|id, _| !units.contains(id));
     }
 
     pub fn dumps(&self) -> String {
