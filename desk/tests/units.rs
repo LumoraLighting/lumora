@@ -242,3 +242,22 @@ fn the_family_of_a_unit_can_be_asked() {
     assert_eq!(editor.family("unit"), None);
     assert_eq!(editor.family_of("nothing"), None);
 }
+
+#[test]
+fn robe_is_known_as_its_files_write_it() {
+    let load = |text: &str| Profile::loads(text).unwrap();
+    for (manufacturer, family) in [
+        ("Robe", Some("Robe T")),
+        ("Robe Lighting", Some("Robe T")),
+        ("ROBE LIGHTING S.R.O.", Some("Robe T")),
+        ("Robe Lights", None),
+        ("Robe Lighting Copies", None),
+        ("Robert", None),
+    ] {
+        let t1 = made_up(manufacturer, "Robin T1 Profile", "1");
+        let types = Types::from([("unit".to_string(), load(PROFILE)), ("t1".to_string(), t1)]);
+        let rig = Rig::of_one_type(PATCH, FIXTURES, "unit", types).unwrap();
+        let editor = Editor::new(rig, Show::default());
+        assert_eq!(editor.family("t1"), family, "{manufacturer}");
+    }
+}

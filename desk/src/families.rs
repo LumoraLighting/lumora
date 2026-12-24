@@ -19,14 +19,15 @@ pub type Families = BTreeMap<String, Option<String>>;
 /// A family that is known from the start.
 struct Known {
     family: &'static str,
-    manufacturer: &'static str,
+    /// The ways in which the manufacturer is written.
+    manufacturer: &'static [&'static str],
     /// The model has one of these as a whole word.
     words: &'static [&'static str],
 }
 
 const KNOWN: &[Known] = &[Known {
     family: "Robe T",
-    manufacturer: "Robe",
+    manufacturer: &["Robe", "Robe Lighting", "Robe Lighting s.r.o."],
     words: &["T1", "T2"],
 }];
 
@@ -46,7 +47,8 @@ fn from_start(profile: &Profile) -> Option<&'static str> {
     let model = file["model"].as_str()?;
     let fits = |k: &&Known| {
         let mut words = model.split(|c: char| !c.is_alphanumeric());
-        manufacturer.eq_ignore_ascii_case(k.manufacturer)
+        let mut ways = k.manufacturer.iter();
+        ways.any(|own| manufacturer.eq_ignore_ascii_case(own))
             && words.any(|w| k.words.iter().any(|own| w.eq_ignore_ascii_case(own)))
     };
     KNOWN.iter().find(fits).map(|k| k.family)
