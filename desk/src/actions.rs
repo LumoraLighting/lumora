@@ -179,7 +179,7 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Values,
-        "preset [NUMBER] NAME",
+        "preset [NUMBER] NAME [as selective|global|family|universal]",
         "Save the values as a preset",
     ),
     a(Values, "use PRESET", "Use a preset"),
@@ -547,7 +547,8 @@ pub const ACTIONS: &[Action] = &[
 const MORE: &[(&str, &str)] = &[
     ("f", "for example f 1 thru 12, f 1 5 9, f Front, f group 2, or f 25.1 thru 25.4 for cells"),
     ("why", "what sets each value, what it covers, and what is sent. The one that wins comes first"),
-    ("update", "each value set by hand goes into the cue that the current cue has it from, which is the current one or one before it. What no cue up to there has stays in the programmer. In a list with tracking off, the cues after the current one stay as they are. With preset, each value that the current cue has from a preset goes into that preset, so all cues that are linked to it follow. A preset with one value for all units gives all of them the new one, and keeps a value for each unit if there are two. Other values are left"),
+    ("preset", "as says which layer the new values go into: selective keeps one for each unit, global one for the type of each unit, family one for its family, or its type if it has none, and universal one for all units. Without as it is the type of the last save, which is family for a new preset and universal for an old one with a value for all units. The saved units lose narrower values of what is saved, and where they differ, the unit with the lowest number gives the shared value and the others keep their own. Pan and tilt are kept for each unit"),
+    ("update", "each value set by hand goes into the cue that the current cue has it from, which is the current one or one before it. What no cue up to there has stays in the programmer. In a list with tracking off, the cues after the current one stay as they are. With preset, each value that the current cue has from a preset goes into that preset, into the layer that it comes from: the unit's own, its type, its family or universal. All cues that are linked to it follow. A preset from before layers that has one value for all units gives all of them the new one, and keeps a value for each unit if there are two. Other values are left"),
     ("store", "it takes the values set by hand. only, track or to CUE at the end says how far the change goes on"),
     ("in", "changes the cue without what is set by hand. It takes the selected units if there is no for. PERCENT can be 40 thru 60, 45deg or dmx 128 too. AMOUNT can be 10, -5%, 10deg or -10 thru 10. only, track or to CUE before for says how far it goes on, and with by it can be at the end too. thru changes all cues from the first to the second: a value or release is set in the first and goes on through the others, off takes it out of each, by changes what each has, and to CUE is for one cue"),
     ("time", "a part is dimmer, position, colour, beam or an attribute. It can have UP DOWN DELAY too"),

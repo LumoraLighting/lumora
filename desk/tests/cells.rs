@@ -199,7 +199,7 @@ fn cues_groups_and_presets_know_cells() {
     say(&mut r, "f 1");
     // The same colour on all cells is a colour for everything.
     say(&mut r, "magenta 100");
-    say(&mut r, "preset green");
+    say(&mut r, "preset green as universal");
     say(&mut r, "clear");
     say(&mut r, "f 1 2 3");
     assert_eq!(say(&mut r, "use green"), "green on 2 of 3 units");

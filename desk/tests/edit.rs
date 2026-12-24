@@ -484,11 +484,18 @@ fn position_presets_belong_to_each_unit() {
 #[test]
 fn a_common_value_can_be_split_between_units() {
     let mut r = empty();
-    run(&mut r, 0, &["f 1", "cyan 100", "preset mix", "clear"]);
+    run(&mut r, 0, &["f 1", "cyan 100", "preset mix as selective"]);
+    run(&mut r, 0, &["clear"]);
+    let mut r = before_layers(r);
     run(
         &mut r,
         0,
-        &["f 1 thru 2", "cyan 0 thru 40", "preset mix", "clear"],
+        &[
+            "f 1 thru 2",
+            "cyan 0 thru 40",
+            "preset mix as selective",
+            "clear",
+        ],
     );
     run(&mut r, 0, &["f all", "use mix"]);
     assert_eq!([1, 2, 3].map(|n| channel(&mut r, 0, n, 14)), [0, 102, 255]);
@@ -943,11 +950,36 @@ fn update_says_that_a_list_with_a_higher_priority_goes_first() {
     assert!(out.contains("Accent has a higher priority"), "{out}");
 }
 
+/// Make the presets as they were before layers, where one value that all saved
+/// units had was for all units.
+fn before_layers(r: Runner) -> Runner {
+    let mut file = saved(&r);
+    file.as_object_mut().unwrap().remove("preset_shared");
+    file.as_object_mut().unwrap().remove("preset_types");
+    for preset in file["presets"].as_object_mut().unwrap().values_mut() {
+        for level in preset.as_object_mut().unwrap().values_mut() {
+            let mut each = level.as_object().unwrap().values();
+            let first = each.next().unwrap().clone();
+            if each.all(|v| *v == first) {
+                *level = first;
+            }
+        }
+    }
+    let show = file.to_string();
+    Runner::load(PATCH, FIXTURES, PROFILE, &show, 0).unwrap()
+}
+
 /// Units 1 to 3 have dimmer from preset Low at 40, in cues 1, 2 and 3 of the
 /// first list. Cue 3 is current and tracks the others.
 fn on_a_preset() -> Runner {
     let mut r = empty();
-    run(&mut r, 0, &["f 1", "dimmer 40", "preset 1 Low", "clear"]);
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 40", "preset 1 Low as selective"],
+    );
+    run(&mut r, 0, &["clear"]);
+    let mut r = before_layers(r);
     for cue in 1..=3 {
         let unit = format!("f {cue}");
         let store = format!("store {cue}");
@@ -1133,7 +1165,20 @@ fn update_preset_writes_the_values_of_cells() {
     let mut r = Runner::open(rig, "[]", 0).unwrap();
     run(&mut r, 0, &["patch 1 bar 1.1", "patch 2 bar 1.101"]);
     run(&mut r, 0, &["f 1 2", "dimmer 100", "store 1", "clear"]);
-    run(&mut r, 0, &["f 1", "cyan 50", "preset 1 Pale", "clear"]);
+    run(&mut r, 0, &["f 1", "cyan 50", "preset 1 Pale as selective"]);
+    run(&mut r, 0, &["clear"]);
+    // As a preset from before layers, with one value for all units.
+    let mut show = saved(&r);
+    show.as_object_mut().unwrap().remove("preset_shared");
+    show.as_object_mut().unwrap().remove("preset_types");
+    let cyan = &mut show["presets"]["preset-1"]["cyan"];
+    *cyan = cyan.as_object().unwrap().values().next().unwrap().clone();
+    let bar = include_str!("../../profiles/generic-bar-8-rgb.json");
+    let rig = Rig {
+        units: Units::new(),
+        types: [("bar".to_string(), Profile::loads(bar).unwrap())].into(),
+    };
+    let mut r = Runner::open(rig, &show.to_string(), 0).unwrap();
     run(&mut r, 0, &["f 1 2", "use 1", "store 1", "clear", "c 1"]);
     let cyan = |r: &mut Runner| {
         r.tick(0).unwrap();

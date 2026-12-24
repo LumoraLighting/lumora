@@ -333,6 +333,18 @@ fn in_presets(r: &Runner) -> Vec<String> {
     units.flat_map(|u| u.keys().cloned()).collect()
 }
 
+/// The same show with all presets as they were before layers, where what was
+/// saved for each unit is all they have.
+fn before_layers(r: &Runner) -> Runner {
+    let mut show = Show::loads(&r.show()).unwrap();
+    let ids: Vec<String> = show.presets.iter().map(|(id, _)| id.clone()).collect();
+    for id in ids {
+        show.set_preset_shared(&id, None).unwrap();
+        show.set_preset_type(&id, PresetType::ColourFamily).unwrap();
+    }
+    family_desk(&show.dumps())
+}
+
 /// Preset Mix, made on the T1 lamps 31 and 32 with a colour each.
 fn mix(r: &mut Runner) {
     say(r, "f 31");
@@ -343,7 +355,7 @@ fn mix(r: &mut Runner) {
     say(r, "cyan 60");
     say(r, "yellow 70");
     say(r, "pan 90");
-    say(r, "preset Mix");
+    say(r, "preset Mix as selective");
     say(r, "clear");
 }
 
@@ -353,6 +365,7 @@ fn a_lamp_that_is_not_in_a_preset_takes_from_its_type_and_family() {
     let (ten, sixty) = (sent(&mut r, 10), sent(&mut r, 60));
     let twenty = sent(&mut r, 20);
     mix(&mut r);
+    let mut r = before_layers(&r);
     let shown = r.show();
 
     say(&mut r, "f 33 34 32");
@@ -387,8 +400,9 @@ fn the_same_type_goes_before_the_family_and_the_lowest_number_first() {
     say(&mut r, "cyan 50");
     say(&mut r, "f 99");
     say(&mut r, "cyan 30");
-    say(&mut r, "preset Blue");
+    say(&mut r, "preset Blue as selective");
     say(&mut r, "clear");
+    let mut r = before_layers(&r);
     // 99 is the lowest number, though its id comes after that of 100.
     say(&mut r, "f 101 35");
     say(&mut r, "use Blue");
@@ -398,8 +412,9 @@ fn the_same_type_goes_before_the_family_and_the_lowest_number_first() {
 
     say(&mut r, "f 34");
     say(&mut r, "cyan 10");
-    say(&mut r, "preset Blue");
+    say(&mut r, "preset Blue as selective");
     say(&mut r, "clear");
+    let mut r = before_layers(&r);
     say(&mut r, "f 101 35");
     say(&mut r, "use Blue");
     assert_eq!(level(&r, 101, "cyan"), thirty);
@@ -412,6 +427,7 @@ fn cues_and_programmers_follow_what_was_taken() {
     let mut r = patched();
     let [ten, thirty, forty, fifty] = [10, 30, 40, 50].map(|p| sent(&mut r, p));
     mix(&mut r);
+    let mut r = before_layers(&r);
     say(&mut r, "f 33 34");
     say(&mut r, "use Mix");
     say(&mut r, "store 1");
@@ -450,7 +466,7 @@ fn cues_and_programmers_follow_what_was_taken() {
     // A value of its own goes first from then on.
     say(&mut r, "f 34");
     say(&mut r, "cyan 50");
-    say(&mut r, "update preset");
+    say(&mut r, "preset Mix as selective");
     say(&mut r, "clear");
     assert_eq!(level(&r, 34, "cyan"), fifty);
     assert_eq!(level(&r, 33, "cyan"), forty);
@@ -463,8 +479,9 @@ fn cells_take_from_cells_and_from_whole_units() {
     say(&mut r, "f 41");
     say(&mut r, "cells");
     say(&mut r, "cyan 10 thru 60");
-    say(&mut r, "preset Steps");
+    say(&mut r, "preset Steps as selective");
     say(&mut r, "clear");
+    let mut r = before_layers(&r);
     say(&mut r, "f 42");
     say(&mut r, "use Steps");
     assert_eq!(
@@ -478,8 +495,9 @@ fn cells_take_from_cells_and_from_whole_units() {
     say(&mut r, "cyan 60");
     say(&mut r, "f 44");
     say(&mut r, "cyan 10");
-    say(&mut r, "preset Red");
+    say(&mut r, "preset Red as selective");
     say(&mut r, "clear");
+    let mut r = before_layers(&r);
     say(&mut r, "f 42");
     assert!(wrong(&mut r, "use Red").contains("no values"));
     say(&mut r, "family bar LEDs");
@@ -510,6 +528,9 @@ fn typed() -> (String, [String; 4]) {
         PresetType::Global,
         PresetType::Universal,
     ];
+    for id in &ids {
+        show.set_preset_shared(id, None).unwrap();
+    }
     for (id, to) in ids.iter().zip(types) {
         show.set_preset_type(id, to).unwrap();
     }
@@ -720,7 +741,11 @@ fn a_deleted_preset_has_its_shared_values_when_it_is_back() {
     let show = Show::loads(&r.show()).unwrap();
     let new = show.presets.find("Sel").unwrap();
     assert_ne!(new, ids[0]);
-    assert_eq!(show.preset_shared(&new), None);
+    let own = Layers {
+        families: of("Robe T", &[("cyan", 6554)]),
+        ..Layers::default()
+    };
+    assert_eq!(show.preset_shared(&new), Some(&own));
 }
 
 #[test]
@@ -792,20 +817,20 @@ fn shared_mix(layers: Layers) -> (Runner, String) {
     let mut r = patched();
     say(&mut r, "f 31");
     say(&mut r, "cyan 10");
-    say(&mut r, "preset Mix");
+    say(&mut r, "preset Mix as selective");
     say(&mut r, "clear");
-    let (text, id) = with_layers(&own_only(&r.show()), layers);
+    let (text, id) = with_layers(&r.show(), layers);
     (family_desk(&text), id)
 }
 
-/// Keep what the presets have for all units as the value of unit 31 alone, as it
-/// is in a preset that is recorded in layers.
-fn own_only(show: &str) -> String {
+/// Keep the value that unit 31 has in each preset as one for all units, as it
+/// can be in a preset from before layers.
+fn for_all(show: &str) -> String {
     let mut file: Value = serde_json::from_str(show).unwrap();
     for preset in file["presets"].as_object_mut().unwrap().values_mut() {
         for level in preset.as_object_mut().unwrap().values_mut() {
-            if level.is_u64() {
-                *level = json!({ "unit-31": level.clone() });
+            if let Some(value) = level.get("unit-31") {
+                *level = value.clone();
             }
         }
     }
@@ -958,6 +983,10 @@ fn saving_and_updating_a_layered_preset_leaves_the_shared_values() {
     say(&mut r, "cyan 60");
     say(&mut r, "update preset");
     say(&mut r, "clear");
+    // 34 had it from its family.
+    let mut layers = layers;
+    let family = layers.families.get_mut("Robe T").unwrap();
+    family.insert("cyan".into(), sixty as u16);
     assert_eq!(shared(&r), Some(layers));
     assert_eq!(level(&r, 34, "cyan"), sixty);
     assert_eq!(level(&r, 32, "cyan"), 20000);
@@ -965,7 +994,7 @@ fn saving_and_updating_a_layered_preset_leaves_the_shared_values() {
     let file: Value = serde_json::from_str(&r.show()).unwrap();
     let own = file["presets"][&id]["cyan"].as_object().unwrap();
     let own: Vec<&String> = own.keys().collect();
-    assert_eq!(own, ["unit-31", "unit-33", "unit-34"]);
+    assert_eq!(own, ["unit-31", "unit-33"]);
 }
 
 #[test]
@@ -974,13 +1003,13 @@ fn a_value_for_all_units_from_before_goes_after_the_layers() {
     let [ten, fifty] = [10, 50].map(|p| sent(&mut r, p));
     say(&mut r, "f 31");
     say(&mut r, "cyan 10");
-    say(&mut r, "preset Mix");
+    say(&mut r, "preset Mix as selective");
     say(&mut r, "clear");
     let layers = Layers {
         types: of("t2", &[("cyan", 20000)]),
         ..Layers::default()
     };
-    let (text, id) = with_layers(&r.show(), layers);
+    let (text, id) = with_layers(&for_all(&r.show()), layers);
     let mut r = family_desk(&text);
     say(&mut r, "f 32 34");
     say(&mut r, "use Mix");
@@ -1102,4 +1131,345 @@ fn a_value_that_no_layer_gives_any_more_stays_linked() {
     assert!(say(&mut r, "uses preset Mix").contains("cue 1"));
     opens_as_saved(&r);
     assert!(say(&mut family_desk(&r.show()), "uses preset Mix").contains("cue 1"));
+}
+
+/// The type that the state has for preset Mix.
+fn type_of_mix(r: &Runner) -> String {
+    let view = r.view(0).unwrap();
+    let mut all = view["presets"].as_array().unwrap().iter();
+    let found = all.find(|p| p["name"] == "Mix").unwrap();
+    found["type"].as_str().unwrap().to_string()
+}
+
+fn layers_of_mix(r: &Runner) -> Option<Layers> {
+    let show = Show::loads(&r.show()).unwrap();
+    let id = show.presets.find("Mix").unwrap();
+    show.preset_shared(&id).cloned()
+}
+
+/// What Mix gives the cyan of these units, which are put in an empty programmer.
+/// `None` is a unit that it has nothing for.
+fn used<const N: usize>(r: &mut Runner, units: [u64; N]) -> [Option<u64>; N] {
+    units.map(|unit| {
+        say(r, "clear");
+        say(r, &format!("f {unit}"));
+        let found = r.command("use Mix", 0).is_ok();
+        let value = found.then(|| level(r, unit, "cyan"));
+        say(r, "clear");
+        value
+    })
+}
+
+/// Set the cyan of some units and save it in Mix.
+fn save(r: &mut Runner, units: &str, percent: u64, line: &str) {
+    say(r, &format!("f {units}"));
+    say(r, &format!("cyan {percent}"));
+    say(r, line);
+    say(r, "clear");
+}
+
+/// The cyan of units 31 (T1), 32 (T1), 34 (T2), 40 (another maker), 1 (no
+/// family) and 2 (as 1).
+const SIX: [u64; 6] = [31, 32, 34, 40, 1, 2];
+
+#[test]
+fn a_preset_is_saved_in_the_layer_that_is_said() {
+    let mut r = patched();
+    let ten = Some(sent(&mut r, 10));
+    for (to, want) in [
+        ("selective", [ten, None, None, None, None, None]),
+        ("global", [ten, ten, None, None, None, None]),
+        ("family", [ten, ten, ten, None, None, None]),
+        ("universal", [ten; 6]),
+        ("UNIVERSAL", [ten; 6]),
+    ] {
+        let mut r = patched();
+        save(&mut r, "31", 10, &format!("preset Mix as {to}"));
+        assert_eq!(used(&mut r, SIX), want, "{to}");
+        assert_eq!(type_of_mix(&r), to.to_lowercase());
+        opens_as_saved(&r);
+        // A later save without as is in the same layer.
+        let mut r = family_desk(&r.show());
+        save(&mut r, "31", 10, "preset Mix");
+        assert_eq!(used(&mut r, SIX), want, "{to} again");
+        assert_eq!(type_of_mix(&r), to.to_lowercase());
+    }
+    // A new one is a colour family, which is the type for a lamp without one.
+    save(&mut r, "31", 10, "preset Mix");
+    assert_eq!(type_of_mix(&r), "family");
+    assert_eq!(used(&mut r, SIX), [ten, ten, ten, None, None, None]);
+    save(&mut r, "1", 10, "preset Mix");
+    assert_eq!(used(&mut r, [2, 40]), [ten, None]);
+}
+
+#[test]
+fn the_lowest_number_gives_the_shared_value_and_others_keep_their_own() {
+    let mut r = patched();
+    let [ten, thirty, fifty] = [10, 30, 50].map(|p| Some(sent(&mut r, p)));
+    say(&mut r, "f 100");
+    say(&mut r, "cyan 50");
+    say(&mut r, "f 101");
+    say(&mut r, "cyan 30");
+    say(&mut r, "f 99");
+    say(&mut r, "cyan 30");
+    say(&mut r, "f 34");
+    say(&mut r, "cyan 10");
+    say(&mut r, "f 99 100 101 34");
+    say(&mut r, "pan 20");
+    say(&mut r, "preset Mix as global");
+    say(&mut r, "clear");
+    assert_eq!(
+        used(&mut r, [99, 100, 101, 33, 34, 35]),
+        [thirty, fifty, thirty, thirty, ten, ten]
+    );
+    // Pan is for each unit, also in a universal preset.
+    let layers = layers_of_mix(&r).unwrap();
+    let kinds: Vec<&String> = layers.types.keys().collect();
+    assert_eq!(kinds, ["t1", "t2"]);
+    assert!(layers.types.values().all(|v| v.keys().eq(["cyan"])));
+    let mut own = in_presets(&r);
+    own.retain(|u| u == "unit-101");
+    assert_eq!(own.len(), 1, "only its pan");
+}
+
+#[test]
+fn universal_and_selective_values_are_in_one_preset() {
+    let mut r = patched();
+    let [ten, forty, seventy] = [10, 40, 70].map(|p| Some(sent(&mut r, p)));
+    save(&mut r, "31", 10, "preset Mix as universal");
+    save(&mut r, "32", 40, "preset Mix as selective");
+    assert_eq!(used(&mut r, [31, 32, 1]), [ten, forty, ten]);
+
+    // The lamp with its own value saves universal again, and it follows.
+    say(&mut r, "f 32");
+    say(&mut r, "use Mix");
+    say(&mut r, "store 1");
+    say(&mut r, "clear");
+    say(&mut r, "f 32");
+    say(&mut r, "cyan 70");
+    let before = r.show();
+    say(&mut r, "preset Mix as universal");
+    assert_eq!(in_cue(&r, "unit-32").as_u64(), seventy);
+    assert!(!in_presets(&r).iter().any(|u| u == "unit-32"));
+    // One step, with the cue.
+    say(&mut r, "undo");
+    assert_eq!(r.show(), before);
+    say(&mut r, "redo");
+    say(&mut r, "clear");
+    assert_eq!(used(&mut r, [31, 32, 1]), [seventy; 3]);
+}
+
+#[test]
+fn saved_units_lose_narrower_values_and_other_layers_stay() {
+    let layers = each_layer(20000, 30000, 40000);
+    let (mut r, _) = shared_mix(layers.clone());
+    let [ten, fifty] = [10, 50].map(|p| sent(&mut r, p));
+    // 31 is a T1 with a value of its own.
+    let before = r.show();
+    save(&mut r, "31", 50, "preset Mix as universal");
+    let now = layers_of_mix(&r).unwrap();
+    assert_eq!(now.types.len() + now.families.len(), 0);
+    let mut r = family_desk(&r.show());
+    assert_eq!(used(&mut r, [31, 32, 40]), [Some(fifty); 3]);
+
+    // One step takes the save back.
+    let mut r = family_desk(&before);
+    save(&mut r, "31", 50, "preset Mix as universal");
+    for _ in 0..3 {
+        say(&mut r, "undo");
+    }
+    say(&mut r, "f 31");
+    say(&mut r, "cyan 50");
+    let unsaved = r.show();
+    say(&mut r, "preset Mix as universal");
+    say(&mut r, "undo");
+    assert_eq!(r.show(), unsaved);
+    say(&mut r, "clear");
+
+    save(&mut r, "32", 50, "preset Mix as family");
+    let now = layers_of_mix(&r).unwrap();
+    assert!(now.types.is_empty());
+    assert_eq!(now.universal, layers.universal);
+    assert_eq!(
+        used(&mut r, [31, 32, 34, 40]),
+        [ten, fifty, fifty, 40000].map(Some)
+    );
+}
+
+#[test]
+fn a_value_for_a_cell_is_not_hidden() {
+    let layers = Layers {
+        types: of("bar", &[("cyan", 10000)]),
+        ..Layers::default()
+    };
+    let (mut r, _) = shared_mix(layers);
+    let fifty = sent(&mut r, 50);
+    say(&mut r, "f 41.2");
+    say(&mut r, "cyan 50");
+    say(&mut r, "preset Mix as universal");
+    say(&mut r, "clear");
+    for unit in [41, 42] {
+        say(&mut r, &format!("f {unit}"));
+        say(&mut r, "use Mix");
+    }
+    assert_eq!(level(&r, 41, "cyan.2"), fifty);
+    assert_eq!(level(&r, 41, "cyan.1"), 10000);
+    say(&mut r, "clear");
+
+    // And a whole value goes before the cells that were there.
+    save(&mut r, "41", 50, "preset Mix as global");
+    say(&mut r, "f 41 42");
+    say(&mut r, "use Mix");
+    for attribute in ["cyan.1", "cyan.2", "cyan.8"] {
+        assert_eq!(level(&r, 41, attribute), fifty, "{attribute}");
+        assert_eq!(level(&r, 42, attribute), fifty, "{attribute}");
+    }
+}
+
+#[test]
+fn update_preset_changes_the_layer_that_the_value_comes_from() {
+    let layers = each_layer(20000, 30000, 40000);
+    // The unit, the lamps that follow and those that stay.
+    for (unit, follow, stay) in [
+        (31, vec![31], vec![32, 34, 40]),
+        (32, vec![32, 33], vec![31, 34, 40]),
+        (34, vec![34, 35], vec![31, 32, 40]),
+        (40, vec![40, 1], vec![31, 32, 34]),
+    ] {
+        let (mut r, _) = shared_mix(layers.clone());
+        let fifty = sent(&mut r, 50);
+        // Another lamp has it in a cue of its own.
+        let other = *follow.last().unwrap();
+        say(&mut r, &format!("f {unit} {other}"));
+        say(&mut r, "use Mix");
+        say(&mut r, "store 1");
+        say(&mut r, "clear");
+        say(&mut r, "g");
+        let old = stay.iter().map(|&u| used(&mut r, [u])).collect::<Vec<_>>();
+        say(&mut r, &format!("f {unit}"));
+        say(&mut r, "cyan 50");
+        let typed = r.show();
+        let reply = say(&mut r, "update preset");
+        // One step takes it back, also the cues.
+        say(&mut r, "undo");
+        assert_eq!(r.show(), typed, "{unit}");
+        say(&mut r, "redo");
+        assert!(
+            reply.starts_with("preset Mix updated with 1 value"),
+            "{reply}"
+        );
+        say(&mut r, "clear");
+        for &u in &follow {
+            assert_eq!(used(&mut r, [u]), [Some(fifty)], "{unit}: {u}");
+        }
+        let id = match other {
+            1 => "iforte-ltx-01".to_string(),
+            _ => format!("unit-{other}"),
+        };
+        assert_eq!(in_cue(&r, &id), fifty);
+        let now = stay.iter().map(|&u| used(&mut r, [u])).collect::<Vec<_>>();
+        assert_eq!(now, old, "{unit}");
+        opens_as_saved(&r);
+    }
+}
+
+#[test]
+fn a_preset_from_before_that_is_universal_changes_for_all_units() {
+    let mut r = patched();
+    let [ten, fifty] = [10, 50].map(|p| Some(sent(&mut r, p)));
+    save(&mut r, "31", 10, "preset Mix as selective");
+    let old = for_all(&before_layers(&r).show());
+    for line in ["preset Mix", "preset Mix as universal"] {
+        let mut r = family_desk(&old);
+        assert_eq!(type_of_mix(&r), "universal");
+        save(&mut r, "33", 50, line);
+        assert_eq!(used(&mut r, [31, 33, 40, 1]), [fifty; 4], "{line}");
+        assert_eq!(type_of_mix(&r), "universal");
+        say(&mut r, "patch 60 other 8.401");
+        assert_eq!(used(&mut r, [60]), [fifty], "{line}");
+    }
+    // In another layer, the value for all stays for the others, and for lamps
+    // that are patched later.
+    for to in ["selective", "global", "family"] {
+        let mut r = family_desk(&old);
+        save(&mut r, "40", 50, &format!("preset Mix as {to}"));
+        assert_eq!(
+            used(&mut r, [31, 33, 40, 1]),
+            [ten, ten, fifty, ten],
+            "{to}"
+        );
+        say(&mut r, "patch 60 t1 8.401");
+        assert_eq!(used(&mut r, [60]), [ten], "{to}");
+        assert_eq!(type_of_mix(&r), to);
+    }
+}
+
+#[test]
+fn what_a_lamp_borrowed_from_a_preset_from_before_is_kept() {
+    let mut r = patched();
+    let [ten, twenty, fifty, sixty] = [10, 20, 50, 60].map(|p| Some(sent(&mut r, p)));
+    mix(&mut r);
+    let old = before_layers(&r).show();
+    let mut r = family_desk(&old);
+    assert_eq!(type_of_mix(&r), "family");
+    assert_eq!(used(&mut r, [33, 34, 1]), [ten, ten, None]);
+    save(&mut r, "40", 50, "preset Mix as selective");
+    assert_eq!(
+        used(&mut r, [31, 32, 33, 34, 40]),
+        [ten, sixty, ten, ten, fifty]
+    );
+
+    // A lamp of the family follows a save for the family.
+    let mut r = family_desk(&old);
+    save(&mut r, "31", 20, "preset Mix");
+    assert_eq!(used(&mut r, [32, 33, 34]), [sixty, twenty, twenty]);
+
+    // Universal is for all that have no value of their own.
+    let mut r = family_desk(&old);
+    save(&mut r, "31", 20, "preset Mix as universal");
+    assert_eq!(
+        used(&mut r, [32, 33, 34, 1]),
+        [sixty, twenty, twenty, twenty]
+    );
+}
+
+#[test]
+fn a_word_that_is_no_type_of_preset_is_refused() {
+    let mut r = patched();
+    say(&mut r, "f 31");
+    say(&mut r, "cyan 10");
+    let before = r.show();
+    for line in [
+        "preset Mix as all",
+        "preset 3 Mix as colour",
+        "preset as global",
+    ] {
+        let error = wrong(&mut r, line);
+        assert!(
+            error.contains("not a type") || error.contains("name before as"),
+            "{line}: {error}"
+        );
+        assert_eq!(r.show(), before, "{line}");
+    }
+    // A name with as in it.
+    say(&mut r, "preset Same as above as family");
+    say(&mut r, "cyan 20");
+    say(&mut r, "preset Same as above");
+    say(&mut r, "cyan 30");
+    say(&mut r, "preset 1 Same as above as global");
+    say(&mut r, "cyan 35");
+    say(&mut r, "preset Bright as day in June");
+    say(&mut r, "cyan 40");
+    say(&mut r, "preset 7 as universal");
+    let show = Show::loads(&r.show()).unwrap();
+    let names: Vec<&str> = show
+        .presets
+        .iter()
+        .map(|(_, p)| p.about.name.as_str())
+        .collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert_eq!(show.preset_type("preset-1"), PresetType::Global);
+    for name in ["Same as above", "Bright as day in June", "Preset 7"] {
+        assert!(names.contains(&name), "{names:?}");
+    }
 }

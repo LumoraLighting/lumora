@@ -220,7 +220,7 @@ fn the_patch_changes_while_a_cue_plays() {
             "dimmer 100",
             "cyan 100",
             "pan 10 thru 90",
-            "preset look",
+            "preset look as universal",
             "wave zoom 20",
             "store 1",
             "clear",

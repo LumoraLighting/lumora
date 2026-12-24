@@ -1666,7 +1666,11 @@ impl Runner {
             out
         };
         let scopes = |over: &BTreeSet<Scope>| show.scopes(over, |id| self.editor.number(id));
-        let presets = show.presets.iter().map(|(id, p)| object(id, &p.about));
+        let presets = show.presets.iter().map(|(id, p)| {
+            let mut out = object(id, &p.about);
+            out["type"] = json!(editor::preset_type_word(show, id));
+            out
+        });
         let presets: Vec<Value> = presets.collect();
         let macros = show.macros.iter().map(|(id, m)| {
             let mut all = object(id, &m.about);
