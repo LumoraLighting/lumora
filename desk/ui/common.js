@@ -522,7 +522,8 @@ function listRow(id) {
   const name = make("b");
   const cue = make("span");
   const number = make("small");
-  choose.append(number, name, cue);
+  const note = make("span", "note");
+  choose.append(number, name, cue, note);
   choose.addEventListener("click", () => run(`list ${n}`));
   const go = make("button", "go", "Go");
   go.addEventListener("click", () => run(`g ${n}`));
@@ -545,6 +546,7 @@ function listRow(id) {
     setText(number, String(n));
     number.hidden = l.name === null;
     if (cue.textContent !== now) cue.textContent = now;
+    setText(note, [l.tags.join(", "), l.note].filter(Boolean).join("\n"));
     choose.setAttribute("aria-pressed", l.chosen);
     marked(choose, l.colour);
     e.classList.toggle("live", l.active);

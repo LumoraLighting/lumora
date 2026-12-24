@@ -450,7 +450,10 @@ fn parse_command(body: &[u8]) -> Option<Call> {
     let lines = body.get("lines")?.as_array()?.iter();
     let lines = lines.map(|l| {
         let line = l.as_str()?;
-        (!line.contains(char::is_control)).then(|| line.to_string())
+        // Only a note can have more than one line.
+        let note = line.starts_with("note ");
+        let wrong = |c: char| c.is_control() && !(note && c == '\n');
+        (!line.contains(wrong)).then(|| line.to_string())
     });
     let gesture = match body.get("gesture") {
         None | Some(Value::Null) => None,

@@ -5,7 +5,7 @@
 [hidden] { display: none !important; }
 body { color: var(--text); }
 b, strong { font-weight: var(--weight-strong); }
-button, input, select {
+button, input, select, textarea {
   font: inherit; color: inherit; background: var(--button); border: 1px solid transparent;
   border-radius: var(--round); min-height: var(--press); padding: 0 12px;
 }
@@ -13,8 +13,8 @@ button { cursor: pointer; touch-action: manipulation; }
 button:hover { border-color: var(--line); }
 button:active { background: var(--line); }
 button:disabled, input:disabled { opacity: .45; cursor: default; }
-input { background: var(--well); border-color: var(--line); min-width: 0; }
-input::placeholder { color: var(--muted); opacity: 1; }
+input, textarea { background: var(--well); border-color: var(--line); min-width: 0; }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 input[type=checkbox] { min-height: 0; width: 18px; height: 18px; }
 a { color: inherit; }
 :focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }

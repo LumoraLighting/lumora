@@ -21,7 +21,7 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
 1. **Objects** (29, 91, 230, 361–365, 369, 370). Done when everything can be renamed and renumbered without breaking anything, the desk shows where a preset is used, and something deleted can be brought back.
    - LUM-058 groups and presets: id, number, name, colour
    - LUM-059 cue lists and cues in the same way
-   - Notes and tags for all of them
+   - LUM-060 notes and tags for groups, presets, cue lists and cues. Units follow when they have a name of their own
    - Where is it used
    - Bringing back what was deleted
 2. **Actions** (17, 81, 85, 86, 92, 93, 111–116, 182, 213, 255). Done when every action can be put on a button, a key or a Stream Deck, macros can be recorded, one field finds everything, and undo works after a restart. Each action says who did it. AI tools get the same list (10, 35–37, 261–280).

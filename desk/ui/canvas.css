@@ -111,6 +111,8 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .cues .now { background: var(--live) !important; border-left-color: var(--go); }
 .cues .next { border-left-color: var(--next); }
 .cues .marked { border-right: var(--tape) solid var(--mark); }
+.cues .note, .lists .choose .note { white-space: pre-line; }
+.cues .note { color: var(--text); }
 .cues .on { background: var(--chosen) !important; }
 .cues span, .cues small { color: var(--muted); }
 .cues small { display: block; font-size: var(--size-small); line-height: 1.25; }
@@ -145,6 +147,13 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .tiles button:has(.symbol) { display: flex; align-items: center; justify-content: center; gap: var(--gap); }
 .many form { display: grid; grid-template-columns: 1fr auto auto; gap: var(--gap); }
 .many .scroll { position: relative; overflow: auto; min-height: 0; }
+.many:has(> .tags:not([hidden])) { grid-template-rows: auto minmax(48px, 1fr) auto; }
+.many .tags { flex-wrap: nowrap; overflow-x: auto; }
+.many .tags button { min-height: 30px; padding: 0 10px; flex: none; border-radius: 15px; }
+.many .tags [aria-pressed=true] { background: var(--text); color: var(--ground); }
+.many .top { flex-wrap: nowrap; align-items: center; justify-content: end; }
+.many .top > .row { flex: 1; }
+.many .change textarea { resize: vertical; min-height: 48px; padding: 6px 12px; line-height: 1.25; }
 .many .edit { justify-self: end; }
 .many .new-list { display: flex; }
 .many [hidden] { display: none; }

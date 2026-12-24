@@ -241,8 +241,88 @@ fn damaged_lists_are_refused() {
         r#"{"2":{"colour":0}}"#,
         r#"{"2":{"colours":{"a":100}}}"#,
         r#"{"2":{"gone":"a"}}"#,
+        r#"{"2":{"note":" a"}}"#,
+        r#"{"2":{"tags":["a","A"]}}"#,
+        r#"{"2":{"marks":{"a":{"tags":["a,b"]}}}}"#,
+        r#"{"2":{"marks":{"a":{"size":1}}}}"#,
     ] {
         assert!(open(&format!(r#"{{"lists":{bad}}}"#)).is_err(), "{bad}");
     }
     assert!(open(r#"{"lists":{"2":{"number":1},"1":{"number":2}}}"#).is_ok());
+}
+
+#[test]
+fn everything_can_have_a_note_and_tags() {
+    let mut r = open("[]").unwrap();
+    for line in [
+        "f 1",
+        "cyan 100",
+        "store 1",
+        "name 1 Doors",
+        "group Front",
+        "preset Warm",
+        "clear",
+        "note cue 1 Wait for the\nsinger  to turn",
+        "tag cue 1 Ballad, act  one",
+        "tag group 1 ballad",
+        "tag preset warm BALLAD",
+        "tag list 1 Act One",
+        "note list 1 First half",
+        "colour cue 1 2",
+    ] {
+        say(&mut r, line);
+    }
+    // Written in one way in the whole show.
+    assert_eq!(
+        say(&mut r, "tags"),
+        "act one: cue 1 Doors, list 1\nBallad: group 1 Front, preset 1 Warm, cue 1 Doors"
+    );
+    assert_eq!(say(&mut r, "tags ACT one"), "act one: cue 1 Doors, list 1");
+    assert_eq!(say(&mut r, "note cue 1"), "Wait for the\nsinger  to turn");
+    let mut r = open(&r.show()).unwrap();
+    let v = r.view(0).unwrap();
+    assert_eq!(v["cues"][0]["note"], "Wait for the\nsinger  to turn");
+    assert_eq!(v["cues"][0]["tags"][0], "Ballad");
+    assert_eq!(v["cues"][0]["colour"], 2);
+    assert_eq!(v["groups"][0]["tags"][0], "Ballad");
+    assert_eq!(v["presets"][0]["note"], "");
+    assert_eq!(v["lists"][0]["note"], "First half");
+    for (line, why) in [
+        ("untag cue 1 act two", "has no tag act two"),
+        ("tag cue 1 a,,b", "a tag has"),
+        ("tag cue 2 a", "no cue 2"),
+        ("note group 7 a", "no group 7"),
+        ("tags blue", "nothing has the tag blue"),
+        ("tag cue 1", "wrong use of tag"),
+    ] {
+        assert!(error(&mut r, line).contains(why), "{line}");
+    }
+    assert!(error(&mut r, &format!("note cue 1 {}", "a".repeat(1001))).contains("at most 1000"));
+    // Nothing is left of them, and undo brings the last one back.
+    for line in [
+        "untag cue 1 ballad, act one",
+        "untag group 1 ballad",
+        "untag preset 1 ballad",
+        "untag list 1 act one",
+        "colour cue 1 off",
+        "note list 1 off",
+        "note cue 1 off",
+    ] {
+        say(&mut r, line);
+    }
+    let bare = r.show();
+    assert!(!["marks", "tags", "note"].iter().any(|w| bare.contains(w)));
+    assert!(say(&mut r, "tags").starts_with("no tags"));
+    say(&mut r, "undo");
+    assert!(say(&mut r, "note cue 1").starts_with("Wait"));
+}
+
+#[test]
+fn colours_of_cues_from_before_the_notes_are_kept() {
+    let show = r#"{"cues":[{"id":"a","number":"1","block":false,"changes":[]}],
+        "lists":{"1":{"colours":{"a":4}}}}"#;
+    let mut r = open(show).unwrap();
+    assert_eq!(r.view(0).unwrap()["cues"][0]["colour"], 4);
+    say(&mut r, "note cue 1 Soft");
+    assert!(!r.show().contains("colours"));
 }

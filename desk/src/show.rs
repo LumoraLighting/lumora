@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::canvas::{self, Page};
-use crate::objects::{Objects, Register, MAX_COLOUR};
+use crate::objects::{Marks, Objects, Register};
 use crate::selection::NamedGroups;
 use lumora_engine::cells;
 use lumora_engine::cues::CueList;
@@ -89,16 +89,15 @@ pub fn merge(preset: &mut Preset, values: &BTreeMap<Key, u16>, units: &[String])
 pub struct List {
     /// What people call it by. The key in [`Show::lists`] is its id.
     pub number: u64,
-    /// One of the marking colours.
-    pub colour: Option<u8>,
+    pub marks: Marks,
     pub name: Option<String>,
     /// 1 to 9. Lists with a higher one win, whatever is started last.
     pub priority: u8,
     /// How long its light takes to fade out. Without it, as cues without a time.
     pub release_us: Option<i64>,
     pub cues: CueList,
-    /// The marking colours of cues, by id.
-    pub colours: BTreeMap<String, u8>,
+    /// Those of its cues that have any, by id.
+    pub cue_marks: BTreeMap<String, Marks>,
     /// Ids of cues that were deleted. They are not used again.
     pub gone: BTreeSet<String>,
 }
@@ -111,8 +110,8 @@ impl List {
     pub fn new(number: u64) -> List {
         List {
             number,
-            colour: None,
-            colours: BTreeMap::new(),
+            marks: Marks::default(),
+            cue_marks: BTreeMap::new(),
             gone: BTreeSet::new(),
             name: None,
             priority: NORMAL,
@@ -271,15 +270,15 @@ impl Show {
         };
         let mut lists = Map::new();
         for (id, list) in &self.lists {
-            let mut out = Map::new();
+            let mut out = match json!(list.marks) {
+                Value::Object(marks) => marks,
+                _ => Map::new(),
+            };
             if list.number != *id {
                 out.insert("number".into(), json!(list.number));
             }
-            if let Some(colour) = list.colour {
-                out.insert("colour".into(), json!(colour));
-            }
-            if !list.colours.is_empty() {
-                out.insert("colours".into(), json!(list.colours));
+            if !list.cue_marks.is_empty() {
+                out.insert("marks".into(), json!(list.cue_marks));
             }
             if !list.gone.is_empty() {
                 out.insert("gone".into(), json!(list.gone));
@@ -395,14 +394,15 @@ struct Registers {
 /// The cues of the main list are in the part `cues`, where they always were.
 fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), String> {
     let wrong =
-        "lists must have ids from 1, and number, name, colour, priority from 1 to 9, release_us, colours, gone and cues";
-    let colour = |v: &Value| {
-        let colour = v.as_u64().and_then(|c| u8::try_from(c).ok());
-        colour.filter(|c| (1..=MAX_COLOUR).contains(c)).ok_or(wrong)
+        "lists must have ids from 1, and number, name, colour, note, tags, priority from 1 to 9, release_us, marks, gone and cues";
+    let marks = |v: Value| {
+        let marks = Marks::deserialize(v).map_err(|_| wrong.to_string())?;
+        marks.check().map(|()| marks)
     };
     for (id, value) in value.as_object().ok_or(wrong)? {
         let id: u64 = id.parse().ok().filter(|n| *n > 0).ok_or(wrong)?;
         let list = lists.entry(id).or_insert_with(|| List::new(id));
+        let mut own = Map::new();
         for (key, value) in value.as_object().ok_or(wrong)? {
             match (key.as_str(), value) {
                 ("name", Value::String(name)) => list.name = Some(name.clone()),
@@ -410,10 +410,20 @@ fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), Stri
                     let number = value.as_u64().filter(|n| *n > 0);
                     list.number = number.ok_or(wrong)?;
                 }
-                ("colour", value) => list.colour = Some(colour(value)?),
+                ("colour" | "note" | "tags", value) => {
+                    own.insert(key.clone(), value.clone());
+                }
+                ("marks", Value::Object(all)) => {
+                    let all = all
+                        .iter()
+                        .map(|(id, v)| Ok((id.clone(), marks(v.clone())?)));
+                    list.cue_marks = all.collect::<Result<_, String>>()?;
+                }
+                // From LUM-059, when there were only colours.
                 ("colours", Value::Object(all)) => {
-                    let all = all.iter().map(|(id, v)| Ok((id.clone(), colour(v)?)));
-                    list.colours = all.collect::<Result<_, String>>()?;
+                    let all = all.iter();
+                    let all = all.map(|(id, c)| Ok((id.clone(), marks(json!({ "colour": c }))?)));
+                    list.cue_marks = all.collect::<Result<_, String>>()?;
                 }
                 ("gone", value) => list.gone = BTreeSet::deserialize(value).map_err(|_| wrong)?,
                 ("priority", value) => {
@@ -432,6 +442,7 @@ fn load_lists(value: &Value, lists: &mut BTreeMap<u64, List>) -> Result<(), Stri
                 _ => return Err(wrong.into()),
             }
         }
+        list.marks = marks(Value::Object(own))?;
     }
     let numbers: BTreeSet<u64> = lists.values().map(|l| l.number).collect();
     if numbers.len() < lists.len() {

@@ -9,7 +9,7 @@ use std::fmt::Display;
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 
-use crate::objects;
+use crate::objects::{self, About, Marks};
 use crate::show::{self, preset_value, List, Show, PRIORITIES};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS};
@@ -28,6 +28,7 @@ shift NUMBER SECONDS: the selected units start one after another, the last one S
 mib NUMBER on (or off, or mib all on): lamps that are dark before the cue move to their place in it
 group NAME: name the selected units, then f NAME, or f group NUMBER | preset NAME: name the programmer values, then use NAME, or use NUMBER | group NUMBER NAME and preset NUMBER NAME say the number too
 name preset NUMBER NAME: give it another name | renumber preset OLD NEW | colour preset NUMBER 1 to 6 (or off). The same for group, list and cue
+note cue NUMBER TEXT (or off): something to remember. Without TEXT it is shown | tag cue NUMBER TAG, TAG | untag cue NUMBER TAG | also for group, preset and list | tags: what has which tag | tags TAG
 delete cue NUMBER (or group and preset, by NUMBER or NAME) | renumber OLD NEW: for cues
 wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
 speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
@@ -629,6 +630,23 @@ impl Editor {
             ("colour", [kind @ ("group" | "preset" | "list" | "cue"), which, colour]) => {
                 self.edit(|s, _, _| s.colour_object(kind, which, colour))
             }
+            ("note", [kind @ ("group" | "preset" | "list" | "cue"), which, ..]) => {
+                // As it was written, with its lines.
+                let after =
+                    |s: &'_ str| s.trim_start().find(char::is_whitespace).unwrap_or(s.len());
+                let rest = rest.trim();
+                let rest = rest[after(rest)..].trim_start();
+                let note = rest[after(rest)..].trim();
+                match note {
+                    "" => self.state.note(kind, which),
+                    note => self.edit(|s, _, _| s.set_note(kind, which, note)),
+                }
+            }
+            ("tag" | "untag", [kind @ ("group" | "preset" | "list" | "cue"), which, _, ..]) => {
+                let tags = args[2..].join(" ");
+                self.edit(|s, _, _| s.tag(kind, which, &tags, word == "tag"))
+            }
+            ("tags", _) => self.state.tags(&args.join(" ")),
             ("renumber", [old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
             ("undo", []) => {
                 self.last_gesture = None;
@@ -704,7 +722,8 @@ impl Editor {
             (
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
                 | "stop" | "store" | "priority" | "release" | "time" | "shift" | "mib" | "follow"
-                | "group" | "preset" | "use" | "delete" | "renumber" | "colour",
+                | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note" | "tag"
+                | "untag",
                 _,
             ) => Err(format!("wrong use of {word}\n{HELP}")),
             _ if self.types.values().any(|p| rig::reaches(p, word))
@@ -1737,7 +1756,7 @@ impl State {
                 let id = self.cue(word)?;
                 let list = self.the_list(self.list);
                 list.cues.delete_cue(&id).map_err(text)?;
-                list.colours.remove(&id);
+                list.cue_marks.remove(&id);
                 list.gone.insert(id);
                 Ok(format!("cue {word} deleted, the other cues look the same"))
             }
@@ -1819,24 +1838,140 @@ impl State {
         Ok(format!("{kind} {old} is now {kind} {new}"))
     }
 
-    fn colour_object(&mut self, kind: &str, which: &str, to: &str) -> Result<String, String> {
+    /// Change what is put on a thing. `kind` is `group`, `preset`, `list` or `cue`.
+    fn mark(
+        &mut self,
+        kind: &str,
+        which: &str,
+        change: impl FnOnce(&mut Marks) -> Result<(), String>,
+    ) -> Result<(), String> {
         let show = &mut self.show;
         match kind {
-            "group" => show.groups.colour(&show.groups.find(which)?, to)?,
+            "group" => change(show.groups.marks(&show.groups.find(which)?)?),
+            "preset" => change(show.presets.marks(&show.presets.find(which)?)?),
             "list" => {
                 let id = self.find_list(which)?;
-                self.the_list(id).colour = objects::colour(to)?;
+                change(&mut self.the_list(id).marks)
             }
-            "cue" => {
+            _ => {
                 let id = self.cue(which)?;
-                let colours = &mut self.the_list(self.list).colours;
-                match objects::colour(to)? {
-                    Some(colour) => colours.insert(id, colour),
-                    None => colours.remove(&id),
-                };
+                let all = &mut self.the_list(self.list).cue_marks;
+                change(all.entry(id).or_default())?;
+                all.retain(|_, marks| !marks.is_empty());
+                Ok(())
             }
-            _ => show.presets.colour(&show.presets.find(which)?, to)?,
         }
+    }
+
+    fn note(&mut self, kind: &str, which: &str) -> Result<String, String> {
+        let mut note = String::new();
+        self.mark(kind, which, |marks| {
+            note.clone_from(&marks.note);
+            Ok(())
+        })?;
+        Ok(match note.is_empty() {
+            true => format!("{kind} {which} has no note"),
+            false => note,
+        })
+    }
+
+    fn set_note(&mut self, kind: &str, which: &str, text: &str) -> Result<String, String> {
+        let text = if text == "off" { "" } else { text };
+        self.mark(kind, which, |marks| marks.set_note(text))?;
+        Ok(match text {
+            "" => format!("{kind} {which} has no note"),
+            _ => format!("note on {kind} {which}"),
+        })
+    }
+
+    /// Put tags on or take them off, with commas between them.
+    fn tag(&mut self, kind: &str, which: &str, tags: &str, on: bool) -> Result<String, String> {
+        let mut names = Vec::new();
+        for tag in tags.split(',') {
+            let name = objects::tag_name(tag)?;
+            // Written as it is in the rest of the show.
+            let marks = self.marked().into_iter().flat_map(|(_, marks)| &marks.tags);
+            let known = marks.into_iter().find(|t| objects::same_tag(t, &name));
+            names.push(known.cloned().unwrap_or(name));
+        }
+        self.mark(kind, which, |marks| {
+            for name in &names {
+                if on {
+                    marks.tag(name)?;
+                } else if !marks.untag(name) {
+                    return Err(format!("{kind} {which} has no tag {name}"));
+                }
+            }
+            Ok(())
+        })?;
+        let what = if on {
+            "is tagged"
+        } else {
+            "is no longer tagged"
+        };
+        Ok(format!("{kind} {which} {what} {}", names.join(", ")))
+    }
+
+    /// All that can be marked, with what to call it.
+    fn marked(&self) -> Vec<(String, &Marks)> {
+        let mut all = Vec::new();
+        let call = |kind: &str, a: &About| format!("{kind} {} {}", a.number, a.name);
+        for (_, o) in self.show.groups.iter() {
+            all.push((call("group", &o.about), &o.about.marks));
+        }
+        for (_, o) in self.show.presets.iter() {
+            all.push((call("preset", &o.about), &o.about.marks));
+        }
+        for (_, list) in self.show.ordered() {
+            let name = match &list.name {
+                Some(name) => format!("list {} {name}", list.number),
+                None => format!("list {}", list.number),
+            };
+            for id in list.cues.order() {
+                let Some(marks) = list.cue_marks.get(&id) else {
+                    continue;
+                };
+                let mut cue = format!("cue {}", list.cues.number(&id).unwrap_or(&id));
+                if let Ok(Some(name)) = list.cues.name(&id) {
+                    cue += &format!(" {name}");
+                }
+                if self.show.lists.len() > 1 {
+                    cue += &format!(" in {name}");
+                }
+                all.push((cue, marks));
+            }
+            all.push((name, &list.marks));
+        }
+        all
+    }
+
+    /// What has which tag, for one tag or all.
+    fn tags(&self, only: &str) -> Result<String, String> {
+        let mut found: BTreeMap<String, (&str, Vec<String>)> = BTreeMap::new();
+        for (name, marks) in self.marked() {
+            for tag in &marks.tags {
+                if only.is_empty() || objects::same_tag(tag, only) {
+                    let with = found.entry(tag.to_lowercase()).or_insert((tag, Vec::new()));
+                    with.1.push(name.clone());
+                }
+            }
+        }
+        let lines = found.values();
+        let lines = lines.map(|(tag, with)| format!("{tag}: {}", with.join(", ")));
+        let lines: Vec<String> = lines.collect();
+        match (lines.is_empty(), only) {
+            (false, _) => Ok(lines.join("\n")),
+            (true, "") => Ok("no tags. Put one on with, for example, tag cue 1 TAG".into()),
+            (true, only) => Err(format!("nothing has the tag {only}")),
+        }
+    }
+
+    fn colour_object(&mut self, kind: &str, which: &str, to: &str) -> Result<String, String> {
+        let colour = objects::colour(to)?;
+        self.mark(kind, which, |marks| {
+            marks.colour = colour;
+            Ok(())
+        })?;
         Ok(match to {
             "off" => format!("{kind} {which} has no colour"),
             to => format!("{kind} {which} has colour {to}"),
