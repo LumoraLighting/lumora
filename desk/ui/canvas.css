@@ -163,6 +163,12 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .fader .name { background: none; min-height: 0; padding: 4px 0 0; font-size: var(--size-small); line-height: 1.2; overflow: hidden; overflow-wrap: anywhere; max-height: 2.8em; }
 .fader > input { min-height: 0; min-width: 0; width: 100%; padding: 2px 4px; font-size: var(--size-small); text-align: center; }
 .pad span { position: absolute; left: 8px; bottom: 6px; font-size: var(--size-small); pointer-events: none; }
+.fader em { position: absolute; inset: 1.9em 0 auto; font-style: normal; font-size: var(--size-small); color: var(--next); pointer-events: none; }
+.fader i.down { border-top: 0; border-bottom: 3px solid var(--text); }
+.offsets { display: grid; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr); gap: var(--gap); height: 100%; }
+.offsets button { justify-self: start; }
+.offsets .faders { min-width: 0; overflow: auto hidden; }
+.offsets .fader .name { justify-self: stretch; }
 .fader.held span { color: var(--held); }
 .fader.off, .pad.off { opacity: .45; }
 .pad { position: relative; height: 100%; border-radius: var(--round); touch-action: none; cursor: crosshair; background: var(--well); overflow: hidden; }

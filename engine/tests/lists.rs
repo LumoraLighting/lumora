@@ -375,3 +375,119 @@ fn no_order_of_commands_jumps_or_ends_wrong() {
         assert!(!p.status(t).unwrap().fading, "{round}");
     }
 }
+
+/// An offset by this part of 65535.
+fn by(part: i32) -> u16 {
+    (32768 + part / 2) as u16
+}
+
+fn sent(p: &mut Playback, t: i64) -> [u8; 3] {
+    let mut frames = [[0; FRAME_SIZE]; 1];
+    p.render_into(t, &mut frames).unwrap();
+    [frames[0][0], frames[0][1], frames[0][2]]
+}
+
+#[test]
+fn offsets_of_all_lists_are_added_up() {
+    let mut p = playback();
+    let base = cues(&[&[("red", 100 << 8)], &[("red", 150 << 8)]]);
+    let up = cues(&[
+        &[("red.offset", by(40 << 8))],
+        &[("red.offset", by(20 << 8))],
+    ]);
+    let down = cues(&[&[("red.offset", by(-10 << 8))]]);
+    // The one with the value goes over the others, and they still count.
+    p.set_priority(1, 9, 0, NOW).unwrap();
+    p.go(2, &up, 0, NOW).unwrap();
+    p.go(3, &down, 0, NOW).unwrap();
+    p.go(1, &base, 0, NOW).unwrap();
+    assert_eq!(sent(&mut p, 0)[1], 130);
+    // Each fades by itself, also while the value under it does.
+    p.go(1, &base, 0, TEN).unwrap();
+    p.go(2, &up, 0, TEN).unwrap();
+    assert_eq!(sent(&mut p, 5 * S)[1], 145);
+    assert_eq!(sent(&mut p, 10 * S)[1], 160);
+    p.release(2, 10 * S, TEN).unwrap();
+    assert_eq!(sent(&mut p, 15 * S)[1], 150);
+    assert_eq!(sent(&mut p, 20 * S)[1], 140);
+    p.release(3, 20 * S, TEN).unwrap();
+    assert_eq!(sent(&mut p, 30 * S)[1], 150);
+    assert_eq!(get(&p, 30 * S, "red.offset"), None);
+    // A release that is taken back goes on from where it is.
+    p.go(3, &down, 30 * S, NOW).unwrap();
+    p.release(3, 30 * S, TEN).unwrap();
+    assert_eq!(sent(&mut p, 35 * S)[1], 145);
+    p.go(3, &down, 35 * S, TEN).unwrap();
+    assert_eq!(sent(&mut p, 35 * S)[1], 145);
+    assert_eq!(sent(&mut p, 45 * S)[1], 140);
+    // Priorities change nothing about them.
+    p.set_priority(3, 1, 45 * S, NOW).unwrap();
+    assert_eq!(sent(&mut p, 45 * S)[1], 140);
+}
+
+#[test]
+fn an_offset_stays_in_the_range_and_follows_level_and_master() {
+    let mut p = playback();
+    let full = cues(&[&[("dimmer", 65_535), ("red", 0)]]);
+    let more = cues(&[&[
+        ("dimmer.offset", by(-100 << 8)),
+        ("red.offset", by(-100 << 8)),
+        ("gobo.offset", by(20 << 8)),
+    ]]);
+    p.go(1, &full, 0, NOW).unwrap();
+    p.go(2, &more, 0, NOW).unwrap();
+    assert_eq!(sent(&mut p, 0), [155, 0, 20]);
+    // Half of it on the dimmer, and all of it on the rest.
+    p.set_level(2, 32_768);
+    assert_eq!(sent(&mut p, 0), [205, 0, 20]);
+    p.set_level(2, 65_535);
+    p.set_master(32_768);
+    assert_eq!(sent(&mut p, 0)[0], 77);
+    p.set_master(65_535);
+    // By hand goes before the lists, also for an offset.
+    p.set_programmer("f", "dimmer.offset", i64::from(by(-50 << 8)))
+        .unwrap();
+    assert_eq!(sent(&mut p, 0)[0], 205);
+    p.set_programmer("f", "dimmer.offset", 32_768).unwrap();
+    assert_eq!(sent(&mut p, 0)[0], 255);
+    p.clear_programmer(None, None);
+    assert_eq!(sent(&mut p, 0)[0], 155);
+    // It goes on after a crash.
+    let mut next = playback();
+    next.restore(p.save());
+    assert_eq!(sent(&mut next, 0), [155, 0, 20]);
+    assert_eq!(next.effect_targets(), p.effect_targets());
+}
+
+#[test]
+fn an_effect_moves_around_the_offset() {
+    let mut p = playback();
+    let effect = cues(&[&[
+        ("dimmer", 100 << 8),
+        ("dimmer.amount", 65_535),
+        ("dimmer.to", 65_535),
+        ("dimmer.speed", 6000),
+        ("dimmer.offset", by(50 << 8)),
+    ]]);
+    p.go(1, &effect, 0, NOW).unwrap();
+    let mut seen: Vec<u8> = (0..40).map(|i| sent(&mut p, i * S / 40)[0]).collect();
+    seen.sort_unstable();
+    assert_eq!((seen[0], seen[39]), (150, 255));
+}
+
+#[test]
+fn a_unit_with_light_from_an_offset_is_not_dark() {
+    let mut p = playback();
+    let mut list = cues(&[
+        &[("dimmer.offset", by(50 << 8)), ("red", 0)],
+        &[("dimmer.offset", 32_768)],
+        &[("dimmer", 65_535), ("red", 65_535)],
+    ]);
+    list.set_mib("3", true).unwrap();
+    p.go(1, &list, 0, NOW).unwrap();
+    assert!(!p.prepare(1, &list, S).unwrap());
+    p.go(1, &list, S, TEN).unwrap();
+    assert!(!p.prepare(1, &list, 5 * S).unwrap());
+    assert!(p.prepare(1, &list, 12 * S).unwrap());
+    assert_eq!(sent(&mut p, 20 * S)[..2], [0, 255]);
+}

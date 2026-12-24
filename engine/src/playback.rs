@@ -26,6 +26,9 @@
 //! * A list that wins an attribute also hides the effects that other lists had
 //!   on it from before.
 //! * The level of a list scales the dimmers that it holds.
+//! * An offset, such as `pan.offset`, is added to what wins. Each list fades its own
+//!   in and out, and all of them are added up, whatever their priority. The
+//!   programmer goes before those of the lists.
 //! * `pause` freezes a virtual clock, so all values are held exactly and a
 //!   resumed fade continues with its remaining time. A command while paused
 //!   first resumes, from the held values. `pause` while paused and `resume`
@@ -67,7 +70,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::cells;
 use crate::crew;
 use crate::cues::{self, Aim, Changes, CueList, Delays};
-use crate::effects::{self, Beat, Clocks, Param, Params, Running, DEFAULT_TEMPO};
+use crate::effects::{
+    self, is_offset, Beat, Clocks, Param, Params, Running, DEFAULT_TEMPO, NO_OFFSET,
+};
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
 use crate::merge;
@@ -283,6 +288,11 @@ impl Track {
         i128::from(vt) < self.end_us && !(self.released && self.value(vt) == self.target)
     }
 
+    /// It has let go, and nothing is left of it.
+    fn gone(&self, vt: i64) -> bool {
+        self.released && (i128::from(vt) >= self.end_us || self.value(vt) == self.target)
+    }
+
     /// Turn a fade that goes the right way into a release.
     fn released(&self, vt: i64, s: FadeSettings) -> Result<Track, Error> {
         let cover = self
@@ -467,6 +477,11 @@ fn is_light(attribute: &str) -> bool {
     cues::group_of(attribute) == DIMMER
 }
 
+/// Whether this value of something that [`is_light`] gives light.
+fn glows(attribute: &str, value: u16) -> bool {
+    value > if is_offset(attribute) { NO_OFFSET } else { 0 }
+}
+
 /// `target` where the units that are `ready` have what is planned for them.
 fn ahead<'a>(
     mut target: Vec<Aim<'a>>,
@@ -536,7 +551,7 @@ fn between(a: u16, b: u16, part: u16) -> u16 {
 /// for the whole unit in the same list is scaled by itself.
 fn dims<'a>(name: &str, list: u64, near: impl Fn(&str) -> Option<&'a [Layer]>) -> bool {
     let attribute = match effects::split(name) {
-        Some((attribute, Param::To)) => attribute,
+        Some((attribute, Param::To | Param::Offset)) => attribute,
         Some(_) => return false,
         None => name,
     };
@@ -706,7 +721,9 @@ impl Playback {
         if self.renderer.default_of(fixture, attribute).is_none() {
             if let Some((attribute, param)) = effects::split(attribute) {
                 let (_, snap) = self.settable(fixture, attribute)?;
-                return if snap {
+                return if param == Param::Offset {
+                    Ok((NO_OFFSET, snap))
+                } else if snap {
                     Err(Error::NoEffect)
                 } else {
                     Ok((0, !param.fades()))
@@ -836,6 +853,9 @@ impl Playback {
         let mut tracks = Tracks::clone(&self.tracks);
         for Held { key: k, layers, .. } in &mut tracks.0 {
             let layers = Arc::make_mut(layers);
+            if is_offset(&k.1) {
+                continue; // They are added up, so none is over another.
+            }
             let mine = |l: &Layer| l.list == list && !l.track.released;
             // The attribute that an effect moves, and whether it is this one.
             let moves = effects::split(&k.1).filter(|(_, p)| *p == Param::Amount);
@@ -951,6 +971,37 @@ impl Playback {
         Ok(())
     }
 
+    /// The offsets of all lists together.
+    fn offsets<'a>(
+        &self,
+        name: &str,
+        layers: &[Layer],
+        vt: i64,
+        near: impl Fn(&str) -> Option<&'a [Layer]>,
+    ) -> Pile {
+        let none = i64::from(NO_OFFSET);
+        let (mut sum, mut held) = (none, false);
+        for Layer { list, track, .. } in layers {
+            if track.gone(vt) {
+                continue;
+            }
+            held = true;
+            let by = i64::from(track.value(vt)) - none;
+            let level = self.level(*list);
+            sum += match level < FULL && dims(name, *list, &near) {
+                true => by * i64::from(level) / i64::from(FULL),
+                false => by,
+            };
+        }
+        let value = sum.clamp(0, i64::from(FULL)) as u16;
+        Pile {
+            under: NO_OFFSET,
+            own: value,
+            value,
+            held,
+        }
+    }
+
     /// The result of these layers of `key`, of which there is at least one.
     fn pile(&self, key: &Key, layers: &[Layer], vt: i64) -> Pile {
         let near = |attribute: &str| self.tracks.get(&key.0, attribute);
@@ -966,6 +1017,9 @@ impl Playback {
         vt: i64,
         near: impl Fn(&str) -> Option<&'a [Layer]>,
     ) -> Pile {
+        if is_offset(name) {
+            return self.offsets(name, layers, vt, near);
+        }
         let default = layers.first().map_or(0, |l| l.track.default);
         let mut out = Pile {
             under: default,
@@ -1078,7 +1132,10 @@ impl Playback {
                 moving: l.track.moving(vt),
                 released: l.track.released,
             };
-            let gone = |l: &Layer| l.track.released && i128::from(vt) >= l.track.end_us;
+            let gone = |l: &Layer| match is_offset(name) {
+                true => l.track.gone(vt),
+                false => l.track.released && i128::from(vt) >= l.track.end_us,
+            };
             let claims = h.layers.iter().filter(|l| !gone(l)).map(claim).collect();
             pile.held.then_some((name, (pile.value, claims)))
         });
@@ -1094,7 +1151,13 @@ impl Playback {
         let effects = self.tracks.0.iter().filter(|h| h.place.param.is_some());
         let target = |held: &Held| {
             let k = &held.key;
-            let (attribute, _) = effects::split(&k.1)?;
+            let (attribute, param) = effects::split(&k.1)?;
+            if param == Param::Offset {
+                let on = held.layers.iter().filter(|l| !l.track.released);
+                let each = on.map(|l| i64::from(l.track.target) - i64::from(NO_OFFSET));
+                let sum = each.reduce(|a, b| a + b)? + i64::from(NO_OFFSET);
+                return Some((Key::clone(k), sum.clamp(0, i64::from(FULL)) as u16));
+            }
             let layer = top(&held.layers)?;
             let hidden = self
                 .tracks
@@ -1187,10 +1250,7 @@ impl Playback {
         Course {
             vt: i64::MIN,
             values: vec![None; names.len()],
-            effects: effects
-                .into_iter()
-                .map(|at| (at, Params::default()))
-                .collect(),
+            effects: effects.into_iter().map(|at| (at, effects::STILL)).collect(),
             rows,
             live,
         }
@@ -1228,7 +1288,8 @@ impl Playback {
                     None => course.values[at as usize] = v,
                     Some(param) => {
                         if let Some(row) = course.row(at) {
-                            course.effects[row].1[param as usize] = v.unwrap_or(0);
+                            let v = v.unwrap_or(effects::STILL[param as usize]);
+                            course.effects[row].1[param as usize] = v;
                         }
                     }
                 }
@@ -1260,6 +1321,7 @@ impl Playback {
         let names = self.renderer.places();
         let defaults = self.renderer.defaults();
         let mut out = plain.clone();
+        effects::shift(&mut out, running, defaults);
         self.clocks
             .apply(&mut out, running, (names, defaults), vt, &self.beat);
         let master = if self.blackout { 0 } else { self.master };
@@ -1533,16 +1595,18 @@ impl Playback {
         for unit in self.renderer.fixtures() {
             let held = now_of(unit);
             let lit = |a: &str| match held.binary_search_by(|h| h.key.1.as_str().cmp(a)) {
-                Ok(i) => held[i].value > 0,
+                Ok(i) => glows(a, held[i].value),
                 Err(_) => default(unit, a) > 0,
             };
             let names = || self.renderer.names(unit).filter(|a| is_light(a));
             // Most are lit, and the first dimmer tells it.
-            if names().next().is_none() || names().any(|a| lit(a) || lit(&Param::Amount.of(a))) {
+            let any = |a: &str| lit(a) || lit(&Param::Amount.of(a)) || lit(&Param::Offset.of(a));
+            if names().next().is_none() || names().any(any) {
                 continue;
             }
             let key = |a: String| (unit.clone(), a);
-            let lights = names().flat_map(|a| [key(a.to_string()), key(Param::Amount.of(a))]);
+            let lights = names()
+                .flat_map(|a| [a.to_string(), Param::Amount.of(a), Param::Offset.of(a)].map(key));
             dark.insert(unit, lights.collect());
             state.extend(held.iter().map(|a| (a.key, a.value)));
         }
@@ -1580,7 +1644,7 @@ impl Playback {
             }
             for unit in changed {
                 let is_lit = |k: &Key| match state.get(k) {
-                    Some(v) => *v > 0,
+                    Some(v) => glows(&k.1, *v),
                     None => default(&k.0, &k.1) > 0,
                 };
                 if !dark.get(unit).is_some_and(|l| l.iter().any(is_lit)) {
@@ -1648,7 +1712,8 @@ impl Playback {
                 Some(layers) => self.pile(k, layers, vt).value,
                 None => 0,
             };
-            self.programmer.get(k).map_or_else(on_stage, |(_, v)| *v) == 0
+            let now = self.programmer.get(k).map_or_else(on_stage, |(_, v)| *v);
+            !glows(&k.1, now)
         };
         let mut layers = self.tracks.unit(unit).iter().flat_map(|h| &*h.layers);
         next.lights.iter().all(dark) && layers.all(|l| l.list == list || l.track.released)
@@ -1740,6 +1805,13 @@ impl Playback {
             };
             let s = time(k);
             let mut layers = Vec::clone(pile);
+            if is_offset(&k.1) {
+                self.offset(&mut layers, k, (list, rank), aim.map(|a| a.value), vt, s)?;
+                if !layers.is_empty() {
+                    out.push(keep(layers));
+                }
+                continue;
+            }
             let fits = |i: usize| self.pile(k, &pile[..=i], vt).held;
             // Those at the bottom that are done. One in between may still let
             // something through.
@@ -1817,6 +1889,44 @@ impl Playback {
         Ok(())
     }
 
+    /// Let `list` go to another offset, or let go of it. Each list has its own.
+    fn offset(
+        &self,
+        layers: &mut Vec<Layer>,
+        k: &Key,
+        (list, rank): (u64, (u8, u64)),
+        to: Option<u16>,
+        vt: i64,
+        s: FadeSettings,
+    ) -> Result<(), Error> {
+        layers.retain(|l| !l.track.gone(vt));
+        let at = layers.iter().position(|l| l.list == list);
+        let old = at.map(|i| &layers[i].track);
+        let released = to.is_none();
+        let same = match old {
+            Some(t) => t.released == released && to.is_none_or(|v| v == t.target),
+            None => released,
+        };
+        if same {
+            return Ok(());
+        }
+        let begin = Begin {
+            from: old.map_or(NO_OFFSET, |t| t.value(vt)),
+            cover: old.map_or(0, |t| t.covers(vt)),
+            base: NO_OFFSET,
+            shared: false,
+        };
+        let form = self.settable(&k.0, &k.1);
+        let form = old.map_or(form, |t| Ok((t.default, t.snap)))?;
+        let track = Track::start(begin, to.unwrap_or(NO_OFFSET), vt, s, released, form)?;
+        let layer = Layer { list, rank, track };
+        match at {
+            Some(i) => layers[i] = layer,
+            None => layers.push(layer),
+        }
+        Ok(())
+    }
+
     /// Add a layer to `pile` for what `list` did not hold.
     fn new_track(
         &self,
@@ -1832,6 +1942,14 @@ impl Playback {
         let (default, snap) = self.settable(&k.0, &k.1)?;
         let place = Place::find(self.renderer.places(), &k.0, &k.1);
         let place = place.ok_or(Error::UnknownAttribute)?;
+        if is_offset(&k.1) {
+            self.offset(&mut pile, k, (list, rank), Some(v), vt, s)?;
+            return Ok(Held {
+                key: Arc::new(k.clone()),
+                place,
+                layers: Arc::new(pile),
+            });
+        }
         let shared = !pile.is_empty();
         let to = pile.iter().take_while(|l| l.rank < rank).count();
         let old = match to {

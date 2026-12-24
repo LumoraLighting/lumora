@@ -63,6 +63,7 @@ fn show() -> Runner {
         "g",
         "f 1 2",
         "wave dimmer 100",
+        "offset dimmer 10",
     ] {
         r.command(line, 0).unwrap_or_else(|e| panic!("{line}: {e}"));
     }
@@ -80,6 +81,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "ATTRIBUTE" if form.contains("KELVIN") => "cto",
         "DEGREES" => "45deg",
         "KELVIN" => "4000K",
+        "AMOUNT" => "-10",
         "ATTRIBUTE" => "dimmer",
         "PART" => "colour",
         "BPM" => "100",
