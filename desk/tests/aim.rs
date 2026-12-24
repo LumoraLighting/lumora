@@ -166,6 +166,22 @@ fn the_nearest_answer_is_chosen() {
 }
 
 #[test]
+fn equally_near_answers_are_chosen_alike() {
+    let l = lamp([0.0, 0.0, 5.0], 0.0, 0.0, 0.0);
+    let (pan, tilt) = (travel(-270.0, 270.0), travel(-135.0, 135.0));
+    for off in [-1e-12, 0.0, 1e-12] {
+        // Exactly to the side from home: positive tilt.
+        for (x, p) in [(5.0, -90.0), (-5.0, 90.0)] {
+            let got = aim(&l, [x, off, 0.0], Angles::default(), pan, tilt);
+            same(got, p, 45.0);
+        }
+        // Half a turn of pan either way: positive pan.
+        let got = aim(&l, [off, -5.0, 0.0], angles(0.0, 300.0), pan, tilt);
+        same(got, 180.0, 45.0);
+    }
+}
+
+#[test]
 fn straight_under_and_above_keep_the_pan() {
     let l = lamp([2.0, 3.0, 5.0], 0.0, 0.0, 0.0);
     let (pan, tilt) = (travel(-270.0, 270.0), travel(-135.0, 135.0));
@@ -267,4 +283,10 @@ fn where_a_beam_meets_the_floor() {
     // From under the floor it is met going up.
     let pit = lamp([0.0, 0.0, -1.0], 180.0, 0.0, 0.0);
     close(floor(&pit, Angles::default()).unwrap(), [0.0, 0.0, 0.0]);
+    // A lamp on the floor meets it where it is going down, and not going up.
+    for z in [0.0, -0.0] {
+        let on = lamp([1.0, 2.0, z], 0.0, 0.0, 0.0);
+        close(floor(&on, Angles::default()).unwrap(), [1.0, 2.0, 0.0]);
+        assert_eq!(floor(&on, angles(0.0, 180.0)), None);
+    }
 }

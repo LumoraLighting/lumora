@@ -8,6 +8,8 @@
 //!
 //! No function here returns NaN or infinity: what has no answer is `None`.
 
+use std::cmp::Ordering;
+
 use lumora_engine::profile::{Physical, Unit};
 
 /// Room for rounding, in degrees, in metres and in parts of a unit vector.
@@ -76,7 +78,17 @@ impl Travel {
         let last = ((reach - angle) / 360.0).floor() as i32;
         (first..=last)
             .filter_map(|turn| self.within(angle + 360.0 * f64::from(turn)))
-            .min_by(|a, b| (a - current).abs().total_cmp(&(b - current).abs()))
+            // Of two equally near, the positive one.
+            .min_by(|a, b| order((a - current).abs(), (b - current).abs()).then(order(*b, *a)))
+    }
+}
+
+/// Which is less, where rounding alone does not make two numbers differ.
+fn order(a: f64, b: f64) -> Ordering {
+    if (a - b).abs() <= SLACK {
+        Ordering::Equal
+    } else {
+        a.total_cmp(&b)
     }
 }
 
@@ -109,8 +121,9 @@ pub fn direction(lamp: &Lamp, angles: Angles) -> Option<[f64; 3]> {
 ///
 /// Of all answers within the ranges this is the nearest to `current`: the one
 /// where the larger of the two changes is smallest, as pan and tilt move at the
-/// same time, and of equals the one with the smaller sum of the changes. A
-/// target on the axis that pan turns about leaves pan as it is. A target where
+/// same time, and of equals the one with the smaller sum of the changes. If
+/// that is equal too: positive tilt, then the smaller pan either way, then
+/// positive pan. So lamps that are alike choose alike. A target on the axis that pan turns about leaves pan as it is. A target where
 /// the lamp itself is has no answer.
 pub fn aim(
     lamp: &Lamp,
@@ -155,8 +168,12 @@ pub fn aim(
         .into_iter()
         .flatten()
         .min_by(|a, b| {
-            let (a, b) = (changes(a), changes(b));
-            a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+            let (m, n) = (changes(a), changes(b));
+            order(m.0, n.0)
+                .then(order(m.1, n.1))
+                .then((b.1 > SLACK).cmp(&(a.1 > SLACK)))
+                .then(order(a.0.abs(), b.0.abs()))
+                .then(order(b.0, a.0))
         })
         .map(|(pan, tilt)| Angles { pan, tilt })
 }
@@ -164,10 +181,13 @@ pub fn aim(
 /// Where the beam meets the floor, z = 0. `None` if it goes level or away from it.
 pub fn floor(lamp: &Lamp, angles: Angles) -> Option<[f64; 3]> {
     let beam = direction(lamp, angles)?;
-    let far = -lamp.position[2] / beam[2];
-    if beam[2].abs() <= SLACK || far < 0.0 {
+    let height = lamp.position[2];
+    // Under the floor the beam has to go up. On it or over it, down.
+    let towards = if height < 0.0 { beam[2] } else { -beam[2] };
+    if towards <= SLACK {
         return None;
     }
+    let far = -height / beam[2];
     let point = [
         lamp.position[0] + far * beam[0],
         lamp.position[1] + far * beam[1],
