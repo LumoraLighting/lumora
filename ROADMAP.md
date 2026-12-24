@@ -27,7 +27,7 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
 2. **Actions** (17, 81, 85, 86, 92, 93, 111–116, 182, 213, 255). Done when every action can be put on a button, a key or a Stream Deck, macros can be recorded, one field finds everything, and undo works after a restart. Each action says who did it. AI tools get the same list (10, 35–37, 261–280).
    - LUM-063 one list of all actions, and one field that finds them and everything in the show
    - LUM-064 keys for actions
-   - Buttons with actions: press, let go, press twice, hold, and Shift, also several things at once
+   - LUM-065 buttons with actions, for a press, letting go, two presses, holding and Shift
    - Macros that are recorded
    - Undo after a restart, and who did what when
    - The list for other programs and AI

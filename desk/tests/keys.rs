@@ -118,8 +118,8 @@ fn keys_can_be_changed_and_taken_away() {
     let mut r = open(&r.snapshot().dumps()).unwrap();
     assert_eq!(say(&mut r, "keys"), "no key does anything");
     for (line, why) in [
-        ("key F5 fly", "a key cannot do"),
-        ("key F5 key F6 g", "a key cannot do"),
+        ("key F5 fly", "there is no action"),
+        ("key F5 key F6 g", "there is no action"),
         ("key F5 off", "does nothing"),
         ("key F5 g 7", "no list 7"),
         ("key F5 c 9", "no cue 9"),

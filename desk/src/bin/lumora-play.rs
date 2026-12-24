@@ -875,6 +875,7 @@ fn run(args: Args) -> Result<(), String> {
                     }
                     Call::Shows => Ok(list_shows(show.as_ref())),
                     Call::Pages { known, pages } => runner.set_pages(known, pages),
+                    Call::Action(line) => runner.action(&line),
                     Call::PartPage { plugin, part } => {
                         host.page(&plugin, &part).map(|page| json!(page))
                     }

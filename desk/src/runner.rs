@@ -36,7 +36,7 @@ use serde_json::{json, Value};
 use crate::actions;
 use crate::canvas::{self, Page};
 use crate::editor::{self, Editor, Target};
-use crate::keys::Piece;
+use crate::keys::{Line, Piece};
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
 use crate::show::{List, Show};
@@ -458,6 +458,31 @@ impl Runner {
     pub fn revision(&self) -> u64 {
         // All of them only go up.
         self.editor.revision() + self.pages_count + self.settings_count
+    }
+
+    /// A command for a button on the canvas, see [`Part::lines`](canvas::Part::lines).
+    pub fn action(&self, line: &str) -> Result<Value, String> {
+        let (kept, _) = self.editor.action(line)?;
+        Ok(json!(self.does(&kept)))
+    }
+
+    /// As it is kept, the command now if there is one, and what it does.
+    fn does(&self, line: &Line) -> Value {
+        let (command, does) = self.editor.does(line);
+        json!([line, command, does])
+    }
+
+    /// Each command that is on a button, once.
+    fn buttons(&self) -> Vec<Value> {
+        let parts = self.pages.iter().flat_map(|p| &p.parts);
+        let lines = parts.flat_map(|p| p.lines().unwrap_or_default());
+        let mut all: Vec<Line> = Vec::new();
+        for line in lines {
+            if !all.contains(&line) {
+                all.push(line);
+            }
+        }
+        all.iter().map(|line| self.does(line)).collect()
     }
 
     /// Put other pages on the canvas. `known` is the count of those that were
@@ -1138,6 +1163,7 @@ impl Runner {
             "sending": look.sending,
             "plugins": look.plugins,
             "problem": look.problem,
+            "buttons": self.buttons(),
             "pages": { "count": self.pages_count, "pages": self.pages },
         }))
     }
