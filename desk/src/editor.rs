@@ -5074,6 +5074,7 @@ impl State {
                 What::Preset(id, _) => of("preset", t.alone.presets.get(id).map(|o| &o.about)),
                 What::Master(id) => of("master", t.alone.masters.get(id).map(|o| &o.about)),
                 What::Macro(id) => of("macro", t.alone.macros.get(id).map(|o| &o.about)),
+                What::Target(id) => of("target", t.alone.targets.get(id).map(|o| &o.about)),
                 What::List(id) => t.alone.lists.get(id).map_or(String::new(), call_list),
                 What::Cue(list, id, _) => {
                     let kept = t.alone.lists.get(list);
@@ -5187,6 +5188,12 @@ impl State {
                 self.show.macros.put(id, kept)?;
                 let about = &self.show.macros.get(id).ok_or(lost)?.about;
                 format!("macro {} {}", about.number, about.name)
+            }
+            What::Target(id) => {
+                let kept = alone.targets.get(id).ok_or(lost)?.clone();
+                self.show.targets.put(id, kept)?;
+                let about = &self.show.targets.get(id).ok_or(lost)?.about;
+                format!("target {} {}", about.number, about.name)
             }
             What::List(id) => {
                 let mut list = alone.lists.get(id).ok_or(lost)?.clone();

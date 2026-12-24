@@ -1,4 +1,5 @@
-//! A show: cue lists, named groups, presets, the tempo and the patch in one file.
+//! A show: cue lists, named groups, presets, targets, the tempo and the patch in
+//! one file.
 //!
 //! A cue keeps the value of a preset as well as its name, so cues play without
 //! looking presets up. Changing a preset rewrites the cues that use it.
@@ -17,7 +18,7 @@ use crate::keys::{self, Keys, Line};
 use crate::masters::{Exempt, Hold};
 use crate::objects::{Marks, Objects, Register};
 use crate::selection::NamedGroups;
-use crate::trash::Trash;
+use crate::trash::{Trash, What};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList};
 pub use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
@@ -63,6 +64,33 @@ impl Place {
             *v += 0.0;
         }
         Ok(self)
+    }
+}
+
+/// A point that lamps can be aimed at, in metres, measured as a [`Place`] is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// For [`Show`]. [`Show::set_target`] lets in no number that differs from itself.
+impl Eq for Point {}
+
+impl Point {
+    /// The point as a show keeps it, with the limits of a [`Place`].
+    fn checked(self) -> Result<Point, String> {
+        let Point { x, y, z } = self;
+        let place = Place {
+            x,
+            y,
+            z,
+            ..Place::default()
+        };
+        let Place { x, y, z, .. } = place.checked()?;
+        Ok(Point { x, y, z })
     }
 }
 
@@ -353,6 +381,8 @@ pub struct Show {
     /// By the id of the unit, for those that have been given a place. Changed
     /// with [`Show::set_place`].
     pub(crate) places: BTreeMap<String, Place>,
+    /// Named points to aim at. Put in and moved with [`Show::set_target`].
+    pub targets: Objects<Point>,
     /// Where the universes go.
     pub outputs: Routes,
     /// The canvas. Empty until it is changed. [`crate::runner::Runner`] has the
@@ -387,6 +417,7 @@ impl Default for Show {
             tempo: DEFAULT_TEMPO,
             patch: None,
             places: BTreeMap::new(),
+            targets: Objects::new("target"),
             outputs: Routes::default(),
             pages: Vec::new(),
             plugins: BTreeMap::new(),
@@ -467,6 +498,30 @@ impl Show {
             Some(place) => self.places.insert(unit.to_string(), place.checked()?),
         };
         Ok(())
+    }
+
+    /// Save the target for `NAME`, `NUMBER` or `NUMBER NAME` at this point, or
+    /// move the one that is there, and give its id. As [`Objects::make`] does, a
+    /// number with another name gives the target that name.
+    pub fn set_target(&mut self, text: &str, to: Point) -> Result<String, String> {
+        // First, so that nothing is made or renamed for a point that is refused.
+        let to = to.checked()?;
+        let id = self.targets.make(text)?;
+        self.targets.get_mut(&id).ok_or("the target is gone")?.holds = to;
+        Ok(id)
+    }
+
+    /// Delete the target with this id, so that it can be brought back, and give
+    /// its name.
+    pub fn delete_target(&mut self, id: &str) -> Result<String, String> {
+        let alone = Show {
+            targets: self.targets.only(id),
+            ..Show::default()
+        };
+        let gone = self.targets.remove(id);
+        let gone = gone.ok_or_else(|| format!("no target {id}"))?;
+        self.deleted.put(What::Target(id.to_string()), alone)?;
+        Ok(gone.about.name)
     }
 
     /// Ids and lists, by number.
@@ -583,6 +638,7 @@ impl Show {
             ("presets", self.presets.register()),
             ("macros", self.macros.register()),
             ("masters", self.masters.register()),
+            ("targets", self.targets.register()),
         ] {
             if let Some(register) = register {
                 objects.insert(kind.into(), json!(register));
@@ -607,6 +663,14 @@ impl Show {
         let places = match self.places.is_empty() {
             true => String::new(),
             false => format!(",\"places\":{}", json!(self.places)),
+        };
+        let targets = self.targets.iter();
+        let targets: Map<String, Value> = targets
+            .map(|(id, t)| (id.clone(), json!(t.holds)))
+            .collect();
+        let targets = match targets.is_empty() {
+            true => String::new(),
+            false => format!(",\"targets\":{}", Value::Object(targets)),
         };
         let outputs = match self.outputs == Routes::default() {
             true => String::new(),
@@ -722,7 +786,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{places}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{families}{curves}{masters}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{places}{targets}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{families}{curves}{masters}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -797,6 +861,7 @@ impl Show {
         let mut macros: BTreeMap<String, Vec<Line>> = BTreeMap::new();
         let mut masters: BTreeMap<String, Hold> = BTreeMap::new();
         let mut shared: BTreeMap<String, Layers> = BTreeMap::new();
+        let mut targets: BTreeMap<String, Point> = BTreeMap::new();
         for (key, value) in &data {
             match key.as_str() {
                 "cues" => {
@@ -819,6 +884,15 @@ impl Show {
                     for (unit, place) in all {
                         let set = show.set_place(&unit, Some(place));
                         set.map_err(|e| format!("places: {unit}: {e}"))?;
+                    }
+                }
+                "targets" => {
+                    let all: BTreeMap<String, Point> =
+                        BTreeMap::deserialize(value).map_err(|e| format!("targets: {e}"))?;
+                    for (id, point) in all {
+                        let point = point.checked();
+                        let point = point.map_err(|e| format!("targets: {id}: {e}"))?;
+                        targets.insert(id, point);
                     }
                 }
                 "macros" => {
@@ -898,6 +972,7 @@ impl Show {
         show.presets = Objects::load("preset", presets, objects.presets)?;
         show.macros = Objects::load("macro", macros, objects.macros)?;
         show.masters = Objects::load("master", masters, objects.masters)?;
+        show.targets = Objects::load("target", targets, objects.targets)?;
         let mut typed = show.preset_types.keys();
         if let Some(id) = typed.find(|id| show.presets.get(id).is_none()) {
             return Err(format!("preset_types: there is no preset {id}"));
@@ -918,6 +993,7 @@ struct Registers {
     presets: Register,
     macros: Register,
     masters: Register,
+    targets: Register,
     lists_gone: BTreeSet<u64>,
 }
 
