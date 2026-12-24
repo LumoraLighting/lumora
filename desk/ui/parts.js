@@ -968,7 +968,249 @@ async function savePlaces(lines) {
   return done;
 }
 
-/** The places of the selected units, and fields that keep what is typed until it is saved. */
+// How large a unit is in the plan, in the pixels of the part. Dots get smaller
+// when they are close, but not smaller than can be pressed.
+const PLAN_DOT = 28;
+const PLAN_SMALL = 16;
+// The plan shows at least so many metres, so one unit or one line of them fits too.
+const PLAN_LEAST = 4;
+// Units this close in X and Y, in metres, hang above each other.
+const PLAN_STACK = 0.1;
+// A pointer that moves less than this on the screen is a press and not a drag.
+const PLAN_SLOP = 6;
+
+/** Looks up what is near a point, among points filed in squares of `side`. */
+function planNear(side) {
+  const squares = new Map();
+  const cell = (v) => Math.floor(v / side);
+  return {
+    add(x, y, what) {
+      const key = `${cell(x)},${cell(y)}`;
+      if (!squares.has(key)) squares.set(key, []);
+      squares.get(key).push(what);
+    },
+    /** All within `side` of the point, and some a little further. */
+    around(x, y) {
+      const found = [];
+      for (let i = -1; i <= 1; i++)
+        for (let j = -1; j <= 1; j++) found.push(...(squares.get(`${cell(x) + i},${cell(y) + j}`) ?? []));
+      return found;
+    },
+  };
+}
+
+/** Where the units go in a plan of `w` by `h`: X to the right and Y upwards, with
+ *  the same scale. `at` is the true place of each, in the order of `units`, and
+ *  `spot` is where its dot is drawn. They differ only for units that hang above
+ *  each other, which are spread around their place. */
+function planSpots(units, w, h) {
+  const range = (key) => {
+    let [low, high] = [Infinity, -Infinity];
+    for (const u of units) [low, high] = [Math.min(low, u.place[key]), Math.max(high, u.place[key])];
+    return [(low + high) / 2, Math.max(high - low, PLAN_LEAST)];
+  };
+  const [[x, wide], [y, deep]] = [range("x"), range("y")];
+  const edge = PLAN_DOT / 2 + 3;
+  const top = edge + 14; // the word Upstage is above them
+  const scale = Math.max(0, Math.min((w - 2 * edge) / wide, (h - top - edge) / deep));
+  const at = units.map((u) => [w / 2 + (u.place.x - x) * scale, (top + h - edge) / 2 - (u.place.y - y) * scale]);
+
+  const stacks = [];
+  const filed = planNear(PLAN_STACK);
+  units.forEach(({ place }, i) => {
+    let stack = filed.around(place.x, place.y).find((s) => Math.hypot(s.x - place.x, s.y - place.y) <= PLAN_STACK);
+    if (!stack) {
+      stack = { x: place.x, y: place.y, of: [] };
+      stacks.push(stack);
+      filed.add(place.x, place.y, stack);
+    }
+    stack.of.push(i);
+  });
+
+  // As large as the two closest places allow. It stops at the smallest, so that
+  // only a few places are ever near each other.
+  let size = PLAN_DOT;
+  const seen = planNear(PLAN_DOT);
+  for (const { of: [i] } of stacks) {
+    const [a, b] = at[i];
+    for (const [c, d] of seen.around(a, b)) size = Math.min(size, Math.hypot(a - c, b - d));
+    if (size <= PLAN_SMALL) break;
+    seen.add(a, b, at[i]);
+  }
+  size = Math.max(PLAN_SMALL, size);
+
+  const spot = [...at];
+  for (const { of } of stacks) {
+    if (of.length < 2) continue;
+    const across = Math.ceil(Math.sqrt(of.length));
+    const down = Math.ceil(of.length / across);
+    const step = Math.min(size * 0.75, (w - size) / Math.max(across - 1, 1), (h - size) / Math.max(down - 1, 1));
+    // The whole stack stays inside the plan.
+    const first = (middle, n, least, most) => Math.max(least, Math.min(middle - ((n - 1) * step) / 2, most - (n - 1) * step));
+    const left = first(at[of[0]][0], across, size / 2, w - size / 2);
+    const upper = first(at[of[0]][1], down, size / 2, h - size / 2);
+    of.forEach((i, n) => { spot[i] = [left + (n % across) * step, upper + Math.floor(n / across) * step]; });
+  }
+  return { at, spot, size };
+}
+
+/** The colour of a unit as `drawTile` has it. A unit with cells shows them side
+ *  by side, and one without light is dark. */
+function planColour(u) {
+  const dark = "var(--dark)";
+  if (!u.cells.length) {
+    const dimmer = (u.levels.dimmer ?? 0) / FULL;
+    return dimmer > 0 ? colourOf(u.levels, 0.15 + 0.85 * dimmer) : dark;
+  }
+  const part = 100 / u.cells.length;
+  return `linear-gradient(90deg, ${u.cells.map((c, i) => `${cellColour(u, c) || dark} ${i * part}% ${(i + 1) * part}%`).join(", ")})`;
+}
+
+/** The placed units from above. A press on one selects it as in Units, and a drag
+ *  from an empty place adds those inside it, by number. */
+function planView() {
+  const e = make("div", "plan");
+  const box = make("div", "plan-box");
+  const band = make("i", "plan-band");
+  band.hidden = true;
+  box.append(make("span", "plan-up", "Upstage"), band);
+  const unplaced = make("p", "places-about");
+  e.append(box, unplaced);
+
+  const dots = new Map();
+  let numbers = "";
+  let laid = "";
+  let hand = null; // the pointer that is down on the plan
+
+  const there = () => new Set(state.units.map((u) => u.number));
+  /** Of dots that overlap, a press takes the one whose centre is nearest. */
+  const nearest = (event, number) => {
+    if (!event.detail) return number; // from the keyboard
+    const [x, y] = within(event);
+    const units = there();
+    let [best, least] = [number, Infinity];
+    for (const [n, { spot: [a, b] }] of dots) {
+      const far = Math.hypot(a - x, b - y);
+      if (far < least && units.has(n)) [best, least] = [n, far];
+    }
+    return best;
+  };
+
+  const dot = (number) => {
+    const b = button("", (event) => {
+      const meant = nearest(event, number);
+      // Another client may have unpatched it while it was held.
+      if (!there().has(meant)) return;
+      pick(meant, event.shiftKey);
+      if (whyBox) askWhy(meant);
+    }, "plan-unit");
+    const label = make("b", "", number);
+    b.append(label);
+    b.ariaLabel = `Unit ${number}`;
+    return { e: b, at: [0, 0], spot: [0, 0], shown: null };
+  };
+
+  function draw() {
+    const units = state.units.filter((u) => u.place);
+    const loose = state.units.length - units.length;
+    unplaced.hidden = !loose && units.length > 0;
+    setText(unplaced, !units.length ? "No unit has a place yet, so there is no plan. Select units and type X, Y and Z."
+      : `${loose === 1 ? "1 unit has" : `${loose} units have`} no place, and ${loose === 1 ? "is" : "are"} not in the plan.`);
+    box.hidden = !units.length && !hand;
+    // While a pointer is down nothing moves away from under it.
+    if (!hand) {
+      const now = units.map((u) => u.number).join();
+      if (now !== numbers) {
+        numbers = now;
+        laid = "";
+        for (const d of dots.values()) d.e.remove();
+        dots.clear();
+        for (const u of units) dots.set(u.number, dot(u.number));
+        box.append(...[...dots.values()].map((d) => d.e));
+      }
+      const [w, h] = [box.clientWidth, box.clientHeight];
+      const key = JSON.stringify([w, h, units.map((u) => [u.place.x, u.place.y])]);
+      if (w && h && units.length && key !== laid) {
+        laid = key;
+        const { at, spot, size } = planSpots(units, w, h);
+        box.style.setProperty("--dot", `${size}px`);
+        units.forEach((u, i) => {
+          const d = dots.get(u.number);
+          [d.at, d.spot] = [at[i], spot[i]];
+          Object.assign(d.e.style, { left: `${spot[i][0]}px`, top: `${spot[i][1]}px` });
+        });
+      }
+    }
+    for (const u of units) {
+      const d = dots.get(u.number);
+      // A unit without news is the same object as last time.
+      if (!d || d.shown === u) continue;
+      d.shown = u;
+      d.e.style.background = planColour(u);
+      d.e.classList.toggle("wheel", (u.levels.colour_wheel_1 ?? 0) > 0 || (u.levels.colour_wheel_2 ?? 0) > 0);
+      d.e.setAttribute("aria-pressed", u.selected ? "true" : u.cells.some((c) => c.selected) ? "mixed" : "false");
+      d.e.title = `Unit ${u.number}, ${typeLabel(u.type)}, ${Math.round(((u.levels.dimmer ?? 0) / FULL) * 100)}%, ${Number(u.place.z.toFixed(3))} m up`;
+    }
+  }
+
+  /** Where a pointer is in the plan, in its own pixels, at any zoom. */
+  const within = (event) => {
+    const r = box.getBoundingClientRect();
+    const zoomed = r.width / box.offsetWidth || 1;
+    const hold = (v, most) => Math.min(most, Math.max(0, v));
+    return [hold((event.clientX - r.left) / zoomed, box.clientWidth), hold((event.clientY - r.top) / zoomed, box.clientHeight)];
+  };
+  const corners = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
+
+  function choose([left, top, right, bottom]) {
+    // By the true place. A unit may have been unpatched while the box was drawn.
+    const [units, chosen] = [there(), new Set(state.selection)];
+    const caught = [...dots].filter(([, { at: [x, y] }]) => x >= left && x <= right && y >= top && y <= bottom)
+      .map(([n]) => n).filter((n) => units.has(n) && !chosen.has(n)).sort((a, b) => a - b);
+    // The whole unit takes the place of its cells, as with a press.
+    if (caught.length) choosing((now) => [...now.filter((s) => !caught.includes(unitOf(s))), ...caught]);
+  }
+
+  box.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    // A second finger is no wish to select.
+    if (hand && hand.id !== event.pointerId) {
+      hand.spoilt = true;
+      band.hidden = true;
+      return;
+    }
+    hand?.over.abort();
+    const mine = hand = {
+      id: event.pointerId, over: new AbortController(), empty: !event.target.closest("button"),
+      from: within(event), x: event.clientX, y: event.clientY, far: false, spoilt: false,
+    };
+    const move = (m) => {
+      if (m.pointerId !== mine.id || !mine.empty || mine.spoilt) return;
+      mine.far ||= Math.hypot(m.clientX - mine.x, m.clientY - mine.y) >= PLAN_SLOP;
+      if (!mine.far) return;
+      const [left, top, right, bottom] = corners(mine.from, within(m));
+      band.hidden = false;
+      Object.assign(band.style, { left: `${left}px`, top: `${top}px`, width: `${right - left}px`, height: `${bottom - top}px` });
+    };
+    const end = (m) => {
+      if (m.type !== "blur" && m.pointerId !== mine.id) return;
+      mine.over.abort();
+      hand = null;
+      band.hidden = true;
+      if (m.type === "pointerup" && mine.far && !mine.spoilt && box.isConnected) choose(corners(mine.from, within(m)));
+    };
+    const { signal } = mine.over;
+    addEventListener("pointermove", move, { signal });
+    for (const name of ["pointerup", "pointercancel", "blur"]) addEventListener(name, end, { signal });
+  });
+  // A long press with a finger is not a wish for a menu.
+  box.addEventListener("contextmenu", (event) => event.preventDefault());
+
+  return { e, draw };
+}
+
+/** A plan of all that is placed, the places of the selected units, and fields that
+ *  keep what is typed until it is saved. */
 function placesPart(body) {
   const form = make("form", "places");
   const about = make("p", "places-about", "Metres: X to the right, Y upstage, Z up. Angles in degrees. A field takes a number, or FIRST thru LAST over the units in their order.");
@@ -1006,7 +1248,8 @@ function placesPart(body) {
   stale.append(staleText, choice);
   const save = make("button", "", "Save");
   form.append(list, inputs, stale, save);
-  body.append(about, none, form);
+  const plan = planView();
+  body.append(plan.e, about, none, form);
 
   let bound = []; // the units that the fields are for
   let saving = false;
@@ -1097,6 +1340,7 @@ function placesPart(body) {
     return row;
   });
   function draw() {
+    plan.draw();
     const now = chosen();
     // Fields that were typed in stay with the units they were typed for.
     const dirty = fields.some((f) => f.edited);
@@ -1121,7 +1365,7 @@ function placesPart(body) {
     save.disabled = moved || saving;
     setText(save, units.length ? `Save for ${units.length === 1 ? `unit ${units[0].number}` : `${units.length} units`}` : "Save");
   }
-  return { draw };
+  return { draw, fit: plan.draw };
 }
 
 const LIGHT = "Lights and values";
@@ -1344,7 +1588,7 @@ const parts = {
   },
 
   places: {
-    name: "Places", about: "Where the selected units hang, and how they are turned", group: LIGHT, size: [460, 460],
+    name: "Places", about: "The units from above. Select there, and say where they hang and how they are turned", group: LIGHT, size: [460, 460],
     make: placesPart,
   },
 
