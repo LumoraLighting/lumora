@@ -35,6 +35,14 @@ def run_op(cl, op):
         cl.set_follow(op[1], op[2])
     elif name == "hang":
         cl.set_hang(op[1], op[2])
+    elif name == "part_time":
+        cl.set_part_time(op[1], op[2], op[3])
+    elif name == "put":
+        cl.put_in_part(op[1], op[2], [(f, a) for f, a in op[3]])
+    elif name == "take":
+        cl.take_from_parts(op[1], [(f, a) for f, a in op[2]])
+    elif name == "remove_part":
+        cl.remove_part(op[1], op[2])
     else:
         raise AssertionError(name)
 
@@ -65,7 +73,34 @@ def vectors():
     # f1 dim comes from preset p in cues a and b, f2 dim from q in cue a
     linked = base + [["link", "a", "f1", "dim", "p"], ["link", "b", "f1", "dim", "p"],
                      ["link", "a", "f2", "dim", "q"]]
+    time = {"up_us": 1, "down_us": 2, "delay_us": 3, "curve": "ease-in"}
+    # cue a has two parts, f1 dim in part 2 and f2 dim in part 10
+    parted = base + [["part_time", "a", 2, time], ["part_time", "a", 10, time],
+                     ["put", "a", 2, [["f1", "dim"], ["f2", "dim"]]],
+                     ["put", "a", 10, [["f2", "dim"]]]]
     scenarios = [
+        parted,
+        parted + [["put", "a", 10, [["f1", "dim"]]], ["part_time", "a", 2, {"up_us": 9, "down_us": 9}]],
+        parted + [["take", "a", [["f1", "dim"], ["f9", "dim"]]], ["remove_part", "a", 10],
+                  ["remove_part", "a", 50]],
+        parted + [["remove_part", "a", 2], ["remove_part", "a", 10]],
+        # bad ones change nothing
+        parted + [["part_time", "a", 0, time], ["part_time", "a", 100, time],
+                  ["part_time", "a", True, time], ["part_time", "a", 1.0, time],
+                  ["part_time", "a", 1, None], ["part_time", "a", 1, {"up_us": -1, "down_us": 1}],
+                  ["part_time", "zz", 1, time], ["put", "a", 3, [["f1", "dim"]]],
+                  ["put", "a", 10, [["f1", "dim"], ["f9", "dim"]]], ["put", "zz", 2, []],
+                  ["take", "zz", []], ["remove_part", "a", 0], ["remove_part", "zz", 1]],
+        # a release is a change; blocking and releasing in a block take it out
+        parted + [["release", "a", "f1", "dim"]],
+        parted + [["release", "a", "f1", "dim"], ["block", "a"]],
+        parted + [["block", "a"], ["release", "a", "f1", "dim"]],
+        # delete: the parts of the deleted cue go with it
+        parted + [["delete", "a"]],
+        parted + [["part_time", "b", 1, time], ["put", "b", 1, [["f1", "dim"]]], ["delete", "a"]],
+        # a block taken over drops releases, also from parts
+        parted + [["release", "b", "f1", "dim"], ["part_time", "b", 1, time],
+                  ["put", "b", 1, [["f1", "dim"]]], ["block", "a"], ["delete", "a"]],
         linked,
         # bad links change nothing
         linked + [["link", "zz", "f1", "dim", "p"], ["link", "a", "f9", "dim", "p"],
@@ -323,6 +358,22 @@ def vectors():
         '"timing":{"up_us":1,"down_us":2,"curve":1}',
         '"timing":{"up_us":1,"down_us":2,"curve":[]}',
     ]
+    one = '"time":{"up_us":1,"down_us":2}'
+    key = '{"fixture":"f","attribute":"d"}'
+    parts = [
+        '{"2":{"keys":[' + key + '],' + one + '},"10":{"keys":[],' + one + '}}',
+        "{}", "null", "[]", "1",
+        '{"0":{"keys":[],' + one + '}}', '{"100":{"keys":[],' + one + '}}',
+        '{"01":{"keys":[],' + one + '}}', '{"+1":{"keys":[],' + one + '}}',
+        '{"x":{"keys":[],' + one + '}}', '{"1":null}', '{"1":{"keys":[]}}',
+        '{"1":{"keys":[],"time":null}}', '{"1":{' + one + '}}', '{"1":{"keys":{},' + one + '}}',
+        '{"1":{"keys":[{"fixture":"f"}],' + one + '}}',
+        '{"1":{"keys":[{"fixture":"g","attribute":"d"}],' + one + '}}',
+        '{"1":{"keys":[' + key + ',' + key + '],' + one + '}}',
+        '{"1":{"keys":[' + key + '],' + one + '},"2":{"keys":[' + key + '],' + one + '}}',
+    ]
+    loads += ['[{"id":"a","number":"1","block":false,"changes":[{"fixture":"f","attribute":"d",'
+              '"value":1}],"parts":' + p + "}]" for p in parts]
     loads += ['[{"id":"a","number":"1","block":false,"changes":[],' + t + "}]"
               for t in timing]
     return {"scenarios": [{"ops": ops, **scenario(ops)} for ops in scenarios],
