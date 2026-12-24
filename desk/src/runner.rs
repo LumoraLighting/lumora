@@ -1563,7 +1563,7 @@ impl Runner {
                     "levels": levels(Some(c)),
                 })
             };
-            json!({
+            let mut out = json!({
                 "number": number,
                 "type": u.kind,
                 "universe": u.universe,
@@ -1574,7 +1574,13 @@ impl Runner {
                 "programmer": held.is_some(),
                 "levels": levels(None),
                 "cells": self.editor.cells(id).iter().map(cell).collect::<Vec<_>>(),
-            })
+            });
+            // Only a placed unit has one, from what is sent, as `select floor`.
+            let beam = self.editor.beam(id, |unit, name| output.get(unit, name));
+            if let Some(beam) = beam {
+                out["beam"] = json!(beam);
+            }
+            out
         };
         let attribute = |name: &String| {
             let having = self.editor.having(name, false);

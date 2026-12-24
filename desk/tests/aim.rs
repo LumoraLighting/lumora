@@ -959,3 +959,79 @@ fn a_selection_by_the_floor_written_wrong_changes_nothing() {
     }
     assert_eq!(selected(&r), json!([2]));
 }
+
+/// The `beam` of unit `n` in the state.
+fn beam(r: &Runner, n: usize) -> Value {
+    r.view(0).unwrap()["units"][n - 1]["beam"].clone()
+}
+
+/// The `beam` of unit `n` is the way of `to`, as close as its rounding and 16
+/// bits allow.
+fn beams(r: &Runner, n: usize, to: [f64; 3]) {
+    let length = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
+    let beam = beam(r, n);
+    assert_eq!(beam.as_array().map(Vec::len), Some(3), "unit {n}: {beam}");
+    for i in 0..3 {
+        let v = beam[i].as_f64().unwrap();
+        assert!(
+            (v - to[i] / length).abs() < 2e-4,
+            "unit {n}: {beam} is not the way of {to:?}"
+        );
+        assert!(v != 0.0 || v.is_sign_positive(), "unit {n}: {beam}");
+    }
+}
+
+#[test]
+fn the_state_has_the_beam_before_and_after_aim() {
+    let mut r = rigged();
+    // The heads hang level and are at home: straight down.
+    for n in [1, 2] {
+        assert_eq!(beam(&r, n), json!([0.0, 0.0, -1.0]), "unit {n}");
+    }
+    run(&mut r, "aim 1 at 0 2 0");
+    // Unit 1 hangs at -3 0 6.
+    beams(&r, 1, [3.0, 2.0, -6.0]);
+    assert_eq!(beam(&r, 2), json!([0.0, 0.0, -1.0]));
+    // The same again while nothing moves.
+    assert_eq!(beam(&r, 1), beam(&r, 1));
+    run(&mut r, "clear");
+    assert_eq!(beam(&r, 1), json!([0.0, 0.0, -1.0]));
+}
+
+#[test]
+fn a_unit_without_a_place_has_no_beam() {
+    let mut r = rigged();
+    let has_beam = |r: &Runner| {
+        let view = r.view(0).unwrap();
+        let units = view["units"].as_array().unwrap().iter();
+        let with = units.filter(|u| u.as_object().unwrap().contains_key("beam"));
+        with.map(|u| u["number"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(has_beam(&r), [1, 2]);
+    // Aiming leaves unit 3 as it is, and it still has none.
+    run(&mut r, "aim 1 thru 3 at 0 2 0");
+    assert_eq!(has_beam(&r), [1, 2]);
+    run(&mut r, "place 1 off");
+    assert_eq!(has_beam(&r), [2]);
+}
+
+#[test]
+fn without_pan_and_tilt_in_degrees_the_beam_is_that_of_the_lamp() {
+    let mut r = rigged();
+    // The bar, and unit 5 that moves in tilt but not in degrees.
+    run(&mut r, "place 4 thru 5 0 10 4");
+    for line in ["f 5", "tilt 100%", "pan 100%"] {
+        run(&mut r, line);
+    }
+    for n in [4, 5] {
+        assert_eq!(beam(&r, n), json!([0.0, 0.0, -1.0]), "unit {n}");
+    }
+    run(&mut r, "turn 4 thru 5 45 0 0");
+    for n in [4, 5] {
+        beams(&r, n, [0.0, 1.0, -1.0]);
+    }
+    // Straight up, with nothing written as -0.
+    run(&mut r, "turn 4 180 0 0");
+    beams(&r, 4, [0.0, 0.0, 1.0]);
+}
