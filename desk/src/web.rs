@@ -56,6 +56,8 @@ pub enum Call {
     State,
     /// The shows that can be opened.
     Shows,
+    /// What was changed in the show.
+    Changes,
     /// Commands to run in order until one fails. Those with the same gesture
     /// are one undo step.
     Command {
@@ -350,6 +352,7 @@ fn respond(
             }
         }
         ["GET", "/actions", _] => result(Ok(actions::json())),
+        ["GET", "/changes", _] => result(handle(Ask::Call(Call::Changes))),
         ["GET", "/shows", _] => result(handle(Ask::Call(Call::Shows))),
         ["GET", path, _] if path.starts_with("/part/") => {
             let Some((plugin, name)) = path["/part/".len()..].split_once('/') else {

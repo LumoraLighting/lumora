@@ -270,6 +270,14 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .shows li span { color: var(--muted); }
 .shows summary { cursor: pointer; padding: 6px 0; }
 details.shows > ul, .shows details > * + * { margin-top: 8px; }
+.shows .row button { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shows .row svg { display: inline-block; vertical-align: middle; margin-right: 8px; }
+details.shows > .row { margin-top: 8px; }
+.changes li { display: grid; grid-template-columns: 5.5em 1fr auto; gap: 12px; align-items: baseline; padding: 4px 0; }
+.changes li:not(:has(time)) { display: block; }
+.changes .day { color: var(--muted); font-size: var(--size-small); padding-top: 8px; }
+.changes time { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.changes b { font-weight: inherit; overflow-wrap: anywhere; }
 .shows .row { display: flex; flex-wrap: wrap; gap: 8px; }
 /* The field that finds things */
 #find { display: flex; align-items: center; gap: var(--gap); background: none; white-space: nowrap; }

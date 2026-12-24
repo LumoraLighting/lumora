@@ -104,7 +104,7 @@ const button = (text, action, name = "") => {
 };
 const signed = (name, text, action) => {
   const b = button("", action);
-  b.append(symbol(name), text);
+  b.append(symbol(name), document.createTextNode(text));
   return b;
 };
 /** Counts when the finger lands, not when it lifts. */
@@ -738,10 +738,16 @@ const parts = {
     make(body) {
       const box = make("div", "tiles");
       const clear = button("Clear", () => run("clear"));
-      box.append(clear, signed("undo", "Undo", () => run("undo")), signed("redo", "Redo", () => run("redo")));
+      const back = signed("undo", "Undo", () => run("undo"));
+      const again = signed("redo", "Redo", () => run("redo"));
+      box.append(clear, back, again);
       body.append(box);
       return { draw() {
         clear.disabled = !state.programmer;
+        for (const [b, what] of [[back, state.undo], [again, state.redo]]) {
+          b.disabled = !what;
+          b.title = what ?? "";
+        }
         setText(clear, state.programmer ? `Clear ${state.programmer} value${state.programmer === 1 ? "" : "s"}` : "Clear");
       } };
     },

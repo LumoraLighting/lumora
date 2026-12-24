@@ -72,7 +72,8 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `deleted` | What was deleted and can be brought back, newest first. Also under File |
 | `restore`, `restore 3` | Bring back the last thing that was deleted, or number 3 from `deleted` |
 | `renumber list 2 5`, `name list 5 Song`, `colour list 5 3` | Another number, name or colour for a cue list. Buttons for it go on working |
-| `list`, `undo`, `redo` | Show the cues, take back a change, do it again |
+| `list`, `undo`, `redo` | Show the cues, take back a change, do it again. Undo also works after `save` and after a restart |
+| `history` | What was changed, when, by whom and from where. Also under File, Changes |
 | `save`, `save shows/other.json` | Save the show. With a new name, you go on in the copy |
 | `open shows/other.json` | Go over to another show |
 | `new shows/other.json`, `new with lamps shows/other.json` | Begin an empty show, or one with the patch and groups of this one |
@@ -321,7 +322,8 @@ Each universe is sent as sACN multicast until you say something else. Open **Net
 
 - Both work while paused, and change nothing in the show. A new start has full light.
 - Blackout is not an emergency stop. Lamps still move, and it needs Lumora and the network to work.
-- Changes you have not saved are written to `shows/my-show.json.autosave` within about 2 seconds. After a crash they come back at the next start. `save` keeps them and `undo` goes back to the saved show.
+- Changes you have not saved are written to `shows/my-show.json.autosave` within about 2 seconds. After a crash they come back at the next start. `save` keeps them and `undo` takes them back one by one.
+- The undo steps are in `shows/my-show.json.history`, up to 200. Take that file along if you move a show and want to undo there. Without it, the show works as before, but Undo starts afresh.
 - Autosave needs a file, so start with `--cues` or save early. It keeps cues, groups and presets, not values you have not stored, nor which cue was playing.
 - `q!` throws the changes away. If the show was written after the autosave, for example because you copied a backup over it, the autosave is set aside as `.autosave.old1` and not used.
 - Do not open the same show in two Lumoras at once.
@@ -329,7 +331,7 @@ Each universe is sent as sACN multicast until you say something else. Open **Net
 ## If Lumora crashes
 The light comes from an engine, a program of its own that `lumora-play` starts. With `--send` it goes on if `lumora-play` crashes or is stopped with Ctrl-C. Cues that start by themselves still do.
 
-- Start `lumora-play` again with the same command to take over. The cue, the tempo and values that are not cleared are still there. What you had selected and the undo steps are not.
+- Start `lumora-play` again with the same command to take over. The cue, the tempo and values that are not cleared are still there. What you had selected is not.
 - `q` stops both. To stop an engine that was left without starting Lumora, run this in the same folder:
 
    ```bash
