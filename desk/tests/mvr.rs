@@ -366,3 +366,73 @@ fn files_made_to_do_harm_are_refused() {
     assert_eq!(many(4096).unwrap().len(), 4096);
     assert!(many(4097).unwrap_err().contains("too many fixtures"));
 }
+
+#[test]
+fn many_attributes_are_refused_before_parsing() {
+    let many = |n: usize| (0..n).map(|i| format!(" a{i}='>'")).collect::<String>();
+    let with = |inside: &str| read(&mvr(&layer(inside)));
+    let spot = |n| format!("<Fixture{}/>", many(n));
+    assert_eq!(with(&spot(128)).unwrap().len(), 1);
+    let error = with(&spot(129)).unwrap_err();
+    assert!(error.contains("too many attributes"), "{error}");
+    // This would take minutes to parse.
+    let slow = format!("<a{}/>", many(60_000)).repeat(10);
+    assert!(with(&slow).unwrap_err().contains("too many attributes"));
+    // Not attributes: in values, comments, CDATA and instructions.
+    // A value cannot hold `<` itself, but it can hold `>` and `=`.
+    let signs = "= > ".repeat(500);
+    let harmless = format!(
+        r#"<Fixture name="{signs}'" b='{signs}"'><!-- ' " <x {signs} -> --><![CDATA[" <x {signs} ]>]]>
+        <?note " <x {signs} > ?><FixtureID>1</FixtureID></Fixture>"#
+    );
+    assert_eq!(with(&harmless).unwrap()[0].number, Some(1));
+
+    let spaces = |n: usize| {
+        let inside: String = (0..n).map(|i| format!("<a xmlns:n{i} = 'u'/>")).collect();
+        with(&inside)
+    };
+    assert_eq!(spaces(128).unwrap(), []);
+    assert!(spaces(129).unwrap_err().contains("too many namespaces"));
+}
+
+#[test]
+fn comments_do_not_hide_values() {
+    let got = one("<FixtureID><!--c-->1<!--c-->2</FixtureID>
+        <GDTFSpec><!--c-->a.gdtf</GDTFSpec><GDTFMode>Mode<!--c--> 1</GDTFMode>
+        <Matrix><!--c-->{1,0,0}{0,1,0}<!--c-->{0,0,1}{1000,0,0}</Matrix>
+        <Addresses><Address><!--c-->4<!--c-->5</Address></Addresses>")
+    .unwrap();
+    assert_eq!(got.number, Some(12));
+    assert_eq!(got.gdtf.as_deref(), Some("a.gdtf"));
+    assert_eq!(got.mode.as_deref(), Some("Mode 1"));
+    assert_eq!(got.place, place([1.0, 0.0, 0.0], [0.0; 3]));
+    assert_eq!(got.addresses[0].channel, 45);
+}
+
+#[test]
+fn three_decimals_are_enough() {
+    let short = |a: Turn| {
+        let row = |r: [f64; 3]| format!("{{{:.3},{:.3},{:.3}}}", r[0], r[1], r[2]);
+        let axes: String = a.into_iter().map(row).collect();
+        axes + "{0,0,0}"
+    };
+    // Also close to straight up and down, where the decimals say the least.
+    let tilts = [
+        -90.0, -89.97, -71.0, -33.0, 0.0, 12.0, 58.0, 89.9, 89.97, 90.0,
+    ];
+    for rx in (-180..180).step_by(23) {
+        for ry in tilts {
+            for rz in (-180..180).step_by(19) {
+                let want = axes(rx.into(), ry, rz.into());
+                let got = placed(&short(want));
+                let made = axes(got.rx, got.ry, got.rz);
+                for (a, b) in made.iter().flatten().zip(want.iter().flatten()) {
+                    assert!((a - b).abs() < 3e-3, "{rx} {ry} {rz}: {got:?}");
+                }
+            }
+        }
+    }
+    assert!(refused("{1,0,0}{0.01,1,0}{0,0,1}{0,0,0}").contains("skewed"));
+    assert!(refused("{0.707,0.707,0}{0.707,-0.707,0}{0,0,1}{0,0,0}").contains("mirrored"));
+    assert!(refused("{0.707,0.707,0}{0.000,0.000,0}{0,0,1}{0,0,0}").contains("flat"));
+}

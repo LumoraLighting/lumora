@@ -19,6 +19,10 @@ const MAX_XML: u64 = 64 * 1024 * 1024;
 const MAX_NODES: u32 = 4_000_000;
 const MAX_FIXTURES: usize = 4096;
 const MAX_DEPTH: usize = 32;
+/// The XML parser takes a time that grows with the square of these, so they are
+/// counted first. An MVR element has a few attributes and next to no namespaces.
+const MAX_ATTRIBUTES: usize = 128;
+const MAX_NAMESPACES: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fixture {
@@ -48,6 +52,7 @@ pub struct Address {
 /// Every fixture in the layers of the file, in the order of the file.
 pub fn read(file: &[u8]) -> Result<Vec<Fixture>, String> {
     let text = description(file)?;
+    count_attributes(&text)?;
     let options = ParsingOptions {
         nodes_limit: MAX_NODES,
         ..ParsingOptions::default()
@@ -91,14 +96,67 @@ fn description(file: &[u8]) -> Result<String, String> {
     Ok(text.trim_start_matches('\u{feff}').to_string())
 }
 
+/// Refuses an element with very many attributes, and a file that declares very
+/// many namespaces, without parsing it. What is not well formed is left to the
+/// parser.
+fn count_attributes(xml: &str) -> Result<(), String> {
+    let mut rest = xml;
+    let mut namespaces = 0;
+    while let Some((_, after)) = rest.split_once('<') {
+        // In these, `<`, `=` and quotes are only text.
+        let skip = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")];
+        if let Some((start, end)) = skip.iter().find(|(start, _)| after.starts_with(start)) {
+            let found = after[start.len()..].split_once(end);
+            rest = found.map_or("", |(_, next)| next);
+            continue;
+        }
+        let mut quote = None;
+        let mut attributes = 0;
+        rest = "";
+        for (i, byte) in after.bytes().enumerate() {
+            match (quote, byte) {
+                (Some(q), _) if q == byte => quote = None,
+                (Some(_), _) => {}
+                (None, b'"' | b'\'') => quote = Some(byte),
+                (None, b'>') => {
+                    rest = &after[i + 1..];
+                    break;
+                }
+                (None, b'=') => {
+                    attributes += 1;
+                    if attributes > MAX_ATTRIBUTES {
+                        return Err("an element in the scene has too many attributes".into());
+                    }
+                    let before = after[..i].trim_ascii_end();
+                    let name = before.rsplit(|c: char| c.is_ascii_whitespace()).next();
+                    if name.is_some_and(|n| n == "xmlns" || n.starts_with("xmlns:")) {
+                        namespaces += 1;
+                        if namespaces > MAX_NAMESPACES {
+                            return Err("the scene has too many namespaces".into());
+                        }
+                    }
+                }
+                (None, _) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
     node.children().find(|n| n.tag_name().name() == name)
 }
 
+/// All the text of an element. A comment in it cuts it in parts.
+fn text(node: Node) -> String {
+    let parts = node.children().filter(Node::is_text);
+    let whole: String = parts.filter_map(|n| n.text()).collect();
+    whole.trim().to_string()
+}
+
 /// The text of a child, if there is any.
-fn word<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
-    let text = child(node, name)?.text()?.trim();
-    (!text.is_empty()).then_some(text)
+fn word(node: Node, name: &str) -> Option<String> {
+    Some(text(child(node, name)?)).filter(|t| !t.is_empty())
 }
 
 /// Takes a layer or an object in one, and all that is inside of it.
@@ -107,7 +165,7 @@ fn walk(node: Node, outer: &Matrix, depth: usize, out: &mut Vec<Fixture>) -> Res
     let at = match child(node, "Matrix") {
         None => *outer,
         Some(own) => {
-            let own = Matrix::parse(own.text().unwrap_or(""))
+            let own = Matrix::parse(&text(own))
                 .ok_or_else(|| format!("the matrix of \"{name}\" cannot be read"))?;
             outer.of(&own)
         }
@@ -152,8 +210,8 @@ fn fixture(node: Node, name: &str, at: &Matrix) -> Result<Fixture, String> {
         if !breaks.insert(dmx_break) {
             return Err(format!("DMX break {dmx_break} has two addresses"));
         }
-        let text = entry.text().unwrap_or("").trim();
-        let found = address(text).ok_or_else(|| format!("\"{text}\" is not a DMX address"))?;
+        let text = text(entry);
+        let found = address(&text).ok_or_else(|| format!("\"{text}\" is not a DMX address"))?;
         if let Some((universe, channel)) = found {
             addresses.push(Address {
                 dmx_break,
@@ -166,8 +224,8 @@ fn fixture(node: Node, name: &str, at: &Matrix) -> Result<Fixture, String> {
         number: number("FixtureID").or_else(|| number("UnitNumber")),
         name: name.to_string(),
         addresses,
-        gdtf: word(node, "GDTFSpec").map(str::to_string),
-        mode: word(node, "GDTFMode").map(str::to_string),
+        gdtf: word(node, "GDTFSpec"),
+        mode: word(node, "GDTFMode"),
         place: at.place()?,
     })
 }
@@ -197,8 +255,9 @@ struct Matrix {
     origin: [f64; 3],
 }
 
-/// Room for axes that were written with few decimals.
-const SKEW: f64 = 1e-3;
+/// How far from square two axes may be. Written with three decimals they are
+/// up to 0.0018 from it.
+const SKEW: f64 = 2e-3;
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
