@@ -58,8 +58,9 @@
 //!   Pausing holds effects too.
 //! * The programmer goes together with the lists, as one with [`NORMAL`] priority that
 //!   sets a value when it is set by hand: the last one wins. So a cue that sets an
-//!   attribute takes it from the programmer, and what a cue only tracks does not. The
-//!   programmer keeps the value, and it comes back when the cue lets go. With
+//!   attribute takes it from the programmer, and what a cue only tracks does not. It
+//!   stays lost to the programmer until it is set by hand again, also when the cue
+//!   lets go. With
 //!   [`Playback::set_freeze`] the programmer goes before all lists.
 //! * The master and blackout come last. They scale `dimmer` on every fixture
 //!   that has one, whatever cues, effects and the programmer say, and they work
@@ -447,6 +448,7 @@ pub struct Saved {
     freeze: bool,
     /// See [`Playback::pass`]. The rest of the programmer is not in here.
     pub passed: Vec<Key>,
+    lost: BTreeSet<Key>,
 }
 
 fn write_tracks<S: Serializer>(tracks: &Arc<Tracks>, s: S) -> Result<S::Ok, S::Error> {
@@ -653,7 +655,9 @@ type Before = Vec<(Key, bool, u16)>;
 pub struct Playback {
     renderer: Renderer,
     programmer: BTreeMap<Key, Own>,
-    /// What cues have taken, until that changes. It is asked for in every frame.
+    /// What cues have taken for good.
+    lost: BTreeSet<Key>,
+    /// What [`Playback::passed`] gives, until that changes. It is asked for in every frame.
     taken: OnceLock<Arc<Vec<Key>>>,
     /// No cue takes these from the programmer.
     pins: BTreeSet<Key>,
@@ -686,6 +690,7 @@ impl Playback {
         Playback {
             renderer,
             programmer: BTreeMap::new(),
+            lost: BTreeSet::new(),
             taken: OnceLock::new(),
             pins: BTreeSet::new(),
             freeze: false,
@@ -719,6 +724,7 @@ impl Playback {
             blackout: self.blackout,
             freeze: self.freeze,
             passed: self.passed_keys(),
+            lost: self.lost.clone(),
         }
     }
 
@@ -737,6 +743,8 @@ impl Playback {
         self.master = saved.master;
         self.blackout = saved.blackout;
         self.freeze = saved.freeze;
+        self.lost = saved.lost;
+        self.taken = OnceLock::new();
         // The patch may have changed since.
         self.fit();
     }
@@ -858,10 +866,15 @@ impl Playback {
     /// Whether a list has set the attribute since the programmer did, or has a
     /// higher priority. One that sets what an effect moves takes the effect too.
     fn outranks(&self, k: &Key, own: &Own) -> bool {
+        self.over(k, own, |_| true)
+    }
+
+    /// The same, only for layers with such a rank.
+    fn over(&self, k: &Key, own: &Own, is: impl Fn((u8, u64)) -> bool) -> bool {
         let over = |name: &str| {
             let layers = self.tracks.get(&k.0, name).into_iter().flatten();
             let mut on = layers.filter(|l| !l.track.released);
-            on.any(|l| l.rank > (NORMAL, own.at))
+            on.any(|l| l.rank > (NORMAL, own.at) && is(l.rank))
         };
         let moved = || match effects::split(&k.1) {
             Some((attribute, p)) if own.place.param.is_some() => {
@@ -876,21 +889,34 @@ impl Playback {
         !self.freeze && !self.pins.contains(k) && self.outranks(k, own)
     }
 
-    /// The values of the programmer that cues have taken.
+    /// Whether a cue has taken this for good. The programmer does not have it.
+    pub fn is_lost(&self, key: &Key) -> bool {
+        self.lost.contains(key)
+    }
+
+    /// Forget which of these are lost, as they are set by hand again or cleared.
+    pub fn find_again(&mut self, is: impl Fn(&Key) -> bool) {
+        self.taken = OnceLock::new();
+        self.lost.retain(|k| !is(k));
+    }
+
+    /// The values of the programmer that do not show, as lists go before them or
+    /// have taken them.
     pub fn passed(&self) -> Arc<Vec<Key>> {
         let find = || {
             let passed = self.programmer.iter().filter(|(_, own)| own.passed);
-            Arc::new(passed.map(|(k, _)| k.clone()).collect())
+            let passed = passed.map(|(k, _)| k);
+            Arc::new(passed.chain(&self.lost).cloned().collect())
         };
         self.taken.get_or_init(find).clone()
     }
 
-    /// Whether a cue has taken this from the programmer.
+    /// Whether this is one of them.
     pub fn is_passed(&self, key: &Key) -> bool {
-        self.programmer.get(key).is_some_and(|own| own.passed)
+        self.is_lost(key) || self.programmer.get(key).is_some_and(|own| own.passed)
     }
 
-    /// The same, or would be without freeze.
+    /// Those that lists go before, or would without freeze.
     pub fn passed_keys(&self) -> Vec<Key> {
         let all = self.programmer.iter();
         let passed = all.filter(|(k, own)| self.outranks(k, own));
@@ -959,6 +985,13 @@ impl Playback {
         for own in self.programmer.values_mut().filter(|own| !own.passed) {
             own.at = self.count;
         }
+        let all = self.programmer.iter();
+        let gone = all.filter(|(k, own)| own.passed && !self.takes(k, own));
+        let gone: Vec<Key> = gone.map(|(k, _)| k.clone()).collect();
+        for k in gone {
+            self.programmer.remove(&k);
+            self.lost.insert(k);
+        }
         self.look_again();
     }
 
@@ -997,8 +1030,8 @@ impl Playback {
         goal && to.is_none() && self.tracks.get(&k.0, &k.1).is_none()
     }
 
-    /// Fade where the light goes over from the programmer to a cue or back. The
-    /// tracks of `begun` already start from what was seen.
+    /// Fade where the light goes over from the programmer to a list. What a command
+    /// has set is lost to the programmer until it is set by hand again. The tracks of `begun` already start from what was seen.
     fn hand_over(
         &mut self,
         before: Before,
@@ -1011,27 +1044,37 @@ impl Playback {
             let Some(mut own) = self.programmer.get(&k).copied() else {
                 continue;
             };
-            own.passed = self.takes(&k, &own);
-            if own.passed == was {
+            let passed = self.takes(&k, &own);
+            // A list that lets go does not give it back.
+            let lost = match passed {
+                true => self.over(&k, &own, |rank| rank.1 == self.count),
+                false => was,
+            };
+            if lost {
+                self.programmer.remove(&k);
+                self.lost.insert(k.clone());
+            } else {
+                own.passed = passed;
+                self.programmer.insert(k.clone(), own);
+            }
+            if was || !passed {
                 continue;
             }
-            self.programmer.insert(k.clone(), own);
             self.glides.remove(&k);
             let layers = self.tracks.get(&k.0, &k.1).into_iter().flatten();
             let mut on = layers.filter(|l| !l.track.released);
-            let direct = on.any(|l| l.rank > (NORMAL, own.at));
-            if own.passed && direct && begun.contains_key(&k) {
+            if begun.contains_key(&k) && on.any(|l| l.rank > (NORMAL, own.at)) {
                 continue;
             }
             let (_, snap) = self.settable(&k.0, &k.1)?;
             let s = time(&k);
-            let us = if own.value > seen { s.up_us } else { s.down_us };
+            let us = s.down_us;
             if us > 0 {
                 let glide = Glide {
                     place: own.place,
-                    fades: !snap && !self.lasts(&k, own.shown()),
+                    fades: !snap && !self.lasts(&k, None),
                     from: Some(seen),
-                    to: own.shown(),
+                    to: None,
                     start_us: now_us.saturating_add(s.delay_us),
                     us,
                 };

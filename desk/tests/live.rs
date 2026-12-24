@@ -509,8 +509,10 @@ fn a_cue_takes_what_it_sets_unless_freeze_is_on() {
     assert_eq!((out(&mut r, 0, DIMMER), held(&r)), (255, (0, true)));
     run(&mut r, 0, &["c 2", "dimmer by -10"]);
     assert_eq!(out(&mut r, 0, DIMMER), 179);
-    // It is still in the programmer.
-    let on = run(&mut r, 0, &["c 3", "freeze"]);
+    // With freeze it stays.
+    let on = run(&mut r, 0, &["freeze", "c 3"]);
+    assert!(on.contains("cue 3"), "{on}");
+    let on = run(&mut r, 0, &["freeze on"]);
     assert_eq!(on, "freeze is on, no cue takes what is set by hand");
     assert_eq!((out(&mut r, 0, DIMMER), held(&r)), (179, (0, true)));
     run(&mut r, 0, &["c 1", "c 2"]);
@@ -520,6 +522,13 @@ fn a_cue_takes_what_it_sets_unless_freeze_is_on() {
     run(&mut r, 0, &["freeze off"]);
     assert_eq!(out(&mut r, 0, DIMMER), 204);
     run(&mut r, 0, &["r"]);
+    // It does not come back when the cue lets go, only when it is set again. It can
+    // still be stored.
+    assert_eq!(out(&mut r, 100 * S, DIMMER), 0);
+    let stored = run(&mut r, 100 * S, &["store 4"]);
+    assert!(stored.contains("stored with 1 values"), "{stored}");
+    assert_eq!(out(&mut r, 100 * S, DIMMER), 0);
+    run(&mut r, 100 * S, &["dimmer 70"]);
     assert_eq!(out(&mut r, 100 * S, DIMMER), 179);
     for bad in ["freeze x", "freeze on 2", "freeze off 2"] {
         assert!(r.command(bad, 100 * S).is_err(), "{bad}");

@@ -415,7 +415,7 @@ impl Stage {
         }
         for (unit, attribute, v) in values {
             let key = (unit, attribute);
-            if !self.values.contains_key(&key) {
+            if !self.values.contains_key(&key) || self.playback.is_lost(&key) {
                 let set = self.playback.set_programmer(&key.0, &key.1, v.into());
                 set.map_err(text)?;
             }
@@ -446,7 +446,11 @@ impl Stage {
     fn overriding(&self) -> impl Iterator<Item = (&Key, u16)> {
         let plugins = self.plugin_values.iter();
         let plugins = plugins.filter_map(|(k, all)| Some((k, all.last()?.1)));
-        plugins.chain(self.values.iter().map(|(k, &v)| (k, v)))
+        let own = self
+            .values
+            .iter()
+            .filter(|(k, _)| !self.playback.is_lost(k));
+        plugins.chain(own.map(|(k, &v)| (k, v)))
     }
 
     /// No cue takes what a plugin sets.
@@ -808,6 +812,17 @@ impl Stage {
             let key = (unit.clone(), attribute.clone());
             self.values.insert(key, *v);
         }
+        // What cues have taken comes back where it is set now.
+        let set: BTreeSet<Key> = match edit.whole {
+            true => BTreeSet::new(),
+            false => {
+                let set = edit.values.iter();
+                set.map(|(u, a, _)| (u.clone(), a.clone())).collect()
+            }
+        };
+        let values = &self.values;
+        self.playback
+            .find_again(|k| set.contains(k) || !values.contains_key(k));
         let fade = edit.values_us.map(|us| (us, now_us));
         if fade.is_some() {
             self.override_cues(fade)?;
@@ -823,11 +838,8 @@ impl Stage {
         if edit.whole || new_patch {
             self.playback.pass(&passed);
         }
-        if !edit.whole {
-            for (unit, attribute, _) in &edit.values {
-                let key = (unit.clone(), attribute.clone());
-                self.playback.touch(&key);
-            }
+        for key in &set {
+            self.playback.touch(key);
         }
         if !new_cues && !new_patch {
             return Ok(());

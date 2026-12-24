@@ -822,9 +822,15 @@ fn what_cues_have_taken_is_told_and_kept() {
     next.resume(stage.keep()).unwrap();
     assert_eq!((passed(&mut next), last(&mut next).2), (1, 20_000));
     act(&mut stage, Do::Freeze(None), S).unwrap();
-    assert_eq!((passed(&mut stage), last(&mut stage).2), (0, 65_535));
+    assert_eq!((passed(&mut stage), last(&mut stage).2), (1, 20_000));
     act(&mut stage, Do::Freeze(None), S).unwrap();
-    assert_eq!(passed(&mut stage), 1);
+    // Nor does it when a plugin sets it and lets go.
+    let key = ("one".to_string(), "dimmer".to_string());
+    let value = vec![(key.0.clone(), key.1.clone(), 30_000)];
+    stage.set(1, "p", value, Vec::new()).unwrap();
+    assert_eq!((passed(&mut stage), last(&mut stage).2), (1, 30_000));
+    stage.set(1, "p", Vec::new(), vec![key]).unwrap();
+    assert_eq!((passed(&mut stage), last(&mut stage).2), (1, 20_000));
     // The same value, set again.
     act(&mut stage, Do::Edit(Box::new(light(false))), S).unwrap();
     assert_eq!((passed(&mut stage), last(&mut stage).2), (0, 65_535));

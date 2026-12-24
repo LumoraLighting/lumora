@@ -588,16 +588,19 @@ fn a_cue_takes_what_it_sets_from_the_programmer() {
     assert_eq!(sent(&mut p, 10 * S), [200, 50, 9]);
     assert_eq!(p.passed().len(), 1);
     // Set by hand again, it is over the cue, and the same value is taken too.
+    p.find_again(|_| true);
     p.set_programmer("f", "dimmer", 40 << 8).unwrap();
     assert_eq!(sent(&mut p, 10 * S)[0], 40);
     p.go(1, &base, 10 * S, TEN).unwrap();
     assert_eq!(sent(&mut p, 15 * S), [120, 50, 2]);
     assert_eq!(sent(&mut p, 20 * S), [200, 50, 2]);
-    // The programmer still has it when the cues let go.
+    // It does not come back when the cues let go, and not with freeze.
     p.release(1, 20 * S, TEN).unwrap();
-    assert_eq!(sent(&mut p, 20 * S), [200, 50, 9]);
-    assert_eq!(sent(&mut p, 25 * S), [120, 50, 9]);
-    assert_eq!(sent(&mut p, 30 * S), [40, 50, 9]);
+    assert_eq!(sent(&mut p, 20 * S), [200, 50, 0]);
+    assert_eq!(sent(&mut p, 25 * S), [100, 50, 0]);
+    p.set_freeze(true);
+    assert_eq!(sent(&mut p, 30 * S), [0, 50, 0]);
+    assert_eq!(p.passed().len(), 2);
     p.clear_programmer(None, None);
     assert_eq!(sent(&mut p, 30 * S), [0, 0, 0]);
 }
@@ -641,8 +644,13 @@ fn the_programmer_has_normal_priority_among_the_lists() {
     assert_eq!(sent(&mut p, 5 * S)[0], 70);
     p.set_programmer("f", "dimmer", 50 << 8).unwrap();
     assert_eq!(sent(&mut p, 10 * S)[0], 100);
+    // What only lies under a list shows with freeze.
+    p.set_freeze(true);
+    assert_eq!(sent(&mut p, 10 * S)[0], 50);
+    p.set_freeze(false);
     p.set_priority(1, 4, 10 * S, TEN).unwrap();
-    assert_eq!(sent(&mut p, 15 * S)[0], 75);
+    assert_eq!(sent(&mut p, 20 * S)[0], 100);
+    p.set_programmer("f", "dimmer", 50 << 8).unwrap();
     assert_eq!(sent(&mut p, 20 * S)[0], 50);
     // No cue takes what a plugin sets.
     p.set_priority(1, 5, 20 * S, NOW).unwrap();
