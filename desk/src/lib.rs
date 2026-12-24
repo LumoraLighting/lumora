@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actions;
+pub mod aim;
 pub mod apps;
 pub mod autosave;
 pub mod canvas;
