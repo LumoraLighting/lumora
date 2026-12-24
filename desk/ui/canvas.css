@@ -286,6 +286,12 @@ details.shows > ul, .shows details > * + * { margin-top: 8px; }
 .find li:hover button, .find li[aria-selected=true] button, .find li .asking { visibility: visible; }
 .asking { color: var(--next); }
 kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line); border-radius: var(--round); padding: 1px 7px; white-space: nowrap; justify-self: start; }
+#bar #recording, #bar #recording[aria-expanded=true] { background: var(--held); color: var(--on-held); }
+.tiles .none { grid-column: 1 / -1; }
+.recorded { width: min(520px, 100vw - 20px); }
+.recorded ol { max-height: 40vh; overflow: auto; margin: 0; padding-left: 2.2em; }
+.recorded li { padding: 4px 0; }
+.recorded li::marker { color: var(--muted); }
 .keys { max-width: none; }
 .keys li { display: grid; grid-template-columns: 7em minmax(0, 1fr) auto; gap: 10px; align-items: center; }
 .keys li button { width: auto; }

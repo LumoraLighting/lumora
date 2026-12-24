@@ -20,6 +20,7 @@ pub enum Piece {
     Cue(u64, String),
     Group(String),
     Preset(String),
+    Macro(String),
 }
 
 pub type Line = Vec<Piece>;

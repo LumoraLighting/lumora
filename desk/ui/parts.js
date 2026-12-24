@@ -183,10 +183,20 @@ function buttonsOf(kind, id) {
 /** A line with the keys that are for this, as in ["cue", [1, "cue-2"]]. */
 const keysOf = (kind, id) => {
   const keys = state.keys.filter((k) => k.for.some((piece) => JSON.stringify(piece[kind]) === JSON.stringify(id)));
-  return keys.length ? [`Key: ${keys.map((k) => k.key).join(", ")}`] : [];
+  const has = ([pieces]) => pieces.some((piece) => JSON.stringify(piece[kind]) === JSON.stringify(id));
+  const macros = state.macros.filter((m) => m.steps.some(has));
+  return [
+    ...(keys.length ? [`Key: ${keys.map((k) => k.key).join(", ")}`] : []),
+    ...(macros.length ? [`In the macro ${some(macros.map((m) => m.name))}`] : []),
+  ];
 };
 /** What to say about where `o` is used, and the places on the canvas. */
 const usesOf = {
+  macro(o) {
+    const steps = o.steps.map(([, , does], i) => [[`${i + 1}. ${does}`], ["Remove", { run: `cut ${o.number} ${i + 1}` }]]);
+    const where = keysOf("macro", o.id);
+    return [...steps, ...(where.length ? [where.join("\n")] : []), ...buttonsOf("macro", o.id)];
+  },
   preset(o) {
     const several = state.lists.length > 1;
     const cues = state.lists.flatMap((l) => cuesOf(l).filter((c) => c.presets.includes(o.id))
@@ -242,6 +252,11 @@ function changer({ word, again, renew, done, plain = false, within = (lines) => 
   const uses = make("div", "uses");
   const place = ([text, on, i]) => {
     if (!on) return make("span", "", text);
+    if (on.run) {
+      const b = button(text, () => ask(on.run));
+      b.title = "Take this step out of the macro";
+      return b;
+    }
     const b = button(text, () => { const to = pages.find((q) => q.id === on); go(to, to.parts[i]); });
     b.title = "Show it";
     return b;
@@ -687,6 +702,23 @@ const parts = {
         none: "No presets yet. Set some values, and save them here.",
       });
       return { draw: () => draw(state.presets) };
+    },
+  },
+
+  macros: {
+    name: "Macros", about: "Record what you do, and do it all again with one press", group: LIGHT, size: [300, 200],
+    make(body) {
+      const first = [];
+      const draw = objects(body, {
+        word: "macro", first, use: (n) => `run ${n}`, again: "Save the recording here",
+        none: "Do what the macro should do. Then give it a name and save it.",
+      });
+      return {
+        draw() {
+          first.splice(0, 1, ...(state.recording ? [] : [["Record", "record"]]));
+          draw(state.macros);
+        },
+      };
     },
   },
 

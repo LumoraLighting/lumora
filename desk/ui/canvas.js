@@ -899,6 +899,7 @@ function draw() {
   }
   if (bin?.isConnected) drawDeleted();
   if (keyList?.isConnected) drawKeys();
+  drawRecording();
   drawMenus();
   for (const part of shown) part.draw();
 }
