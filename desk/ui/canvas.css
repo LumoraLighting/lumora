@@ -189,6 +189,28 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .many .top { flex-wrap: nowrap; align-items: center; justify-content: end; }
 .many .top > .row { flex: 1; }
 .many .change textarea { resize: vertical; min-height: 48px; padding: 6px 12px; line-height: 1.25; }
+.track { grid-template-rows: auto minmax(60px, 1fr) auto; overflow: visible; }
+.track .about { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 16px; }
+.track .row { display: flex; align-items: center; gap: var(--gap); }
+.track .row > span { color: var(--muted); font-size: var(--size-small); }
+/* 30px is ROW in track.js. */
+.sheet { --column: 58px; --first: 116px; background: var(--well); border-radius: var(--round); }
+.sheet .line { display: grid; grid-template-columns: var(--first) repeat(var(--units), var(--column)); width: max-content; height: 30px; }
+.sheet .head { position: sticky; top: 0; z-index: 2; background: var(--panel); color: var(--muted); font-size: var(--size-small); }
+.sheet .head span { display: grid; place-items: center; }
+.sheet .rows { position: relative; }
+.sheet .rows .line { position: absolute; left: 0; }
+.sheet button { min-height: 0; min-width: 0; padding: 0; border: 1px solid transparent; border-radius: 0; background: none; color: var(--muted); font-size: var(--size-small); font-variant-numeric: tabular-nums; }
+.sheet .cue { position: sticky; left: 0; z-index: 1; padding: 0 8px; background: var(--panel); color: var(--text); text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet .head .cue { display: flex; align-items: center; color: var(--muted); }
+.sheet .live .cue { background: var(--live); }
+.sheet .set { background: var(--button); color: var(--text); font-weight: var(--weight-strong); }
+.sheet .preset { text-decoration: underline; text-underline-offset: 3px; }
+.sheet .reached { background: var(--chosen); }
+.sheet .on { border-color: var(--text); }
+.track form { grid-template-columns: 1fr; }
+.track form p { margin: 0; }
+.track form input { width: 0; flex: 1; min-width: 70px; }
 .uses { display: grid; gap: 4px; min-width: 0; }
 .uses div { display: flex; align-items: center; gap: var(--gap); overflow-x: auto; white-space: nowrap; }
 .uses button { flex: none; }

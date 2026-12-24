@@ -989,6 +989,33 @@ impl CueList {
         Ok(())
     }
 
+    /// Let the cue say nothing about this, so that it goes on as it was before. A
+    /// block cue lets go of it. Returns whether the cue said something.
+    pub fn unset(&mut self, cue_id: &str, key: &Key) -> Result<bool, Error> {
+        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        cue.links.remove(key);
+        Ok(cue.changes.remove(key).is_some())
+    }
+
+    /// The last cue that has what this cue has for any of `keys`, as no cue
+    /// before it says something else.
+    pub fn reach(&self, cue_id: &str, keys: &[Key]) -> Result<String, Error> {
+        let order = self.order();
+        let from = order.iter().position(|id| id == cue_id);
+        let from = from.ok_or(Error::UnknownCue)?;
+        let mut keys: Vec<&Key> = keys.iter().collect();
+        let mut last = from;
+        for (i, id) in order.iter().enumerate().skip(from + 1) {
+            let cue = &self.cues[id];
+            keys.retain(|k| !cue.block && !cue.changes.contains_key(*k));
+            if keys.is_empty() {
+                break;
+            }
+            last = i;
+        }
+        Ok(order[last].clone())
+    }
+
     /// Record the full tracked state in the cue and mark it as a block.
     pub fn make_block(&mut self, cue_id: &str) -> Result<(), Error> {
         let state = self.state_at(cue_id)?;

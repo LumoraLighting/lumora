@@ -919,6 +919,7 @@ fn run(args: Args) -> Result<(), String> {
                     },
                     Call::Changes => Ok(runner.changes()),
                     Call::Why(unit) => runner.why(&unit, 0),
+                    Call::Track(list, name) => runner.track(list, &name),
                     Call::App { key, want } => {
                         apps.answer(&key, want, &mut runner, show.as_deref())
                     }

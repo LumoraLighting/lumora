@@ -1177,6 +1177,11 @@ const parts = {
     },
   },
 
+  track: {
+    name: "Track sheet", about: "What every cue of a list does to each unit. Press a value to change it in the cue", group: CUES, size: [760, 420], list: true,
+    make: trackSheet,
+  },
+
   go: {
     name: "Go", about: "Go, back, pause and release for one list. Make it as big as you like", group: CUES, size: [420, 150], list: true,
     make(body, o) {
