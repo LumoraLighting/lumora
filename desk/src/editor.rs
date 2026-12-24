@@ -13,7 +13,7 @@ use crate::actions;
 use crate::earlier;
 use crate::history::{self, History, Log, Made, Snapshot, Step};
 use crate::keys::{self, Line, Piece};
-use crate::macros::Recording;
+use crate::macros::{wait, Recording};
 use crate::objects::{self, About, Marks};
 use crate::show::{self, preset_value, Level, List, Show, PRIORITIES};
 use crate::trash::{Thrown, What};
@@ -192,6 +192,13 @@ pub(crate) struct State {
     /// The cue list that is worked with. Undo goes back to the one it was in.
     pub(crate) list: u64,
     programmer: BTreeMap<Key, Entry>,
+}
+
+/// What is worked with: the selected units and the cue list.
+#[derive(Clone, PartialEq)]
+pub struct Place {
+    selection: Vec<String>,
+    list: u64,
 }
 
 /// The state on the other side of a step.
@@ -508,9 +515,24 @@ impl Editor {
     /// Whether a key or a button can do this later.
     fn can_wait(&self, line: &str) -> Result<(), String> {
         let word = line.split_whitespace().next().unwrap_or_default();
+        if word == "wait" {
+            return Err("only a macro can wait. Make a macro with it, and use run here".into());
+        }
         match !["key", "help"].contains(&word) && (actions::known(word) || self.sets(word)) {
             true => Ok(()),
             false => Err(format!("there is no action {line}. {}", actions::HOW)),
+        }
+    }
+
+    /// Whether it can be a step of a macro.
+    fn can_step(&self, line: &str) -> Result<(), String> {
+        if let Some(words) = line.strip_prefix("wait ") {
+            return wait(words, f64::from(self.show().tempo) / SPEED_UNIT).map(|_| ());
+        }
+        self.can_wait(line)?;
+        match actions::is_step(line) {
+            true => Ok(()),
+            false => Err(format!("a macro cannot do {line}")),
         }
     }
 
@@ -528,6 +550,45 @@ impl Editor {
     /// The command now, or nothing if what it is for is gone, and what it does.
     pub fn does(&self, line: &Line) -> (Option<String>, String) {
         (self.state.command_of(line).ok(), self.state.key_does(line))
+    }
+
+    pub fn macro_id(&self, which: &str) -> Result<String, String> {
+        self.state.show.macros.find(which)
+    }
+
+    /// The command that a step is now.
+    pub fn command_of(&self, line: &Line) -> Result<String, String> {
+        self.state.command_of(line)
+    }
+
+    /// The gesture that made the step that Undo takes back next, if one did.
+    pub fn last_gesture(&self) -> Option<u64> {
+        self.last_gesture
+    }
+
+    pub fn place(&self) -> Place {
+        Place {
+            selection: self.selection.clone(),
+            list: self.state.list,
+        }
+    }
+
+    /// Go there, as far as it still exists.
+    pub fn set_place(&mut self, place: Place) {
+        self.selection = place.selection;
+        let kinds = &self.kinds;
+        self.selection.retain(|id| kinds.target(id).is_some());
+        if self.state.show.lists.contains_key(&place.list) {
+            self.state.list = place.list;
+        }
+    }
+
+    pub fn made(&self) -> &Made {
+        &self.made
+    }
+
+    pub fn set_made(&mut self, made: Made) {
+        self.made = made;
     }
 
     pub fn gesture(&self) -> Option<u64> {
@@ -565,18 +626,17 @@ impl Editor {
         self.recording.as_ref().map(Recording::lines)
     }
 
-    /// The id, the name and the commands of a macro.
-    pub fn steps_of(&self, which: &str) -> Result<(String, String, Vec<String>), String> {
+    /// The id, the name and the steps of a macro, if all of them can be done.
+    pub fn steps_of(&self, which: &str) -> Result<(String, String, Vec<Line>), String> {
         let macros = &self.state.show.macros;
         let id = macros.find(which)?;
         let found = macros.get(&id).ok_or("the macro is gone")?;
         let name = format!("macro {} {}", found.about.number, found.about.name);
-        let steps = found.holds.iter().enumerate().map(|(i, line)| {
+        for (i, line) in found.holds.iter().enumerate() {
             let command = self.state.command_of(line);
-            command.map_err(|e| format!("step {} of {name}: {e}. Nothing was done", i + 1))
-        });
-        let steps = steps.collect::<Result<_, String>>()?;
-        Ok((id, name, steps))
+            command.map_err(|e| format!("step {} of {name}: {e}. Nothing was done", i + 1))?;
+        }
+        Ok((id, name, found.holds.clone()))
     }
 
     /// The keys: name, the command now or nothing if what it is for is gone,
@@ -776,13 +836,17 @@ impl Editor {
             }
             ("add", [which, _, ..]) => {
                 let line = args[1..].join(" ");
-                if let Err(e) = self.can_wait(&line) {
+                if let Err(e) = self.can_step(&line) {
                     return Some(Err(e));
                 }
-                if !actions::is_step(&line) {
-                    return Some(Err(format!("a macro cannot do {line}")));
+                self.edit(|s, _, _| s.add_step(which, None, &line))
+            }
+            ("insert", [which, step, _, ..]) => {
+                let line = args[2..].join(" ");
+                if let Err(e) = self.can_step(&line) {
+                    return Some(Err(e));
                 }
-                self.edit(|s, _, _| s.add_step(which, &line))
+                self.edit(|s, _, _| s.add_step(which, Some(step), &line))
             }
             ("cut", [which, step]) => self.edit(|s, _, _| s.cut_step(which, step)),
             ("keys", []) => Ok(self.state.key_lines()),
@@ -911,8 +975,8 @@ impl Editor {
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
                 | "stop" | "store" | "priority" | "release" | "time" | "shift" | "mib" | "follow"
                 | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note" | "tag"
-                | "history" | "macro" | "macros" | "record" | "add" | "cut" | "run" | "key"
-                | "keys" | "untag" | "uses" | "deleted" | "restore",
+                | "history" | "insert" | "macro" | "macros" | "record" | "add" | "cut" | "run"
+                | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -2300,6 +2364,9 @@ impl State {
             return "what it is for was deleted".into();
         };
         let things: Vec<String> = line.iter().filter_map(thing).collect();
+        if let Some(long) = command.strip_prefix("wait ") {
+            return format!("Wait: {long}");
+        }
         let name = actions::name_of(&command).unwrap_or(actions::SET);
         match things.is_empty() {
             true if actions::ACTIONS.iter().any(|a| a.start() == command) => name.to_string(),
@@ -2320,7 +2387,13 @@ impl State {
         Ok(format!("macro {number} {name} has {steps} steps"))
     }
 
-    fn add_step(&mut self, which: &str, line: &str) -> Result<String, String> {
+    /// Before the step `before`, or last.
+    fn add_step(
+        &mut self,
+        which: &str,
+        before: Option<&str>,
+        line: &str,
+    ) -> Result<String, String> {
         let kept = self.keep_ids(line)?;
         if !keys::fits(&kept) {
             return Err("the command is too long".into());
@@ -2331,8 +2404,16 @@ impl State {
         if object.holds.len() == MAX_STEPS {
             return Err(format!("a macro has at most {MAX_STEPS} steps"));
         }
-        object.holds.push(kept);
-        let (name, step) = (&object.about.name, object.holds.len());
+        let name = &object.about.name;
+        let last = object.holds.len() + 1;
+        let step = match before {
+            None => last,
+            Some(n) => {
+                let step = n.parse().ok().filter(|n| (1..last).contains(n));
+                step.ok_or_else(|| format!("{name} has no step {n}"))?
+            }
+        };
+        object.holds.insert(step - 1, kept);
         Ok(format!("step {step} of {name}: {does}"))
     }
 

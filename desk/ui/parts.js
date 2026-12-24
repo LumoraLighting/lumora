@@ -267,6 +267,13 @@ function changer({ word, again, renew, done, plain = false, within = (lines) => 
     row.append(...use.map(place));
     return row;
   });
+  // Before the step that is chosen, or last.
+  const before = make("select");
+  before.ariaLabel = "Where to wait";
+  const fillBefore = filled(before, ([value, text]) => new Option(text, value));
+  const wait = word === "macro" ? waitForm((long) => ask(before.value ? `insert ${chosen.number} ${before.value} wait ${long}` : `add ${chosen.number} wait ${long}`)) : null;
+  wait?.lastChild.before(before);
+  if (wait) wait.hidden = true;
   e.append(hint, names, top, uses, tags, note, buttons);
   const lines = () => {
     const [to, text] = [number.value.trim().replace(",", "."), called.value.trim()];
@@ -299,8 +306,14 @@ function changer({ word, again, renew, done, plain = false, within = (lines) => 
     chosen = o;
     hint.hidden = o !== null;
     names.hidden = colours.hidden = tags.hidden = note.hidden = uses.hidden = fresh.hidden = remove.hidden = !o;
+    if (wait) wait.hidden = !o;
     if (!o) { loaded = { id: null, values: [] }; return; }
     remove.disabled = fixed;
+    if (wait) {
+      const was = before.value;
+      fillBefore([["", "after the last step"], ...o.steps.map((_, i) => [String(i + 1), `before step ${i + 1}`])]);
+      if (loaded.id === o.id && Number(was) <= o.steps.length) before.value = was;
+    }
     fillUses(usesOf[word](o, list?.()));
     for (const [n, b] of marks) b.setAttribute("aria-pressed", n === o.colour);
     const other = loaded.id !== o.id;
@@ -311,7 +324,24 @@ function changer({ word, again, renew, done, plain = false, within = (lines) => 
       loaded.values[i] = fields[i].value = value;
     });
   };
-  return { e, draw, fresh };
+  return { e, draw, fresh, wait };
+}
+
+/** How long a macro waits. `add` gets it as text, such as `4 beats`. */
+function waitForm(add) {
+  const form = make("form", "row wait");
+  const number = field("Wait", { ariaLabel: "How long to wait", inputMode: "decimal", size: 4, value: "2" });
+  const unit = make("select");
+  unit.ariaLabel = "Seconds or beats";
+  for (const [value, text] of [["s", "seconds"], ["beats", "beats"]]) unit.append(new Option(text, value));
+  form.append(number, unit, make("button", "", "Add a wait"));
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const n = number.value.trim().replace(",", ".");
+    if (!(Number(n) > 0)) return say("Say how long to wait, for example 2.", true);
+    add(`${Number(n)} ${unit.value}`);
+  });
+  return form;
 }
 
 /**
@@ -346,6 +376,8 @@ function objects(body, { word, first = [], use, again, none }) {
     return b;
   });
   box.append(filter, tiles, form, change.e);
+  // A form cannot be in another.
+  if (change.wait) box.append(change.wait);
   body.append(box);
 
   let editing = false;

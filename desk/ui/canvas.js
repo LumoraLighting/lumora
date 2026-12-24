@@ -954,6 +954,7 @@ function draw() {
   if (changed?.isConnected) drawChanged();
   if (keyList?.isConnected) drawKeys();
   drawRecording();
+  drawWaiting();
   drawMenus();
   for (const part of shown) part.draw();
 }

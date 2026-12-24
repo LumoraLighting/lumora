@@ -887,7 +887,11 @@ fn run(args: Args) -> Result<(), String> {
     let mut last = json!(null);
     loop {
         // The engine keeps the time. It only looks here what it does.
-        let event = rx.recv_timeout(next.saturating_duration_since(Instant::now()));
+        for wrong in runner.go_on(Instant::now(), 0) {
+            println!("error: {wrong}");
+        }
+        let until = runner.due().map_or(next, |due| due.min(next));
+        let event = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
         match event {
             Ok(Event::Web(call, reply)) => {
                 let result = match call {
@@ -1016,6 +1020,8 @@ fn run(args: Args) -> Result<(), String> {
                 }
                 shown = runner.cue();
             }
+            // Only a macro that goes on.
+            Err(RecvTimeoutError::Timeout) if Instant::now() < next => {}
             Err(RecvTimeoutError::Timeout) => {
                 if runner.reconnect() {
                     println!("The engine had stopped and was started again. The light goes on from where it was");

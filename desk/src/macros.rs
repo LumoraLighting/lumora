@@ -1,6 +1,29 @@
-//! Recording a macro: the commands that are done, from wherever they come.
+//! Recording a macro: the commands that are done, from wherever they come. And
+//! how long one waits between them.
+
+use std::time::Duration;
 
 use crate::keys::Line;
+
+/// The longest wait, in seconds.
+const MAX_WAIT: f64 = 3600.0;
+
+/// How long a macro waits, from what comes after `wait`. `bpm` is the tempo.
+pub fn wait(words: &str, bpm: f64) -> Result<Duration, String> {
+    let usage = "for example wait 2, wait 0.5 s or wait 4 beats";
+    let (number, unit) = words.split_once(' ').unwrap_or((words, "s"));
+    let number: f64 = number.parse().map_err(|_| usage)?;
+    let seconds = match unit {
+        "s" => number,
+        "beat" | "beats" => number * 60.0 / bpm,
+        _ => return Err(usage.into()),
+    };
+    // Also what is not a number.
+    if !(seconds > 0.0 && seconds <= MAX_WAIT) {
+        return Err(format!("a wait is more than 0 and at most {MAX_WAIT} s"));
+    }
+    Ok(Duration::from_secs_f64(seconds))
+}
 
 struct Step {
     line: Line,
