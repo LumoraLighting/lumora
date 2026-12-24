@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use lumora_desk::actions::ACTIONS;
+use lumora_desk::apps::{needs, Right};
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Show;
 use lumora_engine::profile::Profile;
@@ -940,4 +941,217 @@ fn update_says_that_a_list_with_a_higher_priority_goes_first() {
     run(&mut r, 0, &["priority 8 2"]);
     let out = run(&mut r, 0, &["update"]);
     assert!(out.contains("Accent has a higher priority"), "{out}");
+}
+
+/// Units 1 to 3 have dimmer from preset Low at 40, in cues 1, 2 and 3 of the
+/// first list. Cue 3 is current and tracks the others.
+fn on_a_preset() -> Runner {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "dimmer 40", "preset 1 Low", "clear"]);
+    for cue in 1..=3 {
+        let unit = format!("f {cue}");
+        let store = format!("store {cue}");
+        run(&mut r, 0, &[&unit, "use 1", &store, "clear"]);
+    }
+    run(&mut r, 0, &["c 3"]);
+    r
+}
+
+/// The dimmers of units 1 to 4.
+fn dimmers(r: &mut Runner) -> [u8; 4] {
+    [1, 2, 3, 4].map(|n| channel(r, 0, n, 53))
+}
+
+fn saved(r: &Runner) -> serde_json::Value {
+    serde_json::from_str(&r.show()).unwrap()
+}
+
+#[test]
+fn update_preset_changes_all_cues_that_use_it() {
+    let mut r = on_a_preset();
+    run(&mut r, 0, &["f 1", "dimmer 60", "pan 20"]);
+    let before = saved(&r);
+    let out = run(&mut r, 0, &["update preset"]);
+    assert_eq!(
+        out,
+        "preset Low updated with 1 value, 3 values changed in cues. Left as they are, without a preset in cue 3: 1 value. The programmer still has all, clear empties it"
+    );
+    let low = |cue: &str| (cue.to_string(), 60, Some("Low".to_string()));
+    assert_eq!(set_in(&r, "dimmer"), [low("1")]);
+    assert_eq!(set_in(&r, "pan"), plain(&[]));
+    run(&mut r, 0, &["clear"]);
+    assert_eq!(dimmers(&mut r), [0x99, 0x99, 0x99, 0]);
+    assert_eq!(channel(&mut r, 0, 1, 1), 0x80);
+    // One step brings the preset and the cues back.
+    run(&mut r, 0, &["undo", "undo"]);
+    let after = saved(&r);
+    for part in ["presets", "cues", "lists"] {
+        assert_eq!(after[part], before[part], "{part}");
+    }
+    run(&mut r, 0, &["clear"]);
+    assert_eq!(dimmers(&mut r), [0x66, 0x66, 0x66, 0]);
+}
+
+#[test]
+fn update_preset_keeps_a_value_for_each_unit_if_two_differ() {
+    for lines in [
+        // Two new values.
+        &["f 1", "dimmer 60", "f 2", "dimmer 80"][..],
+        // One new value, and one that the programmer has from the preset.
+        &["f 1 2", "use 1", "f 1", "dimmer 60"][..],
+    ] {
+        let mut r = on_a_preset();
+        run(&mut r, 0, lines);
+        run(&mut r, 0, &["update preset", "clear"]);
+        let two = if lines.contains(&"use 1") { 0x66 } else { 0xcc };
+        assert_eq!(dimmers(&mut r), [0x99, two, 0x66, 0], "{lines:?}");
+        // A unit that was not made with it still has the old value.
+        run(&mut r, 0, &["f 4", "use 1"]);
+        assert_eq!(channel(&mut r, 0, 4, 53), 0x66);
+    }
+    let mut r = on_a_preset();
+    run(&mut r, 0, &["f 1 2", "dimmer 60", "update preset", "clear"]);
+    run(&mut r, 0, &["f 4", "use 1"]);
+    assert_eq!(channel(&mut r, 0, 4, 53), 0x99);
+}
+
+#[test]
+fn update_preset_leaves_values_from_another_preset() {
+    let mut r = on_a_preset();
+    run(&mut r, 0, &["f 4", "dimmer 80", "preset 2 High", "clear"]);
+    run(&mut r, 0, &["f 1", "use 2"]);
+    let before = r.show();
+    let e = r.command("update preset", 0).unwrap_err();
+    assert!(
+        e.contains("from another preset than in cue 3: 1 value"),
+        "{e}"
+    );
+    assert_eq!(r.show(), before);
+    run(&mut r, 0, &["f 2", "dimmer 60"]);
+    let out = run(&mut r, 0, &["update preset"]);
+    assert!(out.starts_with("preset Low updated with 1 value"), "{out}");
+    assert!(out.contains("another preset than in cue 3"), "{out}");
+    run(&mut r, 0, &["clear"]);
+    // Unit 1 follows Low, which has one value for all, and High is as it was.
+    assert_eq!(dimmers(&mut r), [0x99, 0x99, 0x99, 0]);
+    run(&mut r, 0, &["f 4", "use 2"]);
+    assert_eq!(channel(&mut r, 0, 4, 53), 0xcc);
+}
+
+#[test]
+fn update_preset_writes_several_presets_and_other_lists_follow() {
+    let mut r = on_a_preset();
+    run(&mut r, 0, &["f 4", "pan 20", "preset 2 Side", "store 3"]);
+    run(&mut r, 0, &["clear", "list 2 Accent", "f 5", "use 1"]);
+    run(&mut r, 0, &["store 1", "clear", "list 1"]);
+    run(&mut r, 0, &["f 1", "dimmer 60", "f 4", "pan 80"]);
+    let out = run(&mut r, 0, &["update preset"]);
+    assert!(
+        out.starts_with("presets Low and Side updated with 2 values, 5 values changed in cues."),
+        "{out}"
+    );
+    run(&mut r, 0, &["clear", "r all", "c 1 2"]);
+    assert_eq!(channel(&mut r, 0, 5, 53), 0x99);
+}
+
+#[test]
+fn update_preset_is_refused_without_a_cue_or_something_to_write() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "dimmer 40", "preset 1 Low", "clear"]);
+    run(&mut r, 0, &["f 1", "use 1", "store 1", "clear"]);
+    let refused = |r: &mut Runner, why: &str| {
+        let before = r.show();
+        let e = r.command("update preset", 0).unwrap_err();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(r.show(), before);
+    };
+    refused(&mut r, "the programmer is empty");
+    run(&mut r, 0, &["f 1", "dimmer 60"]);
+    refused(&mut r, "is not running");
+    run(&mut r, 0, &["g", "clear", "f 1", "use 1"]);
+    refused(&mut r, "from their preset already: 1 value");
+    run(&mut r, 0, &["clear", "f 2", "dimmer 60"]);
+    refused(&mut r, "without a preset in cue 1: 1 value");
+    // A released value comes from no preset.
+    run(
+        &mut r,
+        0,
+        &["clear", "f 2", "dimmer 10", "store 2", "clear"],
+    );
+    run(&mut r, 0, &["in 2 dimmer release for 1", "c 2", "f 1"]);
+    run(&mut r, 0, &["dimmer 60"]);
+    refused(&mut r, "without a preset in cue 2: 1 value");
+    run(&mut r, 0, &["delete cue 2"]);
+    refused(&mut r, "the current cue was deleted");
+    let bad = r.command("update preset 1", 0).unwrap_err();
+    assert!(bad.contains("wrong use"), "{bad}");
+}
+
+#[test]
+fn update_preset_takes_a_paused_programmer_and_keeps_the_link() {
+    let mut r = on_a_preset();
+    run(&mut r, 0, &["f 1", "dimmer 60", "programmer pause 1"]);
+    let out = run(&mut r, 0, &["update preset"]);
+    assert!(out.ends_with("The programmer is paused"), "{out}");
+    assert_eq!(dimmers(&mut r), [0x99, 0x99, 0x99, 0]);
+    // It comes from the preset now.
+    let e = r.command("update preset", 0).unwrap_err();
+    assert!(e.contains("from their preset already"), "{e}");
+}
+
+#[test]
+fn update_preset_keeps_the_light_at_clear_over_another_list() {
+    let mut r = on_a_preset();
+    run(&mut r, 0, &["list 2 Accent", "f 1", "dimmer 20", "store 1"]);
+    run(&mut r, 0, &["clear", "list 1", "g 2", "f 1"]);
+    run(&mut r, 0, &["dimmer 80", "update preset", "clear"]);
+    assert_eq!(channel(&mut r, 0, 1, 53), 0xcc);
+}
+
+#[test]
+fn update_preset_writes_offsets() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "offset pan 10", "preset 1 Off"]);
+    run(
+        &mut r,
+        0,
+        &["store 1", "clear", "c 1", "f 1", "offset pan 20"],
+    );
+    let out = run(&mut r, 0, &["update preset"]);
+    assert!(out.starts_with("preset Off updated with "), "{out}");
+    assert!(!out.contains("Left"), "{out}");
+}
+
+#[test]
+fn update_preset_writes_the_values_of_cells() {
+    let bar = include_str!("../../profiles/generic-bar-8-rgb.json");
+    let bar = Profile::loads(bar).unwrap();
+    let rig = Rig {
+        units: Units::new(),
+        types: [("bar".to_string(), bar)].into(),
+    };
+    let mut r = Runner::open(rig, "[]", 0).unwrap();
+    run(&mut r, 0, &["patch 1 bar 1.1", "patch 2 bar 1.101"]);
+    run(&mut r, 0, &["f 1 2", "dimmer 100", "store 1", "clear"]);
+    run(&mut r, 0, &["f 1", "cyan 50", "preset 1 Pale", "clear"]);
+    run(&mut r, 0, &["f 1 2", "use 1", "store 1", "clear", "c 1"]);
+    let cyan = |r: &mut Runner| {
+        r.tick(0).unwrap();
+        let frame = &r.frames()[0];
+        [frame[0], frame[3], frame[100], frame[103]]
+    };
+    let before = cyan(&mut r);
+    // One cell changes that cell of that unit alone.
+    run(&mut r, 0, &["f 1.2", "cyan 100", "update preset", "clear"]);
+    assert_eq!(cyan(&mut r), [before[0], 0, before[2], before[3]]);
+    // All cells of a unit are one value for the unit.
+    run(&mut r, 0, &["undo", "undo", "f 1", "cyan 100"]);
+    run(&mut r, 0, &["update preset", "clear"]);
+    assert_eq!(cyan(&mut r), [0, 0, 0, 0]);
+}
+
+#[test]
+fn update_preset_needs_the_same_right_as_preset() {
+    assert_eq!(needs("update preset"), needs("preset 1 Low"));
+    assert_eq!(needs("update preset"), Ok(Right::Change));
 }

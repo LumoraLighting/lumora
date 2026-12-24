@@ -211,6 +211,11 @@ pub const ACTIONS: &[Action] = &[
     a(Cues, "update", "Update the cue that the light comes from"),
     a(
         Cues,
+        "update preset",
+        "Update the presets that the current cue has its values from",
+    ),
+    a(
+        Cues,
         "store CUE only",
         "Store a cue, and leave those after it as they are",
     ),
@@ -520,7 +525,7 @@ pub const ACTIONS: &[Action] = &[
 const MORE: &[(&str, &str)] = &[
     ("f", "for example f 1 thru 12, f 1 5 9, f Front, f group 2, or f 25.1 thru 25.4 for cells"),
     ("why", "what sets each value, what it covers, and what is sent. The one that wins comes first"),
-    ("update", "each value set by hand goes into the cue that the current cue has it from, which is the current one or one before it. What no cue up to there has stays in the programmer. In a list with tracking off, the cues after the current one stay as they are"),
+    ("update", "each value set by hand goes into the cue that the current cue has it from, which is the current one or one before it. What no cue up to there has stays in the programmer. In a list with tracking off, the cues after the current one stay as they are. With preset, each value that the current cue has from a preset goes into that preset, so all cues that are linked to it follow. A preset with one value for all units gives all of them the new one, and keeps a value for each unit if there are two. Other values are left"),
     ("store", "it takes the values set by hand. only, track or to CUE at the end says how far the change goes on"),
     ("in", "changes the cue without what is set by hand. It takes the selected units if there is no for. PERCENT can be 40 thru 60, 45deg or dmx 128 too. AMOUNT can be 10, -5%, 10deg or -10 thru 10. only, track or to CUE before for says how far it goes on, and with by it can be at the end too. thru changes all cues from the first to the second: a value or release is set in the first and goes on through the others, off takes it out of each, by changes what each has, and to CUE is for one cue"),
     ("time", "a part is dimmer, position, colour, beam or an attribute. It can have UP DOWN DELAY too"),

@@ -18,7 +18,7 @@ use crate::macros::{wait, Recording};
 use crate::masters::{Hold, Scope};
 use crate::objects::{self, About, Marks};
 use crate::show::{
-    self, is_curve, preset_value, Level, List, Show, CURVES, MAX_POINTS, PRIORITIES,
+    self, is_curve, preset_value, Level, List, Preset, Show, CURVES, MAX_POINTS, PRIORITIES,
 };
 use crate::trash::{Thrown, What};
 use lumora_engine::cells;
@@ -262,6 +262,67 @@ fn tally(keys: &[Key]) -> String {
         _ if keys.iter().all(plain) => values(keys.len()),
         text if text == "0 values" => "settings of effects".into(),
         text => text,
+    }
+}
+
+/// The name without its cell, if `value` is one value on all cells of the unit,
+/// so that a preset can keep it for the unit.
+fn one_for_cells(
+    preset: &Preset,
+    kinds: &Kinds,
+    values: &BTreeMap<Key, u16>,
+    (unit, name): (&String, &str),
+) -> Option<String> {
+    let (plain, cell) = cells::plain(name);
+    cell?;
+    // Old values for single cells would go before one for the unit.
+    let split = |k: &String| matches!(cells::plain(k), (p, Some(_)) if p == plain);
+    let all = kinds.having(std::slice::from_ref(unit), &plain);
+    let value = values.get(&(unit.clone(), name.to_string()));
+    let same = |t: &Target| t.cell.is_some() && values.get(&t.key(&plain)) == value;
+    let one = !all.is_empty() && all.iter().all(same) && !preset.keys().any(split);
+    one.then_some(plain)
+}
+
+/// Write `new` values into a preset that is there. What is `held` keeps its
+/// value, also where the preset had one value for all units.
+fn take_into(
+    preset: &mut Preset,
+    new: &BTreeMap<Key, u16>,
+    held: &BTreeMap<Key, u16>,
+    kinds: &Kinds,
+    units: &[String],
+) {
+    let mut both = held.clone();
+    both.extend(new.clone());
+    let mut values: BTreeMap<Key, u16> = BTreeMap::new();
+    for ((unit, name), &value) in new {
+        let plain = one_for_cells(preset, kinds, &both, (unit, name));
+        let plain = plain.filter(|p| preset.contains_key(p));
+        let name = plain.unwrap_or_else(|| name.clone());
+        values.insert((unit.clone(), name), value);
+    }
+    let written: BTreeSet<String> = values.keys().map(|(_, name)| name.clone()).collect();
+    for (key, &value) in held {
+        if written.contains(&key.1) && preset.contains_key(&key.1) {
+            values.entry(key.clone()).or_insert(value);
+        }
+    }
+    // What is new for a single cell is for that unit alone, as the other units
+    // have what is for all cells.
+    let (there, cell): (BTreeMap<Key, u16>, BTreeMap<Key, u16>) = values
+        .into_iter()
+        .partition(|((_, name), _)| preset.contains_key(name));
+    show::merge(preset, &there, units);
+    let kept = held
+        .iter()
+        .filter(|(k, &v)| preset_value(preset, k) != Some(v));
+    let kept: Vec<(&Key, &u16)> = kept.collect();
+    for ((unit, name), &value) in cell.iter().chain(kept) {
+        let level = preset.entry(name.clone());
+        if let Level::Each(each) = level.or_insert_with(|| Level::Each(BTreeMap::new())) {
+            each.insert(unit.clone(), value);
+        }
     }
 }
 
@@ -1190,11 +1251,17 @@ impl Editor {
         self.current = cue;
     }
 
-    fn update(&mut self) -> Result<String, String> {
+    /// `update`, or `update preset`.
+    fn update(&mut self, preset: bool) -> Result<String, String> {
         let current = self.current.clone();
+        let kinds = self.kinds.clone();
         let mut written = BTreeSet::new();
-        let reply = self.edit(|s, _, _| {
-            let (reply, keys) = s.update(current.as_deref())?;
+        let reply = self.edit(|s, _, units| {
+            let current = current.as_deref();
+            let (reply, keys) = match preset {
+                true => s.update_presets(current, &kinds, units)?,
+                false => s.update(current)?,
+            };
             written = keys;
             Ok(reply)
         });
@@ -1416,7 +1483,8 @@ impl Editor {
                 reply
             }
             // A word after it says what else to update.
-            ("update", []) => self.update(),
+            ("update", []) => self.update(false),
+            ("update", ["preset"]) => self.update(true),
             ("in", [first, "thru", last, attribute, words @ ..]) if !words.is_empty() => {
                 self.edit_in(first, Some(last), attribute, words)
             }
@@ -2694,12 +2762,12 @@ impl Editor {
         lines.join("\n")
     }
 
-    /// The last `store`, if this is the first time it is asked for.
     /// What the last `store` or `update` wrote, until the engine is told.
     pub fn stored(&self) -> Option<&Stored> {
         self.stored.as_ref()
     }
 
+    /// The last `store`, if this is the first time it is asked for.
     pub fn take_stored(&mut self) -> Option<Stored> {
         self.stored.take()
     }
@@ -3609,40 +3677,52 @@ impl State {
         // units can use too.
         let mut whole: BTreeMap<Key, u16> = BTreeMap::new();
         for ((unit, name), &value) in &new {
-            let (plain, cell) = cells::plain(name);
-            // Old values for single cells would go before one for the unit.
-            let split = |k: &String| matches!(cells::plain(k), (p, Some(_)) if p == plain);
-            let all = kinds.having(std::slice::from_ref(unit), &plain);
-            let same = |t: &Target| t.cell.is_some() && new.get(&t.key(&plain)) == Some(&value);
-            let one = cell.is_some()
-                && !all.is_empty()
-                && all.iter().all(same)
-                && !preset.keys().any(split);
-            let name = if one { plain.clone() } else { name.clone() };
+            let name = match one_for_cells(preset, kinds, &new, (unit, name)) {
+                Some(plain) => plain,
+                None => name.clone(),
+            };
             whole.insert((unit.clone(), name), value);
         }
         show::merge(preset, &whole, units);
-        for (number, hand) in &mut self.hands.0 {
-            let linked = |e: &Entry| e.preset.as_ref() == Some(&id);
-            // Only what is stored now, and what already comes from the preset.
-            let mine = |e: &Entry| linked(e) || (*number == self.hand && e.preset.is_none());
-            if hand.values.values().any(mine) {
+        let name = object.about.name.clone();
+        self.link_own(new.keys(), &id);
+        let changed = self.follow_preset(&id);
+        Ok(format!(
+            "preset {name} saved, {changed} values changed in cues"
+        ))
+    }
+
+    /// Say that these values of the programmer come from this preset.
+    fn link_own<'a>(&mut self, keys: impl Iterator<Item = &'a Key>, id: &str) {
+        let values = self.own_mut();
+        for key in keys {
+            if let Some(entry) = values.get_mut(key) {
+                entry.preset = Some(id.to_string());
+            }
+        }
+    }
+
+    /// Give what comes from a preset its values, in all programmers and cue
+    /// lists. Returns how many values changed in cues.
+    fn follow_preset(&mut self, id: &str) -> usize {
+        let Some(object) = self.show.presets.get(id) else {
+            return 0;
+        };
+        let preset = &object.holds;
+        let linked = |e: &Entry| e.preset.as_deref() == Some(id);
+        for hand in self.hands.0.values_mut() {
+            if hand.values.values().any(linked) {
                 for (key, entry) in Arc::make_mut(&mut hand.values) {
-                    if mine(entry) {
+                    if linked(entry) {
                         entry.value = preset_value(preset, key).unwrap_or(entry.value);
-                        entry.preset = Some(id.clone());
                     }
                 }
             }
         }
         let lists = self.show.lists.values_mut();
-        let changed: usize = lists
-            .map(|l| l.cues.update_links(&id, |k| preset_value(preset, k)))
-            .sum();
-        Ok(format!(
-            "preset {} saved, {changed} values changed in cues",
-            object.about.name
-        ))
+        lists
+            .map(|l| l.cues.update_links(id, |k| preset_value(preset, k)))
+            .sum()
     }
 
     /// Put a preset in the programmer for the selected units.
@@ -4489,13 +4569,8 @@ impl State {
         ))
     }
 
-    /// Write each value of the programmer into the cue that `current` has it
-    /// from. Returns what to say, and what was written.
-    fn update(&mut self, current: Option<&str>) -> Result<(String, BTreeSet<Key>), String> {
-        let own = self.hands.0[&self.hand].values.clone();
-        if own.is_empty() {
-            return Err("the programmer is empty, set some values first".into());
-        }
+    /// The current cue of the chosen list and its number, for `update`.
+    fn current_in<'a>(&self, current: Option<&'a str>) -> Result<(&'a str, String), String> {
         let list = self.show.lists.get(&self.list);
         let list = list.ok_or("the list is gone")?;
         let Some(current) = current else {
@@ -4504,10 +4579,106 @@ impl State {
                 list_name(list)
             ));
         };
-        let cues = &list.cues;
-        let Ok(number) = cues.number(current).map(str::to_string) else {
+        let Ok(number) = list.cues.number(current) else {
             return Err("the current cue was deleted, so start another cue first".into());
         };
+        Ok((current, number.to_string()))
+    }
+
+    /// Write each value of the programmer whose value in the current cue comes
+    /// from a preset into that preset. Returns what to say, and what was written.
+    fn update_presets(
+        &mut self,
+        current: Option<&str>,
+        kinds: &Kinds,
+        units: &[String],
+    ) -> Result<(String, BTreeSet<Key>), String> {
+        let own = self.own().clone();
+        if own.is_empty() {
+            return Err("the programmer is empty, set some values first".into());
+        }
+        let (current, number) = self.current_in(current)?;
+        let cues = &self.show.lists[&self.list].cues;
+        let state = cues.state_at(current).map_err(text)?;
+        // By preset: what is new, and what the programmer has from it already.
+        let mut new: BTreeMap<String, BTreeMap<Key, u16>> = BTreeMap::new();
+        let mut held: BTreeMap<String, Vec<Key>> = BTreeMap::new();
+        let (mut without, mut other) = (Vec::new(), Vec::new());
+        for (key, entry) in &own {
+            let there = state.get(key);
+            let preset = there.and_then(|(_, from)| cues.link_in(from, key));
+            match (preset, &entry.preset) {
+                (None, _) => without.push(key.clone()),
+                (Some(there), None) => {
+                    let new = new.entry(there).or_default();
+                    new.insert(key.clone(), entry.value);
+                }
+                (Some(there), Some(own)) if there == *own => {
+                    held.entry(there).or_default().push(key.clone());
+                }
+                _ => other.push(key.clone()),
+            }
+        }
+        let same: Vec<Key> = held.values().flatten().cloned().collect();
+        let mut left = String::new();
+        for (keys, why) in [
+            (without, format!("without a preset in cue {number}")),
+            (other, format!("from another preset than in cue {number}")),
+            (same, "from their preset already".into()),
+        ] {
+            if !keys.is_empty() {
+                left += &format!(". Left as they are, {why}: {}", tally(&keys));
+            }
+        }
+        if new.is_empty() {
+            return Err(format!(
+                "there is nothing to write into a preset, so nothing is updated{left}"
+            ));
+        }
+        let mut names = Vec::new();
+        let mut written = BTreeSet::new();
+        let mut changed = 0;
+        for (id, values) in new {
+            let object = self.show.presets.get_mut(&id).ok_or("the preset is gone")?;
+            let preset = &mut object.holds;
+            // What the preset gives them now, which they are to keep.
+            let held = held.get(&id).into_iter().flatten();
+            let held = held.filter_map(|k| Some((k.clone(), preset_value(preset, k)?)));
+            let held: BTreeMap<Key, u16> = held.collect();
+            take_into(preset, &values, &held, kinds, units);
+            names.push(object.about.name.clone());
+            self.link_own(values.keys(), &id);
+            changed += self.follow_preset(&id);
+            written.extend(values.into_keys());
+        }
+        let names = match names.split_last() {
+            Some((last, rest)) if !rest.is_empty() => {
+                format!("presets {} and {last}", rest.join(", "))
+            }
+            _ => format!("preset {}", names.concat()),
+        };
+        let keys: Vec<Key> = written.iter().cloned().collect();
+        let after = match self.hands.0[&self.hand].on {
+            true => ". The programmer still has all, clear empties it",
+            false => ". The programmer is paused",
+        };
+        let reply = format!(
+            "{names} updated with {}, {} changed in cues{left}{after}",
+            tally(&keys),
+            self::values(changed)
+        );
+        Ok((reply, written))
+    }
+
+    /// Write each value of the programmer into the cue that `current` has it
+    /// from. Returns what to say, and what was written.
+    fn update(&mut self, current: Option<&str>) -> Result<(String, BTreeSet<Key>), String> {
+        let own = self.hands.0[&self.hand].values.clone();
+        if own.is_empty() {
+            return Err("the programmer is empty, set some values first".into());
+        }
+        let (current, number) = self.current_in(current)?;
+        let cues = &self.show.lists[&self.list].cues;
         let state = cues.state_at(current).map_err(text)?;
         let order = cues.order();
         let at = |id: &str| order.iter().position(|o| o == id);
