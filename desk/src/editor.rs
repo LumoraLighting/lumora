@@ -1909,6 +1909,9 @@ impl Editor {
                 self.edit(|s, selection, _| s.group(rest, selection, &kinds))
             }
             ("cells", []) => self.select_cells(),
+            ("sort", [axis @ ("x" | "y" | "z")]) => self.sort(axis, false),
+            ("sort", [axis @ ("x" | "y" | "z"), "down"]) => self.sort(axis, true),
+            ("sort", _) => Err(actions::wrong_use("sort")),
             ("preset", [_, ..]) => {
                 let kinds = self.kinds.clone();
                 self.edit(|s, _, _| s.preset(rest, &kinds))
@@ -2661,6 +2664,34 @@ impl Editor {
         }
         self.selection = out;
         Ok(format!("{} selected", amount(&self.selected())))
+    }
+
+    /// `sort x`, `sort y` or `sort z`: put the selection in the order of where
+    /// the units hang, those without a place last. A cell hangs where its unit
+    /// does. Equal places keep their order.
+    fn sort(&mut self, axis: &str, down: bool) -> Result<String, String> {
+        if self.selection.is_empty() {
+            return Err("select units first, for example f 1 thru 12".into());
+        }
+        let along = |id: &String| {
+            let place = self.state.show.place(&self.kinds.target(id)?.unit)?;
+            Some(match axis {
+                "x" => place.x,
+                "y" => place.y,
+                _ => place.z,
+            })
+        };
+        let mut sorted = self.selection.clone();
+        // This sort keeps the order of what is equal, also with down.
+        sorted.sort_by(|a, b| match (along(a), along(b)) {
+            (Some(a), Some(b)) if down => b.total_cmp(&a),
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        });
+        self.selection = sorted;
+        let down = if down { " down" } else { "" };
+        let many = amount(&self.selected());
+        Ok(format!("{many} sorted by {axis}{down}"))
     }
 
     /// The effect that runs on this attribute of the first selected unit.
