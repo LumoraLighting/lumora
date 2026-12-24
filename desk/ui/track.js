@@ -1,7 +1,8 @@
 "use strict";
 // The track sheet: a row for each cue of a list and a column for each unit, for one
 // attribute. Lumora tells what each cue sets, see desk/src/track.rs. What goes on from
-// the cues before, and how far a change would go, is found here.
+// the cues before, and how far a change would go, is found here. A range of cues and a
+// range of units can be chosen at once.
 
 const ROW = 30; // px, as in canvas.css
 const FRESH = 250; // ms between questions while something changes
@@ -30,7 +31,7 @@ function trackSheet(body, o) {
   off.title = "The cue says nothing about it, so it goes on as in the cue before";
   const release = button("Release", () => change("release"));
   release.title = "This cue lets go of it";
-  const block = button("Block", () => send(inList(o, [`${block.dataset.word} ${sheet.cues[at()].number} ${name} for ${chosenUnits()}`]), newGesture()));
+  const block = button("Block", () => send(inList(o, [`${block.dataset.word} ${sheet.cues[span()[0]].number} ${name} for ${chosenUnits()}`]), newGesture()));
   const row = make("div", "row");
   row.append(value, set, off, release, block);
   const what = make("div", "about");
@@ -43,12 +44,17 @@ function trackSheet(body, o) {
   let name = "dimmer";
   let sheet = null; // what Lumora told
   let states = []; // for each cue and unit: [value, is it set there, preset], or null
-  let picked = null; // { cue: id, from, to } with columns
+  let picked = null; // { cue: id, last: id, from, to }: from cue to last, and columns
   let shown = "";
   let far = ""; // "" is as the list has it, or only, track, or the id of a cue
 
   const l = () => theList(o);
-  const at = () => sheet?.cues.findIndex((c) => c.id === picked?.cue) ?? -1;
+  const rowOf = (id) => sheet?.cues.findIndex((c) => c.id === id) ?? -1;
+  /** The first and the last chosen row, or null when a cue at an end is gone. */
+  const span = () => {
+    const ends = [rowOf(picked?.cue), rowOf(picked?.last)];
+    return ends.includes(-1) ? null : ends.sort((a, b) => a - b);
+  };
   const columns = () => [Math.min(picked.from, picked.to), Math.max(picked.from, picked.to)];
   const isIn = (i) => { const [from, to] = columns(); return i >= from && i <= to; };
 
@@ -81,8 +87,8 @@ function trackSheet(body, o) {
   const words = (v, i) => (v === null ? "–" : valueText(v, sheet.units[i].physical, 0).replace("dmx ", ""));
   const paint = () => {
     if (!sheet) return;
-    const cue = at();
-    const lasts = cue < 0 ? [] : sheet.units.map((_, i) => (isIn(i) ? Math.min(end(cue), reach(cue, i)) : -1));
+    const [upper, lower] = span() ?? [-1, -1];
+    const lasts = upper < 0 ? [] : sheet.units.map((_, i) => (isIn(i) ? Math.min(end(lower), reach(lower, i)) : -1));
     // Only what is in sight, as a show can have many cues.
     const first = Math.max(0, Math.floor(scroll.scrollTop / ROW) - 4);
     const last = Math.min(states.length, first + Math.ceil(scroll.clientHeight / ROW) + 8);
@@ -103,8 +109,8 @@ function trackSheet(body, o) {
       called.title = `${c.block ? "Blocked, so nothing goes on into it. " : ""}Choose all units in this cue`;
       called.dataset.at = r;
       e.append(called, ...row.map((state, i) => {
-        const chosen = r === cue && isIn(i);
-        const b = make("button", [state?.[1] ? "set" : "", state?.[2] ? "preset" : "", chosen ? "on" : "", r > cue && r <= lasts[i] ? "reached" : ""].join(" "), state ? words(state[0], i) : "");
+        const chosen = r >= upper && r <= lower && isIn(i);
+        const b = make("button", [state?.[1] ? "set" : "", state?.[2] ? "preset" : "", chosen ? "on" : "", r > lower && r <= lasts[i] ? "reached" : ""].join(" "), state ? words(state[0], i) : "");
         b.type = "button";
         b.dataset.at = `${r} ${i}`;
         b.tabIndex = -1;
@@ -114,33 +120,45 @@ function trackSheet(body, o) {
       }));
       return e;
     }));
-    form.hidden = cue < 0;
-    if (cue < 0) return;
+    form.hidden = upper < 0;
+    if (upper < 0) return;
+    const several = lower > upper;
     const [from, to] = columns();
     const units = from === to ? `unit ${sheet.units[from].number}` : `units ${sheet.units[from].number} to ${sheet.units[to].number}`;
-    setText(about, `Cue ${cueWords(sheet.cues[cue])}, ${units}`);
-    drawGoes(cue, from, to);
-    const chosen_ = states[cue].slice(from, to + 1);
+    const cues = several ? `Cues ${cueWords(sheet.cues[upper])} to ${cueWords(sheet.cues[lower])}` : `Cue ${cueWords(sheet.cues[upper])}`;
+    setText(about, `${cues}, ${units}`);
+    drawGoes(upper, lower, from, to);
+    const chosen_ = states.slice(upper, lower + 1).flatMap((row) => row.slice(from, to + 1));
     off.disabled = !chosen_.some((s) => s?.[1]);
+    if (several) {
+      block.dataset.word = "block";
+      setText(block, "Block");
+      block.title = "Block and Unblock are for one cue";
+      block.disabled = true;
+      return;
+    }
     // What goes on into the cue can be blocked. Without any, what is the same as
     // before can go on again.
-    const before = cue > 0 ? states[cue - 1].slice(from, to + 1) : [];
+    const before = upper > 0 ? states[upper - 1].slice(from, to + 1) : [];
     const same = (s, i) => s?.[1] && (s[0] === null ? !before[i] || before[i][0] === null : before[i] && before[i][0] === s[0] && before[i][2] === s[2]);
     const open = chosen_.some((s) => s && !s[1]);
     block.dataset.word = open || !chosen_.some(same) ? "block" : "unblock";
     setText(block, open || !chosen_.some(same) ? "Block" : "Unblock");
     block.title = open || !chosen_.some(same) ? "Let this cue set it itself, so that changes in the cues before stop here" : "Let it go on from the cue before. The light is the same";
-    block.disabled = sheet.cues[cue].block || !(open || chosen_.some(same));
+    block.disabled = sheet.cues[upper].block || !(open || chosen_.some(same));
   };
 
   let offered = "";
-  const drawGoes = (cue, from, to) => {
-    // One can only go on to a cue that is after it.
-    const later = sheet.cues.slice(cue + 1);
+  const drawGoes = (upper, lower, from, to) => {
+    // One can only go on to a cue that is after it, and only from one cue.
+    const several = lower > upper;
+    const later = several ? [] : sheet.cues.slice(lower + 1);
     if (far && far !== "only" && far !== "track" && !later.some((c) => c.id === far)) far = "";
-    const till = Math.max(...sheet.units.slice(from, to + 1).map((_, i) => reach(cue, from + i)));
-    const track = till === cue ? "Stops after this cue" : `Goes on to ${till === states.length - 1 ? "the end of the list" : `cue ${sheet.cues[till].number}`}`;
-    const all = [["track", track], ["only", "This cue only"], ...sheet.cues.slice(cue + 1, till).map((c) => [c.id, `Goes on to cue ${c.number}`])];
+    const till = Math.max(...sheet.units.slice(from, to + 1).map((_, i) => reach(lower, from + i)));
+    const these = several ? "these cues" : "this cue";
+    const track = till === lower ? `Stops after ${these}` : `Goes on to ${till === states.length - 1 ? "the end of the list" : `cue ${sheet.cues[till].number}`}`;
+    const between = several ? [] : sheet.cues.slice(lower + 1, till);
+    const all = [["track", track], ["only", several ? "These cues only" : "This cue only"], ...between.map((c) => [c.id, `Goes on to cue ${c.number}`])];
     const key = JSON.stringify(all);
     if (key !== offered) {
       offered = key;
@@ -151,10 +169,12 @@ function trackSheet(body, o) {
   };
   goes.addEventListener("change", () => { far = goes.value; paint(); value.focus({ preventScroll: true }); });
 
-  const choose = (r, from, to = from) => {
-    if (!sheet.cues[r] || !sheet.units[from]) return;
-    if (picked?.cue !== sheet.cues[r].id && far !== "only" && far !== "track") far = "";
-    picked = { cue: sheet.cues[r].id, from, to };
+  /** Choose the cues from row `anchor` to row `r`, and show row `r`. */
+  const choose = (r, from, to = from, anchor = r) => {
+    if (!sheet.cues[r] || !sheet.units[from] || !sheet.units[to]) return;
+    const [cue, last] = [sheet.cues[anchor].id, sheet.cues[r].id];
+    if ((cue !== last || picked?.cue !== cue || picked.last !== last) && far !== "only" && far !== "track") far = "";
+    picked = { cue, last, from, to };
     form.hidden = false;
     paint();
     scroll.scrollTop = Math.min(r * ROW, Math.max(scroll.scrollTop, (r + 2) * ROW - scroll.clientHeight));
@@ -166,11 +186,13 @@ function trackSheet(body, o) {
     value.select();
   };
   const change = (to) => {
-    const cue = at();
-    if (cue < 0) return;
+    const chosen = span();
+    if (!chosen) return;
+    const [first, end_] = chosen.map((r) => sheet.cues[r].number);
+    const cues = chosen[0] === chosen[1] ? first : `${first} thru ${end_}`;
     const last = sheet.cues.find((c) => c.id === far);
     const till = last ? ` to ${last.number}` : far ? ` ${far}` : "";
-    ask(...inList(o, [`in ${sheet.cues[cue].number} ${name} ${to}${till} for ${chosenUnits()}`]));
+    ask(...inList(o, [`in ${cues} ${name} ${to}${till} for ${chosenUnits()}`]));
   };
   form.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -182,34 +204,44 @@ function trackSheet(body, o) {
   value.addEventListener("keydown", (event) => {
     const by = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ...(value.value ? {} : { ArrowLeft: [0, -1], ArrowRight: [0, 1] }) }[event.key];
     if (event.key === "Escape") { picked = null; value.blur(); paint(); }
-    if (!by || at() < 0) return;
+    if (!by || !span()) return;
     event.preventDefault();
-    if (by[0]) choose(at() + by[0], picked.from, picked.to);
-    else choose(at(), picked.to + by[1]);
+    // As with units, a step from a range goes on from the end that was chosen last.
+    if (by[0]) choose(rowOf(picked.last) + by[0], picked.from, picked.to);
+    else choose(rowOf(picked.last), picked.to + by[1], picked.to + by[1], rowOf(picked.cue));
   });
 
   const cellAt = (event) => document.elementFromPoint(event.clientX, event.clientY)?.closest?.("[data-at]");
-  let dragging = false;
+  /** A click on a cell, or on the name of a cue without `i`. With Shift it goes from
+   * what is chosen to there. */
+  const press = (r, i, shift) => {
+    const more = shift && span();
+    const anchor = more ? rowOf(picked.cue) : r;
+    if (i === undefined) choose(r, 0, sheet.units.length - 1, anchor);
+    else choose(r, more ? picked.from : i, i, anchor);
+  };
+  let drag = null; // where the mouse went down, and whether it was on a name
   rows.addEventListener("pointerdown", (event) => {
     const e = event.button === 0 && event.target.closest("[data-at]");
     if (!e) return;
     const [r, i] = e.dataset.at.split(" ").map(Number);
     event.preventDefault(); // The focus goes to the field.
-    if (i === undefined) return choose(r, 0, sheet.units.length - 1);
-    if (event.shiftKey && r === at()) return choose(r, picked.from, i);
-    dragging = event.pointerType === "mouse";
-    choose(r, i);
+    drag = event.pointerType === "mouse" ? { x: event.clientX, y: event.clientY, name: i === undefined, moved: false } : null;
+    press(r, i, event.shiftKey);
   });
   rows.addEventListener("click", (event) => {
     // With the keyboard, as there is no pointerdown.
-    if (event.detail === 0 && event.target.matches(".cue")) choose(Number(event.target.dataset.at), 0, sheet.units.length - 1);
+    if (event.detail === 0 && event.target.matches(".cue")) press(Number(event.target.dataset.at), undefined, event.shiftKey);
   });
   rows.addEventListener("pointermove", (event) => {
-    if (!dragging || !(event.buttons & 1)) { dragging = false; return; }
-    const e = cellAt(event);
-    if (!e || !rows.contains(e)) return;
+    if (!drag || !(event.buttons & 1)) { drag = null; return; }
+    // The sheet may have scrolled under a click, so a shaking hand is not a drag.
+    drag.moved ||= Math.hypot(event.clientX - drag.x, event.clientY - drag.y) > 4;
+    const e = drag.moved && cellAt(event);
+    if (!e || !rows.contains(e) || !span()) return;
     const [r, i] = e.dataset.at.split(" ").map(Number);
-    if (r === at() && i !== undefined && i !== picked.to) choose(r, picked.from, i);
+    const to = drag.name ? picked.to : i ?? picked.to;
+    if (r !== rowOf(picked.last) || to !== picked.to) choose(r, picked.from, to, rowOf(picked.cue));
   });
   scroll.addEventListener("scroll", paint);
   which.addEventListener("change", () => { name = which.value; picked = null; sheet = null; draw(); which.blur(); });
