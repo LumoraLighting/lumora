@@ -489,6 +489,25 @@ pub struct CueList {
     cues: BTreeMap<String, Cue>,
 }
 
+/// Give `next` what `cue` set, for when `cue` is no longer before it.
+fn take_over(next: &mut Cue, cue: &Cue) {
+    if next.block {
+        return;
+    }
+    for (key, v) in &cue.changes {
+        if !next.changes.contains_key(key) {
+            if let Some(link) = cue.links.get(key) {
+                next.links.insert(key.clone(), link.clone());
+            }
+            next.changes.insert(key.clone(), *v);
+        }
+    }
+    if cue.block {
+        next.block = true;
+        next.changes.retain(|_, v| v.is_some());
+    }
+}
+
 impl CueList {
     pub fn new() -> Self {
         Self::default()
@@ -849,6 +868,18 @@ impl CueList {
         gone
     }
 
+    /// Whether this value comes from a preset.
+    pub fn is_linked(&self, cue_id: &str, key: &Key) -> bool {
+        self.link_in(cue_id, key).is_some()
+    }
+
+    /// The values in this cue that come from this preset.
+    pub fn linked(&self, cue_id: &str, preset: &str) -> Result<Vec<Key>, Error> {
+        let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
+        let links = cue.links.iter().filter(|(_, name)| *name == preset);
+        Ok(links.map(|(key, _)| key.clone()).collect())
+    }
+
     /// The presets that values recorded in this cue come from.
     pub fn presets_in(&self, cue_id: &str) -> Result<BTreeSet<&str>, Error> {
         let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
@@ -871,18 +902,71 @@ impl CueList {
             .position(|c| c == cue_id)
             .and_then(|i| order.get(i + 1))
             .and_then(|id| self.cues.get_mut(id));
-        if let Some(next) = next.filter(|n| !n.block) {
-            for (key, v) in cue.changes {
-                if !next.changes.contains_key(&key) {
-                    if let Some(link) = cue.links.get(&key) {
-                        next.links.insert(key.clone(), link.clone());
-                    }
-                    next.changes.insert(key, v);
-                }
+        if let Some(next) = next {
+            take_over(next, &cue);
+        }
+        Ok(())
+    }
+
+    /// A list with this cue alone.
+    pub fn only(&self, cue_id: &str) -> Result<CueList, Error> {
+        let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
+        Ok(CueList {
+            cues: BTreeMap::from([(cue_id.to_string(), cue.clone())]),
+        })
+    }
+
+    /// The cue after this one.
+    pub fn after(&self, cue_id: &str) -> Option<String> {
+        let order = self.order();
+        let at = order.iter().position(|c| c == cue_id)?;
+        order.get(at + 1).cloned()
+    }
+
+    /// Put back a cue from [`CueList::only`]. The state of every other cue stays
+    /// the same. `next` is the cue that was after it, as it was before
+    /// [`CueList::delete_cue`]. It is as before again, if it was not changed.
+    pub fn bring_back(&mut self, cue: &CueList, next: Option<&CueList>) -> Result<(), Error> {
+        let (id, cue) = cue.cues.iter().next().ok_or(Error::UnknownCue)?;
+        if self.cues.contains_key(id) {
+            return Err(Error::DuplicateId);
+        }
+        self.check_number(&cue.number, None)?;
+        self.cues.insert(id.clone(), cue.clone());
+        let Some(after) = self.after(id) else {
+            return Ok(());
+        };
+        self.cues.remove(id);
+        let was = self.state_at(&after)?;
+        let mut links: BTreeMap<Key, String> = BTreeMap::new();
+        for (key, (_, src)) in &was {
+            if let Some(link) = self.link_in(src, key) {
+                links.insert(key.clone(), link);
             }
-            if cue.block {
-                next.block = true;
-                next.changes.retain(|_, v| v.is_some());
+        }
+        self.cues.insert(id.clone(), cue.clone());
+        let before = next.and_then(|n| n.cues.get(&after));
+        if let (Some(before), Some(now)) = (before, self.cues.get_mut(&after)) {
+            let mut then = before.clone();
+            take_over(&mut then, cue);
+            if (&then.changes, &then.links, then.block) == (&now.changes, &now.links, now.block) {
+                now.changes = before.changes.clone();
+                now.links = before.links.clone();
+                now.block = before.block;
+            }
+        }
+        let is = self.state_at(&after)?;
+        let level = |state: &State, key: &Key| state.get(key).map(|(v, _)| *v);
+        let keys: BTreeSet<&Key> = was.keys().chain(is.keys()).collect();
+        if let Some(now) = self.cues.get_mut(&after) {
+            for key in keys {
+                let old = level(&was, key);
+                if old != level(&is, key) {
+                    now.changes.insert(key.clone(), old);
+                    if let Some(link) = links.get(key).filter(|_| old.is_some()) {
+                        now.links.insert(key.clone(), link.clone());
+                    }
+                }
             }
         }
         Ok(())

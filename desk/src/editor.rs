@@ -10,7 +10,8 @@ use std::net::SocketAddrV4;
 use std::sync::Arc;
 
 use crate::objects::{self, About, Marks};
-use crate::show::{self, preset_value, List, Show, PRIORITIES};
+use crate::show::{self, preset_value, Level, List, Show, PRIORITIES};
+use crate::trash::{Thrown, What};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS};
 use lumora_engine::effects::{self, Form, Param, SPEED_UNIT};
@@ -29,7 +30,7 @@ mib NUMBER on (or off, or mib all on): lamps that are dark before the cue move t
 group NAME: name the selected units, then f NAME, or f group NUMBER | preset NAME: name the programmer values, then use NAME, or use NUMBER | group NUMBER NAME and preset NUMBER NAME say the number too
 name preset NUMBER NAME: give it another name | renumber preset OLD NEW | colour preset NUMBER 1 to 6 (or off). The same for group, list and cue
 note cue NUMBER TEXT (or off): something to remember. Without TEXT it is shown | tag cue NUMBER TAG, TAG | untag cue NUMBER TAG | also for group, preset and list | tags: what has which tag | tags TAG | uses preset NUMBER: the cues it is in | uses cue NUMBER: the presets in it
-delete cue NUMBER (or group and preset, by NUMBER or NAME) | renumber OLD NEW: for cues
+delete cue NUMBER (or group and preset, by NUMBER or NAME) | deleted: what can be brought back | restore [NUMBER]: bring back the last one, or NUMBER from deleted | renumber OLD NEW: for cues
 wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
 speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
 name NUMBER TEXT: name a cue, without TEXT the name is removed | tempo NUMBER BPM (or off): the tempo when a cue starts
@@ -479,6 +480,11 @@ impl Editor {
         self.kinds.target(id)
     }
 
+    /// What can be brought back, newest first: a number and what it is.
+    pub fn deleted(&self) -> Vec<(u64, String)> {
+        self.state.thrown()
+    }
+
     pub fn show(&self) -> &Show {
         &self.state.show
     }
@@ -611,6 +617,11 @@ impl Editor {
                 let which = args[1..].join(" ");
                 self.edit(|s, _, _| s.delete(what, &which))
             }
+            ("deleted", []) => Ok(self.state.deleted()),
+            ("restore", [] | [_]) => {
+                let kinds = Kinds::new(self.patch(), &self.types);
+                self.edit(|s, _, _| s.restore(args.first().copied(), &kinds))
+            }
             ("name", ["cue", number, ..]) => {
                 let name = args[2..].join(" ");
                 self.edit(|s, _, _| s.name(number, &name))
@@ -726,7 +737,7 @@ impl Editor {
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
                 | "stop" | "store" | "priority" | "release" | "time" | "shift" | "mib" | "follow"
                 | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note" | "tag"
-                | "untag" | "uses",
+                | "untag" | "uses" | "deleted" | "restore",
                 _,
             ) => Err(format!("wrong use of {word}\n{HELP}")),
             _ if self.types.values().any(|p| rig::reaches(p, word))
@@ -1348,6 +1359,14 @@ pub fn list_name(list: &List) -> String {
     }
 }
 
+fn call_cue(list: &List, id: &str) -> String {
+    let number = list.cues.number(id).unwrap_or(id);
+    match list.cues.name(id) {
+        Ok(Some(name)) => format!("cue {number} {name}"),
+        _ => format!("cue {number}"),
+    }
+}
+
 fn call_list(list: &List) -> String {
     match &list.name {
         Some(name) => format!("list {} {name}", list.number),
@@ -1764,10 +1783,20 @@ impl State {
         match what {
             "cue" => {
                 let id = self.cue(word)?;
-                let list = self.the_list(self.list);
+                let at = self.list;
+                let list = self.the_list(at);
+                let next = list.cues.after(&id);
+                let next = next.map(|n| list.cues.only(&n)).transpose().map_err(text)?;
+                let mut kept = List::new(at);
+                kept.cues = list.cues.only(&id).map_err(text)?;
                 list.cues.delete_cue(&id).map_err(text)?;
-                list.cue_marks.remove(&id);
-                list.gone.insert(id);
+                if let Some(marks) = list.cue_marks.remove(&id) {
+                    kept.cue_marks.insert(id.clone(), marks);
+                }
+                list.gone.insert(id.clone());
+                let mut alone = Show::default();
+                alone.lists.insert(at, kept);
+                self.show.deleted.put(What::Cue(at, id, next), alone)?;
                 Ok(format!("cue {word} deleted, the other cues look the same"))
             }
             "list" => {
@@ -1781,16 +1810,41 @@ impl State {
                 if self.list == id {
                     self.list = MAIN;
                 }
-                Ok(format!("list {} deleted", gone.number))
+                let number = gone.number;
+                let mut alone = Show::default();
+                // No two in a show have the same number.
+                alone.main().number = self.show.lists[&MAIN].number;
+                alone.lists.insert(id, gone);
+                self.show.deleted.put(What::List(id), alone)?;
+                Ok(format!("list {number} deleted"))
             }
             "group" => {
                 let id = self.show.groups.find(word)?;
+                let alone = Show {
+                    groups: self.show.groups.only(&id),
+                    ..Show::default()
+                };
                 let gone = self.show.groups.remove(&id).ok_or("the group is gone")?;
+                self.show.deleted.put(What::Group(id), alone)?;
                 Ok(format!("group {} deleted", gone.about.name))
             }
             "preset" => {
                 let id = self.show.presets.find(word)?;
+                let alone = Show {
+                    presets: self.show.presets.only(&id),
+                    ..Show::default()
+                };
                 let gone = self.show.presets.remove(&id).ok_or("the preset is gone")?;
+                let mut used = Vec::new();
+                for (at, list) in &self.show.lists {
+                    for cue in list.cues.order() {
+                        let keys = list.cues.linked(&cue, &id).map_err(text)?;
+                        if !keys.is_empty() {
+                            used.push((*at, cue, keys));
+                        }
+                    }
+                }
+                self.show.deleted.put(What::Preset(id.clone(), used), alone)?;
                 for list in self.show.lists.values_mut() {
                     list.cues.update_links(&id, |_| None);
                 }
@@ -1810,6 +1864,156 @@ impl State {
     }
 
     /// Without a name it is called by its number.
+    /// What was deleted, newest first, with what to ask for it by.
+    fn thrown(&self) -> Vec<(u64, String)> {
+        let call = |t: &Thrown| {
+            let of = |kind: &str, a: Option<&About>| {
+                a.map_or(String::new(), |a| format!("{kind} {} {}", a.number, a.name))
+            };
+            match &t.what {
+                What::Group(id) => of("group", t.alone.groups.get(id).map(|o| &o.about)),
+                What::Preset(id, _) => of("preset", t.alone.presets.get(id).map(|o| &o.about)),
+                What::List(id) => t.alone.lists.get(id).map_or(String::new(), call_list),
+                What::Cue(list, id, _) => {
+                    let kept = t.alone.lists.get(list);
+                    let cue = kept.map_or(String::new(), |l| call_cue(l, id));
+                    match self.show.lists.get(list) {
+                        Some(_) if self.show.lists.len() == 1 => cue,
+                        Some(list) => format!("{cue} in {}", call_list(list)),
+                        None => format!("{cue} in a deleted list"),
+                    }
+                }
+            }
+        };
+        let all = self.show.deleted.iter();
+        all.map(|t| (t.number, call(t))).collect()
+    }
+
+    fn deleted(&self) -> String {
+        let all = self.thrown();
+        let lines: Vec<String> = all.iter().map(|(n, what)| format!("{n}: {what}")).collect();
+        match lines.is_empty() {
+            true => "nothing was deleted".into(),
+            false => lines.join("\n"),
+        }
+    }
+
+    /// Make cues that were away fit the units and presets of today.
+    fn refresh(&self, cues: &mut CueList, kinds: &Kinds) -> Result<(), String> {
+        cues.retain(|key| kinds.takes(key));
+        let mut away = BTreeSet::new();
+        for id in cues.order() {
+            let shifts = cues.shifts(&id).map_err(text)?.values();
+            away.extend(shifts.flat_map(|s| s.units.iter().cloned()));
+        }
+        away.retain(|unit| kinds.target(unit).is_none());
+        cues.forget_units(&away.into_iter().collect::<Vec<_>>());
+        for id in cues.linked_presets() {
+            let preset = self.show.presets.get(&id);
+            cues.update_links(&id, |key| preset_value(&preset?.holds, key));
+        }
+        Ok(())
+    }
+
+    /// Bring back something that was deleted, with the id that it had.
+    fn restore(&mut self, which: Option<&str>, kinds: &Kinds) -> Result<String, String> {
+        let mut all = self.show.deleted.iter();
+        let thrown = match which {
+            None => all.next().ok_or("nothing was deleted")?,
+            Some(word) => all
+                .find(|t| word.parse() == Ok(t.number))
+                .ok_or_else(|| format!("nothing deleted has number {word}. See deleted"))?,
+        };
+        let thrown = thrown.clone();
+        drop(all);
+        let alone = &thrown.alone;
+        let lost = "it is no longer whole";
+        let what = match &thrown.what {
+            What::Group(id) => {
+                let mut group = alone.groups.get(id).ok_or(lost)?.clone();
+                let had = !group.holds.is_empty();
+                group.holds.retain(|unit| kinds.target(unit).is_some());
+                if had && group.holds.is_empty() {
+                    let name = group.about.name;
+                    return Err(format!("the units of group {name} are not in the patch"));
+                }
+                self.show.groups.put(id, group)?;
+                let about = &self.show.groups.get(id).ok_or(lost)?.about;
+                format!("group {} {}", about.number, about.name)
+            }
+            What::Preset(id, used) => {
+                let mut preset = alone.presets.get(id).ok_or(lost)?.clone();
+                for level in preset.holds.values_mut() {
+                    if let Level::Each(each) = level {
+                        each.retain(|unit, _| kinds.target(unit).is_some());
+                    }
+                }
+                let holds = preset.holds.clone();
+                self.show.presets.put(id, preset)?;
+                // The cues that still have its values use it again.
+                for (at, cue, keys) in used {
+                    let Some(list) = self.show.lists.get_mut(at) else {
+                        continue;
+                    };
+                    for key in keys {
+                        let value = preset_value(&holds, key);
+                        let now = list.cues.changes(cue).ok().and_then(|c| c.get(key));
+                        let other = list.cues.is_linked(cue, key);
+                        if value.is_some() && now == Some(&value) && !other {
+                            list.cues.link(cue, &key.0, &key.1, id).map_err(text)?;
+                        }
+                    }
+                }
+                let about = &self.show.presets.get(id).ok_or(lost)?.about;
+                format!("preset {} {}", about.number, about.name)
+            }
+            What::List(id) => {
+                let mut list = alone.lists.get(id).ok_or(lost)?.clone();
+                if self.show.lists.contains_key(id) {
+                    return Err(format!("{} is here already", list_name(&list)));
+                }
+                self.refresh(&mut list.cues, kinds)?;
+                if self.show.list(list.number).is_some() {
+                    let free = (1..=MAX_LIST).find(|n| self.show.list(*n).is_none());
+                    list.number = free.ok_or("there is no free number for it")?;
+                }
+                self.show.lists_gone.remove(id);
+                let name = call_list(&list);
+                self.show.lists.insert(*id, list);
+                name
+            }
+            What::Cue(at, id, next) => {
+                let kept = alone.lists.get(at).ok_or(lost)?;
+                let mut cue = kept.cues.clone();
+                self.refresh(&mut cue, kinds)?;
+                let mut next = next.clone();
+                if let Some(next) = &mut next {
+                    self.refresh(next, kinds)?;
+                }
+                let list = self.show.lists.get_mut(at);
+                let list = list.ok_or("its cue list is deleted. Bring that back first")?;
+                let number = cue.number(id).map_err(text)?.to_string();
+                let taken = |n: &str| list.cues.find_number(n).map(|found| found.is_some());
+                if taken(&number).map_err(text)? {
+                    let dot = if number.contains('.') { "" } else { "." };
+                    let near = |n| format!("{number}{dot}{n}");
+                    let free = (1..100).map(near).find(|n| taken(n) == Ok(false));
+                    let free = free.ok_or("there is no free number for it")?;
+                    cue.renumber(id, &free).map_err(text)?;
+                }
+                list.cues.bring_back(&cue, next.as_ref()).map_err(text)?;
+                if let Some(marks) = kept.cue_marks.get(id) {
+                    list.cue_marks.insert(id.clone(), marks.clone());
+                }
+                list.gone.remove(id);
+                self.list = *at;
+                self.call_cue(&self.show.lists[at], id)
+            }
+        };
+        self.show.deleted.remove(thrown.number);
+        Ok(format!("{what} is back"))
+    }
+
     fn rename_list(&mut self, which: &str, name: &str) -> Result<String, String> {
         check_name(name)?;
         let id = self.find_list(which)?;
@@ -1944,10 +2148,7 @@ impl State {
     }
 
     fn call_cue(&self, list: &List, id: &str) -> String {
-        let mut cue = format!("cue {}", list.cues.number(id).unwrap_or(id));
-        if let Ok(Some(name)) = list.cues.name(id) {
-            cue += &format!(" {name}");
-        }
+        let mut cue = call_cue(list, id);
         if self.show.lists.len() > 1 {
             cue += &format!(" in {}", call_list(list));
         }

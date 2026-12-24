@@ -759,6 +759,29 @@ function leave(e, what, line) {
   row.querySelector("button").focus();
 }
 
+/** What was deleted from the show. It comes back with the buttons that it had. */
+let bin = null;
+let drawDeleted = () => {};
+function deletedThings() {
+  const box = make("details", "shows");
+  const title = make("summary");
+  const rows = make("ul");
+  const fill = filled(rows, ([number, what]) => {
+    const row = make("li");
+    const b = button(what[0].toUpperCase() + what.slice(1), () => run(`restore ${number}`));
+    b.append(make("span", "", "Bring back"));
+    row.append(b);
+    return row;
+  });
+  box.append(title, make("p", "", "Lumora keeps the last 50 groups, presets, cues and cue lists that were deleted. What was removed from the canvas comes back with Undo there."), rows);
+  drawDeleted = () => {
+    box.hidden = !state.deleted.length;
+    setText(title, `Deleted (${state.deleted.length})`);
+    fill(state.deleted);
+  };
+  return box;
+}
+
 const menus = {
   File() {
     const form = make("form");
@@ -777,7 +800,9 @@ const menus = {
     draw();
     const found = make("div", "shows");
     listShows(found);
-    return [form, make("p", "", "The pages of the canvas are saved in the show too."), found];
+    bin = deletedThings();
+    if (state) drawDeleted();
+    return [form, make("p", "", "The pages of the canvas are saved in the show too."), found, bin];
   },
   Patch: () => $("patch"),
   Network: () => $("network"),
@@ -868,6 +893,7 @@ function draw() {
     if (!masterFader?.e.isConnected || masterFader.free()) drawMaster(state.master);
     masterFader?.set(state.master, { held: state.master < 100 });
   }
+  if (bin?.isConnected) drawDeleted();
   drawMenus();
   for (const part of shown) part.draw();
 }
