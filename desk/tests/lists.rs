@@ -285,3 +285,27 @@ fn lists_follow_on_their_own() {
     );
     assert_eq!(dimmer(&mut late, 5 * S), 102);
 }
+
+#[test]
+fn how_a_list_mixes_belongs_to_the_show() {
+    let mut r = two();
+    run(&mut r, 0, &["g 2", "g 1"]);
+    assert_eq!(dimmer(&mut r, 0), 255);
+    let reply = run(&mut r, 0, &["mix lowest 1"]);
+    assert!(reply.contains("the lowest"), "{reply}");
+    assert_eq!(dimmer(&mut r, 100 * S), 51);
+    let why = run(&mut r, 100 * S, &["why 1 dimmer"]);
+    assert!(why.contains("the lowest wins"), "{why}");
+    assert!(run(&mut r, 100 * S, &["lists"]).contains("mixes as lowest"));
+    let mut again = open(&r.show());
+    assert_eq!(list(&again, 0)["mix"], "lowest");
+    run(&mut again, 0, &["g 1", "g 2"]);
+    assert_eq!(dimmer(&mut again, 0), 51);
+    run(&mut r, 100 * S, &["undo"]);
+    assert_eq!(dimmer(&mut r, 200 * S), 255);
+    assert!(!r.show().contains("mix"));
+    for wrong in ["mix", "mix htp", "mix add 9", "mix 5"] {
+        assert!(r.command(wrong, 200 * S).is_err(), "{wrong}");
+    }
+    assert!(Show::loads(r#"{"lists":{"1":{"mix":"x"}}}"#).is_err());
+}

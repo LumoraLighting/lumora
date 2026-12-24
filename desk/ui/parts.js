@@ -1094,7 +1094,7 @@ const parts = {
   },
 
   lists: {
-    name: "Cue lists", about: "All cue lists. Make them, and press Edit to change or delete one", group: CUES, size: [360, 390],
+    name: "Cue lists", about: "All cue lists. Make them, and press Edit to change or delete one", group: CUES, size: [360, 450],
     make(body) {
       const rows = make("ul", "lists");
       const form = make("form", "new-list");
@@ -1104,6 +1104,13 @@ const parts = {
       const priority = make("select");
       for (let n = 9; n >= 1; n--) priority.add(new Option({ 9: "9 highest", 5: "5 normal", 1: "1 lowest" }[n] ?? n, n));
       label.append(labelText, priority);
+      const how = make("label");
+      const howText = make("span");
+      const mix = make("select");
+      for (const [word, about] of Object.entries(MIXES)) mix.add(new Option(about, word));
+      how.title = "How its dimmers go together with those of other lists";
+      how.append(howText, mix);
+      mix.addEventListener("change", () => { run(`mix ${mix.value} ${chosen().number}`); mix.blur(); });
       const fade = make("label");
       const fadeText = make("span");
       const seconds = field("Seconds", { inputMode: "decimal", size: 5 });
@@ -1116,7 +1123,7 @@ const parts = {
       const turn = (on) => { editing = on; draw(); };
       const edit = button("Edit", () => turn(true));
       const change = changer({ word: "list", plain: true, done: () => turn(false) });
-      form.append(name, add, edit, label, fade);
+      form.append(name, add, edit, label, how, fade);
       form.addEventListener("submit", (event) => {
         event.preventDefault();
         if (!name.value.trim()) return say("Give the cue list a name first.", true);
@@ -1145,6 +1152,8 @@ const parts = {
         change.draw(l, { fixed: l.id === 1 });
         setText(labelText, `Priority of ${listName(l)}`);
         if (document.activeElement !== priority) priority.value = l.priority;
+        setText(howText, `Dimmers of ${listName(l)}`);
+        if (document.activeElement !== mix) mix.value = l.mix;
         // What is being typed is for the list that it was begun for.
         if (document.activeElement === seconds && shown) return;
         shown = { number: l.number };

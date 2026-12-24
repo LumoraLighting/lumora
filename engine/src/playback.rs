@@ -25,6 +25,8 @@
 //!   with a higher priority goes before that.
 //! * A list that wins an attribute also hides the effects that other lists had
 //!   on it from before.
+//! * A list can mix its dimmers with what is under it instead, see [`Mix`]. It lies
+//!   over all lists with the same priority that do not, whatever is started last.
 //! * The level of a list scales the dimmers that it holds.
 //! * An offset, such as `pan.offset`, is added to what wins. Each list fades its own
 //!   in and out, and all of them are added up, whatever their priority. The
@@ -94,6 +96,12 @@ const PREPARE: FadeSettings = FadeSettings {
     up_us: 2_000_000,
     down_us: 2_000_000,
     curve: fade::Curve::EaseInOut,
+};
+const AT_ONCE: FadeSettings = FadeSettings {
+    delay_us: 0,
+    up_us: 0,
+    down_us: 0,
+    curve: fade::Curve::Linear,
 };
 /// The priority of a list that has not been given one.
 pub const NORMAL: u8 = 5;
@@ -315,6 +323,67 @@ impl Track {
     }
 }
 
+/// How the dimmers of a list go together with what is under it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mix {
+    /// The one that was started last wins (LTP).
+    #[default]
+    Latest,
+    /// HTP
+    Highest,
+    /// LoTP. Alone it is as it is.
+    Lowest,
+    Add,
+    Subtract,
+    Multiply,
+}
+
+impl Mix {
+    pub const ALL: [Mix; 6] = [
+        Mix::Latest,
+        Mix::Highest,
+        Mix::Lowest,
+        Mix::Add,
+        Mix::Subtract,
+        Mix::Multiply,
+    ];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Mix::Latest => "latest",
+            Mix::Highest => "highest",
+            Mix::Lowest => "lowest",
+            Mix::Add => "add",
+            Mix::Subtract => "subtract",
+            Mix::Multiply => "multiply",
+        }
+    }
+
+    /// Whether lists do this with such an attribute.
+    pub fn is_for(attribute: &str) -> bool {
+        attribute == DIMMER || matches!(cells::split(attribute), Some((DIMMER, _)))
+    }
+
+    /// `there` is how much there is under it at all, and `level` that of the list.
+    /// 65535 is all.
+    fn of(self, under: u16, v: u16, there: u16, level: u16) -> u16 {
+        let part = between(0, v, level);
+        match self {
+            Mix::Latest => part,
+            Mix::Highest => under.max(part),
+            Mix::Lowest => between(part, between(under, under.min(v), level), there),
+            Mix::Add => under.saturating_add(part),
+            Mix::Subtract => under.saturating_sub(part),
+            Mix::Multiply => between(under, between(0, under, v), level),
+        }
+    }
+}
+
+/// In a rank, for lists that mix. The rest is the number of the list, so that they
+/// stay in the same order.
+const MIXES: u64 = 1 << 63;
+
 /// What one list wants for an attribute.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Layer {
@@ -322,7 +391,29 @@ struct Layer {
     /// The higher one wins: the priority of its list, and then which command put
     /// it where it is.
     rank: (u8, u64),
+    /// How it goes together with those under it, and which command set it then.
+    #[serde(default)]
+    mix: Option<(Mix, u64)>,
     track: Track,
+}
+
+impl Layer {
+    /// Its priority, and which command set it.
+    fn set_at(&self) -> (u8, u64) {
+        (self.rank.0, self.mix.map_or(self.rank.1, |(_, at)| at))
+    }
+
+    /// It mixes, and has let go.
+    fn is_over(&self, vt: i64) -> bool {
+        self.mix.is_some() && self.track.released && i128::from(vt) >= self.track.end_us
+    }
+
+    fn moving(&self, vt: i64) -> bool {
+        match self.mix {
+            Some(_) => i128::from(vt) < self.track.end_us,
+            None => self.track.moving(vt),
+        }
+    }
 }
 
 /// Where an attribute or a value of an effect on it is among all of a rig, see
@@ -533,6 +624,8 @@ struct Playing {
     started_us: Option<i64>,
     level: u16,
     priority: u8,
+    #[serde(default)]
+    mix: Mix,
     /// Units that are dark and have gone ahead to a later cue.
     #[serde(default)]
     ready: BTreeSet<String>,
@@ -545,8 +638,18 @@ impl Default for Playing {
             started_us: None,
             level: FULL,
             priority: NORMAL,
+            mix: Mix::Latest,
             ready: BTreeSet::new(),
         }
+    }
+}
+
+/// The rank of a layer, and what it keeps if it mixes, from its priority and the
+/// command that set it.
+fn rank_of(list: u64, mix: Mix, (priority, at): (u8, u64)) -> ((u8, u64), Option<(Mix, u64)>) {
+    match mix {
+        Mix::Latest => ((priority, at), None),
+        _ => ((priority, MIXES | list), Some((mix, at))),
     }
 }
 
@@ -589,7 +692,8 @@ fn shows<'a>(
             let cover = over.track.covers(vt);
             match over.list == layer.list {
                 true => between(shows, FULL, cover),
-                false if over.rank > layer.rank => between(shows, 0, cover),
+                // One that mixes takes nothing away.
+                false if over.mix.is_none() && over.rank > layer.rank => between(shows, 0, cover),
                 false => shows,
             }
         })
@@ -605,6 +709,8 @@ fn position(order: &[String], cue_id: &str) -> Result<usize, Error> {
 #[derive(Debug, Clone, Copy)]
 struct Glide {
     place: Place,
+    /// Whether it is of the programmer. If not, it only takes a jump away.
+    own: bool,
     fades: bool,
     /// Nothing is what lies under the programmer, also while that changes.
     from: Option<u16>,
@@ -873,8 +979,9 @@ impl Playback {
     fn over(&self, k: &Key, own: &Own, is: impl Fn((u8, u64)) -> bool) -> bool {
         let over = |name: &str| {
             let layers = self.tracks.get(&k.0, name).into_iter().flatten();
-            let mut on = layers.filter(|l| !l.track.released);
-            on.any(|l| l.rank > (NORMAL, own.at) && is(l.rank))
+            let on = layers.filter(|l| !l.track.released);
+            let mut on = on.filter(|l| l.mix.is_none() || name == k.1);
+            on.any(|l| l.set_at() > (NORMAL, own.at) && is(l.set_at()))
         };
         let moved = || match effects::split(&k.1) {
             Some((attribute, p)) if own.place.param.is_some() => {
@@ -1061,9 +1168,10 @@ impl Playback {
                 continue;
             }
             self.glides.remove(&k);
-            let layers = self.tracks.get(&k.0, &k.1).into_iter().flatten();
-            let mut on = layers.filter(|l| !l.track.released);
-            if begun.contains_key(&k) && on.any(|l| l.rank > (NORMAL, own.at)) {
+            let layers = self.tracks.get(&k.0, &k.1).unwrap_or_default();
+            let mut on = layers.iter().filter(|l| !l.track.released);
+            let mixes = layers.iter().any(|l| l.mix.is_some());
+            if begun.contains_key(&k) && !mixes && on.any(|l| l.rank > (NORMAL, own.at)) {
                 continue;
             }
             let (_, snap) = self.settable(&k.0, &k.1)?;
@@ -1072,6 +1180,7 @@ impl Playback {
             if us > 0 {
                 let glide = Glide {
                     place: own.place,
+                    own: true,
                     fades: !snap && !self.lasts(&k, None),
                     from: Some(seen),
                     to: None,
@@ -1149,6 +1258,7 @@ impl Playback {
             let place = Place::find(self.renderer.places(), &k.0, &k.1);
             let glide = Glide {
                 place: place.ok_or(Error::UnknownAttribute)?,
+                own: true,
                 fades: !snap && !self.lasts(k, to),
                 from,
                 to,
@@ -1164,7 +1274,10 @@ impl Playback {
     /// The programmer value of this that is on its way: where it is now, and
     /// whether it fades out.
     pub fn glide(&self, key: &Key, now_us: i64) -> Option<(u16, bool)> {
-        let glide = self.glides.get(key).filter(|g| !g.is_over(now_us))?;
+        let glide = self
+            .glides
+            .get(key)
+            .filter(|g| g.own && !g.is_over(now_us))?;
         let (default, _) = self.settable(&key.0, &key.1).ok()?;
         let vt = self.virtual_time(now_us).ok()?;
         let layers = self.tracks.get(&key.0, &key.1);
@@ -1250,11 +1363,22 @@ impl Playback {
         let vt = self.virtual_time(now_us)?;
         let before = self.before(now_us)?;
         let mut tracks = Tracks::clone(&self.tracks);
+        let mut mixed = Vec::new();
         for Held { key: k, layers, .. } in &mut tracks.0 {
-            let layers = Arc::make_mut(layers);
             if is_offset(&k.1) {
                 continue; // They are added up, so none is over another.
             }
+            if layers.iter().any(|l| l.mix.is_some()) {
+                if layers.iter().any(|l| l.list == list) {
+                    let layers = Arc::make_mut(layers);
+                    let mine = layers.iter_mut().filter(|l| l.list == list);
+                    mine.for_each(|l| l.rank.0 = priority);
+                    layers.sort_by_key(|l| l.rank);
+                    mixed.push(self.seen(k, now_us, vt)?);
+                }
+                continue;
+            }
+            let layers = Arc::make_mut(layers);
             let mine = |l: &Layer| l.list == list && !l.track.released;
             // The attribute that an effect moves, and whether it is this one.
             let moves = effects::split(&k.1).filter(|(_, p)| *p == Param::Amount);
@@ -1267,7 +1391,7 @@ impl Playback {
                     (None, Some(_)) => None,
                     (None, None) => near(&Param::Amount.of(&k.1)),
                 };
-                let over = other.and_then(|p| p.iter().find(|l| mine(l)));
+                let over = other.and_then(|p| p.iter().find(|l| mine(l) && l.mix.is_none()));
                 if let Some((_, at)) = over.map(|l| l.rank) {
                     let shown = |l: &Layer| l.rank < (old, at) && l.rank > (priority, at);
                     for i in 0..layers.len() {
@@ -1297,7 +1421,123 @@ impl Playback {
         self.lists.entry(list).or_default().priority = priority;
         self.replace(tracks);
         self.last_us = Some(now_us);
+        self.smooth(mixed, now_us, s)?;
         self.hand_over(before, &BTreeMap::new(), now_us, |_| s)
+    }
+
+    pub fn mix(&self, list: u64) -> Mix {
+        self.lists.get(&list).map_or(Mix::Latest, |l| l.mix)
+    }
+
+    /// Change how the dimmers of a list mix with others. What that changes on stage
+    /// fades.
+    pub fn set_mix(
+        &mut self,
+        list: u64,
+        mix: Mix,
+        now_us: i64,
+        s: FadeSettings,
+    ) -> Result<(), Error> {
+        if self.mix(list) == mix {
+            return Ok(());
+        }
+        let vt = self.virtual_time(now_us)?;
+        let mut tracks = Tracks::clone(&self.tracks);
+        let mut mixed = Vec::new();
+        for Held { key: k, layers, .. } in &mut tracks.0 {
+            if !Mix::is_for(&k.1) || !layers.iter().any(|l| l.list == list) {
+                continue;
+            }
+            mixed.push(self.seen(k, now_us, vt)?);
+            let layers = Arc::make_mut(layers);
+            layers.retain(|l| l.list != list || !l.track.released);
+            for l in layers.iter_mut().filter(|l| l.list == list) {
+                let (priority, at) = l.set_at();
+                (l.rank, l.mix) = rank_of(list, mix, (priority, at));
+                let there = Begin {
+                    from: l.track.target,
+                    cover: FULL,
+                    base: l.track.default,
+                    shared: false,
+                };
+                let form = (l.track.default, l.track.snap);
+                l.track = Track::start(there, l.track.target, vt, AT_ONCE, false, form)?;
+            }
+            layers.sort_by_key(|l| l.rank);
+        }
+        tracks.0.retain(|held| !held.layers.is_empty());
+        self.lists.entry(list).or_default().mix = mix;
+        self.replace(tracks);
+        self.last_us = Some(now_us);
+        self.smooth(mixed, now_us, s)
+    }
+
+    /// What the lists and glides give now.
+    fn seen(&self, k: &Key, now_us: i64, vt: i64) -> Result<(Key, u16), Error> {
+        let (default, _) = self.settable(&k.0, &k.1)?;
+        let layers = self.tracks.get(&k.0, &k.1);
+        let under = layers.map_or(default, |l| self.pile(k, l, vt).value);
+        let glide = self.glides.get(k).filter(|g| !g.is_over(now_us));
+        Ok((k.clone(), glide.map_or(under, |g| g.at(under, now_us))))
+    }
+
+    /// Where any list mixes.
+    fn seen_mixed(&self, now_us: i64) -> Result<Vec<(Key, u16)>, Error> {
+        if self.lists.values().all(|l| l.mix == Mix::Latest) {
+            return Ok(Vec::new());
+        }
+        let vt = self.virtual_time(now_us)?;
+        let held = self.tracks.0.iter().filter(|h| Mix::is_for(&h.key.1));
+        let mixed = held.filter(|h| h.layers.iter().any(|l| l.mix.is_some()));
+        // Where the programmer is seen, it takes care of that itself.
+        let own = |h: &&Held| self.programmer.get(&*h.key).and_then(Own::shown);
+        let mixed = mixed.filter(|h| own(h).is_none());
+        mixed.map(|h| self.seen(&h.key, now_us, vt)).collect()
+    }
+
+    /// [`Playback::smooth`] where a command has made a jump, as when there is nothing
+    /// left for a list to mix with.
+    fn settle(
+        &mut self,
+        before: Vec<(Key, u16)>,
+        now_us: i64,
+        s: FadeSettings,
+    ) -> Result<(), Error> {
+        let vt = self.virtual_time(now_us)?;
+        let mut jumps = Vec::new();
+        for (k, was) in before {
+            if self.seen(&k, now_us, vt)?.1.abs_diff(was) > 1 {
+                jumps.push((k, was));
+            }
+        }
+        self.smooth(jumps, now_us, s)
+    }
+
+    /// Fade from what was seen to what the lists give, where the programmer has
+    /// nothing.
+    fn smooth(&mut self, seen: Vec<(Key, u16)>, now_us: i64, s: FadeSettings) -> Result<(), Error> {
+        if s.down_us <= 0 {
+            return Ok(());
+        }
+        for (k, from) in seen {
+            let own = self.programmer.get(&k).and_then(Own::shown);
+            let (_, snap) = self.settable(&k.0, &k.1)?;
+            if own.is_some() || snap {
+                continue;
+            }
+            let glide = Glide {
+                place: Place::find(self.renderer.places(), &k.0, &k.1)
+                    .ok_or(Error::UnknownAttribute)?,
+                own: false,
+                fades: true,
+                from: Some(from),
+                to: None,
+                start_us: now_us,
+                us: s.down_us,
+            };
+            self.glides.insert(k, glide);
+        }
+        Ok(())
     }
 
     /// Let the layers under number `i` that rank higher go up past it, the lowest
@@ -1355,7 +1595,12 @@ impl Playback {
         s: FadeSettings,
     ) -> Result<(), Error> {
         let old = self.pile(k, &layers[..=to], vt).value;
-        let Layer { list, track: t, .. } = layers.remove(from);
+        let Layer {
+            list,
+            track: t,
+            mix,
+            ..
+        } = layers.remove(from);
         let base = match to {
             0 => t.default,
             _ => self.pile(k, &layers[..to], vt).value,
@@ -1367,7 +1612,13 @@ impl Playback {
             shared: !layers.is_empty(),
         };
         let track = Track::start(begin, target, vt, s, false, (t.default, t.snap))?;
-        layers.insert(to, Layer { list, rank, track });
+        let layer = Layer {
+            list,
+            rank,
+            mix,
+            track,
+        };
+        layers.insert(to, layer);
         Ok(())
     }
 
@@ -1427,10 +1678,31 @@ impl Playback {
             value: default,
             held: false,
         };
+        // How much of `under` is not only the default.
+        let mut there = 0;
         for layer in layers {
             let t = &layer.track;
             let (under, v) = (out.value, t.value(vt));
             out.under = under;
+            if let Some((mix, _)) = layer.mix {
+                if layer.is_over(vt) {
+                    out.own = under;
+                    continue;
+                }
+                let level = match dims(name, layer.list, &near) {
+                    true => self.level(layer.list),
+                    false => FULL,
+                };
+                let cover = t.covers(vt);
+                out = Pile {
+                    under,
+                    own: v,
+                    value: between(under, mix.of(under, v, there, level), cover),
+                    held: true,
+                };
+                there = between(there, FULL, cover);
+                continue;
+            }
             let moved = i64::from(under) - i64::from(t.base);
             let arrived = v == t.target && moved == 0;
             if t.released && (arrived || i128::from(vt) >= t.end_us) {
@@ -1438,6 +1710,7 @@ impl Playback {
                 continue;
             }
             let cover = t.covers(vt);
+            there = between(there, FULL, cover);
             let open = moved * i64::from(FULL - cover) / i64::from(FULL);
             let own = (i64::from(v) + open).clamp(0, i64::from(FULL)) as u16;
             let mut value = own;
@@ -1470,7 +1743,7 @@ impl Playback {
         let vt = self.virtual_time(now_us)?;
         let moves = |held: &[Held]| {
             let mut layers = held.iter().flat_map(|h| &*h.layers);
-            layers.any(|l| l.track.moving(vt))
+            layers.any(|l| l.moving(vt))
         };
         let course = self.course.as_ref().filter(|c| c.vt <= vt);
         let fading = match course {
@@ -1529,7 +1802,7 @@ impl Playback {
                     false => FULL,
                 },
                 cover: l.track.covers(vt),
-                moving: l.track.moving(vt),
+                moving: l.moving(vt),
                 released: l.track.released,
             };
             let gone = |l: &Layer| match is_offset(name) {
@@ -1546,7 +1819,8 @@ impl Playback {
     /// without those that are on their way out.
     pub fn effect_targets(&self) -> BTreeMap<Key, u16> {
         fn top(pile: &[Layer]) -> Option<&Layer> {
-            pile.iter().rev().find(|l| !l.track.released)
+            let mut on = pile.iter().rev();
+            on.find(|l| !l.track.released && l.mix.is_none())
         }
         let effects = self.tracks.0.iter().filter(|h| h.place.param.is_some());
         let target = |held: &Held| {
@@ -1870,11 +2144,13 @@ impl Playback {
         let offset = self.resumed_offset(now_us)?;
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
         let before = self.before(now_us)?;
+        let mixed = self.seen_mixed(now_us)?;
         let none = BTreeMap::new();
         let tracks = self.retarget(list, &[], (false, &none), vt, |_| s)?;
         self.commit(list, now_us, offset, None, tracks);
         self.expect(list, Plan::new(), BTreeSet::new());
-        self.hand_over(before, &none, now_us, |_| s)
+        self.hand_over(before, &none, now_us, |_| s)?;
+        self.settle(mixed, now_us, s)
     }
 
     /// Take edits of the cue list into the current cue at once, without a
@@ -1895,12 +2171,6 @@ impl Playback {
         let Some(id) = self.current_cue(list) else {
             return Ok(());
         };
-        let at_once = FadeSettings {
-            delay_us: 0,
-            up_us: 0,
-            down_us: 0,
-            curve: fade::Curve::Linear,
-        };
         let (plan, ready) = match self.ahead(list, cues, id) {
             Ok(found) => found,
             Err(e) => {
@@ -1914,7 +2184,7 @@ impl Playback {
             aim.set = stored.is_some_and(|(_, keys)| keys.contains(aim.key));
         }
         let none = BTreeMap::new();
-        let tracks = self.retarget(list, &target, (false, &none), vt, |_| at_once)?;
+        let tracks = self.retarget(list, &target, (false, &none), vt, |_| AT_ONCE)?;
         self.replace(tracks);
         self.expect(list, plan, ready);
         self.count += 1;
@@ -1964,12 +2234,14 @@ impl Playback {
             FadeSettings { delay_us, ..s }
         };
         let before = self.before(now_us)?;
+        let mixed = self.seen_mixed(now_us)?;
         let seen = self.takeable(list, &before);
         let tracks = self.retarget(list, &target, (true, &seen), vt, time)?;
         self.commit(list, now_us, offset, Some(cue_id.to_string()), tracks);
         self.expect(list, plan, ready);
         // One that lets go has no time of its own.
-        self.hand_over(before, &seen, now_us, |_| s)
+        self.hand_over(before, &seen, now_us, |_| s)?;
+        self.settle(mixed, now_us, s)
     }
 
     /// What dark units can get ready for in this cue, and those that already are.
@@ -2253,6 +2525,14 @@ impl Playback {
             while !layers.is_empty() && !fits(pile.len() - layers.len()) {
                 layers.remove(0);
             }
+            layers.retain(|l| !l.is_over(vt));
+            if self.mix(list) != Mix::Latest && Mix::is_for(&k.1) {
+                self.mixed(&mut layers, k, (list, rank), (aim, new_wins), vt, s)?;
+                if !layers.is_empty() {
+                    out.push(keep(layers));
+                }
+                continue;
+            }
             let Some(i) = layers.iter().position(|l| l.list == list) else {
                 match aim {
                     Some(aim) => {
@@ -2331,6 +2611,70 @@ impl Playback {
         Ok(())
     }
 
+    /// Let `list`, which mixes, go to another value or let go of it. Its own value
+    /// has nothing to do with what is under it, and only how much it covers fades in
+    /// and out.
+    fn mixed(
+        &self,
+        layers: &mut Vec<Layer>,
+        k: &Key,
+        (list, rank): (u64, (u8, u64)),
+        (aim, new_wins): (Option<&Aim>, bool),
+        vt: i64,
+        s: FadeSettings,
+    ) -> Result<(), Error> {
+        let at = layers.iter().position(|l| l.list == list);
+        let Some(aim) = aim else {
+            if let Some(l) = at.map(|i| &mut layers[i]).filter(|l| !l.track.released) {
+                let v = l.track.value(vt);
+                let begin = Begin {
+                    from: v,
+                    cover: l.track.covers(vt),
+                    base: l.track.default,
+                    shared: true,
+                };
+                let s = FadeSettings {
+                    up_us: s.down_us,
+                    ..s
+                };
+                let form = (l.track.default, l.track.snap);
+                l.track = Track::start(begin, v, vt, s, true, form)?;
+            }
+            return Ok(());
+        };
+        let old = at.map(|i| &layers[i]);
+        let on = old.filter(|l| !l.track.released);
+        let same = on.is_some_and(|l| l.track.target == aim.value);
+        let mut set_at = rank.1;
+        if let Some(l) = on.filter(|_| !aim.set && (same || !new_wins)) {
+            set_at = l.set_at().1;
+        }
+        let (rank, mix) = rank_of(list, self.mix(list), (rank.0, set_at));
+        let track = match old {
+            Some(l) if same => l.track.clone(),
+            _ => {
+                let form = self.settable(&k.0, &k.1)?;
+                let begin = Begin {
+                    from: old.map_or(aim.value, |l| l.track.value(vt)),
+                    cover: old.map_or(0, |l| l.track.covers(vt)),
+                    base: form.0,
+                    shared: true,
+                };
+                Track::start(begin, aim.value, vt, s, false, form)?
+            }
+        };
+        layers.retain(|l| l.list != list);
+        let to = layers.iter().take_while(|l| l.rank < rank).count();
+        let layer = Layer {
+            list,
+            rank,
+            mix,
+            track,
+        };
+        layers.insert(to, layer);
+        Ok(())
+    }
+
     /// Let `list` go to another offset, or let go of it. Each list has its own.
     fn offset(
         &self,
@@ -2375,7 +2719,12 @@ impl Playback {
         let form = self.settable(&k.0, &k.1);
         let form = old.map_or(form, |t| Ok((t.default, t.snap)))?;
         let track = Track::start(begin, to.unwrap_or(NO_OFFSET), vt, s, released, form)?;
-        let layer = Layer { list, rank, track };
+        let layer = Layer {
+            list,
+            rank,
+            mix: None,
+            track,
+        };
         match at {
             Some(i) => layers[i] = layer,
             None => layers.push(layer),
@@ -2409,6 +2758,19 @@ impl Playback {
                 layers: Arc::new(pile),
             });
         }
+        if self.mix(list) != Mix::Latest && Mix::is_for(&k.1) {
+            let aim = Aim {
+                key: k,
+                value: v,
+                set: true,
+            };
+            self.mixed(&mut pile, k, (list, rank), (Some(&aim), true), vt, s)?;
+            return Ok(Held {
+                key: Arc::new(k.clone()),
+                place,
+                layers: Arc::new(pile),
+            });
+        }
         let shared = !pile.is_empty();
         let to = pile.iter().take_while(|l| l.rank < rank).count();
         let old = match to {
@@ -2427,7 +2789,13 @@ impl Playback {
             shared,
         };
         let track = Track::start(begin, v, vt, s, false, (default, snap))?;
-        pile.insert(to, Layer { list, rank, track });
+        let layer = Layer {
+            list,
+            rank,
+            mix: None,
+            track,
+        };
+        pile.insert(to, layer);
         let key = Arc::new(k.clone());
         let layers = Arc::new(pile);
         Ok(Held { key, place, layers })

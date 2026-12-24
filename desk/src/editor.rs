@@ -22,7 +22,7 @@ use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
-use lumora_engine::playback::{Key, NORMAL};
+use lumora_engine::playback::{Key, Mix, NORMAL};
 use lumora_engine::profile::{Physical, Profile, Transition, Unit as Real};
 use lumora_engine::rig::{self, places, Rig, Types, Unit, Units};
 use lumora_engine::route::{Protocol, Route, Routes, ARTNET_PORT, SACN_PORT};
@@ -1160,6 +1160,8 @@ impl Editor {
                 }
                 reply
             }
+            ("mix", [mix]) => self.edit(|s, _, _| s.mix(mix, s.list)),
+            ("mix", [mix, list]) => self.edit(|s, _, _| s.mix(mix, s.find_list(list)?)),
             ("priority", [priority]) => self.edit(|s, _, _| s.priority(priority, s.list)),
             ("priority", [priority, list]) => {
                 self.edit(|s, _, _| s.priority(priority, s.find_list(list)?))
@@ -1204,10 +1206,11 @@ impl Editor {
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
             (
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
-                | "stop" | "offset" | "programmer" | "store" | "priority" | "release" | "time"
-                | "shift" | "mib" | "follow" | "group" | "preset" | "use" | "delete" | "renumber"
-                | "colour" | "note" | "tag" | "history" | "insert" | "macro" | "macros" | "record"
-                | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
+                | "stop" | "offset" | "programmer" | "store" | "priority" | "mix" | "release"
+                | "time" | "shift" | "mib" | "follow" | "group" | "preset" | "use" | "delete"
+                | "renumber" | "colour" | "note" | "tag" | "history" | "insert" | "macro"
+                | "macros" | "record" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses"
+                | "deleted" | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -2045,11 +2048,15 @@ impl Editor {
                 NORMAL => String::new(),
                 p => format!(", priority {p}"),
             };
+            let mix = match list.mix {
+                Mix::Latest => String::new(),
+                mix => format!(", mixes as {}", mix.word()),
+            };
             let release = list.release_us.map_or(String::new(), |us| {
                 format!(", release in {} s", us as f64 / 1e6)
             });
             format!(
-                "{}: {} cues{priority}{release}{here}",
+                "{}: {} cues{priority}{mix}{release}{here}",
                 list_name(list),
                 list.cues.order().len()
             )
@@ -2302,6 +2309,28 @@ impl State {
         let list = self.the_list(number);
         list.priority = priority.ok_or("priority goes from 1 to 9, and 5 is normal")?;
         Ok(format!("{} has priority {word}", list_name(list)))
+    }
+
+    fn mix(&mut self, word: &str, number: u64) -> Result<String, String> {
+        let mix = Mix::ALL.into_iter().find(|m| m.word() == word);
+        let mix = mix.ok_or_else(|| {
+            let words = Mix::ALL.map(Mix::word).join(", ");
+            format!("a list mixes as one of {words}")
+        })?;
+        let list = self.the_list(number);
+        list.mix = mix;
+        Ok(format!(
+            "the dimmers of {} {}",
+            list_name(list),
+            match mix {
+                Mix::Latest => "win if they are the latest",
+                Mix::Highest => "win where they are the highest",
+                Mix::Lowest => "win where they are the lowest",
+                Mix::Add => "are added to those of other lists",
+                Mix::Subtract => "are taken from those of other lists",
+                Mix::Multiply => "scale those of other lists",
+            }
+        ))
     }
 
     fn release(&mut self, word: &str, number: u64) -> Result<String, String> {
@@ -2877,7 +2906,7 @@ impl State {
         let list = |word: &str| self.find_list(word).map(Piece::List);
         Ok(match &words[..] {
             [w @ ("g" | "b" | "r"), at] if *at != "all" => vec![say(&[w]), list(at)?],
-            [w @ ("level" | "priority" | "release"), much, at] => {
+            [w @ ("level" | "priority" | "mix" | "release"), much, at] => {
                 vec![say(&[w, much]), list(at)?]
             }
             ["c", number, at @ ..] if at.len() < 2 => {

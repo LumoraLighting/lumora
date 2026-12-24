@@ -5,7 +5,7 @@
 
 use lumora_engine::cells;
 use lumora_engine::effects::{offset_of, Param};
-use lumora_engine::playback::{Key, NORMAL};
+use lumora_engine::playback::{Key, Mix, NORMAL};
 use lumora_engine::profile::{Physical, DIMMER};
 use lumora_engine::wire::{Look, Origin, Source, Why};
 use serde_json::{json, Value};
@@ -96,6 +96,16 @@ impl Teller<'_> {
                 };
                 if list.priority != NORMAL {
                     out += &format!(", priority {}", list.priority);
+                }
+                if list.mix != Mix::Latest && Mix::is_for(attribute) {
+                    out += match list.mix {
+                        Mix::Highest => ", the highest wins",
+                        Mix::Lowest => ", the lowest wins",
+                        Mix::Add => ", added to what is under it",
+                        Mix::Subtract => ", taken from what is under it",
+                        Mix::Multiply => ", scales what is under it",
+                        Mix::Latest => "",
+                    };
                 }
                 if *level < FULL {
                     out += &format!(", its level is {}", percent(*level));

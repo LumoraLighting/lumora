@@ -38,7 +38,8 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-072 relative values: offsets that lie on top of a value, and a change from what it is now (371, 372)
    - LUM-073 several programmers, with pause, priority and fades between them, saved with the show (13–15, 40–42, 45). Sending one to another user (43) waits for several users in step 8
    - LUM-074 freeze as on grandMA3 (44): a cue takes what it sets from the programmer, unless freeze is on. This replaces answer 13, that the programmer wins until it is cleared
-   - More ways to mix, and priority for a part of the values (121–123, 366)
+   - LUM-075 more ways to mix the dimmers of cue lists: highest, lowest, add, subtract and multiply (121)
+   - Priority for a group of attributes, and groups of your own (123, 366). Ways to mix from plugins (122)
    - Fades in and out, and curves, for lists and faders (124–126)
    - Masters of all kinds (131–137)
 

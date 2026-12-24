@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use lumora_engine::cues::{time_of, CueList, Times};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::patch::Patch;
-use lumora_engine::playback::Playback;
+use lumora_engine::playback::{Mix, Playback};
 use lumora_engine::profile::{Attribute, Profile, Renderer, Transition, FRAME_SIZE};
 
 const S: i64 = 1_000_000;
@@ -706,4 +706,165 @@ fn a_cue_takes_effects_and_offsets_from_the_programmer() {
     assert!((20..140).contains(&half), "{half}");
     assert!(width(&mut p, 12 * S) == 0);
     assert_eq!(sent(&mut p, 13 * S), [150, 120, 0]);
+}
+
+#[test]
+fn lists_mix_their_dimmers() {
+    let at = |v: u16| cues(&[&[("dimmer", v << 8), ("red", v << 8)]]);
+    for (mix, alone, both, other) in [
+        (Mix::Latest, 100, 100, 100),
+        (Mix::Highest, 100, 200, 100),
+        (Mix::Lowest, 100, 100, 50),
+        (Mix::Add, 100, 255, 150),
+        (Mix::Subtract, 0, 100, 0),
+        (Mix::Multiply, 0, 78, 19),
+    ] {
+        let mut p = playback();
+        p.set_mix(2, mix, 0, NOW).unwrap();
+        p.go(2, &at(100), 0, NOW).unwrap();
+        assert_eq!(sent(&mut p, 0)[..2], [alone, 100], "{mix:?}");
+        p.go(1, &at(200), 0, NOW).unwrap();
+        // It stays over the others with the same priority, whatever comes last.
+        let last = if mix == Mix::Latest { 200 } else { both };
+        assert_eq!(sent(&mut p, 0)[..2], [last, 200], "{mix:?}");
+        p.goto(2, &at(100), "1", 0, NOW).unwrap();
+        assert_eq!(sent(&mut p, 0)[..2], [both, 100], "{mix:?}");
+        p.goto(1, &at(50), "1", 0, NOW).unwrap();
+        let last = if mix == Mix::Latest { 50 } else { other };
+        assert_eq!(sent(&mut p, 0)[0], last, "{mix:?}");
+        // One with a higher priority goes over it.
+        p.set_priority(1, 6, 0, NOW).unwrap();
+        assert_eq!(sent(&mut p, 0)[0], 50, "{mix:?}");
+        p.set_priority(1, 5, 0, NOW).unwrap();
+        p.release(2, 0, NOW).unwrap();
+        assert_eq!(sent(&mut p, 0)[..2], [50, 50], "{mix:?}");
+    }
+}
+
+#[test]
+fn what_mixes_fades_in_and_out_and_has_a_level() {
+    let mut p = playback();
+    let at = |v: u16| cues(&[&[("dimmer", v << 8)]]);
+    p.set_mix(2, Mix::Multiply, 0, NOW).unwrap();
+    p.go(1, &at(200), 0, NOW).unwrap();
+    p.go(2, &at(0), 0, TEN).unwrap();
+    assert_eq!(sent(&mut p, 0)[0], 200);
+    assert_eq!(sent(&mut p, 5 * S)[0], 100);
+    assert_eq!(sent(&mut p, 10 * S)[0], 0);
+    // The level is how much it does.
+    p.set_level(2, u16::MAX / 2);
+    assert_eq!(sent(&mut p, 10 * S)[0], 100);
+    p.set_level(2, u16::MAX);
+    p.release(2, 10 * S, TEN).unwrap();
+    assert!(p.status(12 * S).unwrap().fading);
+    assert_eq!(sent(&mut p, 15 * S)[0], 100);
+    assert_eq!(sent(&mut p, 20 * S)[0], 200);
+    assert!(!p.status(20 * S).unwrap().fading);
+    // Another way to mix fades too.
+    p.go(2, &at(50), 20 * S, NOW).unwrap();
+    assert_eq!(sent(&mut p, 20 * S)[0], 39);
+    p.set_mix(2, Mix::Add, 20 * S, TEN).unwrap();
+    assert_eq!(sent(&mut p, 20 * S)[0], 39);
+    assert_eq!(sent(&mut p, 30 * S)[0], 250);
+    // The programmer goes over all of them, and a cue that mixes takes it.
+    p.set_programmer("f", "dimmer", 10 << 8).unwrap();
+    assert_eq!(sent(&mut p, 30 * S)[0], 10);
+    p.goto(2, &at(50), "1", 30 * S, TEN).unwrap();
+    assert_eq!(sent(&mut p, 30 * S)[0], 10);
+    assert_eq!(sent(&mut p, 40 * S)[0], 250);
+    // After a crash it is the same.
+    let mut next = playback();
+    next.restore(p.save());
+    assert_eq!((sent(&mut next, 40 * S)[0], next.mix(2)), (250, Mix::Add));
+    // It takes no effect away.
+    let wave = cues(&[&[
+        ("dimmer.amount", 65_535),
+        ("dimmer.to", 0),
+        ("dimmer.speed", 6000),
+    ]]);
+    p.go(3, &wave, 40 * S, NOW).unwrap();
+    p.goto(2, &at(50), "1", 40 * S, NOW).unwrap();
+    assert_eq!(p.effect_targets().len(), 3);
+    assert_eq!(get(&p, 40 * S, "dimmer.amount"), Some(65_535));
+}
+
+/// Random orders of everything that changes how lists mix.
+#[test]
+fn nothing_that_mixes_jumps_or_ends_wrong() {
+    let mut seed = 0x1234_5678_9ABC_DEF1_u64;
+    let mut random = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for round in 0..2000 {
+        let mut p = playback();
+        let mut values: [Option<u16>; 4] = [None; 4];
+        let mut order: Vec<u64> = Vec::new();
+        let mut t = 0;
+        for step in 0..12 {
+            let list = 1 + random(3);
+            let i = list as usize;
+            let before = sent(&mut p, t)[0];
+            let s = fade(S + random(5) as i64 * S);
+            let what = random(5);
+            match what {
+                0 => p.set_priority(list, 4 + random(3) as u8, t, s).unwrap(),
+                1 => {
+                    let mix = Mix::ALL[random(6) as usize];
+                    p.set_mix(list, mix, t, s).unwrap();
+                }
+                2 => {
+                    p.release(list, t, s).unwrap();
+                    values[i] = None;
+                }
+                _ => {
+                    let value = [0, 65_535, random(65_536) as u16][random(3) as usize];
+                    p.goto(list, &cues(&[&[("dimmer", value)]]), "1", t, s)
+                        .unwrap();
+                    values[i] = Some(value);
+                    order.retain(|l| *l != list);
+                    order.push(list);
+                }
+            }
+            let after = sent(&mut p, t)[0];
+            assert!(
+                before.abs_diff(after) <= 1,
+                "{round} {step} {what}: {before} {after}"
+            );
+            t += random(4) as i64 * S + random(1000) as i64;
+            let (a, b) = (sent(&mut p, t)[0], sent(&mut p, t + 1000)[0]);
+            assert!(a.abs_diff(b) <= 4, "{round} {step} {what}: {a} {b}");
+            t += 1000;
+        }
+        t += 20 * S;
+        let mut all: Vec<u64> = order
+            .into_iter()
+            .filter(|l| values[*l as usize].is_some())
+            .collect();
+        // Those that mix come last in each priority, by their number.
+        let place = |l: &u64| match p.mix(*l) {
+            Mix::Latest => (p.priority(*l), 0),
+            _ => (p.priority(*l), *l),
+        };
+        all.sort_by_key(place);
+        let mut out: Option<f64> = None;
+        for l in all {
+            let v = f64::from(values[l as usize].unwrap());
+            let under = out.unwrap_or(0.0);
+            out = Some(match p.mix(l) {
+                Mix::Latest => v,
+                Mix::Highest => under.max(v),
+                Mix::Lowest => out.map_or(v, |under| under.min(v)),
+                Mix::Add => (under + v).min(65_535.0),
+                Mix::Subtract => (under - v).max(0.0),
+                Mix::Multiply => under * v / 65_535.0,
+            });
+        }
+        let end = f64::from(sent(&mut p, t)[0]);
+        let expected = out.unwrap_or(0.0) / 256.0;
+        assert!((end - expected).abs() < 1.5, "{round}: {end} {expected}");
+        assert!(!p.status(t).unwrap().fading, "{round}");
+    }
 }
