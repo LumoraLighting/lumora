@@ -50,6 +50,10 @@ const lumora = (() => {
     }
     for (const listener of listeners) listener({ ...now, settings });
   };
+  // After a press, the keys of the keyboard are for the canvas, unless something is written here.
+  addEventListener("click", (event) => {
+    if (!event.target.closest?.("input, select, textarea, [contenteditable]")) tell({ back: true });
+  });
   addEventListener("message", (event) => {
     if (event.source !== parent || event.data?.lumora !== 1) return;
     now = { ...now, ...event.data.now };

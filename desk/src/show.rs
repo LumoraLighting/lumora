@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::canvas::{self, Page};
+use crate::keys::Keys;
 use crate::objects::{Marks, Objects, Register};
 use crate::selection::NamedGroups;
 use crate::trash::Trash;
@@ -145,6 +146,8 @@ pub struct Show {
     /// What was set in the parts of plugins, by plugin. As with the pages, the
     /// runner has those of the show that is open.
     pub plugins: BTreeMap<String, Settings>,
+    /// What keys of the keyboard do.
+    pub keys: Keys,
     /// What was deleted and can be brought back.
     pub deleted: Trash,
 }
@@ -161,6 +164,7 @@ impl Default for Show {
             outputs: Routes::default(),
             pages: Vec::new(),
             plugins: BTreeMap::new(),
+            keys: Keys::default(),
             deleted: Trash::default(),
         }
     }
@@ -276,6 +280,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"deleted\":{}", self.deleted.dumps()),
         };
+        let keys = match self.keys == Keys::default() {
+            true => String::new(),
+            false => format!(",\"keys\":{}", json!(self.keys)),
+        };
         let mut lists = Map::new();
         for (id, list) in &self.lists {
             let mut out = match json!(list.marks) {
@@ -313,7 +321,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -366,6 +374,10 @@ impl Show {
                     objects = Registers::deserialize(value).map_err(|e| format!("objects: {e}"))?;
                 }
                 "patch" => show.patch = Some(rig::loads(value)?),
+                "keys" => {
+                    show.keys = Keys::deserialize(value).map_err(|e| format!("keys: {e}"))?;
+                    show.keys.check()?;
+                }
                 "deleted" => show.deleted = Trash::load(value)?,
                 "outputs" => {
                     show.outputs =

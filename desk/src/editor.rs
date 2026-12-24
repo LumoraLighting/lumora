@@ -10,6 +10,7 @@ use std::net::SocketAddrV4;
 use std::sync::Arc;
 
 use crate::actions;
+use crate::keys::{self, Line, Piece};
 use crate::objects::{self, About, Marks};
 use crate::show::{self, preset_value, Level, List, Show, PRIORITIES};
 use crate::trash::{Thrown, What};
@@ -465,6 +466,17 @@ impl Editor {
         self.kinds.target(id)
     }
 
+    /// The keys: name, the command now or nothing if what it is for is gone,
+    /// what that does, and the things in it.
+    pub fn keys(&self) -> Vec<(&String, Option<String>, String, &Line)> {
+        let keys = self.state.show.keys.0.iter();
+        keys.map(|(key, line)| {
+            let command = self.state.command_of(line).ok();
+            (key, command, self.state.key_does(line), line)
+        })
+        .collect()
+    }
+
     /// What can be brought back, newest first: a number and what it is.
     pub fn deleted(&self) -> Vec<(u64, String)> {
         self.state.thrown()
@@ -607,6 +619,18 @@ impl Editor {
                 let which = args[1..].join(" ");
                 self.edit(|s, _, _| s.delete(what, &which))
             }
+            ("keys", []) => Ok(self.state.key_lines()),
+            ("key", [key, _, ..]) => {
+                let line = args[1..].join(" ");
+                let word = args[1];
+                let set = line == "off"
+                    || !["key", "help"].contains(&word)
+                        && (actions::known(word) || self.sets(word));
+                if !set {
+                    return Some(Err(format!("a key cannot do {line}. {}", actions::HOW)));
+                }
+                self.edit(|s, _, _| s.set_key(key, &line))
+            }
             ("deleted", []) => Ok(self.state.deleted()),
             ("restore", [] | [_]) => {
                 let kinds = Kinds::new(self.patch(), &self.types);
@@ -727,7 +751,7 @@ impl Editor {
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
                 | "stop" | "store" | "priority" | "release" | "time" | "shift" | "mib" | "follow"
                 | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note" | "tag"
-                | "untag" | "uses" | "deleted" | "restore",
+                | "key" | "keys" | "untag" | "uses" | "deleted" | "restore",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -1854,6 +1878,135 @@ impl State {
     }
 
     /// Without a name it is called by its number.
+    /// Keep the things in a command by their id. A cue without a list is of
+    /// the one that is worked with now.
+    fn keep_ids(&self, line: &str) -> Result<Line, String> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let show = &self.show;
+        let say = |words: &[&str]| Piece::Text(words.join(" "));
+        let list = |word: &str| self.find_list(word).map(Piece::List);
+        Ok(match &words[..] {
+            [w @ ("g" | "b" | "r"), at] if *at != "all" => vec![say(&[w]), list(at)?],
+            [w @ ("level" | "priority" | "release"), much, at] => {
+                vec![say(&[w, much]), list(at)?]
+            }
+            ["c", number, at @ ..] if at.len() < 2 => {
+                let at = at.first().map_or(Ok(self.list), |at| self.find_list(at))?;
+                let found = show.lists[&at].cues.find_number(number).map_err(text)?;
+                let id = found.ok_or_else(|| format!("no cue {number}"))?;
+                vec![say(&["c"]), Piece::Cue(at, id)]
+            }
+            ["list", rest @ ..] if rest.len() == 1 || self.find_list(&rest.join(" ")).is_ok() => {
+                vec![say(&["list"]), list(&rest.join(" "))?]
+            }
+            ["use", rest @ ..] if !rest.is_empty() => {
+                vec![
+                    say(&["use"]),
+                    Piece::Preset(show.presets.find(&rest.join(" "))?),
+                ]
+            }
+            ["f", "group", number] => vec![say(&["f"]), Piece::Group(show.groups.find(number)?)],
+            ["f", rest @ ..]
+                if rest.first().is_some_and(|w| w.parse::<f64>().is_err())
+                    && show.groups.find(&rest.join(" ")).is_ok() =>
+            {
+                vec![
+                    say(&["f"]),
+                    Piece::Group(show.groups.find(&rest.join(" "))?),
+                ]
+            }
+            _ => vec![say(&words)],
+        })
+    }
+
+    /// The command with the numbers of today.
+    fn command_of(&self, line: &Line) -> Result<String, String> {
+        let show = &self.show;
+        let word = |piece: &Piece| {
+            Some(match piece {
+                Piece::Text(text) => text.clone(),
+                Piece::List(id) => show.lists.get(id)?.number.to_string(),
+                Piece::Cue(at, id) => {
+                    let list = show.lists.get(at)?;
+                    format!("{} {}", list.cues.number(id).ok()?, list.number)
+                }
+                Piece::Group(id) => format!("group {}", show.groups.get(id)?.about.number),
+                Piece::Preset(id) => show.presets.get(id)?.about.number.to_string(),
+            })
+        };
+        let words: Option<Vec<String>> = line.iter().map(word).collect();
+        let words = words.ok_or("what it is for was deleted")?;
+        Ok(words.join(" "))
+    }
+
+    /// What a command does, in words.
+    fn key_does(&self, line: &Line) -> String {
+        let show = &self.show;
+        let of = |kind: &str, a: &About| format!("{kind} {} {}", a.number, a.name);
+        let thing = |piece: &Piece| match piece {
+            Piece::Text(_) => None,
+            Piece::List(id) => show.lists.get(id).map(call_list),
+            Piece::Cue(at, id) => {
+                let list = show.lists.get(at).filter(|l| l.cues.number(id).is_ok());
+                list.map(|l| self.call_cue(l, id))
+            }
+            Piece::Group(id) => show.groups.get(id).map(|g| of("group", &g.about)),
+            Piece::Preset(id) => show.presets.get(id).map(|p| of("preset", &p.about)),
+        };
+        let Ok(command) = self.command_of(line) else {
+            return "what it is for was deleted".into();
+        };
+        let things: Vec<String> = line.iter().filter_map(thing).collect();
+        let name = actions::name_of(&command).unwrap_or(actions::SET);
+        match things.is_empty() {
+            true => name.to_string(),
+            false => format!("{name}: {}", things.join(", ")),
+        }
+    }
+
+    fn set_key(&mut self, key: &str, line: &str) -> Result<String, String> {
+        let key = keys::name(key)?;
+        let old = self.show.keys.0.get(&key).cloned();
+        let was = old.map(|old| self.key_does(&old));
+        if line == "off" {
+            let was = was.ok_or_else(|| format!("{key} does nothing"))?;
+            self.show.keys.0.remove(&key);
+            return Ok(format!("{key} does nothing now. It was: {was}"));
+        }
+        let line = self.keep_ids(line)?;
+        let does = self.key_does(&line);
+        self.show.keys.0.insert(key.clone(), line);
+        self.show.keys.check()?;
+        Ok(match was.filter(|was| *was != does) {
+            Some(was) => format!("{key} is for: {does}. It was for: {was}"),
+            None => format!("{key} is for: {does}"),
+        })
+    }
+
+    fn key_lines(&self) -> String {
+        let keys = self.show.keys.0.iter();
+        let line = |(key, line): (&String, &Line)| match self.command_of(line) {
+            Ok(command) => format!("{key}: {command} ({})", self.key_does(line)),
+            Err(e) => format!("{key}: {e}"),
+        };
+        let lines: Vec<String> = keys.map(line).collect();
+        match lines.is_empty() {
+            true => "no key does anything".into(),
+            false => lines.join("\n"),
+        }
+    }
+
+    /// Which keys are for this, to put after an answer.
+    fn on_keys(&self, is: impl Fn(&Piece) -> bool) -> String {
+        let keys = self.show.keys.0.iter();
+        let keys = keys.filter(|(_, line)| line.iter().any(&is));
+        let keys: Vec<&str> = keys.map(|(key, _)| key.as_str()).collect();
+        match keys.is_empty() {
+            true => String::new(),
+            false => format!(". On the key {}", keys.join(", ")),
+        }
+    }
+
     /// What was deleted, newest first, with what to ask for it by.
     fn thrown(&self) -> Vec<(u64, String)> {
         let call = |t: &Thrown| {
@@ -2150,10 +2303,12 @@ impl State {
         let show = &self.show;
         let of = |a: &About| format!("{} {}", a.number, a.name);
         if kind == "group" {
-            let group = show.groups.get(&show.groups.find(which)?);
+            let id = show.groups.find(which)?;
+            let group = show.groups.get(&id);
             let name = group.map_or(which.to_string(), |g| of(&g.about));
             return Ok(format!(
-                "cues have the units themselves, so none changes with group {name}"
+                "cues have the units themselves, so none changes with group {name}{}",
+                self.on_keys(|p| *p == Piece::Group(id.clone()))
             ));
         }
         if kind == "cue" {
@@ -2166,10 +2321,11 @@ impl State {
                 .iter()
                 .filter(|(p, _)| presets.contains(p.as_str()));
             let presets: Vec<String> = presets.map(|(_, p)| of(&p.about)).collect();
+            let keys = self.on_keys(|p| *p == Piece::Cue(self.list, id.clone()));
             return Ok(match presets.is_empty() {
                 true => format!("no presets in cue {which}"),
                 false => format!("cue {which} has preset {}", presets.join(", ")),
-            });
+            } + &keys);
         }
         let id = show.presets.find(which)?;
         let name = show
@@ -2192,7 +2348,7 @@ impl State {
         Ok(match cues.is_empty() {
             true => format!("no cue uses preset {name}"),
             false => format!("preset {name} is in {}", cues.join(", ")),
-        })
+        } + &self.on_keys(|p| *p == Piece::Preset(id.clone())))
     }
 
     /// What has which tag, for one tag or all.

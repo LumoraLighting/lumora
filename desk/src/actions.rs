@@ -214,6 +214,8 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(Things, "delete cue|list|group|preset OLD", "Delete"),
     a(Things, "restore [DELETED]", "Bring back what was deleted"),
+    a(Things, "key KEY COMMAND", "Give a key something to do"),
+    a(Things, "key KEY off", "Take away what a key does"),
     a(Rig, "patch UNITS TYPE ADDRESS", "Patch units"),
     a(Rig, "patch UNITS ADDRESS", "Move units to another address"),
     a(Rig, "unpatch UNITS", "Remove units from the patch"),
@@ -273,6 +275,7 @@ pub const ACTIONS: &[Action] = &[
     a(Tell, "attributes", "The names of what units can do"),
     a(Tell, "tags [TAG]", "What has which tag"),
     a(Tell, "uses cue|group|preset NUMBER", "Where it is used"),
+    a(Tell, "keys", "What the keys do"),
     a(Tell, "deleted", "What can be brought back"),
     a(Tell, "patch", "The patch"),
     a(Tell, "types", "The types of units"),
@@ -294,9 +297,14 @@ const MORE: &[(&str, &str)] = &[
     ("priority", "a list with a higher one wins, 5 is normal"),
     ("beats", "a cycle takes that many beats of the tempo"),
     ("spread", "0 is all units together"),
+    ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),
     ("delete", "a name works as well as a number"),
     ("plugin", "what a plugin of your own may do can be more than one of them"),
 ];
+
+/// The action for a command that begins with what units can do.
+pub const SET: &str = "Set a value";
+pub const HOW: &str = "Find a command with help";
 
 /// Whether there is an action with this first word.
 pub fn known(word: &str) -> bool {
@@ -333,6 +341,24 @@ pub fn unknown(word: &str) -> String {
 /// What to say when `word` was not used as it can be.
 pub fn wrong_use(word: &str) -> String {
     format!("wrong use of {word}\n{}", help(word).unwrap_or_default())
+}
+
+/// What a command does, as the name of its action.
+pub fn name_of(line: &str) -> Option<&'static str> {
+    let fits = |a: &&Action| {
+        let start = a.start();
+        let rest = line.strip_prefix(start);
+        !start.is_empty() && rest.is_some_and(|r| r.is_empty() || r.starts_with(' '))
+    };
+    let found = ACTIONS.iter().filter(fits);
+    // Of those with the same start, the first is the plainest.
+    let mut best: Option<&Action> = None;
+    for a in found {
+        if best.is_none_or(|b| a.start().len() > b.start().len()) {
+            best = Some(a);
+        }
+    }
+    best.map(|a| a.name)
 }
 
 /// For the page.
