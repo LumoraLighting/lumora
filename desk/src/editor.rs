@@ -123,6 +123,33 @@ enum Say {
     By(Vec<(f64, u16)>),
 }
 
+/// A value with `part` of the range added, which stops at both ends.
+fn added(old: u16, part: f64) -> u16 {
+    let full = f64::from(u16::MAX);
+    (f64::from(old) + part * full).round().clamp(0.0, full) as u16
+}
+
+/// For each cue of `ids`, which follow each other in the list: whether a cue up
+/// to it says something about each of `keys`. Without a value there, it is then
+/// released.
+fn spoken_of(cues: &CueList, ids: &[String], keys: &[Key]) -> Vec<Vec<bool>> {
+    let mut spoken = BTreeSet::new();
+    let mut out = Vec::new();
+    // One pass, as this is asked about many cues and units at once.
+    for id in cues.order() {
+        if out.len() == ids.len() {
+            break;
+        }
+        if let Ok(changes) = cues.changes(&id) {
+            spoken.extend(changes.keys());
+        }
+        if ids.get(out.len()) == Some(&id) {
+            out.push(keys.iter().map(|key| spoken.contains(key)).collect());
+        }
+    }
+    out
+}
+
 /// `4 units`, `8 cells` or both.
 fn amount<'a>(targets: impl IntoIterator<Item = &'a Target>) -> String {
     let (mut units, mut cells) = (0, 0);
@@ -1349,8 +1376,13 @@ impl Editor {
                 }
                 reply
             }
-            ("in", [number, attribute, words @ ..]) if !words.is_empty() => {
-                self.edit_in(number, attribute, words)
+            ("in", [first, "thru", last, attribute, words @ ..]) if !words.is_empty() => {
+                self.edit_in(first, Some(last), attribute, words)
+            }
+            ("in", [number, attribute, words @ ..])
+                if *attribute != "thru" && !words.is_empty() =>
+            {
+                self.edit_in(number, None, attribute, words)
             }
             ("mixes", []) => Ok(self.mix_lines()),
             ("mix", [mix, list @ ..]) if list.len() < 2 => match self.find_mix(mix) {
@@ -1573,8 +1605,15 @@ impl Editor {
     }
 
     /// `in 2 dimmer 50 for 1 thru 4`: change a cue without the programmer. With
-    /// `by -10` it changes what the cue has.
-    fn edit_in(&mut self, number: &str, attribute: &str, words: &[&str]) -> Result<String, String> {
+    /// `by -10` it changes what the cue has. `in 2 thru 4` changes all cues from
+    /// `number` to `last`.
+    fn edit_in(
+        &mut self,
+        number: &str,
+        last: Option<&str>,
+        attribute: &str,
+        words: &[&str],
+    ) -> Result<String, String> {
         if !self.sets(attribute) || effects::split(attribute).is_some() {
             return Err(format!("no unit has {attribute}"));
         }
@@ -1594,6 +1633,9 @@ impl Editor {
             }
             goes = late;
         }
+        if last.is_some() && matches!(goes, Goes::To(_)) {
+            return Err("to CUE is for one cue. After thru comes the last cue to change".into());
+        }
         if words.is_empty() {
             return Err("which value? For example in 2 dimmer 50 only".into());
         }
@@ -1608,7 +1650,7 @@ impl Editor {
         let real: Vec<Option<Physical>> = units.iter().map(real).collect();
         if let ["by", by @ ..] = words {
             let each = amounts(attribute, by, &real)?;
-            return self.change_cue_by(number, attribute, &by.join(" "), units, each, goes);
+            return self.change_cue_by(number, last, attribute, &by.join(" "), units, each, goes);
         }
         let what = match words {
             ["off"] => Say::Nothing,
@@ -1618,54 +1660,59 @@ impl Editor {
         let keys: Vec<Key> = units.iter().map(|t| t.key(attribute)).collect();
         let words = words.join(" ");
         self.edit(|s, _, _| {
-            s.edit_in(number, &keys, what, goes).map(|goes| match goes {
-                (false, _) => format!("cue {number} says nothing about {attribute} there already"),
-                (true, goes) => match words.as_str() {
-                    "off" => format!(
-                        "cue {number} leaves {attribute} as before on {}{goes}",
-                        amount(&units)
-                    ),
-                    "release" => format!(
-                        "cue {number} lets go of {attribute} on {}{goes}",
-                        amount(&units)
-                    ),
-                    words => format!(
-                        "{attribute} {words} on {} in cue {number}{goes}",
-                        amount(&units)
-                    ),
-                },
+            let (done, goes) = match last {
+                None => s.edit_in(number, &keys, what, goes)?,
+                Some(last) => s.edit_range(number, last, &keys, what, goes)?,
+            };
+            let (cue, says, leaves, lets) = match last {
+                None => (format!("cue {number}"), "says", "leaves", "lets"),
+                Some(last) => (format!("cues {number} to {last}"), "say", "leave", "let"),
+            };
+            Ok(match (done, words.as_str()) {
+                (false, _) => format!("{cue} {says} nothing about {attribute} there already"),
+                (true, "off") => format!(
+                    "{cue} {leaves} {attribute} as before on {}{goes}",
+                    amount(&units)
+                ),
+                (true, "release") => {
+                    format!("{cue} {lets} go of {attribute} on {}{goes}", amount(&units))
+                }
+                (true, words) => {
+                    format!("{attribute} {words} on {} in {cue}{goes}", amount(&units))
+                }
             })
         })
     }
 
-    /// `in 2 dimmer by -10`. What the cue has released stays released.
+    /// `in 2 dimmer by -10`. What a cue has released stays released.
+    #[allow(clippy::too_many_arguments)]
     fn change_cue_by(
         &mut self,
         number: &str,
+        last: Option<&str>,
         attribute: &str,
         amount_words: &str,
         units: Vec<Target>,
         each: Vec<f64>,
         goes: Goes,
     ) -> Result<String, String> {
-        let id = self.state.cue(number)?;
+        let ids = self.state.span(number, last.unwrap_or(number))?;
         let list = self.state.show.lists.get(&self.state.list);
         let cues = &list.ok_or("the list is gone")?.cues;
         let keys: Vec<Key> = units.iter().map(|t| t.key(attribute)).collect();
-        let held = cues.held(&id, &keys).map_err(text)?;
-        // Something that a cue up to this one speaks of, but that has no value
-        // here, is released.
-        let order = cues.order();
-        let so_far = order.iter().position(|c| *c == id).map_or(0, |at| at + 1);
-        let released = |key: &Key| {
-            let speaks = |c: &String| cues.changes(c).is_ok_and(|all| all.contains_key(key));
-            order[..so_far].iter().any(speaks)
-        };
+        // Those that have a value in one of the cues, or are not released there.
+        let mut there = vec![false; keys.len()];
+        for (id, spoken) in ids.iter().zip(spoken_of(cues, &ids, &keys)) {
+            let held = cues.held(id, &keys).map_err(text)?;
+            for ((there, held), spoken) in there.iter_mut().zip(held).zip(spoken) {
+                *there |= held.is_some() || !spoken;
+            }
+        }
         let mut changed = Vec::new();
         let mut keys_left = Vec::new();
         let mut by = Vec::new();
-        for (((unit, key), held), part) in units.into_iter().zip(keys).zip(held).zip(each) {
-            if held.is_none() && released(&key) {
+        for (((unit, key), there), part) in units.into_iter().zip(keys).zip(there).zip(each) {
+            if !there {
                 continue;
             }
             let default = self.kinds.profile(&unit.unit);
@@ -1676,11 +1723,18 @@ impl Editor {
             changed.push(unit);
         }
         self.edit(|s, _, _| {
-            let (_, goes) = s.edit_in(number, &keys_left, Say::By(by), goes)?;
+            let (_, goes) = match last {
+                None => s.edit_in(number, &keys_left, Say::By(by), goes)?,
+                Some(last) => s.edit_range(number, last, &keys_left, Say::By(by), goes)?,
+            };
+            let (cue, lets) = match last {
+                None => (format!("cue {number}"), "lets"),
+                Some(last) => (format!("cues {number} to {last}"), "let"),
+            };
             Ok(match changed.is_empty() {
-                true => format!("cue {number} lets go of {attribute} there, so nothing changes"),
+                true => format!("{cue} {lets} go of {attribute} there, so nothing changes"),
                 false => format!(
-                    "{attribute} by {amount_words} on {} in cue {number}{goes}",
+                    "{attribute} by {amount_words} on {} in {cue}{goes}",
                     amount(&changed)
                 ),
             })
@@ -4522,11 +4576,10 @@ impl State {
                 }
             }
             Say::By(by) => {
-                let full = f64::from(u16::MAX);
                 let held = cues.held(&id, keys).map_err(text)?;
                 for (((unit, name), held), (part, default)) in keys.iter().zip(held).zip(by) {
                     let (old, preset) = held.unwrap_or((default, None));
-                    let new = (f64::from(old) + part * full).round().clamp(0.0, full) as u16;
+                    let new = added(old, part);
                     let v = i64::from(new);
                     cues.set_value(&id, unit, name, v, false).map_err(text)?;
                     // A value that is the same still comes from its preset.
@@ -4537,6 +4590,92 @@ impl State {
             }
         }
         Ok((done, self.reaches(&id, keys, stop)?))
+    }
+
+    /// The cues from `first` to `last`, in order.
+    fn span(&self, first: &str, last: &str) -> Result<Vec<String>, String> {
+        let (from, to) = (self.cue(first)?, self.cue(last)?);
+        let list = self.show.lists.get(&self.list);
+        let mut order = list.ok_or("the list is gone")?.cues.order();
+        let at = |id: &str| order.iter().position(|o| o == id);
+        match (at(&from), at(&to)) {
+            (Some(from), Some(to)) if from <= to => Ok(order.drain(from..=to).collect()),
+            _ => Err(format!("cue {last} is before cue {first}")),
+        }
+    }
+
+    /// [`State::edit_in`] for all cues from `first` to `last`.
+    fn edit_range(
+        &mut self,
+        first: &str,
+        last: &str,
+        keys: &[Key],
+        what: Say,
+        goes: Goes,
+    ) -> Result<(bool, String), String> {
+        let ids = self.span(first, last)?;
+        let (Some((first, rest)), Some(end)) = (ids.split_first(), ids.last()) else {
+            return Err("no cues there".into());
+        };
+        let stop = self.stops(end, goes, keys)?;
+        let cues = self.cues();
+        let mut done = true;
+        match what {
+            Say::Nothing => {
+                done = false;
+                for id in &ids {
+                    for key in keys {
+                        done |= cues.unset(id, key).map_err(text)?;
+                    }
+                }
+            }
+            Say::Release => {
+                for (unit, name) in keys {
+                    cues.release(first, unit, name).map_err(text)?;
+                }
+                for id in rest {
+                    for key in keys {
+                        cues.unset(id, key).map_err(text)?;
+                    }
+                }
+            }
+            Say::Values(levels) => {
+                for ((unit, name), v) in keys.iter().zip(&levels) {
+                    let v = i64::from(*v);
+                    cues.set_value(first, unit, name, v, false).map_err(text)?;
+                }
+                let held: Vec<cues::Held> = levels.iter().map(|&v| Some((v, None))).collect();
+                for id in rest {
+                    for key in keys {
+                        cues.unset(id, key).map_err(text)?;
+                    }
+                    // Nothing goes on into a block, so it sets the value itself.
+                    cues.hold(id, keys, held.clone()).map_err(text)?;
+                }
+            }
+            Say::By(by) => {
+                // All are read before the first is changed.
+                let mut new = Vec::new();
+                for (id, spoken) in ids.iter().zip(spoken_of(cues, &ids, keys)) {
+                    let held = cues.held(id, keys).map_err(text)?;
+                    let each = spoken.into_iter().zip(held).zip(&by);
+                    let each = each.map(|((spoken, held), &(part, default))| match held {
+                        Some((old, preset)) => {
+                            let new = added(old, part);
+                            // A value that is the same still comes from its preset.
+                            Some((new, preset.filter(|_| new == old)))
+                        }
+                        None if spoken => None,
+                        None => Some((added(default, part), None)),
+                    });
+                    new.push(each.collect::<Vec<cues::Held>>());
+                }
+                for (id, held) in ids.iter().zip(new) {
+                    cues.hold(id, keys, held).map_err(text)?;
+                }
+            }
+        }
+        Ok((done, self.reaches(end, keys, stop)?))
     }
 
     fn time(&mut self, number: &str, times: &[&str]) -> Result<String, String> {
