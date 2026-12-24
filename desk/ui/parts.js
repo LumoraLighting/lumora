@@ -582,7 +582,11 @@ const parts = {
     name: "Units", about: "Every lamp, with its light. Select here", group: LIGHT, size: [760, 320],
     make(body, o) {
       const box = make("div", "units");
+      const ask = button("Why?", () => askWhy(state.selection[0] ?? state.units[0]?.number));
+      ask.className = "ask";
+      ask.title = "Why a unit looks as it does. You can also hold a unit down";
       body.append(box);
+      body.parentElement.append(ask); // Beside the name, as the body has no room for it.
       const tiles = new Map();
       let numbers = null;
       let types = null;

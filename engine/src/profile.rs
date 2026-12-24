@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -508,6 +509,17 @@ struct Source {
     fine: (u32, u32),
 }
 
+/// How an attribute gets to its channels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Way {
+    /// Place of the attribute, and of the dimmers that scale it.
+    pub place: usize,
+    pub scaled_by: Vec<usize>,
+    pub inverted: bool,
+    /// Index of the universe, and of the channel in it: coarse, and then fine.
+    pub channels: Vec<(usize, usize)>,
+}
+
 /// The type of a fixture.
 struct Kind {
     profile: Profile,
@@ -636,6 +648,26 @@ impl Renderer {
     /// Places of the dimmers for a whole fixture.
     pub fn dimmers(&self) -> &[usize] {
         &self.dimmers
+    }
+
+    /// The ways of these places. Those without channels have none.
+    pub fn ways(&self, places: Range<usize>) -> Vec<Way> {
+        let mine = |s: &&Source| places.contains(&(s.place as usize));
+        let way = |s: &Source| Way {
+            place: s.place as usize,
+            scaled_by: [s.cell, s.whole]
+                .into_iter()
+                .filter(|by| *by != NONE)
+                .map(|by| by as usize)
+                .collect(),
+            inverted: s.inverted,
+            channels: [s.coarse, s.fine]
+                .into_iter()
+                .filter(|(universe, _)| *universe != NONE)
+                .map(|(universe, channel)| (universe as usize, channel as usize))
+                .collect(),
+        };
+        self.sources.iter().filter(mine).map(way).collect()
     }
 
     /// Fill `frames` (one per universe, in `universes()` order) from values by

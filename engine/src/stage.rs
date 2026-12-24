@@ -25,8 +25,10 @@ use crate::playback::{self, Drawn, Key, Playback, Saved};
 use crate::profile::{Frame, Renderer, FRAME_SIZE};
 use crate::rig::{self, Types, Unit, Units};
 use crate::route::Routes;
+use crate::shown::Shown;
 use crate::wire::{
-    Answer, Ask, Cue, Do, Edit, List, ListEdit, ListLook, Look, Patched, Play, RigUnit, MAIN,
+    Answer, Ask, Cue, Do, Edit, List, ListEdit, ListLook, Look, Origin, Patched, Play, RigUnit,
+    Source, Why, MAIN,
 };
 use serde::{Deserialize, Serialize};
 
@@ -267,6 +269,7 @@ impl Stage {
             }
             Ask::Targets => Answer::Targets(by_unit(self.playback.effect_targets())),
             Ask::Unit(id) => self.unit(id, now_us)?,
+            Ask::Why(id) => Answer::Why(self.why(id, now_us)?),
             Ask::Programmer => {
                 let values = self.values.iter();
                 let values = values.map(|((u, a), &v)| (u.clone(), a.clone(), v));
@@ -546,6 +549,105 @@ impl Stage {
         }
         let moving = moving.len();
         Ok(Answer::Unit { values, moving })
+    }
+
+    /// Where the values of a unit come from.
+    fn why(&self, id: &str, now_us: i64) -> Result<Vec<Why>, String> {
+        let renderer = self.playback.renderer();
+        let names = renderer.places();
+        let places = names.of_unit(id).ok_or("no such unit")?;
+        let claims = self.playback.claims(id, now_us).map_err(text)?;
+        let mut states = BTreeMap::new();
+        for (&number, list) in &self.lists {
+            let current = self.playback.current_cue(number);
+            // The current cue may have been removed.
+            let state = current.and_then(|cue| list.cues.state_of(cue, id).ok());
+            states.insert(number, state.unwrap_or_default());
+        }
+        let sources = |attribute: &str| {
+            let claims = claims.get(attribute).map_or(&[][..], |(_, all)| all);
+            let mut all: Vec<Source> = claims
+                .iter()
+                .map(|c| {
+                    let state = states.get(&c.list).and_then(|s| s.get(attribute));
+                    let state = state.filter(|(v, _)| !c.released && *v == c.target);
+                    Source {
+                        from: Origin::List {
+                            number: c.list,
+                            cue: state.map(|(_, cue)| cue.to_string()),
+                            released: c.released,
+                            level: c.level,
+                        },
+                        value: c.target,
+                        cover: c.cover,
+                        moving: c.moving,
+                    }
+                })
+                .collect();
+            let over = |from, value| Source {
+                from,
+                value,
+                cover: u16::MAX,
+                moving: false,
+            };
+            let key = (id.to_string(), attribute.to_string());
+            let plugins = self.plugin_values.get(&key).into_iter().flatten();
+            all.extend(plugins.filter_map(|(plugin, v)| {
+                let name = self.plugins.get(plugin)?.clone();
+                Some(over(Origin::Plugin(name), *v))
+            }));
+            all.extend(self.values.get(&key).map(|v| over(Origin::Hand, *v)));
+            all
+        };
+        let Drawn { plain, output } = self.shown(now_us)?;
+        let level = |shown: &Shown, place: usize| {
+            let set = shown.values().get(place).copied().flatten();
+            set.unwrap_or(renderer.defaults()[place])
+        };
+        let name = |place: usize| names.at(place).map_or("", |(_, a)| a);
+        let mut out: Vec<Why> = places
+            .clone()
+            .map(|place| {
+                let attribute = name(place);
+                let amount = Param::Amount.of(attribute);
+                let mut effect = sources(&amount);
+                // One that is set to nothing, or that another list hides, moves
+                // nothing.
+                let moves = match effect.last() {
+                    Some(Source {
+                        from: Origin::List { .. },
+                        ..
+                    }) => claims.get(amount.as_str()).map_or(0, |(v, _)| *v),
+                    last => last.map_or(0, |s| s.value),
+                };
+                if moves == 0 {
+                    effect.clear();
+                }
+                Why {
+                    attribute: attribute.to_string(),
+                    default: renderer.defaults()[place],
+                    sources: sources(attribute),
+                    effect,
+                    plain: level(&plain, place),
+                    output: level(&output, place),
+                    scaled_by: Vec::new(),
+                    inverted: false,
+                    channels: Vec::new(),
+                }
+            })
+            .collect();
+        for way in renderer.ways(places.clone()) {
+            let why = &mut out[way.place - places.start];
+            why.scaled_by = way.scaled_by.iter().map(|&p| name(p).into()).collect();
+            why.inverted = way.inverted;
+            let channel = |&(universe, channel): &(usize, usize)| {
+                let frame = self.frames.get(universe)?;
+                let number = *renderer.universes().get(universe)?;
+                Some((number, channel as u16 + 1, *frame.get(channel)?))
+            };
+            why.channels = way.channels.iter().filter_map(channel).collect();
+        }
+        Ok(out)
     }
 
     /// Fade everything out, and begin without lists.

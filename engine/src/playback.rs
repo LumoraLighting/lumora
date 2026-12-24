@@ -390,6 +390,22 @@ impl Course {
     }
 }
 
+/// What one list does to an attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    pub list: u64,
+    /// Where it is going.
+    pub target: u16,
+    /// Its level, if that counts here. 65535 is full.
+    pub level: u16,
+    /// How much it covers what is under it. 65535 is all.
+    pub cover: u16,
+    /// It is not there yet.
+    pub moving: bool,
+    /// It lets go.
+    pub released: bool,
+}
+
 /// The values of a frame.
 #[derive(Debug, Clone)]
 pub struct Drawn {
@@ -1036,6 +1052,37 @@ impl Playback {
                 pile.held.then_some((&*h.key, pile.value))
             })
         })
+    }
+
+    /// What lists hold of a fixture: each attribute, also of effects, with its
+    /// value and what each list does to it. The one that wins is last.
+    pub fn claims(
+        &self,
+        fixture: &str,
+        now_us: i64,
+    ) -> Result<BTreeMap<&str, (u16, Vec<Claim>)>, Error> {
+        let vt = self.virtual_time(now_us)?;
+        let unit = self.tracks.unit(fixture);
+        let near = |a: &str| find(unit, a);
+        let held = unit.iter().filter_map(|h| {
+            let name = h.key.1.as_str();
+            let pile = self.pile_in(name, &h.layers, vt, near);
+            let claim = |l: &Layer| Claim {
+                list: l.list,
+                target: l.track.target,
+                level: match dims(name, l.list, near) {
+                    true => self.level(l.list),
+                    false => FULL,
+                },
+                cover: l.track.covers(vt),
+                moving: l.track.moving(vt),
+                released: l.track.released,
+            };
+            let gone = |l: &Layer| l.track.released && i128::from(vt) >= l.track.end_us;
+            let claims = h.layers.iter().filter(|l| !gone(l)).map(claim).collect();
+            pile.held.then_some((name, (pile.value, claims)))
+        });
+        Ok(held.collect())
     }
 
     /// Where the effects of the cues are going: `amount`, `speed` and so on,

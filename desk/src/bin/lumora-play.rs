@@ -916,6 +916,7 @@ fn run(args: Args) -> Result<(), String> {
                         Err(e) => Err(e),
                     },
                     Call::Changes => Ok(runner.changes()),
+                    Call::Why(unit) => runner.why(&unit, 0),
                     Call::App { key, want } => {
                         apps.answer(&key, want, &mut runner, show.as_deref())
                     }

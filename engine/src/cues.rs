@@ -810,7 +810,8 @@ impl CueList {
         Ok(())
     }
 
-    fn link_in(&self, cue_id: &str, key: &Key) -> Option<String> {
+    /// The preset that this value in the cue comes from.
+    pub fn link_in(&self, cue_id: &str, key: &Key) -> Option<String> {
         self.cues.get(cue_id)?.links.get(key).cloned()
     }
 
@@ -1017,6 +1018,33 @@ impl CueList {
             apply(&mut state, &cid, &self.cues[&cid]);
             if cid == cue_id {
                 break;
+            }
+        }
+        Ok(state)
+    }
+
+    /// [`CueList::state_at`] for one fixture, by attribute.
+    pub fn state_of(
+        &self,
+        cue_id: &str,
+        fixture: &str,
+    ) -> Result<BTreeMap<&str, (u16, &str)>, Error> {
+        let last = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
+        let cues = self.cues.iter().filter(|(_, c)| c.parsed <= last.parsed);
+        let mut cues: Vec<(&String, &Cue)> = cues.collect();
+        cues.sort_by_key(|(_, cue)| &cue.parsed);
+        let mut state = BTreeMap::new();
+        for (id, cue) in cues {
+            if cue.block {
+                state.clear();
+            }
+            let first = (fixture.to_string(), String::new());
+            let own = cue.changes.range(first..);
+            for ((_, attribute), change) in own.take_while(|((f, _), _)| f == fixture) {
+                match change {
+                    None => state.remove(attribute.as_str()),
+                    Some(v) => state.insert(attribute.as_str(), (*v, id.as_str())),
+                };
             }
         }
         Ok(state)

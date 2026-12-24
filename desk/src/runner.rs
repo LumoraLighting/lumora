@@ -43,6 +43,7 @@ use crate::macros;
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
 use crate::show::{List, Show};
+use crate::why;
 
 const APP: &str = "app NAME look, play or change lets a program in. app NAME key, app NAME remove, app all on or app all off";
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
@@ -875,6 +876,7 @@ impl Runner {
             ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
             ("plugins", "") => return Ok(Reply::Plugins(Order::List)),
             ("plugin", words) => return order(words).map(Reply::Plugins),
+            ("why", words) => return self.why_text(words, now_us).map(Reply::Text),
             ("help", word) => return actions::help(word).map(Reply::Text),
             ("earlier", "") => return Ok(Reply::Versions),
             ("open" | "new" | "earlier", _) if !self.is_saved() => {
@@ -1216,6 +1218,46 @@ impl Runner {
             }
         }
         *linked = Some((revision, all));
+    }
+
+    /// Why a unit, or a cell such as 25.3, looks as it does.
+    pub fn why(&self, which: &str, now_us: i64) -> Result<Value, String> {
+        let gone = || format!("no unit {which}");
+        let (number, cell) = match which.split_once('.') {
+            Some((unit, cell)) => (unit, Some(cell.parse::<u64>().map_err(|_| gone())?)),
+            None => (which, None),
+        };
+        let number: u64 = number.parse().map_err(|_| gone())?;
+        let unit = self.editor.units().get(&number).ok_or_else(gone)?;
+        if cell.is_some_and(|c| !self.editor.cells(unit).contains(&c)) {
+            return Err(gone());
+        }
+        let Answer::Why(all) = self.link.ask(Ask::Why(unit.clone()), now_us)? else {
+            return Err(ODD.into());
+        };
+        let look = self.look(now_us)?;
+        Ok(json!({
+            "unit": which,
+            "sending": look.sending,
+            "attributes": why::view(&self.editor, &look, (unit, cell), &all),
+        }))
+    }
+
+    fn why_text(&self, words: &str, now_us: i64) -> Result<String, String> {
+        let words: Vec<&str> = words.split_whitespace().collect();
+        let (which, only) = match words[..] {
+            [which] => (which, None),
+            [which, attribute] => (which, Some(attribute)),
+            _ => return Err(actions::wrong_use("why")),
+        };
+        let view = self.why(which, now_us)?;
+        let rows = view["attributes"].as_array().map_or(&[][..], Vec::as_slice);
+        let lines = why::text(rows, only);
+        match (lines.is_empty(), only) {
+            (false, _) => Ok(lines.join("\n")),
+            (true, Some(name)) => Err(format!("unit {which} has no {name}")),
+            (true, None) => Ok(format!("nothing sets anything on unit {which}")),
+        }
     }
 
     /// Everything a control page shows. Levels are 0 to 65535.

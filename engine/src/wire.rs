@@ -39,7 +39,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -230,6 +230,8 @@ pub enum Ask {
     Targets,
     /// [`Answer::Unit`]
     Unit(String),
+    /// [`Answer::Why`], for a unit by its id.
+    Why(String),
     /// [`Answer::Rig`]
     Rig,
     /// [`Answer::Cues`], of the main list
@@ -361,6 +363,8 @@ pub enum Answer {
         /// How many units have an effect from a cue.
         moving: usize,
     },
+    /// Each attribute of the unit, in order.
+    Why(Vec<Why>),
     Programmer(Vec<(String, String, u16)>),
     /// The units in order.
     Rig(Vec<RigUnit>),
@@ -374,6 +378,57 @@ pub enum Answer {
     Settings(Settings),
     /// What plugins have for their parts, see [`Request::Show`].
     Shows(BTreeMap<String, Value>),
+}
+
+/// Why an attribute is where it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Why {
+    pub attribute: String,
+    /// Without any source.
+    pub default: u16,
+    /// All that want something here. The one that wins is last.
+    pub sources: Vec<Source>,
+    /// The same for how much its effect moves it, if one does.
+    pub effect: Vec<Source>,
+    /// What comes of the sources, and that with effects, master and blackout.
+    pub plain: u16,
+    pub output: u16,
+    /// Dimmers that scale it on the way to the channels.
+    pub scaled_by: Vec<String>,
+    /// The channels have it the other way around.
+    pub inverted: bool,
+    /// Universe, address and what was in the last frame. The coarse one first.
+    /// Empty if it has no channel of its own.
+    pub channels: Vec<(u64, u16, u8)>,
+}
+
+/// Something that wants a value for an attribute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    pub from: Origin,
+    /// What it wants. It may still be on the way there.
+    pub value: u16,
+    /// How much it covers what is under it. 65535 is all.
+    pub cover: u16,
+    pub moving: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Origin {
+    /// A cue list.
+    List {
+        number: u64,
+        /// The id of the cue that set it, which can be before the current one.
+        /// None if it lets go, gets ready for a later cue, or the cue is gone.
+        cue: Option<String>,
+        /// It lets go.
+        released: bool,
+        /// Its level, if that counts here.
+        level: u16,
+    },
+    Plugin(String),
+    /// Values from [`Edit::values`].
+    Hand,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
