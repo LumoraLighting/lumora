@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::canvas::{self, Page};
@@ -47,6 +47,19 @@ impl Level {
 
 /// Attribute name to level.
 pub type Preset = BTreeMap<String, Level>;
+
+/// Which lamps a preset is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PresetType {
+    Selective,
+    Global,
+    Universal,
+    /// What a preset is when nothing is said, so it is never in the file.
+    #[default]
+    #[serde(skip)]
+    ColourFamily,
+}
 
 /// A cell without a value of its own has the one that is for all cells.
 pub fn preset_value(preset: &Preset, (unit, attribute): &Key) -> Option<u16> {
@@ -196,6 +209,9 @@ pub struct Show {
     pub groups: Objects<Vec<String>>,
     /// Cues point to a preset by its id.
     pub presets: Objects<Preset>,
+    /// By the id of the preset, for those that are not [`PresetType::ColourFamily`].
+    /// Changed with [`Show::set_preset_type`].
+    pub(crate) preset_types: BTreeMap<String, PresetType>,
     /// Groups of attributes that people have made, by name. An attribute is in no
     /// more than one.
     pub features: BTreeMap<String, BTreeSet<String>>,
@@ -236,6 +252,7 @@ impl Default for Show {
             lists_gone: BTreeSet::new(),
             groups: Objects::new("group"),
             presets: Objects::new("preset"),
+            preset_types: BTreeMap::new(),
             features: BTreeMap::new(),
             families: Families::new(),
             curves: BTreeMap::new(),
@@ -257,6 +274,23 @@ impl Default for Show {
 impl Show {
     pub fn main(&mut self) -> &mut List {
         self.lists.entry(MAIN).or_insert_with(|| List::new(MAIN))
+    }
+
+    /// The type of the preset with this id.
+    pub fn preset_type(&self, id: &str) -> PresetType {
+        self.preset_types.get(id).copied().unwrap_or_default()
+    }
+
+    /// Say what type the preset with this id is.
+    pub fn set_preset_type(&mut self, id: &str, to: PresetType) -> Result<(), String> {
+        if self.presets.get(id).is_none() {
+            return Err(format!("no preset {id}"));
+        }
+        match to {
+            PresetType::ColourFamily => self.preset_types.remove(id),
+            to => self.preset_types.insert(id.to_string(), to),
+        };
+        Ok(())
     }
 
     /// Ids and lists, by number.
@@ -428,6 +462,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"features\":{}", json!(self.features)),
         };
+        let preset_types = match self.preset_types.is_empty() {
+            true => String::new(),
+            false => format!(",\"preset_types\":{}", json!(self.preset_types)),
+        };
         let families = match self.families.is_empty() {
             true => String::new(),
             false => format!(",\"families\":{}", json!(self.families)),
@@ -499,7 +537,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{features}{families}{curves}{masters}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{families}{curves}{masters}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -602,6 +640,10 @@ impl Show {
                     let features = BTreeMap::deserialize(value);
                     show.features = features.map_err(|e| format!("features: {e}"))?;
                 }
+                "preset_types" => {
+                    let types = BTreeMap::deserialize(value);
+                    show.preset_types = types.map_err(|e| format!("preset_types: {e}"))?;
+                }
                 "families" => {
                     let all = Families::deserialize(value);
                     show.families = all.map_err(|e| format!("families: {e}"))?;
@@ -652,6 +694,10 @@ impl Show {
         show.presets = Objects::load("preset", presets, objects.presets)?;
         show.macros = Objects::load("macro", macros, objects.macros)?;
         show.masters = Objects::load("master", masters, objects.masters)?;
+        let mut typed = show.preset_types.keys();
+        if let Some(id) = typed.find(|id| show.presets.get(id).is_none()) {
+            return Err(format!("preset_types: there is no preset {id}"));
+        }
         Ok(show)
     }
 }

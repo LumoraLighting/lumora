@@ -2,7 +2,7 @@
 
 use lumora_desk::editor::Editor;
 use lumora_desk::runner::{Reply, Runner};
-use lumora_desk::show::Show;
+use lumora_desk::show::{PresetType, Show};
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types};
 use serde_json::{json, Value};
@@ -489,4 +489,129 @@ fn cells_take_from_cells_and_from_whole_units() {
         (level(&r, 42, "cyan.1"), level(&r, 42, "cyan.8")),
         (sixty, sixty)
     );
+}
+
+/// A show with the presets Sel, Glob, Uni and Plain, and their ids. All but
+/// Plain have the type that the name says.
+fn typed() -> (String, [String; 4]) {
+    let mut r = patched();
+    say(&mut r, "f 31");
+    say(&mut r, "cyan 10");
+    say(&mut r, "preset Sel");
+    for (percent, name) in [(20, "Glob"), (30, "Uni"), (40, "Plain")] {
+        say(&mut r, &format!("cyan {percent}"));
+        say(&mut r, &format!("preset {name}"));
+    }
+    say(&mut r, "clear");
+    let mut show = Show::loads(&r.show()).unwrap();
+    let ids = ["Sel", "Glob", "Uni", "Plain"].map(|n| show.presets.find(n).unwrap());
+    let types = [
+        PresetType::Selective,
+        PresetType::Global,
+        PresetType::Universal,
+    ];
+    for (id, to) in ids.iter().zip(types) {
+        show.set_preset_type(id, to).unwrap();
+    }
+    (show.dumps(), ids)
+}
+
+fn types_of(show: &str, ids: &[String; 4]) -> [PresetType; 4] {
+    let show = Show::loads(show).unwrap();
+    ids.each_ref().map(|id| show.preset_type(id))
+}
+
+const TYPES: [PresetType; 4] = [
+    PresetType::Selective,
+    PresetType::Global,
+    PresetType::Universal,
+    PresetType::ColourFamily,
+];
+
+#[test]
+fn each_type_of_preset_is_saved_and_opened() {
+    let (text, ids) = typed();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    let [sel, glob, uni, _] = &ids;
+    assert_eq!(
+        file["preset_types"],
+        json!({ sel: "selective", glob: "global", uni: "universal" })
+    );
+    assert_eq!(types_of(&text, &ids), TYPES);
+    assert_eq!(family_desk(&text).show(), text);
+    // Another name or number is the same preset.
+    let mut r = family_desk(&text);
+    say(&mut r, "name preset Sel Other");
+    say(&mut r, "renumber preset 2 9");
+    assert_eq!(types_of(&r.show(), &ids), TYPES);
+}
+
+#[test]
+fn a_show_without_preset_types_has_colour_families() {
+    let (text, ids) = typed();
+    let mut file: Value = serde_json::from_str(&text).unwrap();
+    file.as_object_mut().unwrap().remove("preset_types");
+    let old = file.to_string();
+    assert_eq!(types_of(&old, &ids), [PresetType::ColourFamily; 4]);
+    assert!(!family_desk(&old).show().contains("preset_types"));
+
+    // Nor is it saved when the last one is a colour family again.
+    let mut show = Show::loads(&text).unwrap();
+    for id in &ids {
+        show.set_preset_type(id, PresetType::ColourFamily).unwrap();
+    }
+    assert!(!show.dumps().contains("preset_types"));
+    assert!(show.set_preset_type("nothing", PresetType::Global).is_err());
+}
+
+#[test]
+fn preset_types_that_do_not_fit_are_refused() {
+    let (text, ids) = typed();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    for word in [
+        json!("local"),
+        json!("Global"),
+        json!("colour family"),
+        json!("colourfamily"),
+        json!(1),
+        Value::Null,
+    ] {
+        let mut file = file.clone();
+        file["preset_types"][&ids[0]] = word.clone();
+        let error = Show::loads(&file.to_string()).unwrap_err();
+        assert!(error.starts_with("preset_types:"), "{word}: {error}");
+    }
+    let mut file = file.clone();
+    file["preset_types"]["preset-99"] = json!("global");
+    assert_eq!(
+        Show::loads(&file.to_string()).unwrap_err(),
+        "preset_types: there is no preset preset-99"
+    );
+}
+
+#[test]
+fn a_deleted_preset_has_its_type_when_it_is_back() {
+    let (text, ids) = typed();
+    let mut r = family_desk(&text);
+    for (name, at) in [("Sel", 0), ("Glob", 1), ("Uni", 2), ("Plain", 3)] {
+        say(&mut r, &format!("delete preset {name}"));
+        let gone = r.show();
+        let file: Value = serde_json::from_str(&gone).unwrap();
+        assert!(file["preset_types"].get(&ids[at]).is_none(), "{gone}");
+        assert_eq!(types_of(&gone, &ids)[at], PresetType::ColourFamily);
+
+        // Also after save and open.
+        let mut again = family_desk(&gone);
+        say(&mut again, "restore");
+        assert_eq!(types_of(&again.show(), &ids), TYPES, "{name}");
+
+        say(&mut r, "restore");
+        assert_eq!(types_of(&r.show(), &ids), TYPES, "{name}");
+    }
+
+    say(&mut r, "delete preset Glob");
+    say(&mut r, "undo");
+    assert_eq!(types_of(&r.show(), &ids), TYPES);
+    say(&mut r, "redo");
+    assert_eq!(types_of(&r.show(), &ids)[1], PresetType::ColourFamily);
 }
