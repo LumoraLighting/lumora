@@ -80,6 +80,14 @@ fn run_op(cl: &mut CueList, op: &Value) -> Result<(), Error> {
             Ok(())
         }
         "delete" => cl.delete_cue(s(&op[1])?),
+        "follow" => {
+            let us = (!op[2].is_null()).then(|| int(&op[2])).transpose()?;
+            cl.set_follow(s(&op[1])?, us)
+        }
+        "hang" => {
+            let us = (!op[2].is_null()).then(|| int(&op[2])).transpose()?;
+            cl.set_hang(s(&op[1])?, us)
+        }
         other => panic!("unknown op {other}"),
     }
 }
@@ -180,6 +188,69 @@ fn timing_is_checked_and_a_bad_edit_changes_nothing() {
     assert_eq!(cl, before);
     assert_eq!(cl.timing("a"), Ok(Some(good)));
     assert_eq!(cl.follow_us("a"), Ok(Some(5)));
+}
+
+#[test]
+fn a_hang_is_set_read_cleared_and_kept() {
+    let mut cl = CueList::new();
+    cl.add_cue("a", "1", &[]).unwrap();
+    let plain = cl.dumps();
+    assert_eq!(cl.hang_us("a"), Ok(None));
+    assert!(!plain.contains("hang_us"));
+    assert_eq!(CueList::loads(&plain).unwrap().hang_us("a"), Ok(None));
+    for us in [-MAX_TIME_US, -5, 0, 5, MAX_TIME_US] {
+        cl.set_hang("a", Some(us)).unwrap();
+        assert_eq!(cl.hang_us("a"), Ok(Some(us)));
+        let text = cl.dumps();
+        assert!(text.contains(&format!("\"hang_us\":{us},\"id\"")));
+        let again = CueList::loads(&text).unwrap();
+        assert_eq!(again, cl);
+        assert_eq!(again.dumps(), text);
+    }
+    cl.set_hang("a", None).unwrap();
+    assert_eq!(cl.hang_us("a"), Ok(None));
+    assert_eq!(cl.dumps(), plain);
+}
+
+#[test]
+fn a_cue_has_a_follow_or_a_hang() {
+    let mut cl = CueList::new();
+    cl.add_cue("a", "1", &[]).unwrap();
+    cl.set_follow("a", Some(5)).unwrap();
+    cl.set_hang("a", None).unwrap();
+    assert_eq!(cl.follow_us("a"), Ok(Some(5)));
+    cl.set_hang("a", Some(-3)).unwrap();
+    assert_eq!(
+        (cl.follow_us("a"), cl.hang_us("a")),
+        (Ok(None), Ok(Some(-3)))
+    );
+    cl.set_follow("a", None).unwrap();
+    assert_eq!(cl.hang_us("a"), Ok(Some(-3)));
+    cl.set_follow("a", Some(0)).unwrap();
+    assert_eq!(
+        (cl.follow_us("a"), cl.hang_us("a")),
+        (Ok(Some(0)), Ok(None))
+    );
+
+    let before = cl.clone();
+    for us in [-MAX_TIME_US - 1, MAX_TIME_US + 1, i64::MIN, i64::MAX] {
+        assert_eq!(cl.set_hang("a", Some(us)), Err(Error::InvalidTime));
+    }
+    assert_eq!(cl.set_hang("zz", None), Err(Error::UnknownCue));
+    assert_eq!(cl.hang_us("zz"), Err(Error::UnknownCue));
+    assert_eq!(cl, before);
+
+    let row = |extra: &str| {
+        let text =
+            format!("[{{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],{extra}}}]");
+        CueList::loads(&text)
+    };
+    assert!(row("\"follow_us\":1,\"hang_us\":1").is_err());
+    assert!(row("\"hang_us\":0,\"follow_us\":0").is_err());
+    let follow = row("\"follow_us\":1,\"hang_us\":null").unwrap();
+    assert_eq!(follow.follow_us("a"), Ok(Some(1)));
+    let hang = row("\"follow_us\":null,\"hang_us\":-1").unwrap();
+    assert_eq!(hang.hang_us("a"), Ok(Some(-1)));
 }
 
 /// Every other cue looks the same when a cue is deleted and brought back, and

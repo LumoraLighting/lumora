@@ -600,6 +600,130 @@
       "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"follow_us\":\"1\"}]"
     },
     {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"hang_us\":0}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"hang_us\":0,\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"hang_us\":5,\"name\":\"x\",\"mib\":true}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"hang_us\":5,\"id\":\"a\",\"mib\":true,\"name\":\"x\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"hang_us\":-5}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"hang_us\":-5,\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"hang_us\":null}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"hang_us\":86400000000}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"hang_us\":86400000000,\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"hang_us\":-86400000000}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"hang_us\":-86400000000,\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"hang_us\":86400000001}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"hang_us\":-86400000001}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"hang_us\":1.0}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"hang_us\":true}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"hang_us\":\"1\"}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"follow_us\":5,\"hang_us\":5}]"
+    },
+    {
+      "error": true,
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"follow_us\":0,\"hang_us\":0}]"
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"follow_us\":5,\"hang_us\":null}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"follow_us\":5,\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
+      "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"follow_us\":null,\"hang_us\":-5}]",
+      "ok": {
+        "dumps": "[{\"block\":false,\"changes\":[],\"hang_us\":-5,\"id\":\"a\",\"number\":\"1\"}]",
+        "order": [
+          "a"
+        ],
+        "states": {
+          "a": []
+        }
+      }
+    },
+    {
       "input": "[{\"id\":\"a\",\"number\":\"1\",\"block\":false,\"changes\":[],\"tempo\":2000}]",
       "ok": {
         "dumps": "[{\"block\":false,\"changes\":[],\"id\":\"a\",\"number\":\"1\",\"tempo\":2000}]",
@@ -2977,6 +3101,669 @@
       ],
       "states": {
         "a": []
+      }
+    },
+    {
+      "dumps": "[{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f1\",\"value\":100},{\"attribute\":\"dim\",\"fixture\":\"f2\",\"value\":200}],\"hang_us\":5,\"id\":\"a\",\"number\":\"1\"},{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f1\",\"value\":300}],\"hang_us\":-5,\"id\":\"b\",\"number\":\"2\"},{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f2\",\"value\":null}],\"hang_us\":0,\"id\":\"c\",\"number\":\"3\"}]",
+      "failed": [],
+      "ops": [
+        [
+          "add",
+          "a",
+          "1",
+          [
+            [
+              "f1",
+              "dim",
+              100
+            ],
+            [
+              "f2",
+              "dim",
+              200
+            ]
+          ]
+        ],
+        [
+          "add",
+          "b",
+          "2",
+          [
+            [
+              "f1",
+              "dim",
+              300
+            ]
+          ]
+        ],
+        [
+          "add",
+          "c",
+          "3",
+          [
+            [
+              "f2",
+              "dim",
+              null
+            ]
+          ]
+        ],
+        [
+          "hang",
+          "a",
+          5
+        ],
+        [
+          "hang",
+          "b",
+          -5
+        ],
+        [
+          "hang",
+          "c",
+          0
+        ]
+      ],
+      "order": [
+        "a",
+        "b",
+        "c"
+      ],
+      "states": {
+        "a": [
+          [
+            "f1",
+            "dim",
+            100,
+            "a"
+          ],
+          [
+            "f2",
+            "dim",
+            200,
+            "a"
+          ]
+        ],
+        "b": [
+          [
+            "f1",
+            "dim",
+            300,
+            "b"
+          ],
+          [
+            "f2",
+            "dim",
+            200,
+            "a"
+          ]
+        ],
+        "c": [
+          [
+            "f1",
+            "dim",
+            300,
+            "b"
+          ]
+        ]
+      }
+    },
+    {
+      "dumps": "[{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f1\",\"value\":100},{\"attribute\":\"dim\",\"fixture\":\"f2\",\"value\":200}],\"hang_us\":-86400000000,\"id\":\"a\",\"number\":\"1\"},{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f1\",\"value\":300}],\"hang_us\":86400000000,\"id\":\"b\",\"number\":\"2\"},{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f2\",\"value\":null}],\"id\":\"c\",\"number\":\"3\"}]",
+      "failed": [],
+      "ops": [
+        [
+          "add",
+          "a",
+          "1",
+          [
+            [
+              "f1",
+              "dim",
+              100
+            ],
+            [
+              "f2",
+              "dim",
+              200
+            ]
+          ]
+        ],
+        [
+          "add",
+          "b",
+          "2",
+          [
+            [
+              "f1",
+              "dim",
+              300
+            ]
+          ]
+        ],
+        [
+          "add",
+          "c",
+          "3",
+          [
+            [
+              "f2",
+              "dim",
+              null
+            ]
+          ]
+        ],
+        [
+          "hang",
+          "a",
+          -86400000000
+        ],
+        [
+          "hang",
+          "b",
+          86400000000
+        ]
+      ],
+      "order": [
+        "a",
+        "b",
+        "c"
+      ],
+      "states": {
+        "a": [
+          [
+            "f1",
+            "dim",
+            100,
+            "a"
+          ],
+          [
+            "f2",
+            "dim",
+            200,
+            "a"
+          ]
+        ],
+        "b": [
+          [
+            "f1",
+            "dim",
+            300,
+            "b"
+          ],
+          [
+            "f2",
+            "dim",
+            200,
+            "a"
+          ]
+        ],
+        "c": [
+          [
+            "f1",
+            "dim",
+            300,
+            "b"
+          ]
+        ]
+      }
+    },
+    {
+      "dumps": "[{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f1\",\"value\":100},{\"attribute\":\"dim\",\"fixture\":\"f2\",\"value\":200}],\"id\":\"a\",\"number\":\"1\"},{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f1\",\"value\":300}],\"id\":\"b\",\"number\":\"2\"},{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f2\",\"value\":null}],\"id\":\"c\",\"number\":\"3\"}]",
+      "failed": [],
+      "ops": [
+        [
+          "add",
+          "a",
+          "1",
+          [
+            [
+              "f1",
+              "dim",
+              100
+            ],
+            [
+              "f2",
+              "dim",
+              200
+            ]
+          ]
+        ],
+        [
+          "add",
+          "b",
+          "2",
+          [
+            [
+              "f1",
+              "dim",
+              300
+            ]
+          ]
+        ],
+        [
+          "add",
+          "c",
+          "3",
+          [
+            [
+              "f2",
+              "dim",
+              null
+            ]
+          ]
+        ],
+        [
+          "hang",
+          "a",
+          -5
+        ],
+        [
+          "hang",
+          "a",
+          null
+        ]
+      ],
+      "order": [
+        "a",
+        "b",
+        "c"
+      ],
+      "states": {
+        "a": [
+          [
+            "f1",
+            "dim",
+            100,
+            "a"
+          ],
+          [
+            "f2",
+            "dim",
+            200,
+            "a"
+          ]
+        ],
+        "b": [
+          [
+            "f1",
+            "dim",
+            300,
+            "b"
+          ],
+          [
+            "f2",
+            "dim",
+            200,
+            "a"
+          ]
+        ],
+        "c": [
+          [
+            "f1",
+            "dim",
+            300,
+            "b"
+          ]
+        ]
+      }
+    },
+    {
+      "dumps": "[{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f1\",\"value\":100},{\"attribute\":\"dim\",\"fixture\":\"f2\",\"value\":200}],\"hang_us\":-5,\"id\":\"a\",\"number\":\"1\"},{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f1\",\"value\":300}],\"follow_us\":5,\"id\":\"b\",\"number\":\"2\"},{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f2\",\"value\":null}],\"id\":\"c\",\"number\":\"3\"}]",
+      "failed": [],
+      "ops": [
+        [
+          "add",
+          "a",
+          "1",
+          [
+            [
+              "f1",
+              "dim",
+              100
+            ],
+            [
+              "f2",
+              "dim",
+              200
+            ]
+          ]
+        ],
+        [
+          "add",
+          "b",
+          "2",
+          [
+            [
+              "f1",
+              "dim",
+              300
+            ]
+          ]
+        ],
+        [
+          "add",
+          "c",
+          "3",
+          [
+            [
+              "f2",
+              "dim",
+              null
+            ]
+          ]
+        ],
+        [
+          "follow",
+          "a",
+          5
+        ],
+        [
+          "hang",
+          "a",
+          -5
+        ],
+        [
+          "hang",
+          "b",
+          5
+        ],
+        [
+          "follow",
+          "b",
+          5
+        ]
+      ],
+      "order": [
+        "a",
+        "b",
+        "c"
+      ],
+      "states": {
+        "a": [
+          [
+            "f1",
+            "dim",
+            100,
+            "a"
+          ],
+          [
+            "f2",
+            "dim",
+            200,
+            "a"
+          ]
+        ],
+        "b": [
+          [
+            "f1",
+            "dim",
+            300,
+            "b"
+          ],
+          [
+            "f2",
+            "dim",
+            200,
+            "a"
+          ]
+        ],
+        "c": [
+          [
+            "f1",
+            "dim",
+            300,
+            "b"
+          ]
+        ]
+      }
+    },
+    {
+      "dumps": "[{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f1\",\"value\":100},{\"attribute\":\"dim\",\"fixture\":\"f2\",\"value\":200}],\"follow_us\":5,\"id\":\"a\",\"number\":\"1\"},{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f1\",\"value\":300}],\"hang_us\":-5,\"id\":\"b\",\"number\":\"2\"},{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f2\",\"value\":null}],\"id\":\"c\",\"number\":\"3\"}]",
+      "failed": [],
+      "ops": [
+        [
+          "add",
+          "a",
+          "1",
+          [
+            [
+              "f1",
+              "dim",
+              100
+            ],
+            [
+              "f2",
+              "dim",
+              200
+            ]
+          ]
+        ],
+        [
+          "add",
+          "b",
+          "2",
+          [
+            [
+              "f1",
+              "dim",
+              300
+            ]
+          ]
+        ],
+        [
+          "add",
+          "c",
+          "3",
+          [
+            [
+              "f2",
+              "dim",
+              null
+            ]
+          ]
+        ],
+        [
+          "follow",
+          "a",
+          5
+        ],
+        [
+          "hang",
+          "a",
+          null
+        ],
+        [
+          "hang",
+          "b",
+          -5
+        ],
+        [
+          "follow",
+          "b",
+          null
+        ]
+      ],
+      "order": [
+        "a",
+        "b",
+        "c"
+      ],
+      "states": {
+        "a": [
+          [
+            "f1",
+            "dim",
+            100,
+            "a"
+          ],
+          [
+            "f2",
+            "dim",
+            200,
+            "a"
+          ]
+        ],
+        "b": [
+          [
+            "f1",
+            "dim",
+            300,
+            "b"
+          ],
+          [
+            "f2",
+            "dim",
+            200,
+            "a"
+          ]
+        ],
+        "c": [
+          [
+            "f1",
+            "dim",
+            300,
+            "b"
+          ]
+        ]
+      }
+    },
+    {
+      "dumps": "[{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f1\",\"value\":100},{\"attribute\":\"dim\",\"fixture\":\"f2\",\"value\":200}],\"follow_us\":5,\"id\":\"a\",\"number\":\"1\"},{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f1\",\"value\":300}],\"id\":\"b\",\"number\":\"2\"},{\"block\":false,\"changes\":[{\"attribute\":\"dim\",\"fixture\":\"f2\",\"value\":null}],\"id\":\"c\",\"number\":\"3\"}]",
+      "failed": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ],
+      "ops": [
+        [
+          "add",
+          "a",
+          "1",
+          [
+            [
+              "f1",
+              "dim",
+              100
+            ],
+            [
+              "f2",
+              "dim",
+              200
+            ]
+          ]
+        ],
+        [
+          "add",
+          "b",
+          "2",
+          [
+            [
+              "f1",
+              "dim",
+              300
+            ]
+          ]
+        ],
+        [
+          "add",
+          "c",
+          "3",
+          [
+            [
+              "f2",
+              "dim",
+              null
+            ]
+          ]
+        ],
+        [
+          "follow",
+          "a",
+          5
+        ],
+        [
+          "hang",
+          "a",
+          -86400000001
+        ],
+        [
+          "hang",
+          "a",
+          86400000001
+        ],
+        [
+          "hang",
+          "a",
+          1.0
+        ],
+        [
+          "hang",
+          "a",
+          true
+        ],
+        [
+          "hang",
+          "a",
+          "1"
+        ],
+        [
+          "hang",
+          "zz",
+          1
+        ],
+        [
+          "hang",
+          "zz",
+          null
+        ]
+      ],
+      "order": [
+        "a",
+        "b",
+        "c"
+      ],
+      "states": {
+        "a": [
+          [
+            "f1",
+            "dim",
+            100,
+            "a"
+          ],
+          [
+            "f2",
+            "dim",
+            200,
+            "a"
+          ]
+        ],
+        "b": [
+          [
+            "f1",
+            "dim",
+            300,
+            "b"
+          ],
+          [
+            "f2",
+            "dim",
+            200,
+            "a"
+          ]
+        ],
+        "c": [
+          [
+            "f1",
+            "dim",
+            300,
+            "b"
+          ]
+        ]
       }
     },
     {

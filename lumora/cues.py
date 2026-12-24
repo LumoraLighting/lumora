@@ -5,8 +5,10 @@ Values track forward until changed or released. A block cue stores the full
 tracked state and stops earlier edits passing through.
 
 A cue may have its own timing, {"up_us", "down_us", "delay_us", "curve"}, and a
-follow time: how long after its start the next cue starts by itself. Times are
-integer microseconds. It may also have own times for some of its values, by the
+follow time: how long after its start the next cue starts by itself. Instead of
+a follow it may have a hang time: how long after the end of its fades the next
+cue starts by itself, negative for before the end. Times are integer
+microseconds. It may also have own times for some of its values, by the
 name of an attribute or of a group of them such as "colour". What the names
 cover is up to playback. This module only stores them. A cue may also have a name;
 names need not be unique. A cue may set a tempo when it starts, in hundredths of
@@ -57,6 +59,12 @@ def _value(value):
 def _time(value, name):
     if type(value) is not int or not 0 <= value <= MAX_TIME_US:
         raise ValueError(name + " must be an integer from 0 to one day")
+    return value
+
+
+def _hang(value):
+    if type(value) is not int or not -MAX_TIME_US <= value <= MAX_TIME_US:
+        raise ValueError("hang_us must be an integer from minus one day to one day")
     return value
 
 
@@ -136,7 +144,7 @@ def _key(fixture, attribute):
 class CueList:
     def __init__(self):
         self._cues = {}  # id -> {"number": str, "block": bool, "changes": {key: int|None},
-        #       "timing": dict|None, "follow_us": int|None,
+        #       "timing": dict|None, "follow_us": int|None, "hang_us": int|None,
         #       "links": {key: preset name}, "name": str|None, "tempo": int|None,
         #       "times": {name: timing}, "shifts": {name: shift}, "mib": bool,
         #       "assert": bool}
@@ -165,7 +173,8 @@ class CueList:
         for (fixture, attribute), value in (changes or {}).items():
             clean[_key(fixture, attribute)] = value if value is RELEASE else _value(value)
         self._cues[cue_id] = {"number": number, "block": False, "changes": clean,
-                              "timing": None, "follow_us": None, "links": {},
+                              "timing": None, "follow_us": None, "hang_us": None,
+                              "links": {},
                               "name": None, "tempo": None, "times": {},
                               "shifts": {}, "mib": False, "assert": False}
 
@@ -229,9 +238,23 @@ class CueList:
         return self._cues[cue_id]["follow_us"]
 
     def set_follow(self, cue_id, follow_us):
-        """follow_us: time from this cue's start to the next cue's, or None."""
+        """follow_us: time from this cue's start to the next cue's, or None.
+        Setting one takes the hang away."""
         cue = self._cues[cue_id]
         cue["follow_us"] = None if follow_us is None else _time(follow_us, "follow_us")
+        if follow_us is not None:
+            cue["hang_us"] = None
+
+    def hang_us(self, cue_id):
+        return self._cues[cue_id]["hang_us"]
+
+    def set_hang(self, cue_id, hang_us):
+        """hang_us: time from the end of this cue's fades to the next cue's start,
+        or None. Setting one takes the follow away."""
+        cue = self._cues[cue_id]
+        cue["hang_us"] = None if hang_us is None else _hang(hang_us)
+        if hang_us is not None:
+            cue["follow_us"] = None
 
     def name(self, cue_id):
         return self._cues[cue_id]["name"]
@@ -373,7 +396,7 @@ class CueList:
                 key = (change["fixture"], change["attribute"])
                 if key in cue["links"]:
                     change["preset"] = cue["links"][key]
-            for name in ("timing", "follow_us", "name", "tempo"):
+            for name in ("timing", "follow_us", "hang_us", "name", "tempo"):
                 if cue[name] is not None:
                     rows[-1][name] = cue[name]
             if cue["times"]:
@@ -407,6 +430,9 @@ class CueList:
             result.set_mib(row["id"], row.get("mib", False))
             result.set_assert(row["id"], row.get("assert", False))
             result.set_follow(row["id"], row.get("follow_us"))
+            if row.get("follow_us") is not None and row.get("hang_us") is not None:
+                raise ValueError("a cue cannot have both a follow and a hang")
+            result.set_hang(row["id"], row.get("hang_us"))
             result.set_name(row["id"], row.get("name"))
             result.set_tempo(row["id"], row.get("tempo"))
         return result
