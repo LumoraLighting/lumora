@@ -639,6 +639,11 @@ pub fn wrong_use(word: &str) -> String {
 
 /// What a command does, as the name of its action.
 pub fn name_of(line: &str) -> Option<&'static str> {
+    // It starts as the plain one, and only its end tells them apart.
+    if line.starts_with("place ") && line.ends_with(" off") {
+        let off = ACTIONS.iter().find(|a| a.form == "place UNITS off");
+        return off.map(|a| a.name);
+    }
     let fits = |a: &&Action| {
         let start = a.start();
         let rest = line.strip_prefix(start);

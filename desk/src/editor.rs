@@ -2867,8 +2867,14 @@ impl Editor {
             *spread = (between(first, -most, most)?, between(last, -most, most)?);
             rest = before;
         }
-        if rest.is_empty() {
+        let Some(before) = rest.last() else {
             return Err(actions::wrong_use(word));
+        };
+        // Such as `1 thru 4, 6 0 6`: one of the three was forgotten.
+        if before.ends_with([',', '+']) {
+            return Err(format!(
+                "the units end in {before}, so a unit or one of the three numbers is missing"
+            ));
         }
         let ids = self.whole_units(rest)?;
         let end = ids.len() - 1;

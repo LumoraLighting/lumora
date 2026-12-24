@@ -294,6 +294,29 @@ fn what_cannot_be_changes_nothing() {
 }
 
 #[test]
+fn a_forgotten_number_after_a_list_of_units_is_refused() {
+    let mut r = patched();
+    run(&mut r, "place all 0 0 6");
+    let show = r.show();
+    for (line, end) in [
+        ("place 3, 1 thru 4 5 6", "3,"),
+        ("place 1 thru 4, 6 0 6", "4,"),
+        ("place 1 thru 4 + 6 0 6", "+"),
+        ("turn 1 thru 4, 6 0 90", "4,"),
+        ("turn 1 thru 4 + 6 0 90", "+"),
+    ] {
+        assert_eq!(
+            r.command(line, 0).unwrap_err(),
+            format!("the units end in {end}, so a unit or one of the three numbers is missing"),
+            "{line}"
+        );
+        assert_eq!(r.show(), show, "{line}");
+    }
+    // With all three, a list is as before.
+    assert_eq!(run(&mut r, "place 1, 3 + 5 0 0 7"), "3 units placed");
+}
+
+#[test]
 fn off_takes_both_away_and_each_change_is_one_step() {
     let mut r = patched();
     run(&mut r, "place 1 thru 3 0 thru 2 0 6");
@@ -340,6 +363,11 @@ fn a_macro_and_a_key_can_place_units() {
     run(&mut r, "place 1 1 2 3");
     run(&mut r, "macro Hang");
     run(&mut r, "key F5 place 1 off");
+    let does = r.view(0).unwrap()["keys"].to_string();
+    assert!(
+        does.contains("Take away where units hang: place 1 off"),
+        "{does}"
+    );
     run(&mut r, "place 1 off");
     run(&mut r, "run Hang");
     assert_eq!(state(&r)[0], at(1.0, 2.0, 3.0, 0.0, 0.0, 0.0));
