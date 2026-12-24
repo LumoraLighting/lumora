@@ -1,5 +1,7 @@
 //! Recording and running macros. Nothing is sent.
 
+use std::time::{Duration, Instant};
+
 use lumora_desk::runner::{Reply, Runner};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
@@ -241,4 +243,130 @@ fn older_shows_and_versions() {
     assert!(!show().snapshot().dumps().contains("macros"));
     let bad = r#"{"cues":[],"groups":{},"presets":{},"macros":{"macro-1":[[]]}}"#;
     assert!(open(bad).is_err());
+}
+
+/// Let what waits go on, `s` seconds from `start`. Returns what went wrong.
+fn at(r: &mut Runner, start: Instant, s: f64) -> Vec<String> {
+    r.go_on(start + Duration::from_secs_f64(s), 0)
+}
+
+/// In percent.
+fn level(r: &Runner, unit: usize) -> f64 {
+    let view = r.view(0).unwrap();
+    let raw = view["units"][unit]["levels"]["dimmer"].as_f64().unwrap();
+    (raw / 65535.0 * 100.0).round()
+}
+
+#[test]
+fn a_macro_waits_and_goes_on() {
+    let mut r = show();
+    let e = error(&mut r, "wait 2");
+    assert!(e.starts_with("only a macro can wait"), "{e}");
+    lines(
+        &mut r,
+        &["record", "f 1", "dimmer 20", "wait 2", "dimmer 40"],
+    );
+    lines(&mut r, &["wait 4 beats", "dimmer 60", "macro Up"]);
+    lines(&mut r, &["clear", "f none", "tempo 60"]);
+    let start = Instant::now();
+    assert_eq!(say(&mut r, "run Up"), "macro 1 Up waits 2 s at step 3 of 6");
+    assert_eq!(level(&r, 0), 20.0);
+    assert!(at(&mut r, start, 1.9).is_empty());
+    assert_eq!(level(&r, 0), 20.0);
+    let view = r.view(0).unwrap();
+    assert_eq!(view["waiting"][0]["at"], 3);
+
+    // The user does something else meanwhile, and keeps their own selection.
+    lines(&mut r, &["f 5", "dimmer 10"]);
+    at(&mut r, start, 2.5);
+    assert_eq!((level(&r, 0), level(&r, 4)), (40.0, 10.0));
+    assert_eq!(r.view(0).unwrap()["selection"], serde_json::json!([5]));
+    // 4 s from when the first wait was over, and not from when it was seen.
+    at(&mut r, start, 5.9);
+    assert_eq!(level(&r, 0), 40.0);
+    at(&mut r, start, 6.5);
+    assert_eq!((level(&r, 0), level(&r, 4)), (60.0, 10.0));
+    assert!(r.due().is_none());
+    assert_eq!(r.view(0).unwrap()["waiting"], serde_json::json!([]));
+}
+
+#[test]
+fn a_macro_that_waits_can_be_stopped() {
+    let mut r = show();
+    lines(
+        &mut r,
+        &["record", "f 1", "dimmer 20", "wait 2", "dimmer 40"],
+    );
+    lines(&mut r, &["macro Up", "clear", "f none"]);
+    let far = |r: &mut Runner| at(r, Instant::now(), 60.0);
+    assert_eq!(say(&mut r, "halt"), "no macro waits");
+    // Twice is once, from the beginning.
+    lines(&mut r, &["run Up", "run Up"]);
+    assert_eq!(r.view(0).unwrap()["waiting"].as_array().unwrap().len(), 1);
+    assert_eq!(say(&mut r, "halt Up"), "macro 1 Up stopped at step 3 of 4");
+    far(&mut r);
+    assert_eq!(level(&r, 0), 20.0);
+    // Undo takes back the macro, and the rest does not come.
+    lines(&mut r, &["clear", "f none", "run Up", "undo"]);
+    assert!(r.due().is_none());
+    assert_eq!(values(&r), 0);
+    // With nothing between, all of it is one step.
+    say(&mut r, "run Up");
+    far(&mut r);
+    assert_eq!(level(&r, 0), 40.0);
+    say(&mut r, "undo");
+    assert_eq!(values(&r), 0);
+}
+
+#[test]
+fn waits_in_macros_that_run_others() {
+    let mut r = show();
+    lines(&mut r, &["record", "f 1", "wait 1", "cyan 30", "macro In"]);
+    lines(&mut r, &["record", "run In", "c 2", "macro Out", "clear"]);
+    lines(&mut r, &["f none", "r"]);
+    let start = Instant::now();
+    say(&mut r, "run Out");
+    // The cue gets another number, and is still the same.
+    say(&mut r, "renumber cue 2 7");
+    assert_eq!((values(&r), r.cue()), (0, None));
+    assert!(at(&mut r, start, 1.5).is_empty());
+    assert_eq!((values(&r), r.cue().as_deref()), (1, Some("7")));
+
+    // What goes wrong later is told.
+    let start = Instant::now();
+    lines(&mut r, &["run Out", "delete cue 7"]);
+    let wrong = at(&mut r, start, 1.5);
+    assert_eq!(wrong.len(), 1);
+    assert!(
+        wrong[0].starts_with("macro 2 Out stopped at step 2: "),
+        "{wrong:?}"
+    );
+    assert_eq!(r.view(0).unwrap()["wrong"][0], 1);
+}
+
+#[test]
+fn waits_are_put_in_and_taken_out() {
+    let mut r = show();
+    lines(&mut r, &["record", "f 1", "cyan 30", "macro One"]);
+    lines(&mut r, &["insert 1 2 wait 0.5 s", "add 1 wait 1 beat"]);
+    let mut r = open(&r.snapshot().dumps()).unwrap();
+    assert_eq!(
+        say(&mut r, "macros"),
+        "1 One\n  1. f 1 (Select units, a group or cells: f 1)\n  2. wait 0.5 s (Wait: 0.5 s)\n  3. cyan 30 (Set a value: cyan 30)\n  4. wait 1 beat (Wait: 1 beat)"
+    );
+    say(&mut r, "cut 1 2");
+    for (line, why) in [
+        ("add 1 wait", "only a macro can wait"),
+        ("add 1 wait 0", "more than 0"),
+        ("add 1 wait -1", "more than 0"),
+        ("add 1 wait NaN", "more than 0"),
+        ("add 1 wait 1 day", "for example"),
+        ("add 1 wait 3601", "at most 3600"),
+        ("insert 1 9 wait 1", "no step 9"),
+        ("insert 1 0 wait 1", "no step 0"),
+        ("key F5 wait 1", "only a macro can wait"),
+    ] {
+        let e = error(&mut r, line);
+        assert!(e.contains(why), "{line}: {e}");
+    }
 }

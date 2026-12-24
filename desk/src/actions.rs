@@ -105,6 +105,7 @@ pub const ACTIONS: &[Action] = &[
     a(Play, "r all", "Release every cue list"),
     a(Play, "level PERCENT [LIST]", "Level of a cue list"),
     a(Play, "run MACRO", "Run a macro"),
+    a(Play, "halt [MACRO]", "Stop macros that wait"),
     a(Play, "master PERCENT", "Master"),
     a(Play, "blackout [on|off]", "Blackout on or off"),
     a(Select, "f UNITS", "Select units, a group or cells"),
@@ -227,6 +228,12 @@ pub const ACTIONS: &[Action] = &[
         "Save what was recorded as a macro",
     ),
     a(Things, "add MACRO COMMAND", "Add a step to a macro"),
+    a(
+        Things,
+        "insert MACRO STEP COMMAND",
+        "Put a step into a macro before another",
+    ),
+    a(Things, "wait NUMBER [s|beats]", "Wait, in a macro"),
     a(Things, "cut MACRO STEP", "Take a step out of a macro"),
     a(Things, "key KEY COMMAND", "Give a key something to do"),
     a(Things, "key KEY off", "Take away what a key does"),
@@ -319,8 +326,10 @@ const MORE: &[(&str, &str)] = &[
     ("spread", "0 is all units together"),
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),
     ("record", "everything that changes the light, the selection or the show is a step. Files and what only tells something are not"),
-    ("run", "all steps at once. One undo takes back what it changed"),
-    ("add", "for example add 2 g 1"),
+    ("run", "all steps at once, up to a wait. One undo takes back what it changed. Run it again while it waits, and it starts over"),
+    ("add", "for example add 2 g 1, or add 2 wait 4 beats"),
+    ("insert", "for example insert 2 1 wait 3 before the first step of macro 2"),
+    ("wait", "while a macro is recorded it is a step. The desk can be used while a macro waits"),
     ("delete", "a name works as well as a number"),
     ("plugin", "what a plugin of your own may do can be more than one of them"),
 ];
@@ -389,7 +398,10 @@ pub fn name_of(line: &str) -> Option<&'static str> {
 pub fn is_step(line: &str) -> bool {
     let word = line.split(' ').next().unwrap_or_default();
     let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
-    let not = ["undo", "redo", "record", "macro", "add", "cut", "key"].contains(&word);
+    let not = [
+        "undo", "redo", "record", "macro", "add", "insert", "cut", "key",
+    ]
+    .contains(&word);
     let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);
     !(not || tells || same.any(|a| a.kind == File || (a.kind == Tell && a.form == line)))
 }

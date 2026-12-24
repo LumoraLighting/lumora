@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Display;
 use std::net::SocketAddrV4;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumora_engine::cells;
 use lumora_engine::client::Client;
@@ -35,9 +35,10 @@ use serde_json::{json, Value};
 
 use crate::actions;
 use crate::canvas::{self, Page};
-use crate::editor::{self, Editor, Target};
-use crate::history::{History, Snapshot};
+use crate::editor::{self, Editor, Place, Target};
+use crate::history::{History, Made, Snapshot};
 use crate::keys::{Line, Piece};
+use crate::macros;
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
 use crate::show::{List, Show};
@@ -158,6 +159,24 @@ struct Sent {
 /// The presets in each cue, by list and cue id, and the revision that it is for.
 type Linked = (u64, BTreeMap<(u64, String), Vec<String>>);
 
+/// A macro that has begun, and which steps are done.
+struct Begun {
+    id: String,
+    name: String,
+    /// As they were when it began.
+    lines: Vec<Line>,
+    at: usize,
+}
+
+struct Waiting {
+    /// Each was started by the one before.
+    frames: Vec<Begun>,
+    gesture: Option<u64>,
+    made: Made,
+    place: Place,
+    due: Instant,
+}
+
 pub struct Runner {
     link: Link,
     /// Which show it is, for the engine.
@@ -175,9 +194,11 @@ pub struct Runner {
     pages: Vec<Page>,
     /// Goes up with every change of the pages, also over a restart.
     pages_count: u64,
-    /// The macros that run now, each started by the one before.
-    inside: Vec<String>,
     macros_run: u64,
+    /// The macros that go on later.
+    waiting: Vec<Waiting>,
+    /// What went wrong last in one that had waited, and how many times.
+    wrong: (u64, String),
     /// Of the plugins, by name. The show in the editor has none.
     settings: BTreeMap<String, Settings>,
     saved_settings: BTreeMap<String, Settings>,
@@ -185,6 +206,11 @@ pub struct Runner {
     settings_count: u64,
     /// For release, and for cues without their own timing.
     fade: FadeSettings,
+}
+
+/// Seconds, for people.
+fn short(wait: Duration) -> f64 {
+    (wait.as_secs_f64() * 100.0).round() / 100.0
 }
 
 fn text(e: impl Display) -> String {
@@ -255,8 +281,9 @@ impl Runner {
             settings,
             settings_count: 0,
             pages,
-            inside: Vec::new(),
             macros_run: 0,
+            waiting: Vec::new(),
+            wrong: (0, String::new()),
             pages_count: since.map_or(1, |t| t.as_millis() as u64),
             link: Link::Here(Box::new(Stage::new()?)),
             id: None,
@@ -555,6 +582,11 @@ impl Runner {
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         let before = self.editor.revision();
         self.editor.set_what(line);
+        if line.trim() == "undo" {
+            // One that is taken back must not go on.
+            let last = self.editor.last_gesture();
+            self.waiting.retain(|w| last.is_none() || w.gesture != last);
+        }
         let reply = self.one(line, now_us)?;
         if matches!(reply, Reply::Text(_)) {
             self.editor.record(line, before);
@@ -562,34 +594,168 @@ impl Runner {
         Ok(reply)
     }
 
-    /// Do all steps of a macro. They are one undo step.
+    /// Do the steps of a macro, up to a wait. They are one undo step.
     fn run_macro(&mut self, which: &str, now_us: i64) -> Result<Reply, String> {
-        let (id, name, steps) = self.editor.steps_of(which)?;
-        if self.inside.contains(&id) {
-            return Err(format!("{name} runs itself"));
-        }
+        let frame = self.frame(which)?;
+        // It starts over.
+        self.waiting.retain(|w| w.frames[0].id != frame.id);
         let gesture = self.editor.gesture();
         if gesture.is_none() {
             // Unlike those of a page, which are smaller.
             self.macros_run += 1;
             self.editor.set_gesture(Some((1 << 63) + self.macros_run));
         }
-        self.inside.push(id);
-        let mut result = Ok(());
-        for (i, step) in steps.iter().enumerate() {
-            let done = match self.one(step, now_us) {
-                Ok(Reply::Text(_)) => Ok(()),
-                Ok(_) => Err("a macro cannot do this".to_string()),
-                Err(e) => Err(e),
+        let (name, steps) = (frame.name.clone(), frame.lines.len());
+        let mut frames = vec![frame];
+        let result = self.steps(&mut frames, now_us);
+        let own = self.editor.gesture();
+        self.editor.set_gesture(gesture);
+        Ok(Reply::Text(match result? {
+            None => format!("{name} is done, {steps} steps"),
+            Some(wait) => {
+                let done = frames[0].at;
+                self.waiting.push(Waiting {
+                    frames,
+                    gesture: own,
+                    made: self.editor.made().clone(),
+                    place: self.editor.place(),
+                    due: Instant::now() + wait,
+                });
+                format!("{name} waits {} s at step {done} of {steps}", short(wait))
+            }
+        }))
+    }
+
+    fn frame(&self, which: &str) -> Result<Begun, String> {
+        let (id, name, lines) = self.editor.steps_of(which)?;
+        Ok(Begun {
+            id,
+            name,
+            lines,
+            at: 0,
+        })
+    }
+
+    /// Go on until all is done, or until there is something to wait for.
+    fn steps(&mut self, frames: &mut Vec<Begun>, now_us: i64) -> Result<Option<Duration>, String> {
+        while let Some(frame) = frames.last_mut() {
+            let Some(line) = frame.lines.get(frame.at).cloned() else {
+                frames.pop();
+                continue;
             };
-            if let Err(e) = done {
-                result = Err(format!("{name} stopped at step {} ({step}): {e}", i + 1));
-                break;
+            frame.at += 1;
+            match self.step(&line, frames, now_us) {
+                Ok(None) => {}
+                Ok(wait) => return Ok(wait),
+                Err(e) => {
+                    let at = |e, f: &Begun| {
+                        let line = self.editor.command_of(&f.lines[f.at - 1]);
+                        let line = line.map_or(String::new(), |line| format!(" ({line})"));
+                        format!("{} stopped at step {}{line}: {e}", f.name, f.at)
+                    };
+                    return Err(frames.iter().rev().fold(e, at));
+                }
             }
         }
-        self.inside.pop();
-        self.editor.set_gesture(gesture);
-        result.map(|()| Reply::Text(format!("{name} is done, {} steps", steps.len())))
+        Ok(None)
+    }
+
+    fn step(
+        &mut self,
+        line: &Line,
+        frames: &mut Vec<Begun>,
+        now_us: i64,
+    ) -> Result<Option<Duration>, String> {
+        // Now, as it can have got another number while the macro waited.
+        let line = self.editor.command_of(line)?;
+        match line.split_once(' ') {
+            Some(("wait", words)) => return self.wait(words, now_us).map(Some),
+            Some(("run", which)) => {
+                let frame = self.frame(which)?;
+                if frames.iter().any(|f| f.id == frame.id) {
+                    return Err(format!("{} runs itself", frame.name));
+                }
+                frames.push(frame);
+                return Ok(None);
+            }
+            _ => {}
+        }
+        match self.one(&line, now_us)? {
+            Reply::Text(_) => Ok(None),
+            _ => Err("a macro cannot do this".into()),
+        }
+    }
+
+    fn wait(&self, words: &str, now_us: i64) -> Result<Duration, String> {
+        macros::wait(words, f64::from(self.tempo(now_us)) / SPEED_UNIT)
+    }
+
+    /// When the next macro goes on, if one waits.
+    pub fn due(&self) -> Option<Instant> {
+        self.waiting.iter().map(|w| w.due).min()
+    }
+
+    /// Let the macros go on that have waited long enough. Call this at
+    /// [`Runner::due`]. Returns what went wrong.
+    pub fn go_on(&mut self, now: Instant, now_us: i64) -> Vec<String> {
+        let mut wrong = Vec::new();
+        loop {
+            let ready = self
+                .waiting
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.due <= now);
+            let Some((i, _)) = ready.min_by_key(|(_, w)| w.due) else {
+                return wrong;
+            };
+            let mut job = self.waiting.remove(i);
+            // It works where it was, and so does the user.
+            let (here, made) = (self.editor.place(), self.editor.made().clone());
+            let moved = here != job.place;
+            self.editor.set_place(job.place);
+            self.editor.set_made(job.made.clone());
+            self.editor.set_gesture(job.gesture);
+            let result = self.steps(&mut job.frames, now_us);
+            self.editor.set_gesture(None);
+            self.editor.set_made(made);
+            job.place = self.editor.place();
+            if moved {
+                self.editor.set_place(here);
+            }
+            match result {
+                Ok(None) => {}
+                Ok(Some(wait)) => {
+                    // From when it should have been, so that it keeps the time.
+                    job.due += wait;
+                    self.waiting.push(job);
+                }
+                Err(e) => {
+                    self.wrong = (self.wrong.0 + 1, e.clone());
+                    wrong.push(e);
+                }
+            }
+        }
+    }
+
+    /// Stop the macros that wait, or one of them.
+    fn halt(&mut self, which: &str) -> Result<String, String> {
+        let id = match which {
+            "" => None,
+            which => Some(self.editor.macro_id(which)?),
+        };
+        let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|w| id.as_ref().is_none_or(|id| w.frames[0].id == *id));
+        self.waiting = stay;
+        let tell = |w: &Waiting| {
+            let f = &w.frames[0];
+            format!("{} stopped at step {} of {}", f.name, f.at, f.lines.len())
+        };
+        let lines: Vec<String> = gone.iter().map(tell).collect();
+        Ok(match lines.is_empty() {
+            true => "no macro waits".into(),
+            false => lines.join("\n"),
+        })
     }
 
     /// [`Runner::command`] without recording it.
@@ -627,6 +793,17 @@ impl Runner {
                 None
             }
             ("run", which) if !which.is_empty() => return self.run_macro(which, now_us),
+            ("halt", which) => return self.halt(which).map(Reply::Text),
+            ("wait", words) if !words.is_empty() => {
+                let wait = self.wait(words, now_us)?;
+                if self.editor.recorded().is_none() {
+                    return Err("only a macro can wait. Use wait while you record one, or add MACRO wait SECONDS".into());
+                }
+                return Ok(Reply::Text(format!(
+                    "the macro waits {} s here",
+                    short(wait)
+                )));
+            }
             ("p", "") => Some(Do::Pause),
             ("s", "") => None,
             ("tap", "") => {
@@ -1226,6 +1403,12 @@ impl Runner {
             "redo": self.editor.next().1,
             "changes": self.editor.log().0.last(),
             "recording": recorded,
+            "waiting": self.waiting.iter().map(|w| json!({
+                "name": w.frames[0].name,
+                "at": w.frames[0].at,
+                "steps": w.frames[0].lines.len(),
+            })).collect::<Vec<_>>(),
+            "wrong": self.wrong,
             "deleted": self.editor.deleted(),
             "keys": self.editor.keys().into_iter().map(|(key, line, does, pieces)| json!({
                 "key": key,

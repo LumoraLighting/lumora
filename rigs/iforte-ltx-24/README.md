@@ -67,6 +67,8 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `help`, `help store` | All that can be done, or more about one command. **Find** at the top of the page (Ctrl or Cmd and K) finds the same, and everything in the show by name, number, tag or note |
 | `record`, `macro 1 Intro`, `run Intro` | Record what you do, save it as a macro, and do it all again. `record off` stops and keeps nothing |
 | `macros`, `add 1 c 2`, `cut 1 3` | The macros and their steps, one more step for macro 1, and its third step out |
+| `wait 2`, `add 1 wait 4 beats`, `insert 1 3 wait 2` | Wait in a macro: while it is recorded, last in macro 1, or before its third step |
+| `halt`, `halt 1` | Stop the macros that wait, or only macro 1 |
 | `key F5 c 2`, `key F5 off` | Give a key something to do, or take it away. In Find, Set key does the same. F5 stays with that cue when it gets another number |
 | `keys` | What the keys do. Also under Settings |
 | `deleted` | What was deleted and can be brought back, newest first. Also under File |
