@@ -677,7 +677,10 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         let off = ACTIONS.iter().find(|a| a.form == "place UNITS off");
         return off.map(|a| a.name);
     }
-    if line.starts_with("aim ") && line.contains(" at target ") {
+    // A group can have `at target` in its name, before a point.
+    let words: Vec<&str> = line.split(' ').collect();
+    let point = matches!(words[..], [.., "at", _, _, _]);
+    if line.starts_with("aim ") && line.contains(" at target ") && !point {
         let at = ACTIONS
             .iter()
             .find(|a| a.form == "aim UNITS at target NAME");

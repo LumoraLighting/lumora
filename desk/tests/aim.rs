@@ -1,3 +1,4 @@
+use lumora_desk::actions::name_of;
 use lumora_desk::aim::{aim, direction, floor, Angles, Lamp, Travel};
 use lumora_desk::runner::{Reply, Runner};
 use lumora_engine::profile::{Physical, Profile, Unit};
@@ -763,4 +764,74 @@ fn a_target_written_wrong_changes_nothing() {
         assert!(error.starts_with("wrong use of aim\n"), "{line}: {error}");
     }
     assert_eq!(r.show(), show);
+}
+
+#[test]
+fn a_key_and_a_macro_keep_the_group_that_is_aimed() {
+    let mut r = rigged();
+    for line in [
+        "f 1",
+        "group Front",
+        "f 2",
+        "group Back",
+        "target Mic 0 2 0",
+    ] {
+        run(&mut r, line);
+    }
+    for (line, reply) in [
+        (
+            "key F5 aim group 1 at target Mic",
+            "F5 is for: Aim units at a target: group 1 Front at target 1 Mic",
+        ),
+        (
+            "key F6 aim front at 0 2 0",
+            "F6 is for: Aim units at a point: group 1 Front at 0 2 0",
+        ),
+        (
+            "key F7 aim group 1, Back at 0 2 0",
+            "F7 is for: Aim units at a point: group 1 Front group 2 Back at 0 2 0",
+        ),
+    ] {
+        assert_eq!(run(&mut r, line), reply, "{line}");
+    }
+    run(&mut r, "record");
+    run(&mut r, "aim group 1 at target Mic");
+    run(&mut r, "macro Sing");
+    run(&mut r, "record");
+    run(&mut r, "aim Front at 2 3 0");
+    run(&mut r, "macro Point");
+    // Another group takes the old number and name.
+    run(&mut r, "renumber group 1 7");
+    run(&mut r, "name group 7 Kit");
+    run(&mut r, "f 2");
+    run(&mut r, "group 1 Front");
+    let keys = run(&mut r, "keys");
+    for kept in [
+        "F5: aim group 7 at target 1 (",
+        "F6: aim group 7 at 0 2 0 (",
+        "F7: aim group 7 group 2 at 0 2 0 (",
+    ] {
+        assert!(keys.contains(kept), "{kept}: {keys}");
+    }
+    for (name, to) in [("Sing", [0.0, 2.0, 0.0]), ("Point", [2.0, 3.0, 0.0])] {
+        run(&mut r, "clear");
+        run(&mut r, &format!("run {name}"));
+        assert_eq!(held(&r), [1], "{name}");
+        points(&r, 1, [-3.0, 0.0, 6.0], to);
+    }
+}
+
+#[test]
+fn a_point_after_a_group_is_not_called_a_target() {
+    let mut r = rigged();
+    run(&mut r, "f 1");
+    run(&mut r, "group Look at target");
+    assert_eq!(
+        run(&mut r, "key F5 aim Look at target at 0 2 0"),
+        "F5 is for: Aim units at a point: group 1 Look at target at 0 2 0"
+    );
+    assert_eq!(
+        name_of("aim Look at target at 0 2 0"),
+        Some("Aim units at a point")
+    );
 }

@@ -994,6 +994,32 @@ fn between(word: &str, min: f64, max: f64) -> Result<f64, String> {
         .ok_or_else(|| format!("{word} is not a number from {min} to {max}"))
 }
 
+/// The group that these words begin with, as `group NUMBER` or its name, and
+/// the words after it.
+#[allow(clippy::type_complexity)]
+fn group_at<'a, 'b>(
+    groups: &objects::Objects<Vec<String>>,
+    words: &'a [&'b str],
+) -> Result<Option<(String, &'a [&'b str])>, String> {
+    if let ["group", number, rest @ ..] = words {
+        if number.parse::<u64>().is_ok() {
+            return Ok(Some((groups.find(number)?, rest)));
+        }
+    }
+    // The longest name, so that `front left` goes before `front`.
+    let fits = |g: &objects::Object<Vec<String>>| {
+        let name = objects::plain(&g.about.name);
+        let mut name = name.split(' ');
+        let count = name.clone().count();
+        let same =
+            words.len() >= count && name.by_ref().zip(words).all(|(n, w)| n == w.to_lowercase());
+        same.then_some(count)
+    };
+    let found = groups.iter().filter_map(|(id, g)| Some((fits(g)?, id)));
+    let found = found.max_by_key(|(count, _)| *count);
+    Ok(found.map(|(count, id)| (id.clone(), &words[count..])))
+}
+
 /// X, Y and Z in metres.
 fn point(words: [&str; 3]) -> Result<[f64; 3], String> {
     let far = show::FARTHEST_M;
@@ -3657,32 +3683,15 @@ impl Editor {
         Ok(found)
     }
 
-    /// The group that these words begin with, as `group NUMBER` or its name, and
-    /// the words after it.
+    /// The units of the group that these words begin with, and the words after it.
     #[allow(clippy::type_complexity)]
     fn group_in<'a, 'b>(
         &self,
         words: &'a [&'b str],
     ) -> Result<Option<(&[String], &'a [&'b str])>, String> {
         let groups = &self.state.show.groups;
-        if let ["group", number, rest @ ..] = words {
-            if number.parse::<u64>().is_ok() {
-                let id = groups.find(number)?;
-                return Ok(groups.get(&id).map(|g| (g.holds.as_slice(), rest)));
-            }
-        }
-        // The longest name, so that `front left` goes before `front`.
-        let fits = |g: &objects::Object<Vec<String>>| {
-            let name = objects::plain(&g.about.name);
-            let mut name = name.split(' ');
-            let count = name.clone().count();
-            let same = words.len() >= count
-                && name.by_ref().zip(words).all(|(n, w)| n == w.to_lowercase());
-            same.then_some(count)
-        };
-        let found = groups.iter().filter_map(|(_, g)| Some((fits(g)?, g)));
-        let found = found.max_by_key(|(count, _)| *count);
-        Ok(found.map(|(count, g)| (g.holds.as_slice(), &words[count..])))
+        let found = group_at(groups, words)?;
+        Ok(found.and_then(|(id, rest)| Some((groups.get(&id)?.holds.as_slice(), rest))))
     }
 
     /// `25` for a unit and `25.3` for a cell.
@@ -4944,11 +4953,7 @@ impl State {
                 ]
             }
             ["f", "group", number] => vec![say(&["f"]), Piece::Group(show.groups.find(number)?)],
-            ["aim", rest @ ..] if at_target(&show.targets, rest).is_some() => {
-                let (units, id) = at_target(&show.targets, rest).ok_or("no target")??;
-                let start = format!("aim {} at target", units.join(" "));
-                vec![Piece::Text(start), Piece::Target(id)]
-            }
+            ["aim", rest @ ..] => self.keep_aim(rest)?.unwrap_or_else(|| vec![say(&words)]),
             ["f", rest @ ..]
                 if rest.first().is_some_and(|w| w.parse::<f64>().is_err())
                     && show.groups.find(&rest.join(" ")).is_ok() =>
@@ -4960,6 +4965,50 @@ impl State {
             }
             _ => vec![say(&words)],
         })
+    }
+
+    /// `aim` with its groups and its target by their ids. `None` if it has
+    /// neither, so that it is kept as it is written.
+    fn keep_aim(&self, words: &[&str]) -> Result<Option<Line>, String> {
+        let show = &self.show;
+        let (units, end, target) = match at_target(&show.targets, words) {
+            Some(found) => {
+                let (units, id) = found?;
+                (units, "at target".to_string(), Some(id))
+            }
+            None => match words {
+                [units @ .., "at", x, y, z] => (units, format!("at {x} {y} {z}"), None),
+                _ => return Ok(None),
+            },
+        };
+        let written = units.join(" ");
+        // As `f` reads them. What ends in a comma is refused when it is done.
+        let spaced = written.replace([',', '+'], " ").replace('-', " thru ");
+        let spaced: Vec<&str> = spaced.split_whitespace().collect();
+        let mut line = Vec::new();
+        let mut text = vec!["aim"];
+        let mut rest = spaced.as_slice();
+        while let [first, tail @ ..] = rest {
+            if let Some((id, tail)) = group_at(&show.groups, rest)? {
+                if !text.is_empty() {
+                    line.push(Piece::Text(text.join(" ")));
+                    text.clear();
+                }
+                line.push(Piece::Group(id));
+                rest = tail;
+            } else {
+                text.push(first);
+                rest = tail;
+            }
+        }
+        if line.is_empty() || written.ends_with([',', '+']) {
+            let start = || Piece::Text(format!("aim {written} {end}"));
+            return Ok(target.map(|id| vec![start(), Piece::Target(id)]));
+        }
+        text.push(&end);
+        line.push(Piece::Text(text.join(" ")));
+        line.extend(target.map(Piece::Target));
+        Ok(Some(line))
     }
 
     /// The command with the numbers of today.
@@ -5008,11 +5057,20 @@ impl State {
             return format!("Wait: {long}");
         }
         let name = actions::name_of(&command).unwrap_or(actions::SET);
-        // Which units too, as the target alone does not say it.
-        if let ([Piece::Text(start), Piece::Target(_)], [target]) = (&line[..], &things[..]) {
-            let units = start.strip_prefix("aim ");
-            let units = units.and_then(|u| u.strip_suffix(" at target"));
-            return format!("{name}: {} at {target}", units.unwrap_or(start));
+        // All of an aim, as its things alone do not say which units go where.
+        let aim = matches!(&line[..], [Piece::Text(t), ..] if t == "aim" || t.starts_with("aim "));
+        if aim && !things.is_empty() {
+            let word = |piece: &Piece| match piece {
+                Piece::Text(text) => Some(text.clone()),
+                // The text before it has the word `target`.
+                Piece::Target(id) => {
+                    let about = &show.targets.get(id)?.about;
+                    Some(format!("{} {}", about.number, about.name))
+                }
+                other => thing(other),
+            };
+            let all = line.iter().filter_map(word).collect::<Vec<_>>().join(" ");
+            return format!("{name}: {}", all.strip_prefix("aim ").unwrap_or(&all));
         }
         match things.is_empty() {
             true if actions::ACTIONS.iter().any(|a| a.start() == command) => name.to_string(),
