@@ -141,7 +141,7 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .pad.colour { filter: brightness(.85); background-image: linear-gradient(transparent, #fff), linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00); }
 .pad i { position: absolute; width: 22px; height: 22px; margin: -11px; border-radius: 50%; background: var(--text); border: 3px solid var(--ground); pointer-events: none; }
 .many { display: grid; grid-template-rows: minmax(48px, 1fr) auto; overflow: auto; gap: var(--gap); height: 100%; }
-.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); grid-auto-rows: minmax(44px, 100px); gap: 5px; overflow: auto; min-height: 0; }
+.tiles { position: relative; display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); grid-auto-rows: minmax(44px, 100px); gap: 5px; overflow: auto; min-height: 0; }
 .body > .tiles { height: 100%; }
 .tiles button { min-height: 0; padding: 0 4px; overflow: hidden; overflow-wrap: anywhere; line-height: 1.2; }
 .tiles button:has(.symbol) { display: flex; align-items: center; justify-content: center; gap: var(--gap); }
@@ -154,6 +154,11 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .many .top { flex-wrap: nowrap; align-items: center; justify-content: end; }
 .many .top > .row { flex: 1; }
 .many .change textarea { resize: vertical; min-height: 48px; padding: 6px 12px; line-height: 1.25; }
+.uses { display: grid; gap: 4px; min-width: 0; }
+.uses div { display: flex; align-items: center; gap: var(--gap); overflow-x: auto; white-space: nowrap; }
+.uses button { flex: none; }
+.uses p, .uses span { margin: 0; color: var(--muted); font-size: var(--size-small); white-space: pre-line; overflow-wrap: anywhere; }
+.uses button { min-height: 30px; padding: 0 10px; font-size: var(--size-small); }
 .many .edit { justify-self: end; }
 .many .new-list { display: flex; }
 .many [hidden] { display: none; }

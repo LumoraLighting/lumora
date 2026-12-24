@@ -326,3 +326,60 @@ fn colours_of_cues_from_before_the_notes_are_kept() {
     say(&mut r, "note cue 1 Soft");
     assert!(!r.show().contains("colours"));
 }
+
+#[test]
+fn the_desk_tells_where_a_preset_is_used() {
+    let mut r = open("[]").unwrap();
+    for line in [
+        "f 1",
+        "cyan 100",
+        "preset Warm",
+        "store 1",
+        "name 1 Doors",
+        "store 2",
+        "clear",
+        "f 1",
+        "cyan 10",
+        "preset Cold",
+        "clear",
+    ] {
+        say(&mut r, line);
+    }
+    let presets = |r: &Runner, i: usize| r.view(0).unwrap()["cues"][i]["presets"].clone();
+    assert_eq!(
+        say(&mut r, "uses preset warm"),
+        "preset 1 Warm is in cue 1 Doors, cue 2"
+    );
+    assert_eq!(say(&mut r, "uses preset 2"), "no cue uses preset 2 Cold");
+    assert_eq!(say(&mut r, "uses cue 1"), "cue 1 has preset 1 Warm");
+    assert_eq!(presets(&r, 1), serde_json::json!(["preset-1"]));
+    // Another value in its place, and it is not used there any more.
+    for line in ["f 1", "cyan 30", "store 2", "clear"] {
+        say(&mut r, line);
+    }
+    assert_eq!(presets(&r, 1), serde_json::json!([]));
+    assert_eq!(say(&mut r, "uses cue 2"), "no presets in cue 2");
+    say(&mut r, "undo");
+    say(&mut r, "undo");
+    assert_eq!(presets(&r, 1), serde_json::json!(["preset-1"]));
+    // In all lists.
+    for line in [
+        "clear",
+        "list 3 Song",
+        "f 1",
+        "use cold",
+        "store 1",
+        "clear",
+    ] {
+        say(&mut r, line);
+    }
+    assert_eq!(
+        say(&mut r, "uses preset 2"),
+        "preset 2 Cold is in cue 1 in list 3 Song"
+    );
+    assert!(error(&mut r, "uses preset 7").contains("no preset 7"));
+    assert!(error(&mut r, "uses list 1").contains("wrong use"));
+    say(&mut r, "f 1");
+    say(&mut r, "group Front");
+    assert!(say(&mut r, "uses group 1").contains("1 Front"));
+}

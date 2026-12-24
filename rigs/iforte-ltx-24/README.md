@@ -63,6 +63,7 @@ Add `--cues shows/my-show.json` to the command. A new file starts as an empty sh
 | `colour cue 2 4` | Mark a cue with a colour from 1 to 6, or `off` |
 | `note cue 2 Wait for the singer` | Something to remember, or `off`. `note cue 2` shows it. Also for `group`, `preset` and `list` |
 | `tag cue 2 ballad, act one` | Tags to find things by. `untag cue 2 ballad` takes one off, and `tags` shows what has which |
+| `uses preset 3` | The cues that a preset is in. `uses cue 2` shows the presets in a cue |
 | `renumber list 2 5`, `name list 5 Song`, `colour list 5 3` | Another number, name or colour for a cue list. Buttons for it go on working |
 | `list`, `undo`, `redo` | Show the cues, take back a change, do it again |
 | `save`, `save shows/other.json` | Save the show. With a new name, you go on in the copy |
@@ -216,7 +217,7 @@ r 2
 - Pause, tempo, master and blackout are for all lists.
 - Groups and presets are shared. A preset that changes does so in all lists.
 - A list without a time of its own for release fades out in the time from `--fade`. The time is for release and for deleting the list, not for its cues. A show with such a time cannot be opened with an older Lumora.
-- On the control page, make one in **Cue lists**. Each has its own Go, Release and level there, and the priority and the seconds to fade out are for the list you press. Press Edit in that part to give the list another number, name or colour, tags or a note, or to delete it. The part Cues has the same for its cues, and shows the notes. Groups and Presets have a button for each tag, which shows only those with it. The other parts for cues are each for one list, which you choose with Edit.
+- On the control page, make one in **Cue lists**. Each has its own Go, Release and level there, and the priority and the seconds to fade out are for the list you press. Press Edit in that part to give the list another number, name or colour, tags or a note, or to delete it. The part Cues has the same for its cues, and shows the notes. Groups and Presets have a button for each tag, which shows only those with it. Edit also tells where the thing is used. Press a place on the canvas to go there. Buttons in Companion are not shown. The other parts for cues are each for one list, which you choose with Edit.
 - Shows from before open as they were, with their cues in list 1. A show with several lists cannot be opened by older versions of Lumora.
 
 ### More lamps and other types

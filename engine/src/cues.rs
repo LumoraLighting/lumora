@@ -849,6 +849,12 @@ impl CueList {
         gone
     }
 
+    /// The presets that values recorded in this cue come from.
+    pub fn presets_in(&self, cue_id: &str) -> Result<BTreeSet<&str>, Error> {
+        let cue = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
+        Ok(cue.links.values().map(String::as_str).collect())
+    }
+
     /// Names of all presets that cues are linked to.
     pub fn linked_presets(&self) -> BTreeSet<String> {
         let links = self.cues.values().flat_map(|c| c.links.values());
