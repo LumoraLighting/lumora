@@ -57,6 +57,13 @@ pub fn preset_value(preset: &Preset, (unit, attribute): &Key) -> Option<u16> {
     })
 }
 
+/// Whether a unit without a value of its own may take one from another unit.
+fn may_take(preset: &Preset, key: &Key) -> bool {
+    let name = effects::split(&key.1).map_or(key.1.as_str(), |(a, _)| a);
+    let held = preset.contains_key(&key.1) || preset.contains_key(&cells::plain(&key.1).0);
+    held && !effects::is_position(name) && preset_value(preset, key).is_none()
+}
+
 /// Take new values into a preset. Attributes that are not mentioned stay.
 ///
 /// Position belongs to each unit, so pan and tilt are always kept per unit. For
@@ -527,8 +534,20 @@ impl Show {
         // The preset decides if a file was edited by hand.
         for (id, preset) in show.presets.iter() {
             for list in show.lists.values_mut() {
+                // A unit without a value of its own takes one from another. Only
+                // the editor knows the types, so what the cue has stays.
+                let mut taken = Vec::new();
+                for cue in list.cues.order() {
+                    let linked = list.cues.linked(&cue, id).map_err(|e| e.to_string())?;
+                    let may = linked.into_iter().filter(|k| may_take(&preset.holds, k));
+                    taken.extend(may.map(|k| (cue.clone(), k)));
+                }
                 list.cues
                     .update_links(id, |k| preset_value(&preset.holds, k));
+                for (cue, (unit, attribute)) in taken {
+                    let linked = list.cues.link(&cue, &unit, &attribute, id);
+                    linked.map_err(|e| e.to_string())?;
+                }
             }
         }
         Ok(show)
