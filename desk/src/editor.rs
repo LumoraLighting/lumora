@@ -20,7 +20,8 @@ use crate::macros::{wait, Recording};
 use crate::masters::{Hold, Scope};
 use crate::objects::{self, About, Marks};
 use crate::show::{
-    self, is_curve, preset_value, Level, List, Preset, Show, CURVES, MAX_POINTS, PRIORITIES,
+    self, is_curve, preset_value, Level, List, Preset, PresetType, Show, CURVES, MAX_POINTS,
+    PRIORITIES,
 };
 use crate::trash::{Thrown, What};
 use lumora_engine::cells;
@@ -4064,10 +4065,12 @@ impl State {
             }
             "preset" => {
                 let id = self.show.presets.find(word)?;
-                let alone = Show {
+                let mut alone = Show {
                     presets: self.show.presets.only(&id),
                     ..Show::default()
                 };
+                alone.set_preset_type(&id, self.show.preset_type(&id))?;
+                self.show.set_preset_type(&id, PresetType::ColourFamily)?;
                 let gone = self.show.presets.remove(&id).ok_or("the preset is gone")?;
                 let mut used = Vec::new();
                 for (at, list) in &self.show.lists {
@@ -4411,6 +4414,7 @@ impl State {
                 }
                 let holds = preset.holds.clone();
                 self.show.presets.put(id, preset)?;
+                self.show.set_preset_type(id, alone.preset_type(id))?;
                 let sources = Sources::new(kinds, &self.show.families);
                 let taking = sources.of(&holds);
                 // The cues that still have its values use it again.
