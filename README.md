@@ -17,6 +17,8 @@ A Cargo workspace with two crates:
 
 A plugin is a program of its own, in any language, that connects to the engine beside the desk. `plugins/breathe` is a small one, and `desk/src/plugins.rs` describes how they are installed. `plugins/companion` is a module for Bitfocus Companion, for a Stream Deck and other button panels.
 
+Other programs and AI tools can use the same commands as the user, see [API.md](API.md).
+
 The Python modules in `lumora/` remain the reference for the engine. Needs Rust (stable, with `rustfmt` and `clippy`).
 - `bash test.sh` runs everything: Python tests, the vector check, `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test`.
 - `cargo build` builds everything; `cargo test` runs only the Rust tests.

@@ -285,6 +285,14 @@ pub const ACTIONS: &[Action] = &[
         "plugin PLUGIN play|values|master|look",
         "Let in a plugin of your own",
     ),
+    a(
+        File,
+        "app APP look|play|change",
+        "Let another program or AI in",
+    ),
+    a(File, "app APP key", "Give a program a new key"),
+    a(File, "app APP remove", "Let a program in no more"),
+    a(File, "app all on|off", "Turn all other programs on or off"),
     a(File, "q", "Quit"),
     a(File, "q!", "Quit without saving"),
     a(Tell, "help [WORD]", "What can be done"),
@@ -309,6 +317,7 @@ pub const ACTIONS: &[Action] = &[
     a(Tell, "output", "Where the universes go"),
     a(Tell, "earlier", "The versions before the last saves"),
     a(Tell, "plugins", "The plugins"),
+    a(Tell, "apps", "Other programs that are let in"),
 ];
 
 /// More about some of the words.
@@ -331,8 +340,15 @@ const MORE: &[(&str, &str)] = &[
     ("insert", "for example insert 2 1 wait 3 before the first step of macro 2"),
     ("wait", "while a macro is recorded it is a step. The desk can be used while a macro waits"),
     ("delete", "a name works as well as a number"),
+    ("app", "APP is a name that you choose, for example app claude change. look sees everything, play runs what is there, and change programs the show"),
     ("plugin", "what a plugin of your own may do can be more than one of them"),
 ];
+
+/// More about the actions with this word.
+pub fn more(word: &str) -> &'static str {
+    let found = MORE.iter().find(|(of, _)| *of == word);
+    found.map_or("", |(_, text)| text)
+}
 
 /// The action for a command that begins with what units can do.
 pub const SET: &str = "Set a value";

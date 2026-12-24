@@ -96,7 +96,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "STEP" => "1",
         "KEY" => "T",
         "COMMAND" => "g 2",
-        "PLUGIN" => "mine",
+        "PLUGIN" | "APP" => "mine",
         other => panic!("nothing for {other} in {form}"),
     }
 }

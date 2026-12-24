@@ -261,7 +261,7 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .menu .reply { white-space: pre-line; position: sticky; bottom: 0; background: var(--panel); color: var(--text); border-top: 1px solid var(--line); padding: 10px 0 0; }
 .menu .reply.error { color: var(--held); }
 .menu ul { list-style: none; padding: 0; }
-.shows { display: grid; gap: 10px; border-top: 1px solid var(--line); padding-top: 12px; max-width: 30em; }
+.shows { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; border-top: 1px solid var(--line); padding-top: 12px; max-width: 30em; }
 .shows h3 { font-size: var(--size-small); font-weight: var(--weight); color: var(--muted); }
 .shows form label { flex: 1 1 100%; }
 .shows form label input { flex: none; }
@@ -273,7 +273,7 @@ details.shows > ul, .shows details > * + * { margin-top: 8px; }
 .shows .row button { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shows .row svg { display: inline-block; vertical-align: middle; margin-right: 8px; }
 details.shows > .row { margin-top: 8px; }
-.changes li { display: grid; grid-template-columns: 5.5em 1fr auto; gap: 12px; align-items: baseline; padding: 4px 0; }
+.changes li { display: grid; grid-template-columns: 5.5em minmax(0, 1fr) auto; gap: 12px; align-items: baseline; padding: 4px 0; }
 .changes li:not(:has(time)) { display: block; }
 .changes .day { color: var(--muted); font-size: var(--size-small); padding-top: 8px; }
 .changes time { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -305,6 +305,14 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .keys { max-width: none; }
 .keys li { display: grid; grid-template-columns: 7em minmax(0, 1fr) auto; gap: 10px; align-items: center; }
 .keys li button { width: auto; }
+.shows.apps { max-width: none; }
+.apps li { display: grid; grid-template-columns: minmax(5em, 1fr) auto auto auto; gap: 8px; align-items: center; }
+.shows.apps li button { width: auto; }
+.apps b { font-weight: var(--weight); overflow-wrap: anywhere; }
+.fresh { display: grid; gap: 8px; border: 1px solid var(--line); border-radius: var(--round); padding: 12px; }
+.fresh[hidden] { display: none; }
+.fresh .row { display: grid; grid-template-columns: 11em minmax(0, 1fr) auto; align-items: center; }
+.fresh > button { justify-self: start; }
 .keys li .gone { color: var(--held); }
 .find li:hover { background: var(--chosen); }
 .find li[aria-selected=true] { background: var(--button); }

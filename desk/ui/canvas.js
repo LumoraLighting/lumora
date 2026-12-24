@@ -876,7 +876,7 @@ const menus = {
       document.body.classList.toggle("still", still);
     });
     label.append(box, "Hold the canvas still on this screen");
-    return [label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do."), keysThatDo()];
+    return [label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do."), keysThatDo(), otherPrograms()];
   },
 };
 for (const [name, content] of Object.entries(menus)) {
@@ -953,6 +953,7 @@ function draw() {
   if (bin?.isConnected) drawDeleted();
   if (changed?.isConnected) drawChanged();
   if (keyList?.isConnected) drawKeys();
+  if (appsBox?.isConnected) drawApps();
   drawRecording();
   drawWaiting();
   drawMenus();
