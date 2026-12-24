@@ -22,7 +22,7 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-058 groups and presets: id, number, name, colour
    - LUM-059 cue lists and cues in the same way
    - LUM-060 notes and tags for groups, presets, cue lists and cues. Units follow when they have a name of their own
-   - Where is it used
+   - LUM-061 where a preset, cue or cue list is used
    - Bringing back what was deleted
 2. **Actions** (17, 81, 85, 86, 92, 93, 111–116, 182, 213, 255). Done when every action can be put on a button, a key or a Stream Deck, macros can be recorded, one field finds everything, and undo works after a restart. Each action says who did it. AI tools get the same list (10, 35–37, 261–280).
 3. **Values and sources** (13–15, 40–45, 104–106, 121–126, 131–137, 366–372). Real units, relative values, several programmers with pause, freeze and masters. Done when three versions of a scene can be compared, and pressing a unit tells why it looks as it does.

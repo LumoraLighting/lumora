@@ -62,7 +62,7 @@ fn view_shows_what_is_sent() {
     assert_eq!(attribute(&v, "cyan")["programmer"], false);
     assert_eq!(v["units"][0]["levels"]["dimmer"], 65535);
     assert_eq!(v["saved"], false);
-    let cue = json!({"id": "cue-1", "number": "1", "name": null, "colour": null, "note": "", "tags": [], "current": false, "next": true,
+    let cue = json!({"id": "cue-1", "number": "1", "name": null, "colour": null, "note": "", "tags": [], "presets": [], "current": false, "next": true,
                      "time": [2.0, 4.0, 0.0], "times": {}, "follow": 9.0, "tempo": null,
                      "shifts": {}, "mib": false});
     assert_eq!(v["cues"], json!([cue]));

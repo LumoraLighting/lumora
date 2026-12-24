@@ -28,7 +28,7 @@ shift NUMBER SECONDS: the selected units start one after another, the last one S
 mib NUMBER on (or off, or mib all on): lamps that are dark before the cue move to their place in it
 group NAME: name the selected units, then f NAME, or f group NUMBER | preset NAME: name the programmer values, then use NAME, or use NUMBER | group NUMBER NAME and preset NUMBER NAME say the number too
 name preset NUMBER NAME: give it another name | renumber preset OLD NEW | colour preset NUMBER 1 to 6 (or off). The same for group, list and cue
-note cue NUMBER TEXT (or off): something to remember. Without TEXT it is shown | tag cue NUMBER TAG, TAG | untag cue NUMBER TAG | also for group, preset and list | tags: what has which tag | tags TAG
+note cue NUMBER TEXT (or off): something to remember. Without TEXT it is shown | tag cue NUMBER TAG, TAG | untag cue NUMBER TAG | also for group, preset and list | tags: what has which tag | tags TAG | uses preset NUMBER: the cues it is in | uses cue NUMBER: the presets in it
 delete cue NUMBER (or group and preset, by NUMBER or NAME) | renumber OLD NEW: for cues
 wave ATTRIBUTE PERCENT: move between the value now and this one (also chase, step, ramp) | circle SIZE | wave pan SIZE
 speed BPM | beats N: a cycle takes N beats of the tempo | spread PERCENT: 0 is all units together | stop: for all effects on the units, or speed ATTRIBUTE BPM and so on
@@ -646,6 +646,9 @@ impl Editor {
                 let tags = args[2..].join(" ");
                 self.edit(|s, _, _| s.tag(kind, which, &tags, word == "tag"))
             }
+            ("uses", [kind @ ("group" | "preset" | "cue"), _, ..]) => {
+                self.state.uses(kind, &args[1..].join(" "))
+            }
             ("tags", _) => self.state.tags(&args.join(" ")),
             ("renumber", [old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
             ("undo", []) => {
@@ -723,7 +726,7 @@ impl Editor {
                 "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
                 | "stop" | "store" | "priority" | "release" | "time" | "shift" | "mib" | "follow"
                 | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note" | "tag"
-                | "untag",
+                | "untag" | "uses",
                 _,
             ) => Err(format!("wrong use of {word}\n{HELP}")),
             _ if self.types.values().any(|p| rig::reaches(p, word))
@@ -1345,6 +1348,13 @@ pub fn list_name(list: &List) -> String {
     }
 }
 
+fn call_list(list: &List) -> String {
+    match &list.name {
+        Some(name) => format!("list {} {name}", list.number),
+        None => format!("list {}", list.number),
+    }
+}
+
 fn list_number(word: &str) -> Result<u64, String> {
     let number = word.parse().ok().filter(|n| (1..=MAX_LIST).contains(n));
     number.ok_or_else(|| format!("lists have numbers from 1 to {MAX_LIST}"))
@@ -1923,26 +1933,75 @@ impl State {
             all.push((call("preset", &o.about), &o.about.marks));
         }
         for (_, list) in self.show.ordered() {
-            let name = match &list.name {
-                Some(name) => format!("list {} {name}", list.number),
-                None => format!("list {}", list.number),
-            };
             for id in list.cues.order() {
-                let Some(marks) = list.cue_marks.get(&id) else {
-                    continue;
-                };
-                let mut cue = format!("cue {}", list.cues.number(&id).unwrap_or(&id));
-                if let Ok(Some(name)) = list.cues.name(&id) {
-                    cue += &format!(" {name}");
+                if let Some(marks) = list.cue_marks.get(&id) {
+                    all.push((self.call_cue(list, &id), marks));
                 }
-                if self.show.lists.len() > 1 {
-                    cue += &format!(" in {name}");
-                }
-                all.push((cue, marks));
             }
-            all.push((name, &list.marks));
+            all.push((call_list(list), &list.marks));
         }
         all
+    }
+
+    fn call_cue(&self, list: &List, id: &str) -> String {
+        let mut cue = format!("cue {}", list.cues.number(id).unwrap_or(id));
+        if let Ok(Some(name)) = list.cues.name(id) {
+            cue += &format!(" {name}");
+        }
+        if self.show.lists.len() > 1 {
+            cue += &format!(" in {}", call_list(list));
+        }
+        cue
+    }
+
+    /// The cues that a preset is in, or the presets in a cue.
+    fn uses(&self, kind: &str, which: &str) -> Result<String, String> {
+        let show = &self.show;
+        let of = |a: &About| format!("{} {}", a.number, a.name);
+        if kind == "group" {
+            let group = show.groups.get(&show.groups.find(which)?);
+            let name = group.map_or(which.to_string(), |g| of(&g.about));
+            return Ok(format!(
+                "cues have the units themselves, so none changes with group {name}"
+            ));
+        }
+        if kind == "cue" {
+            let list = show.lists.get(&self.list).ok_or("the list is gone")?;
+            let id = list.cues.find_number(which).map_err(text)?;
+            let id = id.ok_or_else(|| format!("no cue {which}"))?;
+            let presets = list.cues.presets_in(&id).map_err(text)?;
+            let presets = show
+                .presets
+                .iter()
+                .filter(|(p, _)| presets.contains(p.as_str()));
+            let presets: Vec<String> = presets.map(|(_, p)| of(&p.about)).collect();
+            return Ok(match presets.is_empty() {
+                true => format!("no presets in cue {which}"),
+                false => format!("cue {which} has preset {}", presets.join(", ")),
+            });
+        }
+        let id = show.presets.find(which)?;
+        let name = show
+            .presets
+            .get(&id)
+            .map_or(String::new(), |p| of(&p.about));
+        let mut cues = Vec::new();
+        for (_, list) in show.ordered() {
+            for cue in list.cues.order() {
+                if list
+                    .cues
+                    .presets_in(&cue)
+                    .map_err(text)?
+                    .contains(id.as_str())
+                {
+                    cues.push(self.call_cue(list, &cue));
+                }
+            }
+        }
+        Ok(match cues.is_empty() {
+            true => format!("no cue uses preset {name}"),
+            false => format!("preset {name} is in {}", cues.join(", ")),
+        })
     }
 
     /// What has which tag, for one tag or all.

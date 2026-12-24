@@ -142,15 +142,64 @@ const inList = (o, lines) => (theList(o).chosen ? lines : [`list ${theList(o).nu
 const cueWords = (c) => `${c.number}${c.name ? ` ${c.name}` : ""}`;
 
 const tagsIn = (text) => text.split(",").map((t) => t.trim()).filter(Boolean);
+/** Scroll `box` as little as it takes to see `e` in it. */
+const inSight = (box, e) => {
+  const [from, to] = [e.offsetTop, e.offsetTop + e.offsetHeight];
+  box.scrollTop = Math.min(from, Math.max(box.scrollTop, to - box.clientHeight));
+};
 /** What is put on a thing, to show when it is pointed at. */
 const marksOn = (o) => [o.note, o.tags.length ? `Tags: ${o.tags.join(", ")}` : ""].filter(Boolean).join("\n");
+
+// Where things are used. Of the canvas only what is known here: buttons in other
+// programs, such as Companion, are not.
+const MOST = 12;
+const some = (all) => (all.length > MOST ? `${all.slice(0, MOST).join(", ")} and ${all.length - MOST} more` : all.join(", "));
+/** Whether a cue is remembered in what was set in a plugin. `id` null is any cue of the list. */
+const holdsCue = (value, list, id) => value !== null && typeof value === "object"
+  && ((value.list === list && (id === null ? typeof value.id === "string" : value.id === id))
+    || Object.values(value).some((v) => holdsCue(v, list, id)));
+/** The parts on the canvas, and plugins, that are for a list or one of its cues. */
+function placesOf(list, id = null) {
+  const found = [];
+  for (const q of pages) {
+    q.parts.forEach((p, i) => {
+      const kind = partOf(p);
+      const chosen = (kind.choose ?? []).some((c) => c.type === "list" && p.own?.[c.id] === list);
+      if (holdsCue(p.own ?? {}, list, id) || (id === null && ((kind.list && (p.list ?? 1) === list) || chosen)))
+        found.push([`${q.name}: ${p.own?.words || kind.name}`, q.id, i]);
+    });
+  }
+  for (const [name, { settings }] of Object.entries(state.parts))
+    if (holdsCue(settings ?? {}, list, id)) found.push([`Settings of the plugin ${name}`]);
+  return found;
+}
+/** What to say about where `o` is used, and the places on the canvas. */
+const usesOf = {
+  preset(o) {
+    const several = state.lists.length > 1;
+    const cues = state.lists.flatMap((l) => cuesOf(l).filter((c) => c.presets.includes(o.id))
+      .map((c) => cueWords(c) + (several ? ` in ${listName(l)}` : "")));
+    return [cues.length ? `Used in cue ${some(cues)}` : "No cue uses it"];
+  },
+  group: () => ["Cues have the units themselves, so they do not change with the group"],
+  cue(o, list) {
+    const presets = state.presets.filter((p) => o.presets.includes(p.id)).map((p) => p.name);
+    const places = placesOf(list, o.id);
+    return [[...(presets.length ? [`Presets in it: ${some(presets)}`] : []), places.length ? "Used here:" : "No button is for this cue"].join("\n"), ...(places.length ? [places] : [])];
+  },
+  list(o) {
+    const places = placesOf(o.id);
+    return [places.length ? "Used here:" : "Nothing on the canvas is for this list", ...(places.length ? [places] : [])];
+  },
+};
 
 /**
  * The fields for one object: its number, name, colour, tags and note. `renew` gives the lines
  * that put something else in it, for the button `again`. Its name can be empty
- * if it is `plain`, and `within` makes lines ready for sending.
+ * if it is `plain`, and `within` makes lines ready for sending. `list` gives the
+ * id of the list that a cue is in.
  */
-function changer({ word, again, renew, done, plain = false, within = (lines) => lines }) {
+function changer({ word, again, renew, done, plain = false, within = (lines) => lines, list }) {
   const e = make("form", "change");
   let chosen = null;
   let loaded = { id: null, values: [] }; // what was put in the fields
@@ -178,7 +227,20 @@ function changer({ word, again, renew, done, plain = false, within = (lines) => 
   const names = make("div", "row");
   names.append(number, called);
   const hint = make("p", "none", `Press the ${word} you want to change.`);
-  e.append(hint, names, top, tags, note, buttons);
+  const uses = make("div", "uses");
+  const place = ([text, on, i]) => {
+    if (!on) return make("span", "", text);
+    const b = button(text, () => { const to = pages.find((q) => q.id === on); go(to, to.parts[i]); });
+    b.title = "Show it";
+    return b;
+  };
+  const fillUses = filled(uses, (use) => {
+    if (typeof use === "string") return make("p", "", use);
+    const row = make("div");
+    row.append(...use.map(place));
+    return row;
+  });
+  e.append(hint, names, top, uses, tags, note, buttons);
   const lines = () => {
     const [to, text] = [number.value.trim().replace(",", "."), called.value.trim()];
     if (!chosen) return [];
@@ -209,9 +271,10 @@ function changer({ word, again, renew, done, plain = false, within = (lines) => 
   const draw = (o, { fixed = false } = {}) => {
     chosen = o;
     hint.hidden = o !== null;
-    names.hidden = colours.hidden = tags.hidden = note.hidden = fresh.hidden = remove.hidden = !o;
+    names.hidden = colours.hidden = tags.hidden = note.hidden = uses.hidden = fresh.hidden = remove.hidden = !o;
     if (!o) { loaded = { id: null, values: [] }; return; }
     remove.disabled = fixed;
+    fillUses(usesOf[word](o, list?.()));
     for (const [n, b] of marks) b.setAttribute("aria-pressed", n === o.colour);
     const other = loaded.id !== o.id;
     loaded.id = o.id;
@@ -268,6 +331,7 @@ function objects(body, { word, first = [], use, again, none }) {
       if (!editing) return run(use(n));
       chosen = all.find((o) => o.id === id);
       draw(all);
+      inSight(tiles, tiles.children[all.indexOf(chosen)]);
     });
     b.append(make("small", "", n), text);
     b.title = about;
@@ -650,7 +714,7 @@ const parts = {
       const edit = button("Edit", () => turn(true), "edit");
       const change = changer({
         word: "cue", plain: true, within: (lines) => inList(o, lines),
-        again: "Store the values here", renew: (n) => [`store ${n}`], done: () => turn(false),
+        again: "Store the values here", renew: (n) => [`store ${n}`], done: () => turn(false), list: () => o.list ?? 1,
       });
       const box = make("div", "many");
       const scroll = make("div", "scroll");
@@ -663,6 +727,8 @@ const parts = {
           if (!editing) return run(`c ${number} ${theList(o).number}`);
           chosen = id;
           draw();
+          // The fields have made the list smaller.
+          inSight(scroll, all.children[cuesOf(theList(o)).findIndex((c) => c.id === id)]);
         });
         marked(b, colour);
         const about = make("div", "", name ?? "");

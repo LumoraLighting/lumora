@@ -8,6 +8,7 @@
 //! Editing commands go to the [`Editor`]. What the engine plays then follows:
 //! programmer values show at once, and so does an edit of the current cue.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Display;
 use std::net::SocketAddrV4;
@@ -154,6 +155,9 @@ struct Sent {
     values: BTreeMap<Key, u16>,
 }
 
+/// The presets in each cue, by list and cue id, and the revision that it is for.
+type Linked = (u64, BTreeMap<(u64, String), Vec<String>>);
+
 pub struct Runner {
     link: Link,
     /// Which show it is, for the engine.
@@ -162,6 +166,8 @@ pub struct Runner {
     /// As the engine last told.
     universes: Vec<i64>,
     editor: Editor,
+    /// Kept, as a control page asks often and big shows have many values.
+    linked: RefCell<Option<Linked>>,
     /// The show as last loaded or saved.
     saved: Show,
     saved_pages: Vec<Page>,
@@ -253,6 +259,7 @@ impl Runner {
             universes: Vec::new(),
             saved: show.clone(),
             editor: Editor::new(rig, show),
+            linked: RefCell::new(None),
             fade,
         };
         runner.tell(0, false)?;
@@ -857,6 +864,26 @@ impl Runner {
         result
     }
 
+    /// Bring [`Runner::linked`] up to date.
+    fn link_presets(&self) {
+        let revision = self.editor.revision();
+        let mut linked = self.linked.borrow_mut();
+        if linked.as_ref().is_some_and(|(at, _)| *at == revision) {
+            return;
+        }
+        let mut all = BTreeMap::new();
+        for (&at, list) in &self.editor.show().lists {
+            for id in list.cues.order() {
+                let presets = list.cues.presets_in(&id).unwrap_or_default();
+                let presets: Vec<String> = presets.into_iter().map(str::to_string).collect();
+                if !presets.is_empty() {
+                    all.insert((at, id), presets);
+                }
+            }
+        }
+        *linked = Some((revision, all));
+    }
+
     /// Everything a control page shows. Levels are 0 to 65535.
     pub fn view(&self, now_us: i64) -> Result<Value, String> {
         let look = self.look(now_us)?;
@@ -952,43 +979,51 @@ impl Runner {
             })
         };
         let chosen = playing(&look, self.editor.list())?;
-        let unmarked = Marks::default();
-        let cue = |list: &List, id: &String, current: Option<&String>, next: Option<&String>| {
-            let cues = &list.cues;
-            let marks = list.cue_marks.get(id).unwrap_or(&unmarked);
-            let timing = cues.timing(id).ok().flatten();
-            let seconds = |t: &FadeSettings| {
-                let s = |us: i64| us as f64 / 1e6;
-                json!([s(t.up_us), s(t.down_us), s(t.delay_us)])
-            };
-            let own = cues.own_times(id).into_iter().flatten();
-            let own: BTreeMap<&String, Value> = own.map(|(k, t)| (k, seconds(t))).collect();
-            let shifts = cues.shifts(id).into_iter().flatten();
-            let shift = |(k, s): (_, &Shift)| {
-                let (us, from) = (s.us as f64 / 1e6, s.from.name());
-                (
-                    k,
-                    json!({ "time": us, "from": from, "units": numbers(&s.units) }),
-                )
-            };
-            let shifts: BTreeMap<&String, Value> = shifts.map(shift).collect();
-            json!({
-                "id": id,
-                "shifts": shifts,
-                "mib": cues.mib(id).unwrap_or(false),
-                "number": cues.number(id).unwrap_or(id),
-                "name": cues.name(id).ok().flatten(),
-                "colour": marks.colour,
-                "note": marks.note,
-                "tags": marks.tags,
-                "current": current == Some(id),
-                "next": next == Some(id),
-                "time": timing.as_ref().map(seconds),
-                "times": own,
-                "tempo": cues.tempo(id).ok().flatten().map(|t| f64::from(t) / SPEED_UNIT),
-                "follow": cues.follow_us(id).ok().flatten().map(|us| us as f64 / 1e6),
-            })
+        self.link_presets();
+        let linked = self.linked.borrow();
+        let presets = |at: u64, id: &String| {
+            let (_, all) = linked.as_ref()?;
+            all.get(&(at, id.clone()))
         };
+        let unmarked = Marks::default();
+        let cue =
+            |at: u64, list: &List, id: &String, current: Option<&String>, next: Option<&String>| {
+                let cues = &list.cues;
+                let marks = list.cue_marks.get(id).unwrap_or(&unmarked);
+                let timing = cues.timing(id).ok().flatten();
+                let seconds = |t: &FadeSettings| {
+                    let s = |us: i64| us as f64 / 1e6;
+                    json!([s(t.up_us), s(t.down_us), s(t.delay_us)])
+                };
+                let own = cues.own_times(id).into_iter().flatten();
+                let own: BTreeMap<&String, Value> = own.map(|(k, t)| (k, seconds(t))).collect();
+                let shifts = cues.shifts(id).into_iter().flatten();
+                let shift = |(k, s): (_, &Shift)| {
+                    let (us, from) = (s.us as f64 / 1e6, s.from.name());
+                    (
+                        k,
+                        json!({ "time": us, "from": from, "units": numbers(&s.units) }),
+                    )
+                };
+                let shifts: BTreeMap<&String, Value> = shifts.map(shift).collect();
+                json!({
+                    "id": id,
+                    "shifts": shifts,
+                    "mib": cues.mib(id).unwrap_or(false),
+                    "number": cues.number(id).unwrap_or(id),
+                    "name": cues.name(id).ok().flatten(),
+                    "colour": marks.colour,
+                    "note": marks.note,
+                    "tags": marks.tags,
+                    "presets": presets(at, id).map_or(&[][..], Vec::as_slice),
+                    "current": current == Some(id),
+                    "next": next == Some(id),
+                    "time": timing.as_ref().map(seconds),
+                    "times": own,
+                    "tempo": cues.tempo(id).ok().flatten().map(|t| f64::from(t) / SPEED_UNIT),
+                    "follow": cues.follow_us(id).ok().flatten().map(|us| us as f64 / 1e6),
+                })
+            };
         let show = self.editor.show();
         let object = |id: &String, about: &About| {
             json!({
@@ -1019,7 +1054,7 @@ impl Runner {
                     now.and_then(|i| order.get(i + 1))
                 }
             };
-            let cues = order.iter().map(|c| cue(list, c, id, next));
+            let cues = order.iter().map(|c| cue(*at, list, c, id, next));
             let cues: Vec<Value> = cues.collect();
             let can_go = match id {
                 None => !order.is_empty(),
