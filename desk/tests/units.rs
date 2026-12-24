@@ -2,7 +2,7 @@
 
 use lumora_desk::editor::Editor;
 use lumora_desk::runner::{Reply, Runner};
-use lumora_desk::show::{PresetType, Show};
+use lumora_desk::show::{Layers, PresetType, Shared, Show};
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types};
 use serde_json::{json, Value};
@@ -614,4 +614,174 @@ fn a_deleted_preset_has_its_type_when_it_is_back() {
     assert_eq!(types_of(&r.show(), &ids), TYPES);
     say(&mut r, "redo");
     assert_eq!(types_of(&r.show(), &ids)[1], PresetType::ColourFamily);
+}
+
+fn values(all: &[(&str, u16)]) -> Shared {
+    all.iter().map(|(a, v)| (a.to_string(), *v)).collect()
+}
+
+/// Every kind of shared value, also for a cell.
+fn layers() -> Layers {
+    let one = |name: &str, all| [(name.to_string(), values(all))].into();
+    Layers {
+        types: one("unit", &[("cyan", 1), ("cyan.3", 2), ("dimmer.speed", 3)]),
+        families: one("Robe T", &[("magenta", 4)]),
+        universal: values(&[("yellow", 65535)]),
+    }
+}
+
+/// The presets of [`typed`]: Sel has every kind of shared value, Glob an empty
+/// entry and the others none.
+fn layered() -> (String, [String; 4]) {
+    let (text, ids) = typed();
+    let mut show = Show::loads(&text).unwrap();
+    show.set_preset_shared(&ids[0], Some(layers())).unwrap();
+    show.set_preset_shared(&ids[1], Some(Layers::default()))
+        .unwrap();
+    (show.dumps(), ids)
+}
+
+fn layers_of(show: &str, ids: &[String; 4]) -> [Option<Layers>; 4] {
+    let show = Show::loads(show).unwrap();
+    ids.each_ref().map(|id| show.preset_shared(id).cloned())
+}
+
+#[test]
+fn shared_values_of_presets_are_saved_and_opened() {
+    let (text, ids) = layered();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    let [sel, glob, ..] = &ids;
+    assert_eq!(
+        file["preset_shared"],
+        json!({
+            sel: {
+                "types": { "unit": { "cyan": 1, "cyan.3": 2, "dimmer.speed": 3 } },
+                "families": { "Robe T": { "magenta": 4 } },
+                "universal": { "yellow": 65535 },
+            },
+            glob: {},
+        })
+    );
+    let want = [Some(layers()), Some(Layers::default()), None, None];
+    assert_eq!(layers_of(&text, &ids), want);
+    assert_eq!(family_desk(&text).show(), text);
+    // Another name or number is the same preset.
+    let mut r = family_desk(&text);
+    say(&mut r, "name preset Sel Other");
+    say(&mut r, "renumber preset 2 9");
+    assert_eq!(layers_of(&r.show(), &ids), want);
+}
+
+#[test]
+fn a_show_without_shared_values_opens_as_before() {
+    let (text, ids) = layered();
+    let mut file: Value = serde_json::from_str(&text).unwrap();
+    file.as_object_mut().unwrap().remove("preset_shared");
+    let old = file.to_string();
+    assert_eq!(layers_of(&old, &ids), [None, None, None, None]);
+    assert!(!family_desk(&old).show().contains("preset_shared"));
+
+    // Nor is it saved when no preset has layers any more.
+    let mut show = Show::loads(&text).unwrap();
+    for id in &ids {
+        show.set_preset_shared(id, None).unwrap();
+    }
+    assert!(!show.dumps().contains("preset_shared"));
+    assert!(show
+        .set_preset_shared("nothing", Some(Layers::default()))
+        .is_err());
+}
+
+#[test]
+fn a_deleted_preset_has_its_shared_values_when_it_is_back() {
+    let (text, ids) = layered();
+    let want = layers_of(&text, &ids);
+    let mut r = family_desk(&text);
+    for (name, at) in [("Sel", 0), ("Glob", 1)] {
+        say(&mut r, &format!("delete preset {name}"));
+        let gone = r.show();
+        let file: Value = serde_json::from_str(&gone).unwrap();
+        assert!(file["preset_shared"].get(&ids[at]).is_none(), "{gone}");
+
+        // Also after save and open.
+        let mut again = family_desk(&gone);
+        say(&mut again, "restore");
+        assert_eq!(layers_of(&again.show(), &ids), want, "{name}");
+
+        say(&mut r, "restore");
+        assert_eq!(layers_of(&r.show(), &ids), want, "{name}");
+    }
+
+    // A new preset with the same name does not get them.
+    say(&mut r, "delete preset Sel");
+    say(&mut r, "f 31");
+    say(&mut r, "cyan 10");
+    say(&mut r, "preset Sel");
+    let show = Show::loads(&r.show()).unwrap();
+    let new = show.presets.find("Sel").unwrap();
+    assert_ne!(new, ids[0]);
+    assert_eq!(show.preset_shared(&new), None);
+}
+
+#[test]
+fn shared_values_that_do_not_fit_are_refused() {
+    let (text, ids) = layered();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    let mut show = Show::loads(&text).unwrap();
+    for attribute in ["pan", "tilt", "pan.2", "tilt.offset"] {
+        let shared = values(&[(attribute, 1)]);
+        let named = |name: &str| [(name.to_string(), shared.clone())].into();
+        for (kind, bad) in [
+            (
+                "types",
+                Layers {
+                    types: named("unit"),
+                    ..Layers::default()
+                },
+            ),
+            (
+                "families",
+                Layers {
+                    families: named("Robe T"),
+                    ..Layers::default()
+                },
+            ),
+            (
+                "universal",
+                Layers {
+                    universal: shared.clone(),
+                    ..Layers::default()
+                },
+            ),
+        ] {
+            let error = show.set_preset_shared(&ids[0], Some(bad)).unwrap_err();
+            assert!(error.contains(attribute), "{kind}: {error}");
+        }
+        let mut file = file.clone();
+        file["preset_shared"][&ids[0]]["universal"][attribute] = json!(1);
+        let error = Show::loads(&file.to_string()).unwrap_err();
+        assert!(error.starts_with("preset_shared:"), "{error}");
+    }
+    // What was there stays.
+    assert_eq!(show.preset_shared(&ids[0]), Some(&layers()));
+
+    for wrong in [
+        json!({ "universal": { "cyan": 65536 } }),
+        json!({ "universal": { "cyan": -1 } }),
+        json!({ "types": { "unit": 1 } }),
+        json!({ "families": { "off": { "cyan": 1 } } }),
+        json!({ "selective": {} }),
+        Value::Null,
+    ] {
+        let mut file = file.clone();
+        file["preset_shared"][&ids[0]] = wrong.clone();
+        let error = Show::loads(&file.to_string()).unwrap_err();
+        assert!(error.starts_with("preset_shared:"), "{wrong}: {error}");
+    }
+    let mut file = file.clone();
+    file["preset_shared"]["preset-99"] = json!({});
+    assert_eq!(
+        Show::loads(&file.to_string()).unwrap_err(),
+        "preset_shared: no preset preset-99"
+    );
 }

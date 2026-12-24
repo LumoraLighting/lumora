@@ -61,6 +61,25 @@ pub enum PresetType {
     ColourFamily,
 }
 
+/// Values that are not for one unit, by attribute. As in a [`Preset`], `cyan`
+/// is for all cells and `cyan.3` for cell 3.
+pub type Shared = BTreeMap<String, u16>;
+
+/// The shared values of a preset that is recorded in layers. The values that the
+/// [`Preset`] holds per unit are its selective ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Layers {
+    /// By the name of the type, as the patch has it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub types: BTreeMap<String, Shared>,
+    /// By the name of the family, see [`families::of`].
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub families: BTreeMap<String, Shared>,
+    #[serde(skip_serializing_if = "Shared::is_empty")]
+    pub universal: Shared,
+}
+
 /// A cell without a value of its own has the one that is for all cells.
 pub fn preset_value(preset: &Preset, (unit, attribute): &Key) -> Option<u16> {
     let level = |name: &str| preset.get(name)?.get(unit);
@@ -212,6 +231,9 @@ pub struct Show {
     /// By the id of the preset, for those that are not [`PresetType::ColourFamily`].
     /// Changed with [`Show::set_preset_type`].
     pub(crate) preset_types: BTreeMap<String, PresetType>,
+    /// By the id of the preset, for those that are recorded in layers. Changed
+    /// with [`Show::set_preset_shared`].
+    pub(crate) preset_shared: BTreeMap<String, Layers>,
     /// Groups of attributes that people have made, by name. An attribute is in no
     /// more than one.
     pub features: BTreeMap<String, BTreeSet<String>>,
@@ -253,6 +275,7 @@ impl Default for Show {
             groups: Objects::new("group"),
             presets: Objects::new("preset"),
             preset_types: BTreeMap::new(),
+            preset_shared: BTreeMap::new(),
             features: BTreeMap::new(),
             families: Families::new(),
             curves: BTreeMap::new(),
@@ -290,6 +313,41 @@ impl Show {
             PresetType::ColourFamily => self.preset_types.remove(id),
             to => self.preset_types.insert(id.to_string(), to),
         };
+        Ok(())
+    }
+
+    /// The shared values of the preset with this id. `None` if it is from before
+    /// layers, which an empty [`Layers`] is not.
+    pub fn preset_shared(&self, id: &str) -> Option<&Layers> {
+        self.preset_shared.get(id)
+    }
+
+    /// Give the preset with this id these shared values, or with `None` make it
+    /// one without layers. Position belongs to each unit, so it is refused.
+    pub fn set_preset_shared(&mut self, id: &str, to: Option<Layers>) -> Result<(), String> {
+        if self.presets.get(id).is_none() {
+            return Err(format!("no preset {id}"));
+        }
+        let Some(mut layers) = to else {
+            self.preset_shared.remove(id);
+            return Ok(());
+        };
+        if !layers.families.keys().all(|n| families::fits(n)) {
+            return Err("a family name is empty, too long or off".into());
+        }
+        // Also what an effect does with it, as for `may_take`.
+        let position =
+            |a: &&String| effects::is_position(effects::split(a).map_or(a, |(name, _)| name));
+        let all = layers.types.values().chain(layers.families.values());
+        let mut names = all.chain([&layers.universal]).flat_map(Shared::keys);
+        let found = names.find(position).cloned();
+        drop(names);
+        if let Some(a) = found {
+            return Err(format!("{a} belongs to each unit and cannot be shared"));
+        }
+        layers.types.retain(|_, values| !values.is_empty());
+        layers.families.retain(|_, values| !values.is_empty());
+        self.preset_shared.insert(id.to_string(), layers);
         Ok(())
     }
 
@@ -466,6 +524,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"preset_types\":{}", json!(self.preset_types)),
         };
+        let preset_shared = match self.preset_shared.is_empty() {
+            true => String::new(),
+            false => format!(",\"preset_shared\":{}", json!(self.preset_shared)),
+        };
         let families = match self.families.is_empty() {
             true => String::new(),
             false => format!(",\"families\":{}", json!(self.families)),
@@ -537,7 +599,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{families}{curves}{masters}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{families}{curves}{masters}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -605,6 +667,7 @@ impl Show {
         let mut objects = Registers::default();
         let mut macros: BTreeMap<String, Vec<Line>> = BTreeMap::new();
         let mut masters: BTreeMap<String, Hold> = BTreeMap::new();
+        let mut shared: BTreeMap<String, Layers> = BTreeMap::new();
         for (key, value) in &data {
             match key.as_str() {
                 "cues" => {
@@ -643,6 +706,10 @@ impl Show {
                 "preset_types" => {
                     let types = BTreeMap::deserialize(value);
                     show.preset_types = types.map_err(|e| format!("preset_types: {e}"))?;
+                }
+                "preset_shared" => {
+                    let all = BTreeMap::deserialize(value);
+                    shared = all.map_err(|e| format!("preset_shared: {e}"))?;
                 }
                 "families" => {
                     let all = Families::deserialize(value);
@@ -697,6 +764,10 @@ impl Show {
         let mut typed = show.preset_types.keys();
         if let Some(id) = typed.find(|id| show.presets.get(id).is_none()) {
             return Err(format!("preset_types: there is no preset {id}"));
+        }
+        for (id, layers) in shared {
+            let set = show.set_preset_shared(&id, Some(layers));
+            set.map_err(|e| format!("preset_shared: {e}"))?;
         }
         Ok(show)
     }

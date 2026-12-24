@@ -4071,6 +4071,8 @@ impl State {
                 };
                 alone.set_preset_type(&id, self.show.preset_type(&id))?;
                 self.show.set_preset_type(&id, PresetType::ColourFamily)?;
+                alone.set_preset_shared(&id, self.show.preset_shared(&id).cloned())?;
+                self.show.set_preset_shared(&id, None)?;
                 let gone = self.show.presets.remove(&id).ok_or("the preset is gone")?;
                 let mut used = Vec::new();
                 for (at, list) in &self.show.lists {
@@ -4415,6 +4417,8 @@ impl State {
                 let holds = preset.holds.clone();
                 self.show.presets.put(id, preset)?;
                 self.show.set_preset_type(id, alone.preset_type(id))?;
+                self.show
+                    .set_preset_shared(id, alone.preset_shared(id).cloned())?;
                 let sources = Sources::new(kinds, &self.show.families);
                 let taking = sources.of(&holds);
                 // The cues that still have its values use it again.
