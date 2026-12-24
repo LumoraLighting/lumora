@@ -381,3 +381,108 @@ fn a_cue_takes_back_what_goes_on_into_it() {
     run(&mut again, 0, &["assert 3 off"]);
     assert!(!again.show().contains("assert"));
 }
+
+#[test]
+fn a_cue_is_changed_by_an_amount() {
+    let mut r = four();
+    let start = r.show();
+    let has = |r: &Runner, cue: usize| set(&r.track(1, "dimmer").unwrap(), cue);
+    // From what is set in the cue.
+    run(&mut r, 0, &["in 3 dimmer 40 for 1"]);
+    let said = run(&mut r, 0, &["in 3 dimmer by -10 for 1"]);
+    assert_eq!(
+        said,
+        "dimmer by -10 on 1 units in cue 3. It goes on to the end of the list"
+    );
+    assert_eq!(has(&r, 2), json!([[0, 19661, null]]));
+    run(&mut r, 0, &["undo", "undo"]);
+    assert_eq!(r.show(), start);
+    // From what is tracked into it.
+    let said = run(&mut r, 0, &["in 2 dimmer by -10 for 1"]);
+    assert!(said.ends_with("in cue 2"), "{said}");
+    assert_eq!(has(&r, 1), json!([[0, 58982, null]]));
+    assert_eq!(has(&r, 0)[0], json!([0, 65535, null]));
+    // One step.
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
+    // It stops at 0 and at full.
+    run(&mut r, 0, &["in 3 dimmer by -80% for 1"]);
+    assert_eq!(has(&r, 2), json!([[0, 0, null]]));
+    run(&mut r, 0, &["undo", "in 3 dimmer by 80 for 1"]);
+    assert_eq!(has(&r, 2), json!([[0, 65535, null]]));
+    run(&mut r, 0, &["undo"]);
+    // Spread over the units, from full.
+    run(&mut r, 0, &["in 2 dimmer by -10 thru 10 for 1 thru 3"]);
+    assert_eq!(
+        has(&r, 1),
+        json!([[0, 58982, null], [1, 65535, null], [2, 65535, null]])
+    );
+    run(&mut r, 0, &["undo"]);
+    assert_eq!(r.show(), start);
+    // Without anything there, from the default of the profile.
+    run(&mut r, 0, &["in 1 dimmer by 20 for 4"]);
+    let sheet = r.track(1, "dimmer").unwrap();
+    assert_eq!(sheet["cues"][0]["set"][3], json!([3, 13107, null]));
+    run(&mut r, 0, &["undo"]);
+    // only, before for as with a value, or at the end.
+    for line in [
+        "in 1 dimmer by -20 only for 1",
+        "in 1 dimmer by -20 for 1 only",
+    ] {
+        let said = run(&mut r, 0, &[line]);
+        assert_eq!(said, "dimmer by -20 on 1 units in cue 1");
+        assert_eq!(has(&r, 0)[0], json!([0, 52428, null]), "{line}");
+        assert_eq!(has(&r, 1), json!([[0, 65535, null]]), "{line}");
+        run(&mut r, 0, &["undo"]);
+        assert_eq!(r.show(), start);
+    }
+    let said = run(&mut r, 0, &["in 1 dimmer by -20 for 2 to 3"]);
+    assert!(said.ends_with("It goes on to cue 3"), "{said}");
+    assert_eq!(has(&r, 3), json!([[1, 65535, null]]));
+    run(&mut r, 0, &["undo"]);
+    for wrong in [
+        "in 1 dimmer by for 1",
+        "in 1 dimmer by x for 1",
+        "in 1 dimmer by 101 for 1",
+        "in 1 dimmer by -10 only for 1 track",
+        "in 1 dimmer.speed by 10 for 1",
+    ] {
+        assert!(r.command(wrong, 0).is_err(), "{wrong}");
+    }
+    assert_eq!(r.show(), start);
+}
+
+#[test]
+fn what_is_released_stays_released_and_presets_are_let_go() {
+    let mut r = four();
+    run(&mut r, 0, &["in 2 dimmer release for 1"]);
+    run(
+        &mut r,
+        0,
+        &["f 9", "cyan 1", "store 2.5", "clear", "f none"],
+    );
+    let before = r.show();
+    // Released there, and also what goes on from there. No step to undo.
+    for line in ["in 2 dimmer by 10 for 1", "in 2.5 dimmer by 10 for 1"] {
+        let said = run(&mut r, 0, &[line]);
+        assert!(said.contains("nothing changes"), "{said}");
+        assert_eq!(r.show(), before);
+    }
+    // The others still change.
+    let said = run(&mut r, 0, &["in 2 dimmer by -10 for 1 2"]);
+    assert!(said.starts_with("dimmer by -10 on 1 units"), "{said}");
+    let sheet = r.track(1, "dimmer").unwrap();
+    assert_eq!(set(&sheet, 1), json!([[0, null, null], [1, 58982, null]]));
+
+    run(
+        &mut r,
+        0,
+        &["f 9", "cyan 20", "preset Sea", "store 2", "clear", "f none"],
+    );
+    let cyan = |r: &Runner| set(&r.track(1, "cyan").unwrap(), 1);
+    // What stays the same still comes from the preset.
+    run(&mut r, 0, &["in 2 cyan by 0 for 9"]);
+    assert_eq!(cyan(&r), json!([[0, 13107, "Sea"]]));
+    run(&mut r, 0, &["in 2 cyan by 10 for 9"]);
+    assert_eq!(cyan(&r), json!([[0, 19661, null]]));
+}
