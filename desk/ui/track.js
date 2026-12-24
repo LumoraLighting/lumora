@@ -13,7 +13,7 @@ const FORMS = ["Sine", "Ramp", "Step", "Cosine"]; // by code, see engine/src/eff
 const PART_WORDS = {
   form: (v) => FORMS[v] ?? FORMS[0],
   speed: (v) => `${v / 100} BPM`,
-  beats: (v) => (v ? `${v / 100} beats` : "no beat"),
+  beats: (v) => (v ? `${v / 100} ${v === 100 ? "beat" : "beats"}` : "no beat"),
   phase: (v) => `${Number(((v / 65536) * 100).toFixed(0))}%`,
   width: (v) => `${Number(((v / 65536) * 100).toFixed(0))}%`,
   // As `offset_of` there.
