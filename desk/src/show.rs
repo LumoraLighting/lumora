@@ -106,6 +106,12 @@ pub struct Variables {
 }
 
 impl Variables {
+    /// Do not give a number again that `other` has given. Undo does not take
+    /// that back.
+    pub(crate) fn keep_made(&mut self, other: &Variables) {
+        self.made = self.made.max(other.made);
+    }
+
     /// Numbers and names, by number.
     pub fn iter(&self) -> impl Iterator<Item = (u16, &str)> {
         self.names.iter().map(|(n, name)| (*n, name.as_str()))

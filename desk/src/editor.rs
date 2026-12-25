@@ -3945,6 +3945,7 @@ impl Editor {
             (None, None) => return Err("nothing to redo".into()),
         };
         let state = std::mem::replace(&mut self.state, Arc::unwrap_or_clone(past.state));
+        self.state.show.variables.keep_made(&state.show.variables);
         let what = past.made.what.clone();
         if past.show {
             let word = if back { "undo" } else { "redo" };

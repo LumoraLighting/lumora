@@ -1,5 +1,6 @@
 //! Variables: levels with a name. Nothing is sent.
 
+use lumora_desk::history::Packer;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Show;
 use serde_json::{json, Value};
@@ -85,6 +86,42 @@ fn removing_and_undo() {
         variables(&r),
         json!([one(2, "speed", 25.0), one(3, "size", 100.0)])
     );
+}
+
+#[test]
+fn undo_does_not_free_a_number() {
+    let mut r = open("[]");
+    say(&mut r, "variable a 10");
+    say(&mut r, "undo");
+    say(&mut r, "variable b 10");
+    assert_eq!(variables(&r), json!([one(2, "b", 10.0)]));
+    say(&mut r, "undo");
+    assert_eq!(variables(&r), json!([]));
+    say(&mut r, "variable c 10");
+    assert_eq!(variables(&r), json!([one(3, "c", 10.0)]));
+}
+
+#[test]
+fn undo_after_a_restart_does_not_free_a_number() {
+    let mut r = open("[]");
+    say(&mut r, "variable a 10");
+    say(&mut r, "variable a off");
+    say(&mut r, "variable b 10");
+    say(&mut r, "undo");
+    let mut next = open(&r.show());
+    let history = Packer::default().pack(r.history());
+    assert_eq!(next.remember(&history), Ok(true));
+    // Back over steps of the earlier run, and forth again.
+    say(&mut next, "undo");
+    assert_eq!(variables(&next), json!([one(1, "a", 100.0)]));
+    say(&mut next, "undo");
+    say(&mut next, "redo");
+    say(&mut next, "redo");
+    say(&mut next, "redo");
+    assert_eq!(variables(&next), json!([one(2, "b", 100.0)]));
+    say(&mut next, "undo");
+    say(&mut next, "variable c 10");
+    assert_eq!(variables(&next), json!([one(3, "c", 10.0)]));
 }
 
 #[test]

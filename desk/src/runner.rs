@@ -420,15 +420,18 @@ impl Runner {
         self.link = Link::There(Box::new(client));
         self.sent = Sent::default();
         self.tell_settings();
-        self.tell(0, false).is_ok()
+        // Levels after the last that the engine kept are lost there.
+        self.tell(0, false).is_ok() && self.send_levels(0).is_ok()
     }
 
-    /// Give the engine the level of every number, also of those without a
-    /// variable, as it may have some from before. It cannot forget one.
+    /// Give the engine the level of every number that is known here, also of
+    /// those without a variable, as it may have some from before. It cannot
+    /// forget one.
     fn send_levels(&mut self, now_us: i64) -> Result<(), String> {
         for (number, level) in (1..=VARIABLES).zip(self.levels) {
-            let level = level.unwrap_or(u16::MAX);
-            self.link.act(Do::Variable(number, level), now_us)?;
+            if let Some(level) = level {
+                self.link.act(Do::Variable(number, level), now_us)?;
+            }
         }
         Ok(())
     }
