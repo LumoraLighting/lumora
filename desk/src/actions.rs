@@ -882,6 +882,32 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(Things, "key KEY COMMAND", "Give a key something to do"),
     a(Things, "key KEY off", "Take away what a key does"),
+    a(
+        Things,
+        "map INPUT variable NAME",
+        "Let a fader set a variable",
+    ),
+    a(
+        Things,
+        "map INPUT master [NAME]",
+        "Let a fader set the grand master or another",
+    ),
+    a(
+        Things,
+        "map INPUT level LIST",
+        "Let a fader set the level of a cue list",
+    ),
+    a(
+        Things,
+        "map INPUT do COMMAND",
+        "Give a button something to do",
+    ),
+    a(
+        Things,
+        "map INPUT let go COMMAND",
+        "What a button does when it is let go",
+    ),
+    a(Things, "map INPUT off", "Take away what an input does"),
     a(Rig, "patch UNITS TYPE ADDRESS", "Patch units"),
     a(Rig, "patch UNITS ADDRESS", "Move units to another address"),
     a(Rig, "unpatch UNITS", "Remove units from the patch"),
@@ -1029,6 +1055,7 @@ const MORE: &[(&str, &str)] = &[
     ("steps", "for example steps dimmer 100 0 50, with more values for more steps. It jumps from one to the next. On pan and tilt each value is a movement from where the lamp points, from -100 to 100 percent of the range or in degrees such as 10deg, and 0 is that place itself. Steps of pan and of tilt run together"),
     ("smooth", "the part of each step that is spent gliding there from the one before. 0 jumps and 100 glides all the way. It is for steps"),
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),
+    ("map", "INPUT is a MIDI or OSC control: cc:CHANNEL:NUMBER, note:CHANNEL:NUMBER or osc:/path, for example map cc:1:7 master or map note:1:36 do g. A button does what plays, selects, sets values or runs effects. let go is for a button that has a do, which stays when do is given again. What a fader is for can get another number or name, and so can the cue lists, cues and snapshots in a command, its groups after f or aim, its presets after use, its effects after effect, its macros after run and its targets after aim. Other names, as in master NAME, halt NAME or those of variables, are kept as they are written"),
     ("song", "the songs are in the order of the show, and NUMBER is the place from 1, for example song 2 do c 5 or song 3 move 1. song go, next and back make a song the current one and run its command, if it has one. The things in a command can get another number or name. A command cannot start with song, and a macro cannot change the setlist"),
     ("snapshot", "a snapshot has the cue lists that are on, with their cue and level. snapshot SNAPSHOT takes each to its cue, unless it is there, gives it its level, and releases the other lists. If a list or cue of it is gone, nothing is changed. The programmer, masters, variables and speeds are not touched. When lists share attributes, which one wins can differ from when it was saved. The name cannot end in the word save or off"),
     ("record", "everything that changes the light, the selection or the show is a step. Files and what only tells something are not"),
@@ -1090,11 +1117,28 @@ pub fn wrong_use(word: &str) -> String {
 
 /// What a command does, as the name of its action.
 pub fn name_of(line: &str) -> Option<&'static str> {
+    action_of(line).map(|a| a.name)
+}
+
+/// Whether a button of a MIDI or OSC control can do this: what plays, selects,
+/// sets values or runs effects. `sets` is whether the first word is something
+/// that a unit can do.
+pub fn for_control(line: &str, sets: bool) -> bool {
+    let word = line.split(' ').next().unwrap_or_default();
+    match action_of(line) {
+        Some(a) => matches!(a.kind, Play | Select | Values | Effects),
+        // A value of the units is not in the list by name.
+        None => sets && !known(word),
+    }
+}
+
+/// The action that a command is.
+fn action_of(line: &str) -> Option<&'static Action> {
     // Before the forms by their end, as an expression can end in off or new.
     let mut said = line.split(' ');
     if said.next() == Some("variable") && said.any(|w| w == "=") {
         let form = "variable NAME = EXPRESSION";
-        return ACTIONS.iter().find(|a| a.form == form).map(|a| a.name);
+        return ACTIONS.iter().find(|a| a.form == form);
     }
     // These start as the plain one, and only their end tells them apart.
     for form in [
@@ -1107,7 +1151,7 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         let word = form.split(' ').next().unwrap_or_default();
         let end = &form[form.rfind(' ').unwrap_or_default()..];
         if line.split(' ').next() == Some(word) && line.ends_with(end) {
-            return ACTIONS.iter().find(|a| a.form == form).map(|a| a.name);
+            return ACTIONS.iter().find(|a| a.form == form);
         }
     }
     // A group can have `at target` in its name, before a point.
@@ -1127,7 +1171,17 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         ["speedmaster", _, "sync", _] => Some("speedmaster NUMBER sync hand|midi|link|sound"),
         ["speed", "by", _, ..] | ["speed", _, "by", _, ..] => Some("speed [ATTRIBUTE] by NAME|off"),
         ["follow", "by", _, ..] | ["follow", _, "by", _, ..] => Some("follow [ATTRIBUTE] by NAME"),
+        // With a number first it is a cue that starts by itself.
+        ["follow", _, _] => Some("follow CUE SECONDS|off"),
+        ["follow", n, ..] if n.parse::<f64>().is_ok() => Some("follow CUE SECONDS|off"),
         ["follow", _, _, _, ..] => Some("follow ATTRIBUTE PERCENT NAME"),
+        ["tempo", _, _, ..] => Some("tempo CUE BPM|off"),
+        ["map", _, "variable", ..] => Some("map INPUT variable NAME"),
+        ["map", _, "master", ..] => Some("map INPUT master [NAME]"),
+        ["map", _, "level", ..] => Some("map INPUT level LIST"),
+        ["map", _, "do", ..] => Some("map INPUT do COMMAND"),
+        ["map", _, "let", "go", ..] => Some("map INPUT let go COMMAND"),
+        ["map", _, "off"] => Some("map INPUT off"),
         ["spread", .., "along", _] => Some("spread [ATTRIBUTE] PERCENT along x|y|z"),
         ["spread", .., "from", _, _, _] => Some("spread [ATTRIBUTE] PERCENT from X Y Z"),
         ["effect", _, "new", "focus" | "colour", ..] => Some("effect FREE new focus|colour"),
@@ -1137,7 +1191,7 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         // The value tells these two apart, not the words before it.
         ["effect", _, "set", "run", _, "cycles"] => Some("effect NUMBER set run NUMBER cycles"),
         ["effect", _, "set", "run", _] => Some("effect NUMBER set run on|SECONDS"),
-        ["effect", _, "set", ..] => return set_name(&words[3..]),
+        ["effect", _, "set", ..] => return set_action(&words[3..]),
         ["effect", _, "add", _] => Some("effect NUMBER add ATTRIBUTE"),
         ["effect", _, "remove", _] => Some("effect NUMBER remove ATTRIBUTE"),
         ["effect", _, part @ ("action" | "step"), _, "thru", _, ref rest @ ..] => {
@@ -1147,14 +1201,13 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         _ => None,
     };
     if let Some(form) = by_form {
-        return ACTIONS.iter().find(|a| a.form == form).map(|a| a.name);
+        return ACTIONS.iter().find(|a| a.form == form);
     }
     let point = matches!(words[..], [.., "at", _, _, _]);
     if line.starts_with("aim ") && line.contains(" at target ") && !point {
-        let at = ACTIONS
+        return ACTIONS
             .iter()
             .find(|a| a.form == "aim UNITS at target NAME");
-        return at.map(|a| a.name);
     }
     let fits = |a: &&Action| {
         let start = a.start();
@@ -1169,7 +1222,7 @@ pub fn name_of(line: &str) -> Option<&'static str> {
             best = Some(a);
         }
     }
-    best.map(|a| a.name)
+    best
 }
 
 /// The form for `effect NUMBER action K` or `step K` with these words after it.
@@ -1190,10 +1243,10 @@ fn part_form(part: &str, rest: &[&str]) -> Option<&'static str> {
     ACTIONS.iter().find(fits).map(|a| a.form)
 }
 
-/// The name of the action for `effect NUMBER set` with these words after it.
-fn set_name(words: &[&str]) -> Option<&'static str> {
+/// The action for `effect NUMBER set` with these words after it.
+fn set_action(words: &[&str]) -> Option<&'static Action> {
     // The form with the most words of its property, also after an attribute.
-    let fits = |a: &Action| {
+    let fits = |a: &'static Action| {
         let form = a.form.strip_prefix("effect NUMBER set ")?;
         let channel = form.strip_prefix("ATTRIBUTE ");
         let skip = usize::from(channel.is_some());
@@ -1204,7 +1257,7 @@ fn set_name(words: &[&str]) -> Option<&'static str> {
             .take_while(lower)
             .collect();
         let found = words.get(skip..)?.starts_with(&fixed);
-        found.then_some((fixed.len() + skip, a.name))
+        found.then_some((fixed.len() + skip, a))
     };
     ACTIONS
         .iter()
@@ -1221,12 +1274,13 @@ pub fn snapshot_change(rest: &str) -> Option<(&str, &str)> {
 }
 
 /// Whether a macro can do this: all but what is about files or only tells
-/// something, and what changes a macro, a key or the setlist, or goes back.
+/// something, and what changes a macro, a key, an input or the setlist, or goes
+/// back.
 pub fn is_step(line: &str) -> bool {
     let word = line.split(' ').next().unwrap_or_default();
     let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
     let not = [
-        "undo", "redo", "record", "macro", "add", "insert", "cut", "key", "song",
+        "undo", "redo", "record", "macro", "add", "insert", "cut", "key", "map", "song",
     ]
     .contains(&word);
     let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::actions;
 use crate::aim::{aim, direction, floor, Angles, Lamp, Travel};
+use crate::controls::{check_input, Control, Fader};
 use crate::earlier;
 use crate::families::{self, Families};
 use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
@@ -2508,7 +2509,7 @@ impl Editor {
         if word == "wait" {
             return Err("only a macro can wait. Make a macro with it, and use run here".into());
         }
-        match !["key", "help"].contains(&word) && (actions::known(word) || self.sets(word)) {
+        match !["key", "map", "help"].contains(&word) && (actions::known(word) || self.sets(word)) {
             true => Ok(()),
             false => Err(format!("there is no action {line}. {}", actions::HOW)),
         }
@@ -2555,6 +2556,18 @@ impl Editor {
     /// The command now, or nothing if what it is for is gone, and what it does.
     pub fn does(&self, line: &Line) -> (Option<String>, String) {
         (self.state.command_of(line).ok(), self.state.key_does(line))
+    }
+
+    /// Whether a button of a control can do this.
+    fn can_press(&self, line: &str) -> Result<(), String> {
+        self.can_wait(line)?;
+        let word = line.split_whitespace().next().unwrap_or_default();
+        match actions::for_control(line, self.sets(word)) {
+            true => Ok(()),
+            false => Err(format!(
+                "an input cannot do {line}. It can do what plays, selects, sets values or runs effects"
+            )),
+        }
     }
 
     pub fn macro_id(&self, which: &str) -> Result<String, String> {
@@ -3115,6 +3128,33 @@ impl Editor {
                 }
                 self.edit(|s, _, _| s.set_key(key, &line))
             }
+            ("map", [input, "off"]) => self.edit(|s, _, _| s.unmap(input)),
+            ("map", [input, "variable", name @ ..]) if !name.is_empty() => {
+                let name = name.join(" ");
+                self.edit(|s, _, _| s.map_variable(input, &name))
+            }
+            ("map", [input, "master", name @ ..]) => {
+                let name = name.join(" ");
+                self.edit(|s, _, _| s.map_master(input, &name))
+            }
+            ("map", [input, "level", list @ ..]) if !list.is_empty() => {
+                let list = list.join(" ");
+                self.edit(|s, _, _| s.map_level(input, &list))
+            }
+            ("map", [input, "do", command @ ..]) if !command.is_empty() => {
+                let line = command.join(" ");
+                if let Err(e) = self.can_press(&line) {
+                    return Some(Err(e));
+                }
+                self.edit(|s, _, _| s.map_press(input, &line))
+            }
+            ("map", [input, "let", "go", command @ ..]) if !command.is_empty() => {
+                let line = command.join(" ");
+                if let Err(e) = self.can_press(&line) {
+                    return Some(Err(e));
+                }
+                self.edit(|s, _, _| s.map_release(input, &line))
+            }
             ("song", ["add", name @ ..]) if !name.is_empty() => {
                 let name = name.join(" ");
                 self.edit(|s, _, _| s.add_song(&name))
@@ -3419,7 +3459,7 @@ impl Editor {
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
                 | "target" | "variable" | "speedmaster" | "effects" | "effect" | "copy" | "random"
-                | "snapshot" | "capture" | "song",
+                | "snapshot" | "capture" | "song" | "map",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -8057,6 +8097,101 @@ impl State {
         }
     }
 
+    fn map_variable(&mut self, input: &str, which: &str) -> Result<String, String> {
+        let found = self.show.variables.find(which);
+        let number = found.ok_or_else(|| format!("no variable {which}"))?;
+        if self.show.variables.calculation(number).is_some() {
+            return Err(format!(
+                "variable {which} is calculated, so it cannot be set by hand"
+            ));
+        }
+        self.map(input, Control::Fader(Fader::Variable(number)))
+    }
+
+    /// Without a name it is the grand master.
+    fn map_master(&mut self, input: &str, which: &str) -> Result<String, String> {
+        let fader = match which {
+            "" => Fader::Master,
+            which => Fader::Named(self.show.masters.find(which)?),
+        };
+        self.map(input, Control::Fader(fader))
+    }
+
+    fn map_level(&mut self, input: &str, list: &str) -> Result<String, String> {
+        let list = self.find_list(list)?;
+        self.map(input, Control::Fader(Fader::List(list)))
+    }
+
+    /// What it does when let go stays, if it is a button already.
+    fn map_press(&mut self, input: &str, line: &str) -> Result<String, String> {
+        let press = self.keep_ids(line)?;
+        let release = match self.show.controls.0.get(input) {
+            Some(Control::Button { release, .. }) => release.clone(),
+            _ => None,
+        };
+        self.map(input, Control::Button { press, release })
+    }
+
+    fn map_release(&mut self, input: &str, line: &str) -> Result<String, String> {
+        check_input(input)?;
+        let Some(Control::Button { press, .. }) = self.show.controls.0.get(input) else {
+            return Err(format!(
+                "{input} is not a button yet. Use map {input} do COMMAND first"
+            ));
+        };
+        let press = press.clone();
+        let release = Some(self.keep_ids(line)?);
+        self.map(input, Control::Button { press, release })
+    }
+
+    fn map(&mut self, input: &str, control: Control) -> Result<String, String> {
+        check_input(input)?;
+        let does = self.control_does(&control);
+        let old = self.show.controls.0.insert(input.to_string(), control);
+        self.show.controls.check()?;
+        let was = old.map(|old| self.control_does(&old));
+        Ok(match was.filter(|was| *was != does) {
+            Some(was) => format!("{input} is for: {does}. It was for: {was}"),
+            None => format!("{input} is for: {does}"),
+        })
+    }
+
+    fn unmap(&mut self, input: &str) -> Result<String, String> {
+        check_input(input)?;
+        let old = self.show.controls.0.remove(input);
+        let old = old.ok_or_else(|| format!("{input} does nothing"))?;
+        let was = self.control_does(&old);
+        Ok(format!("{input} does nothing now. It was: {was}"))
+    }
+
+    /// What a control does, in words.
+    fn control_does(&self, control: &Control) -> String {
+        let show = &self.show;
+        let gone = || "what it is for was deleted".to_string();
+        match control {
+            Control::Fader(Fader::Variable(n)) => {
+                let found = show.variables.iter().find(|(of, _)| of == n);
+                found.map_or_else(gone, |(n, name)| format!("variable {n} {name}"))
+            }
+            Control::Fader(Fader::Master) => "the grand master".into(),
+            Control::Fader(Fader::Named(id)) => {
+                let found = show.masters.get(id).map(|m| &m.about);
+                found.map_or_else(gone, |a| format!("master {} {}", a.number, a.name))
+            }
+            Control::Fader(Fader::List(id)) => {
+                let found = show.lists.get(id);
+                found.map_or_else(gone, |l| format!("the level of {}", call_list(l)))
+            }
+            Control::Button { press, release } => {
+                let does = self.key_does(press);
+                match release {
+                    Some(line) => format!("{does}. When let go: {}", self.key_does(line)),
+                    None => does,
+                }
+            }
+        }
+    }
+
     /// Where the song with this number is. The first is 1.
     fn song_at(&self, number: &str) -> Result<usize, String> {
         let at = number.parse::<usize>().ok();
@@ -8116,7 +8251,7 @@ impl State {
         ))
     }
 
-    /// Which keys, macros and songs are for this, to put after an answer.
+    /// Which keys, macros, songs and inputs are for this, to put after an answer.
     fn on_keys(&self, is: impl Fn(&Piece) -> bool) -> String {
         let keys = self.show.keys.0.iter();
         let keys = keys.filter(|(_, line)| line.iter().any(&is));
@@ -8136,6 +8271,18 @@ impl State {
         let songs: Vec<&str> = songs.map(|s| s.name.as_str()).collect();
         if !songs.is_empty() {
             found += &format!(". In the song {}", songs.join(", "));
+        }
+        let controls = self.show.controls.0.iter();
+        let controls = controls.filter(|(_, control)| match control {
+            Control::Button { press, release } => {
+                let mut pieces = press.iter().chain(release.iter().flatten());
+                pieces.any(&is)
+            }
+            Control::Fader(_) => false,
+        });
+        let inputs: Vec<&str> = controls.map(|(input, _)| input.as_str()).collect();
+        if !inputs.is_empty() {
+            found += &format!(". On the input {}", inputs.join(", "));
         }
         found
     }
