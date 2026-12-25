@@ -1508,8 +1508,12 @@ impl Runner {
             .change_by(attribute, amount, |t| now.get(t).copied())
     }
 
-    /// `aim`, which starts from what each lamp is doing, as `change_by` does.
-    fn aim(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
+    /// What these have without effects and offsets, as `change_by` takes it.
+    fn levels_now(
+        &self,
+        keys: impl Iterator<Item = Key>,
+        now_us: i64,
+    ) -> Result<BTreeMap<Key, u16>, String> {
         let Answer::Values { plain, .. } = self.link.ask(Ask::Values, now_us)? else {
             return Err(ODD.into());
         };
@@ -1522,10 +1526,22 @@ impl Runner {
             let default = || u16::try_from(self.editor.profile(unit)?.default(name)?).ok();
             own.or_else(|| plain.get(unit, name)).or_else(default)
         };
+        Ok(keys.filter_map(|k| Some((k.clone(), level(&k)?))).collect())
+    }
+
+    /// `aim`, which starts from what each lamp is doing, as `change_by` does.
+    fn aim(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
         let units = self.editor.units().values();
         let keys = units.flat_map(|u| ["pan", "tilt"].map(|a| (u.clone(), a.to_string())));
-        let now: BTreeMap<Key, u16> = keys.filter_map(|k| Some((k.clone(), level(&k)?))).collect();
+        let now = self.levels_now(keys, now_us)?;
         self.editor.aim_at(rest, |key| now.get(key).copied())
+    }
+
+    /// `capture`: set by hand what the selected units have now.
+    fn capture(&mut self, now_us: i64) -> Result<String, String> {
+        let keys = self.editor.capture_keys()?;
+        let now = self.levels_now(keys.into_iter(), now_us)?;
+        self.editor.capture(now)
     }
 
     /// `select floor`, which goes by what is sent: effects and offsets move a
@@ -1556,6 +1572,7 @@ impl Runner {
                 self.change_by(word, amount, now_us)?
             }
             _ if word == "aim" => self.aim(rest, now_us)?,
+            _ if word == "capture" && words.is_empty() => self.capture(now_us)?,
             _ if word == "select" => self.select_floor(rest, now_us)?,
             _ if word == "snapshot" => match actions::snapshot_change(rest) {
                 Some((which, "save")) => {
