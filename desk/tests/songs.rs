@@ -213,8 +213,9 @@ fn each_change_of_the_setlist_is_one_undo_step() {
         assert_eq!(songs(&r), after, "{line}");
     }
     let forms: Vec<_> = ACTIONS.iter().filter(|a| a.word() == "song").collect();
-    assert_eq!(forms.len(), 5);
-    assert!(forms.iter().all(|a| a.kind == Kind::Things));
+    assert_eq!(forms.len(), 8);
+    let of = |kind| forms.iter().filter(|a| a.kind == kind).count();
+    assert_eq!((of(Kind::Things), of(Kind::Play)), (5, 3));
     for (line, name) in [
         ("song add do off", "Add a song to the setlist"),
         ("song 1 name off", "Give a song another name"),
@@ -311,4 +312,262 @@ fn a_program_cannot_put_in_a_song_what_it_may_not_do() {
     // A name is not a command.
     assert_eq!(needs("song add do save"), Ok(Right::Change));
     assert_eq!(needs("song 1 name do save"), Ok(Right::Change));
+}
+
+/// The current song, as the state has it.
+fn current(r: &Runner) -> Value {
+    r.view(0).unwrap()["song"].clone()
+}
+
+fn master(r: &Runner) -> Value {
+    r.view(0).unwrap()["master"].clone()
+}
+
+/// Songs with a snapshot, a macro and nothing to do.
+fn set() -> Runner {
+    desk(&[
+        "f 1",
+        "dimmer 80",
+        "store 1",
+        "store 2",
+        "clear",
+        "g",
+        "snapshot One save",
+        "r",
+        "record",
+        "master 40",
+        "macro Low",
+        "master 100",
+        "song add Snap",
+        "song 1 do snapshot One",
+        "song add Run",
+        "song 2 do run Low",
+        "song add Talk",
+    ])
+}
+
+/// A desk with a show file that was edited by hand.
+fn by_hand(show: &Value) -> Runner {
+    Runner::load(PATCH, FIXTURES, PROFILE, &show.to_string(), 0).unwrap()
+}
+
+#[test]
+fn next_back_and_go_make_a_song_current_and_run_it() {
+    let mut r = set();
+    assert_eq!(current(&r), json!(null));
+    let reply = say(&mut r, "song next");
+    assert!(reply.starts_with("song 1 Snap. snapshot 1 One"), "{reply}");
+    assert_eq!(current(&r), 1);
+    assert_eq!(r.view(0).unwrap()["lists"][0]["cue"], "1");
+    assert!(say(&mut r, "song next").starts_with("song 2 Run. "));
+    assert_eq!((current(&r), master(&r)), (json!(2), json!(40.0)));
+    assert_eq!(say(&mut r, "song next"), "song 3 Talk");
+    assert_eq!(current(&r), 3);
+    say(&mut r, "master 100");
+    say(&mut r, "song back");
+    assert_eq!((current(&r), master(&r)), (json!(2), json!(40.0)));
+    say(&mut r, "r");
+    say(&mut r, "song go 1");
+    assert_eq!(current(&r), 1);
+    assert_eq!(r.view(0).unwrap()["lists"][0]["cue"], "1");
+}
+
+#[test]
+fn past_either_end_is_refused_and_nothing_changes() {
+    let mut r = desk(&[]);
+    for line in ["song next", "song back", "song go 1"] {
+        assert!(r.command(line, 0).is_err(), "{line}");
+    }
+    let mut r = set();
+    assert!(r.command("song back", 0).is_err());
+    assert_eq!(current(&r), json!(null));
+    for line in [
+        "song go 0",
+        "song go 4",
+        "song go x",
+        "song go",
+        "song next 2",
+    ] {
+        assert!(r.command(line, 0).is_err(), "{line}");
+        assert_eq!(current(&r), json!(null), "{line}");
+    }
+    say(&mut r, "song go 3");
+    assert!(r.command("song next", 0).is_err());
+    assert_eq!(current(&r), 3);
+    say(&mut r, "song go 1");
+    let show = r.show();
+    assert!(r.command("song back", 0).is_err());
+    assert_eq!((current(&r), r.show()), (json!(1), show));
+}
+
+#[test]
+fn the_current_song_stays_if_the_command_fails() {
+    let mut r = set();
+    say(&mut r, "song go 1");
+    say(&mut r, "delete macro Low");
+    let e = r.command("song next", 0).unwrap_err();
+    assert!(e.starts_with("song 2 Run: "), "{e}");
+    assert_eq!(current(&r), 1);
+    // One that fails only when it is done.
+    say(&mut r, "song 2 do f 99");
+    assert!(r.command("song go 2", 0).is_err());
+    assert_eq!(current(&r), 1);
+}
+
+#[test]
+fn the_state_has_the_songs_and_the_current_one_which_is_not_saved() {
+    let mut r = set();
+    r.saved();
+    say(&mut r, "song go 3");
+    assert!(r.is_saved());
+    assert!(!r.show().contains("\"song\""));
+    let view = r.view(0).unwrap();
+    assert_eq!(view["song"], 3);
+    assert_eq!(view["songs"][0]["name"], "Snap");
+    assert_eq!(view["songs"][0]["command"][1], "snapshot 1");
+    assert_eq!(view["songs"][2], json!({ "name": "Talk", "command": null }));
+    assert_eq!(
+        current(&by_hand(&serde_json::from_str(&r.show()).unwrap())),
+        json!(null)
+    );
+}
+
+#[test]
+fn the_current_song_is_the_same_after_the_setlist_changes() {
+    let mut r = desk(&["song add A", "song add B", "song add C", "song go 2"]);
+    for (line, now) in [
+        ("song 2 name Bee", json!(2)),
+        ("song 2 do g", json!(2)),
+        ("song 2 move 3", json!(3)),
+        ("undo", json!(2)),
+        ("redo", json!(3)),
+        ("song 1 off", json!(2)),
+        ("undo", json!(3)),
+        ("song 1 move 3", json!(2)),
+        ("song add D", json!(2)),
+        // Now C Bee A D. Without Bee, what was after it is next.
+        ("song 2 off", json!(1)),
+        ("undo", json!(1)),
+        ("song 1 off", json!(null)),
+    ] {
+        say(&mut r, line);
+        assert_eq!(current(&r), now, "{line}: {:?}", names(&r));
+    }
+    let mut r = desk(&["song add A", "song add B", "song go 1", "song 1 off"]);
+    assert_eq!(current(&r), json!(null));
+    assert_eq!(say(&mut r, "song next"), "song 1 B");
+}
+
+#[test]
+fn what_a_song_does_is_done_as_a_key_does_it() {
+    let mut r = desk(&[
+        "f 1",
+        "cyan 100",
+        "preset Warm",
+        "clear",
+        "f 1",
+        "song add Warm",
+        "song 1 do use Warm",
+        "record",
+        "song go 1",
+        "macro Kept",
+    ]);
+    let view = r.view(0).unwrap();
+    assert_eq!(view["programmer"], 1);
+    assert_eq!(view["macros"][0]["steps"][0][1], "use 1");
+    assert_eq!(view["macros"][0]["steps"].as_array().unwrap().len(), 1);
+    say(&mut r, "undo");
+    say(&mut r, "undo");
+    assert_eq!(r.view(0).unwrap()["programmer"], 0);
+    say(&mut r, "key F5 song next");
+}
+
+#[test]
+fn a_show_edited_by_hand_cannot_make_a_song_do_what_it_may_not() {
+    let mut r = set();
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    for text in [
+        "song next",
+        "song go 1",
+        "song add More",
+        "save x.json",
+        "open! x.json",
+        "output 1 sacn",
+        "app mine change",
+    ] {
+        let mut show = show.clone();
+        show["songs"][0]["command"] = json!([{ "text": text }]);
+        let mut r = by_hand(&show);
+        assert!(r.command("song next", 0).is_err(), "{text}");
+        assert_eq!(current(&r), json!(null), "{text}");
+        assert_eq!(songs(&r).len(), 3, "{text}");
+    }
+    // Through a macro.
+    say(&mut r, "song 1 do run Low");
+    let mut show: Value = serde_json::from_str(&r.show()).unwrap();
+    show["macros"]["macro-1"] = json!([[{ "text": "song next" }]]);
+    let mut r = by_hand(&show);
+    let e = r.command("song next", 0).unwrap_err();
+    assert!(e.contains("a macro cannot do this"), "{e}");
+    assert_eq!(current(&r), json!(null));
+}
+
+#[test]
+fn a_program_that_may_play_gets_no_more_from_a_song() {
+    for line in ["song next", "song back", "song go 2"] {
+        assert_eq!(needs(line), Ok(Right::Play), "{line}");
+    }
+    let mut r = desk(&["song add Go", "song 1 do blackout on", "song add Edit"]);
+    say(&mut r, "song 2 do delete cue 1");
+    let lines = ["song next", "song next"].map(String::from);
+    let may = |line: &str| match needs(line)? {
+        Right::Change => Err("not allowed".to_string()),
+        _ => Ok(()),
+    };
+    let done = r.work_for("tool", &mut None, 1, &lines, may);
+    assert_eq!(done["done"].as_array().unwrap().len(), 1, "{done}");
+    assert_eq!(done["error"], "command 2 (song next): not allowed");
+    assert_eq!(current(&r), 1);
+}
+
+#[test]
+fn a_current_song_that_is_taken_out_is_not_taken_for_an_equal_one() {
+    for songs in [["A", "B", "A"], ["A", "A", "B"]] {
+        let add = songs.map(|name| format!("song add {name}"));
+        let mut r = desk(&add.each_ref().map(String::as_str));
+        say(&mut r, "song go 1");
+        for line in ["song 1 off", "undo", "redo"] {
+            say(&mut r, line);
+            // Undo does not bring the current song back.
+            assert_eq!(current(&r), json!(null), "{songs:?} {line}");
+        }
+        assert_eq!(say(&mut r, "song next"), format!("song 1 {}", songs[1]));
+    }
+    let mut r = desk(&["song add A", "song add B", "song add A", "song go 3"]);
+    say(&mut r, "song 3 off");
+    assert_eq!(current(&r), 2);
+    say(&mut r, "undo");
+    assert_eq!(current(&r), 2);
+}
+
+#[test]
+fn a_step_with_spaces_around_it_cannot_make_a_macro_run_itself() {
+    let mut r = set();
+    say(&mut r, "song 1 do run Low");
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    for (text, why) in [
+        (" song go 1", "a macro cannot do this"),
+        ("  song next ", "a macro cannot do this"),
+        (" run 1", "runs itself"),
+        ("run  1 ", "runs itself"),
+    ] {
+        let mut show = show.clone();
+        show["macros"]["macro-1"] = json!([[{ "text": text }]]);
+        let mut r = by_hand(&show);
+        for line in ["song go 1", "run Low"] {
+            let e = r.command(line, 0).unwrap_err();
+            assert!(e.contains(why), "{text:?} {line}: {e}");
+        }
+        assert_eq!(current(&r), json!(null), "{text:?}");
+    }
 }
