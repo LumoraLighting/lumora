@@ -54,6 +54,7 @@ use crate::plugins::{self, Order};
 use crate::show;
 use crate::show::{Layers, Level, List, Point, Preset, Show, Stored, CURVES};
 use crate::snapshots::Playing;
+use crate::songs::Song;
 use crate::track;
 use crate::why;
 
@@ -392,6 +393,9 @@ pub struct Runner {
     /// Goes up with every change of the pages, also over a restart.
     pages_count: u64,
     macros_run: u64,
+    /// The place of the current song, and the setlist as it was then. It is not
+    /// saved.
+    song: Option<(usize, Vec<Song>)>,
     /// Another for each show that is opened, and the same when it is saved, also
     /// under another name. So a page knows whether numbers still mean the same.
     opened: u64,
@@ -411,6 +415,42 @@ pub struct Runner {
     variables: BTreeSet<u16>,
     /// For release, and for cues without their own timing.
     fade: FadeSettings,
+}
+
+/// Whether these words after `song` play a song, and do not change the setlist.
+fn is_song_order(words: &str) -> bool {
+    let words: Vec<&str> = words.split_whitespace().collect();
+    matches!(words[..], ["next"] | ["back"] | ["go", _])
+}
+
+/// Where the song at `at` in `old` is in `new`, or the one before it if it is
+/// gone.
+fn moved(old: &[Song], at: usize, new: &[Song]) -> Option<usize> {
+    let same = |(a, b): &(&Song, &Song)| a == b;
+    let start = old.iter().zip(new).take_while(same).count();
+    let end = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(same)
+        .count();
+    // Before or after all that changed.
+    if at < start {
+        return Some(at);
+    }
+    if old.len() - at <= end {
+        return Some(new.len() - (old.len() - at));
+    }
+    // Only it was changed, such as its name.
+    if old.len() == new.len() && start == at && end == old.len() - at - 1 {
+        return Some(at);
+    }
+    // It is elsewhere if songs were moved, not if some were taken out.
+    let found = new.iter().enumerate();
+    let found = found.filter(|(_, song)| new.len() >= old.len() && **song == old[at]);
+    let found = found.map(|(i, _)| i).min_by_key(|i| i.abs_diff(at));
+    // Only taken out.
+    found.or_else(|| at.checked_sub(1).filter(|_| start == at))
 }
 
 /// Seconds, for people.
@@ -495,6 +535,7 @@ impl Runner {
             variables: show.variables.iter().map(|(n, _)| n).collect(),
             pages,
             macros_run: 0,
+            song: None,
             waiting: Vec::new(),
             wrong: (0, String::new()),
             pages_count: since.map_or(1, |t| t.as_millis() as u64),
@@ -1030,6 +1071,7 @@ impl Runner {
         let tempos = std::array::from_fn(|at| show.speed_tempo(at as u16 + 1));
         let hands = std::mem::take(&mut show.hands);
         self.editor.replace(show);
+        self.follow_song();
         self.editor.set_hands(hands);
         self.tell(now_us, false)?;
         self.set_tempos(tempos, now_us)
@@ -1075,7 +1117,13 @@ impl Runner {
             let last = self.editor.last_gesture();
             self.waiting.retain(|w| last.is_none() || w.gesture != last);
         }
-        let reply = self.one(line, now_us)?;
+        let reply = self.one(line, now_us);
+        if let Ok(Reply::Text(text)) = &reply {
+            // Redo says which command it did again.
+            self.song_taken_out(text.strip_prefix("redone: ").unwrap_or(line));
+        }
+        self.follow_song();
+        let reply = reply?;
         if matches!(reply, Reply::Text(_)) {
             self.editor.record(line, before);
         }
@@ -1138,11 +1186,14 @@ impl Runner {
         let mut done = Vec::new();
         let mut error = None;
         for (i, line) in lines.iter().enumerate() {
-            let reply = match self.command_in(Some(gesture), line, 0) {
+            // What a song does needs its own right, and only now it is known
+            // which song that is.
+            let may_run = self.song_runs(line).map_or(Ok(()), |command| may(&command));
+            let reply = may_run.and_then(|()| match self.command_in(Some(gesture), line, 0) {
                 Ok(Reply::Text(text)) => Ok(text),
                 Ok(_) => Err("only the user can do this".to_string()),
                 Err(e) => Err(e),
-            };
+            });
             match reply {
                 Ok(reply) => done.push(json!({ "command": line, "reply": reply })),
                 Err(e) => {
@@ -1175,7 +1226,10 @@ impl Runner {
                 continue;
             };
             frame.at += 1;
-            match self.step(&line, frames, now_us) {
+            let done = self.step(&line, frames, now_us);
+            // A step can undo a change of the setlist.
+            self.follow_song();
+            match done {
                 Ok(None) => {}
                 Ok(wait) => return Ok(wait),
                 Err(e) => {
@@ -1199,6 +1253,8 @@ impl Runner {
     ) -> Result<Option<Duration>, String> {
         // Now, as it can have got another number while the macro waited.
         let line = self.editor.command_of(line)?;
+        // As it is read when done, also with spaces around it.
+        let line = line.trim();
         match line.split_once(' ') {
             Some(("wait", words)) => return self.wait(words, now_us).map(Some),
             Some(("run", which)) => {
@@ -1209,9 +1265,12 @@ impl Runner {
                 frames.push(frame);
                 return Ok(None);
             }
+            // Also in a show file edited by hand, so that a song cannot run
+            // itself through a macro.
+            Some(("song", _)) => return Err("a macro cannot do this".into()),
             _ => {}
         }
-        match self.one(&line, now_us)? {
+        match self.one(line, now_us)? {
             Reply::Text(_) => Ok(None),
             _ => Err("a macro cannot do this".into()),
         }
@@ -1344,6 +1403,9 @@ impl Runner {
             {
                 return self.recall(which, now_us).map(Reply::Text)
             }
+            ("song", words) if is_song_order(words) => {
+                return self.play_song(words, now_us).map(Reply::Text)
+            }
             ("variable", words) => return self.variable(words, now_us).map(Reply::Text),
             ("wait", words) if !words.is_empty() => {
                 let wait = self.wait(words, now_us)?;
@@ -1459,6 +1521,105 @@ impl Runner {
         }
         let status = self.status(self.editor.list(), now_us)?;
         Ok(format!("{called}. {status}"))
+    }
+
+    /// Where the song is that `next`, `back` or `go NUMBER` asks for.
+    fn song_asked(&self, words: &str) -> Result<usize, String> {
+        let count = self.editor.show().songs.len();
+        let now = self.song.as_ref().map(|(at, _)| *at);
+        match words.split_whitespace().collect::<Vec<_>>()[..] {
+            ["next"] => Some(now.map_or(0, |at| at + 1))
+                .filter(|at| *at < count)
+                .ok_or_else(|| "there is no next song".into()),
+            ["back"] => now
+                .and_then(|at| at.checked_sub(1))
+                .ok_or_else(|| "there is no song before".into()),
+            ["go", number] => {
+                let at = number.parse::<usize>().ok();
+                let at = at.filter(|n| (1..=count).contains(n));
+                Ok(at.ok_or_else(|| format!("there is no song {number}"))? - 1)
+            }
+            _ => Err(actions::wrong_use("song")),
+        }
+    }
+
+    /// The command that this line runs, if it is one that plays a song which has
+    /// one that can be done now.
+    fn song_runs(&self, line: &str) -> Option<String> {
+        let (word, words) = line.trim().split_once(' ')?;
+        if word != "song" || !is_song_order(words.trim()) {
+            return None;
+        }
+        let at = self.song_asked(words).ok()?;
+        let command = self.editor.show().songs[at].command.as_ref()?;
+        self.editor.command_of(command).ok()
+    }
+
+    /// Make another song the current one, and run its command as a key does.
+    fn play_song(&mut self, words: &str, now_us: i64) -> Result<String, String> {
+        let at = self.song_asked(words)?;
+        let songs = self.editor.show().songs.clone();
+        let called = format!("song {} {}", at + 1, songs[at].name);
+        let command = songs[at].command.as_ref();
+        let command = command.map(|line| self.editor.command_of(line));
+        let command = command.transpose().map_err(|e| format!("{called}: {e}"))?;
+        // A show file edited by hand can have what `song do` refuses.
+        if let Some(command) = &command {
+            if command.split_whitespace().next() == Some("song") {
+                return Err(format!("{called}: what a song does cannot start with song"));
+            }
+            apps::needs(command).map_err(|_| {
+                format!("{called}: a song cannot do anything with files, plugins, other programs or where the light is sent")
+            })?;
+        }
+        // First, so that it follows what the command does to the setlist.
+        let before = self.song.replace((at, songs));
+        let Some(command) = command else {
+            return Ok(called);
+        };
+        match self.command(&command, now_us) {
+            Ok(Reply::Text(reply)) => Ok(format!("{called}. {reply}")),
+            Ok(_) => {
+                self.song = before;
+                Err(format!("{called}: a song cannot do {command}"))
+            }
+            Err(e) => {
+                self.song = before;
+                Err(format!("{called}: {e}"))
+            }
+        }
+    }
+
+    /// Follow `song NUMBER off` by its number, as the setlist alone does not
+    /// say which of two equal songs was taken out.
+    fn song_taken_out(&mut self, line: &str) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let ["song", number, "off"] = words[..] else {
+            return;
+        };
+        let (Some((at, _)), Ok(number)) = (&self.song, number.parse::<usize>()) else {
+            return;
+        };
+        let (at, gone) = (*at, number.saturating_sub(1));
+        let now = match gone <= at {
+            true => at.checked_sub(1),
+            false => Some(at),
+        };
+        let songs = &self.editor.show().songs;
+        self.song = now.map(|now| (now, songs.clone()));
+    }
+
+    /// Keep the current song the same one after the setlist has changed. If it
+    /// was taken out, the one before it is current, so that the next song is the
+    /// one that came after it.
+    fn follow_song(&mut self) {
+        let Some((at, old)) = &self.song else {
+            return;
+        };
+        let new = &self.editor.show().songs;
+        if old != new {
+            self.song = moved(old, *at, new).map(|at| (at, new.clone()));
+        }
     }
 
     /// An order for one cue list: the one that is named last, or else the one
@@ -2535,6 +2696,11 @@ impl Runner {
             "library_on": library_on.first.map(|(size, rate)| json!({ "size": size, "rate": rate })),
             "targets": show.targets.iter().map(target).collect::<Vec<_>>(),
             "macros": macros,
+            "songs": show.songs.iter().map(|s| json!({
+                "name": s.name,
+                "command": s.command.as_ref().map(|line| self.does(line)),
+            })).collect::<Vec<_>>(),
+            "song": self.song.as_ref().map(|(at, _)| at + 1),
             "snapshots": snapshots,
             "features": show.features,
             "curves": curves,

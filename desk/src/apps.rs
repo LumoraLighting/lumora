@@ -121,6 +121,11 @@ pub fn needs(line: &str) -> Result<Right, String> {
     if inner < words.len() {
         needs(&words[inner..].join(" "))?;
     }
+    // These run what is there. What the song does needs its own right, which is
+    // checked when it is known which song it is.
+    if matches!(words[..], ["song", "next" | "back"] | ["song", "go", _]) {
+        return Ok(Right::Play);
+    }
     // To use a snapshot only runs what is there. Saving and removing does not.
     if *word == "snapshot" && words.len() > 1 && snapshot_change(&words[1..].join(" ")).is_none() {
         return Ok(Right::Play);
