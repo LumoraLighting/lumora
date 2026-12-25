@@ -23,9 +23,12 @@ const SPACE_FAR = 60;
 // selected ones have their number.
 const SPACE_MANY = 150;
 const [SPACE_OUT, SPACE_IN] = [0.2, 20];
-// How often the picture of a programmer is asked for, and how old it may get
-// before it is not shown any more. In milliseconds.
+// The picture of a programmer is asked for this long after the last answer, or
+// this many times as long as that answer took, whichever is longer, so that a
+// big rig is not kept busy with pictures. It is not shown any more when the next
+// one is this late. In milliseconds.
 const SPACE_EVERY = 250;
+const SPACE_SHARE = 5;
 const SPACE_OLD = 2000;
 
 /** What is shown. Everything comes from here: the units, with `place`, `beam`,
@@ -344,7 +347,9 @@ function spaceWarn(g, words, w, h) {
 function spacePart(body, o) {
   const key = `${page.id} ${page.parts.filter((q) => q.type === o.type).indexOf(o)}`;
   // `hand` is the programmer that is shown, or nothing for the light now.
-  if (!spaceViews.has(key)) spaceViews.set(key, { yaw: SPACE_FIRST[0], pitch: SPACE_FIRST[1], zoom: 1, shift: [0, 0], from: SPACE_FIRST, frame: null, hand: null });
+  // `busy` while a picture is on its way, and `next` is when to ask again. They
+  // are here so that a part that is made anew does not ask twice at once.
+  if (!spaceViews.has(key)) spaceViews.set(key, { yaw: SPACE_FIRST[0], pitch: SPACE_FIRST[1], zoom: 1, shift: [0, 0], from: SPACE_FIRST, frame: null, hand: null, busy: false, next: 0 });
   const look = spaceViews.get(key);
   const whole = make("div", "space");
   const chooser = make("select");
@@ -382,13 +387,12 @@ function spacePart(body, o) {
   let failed = ""; // why there is none
   let gone = ""; // why it is the light now again
   let round = 0; // goes up with each choice, so that late answers do not count
-  let busy = false;
-  let asked = -Infinity;
 
   /** Show the light of `hand`, or the light now. */
   function choose(hand) {
     look.hand = hand;
-    [picture, failed, busy, asked] = [null, "", false, -Infinity];
+    // One that is on its way is still waited for.
+    [picture, failed, look.next] = [null, "", 0];
     round += 1;
   }
   function lose() {
@@ -398,7 +402,7 @@ function spacePart(body, o) {
   chooser.addEventListener("change", () => {
     const p = state.programmers.find((p) => String(p.number) === chooser.value);
     gone = "";
-    choose(p ? { number: p.number, name: p.name, file: state.file } : null);
+    choose(p ? { number: p.number, name: p.name, opened: state.opened } : null);
     draw();
   });
 
@@ -417,6 +421,8 @@ function spacePart(body, o) {
       words = !picture ? `Not the live output. ${failed || `Waiting for programmer ${name}.`}`
         : [`Not the live output: programmer ${name} over the light now.`,
           picture.effects ? "Its effects are not run." : "",
+          picture.still ? "A running effect is left out where this programmer changes what it moves." : "",
+          picture.wait > 1000 ? `Lumora is slow, so this is asked for only every ${Math.round(picture.wait / 1000)} s.` : "",
           state.blackout ? "Blackout is on." : "",
           worked && worked.number !== look.hand.number ? `A press selects for programmer ${spaceHand(worked)}, which is worked in, not for this one.` : ""].filter(Boolean).join(" ");
     }
@@ -426,27 +432,37 @@ function spacePart(body, o) {
 
   async function ask() {
     const [mine, sent] = [round, performance.now()];
-    [busy, asked] = [true, sent];
+    look.busy = true;
+    // How long to leave Lumora alone, by how long it took, also to fail.
+    const pause = () => Math.max(SPACE_EVERY, SPACE_SHARE * (performance.now() - sent));
+    let wait;
     try {
       const response = await fetch(`programmer/${look.hand.number}`, { signal: AbortSignal.timeout(SPACE_OLD) });
       if (!response.ok) throw new Error(response.status);
       const news = await response.json();
-      if (mine !== round) return;
-      if (news.error) throw new Error(news.error);
-      if (news.name !== look.hand.name) lose();
-      else {
-        const text = JSON.stringify(news);
-        if (picture?.text === text) picture.at = sent;
-        else picture = { ...news, text, at: sent };
-        failed = "";
+      wait = pause();
+      // One for an earlier choice does not count.
+      if (mine === round) {
+        if (news.error) throw new Error(news.error);
+        if (news.name !== look.hand.name) lose();
+        else {
+          const text = JSON.stringify(news);
+          if (picture?.text !== text) picture = { ...news, text };
+          Object.assign(picture, { wait, until: performance.now() + wait + SPACE_OLD });
+          failed = "";
+        }
       }
     } catch (e) {
-      if (mine !== round) return;
-      picture = null;
-      failed = `No picture of programmer ${spaceHand(look.hand)}: Lumora did not give one.`;
-      console.warn(e);
+      wait ??= pause();
+      if (mine === round) {
+        picture = null;
+        failed = `No picture of programmer ${spaceHand(look.hand)}: Lumora did not give one.`;
+        console.warn(e);
+      }
     }
-    busy = false;
+    look.busy = false;
+    // After another choice, ask for that at once.
+    if (mine === round) look.next = performance.now() + wait;
     draw();
   }
 
@@ -461,7 +477,7 @@ function spacePart(body, o) {
     if (look.hand) {
       const now = state.programmers.find((p) => p.number === look.hand.number);
       // Also another show, which has programmers with the same numbers.
-      if (!now || now.name !== look.hand.name || state.file !== look.hand.file) lose();
+      if (!now || now.name !== look.hand.name || state.opened !== look.hand.opened) lose();
     }
     tell();
     if (!seen) return;
@@ -484,12 +500,12 @@ function spacePart(body, o) {
   function paint() {
     if (look.hand) {
       const now = performance.now();
-      if (picture && now - picture.at > SPACE_OLD) {
+      if (picture && now > picture.until) {
         picture = null;
         draw();
       }
       // `draw` can have gone back to the light now.
-      if (look.hand && seen && !busy && now - asked >= SPACE_EVERY) ask();
+      if (look.hand && seen && !look.busy && now >= look.next) ask();
     }
     if (!seen || !scene) return;
     const [w, h] = [canvas.clientWidth, canvas.clientHeight];

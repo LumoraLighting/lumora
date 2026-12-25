@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::net::SocketAddrV4;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -174,6 +175,9 @@ struct Sent {
 /// The presets in each cue, by list and cue id, and the revision that it is for.
 type Linked = (u64, BTreeMap<(u64, String), Vec<String>>);
 
+/// Values by unit and attribute.
+type LaidOver<'a> = HashMap<&'a str, HashMap<&'a str, u16>>;
+
 /// A macro that has begun, and which steps are done.
 struct Begun {
     id: String,
@@ -215,6 +219,9 @@ pub struct Runner {
     /// Goes up with every change of the pages, also over a restart.
     pages_count: u64,
     macros_run: u64,
+    /// Another for each show that is opened, and the same when it is saved, also
+    /// under another name. So a page knows whether numbers still mean the same.
+    opened: u64,
     /// The macros that go on later.
     waiting: Vec<Waiting>,
     /// What went wrong last in one that had waited, and how many times.
@@ -295,7 +302,11 @@ impl Runner {
         let pages = std::mem::take(&mut show.pages);
         let settings = std::mem::take(&mut show.plugins);
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let count = OPENED.fetch_add(1, Ordering::Relaxed);
         let mut runner = Runner {
+            // Unlike those of an earlier start too.
+            opened: since.as_ref().map_or(0, |t| t.as_millis() as u64) + count,
             saved_pages: pages.clone(),
             saved_hands: Hands::default(),
             saved_settings: settings.clone(),
@@ -1824,6 +1835,7 @@ impl Runner {
                 "parts": p.parts(),
             })).collect::<Vec<_>>(),
             "units": self.editor.patch().iter().map(unit).collect::<Vec<_>>(),
+            "opened": self.opened,
             // Another each time something was edited.
             "edits": self.editor.revision(),
             "selection": numbers(selection),
@@ -1934,7 +1946,9 @@ impl Runner {
     ///
     /// All that the programmer holds is on top, also if it is paused, another
     /// one wins or a cue has taken it. See [`Runner::laid_over`] for what is
-    /// drawn of it. `effects` says whether it has effects, which are not run.
+    /// drawn of it. `effects` says whether it has effects, which are not run,
+    /// and `still` whether a running effect is left out where it changes what the
+    /// effect moves.
     pub fn picture(&self, number: u64, now_us: i64) -> Result<Value, String> {
         let hand = self.editor.hands().0.get(&number);
         let hand = hand.ok_or_else(|| format!("no programmer {number}"))?;
@@ -1942,7 +1956,7 @@ impl Runner {
         let Answer::Values { output, plain } = self.link.ask(Ask::Values, now_us)? else {
             return Err(ODD.into());
         };
-        let over = self.laid_over(&hand.values, &look, &plain, now_us)?;
+        let (over, still) = self.laid_over(&hand.values, &look, (&output, &plain), now_us)?;
         let placed = self.editor.patch().iter();
         let placed = placed.filter(|(_, u)| self.editor.show().place(&u.fixture).is_some());
         let unit = |(number, u): (&u64, &rig::Unit)| {
@@ -1969,6 +1983,7 @@ impl Runner {
             "number": number,
             "name": hand.name,
             "effects": hand.values.iter().any(|(k, e)| moves(k) && e.value > 0),
+            "still": still,
             "units": placed.map(unit).collect::<Vec<_>>(),
         }))
     }
@@ -1976,14 +1991,20 @@ impl Runner {
     /// By unit and attribute, what is sent in place of the light now where
     /// `values` say something: the value, or else what is there without offsets
     /// and effects, then the offset, and then what the masters, the grand master
-    /// and blackout leave of it. What has a stopped effect in them is drawn without it.
+    /// and blackout leave of it.
+    ///
+    /// A running effect on pan or tilt moves around the value, by as much
+    /// wherever that is, so it is drawn on top, as far from the value as it is
+    /// now. On other attributes how far depends on the value, which cannot be
+    /// asked of the engine, so it is left out and the second result is true.
+    /// An effect that `values` stop or replace is left out too.
     fn laid_over<'a>(
         &self,
         values: &'a Values,
         look: &Look,
-        plain: &Shown,
+        (output, plain): (&Shown, &Shown),
         now_us: i64,
-    ) -> Result<HashMap<&'a str, HashMap<&'a str, u16>>, String> {
+    ) -> Result<(LaidOver<'a>, bool), String> {
         let mut said: BTreeSet<(&str, &str)> = BTreeSet::new();
         for ((unit, name), entry) in values {
             match effects::split(name) {
@@ -1996,21 +2017,20 @@ impl Runner {
             };
         }
         let mut out: HashMap<&str, HashMap<&str, u16>> = HashMap::new();
+        let mut still = false;
         if said.is_empty() {
-            return Ok(out);
+            return Ok((out, still));
         }
         let Answer::Targets(cues) = self.link.ask(Ask::Targets, now_us)? else {
             return Err(ODD.into());
         };
         let by_hand = self.editor.hands().together(self.editor.hand());
         let passed: HashSet<&Key> = look.passed.iter().collect();
-        // Its own, or else the one that the light has now.
-        let offset = |key: Key| {
-            let own = values.get(&key).map(|e| e.value);
-            let others = || by_hand.get(&key).filter(|_| !passed.contains(&key));
-            own.or_else(|| others().map(|(v, _)| *v))
+        // What the light has now, by hand or from the cues.
+        let current = |key: &Key| {
+            let held = by_hand.get(key).filter(|_| !passed.contains(key));
+            held.map(|(v, _)| *v)
                 .or_else(|| cues.get(&key.0)?.get(&key.1).copied())
-                .unwrap_or(NO_OFFSET)
         };
 
         let revision = self.editor.revision();
@@ -2020,21 +2040,40 @@ impl Runner {
             *places = Some((revision, renderer));
         }
         let Some((_, renderer)) = places.as_ref() else {
-            return Ok(out);
+            return Ok((out, still));
         };
         let (names, defaults) = (renderer.places(), renderer.defaults());
         let mut all = vec![None; names.len()];
+        // Without the values, where an effect is drawn on top.
+        let mut before = vec![None; names.len()];
         let mut found = Vec::new();
         for (unit, attribute) in said {
             let Some(at) = names.find(unit, attribute) else {
                 continue;
             };
-            let own = values.get(&(unit.to_string(), attribute.to_string()));
-            let base = own.map(|e| e.value).or_else(|| plain.get(unit, attribute));
-            let by = offset((unit.to_string(), Param::Offset.of(attribute)));
-            let value = i32::from(base.unwrap_or(defaults[at])) + effects::offset_of(by);
-            all[at] = Some(value.clamp(0, i32::from(u16::MAX)) as u16);
-            found.push((unit, attribute, at));
+            let key = |name: String| (unit.to_string(), name);
+            let own = values.get(&key(attribute.to_string())).map(|e| e.value);
+            let under = plain.get(unit, attribute).unwrap_or(defaults[at]);
+            let offset = key(Param::Offset.of(attribute));
+            let shifted = |value: u16, by: Option<u16>| {
+                let by = effects::offset_of(by.unwrap_or(NO_OFFSET));
+                (i32::from(value) + by).clamp(0, i32::from(u16::MAX)) as u16
+            };
+            let by = values.get(&offset).map(|e| e.value);
+            let by = by.or_else(|| current(&offset));
+            all[at] = Some(shifted(own.unwrap_or(under), by));
+
+            let amount = key(Param::Amount.of(attribute));
+            let runs = current(&amount);
+            let other = values.get(&amount).is_some_and(|e| Some(e.value) != runs);
+            let moved = runs.is_some_and(|a| a > 0) && !other;
+            let on_top = moved && effects::is_position(attribute);
+            if on_top {
+                before[at] = Some(shifted(under, current(&offset)));
+            } else {
+                still |= moved && !values.contains_key(&amount);
+            }
+            found.push((unit, attribute, at, on_top));
         }
 
         // The same sums as the engine does.
@@ -2047,15 +2086,24 @@ impl Runner {
             let profile = self.editor.profile(unit);
             profile.and_then(|p| p.transition(name)) == Some(Transition::Snap)
         });
-        masters.hold(&mut all, defaults);
         let grand = (look.master, look.blackout);
-        masters.darken(&mut all, (defaults, renderer.dimmers()), grand);
-        for (unit, attribute, at) in found {
-            if let Some(value) = all[at] {
-                out.entry(unit).or_default().insert(attribute, value);
-            }
+        for values in [&mut all, &mut before] {
+            masters.hold(values, defaults);
+            masters.darken(values, (defaults, renderer.dimmers()), grand);
         }
-        Ok(out)
+        for (unit, attribute, at, on_top) in found {
+            let Some(mut value) = all[at] else {
+                continue;
+            };
+            // Masters may have filled `before` at other places too.
+            let under = before[at].filter(|_| on_top);
+            if let Some((under, sent)) = under.zip(output.get(unit, attribute)) {
+                let moved = i32::from(value) + i32::from(sent) - i32::from(under);
+                value = moved.clamp(0, i32::from(u16::MAX)) as u16;
+            }
+            out.entry(unit).or_default().insert(attribute, value);
+        }
+        Ok((out, still))
     }
 
     fn tempo_text(&self, now_us: i64) -> String {

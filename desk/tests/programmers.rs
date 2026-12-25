@@ -387,3 +387,77 @@ fn a_picture_has_presets_and_offsets_but_runs_no_effects() {
     assert_eq!(blue["effects"], true);
     assert_eq!(r.picture(3, 0).unwrap()["effects"], false);
 }
+
+/// What the picture of a programmer has, and then what goes out when it is on.
+fn drawn_and_sent(r: &mut Runner, t: i64, number: u64, attribute: &str) -> (Value, f64, f64) {
+    r.tick(t).unwrap();
+    let picture = r.picture(number, t).unwrap();
+    let drawn = level(&picture, 1, attribute);
+    run(r, t, &[&format!("programmer on {number} 0")]);
+    r.tick(t).unwrap();
+    let sent = out(r, t, attribute);
+    run(r, t, &[&format!("programmer pause {number} 0")]);
+    r.tick(t).unwrap();
+    (picture, drawn, sent)
+}
+
+#[test]
+fn an_offset_goes_on_top_of_a_running_effect_on_pan() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["place 1 0 0 6", "f 1", "wave pan 40", "speed 60"],
+    );
+    run(&mut r, 0, &["store 1", "clear", "time 1 0", "g"]);
+    run(&mut r, 0, &["programmer 2", "f 1", "offset pan 10"]);
+    run(&mut r, 0, &["programmer pause 2 0", "programmer 1"]);
+    let mut seen = Vec::new();
+    for tenths in [1, 3, 6, 9] {
+        let (picture, drawn, sent) = drawn_and_sent(&mut r, tenths * S / 10, 2, "pan");
+        assert!((drawn - sent).abs() <= 0.1, "{drawn} {sent}");
+        assert_eq!(picture["still"], false);
+        seen.push(sent);
+    }
+    // It does move.
+    assert!(
+        seen.windows(2).any(|w| (w[0] - w[1]).abs() > 5.0),
+        "{seen:?}"
+    );
+    // Also under a value of the programmer.
+    run(&mut r, S, &["programmer 2", "pan 55", "programmer 1"]);
+    let (_, drawn, sent) = drawn_and_sent(&mut r, 13 * S / 10, 2, "pan");
+    assert!((drawn - sent).abs() <= 0.1, "{drawn} {sent}");
+}
+
+#[test]
+fn a_picture_says_when_it_leaves_a_running_effect_out() {
+    let mut r = load("[]");
+    run(&mut r, 0, &["place 1 0 0 6", "f 1", "dimmer 20"]);
+    run(&mut r, 0, &["wave dimmer 60", "speed 60"]);
+    run(&mut r, 0, &["store 1", "clear", "time 1 0", "g"]);
+    run(&mut r, 0, &["programmer 2", "f 1", "offset dimmer 10"]);
+    run(&mut r, 0, &["programmer pause 2 0", "programmer 3", "f 1"]);
+    run(&mut r, 0, &["cyan 50", "programmer 1"]);
+    r.tick(S / 2).unwrap();
+    let picture = r.picture(2, S / 2).unwrap();
+    assert_eq!(picture["still"], true);
+    assert_eq!(level(&picture, 1, "dimmer"), 30.0);
+    // What it does not touch moves as before, and nothing is left out.
+    let other = r.picture(3, S / 2).unwrap();
+    assert_eq!(other["still"], false);
+    assert_eq!(level(&other, 1, "dimmer"), out(&r, S / 2, "dimmer"));
+}
+
+#[test]
+fn saving_keeps_which_show_is_open_and_opening_another_does_not() {
+    let mut r = two();
+    let opened = r.view(0).unwrap()["opened"].clone();
+    // As `save NAME` does.
+    r.set_id("another-name.json");
+    r.saved();
+    assert_eq!(r.view(0).unwrap()["opened"], opened);
+    let next = load(&r.show());
+    r.change_show(next, "another.json", 0).unwrap();
+    assert_ne!(r.view(0).unwrap()["opened"], opened);
+}
