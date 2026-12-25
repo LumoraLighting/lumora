@@ -74,6 +74,22 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
 ### C. What makes Lumora different
 
 5. **Space** (26, 33, 61–70, 97–99): positions, MVR, XYZ, groups by place, a 3D view for each programmer, also through Depence.
+   - LUM-104 where lamps hang, kept in the show file
+   - LUM-105 hang and turn lamps from the desk (`place`, `turn`)
+   - LUM-106 the sums for aiming
+   - LUM-107 aim lamps at a point, `aim UNITS at X Y Z` (not checked on a real lamp)
+   - LUM-108 sort a selection by place, `sort x|y|z [down]`
+   - LUM-109 targets kept in the show file
+   - LUM-110 save targets and aim at them, `target NAME X Y Z` and `aim UNITS at target NAME` (not checked on a real lamp)
+   - LUM-111 select lamps by where their beam meets the floor, `select floor X Y RADIUS`
+   - LUM-112 read an MVR file
+   - LUM-113 get places from an MVR file, in the Patch menu
+   - LUM-114 export places as MVR
+   - LUM-115 beam directions in the state
+   - LUM-116 places on the page
+   - LUM-117 the plan from above, on the page
+   - LUM-118 the 3D part: floor, lamps, beams and targets
+   - LUM-119 one programmer in the 3D part
 6. **Effects** (30–34, 100, 373–376): one engine with a simple view and nodes, driven by place, music, variables and faders.
 7. **Concerts** (118–120, 127–130, 138–150, 177, 178, 325–331): pages, snapshots, colour matrix, setlists, recording, MIDI and OSC.
 8. **Several people and backup** (7, 151–170, 201–215).
