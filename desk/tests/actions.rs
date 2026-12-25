@@ -138,6 +138,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "PRIORITY" => "7",
         "ATTRIBUTE" => "dimmer",
         "CURVE" => "smooth",
+        "POINTS" if form.contains(" shape ") => "-100,0 0,100 100,0",
         "POINTS" => "0 0 50 20 100 100",
         "ATTRIBUTES" => "dimmer zoom",
         "PART" => "colour",

@@ -139,6 +139,34 @@ fn shape(word: &str, linear: bool) -> Result<library::Shape, String> {
     })
 }
 
+/// A shape of its own from points as `X,Y`, each in percent from -100 to 100.
+fn own_shape(words: &[&str]) -> Result<library::Shape, String> {
+    let (least, most) = (library::MIN_POINTS, library::MAX_POINTS);
+    if !(least..=most).contains(&words.len()) {
+        return Err(format!("a shape has {least} to {most} points"));
+    }
+    let part = |word: &str| -> Result<i16, String> {
+        let n: f64 = word
+            .parse()
+            .map_err(|_| format!("{word} is not a number"))?;
+        match (-100.0..=100.0).contains(&n) {
+            true => Ok((n / 100.0 * f64::from(library::POINT_ONE)).round() as i16),
+            false => Err(format!("{word} is not from -100 to 100")),
+        }
+    };
+    let point = |word: &&str| -> Result<library::Point, String> {
+        let (x, y) = word
+            .split_once(',')
+            .ok_or_else(|| format!("{word} is not a point, as in -50,100"))?;
+        let (x, y) = (part(x)?, part(y)?);
+        Ok(library::Point { x, y })
+    };
+    Ok(library::Shape {
+        points: words.iter().map(point).collect::<Result<_, _>>()?,
+        smooth: false,
+    })
+}
+
 /// The cycle of a new effect.
 const NEW_CYCLE_US: i64 = 2_000_000;
 /// The time of each step of a new step effect.
@@ -2842,10 +2870,16 @@ impl Editor {
                 let kinds = self.kinds.clone();
                 self.edit(|s, _, _| s.change_effect(which, words, &kinds))
             }
+            ("effect", [which, "shape", points @ ..]) if is_number(which) && !points.is_empty() => {
+                let kinds = self.kinds.clone();
+                self.edit(|s, _, _| s.shape_effect(which, points, &kinds))
+            }
             ("effect", [which, what @ ("add" | "remove"), attribute]) if is_number(which) => {
                 self.change_channels(which, what, attribute)
             }
-            ("effect", [which, "new" | "set" | "add" | "remove", ..]) if is_number(which) => {
+            ("effect", [which, "new" | "set" | "shape" | "add" | "remove", ..])
+                if is_number(which) =>
+            {
                 Err(actions::wrong_use(word))
             }
             // Numbers around the word, as a name can have it in it.
@@ -7562,7 +7596,7 @@ impl State {
             }
             ["effect", "off" | "size" | "rate", ..] => vec![say(&words)],
             ["effect", which, "new", _, ..] if is_number(which) => vec![say(&words)],
-            ["effect", which, "set" | "add" | "remove", rest @ ..]
+            ["effect", which, "set" | "shape" | "add" | "remove", rest @ ..]
                 if is_number(which) && !rest.is_empty() =>
             {
                 vec![
@@ -8131,6 +8165,28 @@ impl State {
         change_effect(&mut effect, words)?;
         self.save_changed(&number, &effect, kinds)?;
         Ok(format!("{called}: {}", words.join(" ")))
+    }
+
+    /// `effect N shape X,Y ...`: a relative effect gets a shape of its own.
+    fn shape_effect(
+        &mut self,
+        which: &str,
+        points: &[&str],
+        kinds: &Kinds,
+    ) -> Result<String, String> {
+        let id = self.show.effects.find(which)?;
+        let object = self.show.effects.get(&id).ok_or("the effect is gone")?;
+        let called = format!("effect {} {}", object.about.number, object.about.name);
+        let number = object.about.number.to_string();
+        let mut effect = object.holds.json();
+        if effect["kind"].get("Relative").is_none() {
+            let kind = kind_of(&effect);
+            let a = if kind == "absolute" { "an" } else { "a" };
+            return Err(format!("{a} {kind} effect has no shape"));
+        }
+        effect["kind"]["Relative"]["shape"] = json!(own_shape(points)?);
+        self.save_changed(&number, &effect, kinds)?;
+        Ok(format!("{called}: a shape of {} points", points.len()))
     }
 
     /// [`State::save_effect`] for one that is there, by its number.
