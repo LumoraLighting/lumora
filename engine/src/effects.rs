@@ -508,9 +508,13 @@ pub struct Clock {
     place: u16,
     #[serde(default)]
     places: u16,
-    /// When the library effect started.
+    /// When the library effect started here.
     #[serde(default)]
     start_us: i64,
+    /// What a new seed is made from: when the command was given that started it,
+    /// or those that it fell in with.
+    #[serde(default)]
+    seed_us: i64,
     /// Turns that those that it fell in with had done before that.
     #[serde(default)]
     lead: u64,
@@ -592,6 +596,7 @@ impl Clock {
             phase: self.phase_at(now_us, masters),
             lead: self.lead,
             start_us: self.start_us,
+            seed_us: self.seed_us,
             now_us,
         }
     }
@@ -803,7 +808,7 @@ impl Clocks {
         running: &Running,
         (names, values, defaults): (&Names, &[Option<u16>], &[u16]),
         (variables, library): (&Variables, &library::Held),
-        now_us: i64,
+        (now_us, begun): (i64, &dyn Fn(u32) -> Option<i64>),
         masters: &SpeedMasters,
     ) {
         let mut next = Vec::with_capacity(self.0.len());
@@ -865,9 +870,18 @@ impl Clocks {
                 place: order,
                 places,
                 start_us: if number == 0 { 0 } else { now_us },
+                seed_us: 0,
                 lead: 0,
                 began: None,
             };
+            if number != 0 {
+                let same = old.peek();
+                let same = same.filter(|(p, c)| *p == place && c.effect == number);
+                clock.seed_us = match same {
+                    Some((_, old)) => old.seed_us,
+                    None => begun(place).unwrap_or(now_us),
+                };
+            }
             let mut had = false;
             // What it has counted, and its cycle of the beat if that is as before.
             let mut turns = 0;
@@ -928,7 +942,7 @@ impl Clocks {
             let old = |i: &usize| new.binary_search(i).is_err();
             // The first of all of each kind.
             let mut first: BTreeMap<(u16, u16, u16), f64> = BTreeMap::new();
-            // The turns and the start of the first library effect of each kind
+            // The turns and the seed of the first library effect of each kind
             // on each beat, for those that fall in with it.
             let mut counted = BTreeMap::new();
             let taken = next.iter().enumerate();
@@ -938,7 +952,7 @@ impl Clocks {
                     let turns = turns.saturating_add(clock.lead);
                     counted
                         .entry((kinds[i], clock.beats, clock.master))
-                        .or_insert((turns, clock.start_us));
+                        .or_insert((turns, clock.seed_us));
                 }
                 if clock.beats == 0 {
                     first.entry(kinds[i]).or_insert(clock.phase);
@@ -963,9 +977,9 @@ impl Clocks {
                 let clock = &mut next[i].1;
                 clock.phase = phase;
                 let found = counted.get(&(kinds[i], clock.beats, clock.master));
-                if let Some(&(turns, start_us)) = found {
+                if let Some(&(turns, seed_us)) = found {
                     let own = clock.turns_at(now_us, masters);
-                    (clock.lead, clock.start_us) = (turns.saturating_sub(own), start_us);
+                    (clock.lead, clock.seed_us) = (turns.saturating_sub(own), seed_us);
                 }
             }
         }
@@ -1026,6 +1040,7 @@ impl Clocks {
                                 phase: 0.0,
                                 lead: 0,
                                 start_us: now_us,
+                                seed_us: now_us,
                                 now_us,
                             },
                             |c| c.now(now_us, masters),

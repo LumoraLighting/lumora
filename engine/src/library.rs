@@ -46,7 +46,8 @@
 //! effect does. If the last group of an order is a whole cycle or more behind
 //! the first, an order lasts as many whole cycles as it takes for all groups to
 //! start, and a group goes through the effect every cycle until it starts in
-//! the next one.
+//! the next one. A run of so many cycles then has the passes that start within
+//! that many cycles of the group's first.
 //!
 //! Where a light is in such an order is worked out from the passes before, back
 //! to the last one that left nothing of where it started from, and at most
@@ -116,7 +117,8 @@ pub struct Effect {
 pub enum Seed {
     /// From 1 to [`MAX_SEED`].
     Number(u16),
-    /// Another one at each start, made from the time of the start.
+    /// Another one at each start, made from the time of the command that starts
+    /// it. Units that it starts share it, whatever their delays.
     New,
 }
 
@@ -321,6 +323,8 @@ pub(crate) struct Now {
     /// Turns that those that it fell in with had done before its start.
     pub(crate) lead: u64,
     pub(crate) start_us: i64,
+    /// What a new seed is made from.
+    pub(crate) seed_us: i64,
     pub(crate) now_us: i64,
 }
 
@@ -472,7 +476,10 @@ impl Passes {
     fn of(orders: Orders, lasts: u64, round: u64, next: f64) -> Passes {
         let behind = orders.behind(round);
         let until = lasts as f64 + next - behind;
-        let count = ((until - 1e-9).ceil().max(1.0) as u64).min(lasts);
+        // With an order in each cycle, a group goes through the effect once in
+        // it. A longer order is longer only so that all can start.
+        let count = (until - 1e-9).ceil().max(1.0) as u64;
+        let count = if lasts == 1 { 1 } else { count };
         Passes {
             orders,
             lasts,
@@ -587,7 +594,7 @@ impl Ready {
             trail: self.trail,
             seed: match self.seed {
                 Seed::Number(n) => u64::from(n),
-                Seed::New => now.start_us as u64,
+                Seed::New => now.seed_us as u64,
             },
         };
         let start = from.unwrap_or(base);
@@ -671,14 +678,25 @@ impl Ready {
         let next = next.unwrap_or_else(|| orders.behind(round.saturating_add(1)));
         let mut passes = Passes::of(orders, lasts, round, next);
         let since = into - passes.behind;
-        // A run of so many cycles ends in this order, after that many passes.
-        let cycles = self.cycles();
-        let last = (cycles - 1) / lasts;
-        if round > last || (round == last && since >= (cycles - last * lasts) as f64) {
-            return None;
-        }
         passes.pass = (since.floor() as u64).min(passes.count - 1);
         let gone = since - passes.pass as f64;
+        // A run of so many cycles. With an order in each cycle that is so many
+        // orders. Longer ones do not have the same number of passes each, so
+        // there it is the passes that start within that many cycles of the
+        // first.
+        let cycles = self.cycles();
+        let over = match lasts {
+            1 => round >= cycles || (round == cycles - 1 && since >= 1.0),
+            _ => {
+                let end = orders.behind(0) + cycles as f64 - 1e-9;
+                let next = (round as f64 + 1.0) * lasts as f64 + next;
+                let waits = gone >= 1.0 && next >= end;
+                passes.start() >= end || waits
+            }
+        };
+        if over {
+            return None;
+        }
         // Where this pass started from: what the passes before made of where
         // the first one did.
         let (mut kept, mut added) = (1.0, 0.0);

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use lumora_engine::cues::CueList;
+use lumora_engine::cues::{CueList, Direction, Shift};
 use lumora_engine::effects::Form;
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::library::{
@@ -1013,6 +1013,95 @@ fn one_that_comes_later_is_in_the_same_order() {
             let ms = s * 1000 + 500;
             let expected = lit(&mut all, 7, ms);
             assert_eq!(lit(&mut late, 7, ms), expected, "{order:?} at {ms}");
+        }
+    }
+}
+
+/// Each of the row starts so much after the one before in the cue.
+fn delayed(mut show: Edit, cue: &str, us: i64) -> Edit {
+    let shift = Shift {
+        from: Direction::Start,
+        units: ROW.iter().map(|id| id.to_string()).collect(),
+        us,
+    };
+    let cues = &mut show.lists[0].cues;
+    cues.set_shift(cue, "all", Some(shift)).unwrap();
+    show
+}
+
+#[test]
+fn units_that_a_cue_starts_one_after_another_share_a_new_seed() {
+    for run in [Run::Cycles(3), Run::On] {
+        let mut effect = flash(7);
+        effect.order = Order::Random;
+        effect.seed = Seed::New;
+        effect.run = run;
+        // 25 ms apart.
+        let show = delayed(row_show(7, effect, 0), "a", 150 * MS);
+        let mut stage = playing(show);
+        for ms in (0..150).step_by(5) {
+            stage.tick(ms * MS).unwrap();
+        }
+        for s in 0..21 {
+            let seen = lit(&mut stage, 7, s * 1000 + 500);
+            assert_eq!(seen.len(), 1, "{run:?} at {s} s: {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn units_that_go_over_one_after_another_share_a_new_seed() {
+    for run in [Run::Cycles(3), Run::On] {
+        let mut effect = flash(7);
+        effect.order = Order::Random;
+        effect.seed = Seed::New;
+        effect.run = run;
+        let mut off = flash(7);
+        off.kind = Kind::Absolute(vec![
+            action(0, 1000, Some(Level::Background)),
+            action(0, 6000, Some(Level::Background)),
+        ]);
+        let mut show = row_show(7, off.clone(), 0);
+        show.library = Some(Library::from([(1, off), (2, effect)]));
+        let over: Vec<_> = ROW.iter().map(|&u| (u, "dimmer.effect", Some(2))).collect();
+        show.lists[0].cues.add_cue("c", "1.5", &over).unwrap();
+        let mut stage = playing(delayed(show, "c", 150 * MS));
+        act(&mut stage, Do::Go, 2 * S).unwrap();
+        for ms in (2000..2200).step_by(5) {
+            stage.tick(ms * MS).unwrap();
+        }
+        for s in 0..21 {
+            let seen = lit(&mut stage, 7, 2000 + s * 1000 + 500);
+            assert_eq!(seen.len(), 1, "{run:?} at {s} s: {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn a_long_trail_repeats_every_cycle_in_any_order() {
+    for order in [Order::Bounce, Order::Forward] {
+        for run in [Run::On, Run::Cycles(7)] {
+            let mut effect = flash(3);
+            effect.order = order;
+            effect.trail = Trail::Percent(200);
+            effect.run = run;
+            // 6 s behind each other, which is whole cycles, so all passes are
+            // in step.
+            let mut stage = row(3, effect);
+            for s in 0..60 {
+                let expected: Vec<usize> = (0..3)
+                    .filter(|&u| {
+                        let from = 6 * u as i64;
+                        let ends = match run {
+                            Run::Cycles(n) => from + 3 * i64::from(n),
+                            _ => i64::MAX,
+                        };
+                        s % 3 == 0 && (from..ends).contains(&s)
+                    })
+                    .collect();
+                let seen = lit(&mut stage, 3, s * 1000 + 500);
+                assert_eq!(seen, expected, "{order:?} {run:?} at {s} s");
+            }
         }
     }
 }
