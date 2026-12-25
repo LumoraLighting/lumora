@@ -8,7 +8,8 @@ use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Types, Unit, Units};
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
-    decode, encode, Answer, Ask, Do, Edit, ListEdit, Origin, Patched, Play, Request, MAIN,
+    decode, encode, Answer, Ask, Do, Edit, ListEdit, Origin, Patched, Play, Request, Rhythm,
+    SpeedMaster, TempoSource, Timing, MAIN,
 };
 
 const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
@@ -1241,4 +1242,301 @@ fn a_hang_counts_the_time_in_which_a_list_fades_in() {
     }]);
     act(&mut stage, Do::Go, 0).unwrap();
     starts_b_at(&mut stage, 3 * S);
+}
+
+fn speed(stage: &Stage, number: usize, t: i64) -> SpeedMaster {
+    let Answer::Look(look) = stage.ask(&Ask::Look, t).unwrap() else {
+        panic!()
+    };
+    look.speed_masters[number - 1]
+}
+
+fn follow(stage: &mut Stage, number: u16, source: TempoSource, t: i64) {
+    let what = Do::SpeedMaster(number, Rhythm::Source(source));
+    act(stage, what, t).unwrap();
+}
+
+fn midi(tempo: u16, beat: f64) -> Timing {
+    Timing {
+        source: TempoSource::Midi,
+        tempo,
+        beat,
+        within: 4,
+        ago_us: 0,
+    }
+}
+
+/// How far a beat is from a place in the bar, in beats.
+fn off(beat: f64, place: f64) -> f64 {
+    let ahead = (beat - place).rem_euclid(4.0);
+    ahead.min(4.0 - ahead)
+}
+
+#[test]
+fn a_speed_master_keeps_to_a_source_whose_messages_are_late() {
+    let mut stage = Stage::new().unwrap();
+    follow(&mut stage, 1, TempoSource::Midi, 0);
+    follow(&mut stage, 7, TempoSource::Midi, 0);
+    // 120 BPM, and 0.3 beats into the bar at the start.
+    let place = |t: i64| 0.3 + 2.0 * t as f64 / S as f64;
+    // Every half second the source says where it is. It arrives this much later.
+    let late = [0, 40_000, 300_000, 10_000, 120_000, 450_000];
+    let mut messages = (0..40usize)
+        .map(|n| (n as i64 * S / 2, late[n % late.len()]))
+        .peekable();
+    let mut before = [0.0; 2];
+    for t in (0..20 * S).step_by(10_000) {
+        while let Some((at, late)) = messages.next_if(|(at, late)| at + late <= t) {
+            let timing = Timing {
+                ago_us: late as u64,
+                ..midi(12_000, place(at).rem_euclid(4.0))
+            };
+            act(&mut stage, Do::Sync(timing), t).unwrap();
+        }
+        for (before, number) in before.iter_mut().zip([1, 7]) {
+            let master = speed(&stage, number, t);
+            assert!(master.beat >= *before, "back at {t}");
+            *before = master.beat;
+            if t >= 3 * S {
+                assert!(off(master.beat, place(t)) < 0.01, "off at {t}");
+                assert_eq!((master.tempo, master.lost), (12_000, false));
+            }
+        }
+    }
+    // The others are by hand, as before.
+    let other = speed(&stage, 2, 20 * S);
+    assert_eq!((other.source, other.beat), (TempoSource::Hand, 40.0));
+}
+
+#[test]
+fn a_source_that_says_often_where_it_is_is_reached_within_a_beat() {
+    // Messages a second, and where the source is at the start: ahead, far
+    // ahead and behind.
+    for rate in [20, 48] {
+        for start in [0.5, 1.9, 3.5] {
+            let mut stage = Stage::new().unwrap();
+            follow(&mut stage, 1, TempoSource::Midi, 0);
+            // 120 BPM, so a beat is half a second.
+            let place = |t: i64| start + 2.0 * t as f64 / S as f64;
+            let mut sent = 0;
+            let mut before = 0.0;
+            for t in (0..3 * S).step_by(1_000) {
+                if t >= sent * S / rate {
+                    let timing = midi(12_000, place(t).rem_euclid(4.0));
+                    act(&mut stage, Do::Sync(timing), t).unwrap();
+                    sent += 1;
+                }
+                let beat = speed(&stage, 1, t).beat;
+                assert!(beat >= before, "back at {t}, {rate}, {start}");
+                before = beat;
+                if t >= S / 2 {
+                    let off = off(beat, place(t));
+                    assert!(off < 0.01, "{off} off at {t}, {rate}, {start}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_source_changes_tempo_and_place_and_nothing_goes_back() {
+    let mut stage = Stage::new().unwrap();
+    follow(&mut stage, 1, TempoSource::Midi, 0);
+    // 120 BPM, after 4 s 60, after 8 s 240, and after 12 s two beats earlier.
+    let tempo = |t: i64| match t / (4 * S) {
+        0 => 12_000,
+        1 => 6_000,
+        _ => 24_000,
+    };
+    let place = |t: i64| {
+        let s = t as f64 / S as f64;
+        let played = match tempo(t) {
+            12_000 => 2.0 * s,
+            6_000 => 8.0 + (s - 4.0),
+            _ => 12.0 + 4.0 * (s - 8.0),
+        };
+        played - if t >= 12 * S { 2.0 } else { 0.0 }
+    };
+    let mut before = 0.0;
+    for t in (0..16 * S).step_by(10_000) {
+        if t % (S / 4) == 0 {
+            let timing = midi(tempo(t), place(t).rem_euclid(4.0));
+            act(&mut stage, Do::Sync(timing), t).unwrap();
+        }
+        let master = speed(&stage, 1, t);
+        assert!(master.beat >= before, "back at {t}");
+        before = master.beat;
+        // Just before each change.
+        if (t + 10_000) % (4 * S) == 0 {
+            assert!(off(master.beat, place(t)) < 0.01, "off at {t}");
+            assert_eq!(master.tempo, tempo(t));
+        }
+    }
+}
+
+#[test]
+fn a_silent_source_is_lost_and_its_speed_masters_go_on() {
+    let mut stage = Stage::new().unwrap();
+    follow(&mut stage, 3, TempoSource::Midi, 0);
+    // Nothing has been heard of it yet.
+    assert!(speed(&stage, 3, 0).lost);
+    act(&mut stage, Do::Sync(midi(9_000, 0.0)), 0).unwrap();
+    act(&mut stage, Do::Sync(midi(9_000, 1.5)), S).unwrap();
+    let is = |stage: &Stage, t: i64| {
+        let master = speed(stage, 3, t);
+        (master.tempo, master.beat, master.lost)
+    };
+    assert!(!is(&stage, 3 * S - 1).2);
+    assert_eq!(is(&stage, 3 * S), (9_000, 4.5, true));
+    assert_eq!(is(&stage, 13 * S), (9_000, 19.5, true));
+    // A speed master by hand is never lost.
+    assert!(!speed(&stage, 1, 13 * S).lost);
+    act(&mut stage, Do::Sync(midi(9_000, 3.5)), 13 * S).unwrap();
+    assert_eq!(is(&stage, 13 * S), (9_000, 19.5, false));
+}
+
+#[test]
+fn a_source_has_one_sender_until_it_is_silent() {
+    let mut stage = Stage::new().unwrap();
+    follow(&mut stage, 1, TempoSource::Midi, 0);
+    let mut send = |sender, timing, t| {
+        let done = stage.act_from(sender, Do::Sync(timing), t);
+        (done.err(), speed(&stage, 1, t).tempo)
+    };
+    let taken = Some("another sender has midi".to_string());
+    assert_eq!(send(Some(1), midi(9_000, 0.0), 0), (None, 9_000));
+    assert_eq!(send(Some(2), midi(15_000, 0.0), S), (taken.clone(), 9_000));
+    // Each source has its own sender.
+    let link = Timing {
+        source: TempoSource::Link,
+        ..midi(10_000, 0.0)
+    };
+    assert_eq!(send(Some(2), link, S), (None, 9_000));
+    assert_eq!(send(Some(1), midi(9_000, 1.5), S), (None, 9_000));
+    // What was refused does not count as heard.
+    assert_eq!(
+        send(None, midi(15_000, 0.0), 3 * S - 1),
+        (taken.clone(), 9_000)
+    );
+    assert_eq!(send(None, midi(15_000, 0.0), 3 * S), (None, 15_000));
+    assert_eq!(send(Some(1), midi(9_000, 0.0), 3 * S), (taken, 15_000));
+}
+
+#[test]
+fn what_cannot_be_followed_is_refused() {
+    let mut stage = Stage::new().unwrap();
+    follow(&mut stage, 1, TempoSource::Midi, 0);
+    let good = midi(12_000, 0.0);
+    let bad = [
+        (
+            Timing {
+                source: TempoSource::Hand,
+                ..good
+            },
+            "hand is not a source that can be sent",
+        ),
+        (midi(1_999, 0.0), "the tempo must be 20 to 300 BPM"),
+        (midi(30_001, 0.0), "the tempo must be 20 to 300 BPM"),
+        (midi(12_000, f64::NAN), "the place is not a number of beats"),
+        (
+            midi(12_000, f64::INFINITY),
+            "the place is not a number of beats",
+        ),
+        (
+            midi(12_000, f64::NEG_INFINITY),
+            "the place is not a number of beats",
+        ),
+        (
+            Timing { within: 3, ..good },
+            "a place counts within 1 or 4 beats",
+        ),
+        (
+            Timing {
+                ago_us: 1_000_001,
+                ..good
+            },
+            "the time is more than a second old",
+        ),
+    ];
+    for (timing, why) in bad {
+        // Not over the connection, which has no way to write some of these.
+        let refused = stage.act(Do::Sync(timing), 0);
+        assert_eq!(refused, Err(why.to_string()));
+    }
+    let master = speed(&stage, 1, S);
+    assert_eq!(
+        (master.tempo, master.beat, master.lost),
+        (12_000, 2.0, true)
+    );
+    for tempo in [2_000, 30_000] {
+        act(&mut stage, Do::Sync(midi(tempo, 0.0)), S).unwrap();
+    }
+    let old = Timing {
+        ago_us: 1_000_000,
+        ..good
+    };
+    act(&mut stage, Do::Sync(old), S).unwrap();
+
+    let why = Err("speed master 1 follows midi, set it to hand first".to_string());
+    for what in [
+        Do::Tempo(9_000),
+        Do::Tap,
+        Do::SpeedMaster(1, Rhythm::Tempo(9_000)),
+        Do::SpeedMaster(1, Rhythm::Tap),
+    ] {
+        assert_eq!(act(&mut stage, what, S), why);
+    }
+    assert_eq!(speed(&stage, 1, S).tempo, 12_000);
+    // Also while it is lost.
+    assert!(speed(&stage, 1, 5 * S).lost);
+    assert_eq!(act(&mut stage, Do::Tap, 5 * S), why);
+    // The first beat can be named, until the source says otherwise.
+    act(&mut stage, Do::One, 5 * S).unwrap();
+    assert_eq!(speed(&stage, 1, 5 * S).beat, 0.0);
+    follow(&mut stage, 1, TempoSource::Hand, 5 * S);
+    act(&mut stage, Do::Tempo(9_000), 5 * S).unwrap();
+    assert_eq!(speed(&stage, 1, 5 * S).tempo, 9_000);
+    assert!(act(
+        &mut stage,
+        Do::SpeedMaster(11, Rhythm::Source(TempoSource::Link)),
+        5 * S
+    )
+    .is_err());
+}
+
+#[test]
+fn a_cue_with_a_tempo_leaves_a_speed_master_that_follows() {
+    let mut cues = CueList::new();
+    for (id, number) in [("a", "1"), ("b", "2")] {
+        cues.add_cue(id, number, &[("one", "dimmer", Some(65535))])
+            .unwrap();
+        cues.set_tempo(id, Some(9_000)).unwrap();
+    }
+    let mut stage = with(main(cues, &[]));
+    follow(&mut stage, 1, TempoSource::Midi, 0);
+    act(&mut stage, Do::Sync(midi(15_000, 0.0)), 0).unwrap();
+    act(&mut stage, Do::Go, 0).unwrap();
+    assert_eq!(stage.current_cue(MAIN), Some("a"));
+    assert_eq!(dimmer(&mut stage, S), 255);
+    assert_eq!(stage.tempo(), 15_000);
+
+    // What it follows is kept, and who sent it is not.
+    let show = stage.loaded().edit();
+    let live = encode(&stage.keep()).unwrap();
+    let mut stage = Stage::new().unwrap();
+    act(&mut stage, Do::Edit(Box::new(show)), 0).unwrap();
+    stage.resume(decode(&live).unwrap()).unwrap();
+    let master = speed(&stage, 1, 0);
+    assert_eq!(
+        (master.source, master.tempo, master.lost),
+        (TempoSource::Midi, 15_000, true)
+    );
+    assert!(act(&mut stage, Do::Tempo(9_000), 0).is_err());
+    stage
+        .act_from(Some(2), Do::Sync(midi(15_000, 0.0)), 0)
+        .unwrap();
+
+    follow(&mut stage, 1, TempoSource::Hand, 0);
+    act(&mut stage, Do::Go, 0).unwrap();
+    assert_eq!(stage.tempo(), 9_000);
 }
