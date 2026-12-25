@@ -278,6 +278,161 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Effects,
+        "effect FREE new step|absolute|linear|random [ATTRIBUTES]",
+        "Make an effect",
+    ),
+    a(
+        Effects,
+        "effect FREE new focus|colour",
+        "Make an effect of movement or colour",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set time SECONDS",
+        "Time of a cycle of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set beats NUMBER",
+        "Beats for a cycle of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set master NUMBER",
+        "Speed master of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set order forward|reverse|bounce|random",
+        "Order of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set run on|SECONDS",
+        "How long an effect runs",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set run NUMBER cycles",
+        "How many cycles an effect runs",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set seed NUMBER|new",
+        "Seed of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set grouping spread|NUMBER",
+        "Groups of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set trail even|PERCENT|solo",
+        "Trail of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set shape sine|triangle|square|saw-up|saw-down",
+        "Shape of a linear effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set shape circle|figure-eight|square|line",
+        "Shape of a focus or colour effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set scale PERCENT",
+        "How far an effect moves",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set build on|off",
+        "Whether units stay on in a step effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set negative on|off",
+        "Turn the states of a step effect round",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE speed BPM",
+        "Speed in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE speed variance PERCENT",
+        "Speed variance in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE beats NUMBER",
+        "Beats in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE master NUMBER",
+        "Speed master in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE phase DEGREES",
+        "Phase in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE phase variance PERCENT",
+        "Phase variance in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE low PERCENT",
+        "Low level in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE low variance PERCENT",
+        "Low variance in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE high PERCENT",
+        "High level in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE high variance PERCENT",
+        "High variance in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE ratio PERCENT",
+        "Ratio in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE ratio variance PERCENT",
+        "Ratio variance in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE attack PERCENT",
+        "Attack in a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER set ATTRIBUTE decay PERCENT",
+        "Decay in a random effect",
+    ),
+    a(
+        Effects,
+        "random ATTRIBUTE PERCENT PERCENT",
+        "Make a random effect and put it on the units",
+    ),
+    a(
+        Effects,
         "variable NAME PERCENT",
         "Make a variable, or set its level",
     ),
@@ -578,6 +733,7 @@ pub const ACTIONS: &[Action] = &[
         "untag effect NUMBER TAGS",
         "Take tags from an effect",
     ),
+    a(Things, "copy effect NUMBER [FREE]", "Copy an effect"),
     a(Things, "delete effect OLD", "Delete an effect"),
     a(Things, "restore [DELETED]", "Bring back what was deleted"),
     a(Things, "record", "Record a macro"),
@@ -739,7 +895,7 @@ const MORE: &[(&str, &str)] = &[
     ("speed", "by NAME multiplies the speed by the level of the variable, and off takes that away. An effect that goes by beats keeps the beat, and follow has no speed, so it is left"),
     ("follow", "follow ATTRIBUTE goes from the value underneath towards PERCENT, as far as the level of the variable says, whatever the time. On pan and tilt it is a movement from where the lamp points, as a percent of the range or in degrees. by NAME gives the follows that run another variable, and each keeps its PERCENT"),
     ("spread", "0 is all units together. Without along or from, the units follow the order they are selected in. along x, y or z goes by where they hang, from the lowest to the highest, and from X Y Z by how far they are from that point, in metres from -1000 to 1000. Each starts in proportion: the lowest or nearest first, and the last of n different places PERCENT of a cycle times (n-1)/n behind it. From the lowest up, a place takes all that are at most 1 mm above its first one, and they start together. The next one further on begins a new place, also if it is close to the one before. A cell hangs where its unit does. All selected units need a place"),
-    ("effect", "it goes on the selection in its order, for what the effect has and each unit can fade, and takes the place of another effect there. A step effect goes on those that are in its steps, and without a selection on all of them. size is from the light without it to its levels, and rate 100 is as it was made. beats, stop, size by and speed by work on it as on other effects. On the beat the rate does not count, and effect NUMBER again gives it its own time back. spread does not: its Grouping and Trail say how units follow each other"),
+    ("effect", "it goes on the selection in its order, for what the effect has and each unit can fade, and takes the place of another effect there. A step effect goes on those that are in its steps, and without a selection on all of them. size is from the light without it to its levels, and rate 100 is as it was made. beats, stop, size by and speed by work on it as on other effects. On the beat the rate does not count, and effect NUMBER again gives it its own time back. spread does not: its Grouping and Trail say how units follow each other. new makes an effect, with a step for each selected unit in a step effect, and set changes one thing of it, also while it runs. A linear effect takes the shapes sine, triangle, square, saw-up and saw-down, and focus and colour take circle, figure-eight, square and line. In a random effect each attribute has a speed and levels of its own"),
     ("steps", "for example steps dimmer 100 0 50, with more values for more steps. It jumps from one to the next. On pan and tilt each value is a movement from where the lamp points, from -100 to 100 percent of the range or in degrees such as 10deg, and 0 is that place itself. Steps of pan and of tilt run together"),
     ("smooth", "the part of each step that is spent gliding there from the one before. 0 jumps and 100 glides all the way. It is for steps"),
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),
@@ -824,6 +980,11 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         ["follow", _, _, _, ..] => Some("follow ATTRIBUTE PERCENT NAME"),
         ["spread", .., "along", _] => Some("spread [ATTRIBUTE] PERCENT along x|y|z"),
         ["spread", .., "from", _, _, _] => Some("spread [ATTRIBUTE] PERCENT from X Y Z"),
+        ["effect", _, "new", "focus" | "colour", ..] => Some("effect FREE new focus|colour"),
+        ["effect", _, "new", ..] => {
+            Some("effect FREE new step|absolute|linear|random [ATTRIBUTES]")
+        }
+        ["effect", _, "set", ..] => return set_name(&words[3..]),
         _ => None,
     };
     if let Some(form) = by_form {
@@ -850,6 +1011,29 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         }
     }
     best.map(|a| a.name)
+}
+
+/// The name of the action for `effect NUMBER set` with these words after it.
+fn set_name(words: &[&str]) -> Option<&'static str> {
+    // The form with the most words of its property, also after an attribute.
+    let fits = |a: &Action| {
+        let form = a.form.strip_prefix("effect NUMBER set ")?;
+        let channel = form.strip_prefix("ATTRIBUTE ");
+        let skip = usize::from(channel.is_some());
+        let lower = |w: &&str| w.chars().all(|c| c.is_ascii_lowercase());
+        let fixed: Vec<&str> = channel
+            .unwrap_or(form)
+            .split(' ')
+            .take_while(lower)
+            .collect();
+        let found = words.get(skip..)?.starts_with(&fixed);
+        found.then_some((fixed.len() + skip, a.name))
+    };
+    ACTIONS
+        .iter()
+        .filter_map(fits)
+        .max_by_key(|f| f.0)
+        .map(|f| f.1)
 }
 
 /// Whether a macro can do this: all but what is about files or only tells
