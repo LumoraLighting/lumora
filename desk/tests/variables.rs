@@ -498,3 +498,152 @@ fn what_cannot_go_by_a_variable() {
     run(&mut r, 0, &["variable deep 50"]);
     assert!(r.command("follow dimmer 50 deep", 0).is_err());
 }
+
+const TILT: usize = 3;
+
+/// The dimmer of unit 2, 0 to 100, at time `t`.
+fn second(r: &mut Runner, t: i64) -> i64 {
+    r.tick(t).unwrap();
+    (f64::from(r.frames()[0][54 + DIMMER - 1]) / 2.55).round() as i64
+}
+
+#[test]
+fn a_preset_effect_goes_by_no_variable_of_the_one_before() {
+    let mut r = open("[]");
+    // Saved before there is a variable, so it names none.
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 100",
+            "wave dimmer 0",
+            "preset Plain",
+            "clear",
+        ],
+    );
+    run(
+        &mut r,
+        0,
+        &[
+            "variable deep 20",
+            "f 1",
+            "dimmer 100",
+            "follow dimmer 0 deep",
+        ],
+    );
+    run(&mut r, 0, &["use Plain"]);
+    assert_eq!(out(&mut r, S, DIMMER), 0);
+}
+
+#[test]
+fn a_stored_effect_does_not_track_the_variables_of_the_one_before() {
+    for before in [
+        &["follow dimmer 0 v"][..],
+        &["wave dimmer 0", "size by v", "speed by v"],
+    ] {
+        let mut r = open("[]");
+        run(&mut r, 0, &["variable v 20", "f 1", "dimmer 100"]);
+        run(&mut r, 0, before);
+        run(&mut r, 0, &["store 1", "clear"]);
+        // Cue 2 is made while nothing plays.
+        run(
+            &mut r,
+            0,
+            &["f 1", "dimmer 100", "wave dimmer 0", "store 2", "clear"],
+        );
+        run(&mut r, 10 * S, &["g"]);
+        run(&mut r, 20 * S, &["g"]);
+        let seen = [40, 41, 42, 43].map(|half| out(&mut r, half * S / 2, DIMMER));
+        // All the way, and there and back in 2 s.
+        assert_eq!((seen[0] + seen[2], seen[1] + seen[3]), (100, 100));
+        assert_eq!(
+            seen[0].abs_diff(seen[2]).max(seen[1].abs_diff(seen[3])),
+            100
+        );
+    }
+}
+
+#[test]
+fn a_changed_effect_gives_no_unit_the_variable_of_another() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &["variable rate 50", "f 1 2", "ramp dimmer 100", "spread 0"],
+    );
+    run(
+        &mut r,
+        0,
+        &["f 1", "speed by rate", "f 1 2", "ramp dimmer 100"],
+    );
+    assert_eq!(out(&mut r, S, DIMMER), 25);
+    assert_eq!(second(&mut r, S), 50);
+}
+
+#[test]
+fn steps_of_pan_and_tilt_go_by_the_same() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "variable v 50",
+            "f 1",
+            "pan 50",
+            "tilt 50",
+            "wave tilt 20",
+            "speed tilt by v",
+            "steps pan 10 -10",
+            "steps tilt 10 -10",
+        ],
+    );
+    for t in [S / 2, 3 * S / 2, 5 * S / 2, 7 * S / 2] {
+        assert_eq!(out(&mut r, t, PAN), out(&mut r, t, TILT), "{t}");
+    }
+}
+
+#[test]
+fn size_and_speed_by_leave_follow_alone() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "variable far 20",
+            "variable deep 50",
+            "f 1",
+            "dimmer 100",
+            "follow dimmer 0 far",
+            "f 2",
+            "dimmer 100",
+            "wave dimmer 0",
+        ],
+    );
+    run(&mut r, 0, &["f 1 2", "size by deep", "speed by deep"]);
+    assert_eq!(out(&mut r, 2 * S, DIMMER), 80);
+    assert_eq!(second(&mut r, 2 * S), 50);
+    run(&mut r, 2 * S, &["f 1"]);
+    for bad in ["size by deep", "size by off", "speed by deep"] {
+        assert!(r.command(bad, 2 * S).is_err(), "{bad:?}");
+    }
+    assert_eq!(out(&mut r, 2 * S, DIMMER), 80);
+}
+
+#[test]
+fn the_page_is_told_what_follow_does() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &["variable v 50", "f 1", "pan 50", "follow pan -10 v"],
+    );
+    let view = r.view(0).unwrap();
+    let mut all = view["attributes"].as_array().unwrap().iter();
+    let effect = &all.find(|a| a["name"] == "pan").unwrap()["effect"];
+    assert_eq!(effect["name"], "follow");
+    assert!((effect["to"].as_f64().unwrap() + 10.0).abs() < 0.01);
+    for none in ["bpm", "beats", "spread"] {
+        assert!(effect[none].is_null(), "{none}");
+    }
+}

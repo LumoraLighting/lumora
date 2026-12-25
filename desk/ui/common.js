@@ -740,7 +740,7 @@ function effectsPanel(e) {
       shown.set("position", POSITION);
     for (const on of ["circle", "colour"]) {
       const names = TOGETHER[on][1];
-      if (names.every((n) => found.has(n) && !stepped(n))) shown.set(on, names);
+      if (names.every((n) => found.has(n) && !stepped(n) && found.get(n).name !== "follow")) shown.set(on, names);
     }
     for (const name of found.keys())
       if (![...shown.values()].some((names) => names.includes(name))) shown.set(name, [name]);
@@ -763,8 +763,11 @@ function effectsPanel(e) {
       if (![...row.pace.options].some((o) => Number(o.value) === pace)) addPace(row, pace);
       if (document.activeElement !== row.pace || row.paceShown !== pace) row.pace.value = pace;
       row.paceShown = pace;
+      // Follow has no cycle, and its value needs the name of its variable.
+      const follow = effect.name === "follow";
+      for (const e of [row.to.e, row.pace, row.speed.e, row.spread.e, row.by.e]) e.hidden = follow;
       row.speed.input.disabled = pace > 0;
-      row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
+      if (!follow) row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
       row.by.draw(effect.name);
       // null is a spread that cannot be told, such as one from a point.
       // The fader stays where it is then.
