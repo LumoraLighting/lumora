@@ -2558,6 +2558,11 @@ impl Editor {
         (self.state.command_of(line).ok(), self.state.key_does(line))
     }
 
+    /// What a control does, in words.
+    pub fn control_does(&self, control: &Control) -> String {
+        self.state.control_does(control)
+    }
+
     /// Whether a button of a control can do this.
     pub(crate) fn can_press(&self, line: &str) -> Result<(), String> {
         self.can_wait(line)?;

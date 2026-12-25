@@ -923,6 +923,309 @@ function setlist(body) {
   return { draw };
 }
 
+// -- MIDI and OSC -----------------------------------------------------------------
+
+// The names of MIDI inputs and the paths of OSC come from outside. They are shown
+// as text only, and what is sent is one line.
+const INPUT = /^(?:(?:cc|note):[0-9]+:[0-9]+|osc:\/[!-~]+)$/;
+const inputWords = (input) => {
+  const [kind, ...rest] = input.split(":");
+  return kind === "osc" ? `OSC ${rest.join(":")}` : `${rest.join(":")} (${kind === "cc" ? "control change" : "note"})`;
+};
+const oneLine = (text) => text.replace(/\s+/g, " ").trim();
+/** Whether `midi clock NAME` means this input. A name that ends in "on" or "off"
+ *  is read as switching an input. */
+const canClock = (name) => !/(^| )(on|off)$/.test(name);
+
+/** Make `box` have one element for each of `all`, by `keyOf`. Those that are
+ *  there stay the same, so that a press is for what was shown. */
+function keyed(box, made, all, keyOf, create, fill) {
+  const keys = new Set(all.map(keyOf));
+  for (const [key, e] of made) {
+    if (keys.has(key)) continue;
+    e.remove();
+    made.delete(key);
+  }
+  all.forEach((one, i) => {
+    const key = keyOf(one);
+    if (!made.has(key)) {
+      made.set(key, create());
+      box.insertBefore(made.get(key), box.children[i] ?? null);
+    }
+    fill(made.get(key), one);
+  });
+}
+
+/** MIDI inputs, the map of MIDI and OSC, and whether OSC is listened for. It only
+ *  shows and chooses, as Lumora does the rest. */
+function controls(body) {
+  const box = make("div", "controls");
+  const head = (text) => make("h3", "controls-head", text);
+  const note = (text = "") => make("p", "controls-note", text);
+  const lost = () => say("Lumora is not answering. Nothing was changed.", true);
+  const mapping = (input) => JSON.stringify(state.controls.find((c) => c.input === input) ?? null);
+
+  // MIDI inputs
+  const inputs = make("ul", "controls-list");
+  const inputRows = new Map();
+  const problem = note();
+  problem.classList.add("controls-warn");
+  const noInputs = note("No MIDI inputs. Connect one.");
+  function inputRow() {
+    const li = make("li", "controls-row");
+    const flip = button("", () => {
+      const { name, used } = li.shown;
+      // `midi clock off` means the clock, also for an input of that name.
+      if (used && name === "clock" && state.midi.clock !== null) return say("Choose no MIDI clock in Speed masters first.", true);
+      ask(`midi ${name} ${used ? "off" : "on"}`);
+    }, "controls-switch");
+    li.append(make("span", "controls-name"), flip);
+    return li;
+  }
+  function fillInput(li, i) {
+    li.shown = i;
+    const [name, flip] = li.children;
+    const wrong = i.missing ? "missing" : (i.problem ?? "");
+    setText(name, wrong ? `${i.name} (${wrong})` : i.name);
+    setText(flip, i.used ? "On" : "Off");
+    flip.ariaPressed = i.used;
+    flip.ariaLabel = `Use ${i.name}`;
+  }
+
+  // Learning
+  const last = make("div", "controls-last");
+  const offer = (input) => {
+    held = input;
+    what.value = command.value = "";
+    draw();
+    if (input) inSight(learn, form);
+  };
+  const heardRow = () => {
+    const row = make("div", "controls-heard");
+    const text = make("span", "controls-name");
+    const label = make("small");
+    const big = make("b", "controls-input");
+    text.append(label, big);
+    const use = button("Map", () => offer(row.input));
+    row.append(text, use);
+    return { row, use, label, big };
+  };
+  const midiLast = heardRow();
+  const oscLast = heardRow();
+  last.append(midiLast.row, oscLast.row);
+  const learnNote = note("To map a control, move it, or send OSC.");
+
+  const form = make("form", "controls-form");
+  const title = make("p", "controls-title");
+  const now = note();
+  const what = make("select");
+  what.ariaLabel = "What it does";
+  const command = field("Command, such as go", { ariaLabel: "Command of the button", spellcheck: false, autocapitalize: "off" });
+  const cancel = button("Cancel", () => offer(null));
+  const tools = make("div", "controls-tools");
+  tools.append(make("button", "", "Map"), cancel);
+  form.append(title, now, what, command, tools);
+  what.addEventListener("change", () => draw());
+
+  let held = null; // the input that the form is for
+  let heardMidi = null;
+  let heardOsc = null;
+  let opened = null;
+  let listed = null;
+  let sending = false;
+  // While something is chosen or typed, the form stays for the same input.
+  const touched = () => held !== null && (what.value !== "" || command.value !== "" || form.contains(document.activeElement));
+
+  /** The command for what is chosen, with the numbers that things have now, or
+   *  null if that is gone. */
+  function lineFor(input, chosen, typed) {
+    const [kind, id] = chosen.split(/:(.*)/s);
+    if (kind === "do") return typed && `map ${input} do ${typed}`;
+    if (kind === "grand") return `map ${input} master`;
+    const all = { master: state.masters, level: state.lists, variable: state.variables }[kind];
+    const one = all?.find((o) => String(kind === "variable" ? o.number : o.id) === id);
+    return one ? `map ${input} ${kind} ${one.number}` : null;
+  }
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const input = held;
+    const [chosen, raw] = [what.value, command.value];
+    const typed = oneLine(raw);
+    if (!input || !INPUT.test(input) || sending) return;
+    if (!chosen) return say("Choose what it does first.", true);
+    if (chosen === "do" && !typed) return say("Type a command first.", true);
+    const before = mapping(input);
+    const show = state.opened;
+    sending = true;
+    const over = () => { sending = false; };
+    const dropped = () => { over(); lost(); };
+    songTurn(() => {
+      const line = lineFor(input, chosen, typed);
+      if (state.opened !== show || mapping(input) !== before || !line) {
+        over();
+        return say(`The map has changed. ${inputWords(input)} was not mapped.`, true);
+      }
+      ask(line);
+      songTurn(() => {
+        over();
+        // What was refused stays in the form, to be put right.
+        if (mapping(input) !== before && held === input && what.value === chosen && command.value === raw) offer(null);
+      }, over);
+    }, dropped);
+  });
+
+  // The map
+  const mapped = make("ul", "controls-list");
+  const mappedRows = new Map();
+  const noMap = note("Nothing is mapped yet.");
+  function mappedRow() {
+    const li = make("li", "controls-row");
+    const text = make("span", "controls-name");
+    text.append(make("b"), make("span"));
+    const change = button("Change", () => offer(li.shown.input));
+    const remove = button("Remove", () => {
+      const { input } = li.shown;
+      const before = JSON.stringify(li.shown);
+      const show = state.opened;
+      if (!INPUT.test(input)) return;
+      songTurn(() => {
+        if (state.opened !== show || mapping(input) !== before) return say(`The map has changed. ${inputWords(input)} was not removed.`, true);
+        ask(`map ${input} off`);
+      }, lost);
+    });
+    li.append(text, change, remove);
+    return li;
+  }
+  function fillMapped(li, c) {
+    li.shown = c;
+    const [text, change, remove] = li.children;
+    setText(text.firstChild, inputWords(c.input));
+    setText(text.lastChild, c.does);
+    change.ariaLabel = `Change ${inputWords(c.input)}`;
+    remove.ariaLabel = `Remove ${inputWords(c.input)}`;
+  }
+
+  // OSC
+  const osc = make("div", "controls-osc");
+  const oscState = note();
+  const port = field("Port", { ariaLabel: "OSC port", inputMode: "numeric", value: "9000" });
+  const portNow = () => {
+    const n = Number(port.value.trim());
+    if (Number.isInteger(n) && n > 0 && n < 65536) return n;
+    say("A port is a number from 1 to 65535.", true);
+    return null;
+  };
+  const here = button("This computer", () => {
+    const n = portNow();
+    asked = null;
+    if (n !== null) ask(`osc on ${n}`);
+    draw();
+  });
+  let asked = null; // the port that the warning is about
+  const network = button("Network", () => { asked = portNow(); draw(); });
+  const off = button("Off", () => { asked = null; ask("osc off"); draw(); });
+  const warning = make("div", "controls-warning");
+  const warns = make("p", "controls-note controls-warn");
+  const yes = button("Turn on for the network", () => {
+    if (asked !== null) ask(`osc on ${asked} network`);
+    asked = null;
+    draw();
+  });
+  const no = button("Cancel", () => { asked = null; draw(); });
+  const confirm = make("div", "controls-tools");
+  confirm.append(yes, no);
+  warning.append(warns, confirm);
+  port.addEventListener("input", () => { asked = null; draw(); });
+  const oscTools = make("div", "controls-tools");
+  oscTools.append(port, here, network, off);
+  osc.append(oscState, oscTools, warning);
+
+  // Learning has a space of its own under the rest, so that a form that opens by
+  // itself moves no button from under a finger.
+  const scroll = make("div", "controls-scroll");
+  scroll.append(
+    note("Lumora reads MIDI and OSC itself. This page only shows and chooses, and need not be open for them to work."),
+    head("MIDI inputs"), problem, noInputs, inputs,
+    head("Mapped"), noMap, mapped,
+    head("OSC"), osc,
+  );
+  const learn = make("div", "controls-learn");
+  learn.append(head("Learn"), last, learnNote, form);
+  box.append(scroll, learn);
+  body.append(box);
+
+  function drawForm() {
+    const midi = state.midi.moved;
+    const path = state.osc?.unmapped;
+    const oscInput = path ? `osc:${path}` : null;
+    const moved = midi?.input ?? null;
+    // At first, and for another show, what moved before is only noted.
+    if (state.opened !== opened) {
+      opened = state.opened;
+      held = null;
+      what.value = command.value = "";
+    } else {
+      // What moved since the last look is offered.
+      for (const [input, before] of [[oscInput, heardOsc], [moved, heardMidi]]) {
+        if (input !== null && input !== before && !touched()) held = input;
+      }
+    }
+    [heardMidi, heardOsc] = [moved, oscInput];
+
+    const show = (parts, input, label) => {
+      // Its place is kept while there is nothing, so that the form does not move.
+      parts.row.hidden = !input;
+      if (!input) return;
+      parts.row.input = input;
+      setText(parts.label, label);
+      setText(parts.big, inputWords(input));
+      parts.use.ariaLabel = `Map ${inputWords(input)}`;
+    };
+    show(midiLast, moved, midi ? `Last moved, on ${midi.from}` : "");
+    show(oscLast, oscInput, state.controls.some((c) => c.input === oscInput) ? "Last OSC that was not mapped, mapped since" : "Last OSC that was not mapped");
+
+    form.hidden = !held;
+    learnNote.hidden = Boolean(held);
+    if (!held) return;
+    setText(title, `Map ${inputWords(held)}`);
+    const is = state.controls.find((c) => c.input === held);
+    setText(now, is ? `It is for: ${is.does}. Mapping replaces that.` : "It does nothing yet.");
+    const options = [
+      ["", "Choose what it does"],
+      ["grand", "Fader: grand master"],
+      ...state.masters.map((m) => [`master:${m.id}`, `Fader: master ${m.number} ${m.name}`]),
+      ...state.lists.map((l) => [`level:${l.id}`, `Fader: level of list ${l.number} ${listName(l)}`]),
+      ...state.variables.filter((v) => !v.calculated).map((v) => [`variable:${v.number}`, `Fader: variable ${v.name}`]),
+      ["do", "Button: a command"],
+    ];
+    const text = JSON.stringify(options);
+    if (text !== listed && document.activeElement !== what) {
+      listed = text;
+      const was = what.value;
+      what.replaceChildren(...options.map(([value, words]) => new Option(words, value)));
+      what.value = options.some(([value]) => value === was) ? was : "";
+    }
+    command.hidden = what.value !== "do";
+  }
+
+  function draw() {
+    const { midi } = state;
+    setText(problem, midi.problem ?? "");
+    problem.hidden = !midi.problem;
+    noInputs.hidden = midi.inputs.length > 0 || Boolean(midi.problem);
+    keyed(inputs, inputRows, midi.inputs, (i) => i.name, inputRow, fillInput);
+    drawForm();
+    noMap.hidden = state.controls.length > 0;
+    keyed(mapped, mappedRows, state.controls, (c) => c.input, mappedRow, fillMapped);
+    const on = state.osc?.on;
+    setText(oscState, on ? `OSC is on, port ${on.port}, ${on.network ? "for the whole network, with no password" : "for this computer only"}.` : "OSC is off.");
+    off.disabled = !on;
+    warning.hidden = asked === null;
+    setText(warns, `OSC has no password. Anyone on the network can then work what is mapped, on port ${asked}.`);
+  }
+  return { draw };
+}
+
 const NEW_EFFECTS = ["step", "absolute", "linear", "focus", "colour", "random"];
 /** The kind of a library effect, as `effect N new KIND` names it. */
 const effectKind = ({ kind }) => {
@@ -1839,8 +2142,9 @@ function variables(body) {
   return { draw, frame: sound.frame };
 }
 
-/** "MIDI clock" and its input. `frame` shows what midi.js does, which is the
- *  same in every copy. */
+/** The MIDI clock. Where Lumora reads MIDI itself, it is a choice among its
+ *  inputs. Else it is "MIDI clock" of the browser and its input, and `frame` shows
+ *  what midi.js does, which is the same in every copy. */
 function clockControls() {
   const e = make("div", "clock");
   const on = button("MIDI clock", () => midiClock.start());
@@ -1848,13 +2152,45 @@ function clockControls() {
   const input = make("select");
   input.ariaLabel = "MIDI input";
   input.addEventListener("change", () => { midiClock.choose(input.value); input.blur(); });
+  const own = make("select");
+  own.ariaLabel = "MIDI clock";
+  own.addEventListener("change", () => {
+    // Each option is the input that it shows, and "" is none.
+    const name = own.value;
+    if (name === "") ask("midi clock off");
+    else if (canClock(name)) ask(`midi clock ${name}`);
+    own.blur();
+  });
   const row = make("div", "row");
-  row.append(on, off, input);
+  row.append(on, off, input, own);
   const note = make("p");
   note.role = "status";
   e.append(row, note);
   let listed;
-  const frame = () => {
+  const drawOwn = () => {
+    const { midi } = state;
+    // Not while it is open, or older than what was sent.
+    if (document.activeElement !== own && settled()) {
+      const text = JSON.stringify(midi.inputs.map((i) => [i.name, i.missing]));
+      if (text !== listed) {
+        listed = text;
+        own.replaceChildren(new Option("No MIDI clock", ""), ...midi.inputs.map((i) => {
+          const option = new Option(i.missing ? `${i.name} (missing)` : i.name, i.name);
+          if (!canClock(i.name)) {
+            option.disabled = true;
+            option.text += " (a name ending in on or off cannot give the clock)";
+          }
+          return option;
+        }));
+      }
+      if (own.value !== (midi.clock ?? "")) own.value = midi.clock ?? "";
+    }
+    const chosen = midi.inputs.find((i) => i.name === midi.clock);
+    const wrong = midi.problem ?? (chosen?.missing ? `${chosen.name} is missing.` : chosen?.problem);
+    setText(note, wrong ?? (midi.clock === null ? "" : `Speed masters that are set to MIDI follow ${midi.clock}.`));
+    note.classList.toggle("error", Boolean(wrong));
+  };
+  const drawBrowser = () => {
     on.hidden = midiClock.on();
     off.hidden = !midiClock.on();
     const all = midiClock.inputs();
@@ -1868,6 +2204,13 @@ function clockControls() {
     if (input.value !== midiClock.chosen()) input.value = midiClock.chosen();
     setText(note, midiClock.words());
     note.classList.toggle("error", midiClock.error);
+  };
+  const frame = () => {
+    own.hidden = !state.midi.own;
+    if (state.midi.own) {
+      on.hidden = off.hidden = input.hidden = true;
+      drawOwn();
+    } else drawBrowser();
     note.hidden = !note.textContent;
   };
   frame();
@@ -2777,6 +3120,11 @@ const parts = {
   setlist: {
     name: "Setlist", about: "The songs in order. Press one to go to it, or go back and forth", group: CUES, size: [340, 420],
     make: setlist,
+  },
+
+  controls: {
+    name: "Controls", about: "MIDI inputs and OSC: which are used, and what each control does. Move one to map it", group: CUES, size: [420, 720],
+    make: controls,
   },
 
   masters: {
