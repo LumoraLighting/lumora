@@ -1,7 +1,9 @@
 //! Joins Ableton Link, and tells the engine the tempo of the session and the
 //! place in its bar of four, as the source `link`.
 //!
-//! It only listens: it never commits a tempo or a timeline to the session.
+//! It never commits a tempo or a timeline to a session. Link has no way to only
+//! listen, though: who joins this one while it is the older takes its tempo, at
+//! first 120 beats per minute. See the README.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -146,7 +148,8 @@ fn address() -> Result<Address, String> {
 fn run() -> Result<(), String> {
     // The engine first, so that Link is not joined for nothing.
     let mut engine = Engine::connect(&address()?)?;
-    // The tempo of a session that is there wins over this one.
+    // An older session that is there wins over this one. Who joins while this one
+    // is the older gets this tempo.
     let link = AblLink::new(120.0);
     link.enable(true);
     let mut state = SessionState::new();
