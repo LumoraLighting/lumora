@@ -243,6 +243,12 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .beat input { width: 100%; text-align: center; font-size: var(--size-title); color: var(--text); }
 @container (max-width: 200px) { .beat { grid-template: 1fr 1fr auto / 1fr; } }
 .speeds { height: 100%; overflow: auto; }
+.clock { display: grid; gap: var(--gap); padding-bottom: var(--gap); }
+.clock .row { display: flex; gap: var(--gap); }
+.clock select { flex: 1; min-width: 0; }
+.clock [hidden] { display: none; }
+.clock p { font-size: var(--size-small); color: var(--muted); overflow-wrap: anywhere; }
+.clock p.error { color: var(--held); }
 .speed { display: grid; grid-template-columns: 2ch minmax(0, 1fr) 14px 6em 4em 4em 6.5em; gap: var(--gap); align-items: center; padding: 2px 0; }
 .speed[hidden] { display: none; }
 .speed .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -416,7 +422,7 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .music .level i { display: block; width: 0; height: 100%; background: var(--text); }
 .music p { font-size: var(--size-small); color: var(--muted); overflow-wrap: anywhere; }
 .music p.error { color: var(--held); }
-#following { max-width: 22em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#following, #clocking { max-width: 22em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .master-setup { display: grid; gap: var(--gap); }
 .picked { display: flex; justify-content: space-between; align-items: center; gap: var(--gap); min-height: var(--press); }
 .picked span { color: var(--muted); overflow-wrap: anywhere; min-width: 0; }

@@ -634,3 +634,14 @@ fn another_speed_master_keeps_the_beats_of_each_effect() {
     run(&mut r, 0, &["f 3"]);
     assert_eq!(effect(&r)["beats"], Value::Null);
 }
+
+#[test]
+fn a_source_for_another_show_is_refused() {
+    let mut r = load("[]");
+    let opened = r.view(0).unwrap()["opened"].as_u64().unwrap();
+    r.is_show(Some(opened)).unwrap();
+    // Another program may not say which.
+    r.is_show(None).unwrap();
+    r.change_show(load("[]"), "other", 0).unwrap();
+    assert_eq!(r.is_show(Some(opened)).unwrap_err(), "another show is open");
+}

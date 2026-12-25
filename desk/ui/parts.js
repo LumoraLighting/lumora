@@ -1492,10 +1492,47 @@ function variables(body) {
   return { draw, frame: sound.frame };
 }
 
+/** "MIDI clock" and its input. `frame` shows what midi.js does, which is the
+ *  same in every copy. */
+function clockControls() {
+  const e = make("div", "clock");
+  const on = button("MIDI clock", () => midiClock.start());
+  const off = button("Stop MIDI clock", () => midiClock.stop());
+  const input = make("select");
+  input.ariaLabel = "MIDI input";
+  input.addEventListener("change", () => { midiClock.choose(input.value); input.blur(); });
+  const row = make("div", "row");
+  row.append(on, off, input);
+  const note = make("p");
+  note.role = "status";
+  e.append(row, note);
+  let listed;
+  const frame = () => {
+    on.hidden = midiClock.on();
+    off.hidden = !midiClock.on();
+    const all = midiClock.inputs();
+    input.hidden = !all.length;
+    const text = JSON.stringify(all.map((i) => [i.id, i.name]));
+    if (text !== listed) {
+      listed = text;
+      input.replaceChildren(new Option("Choose the input", ""), ...all.map((i) => new Option(i.name ?? i.id, i.id)));
+      input.options[0].disabled = true;
+    }
+    if (input.value !== midiClock.chosen()) input.value = midiClock.chosen();
+    setText(note, midiClock.words());
+    note.classList.toggle("error", midiClock.error);
+    note.hidden = !note.textContent;
+  };
+  frame();
+  return { e, frame };
+}
+
 /** A row for each speed master, or for those that are chosen. */
 function speedMasters(body, o) {
   const box = make("div", "speeds");
   body.append(box);
+  const clock = clockControls();
+  box.append(clock.e);
   const rows = Array.from({ length: 10 }, (_, i) => {
     const n = i + 1;
     const set = (what) => `speedmaster ${n} ${what}`;
@@ -1539,6 +1576,7 @@ function speedMasters(body, o) {
     },
     // Between two states the beats go on by themselves.
     frame(now) {
+      clock.frame();
       for (const row of rows) {
         const m = state.speed_masters[row.n - 1];
         const at = m.beat + (state.paused ? 0 : ((now - heard) / 60000) * m.tempo);
