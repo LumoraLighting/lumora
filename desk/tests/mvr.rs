@@ -1,10 +1,14 @@
-//! Fixtures from MVR files. The files are made here.
+//! Fixtures from MVR files, and the places as one. The files are made here or by
+//! the desk.
 
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
+use std::net::{TcpListener, TcpStream};
 
-use lumora_desk::mvr::{read, Address, Fixture};
+use lumora_desk::mvr::{packed, read, Address, Fixture};
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Place;
+use lumora_desk::web::{serve, Call};
+use lumora_engine::profile::Profile;
 
 const NAME: &str = "GeneralSceneDescription.xml";
 const IDENTITY: &str = "{1,0,0}{0,1,0}{0,0,1}{0,0,0}";
@@ -591,4 +595,206 @@ fn places_end_what_a_recording_could_redo() {
         text(&mut r, line).unwrap();
     }
     assert!(r.snapshot().dumps().contains("dimmer 50"));
+}
+
+// -- writing a file -------------------------------------------------------
+
+/// The file that the desk saves, and what is in it.
+fn exported(r: &Runner) -> (String, Vec<Fixture>) {
+    let scene = r.mvr_scene();
+    let file = packed(&scene).unwrap();
+    (scene, read(&file).unwrap())
+}
+
+/// The UUIDs of the fixtures, as they are written.
+fn uuids(scene: &str) -> Vec<&str> {
+    let each = scene.split("<Fixture uuid=\"").skip(1);
+    each.map(|rest| rest.split('"').next().unwrap()).collect()
+}
+
+/// Where the unit with this number hangs, as the desk says it.
+fn hangs(r: &Runner, unit: usize) -> Place {
+    let view = r.view(0).unwrap();
+    serde_json::from_value(view["units"][unit - 1]["place"].clone()).unwrap()
+}
+
+#[test]
+fn placed_units_are_written_and_read_again() {
+    let mut r = desk();
+    let (scene, none) = exported(&r);
+    assert_eq!(none, []);
+    assert!(scene.contains("<ChildList>\n</ChildList>"), "{scene}");
+    text(&mut r, "place 1 1.5 -2.000125 6").unwrap();
+    text(&mut r, "place 2 thru 4 -1000 thru 1000 0 0.000001").unwrap();
+    text(&mut r, "turn 2 180 0 -90").unwrap();
+    text(&mut r, "turn 3 0 90 20").unwrap();
+    text(&mut r, "turn 4 -45.5 -30.25 179.9999").unwrap();
+    let (scene, got) = exported(&r);
+    let numbers: Vec<_> = got.iter().map(|f| f.number).collect();
+    assert_eq!(numbers, [1, 2, 3, 4].map(Some));
+    for (i, fixture) in got.iter().enumerate() {
+        assert_eq!(fixture.place, hangs(&r, i + 1), "unit {}", i + 1);
+        assert_eq!(fixture.name, "unit");
+        assert_eq!(fixture.gdtf.as_deref(), Some("unit.gdtf"));
+        assert_eq!(
+            fixture.mode.as_deref(),
+            Some("1 Standard 16-bit"),
+            "{scene}"
+        );
+    }
+    let view = r.view(0).unwrap();
+    for (i, fixture) in got.iter().enumerate() {
+        let unit = &view["units"][i];
+        let at = Address {
+            dmx_break: 0,
+            universe: unit["universe"].as_u64().unwrap() as u32,
+            channel: unit["address"].as_u64().unwrap() as u16,
+        };
+        assert_eq!(fixture.addresses, [at]);
+    }
+    assert!(scene.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(scene.contains("verMajor=\"1\" verMinor=\"6\" provider=\"Lumora\""));
+    assert!(scene.contains("<FixtureID>4</FixtureID>\n<FixtureIDNumeric>4</FixtureIDNumeric>"));
+
+    // Another desk gets the same places from it.
+    let mut other = desk();
+    let reply = other.places_from_mvr(&got, 0).unwrap();
+    assert_eq!(reply["reply"], "4 units got a place");
+    for unit in 1..=4 {
+        assert_eq!(hangs(&other, unit), hangs(&r, unit));
+    }
+}
+
+#[test]
+fn lamps_turned_every_way_keep_their_turn() {
+    let mut r = desk();
+    let angles = [
+        -180.0, -135.0, -90.0, -33.3333, 0.0, 45.0, 90.0, 120.0, 360.0,
+    ];
+    for rx in angles {
+        for ry in angles {
+            for (unit, rz) in angles.iter().enumerate() {
+                let line = format!("turn {} {rx} {ry} {rz}", unit + 1);
+                text(&mut r, &format!("place {} 1 2 3", unit + 1)).unwrap();
+                text(&mut r, &line).unwrap();
+            }
+            let (_, got) = exported(&r);
+            assert_eq!(got.len(), angles.len());
+            for (i, fixture) in got.iter().enumerate() {
+                let want = hangs(&r, i + 1);
+                let read = fixture.place;
+                assert_eq!((read.x, read.y, read.z), (want.x, want.y, want.z));
+                same_turn(read, axes(want.rx, want.ry, want.rz));
+            }
+        }
+    }
+}
+
+#[test]
+fn uuids_stay_and_differ() {
+    let mut r = desk();
+    text(&mut r, "place 1 thru 24 0 0 6").unwrap();
+    let (scene, _) = exported(&r);
+    // Version 5 of the unit's own id, checked with the `uuid` of Python.
+    assert_eq!(uuids(&scene)[0], "227EF5D9-3F76-51CB-B4ED-3FA5894B7576");
+    assert!(scene.contains("<Layer uuid=\"6CE57E7A-D6CA-50A8-8E2C-D77FCF732C5F\""));
+    let all: std::collections::BTreeSet<_> = uuids(&scene).into_iter().collect();
+    assert_eq!(all.len(), 24);
+    // Moving a unit or giving it another number in the file changes no other.
+    text(&mut r, "place 1 5 5 5").unwrap();
+    text(&mut r, "place 2 off").unwrap();
+    let (again, _) = exported(&r);
+    let mut left = uuids(&scene);
+    left.remove(1);
+    assert_eq!(uuids(&again), left);
+}
+
+#[test]
+fn several_start_addresses_high_universes_and_odd_names() {
+    let mut r = desk();
+    let attributes = [];
+    let profile = Profile::in_parts("Maker", "Two", "A<&\"'> mode", &[24, 2], &attributes).unwrap();
+    // Both of these would be the file "a_b_c.gdtf".
+    let names = ["a/b<c", "a.b:c", "x&\"y'>\u{1}"];
+    for name in names {
+        r.add_type(name, profile.clone()).unwrap();
+    }
+    text(&mut r, &format!("patch 101 {} 63999.489 30.1", names[0])).unwrap();
+    text(&mut r, &format!("patch 102 {} 4.1 5.1", names[1])).unwrap();
+    text(&mut r, &format!("patch 103 {} 6.1 7.511", names[2])).unwrap();
+    text(&mut r, "place 101 thru 103 0 0 6").unwrap();
+    let (scene, got) = exported(&r);
+    let at = |dmx_break, universe, channel| Address {
+        dmx_break,
+        universe,
+        channel,
+    };
+    assert_eq!(got[0].addresses, [at(0, 63999, 489), at(1, 30, 1)]);
+    assert_eq!(got[2].addresses, [at(0, 6, 1), at(1, 7, 511)]);
+    assert!(
+        scene.contains("<Address break=\"0\">32767465</Address>"),
+        "{scene}"
+    );
+    let gdtf: Vec<_> = got.iter().map(|f| f.gdtf.as_deref().unwrap()).collect();
+    assert_eq!(gdtf, ["a_b_c-2.gdtf", "a_b_c.gdtf", "x&_y'__.gdtf"]);
+    assert_eq!(got[0].name, names[0]);
+    assert_eq!(got[2].name, "x&\"y'>");
+    for fixture in &got {
+        assert_eq!(fixture.mode.as_deref(), Some("A<&\"'> mode"));
+    }
+}
+
+#[test]
+fn more_than_a_thousand_units() {
+    let mut r = desk();
+    text(&mut r, "patch 25 thru 536 unit 10.1").unwrap();
+    text(&mut r, "patch 537 thru 1048 unit 100.1").unwrap();
+    text(&mut r, "place 1 thru 1048 -500 thru 500 2 8").unwrap();
+    text(&mut r, "turn 1 thru 1048 0 thru 90 0 0").unwrap();
+    let (scene, got) = exported(&r);
+    assert_eq!(got.len(), 1048);
+    assert_eq!(got[1047].number, Some(1048));
+    assert_eq!(got[1047].place, place([500.0, 2.0, 8.0], [90.0, 0.0, 0.0]));
+    let all: std::collections::BTreeSet<_> = uuids(&scene).into_iter().collect();
+    assert_eq!(all.len(), 1048);
+}
+
+/// The head and the body of the answer to a GET.
+fn get(port: u16, path: &str, host: &str) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+    let mut all = Vec::new();
+    stream.read_to_end(&mut all).unwrap();
+    let end = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let body = all.split_off(end + 4);
+    (String::from_utf8(all).unwrap(), body)
+}
+
+#[test]
+fn the_page_saves_the_file() {
+    let mut r = desk();
+    text(&mut r, "place 7 1 2 3").unwrap();
+    let scene = r.mvr_scene();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let answer = scene.clone();
+    serve(listener, move |call| match call {
+        Call::ExportMvr => Ok(serde_json::json!(answer)),
+        other => panic!("{other:?}"),
+    })
+    .unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let (head, body) = get(port, "/mvr", &host);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(
+        head.contains("Content-Type: application/octet-stream\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("Content-Disposition: attachment; filename=\"lumora.mvr\""));
+    assert_eq!(body, packed(&scene).unwrap());
+    assert_eq!(read(&body).unwrap()[0].number, Some(7));
+    // Not for a page that came from elsewhere by another name.
+    let (head, body) = get(port, "/mvr", &format!("evil.example:{port}"));
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert_eq!(body, b"403 Forbidden");
 }

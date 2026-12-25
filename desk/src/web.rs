@@ -20,6 +20,7 @@ use crate::actions;
 use crate::apps::{Want, NOBODY};
 use crate::canvas::Page;
 use crate::mcp;
+use crate::mvr;
 
 const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
@@ -106,6 +107,8 @@ pub enum Call {
         file: Vec<u8>,
         mode: Option<usize>,
     },
+    /// The scene of an MVR file with the places of the units, as text.
+    ExportMvr,
     /// Give the units the places that an MVR file has for their numbers.
     Mvr {
         file: Vec<u8>,
@@ -211,9 +214,13 @@ pub fn serve(
         let states = || states.lock().unwrap_or_else(PoisonError::into_inner);
         match ask {
             Ask::Since(known) => states().since(known, || handle(Call::State)),
-            Ask::Call(call @ (Call::State | Call::Shows | Call::Why(_) | Call::Track(..))) => {
-                handle(call)
-            }
+            Ask::Call(
+                call @ (Call::State
+                | Call::Shows
+                | Call::Why(_)
+                | Call::Track(..)
+                | Call::ExportMvr),
+            ) => handle(call),
             Ask::Call(call) => {
                 let result = handle(call);
                 states().at = None;
@@ -252,7 +259,9 @@ struct Response {
     kind: &'static str,
     /// What the browser lets the page do.
     policy: String,
-    body: String,
+    /// The name of the file, if it is one to save.
+    save: Option<&'static str>,
+    body: Vec<u8>,
 }
 
 /// Lumora's own pages.
@@ -289,7 +298,8 @@ fn ok(kind: &'static str, body: &str) -> Response {
         status: "200 OK",
         kind,
         policy: OWN.into(),
-        body: body.to_string(),
+        save: None,
+        body: body.into(),
     }
 }
 
@@ -298,7 +308,22 @@ fn refuse(status: &'static str) -> Response {
         status,
         kind: "text/plain",
         policy: OWN.into(),
-        body: status.to_string(),
+        save: None,
+        body: status.into(),
+    }
+}
+
+/// An MVR file to save.
+fn mvr_file(scene: Result<Value, String>) -> Response {
+    let file = scene.and_then(|s| mvr::packed(s.as_str().ok_or("no scene")?));
+    match file {
+        Ok(body) => Response {
+            kind: "application/octet-stream",
+            save: Some("lumora.mvr"),
+            body,
+            ..ok("", "")
+        },
+        Err(_) => refuse("503 Service Unavailable"),
     }
 }
 
@@ -310,9 +335,13 @@ fn answer(
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let r = respond(&mut stream, address, handle)?;
+    let about = match r.save {
+        None => "; charset=utf-8".to_string(),
+        Some(name) => format!("\r\nContent-Disposition: attachment; filename=\"{name}\""),
+    };
     write!(
         stream,
-        "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\n\
+        "HTTP/1.1 {}\r\nContent-Type: {}{about}\r\nContent-Length: {}\r\n\
          Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
          Referrer-Policy: same-origin\r\nContent-Security-Policy: {}\r\n\r\n",
         r.status,
@@ -320,7 +349,7 @@ fn answer(
         r.body.len(),
         r.policy
     )?;
-    stream.write_all(r.body.as_bytes())?;
+    stream.write_all(&r.body)?;
     stream.flush()?;
     // Closing with something unread would throw away the answer on its way, so
     // read what is left of a request that was refused, but not for ever.
@@ -411,6 +440,7 @@ fn respond(
         ["GET", "/actions", _] => result(Ok(actions::json())),
         ["GET", "/changes", _] => result(handle(Ask::Call(Call::Changes))),
         ["GET", "/shows", _] => result(handle(Ask::Call(Call::Shows))),
+        ["GET", "/mvr", _] => mvr_file(handle(Ask::Call(Call::ExportMvr))),
         ["GET", path, _] if path.starts_with("/why/") => {
             let unit = path["/why/".len()..].to_string();
             result(handle(Ask::Call(Call::Why(unit))))

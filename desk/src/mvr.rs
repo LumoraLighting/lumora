@@ -1,18 +1,23 @@
-//! Reads the fixtures of an MVR file (DIN SPEC 15801).
+//! Reads the fixtures of an MVR file (DIN SPEC 15801), and writes the places
+//! of the units as one.
 //!
-//! Only `GeneralSceneDescription.xml` is read. A matrix there is written as
+//! Only `GeneralSceneDescription.xml` is read or written. A matrix there is written as
 //! `{u}{v}{w}{o}`: where the x, y and z axes of the object point and where it
 //! is, in millimetres with z up, all within the object that it is inside of.
 //! Scale is left out of the turn of a fixture. A fixture that is mirrored,
 //! flat or skewed has no turn, so the file is refused.
+//!
+//! A file that is written names the GDTF file of each type, but has none in it.
 
-use std::collections::BTreeSet;
-use std::io::{Cursor, Read};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io::{Cursor, Read, Write};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
 use crate::show::{Place, FARTHEST_M};
 use lumora_engine::patch::UNIVERSE_SIZE;
+use lumora_engine::rig::{Types, Unit, Units};
 
 /// The limits for files that are broken or made to do harm, as for GDTF.
 const MAX_XML: u64 = 64 * 1024 * 1024;
@@ -367,4 +372,196 @@ fn degrees(radians: f64) -> f64 {
         d if d <= -180.0 => d + 360.0,
         d => d,
     }
+}
+
+const DESCRIPTION: &str = "GeneralSceneDescription.xml";
+
+/// What the UUIDs of Lumora are made in, see [`uuid`].
+const NAMESPACE: [u8; 16] = [
+    0x7f, 0xbc, 0x65, 0x58, 0xa9, 0xed, 0x4d, 0xe8, 0xba, 0x9d, 0xc1, 0xf5, 0x63, 0x5c, 0xc5, 0x8e,
+];
+
+/// The `GeneralSceneDescription.xml` of the units that have a place, in the
+/// order of their numbers. Universe `u` and channel `c` are the absolute address
+/// `(u - 1) * 512 + c`, and the start addresses of a unit are the DMX breaks
+/// from 0.
+pub fn scene(units: &Units, types: &Types, place: impl Fn(&str) -> Option<Place>) -> String {
+    let files = gdtf_files(types);
+    let modes: BTreeMap<&String, String> = types
+        .iter()
+        .map(|(kind, profile)| {
+            // The profile only tells its mode as part of its own text.
+            let own = serde_json::from_str::<serde_json::Value>(&profile.dumps());
+            let mode = own
+                .ok()
+                .and_then(|p| Some(p.get("mode")?.as_str()?.to_string()));
+            (kind, mode.unwrap_or_default())
+        })
+        .collect();
+    let mut out = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <GeneralSceneDescription verMajor=\"1\" verMinor=\"6\" provider=\"Lumora\" \
+         providerVersion=\"{}\">\n<Scene>\n<Layers>\n\
+         <Layer uuid=\"{}\" name=\"Lumora\">\n<ChildList>\n",
+        env!("CARGO_PKG_VERSION"),
+        uuid("layer"),
+    );
+    for (number, unit) in units {
+        if let Some(at) = place(&unit.fixture) {
+            let file = files.get(&unit.kind).map_or("", String::as_str);
+            let mode = modes.get(&unit.kind).map_or("", String::as_str);
+            write_fixture(&mut out, *number, unit, &at, file, mode);
+        }
+    }
+    out.push_str("</ChildList>\n</Layer>\n</Layers>\n</Scene>\n</GeneralSceneDescription>\n");
+    out
+}
+
+/// The MVR file with this scene description and nothing else.
+pub fn packed(scene: &str) -> Result<Vec<u8>, String> {
+    let failed = |e: String| format!("the MVR file was not made: {e}");
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file(DESCRIPTION, options)
+        .map_err(|e| failed(e.to_string()))?;
+    zip.write_all(scene.as_bytes())
+        .map_err(|e| failed(e.to_string()))?;
+    let done = zip.finish().map_err(|e| failed(e.to_string()))?;
+    Ok(done.into_inner())
+}
+
+fn write_fixture(out: &mut String, number: u64, unit: &Unit, at: &Place, file: &str, mode: &str) {
+    // Writing to a String cannot fail.
+    let _ = write!(
+        out,
+        "<Fixture uuid=\"{}\" name=\"{}\">\n<Matrix>{}</Matrix>\n\
+         <GDTFSpec>{}</GDTFSpec>\n<GDTFMode>{}</GDTFMode>\n\
+         <FixtureID>{number}</FixtureID>\n<FixtureIDNumeric>{number}</FixtureIDNumeric>\n\
+         <UnitNumber>0</UnitNumber>\n<Addresses>\n",
+        uuid(&format!("unit:{}", unit.fixture)),
+        escaped(&unit.kind),
+        matrix(at),
+        escaped(file),
+        escaped(mode),
+    );
+    for (dmx_break, (universe, channel)) in unit.starts().enumerate() {
+        let absolute = universe.saturating_sub(1) * UNIVERSE_SIZE + channel;
+        let _ = writeln!(out, "<Address break=\"{dmx_break}\">{absolute}</Address>");
+    }
+    out.push_str("</Addresses>\n</Fixture>\n");
+}
+
+/// The name of the GDTF file of each type: its own name, without what a file
+/// name cannot have. No two are the same, also not apart from case.
+fn gdtf_files(types: &Types) -> BTreeMap<&String, String> {
+    let mut taken = BTreeSet::new();
+    let mut out = BTreeMap::new();
+    for kind in types.keys() {
+        // One dot only, before the extension.
+        let bad = |c: char| c.is_control() || "<>:\"/\\|?*.".contains(c);
+        let own: String = kind.chars().map(|c| if bad(c) { '_' } else { c }).collect();
+        let own = if own.is_empty() { "type".into() } else { own };
+        let mut name = own.clone();
+        let mut n = 1;
+        while !taken.insert(name.to_lowercase()) {
+            n += 1;
+            name = format!("{own}-{n}");
+        }
+        out.insert(kind, format!("{name}.gdtf"));
+    }
+    out
+}
+
+/// Text for an element or an attribute. What XML cannot hold is left out.
+fn escaped(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The matrix of a place, as [`Matrix::parse`] reads it.
+fn matrix(at: &Place) -> String {
+    let (sx, cx) = at.rx.to_radians().sin_cos();
+    let (sy, cy) = at.ry.to_radians().sin_cos();
+    let (sz, cz) = at.rz.to_radians().sin_cos();
+    // The columns of Rz * Ry * Rx.
+    let u = [cz * cy, sz * cy, -sy];
+    let v = [cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx];
+    let w = [cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx];
+    let origin = [at.x, at.y, at.z].map(|m| rounded(m * 1000.0, 1e6));
+    let row = |r: [f64; 3]| format!("{{{},{},{}}}", r[0], r[1], r[2]);
+    let axes = [u, v, w].map(|axis| row(axis.map(|c| rounded(c, 1e12))));
+    axes.concat() + &row(origin)
+}
+
+/// A version 5 UUID (RFC 4122): the same for the same name every time.
+fn uuid(name: &str) -> String {
+    let hash = sha1(&[&NAMESPACE, name.as_bytes()].concat());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    bytes[6] = bytes[6] & 0x0f | 0x50;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let hex = format!("{:032X}", u128::from_be_bytes(bytes));
+    [
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..],
+    ]
+    .join("-")
+}
+
+/// SHA-1, which version 5 UUIDs are made with. It guards nothing here.
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut state: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&(data.len() as u64 * 8).to_be_bytes());
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (word, four) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *word = four.iter().fold(0, |all, &b| all << 8 | u32::from(b));
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i / 20 {
+                0 => (b & c | !b & d, 0x5a827999),
+                1 => (b ^ c ^ d, 0x6ed9eba1),
+                2 => (b & c | b & d | c & d, 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let next = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            (a, b, c, d, e) = (next, a, b.rotate_left(30), c, d);
+        }
+        for (s, v) in state.iter_mut().zip([a, b, c, d, e]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+    let mut out = [0; 20];
+    for (four, word) in out.chunks_exact_mut(4).zip(state) {
+        four.copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
