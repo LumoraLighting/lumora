@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use lumora_desk::canvas::Page;
 use lumora_desk::gdtf::modes;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_engine::profile::Profile;
@@ -238,4 +239,40 @@ fn a_gdtf_file_says_what_is_at_each_address() {
     );
     assert!(made.profile.has("zoom_1") && made.profile.has("zoom_2"));
     assert!(import(two("513")).unwrap_err().contains("room for 512"));
+}
+
+/// Parts of the canvas, not of a unit.
+fn pages(part: serde_json::Value) -> Vec<Page> {
+    serde_json::from_value(json!([{ "id": "a", "name": "Show", "parts": [part] }])).unwrap()
+}
+
+#[test]
+fn a_pinned_part_is_kept_in_the_show() {
+    let part = json!({ "type": "go", "x": 0, "y": 0, "w": 100, "h": 100, "pinned": true });
+    let count = |r: &Runner| r.view(0).unwrap()["pages"]["count"].as_u64().unwrap();
+    let kept = |r: &Runner| r.view(0).unwrap()["pages"]["pages"][0]["parts"][0]["pinned"].clone();
+    let mut r = open("[]").unwrap();
+    r.set_pages(count(&r), pages(part)).unwrap();
+    // Undo of a change to the light leaves it.
+    run(&mut r, &["patch 1 rgb 1.1", "undo"]);
+    let mut again = open(&r.show()).unwrap();
+    assert_eq!(kept(&again), json!(true));
+    // Changes that were not saved have it too.
+    again.set_pages(count(&again), Vec::new()).unwrap();
+    again.recover(&r.show(), 0).unwrap();
+    assert_eq!(kept(&again), json!(true));
+}
+
+#[test]
+fn a_part_without_the_field_is_not_pinned() {
+    for field in ["", r#","pinned":false"#] {
+        let show = format!(
+            r#"{{"patch":[],"pages":[{{"id":"a","name":"Show","parts":[{{"type":"go","x":0,"y":0,"w":100,"h":100{field}}}]}}]}}"#
+        );
+        let r = open(&show).unwrap();
+        let part = r.view(0).unwrap()["pages"]["pages"][0]["parts"][0].clone();
+        assert_eq!(part["type"], "go");
+        assert!(part.get("pinned").is_none());
+        assert!(!r.show().contains("pinned"));
+    }
 }
