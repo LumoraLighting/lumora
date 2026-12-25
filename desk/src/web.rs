@@ -74,6 +74,8 @@ pub enum Call {
     Why(String),
     /// The track sheet of a list, by its id, for an attribute.
     Track(u64, String),
+    /// The light now with the values of the programmer with this number on top.
+    Picture(u64),
     /// Commands to run in order until one fails. Those with the same gesture
     /// are one undo step.
     Command {
@@ -220,6 +222,7 @@ pub fn serve(
                 | Call::Shows
                 | Call::Why(_)
                 | Call::Track(..)
+                | Call::Picture(_)
                 | Call::ExportMvr),
             ) => handle(call),
             Ask::Call(call) => {
@@ -449,6 +452,12 @@ fn respond(
         ["GET", path, _] if path.starts_with("/why/") => {
             let unit = path["/why/".len()..].to_string();
             result(handle(Ask::Call(Call::Why(unit))))
+        }
+        ["GET", path, _] if path.starts_with("/programmer/") => {
+            match path["/programmer/".len()..].parse() {
+                Ok(number) => result(handle(Ask::Call(Call::Picture(number)))),
+                Err(_) => refuse("404 Not Found"),
+            }
         }
         ["GET", path, _] if path.starts_with("/track/") => {
             let asked = path["/track/".len()..].split_once('/');

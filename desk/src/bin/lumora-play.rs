@@ -930,6 +930,7 @@ fn run(args: Args) -> Result<(), String> {
                     Call::ExportMvr => runner.mvr_scene().map(|s| json!(s)),
                     Call::Why(unit) => runner.why(&unit, 0),
                     Call::Track(list, name) => runner.track(list, &name),
+                    Call::Picture(number) => runner.picture(number, 0),
                     Call::App { key, want } => {
                         apps.answer(&key, want, &mut runner, show.as_deref())
                     }

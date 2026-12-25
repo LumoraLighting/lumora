@@ -23,12 +23,31 @@ const SPACE_FAR = 60;
 // selected ones have their number.
 const SPACE_MANY = 150;
 const [SPACE_OUT, SPACE_IN] = [0.2, 20];
+// The picture of a programmer is asked for this long after the last answer, or
+// this many times as long as that answer took, whichever is longer, so that a
+// big rig is not kept busy with pictures. It is not shown any more when the next
+// one is this late. In milliseconds.
+const SPACE_EVERY = 250;
+const SPACE_SHARE = 5;
+const SPACE_OLD = 2000;
 
 /** What is shown. Everything comes from here: the units, with `place`, `beam`,
- *  `levels`, `cells` and `selected` as the state has them, and the targets. */
-function spaceFeed() {
-  return { units: state.units, targets: state.targets };
+ *  `levels`, `cells` and `selected` as the state has them, and the targets.
+ *  With the `picture` of a programmer, the light and the beams are those of the
+ *  picture, and a unit that it does not have, or all with `null`, is dark. */
+function spaceFeed(picture) {
+  if (picture === undefined) return { units: state.units, targets: state.targets };
+  const dark = { dimmer: 0 };
+  const of = new Map(picture?.units.map((u) => [u.number, u]));
+  const units = state.units.map((u) => {
+    const then = of.get(u.number);
+    const cells = u.cells.map((c) => ({ ...c, levels: then?.cells.find((d) => d.number === c.number)?.levels ?? dark }));
+    return { ...u, levels: then?.levels ?? dark, beam: then?.beam, cells };
+  });
+  return { units, targets: state.targets };
 }
+
+const spaceHand = (p) => [p.number, p.name].filter(Boolean).join(" ");
 
 /** The colour of the light of a unit, and how much there is from 0 to 1, by the
  *  same rules as the plan has. One with cells has one beam, with what its cells
@@ -314,15 +333,34 @@ function spacePaint(g, scene, camera) {
  *  which makes new objects of all of it. */
 const spaceViews = new Map();
 
+/** That this is not the live output, on the picture itself. */
+function spaceWarn(g, words, w, h) {
+  const style = getComputedStyle(g.canvas);
+  const [text, font] = ["--text", "--font"].map((name) => style.getPropertyValue(name).trim());
+  Object.assign(g, { strokeStyle: text, fillStyle: text, lineWidth: 2, globalAlpha: 1, font: `12px ${font}`, textAlign: "left", textBaseline: "top" });
+  g.setLineDash([8, 6]);
+  g.strokeRect(3, 3, w - 6, h - 6);
+  g.setLineDash([]);
+  g.fillText(words, 10, 10, w - 20);
+}
+
 function spacePart(body, o) {
   const key = `${page.id} ${page.parts.filter((q) => q.type === o.type).indexOf(o)}`;
-  if (!spaceViews.has(key)) spaceViews.set(key, { yaw: SPACE_FIRST[0], pitch: SPACE_FIRST[1], zoom: 1, shift: [0, 0], from: SPACE_FIRST, frame: null });
+  // `hand` is the programmer that is shown, or nothing for the light now.
+  // `busy` while a picture is on its way, and `next` is when to ask again. They
+  // are here so that a part that is made anew does not ask twice at once.
+  if (!spaceViews.has(key)) spaceViews.set(key, { yaw: SPACE_FIRST[0], pitch: SPACE_FIRST[1], zoom: 1, shift: [0, 0], from: SPACE_FIRST, frame: null, hand: null, busy: false, next: 0 });
   const look = spaceViews.get(key);
   const whole = make("div", "space");
+  const chooser = make("select");
+  chooser.ariaLabel = "Which light is shown";
+  const choices = filled(chooser, ([value, text]) => Object.assign(make("option", "", text), { value }));
+  const warning = make("p", "places-about");
+  warning.role = "status";
   const tools = make("div", "row");
   const box = make("div", "space-box");
   const canvas = make("canvas");
-  canvas.ariaLabel = "The lamps and their beams in 3D. Drag to turn, and press a lamp to select it";
+  const label = "The lamps and their beams in 3D. Drag to turn, and press a lamp to select it";
   box.append(canvas);
   const about = make("p", "places-about");
   const buttons = SPACE_VIEWS.map(([name, yaw, pitch]) => {
@@ -334,16 +372,99 @@ function spacePart(body, o) {
     tools.append(b);
     return { b, yaw, pitch };
   });
-  whole.append(tools, box, about);
+  whole.append(chooser, warning, tools, box, about);
   body.append(whole);
 
   let seen = false; // on the screen
-  let feed = null; // what the scene was made of
+  let feed = []; // what the scene was made of
   let scene = null;
   let spots = []; // where the lamps were drawn
   let drawn = ""; // the size and sharpness of what is on the canvas
   let dirty = true;
   const pointers = new Map();
+  // Of the programmer that is shown.
+  let picture = null; // what came last, while it is not too old
+  let failed = ""; // why there is none
+  let gone = ""; // why it is the light now again
+  let round = 0; // goes up with each choice, so that late answers do not count
+
+  /** Show the light of `hand`, or the light now. */
+  function choose(hand) {
+    look.hand = hand;
+    // One that is on its way is still waited for.
+    [picture, failed, look.next] = [null, "", 0];
+    round += 1;
+  }
+  function lose() {
+    gone = `Programmer ${spaceHand(look.hand)} is gone or has another name. This is the light now.`;
+    choose(null);
+  }
+  chooser.addEventListener("change", () => {
+    const p = state.programmers.find((p) => String(p.number) === chooser.value);
+    gone = "";
+    choose(p ? { number: p.number, name: p.name, opened: state.opened } : null);
+    draw();
+  });
+
+  /** The choices, and in words what is shown. Also while the canvas is not in sight. */
+  function tell() {
+    const worked = state.programmers.find((p) => p.chosen);
+    const each = (p) => [String(p.number), `Programmer ${spaceHand(p)}${p.on ? "" : ", paused"}${p.chosen ? ", worked in" : ""}`];
+    choices([["", "The light now"], ...state.programmers.map(each)]);
+    chooser.value = look.hand ? String(look.hand.number) : "";
+    // Nothing is shown in place of a picture that is not there.
+    canvas.style.visibility = look.hand && !picture ? "hidden" : "";
+    canvas.ariaLabel = look.hand ? `Not the live output. ${label}` : label;
+    let words = gone;
+    if (look.hand) {
+      const name = spaceHand(look.hand);
+      words = !picture ? `Not the live output. ${failed || `Waiting for programmer ${name}.`}`
+        : [`Not the live output: programmer ${name} over the light now.`,
+          picture.effects ? "Its effects are not run." : "",
+          picture.still ? "A running effect is left out where this programmer changes what it moves." : "",
+          picture.wait > 1000 ? `Lumora is slow, so this is asked for only every ${Math.round(picture.wait / 1000)} s.` : "",
+          state.blackout ? "Blackout is on." : "",
+          worked && worked.number !== look.hand.number ? `A press selects for programmer ${spaceHand(worked)}, which is worked in, not for this one.` : ""].filter(Boolean).join(" ");
+    }
+    warning.hidden = !words;
+    setText(warning, words);
+  }
+
+  async function ask() {
+    const [mine, sent] = [round, performance.now()];
+    look.busy = true;
+    // How long to leave Lumora alone, by how long it took, also to fail.
+    const pause = () => Math.max(SPACE_EVERY, SPACE_SHARE * (performance.now() - sent));
+    let wait;
+    try {
+      const response = await fetch(`programmer/${look.hand.number}`, { signal: AbortSignal.timeout(SPACE_OLD) });
+      if (!response.ok) throw new Error(response.status);
+      const news = await response.json();
+      wait = pause();
+      // One for an earlier choice does not count.
+      if (mine === round) {
+        if (news.error) throw new Error(news.error);
+        if (news.name !== look.hand.name) lose();
+        else {
+          const text = JSON.stringify(news);
+          if (picture?.text !== text) picture = { ...news, text };
+          Object.assign(picture, { wait, until: performance.now() + wait + SPACE_OLD });
+          failed = "";
+        }
+      }
+    } catch (e) {
+      wait ??= pause();
+      if (mine === round) {
+        picture = null;
+        failed = `No picture of programmer ${spaceHand(look.hand)}: Lumora did not give one.`;
+        console.warn(e);
+      }
+    }
+    look.busy = false;
+    // After another choice, ask for that at once.
+    if (mine === round) look.next = performance.now() + wait;
+    draw();
+  }
 
   function changed() {
     dirty = true;
@@ -353,10 +474,17 @@ function spacePart(body, o) {
 
   /** A state has come, or the canvas is in sight again. Nothing is done while it is not. */
   function draw() {
+    if (look.hand) {
+      const now = state.programmers.find((p) => p.number === look.hand.number);
+      // Also another show, which has programmers with the same numbers.
+      if (!now || now.name !== look.hand.name || state.opened !== look.hand.opened) lose();
+    }
+    tell();
     if (!seen) return;
-    const now = spaceFeed();
-    if (feed && now.units === feed.units && now.targets === feed.targets) return;
-    feed = now;
+    const from = [state.units, state.targets, look.hand, picture];
+    if (from.every((v, i) => v === feed[i])) return;
+    feed = from;
+    const now = spaceFeed(look.hand ? picture : undefined);
     scene = spaceScene(now);
     const placed = scene.lamps.length;
     const loose = now.units.length - placed;
@@ -367,8 +495,18 @@ function spacePart(body, o) {
     dirty = true;
   }
 
-  /** Each frame of the screen. It paints only when there is something new. */
+  /** Each frame of the screen. It paints only when there is something new, and
+   *  asks for the picture of a programmer only while it is in sight. */
   function paint() {
+    if (look.hand) {
+      const now = performance.now();
+      if (picture && now > picture.until) {
+        picture = null;
+        draw();
+      }
+      // `draw` can have gone back to the light now.
+      if (look.hand && seen && !look.busy && now >= look.next) ask();
+    }
     if (!seen || !scene) return;
     const [w, h] = [canvas.clientWidth, canvas.clientHeight];
     if (!w || !h) return;
@@ -386,6 +524,7 @@ function spacePart(body, o) {
     g.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0);
     g.clearRect(0, 0, w, h);
     spots = spacePaint(g, scene, spaceCamera(look, look.frame, w, h));
+    if (look.hand) spaceWarn(g, `Not live: programmer ${spaceHand(look.hand)}`, w, h);
   }
 
   new IntersectionObserver((all) => {

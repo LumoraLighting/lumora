@@ -278,3 +278,186 @@ fn what_does_not_fit_changes_nothing() {
         );
     }
 }
+
+/// Unit `number` in the picture of a programmer, or in the state.
+fn unit(view: &Value, number: u64) -> &Value {
+    let mut all = view["units"].as_array().unwrap().iter();
+    all.find(|u| u["number"] == number).unwrap()
+}
+
+/// A level in percent.
+fn level(view: &Value, number: u64, attribute: &str) -> f64 {
+    let level = unit(view, number)["levels"][attribute].as_f64().unwrap();
+    (level / 65.535).round() / 10.0
+}
+
+/// Two programmers that are paused, over a light from a third.
+fn two() -> Runner {
+    let mut r = load("[]");
+    run(&mut r, 0, &["place 1 thru 2 0 thru 2 0 6"]);
+    run(&mut r, 0, &["f 1 2", "dimmer 40", "yellow 20"]);
+    run(
+        &mut r,
+        0,
+        &[
+            "programmer 2 Blue",
+            "f 1",
+            "dimmer 100",
+            "cyan 80",
+            "tilt 80",
+        ],
+    );
+    run(&mut r, 0, &["programmer pause 2"]);
+    run(&mut r, 0, &["programmer 3 Low", "f 1 2", "dimmer 10"]);
+    run(&mut r, 0, &["programmer pause 3", "programmer 1"]);
+    r
+}
+
+#[test]
+fn two_programmers_give_two_pictures_and_change_nothing() {
+    let mut r = two();
+    r.tick(0).unwrap();
+    let frames = r.frames().to_vec();
+    let (state, show, revision) = (r.view(0).unwrap(), r.show(), r.revision());
+
+    let blue = r.picture(2, 0).unwrap();
+    let low = r.picture(3, 0).unwrap();
+    assert_eq!(
+        (&blue["name"], &low["name"]),
+        (&"Blue".into(), &"Low".into())
+    );
+    // Only placed units are drawn.
+    assert_eq!(blue["units"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        (level(&blue, 1, "dimmer"), level(&blue, 1, "cyan")),
+        (100.0, 80.0)
+    );
+    // What it does not hold is as it is now.
+    assert_eq!(
+        (level(&blue, 1, "yellow"), level(&blue, 2, "dimmer")),
+        (20.0, 40.0)
+    );
+    assert_eq!(
+        (level(&low, 1, "dimmer"), level(&low, 2, "dimmer")),
+        (10.0, 10.0)
+    );
+    assert_ne!(unit(&blue, 1)["beam"], unit(&low, 1)["beam"]);
+    assert_eq!(unit(&low, 1)["beam"], unit(&state, 1)["beam"]);
+
+    r.tick(0).unwrap();
+    assert_eq!(r.frames(), frames);
+    assert_eq!(r.view(0).unwrap(), state);
+    assert_eq!((r.show(), r.revision()), (show, revision));
+    assert_eq!(r.picture(9, 0).unwrap_err(), "no programmer 9");
+}
+
+#[test]
+fn a_picture_is_held_back_as_the_light_would_be() {
+    let mut r = two();
+    run(&mut r, 0, &["master 50"]);
+    let blue = r.picture(2, 0).unwrap();
+    assert_eq!(
+        (level(&blue, 1, "dimmer"), level(&blue, 2, "dimmer")),
+        (50.0, 20.0)
+    );
+    run(&mut r, 0, &["blackout on"]);
+    let blue = r.picture(2, 0).unwrap();
+    assert_eq!(
+        (level(&blue, 1, "dimmer"), level(&blue, 1, "cyan")),
+        (0.0, 80.0)
+    );
+}
+
+#[test]
+fn a_picture_has_presets_and_offsets_but_runs_no_effects() {
+    let mut r = two();
+    run(&mut r, 0, &["programmer 2", "f 1", "preset Look"]);
+    run(
+        &mut r,
+        0,
+        &["f 2", "offset dimmer 20", "wave cyan 100", "programmer 1"],
+    );
+    // The preset follows what is saved in it, also in a programmer.
+    run(&mut r, 0, &["f 1", "dimmer 70", "preset Look", "clear"]);
+    run(&mut r, 0, &["f 1 2", "dimmer 40"]);
+    let blue = r.picture(2, 0).unwrap();
+    assert_eq!(level(&blue, 1, "dimmer"), 70.0);
+    assert_eq!(level(&blue, 2, "dimmer"), 60.0);
+    assert_eq!(level(&blue, 2, "cyan"), 0.0);
+    assert_eq!(blue["effects"], true);
+    assert_eq!(r.picture(3, 0).unwrap()["effects"], false);
+}
+
+/// What the picture of a programmer has, and then what goes out when it is on.
+fn drawn_and_sent(r: &mut Runner, t: i64, number: u64, attribute: &str) -> (Value, f64, f64) {
+    r.tick(t).unwrap();
+    let picture = r.picture(number, t).unwrap();
+    let drawn = level(&picture, 1, attribute);
+    run(r, t, &[&format!("programmer on {number} 0")]);
+    r.tick(t).unwrap();
+    let sent = out(r, t, attribute);
+    run(r, t, &[&format!("programmer pause {number} 0")]);
+    r.tick(t).unwrap();
+    (picture, drawn, sent)
+}
+
+#[test]
+fn an_offset_goes_on_top_of_a_running_effect_on_pan() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["place 1 0 0 6", "f 1", "wave pan 40", "speed 60"],
+    );
+    run(&mut r, 0, &["store 1", "clear", "time 1 0", "g"]);
+    run(&mut r, 0, &["programmer 2", "f 1", "offset pan 10"]);
+    run(&mut r, 0, &["programmer pause 2 0", "programmer 1"]);
+    let mut seen = Vec::new();
+    for tenths in [1, 3, 6, 9] {
+        let (picture, drawn, sent) = drawn_and_sent(&mut r, tenths * S / 10, 2, "pan");
+        assert!((drawn - sent).abs() <= 0.1, "{drawn} {sent}");
+        assert_eq!(picture["still"], false);
+        seen.push(sent);
+    }
+    // It does move.
+    assert!(
+        seen.windows(2).any(|w| (w[0] - w[1]).abs() > 5.0),
+        "{seen:?}"
+    );
+    // Also under a value of the programmer.
+    run(&mut r, S, &["programmer 2", "pan 55", "programmer 1"]);
+    let (_, drawn, sent) = drawn_and_sent(&mut r, 13 * S / 10, 2, "pan");
+    assert!((drawn - sent).abs() <= 0.1, "{drawn} {sent}");
+}
+
+#[test]
+fn a_picture_says_when_it_leaves_a_running_effect_out() {
+    let mut r = load("[]");
+    run(&mut r, 0, &["place 1 0 0 6", "f 1", "dimmer 20"]);
+    run(&mut r, 0, &["wave dimmer 60", "speed 60"]);
+    run(&mut r, 0, &["store 1", "clear", "time 1 0", "g"]);
+    run(&mut r, 0, &["programmer 2", "f 1", "offset dimmer 10"]);
+    run(&mut r, 0, &["programmer pause 2 0", "programmer 3", "f 1"]);
+    run(&mut r, 0, &["cyan 50", "programmer 1"]);
+    r.tick(S / 2).unwrap();
+    let picture = r.picture(2, S / 2).unwrap();
+    assert_eq!(picture["still"], true);
+    assert_eq!(level(&picture, 1, "dimmer"), 30.0);
+    // What it does not touch moves as before, and nothing is left out.
+    let other = r.picture(3, S / 2).unwrap();
+    assert_eq!(other["still"], false);
+    assert_eq!(level(&other, 1, "dimmer"), out(&r, S / 2, "dimmer"));
+}
+
+#[test]
+fn saving_keeps_which_show_is_open_and_opening_another_does_not() {
+    let mut r = two();
+    let opened = r.view(0).unwrap()["opened"].clone();
+    // As `save NAME` does.
+    r.set_id("another-name.json");
+    r.saved();
+    assert_eq!(r.view(0).unwrap()["opened"], opened);
+    let next = load(&r.show());
+    r.change_show(next, "another.json", 0).unwrap();
+    assert_ne!(r.view(0).unwrap()["opened"], opened);
+}
