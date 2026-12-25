@@ -1592,6 +1592,11 @@ const parts = {
     make: placesPart,
   },
 
+  space: {
+    name: "3D", about: "The lamps and their beams in the room. Turn it, and press a lamp to select it", group: LIGHT, size: [560, 440],
+    make: (body, o) => spacePart(body, o),
+  },
+
   presets: {
     name: "Presets", about: "Colours, positions and looks as buttons", group: LIGHT, size: [300, 260],
     make(body) {
