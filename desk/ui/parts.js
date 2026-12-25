@@ -665,19 +665,25 @@ function objects(body, { word, first = [], use, again, none, types = false }) {
 const songJobs = [];
 let songClock = null;
 const SONG_WAIT = 10000; // ms before what could not be sent is given up
-function songTurn(job) {
-  songJobs.push({ job, since: performance.now() });
+/** What waits is not done late: it is given up if something is not sent or
+ *  contact is lost, and `dropped` is told so. */
+function songTurn(job, dropped = null) {
+  songJobs.push({ job, dropped, failures, since: performance.now() });
   if (songClock === null) songPump();
 }
 function songPump() {
   songClock = null;
-  if (!songJobs.length) return;
-  if (settled()) songJobs.shift().job();
-  else if (performance.now() - songJobs[0].since > SONG_WAIT) {
-    songJobs.length = 0;
-    say("Lumora is not answering. The setlist was not changed.", true);
+  const late = performance.now() - songJobs[0]?.since > SONG_WAIT;
+  const lost = songJobs.filter((j) => late || j.failures !== failures);
+  if (lost.length) {
+    songJobs.splice(0, songJobs.length, ...songJobs.filter((j) => !lost.includes(j)));
+    for (const j of lost) j.dropped?.();
+    // One without `dropped` was still to be sent.
+    if (lost.some((j) => !j.dropped)) say("Lumora is not answering. The setlist was not changed.", true);
   }
-  if (songJobs.length) songClock = setTimeout(songPump, 30);
+  if (songJobs.length && settled()) songJobs.shift().job();
+  // A job can queue another one, which starts the clock.
+  if (songJobs.length && songClock === null) songClock = setTimeout(songPump, 30);
 }
 const songCommand = (s) => JSON.stringify(s.command?.[0] ?? null);
 function songRef(at) {
@@ -693,9 +699,9 @@ function songAt(ref) {
   let i = is(ref.at, ref.name) ? ref.at : -1;
   // A new name that was refused.
   if (i < 0 && ref.was !== undefined && is(ref.at, ref.was)) [i, ref.name] = [ref.at, ref.was];
-  if (i < 0) i = nearest(all.filter((n) => is(n, ref.name)));
-  // Its command has changed. Of songs with one name, this cannot be told.
+  // Its command was just changed, so it is where it was, whatever else has its name.
   if (i < 0 && ref.loose && songs[ref.at]?.name === ref.name) i = ref.at;
+  if (i < 0) i = nearest(all.filter((n) => is(n, ref.name)));
   if (i < 0 && ref.unique) {
     const named = all.filter((n) => songs[n].name === ref.name);
     if (named.length === 1) i = named[0];
@@ -709,8 +715,8 @@ function songAt(ref) {
 function setlist(body) {
   const box = make("div", "setlist");
   const play = make("div", "setlist-play");
-  // At once, unless a change is still on its way.
-  const step = (line) => songTurn(() => run(line));
+  // At once, unless it has to wait behind a change of the setlist.
+  const step = (line) => (songJobs.length ? songTurn(() => run(line)) : run(line));
   play.append(button("Back", () => step("song back")), button("Next", () => step("song next")));
   const scroll = make("div", "setlist-scroll");
   const rows = make("ol", "setlist-songs");
@@ -780,6 +786,8 @@ function setlist(body) {
       if (chosen !== ref || input.value !== typed) return;
       const now = sent && songAt(ref) >= 0 ? shownIn(input, state.songs[ref.at]) : before;
       if (now === before && typed !== before) loaded[input.ariaLabel] = before;
+    }, () => {
+      if (chosen === ref && input.value === typed) loaded[input.ariaLabel] = before;
     });
   }
   const shownIn = (input, s) => (input === name ? s.name : (s.command?.[1] ?? ""));
@@ -808,9 +816,27 @@ function setlist(body) {
     event.preventDefault();
     const text = oneLine(fresh.value);
     if (!text) return say("Give the song a name first.", true);
-    songTurn(() => ask(`song add ${text}`));
-    fresh.value = "";
+    add(text);
   });
+  const adding = new Set(); // names that are on their way
+  /** The name stays in the field until the song is there. */
+  function add(text) {
+    if (adding.has(text)) return;
+    adding.add(text);
+    const count = () => state.songs.filter((s) => s.name === text).length;
+    const over = () => adding.delete(text);
+    songTurn(() => {
+      const before = count();
+      ask(`song add ${text}`);
+      songTurn(() => {
+        over();
+        if (count() > before && oneLine(fresh.value) === text) fresh.value = "";
+      }, over);
+    }, () => {
+      over();
+      say("Lumora is not answering. The song was not added.", true);
+    });
+  }
 
   function turn(on) {
     editing = on;
@@ -818,7 +844,7 @@ function setlist(body) {
     draw();
   }
   function choose(ref) {
-    chosen = { ...ref };
+    chosen = ref;
     loaded = {};
     name.value = command.value = "";
     draw();
@@ -826,11 +852,16 @@ function setlist(body) {
   /** Buttons stay where they are, so that none vanishes under a finger. */
   function row() {
     const li = make("li");
-    const b = button("", () => (editing ? choose(li.ref) : songTurn(() => {
-      const at = songAt(li.ref);
-      if (at < 0) return say(`The setlist has changed. ${li.ref.name} was not started.`, true);
-      run(`song go ${at + 1}`);
-    })));
+    const b = button("", () => {
+      // The one that is shown now. The row can show another when its turn comes.
+      const ref = { ...li.ref };
+      if (editing) return choose(ref);
+      songTurn(() => {
+        const at = songAt(ref);
+        if (at < 0) return say(`The setlist has changed. ${ref.name} was not started.`, true);
+        run(`song go ${at + 1}`);
+      });
+    });
     b.append(make("small"), make("b"), make("span"));
     li.append(b);
     return li;
