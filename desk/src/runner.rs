@@ -2083,6 +2083,8 @@ impl Runner {
                 "available": selection.is_empty() || first.is_some(),
                 "snap": snap == Some(Transition::Snap),
                 "effect": effect,
+                // An effect can have it, also on lamps that are not selected.
+                "moveable": self.editor.moveable(name),
                 "moves": snap != Some(Transition::Snap),
                 "value": shown.and_then(of),
                 "mixed": having.iter().any(|id| Some(of(id)) != first.map(of)),

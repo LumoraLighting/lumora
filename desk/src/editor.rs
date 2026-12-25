@@ -418,6 +418,7 @@ fn change_effect(effect: &mut serde_json::Value, words: &[&str]) -> Result<(), S
     }
     let word = match value {
         [word] => *word,
+        [_, percent] if what == "scale" => percent,
         [_, "cycles"] if what == "run" => value[0],
         _ if what == "shape" => "",
         _ => return Err(format!("{what} takes one value")),
@@ -490,18 +491,39 @@ fn change_effect(effect: &mut serde_json::Value, words: &[&str]) -> Result<(), S
                 let linear = matches!(relative.moves, library::Moves::Linear(_));
                 relative.shape = shape(&value.join("-"), linear)?;
             } else {
-                let scale = level(f64::from(part_of_100(word)?));
-                match &mut relative.moves {
-                    library::Moves::Linear(of) => of.values_mut().for_each(|s| *s = scale),
-                    library::Moves::Focus { pan, tilt } => (*pan, *tilt) = (scale, scale),
-                    library::Moves::Colour { hue, saturation } => {
-                        (*hue, *saturation) = (scale, scale)
-                    }
-                }
+                let only = (value.len() == 2).then(|| value[0]);
+                set_scale(
+                    &mut relative.moves,
+                    only,
+                    level(f64::from(part_of_100(word)?)),
+                )?;
             }
             effect["kind"]["Relative"] = json!(relative);
         }
     }
+    Ok(())
+}
+
+/// `scale PERCENT` for all that a shape moves, or `scale NAME PERCENT` for one.
+fn set_scale(moves: &mut library::Moves, only: Option<&str>, scale: u16) -> Result<(), String> {
+    let mut all: Vec<(&str, &mut u16)> = match moves {
+        library::Moves::Linear(of) => of.iter_mut().map(|(a, s)| (a.as_str(), s)).collect(),
+        library::Moves::Focus { pan, tilt } => vec![("pan", pan), ("tilt", tilt)],
+        library::Moves::Colour { hue, saturation } => {
+            vec![("hue", hue), ("saturation", saturation)]
+        }
+    };
+    if let Some(only) = only {
+        if !all.iter().any(|(name, _)| *name == only) {
+            let names: Vec<&str> = all.iter().map(|(name, _)| *name).collect();
+            return Err(format!(
+                "it has no {only} scale. It has {}",
+                names.join(", ")
+            ));
+        }
+        all.retain(|(name, _)| *name == only);
+    }
+    all.into_iter().for_each(|(_, s)| *s = scale);
     Ok(())
 }
 
@@ -2378,6 +2400,12 @@ impl Editor {
         how == Some(Transition::Fade)
     }
 
+    /// Whether an effect can move this on some patched lamp.
+    pub fn moveable(&self, attribute: &str) -> bool {
+        let all = self.kinds.having(&self.kinds.order, attribute);
+        all.iter().any(|t| self.fades(t, attribute))
+    }
+
     /// The first place in the rig that has the attribute.
     pub fn example(&self, attribute: &str) -> Option<Target> {
         let mut units = self.units.values();
@@ -2814,7 +2842,10 @@ impl Editor {
                 let kinds = self.kinds.clone();
                 self.edit(|s, _, _| s.change_effect(which, words, &kinds))
             }
-            ("effect", [which, "new" | "set", ..]) if is_number(which) => {
+            ("effect", [which, what @ ("add" | "remove"), attribute]) if is_number(which) => {
+                self.change_channels(which, what, attribute)
+            }
+            ("effect", [which, "new" | "set" | "add" | "remove", ..]) if is_number(which) => {
                 Err(actions::wrong_use(word))
             }
             // Numbers around the word, as a name can have it in it.
@@ -3417,11 +3448,7 @@ impl Editor {
         }
         let mut found: Vec<String> = Vec::new();
         for &name in names {
-            let moves = self.is_attribute(name) && {
-                let all = self.kinds.having(&self.kinds.order, name);
-                all.iter().any(|t| self.fades(t, name))
-            };
-            if !moves {
+            if !(self.is_attribute(name) && self.moveable(name)) {
                 return Err(format!("no lamp has a {name} that an effect can move"));
             }
             if !found.iter().any(|f| f == name) {
@@ -3429,6 +3456,50 @@ impl Editor {
             }
         }
         Ok(found)
+    }
+
+    /// `effect N add ATTRIBUTE` and `effect N remove ATTRIBUTE`: the channels
+    /// of a random effect. There are at most [`library::MAX_LEVELS`], which the
+    /// check of the save sees to, and at least one.
+    fn change_channels(
+        &mut self,
+        which: &str,
+        what: &str,
+        attribute: &str,
+    ) -> Result<String, String> {
+        let id = self.state.show.effects.find(which)?;
+        let object = self.state.show.effects.get(&id);
+        let object = object.ok_or("the effect is gone")?;
+        let called = format!("effect {} {}", object.about.number, object.about.name);
+        let number = object.about.number.to_string();
+        let mut effect = object.holds.json();
+        let kind = kind_of(&effect);
+        let Some(channels) = effect["kind"]["Random"].as_object_mut() else {
+            return Err(format!(
+                "{called} is of the kind {kind}. {what} is for the kind random"
+            ));
+        };
+        let has = channels.contains_key(attribute);
+        if what == "add" {
+            if has {
+                return Err(format!("{called} has {attribute} already"));
+            }
+            self.moved(&[attribute])?;
+            channels.insert(attribute.into(), json!(new_channel(0, u16::MAX)));
+        } else {
+            if !has {
+                return Err(format!("{called} has no channel {attribute}"));
+            }
+            if channels.len() == 1 {
+                return Err("a random effect has at least one channel".into());
+            }
+            channels.remove(attribute);
+        }
+        let kinds = self.kinds.clone();
+        self.edit(|s, _, _| {
+            s.save_changed(&number, &effect, &kinds)?;
+            Ok(format!("{called}: {what} {attribute}"))
+        })
     }
 
     /// `effect N new KIND [ATTRIBUTE ...]`
@@ -7491,7 +7562,9 @@ impl State {
             }
             ["effect", "off" | "size" | "rate", ..] => vec![say(&words)],
             ["effect", which, "new", _, ..] if is_number(which) => vec![say(&words)],
-            ["effect", which, "set", rest @ ..] if is_number(which) && !rest.is_empty() => {
+            ["effect", which, "set" | "add" | "remove", rest @ ..]
+                if is_number(which) && !rest.is_empty() =>
+            {
                 vec![
                     say(&["effect"]),
                     Piece::Effect(show.effects.find(which)?),

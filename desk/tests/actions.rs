@@ -230,7 +230,9 @@ fn every_action_can_be_done_as_it_says() {
                 || form.contains("set negative")
             {
                 Some("step dimmer")
-            } else if form.contains("set ATTRIBUTE") {
+            } else if form.starts_with("effect NUMBER add") {
+                Some("random pan")
+            } else if form.contains("set ATTRIBUTE") || form.starts_with("effect NUMBER remove") {
                 Some("random dimmer pan")
             } else if form.contains("set shape circle") {
                 Some("focus")

@@ -63,6 +63,259 @@ function choice(text, options, keep) {
   return labelled(text, e, keep);
 }
 
+// -- drawings -----------------------------------------------------------------
+// The same sums as engine/src/library.rs and engine/src/effects.rs, so that a
+// drawing shows what the engine does. A change there has to be made here too.
+
+const ONE = 10000; // 1 of a shape
+/** The ready-made shapes, as `effect N set shape` names them. */
+const readyShape = (() => {
+  const of = (smooth, points) => ({ smooth, points: points.map(([x, y]) => ({ x: Math.round(x * ONE), y: Math.round(y * ONE) })) });
+  const turn = (at) => of(true, Array.from({ length: 16 }, (_, i) => at(i / 16, (i / 16) * 2 * Math.PI)));
+  return {
+    linear: {
+      sine: turn((part, a) => [2 * part - 1, Math.sin(a)]),
+      triangle: of(false, [[-1, 0], [-0.5, 1], [0.5, -1]]),
+      square: of(false, [[-1, 1], [0, 1], [0, -1], [1, -1]]),
+      "saw up": of(false, [[-1, -1], [1, 1]]),
+      "saw down": of(false, [[-1, 1], [1, -1]]),
+    },
+    around: {
+      circle: turn((_, a) => [Math.sin(a), Math.cos(a)]),
+      "figure-eight": turn((_, a) => [Math.sin(a), Math.sin(2 * a)]),
+      square: of(false, [[-1, 1], [1, 1], [1, -1], [-1, -1]]),
+      line: of(false, [[-1, 0], [1, 0]]),
+    },
+  };
+})();
+const sameShape = (a, b) => a.smooth === b.smooth && a.points.length === b.points.length
+  && a.points.every((p, i) => p.x === b.points[i].x && p.y === b.points[i].y);
+
+function hermite(t, from, out, to, into) {
+  const t2 = t * t, t3 = t2 * t;
+  return (2 * t3 - 3 * t2 + 1) * from + (t3 - 2 * t2 + t) * out + (-2 * t3 + 3 * t2) * to + (t3 - t2) * into;
+}
+const inOne = (v) => Math.min(1, Math.max(-1, v));
+/** x and y after this part of the cycle, with the same time between points. */
+function shapeAround({ points, smooth }, part) {
+  const n = points.length;
+  const along = part * n;
+  const i = Math.floor(along) % n;
+  const t = along - Math.floor(along);
+  const [a, b, c, d] = [i + n - 1, i, i + 1, i + 2].map((k) => points[k % n]);
+  return ["x", "y"].map((of) => {
+    const [before, from, to, after] = [a, b, c, d].map((p) => p[of] / ONE);
+    if (!smooth) return from + (to - from) * t;
+    return inOne(hermite(t, from, (to - before) / 2, to, (after - from) / 2));
+  });
+}
+/** y after this part of the cycle, with x as the time. */
+function shapeOver({ points, smooth }, part, end) {
+  const n = points.length;
+  const x = end ? 1 : 2 * part - 1;
+  const passed = points.filter((p) => p.x / ONE < x || (!end && p.x / ONE === x)).length;
+  const at = (k) => [points[k % n].x / ONE + 2 * Math.floor(k / n) - 2, points[k % n].y / ONE];
+  const from = passed + n - 1;
+  const a = at(from), b = at(from + 1);
+  const h = b[0] - a[0];
+  const t = h > 0 ? (x - a[0]) / h : 0;
+  if (!smooth) return a[1] + (b[1] - a[1]) * t;
+  const slope = (k) => {
+    const before = at(k - 1), here = at(k), after = at(k + 1);
+    const left = here[0] - before[0], right = after[0] - here[0];
+    if (left > 1e-12 && right > 1e-12) return (after[1] - before[1]) / (left + right);
+    if (right > 1e-12) return (after[1] - here[1]) / right;
+    return left > 1e-12 ? (here[1] - before[1]) / left : 0;
+  };
+  return inOne(hermite(t, a[1], slope(from) * h, b[1], slope(from + 1) * h));
+}
+
+const u64 = (n) => BigInt.asUintN(64, n);
+function mix(x) {
+  x = u64(x + 0x9e3779b97f4a7c15n);
+  x = u64((x ^ (x >> 30n)) * 0xbf58476d1ce4e5b9n);
+  x = u64((x ^ (x >> 27n)) * 0x94d049bb133111ebn);
+  return x ^ (x >> 31n);
+}
+const drawn = (seed, turn, place, purpose) =>
+  Number(mix(mix(mix(mix(BigInt(seed)) ^ BigInt(turn)) ^ BigInt(place)) ^ BigInt(purpose)) >> 11n) / 2 ** 53;
+/** Where `place` of `n` is in the random order of this turn. */
+function randomPlace(seed, turn, place, n) {
+  const key = mix(mix(u64(~BigInt(seed))) ^ BigInt(turn));
+  const all = BigInt(n);
+  let at = BigInt(place) % all;
+  for (let round = 0n; round < 64n; round++) {
+    const d = mix(key ^ round);
+    const partner = (((d * all) >> 64n) + all - at) % all;
+    if (mix(d ^ ((1n << 32n) | (at > partner ? at : partner))) >> 63n) at = partner;
+  }
+  return Number(at);
+}
+
+/**
+ * The level of a channel of a random effect for a group, as a function of the
+ * cycles since the start. null when a run of `cycles` is over. `base` is what is
+ * under the effect.
+ */
+function channelLevel(c, name, seed, group, base = 32768, cycles = Infinity) {
+  let hash = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(name)) hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
+  const kept = new Map();
+  const draw = (turn, what) => {
+    const key = `${turn} ${what}`;
+    if (!kept.has(key)) kept.set(key, drawn(seed, turn, group, (Math.imul(hash, 8) + what) >>> 0));
+    return kept.get(key);
+  };
+  const [RATE, DELAY, LOW, HIGH, RATIO] = [0, 1, 2, 3, 4];
+  const part = (percent) => percent / 100;
+  let rate = 1;
+  if (!c.cycle.Beats) {
+    const by = part(c.speed_variance) * (2 * draw(0, RATE) - 1);
+    rate = by < 0 ? 1 / (1 - by) : 1 + by;
+  }
+  const delay = (k) => (part(c.phase_variance) * draw(k, DELAY)) / 2;
+  const lowOf = (k) => c.low + part(c.low_variance) * draw(k, LOW) * (c.high - c.low);
+  const value = (v) => Math.min(65535, Math.max(0, (c.moves ? base : 0) + v));
+  return (turns) => {
+    const at = turns * rate - c.phase / 360 + 1e-9;
+    const whole = Math.floor(at);
+    const found = at >= 0 ? (at - whole < delay(whole) ? whole - 1 : whole) : -1;
+    if (found < 0) return value(lowOf(0));
+    const k = Math.min(found, cycles - 1);
+    const last = k + 1 >= cycles;
+    const into = at - (k + delay(k));
+    if (last && into >= 1) return null;
+    const length = last ? 1 : Math.min(1, 1 + delay(k + 1) - delay(k));
+    const gone = 100 * Math.min(1, into / length);
+    const from = lowOf(k), to = lowOf(k + 1);
+    const top = c.high - part(c.high_variance) * draw(k, HIGH) * (c.high - Math.max(from, to));
+    const vary = part(c.ratio_variance) * (2 * draw(k, RATIO) - 1);
+    const down = c.attack + Math.max(0, Math.min(c.ratio * (1 + vary), 100 - c.attack - c.decay));
+    if (gone < c.attack) return value(from + ((top - from) * gone) / c.attack);
+    if (gone < down) return value(top);
+    if (gone < down + c.decay) return value(top + ((to - top) * (gone - down)) / c.decay);
+    return value(to);
+  };
+}
+
+/** How many groups `places` lamps make, and that of the lamp at `place`. */
+function groupOf(grouping, place, places) {
+  const groups = grouping === "Spread" ? places : Math.min(places, grouping.Of);
+  return [groups, place % groups];
+}
+/** How far through the shape the lamp at `place` is when a cycle starts, once all of them run. */
+function lampAlong(effect, place, places) {
+  const [groups, group] = groupOf(effect.grouping, place, places);
+  const seed = effect.seed === "New" ? 1 : effect.seed.Number;
+  const position = effect.order === "Reverse" ? groups - 1 - group
+    : effect.order === "Random" ? randomPlace(seed, 0, group, groups) : group;
+  // With solo, those that wait stay where the shape ends.
+  if (effect.trail === "Solo") return position === 0 ? [0, false] : [1, true];
+  const behind = effect.trail === "Even" ? position / groups : (position * effect.trail.Percent) / 100;
+  const here = 1e-9 - behind;
+  return [here - Math.floor(here), false];
+}
+
+function drawing(tag, more = {}, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(more)) e.setAttribute(name, value);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+const path = (points) => points.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join("");
+
+const DRAWN_LAMPS = 4;
+/** The shape, which way it goes and where the first lamps are in it. */
+function drawShape(svg, effect, places) {
+  const { shape, moves } = effect.kind.Relative;
+  const linear = Boolean(moves.Linear);
+  const [width, height] = linear ? [320, 150] : [240, 240];
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("class", `picture ${linear ? "over" : "around"}`);
+  // Of pan and tilt, or hue and saturation, the longer one fills the drawing.
+  const [sx, sy] = linear ? [1, 1] : Object.values(Object.values(moves)[0]);
+  const most = Math.max(sx, sy) || 1;
+  const at = (part, end) => {
+    if (linear) return [16 + part * (width - 32), height / 2 - shapeOver(shape, part, end) * (height / 2 - 18)];
+    const [x, y] = shapeAround(shape, part);
+    return [width / 2 + (x * sx * 100) / most, height / 2 - (y * sy * 100) / most];
+  };
+  svg.replaceChildren(
+    drawing("path", { class: "axis", d: path([[8, height / 2], [width - 8, height / 2]]) }),
+    drawing("path", { class: "axis", d: path([[linear ? 16 : width / 2, 8], [linear ? 16 : width / 2, height - 8]]) }),
+    drawing("path", { class: "course", d: path(Array.from({ length: 401 }, (_, i) => at(i / 400))) }),
+  );
+  for (const part of [0.13, 0.38, 0.63, 0.88]) {
+    const [x, y] = at(part), [nx, ny] = at(part + 0.004);
+    if (x === nx && y === ny) continue;
+    const turn = (Math.atan2(ny - y, nx - x) * 180) / Math.PI;
+    svg.append(drawing("path", { class: "arrow", d: "M7 0L-5 -6L-5 6Z", transform: `translate(${x} ${y}) rotate(${turn})` }));
+  }
+  // Lamps at one place share a dot.
+  const dots = new Map();
+  for (let place = 0; place < Math.min(places, DRAWN_LAMPS); place++) {
+    const [x, y] = at(...lampAlong(effect, place, places));
+    const key = `${x.toFixed(0)} ${y.toFixed(0)}`;
+    if (!dots.has(key)) dots.set(key, { x, y, lamps: [] });
+    dots.get(key).lamps.push(place + 1);
+  }
+  for (const { x, y, lamps } of dots.values()) {
+    svg.append(
+      drawing("circle", { class: "lamp", cx: x, cy: y, r: 9 }),
+      drawing("text", { x, y, class: "lamps" }, lamps.join(",")),
+    );
+  }
+}
+
+const DRAWN_CYCLES = 4;
+const RANDOM_LAMPS = 3;
+/** A few cycles of the first lamps for one channel, from the start. */
+function drawChannel(svg, effect, name, channel) {
+  const [width, height] = [320, 90];
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  const x = (t) => (t / DRAWN_CYCLES) * width;
+  const y = (v) => height - 4 - (v / 65535) * (height - 8);
+  svg.replaceChildren(...Array.from({ length: DRAWN_CYCLES - 1 }, (_, i) =>
+    drawing("path", { class: "axis", d: path([[x(i + 1), 0], [x(i + 1), height]]) })));
+  const run = effect.run;
+  const cycles = run.Cycles ?? Infinity;
+  // A run for a time ends for all at once. With beats the tempo says when.
+  const ends = run.Time && channel.cycle.Time ? run.Time / channel.cycle.Time : Infinity;
+  const seed = effect.seed === "New" ? 1 : effect.seed.Number;
+  for (let place = 0; place < RANDOM_LAMPS; place++) {
+    // As with at least as many lamps as there are groups.
+    const group = effect.grouping === "Spread" ? place : place % effect.grouping.Of;
+    const level = channelLevel(channel, name, seed, group, 32768, cycles);
+    const points = [];
+    for (let i = 0; i <= 640; i++) {
+      const t = (i / 640) * DRAWN_CYCLES;
+      const v = t < ends ? level(t) : null;
+      if (v === null) break;
+      points.push([x(t), y(v)]);
+    }
+    if (points.length) svg.append(drawing("path", { class: `trace lamp${place + 1}`, d: path(points) }));
+  }
+}
+
+/** The columns of the channels, by the names of `effect N set ATTRIBUTE ...`. */
+const CHANNEL_COLUMNS = [
+  ["speed", "Speed, BPM"], ["beats", "Beats"], ["master", "Master"],
+  ["phase", "Phase, deg"], ["phase variance", "Phase var, %"],
+  ["speed variance", "Speed var, %"],
+  ["low", "Low, %"], ["low variance", "Low var, %"],
+  ["high", "High, %"], ["high variance", "High var, %"],
+  ["ratio", "Ratio, %"], ["ratio variance", "Ratio var, %"],
+  ["attack", "Attack, %"], ["decay", "Decay, %"],
+];
+function channelText(c, property) {
+  const short = (n) => String(Number(n.toFixed(2)));
+  if (property === "speed") return c.cycle.Time ? short(60e6 / c.cycle.Time) : "";
+  if (property === "beats") return c.cycle.Beats ? short(c.cycle.Beats.beats / 100) : "";
+  if (property === "master") return c.cycle.Beats ? String(c.cycle.Beats.master) : "";
+  if (property === "low" || property === "high") return String(Number(((c[property] / 65535) * 100).toFixed(1)));
+  return String(c[property.replace(" ", "_")]);
+}
+
 /** `done` closes the editor. */
 function effectEditor(done) {
   const e = make("div", "editor");
@@ -109,6 +362,145 @@ function effectEditor(done) {
   build.row.title = "Units stay on until the end of the cycle";
   const negative = check("Negative", "negative");
   negative.row.title = "The on-state and the off-state change places";
+
+  // -- a relative effect: its shape and scales, and a drawing of them --
+  const relative = make("div", "relative");
+  const shapeChoice = choice("Shape", [], (v) => set(`shape ${v}`));
+  const fillShapes = filled(shapeChoice, ([value, text]) => new Option(text, value));
+  const shaped = make("div", "general");
+  const scales = new Map(); // name of a scale to its field
+  const figure = drawing("svg", { role: "img" });
+  const figureNote = make("p", "none");
+  relative.append(shaped, figure, figureNote);
+  let drawnAs = ""; // what the drawings were made from
+  const drawRelative = (effect, fresh) => {
+    const { shape, moves } = effect.kind.Relative;
+    const [kind, of] = Object.entries(moves)[0];
+    const ready = readyShape[kind === "Linear" ? "linear" : "around"];
+    const is = Object.keys(ready).find((name) => sameShape(ready[name], shape)) ?? "";
+    const options = Object.keys(ready).map((name) => [name, title(name.replace("-", " "))]);
+    if (fillShapes(is ? options : [["", "Own points"], ...options])) delete shapeChoice.dataset.has;
+    holds(shapeChoice, is, fresh);
+    const names = Object.keys(of);
+    if (fresh || [...scales.keys()].join() !== names.join()) {
+      scales.clear();
+      for (const key of names) scales.set(key, entry(`${title(key)} scale, %`, (v) => set(`scale ${key} ${v}`)));
+      shaped.replaceChildren(shapeChoice.row, ...[...scales.values()].map((f) => f.row));
+    }
+    for (const [key, field] of scales) holds(field, String(Number(((of[key] / 65535) * 100).toFixed(1))), fresh);
+    const places = state.selection.length > 1 ? state.selection.length : 8;
+    const key = JSON.stringify([effect, places]);
+    if (key === drawnAs) return;
+    drawnAs = key;
+    drawShape(figure, effect, places);
+    const what = { Linear: "Left to right is one cycle, up and down the movement.", Focus: "Across is pan, up is tilt.", Colour: "Across is hue, up is saturation." }[kind];
+    // With an order that changes, the first cycle starts them one by one, so no
+    // one moment looks like this.
+    const changes = effect.order === "Bounce" || effect.order === "Random";
+    const unknown = effect.order === "Random" && effect.seed === "New" ? " Each start has another order, so this is only an example." : "";
+    const moment = changes
+      ? "placed to show only their order and spacing in the first cycle, not one moment. The order changes from cycle to cycle."
+      : "when a cycle starts.";
+    const label = `${what} Arrows show the direction. Numbers are the first lamps of ${places}${state.selection.length > 1 ? " selected" : ""}, ${moment}${unknown}`;
+    setText(figureNote, label);
+    figure.setAttribute("aria-label", `${title(is || "own")} shape. ${label}`);
+  };
+
+  // -- a random effect: a row for each channel, and a drawing of each --
+  const random = make("div", "random");
+  const table = make("table");
+  const headRow = table.createTHead().insertRow();
+  headRow.append(...["Channel", ...CHANNEL_COLUMNS.map(([, text]) => text), ""].map((text) => make("th", "", text)));
+  const body = table.createTBody();
+  const scroll = make("div", "channels");
+  scroll.append(table);
+  const channelRows = new Map(); // attribute to its row
+  const newChannel = (name) => {
+    const tr = make("tr");
+    tr.append(make("th", "", title(name)));
+    const tellChannel = (words) => tell(`effect ${o.number} ${words}`);
+    const fields = CHANNEL_COLUMNS.map(([property, text]) => {
+      const keep = (v) => tellChannel(`set ${name} ${property} ${v}`);
+      const f = property === "master" ? choice(text, [], keep)
+        : entry(text, keep, { size: 4, inputMode: property === "low" || property === "high" ? "text" : "decimal" });
+      f.ariaLabel = `${title(name)} ${text}`;
+      const td = make("td");
+      td.append(f);
+      tr.append(td);
+      return { f, property, fill: property === "master" ? filled(f, ([value, words]) => new Option(words, value)) : null };
+    });
+    const remove = button("Remove", () => tellChannel(`remove ${name}`));
+    remove.ariaLabel = `Remove the channel ${name}`;
+    const td = make("td");
+    td.append(remove);
+    tr.append(td);
+    const picture = make("figure");
+    const svg = drawing("svg", { role: "img", class: "picture cycles" });
+    picture.append(make("figcaption", "", title(name)), svg);
+    return { tr, fields, remove, picture, svg, key: "", fresh: true };
+  };
+  const adding = make("div", "row adding");
+  const more = choice("Attribute", []);
+  more.ariaLabel = "Attribute of the new channel";
+  const fillMore = filled(more, (a) => new Option(title(a), a));
+  const addChannel = button("Add channel", () => tell(`effect ${o.number} add ${more.value}`));
+  const another = button("Another random", () => {
+    const was = o.effect.seed.Number;
+    let next = was;
+    while (next === was) next = 1 + Math.floor(Math.random() * 9999);
+    set(`seed ${next}`);
+  });
+  adding.append(more.row, addChannel, another);
+  const pictures = make("div", "pictures");
+  const legend = make("p", "none legend");
+  for (let n = 1; n <= RANDOM_LAMPS; n++) legend.append(make("span", `key lamp${n}`, `Lamp ${n}`));
+  const randomNote = make("p", "none");
+  random.append(scroll, adding, legend, pictures, randomNote);
+  /** Rows come and go, but those that stay are not moved, so fields keep focus. */
+  const drawRandom = (effect, fresh) => {
+    const channels = effect.kind.Random;
+    for (const [name, row] of channelRows) {
+      if (!fresh && name in channels) continue;
+      row.tr.remove();
+      row.picture.remove();
+      channelRows.delete(name);
+    }
+    const names = Object.keys(channels);
+    names.forEach((name, i) => {
+      if (channelRows.has(name)) return;
+      const row = newChannel(name);
+      channelRows.set(name, row);
+      const after = names.slice(i + 1).find((n) => channelRows.has(n));
+      body.insertBefore(row.tr, after ? channelRows.get(after).tr : null);
+      pictures.insertBefore(row.picture, after ? channelRows.get(after).picture : null);
+    });
+    const masters = [["", "none"], ...state.speed_masters.map((m) => [String(m.number), m.name === null ? String(m.number) : `${m.number} ${m.name}`])];
+    for (const [name, row] of channelRows) {
+      const c = channels[name];
+      for (const { f, property, fill } of row.fields) {
+        if (fill?.(masters)) delete f.dataset.has;
+        if (fill) f.disabled = !c.cycle.Beats;
+        holds(f, channelText(c, property), row.fresh);
+      }
+      row.fresh = false;
+      row.remove.disabled = names.length < 2;
+      const key = JSON.stringify([c, effect.seed, effect.grouping, effect.run]);
+      if (key === row.key) continue;
+      row.key = key;
+      drawChannel(row.svg, effect, name, c);
+      row.svg.setAttribute("aria-label", `${title(name)}: ${DRAWN_CYCLES} cycles of ${RANDOM_LAMPS} lamps`);
+    }
+    const rest = state.attributes.filter((a) => a.moveable && !(a.name in channels)).map((a) => a.name);
+    const was = more.value;
+    if (fillMore(rest) && rest.includes(was)) more.value = was;
+    addChannel.disabled = !rest.length;
+    another.disabled = effect.seed === "New";
+    const moving = Object.values(channels).some((c) => c.moves) ? " A channel that moves from what is under the effect is drawn around 50%." : "";
+    const alike = effect.grouping !== "Spread" && effect.grouping.Of < RANDOM_LAMPS ? " Lamps of one group move alike, so their lines cover each other." : "";
+    setText(randomNote, effect.seed === "New"
+      ? `Only an example: each start takes a new random number. Choose "Same number" to see what will play.${alike}${moving}`
+      : `The first ${DRAWN_CYCLES} cycles of each channel from the start, at a rate of 100%, with the random numbers of the engine.${alike}${moving}`);
+  };
 
   // -- the chart of steps or actions, and what is done with the chosen rows --
   const chart = make("div", "chart");
@@ -191,7 +583,7 @@ function effectEditor(done) {
   const remove = button("Delete", () => change("delete"));
   buttons.append(all, none, insert, add, remove, units);
   tools.append(counted, buttons, times, levels, unitHint);
-  e.append(top, general, note, chart, tools);
+  e.append(top, general, relative, random, note, chart, tools);
   // A field that goes away with text in it still tells of the change. By then
   // there is no effect to change, so it must not get to the field's listener.
   e.addEventListener("change", (event) => { if (!o) event.stopPropagation(); }, true);
@@ -288,8 +680,8 @@ function effectEditor(done) {
     }
     holds(name, o.name, fresh);
     // Each attribute of a random effect has a cycle of its own, and no order.
-    const random = kind === "Random";
-    for (const f of [time, beats, master, order]) f.row.hidden = random;
+    const isRandom = kind === "Random";
+    for (const f of [time, beats, master, order]) f.row.hidden = isRandom;
     const inBeats = effect.cycle.Beats;
     holds(time, inBeats ? "" : inSeconds(effect.cycle.Time), fresh);
     holds(beats, inBeats ? String(inBeats.beats / 100) : "", fresh);
@@ -308,13 +700,18 @@ function effectEditor(done) {
     groups.row.hidden = kind === "Step" || effect.grouping === "Spread";
     holds(grouping, effect.grouping === "Spread" ? "spread" : "of", fresh);
     holds(groups, effect.grouping === "Spread" ? "" : String(effect.grouping.Of), fresh);
-    trail.row.hidden = kind === "Step" || random;
+    trail.row.hidden = kind === "Step" || isRandom;
     trailPercent.row.hidden = trail.row.hidden || typeof effect.trail === "string";
     holds(trail, typeof effect.trail === "string" ? effect.trail.toLowerCase() : "percent", fresh);
     holds(trailPercent, typeof effect.trail === "string" ? "" : String(effect.trail.Percent), fresh);
     build.row.hidden = negative.row.hidden = kind !== "Step";
     if (kind === "Step" && (fresh || settled())) [build.box.checked, negative.box.checked] = [of.build, of.negative];
 
+    relative.hidden = kind !== "Relative";
+    random.hidden = !isRandom;
+    if (kind === "Relative") drawRelative(effect, fresh);
+    // Fresh also drops the rows of another effect.
+    if (isRandom || fresh) drawRandom(isRandom ? effect : { ...effect, kind: { Random: {} } }, fresh);
     chart.hidden = tools.hidden = !part;
     note.hidden = !(part && effect.cycle.Beats);
     setText(note, "With beats, the times are shares of the cycle.");
@@ -330,6 +727,6 @@ function effectEditor(done) {
     showChosen(fresh);
   };
   /** The next effect starts afresh, also if it is the same one. */
-  const close = () => { o = null; };
+  const close = () => { o = null; drawnAs = ""; };
   return { e, draw, close };
 }
