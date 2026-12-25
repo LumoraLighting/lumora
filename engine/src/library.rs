@@ -51,8 +51,11 @@
 //!
 //! [`Relative`] adds a movement along a [`Shape`] to what is under the effect,
 //! kept within the range. A unit does not move before its first pass, and one
-//! that waits for its next pass stays where the shape ends. It does not use
-//! where another effect had the light.
+//! that waits for its next pass, or for its turn with solo, stays where the
+//! shape ends. No pass is cut off, as that would make the light jump: with an
+//! order that changes, one that has less than a cycle goes faster, and one that
+//! has less than half a cycle is left out. It does not use where another effect
+//! had the light.
 //!
 //! # Order, run, grouping and trail
 //!
@@ -86,7 +89,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -919,6 +922,22 @@ struct ReadySteps {
     build: bool,
     /// The steps of each unit and cell, in order.
     units: BTreeMap<String, Vec<u8>>,
+    /// With a random order, those of the last cycles that were asked for, so
+    /// that each is only worked out once. Empty otherwise.
+    mixed: Mutex<Vec<Mixed>>,
+}
+
+/// How many random orders of steps are kept: those that the look back needs,
+/// and as many for units with another seed.
+const KEPT_ORDERS: usize = 2 * LOOK_BACK;
+
+/// A random order of steps.
+#[derive(Debug, Clone, Copy)]
+struct Mixed {
+    /// The seed and the cycle.
+    of: Option<(u64, u64)>,
+    /// The steps as they follow each other.
+    steps: [u8; MAX_STEPS],
 }
 
 #[derive(Debug)]
@@ -987,7 +1006,7 @@ impl Ready {
     fn new(effect: &Effect) -> Ready {
         let play = match &effect.kind {
             Kind::Absolute(actions) => Play::Absolute(Ready::moves(actions)),
-            Kind::Step(steps) => Play::Step(ReadySteps::new(steps)),
+            Kind::Step(steps) => Play::Step(ReadySteps::new(steps, effect.order)),
             Kind::Relative(relative) => Play::Relative(relative.clone()),
         };
         Ready {
@@ -1271,10 +1290,35 @@ impl Ready {
                 let groups = u64::from(orders.groups);
                 let (round, slot) = (whole / groups, whole % groups);
                 let own = u64::from(orders.position(round));
-                (round < cycles && slot == own).then_some((phase, false))
+                if round >= cycles {
+                    return None;
+                }
+                if slot == own {
+                    return Some((phase, false));
+                }
+                // It stays where its last turn of its own ended.
+                let last = match slot > own {
+                    true => Some(round),
+                    false => round.checked_sub(1),
+                };
+                let moved = last.is_some_and(|r| {
+                    let at = u64::from(orders.position(r));
+                    r.saturating_mul(groups).saturating_add(at) >= now.lead
+                });
+                moved.then_some((1.0, true))
             }
             _ if self.changes() => match self.pass_now(orders, now, 0.0) {
-                PassNow::In(_, gone) => Some((gone.min(1.0), gone >= 1.0)),
+                PassNow::In(passes, gone) => {
+                    // A pass that has less than a cycle goes faster, at most
+                    // twice as fast. With less time than that it is left out,
+                    // and the group stays where the shape ends.
+                    let length = passes.length();
+                    if length >= 0.5 {
+                        Some(((gone / length).min(1.0), gone >= length))
+                    } else {
+                        (passes.round > 0 || passes.pass > 0).then_some((1.0, true))
+                    }
+                }
                 _ => None,
             },
             _ => {
@@ -1461,7 +1505,7 @@ impl Ready {
 }
 
 impl ReadySteps {
-    fn new(steps: &Steps) -> ReadySteps {
+    fn new(steps: &Steps, order: Order) -> ReadySteps {
         let all_us: i64 = steps.steps.iter().map(|s| s.step_us).sum();
         let all_us = all_us.max(1);
         let part = |us: i64| us as f64 / all_us as f64;
@@ -1494,32 +1538,51 @@ impl ReadySteps {
             all_us,
             build: steps.build,
             units,
+            mixed: Mutex::new(match order {
+                Order::Random => vec![
+                    Mixed {
+                        of: None,
+                        steps: [0; MAX_STEPS],
+                    };
+                    KEPT_ORDERS
+                ],
+                _ => Vec::new(),
+            }),
         }
+    }
+
+    /// The steps of a random order as they follow each other. It only depends
+    /// on the seed and the cycle, so all units share it.
+    fn mixed(&self, orders: Orders, round: u64) -> [u8; MAX_STEPS] {
+        let of = Some((orders.seed, round));
+        // Cycles that follow each other are kept apart.
+        let spread = orders.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+        let at = (spread.wrapping_add(round) % KEPT_ORDERS as u64) as usize;
+        let lock = || self.mixed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = lock().get(at).filter(|m| m.of == of) {
+            return found.steps;
+        }
+        let groups = self.steps.len() as u32;
+        let mut steps = [0; MAX_STEPS];
+        for step in 0..groups {
+            let slot = random_place(orders.seed, round, step, groups);
+            steps[slot as usize] = step as u8;
+        }
+        if let Some(slot) = lock().get_mut(at) {
+            *slot = Mixed { of, steps };
+        }
+        steps
     }
 
     /// When each step starts in this cycle. Each takes its step time with it.
     fn starts(&self, orders: Orders, round: u64) -> impl Fn(usize) -> i64 + '_ {
-        let groups = self.steps.len() as u32;
-        let position = move |group: usize| {
-            let group = group as u32;
-            let of = Orders {
-                groups,
-                group,
-                ..orders
-            };
-            of.position(round) as usize
-        };
         // A random order needs all of them.
         let mut mixed = [0; MAX_STEPS];
         if orders.order == Order::Random {
-            let mut at = [0; MAX_STEPS];
-            for step in 0..self.steps.len() {
-                at[position(step)] = step;
-            }
             let mut before = 0;
-            for &step in &at[..self.steps.len()] {
-                mixed[step] = before;
-                before += self.steps[step].step_us;
+            for &step in &self.mixed(orders, round)[..self.steps.len()] {
+                mixed[usize::from(step)] = before;
+                before += self.steps[usize::from(step)].step_us;
             }
         }
         let back = match orders.order {

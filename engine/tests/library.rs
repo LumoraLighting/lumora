@@ -1635,7 +1635,8 @@ fn relative_follows_the_order_and_the_places() {
     let mut solo = effect;
     solo.trail = Trail::Solo;
     let mut stage = playing(row_show(2, solo, 30000));
-    for (ms, expected) in [(1000, [21808, 30000]), (5000, [30000, 21808])] {
+    // One that has had its turn stays where the shape ends.
+    for (ms, expected) in [(1000, [21808, 30000]), (5000, [46384, 21808])] {
         let seen = [0, 1].map(|n| dimmer_of(&mut stage, ROW[n], ms * MS));
         assert_eq!(seen, expected, "solo at {ms}");
     }
@@ -1683,4 +1684,50 @@ fn steps_and_shapes_that_cannot_be_played_are_refused() {
     };
     assert!(edit(&mut stage, edit_of, S).is_ok());
     dimmer(&mut stage, 2 * S);
+}
+
+#[test]
+fn a_shape_does_not_jump_in_any_order() {
+    for order in [Order::Forward, Order::Bounce, Order::Random] {
+        for trail in [
+            Trail::Even,
+            Trail::Percent(10),
+            Trail::Percent(150),
+            Trail::Solo,
+        ] {
+            let mut effect = relative(4, Shape::sine(), linear());
+            (effect.order, effect.trail) = (order, trail);
+            let mut stage = playing(row_show(4, effect, 30000));
+            let mut last = [30000; 4];
+            for ms in (0..60_000).step_by(20) {
+                let seen = [0, 1, 2, 3].map(|n| dimmer_of(&mut stage, ROW[n], ms * MS));
+                for (seen, last) in seen.into_iter().zip(last) {
+                    // Twice as fast as the sine goes at most.
+                    assert!(
+                        seen.abs_diff(last) <= 1100,
+                        "{order:?} {trail:?} at {ms}: {last} to {seen}"
+                    );
+                }
+                last = seen;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pass_with_less_than_a_cycle_goes_faster() {
+    let mut effect = relative(4, Shape::saw_up(), linear());
+    effect.order = Order::Bounce;
+    let mut stage = playing(row_show(2, effect, 30000));
+    // The second starts at 2 s and next at 4 s, so it goes twice as fast. The
+    // first then waits where the shape ends.
+    for (ms, expected) in [
+        (1000, [21808, 30000]),
+        (3000, [38192, 30000]),
+        (3500, [42288, 38192]),
+        (5000, [46384, 21808]),
+    ] {
+        let seen = [0, 1].map(|n| dimmer_of(&mut stage, ROW[n], ms * MS));
+        assert_eq!(seen, expected, "at {ms}");
+    }
 }
