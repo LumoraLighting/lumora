@@ -337,7 +337,7 @@ function partElement(o) {
         setText(name, text);
       }
       // Its list can be deleted, and come back with Undo.
-      const why = kind.why ? kind.why() : !kind.make ? "This part is not in this version of Lumora." : kind.list && !theList(o) ? "This cue list is gone. Press Edit to choose another." : null;
+      const why = kind.why ? kind.why(o) : !kind.make ? "This part is not in this version of Lumora." : kind.list && !theList(o) ? "This cue list is gone. Press Edit to choose another." : null;
       if (why) {
         setText(gone, why);
         if (!gone.isConnected) body.replaceChildren(gone);
@@ -535,6 +535,16 @@ function buildTools() {
         const b = button(name, () => set(() => own(now ? undefined : true)));
         b.ariaPressed = Boolean(now);
         box.append(b);
+      }
+      else if (type === "fader") {
+        const all = [
+          [{ master: "grand" }, "Master"],
+          ...state.lists.map((l) => [{ list: l.id }, `Cue list: ${listName(l)}`]),
+          ...state.masters.map((m) => [{ master: m.id }, `Named master: ${m.name}`]),
+          ...state.variables.map((v) => [{ variable: v.number }, `Variable: ${v.name}`]),
+        ].map(([what, words]) => [JSON.stringify(what), words]);
+        const value = now === undefined ? "" : JSON.stringify(now);
+        choice(name, [["", empty], ...all], value, (v) => own(v ? JSON.parse(v) : undefined));
       }
       else {
         const all = type === "list" ? state.lists.map((l) => [l.id, listName(l)])
