@@ -92,7 +92,7 @@ pub fn view(editor: &Editor, list: u64, attribute: &str) -> Result<Value, String
     let part = effects::split(attribute);
     // An offset and where an effect goes are in the same terms as the attribute.
     let measured = match part {
-        Some((of, Param::Offset | Param::To)) => of,
+        Some((of, p)) if p == Param::Offset || p.is_goal() => of,
         _ => attribute,
     };
     let unit = |(number, t): &(String, Target)| {

@@ -7,6 +7,9 @@
 //! * An effect moves between the value the attribute has without it and `to`.
 //!   Pan and tilt instead move around that value, and `amount` is the whole
 //!   width of the movement as a part of the range.
+//! * [`Form::Steps`] goes through `to`, `to2` and so on, `steps` of them. On
+//!   pan and tilt each of them is a movement from the value underneath, stored as
+//!   an offset is, and `amount` scales it.
 //! * `amount` is how much of the effect shows. It fades with the cue, and at 0
 //!   the effect does not run.
 //! * The position in the cycle is kept in [`Clocks`], so a new speed carries on
@@ -30,6 +33,8 @@ use crate::playback::Key;
 use crate::shown::Names;
 
 const FULL: f64 = 65535.0;
+/// How many steps [`Form::Steps`] can have. Each needs its name in `PARAMS`.
+pub const MAX_STEPS: usize = 4;
 /// Speeds are stored in hundredths of a cycle per minute.
 pub const SPEED_UNIT: f64 = 100.0;
 
@@ -47,6 +52,10 @@ pub enum Param {
     Width,
     /// What is added to the value, see [`offset_of`].
     Offset,
+    /// How many steps [`Form::Steps`] has, from 2 to [`MAX_STEPS`].
+    Steps,
+    /// `to2` and so on: a step after `to`, by its number.
+    Next(u8),
 }
 
 /// The value of [`Param::Offset`] that adds nothing.
@@ -67,7 +76,7 @@ pub fn is_offset(name: &str) -> bool {
     name.ends_with(".offset")
 }
 
-const PARAMS: [(Param, &str); 8] = [
+const PARAMS: [(Param, &str); 8 + MAX_STEPS] = [
     (Param::Amount, "amount"),
     (Param::To, "to"),
     (Param::Form, "form"),
@@ -76,9 +85,53 @@ const PARAMS: [(Param, &str); 8] = [
     (Param::Beats, "beats"),
     (Param::Width, "width"),
     (Param::Offset, "offset"),
+    (Param::Steps, "steps"),
+    (Param::Next(2), "to2"),
+    (Param::Next(3), "to3"),
+    (Param::Next(4), "to4"),
 ];
 
 impl Param {
+    /// Where it is in [`Params`].
+    pub const fn index(self) -> usize {
+        match self {
+            Param::Amount => 0,
+            Param::To => 1,
+            Param::Form => 2,
+            Param::Speed => 3,
+            Param::Phase => 4,
+            Param::Beats => 5,
+            Param::Width => 6,
+            Param::Offset => 7,
+            Param::Steps => 8,
+            // `to2` is the first after those.
+            Param::Next(number) => 7 + number as usize,
+        }
+    }
+
+    /// The value of a step, counted from 0.
+    fn step(step: usize) -> Param {
+        match step {
+            0 => Param::To,
+            _ => Param::Next(step as u8 + 1),
+        }
+    }
+
+    /// Whether it is where an effect goes: `to`, `to2` and so on.
+    pub fn is_goal(self) -> bool {
+        matches!(self, Param::To | Param::Next(_))
+    }
+
+    /// The value that it has on this attribute if nothing sets it. An offset,
+    /// and a step of pan or tilt, then move nothing.
+    pub fn unset(self, attribute: &str) -> u16 {
+        if self == Param::Offset || (self.is_goal() && is_position(attribute)) {
+            NO_OFFSET
+        } else {
+            0
+        }
+    }
+
     /// The name of this value for an attribute, such as `dimmer.speed`.
     pub fn of(self, attribute: &str) -> String {
         let name = PARAMS.iter().find(|(p, _)| *p == self).map_or("", |p| p.1);
@@ -87,7 +140,7 @@ impl Param {
 
     /// Whether a change of this value fades. The others change at once.
     pub fn fades(self) -> bool {
-        matches!(self, Param::Amount | Param::To | Param::Offset)
+        self.is_goal() || matches!(self, Param::Amount | Param::Offset)
     }
 }
 
@@ -112,6 +165,8 @@ pub enum Form {
     Step,
     /// A quarter ahead of `Sine`. Together they make a circle.
     Cosine,
+    /// Through `to`, `to2` and so on, each for an equal part of the cycle.
+    Steps,
 }
 
 impl Form {
@@ -125,11 +180,13 @@ impl Form {
             1 => Form::Ramp,
             2 => Form::Step,
             3 => Form::Cosine,
+            4 => Form::Steps,
             _ => Form::Sine,
         }
     }
 
-    /// The part of the way to `to`, 0 to 1, at `phase` (0 to 1).
+    /// The part of the way to `to`, 0 to 1, at `phase` (0 to 1). [`Form::Steps`]
+    /// has more than one way to go, so it has none here, see [`steps`].
     fn at(self, phase: f64, width: f64) -> f64 {
         let turn = |p: f64| (1.0 - (p * std::f64::consts::TAU).cos()) / 2.0;
         match self {
@@ -137,8 +194,27 @@ impl Form {
             Form::Cosine => turn(phase + 0.25),
             Form::Ramp => phase,
             Form::Step => f64::from(u8::from(phase < width)),
+            Form::Steps => 0.0,
         }
     }
+}
+
+/// Where [`Form::Steps`] is at `phase` (0 to 1). Each of the `count` steps has an
+/// equal part of the cycle, and spends `width` of that part (0 to 1) moving there
+/// from the one before.
+fn steps(phase: f64, width: f64, count: usize, step: impl Fn(usize) -> f64) -> f64 {
+    let at = phase * count as f64;
+    let mut from = step(count - 1);
+    for n in 0..count {
+        let to = step(n);
+        let into = at - n as f64;
+        if into < 1.0 {
+            let gone = if into < width { into / width } else { 1.0 };
+            return from + (to - from) * gone;
+        }
+        from = to;
+    }
+    from
 }
 
 /// The tempo that effects can follow.
@@ -274,16 +350,18 @@ impl<'de> Deserialize<'de> for Kept {
 pub type Params = [u16; PARAMS.len()];
 
 /// Of an attribute that nothing moves.
-pub const STILL: Params = {
+pub fn still(attribute: &str) -> Params {
     let mut params = [0; PARAMS.len()];
-    params[Param::Offset as usize] = NO_OFFSET;
+    for (param, _) in PARAMS {
+        params[param.index()] = param.unset(attribute);
+    }
     params
-};
+}
 
 /// Add the offsets to the values, both by place.
 pub fn shift(values: &mut [Option<u16>], running: &Running, defaults: &[u16]) {
     for (place, params) in running {
-        let by = offset_of(params[Param::Offset as usize]);
+        let by = offset_of(params[Param::Offset.index()]);
         if by != 0 {
             let at = *place as usize;
             let now = i32::from(values[at].unwrap_or(defaults[at]));
@@ -297,9 +375,7 @@ pub type Running = [(u32, Params)];
 
 /// Those that show.
 fn showing(running: &Running) -> impl Iterator<Item = &(u32, Params)> {
-    running
-        .iter()
-        .filter(|(_, p)| p[Param::Amount as usize] > 0)
+    running.iter().filter(|(_, p)| p[Param::Amount.index()] > 0)
 }
 
 impl Clocks {
@@ -341,8 +417,8 @@ impl Clocks {
         let mut new = Vec::new();
         let mut old = self.0.iter().peekable();
         for &(place, params) in showing(running) {
-            let speed = params[Param::Speed as usize];
-            let beats = params[Param::Beats as usize];
+            let speed = params[Param::Speed.index()];
+            let beats = params[Param::Beats.index()];
             while old.next_if(|(p, _)| *p < place).is_some() {}
             let mut clock = Clock {
                 phase: 0.0,
@@ -406,18 +482,31 @@ impl Clocks {
         let moved = crew::split(&running, 2000, |running| {
             let each = running.iter().map(|&(&(place, params), clock)| {
                 let at = place as usize;
-                let value = |p: Param| f64::from(params[p as usize]);
+                let value = |p: Param| f64::from(params[p.index()]);
                 let part = |p| value(p) / FULL;
                 let base = f64::from(before[at].unwrap_or(defaults[at]));
                 let clock = clock.map_or(0.0, |c| c.phase_at(now_us, beat));
                 let offset = value(Param::Phase) / 65536.0;
                 let phase = (clock + offset).rem_euclid(1.0);
-                let form = Form::from_code(params[Param::Form as usize]);
-                let turn = form.at(phase, value(Param::Width) / 65536.0);
-                let way = if names.at(at).is_some_and(|(_, a)| is_position(a)) {
-                    (turn - 0.5) * FULL
-                } else {
-                    turn * (part(Param::To) * FULL - base)
+                let form = Form::from_code(params[Param::Form.index()]);
+                let position = names.at(at).is_some_and(|(_, a)| is_position(a));
+                let turn = || form.at(phase, value(Param::Width) / 65536.0);
+                // From the value underneath to where the effect is.
+                let way = match form {
+                    Form::Steps => {
+                        let count = usize::from(params[Param::Steps.index()]);
+                        let count = count.clamp(2, MAX_STEPS);
+                        steps(phase, part(Param::Width), count, |n| {
+                            let step = params[Param::step(n).index()];
+                            if position {
+                                f64::from(offset_of(step))
+                            } else {
+                                f64::from(step) - base
+                            }
+                        })
+                    }
+                    _ if position => (turn() - 0.5) * FULL,
+                    _ => turn() * (part(Param::To) * FULL - base),
                 };
                 let out = base + way * part(Param::Amount);
                 (at, out.round().clamp(0.0, FULL) as u16)
