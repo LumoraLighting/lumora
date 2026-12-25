@@ -2060,6 +2060,18 @@ impl Editor {
                 let only = attribute.first().copied();
                 point([x, y, z]).and_then(|at| self.spread_by(running, only, n, By::From(at)))
             }
+            ("size" | "speed", ["by", name @ ..]) if !name.is_empty() => {
+                self.by_variable(running, word, None, &name.join(" "))
+            }
+            ("size" | "speed", [attribute, "by", name @ ..]) if !name.is_empty() => {
+                self.by_variable(running, word, Some(attribute), &name.join(" "))
+            }
+            // A number first is a cue, see below.
+            ("follow", [attribute, rest @ ..])
+                if rest.len() >= 2 && attribute.parse::<f64>().is_err() =>
+            {
+                self.follow_variable(running, attribute, rest)
+            }
             ("speed" | "beats" | "spread", [attribute @ .., n]) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
                 let units = self.selected();
@@ -2474,6 +2486,8 @@ impl Editor {
                 | "target" | "variable",
                 _,
             ) => Err(actions::wrong_use(word)),
+            // A unit could have an attribute with this name.
+            ("size", _) if !self.sets(word) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
                 && effects::split(word)
                     .is_none_or(|_| self.attributes.iter().any(|a| a == word)) =>
@@ -2501,7 +2515,64 @@ impl Editor {
         let units = self.effect_units(attributes, false)?;
         let to = vec![level(percent(to)?)];
         let goals = vec![to; units.len()];
-        self.edit(|s, _, _| s.effect(running, &units, word, attributes, &goals))
+        self.edit(|s, _, _| s.effect(running, &units, word, attributes, &goals, 0))
+    }
+
+    /// `follow ATTR PERCENT NAME`: go towards this value as far as the variable
+    /// says. On pan and tilt it is a movement from where the lamp points.
+    fn follow_variable(
+        &mut self,
+        running: &Running,
+        attribute: &str,
+        words: &[&str],
+    ) -> Result<String, String> {
+        let attributes = [attribute];
+        let units = self.effect_units(&attributes, false)?;
+        let position = effects::is_position(attribute);
+        // `10 deg` is one value. Elsewhere `deg` or `k` can begin a name.
+        let words = match position {
+            true => join_units(words),
+            false => words.iter().map(|w| w.to_string()).collect(),
+        };
+        let (value, name) = match words.split_first() {
+            Some((value, name)) if !name.is_empty() => (value, name.join(" ")),
+            _ => return Err(actions::wrong_use("follow")),
+        };
+        let variable = self.variable(&name)?;
+        let goals = if position {
+            let real = |t: &Target| self.kinds.profile(&t.unit)?.physical(&t.name(attribute));
+            let real: Vec<Option<Physical>> = units.iter().map(real).collect();
+            let parts = amounts(attribute, &[value.as_str()], &real)?;
+            parts
+                .into_iter()
+                .map(|p| vec![effects::offset_by(p)])
+                .collect()
+        } else {
+            vec![vec![level(percent(value)?)]; units.len()]
+        };
+        self.edit(|s, _, _| s.effect(running, &units, "follow", &attributes, &goals, variable))
+    }
+
+    /// `size by NAME` and `speed by NAME`, or `off` for no variable.
+    fn by_variable(
+        &mut self,
+        running: &Running,
+        word: &str,
+        only: Option<&str>,
+        name: &str,
+    ) -> Result<String, String> {
+        let variable = match name {
+            "off" => 0,
+            name => self.variable(name)?,
+        };
+        let units = self.selected();
+        self.edit(|s, _, _| s.by_variable(running, &units, word, only, variable))
+    }
+
+    /// The number of a variable of the show, by its number or name.
+    fn variable(&self, which: &str) -> Result<u16, String> {
+        let found = self.state.show.variables.find(which);
+        found.ok_or_else(|| format!("no variable {which}"))
     }
 
     /// `steps ATTR P1 P2 ...`: go through these values in turn. On pan and tilt
@@ -2539,7 +2610,7 @@ impl Editor {
                 goals.iter_mut().for_each(|goals| goals.push(value));
             }
         }
-        self.edit(|s, _, _| s.effect(running, &units, "steps", &attributes, &goals))
+        self.edit(|s, _, _| s.effect(running, &units, "steps", &attributes, &goals, 0))
     }
 
     /// The selected units and cells that can have an effect on all of these.
@@ -4832,8 +4903,10 @@ impl State {
     }
 
     /// Start an effect or change what it does. If it already runs on all the
-    /// units, it keeps its speed and spread. `goals` has for each unit where the
-    /// effect goes: one value, or one for each step.
+    /// units, it keeps its speed, spread and variables, but the variable that a
+    /// `follow` goes by is only its own. `goals` has for each unit where the
+    /// effect goes: one value, or one for each step. `variable` is the one for
+    /// `follow`, else 0.
     fn effect(
         &mut self,
         running: &Running,
@@ -4841,6 +4914,7 @@ impl State {
         word: &str,
         attributes: &[&str],
         goals: &[Vec<u16>],
+        variable: u16,
     ) -> Result<String, String> {
         if units.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
@@ -4852,8 +4926,10 @@ impl State {
             .collect();
         let on = |s: &State, (u, a): &Key| s.param(running, u, a, Param::Amount).unwrap_or(0) > 0;
         let keep = all.iter().all(|k| on(self, k));
-        let speed = all.iter().find(|k| on(self, k));
-        let speed = speed.and_then(|(u, a)| self.param(running, u, a, Param::Speed));
+        let first = all.iter().find(|k| on(self, k));
+        // The variable of a speed goes with the speed.
+        let speedby = first.and_then(|(u, a)| self.param(running, u, a, Param::Speedby));
+        let speed = first.and_then(|(u, a)| self.param(running, u, a, Param::Speed));
         let speed = speed.unwrap_or((NEW_SPEED * SPEED_UNIT) as u16);
         // What the reply says, from the first unit.
         let mut said = speed;
@@ -4861,15 +4937,19 @@ impl State {
             for &a in attributes {
                 let (unit, name) = &target.key(a);
                 let stepped = self.has_steps(running, unit, name);
+                let followed =
+                    self.param(running, unit, name, Param::Form) == Some(Form::Follow.code());
                 let form = match word {
                     "ramp" => Form::Ramp,
                     "step" | "chase" => Form::Step,
                     "steps" => Form::Steps,
+                    "follow" => Form::Follow,
                     "circle" if a == "pan" => Form::Cosine,
                     _ => Form::Sine,
                 };
-                // Steps of pan and tilt are movements, written as they are.
-                if effects::is_position(a) && form != Form::Steps {
+                // Steps and follow of pan and tilt are movements, written as
+                // they are.
+                if effects::is_position(a) && !matches!(form, Form::Steps | Form::Follow) {
                     self.put(unit, name, Param::Amount, goals[0]);
                 } else {
                     self.put(unit, name, Param::Amount, u16::MAX);
@@ -4936,17 +5016,66 @@ impl State {
                 if let Some(beats) = beats {
                     self.put(unit, name, Param::Beats, beats);
                 }
+                let sizeby = match form {
+                    Form::Follow => Some(variable),
+                    _ => old(self, Param::Sizeby).filter(|_| !followed),
+                };
+                // Follow has no cycle, so no speed to go by.
+                let speedby = match form {
+                    Form::Follow => None,
+                    _ => mates(self, Param::Speedby)
+                        .or_else(|| old(self, Param::Speedby))
+                        .or(speedby),
+                };
+                for (p, value) in [(Param::Sizeby, sizeby), (Param::Speedby, speedby)] {
+                    // One that was there before and is not kept must go.
+                    let value = value.or_else(|| self.param(running, unit, name, p).map(|_| 0));
+                    if let Some(value) = value {
+                        self.put(unit, name, p, value);
+                    }
+                }
                 if i == 0 {
                     said = speed;
                 }
             }
         }
+        let how = match word {
+            "follow" => format!("by variable {variable}"),
+            _ => format!("{} BPM", f64::from(said) / SPEED_UNIT),
+        };
         Ok(format!(
-            "{word} on {} of {}, {} BPM",
+            "{word} on {} of {}, {how}",
             attributes.join(" and "),
-            amount(units),
-            f64::from(said) / SPEED_UNIT
+            amount(units)
         ))
+    }
+
+    /// Set what the size or the speed of running effects goes by, 0 for nothing.
+    fn by_variable(
+        &mut self,
+        running: &Running,
+        units: &[Target],
+        word: &str,
+        only: Option<&str>,
+        variable: u16,
+    ) -> Result<String, String> {
+        let param = match word {
+            "size" => Param::Sizeby,
+            _ => Param::Speedby,
+        };
+        let found = self.effects(running, units, only)?;
+        for (attribute, units) in &found {
+            for target in units {
+                let (unit, attribute) = &target.key(attribute);
+                self.put(unit, attribute, param, variable);
+            }
+        }
+        let names: Vec<&str> = found.keys().map(String::as_str).collect();
+        let by = match variable {
+            0 => "no variable".to_string(),
+            n => format!("variable {n}"),
+        };
+        Ok(format!("{word} by {by} on {}", names.join(" and ")))
     }
 
     fn has_steps(&self, running: &Running, unit: &str, attribute: &str) -> bool {
@@ -5092,6 +5221,13 @@ impl State {
                 let key = (unit.clone(), Param::Amount.of(attribute));
                 if running.get(&key).is_some_and(|&v| v > 0) {
                     self.put(unit, attribute, Param::Amount, 0);
+                }
+                // The cues can have variables, which a later effect must not get.
+                for p in [Param::Sizeby, Param::Speedby] {
+                    let key = (unit.clone(), p.of(attribute));
+                    if running.get(&key).is_some_and(|&v| v > 0) {
+                        self.put(unit, attribute, p, 0);
+                    }
                 }
             }
         }
