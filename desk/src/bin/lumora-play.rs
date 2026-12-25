@@ -976,8 +976,15 @@ fn run(args: Args) -> Result<(), String> {
                         replies.map(|r| json!({ "reply": r.last(), "key": key }))
                     }
                     Call::Shows => Ok(list_shows(show.as_ref())),
-                    Call::Variable { number, level } => {
-                        let set = runner.set_variable(number, level, 0);
+                    Call::Variable {
+                        number,
+                        level,
+                        name,
+                        opened,
+                    } => {
+                        let set = runner
+                            .is_variable(number, name.as_deref(), opened)
+                            .and_then(|()| runner.set_variable(number, level, 0));
                         set.map(|()| json!({}))
                     }
                     Call::Sync(at) => runner.sync(at, 0).map(|()| json!({})),
