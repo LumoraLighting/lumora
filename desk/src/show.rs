@@ -19,6 +19,7 @@ use crate::masters::{Exempt, Hold};
 use crate::objects::{self, Marks, Objects, Register};
 use crate::selection::NamedGroups;
 use crate::snapshots::{self, Snapshot};
+use crate::songs::{self, Song};
 use crate::trash::{Trash, What};
 use calculation::{Step, Wrong};
 use lumora_engine::cells;
@@ -1075,6 +1076,8 @@ pub struct Show {
     pub macros: Objects<Vec<Line>>,
     /// Which cue lists were on, to go back to.
     pub snapshots: Objects<Snapshot>,
+    /// The setlist, in order.
+    pub songs: Vec<Song>,
     /// The tempo to start with, in hundredths of a beat per minute. That of
     /// speed master 1.
     pub tempo: u16,
@@ -1211,6 +1214,7 @@ impl Default for Show {
             exempt: Exempt::default(),
             macros: Objects::new("macro"),
             snapshots: Objects::new("snapshot"),
+            songs: Vec::new(),
             tempo: DEFAULT_TEMPO,
             speeds: BTreeMap::new(),
             patch: None,
@@ -1638,6 +1642,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"snapshots\":{}", Value::Object(snapshots)),
         };
+        let songs = match self.songs.is_empty() {
+            true => String::new(),
+            false => format!(",\"songs\":{}", json!(self.songs)),
+        };
         let features = match self.features.is_empty() {
             true => String::new(),
             false => format!(",\"features\":{}", json!(self.features)),
@@ -1737,7 +1745,7 @@ impl Show {
             effects += &format!(",\"engine_numbers\":{}", self.engine_numbers.0);
         }
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -1873,6 +1881,11 @@ impl Show {
                         let check = snapshots::check(snapshot);
                         check.map_err(|e| format!("snapshots: {id}: {e}"))?;
                     }
+                }
+                "songs" => {
+                    let all = Vec::deserialize(value);
+                    show.songs = all.map_err(|e| format!("songs: {e}"))?;
+                    songs::check(&show.songs).map_err(|e| format!("songs: {e}"))?;
                 }
                 "keys" => {
                     show.keys = Keys::deserialize(value).map_err(|e| format!("keys: {e}"))?;
