@@ -57,6 +57,39 @@
 //! has less than half a cycle is left out. It does not use where another effect
 //! had the light.
 //!
+//! # Random
+//!
+//! As the Random generator of grandMA3: each attribute has a [`Channel`] with a
+//! cycle of its own, which counts in place of that of the effect. The rate,
+//! `beats`, `master` and `speedby` of a unit work on it as on any cycle. In each
+//! cycle a unit goes up from low to high during the attack, stays there for the
+//! ratio, goes down during the decay and stays low for the rest. A ratio that
+//! does not fit beside attack and decay is cut.
+//!
+//! The variances are in percent, and their numbers are those of
+//! [`crate::effects::random`] for the seed, the group of the unit and the name
+//! of the channel:
+//!
+//! * Speed: each group has a rate of its own, up to 1 + variance times as fast
+//!   or as slow. On the beat it does nothing.
+//! * Phase: a cycle starts up to half the variance of a cycle later. One that
+//!   has less than a cycle until the next one starts goes faster, at most twice
+//!   as fast, and one that has more stays low.
+//! * Low and high: up to the variance of the way to the other one. High is never
+//!   below the low before or after it. The low that a cycle goes down to is the
+//!   one that the next cycle starts from.
+//! * Ratio: up to the variance of the ratio more or less.
+//!
+//! The effect acts from its start: a unit that waits for its first cycle is at
+//! its first low. It does not use where another effect had the light.
+//!
+//! [`Run`], the seed and [`Grouping`] count: the units of a group move alike.
+//! The [`Order`] and [`Trail`] do not: the phase and its variance say when a
+//! unit starts. A run of so many cycles counts those of each channel and group.
+//!
+//! A change of a channel counts at once, so the light can jump then, but a new
+//! cycle time goes on from the same place.
+//!
 //! # Order, run, grouping and trail
 //!
 //! [`Grouping`] puts the places into groups, and [`Trail`] says how far each
@@ -95,7 +128,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cells;
 use crate::cues::MAX_TIME_US;
-use crate::effects::{random_place, SPEED_MASTERS};
+use crate::effects::{random, random_place, SPEED_MASTERS};
 
 pub const MAX_EFFECTS: usize = 1000;
 pub const MIN_ACTIONS: usize = 2;
@@ -214,6 +247,140 @@ pub enum Kind {
     Absolute(Vec<Action>),
     Step(Steps),
     Relative(Relative),
+    /// By attribute, 1 to [`MAX_LEVELS`]. `dimmer` is also for the dimmers of
+    /// cells.
+    Random(BTreeMap<String, Channel>),
+}
+
+/// How one attribute moves in [`Kind::Random`]. Variances, `ratio`, `attack` and
+/// `decay` are from 0 to 100 %, the last three of a cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    pub cycle: Cycle,
+    pub speed_variance: u8,
+    /// How much later each cycle starts, 0 to 360 degrees of it.
+    pub phase: u16,
+    pub phase_variance: u8,
+    /// Whether `low` and `high` are movements from the background, in place of
+    /// values.
+    pub moves: bool,
+    /// Not above `high`. A value is from 0 to 65535, a movement from -65535 to
+    /// 65535 and kept within the range.
+    pub low: i32,
+    /// Only upwards.
+    pub low_variance: u8,
+    pub high: i32,
+    /// Only downwards.
+    pub high_variance: u8,
+    pub ratio: u8,
+    pub ratio_variance: u8,
+    /// Not more than 100 % with `decay`.
+    pub attack: u8,
+    pub decay: u8,
+}
+
+/// The numbers of a channel, for [`random`]. Like it, they must not change.
+const RATE: u32 = 0;
+const DELAY: u32 = 1;
+const LOW: u32 = 2;
+const HIGH: u32 = 3;
+const RATIO: u32 = 4;
+
+impl Channel {
+    /// Where the light is for this group, with `base` under the effect, in a run
+    /// of `cycles`. None when that is over.
+    fn level(
+        &self,
+        (seed, group, name): (u64, u32, &str),
+        now: Now,
+        cycles: u64,
+        base: f64,
+    ) -> Option<f64> {
+        // FNV-1a, so that each channel has numbers of its own.
+        let name = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+        let draw = |turn, what| {
+            let purpose = name.wrapping_mul(8).wrapping_add(what);
+            random(seed, turn, group, purpose)
+        };
+        let part = |percent: u8| f64::from(percent) / 100.0;
+        let rate = match now.beats {
+            true => 1.0,
+            false => {
+                let by = part(self.speed_variance) * (2.0 * draw(0, RATE) - 1.0);
+                if by < 0.0 {
+                    1.0 / (1.0 - by)
+                } else {
+                    1.0 + by
+                }
+            }
+        };
+        let delay = |k| part(self.phase_variance) * draw(k, DELAY) / 2.0;
+        let (low, high) = (f64::from(self.low), f64::from(self.high));
+        let low_of = |k| low + part(self.low_variance) * draw(k, LOW) * (high - low);
+        let value = |v: f64| {
+            let under = if self.moves { base } else { 0.0 };
+            Some((under + v).clamp(0.0, f64::from(u16::MAX)))
+        };
+        // Cycles of this group since the first one could start.
+        let turns = now.turns.saturating_add(now.lead) as f64;
+        let phase = f64::from(self.phase) / 360.0;
+        let at = (turns + now.phase) * rate - phase + 1e-9;
+        let whole = at.floor();
+        let found = match at >= 0.0 {
+            true => {
+                let k = whole as u64;
+                match at - whole < delay(k) {
+                    true => k.checked_sub(1),
+                    false => Some(k),
+                }
+            }
+            false => None,
+        };
+        let Some(found) = found else {
+            return value(low_of(0));
+        };
+        // The last cycle of a run is a whole one.
+        let k = found.min(cycles - 1);
+        let next = k.saturating_add(1);
+        let last = next >= cycles;
+        let into = at - (k as f64 + delay(k));
+        if last && into >= 1.0 {
+            return None;
+        }
+        let length = match last {
+            true => 1.0,
+            false => (1.0 + delay(next) - delay(k)).min(1.0),
+        };
+        let gone = 100.0 * (into / length).min(1.0);
+        let (from, to) = (low_of(k), low_of(next));
+        let top = high - part(self.high_variance) * draw(k, HIGH) * (high - from.max(to));
+        let attack = f64::from(self.attack);
+        let decay = f64::from(self.decay);
+        let vary = part(self.ratio_variance) * (2.0 * draw(k, RATIO) - 1.0);
+        let ratio = f64::from(self.ratio) * (1.0 + vary);
+        let down = attack + ratio.min(100.0 - attack - decay).max(0.0);
+        value(if gone < attack {
+            from + (top - from) * gone / attack
+        } else if gone < down {
+            top
+        } else if gone < down + decay {
+            top + (to - top) * (gone - down) / decay
+        } else {
+            to
+        })
+    }
+}
+
+/// The channel of an attribute, or of its plain one if it is in a cell, and the
+/// name that it has.
+fn channel_of<'a>(
+    channels: &'a BTreeMap<String, Channel>,
+    attribute: &str,
+) -> Option<(&'a String, &'a Channel)> {
+    let own = channels.get_key_value(attribute);
+    own.or_else(|| channels.get_key_value(cells::split(attribute)?.0))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -577,6 +744,50 @@ fn check_action(action: &Action, unit_levels: &mut usize) -> Result<(), String> 
     check_levels(&action.levels, unit_levels)
 }
 
+fn fits_cycle(cycle: Cycle) -> bool {
+    match cycle {
+        Cycle::Time(us) => (1..=MAX_CYCLE_US).contains(&us),
+        Cycle::Beats { beats, master } => {
+            beats > 0 && (1..=SPEED_MASTERS).contains(&usize::from(master))
+        }
+    }
+}
+
+fn check_channel(channel: &Channel) -> Result<(), String> {
+    if !fits_cycle(channel.cycle) {
+        return Err("the cycle cannot be used".into());
+    }
+    let percent = [
+        channel.speed_variance,
+        channel.phase_variance,
+        channel.low_variance,
+        channel.high_variance,
+        channel.ratio,
+        channel.ratio_variance,
+        channel.attack,
+        channel.decay,
+    ];
+    if percent.iter().any(|&p| p > 100) {
+        return Err("a variance or part of the cycle is at most 100 %".into());
+    }
+    if u16::from(channel.attack) + u16::from(channel.decay) > 100 {
+        return Err("attack and decay are at most a cycle together".into());
+    }
+    if channel.phase > 360 {
+        return Err("a phase is at most 360 degrees".into());
+    }
+    let full = i32::from(u16::MAX);
+    let least = if channel.moves { -full } else { 0 };
+    let range = least..=full;
+    if !range.contains(&channel.low) || !range.contains(&channel.high) {
+        return Err(format!("low and high are from {least} to {full}"));
+    }
+    if channel.low > channel.high {
+        return Err("low is not above high".into());
+    }
+    Ok(())
+}
+
 /// Whether all of them can be played.
 pub fn check(library: &Library) -> Result<(), String> {
     if library.len() > MAX_EFFECTS {
@@ -588,13 +799,7 @@ pub fn check(library: &Library) -> Result<(), String> {
         if number == 0 {
             return Err(wrong("numbers start at 1".into()));
         }
-        let fits = match effect.cycle {
-            Cycle::Time(us) => (1..=MAX_CYCLE_US).contains(&us),
-            Cycle::Beats { beats, master } => {
-                beats > 0 && (1..=SPEED_MASTERS).contains(&usize::from(master))
-            }
-        };
-        if !fits {
+        if !fits_cycle(effect.cycle) {
             return Err(wrong("the cycle cannot be used".into()));
         }
         if matches!(effect.seed, Seed::Number(n) if !(1..=MAX_SEED).contains(&n)) {
@@ -634,6 +839,15 @@ pub fn check(library: &Library) -> Result<(), String> {
                 }
             }
             Kind::Relative(relative) => check_relative(relative).map_err(wrong)?,
+            Kind::Random(channels) => {
+                if !(1..=MAX_LEVELS).contains(&channels.len()) {
+                    return Err(wrong(format!("it has 1 to {MAX_LEVELS} channels")));
+                }
+                for (attribute, channel) in channels {
+                    check_name(attribute).map_err(wrong)?;
+                    check_channel(channel).map_err(wrong)?;
+                }
+            }
         }
     }
     Ok(())
@@ -662,6 +876,8 @@ pub(crate) struct Now {
     /// What a new seed is made from.
     pub(crate) seed_us: i64,
     pub(crate) now_us: i64,
+    /// Whether the clock follows a speed master.
+    pub(crate) beats: bool,
 }
 
 /// What a unit does from the start of an action or step for an attribute. Times
@@ -946,6 +1162,7 @@ enum Play {
     Absolute(BTreeMap<String, Vec<Move>>),
     Step(ReadySteps),
     Relative(Relative),
+    Random(BTreeMap<String, Channel>),
 }
 
 /// What is under the effect on another attribute of the unit, by its name.
@@ -964,7 +1181,7 @@ enum PassNow {
 /// An effect, ready to be played.
 #[derive(Debug)]
 pub(crate) struct Ready {
-    pub(crate) cycle: Cycle,
+    cycle: Cycle,
     seed: Seed,
     order: Order,
     pub(crate) run: Run,
@@ -1008,6 +1225,7 @@ impl Ready {
             Kind::Absolute(actions) => Play::Absolute(Ready::moves(actions)),
             Kind::Step(steps) => Play::Step(ReadySteps::new(steps, effect.order)),
             Kind::Relative(relative) => Play::Relative(relative.clone()),
+            Kind::Random(channels) => Play::Random(channels.clone()),
         };
         Ready {
             cycle: effect.cycle,
@@ -1018,6 +1236,15 @@ impl Ready {
             trail: effect.trail,
             play,
         }
+    }
+
+    /// The cycle that the clock of this attribute goes by.
+    pub(crate) fn cycle_of(&self, attribute: &str) -> Cycle {
+        let own = match &self.play {
+            Play::Random(channels) => channel_of(channels, attribute),
+            _ => None,
+        };
+        own.map_or(self.cycle, |(_, channel)| channel.cycle)
     }
 
     fn moves(actions: &[Action]) -> BTreeMap<String, Vec<Move>> {
@@ -1091,6 +1318,11 @@ impl Ready {
             }
             Play::Step(steps) => self.stepped(steps, name, orders, now, (base, start)),
             Play::Relative(relative) => self.relative(relative, name, orders, now, (base, under)),
+            Play::Random(channels) => {
+                let (own, channel) = channel_of(channels, name.1)?;
+                let of = (orders.seed, orders.group, own.as_str());
+                channel.level(of, now, self.cycles(), base)
+            }
         }
     }
 
@@ -1685,6 +1917,7 @@ mod tests {
             start_us: 0,
             seed_us: 0,
             now_us: 1,
+            beats: false,
         };
         // Cell 2 has no yellow of its own, and that of the unit is not its.
         let under = |name: &str| (name != "yellow.2").then_some(30000.0);

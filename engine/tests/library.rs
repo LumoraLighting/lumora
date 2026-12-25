@@ -7,9 +7,9 @@ use lumora_engine::cues::{CueList, Direction, Shift};
 use lumora_engine::effects::Form;
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::library::{
-    Action, Cycle, Effect, Grouping, Kind, Level, Library, Moves, Order, Point, Relative, Run,
-    Seed, Shape, Step, Steps, Trail, MAX_ACTIONS, MAX_CYCLE_US, MAX_POINTS, MAX_STEPS, NEW_SCALE,
-    POINT_ONE,
+    Action, Channel, Cycle, Effect, Grouping, Kind, Level, Library, Moves, Order, Point, Relative,
+    Run, Seed, Shape, Step, Steps, Trail, MAX_ACTIONS, MAX_CYCLE_US, MAX_POINTS, MAX_STEPS,
+    NEW_SCALE, POINT_ONE,
 };
 use lumora_engine::masters::{Does, Master, Masters};
 use lumora_engine::profile::Profile;
@@ -1730,4 +1730,364 @@ fn a_pass_with_less_than_a_cycle_goes_faster() {
         let seen = [0, 1].map(|n| dimmer_of(&mut stage, ROW[n], ms * MS));
         assert_eq!(seen, expected, "at {ms}");
     }
+}
+
+/// A plain pulse: 4 s, high in the first half.
+fn channel() -> Channel {
+    Channel {
+        cycle: Cycle::Time(4 * S),
+        speed_variance: 0,
+        phase: 0,
+        phase_variance: 0,
+        moves: false,
+        low: 10000,
+        high: 40000,
+        low_variance: 0,
+        high_variance: 0,
+        ratio: 50,
+        ratio_variance: 0,
+        attack: 0,
+        decay: 0,
+    }
+}
+
+fn channels<const N: usize>(all: [(&str, Channel); N]) -> Effect {
+    let mut effect = effect(Cycle::Time(S), Vec::new());
+    let named = all.map(|(a, c)| (a.to_string(), c));
+    effect.kind = Kind::Random(BTreeMap::from(named));
+    effect
+}
+
+fn pulse(change: impl FnOnce(&mut Channel)) -> Effect {
+    let mut own = channel();
+    change(&mut own);
+    channels([("dimmer", own)])
+}
+
+/// Every variance at once.
+fn all_vary(c: &mut Channel) {
+    c.speed_variance = 100;
+    c.phase = 90;
+    c.phase_variance = 100;
+    c.low_variance = 100;
+    c.high_variance = 100;
+    c.ratio_variance = 100;
+    c.attack = 20;
+    c.decay = 30;
+}
+
+/// How often [`trace`] looks, in ms.
+const LOOK: i64 = 20;
+
+/// The dimmers of the first `N` of the row over 80 s.
+fn trace<const N: usize>(effect: Effect) -> [Vec<u16>; N] {
+    let mut stage = playing(row_show(N, effect, 2000));
+    let mut seen = [(); N].map(|()| Vec::new());
+    for ms in (0..80_000).step_by(LOOK as usize) {
+        for (n, seen) in seen.iter_mut().enumerate() {
+            seen.push(dimmer_of(&mut stage, ROW[n], ms * MS));
+        }
+    }
+    seen
+}
+
+/// When it goes up from the low of [`channel`], in ms.
+fn rises(seen: &[u16]) -> Vec<i64> {
+    let both = seen.windows(2).zip(1..);
+    both.filter(|(w, _)| w[0] == 10000 && w[1] > 10000)
+        .map(|(_, i)| i * LOOK)
+        .collect()
+}
+
+/// How long each high is that starts and ends in the trace, in ms.
+fn highs(seen: &[u16]) -> Vec<i64> {
+    let ends = seen.windows(2).zip(1..);
+    let ends: Vec<i64> = ends
+        .filter(|(w, _)| w[0] > 10000 && w[1] == 10000)
+        .map(|(_, i)| i * LOOK)
+        .collect();
+    rises(seen)
+        .into_iter()
+        .filter_map(|from| Some(ends.iter().find(|&&to| to > from)? - from))
+        .collect()
+}
+
+/// The values of a trace, each once.
+fn seen_in(seen: &[u16]) -> BTreeSet<u16> {
+    seen.iter().copied().collect()
+}
+
+#[test]
+fn random_without_variance_is_a_plain_pulse() {
+    let [first, second] = trace(pulse(|_| {}));
+    assert_eq!(first, second);
+    for (i, &value) in first.iter().enumerate() {
+        let high = i as i64 * LOOK % 4000 < 2000;
+        assert_eq!(value, if high { 40000 } else { 10000 }, "look {i}");
+    }
+
+    let slopes = pulse(|c| (c.attack, c.ratio, c.decay) = (25, 25, 25));
+    let mut stage = playing(show(one(slopes), 2000, &[]));
+    check(
+        &mut stage,
+        &[
+            (500, 25000),
+            (1500, 40000),
+            (2500, 25000),
+            (3500, 10000),
+            (4500, 25000),
+        ],
+    );
+
+    // It waits at low for its first cycle.
+    let mut stage = playing(show(one(pulse(|c| c.phase = 90)), 2000, &[]));
+    check(
+        &mut stage,
+        &[(0, 10000), (999, 10000), (1000, 40000), (3000, 10000)],
+    );
+}
+
+#[test]
+fn random_speed_variance_gives_each_unit_a_rate_of_its_own() {
+    let [first, second] = trace(pulse(|c| c.speed_variance = 100));
+    let periods = [&first, &second].map(|seen| {
+        assert_eq!(seen_in(seen), BTreeSet::from([10000, 40000]));
+        let rises = rises(seen);
+        let periods: Vec<i64> = rises.windows(2).map(|w| w[1] - w[0]).collect();
+        // Half to twice the speed, and the same in each cycle.
+        assert!(periods
+            .iter()
+            .all(|&p| (2000 - LOOK..=8000 + LOOK).contains(&p)));
+        assert!(periods
+            .iter()
+            .all(|&p| p.abs_diff(periods[0]) <= LOOK as u64));
+        periods[0]
+    });
+    assert!(periods[0].abs_diff(periods[1]) > 100, "{periods:?}");
+
+    // On the beat it does nothing: 8 beats at 120 per minute are 4 s.
+    let [first, second] = trace(pulse(|c| {
+        c.speed_variance = 100;
+        c.cycle = Cycle::Beats {
+            beats: 800,
+            master: 1,
+        };
+    }));
+    let [plain] = trace(pulse(|_| {}));
+    assert_eq!((&first, &second), (&plain, &plain));
+}
+
+#[test]
+fn random_phase_variance_only_starts_later_and_never_jumps_or_doubles() {
+    let [first, second] = trace(pulse(|c| c.phase_variance = 100));
+    let later = [&first, &second].map(|seen| {
+        // The one at 0 s may be there from the start of the trace.
+        let rises: Vec<i64> = rises(seen).into_iter().filter(|&t| t >= 4000).collect();
+        assert_eq!(rises.len(), 19, "{rises:?}");
+        let later: Vec<i64> = rises.iter().zip(1..).map(|(t, k)| t - 4000 * k).collect();
+        // Up to half a cycle later, never sooner.
+        assert!(
+            later.iter().all(|l| (0..=2000 + LOOK).contains(l)),
+            "{later:?}"
+        );
+        assert!(
+            later.iter().any(|l| l.abs_diff(later[0]) > 300),
+            "{later:?}"
+        );
+        later
+    });
+    assert_ne!(later[0], later[1]);
+
+    for seen in trace::<2>(pulse(|c| {
+        c.phase_variance = 100;
+        (c.attack, c.ratio, c.decay) = (25, 25, 25);
+    })) {
+        // Attack and decay of 1 s, at most twice as fast.
+        let step = seen.windows(2).map(|w| w[0].abs_diff(w[1])).max();
+        assert!(step <= Some(1201), "{step:?}");
+        assert!((19..=20).contains(&rises(&seen).len()));
+    }
+}
+
+#[test]
+fn random_low_and_high_variance_go_one_way_each() {
+    let low = trace::<2>(pulse(|c| c.low_variance = 100));
+    let high = trace::<2>(pulse(|c| c.high_variance = 100));
+    for seen in &low {
+        // The high stays, and the low is anywhere above its own.
+        assert!(seen.iter().step_by(200).all(|&v| v == 40000));
+        assert!(seen.iter().all(|&v| (10000..=40000).contains(&v)));
+        assert!(seen_in(seen).len() > 10);
+    }
+    for seen in &high {
+        let lows = seen.iter().skip(150).step_by(200);
+        assert!(lows.clone().all(|&v| v == 10000));
+        assert!(seen.iter().all(|&v| (10000..=40000).contains(&v)));
+        assert!(seen_in(seen).len() > 10);
+    }
+    assert_ne!(low[0], low[1]);
+    assert_ne!(high[0], high[1]);
+    // Two cycles of one unit.
+    assert_ne!(low[0][150], low[0][350]);
+    assert_ne!(high[0][50], high[0][250]);
+}
+
+#[test]
+fn random_ratio_variance_changes_how_long_it_is_high() {
+    let [first, second] = trace(pulse(|c| c.ratio_variance = 50));
+    for seen in [&first, &second] {
+        assert_eq!(seen_in(seen), BTreeSet::from([10000, 40000]));
+        assert!(rises(seen).iter().all(|t| t % 4000 == 0));
+        let highs = highs(seen);
+        // Half as long to half as long again.
+        assert!(highs
+            .iter()
+            .all(|h| (1000 - LOOK..=3000 + LOOK).contains(h)));
+        assert!(
+            highs.iter().any(|h| h.abs_diff(highs[0]) > 200),
+            "{highs:?}"
+        );
+    }
+    assert_ne!(first, second);
+}
+
+#[test]
+fn random_is_the_same_with_the_same_seed_only() {
+    let effect = pulse(all_vary);
+    let mut other = effect.clone();
+    other.seed = Seed::Number(8);
+    let first = trace::<2>(effect.clone());
+    assert_eq!(first, trace::<2>(effect));
+    assert_ne!(first, trace::<2>(other));
+}
+
+#[test]
+fn random_never_leaves_low_and_high() {
+    for seen in trace::<7>(pulse(all_vary)) {
+        assert!(seen.iter().all(|v| (10000..=40000).contains(v)));
+    }
+    // Movements are around the background of 2000, and kept within the range.
+    let moving = pulse(|c| {
+        all_vary(c);
+        c.moves = true;
+        (c.low, c.high) = (-5000, 3000);
+    });
+    for seen in trace::<7>(moving) {
+        assert!(seen.iter().all(|v| (0..=5000).contains(v)));
+    }
+}
+
+#[test]
+fn random_channels_have_their_own_speed_and_movements_on_pan_and_tilt() {
+    let fast = Channel {
+        cycle: Cycle::Time(2 * S),
+        moves: true,
+        low: -1000,
+        high: 2000,
+        ..channel()
+    };
+    let slow = Channel {
+        cycle: Cycle::Time(8 * S),
+        ..fast
+    };
+    let effect = channels([("pan", fast), ("tilt", slow), ("dimmer", channel())]);
+    let under = [("dimmer", 0), ("pan", 30000), ("tilt", 65000)];
+    let mut stage = playing(moving(effect, &under));
+    for (ms, expected) in [
+        (500, [40000, 32000, 65535]),
+        (1500, [40000, 29000, 65535]),
+        (2500, [10000, 32000, 65535]),
+        (3500, [10000, 29000, 65535]),
+        (4500, [40000, 32000, 64000]),
+    ] {
+        let seen = values_of(&mut stage, ["dimmer", "pan", "tilt"], ms);
+        assert_eq!(seen, expected, "at {ms}");
+    }
+}
+
+#[test]
+fn random_follows_the_rate_of_the_unit_the_run_and_the_groups() {
+    let twice = [("one", "speed", 20000)];
+    let mut stage = playing(show(one(pulse(|_| {})), 2000, &twice));
+    check(&mut stage, &[(500, 40000), (1500, 10000), (2500, 40000)]);
+
+    let mut effect = pulse(|_| {});
+    effect.run = Run::Cycles(2);
+    let mut stage = playing(show(one(effect), 2000, &[]));
+    check(&mut stage, &[(4500, 40000), (7999, 10000), (8000, 2000)]);
+
+    let mut effect = pulse(all_vary);
+    effect.grouping = Grouping::Of(2);
+    let [a, b, c, d] = trace(effect);
+    assert_eq!((&a, &b), (&c, &d));
+    assert_ne!(a, b);
+}
+
+#[test]
+fn random_changes_count_at_once() {
+    let mut stage = playing(show(one(pulse(|_| {})), 2000, &[]));
+    check(&mut stage, &[(1000, 40000)]);
+    let change = |change: fn(&mut Channel)| Edit {
+        library: Some(one(pulse(change))),
+        ..Edit::default()
+    };
+    edit(&mut stage, change(|c| c.high = 50000), S).unwrap();
+    check(&mut stage, &[(1000, 50000)]);
+    // Another speed goes on from the same place, a quarter of the way.
+    edit(&mut stage, change(|c| c.cycle = Cycle::Time(8 * S)), S).unwrap();
+    check(&mut stage, &[(1000, 40000), (2900, 40000), (3100, 10000)]);
+}
+
+#[test]
+fn another_stage_goes_on_with_random() {
+    let slow = Channel {
+        cycle: Cycle::Time(7 * S),
+        ..channel()
+    };
+    let mut effect = pulse(all_vary);
+    let Kind::Random(all) = &mut effect.kind else {
+        panic!()
+    };
+    all.insert("zoom".into(), slow);
+    effect.seed = Seed::New;
+    let mut stage = Stage::new().unwrap();
+    edit(&mut stage, row_show(3, effect, 2000), 0).unwrap();
+    act(&mut stage, Do::Go, 3 * S).unwrap();
+    stage.tick(3 * S).unwrap();
+    stage.tick(5 * S).unwrap();
+    let show = encode(&stage.loaded().edit()).unwrap();
+    let live = encode(&stage.keep()).unwrap();
+    let mut next = Stage::new().unwrap();
+    next.act(Do::Edit(Box::new(decode(&show).unwrap())), 0)
+        .unwrap();
+    next.resume(decode(&live).unwrap()).unwrap();
+    for ms in (5000..40_000).step_by(700) {
+        for unit in &ROW[..3] {
+            let expected = dimmer_of(&mut stage, unit, ms * MS);
+            assert_eq!(dimmer_of(&mut next, unit, ms * MS), expected, "at {ms}");
+        }
+    }
+}
+
+#[test]
+fn random_that_cannot_be_played_is_refused() {
+    let bad: [fn(&mut Channel); 10] = [
+        |c| c.cycle = Cycle::Time(0),
+        |c| c.speed_variance = 101,
+        |c| c.phase = 361,
+        |c| c.low = -1,
+        |c| c.high = 65536,
+        |c| c.low = 40001,
+        |c| c.ratio = 101,
+        |c| c.attack = 101,
+        |c| (c.attack, c.decay) = (60, 41),
+        |c| (c.moves, c.low) = (true, -65536),
+    ];
+    let library = |effect| lumora_engine::library::check(&one(effect));
+    assert!(library(pulse(all_vary)).is_ok());
+    for change in bad {
+        assert!(library(pulse(change)).is_err());
+    }
+    assert!(library(channels([])).is_err());
+    assert!(library(channels([("", channel())])).is_err());
 }
