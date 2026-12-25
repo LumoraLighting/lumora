@@ -352,3 +352,36 @@ fn a_cue_with_a_tempo_leaves_the_speeds() {
     run(&mut r, S, &["c 1 1"]);
     assert_eq!(tempos(&r), (15000, 6000));
 }
+
+#[test]
+fn the_state_lists_the_snapshots_by_id_number_and_name() {
+    let mut r = three();
+    assert_eq!(r.view(0).unwrap()["snapshots"], json!([]));
+    run(&mut r, 0, &["g 1", "snapshot Opening save"]);
+    run(&mut r, 0, &["r all", "g 2", "snapshot Finale save"]);
+
+    let show = r.snapshot();
+    let id = |name: &str| {
+        show.snapshots
+            .iter()
+            .find(|(_, s)| s.about.name == name)
+            .map(|(id, _)| id.clone())
+            .unwrap()
+    };
+    let (opening, finale) = (id("Opening"), id("Finale"));
+    let state = r.view(0).unwrap();
+    assert_eq!(
+        state["snapshots"],
+        json!([
+            { "id": opening, "number": 1, "name": "Opening" },
+            { "id": finale, "number": 2, "name": "Finale" },
+        ])
+    );
+
+    run(&mut r, 0, &["snapshot Opening off"]);
+    let state = r.view(0).unwrap();
+    assert_eq!(
+        state["snapshots"],
+        json!([{ "id": finale, "number": 2, "name": "Finale" }])
+    );
+}

@@ -2019,6 +2019,33 @@ const parts = {
     },
   },
 
+  snapshots: {
+    name: "Snapshots", about: "What is on, saved to go back to with one press", group: LIGHT, size: [300, 200],
+    make(body) {
+      const box = make("div", "many");
+      const tiles = make("div", "tiles");
+      const form = make("form");
+      const name = field("New snapshot", { maxLength: 60 });
+      form.append(name, make("button", "", "Save"));
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (!name.value.trim()) return say("Give the snapshot a name first.", true);
+        run(`snapshot ${name.value.trim()} save`);
+        name.value = "";
+      });
+      box.append(tiles, form);
+      body.append(box);
+      const fill = filled(tiles, (s) => {
+        if (s === null) return make("p", "none", "No snapshots yet. Set what should be on, then save it here.");
+        const b = button("", () => run(`snapshot ${s.number}`));
+        b.append(make("small", "", s.number), s.name);
+        b.className = "object";
+        return b;
+      });
+      return { draw: () => fill((state.snapshots ?? []).length ? state.snapshots : [null]) };
+    },
+  },
+
   groups: {
     name: "Groups", about: "Select many at once", group: LIGHT, size: [300, 200],
     make(body) {
