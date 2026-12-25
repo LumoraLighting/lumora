@@ -1,0 +1,16 @@
+# A workspace of its own, so that Lumora and its checks are built without it.
+[workspace]
+
+[package]
+name = "lumora-link"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Lumora plugin: the tempo and the bar of an Ableton Link session"
+publish = false
+
+[dependencies]
+lumora-engine = { path = "../../engine" }
+serde = "1"
+# GPL-2.0-or-later, with the sources of Ableton Link. It needs cmake to build.
+rusty_link = "=0.4.9"
