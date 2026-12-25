@@ -117,6 +117,16 @@ fn plain(show: &Show) -> Value {
         for part in ["tempo", "pages", "plugins"] {
             parts.remove(part);
         }
+        // Nor the tempos of the other speed masters.
+        if let Some(Value::Object(speeds)) = parts.get_mut("speeds") {
+            for speed in speeds.values_mut().filter_map(Value::as_object_mut) {
+                speed.remove("tempo");
+            }
+            speeds.retain(|_, s| s.as_object().is_none_or(|s| !s.is_empty()));
+            if speeds.is_empty() {
+                parts.remove("speeds");
+            }
+        }
         // Nor the numbers of variables that were given.
         if let Some(Value::Object(variables)) = parts.get_mut("variables") {
             variables.remove("made");
@@ -265,6 +275,7 @@ impl Step {
         let mut new = Show::loads(&value.to_string())?;
         new.variables.keep_made(&show.variables);
         new.tempo = show.tempo;
+        new.keep_speed_tempos(show);
         let list = if new.lists.contains_key(&list) {
             list
         } else {

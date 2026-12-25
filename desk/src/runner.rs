@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lumora_engine::cells;
 use lumora_engine::client::Client;
 use lumora_engine::cues::{CueList, Shift};
-use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_UNIT, VARIABLES};
+use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT, VARIABLES};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::formula::Formula;
 use lumora_engine::masters::{Holding, Masters};
@@ -33,7 +33,7 @@ use lumora_engine::shown::Shown;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
     decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Origin, Patched,
-    Play, Plugin, Plugins, Request, Rights, Settings, MAIN,
+    Play, Plugin, Plugins, Request, Rhythm, Rights, Settings, TempoSource, MAIN,
 };
 use serde_json::{json, Value};
 
@@ -49,6 +49,7 @@ use crate::masters::Scope;
 use crate::mvr::{self, Fixture};
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
+use crate::show;
 use crate::show::{Level, List, Point, Show, CURVES};
 use crate::track;
 use crate::why;
@@ -95,6 +96,21 @@ fn check_snapping(show: &Show, patch: &Units, types: &Types) -> Result<(), Strin
         }
     }
     Ok(())
+}
+
+/// A tempo that was set this short a time ago may not be in what an engine that
+/// crashed had kept.
+const LATELY: Duration = Duration::from_secs(5);
+
+/// The tempos of the speed masters, number 1 first.
+type Tempos = [u16; SPEED_MASTERS];
+
+fn sources(look: &Look) -> Vec<TempoSource> {
+    look.speed_masters.iter().map(|m| m.source).collect()
+}
+
+fn to_master(number: u16, what: Rhythm) -> Do {
+    Do::SpeedMaster(number, what)
 }
 
 /// An engine that speaks the same version never gives another kind of answer.
@@ -206,6 +222,8 @@ struct Sent {
     patch: Option<Units>,
     outputs: Option<Routes>,
     values: BTreeMap<Key, u16>,
+    /// What each speed master follows, number 1 first. `None` if not known.
+    sources: Option<Vec<TempoSource>>,
 }
 
 /// The presets in each cue, by list and cue id, and the revision that it is for.
@@ -234,6 +252,8 @@ struct Waiting {
 
 pub struct Runner {
     link: Link,
+    /// The tempo of each speed master that was last set here, and when.
+    set_tempos: [Option<(Instant, u16)>; SPEED_MASTERS],
     /// Which show it is, for the engine.
     id: Option<String>,
     sent: Sent,
@@ -340,7 +360,7 @@ impl Runner {
                 })?;
             }
         }
-        let tempo = show.tempo;
+        let tempos = std::array::from_fn(|at| show.speed_tempo(at as u16 + 1));
         let pages = std::mem::take(&mut show.pages);
         let settings = std::mem::take(&mut show.plugins);
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -362,6 +382,7 @@ impl Runner {
             wrong: (0, String::new()),
             pages_count: since.map_or(1, |t| t.as_millis() as u64),
             link: Link::Here(Box::new(Stage::new()?)),
+            set_tempos: [None; SPEED_MASTERS],
             id: None,
             sent: Sent::default(),
             universes: Vec::new(),
@@ -377,14 +398,14 @@ impl Runner {
         runner.editor.fade = fade;
         runner.saved_hands = runner.editor.hands().worth();
         runner.tell(0, false)?;
-        runner.link.act(Do::Tempo(tempo), 0)?;
+        runner.set_tempos(tempos, 0)?;
         Ok(runner)
     }
 
     /// Go over to an engine that runs as a program of its own. If it already
     /// plays, from an earlier desk, it goes on, and its values come here.
     pub fn connect(&mut self, client: Client) -> Result<(), String> {
-        let tempo = self.tempo(0);
+        let tempos = self.tempos(0);
         let loaded = client.welcome.loaded;
         self.link = Link::There(Box::new(client));
         self.sent = Sent::default();
@@ -397,10 +418,12 @@ impl Runner {
         }
         if loaded {
             self.levels = [None; VARIABLES as usize];
+            // So that only what differs is sent, and taps go on.
+            self.sent.sources = Some(sources(&self.look(0)?));
         }
         self.tell(0, false)?;
         if !loaded {
-            self.link.act(Do::Tempo(tempo), 0)?;
+            self.set_tempos(tempos, 0)?;
             self.send_levels(0)?;
         }
         self.tell_settings();
@@ -420,8 +443,102 @@ impl Runner {
         self.link = Link::There(Box::new(client));
         self.sent = Sent::default();
         self.tell_settings();
-        // Levels after the last that the engine kept are lost there.
-        self.tell(0, false).is_ok() && self.send_levels(0).is_ok()
+        let look = self.look(0).ok();
+        self.sent.sources = look.as_ref().map(sources);
+        // Levels and tempos after the last that the engine kept are lost there.
+        self.tell(0, false).is_ok()
+            && self.send_levels(0).is_ok()
+            && look.is_some_and(|look| self.send_lost_tempos(&look, 0).is_ok())
+    }
+
+    /// Set the tempos that were set here lately and that the engine does not
+    /// have. No beat starts anew.
+    fn send_lost_tempos(&mut self, look: &Look, now_us: i64) -> Result<(), String> {
+        for ((number, set), has) in (1..).zip(self.set_tempos).zip(&look.speed_masters) {
+            let hand = self.editor.show().speed(number).source == TempoSource::Hand;
+            let lost = set.filter(|(at, tempo)| at.elapsed() < LATELY && *tempo != has.tempo);
+            if let Some((_, tempo)) = lost.filter(|_| hand) {
+                self.link
+                    .act(to_master(number, Rhythm::Tempo(tempo)), now_us)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give the engine the tempo of every speed master, so that none is left
+    /// from another show. It takes one only for a master that follows no source.
+    fn set_tempos(&mut self, tempos: Tempos, now_us: i64) -> Result<(), String> {
+        for (number, tempo) in (1..).zip(tempos) {
+            let source = self.editor.show().speed(number).source;
+            let hand = Rhythm::Source(TempoSource::Hand);
+            self.link.act(to_master(number, hand), now_us)?;
+            self.link
+                .act(to_master(number, Rhythm::Tempo(tempo)), now_us)?;
+            if source != TempoSource::Hand {
+                let what = to_master(number, Rhythm::Source(source));
+                self.link.act(what, now_us)?;
+            }
+            self.set_tempos[usize::from(number - 1)] = Some((Instant::now(), tempo));
+        }
+        Ok(())
+    }
+
+    /// The tempos now, or those of the show if the engine does not say.
+    fn tempos(&self, now_us: i64) -> Tempos {
+        let look = match &self.link {
+            Link::Here(_) => None,
+            Link::There(_) => self.look(now_us).ok(),
+        };
+        std::array::from_fn(|at| {
+            let number = at as u16 + 1;
+            match (&self.link, &look) {
+                (Link::Here(stage), _) => stage.speed_tempo(number),
+                (_, Some(look)) => look.speed_masters[at].tempo,
+                _ => self.editor.show().speed_tempo(number),
+            }
+        })
+    }
+
+    /// Tap a speed master, say that this is its beat 1, or set its tempo.
+    fn rhythm(&mut self, number: u16, what: Rhythm, now_us: i64) -> Result<String, String> {
+        let at = usize::from(number - 1);
+        let answer = self.link.act(to_master(number, what), now_us)?;
+        let tempo = match (what, answer) {
+            (Rhythm::One, _) => return Ok("this is beat 1".into()),
+            (Rhythm::Tap, Answer::Tapped(false)) => {
+                return Ok("beat is here, tap on to set the tempo".into())
+            }
+            (Rhythm::Tempo(tempo), _) => tempo,
+            _ => self.tempos(now_us)[at],
+        };
+        self.set_tempos[at] = Some((Instant::now(), tempo));
+        Ok(format!("tempo {} BPM", f64::from(tempo) / SPEED_UNIT))
+    }
+
+    /// `speedmaster NUMBER` and what to do with it.
+    fn speed_master(&mut self, words: &str, now_us: i64) -> Result<String, String> {
+        let args: Vec<&str> = words.split_whitespace().collect();
+        if let [number, what] = args[..] {
+            if !matches!(what, "name" | "sync") {
+                let number = show::speed_number(number)?;
+                let what = match what {
+                    "tap" => Rhythm::Tap,
+                    "one" => Rhythm::One,
+                    bpm => Rhythm::Tempo(editor::tempo(bpm)?),
+                };
+                let reply = self.rhythm(number, what, now_us)?;
+                return Ok(format!("speed master {number}: {reply}"));
+            }
+        }
+        let reply = self.change("speedmaster", words, now_us)?;
+        // Also when the show had it already, as a plugin can have changed it.
+        if let [number, "sync", _] = args[..] {
+            let number = show::speed_number(number)?;
+            let source = self.editor.show().speed(number).source;
+            self.link
+                .act(to_master(number, Rhythm::Source(source)), now_us)?;
+        }
+        Ok(reply)
     }
 
     /// Give the engine the level of every number that is known here, also of
@@ -480,6 +597,7 @@ impl Runner {
     /// fades out, and nothing plays until somebody says so. If it fails, this
     /// show stays.
     pub fn change_show(&mut self, mut next: Runner, id: &str, now_us: i64) -> Result<(), String> {
+        let tempos = next.tempos(now_us);
         std::mem::swap(&mut self.link, &mut next.link);
         next.id = Some(id.to_string());
         next.sent = Sent::default();
@@ -489,9 +607,8 @@ impl Runner {
             self.sent = Sent::default();
             return Err(e);
         }
-        let tempo = Do::Tempo(next.editor.show().tempo);
         // The show has come, so there is no way back.
-        let _ = next.link.act(tempo, now_us);
+        let _ = next.set_tempos(tempos, now_us);
         // So that no level of the show before is left in the engine.
         let _ = next.send_levels(now_us);
         next.tell_settings();
@@ -588,15 +705,9 @@ impl Runner {
         }
     }
 
-    /// The tempo now, or that of the show if the engine does not say.
+    /// The tempo of speed master 1 now.
     fn tempo(&self, now_us: i64) -> u16 {
-        match &self.link {
-            Link::Here(stage) => stage.tempo(),
-            Link::There(_) => match self.look(now_us) {
-                Ok(look) => look.tempo,
-                Err(_) => self.editor.show().tempo,
-            },
-        }
+        self.tempos(now_us)[0]
     }
 
     fn cues(&self) -> &CueList {
@@ -612,7 +723,9 @@ impl Runner {
     /// The show as it is now, to turn into text somewhere else.
     pub fn snapshot(&self) -> Show {
         let mut show = self.editor.show().clone();
-        show.tempo = self.tempo(0);
+        for (number, tempo) in (1..).zip(self.tempos(0)) {
+            show.set_speed_tempo(number, tempo);
+        }
         show.pages = self.pages.clone();
         show.plugins = self.settings.clone();
         show.hands = self.editor.hands_to_keep();
@@ -699,11 +812,12 @@ impl Runner {
         self.settings = std::mem::take(&mut show.plugins);
         self.settings_count += 1;
         self.tell_settings();
-        self.link.act(Do::Tempo(show.tempo), now_us)?;
+        let tempos = std::array::from_fn(|at| show.speed_tempo(at as u16 + 1));
         let hands = std::mem::take(&mut show.hands);
         self.editor.replace(show);
         self.editor.set_hands(hands);
-        self.tell(now_us, false)
+        self.tell(now_us, false)?;
+        self.set_tempos(tempos, now_us)
     }
 
     /// Go on with the undo steps of an earlier run, from [`crate::history`]. Call
@@ -1023,21 +1137,13 @@ impl Runner {
             }
             ("p", "") => Some(Do::Pause),
             ("s", "") => None,
-            ("tap", "") => {
-                let answer = self.link.act(Do::Tap, now_us)?;
-                return Ok(Reply::Text(match answer {
-                    Answer::Tapped(true) => self.tempo_text(now_us),
-                    _ => "beat is here, tap on to set the tempo".into(),
-                }));
-            }
-            ("one", "") => {
-                self.link.act(Do::One, now_us)?;
-                return Ok(Reply::Text("this is beat 1".into()));
-            }
+            ("tap", "") => return self.rhythm(1, Rhythm::Tap, now_us).map(Reply::Text),
+            ("one", "") => return self.rhythm(1, Rhythm::One, now_us).map(Reply::Text),
+            ("speedmaster", words) => return self.speed_master(words, now_us).map(Reply::Text),
             // With a cue number first, it is an edit.
             ("tempo", bpm) if !bpm.contains(' ') => {
-                self.link.act(Do::Tempo(editor::tempo(bpm)?), now_us)?;
-                return Ok(Reply::Text(self.tempo_text(now_us)));
+                let what = Rhythm::Tempo(editor::tempo(bpm)?);
+                return self.rhythm(1, what, now_us).map(Reply::Text);
             }
             ("save", "") => return Ok(Reply::Save(None)),
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
@@ -1566,6 +1672,17 @@ impl Runner {
             return Err(ODD.into());
         };
         self.universes = universes;
+        let want: Vec<TempoSource> = (1..=SPEED_MASTERS as u16)
+            .map(|n| self.editor.show().speed(n).source)
+            .collect();
+        for (number, &source) in (1..).zip(&want) {
+            let at = usize::from(number - 1u16);
+            if self.sent.sources.as_ref().and_then(|s| s.get(at)) != Some(&source) {
+                self.link
+                    .act(to_master(number, Rhythm::Source(source)), now_us)?;
+            }
+        }
+        self.sent.sources = Some(want);
         // One that has gone counts as 100 %, also when it comes back.
         let variables = self.editor.show().variables.iter();
         let variables: BTreeSet<u16> = variables.map(|(n, _)| n).collect();
@@ -2070,6 +2187,14 @@ impl Runner {
             "passed": look.passed.len(),
             "tempo": f64::from(look.tempo) / SPEED_UNIT,
             "beat": look.beat,
+            "speed_masters": (1..).zip(&look.speed_masters).map(|(number, m)| json!({
+                "number": number,
+                "name": show.speed(number).name,
+                "tempo": f64::from(m.tempo) / SPEED_UNIT,
+                "beat": m.beat,
+                "source": m.source.to_string(),
+                "lost": m.lost,
+            })).collect::<Vec<_>>(),
             "outputs": show.outputs.describe(&editor::universes(self.editor.patch())),
             "only_to": self.only_to(),
             "programmer": self.editor.programmer().len(),
@@ -2273,10 +2398,6 @@ impl Runner {
             out.entry(unit).or_default().insert(attribute, value);
         }
         Ok((out, still))
-    }
-
-    fn tempo_text(&self, now_us: i64) -> String {
-        format!("tempo {} BPM", f64::from(self.tempo(now_us)) / SPEED_UNIT)
     }
 
     /// Number of the current cue in the list that is worked with.

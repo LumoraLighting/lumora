@@ -53,6 +53,15 @@ fn shape(line: &str, sets: bool) -> Option<String> {
         "level" if words.len() > 1 => {
             words.remove(1);
         }
+        // Only a tempo is a value that is changed.
+        "speedmaster" if words.len() == 3 && words[2].parse::<f64>().is_ok() => {
+            words.pop();
+        }
+        // The speed master is named after the value.
+        "beats" if words.contains(&"on") => {
+            let at = words.iter().position(|&w| w == "on")?;
+            words.remove(at.checked_sub(1)?);
+        }
         // Before the axis or the point, the value is not last.
         "spread" if words.iter().any(|&w| w == "along" || w == "from") => {
             let at = words.iter().position(|&w| w == "along" || w == "from")?;
