@@ -529,3 +529,45 @@ fn a_program_that_may_play_gets_no_more_from_a_song() {
     assert_eq!(done["error"], "command 2 (song next): not allowed");
     assert_eq!(current(&r), 1);
 }
+
+#[test]
+fn a_current_song_that_is_taken_out_is_not_taken_for_an_equal_one() {
+    for songs in [["A", "B", "A"], ["A", "A", "B"]] {
+        let add = songs.map(|name| format!("song add {name}"));
+        let mut r = desk(&add.each_ref().map(String::as_str));
+        say(&mut r, "song go 1");
+        for line in ["song 1 off", "undo", "redo"] {
+            say(&mut r, line);
+            // Undo does not bring the current song back.
+            assert_eq!(current(&r), json!(null), "{songs:?} {line}");
+        }
+        assert_eq!(say(&mut r, "song next"), format!("song 1 {}", songs[1]));
+    }
+    let mut r = desk(&["song add A", "song add B", "song add A", "song go 3"]);
+    say(&mut r, "song 3 off");
+    assert_eq!(current(&r), 2);
+    say(&mut r, "undo");
+    assert_eq!(current(&r), 2);
+}
+
+#[test]
+fn a_step_with_spaces_around_it_cannot_make_a_macro_run_itself() {
+    let mut r = set();
+    say(&mut r, "song 1 do run Low");
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    for (text, why) in [
+        (" song go 1", "a macro cannot do this"),
+        ("  song next ", "a macro cannot do this"),
+        (" run 1", "runs itself"),
+        ("run  1 ", "runs itself"),
+    ] {
+        let mut show = show.clone();
+        show["macros"]["macro-1"] = json!([[{ "text": text }]]);
+        let mut r = by_hand(&show);
+        for line in ["song go 1", "run Low"] {
+            let e = r.command(line, 0).unwrap_err();
+            assert!(e.contains(why), "{text:?} {line}: {e}");
+        }
+        assert_eq!(current(&r), json!(null), "{text:?}");
+    }
+}

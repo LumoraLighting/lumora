@@ -445,7 +445,9 @@ fn moved(old: &[Song], at: usize, new: &[Song]) -> Option<usize> {
     if old.len() == new.len() && start == at && end == old.len() - at - 1 {
         return Some(at);
     }
-    let found = new.iter().enumerate().filter(|(_, song)| **song == old[at]);
+    // It is elsewhere if songs were moved, not if some were taken out.
+    let found = new.iter().enumerate();
+    let found = found.filter(|(_, song)| new.len() >= old.len() && **song == old[at]);
     let found = found.map(|(i, _)| i).min_by_key(|i| i.abs_diff(at));
     // Only taken out.
     found.or_else(|| at.checked_sub(1).filter(|_| start == at))
@@ -1116,6 +1118,10 @@ impl Runner {
             self.waiting.retain(|w| last.is_none() || w.gesture != last);
         }
         let reply = self.one(line, now_us);
+        if let Ok(Reply::Text(text)) = &reply {
+            // Redo says which command it did again.
+            self.song_taken_out(text.strip_prefix("redone: ").unwrap_or(line));
+        }
         self.follow_song();
         let reply = reply?;
         if matches!(reply, Reply::Text(_)) {
@@ -1247,6 +1253,8 @@ impl Runner {
     ) -> Result<Option<Duration>, String> {
         // Now, as it can have got another number while the macro waited.
         let line = self.editor.command_of(line)?;
+        // As it is read when done, also with spaces around it.
+        let line = line.trim();
         match line.split_once(' ') {
             Some(("wait", words)) => return self.wait(words, now_us).map(Some),
             Some(("run", which)) => {
@@ -1262,7 +1270,7 @@ impl Runner {
             Some(("song", _)) => return Err("a macro cannot do this".into()),
             _ => {}
         }
-        match self.one(&line, now_us)? {
+        match self.one(line, now_us)? {
             Reply::Text(_) => Ok(None),
             _ => Err("a macro cannot do this".into()),
         }
@@ -1580,6 +1588,25 @@ impl Runner {
                 Err(format!("{called}: {e}"))
             }
         }
+    }
+
+    /// Follow `song NUMBER off` by its number, as the setlist alone does not
+    /// say which of two equal songs was taken out.
+    fn song_taken_out(&mut self, line: &str) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let ["song", number, "off"] = words[..] else {
+            return;
+        };
+        let (Some((at, _)), Ok(number)) = (&self.song, number.parse::<usize>()) else {
+            return;
+        };
+        let (at, gone) = (*at, number.saturating_sub(1));
+        let now = match gone <= at {
+            true => at.checked_sub(1),
+            false => Some(at),
+        };
+        let songs = &self.editor.show().songs;
+        self.song = now.map(|now| (now, songs.clone()));
     }
 
     /// Keep the current song the same one after the setlist has changed. If it
