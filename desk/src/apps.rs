@@ -5,9 +5,9 @@
 //! its own, which it sends with everything it asks. `API.md` says how they ask,
 //! [`crate::mcp`] is the way for AI, and [`crate::web`] is where they come in.
 
-use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,8 @@ use crate::runner::Runner;
 pub const NOBODY: &str = "Lumora does not know this key, or other programs are turned off";
 /// At a time.
 pub const MAX_LINES: usize = 500;
+/// In bytes. A new key is written with two letters for each.
+pub(crate) const KEY_BYTES: usize = 32;
 
 /// What a program may do. Each may also do what those before it may.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -187,9 +189,15 @@ pub struct Apps {
     calls: u64,
 }
 
-fn new_key() -> String {
-    let part = || RandomState::new().build_hasher().finish();
-    format!("{:016x}{:016x}", part(), part())
+/// From the secure random source of the system.
+pub(crate) fn new_key() -> Result<String, String> {
+    let mut bytes = [0; KEY_BYTES];
+    getrandom::fill(&mut bytes).map_err(|e| format!("the system gives no random key: {e}"))?;
+    Ok(bytes.iter().fold(String::new(), |mut key, b| {
+        // Writing to a string does not fail.
+        let _ = write!(key, "{b:02x}");
+        key
+    }))
 }
 
 /// All of it takes the same time, wherever the first difference is.
@@ -245,7 +253,7 @@ impl Apps {
                     (format!("{name} may {} now", may.word()), None)
                 }
                 None => {
-                    let key = new_key();
+                    let key = new_key()?;
                     let app = App {
                         key: key.clone(),
                         may,
@@ -258,7 +266,7 @@ impl Apps {
             },
             Order::Key(name) => {
                 let app = apps.get_mut(&name).ok_or_else(|| missing(&name))?;
-                app.key = new_key();
+                app.key = new_key()?;
                 let text = format!(
                     "the new key of {name} is {}. The old one is no use now",
                     app.key

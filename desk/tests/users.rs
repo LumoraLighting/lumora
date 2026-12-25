@@ -101,12 +101,24 @@ fn a_damaged_file_is_left_as_it_is() {
     );
     let short = r#"[{"name":"Kim","role":"look","key":""}]"#;
     let wrong_role = format!(r#"[{{"name":"Kim","role":"{key}","key":"{key}"}}]"#);
-    for text in ["", "[{", &twice, short, &wrong_role] {
+    let one_key = format!(
+        r#"[{{"name":"Kim","role":"look","key":"{key}"}},{{"name":"Bo","role":"play","key":"{key}"}}]"#
+    );
+    // Name and key the wrong way round.
+    let swapped = format!(r#"[{{"name":"{key}","role":"look","key":"Kim"}}]"#);
+    for text in ["", "[{", &twice, &one_key, short, &wrong_role, &swapped] {
         std::fs::write(&file, text).unwrap();
         let (users, wrong) = Users::open(&home);
         let wrong = wrong.expect(text);
         assert!(wrong.contains("users.json"), "{wrong}");
         assert!(!wrong.contains(&key), "{wrong}");
+        assert!(!wrong.contains("Kim") && !wrong.contains("Bo"), "{wrong}");
+        if text == one_key {
+            assert!(
+                wrong.ends_with(": users 1 and 2 have the same key"),
+                "{wrong}"
+            );
+        }
         for words in ["add Bo look", "remove Kim"] {
             assert_eq!(tell(&users, words).unwrap_err(), wrong);
         }

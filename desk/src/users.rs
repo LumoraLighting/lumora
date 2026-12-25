@@ -5,19 +5,16 @@
 //! read each time, so one who was removed is gone at once, also if another
 //! Lumora took them away.
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::apps::{same, Right};
+use crate::apps::{new_key, same, Right, KEY_BYTES};
 use crate::autosave::write_private;
 
 /// In letters.
 const MAX_NAME: usize = 64;
-/// In bytes. The key is written with two letters for each.
-const KEY_BYTES: usize = 32;
 
 /// What the user at the computer wants with them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,17 +54,6 @@ fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-/// From the secure random source of the system.
-fn new_key() -> Result<String, String> {
-    let mut bytes = [0; KEY_BYTES];
-    getrandom::fill(&mut bytes).map_err(|e| format!("the system gives no random key: {e}"))?;
-    Ok(bytes.iter().fold(String::new(), |mut key, b| {
-        // Writing to a string does not fail.
-        let _ = write!(key, "{b:02x}");
-        key
-    }))
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct User {
@@ -76,18 +62,27 @@ struct User {
     key: String,
 }
 
-/// An error if it is not what Lumora writes.
+/// An error if it is not what Lumora writes. It names entries by number only, as
+/// after a slip in an edit by hand any field can hold a key.
 fn check(all: &[User]) -> Result<(), String> {
     for (i, user) in all.iter().enumerate() {
+        let n = i + 1;
         if name_of(&user.name).as_ref() != Ok(&user.name) {
-            return Err(format!("user {} has a name that cannot be", i + 1));
+            return Err(format!("user {n} has a name that cannot be"));
         }
         let hex = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
         if user.key.len() != 2 * KEY_BYTES || !user.key.bytes().all(hex) {
-            return Err(format!("the key of {} is not one", user.name));
+            return Err(format!("the key of user {n} is not one"));
         }
-        if all[..i].iter().any(|u| same_name(&u.name, &user.name)) {
-            return Err(format!("{} is there twice", user.name));
+        for (j, other) in all[..i].iter().enumerate() {
+            let what = if same_name(&other.name, &user.name) {
+                "name"
+            } else if other.key == user.key {
+                "key"
+            } else {
+                continue;
+            };
+            return Err(format!("users {} and {n} have the same {what}", j + 1));
         }
     }
     Ok(())
