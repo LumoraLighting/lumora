@@ -53,7 +53,7 @@ Without --unicast, the show says where each universe goes, see output. In a new 
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
 OSC is not listened for until you say so, for example osc on 9000.
-MIDI inputs are used once you choose them, see midi and midi NAME on. The show keeps the choice.
+MIDI inputs are used once you choose them, see midi, midi NAME on and midi clock NAME. The show keeps the choice.
 An engine that crashes is started again. The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
 show to take over, or use --stop-engine to end it. q ends both.";
 
@@ -966,9 +966,12 @@ fn run(args: Args) -> Result<(), String> {
         // What an input could not do.
         let mut failed = Vec::new();
         if let Some((feed, watcher)) = &midi {
+            // Before it is opened, so that nothing of its clock is missed.
+            feed.waiting()
+                .follow_clock(runner.midi_clock(), runner.midi_clock_lost());
             // Opened with the show, and after each change of the choice.
-            if *runner.midi_chosen() != chosen {
-                chosen = runner.midi_chosen().clone();
+            if runner.midi_wanted() != chosen {
+                chosen = runner.midi_wanted();
                 watcher.set_wanted(chosen.clone());
             }
             for news in runner.set_midi(watcher.view()) {
@@ -976,6 +979,10 @@ fn run(args: Args) -> Result<(), String> {
             }
             failed = runner.let_go_midi(0);
             // Not kept locked while it is done.
+            let read = feed.waiting().take_clock();
+            if let Some(read) = read {
+                failed.extend(runner.clock_sync(read, 0).err());
+            }
             let moved = feed.waiting().take();
             if let Some(moved) = moved {
                 failed.extend(runner.midi(&moved, 0).err());

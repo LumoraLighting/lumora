@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumora_engine::cells;
 use lumora_engine::client::Client;
-use lumora_engine::cues::{group_of, CueList, Shift};
+use lumora_engine::cues::{group_of, CueList, Shift, MAX_TEMPO, MIN_TEMPO};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT, VARIABLES};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::formula::Formula;
@@ -41,6 +41,7 @@ use serde_json::{json, Value};
 use crate::actions;
 use crate::apps;
 use crate::canvas::{self, Page};
+use crate::clock::Reading;
 use crate::controls::{check_input, Control, Fader, Moved};
 use crate::editor::{self, Editor, Place, Target};
 use crate::families::Families;
@@ -839,6 +840,12 @@ impl Runner {
     /// Say where a tempo source is, see [`Do::Sync`]. Unlike a command it is
     /// not recorded.
     pub fn sync(&mut self, at: Timing, now_us: i64) -> Result<(), String> {
+        // A page sends it too, and the two would take turns.
+        if let Some(name) = self.midi_clock().filter(|_| at.source == TempoSource::Midi) {
+            return Err(format!(
+                "Lumora reads the MIDI clock itself, from {name}: midi clock off ends that"
+            ));
+        }
         self.link.act(Do::Sync(at), now_us).map(drop)
     }
 
@@ -1262,6 +1269,50 @@ impl Runner {
         &self.editor.show().midi
     }
 
+    /// The name of the MIDI input whose clock the show uses.
+    pub fn midi_clock(&self) -> Option<&str> {
+        self.editor.show().midi_clock.as_deref()
+    }
+
+    /// Whether the input of the clock is not there.
+    pub fn midi_clock_lost(&self) -> bool {
+        let inputs = &self.midi.inputs;
+        self.midi_clock().is_some_and(|name| {
+            let lost = |i: &midi::Input| i.label == name && i.state == midi::State::Missing;
+            self.midi.problem.is_some() || inputs.iter().any(lost)
+        })
+    }
+
+    /// The MIDI inputs to open: for controls, and for the clock.
+    pub fn midi_wanted(&self) -> BTreeSet<String> {
+        let mut wanted = self.midi_chosen().clone();
+        wanted.extend(self.midi_clock().map(String::from));
+        wanted
+    }
+
+    /// Say where the MIDI clock is, as [`Do::Sync`]. One that came more than a
+    /// second ago is of no use and left out.
+    pub fn clock_sync(&mut self, read: Reading, now_us: i64) -> Result<(), String> {
+        let ago = read.at.elapsed();
+        if self.midi_clock().is_none() || ago > Duration::from_secs(1) {
+            return Ok(());
+        }
+        // Jitter can put a clock at either end a little outside.
+        if !(19.5..=303.0).contains(&read.tempo) {
+            return Err("Lumora takes a MIDI clock of 20 to 300 BPM".into());
+        }
+        let tempo = (read.tempo * SPEED_UNIT).round();
+        let tempo = tempo.clamp(f64::from(MIN_TEMPO), f64::from(MAX_TEMPO));
+        let at = Timing {
+            source: TempoSource::Midi,
+            tempo: tempo as u16,
+            beat: read.beat,
+            within: read.within,
+            ago_us: ago.as_micros() as u64,
+        };
+        self.link.act(Do::Sync(at), now_us).map(drop)
+    }
+
     /// The MIDI inputs that are mapped as buttons, for [`crate::controls::Waiting`].
     pub fn midi_buttons(&self) -> BTreeSet<String> {
         let all = self.editor.show().controls.0.iter();
@@ -1334,7 +1385,7 @@ impl Runner {
     /// used ones, each only once for as long as it lasts.
     pub fn set_midi(&mut self, view: midi::View) -> Vec<String> {
         self.midi = view;
-        let chosen = self.midi_chosen();
+        let chosen = self.midi_wanted();
         let mut wrong = BTreeSet::new();
         if let Some(problem) = self.midi.problem.as_ref().filter(|_| !chosen.is_empty()) {
             wrong.insert(problem.clone());
@@ -1358,13 +1409,18 @@ impl Runner {
     }
 
     /// The inputs that there are and those that are used: the name, whether it
-    /// is used, whether it is missing, and why it cannot be opened.
+    /// is used for controls, whether it is missing, and why it cannot be opened.
+    /// The one of the clock is among them.
     fn midi_inputs(&self) -> Vec<(&str, bool, bool, Option<&str>)> {
         let chosen = self.midi_chosen();
+        let clock = self.midi_clock();
         let mut all: BTreeMap<&str, (bool, bool, Option<&str>)> = chosen
             .iter()
             .map(|name| (name.as_str(), (true, true, None)))
             .collect();
+        if let Some(name) = clock {
+            all.entry(name).or_insert((false, true, None));
+        }
         for input in &self.midi.inputs {
             let used = chosen.contains(&input.label);
             let (missing, why) = match &input.state {
@@ -1372,8 +1428,9 @@ impl Runner {
                 midi::State::Failed(e) => (false, Some(e.as_str())),
                 _ => (false, None),
             };
-            if used || !missing {
-                all.insert(&input.label, (used, missing, why.filter(|_| used)));
+            let wanted = used || clock == Some(input.label.as_str());
+            if wanted || !missing {
+                all.insert(&input.label, (used, missing, why.filter(|_| wanted)));
             }
         }
         let row = |(name, (used, missing, why))| (name, used, missing, why);
@@ -1384,7 +1441,10 @@ impl Runner {
     fn midi_text(&self) -> String {
         let mut lines: Vec<String> = self.midi.problem.iter().cloned().collect();
         for (name, used, missing, why) in self.midi_inputs() {
-            let used = if used { "used" } else { "not used" };
+            let mut used = if used { "used" } else { "not used" }.to_string();
+            if self.midi_clock() == Some(name) {
+                used += ", clock";
+            }
             let state = match (missing, why) {
                 (true, _) => ", missing".to_string(),
                 (false, Some(why)) => format!(", {why}"),
@@ -1404,6 +1464,7 @@ impl Runner {
         json!({
             "inputs": self.midi_inputs().into_iter().map(row).collect::<Vec<_>>(),
             "problem": self.midi.problem,
+            "clock": self.midi_clock(),
             "moved": self.moved.as_ref().map(|m| json!({ "input": m.input, "from": &*m.from })),
         })
     }
@@ -1535,7 +1596,10 @@ impl Runner {
             // What a song does needs its own right, and only now it is known
             // which song that is.
             let may_run = self.song_runs(line).map_or(Ok(()), |command| may(&command));
-            let chosen = self.midi_chosen().clone();
+            let chosen = (
+                self.midi_chosen().clone(),
+                self.midi_clock().map(String::from),
+            );
             let back = match self.song_runs(line).as_deref().unwrap_or(line).trim() {
                 "redo" => "undo",
                 _ => "redo",
@@ -1547,7 +1611,7 @@ impl Runner {
             });
             // Undo and redo can bring back another choice of inputs.
             let reply = reply.and_then(|text| {
-                if *self.midi_chosen() == chosen {
+                if *self.midi_chosen() == chosen.0 && self.midi_clock() == chosen.1.as_deref() {
                     return Ok(text);
                 }
                 self.command_in(Some(gesture), back, 0)?;
@@ -2251,8 +2315,13 @@ impl Runner {
                 reply += &format!(". For now everything goes to {to} only, because Lumora was started with --unicast");
             }
         }
-        if let ("midi", [ref name @ .., "on"]) = (word, &words[..]) {
-            let name = name.join(" ");
+        let added = match (word, &words[..]) {
+            ("midi", [ref name @ .., "on"]) => Some(name.join(" ")),
+            ("midi", ["clock", ref name @ ..]) if name != ["off"] => Some(name.join(" ")),
+            _ => None,
+        };
+        // Not for `midi NAME off`, which looks like a clock of one named NAME off.
+        if let Some(name) = added.filter(|_| words.last() != Some(&"off")) {
             let inputs = self.midi_inputs();
             if inputs
                 .iter()

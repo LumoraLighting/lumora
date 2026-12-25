@@ -1110,6 +1110,8 @@ pub struct Show {
     /// The names of the MIDI inputs that are used, see
     /// [`crate::midi::Input::label`].
     pub midi: BTreeSet<String>,
+    /// The MIDI input whose clock is the tempo source `midi`, by its label.
+    pub midi_clock: Option<String>,
     /// What was deleted and can be brought back.
     pub deleted: Trash,
 }
@@ -1234,6 +1236,7 @@ impl Default for Show {
             keys: Keys::default(),
             controls: Controls::default(),
             midi: BTreeSet::new(),
+            midi_clock: None,
             deleted: Trash::default(),
         }
     }
@@ -1643,6 +1646,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"midi\":{}", json!(self.midi)),
         };
+        let midi_clock = match &self.midi_clock {
+            None => String::new(),
+            Some(name) => format!(",\"midi_clock\":{}", json!(name)),
+        };
         let macros = self.macros.iter();
         let macros: Map<String, Value> =
             macros.map(|(id, m)| (id.clone(), json!(m.holds))).collect();
@@ -1761,7 +1768,7 @@ impl Show {
             effects += &format!(",\"engine_numbers\":{}", self.engine_numbers.0);
         }
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{midi}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{midi}{midi_clock}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -1917,6 +1924,13 @@ impl Show {
                     let all = BTreeSet::deserialize(value);
                     show.midi = all.map_err(|e| format!("midi: {e}"))?;
                     check_midi(&show.midi).map_err(|e| format!("midi: {e}"))?;
+                }
+                "midi_clock" => {
+                    let name = String::deserialize(value);
+                    let name = name.map_err(|e| format!("midi_clock: {e}"))?;
+                    check_midi(&BTreeSet::from([name.clone()]))
+                        .map_err(|e| format!("midi_clock: {e}"))?;
+                    show.midi_clock = Some(name);
                 }
                 "programmers" => {
                     let hands = Hands::deserialize(value);
