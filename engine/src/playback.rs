@@ -59,7 +59,8 @@
 //!   Only attributes that fade can have one. `amount`, `to` and the steps after
 //!   it (`to2` and so on) fade with the cue. The others change at once, or after
 //!   `amount` has faded out when the effect is released, so an effect keeps its
-//!   movement while it fades. Pausing holds effects too.
+//!   movement while it fades. A step that comes or goes while the effect stays
+//!   on fades from or to what it is without one. Pausing holds effects too.
 //! * The programmer goes together with the lists, as one with [`NORMAL`] priority that
 //!   sets a value when it is set by hand: the last one wins. So a cue that sets an
 //!   attribute takes it from the programmer, and what a cue only tracks does not. It
@@ -2995,7 +2996,17 @@ impl Playback {
                 }
                 None if t.released => t,
                 None if t.target == here.under && t.base == here.under => t.released(vt, s)?,
-                None if effects::split(&k.1).is_some_and(|(_, p)| p != Param::Amount) => {
+                // A step of an effect that stays on fades like a value.
+                None if effects::split(&k.1).is_some_and(|(attribute, p)| {
+                    let amount = (k.0.clone(), Param::Amount.of(attribute));
+                    let next = all.binary_search_by(|a| a.key.cmp(&amount));
+                    let stays = match next {
+                        Ok(i) => all[i].value > 0,
+                        Err(_) => self.is_on(&amount, Some(list)),
+                    };
+                    p != Param::Amount && !(p.is_goal() && stays)
+                }) =>
+                {
                     // Hold it until the amount has faded out. If that is let go
                     // too, a part may give it another time.
                     let attribute = effects::split(&k.1).map_or("", |(a, _)| a);
@@ -3156,6 +3167,22 @@ impl Playback {
         Ok(())
     }
 
+    /// Whether an effect is on by hand, or by a list other than `but`, and is not
+    /// on its way out.
+    fn is_on(&self, amount: &Key, but: Option<u64>) -> bool {
+        let own = self.programmer.get(amount).filter(|own| !own.passed);
+        let mut layers = self.tracks.get(&amount.0, &amount.1).into_iter().flatten();
+        own.is_some_and(|own| own.value > 0)
+            || layers.any(|l| but != Some(l.list) && !l.track.released && l.track.target > 0)
+    }
+
+    /// Whether an effect on this attribute is on, or can still be seen.
+    fn runs(&self, unit: &str, attribute: &str, vt: i64) -> bool {
+        let amount = (unit.to_string(), Param::Amount.of(attribute));
+        let mut layers = self.tracks.get(&amount.0, &amount.1).into_iter().flatten();
+        self.is_on(&amount, None) || layers.any(|l| l.track.value(vt) > 0)
+    }
+
     /// Add a layer to `pile` for what `list` did not hold.
     fn new_track(
         &self,
@@ -3201,9 +3228,16 @@ impl Playback {
             0 => default,
             _ => self.pile(k, &pile[..to], vt).value,
         };
-        // A new effect has its form and speed from the start of its fade.
+        // A new effect has its form and speed from the start of its fade. A step
+        // that is new to one that runs fades in.
         let from = match effects::split(&k.1) {
-            Some((_, p)) if p != Param::Amount && !shared => v,
+            Some((attribute, p))
+                if p != Param::Amount
+                    && !shared
+                    && !(p.is_goal() && self.runs(&k.0, attribute, vt)) =>
+            {
+                v
+            }
             _ => seen.get(k).copied().unwrap_or(old),
         };
         let begin = Begin {

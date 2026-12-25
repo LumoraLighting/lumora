@@ -1319,7 +1319,8 @@ fn a_cue_stores_and_fades_steps() {
     // There are three steps at once. The values of the others fade.
     assert_eq!(at(&mut p, 6 * S + S / 4)[1], 38_668);
     assert_eq!(at(&mut p, 6 * S + S / 2)[0], 31_000);
-    assert_eq!(at(&mut p, 6 * S + 5 * S / 6)[0], 30_000);
+    // The third step is new, so it fades in from nothing.
+    assert_eq!(at(&mut p, 6 * S + 5 * S / 6)[0], 17_500);
     assert_eq!(at(&mut p, 12 * S + S / 2)[0], 40_000);
     assert_eq!(at(&mut p, 12 * S + 3 * S / 4)[1], 28_768);
     // While the effect fades out, its steps stay where they are.
@@ -1355,4 +1356,54 @@ fn the_forms_from_before_steps_are_unchanged() {
         let expected = expected.map(|[dimmer, moved]| [dimmer, moved, moved]);
         assert_eq!(times.map(|t| at(&mut p, t)), expected, "form {form}");
     }
+}
+
+#[test]
+fn a_step_that_comes_or_goes_fades_while_the_effect_runs() {
+    let mut list = moving(
+        &["dimmer", "pan"],
+        &[("form", STEPS), ("steps", 2), ("amount", 65_535)],
+        &[("dimmer.to", 50_000), ("pan.to", step(8000))],
+    );
+    list.add_cue("2", "2", &[]).unwrap();
+    list.add_cue("3", "3", &[]).unwrap();
+    // Only cue 2 has a second step.
+    list.set_value("2", "f", "dimmer.to2", 40_000, true)
+        .unwrap();
+    list.set_value("2", "f", "pan.to2", step(-8000).into(), true)
+        .unwrap();
+    let mut p = started(&list);
+    // The second step is on at these times.
+    let second = |p: &mut Playback, t: i64| {
+        let [dimmer, pan, _] = at(p, t * S + 3 * S / 4);
+        (dimmer, pan)
+    };
+    assert_eq!(second(&mut p, 0), (0, 32_768));
+    p.go(1, &list, S, TEN).unwrap();
+    assert_eq!(second(&mut p, 6), (23_000, 28_168));
+    assert_eq!(second(&mut p, 11), (40_000, 24_768));
+    // The cue after it is without it again.
+    p.go(1, &list, 20 * S, TEN).unwrap();
+    assert_eq!(second(&mut p, 25), (17_000, 29_368));
+    assert_eq!(second(&mut p, 30), (0, 32_768));
+    // Going back brings it, and further back takes it away.
+    p.back(1, &list, 40 * S, TEN).unwrap();
+    assert_eq!(second(&mut p, 45), (23_000, 28_168));
+    p.back(1, &list, 60 * S, TEN).unwrap();
+    assert_eq!(second(&mut p, 65), (17_000, 29_368));
+    assert_eq!(second(&mut p, 70), (0, 32_768));
+}
+
+#[test]
+fn a_step_that_goes_with_its_effect_stays_while_that_fades_out() {
+    let mut list = moving(
+        &["dimmer"],
+        &[("form", STEPS), ("steps", 2), ("amount", 65_535)],
+        &[("dimmer.to", 50_000), ("dimmer.to2", 40_000)],
+    );
+    let out = [("f", "dimmer.amount", Some(0)), ("f", "dimmer.to2", None)];
+    list.add_cue("2", "2", &out).unwrap();
+    let mut p = started(&list);
+    p.go(1, &list, S, TEN).unwrap();
+    assert_eq!(at(&mut p, 6 * S + 3 * S / 4)[0], 17_000);
 }
