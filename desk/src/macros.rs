@@ -42,8 +42,9 @@ pub struct Recording {
 }
 
 /// These have the value last.
-const VALUES: [&str; 10] = [
+const VALUES: [&str; 11] = [
     "master", "tempo", "speed", "beats", "spread", "circle", "wave", "ramp", "step", "chase",
+    "smooth",
 ];
 
 fn shape(line: &str, sets: bool) -> Option<String> {

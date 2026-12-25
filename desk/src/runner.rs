@@ -49,7 +49,7 @@ use crate::masters::Scope;
 use crate::mvr::{self, Fixture};
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
-use crate::show::{List, Point, Show, CURVES};
+use crate::show::{Level, List, Point, Show, CURVES};
 use crate::track;
 use crate::why;
 
@@ -57,9 +57,45 @@ const APP: &str = "app NAME look, play or change lets a program in. app NAME key
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
 /// Commands that depend on the effects in the cues that are playing.
-const EFFECTS: [&str; 10] = [
-    "wave", "ramp", "step", "chase", "circle", "speed", "beats", "spread", "stop", "offset",
+const EFFECTS: [&str; 12] = [
+    "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed", "beats", "spread",
+    "stop", "offset",
 ];
+
+/// As in a cue: what snaps runs no effect without a form, so a preset cannot
+/// start one there. Each unit is taken by its own type.
+fn check_snapping(show: &Show, patch: &Units, types: &Types) -> Result<(), String> {
+    for (id, preset) in show.presets.iter() {
+        let layers = show.preset_shared(id);
+        for (name, level) in &preset.holds {
+            let Some((of, Param::Amount)) = effects::split(name) else {
+                continue;
+            };
+            let form = Param::Form.of(of);
+            // A form in a layer counts for all.
+            if layers.is_some_and(|l| l.all_names().any(|n| *n == form)) {
+                continue;
+            }
+            // What the preset starts on a unit: whether that snaps.
+            let started = patch.values().filter_map(|u| {
+                let how = types.get(&u.kind)?.transition(of)?;
+                level.get(&u.fixture).filter(|&v| v > 0)?;
+                let forms = preset.holds.get(&form);
+                let has_form = forms.and_then(|f| f.get(&u.fixture)).is_some();
+                Some((how == Transition::Snap && !has_form, how))
+            });
+            let started: Vec<_> = started.collect();
+            // One value for all units is of use if any of them can fade it.
+            let used =
+                matches!(level, Level::All(_)) && started.iter().any(|s| s.1 == Transition::Fade);
+            if !used && started.iter().any(|s| s.0) {
+                let preset = &preset.about.name;
+                return Err(format!("preset {preset}: {name} cannot be set"));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// An engine that speaks the same version never gives another kind of answer.
 /// The settings of one plugin, as text.
@@ -275,6 +311,7 @@ impl Runner {
                 return Err(format!("preset {name}: {a} cannot be set"));
             }
         }
+        check_snapping(&show, &patch, &rig.types)?;
         let playback = || rig::renderer(&patch, &rig.types).map(Playback::new);
         let fade = FadeSettings {
             delay_us: 0,

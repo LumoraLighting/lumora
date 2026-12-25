@@ -7,6 +7,8 @@
 //! * An effect moves between the value the attribute has without it and `to`.
 //!   Pan and tilt instead move around that value, and `amount` is the whole
 //!   width of the movement as a part of the range.
+//! * An attribute that snaps can only have [`Form::Steps`], and jumps whatever
+//!   `width` says. It never has a value between those of its steps.
 //! * [`Form::Steps`] goes through `to`, `to2` and so on, `steps` of them. On
 //!   pan and tilt each of them is a movement from the value underneath, stored as
 //!   an offset is, and `amount` scales it.
@@ -359,6 +361,9 @@ pub struct Clock {
     at_us: i64,
     speed: u16,
     beats: u16,
+    /// Whether it went through steps at the last update.
+    #[serde(default)]
+    steps: bool,
     /// Where in [`SpeedMasters`] the beat is that it follows with `beats`. A
     /// state from an engine with one beat has none, which is the first.
     #[serde(default)]
@@ -404,6 +409,42 @@ impl Serialize for Kept {
 impl<'de> Deserialize<'de> for Kept {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Kept, D::Error> {
         Vec::deserialize(d).map(Kept::Read)
+    }
+}
+
+/// Steps of pan and of tilt on the same unit, with the same speed and
+/// `speedby`, are at the same place in their cycle. One that had other steps before follows the one
+/// that has been stepping, or else tilt follows pan. With beats their place
+/// comes from the beat, so they are together on the same speed master.
+fn run_together(next: &mut [(u32, Clock)], kinds: &[(u16, u16)], stepped: &[bool], names: &Names) {
+    for tilt in 0..next.len() {
+        let (place, clock) = next[tilt];
+        if !clock.steps || clock.beats > 0 {
+            continue;
+        }
+        let Some((unit, name)) = names.at(place as usize) else {
+            continue;
+        };
+        let (attribute, cell) = cells::plain(name);
+        if attribute != "tilt" {
+            continue;
+        }
+        let pan = names.find(unit, &cells::of("pan", cell));
+        let pan = pan.and_then(|at| {
+            let at = u32::try_from(at).ok()?;
+            next.binary_search_by_key(&at, |(p, _)| *p).ok()
+        });
+        let Some(pan) = pan else {
+            continue;
+        };
+        let other = next[pan].1;
+        if !other.steps || other.beats > 0 || kinds[pan] != kinds[tilt] {
+            continue;
+        }
+        match stepped[tilt] && !stepped[pan] {
+            true => next[pan].1.phase = clock.phase,
+            false => next[tilt].1.phase = other.phase,
+        }
     }
 }
 
@@ -494,6 +535,8 @@ impl Clocks {
         let mut kinds = Vec::with_capacity(self.0.len());
         let mut new = Vec::new();
         let mut old = self.0.iter().peekable();
+        // Which of `next` had steps before.
+        let mut stepped = Vec::new();
         for &(place, params) in showing(running) {
             let own = params[Param::Speed.index()];
             let by = params[Param::Speedby.index()];
@@ -507,12 +550,18 @@ impl Clocks {
                 at_us: now_us,
                 speed,
                 beats,
+                steps: Form::from_code(params[Param::Form.index()]) == Form::Steps,
                 master,
             };
+            let mut had = false;
             match old.next_if(|(p, _)| *p == place) {
-                Some((_, old)) => clock.phase = old.phase_at(now_us, masters),
+                Some((_, old)) => {
+                    clock.phase = old.phase_at(now_us, masters);
+                    had = old.steps;
+                }
                 None => new.push(next.len()),
             }
+            stepped.push(had);
             next.push((place, clock));
             kinds.push((own, by));
         }
@@ -543,6 +592,7 @@ impl Clocks {
                 next[i].1.phase = phase;
             }
         }
+        run_together(&mut next, &kinds, &stepped, names);
         self.0 = next;
     }
 
@@ -551,7 +601,7 @@ impl Clocks {
         &self,
         values: &mut [Option<u16>],
         running: &Running,
-        (names, defaults): (&Names, &[u16]),
+        (names, defaults, snaps): (&Names, &[u16], &[bool]),
         variables: &Variables,
         now_us: i64,
         masters: &SpeedMasters,
@@ -567,7 +617,7 @@ impl Clocks {
             .collect();
         let before = &*values;
         let moved = crew::split(&running, 2000, |running| {
-            let each = running.iter().map(|&(&(place, params), clock)| {
+            let each = running.iter().filter_map(|&(&(place, params), clock)| {
                 let at = place as usize;
                 let value = |p: Param| f64::from(params[p.index()]);
                 let part = |p| value(p) / FULL;
@@ -576,6 +626,13 @@ impl Clocks {
                 let offset = value(Param::Phase) / 65536.0;
                 let phase = (clock + offset).rem_euclid(1.0);
                 let form = Form::from_code(params[Param::Form.index()]);
+                // What snaps only has steps, and is never between two values:
+                // the effect is all there or not at all, and it jumps.
+                let snap = snaps[at];
+                if snap && form != Form::Steps {
+                    return None;
+                }
+                let width = if snap { 0.0 } else { part(Param::Width) };
                 let position = names.at(at).is_some_and(|(_, a)| is_position(a));
                 let turn = || form.at(phase, value(Param::Width) / 65536.0);
                 // From the value underneath to where the effect is.
@@ -583,7 +640,7 @@ impl Clocks {
                     Form::Steps => {
                         let count = usize::from(params[Param::Steps.index()]);
                         let count = count.clamp(2, MAX_STEPS);
-                        steps(phase, part(Param::Width), count, |n| {
+                        steps(phase, width, count, |n| {
                             let step = params[Param::step(n).index()];
                             if position {
                                 f64::from(offset_of(step))
@@ -599,8 +656,14 @@ impl Clocks {
                 // Not before now: at a level of 0 the cycle still goes on.
                 let level = level_of(variables, params[Param::Sizeby.index()]);
                 let size = part(Param::Amount) * (f64::from(level) / FULL);
+                // What snaps is all there or not at all.
+                let size = match snap {
+                    true if size <= 0.5 => return None,
+                    true => 1.0,
+                    false => size,
+                };
                 let out = base + way * size;
-                (at, out.round().clamp(0.0, FULL) as u16)
+                Some((at, out.round().clamp(0.0, FULL) as u16))
             });
             each.collect::<Vec<_>>()
         });

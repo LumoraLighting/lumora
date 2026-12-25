@@ -91,6 +91,8 @@ fn show() -> Runner {
         "g",
         "f 1 2",
         "wave dimmer 100",
+        // For smooth, which is only for steps.
+        "steps dimmer 100 0",
         "offset dimmer 10",
         "programmer 2 Blue",
         "cyan 100",

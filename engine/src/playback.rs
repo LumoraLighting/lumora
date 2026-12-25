@@ -56,7 +56,10 @@
 //!   another list or the programmer lights waits, and one that another list
 //!   holds in any way is left alone.
 //! * Values such as `dimmer.speed` describe an effect, see [`crate::effects`].
-//!   Only attributes that fade can have one. `amount`, `to` and the steps after
+//!   An attribute that snaps can only have steps: another form is refused when
+//!   it is set, and never runs if a cue holds it. All its effect values change
+//!   at once. A cue cannot start an effect on it without saying the form.
+//!   `amount`, `to` and the steps after
 //!   it (`to2` and so on) fade with the cue. The others change at once, or after
 //!   `amount` has faded out when the effect is released, so an effect keeps its
 //!   movement while it fades. A step that comes or goes while the effect stays
@@ -83,8 +86,8 @@ use crate::cells;
 use crate::crew;
 use crate::cues::{self, part_of, Aim, Changes, CueList, Delays};
 use crate::effects::{
-    self, is_offset, speed_master, Beat, Clocks, Param, Params, Running, SpeedMasters, Variables,
-    DEFAULT_TEMPO, NO_OFFSET, SPEED_MASTERS, VARIABLES,
+    self, is_offset, speed_master, Beat, Clocks, Form, Param, Params, Running, SpeedMasters,
+    Variables, DEFAULT_TEMPO, NO_OFFSET, SPEED_MASTERS, VARIABLES,
 };
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
@@ -1040,13 +1043,10 @@ impl Playback {
         if self.renderer.default_of(fixture, attribute).is_none() {
             if let Some((attribute, param)) = effects::split(attribute) {
                 let (_, snap) = self.settable(fixture, attribute)?;
-                return if param == Param::Offset {
-                    Ok((NO_OFFSET, snap))
-                } else if snap {
-                    Err(Error::NoEffect)
-                } else {
-                    Ok((param.unset(attribute), !param.fades()))
-                };
+                return Ok(match param {
+                    Param::Offset => (NO_OFFSET, snap),
+                    _ => (param.unset(attribute), snap || !param.fades()),
+                });
             }
         }
         let default = self
@@ -1074,6 +1074,12 @@ impl Playback {
     ) -> Result<(), Error> {
         self.settable(fixture, attribute)?;
         let value = u16::try_from(value).map_err(|_| merge::Error::InvalidValue)?;
+        let form = effects::split(attribute).filter(|(_, p)| *p == Param::Form);
+        if let Some((of, _)) = form {
+            if self.settable(fixture, of)?.1 && value != Form::Steps.code() {
+                return Err(Error::NoEffect);
+            }
+        }
         let key = (fixture.to_string(), attribute.to_string());
         self.glides.retain(|k, g| *k != key || g.to == Some(value));
         self.enter(key, value, self.count)
@@ -2379,7 +2385,7 @@ impl Playback {
         let defaults = self.renderer.defaults();
         let mut out = plain.clone();
         effects::shift(&mut out, running, defaults);
-        let rig = (names.as_ref(), defaults);
+        let rig = (names.as_ref(), defaults, self.renderer.snaps());
         self.clocks.apply(
             &mut out,
             running,
@@ -2611,6 +2617,23 @@ impl Playback {
         Ok(())
     }
 
+    /// What snaps runs no effect without a form, as it could only be a sine.
+    fn check_effects(&self, target: &[Aim]) -> Result<(), Error> {
+        for &Aim { key, value, .. } in target {
+            let Some((attribute, Param::Amount)) = effects::split(&key.1) else {
+                continue;
+            };
+            if value == 0 || !self.settable(&key.0, attribute)?.1 {
+                continue;
+            }
+            let form = Param::Form.of(attribute);
+            if !target.iter().any(|a| a.key.0 == key.0 && a.key.1 == form) {
+                return Err(Error::NoEffect);
+            }
+        }
+        Ok(())
+    }
+
     fn start(
         &mut self,
         list: u64,
@@ -2623,6 +2646,7 @@ impl Playback {
         let vt = now_us.checked_sub(offset).ok_or(Error::TimeOverflow)?;
         let (plan, ready) = self.ahead(list, cues, cue_id)?;
         let mut target = ahead(cues.aims(cue_id)?, cues.changes(cue_id)?, &plan, &ready);
+        self.check_effects(&target)?;
         if cues.asserts(cue_id)? {
             target.iter_mut().for_each(|aim| aim.set = true);
         }

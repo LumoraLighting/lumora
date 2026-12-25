@@ -179,7 +179,10 @@ pub fn takes(profile: &Profile, name: &str) -> bool {
     match (profile.transition(name), effects::split(name)) {
         (Some(t), _) => t != Transition::Locked,
         (None, Some((attribute, Param::Offset))) => takes(profile, attribute),
-        (None, Some((attribute, _))) => profile.transition(attribute) == Some(Transition::Fade),
+        // What snaps can only have steps, see [`crate::effects`].
+        (None, Some((attribute, _))) => profile
+            .transition(attribute)
+            .is_some_and(|t| t != Transition::Locked),
         (None, None) => false,
     }
 }
