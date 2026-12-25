@@ -672,10 +672,12 @@ function effectLibrary(body) {
   off.title = "End the library effects on the selection";
   let editing = false; // a press on an effect opens its editor
   let opened = null; // the id of the effect in the editor
+  let show = null; // which opening of a show that id is of
+  const shut = () => { opened = null; editing = false; edit.ariaPressed = false; };
   const edit = button("Edit", () => { editing = !editing; edit.ariaPressed = editing; });
   edit.ariaPressed = false;
   edit.title = "Then press the effect to change";
-  const editor = effectEditor(() => { opened = null; editing = false; edit.ariaPressed = false; draw(); });
+  const editor = effectEditor(() => { shut(); draw(); });
   const ends = make("div", "row");
   ends.append(off, edit);
   controls.append(sliders.size.e, sliders.rate.e, ends);
@@ -702,6 +704,7 @@ function effectLibrary(body) {
     const b = button("", () => {
       if (!editing) return ask(`effect ${number}`);
       opened = state.effects.find((o) => Number(o.number) === Number(number))?.id ?? null;
+      show = state.opened;
       draw();
     });
     b.append(make("small", "", number), make("span", "", name), make("small", "kind", leftOut ? `${kind}, not played` : kind));
@@ -712,8 +715,10 @@ function effectLibrary(body) {
     return b;
   });
   const draw = () => {
-    const now = state.effects.find((o) => o.id === opened);
-    if (!now) { opened = null; editor.close(); }
+    // Another show can have another effect with the same id.
+    const now = show === state.opened ? state.effects.find((o) => o.id === opened) : undefined;
+    if (opened !== null && !now) shut();
+    if (!now) editor.close();
     box.hidden = Boolean(now);
     editor.e.hidden = !now;
     if (now) return editor.draw(now);

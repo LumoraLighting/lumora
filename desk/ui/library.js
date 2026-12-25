@@ -163,6 +163,16 @@ function effectEditor(done) {
   });
   const fillPresets = filled(preset, ([value, text]) => new Option(text, value));
   levels.append(preset.row);
+  // A bare number is percent, also where the chart shows degrees or kelvin.
+  const unitHint = make("p", "none");
+  const showHint = () => {
+    const physical = state.attributes.find((a) => a.name === attribute.value)?.physical;
+    const example = showing === "real" && physical ? (physical.unit === "K" ? "3200k" : "270deg") : null;
+    level.placeholder = example ?? "50, background";
+    unitHint.hidden = !example;
+    setText(unitHint, example ? `Write ${physical.unit === "K" ? "kelvin" : "degrees"} with the unit, as ${example}. A bare number is percent.` : "");
+  };
+  attribute.addEventListener("change", showHint);
   const buttons = make("div", "row");
   const units = button("Use the selected units", () => onOneRange("units"));
   units.title = "Deal the selected units out over the chosen steps";
@@ -180,8 +190,11 @@ function effectEditor(done) {
   const add = button("Add at the end", () => tell(`effect ${o.number} ${part} ${rows.length + 1} insert`));
   const remove = button("Delete", () => change("delete"));
   buttons.append(all, none, insert, add, remove, units);
-  tools.append(counted, buttons, times, levels);
+  tools.append(counted, buttons, times, levels, unitHint);
   e.append(top, general, note, chart, tools);
+  // A field that goes away with text in it still tells of the change. By then
+  // there is no effect to change, so it must not get to the field's listener.
+  e.addEventListener("change", (event) => { if (!o) event.stopPropagation(); }, true);
 
   const parts = () => (part === "step" ? o.effect.kind.Step.steps : o.effect.kind.Absolute);
   /** How long each part of a time is. With beats they are shares of the cycle. */
@@ -256,10 +269,11 @@ function effectEditor(done) {
   };
 
   const draw = (now) => {
-    const fresh = o?.id !== now.id;
-    o = now;
-    const { effect } = o;
+    const { effect } = now;
     const [kind, of] = Object.entries(effect.kind)[0];
+    // Another kind has other rows and fields.
+    const fresh = o?.id !== now.id || Object.keys(o.effect.kind)[0] !== kind;
+    o = now;
     setText(heading, `${o.number}: ${effectKind(effect)} effect`);
     if (fresh) {
       chosen = new Set();
@@ -311,6 +325,7 @@ function effectEditor(done) {
     const own = parts().flatMap((p) => Object.keys(part === "step" ? { ...p.on, ...p.off } : p.levels));
     const was = attribute.value;
     if (fillAttributes([...new Set([...own, ...state.attributes.map((a) => a.name)])]) && was) attribute.value = was;
+    showHint();
     fillPresets([["", "Choose"], ...state.presets.map((p) => [String(p.number), `${p.number} ${p.name}`])]);
     showChosen(fresh);
   };
