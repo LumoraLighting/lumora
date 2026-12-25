@@ -86,7 +86,8 @@ use crate::cells;
 use crate::crew;
 use crate::cues::{self, part_of, Aim, Changes, CueList, Delays};
 use crate::effects::{
-    self, is_offset, Beat, Clocks, Form, Param, Params, Running, DEFAULT_TEMPO, NO_OFFSET,
+    self, is_offset, Beat, Clocks, Form, Param, Params, Running, Variables, DEFAULT_TEMPO,
+    NO_OFFSET, VARIABLES,
 };
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
@@ -601,6 +602,8 @@ pub struct Saved {
     masters: Masters,
     #[serde(default)]
     levels: Levels,
+    #[serde(default)]
+    variables: Variables,
     freeze: bool,
     /// See [`Playback::pass`]. The rest of the programmer is not in here.
     pub passed: Vec<Key>,
@@ -889,6 +892,8 @@ pub struct Playback {
     paused_at: Option<i64>,
     clocks: Clocks,
     beat: Beat,
+    /// See [`Playback::set_variable`].
+    variables: Variables,
     /// 65535 is full.
     master: u16,
     blackout: bool,
@@ -917,6 +922,7 @@ impl Playback {
             paused_at: None,
             clocks: Clocks::default(),
             beat: Beat::new(DEFAULT_TEMPO),
+            variables: Variables::new(),
             master: u16::MAX,
             blackout: false,
             holding: Holding::default(),
@@ -938,6 +944,7 @@ impl Playback {
             blackout: self.blackout,
             masters: self.holding.masters().clone(),
             levels: self.holding.levels().clone(),
+            variables: self.variables.clone(),
             freeze: self.freeze,
             passed: self.passed_keys(),
             lost: self.lost.clone(),
@@ -956,6 +963,7 @@ impl Playback {
         self.paused_at = saved.paused_at;
         self.clocks = Clocks::take(saved.clocks, self.renderer.places());
         self.beat = saved.beat;
+        self.variables = saved.variables;
         self.master = saved.master;
         self.blackout = saved.blackout;
         self.holding.set(saved.masters);
@@ -2160,6 +2168,17 @@ impl Playback {
         Ok(())
     }
 
+    /// The level of a variable, for the effects that name it. 65535 is 100 %,
+    /// which is also what one without a level counts as. Returns whether there
+    /// is such a variable.
+    pub fn set_variable(&mut self, number: u16, level: u16) -> bool {
+        let is_one = (1..=VARIABLES).contains(&number);
+        if is_one {
+            self.variables.insert(number, level);
+        }
+        is_one
+    }
+
     pub fn master(&self) -> u16 {
         self.master
     }
@@ -2354,13 +2373,9 @@ impl Playback {
         let defaults = self.renderer.defaults();
         let mut out = plain.clone();
         effects::shift(&mut out, running, defaults);
-        self.clocks.apply(
-            &mut out,
-            running,
-            (names, defaults, self.renderer.snaps()),
-            vt,
-            &self.beat,
-        );
+        let rig = (names.as_ref(), defaults, self.renderer.snaps());
+        self.clocks
+            .apply(&mut out, running, rig, &self.variables, vt, &self.beat);
         for holding in self.held_by(vt) {
             holding.hold(&mut out, defaults);
         }
@@ -2403,7 +2418,8 @@ impl Playback {
         }
         self.course = Some(course);
         let names = self.renderer.places();
-        self.clocks.update(&running, names, vt, &self.beat);
+        self.clocks
+            .update(&running, names, &self.variables, vt, &self.beat);
         let drawn = self.finish(plain, &running, vt);
         self.renderer.draw(drawn.output.values(), frames)?;
         Ok(drawn)

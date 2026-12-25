@@ -7,9 +7,12 @@ use std::sync::Arc;
 use lumora_engine::cues::{time_of, CueList, Times};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::formula::Formula;
+use lumora_engine::masters::{Does, Master, Masters};
 use lumora_engine::patch::Patch;
 use lumora_engine::playback::{Mix, Playback, Shape};
 use lumora_engine::profile::{Attribute, Profile, Renderer, Transition, FRAME_SIZE};
+use lumora_engine::stage::Stage;
+use lumora_engine::wire::{decode, encode, Do};
 
 const S: i64 = 1_000_000;
 const NOW: FadeSettings = fade(0);
@@ -1463,4 +1466,257 @@ fn what_snaps_has_steps_that_jump_and_no_other_effect() {
     p.set_programmer("f", "gobo.form", STEPS.into()).unwrap();
     let alone = cues(&[&[("gobo.amount", 65_535), ("gobo.to", 9000)]]);
     assert!(p.go(1, &alone, 0, NOW).is_err());
+}
+
+const FOLLOW: u16 = 5;
+const HALF: u16 = 32_768;
+const QUARTER: u16 = 16_384;
+
+/// Sines at one cycle a second: the dimmer from 10000 to 50000, and pan around
+/// 30000 over half the range. Variable 1 has their size, 2 their speed.
+fn varied() -> CueList {
+    moving(
+        &["dimmer", "pan"],
+        &[("sizeby", 1), ("speedby", 2)],
+        &[
+            ("dimmer", 10_000),
+            ("dimmer.to", 50_000),
+            ("dimmer.amount", 65_535),
+            ("pan", 30_000),
+            ("pan.amount", 32_768),
+        ],
+    )
+}
+
+fn set(p: &mut Playback, number: u16, level: u16) {
+    assert!(p.set_variable(number, level));
+}
+
+#[test]
+fn a_variable_multiplies_the_size() {
+    // The top of the sine, and pan a quarter of the range up.
+    for (level, seen) in [
+        (65_535, [50_000, 46_384]),
+        (HALF, [30_000, 38_192]),
+        (QUARTER, [20_000, 34_096]),
+        (0, [10_000, 30_000]),
+    ] {
+        let mut p = started(&varied());
+        set(&mut p, 1, level);
+        let [dimmer, pan, _] = at(&mut p, S / 2);
+        assert_eq!([dimmer, pan], seen, "{level}");
+    }
+}
+
+#[test]
+fn a_size_of_nothing_keeps_the_cycle() {
+    let mut p = started(&varied());
+    set(&mut p, 1, 0);
+    assert_eq!(at(&mut p, S / 4)[0], 10_000);
+    set(&mut p, 1, 65_535);
+    assert_eq!(at(&mut p, S / 2)[0], 50_000);
+}
+
+#[test]
+fn a_variable_multiplies_the_speed_without_a_jump() {
+    let mut p = started(&varied());
+    assert_eq!(at(&mut p, S / 4)[0], 30_000);
+    set(&mut p, 2, HALF);
+    assert_eq!(at(&mut p, S / 4)[0], 30_000);
+    // Half a second for a quarter of the cycle.
+    assert_eq!(at(&mut p, 3 * S / 4)[0], 50_000);
+    set(&mut p, 2, 0);
+    assert_eq!(at(&mut p, 3 * S / 4)[0], 50_000);
+    assert_eq!(at(&mut p, 10 * S)[0], 50_000);
+    set(&mut p, 2, 65_535);
+    assert_eq!(at(&mut p, 10 * S)[0], 50_000);
+    assert_eq!(at(&mut p, 10 * S + S / 4)[0], 30_000);
+}
+
+#[test]
+fn a_change_of_size_leaves_the_cycle_where_it_is() {
+    let mut p = started(&varied());
+    assert_eq!(at(&mut p, S / 2)[0], 50_000);
+    set(&mut p, 1, HALF);
+    assert_eq!(at(&mut p, S / 2)[0], 30_000);
+    assert_eq!(at(&mut p, 3 * S / 4)[0], 20_000);
+}
+
+#[test]
+fn speed_masters_and_variables_both_count() {
+    let mut p = started(&varied());
+    let master = Master {
+        does: Does::Speed,
+        ..Master::default()
+    };
+    p.set_masters(Masters {
+        all: BTreeMap::from([("s".to_string(), master)]),
+        ..Masters::default()
+    });
+    assert!(p.set_master_level("s", 20_000));
+    set(&mut p, 2, HALF);
+    at(&mut p, 0);
+    assert_eq!(at(&mut p, S / 2)[0], 50_000);
+}
+
+#[test]
+fn an_effect_on_the_beat_keeps_it() {
+    let list = moving(
+        &["dimmer"],
+        &[("speedby", 2), ("beats", 200)],
+        &[("dimmer.to", 50_000), ("dimmer.amount", 65_535)],
+    );
+    // Two beats at 120 take a second.
+    let mut p = started(&list);
+    set(&mut p, 2, QUARTER);
+    assert_eq!(at(&mut p, S / 2)[0], 50_000);
+    set(&mut p, 2, 0);
+    assert_eq!(at(&mut p, S)[0], 0);
+}
+
+#[test]
+fn a_variable_without_a_level_or_none_counts_as_all_of_it() {
+    let mut p = started(&varied());
+    set(&mut p, 3, 0);
+    assert_eq!(at(&mut p, S / 2)[..2], [50_000, 46_384]);
+    for number in [0, 65] {
+        assert!(!p.set_variable(number, 0));
+    }
+    // Neither is one a variable in a cue.
+    for number in [0, 65] {
+        let mut list = varied();
+        list.set_value("1", "f", "dimmer.sizeby", number, true)
+            .unwrap();
+        let mut p = started(&list);
+        set(&mut p, 1, 0);
+        set(&mut p, 64, 0);
+        assert_eq!(at(&mut p, S / 2)[0], 50_000, "{number}");
+    }
+}
+
+/// Follow on all three: the dimmer towards 50000, pan and tilt by 8000 and
+/// -4000 from where they are.
+fn following(amount: u16) -> CueList {
+    moving(
+        &["dimmer", "pan", "tilt"],
+        &[("form", FOLLOW), ("sizeby", 64), ("amount", amount)],
+        &[
+            ("dimmer", 10_000),
+            ("dimmer.to", 50_000),
+            ("pan", 30_000),
+            ("pan.to", step(8000)),
+            ("tilt", 40_000),
+            ("tilt.to", step(-4000)),
+        ],
+    )
+}
+
+#[test]
+fn follow_goes_as_far_as_the_variable_says() {
+    let mut p = started(&following(65_535));
+    // No level yet.
+    assert_eq!(at(&mut p, 0), [50_000, 38_000, 36_000]);
+    for (level, seen) in [
+        (0, [10_000, 30_000, 40_000]),
+        (QUARTER, [20_000, 32_000, 39_000]),
+        (HALF, [30_000, 34_000, 38_000]),
+        (65_535, [50_000, 38_000, 36_000]),
+    ] {
+        set(&mut p, 64, level);
+        // The time does not count.
+        for t in [S / 8, S / 2, 7 * S / 8] {
+            assert_eq!(at(&mut p, S + t), seen, "{level}");
+        }
+    }
+    // The amount and the level, each once.
+    let mut p = started(&following(HALF));
+    set(&mut p, 64, HALF);
+    assert_eq!(at(&mut p, S), [20_000, 32_000, 39_000]);
+}
+
+#[test]
+fn a_stored_cue_and_a_kept_state_give_the_same() {
+    let list = CueList::loads(&following(65_535).dumps()).unwrap();
+    let mut p = started(&list);
+    set(&mut p, 64, QUARTER);
+    let seen = at(&mut p, S / 3);
+    assert_eq!(seen, [20_000, 32_000, 39_000]);
+    let kept = serde_json::to_string(&p.save()).unwrap();
+    let mut next = head();
+    next.restore(serde_json::from_str(&kept).unwrap());
+    assert_eq!(at(&mut next, S / 3), seen);
+    // Releasing fades out what there is, with the variable as it is.
+    next.release(1, S, TEN).unwrap();
+    // The dimmer under it is half gone, and so is the amount.
+    assert_eq!(at(&mut next, 6 * S)[..2], [10_625, 32_384]);
+    assert_eq!(at(&mut next, 11 * S), [0, 32_768, 32_768]);
+}
+
+#[test]
+fn a_later_cue_changes_the_variable_at_once() {
+    let mut list = following(65_535);
+    list.add_cue("2", "2", &[]).unwrap();
+    list.set_value("2", "f", "dimmer.sizeby", 2, true).unwrap();
+    let mut p = started(&list);
+    set(&mut p, 64, HALF);
+    assert_eq!(at(&mut p, 0)[0], 30_000);
+    p.go(1, &list, S, TEN).unwrap();
+    assert_eq!(at(&mut p, S)[0], 50_000);
+}
+
+#[test]
+fn the_engine_takes_the_level_of_a_variable() {
+    let mut stage = Stage::new().unwrap();
+    let message = encode(&Do::Variable(64, 100)).unwrap();
+    assert!(stage.act(decode(&message).unwrap(), 0).is_ok());
+    for number in [0, 65] {
+        assert!(stage.act(Do::Variable(number, 0), 0).is_err());
+    }
+}
+
+#[test]
+fn a_new_effect_falls_in_by_its_own_speed_and_variable() {
+    let effect = |attribute: &str, speed: u16| {
+        [("speed", speed), ("speedby", 2), ("amount", 32_768)]
+            .map(|(p, v)| (format!("{attribute}.{p}"), v))
+    };
+    let mut first = vec![("dimmer.to".to_string(), 50_000)];
+    first.extend(effect("dimmer", 6000));
+    // Pan is half as fast as the dimmer, tilt as fast.
+    let mut second = effect("pan", 3000).to_vec();
+    second.extend(effect("tilt", 6000));
+    let first: Vec<(&str, u16)> = first.iter().map(|(a, v)| (a.as_str(), *v)).collect();
+    let second: Vec<(&str, u16)> = second.iter().map(|(a, v)| (a.as_str(), *v)).collect();
+    let list = cues(&[&first, &second]);
+    let mut p = started(&list);
+    at(&mut p, S / 4);
+    set(&mut p, 2, 0);
+    at(&mut p, S / 4);
+    p.go(1, &list, S / 4, NOW).unwrap();
+    // Pan starts its cycle. Tilt is with the dimmer, a quarter into it.
+    assert_eq!(at(&mut p, S / 4)[1..], [16_384, 32_768]);
+}
+
+#[test]
+fn a_variable_takes_steps_off_what_snaps_all_at_once() {
+    let list = cues(&[&[
+        ("gobo.amount", 65_535),
+        ("gobo.form", STEPS),
+        ("gobo.steps", 2),
+        ("gobo.to", 10 * 257),
+        ("gobo.to2", 200 * 257),
+        ("gobo.speed", 6000),
+        ("gobo.sizeby", 1),
+    ]]);
+    let mut p = playback();
+    p.go(1, &list, 0, NOW).unwrap();
+    for (t, level, seen) in [
+        (0, 40_000, &[10, 200][..]),
+        (1, HALF - 1, &[0]),
+        (2, 0, &[0]),
+    ] {
+        set(&mut p, 1, level);
+        assert_eq!(gobo(&mut p, t * S), seen, "{level}");
+    }
+    assert!(p.set_programmer("f", "gobo.form", FOLLOW.into()).is_err());
 }

@@ -2920,6 +2920,7 @@ impl Editor {
                 Form::Step if get(0, Param::Width) == Some(half) => "step",
                 Form::Step => "chase",
                 Form::Steps => "steps",
+                Form::Follow => "follow",
             },
             to: if position {
                 f64::from(amount) * 100.0 / 65535.0
