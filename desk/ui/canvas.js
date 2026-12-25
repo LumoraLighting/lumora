@@ -709,12 +709,38 @@ $("edit").addEventListener("click", () => {
   if (editing) tell("Press an empty place to add something. Drag to move.");
 });
 $("undo-canvas").addEventListener("click", undoCanvas);
-$("new-page").addEventListener("click", () => {
-  const added = { id: newId(), name: `Page ${pages.length + 1}`, areas: [], parts: [] };
+const MOST_PAGES = 100; // as in canvas.rs
+const BUSKING = ["groups", "matrix", "effects", "speeds", "masters", "tempo", "fader"];
+const APART = 20;
+/** A page to busk from, with its parts in a row. */
+function buskingPage() {
+  const taken = new Set(pages.map((q) => q.name.toLowerCase()));
+  let name = "Busking";
+  for (let n = 2; taken.has(name.toLowerCase()); n++) name = `Busking ${n}`;
+  let x = APART;
+  const row = BUSKING.map((type) => {
+    const [w, h] = parts[type].size;
+    const part = { type, x, y: APART, w, h, ...(type === "fader" && { own: { what: { master: "grand" } } }) };
+    x += w + APART;
+    return part;
+  });
+  // Pinned parts are on this page too, so the row goes below those in its way.
+  const tall = Math.max(...row.map((o) => o.h));
+  let y = APART;
+  for (const o of pinned().sort((a, b) => a.y - b.y))
+    if (o.x < x && o.x + o.w > APART && o.y < y + tall && o.y + o.h > y) y = Math.ceil((o.y + o.h + APART) / STEP) * STEP;
+  for (const o of row) o.y = y;
+  return { id: newId(), name, areas: [], parts: row };
+}
+function addPage(make) {
+  if (pages.length >= MOST_PAGES) return say(`There can be ${MOST_PAGES} pages.`, true);
+  const added = make();
   change(() => pages.push(added));
   go(added);
   $("page-name").select();
-});
+}
+$("new-page").addEventListener("click", () => addPage(() => ({ id: newId(), name: `Page ${pages.length + 1}`, areas: [], parts: [] })));
+$("new-busking").addEventListener("click", () => addPage(buskingPage));
 $("page-tools").addEventListener("submit", (event) => { event.preventDefault(); $("page-name").blur(); });
 $("page-name").addEventListener("change", () => {
   const name = $("page-name").value.trim();
