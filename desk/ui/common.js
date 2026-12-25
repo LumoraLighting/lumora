@@ -59,6 +59,7 @@ function make(tag, name, text) {
 const waiting = [];
 let sending = false;
 let answeredAt = 0; // when the last command was answered
+let failures = 0; // of commands that were not sent and states that did not come
 let stateAsked = 0; // when the state that is shown was asked for
 /** Whether the state tells what has come of all that was sent. */
 const settled = () => !sending && !waiting.length && stateAsked > answeredAt;
@@ -97,6 +98,7 @@ async function pump() {
       if (!body || result.error) say(result.error || result.reply || "", Boolean(result.error), key);
     } catch {
       waiting.length = 0;
+      failures++;
       say("Not sent. Lumora is not answering.", true);
     }
     answeredAt = performance.now();
@@ -130,6 +132,7 @@ async function poll() {
     alertText(state.problem ? `Output problem: ${state.problem}` : "");
   } catch (e) {
     // The engine goes on without the desk.
+    failures++;
     alertText("No contact with Lumora. What you see may be out of date. If it has stopped in the terminal, start it again with the same show.");
     console.warn(e);
   }
