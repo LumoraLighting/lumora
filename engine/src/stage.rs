@@ -20,7 +20,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use crate::cues::{self, CueList, MAX_TEMPO, MIN_TEMPO};
-use crate::effects::{self, Param, NO_OFFSET, SPEED_UNIT};
+use crate::effects::{self, speed_master, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
 use crate::masters::Masters;
 use crate::news::Snapshot;
@@ -31,8 +31,8 @@ use crate::rig::{self, Types, Unit, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 use crate::wire::{
-    Answer, Ask, Cue, Do, Edit, List, ListEdit, ListLook, Look, Origin, Patched, Play, RigUnit,
-    Source, Why, MAIN,
+    Answer, Ask, Cue, Do, Edit, List, ListEdit, ListLook, Look, Origin, Patched, Play, Rhythm,
+    RigUnit, Source, SpeedMaster, Why, MAIN,
 };
 use serde::{Deserialize, Serialize};
 
@@ -147,8 +147,8 @@ pub struct Stage {
     fade: FadeSettings,
     /// What the last frame showed and when, until something changes.
     drawn: Option<(i64, Drawn)>,
-    /// Times of the latest taps in one row.
-    taps: Vec<i64>,
+    /// Times of the latest taps in one row, of each speed master.
+    taps: [Vec<i64>; SPEED_MASTERS],
     problem: Option<String>,
 }
 
@@ -180,7 +180,7 @@ impl Stage {
                 curve: Curve::Linear,
             },
             drawn: None,
-            taps: Vec::new(),
+            taps: Default::default(),
             problem: None,
         })
     }
@@ -321,6 +321,11 @@ impl Stage {
 
     /// One that fails changes nothing.
     pub fn act(&mut self, what: Do, now_us: i64) -> Result<Answer, String> {
+        if let Do::SpeedMaster(number, _) = what {
+            if !(1..=SPEED_MASTERS).contains(&usize::from(number)) {
+                return Err(format!("no speed master {number}"));
+            }
+        }
         self.drawn = None;
         self.changes.1 += 1;
         match what {
@@ -366,12 +371,10 @@ impl Stage {
             Do::List(list, what) => self.play(list, what, now_us)?,
             Do::Pause if self.playback.is_paused() => self.playback.resume(now_us).map_err(text)?,
             Do::Pause => self.playback.pause(now_us).map_err(text)?,
-            Do::Tap => return self.tap(now_us).map(Answer::Tapped),
-            Do::One => self.playback.restart_beat(now_us).map_err(text)?,
-            Do::Tempo(tempo) => {
-                self.taps.clear();
-                self.playback.set_tempo(tempo, now_us).map_err(text)?;
-            }
+            Do::Tap => return self.rhythm(1, Rhythm::Tap, now_us),
+            Do::One => return self.rhythm(1, Rhythm::One, now_us),
+            Do::Tempo(tempo) => return self.rhythm(1, Rhythm::Tempo(tempo), now_us),
+            Do::SpeedMaster(number, what) => return self.rhythm(number, what, now_us),
             Do::Edit(edit) => {
                 self.edit(*edit, now_us)?;
                 return Ok(Answer::Universes(self.universes()));
@@ -384,6 +387,26 @@ impl Stage {
             | Do::Stop => {}
         }
         Ok(Answer::Done)
+    }
+
+    /// Do something to the beat of a speed master that there is.
+    fn rhythm(&mut self, number: u16, what: Rhythm, now_us: i64) -> Result<Answer, String> {
+        match what {
+            Rhythm::Tap => return self.tap(number, now_us).map(Answer::Tapped),
+            Rhythm::One => {
+                let done = self.playback.restart_beat(number, now_us);
+                done.map_err(text)?;
+            }
+            Rhythm::Tempo(tempo) => self.set_tempo(number, tempo, now_us)?,
+        }
+        Ok(Answer::Done)
+    }
+
+    /// A tempo that is given, which ends what was tapped.
+    fn set_tempo(&mut self, number: u16, tempo: u16, now_us: i64) -> Result<(), String> {
+        self.taps[speed_master(number)].clear();
+        let done = self.playback.set_tempo(number, tempo, now_us);
+        done.map_err(text)
     }
 
     fn cues(&self, list: u64) -> Result<&CueList, String> {
@@ -513,8 +536,9 @@ impl Stage {
         self.playback.current_cue(list)
     }
 
+    /// That of speed master 1.
     pub fn tempo(&self) -> u16 {
-        self.playback.tempo()
+        self.playback.tempo(1)
     }
 
     fn dark(&self) -> Answer {
@@ -542,6 +566,14 @@ impl Stage {
         let lists = lists.collect::<Result<Vec<ListLook>, String>>()?;
         let main = lists.iter().find(|l| l.number == MAIN);
         let name = |(id, n)| Some((self.plugins.get(&id)?.clone(), n));
+        let master = |number| {
+            Ok::<_, String>(SpeedMaster {
+                tempo: self.playback.tempo(number),
+                beat: self.playback.beat_at(number, now_us).map_err(text)?,
+            })
+        };
+        let speed_masters = (1..=SPEED_MASTERS as u16).map(master);
+        let speed_masters = speed_masters.collect::<Result<Vec<_>, _>>()?;
         Ok(Look {
             plugins: held.into_iter().filter_map(name).collect(),
             current: main.and_then(|l| l.current.clone()),
@@ -549,8 +581,9 @@ impl Stage {
             paused: status.paused,
             follow_left_us: main.and_then(|l| l.follow_left_us),
             lists,
-            tempo: self.playback.tempo(),
-            beat: self.playback.beat_at(now_us).map_err(text)?,
+            tempo: self.playback.tempo(1),
+            beat: self.playback.beat_at(1, now_us).map_err(text)?,
+            speed_masters,
             master: self.playback.master(),
             masters: self.playback.master_levels().clone(),
             blackout: self.playback.is_blackout(),
@@ -747,7 +780,7 @@ impl Stage {
         }
         self.playback.retire();
         self.lists = BTreeMap::from([(MAIN, Listed::default())]);
-        self.taps.clear();
+        self.taps.iter_mut().for_each(Vec::clear);
         Ok(())
     }
 
@@ -912,38 +945,39 @@ impl Stage {
 
     /// A beat now. From the second tap in a row, the time between them is the
     /// tempo. One tap alone only moves the beat.
-    fn tap(&mut self, now_us: i64) -> Result<bool, String> {
-        let last = self.taps.last().map(|t| now_us - t);
+    fn tap(&mut self, number: u16, now_us: i64) -> Result<bool, String> {
+        let taps = &mut self.taps[speed_master(number)];
+        let last = taps.last().map(|t| now_us - t);
         let shortest = 60e6 * SPEED_UNIT / f64::from(MAX_TEMPO);
         // Allow for taps that are a little early at the fastest tempo.
         if last.is_some_and(|d| (d as f64) < shortest * 0.8) {
             return Err("tapped too fast, the highest tempo is 300 BPM".into());
         }
         if last.is_some_and(|d| d > TAP_PAUSE_US) {
-            self.taps.clear();
+            taps.clear();
         }
         // A tap far from the rhythm so far is a new tempo.
-        if let (Some(last), [first, .., end]) = (last, self.taps.as_slice()) {
-            let usual = (end - first) as f64 / (self.taps.len() - 1) as f64;
+        if let (Some(last), [first, .., end]) = (last, taps.as_slice()) {
+            let usual = (end - first) as f64 / (taps.len() - 1) as f64;
             if !(0.82..1.22).contains(&(last as f64 / usual)) {
-                self.taps.drain(..self.taps.len() - 1);
+                taps.drain(..taps.len() - 1);
             }
         }
-        self.taps.push(now_us);
-        if self.taps.len() > TAPS {
-            self.taps.remove(0);
+        taps.push(now_us);
+        if taps.len() > TAPS {
+            taps.remove(0);
         }
         let mut found = false;
-        if let [first, .., end] = self.taps.as_slice() {
-            let each = (end - first) as f64 / (self.taps.len() - 1) as f64;
+        if let [first, .., end] = taps.as_slice() {
+            let each = (end - first) as f64 / (taps.len() - 1) as f64;
             let tempo = (60e6 * SPEED_UNIT / each).round();
             let tempo = tempo.clamp(f64::from(MIN_TEMPO), f64::from(MAX_TEMPO));
             self.playback
-                .set_tempo(tempo as u16, now_us)
+                .set_tempo(number, tempo as u16, now_us)
                 .map_err(text)?;
             found = true;
         }
-        self.playback.align_beat(now_us).map_err(text)?;
+        self.playback.align_beat(number, now_us).map_err(text)?;
         Ok(found)
     }
 
@@ -957,8 +991,7 @@ impl Stage {
             .map_err(text)?;
         list.follow = follow;
         if let Some(tempo) = list.cues.tempo(id).map_err(text)? {
-            self.taps.clear();
-            self.playback.set_tempo(tempo, now_us).map_err(text)?;
+            self.set_tempo(1, tempo, now_us)?;
         }
         Ok(())
     }

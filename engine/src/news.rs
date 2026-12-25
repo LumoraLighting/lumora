@@ -104,7 +104,11 @@ fn foretell(last: &Snapshot, now_us: i64) -> Look {
         return look;
     }
     let since = now_us - last.now_us;
-    look.beat += since as f64 / 60e6 * f64::from(look.tempo) / SPEED_UNIT;
+    let beats = |tempo| since as f64 / 60e6 * f64::from(tempo) / SPEED_UNIT;
+    look.beat += beats(look.tempo);
+    for master in &mut look.speed_masters {
+        master.beat += beats(master.tempo);
+    }
     let lefts = look.lists.iter_mut().map(|l| &mut l.follow_left_us);
     for left in lefts.chain([&mut look.follow_left_us]).flatten() {
         *left -= since;
@@ -130,6 +134,11 @@ fn same_look(last: &Snapshot, now: &Snapshot) -> bool {
     }
     if (told.beat - look.beat).abs() < 0.02 {
         told.beat = look.beat;
+    }
+    for (told, now) in told.speed_masters.iter_mut().zip(&look.speed_masters) {
+        if (told.beat - now.beat).abs() < 0.02 {
+            told.beat = now.beat;
+        }
     }
     told == **look
 }
@@ -170,6 +179,7 @@ fn difference(last: Option<&Shown>, now: &Shown) -> Option<News> {
 mod tests {
     use super::*;
     use crate::shown::Names;
+    use crate::wire::SpeedMaster;
 
     fn snapshot(now_us: i64, look: Look, values: &[(&str, u16)]) -> Snapshot {
         let attributes = values.iter().map(|(a, _)| a.to_string()).collect();
@@ -189,6 +199,10 @@ mod tests {
         let look = |beat, left, paused| Look {
             tempo: 12_000,
             beat,
+            speed_masters: vec![SpeedMaster {
+                tempo: 12_000,
+                beat,
+            }],
             paused,
             follow_left_us: Some(left),
             ..Look::default()

@@ -42,7 +42,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 25;
+pub const VERSION: u32 = 26;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -259,12 +259,15 @@ pub enum Do {
     List(u64, Play),
     /// Pause, or go on.
     Pause,
-    /// A tap on the beat.
+    /// A tap on the beat of speed master 1.
     Tap,
-    /// This is the first beat.
+    /// This is the first beat of speed master 1.
     One,
-    /// Hundredths of a beat per minute.
+    /// Hundredths of a beat per minute of speed master 1.
     Tempo(u16),
+    /// The same for the speed master with a number, 1 to
+    /// [`crate::effects::SPEED_MASTERS`].
+    SpeedMaster(u16, Rhythm),
     /// On, off or the other one.
     Blackout(Option<bool>),
     /// 65535 is full.
@@ -280,6 +283,17 @@ pub enum Do {
     Edit(Box<Edit>),
     /// End the streams and the engine.
     Stop,
+}
+
+/// What is to happen to the beat of a speed master.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rhythm {
+    /// As [`Do::Tap`].
+    Tap,
+    /// As [`Do::One`].
+    One,
+    /// As [`Do::Tempo`].
+    Tempo(u16),
 }
 
 /// What one cue list is to do.
@@ -503,6 +517,15 @@ pub struct ListLook {
     pub level: u16,
 }
 
+/// How one speed master goes, see [`crate::effects::Beat`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpeedMaster {
+    /// Hundredths of a beat per minute.
+    pub tempo: u16,
+    /// Beats since beat one.
+    pub beat: f64,
+}
+
 /// How it goes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Look {
@@ -512,9 +535,13 @@ pub struct Look {
     pub lists: Vec<ListLook>,
     pub fading: bool,
     pub paused: bool,
+    /// That of speed master 1.
     pub tempo: u16,
-    /// Beats since beat one.
+    /// Beats of speed master 1 since beat one.
     pub beat: f64,
+    /// Tempo and beat of each of the [`crate::effects::SPEED_MASTERS`], number 1
+    /// first.
+    pub speed_masters: Vec<SpeedMaster>,
     pub master: u16,
     /// Those of the other masters that change something.
     #[serde(default)]

@@ -12,7 +12,7 @@ use lumora_engine::patch::Patch;
 use lumora_engine::playback::{Mix, Playback, Shape};
 use lumora_engine::profile::{Attribute, Profile, Renderer, Transition, FRAME_SIZE};
 use lumora_engine::stage::Stage;
-use lumora_engine::wire::{decode, encode, Do};
+use lumora_engine::wire::{decode, encode, Answer, Ask, Do, Rhythm};
 
 const S: i64 = 1_000_000;
 const NOW: FadeSettings = fade(0);
@@ -1638,4 +1638,188 @@ fn a_new_effect_falls_in_by_its_own_speed_and_variable() {
     p.go(1, &list, S / 4, NOW).unwrap();
     // Pan starts its cycle. Tilt is with the dimmer, a quarter into it.
     assert_eq!(at(&mut p, S / 4)[1..], [16_384, 32_768]);
+}
+
+const RAMP: u16 = 1;
+
+/// Ramps of 4 beats: the dimmer towards 40000, and pan half as wide as the range
+/// around 32768. `dimmer` and `pan` are their speed masters, if they have one.
+fn on_masters(dimmer: Option<u16>, pan: Option<u16>) -> CueList {
+    let shared = [("form", RAMP), ("beats", 400)];
+    let mut set = vec![
+        ("dimmer.to", 40_000),
+        ("dimmer.amount", 65_535),
+        ("pan.amount", 32_768),
+    ];
+    set.extend(dimmer.map(|n| ("dimmer.master", n)));
+    set.extend(pan.map(|n| ("pan.master", n)));
+    moving(&["dimmer", "pan"], &shared, &set)
+}
+
+/// The dimmer and pan.
+fn both(p: &mut Playback, t: i64) -> [u16; 2] {
+    let [dimmer, pan, _] = at(p, t);
+    [dimmer, pan]
+}
+
+/// The dimmer on speed master 1 at 120, pan on number 2 at 60.
+fn two_tempos() -> Playback {
+    let mut p = head();
+    p.set_tempo(2, 6_000, 0).unwrap();
+    p.go(1, &on_masters(None, Some(2)), 0, NOW).unwrap();
+    assert_eq!(both(&mut p, 0), [0, 16_384]);
+    p
+}
+
+#[test]
+fn two_effects_follow_two_speed_masters() {
+    let mut p = two_tempos();
+    // Half a cycle of the one, a quarter of the other.
+    assert_eq!(both(&mut p, S), [20_000, 24_576]);
+    // A new tempo makes no jump.
+    p.set_tempo(2, 24_000, S).unwrap();
+    assert_eq!(both(&mut p, S), [20_000, 24_576]);
+    // Pan goes on with it, and the dimmer as before.
+    assert_eq!(both(&mut p, 3 * S / 2), [30_000, 40_960]);
+    assert_eq!([p.tempo(1), p.tempo(2)], [12_000, 24_000]);
+}
+
+#[test]
+fn pause_holds_all_speed_masters() {
+    let mut p = two_tempos();
+    p.pause(S).unwrap();
+    assert_eq!(both(&mut p, 5 * S), [20_000, 24_576]);
+    let beats = [1, 2, 10].map(|n| p.beat_at(n, 5 * S).unwrap());
+    assert_eq!(beats, [2.0, 1.0, 2.0]);
+    p.resume(5 * S).unwrap();
+    assert_eq!(both(&mut p, 11 * S / 2), [30_000, 28_672]);
+}
+
+#[test]
+fn a_cue_stores_and_changes_the_speed_master() {
+    let mut list = on_masters(Some(3), None);
+    list.add_cue("2", "2", &[]).unwrap();
+    list.set_value("2", "f", "dimmer.master", 2, true).unwrap();
+    let list = CueList::loads(&list.dumps()).unwrap();
+    let mut p = head();
+    p.set_tempo(2, 6_000, 0).unwrap();
+    p.set_tempo(3, 24_000, 0).unwrap();
+    p.go(1, &list, 0, NOW).unwrap();
+    at(&mut p, 0);
+    assert_eq!(at(&mut p, S / 4)[0], 10_000);
+    // It does not fade, though the cue does.
+    p.go(1, &list, S / 4, TEN).unwrap();
+    assert_eq!(at(&mut p, S / 4)[0], 2_500);
+}
+
+#[test]
+fn a_number_without_a_speed_master_is_number_1() {
+    for number in [0, 1, 11, 65_535] {
+        let mut p = head();
+        p.set_tempo(2, 6_000, 0).unwrap();
+        p.set_tempo(10, 6_000, 0).unwrap();
+        p.go(1, &on_masters(Some(number), None), 0, NOW).unwrap();
+        at(&mut p, 0);
+        assert_eq!(at(&mut p, S / 2)[0], 10_000, "{number}");
+    }
+}
+
+#[test]
+fn a_show_without_a_speed_master_is_as_before() {
+    let mut p = head();
+    p.go(1, &on_masters(None, None), 0, NOW).unwrap();
+    for number in 2..=10 {
+        p.set_tempo(number, 3_000, 0).unwrap();
+    }
+    assert_eq!(both(&mut p, 0), [0, 16_384]);
+    assert_eq!(both(&mut p, S / 2), [10_000, 24_576]);
+    assert_eq!(both(&mut p, 3 * S / 2), [30_000, 40_960]);
+}
+
+#[test]
+fn without_beats_a_speed_master_does_nothing() {
+    let list = moving(
+        &["dimmer"],
+        &[("form", RAMP), ("master", 2)],
+        &[("dimmer.to", 40_000), ("dimmer.amount", 65_535)],
+    );
+    let mut p = head();
+    p.set_tempo(2, 3_000, 0).unwrap();
+    p.go(1, &list, 0, NOW).unwrap();
+    at(&mut p, 0);
+    assert_eq!(at(&mut p, S / 4)[0], 10_000);
+}
+
+#[test]
+fn a_kept_state_has_all_speed_masters() {
+    let mut p = two_tempos();
+    p.set_tempo(10, 9_000, 0).unwrap();
+    assert_eq!(both(&mut p, S), [20_000, 24_576]);
+    let kept = serde_json::to_value(p.save()).unwrap();
+    let mut next = head();
+    next.restore(serde_json::from_value(kept.clone()).unwrap());
+    assert_eq!(both(&mut next, 3 * S / 2), [30_000, 28_672]);
+    assert_eq!([next.tempo(2), next.tempo(10)], [6_000, 9_000]);
+
+    // As an engine with one beat kept it.
+    let mut old = kept;
+    let fields = old.as_object_mut().unwrap();
+    assert!(fields.remove("more_beats").is_some());
+    for clock in fields["clocks"].as_array_mut().unwrap() {
+        assert!(clock[1].as_object_mut().unwrap().remove("master").is_some());
+    }
+    old["beat"]["tempo"] = 6_000.into();
+    let mut next = head();
+    next.restore(serde_json::from_value(old).unwrap());
+    assert_eq!([1, 2, 10].map(|n| next.tempo(n)), [6_000, 12_000, 12_000]);
+}
+
+/// Tempo and beat of each speed master, as the engine tells them.
+fn told(stage: &Stage, t: i64) -> Vec<(u16, f64)> {
+    let Ok(Answer::Look(look)) = stage.ask(&Ask::Look, t) else {
+        panic!("no look")
+    };
+    let all: Vec<_> = look
+        .speed_masters
+        .iter()
+        .map(|m| (m.tempo, m.beat))
+        .collect();
+    assert_eq!(all[0], (look.tempo, look.beat));
+    all
+}
+
+#[test]
+fn the_engine_takes_tempo_tap_and_first_beat_for_each_speed_master() {
+    let mut stage = Stage::new().unwrap();
+    let act = |stage: &mut Stage, number, what, t| {
+        let message = encode(&Do::SpeedMaster(number, what)).unwrap();
+        stage.act(decode(&message).unwrap(), t)
+    };
+    assert_eq!(told(&stage, 0), [(12_000, 0.0); 10]);
+    // Two taps a second apart on number 3 are 60 beats a minute.
+    let tapped = act(&mut stage, 3, Rhythm::Tap, 0);
+    assert_eq!(tapped, Ok(Answer::Tapped(false)));
+    // Taps elsewhere are not between them.
+    stage.act(Do::Tap, S / 2).unwrap();
+    let tapped = act(&mut stage, 3, Rhythm::Tap, S);
+    assert_eq!(tapped, Ok(Answer::Tapped(true)));
+    act(&mut stage, 10, Rhythm::Tempo(9_000), S).unwrap();
+    let all = told(&stage, S);
+    assert_eq!(
+        [0, 1, 2, 9].map(|i| all[i].0),
+        [12_000, 12_000, 6_000, 9_000]
+    );
+
+    act(&mut stage, 3, Rhythm::One, 2 * S).unwrap();
+    let all = told(&stage, 2 * S);
+    assert_eq!([all[2].1, all[1].1], [0.0, 4.0]);
+
+    let before = told(&stage, 3 * S);
+    for number in [0, 11] {
+        for what in [Rhythm::Tap, Rhythm::One, Rhythm::Tempo(3_000)] {
+            let refused = act(&mut stage, number, what, 3 * S);
+            assert_eq!(refused, Err(format!("no speed master {number}")));
+        }
+    }
+    assert_eq!(told(&stage, 3 * S), before);
 }

@@ -83,8 +83,8 @@ use crate::cells;
 use crate::crew;
 use crate::cues::{self, part_of, Aim, Changes, CueList, Delays};
 use crate::effects::{
-    self, is_offset, Beat, Clocks, Param, Params, Running, Variables, DEFAULT_TEMPO, NO_OFFSET,
-    VARIABLES,
+    self, is_offset, speed_master, Beat, Clocks, Param, Params, Running, SpeedMasters, Variables,
+    DEFAULT_TEMPO, NO_OFFSET, SPEED_MASTERS, VARIABLES,
 };
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
@@ -592,7 +592,12 @@ pub struct Saved {
     offset_us: i64,
     paused_at: Option<i64>,
     clocks: effects::Kept,
+    /// That of speed master 1.
     beat: Beat,
+    /// Those of speed master 2 and on. A state from an engine with one beat has
+    /// none.
+    #[serde(default)]
+    more_beats: Vec<Beat>,
     master: u16,
     blackout: bool,
     #[serde(default)]
@@ -888,7 +893,7 @@ pub struct Playback {
     offset_us: i64,
     paused_at: Option<i64>,
     clocks: Clocks,
-    beat: Beat,
+    speed_masters: SpeedMasters,
     /// See [`Playback::set_variable`].
     variables: Variables,
     /// 65535 is full.
@@ -918,7 +923,7 @@ impl Playback {
             offset_us: 0,
             paused_at: None,
             clocks: Clocks::default(),
-            beat: Beat::new(DEFAULT_TEMPO),
+            speed_masters: [Beat::new(DEFAULT_TEMPO); SPEED_MASTERS],
             variables: Variables::new(),
             master: u16::MAX,
             blackout: false,
@@ -936,7 +941,8 @@ impl Playback {
             offset_us: self.offset_us,
             paused_at: self.paused_at,
             clocks: self.clocks.keep(self.renderer.places()),
-            beat: self.beat,
+            beat: self.speed_masters[0],
+            more_beats: self.speed_masters[1..].to_vec(),
             master: self.master,
             blackout: self.blackout,
             masters: self.holding.masters().clone(),
@@ -959,7 +965,11 @@ impl Playback {
         self.offset_us = saved.offset_us;
         self.paused_at = saved.paused_at;
         self.clocks = Clocks::take(saved.clocks, self.renderer.places());
-        self.beat = saved.beat;
+        let mut more = saved.more_beats.into_iter();
+        self.speed_masters = std::array::from_fn(|at| match at {
+            0 => saved.beat,
+            _ => more.next().unwrap_or_else(|| Beat::new(DEFAULT_TEMPO)),
+        });
         self.variables = saved.variables;
         self.master = saved.master;
         self.blackout = saved.blackout;
@@ -2128,36 +2138,38 @@ impl Playback {
         effects.filter_map(target).collect()
     }
 
-    /// Hundredths of a beat per minute.
-    pub fn tempo(&self) -> u16 {
-        self.beat.tempo()
+    /// Hundredths of a beat per minute of a speed master, see [`speed_master`].
+    pub fn tempo(&self, number: u16) -> u16 {
+        self.speed_masters[speed_master(number)].tempo()
     }
 
-    /// Beats since the start. Pausing holds the beat with the effects.
-    pub fn beat_at(&self, now_us: i64) -> Result<f64, Error> {
-        Ok(self.beat.position_at(self.virtual_time(now_us)?))
-    }
-
-    /// Change the tempo without a jump in the effects that follow it.
-    pub fn set_tempo(&mut self, tempo: u16, now_us: i64) -> Result<(), Error> {
+    /// Beats of a speed master since the start. Pausing holds the beats with the
+    /// effects.
+    pub fn beat_at(&self, number: u16, now_us: i64) -> Result<f64, Error> {
         let vt = self.virtual_time(now_us)?;
-        self.beat.set_tempo(tempo, vt);
+        Ok(self.speed_masters[speed_master(number)].position_at(vt))
+    }
+
+    /// Change a tempo without a jump in the effects that follow it.
+    pub fn set_tempo(&mut self, number: u16, tempo: u16, now_us: i64) -> Result<(), Error> {
+        let vt = self.virtual_time(now_us)?;
+        self.speed_masters[speed_master(number)].set_tempo(tempo, vt);
         self.last_us = Some(now_us);
         Ok(())
     }
 
     /// There is a beat now, in the music.
-    pub fn align_beat(&mut self, now_us: i64) -> Result<(), Error> {
+    pub fn align_beat(&mut self, number: u16, now_us: i64) -> Result<(), Error> {
         let vt = self.virtual_time(now_us)?;
-        self.beat.align(vt);
+        self.speed_masters[speed_master(number)].align(vt);
         self.last_us = Some(now_us);
         Ok(())
     }
 
     /// This is the first beat of the bar, and of all effects that follow it.
-    pub fn restart_beat(&mut self, now_us: i64) -> Result<(), Error> {
+    pub fn restart_beat(&mut self, number: u16, now_us: i64) -> Result<(), Error> {
         let vt = self.virtual_time(now_us)?;
-        self.beat.restart(vt);
+        self.speed_masters[speed_master(number)].restart(vt);
         self.last_us = Some(now_us);
         Ok(())
     }
@@ -2368,8 +2380,14 @@ impl Playback {
         let mut out = plain.clone();
         effects::shift(&mut out, running, defaults);
         let rig = (names.as_ref(), defaults);
-        self.clocks
-            .apply(&mut out, running, rig, &self.variables, vt, &self.beat);
+        self.clocks.apply(
+            &mut out,
+            running,
+            rig,
+            &self.variables,
+            vt,
+            &self.speed_masters,
+        );
         for holding in self.held_by(vt) {
             holding.hold(&mut out, defaults);
         }
@@ -2413,7 +2431,7 @@ impl Playback {
         self.course = Some(course);
         let names = self.renderer.places();
         self.clocks
-            .update(&running, names, &self.variables, vt, &self.beat);
+            .update(&running, names, &self.variables, vt, &self.speed_masters);
         let drawn = self.finish(plain, &running, vt);
         self.renderer.draw(drawn.output.values(), frames)?;
         Ok(drawn)
