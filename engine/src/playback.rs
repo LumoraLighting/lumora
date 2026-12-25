@@ -56,10 +56,10 @@
 //!   another list or the programmer lights waits, and one that another list
 //!   holds in any way is left alone.
 //! * Values such as `dimmer.speed` describe an effect, see [`crate::effects`].
-//!   Only attributes that fade can have one. `amount` and `to` fade with the
-//!   cue. The others change at once, or after `amount` has faded out when the
-//!   effect is released, so an effect keeps its movement while it fades.
-//!   Pausing holds effects too.
+//!   Only attributes that fade can have one. `amount`, `to` and the steps after
+//!   it (`to2` and so on) fade with the cue. The others change at once, or after
+//!   `amount` has faded out when the effect is released, so an effect keeps its
+//!   movement while it fades. Pausing holds effects too.
 //! * The programmer goes together with the lists, as one with [`NORMAL`] priority that
 //!   sets a value when it is set by hand: the last one wins. So a cue that sets an
 //!   attribute takes it from the programmer, and what a cue only tracks does not. It
@@ -765,7 +765,7 @@ fn paced(s: FadeSettings, rate: Option<u16>) -> FadeSettings {
 /// for the whole unit in the same list is scaled by itself.
 fn dims<'a>(name: &str, list: u64, near: impl Fn(&str) -> Option<&'a [Layer]>) -> bool {
     let attribute = match effects::split(name) {
-        Some((attribute, Param::To | Param::Offset)) => attribute,
+        Some((attribute, p)) if p.is_goal() || p == Param::Offset => attribute,
         Some(_) => return false,
         None => name,
     };
@@ -1026,7 +1026,7 @@ impl Playback {
                 } else if snap {
                     Err(Error::NoEffect)
                 } else {
-                    Ok((0, !param.fades()))
+                    Ok((param.unset(attribute), !param.fades()))
                 };
             }
         }
@@ -1245,7 +1245,7 @@ impl Playback {
     /// Where an effect goes to stays while the effect fades out, if no list has
     /// another place for it.
     fn lasts(&self, k: &Key, to: Option<u16>) -> bool {
-        let goal = effects::split(&k.1).is_some_and(|(_, p)| p == Param::To);
+        let goal = effects::split(&k.1).is_some_and(|(_, p)| p.is_goal());
         goal && to.is_none() && self.tracks.get(&k.0, &k.1).is_none()
     }
 
@@ -2244,7 +2244,13 @@ impl Playback {
         Course {
             vt: i64::MIN,
             values: vec![None; names.len()],
-            effects: effects.into_iter().map(|at| (at, effects::STILL)).collect(),
+            effects: effects
+                .into_iter()
+                .map(|at| {
+                    let attribute = names.at(at as usize).map_or("", |(_, a)| a);
+                    (at, effects::still(attribute))
+                })
+                .collect(),
             rows,
             live,
         }
@@ -2282,8 +2288,11 @@ impl Playback {
                     None => course.values[at as usize] = v,
                     Some(param) => {
                         if let Some(row) = course.row(at) {
-                            let v = v.unwrap_or(effects::STILL[param as usize]);
-                            course.effects[row].1[param as usize] = v;
+                            let v = v.unwrap_or_else(|| {
+                                let names = self.renderer.places();
+                                param.unset(names.at(at as usize).map_or("", |(_, a)| a))
+                            });
+                            course.effects[row].1[param.index()] = v;
                         }
                     }
                 }
@@ -2307,7 +2316,7 @@ impl Playback {
                 None => values[at as usize] = Some(v),
                 Some(param) => {
                     if let Some(row) = course.row(at) {
-                        effects[row].1[param as usize] = v;
+                        effects[row].1[param.index()] = v;
                     }
                 }
             }
@@ -2323,8 +2332,8 @@ impl Playback {
                 }
                 Some(param) => {
                     if let Some(row) = course.row(glide.place.at) {
-                        let under = course.effects[row].1[param as usize];
-                        effects[row].1[param as usize] = glide.at(under, now_us);
+                        let under = course.effects[row].1[param.index()];
+                        effects[row].1[param.index()] = glide.at(under, now_us);
                     }
                 }
             }

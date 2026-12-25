@@ -285,7 +285,7 @@ impl Holding {
             };
             for (at, params) in running.iter_mut() {
                 if places.binary_search(at).is_ok() {
-                    let v = &mut params[param as usize];
+                    let v = &mut params[param.index()];
                     *v = does.both(*v, gain);
                 }
             }

@@ -1126,3 +1126,233 @@ fn nothing_with_a_fader_jumps_or_ends_wrong() {
         assert!(!p.status(t).unwrap().fading, "{round}");
     }
 }
+
+/// One unit with `dimmer`, `pan` and `tilt`, all with 16 bits.
+fn head() -> Playback {
+    let attribute = |name: &str, coarse, default| Attribute {
+        name: name.into(),
+        coarse,
+        fine: Some(coarse + 1),
+        default,
+        transition: Transition::Fade,
+    };
+    let attributes = [
+        attribute("dimmer", 1, 0),
+        attribute("pan", 3, 32_768),
+        attribute("tilt", 5, 32_768),
+    ];
+    let profile = Profile::new("Synth", "Test", "6ch", 6, &attributes).unwrap();
+    let mut patch = Patch::new();
+    patch.add("f", 1, 1, 6).unwrap();
+    let profiles = BTreeMap::from([("f".to_string(), profile)]);
+    Playback::new(Renderer::new(&patch, &profiles).unwrap())
+}
+
+/// Start the list at 0, where its effects then start their cycles.
+fn started(list: &CueList) -> Playback {
+    let mut p = head();
+    p.go(1, list, 0, NOW).unwrap();
+    at(&mut p, 0);
+    p
+}
+
+/// What is sent for `dimmer`, `pan` and `tilt` at `t`. A cycle takes 1 s.
+fn at(p: &mut Playback, t: i64) -> [u16; 3] {
+    let mut frames = [[0; FRAME_SIZE]; 1];
+    p.render_into(t, &mut frames).unwrap();
+    [0, 2, 4].map(|i| u16::from_be_bytes([frames[0][i], frames[0][i + 1]]))
+}
+
+/// A list with one cue that has effects at one cycle a second on `attributes`.
+/// `shared` goes to each of them.
+fn moving(attributes: &[&str], shared: &[(&str, u16)], set: Set) -> CueList {
+    let mut all: Vec<(String, u16)> = set.iter().map(|(a, v)| (a.to_string(), *v)).collect();
+    for attribute in attributes {
+        all.push((format!("{attribute}.speed"), 6000));
+        let each = shared.iter().map(|(p, v)| (format!("{attribute}.{p}"), *v));
+        all.extend(each);
+    }
+    let all: Vec<(&str, u16)> = all.iter().map(|(a, v)| (a.as_str(), *v)).collect();
+    cues(&[&all])
+}
+
+/// A movement on pan or tilt, as a step stores it.
+fn step(by: i32) -> u16 {
+    (32_768 + by / 2) as u16
+}
+
+const STEPS: u16 = 4;
+
+/// Steps on all three: the dimmer over 10000, pan and tilt around 30000 and
+/// 40000.
+fn steps(count: u16, width: u16, amount: u16) -> Playback {
+    let list = moving(
+        &["dimmer", "pan", "tilt"],
+        &[
+            ("form", STEPS),
+            ("steps", count),
+            ("width", width),
+            ("amount", amount),
+        ],
+        &[
+            ("dimmer", 10_000),
+            ("dimmer.to", 50_000),
+            ("dimmer.to2", 20_000),
+            ("dimmer.to3", 60_000),
+            ("dimmer.to4", 0),
+            ("pan", 30_000),
+            ("pan.to", step(8000)),
+            ("pan.to2", step(-4000)),
+            ("pan.to3", step(-8000)),
+            ("pan.to4", step(2000)),
+            ("tilt", 40_000),
+            ("tilt.to", step(2000)),
+            ("tilt.to2", step(6000)),
+            ("tilt.to3", step(-2000)),
+            ("tilt.to4", step(-6000)),
+        ],
+    );
+    started(&list)
+}
+
+/// What is sent in the middle of each of `count` steps.
+fn middles(p: &mut Playback, count: i64) -> Vec<[u16; 3]> {
+    (0..count)
+        .map(|i| at(p, (2 * i + 1) * S / (2 * count)))
+        .collect()
+}
+
+#[test]
+fn steps_jump_from_one_to_the_next() {
+    let two = [[50_000, 38_000, 42_000], [20_000, 26_000, 46_000]];
+    assert_eq!(middles(&mut steps(2, 0, 65_535), 2), two);
+    let three = [two[0], two[1], [60_000, 22_000, 38_000]];
+    assert_eq!(middles(&mut steps(3, 0, 65_535), 3), three);
+    let four = [two[0], two[1], three[2], [0, 32_000, 34_000]];
+    assert_eq!(middles(&mut steps(4, 0, 65_535), 4), four);
+    // Too many count as all there can be, and too few as 2.
+    assert_eq!(middles(&mut steps(9, 0, 65_535), 4), four);
+    assert_eq!(middles(&mut steps(65_535, 0, 65_535), 4), four);
+    assert_eq!(middles(&mut steps(1, 0, 65_535), 2), two);
+    assert_eq!(middles(&mut steps(0, 0, 65_535), 2), two);
+}
+
+#[test]
+fn steps_glide_from_the_one_before() {
+    // All the time: a quarter into a step is a quarter of the way there, and the
+    // first comes from the last.
+    let mut p = steps(2, 65_535, 65_535);
+    assert_eq!(at(&mut p, S / 8), [27_500, 29_000, 45_000]);
+    assert_eq!(at(&mut p, 5 * S / 8), [42_500, 35_000, 43_000]);
+    let mut p = steps(3, 65_535, 65_535);
+    assert_eq!(at(&mut p, S / 12), [57_500, 26_000, 39_000]);
+    assert_eq!(at(&mut p, 9 * S / 12), [30_000, 25_000, 44_000]);
+    let mut p = steps(4, 65_535, 65_535);
+    assert_eq!(at(&mut p, S / 16), [12_500, 33_500, 36_000]);
+    assert_eq!(at(&mut p, 13 * S / 16), [45_000, 24_500, 37_000]);
+    // Half of the time: there in the middle of the step, and then it stays.
+    let mut p = steps(2, 32_768, 65_535);
+    assert_eq!(at(&mut p, S / 8), [35_000, 32_000, 44_000]);
+    assert_eq!(at(&mut p, 3 * S / 8), [50_000, 38_000, 42_000]);
+}
+
+#[test]
+fn half_the_amount_of_steps_goes_half_as_far() {
+    let mut p = steps(2, 0, 32_768);
+    let half = [[30_000, 34_000, 41_000], [15_000, 28_000, 43_000]];
+    assert_eq!(middles(&mut p, 2), half);
+}
+
+#[test]
+fn steps_stay_in_the_range_and_a_missing_one_moves_nothing() {
+    let list = moving(
+        &["pan", "tilt"],
+        &[("form", STEPS), ("steps", 3), ("amount", 65_535)],
+        &[
+            ("pan", 65_000),
+            ("pan.to", step(10_000)),
+            ("pan.to2", step(-10_000)),
+            ("tilt", 500),
+            ("tilt.to", step(-10_000)),
+        ],
+    );
+    let mut p = started(&list);
+    let seen = [[0, 65_535, 0], [0, 55_000, 500], [0, 65_000, 500]];
+    assert_eq!(middles(&mut p, 3), seen);
+}
+
+#[test]
+fn a_cue_stores_and_fades_steps() {
+    let effect = [
+        ("dimmer.form", STEPS),
+        ("dimmer.amount", 65_535),
+        ("dimmer.speed", 6000),
+        ("pan.form", STEPS),
+        ("pan.amount", 65_535),
+        ("pan.speed", 6000),
+    ];
+    let mut first = effect.to_vec();
+    first.extend([
+        ("dimmer.steps", 2),
+        ("dimmer.to", 50_000),
+        ("dimmer.to2", 20_000),
+        ("pan.steps", 2),
+        ("pan.to", step(8000)),
+    ]);
+    let list = cues(&[
+        &first,
+        &[
+            ("dimmer.steps", 3),
+            ("dimmer.to2", 40_000),
+            ("dimmer.to3", 30_000),
+            ("pan.to", step(4000)),
+            ("pan.to2", step(-4000)),
+        ],
+    ]);
+    let mut p = started(&list);
+    assert_eq!(at(&mut p, 3 * S / 4), [20_000, 32_768, 32_768]);
+    assert_eq!(
+        p.effect_targets()[&("f".into(), "dimmer.to2".into())],
+        20_000
+    );
+    p.go(1, &list, S, TEN).unwrap();
+    // There are three steps at once. The values of the others fade.
+    assert_eq!(at(&mut p, 6 * S + S / 4)[1], 38_668);
+    assert_eq!(at(&mut p, 6 * S + S / 2)[0], 31_000);
+    assert_eq!(at(&mut p, 6 * S + 5 * S / 6)[0], 30_000);
+    assert_eq!(at(&mut p, 12 * S + S / 2)[0], 40_000);
+    assert_eq!(at(&mut p, 12 * S + 3 * S / 4)[1], 28_768);
+    // While the effect fades out, its steps stay where they are.
+    p.release(1, 20 * S, TEN).unwrap();
+    assert_eq!(at(&mut p, 25 * S + S / 2), [18_000, 30_968, 32_768]);
+    assert_eq!(at(&mut p, 30 * S + S / 2), [0, 32_768, 32_768]);
+}
+
+#[test]
+fn the_forms_from_before_steps_are_unchanged() {
+    // Sine, ramp, step and cosine, at 0.25, 0.625 and 0.75 of the cycle.
+    let seen = [
+        [[30_000, 32_768], [44_142, 44_353], [30_000, 32_768]],
+        [[20_000, 24_576], [35_000, 36_864], [40_000, 40_960]],
+        [[50_000, 49_152], [10_000, 16_384], [10_000, 16_384]],
+        [[50_000, 49_152], [15_858, 21_183], [10_000, 16_384]],
+    ];
+    for (form, expected) in (0..).zip(seen) {
+        let list = moving(
+            &["dimmer", "pan", "tilt"],
+            &[("form", form), ("width", 32_768)],
+            &[
+                ("dimmer", 10_000),
+                ("dimmer.to", 50_000),
+                ("dimmer.amount", 65_535),
+                ("pan.amount", 32_768),
+                ("tilt.amount", 32_768),
+            ],
+        );
+        let mut p = started(&list);
+        let times = [S / 4, 5 * S / 8, 3 * S / 4];
+        // Pan and tilt are the same here.
+        let expected = expected.map(|[dimmer, moved]| [dimmer, moved, moved]);
+        assert_eq!(times.map(|t| at(&mut p, t)), expected, "form {form}");
+    }
+}
