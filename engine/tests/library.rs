@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use lumora_engine::cues::CueList;
+use lumora_engine::cues::{CueList, Direction, Shift};
 use lumora_engine::effects::Form;
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::library::{
-    Action, Cycle, Effect, Kind, Level, Library, MAX_ACTIONS, MAX_CYCLE_US,
+    Action, Cycle, Effect, Grouping, Kind, Level, Library, Order, Run, Seed, Trail, MAX_ACTIONS,
+    MAX_CYCLE_US,
 };
 use lumora_engine::masters::{Does, Master, Masters};
 use lumora_engine::profile::Profile;
@@ -39,7 +40,11 @@ fn action(fade_ms: i64, dwell_ms: i64, level: Option<Level>) -> Action {
 fn effect(cycle: Cycle, actions: Vec<Action>) -> Effect {
     Effect {
         cycle,
-        seed: 7,
+        seed: Seed::Number(7),
+        order: Order::Forward,
+        run: Run::On,
+        grouping: Grouping::Spread,
+        trail: Trail::Even,
         kind: Kind::Absolute(actions),
     }
 }
@@ -57,6 +62,11 @@ type More<'a> = &'a [(&'a str, &'a str, u16)];
 /// Units "one" and "two", with `under` on their dimmers and `effects` on the
 /// first or both, as one cue that is stored.
 fn show(library: Library, under: u16, more: More) -> Edit {
+    show_of(&["one", "two"], library, under, more)
+}
+
+/// The same with these units.
+fn show_of(ids: &[&str], library: Library, under: u16, more: More) -> Edit {
     let unit = |id: &str, address| Unit {
         fixture: id.into(),
         kind: "ltx".into(),
@@ -65,7 +75,7 @@ fn show(library: Library, under: u16, more: More) -> Edit {
         more: Vec::new(),
     };
     let mut values = Vec::new();
-    for id in ["one", "two"] {
+    for &id in ids {
         values.push((id, "dimmer".to_string(), under));
         let form = Form::Library.code();
         for (name, value) in [
@@ -93,7 +103,10 @@ fn show(library: Library, under: u16, more: More) -> Edit {
     Edit {
         whole: true,
         patch: Some(Patched {
-            units: Units::from([(1, unit("one", 1)), (2, unit("two", 100))]),
+            units: (1..)
+                .zip(ids)
+                .map(|(n, id)| (n, unit(id, 1 + 60 * (n - 1))))
+                .collect::<Units>(),
             types: Types::from([("ltx".to_string(), Profile::loads(PROFILE).unwrap())]),
         }),
         lists: vec![ListEdit {
@@ -603,4 +616,492 @@ fn only_the_desk_sends_library_effects() {
         ..Edit::default()
     })));
     assert!(allow(may, &send).is_err());
+}
+
+/// Seven units in a row, at the places 0 to 6 of so many.
+const ROW: [&str; 7] = ["u0", "u1", "u2", "u3", "u4", "u5", "u6"];
+
+/// The first `count` of the row, each at its place, over `under`.
+fn row_show(count: usize, effect: Effect, under: u16) -> Edit {
+    let places: Vec<_> = ROW[..count]
+        .iter()
+        .zip(0..)
+        .flat_map(|(&id, n)| [(id, "steps", count as u16), (id, "phase", n)])
+        .collect();
+    show_of(&ROW[..count], one(effect), under, &places)
+}
+
+fn row(count: usize, effect: Effect) -> Stage {
+    playing(row_show(count, effect, 0))
+}
+
+/// Which of the first `count` of the row are lit at a time.
+fn lit(stage: &mut Stage, count: usize, ms: i64) -> Vec<usize> {
+    (0..count)
+        .filter(|&n| dimmer_of(stage, ROW[n], ms * MS) > 0)
+        .collect()
+}
+
+/// On for 1 s of a cycle of so many seconds, at once.
+fn flash(seconds: i64) -> Effect {
+    let on = action(0, 1000, Some(Level::Value(40000)));
+    let off = action(0, (seconds - 1) * 1000, Some(Level::Background));
+    effect(Cycle::Time(seconds * S), vec![on, off])
+}
+
+/// The one that is lit in the middle of each second.
+fn chase(stage: &mut Stage, count: usize, seconds: i64) -> Vec<Vec<usize>> {
+    (0..seconds)
+        .map(|s| lit(stage, count, s * 1000 + 500))
+        .collect()
+}
+
+fn each(units: &[usize]) -> Vec<Vec<usize>> {
+    units.iter().map(|&u| vec![u]).collect()
+}
+
+#[test]
+fn each_order_over_three_cycles() {
+    for (order, expected) in [
+        (Order::Forward, [0, 1, 2, 0, 1, 2, 0, 1, 2]),
+        (Order::Reverse, [2, 1, 0, 2, 1, 0, 2, 1, 0]),
+        (Order::Bounce, [0, 1, 2, 2, 1, 0, 0, 1, 2]),
+    ] {
+        let mut effect = flash(3);
+        effect.order = order;
+        let mut stage = row(3, effect);
+        assert_eq!(chase(&mut stage, 3, 9), each(&expected), "{order:?}");
+    }
+    // Exactly when they change, at the turn back.
+    let mut bounce = flash(3);
+    bounce.order = Order::Bounce;
+    let mut stage = row(3, bounce);
+    for (ms, expected) in [
+        (999, 0),
+        (1000, 1),
+        (2999, 2),
+        (3000, 2),
+        (3999, 2),
+        (4000, 1),
+        (5000, 0),
+        (6000, 0),
+        (7000, 1),
+    ] {
+        assert_eq!(lit(&mut stage, 3, ms), [expected], "at {ms}");
+    }
+}
+
+#[test]
+fn random_order_takes_every_group_once_in_a_cycle() {
+    let mut effect = flash(7);
+    effect.order = Order::Random;
+    let mut stage = row(7, effect.clone());
+    let cycles: Vec<_> = (0..3)
+        .map(|c| {
+            let order: Vec<_> = (0..7)
+                .map(|s| {
+                    let lit = lit(&mut stage, 7, (7 * c + s) * 1000 + 500);
+                    assert_eq!(lit.len(), 1, "cycle {c}, second {s}: {lit:?}");
+                    lit[0]
+                })
+                .collect();
+            let mut all = order.clone();
+            all.sort_unstable();
+            assert_eq!(all, [0, 1, 2, 3, 4, 5, 6], "{order:?}");
+            order
+        })
+        .collect();
+    assert_ne!(cycles[0], cycles[1]);
+    assert_ne!(cycles[1], cycles[2]);
+    // The same in groups of 3.
+    effect.grouping = Grouping::Of(3);
+    effect.cycle = Cycle::Time(3 * S);
+    let on = action(0, 1000, Some(Level::Value(40000)));
+    let off = action(0, 2000, Some(Level::Background));
+    effect.kind = Kind::Absolute(vec![on, off]);
+    let mut stage = row(7, effect);
+    for c in 0..3 {
+        let mut all: Vec<_> = (0..3)
+            .flat_map(|s| lit(&mut stage, 7, (3 * c + s) * 1000 + 500))
+            .collect();
+        all.sort_unstable();
+        assert_eq!(all, [0, 1, 2, 3, 4, 5, 6]);
+    }
+}
+
+#[test]
+fn a_run_of_3_cycles_and_of_2_and_a_half_seconds() {
+    let mut three = flash(2);
+    three.run = Run::Cycles(3);
+    let mut stage = playing(row_show(2, three, 2000));
+    for (ms, first, second) in [
+        (0, 40000, 2000),
+        (1000, 2000, 40000),
+        (4000, 40000, 2000),
+        (4999, 40000, 2000),
+        // The one behind has its third cycle still.
+        (5000, 2000, 40000),
+        (5999, 2000, 40000),
+        (6000, 2000, 2000),
+        (7000, 2000, 2000),
+        (8000, 2000, 2000),
+    ] {
+        assert_eq!(dimmer_of(&mut stage, "u0", ms * MS), first, "at {ms}");
+        assert_eq!(dimmer_of(&mut stage, "u1", ms * MS), second, "at {ms}");
+    }
+
+    let mut timed = flash(2);
+    timed.run = Run::Time(2500 * MS);
+    let mut stage = playing(row_show(2, timed, 2000));
+    for (ms, first, second) in [
+        (0, 40000, 2000),
+        (1500, 2000, 40000),
+        (2000, 40000, 2000),
+        (2499, 40000, 2000),
+        (2500, 2000, 2000),
+        (4000, 2000, 2000),
+    ] {
+        assert_eq!(dimmer_of(&mut stage, "u0", ms * MS), first, "at {ms}");
+        assert_eq!(dimmer_of(&mut stage, "u1", ms * MS), second, "at {ms}");
+    }
+}
+
+#[test]
+fn a_run_with_another_order_ends_too() {
+    for order in [Order::Bounce, Order::Random] {
+        let mut effect = flash(3);
+        effect.order = order;
+        effect.run = Run::Cycles(3);
+        let mut stage = row(3, effect);
+        let seen = chase(&mut stage, 3, 12);
+        assert!(seen[..9].iter().all(|l| l.len() == 1), "{seen:?}");
+        assert!(seen[9..].iter().all(Vec::is_empty), "{seen:?}");
+    }
+}
+
+#[test]
+fn a_run_starts_at_the_beginning_and_falls_in_with_none() {
+    let run_on = flash(2);
+    let mut three = run_on.clone();
+    three.run = Run::Cycles(3);
+    for on_beat in [false, true] {
+        // 4 beats at 120 per minute are 2 s.
+        let mut effect = three.clone();
+        if on_beat {
+            effect.cycle = Cycle::Beats {
+                beats: 400,
+                master: 1,
+            };
+        }
+        let mut show = row_show(2, effect, 0);
+        let mut stage = Stage::new().unwrap();
+        edit(&mut stage, std::mem::take(&mut show), 0).unwrap();
+        // In the middle of a beat cycle.
+        act(&mut stage, Do::Go, 1500 * MS).unwrap();
+        stage.tick(1500 * MS).unwrap();
+        for (ms, expected) in [(1500, 40000), (2499, 40000), (2500, 0), (5500, 40000)] {
+            assert_eq!(dimmer_of(&mut stage, "u0", ms * MS), expected, "at {ms}");
+        }
+        assert_eq!(dimmer_of(&mut stage, "u0", 7500 * MS), 0);
+    }
+}
+
+#[test]
+fn the_same_seed_and_a_new_one() {
+    let seen = |seed, start: i64| {
+        let mut effect = flash(7);
+        effect.order = Order::Random;
+        effect.seed = seed;
+        let mut stage = Stage::new().unwrap();
+        edit(&mut stage, row_show(7, effect, 0), 0).unwrap();
+        act(&mut stage, Do::Go, start).unwrap();
+        stage.tick(start).unwrap();
+        (0..21)
+            .map(|s| lit(&mut stage, 7, start / MS + s * 1000 + 500))
+            .collect::<Vec<_>>()
+    };
+    let fixed = seen(Seed::Number(12), 0);
+    assert_eq!(fixed, seen(Seed::Number(12), 0));
+    assert_eq!(fixed, seen(Seed::Number(12), 5 * S));
+    assert_ne!(fixed, seen(Seed::Number(13), 0));
+    // A new one is another one at each start, and the same input gives the
+    // same light.
+    let new = seen(Seed::New, 0);
+    assert_eq!(new, seen(Seed::New, 0));
+    assert_ne!(new, seen(Seed::New, 5 * S));
+    assert!(new.iter().all(|l| l.len() == 1), "{new:?}");
+}
+
+#[test]
+fn grouping_of_2_and_3_on_seven_units() {
+    for (g, groups) in [
+        (2, vec![vec![0, 2, 4, 6], vec![1, 3, 5]]),
+        (3, vec![vec![0, 3, 6], vec![1, 4], vec![2, 5]]),
+    ] {
+        let mut effect = flash(g);
+        effect.grouping = Grouping::Of(g as u16);
+        let mut stage = row(7, effect);
+        let expected: Vec<_> = (0..3).flat_map(|_| groups.clone()).collect();
+        assert_eq!(chase(&mut stage, 7, 3 * g), expected);
+    }
+}
+
+#[test]
+fn trail_even_10_percent_and_solo() {
+    // Up to 40000 in 1 s, then down again in 1 s.
+    let up = action(1000, 0, Some(Level::Value(40000)));
+    let down = action(1000, 0, Some(Level::Value(0)));
+    let ramp = effect(Cycle::Time(2 * S), vec![up, down]);
+    let at =
+        |stage: &mut Stage, ms: i64| ["u0", "u1", "u2", "u3"].map(|u| dimmer_of(stage, u, ms * MS));
+    // Four units, 500 ms behind each other.
+    let mut stage = row(4, ramp.clone());
+    assert_eq!(at(&mut stage, 500), [20000, 0, 0, 0]);
+    assert_eq!(at(&mut stage, 1750), [10000, 30000, 30000, 10000]);
+    assert_eq!(at(&mut stage, 6000), [0, 20000, 40000, 20000]);
+
+    // 200 ms behind each other.
+    let mut ten = ramp.clone();
+    ten.trail = Trail::Percent(10);
+    let mut stage = row(4, ten);
+    assert_eq!(at(&mut stage, 600), [24000, 16000, 8000, 0]);
+    assert_eq!(at(&mut stage, 1400), [24000, 32000, 40000, 32000]);
+    assert_eq!(at(&mut stage, 5000), [40000, 32000, 24000, 16000]);
+
+    let mut solo = ramp;
+    solo.trail = Trail::Solo;
+    let mut stage = playing(row_show(4, solo, 2000));
+    let under = 2000;
+    for (ms, unit, value) in [
+        (500, 0, 21000),
+        (1000, 0, 40000),
+        (1500, 0, 20000),
+        (2500, 1, 21000),
+        (5000, 2, 40000),
+        (7500, 3, 20000),
+        // The first one again, from the background.
+        (8500, 0, 21000),
+        (10500, 1, 21000),
+        (17000, 0, 40000),
+    ] {
+        let mut expected = [under; 4];
+        expected[unit] = value;
+        assert_eq!(at(&mut stage, ms), expected, "at {ms}");
+    }
+    // One cycle of each is one time through the row.
+    let mut once = flash(2);
+    once.trail = Trail::Solo;
+    once.run = Run::Cycles(1);
+    let mut stage = row(3, once);
+    let seen = chase(&mut stage, 3, 10);
+    let expected: [&[usize]; 10] = [&[0], &[], &[1], &[], &[2], &[], &[], &[], &[], &[]];
+    assert_eq!(seen, expected);
+}
+
+/// The most that the light of a row changes from one millisecond to the next.
+fn largest_step(effect: Effect, count: usize, seconds: i64) -> u16 {
+    let mut stage = row(count, effect);
+    let mut before = vec![None; count];
+    let mut most = 0;
+    for ms in (0..seconds * 1000).step_by(5) {
+        for (n, before) in before.iter_mut().enumerate() {
+            let now = dimmer_of(&mut stage, ROW[n], ms * MS);
+            let step = before.map_or(0, |b: u16| b.abs_diff(now));
+            most = most.max(step);
+            *before = Some(now);
+        }
+    }
+    most
+}
+
+#[test]
+fn from_where_the_light_is_with_any_order_and_trail() {
+    // Fades that take longer than their steps, so that a turn starts where the
+    // one before left the light.
+    let mut up = action(1500, 0, Some(Level::Value(40000)));
+    up.step_us = Some(S);
+    let mut down = action(1500, 0, Some(Level::Value(0)));
+    down.step_us = Some(S);
+    let smooth = effect(Cycle::Time(2 * S), vec![up, down]);
+    for order in [Order::Reverse, Order::Bounce, Order::Random] {
+        for trail in [
+            Trail::Even,
+            Trail::Percent(10),
+            Trail::Percent(130),
+            Trail::Percent(200),
+        ] {
+            let mut effect = smooth.clone();
+            effect.order = order;
+            effect.trail = trail;
+            // 40000 in 1.5 s is 134 in 5 ms.
+            let most = largest_step(effect, 4, 20);
+            assert!(most <= 135, "{order:?} {trail:?}: {most}");
+        }
+    }
+}
+
+#[test]
+fn another_stage_goes_on_with_a_seed_and_a_start() {
+    let mut effect = flash(7);
+    effect.order = Order::Random;
+    effect.seed = Seed::New;
+    effect.run = Run::Cycles(3);
+    let mut stage = Stage::new().unwrap();
+    edit(&mut stage, row_show(7, effect, 0), 0).unwrap();
+    act(&mut stage, Do::Go, 3 * S).unwrap();
+    stage.tick(3 * S).unwrap();
+    stage.tick(5 * S).unwrap();
+    let show = encode(&stage.loaded().edit()).unwrap();
+    let live = encode(&stage.keep()).unwrap();
+    let mut next = Stage::new().unwrap();
+    next.act(Do::Edit(Box::new(decode(&show).unwrap())), 0)
+        .unwrap();
+    next.resume(decode(&live).unwrap()).unwrap();
+    for s in 2..25 {
+        let ms = 3000 + s * 1000 + 500;
+        assert_eq!(lit(&mut next, 7, ms), lit(&mut stage, 7, ms), "at {ms}");
+    }
+}
+
+#[test]
+fn what_is_out_of_range_is_refused() {
+    let bad: [fn(&mut Effect); 7] = [
+        |e| e.seed = Seed::Number(0),
+        |e| e.seed = Seed::Number(10000),
+        |e| e.run = Run::Cycles(0),
+        |e| e.run = Run::Time(0),
+        |e| e.run = Run::Time(i64::MAX),
+        |e| e.grouping = Grouping::Of(0),
+        |e| e.trail = Trail::Percent(201),
+    ];
+    for change in bad {
+        let mut effect = two();
+        change(&mut effect);
+        assert!(lumora_engine::library::check(&one(effect)).is_err());
+    }
+}
+
+#[test]
+fn one_that_comes_later_is_in_the_same_order() {
+    for (order, trail) in [
+        (Order::Random, Trail::Even),
+        (Order::Bounce, Trail::Even),
+        (Order::Forward, Trail::Solo),
+    ] {
+        let mut effect = flash(7);
+        effect.order = order;
+        effect.trail = trail;
+        effect.seed = Seed::New;
+        let mut all = row(7, effect.clone());
+        let mut show = row_show(7, effect, 0);
+        let without = Edit {
+            values: vec![("u3".into(), "dimmer.amount".into(), 0)],
+            ..Edit::default()
+        };
+        let mut late = Stage::new().unwrap();
+        edit(&mut late, std::mem::take(&mut show), 0).unwrap();
+        act(&mut late, Do::Go, 0).unwrap();
+        edit(&mut late, without, 0).unwrap();
+        late.tick(0).unwrap();
+        let with = Edit {
+            values: vec![("u3".into(), "dimmer.amount".into(), FULL)],
+            ..Edit::default()
+        };
+        late.tick(15 * S).unwrap();
+        edit(&mut late, with, 16 * S).unwrap();
+        for s in 21..56 {
+            let ms = s * 1000 + 500;
+            let expected = lit(&mut all, 7, ms);
+            assert_eq!(lit(&mut late, 7, ms), expected, "{order:?} at {ms}");
+        }
+    }
+}
+
+/// Each of the row starts so much after the one before in the cue.
+fn delayed(mut show: Edit, cue: &str, us: i64) -> Edit {
+    let shift = Shift {
+        from: Direction::Start,
+        units: ROW.iter().map(|id| id.to_string()).collect(),
+        us,
+    };
+    let cues = &mut show.lists[0].cues;
+    cues.set_shift(cue, "all", Some(shift)).unwrap();
+    show
+}
+
+#[test]
+fn units_that_a_cue_starts_one_after_another_share_a_new_seed() {
+    for run in [Run::Cycles(3), Run::On] {
+        let mut effect = flash(7);
+        effect.order = Order::Random;
+        effect.seed = Seed::New;
+        effect.run = run;
+        // 25 ms apart.
+        let show = delayed(row_show(7, effect, 0), "a", 150 * MS);
+        let mut stage = playing(show);
+        for ms in (0..150).step_by(5) {
+            stage.tick(ms * MS).unwrap();
+        }
+        for s in 0..21 {
+            let seen = lit(&mut stage, 7, s * 1000 + 500);
+            assert_eq!(seen.len(), 1, "{run:?} at {s} s: {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn units_that_go_over_one_after_another_share_a_new_seed() {
+    for run in [Run::Cycles(3), Run::On] {
+        let mut effect = flash(7);
+        effect.order = Order::Random;
+        effect.seed = Seed::New;
+        effect.run = run;
+        let mut off = flash(7);
+        off.kind = Kind::Absolute(vec![
+            action(0, 1000, Some(Level::Background)),
+            action(0, 6000, Some(Level::Background)),
+        ]);
+        let mut show = row_show(7, off.clone(), 0);
+        show.library = Some(Library::from([(1, off), (2, effect)]));
+        let over: Vec<_> = ROW.iter().map(|&u| (u, "dimmer.effect", Some(2))).collect();
+        show.lists[0].cues.add_cue("c", "1.5", &over).unwrap();
+        let mut stage = playing(delayed(show, "c", 150 * MS));
+        act(&mut stage, Do::Go, 2 * S).unwrap();
+        for ms in (2000..2200).step_by(5) {
+            stage.tick(ms * MS).unwrap();
+        }
+        for s in 0..21 {
+            let seen = lit(&mut stage, 7, 2000 + s * 1000 + 500);
+            assert_eq!(seen.len(), 1, "{run:?} at {s} s: {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn a_long_trail_repeats_every_cycle_in_any_order() {
+    for order in [Order::Bounce, Order::Forward] {
+        for run in [Run::On, Run::Cycles(7)] {
+            let mut effect = flash(3);
+            effect.order = order;
+            effect.trail = Trail::Percent(200);
+            effect.run = run;
+            // 6 s behind each other, which is whole cycles, so all passes are
+            // in step.
+            let mut stage = row(3, effect);
+            for s in 0..60 {
+                let expected: Vec<usize> = (0..3)
+                    .filter(|&u| {
+                        let from = 6 * u as i64;
+                        let ends = match run {
+                            Run::Cycles(n) => from + 3 * i64::from(n),
+                            _ => i64::MAX,
+                        };
+                        s % 3 == 0 && (from..ends).contains(&s)
+                    })
+                    .collect();
+                let seen = lit(&mut stage, 3, s * 1000 + 500);
+                assert_eq!(seen, expected, "{order:?} {run:?} at {s} s");
+            }
+        }
+    }
 }

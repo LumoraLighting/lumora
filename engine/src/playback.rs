@@ -224,6 +224,9 @@ struct Track {
     default: u16,
     /// Goes straight to the target after the delay.
     snap: bool,
+    /// Virtual time of the command that started it, before its delay.
+    #[serde(default)]
+    begun_us: i64,
 }
 
 /// Where a [`Track`] begins.
@@ -301,6 +304,7 @@ impl Track {
             released,
             default,
             snap,
+            begun_us: vt,
         })
     }
 
@@ -2455,6 +2459,23 @@ impl Playback {
         }
     }
 
+    /// When the command was given that has the library effect on the attribute
+    /// at `place` run: the same for all that it starts, whatever their delays.
+    /// None if that is the programmer, which starts them at once.
+    fn effect_begun(&self, place: u32) -> Option<i64> {
+        let (unit, attribute) = self.renderer.places().at(place as usize)?;
+        let of = |param: Param| {
+            let key = (unit.to_string(), param.of(attribute));
+            if self.programmer.get(&key).is_some_and(|own| !own.passed) {
+                return None;
+            }
+            let layers = self.tracks.get(&key.0, &key.1)?.iter();
+            let top = layers.filter(|l| !l.track.released).max_by_key(|l| l.rank);
+            top.map(|l| l.track.begun_us)
+        };
+        of(Param::Amount).max(of(Param::Effect))
+    }
+
     /// What a frame at `now_us` would show. Changes nothing.
     pub fn drawn_at(&self, now_us: i64) -> Result<Drawn, Error> {
         let vt = self.virtual_time(now_us)?;
@@ -2482,15 +2503,17 @@ impl Playback {
             holding.damp(&mut running);
         }
         self.course = Some(course);
-        let names = self.renderer.places();
+        let names = self.renderer.places().clone();
         let under = (names.as_ref(), &plain[..], self.renderer.defaults());
-        self.clocks.update(
+        let mut clocks = std::mem::take(&mut self.clocks);
+        clocks.update(
             &running,
             under,
             (&self.variables, &self.library),
-            vt,
+            (vt, &|place| self.effect_begun(place)),
             &self.speed_masters,
         );
+        self.clocks = clocks;
         let drawn = self.finish(plain, &running, vt);
         self.renderer.draw(drawn.output.values(), frames)?;
         Ok(drawn)
