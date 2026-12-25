@@ -242,7 +242,18 @@ fn server_answers_its_own_page_only() {
         Call::Command { lines, gesture } if lines != ["bad"] => Ok(json!([lines, gesture])),
         Call::Pages { known, pages } => Ok(json!([known, pages[0].name])),
         Call::Mvr { file } => Ok(json!(file.len())),
-        Call::Variable { number, level } => Ok(json!([number, level])),
+        Call::Variable {
+            number,
+            level,
+            name: None,
+            opened: None,
+        } => Ok(json!([number, level])),
+        Call::Variable {
+            number,
+            level,
+            name,
+            opened,
+        } => Ok(json!([number, level, name, opened])),
         _ => Err("no".into()),
     })
     .unwrap();
@@ -300,6 +311,8 @@ fn server_answers_its_own_page_only() {
     };
     let level = r#"{"variable":3,"level":100}"#;
     assert!(to_variable(&host, level).ends_with("[3,65535]"));
+    let of = r#"{"variable":3,"level":100,"name":"size","opened":7}"#;
+    assert!(to_variable(&host, of).ends_with(r#"[3,65535,"size",7]"#));
     assert!(to_variable("example.com", level).contains(" 403 "));
     for bad in [
         "{}",

@@ -53,7 +53,8 @@ if (typeof registerProcessor === "function") {
     try {
       const response = await fetch("variable", {
         method: "POST",
-        body: JSON.stringify({ variable: f.number, level }),
+        // Lumora refuses it if this is not that variable any more.
+        body: JSON.stringify({ variable: f.number, level, name: f.name, opened: f.opened }),
         keepalive,
         signal: AbortSignal.timeout(2000),
       });
@@ -92,23 +93,24 @@ if (typeof registerProcessor === "function") {
     let failed = null;
     for (let i = 0; i < 3 && owing.has(f); i++) {
       failed = await post(f, 0);
-      if (!failed) break;
+      if (!failed || failed.startsWith("no variable")) break;
     }
     owing.delete(f);
-    const words = failed ? `${why} ${f.name} could not be set to 0: ${failed}.` : `${why} ${f.name} is at 0.`;
+    // Then it is not there to be set.
+    const gone = failed?.startsWith("no variable");
+    const words = gone ? `${why} ${f.name} is not there any more, so it was not set.`
+      : failed ? `${why} ${f.name} could not be set to 0: ${failed}.` : `${why} ${f.name} is at 0.`;
     if (failed) say(words, true);
     // What was pressed since has its own words.
     if (turn === mine) tell(words, error || Boolean(failed));
   }
 
   /** Whether the variable that is followed is still the one that was chosen. */
-  function watch(f, { file, variables }) {
-    const there = variables.some((v) => v.number === f.number && v.name === f.name);
-    if (file !== f.file) {
-      // Another show has its own levels. If it has the same variable, as after
-      // saving under a new name, that one goes to 0.
-      stop("The show was changed, so following has stopped.", { zero: there, error: true });
-    } else if (!there) stop(`${f.name} was removed, so following has stopped.`, { zero: false, error: true });
+  function watch(f, { opened, variables }) {
+    // Another show has its own variables, and they are left alone.
+    if (opened !== f.opened) stop("The show was changed, so following has stopped.", { zero: false, error: true });
+    else if (!variables.some((v) => v.number === f.number && v.name === f.name))
+      stop(`${f.name} was removed, so following has stopped.`, { zero: false, error: true });
   }
 
   /** In a hidden tab the page asks for the state only now and then. */
@@ -178,7 +180,7 @@ if (typeof registerProcessor === "function") {
         : "A browser gives the microphone only to a secure page. Open Lumora on this computer as http://127.0.0.1 or http://localhost.", true);
       return;
     }
-    const f = { number, name: variable.name, file: state.file, level: 0, top: 0, sent: 0, looked: 0, busy: null };
+    const f = { number, name: variable.name, opened: state.opened, level: 0, top: 0, sent: 0, looked: 0, busy: null };
     now = f;
     tell("Waiting for the microphone.");
     try {
@@ -208,7 +210,7 @@ if (typeof registerProcessor === "function") {
       wire();
       tell("");
       mark();
-      others?.postMessage({ number, file: f.file });
+      others?.postMessage({ number, opened: f.opened });
     } catch (e) {
       if (now !== f) return;
       now = null;
@@ -221,7 +223,7 @@ if (typeof registerProcessor === "function") {
 
   // Two windows must not send to one variable. The one that began last goes on.
   others?.addEventListener("message", ({ data }) => {
-    if (now?.stream && now.number === data.number && now.file === data.file)
+    if (now?.stream && now.number === data.number && now.opened === data.opened)
       stop(`Another window follows the music into ${now.name} now.`, { zero: false });
   });
 

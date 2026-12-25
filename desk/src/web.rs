@@ -85,9 +85,14 @@ pub enum Call {
     },
     /// Set the level of the variable with this number, 65535 being 100 %. It is
     /// not a command, so a macro does not record it.
+    ///
+    /// `name` and `opened`, if given, say which variable is meant, see
+    /// [`crate::runner::Runner::is_variable`].
     Variable {
         number: u16,
         level: u16,
+        name: Option<String>,
+        opened: Option<u64>,
     },
     /// Put other pages on the canvas in place of those with this count.
     Pages {
@@ -610,13 +615,22 @@ struct Level {
     variable: u16,
     /// Percent.
     level: f64,
+    name: Option<String>,
+    opened: Option<u64>,
 }
 
 fn parse_level(body: &[u8]) -> Option<Call> {
-    let Level { variable, level } = serde_json::from_slice(body).ok()?;
+    let Level {
+        variable,
+        level,
+        name,
+        opened,
+    } = serde_json::from_slice(body).ok()?;
     (0.0..=100.0).contains(&level).then_some(Call::Variable {
         number: variable,
         level: (level * 655.35).round() as u16,
+        name,
+        opened,
     })
 }
 

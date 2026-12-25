@@ -559,6 +559,27 @@ impl Runner {
         Ok(())
     }
 
+    /// Whether variable `number` is still the one that a page means: with this
+    /// `name`, in the show that was `opened` when it was chosen. A level may
+    /// come after another show is opened, which has its own variables.
+    pub fn is_variable(
+        &self,
+        number: u16,
+        name: Option<&str>,
+        opened: Option<u64>,
+    ) -> Result<(), String> {
+        if opened.is_some_and(|o| o != self.opened) {
+            return Err(format!("no variable {number}: another show is open"));
+        }
+        let variables = &self.editor.show().variables;
+        match name {
+            Some(name) if !variables.iter().any(|v| v.0 == number && v.1 == name) => {
+                Err(format!("no variable {number} named {name}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Set the level of a variable that there is, as a fader does, 65535 being
     /// 100 %. Unlike the command it is not recorded.
     pub fn set_variable(&mut self, number: u16, level: u16, now_us: i64) -> Result<(), String> {
