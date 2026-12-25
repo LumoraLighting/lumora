@@ -242,13 +242,34 @@ fn server_answers_its_own_page_only() {
         Call::Command { lines, gesture } if lines != ["bad"] => Ok(json!([lines, gesture])),
         Call::Pages { known, pages } => Ok(json!([known, pages[0].name])),
         Call::Mvr { file } => Ok(json!(file.len())),
-        Call::Variable { number, level } => Ok(json!([number, level])),
+        Call::Variable {
+            number,
+            level,
+            name: None,
+            opened: None,
+        } => Ok(json!([number, level])),
+        Call::Variable {
+            number,
+            level,
+            name,
+            opened,
+        } => Ok(json!([number, level, name, opened])),
+        Call::Sync { at, opened: None } => Ok(json!([
+            at.source.to_string(),
+            at.tempo,
+            at.beat,
+            at.within,
+            at.ago_us
+        ])),
+        Call::Sync { opened, .. } => Ok(json!(["opened", opened])),
         _ => Err("no".into()),
     })
     .unwrap();
     for (path, want) in [
         ("/", "<title>Lumora</title>"),
         ("/canvas.js", "text/javascript"),
+        ("/music.js", "text/javascript"),
+        ("/beats.js", "text/javascript"),
         ("/canvas.css", "text/css"),
         ("/app.js", "404"),
         ("/setup.js", "function drawPatch"),
@@ -299,6 +320,8 @@ fn server_answers_its_own_page_only() {
     };
     let level = r#"{"variable":3,"level":100}"#;
     assert!(to_variable(&host, level).ends_with("[3,65535]"));
+    let of = r#"{"variable":3,"level":100,"name":"size","opened":7}"#;
+    assert!(to_variable(&host, of).ends_with(r#"[3,65535,"size",7]"#));
     assert!(to_variable("example.com", level).contains(" 403 "));
     for bad in [
         "{}",
@@ -308,6 +331,73 @@ fn server_answers_its_own_page_only() {
     ] {
         assert!(to_variable(&host, bad).contains(" 400 "), "{bad}");
     }
+
+    // Where a tempo source is, only from the own page.
+    let to_sync = |origin: &str, body: &str| {
+        let n = body.len();
+        ask(
+            port,
+            &format!("POST /sync HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{origin}\r\nContent-Length: {n}\r\n\r\n{body}"),
+        )
+    };
+    let heard =
+        json!({"source": "midi", "tempo": 127.5, "beat": 2.25, "within": 4, "ago_us": 1000000});
+    let reply = to_sync(&host, &heard.to_string());
+    assert!(
+        reply.ends_with(r#"["midi",12750,2.25,4,1000000]"#),
+        "{reply}"
+    );
+    assert!(to_sync("example.com", &heard.to_string()).contains(" 403 "));
+    let mut of = heard.clone();
+    of["opened"] = json!(7);
+    assert!(to_sync(&host, &of.to_string()).ends_with(r#"["opened",7]"#));
+    let with = |key: &str, value: Value| {
+        let mut body = heard.clone();
+        body[key] = value;
+        body.to_string()
+    };
+    let without = |key: &str| {
+        let mut body = heard.clone();
+        body.as_object_mut().unwrap().remove(key);
+        body.to_string()
+    };
+    let mut bad = vec![
+        String::new(),
+        "{}".into(),
+        "{".into(),
+        r#"["midi",127.5,2.25,4,0]"#.into(),
+        // Too large for a number, so not finite.
+        heard.to_string().replace("127.5", "1e999"),
+        heard.to_string().replace("2.25", "1e999"),
+        heard.to_string().replace("127.5", "NaN"),
+    ];
+    for (key, value) in [
+        ("source", json!("hand")),
+        ("source", json!("wind")),
+        ("source", json!("Midi")),
+        ("source", json!(1)),
+        ("tempo", json!(19.99)),
+        ("tempo", json!(300.01)),
+        ("tempo", json!("120")),
+        ("tempo", Value::Null),
+        ("beat", json!("1")),
+        ("beat", Value::Null),
+        ("within", json!(0)),
+        ("within", json!(2)),
+        ("within", json!(4.0)),
+        ("ago_us", json!(-1)),
+        ("ago_us", json!(1.5)),
+        ("ago_us", json!(1000001)),
+        // It is for all that follow the source, not for one.
+        ("master", json!(1)),
+    ] {
+        bad.push(with(key, value));
+    }
+    bad.extend(["source", "tempo", "beat", "within", "ago_us"].map(without));
+    for bad in bad {
+        assert!(to_sync(&host, &bad).contains(" 400 "), "{bad}");
+    }
+    assert!(to_sync(&host, &" ".repeat(20_000)).contains(" 413 "));
 
     // A file can be much larger than a command, but not without end.
     let to_mvr = |origin: &str, length: usize, body: &str| {

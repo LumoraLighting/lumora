@@ -22,6 +22,7 @@ use lumora_engine::cues::{CueList, Shift};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT, VARIABLES};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::formula::Formula;
+use lumora_engine::library::Library;
 use lumora_engine::masters::{Holding, Masters};
 use lumora_engine::output::Output;
 use lumora_engine::playback::{Key, Mix, Playback, Shape};
@@ -33,7 +34,7 @@ use lumora_engine::shown::Shown;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
     decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Origin, Patched,
-    Play, Plugin, Plugins, Request, Rhythm, Rights, Settings, TempoSource, MAIN,
+    Play, Plugin, Plugins, Request, Rhythm, Rights, Settings, TempoSource, Timing, MAIN,
 };
 use serde_json::{json, Value};
 
@@ -41,16 +42,17 @@ use crate::actions;
 use crate::apps;
 use crate::canvas::{self, Page};
 use crate::editor::{self, Editor, Place, Target};
+use crate::families::Families;
 use crate::hands::{Hands, Values};
 use crate::history::{History, Made, Snapshot};
 use crate::keys::{Line, Piece};
 use crate::macros;
 use crate::masters::Scope;
 use crate::mvr::{self, Fixture};
-use crate::objects::{About, Marks, Object};
+use crate::objects::{About, Marks, Object, Objects};
 use crate::plugins::{self, Order};
 use crate::show;
-use crate::show::{Level, List, Point, Show, CURVES};
+use crate::show::{Layers, Level, List, Point, Preset, Show, Stored, CURVES};
 use crate::track;
 use crate::why;
 
@@ -58,9 +60,9 @@ const APP: &str = "app NAME look, play or change lets a program in. app NAME key
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
 /// Commands that depend on the effects in the cues that are playing.
-const EFFECTS: [&str; 14] = [
-    "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed", "beats", "spread",
-    "stop", "offset", "size", "follow",
+const EFFECTS: [&str; 15] = [
+    "effect", "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed", "beats",
+    "spread", "stop", "offset", "size", "follow",
 ];
 
 /// As in a cue: what snaps runs no effect without a form, so a preset cannot
@@ -219,11 +221,27 @@ struct Sent {
     features: BTreeMap<String, BTreeSet<String>>,
     curves: BTreeMap<String, Shape>,
     masters: Option<Masters>,
+    /// The library that the engine has, and what it was made from.
+    library: Option<SentLibrary>,
     patch: Option<Units>,
     outputs: Option<Routes>,
     values: BTreeMap<Key, u16>,
     /// What each speed master follows, number 1 first. `None` if not known.
     sources: Option<Vec<TempoSource>>,
+}
+
+/// What the library was made from, the library, and the ids of the effects
+/// that there was no room for in it.
+type SentLibrary = (Option<LibraryOf>, Library, Vec<String>);
+
+/// All that the values of the effects in the library come from.
+#[derive(PartialEq)]
+struct LibraryOf {
+    effects: Objects<Stored>,
+    presets: Objects<Preset>,
+    shared: Vec<Option<Layers>>,
+    families: Families,
+    patch: Units,
 }
 
 /// The presets in each cue, by list and cue id, and the revision that it is for.
@@ -559,6 +577,27 @@ impl Runner {
         Ok(())
     }
 
+    /// Whether variable `number` is still the one that a page means: with this
+    /// `name`, in the show that was `opened` when it was chosen. A level may
+    /// come after another show is opened, which has its own variables.
+    pub fn is_variable(
+        &self,
+        number: u16,
+        name: Option<&str>,
+        opened: Option<u64>,
+    ) -> Result<(), String> {
+        if opened.is_some_and(|o| o != self.opened) {
+            return Err(format!("no variable {number}: another show is open"));
+        }
+        let variables = &self.editor.show().variables;
+        match name {
+            Some(name) if !variables.iter().any(|v| v.0 == number && v.1 == name) => {
+                Err(format!("no variable {number} named {name}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Set the level of a variable that there is, as a fader does, 65535 being
     /// 100 %. Unlike the command it is not recorded.
     pub fn set_variable(&mut self, number: u16, level: u16, now_us: i64) -> Result<(), String> {
@@ -575,6 +614,21 @@ impl Runner {
             stage.advance(now_us)?;
         }
         self.set_level(number, level, now_us)
+    }
+
+    /// Whether the show that a page means is still open: the one that was
+    /// `opened`, if it says which.
+    pub fn is_show(&self, opened: Option<u64>) -> Result<(), String> {
+        match opened {
+            Some(o) if o != self.opened => Err("another show is open".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Say where a tempo source is, see [`Do::Sync`]. Unlike a command it is
+    /// not recorded.
+    pub fn sync(&mut self, at: Timing, now_us: i64) -> Result<(), String> {
+        self.link.act(Do::Sync(at), now_us).map(drop)
     }
 
     /// `variable NAME PERCENT`, which makes the variable if there is none,
@@ -1433,7 +1487,9 @@ impl Runner {
             "update" => self.editor.stored().cloned(),
             _ => None,
         };
+        let played = self.left_out().to_vec();
         self.tell(now_us, false)?;
+        reply += &self.newly_left_out(&played);
         if let Some((_, cue, written)) = updated {
             reply += &self.gone_ahead(&cue, &written, now_us)?;
         }
@@ -1449,6 +1505,30 @@ impl Runner {
             reply += &format!(". Universes: {:?}", self.universes);
         }
         Ok(reply)
+    }
+
+    /// The ids of the effects that the engine does not have, as there is no
+    /// room for them.
+    fn left_out(&self) -> &[String] {
+        self.sent.library.as_ref().map_or(&[], |(_, _, ids)| ids)
+    }
+
+    /// What to say about effects that were played before a change.
+    fn newly_left_out(&self, before: &[String]) -> String {
+        let new = self.left_out().iter().filter(|id| !before.contains(id));
+        let effects = &self.editor.show().effects;
+        let names: Vec<String> = new
+            .filter_map(|id| effects.get(id))
+            .map(|e| format!("effect {} {}", e.about.number, e.about.name))
+            .collect();
+        match names.is_empty() {
+            true => String::new(),
+            false => format!(
+                ". {}, so {} is not played",
+                editor::too_many_levels(),
+                names.join(", ")
+            ),
+        }
     }
 
     /// The one receiver that gets everything, whatever the show says.
@@ -1678,6 +1758,23 @@ impl Runner {
         let outputs = &self.editor.show().outputs;
         let masters = self.editor.show().engine_masters();
         let new_masters = self.sent.masters.as_ref() != Some(&masters);
+        let show = self.editor.show();
+        let shared = |(id, _): (&String, _)| show.preset_shared(id).cloned();
+        // Without effects the library is empty, and nothing needs to be kept.
+        let of = (!show.effects.is_empty()).then(|| LibraryOf {
+            effects: show.effects.clone(),
+            presets: show.presets.clone(),
+            shared: show.presets.iter().map(shared).collect(),
+            families: show.families.clone(),
+            patch: self.editor.patch().clone(),
+        });
+        // Only made again if something that it comes from has changed.
+        let sent = self.sent.library.as_ref();
+        let (library, left_out) = match sent {
+            Some((from, library, left_out)) if *from == of => (library.clone(), left_out.clone()),
+            _ => self.editor.library(),
+        };
+        let new_library = sent.is_none_or(|(_, sent, _)| *sent != library);
         let edit = Edit {
             whole,
             show: self.id.clone().filter(|_| whole),
@@ -1690,8 +1787,7 @@ impl Runner {
             values_us: hands_us.filter(|us| *us > 0),
             patch,
             masters: new_masters.then(|| masters.clone()),
-            // The desk has no library yet.
-            library: None,
+            library: new_library.then(|| library.clone()),
             routes: (self.sent.outputs.as_ref() != Some(outputs)).then(|| outputs.clone()),
         };
         let Answer::Universes(universes) = self.link.act(Do::Edit(Box::new(edit)), now_us)? else {
@@ -1721,11 +1817,28 @@ impl Runner {
         self.sent.features = self.editor.show().features.clone();
         self.sent.curves = self.editor.show().curves.clone();
         self.sent.masters = Some(masters);
+        self.sent.library = Some((of, library, left_out));
         self.sent.patch = Some(self.editor.patch().clone());
         self.sent.outputs = Some(self.editor.show().outputs.clone());
         self.sent.values = over;
         self.sent.revision = revision;
         Ok(())
+    }
+
+    /// Save or change an effect, see [`Show::set_effect`], and give its id.
+    pub fn set_effect(
+        &mut self,
+        which: &str,
+        effect: &Value,
+        now_us: i64,
+    ) -> Result<String, String> {
+        self.editor.set_what(&format!("effect {which}"));
+        if let Link::Here(stage) = &mut self.link {
+            stage.advance(now_us)?;
+        }
+        let id = self.editor.set_effect(which, effect)?;
+        self.tell(now_us, false)?;
+        Ok(id)
     }
 
     /// Like [`Runner::command`], for one of many edits made by the same mouse or
@@ -1791,7 +1904,13 @@ impl Runner {
         Ok(json!({
             "unit": which,
             "sending": look.sending,
-            "attributes": why::view(&self.editor, &look, (unit, cell), &all),
+            "attributes": why::view(
+                &self.editor,
+                &look,
+                (unit, cell),
+                &all,
+                (&self.running(now_us)?, self.left_out()),
+            ),
         }))
     }
 
@@ -1917,10 +2036,14 @@ impl Runner {
                     "to": e.to,
                     "bpm": e.bpm,
                     "beats": e.beats,
+                    "master": e.master,
                     "spread": e.spread,
                     "size_by": e.size_by,
                     "speed_by": e.speed_by,
                 });
+                if let Some(library) = &e.library {
+                    out["library"] = json!(library);
+                }
                 // As the unit that the effect is told from has them.
                 if let Some(t) = (e.name == "steps").then_some(&e.of) {
                     let (values, smooth) = self.steps_of(&running, t, name);
@@ -2052,6 +2175,16 @@ impl Runner {
             out
         });
         let presets: Vec<Value> = presets.collect();
+        let effects = show.effects.iter().map(|(id, e)| {
+            let mut out = object(id, &e.about);
+            out["engine_number"] = json!(e.holds.engine_number());
+            out["effect"] = e.holds.json();
+            if self.left_out().contains(id) {
+                out["left_out"] = json!(true);
+            }
+            out
+        });
+        let effects: Vec<Value> = effects.collect();
         let macros = show.macros.iter().map(|(id, m)| {
             let mut all = object(id, &m.about);
             let steps = m.holds.iter().map(|line| self.does(line));
@@ -2153,6 +2286,7 @@ impl Runner {
             "lists": lists,
             "groups": show.groups.iter().map(group).collect::<Vec<_>>(),
             "presets": presets,
+            "effects": effects,
             "targets": show.targets.iter().map(target).collect::<Vec<_>>(),
             "macros": macros,
             "features": show.features,

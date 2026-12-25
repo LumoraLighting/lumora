@@ -799,3 +799,26 @@ fn new_never_touches_a_variable_that_is_there() {
     say(&mut r, "variable pace new");
     assert_eq!(variables(&r)[1], one(2, "pace", 100.0));
 }
+
+#[test]
+fn a_level_for_another_show_or_variable_is_refused() {
+    let mut r = open("[]");
+    say(&mut r, "variable size 50");
+    let opened = r.view(0).unwrap()["opened"].as_u64().unwrap();
+    r.is_variable(1, Some("size"), Some(opened)).unwrap();
+    // A fader says neither.
+    r.is_variable(1, None, None).unwrap();
+    assert_eq!(
+        r.is_variable(1, Some("speed"), Some(opened)).unwrap_err(),
+        "no variable 1 named speed"
+    );
+    // Another show, also one whose variable has the same number and name.
+    let mut next = open("[]");
+    say(&mut next, "variable size 100");
+    r.change_show(next, "other", 0).unwrap();
+    assert_eq!(
+        r.is_variable(1, Some("size"), Some(opened)).unwrap_err(),
+        "no variable 1: another show is open"
+    );
+    assert_eq!(variables(&r), json!([one(1, "size", 100.0)]));
+}

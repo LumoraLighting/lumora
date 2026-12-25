@@ -760,6 +760,26 @@ function effectsPanel(e) {
       const beats = Number(row.pace.value);
       send(beats ? each("beats", beats) : each("speed", toBpm(Number(row.speed.input.value))));
     });
+    const master = make("label", "", "Speed master");
+    row.master = make("select");
+    row.master.setAttribute("aria-label", "Speed master");
+    master.append(row.master);
+    row.master.addEventListener("change", () => {
+      // One with its own speed is refused, which would stop the lines after it.
+      const paced = attributes.filter((a) => state.attributes.some((s) => s.name === a && (s.effect?.master ?? null) !== null));
+      send(paced.map((a) => `beats ${a} keep on ${row.master.value}`), newGesture());
+      row.master.blur();
+    });
+    /** `on` is the number, 0 if the units differ, or null if none goes by beats. */
+    row.drawMaster = (on) => {
+      master.hidden = on === null;
+      // Not while it is open, or before what was chosen has come back.
+      if (on === null || document.activeElement === row.master || !settled()) return;
+      const all = state.speed_masters.map((m) => [String(m.number), m.name === null ? String(m.number) : `${m.number} ${m.name}`]);
+      if (on === 0) all.unshift(["0", "Mixed"]);
+      variableChoice(row.master, [], all);
+      row.master.value = on;
+    };
     // A line for each attribute, so that pan and tilt are spread alike.
     const spreadLines = (v, after) => each("spread", `${exact(v)}${after}`);
     row.by = spreadBy((v, after) => send(spreadLines(v, after)));
@@ -777,7 +797,7 @@ function effectsPanel(e) {
     row.speedBy = byChoice("Speed by", (n) => each("speed", `by ${n}`));
     row.follow = byChoice("Follow", (n) => each("follow", `by ${n}`));
     const varied = make("div", "varied");
-    varied.append(row.sizeBy.e, row.speedBy.e, row.follow.e);
+    varied.append(master, row.sizeBy.e, row.speedBy.e, row.follow.e);
     row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop, row.by.e, varied);
     if (stepped) row.e.append(row.steps.box);
     e.running.append(row.e);
@@ -815,24 +835,30 @@ function effectsPanel(e) {
       row.shape = effect.name;
       row.name.textContent = on === "circle" ? "Circle" : `${TOGETHER[on]?.[0] ?? title(on)} ${effect.name}`;
       if (row.steps) row.steps.draw(found);
-      else row.to.set(on === "colour" ? hexOf((c) => found.get(c).to / 100) : effect.to);
+      else if (effect.name !== "library") row.to.set(on === "colour" ? hexOf((c) => found.get(c).to / 100) : effect.to);
       const pace = effect.beats ?? 0;
       if (![...row.pace.options].some((o) => Number(o.value) === pace)) addPace(row, pace);
       if (document.activeElement !== row.pace || row.paceShown !== pace) row.pace.value = pace;
       row.paceShown = pace;
       // Follow has no cycle, and its value needs the name of its variable.
       const follow = effect.name === "follow";
-      for (const e of [row.to.e, row.pace, row.speed.e, row.spread.e, row.by.e]) e.hidden = follow;
+      // A library effect has a name, and is changed with `effect`.
+      const library = effect.name === "library";
+      if (library) row.name.textContent = `${TOGETHER[on]?.[0] ?? title(on)} ${effect.library}`;
+      for (const e of [row.to.e, row.pace, row.speed.e, row.spread.e, row.by.e]) e.hidden = follow || library;
       row.follow.e.hidden = !follow;
       // A row can have several attributes, which can differ.
       const same = (key) => (names.every((n) => found.get(n)[key] === effect[key]) ? effect[key] : null);
+      const masters = new Set(names.map((n) => found.get(n).master).filter((m) => m !== null));
+      row.drawMaster(follow || !masters.size ? null : masters.size === 1 ? [...masters][0] : 0);
       if (follow) row.follow.draw(same("size_by"), variables, false);
       for (const [choice, by] of [[row.sizeBy, same("size_by")], [row.speedBy, same("speed_by")]]) {
         choice.e.hidden = follow || (!variables.length && by === 0);
         if (!follow) choice.draw(by, variables, true);
       }
       row.speed.input.disabled = pace > 0;
-      if (!follow) row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
+      if (!follow && !library) row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
+      if (library) continue;
       row.by.draw(effect.name);
       // null is a spread that cannot be told, such as one from a point.
       // The fader stays where it is then.

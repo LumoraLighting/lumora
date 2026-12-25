@@ -1373,6 +1373,54 @@ const LIGHT = "Lights and values";
 const CUES = "Cues";
 const WAY = "Find your way";
 
+/** What "Follow the music" needs, for the chosen variable and the one that is
+ *  followed. `frame` shows what music.js does, which is the same in every copy. */
+function musicControls(chosen) {
+  const e = make("div", "music");
+  const follow = button("Follow the music", () => music.start(chosen()));
+  const stop = button("Stop following", () => music.stop());
+  const band = make("select");
+  band.ariaLabel = "Which sound to follow";
+  band.append(new Option("All sound", "all"), new Option("Low sound", "low"), new Option("High sound", "high"));
+  band.addEventListener("change", () => music.choose(band.value));
+  const gain = make("label", "fader slide");
+  const range = Object.assign(make("input"), { type: "range", min: 0, max: 40, step: 1 });
+  const out = make("output");
+  gain.append(make("span", "", "Gain"), range, out);
+  range.addEventListener("input", () => { music.gain = Number(range.value); });
+  const level = make("div", "level");
+  level.role = "meter";
+  level.ariaLabel = "Level of the sound";
+  Object.assign(level, { ariaValueMin: 0, ariaValueMax: 100 });
+  const bar = make("i");
+  level.append(bar);
+  const row = make("div", "row");
+  row.append(follow, stop, band);
+  const note = make("p");
+  note.role = "status";
+  e.append(row, gain, level, note);
+  const frame = () => {
+    const followed = music.number();
+    const picked = chosen();
+    const open = picked !== null || followed !== null;
+    row.hidden = gain.hidden = !open;
+    follow.hidden = picked === null || picked === followed;
+    stop.hidden = followed === null;
+    level.hidden = !music.listening();
+    if (band.value !== music.band) band.value = music.band;
+    if (Number(range.value) !== music.gain) range.value = music.gain;
+    setText(out, `+${music.gain} dB`);
+    const now = Math.round(music.level());
+    bar.style.width = `${now}%`;
+    level.ariaValueNow = now;
+    setText(note, music.note || (music.listening() ? `${music.name()} follows the music.` : ""));
+    note.classList.toggle("error", music.error);
+    note.hidden = !note.textContent;
+    e.hidden = !open && note.hidden;
+  };
+  return { e, frame };
+}
+
 /** A fader for each variable. Press a name to remove that variable. */
 function variables(body) {
   const box = make("div", "racked");
@@ -1381,7 +1429,14 @@ function variables(body) {
   let chosen = null;
 
   const about = make("span");
-  const remove = button("Delete", () => { ask(`variable ${chosen} off`); chosen = null; draw(); });
+  const remove = button("Delete", async () => {
+    const gone = chosen;
+    chosen = null;
+    draw();
+    // While it is there, so that it can be set to 0.
+    if (music.number() === gone) await music.stop();
+    ask(`variable ${gone} off`);
+  });
   const picked = make("div", "row picked");
   picked.append(about, remove);
 
@@ -1396,7 +1451,8 @@ function variables(body) {
     ask(`variable ${text} new`);
     fresh.value = "";
   });
-  box.append(rack, picked, form);
+  const sound = musicControls(() => chosen);
+  box.append(rack, picked, sound.e, form);
   body.append(box);
 
   const faderOf = (number) => {
@@ -1430,9 +1486,134 @@ function variables(body) {
     const one = all.find((v) => v.number === chosen);
     if (!one) chosen = null;
     remove.hidden = !one;
-    setText(about, one ? one.name : all.length ? "Press a name to remove the variable." : "No variables yet.");
+    setText(about, one ? one.name : all.length ? "Press a name to remove the variable or follow the music." : "No variables yet.");
+    sound.frame();
   }
-  return { draw };
+  return { draw, frame: sound.frame };
+}
+
+/** "MIDI clock" and its input. `frame` shows what midi.js does, which is the
+ *  same in every copy. */
+function clockControls() {
+  const e = make("div", "clock");
+  const on = button("MIDI clock", () => midiClock.start());
+  const off = button("Stop MIDI clock", () => midiClock.stop());
+  const input = make("select");
+  input.ariaLabel = "MIDI input";
+  input.addEventListener("change", () => { midiClock.choose(input.value); input.blur(); });
+  const row = make("div", "row");
+  row.append(on, off, input);
+  const note = make("p");
+  note.role = "status";
+  e.append(row, note);
+  let listed;
+  const frame = () => {
+    on.hidden = midiClock.on();
+    off.hidden = !midiClock.on();
+    const all = midiClock.inputs();
+    input.hidden = !all.length;
+    const text = JSON.stringify(all.map((i) => [i.id, i.name]));
+    if (text !== listed) {
+      listed = text;
+      input.replaceChildren(new Option("Choose the input", ""), ...all.map((i) => new Option(i.name ?? i.id, i.id)));
+      input.options[0].disabled = true;
+    }
+    if (input.value !== midiClock.chosen()) input.value = midiClock.chosen();
+    setText(note, midiClock.words());
+    note.classList.toggle("error", midiClock.error);
+    note.hidden = !note.textContent;
+  };
+  frame();
+  return { e, frame };
+}
+
+/** "Beat of the sound", with "Half" and "Double". `frame` shows what music.js
+ *  does, which is the same in every copy. */
+function soundControls() {
+  const e = make("div", "music");
+  const on = button("Beat of the sound", () => soundBeat.start());
+  const off = button("Stop beat of the sound", () => soundBeat.stop());
+  const half = button("Half", () => soundBeat.correct(0.5));
+  half.title = "Half the tempo, when it hears it twice as fast as it is";
+  const double = button("Double", () => soundBeat.correct(2));
+  double.title = "Twice the tempo, when it hears it half as fast as it is";
+  const row = make("div", "row");
+  row.append(on, off, half, double);
+  const note = make("p");
+  note.role = "status";
+  e.append(row, note);
+  const frame = () => {
+    on.hidden = soundBeat.on();
+    off.hidden = half.hidden = double.hidden = !soundBeat.on();
+    half.disabled = soundBeat.factor() <= 0.5;
+    double.disabled = soundBeat.factor() >= 2;
+    setText(note, soundBeat.words());
+    note.classList.toggle("error", soundBeat.error);
+    note.hidden = !note.textContent;
+  };
+  frame();
+  return { e, frame };
+}
+
+/** A row for each speed master, or for those that are chosen. */
+function speedMasters(body, o) {
+  const box = make("div", "speeds");
+  body.append(box);
+  const clock = clockControls();
+  const sound = soundControls();
+  box.append(clock.e, sound.e);
+  const rows = Array.from({ length: 10 }, (_, i) => {
+    const n = i + 1;
+    const set = (what) => `speedmaster ${n} ${what}`;
+    const e = make("div", "speed");
+    e.setAttribute("role", "group");
+    e.setAttribute("aria-label", `Speed master ${n}`);
+    const name = make("span", "name");
+    const light = make("i", "light");
+    const lost = make("span", "lost", "Lost");
+    const bpm = field(`Tempo of speed master ${n}`, { inputMode: "decimal", placeholder: "BPM" });
+    bpm.addEventListener("change", () => { if (bpm.value.trim()) run(set(bpm.value.trim())); });
+    bpm.addEventListener("keydown", (event) => { if (event.key === "Enter") bpm.blur(); });
+    const tap = beatButton("Tap", set("tap"));
+    const one = beatButton("One", set("one"));
+    one.title = "Press on the first beat of the bar";
+    const source = make("select");
+    source.setAttribute("aria-label", `Source of speed master ${n}`);
+    for (const [value, text] of [["hand", "Hand"], ["midi", "MIDI"], ["link", "Link"], ["sound", "Sound"]]) source.add(new Option(text, value));
+    source.addEventListener("change", () => { run(set(`sync ${source.value}`)); source.blur(); });
+    // On a line of their own where the part is narrow.
+    const keys = make("div", "keys");
+    keys.append(tap, one, source);
+    e.append(make("b", "", n), name, light, bpm, keys, lost);
+    box.append(e);
+    return { n, e, name, light, lost, bpm, tap, source };
+  });
+  return {
+    draw() {
+      const chosen = rows.filter((r) => o.own?.[`master${r.n}`]);
+      for (const row of rows) {
+        row.e.hidden = chosen.length > 0 && !chosen.includes(row);
+        const m = state.speed_masters[row.n - 1];
+        setText(row.name, m.name ?? "");
+        row.lost.hidden = !m.lost;
+        const followed = m.source !== "hand";
+        row.bpm.disabled = row.tap.disabled = followed;
+        // Not what is being typed or chosen, or older than what was sent.
+        if (followed || (document.activeElement !== row.bpm && settled())) row.bpm.value = Number(m.tempo.toFixed(2));
+        if (document.activeElement !== row.source && settled()) row.source.value = m.source;
+      }
+    },
+    // Between two states the beats go on by themselves.
+    frame(now) {
+      clock.frame();
+      sound.frame();
+      for (const row of rows) {
+        const m = state.speed_masters[row.n - 1];
+        const at = m.beat + (state.paused ? 0 : ((now - heard) / 60000) * m.tempo);
+        row.light.classList.toggle("on", at - Math.floor(at) < 0.25);
+      }
+    },
+  };
 }
 
 const parts = {
@@ -2097,7 +2278,7 @@ const parts = {
   },
 
   variables: {
-    name: "Variables", about: "Faders with names, which effects can go by. Press a name to remove one", group: CUES, size: [440, 320],
+    name: "Variables", about: "Faders with names, which effects can go by and which can follow the music", group: CUES, size: [440, 440],
     make: variables,
   },
 
@@ -2327,6 +2508,13 @@ const parts = {
         },
       };
     },
+  },
+
+  speeds: {
+    name: "Speed masters", about: "The tempo and beat of each speed master, and where it has them from", group: CUES, size: [560, 440],
+    // With none of these on, all are shown.
+    choose: Array.from({ length: 10 }, (_, i) => ({ id: `master${i + 1}`, type: "switch", name: `Only ${i + 1}` })),
+    make: speedMasters,
   },
 
   jump: {

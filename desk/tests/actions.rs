@@ -101,6 +101,18 @@ fn show() -> Runner {
     ] {
         r.command(line, 0).unwrap_or_else(|e| panic!("{line}: {e}"));
     }
+    let effect = serde_json::json!({
+        "cycle": { "Time": 1_000_000 },
+        "seed": "New",
+        "kind": { "Relative": {
+            "shape": { "points": [{ "x": -10000, "y": 0 }, { "x": 10000, "y": 10000 }] },
+            "moves": { "Linear": { "dimmer": 100 } },
+        } },
+    });
+    for name in ["Ramp", "Other"] {
+        r.set_effect(name, &effect, 0).unwrap();
+    }
+    r.command("tag effect 2 slow, blue", 0).unwrap();
     r
 }
 
@@ -203,6 +215,32 @@ fn every_action_can_be_done_as_it_says() {
             if action.form == "follow [ATTRIBUTE] by NAME" {
                 let name = line.split(' ').next_back().unwrap();
                 r.command(&format!("follow dimmer 50 {name}"), 0).unwrap();
+            }
+            // Only a library effect that is on the units can be changed.
+            if ["effect size PERCENT", "effect rate PERCENT", "effect off"].contains(&action.form) {
+                r.command("effect 2", 0).unwrap();
+            }
+            // Some things are only in one kind of effect, so 2 is made that.
+            let form = action.form;
+            let kind = if form.contains("set build") || form.contains("set negative") {
+                Some("step dimmer")
+            } else if form.contains("set ATTRIBUTE") {
+                Some("random dimmer pan")
+            } else if form.contains("set shape circle") {
+                Some("focus")
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                r.command("delete effect 2", 0).unwrap();
+                r.command(&format!("effect 2 new {kind}"), 0).unwrap();
+            }
+            // Only one that goes by beats follows a speed master.
+            if form.ends_with("set master NUMBER") {
+                r.command("effect 2 set beats 4", 0).unwrap();
+            }
+            if form.ends_with("set ATTRIBUTE master NUMBER") {
+                r.command("effect 2 set dimmer beats 4", 0).unwrap();
             }
             // And one can only be made new if none has the name.
             if action.form == "variable NAME new" {

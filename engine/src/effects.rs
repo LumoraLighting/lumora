@@ -598,6 +598,7 @@ impl Clock {
             start_us: self.start_us,
             seed_us: self.seed_us,
             now_us,
+            beats: self.beats > 0,
         }
     }
 
@@ -640,16 +641,15 @@ impl<'de> Deserialize<'de> for Kept {
     }
 }
 
+/// What effects that can fall in with each other have in common: their speed,
+/// `speedby`, library effect and its time.
+type Alike = (u16, u16, u16, i64);
+
 /// Steps of pan and of tilt on the same unit, with the same speed and
 /// `speedby`, are at the same place in their cycle. One that had other steps before follows the one
 /// that has been stepping, or else tilt follows pan. With beats their place
 /// comes from the beat, so they are together on the same speed master.
-fn run_together(
-    next: &mut [(u32, Clock)],
-    kinds: &[(u16, u16, u16)],
-    stepped: &[bool],
-    names: &Names,
-) {
+fn run_together(next: &mut [(u32, Clock)], kinds: &[Alike], stepped: &[bool], names: &Names) {
     for tilt in 0..next.len() {
         let (place, clock) = next[tilt];
         if !clock.steps || clock.beats > 0 {
@@ -694,8 +694,9 @@ fn of_library(
     place: library::Place,
     now: library::Now,
     (base, from): (f64, Option<u16>),
+    under: &dyn Fn(&str) -> Option<f64>,
 ) -> Option<f64> {
-    effect.level(name, place, now, (base, from.map(f64::from)))
+    effect.level(name, place, now, (base, from.map(f64::from)), under)
 }
 
 /// The values that describe an effect, by [`Param`].
@@ -837,7 +838,9 @@ impl Clocks {
                     continue;
                 };
                 ends = effect.run != library::Run::On;
-                match effect.cycle {
+                // A channel of a random effect has a cycle of its own.
+                let attribute = names.at(place as usize).map_or("", |(_, a)| a);
+                match effect.cycle_of(attribute) {
                     Cycle::Time(us) if beats == 0 => cycle_us = us,
                     Cycle::Time(_) => {}
                     Cycle::Beats {
@@ -913,7 +916,11 @@ impl Clocks {
                     let was = was.and_then(|(effect, name)| {
                         let place = (old.place, old.places);
                         let now = old.now(now_us, masters);
-                        of_library(effect, name, place, now, (base, old.from))
+                        let under = |attribute: &str| {
+                            let at = names.find(name.0, attribute)?;
+                            Some(f64::from(values[at].unwrap_or(defaults[at])))
+                        };
+                        of_library(effect, name, place, now, (base, old.from), &under)
                     });
                     clock.from = was.map(|v| v.round().clamp(0.0, FULL) as u16);
                 }
@@ -936,12 +943,12 @@ impl Clocks {
             alone.push(ends);
             stepped.push(had);
             next.push((place, clock));
-            kinds.push((own, by, number));
+            kinds.push((own, by, number, cycle_us));
         }
         if !new.is_empty() {
             let old = |i: &usize| new.binary_search(i).is_err();
             // The first of all of each kind.
-            let mut first: BTreeMap<(u16, u16, u16), f64> = BTreeMap::new();
+            let mut first: BTreeMap<Alike, f64> = BTreeMap::new();
             // The turns and the seed of the first library effect of each kind
             // on each beat, for those that fall in with it.
             let mut counted = BTreeMap::new();
@@ -1042,12 +1049,18 @@ impl Clocks {
                                 start_us: now_us,
                                 seed_us: now_us,
                                 now_us,
+                                beats: false,
                             },
                             |c| c.now(now_us, masters),
                         );
-                        let under = (base, own.and_then(|c| c.from));
+                        let start = (base, own.and_then(|c| c.from));
                         let name = names.at(at)?;
-                        of_library(effect, name, place_of(&params), timing, under)? - base
+                        let under = |attribute: &str| {
+                            let at = names.find(name.0, attribute)?;
+                            Some(f64::from(before[at].unwrap_or(defaults[at])))
+                        };
+                        let place = place_of(&params);
+                        of_library(effect, name, place, timing, start, &under)? - base
                     }
                     Form::Steps => {
                         let count = usize::from(params[Param::Steps.index()]);

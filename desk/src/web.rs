@@ -16,17 +16,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
+use lumora_engine::effects::SPEED_UNIT;
+use lumora_engine::wire::{TempoSource, Timing};
+
 use crate::actions;
 use crate::apps::{Want, NOBODY};
 use crate::canvas::Page;
 use crate::mcp;
 use crate::mvr;
+use crate::show::tempo_source;
 
 const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 20] = [
+const FILES: [(&str, &str, &str); 23] = [
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
@@ -46,6 +51,9 @@ const FILES: [(&str, &str, &str); 20] = [
     ("/part.js", SCRIPT, include_str!("../ui/part.js")),
     ("/part.css", STYLE, include_str!("../ui/part.css")),
     ("/parts.js", SCRIPT, include_str!("../ui/parts.js")),
+    ("/beats.js", SCRIPT, include_str!("../ui/beats.js")),
+    ("/music.js", SCRIPT, include_str!("../ui/music.js")),
+    ("/midi.js", SCRIPT, include_str!("../ui/midi.js")),
     ("/space.js", SCRIPT, include_str!("../ui/space.js")),
     ("/theme.css", STYLE, include_str!("../ui/theme.css")),
     ("/symbols.js", SCRIPT, include_str!("../ui/symbols.js")),
@@ -63,7 +71,7 @@ const MAX_CONNECTIONS: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the page asks for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     State,
     /// The shows that can be opened.
@@ -84,9 +92,22 @@ pub enum Call {
     },
     /// Set the level of the variable with this number, 65535 being 100 %. It is
     /// not a command, so a macro does not record it.
+    ///
+    /// `name` and `opened`, if given, say which variable is meant, see
+    /// [`crate::runner::Runner::is_variable`].
     Variable {
         number: u16,
         level: u16,
+        name: Option<String>,
+        opened: Option<u64>,
+    },
+    /// Say where a tempo source is, see [`lumora_engine::wire::Do::Sync`].
+    /// Like a variable it is not a command.
+    /// `opened`, if given, is the show that it was meant for, see
+    /// [`crate::runner::Runner::is_show`].
+    Sync {
+        at: Timing,
+        opened: Option<u64>,
     },
     /// Put other pages on the canvas in place of those with this count.
     Pages {
@@ -497,6 +518,7 @@ fn respond(
                 "/pages",
                 "/part",
                 "/variable",
+                "/sync",
                 "/mvr",
             ]
             .contains(&path)
@@ -510,7 +532,7 @@ fn respond(
                 return Ok(refuse("411 Length Required"));
             };
             let most = match path {
-                "/command" | "/action" | "/part" | "/variable" => MAX_BODY,
+                "/command" | "/action" | "/part" | "/variable" | "/sync" => MAX_BODY,
                 "/pages" => MAX_PAGES,
                 _ => MAX_FILE,
             };
@@ -535,6 +557,7 @@ fn respond(
                     Err(_) => None,
                 },
                 "/variable" => parse_level(&body),
+                "/sync" => parse_sync(&body),
                 "/mvr" => Some(Call::Mvr { file: body }),
                 _ => parse_file(path, body),
             };
@@ -609,13 +632,60 @@ struct Level {
     variable: u16,
     /// Percent.
     level: f64,
+    name: Option<String>,
+    opened: Option<u64>,
 }
 
 fn parse_level(body: &[u8]) -> Option<Call> {
-    let Level { variable, level } = serde_json::from_slice(body).ok()?;
+    let Level {
+        variable,
+        level,
+        name,
+        opened,
+    } = serde_json::from_slice(body).ok()?;
     (0.0..=100.0).contains(&level).then_some(Call::Variable {
         number: variable,
         level: (level * 655.35).round() as u16,
+        name,
+        opened,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Heard {
+    source: String,
+    /// Beats per minute.
+    tempo: f64,
+    beat: f64,
+    within: u8,
+    ago_us: u64,
+    opened: Option<u64>,
+}
+
+/// An object with all of [`Heard`], where `opened` can be left out, and nothing
+/// else.
+fn parse_sync(body: &[u8]) -> Option<Call> {
+    // Serde would also take the values in an array, without their names.
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    let heard: Heard = serde_json::from_slice(body).ok()?;
+    let source = tempo_source(&heard.source).filter(|s| *s != TempoSource::Hand)?;
+    let tempo = heard.tempo * SPEED_UNIT;
+    let right = (f64::from(MIN_TEMPO)..=f64::from(MAX_TEMPO)).contains(&tempo)
+        && heard.beat.is_finite()
+        && [1, 4].contains(&heard.within)
+        && heard.ago_us <= 1_000_000;
+    right.then_some(Call::Sync {
+        at: Timing {
+            source,
+            tempo: tempo.round() as u16,
+            beat: heard.beat,
+            within: heard.within,
+            ago_us: heard.ago_us,
+        },
+        opened: heard.opened,
     })
 }
 

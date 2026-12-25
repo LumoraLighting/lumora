@@ -582,3 +582,66 @@ fn undo_after_a_restart_leaves_the_tempos() {
     assert_eq!(master(&next, 0, 3)["name"], "Drums");
     assert_eq!(master(&next, 0, 4)["tempo"], 80.0);
 }
+
+#[test]
+fn another_speed_master_keeps_the_beats_of_each_effect() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "wave dimmer 100",
+            "beats 2",
+            "f 2",
+            "wave dimmer 100",
+            "beats 8",
+            "f 3",
+            "wave dimmer 100",
+            "f 4",
+            "wave dimmer 100",
+            "beats 4 on 2",
+        ],
+    );
+    let effect = |r: &Runner| {
+        let view = r.view(0).unwrap();
+        let all = view["attributes"].as_array().unwrap();
+        let found = all.iter().find(|a| a["name"] == "dimmer").unwrap();
+        found["effect"].clone()
+    };
+    run(&mut r, 0, &["f 3"]);
+    assert_eq!(effect(&r)["master"], Value::Null);
+    let refused = r.command("beats dimmer keep on 3", 0).err().unwrap();
+    assert_eq!(
+        refused,
+        "the selected units have no effect that goes by beats"
+    );
+    run(&mut r, 0, &["f 1 2 3"]);
+    assert_eq!(effect(&r)["master"], 1);
+    run(&mut r, 0, &["f 2 4"]);
+    assert_eq!(effect(&r)["master"], 0);
+    // Not unit 4, which is not selected, nor unit 3, which has its own speed.
+    run(&mut r, 0, &["f 1 2 3", "beats dimmer keep on 3"]);
+    assert_eq!(effect(&r)["master"], 3);
+    for (unit, master, beats) in [(1, 3, json!(2.0)), (2, 3, json!(8.0)), (4, 2, json!(4.0))] {
+        run(&mut r, 0, &[&format!("f {unit}")]);
+        let found = effect(&r);
+        assert_eq!(
+            (&found["master"], &found["beats"]),
+            (&json!(master), &beats)
+        );
+    }
+    run(&mut r, 0, &["f 3"]);
+    assert_eq!(effect(&r)["beats"], Value::Null);
+}
+
+#[test]
+fn a_source_for_another_show_is_refused() {
+    let mut r = load("[]");
+    let opened = r.view(0).unwrap()["opened"].as_u64().unwrap();
+    r.is_show(Some(opened)).unwrap();
+    // Another program may not say which.
+    r.is_show(None).unwrap();
+    r.change_show(load("[]"), "other", 0).unwrap();
+    assert_eq!(r.is_show(Some(opened)).unwrap_err(), "another show is open");
+}

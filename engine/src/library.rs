@@ -15,7 +15,7 @@
 //!   does not count.
 //!
 //! An effect that is not there moves nothing, and nor does one on an attribute
-//! that none of its actions has a level for, or on one that snaps.
+//! that it has nothing for, or on one that snaps.
 //!
 //! # Absolute
 //!
@@ -31,6 +31,64 @@
 //! the place in the cycle is that of the beat all the same. Where the light
 //! is later is worked out from the turn and the place in the cycle, so nothing
 //! else has to be kept.
+//!
+//! # Step
+//!
+//! [`Steps`] follow each other, and the cycle is all their step times, which the
+//! cycle time or the beats stretch together with the in, dwell and decay times.
+//! A unit of a step fades from where the light is to the on-state, stays there
+//! for the dwell and fades to the off-state. Of the steps that a unit is in, the
+//! one that started last counts, also after the cycle has ended. An attribute
+//! with a level in neither state of a step is not touched by that step. Without
+//! a level in one of the two states it goes on as it was in that one. With
+//! `build`, the dwell is until the end of the cycle. With a run that ends, a
+//! unit that is still on finishes its fade, and then has the background.
+//!
+//! The order is that of the steps, each with its own times. [`Grouping`], [`Trail`]
+//! and the places of the units do not count.
+//!
+//! # Relative
+//!
+//! [`Relative`] adds a movement along a [`Shape`] to what is under the effect,
+//! kept within the range. A unit does not move before its first pass, and one
+//! that waits for its next pass, or for its turn with solo, stays where the
+//! shape ends. No pass is cut off, as that would make the light jump: with an
+//! order that changes, one that has less than a cycle goes faster, and one that
+//! has less than half a cycle is left out. It does not use where another effect
+//! had the light.
+//!
+//! # Random
+//!
+//! As the Random generator of grandMA3: each attribute has a [`Channel`] with a
+//! cycle of its own, which counts in place of that of the effect. The rate,
+//! `beats`, `master` and `speedby` of a unit work on it as on any cycle. In each
+//! cycle a unit goes up from low to high during the attack, stays there for the
+//! ratio, goes down during the decay and stays low for the rest. A ratio that
+//! does not fit beside attack and decay is cut.
+//!
+//! The variances are in percent, and their numbers are those of
+//! [`crate::effects::random`] for the seed, the group of the unit and the name
+//! of the channel:
+//!
+//! * Speed: each group has a rate of its own, up to 1 + variance times as fast
+//!   or as slow. On the beat it does nothing.
+//! * Phase: a cycle starts up to half the variance of a cycle later. One that
+//!   has less than a cycle until the next one starts goes faster, at most twice
+//!   as fast, and one that has more stays low.
+//! * Low and high: up to the variance of the way to the other one. High is never
+//!   below the low before or after it. The low that a cycle goes down to is the
+//!   one that the next cycle starts from.
+//! * Ratio: up to the variance of the ratio more or less.
+//!
+//! The effect acts from its start: a unit that waits for its first cycle is at
+//! its first low. It does not use where another effect had the light.
+//!
+//! [`Run`], the seed and [`Grouping`] count: the units of a group move alike.
+//! The [`Order`] and [`Trail`] do not: the phase and its variance say when a
+//! unit starts. A run of so many cycles counts those of each channel and group.
+//!
+//! A change of a channel counts at once, so the light can jump then, but a new
+//! cycle time goes on from the same place.
 //!
 //! # Order, run, grouping and trail
 //!
@@ -62,22 +120,30 @@
 //! one that is behind ends later. With solo it is so many orders. [`Run::Time`]
 //! ends for all at once. A run starts again when the effect does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
 use crate::cells;
 use crate::cues::MAX_TIME_US;
-use crate::effects::{random_place, SPEED_MASTERS};
+use crate::effects::{random, random_place, SPEED_MASTERS};
 
 pub const MAX_EFFECTS: usize = 1000;
 pub const MIN_ACTIONS: usize = 2;
 pub const MAX_ACTIONS: usize = 50;
+/// The most steps of [`Kind::Step`], which has at least 1.
+pub const MAX_STEPS: usize = 100;
+pub const MIN_POINTS: usize = 2;
+pub const MAX_POINTS: usize = 64;
+/// 1 in the x and y of a [`Point`].
+pub const POINT_ONE: i16 = 10000;
+/// The scale of a new [`Relative`] effect, 25 % of the range.
+pub const NEW_SCALE: u16 = 16384;
 /// Attributes with a level in one action.
 pub const MAX_LEVELS: usize = 64;
-/// Levels for single units in all effects together.
+/// Levels for single units, and units of steps, in all effects together.
 pub const MAX_UNIT_LEVELS: usize = 500_000;
 /// Bytes in the name of an attribute or a unit.
 pub const MAX_NAME: usize = 200;
@@ -179,6 +245,385 @@ pub enum Cycle {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Absolute(Vec<Action>),
+    Step(Steps),
+    Relative(Relative),
+    /// By attribute, 1 to [`MAX_LEVELS`]. `dimmer` is also for the dimmers of
+    /// cells.
+    Random(BTreeMap<String, Channel>),
+}
+
+/// How one attribute moves in [`Kind::Random`]. Variances, `ratio`, `attack` and
+/// `decay` are from 0 to 100 %, the last three of a cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    pub cycle: Cycle,
+    pub speed_variance: u8,
+    /// How much later each cycle starts, 0 to 360 degrees of it.
+    pub phase: u16,
+    pub phase_variance: u8,
+    /// Whether `low` and `high` are movements from the background, in place of
+    /// values.
+    pub moves: bool,
+    /// Not above `high`. A value is from 0 to 65535, a movement from -65535 to
+    /// 65535 and kept within the range.
+    pub low: i32,
+    /// Only upwards.
+    pub low_variance: u8,
+    pub high: i32,
+    /// Only downwards.
+    pub high_variance: u8,
+    pub ratio: u8,
+    pub ratio_variance: u8,
+    /// Not more than 100 % with `decay`.
+    pub attack: u8,
+    pub decay: u8,
+}
+
+/// The numbers of a channel, for [`random`]. Like it, they must not change.
+const RATE: u32 = 0;
+const DELAY: u32 = 1;
+const LOW: u32 = 2;
+const HIGH: u32 = 3;
+const RATIO: u32 = 4;
+
+impl Channel {
+    /// Where the light is for this group, with `base` under the effect, in a run
+    /// of `cycles`. None when that is over.
+    fn level(
+        &self,
+        (seed, group, name): (u64, u32, &str),
+        now: Now,
+        cycles: u64,
+        base: f64,
+    ) -> Option<f64> {
+        // FNV-1a, so that each channel has numbers of its own.
+        let name = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+        let draw = |turn, what| {
+            let purpose = name.wrapping_mul(8).wrapping_add(what);
+            random(seed, turn, group, purpose)
+        };
+        let part = |percent: u8| f64::from(percent) / 100.0;
+        let rate = match now.beats {
+            true => 1.0,
+            false => {
+                let by = part(self.speed_variance) * (2.0 * draw(0, RATE) - 1.0);
+                if by < 0.0 {
+                    1.0 / (1.0 - by)
+                } else {
+                    1.0 + by
+                }
+            }
+        };
+        let delay = |k| part(self.phase_variance) * draw(k, DELAY) / 2.0;
+        let (low, high) = (f64::from(self.low), f64::from(self.high));
+        let low_of = |k| low + part(self.low_variance) * draw(k, LOW) * (high - low);
+        let value = |v: f64| {
+            let under = if self.moves { base } else { 0.0 };
+            Some((under + v).clamp(0.0, f64::from(u16::MAX)))
+        };
+        // Cycles of this group since the first one could start.
+        let turns = now.turns.saturating_add(now.lead) as f64;
+        let phase = f64::from(self.phase) / 360.0;
+        let at = (turns + now.phase) * rate - phase + 1e-9;
+        let whole = at.floor();
+        let found = match at >= 0.0 {
+            true => {
+                let k = whole as u64;
+                match at - whole < delay(k) {
+                    true => k.checked_sub(1),
+                    false => Some(k),
+                }
+            }
+            false => None,
+        };
+        let Some(found) = found else {
+            return value(low_of(0));
+        };
+        // The last cycle of a run is a whole one.
+        let k = found.min(cycles - 1);
+        let next = k.saturating_add(1);
+        let last = next >= cycles;
+        let into = at - (k as f64 + delay(k));
+        if last && into >= 1.0 {
+            return None;
+        }
+        let length = match last {
+            true => 1.0,
+            false => (1.0 + delay(next) - delay(k)).min(1.0),
+        };
+        let gone = 100.0 * (into / length).min(1.0);
+        let (from, to) = (low_of(k), low_of(next));
+        let top = high - part(self.high_variance) * draw(k, HIGH) * (high - from.max(to));
+        let attack = f64::from(self.attack);
+        let decay = f64::from(self.decay);
+        let vary = part(self.ratio_variance) * (2.0 * draw(k, RATIO) - 1.0);
+        let ratio = f64::from(self.ratio) * (1.0 + vary);
+        let down = attack + ratio.min(100.0 - attack - decay).max(0.0);
+        value(if gone < attack {
+            from + (top - from) * gone / attack
+        } else if gone < down {
+            top
+        } else if gone < down + decay {
+            top + (to - top) * (gone - down) / decay
+        } else {
+            to
+        })
+    }
+}
+
+/// The channel of an attribute, or of its plain one if it is in a cell, and the
+/// name that it has.
+fn channel_of<'a>(
+    channels: &'a BTreeMap<String, Channel>,
+    attribute: &str,
+) -> Option<(&'a String, &'a Channel)> {
+    let own = channels.get_key_value(attribute);
+    own.or_else(|| channels.get_key_value(cells::split(attribute)?.0))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Steps {
+    /// 1 to [`MAX_STEPS`].
+    pub steps: Vec<Step>,
+    /// Units stay on until the end of the cycle.
+    #[serde(default)]
+    pub build: bool,
+    /// The on-state and the off-state of each step change places.
+    #[serde(default)]
+    pub negative: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    /// Units, and cells as in [`cells::id`]. A unit is also all its cells.
+    pub units: BTreeSet<String>,
+    /// From its start to that of the next one.
+    pub step_us: i64,
+    /// The time to fade to the on-state.
+    pub in_us: i64,
+    pub dwell_us: i64,
+    /// The time to fade to the off-state.
+    pub decay_us: i64,
+    /// By attribute, as in [`Action::levels`].
+    pub on: BTreeMap<String, Level>,
+    pub off: BTreeMap<String, Level>,
+}
+
+/// A movement around what is under the effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Relative {
+    pub shape: Shape,
+    pub moves: Moves,
+}
+
+/// What the shape moves. A scale is a part of the range, 65535 is all of it, and
+/// says how far 1 of the shape goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Moves {
+    /// y over the cycle, for each of these attributes with its scale. `dimmer`
+    /// is also for the dimmers of cells. The x of the points is the time, from
+    /// -1 at the start of the cycle to 1 at its end, so it never goes down.
+    Linear(BTreeMap<String, u16>),
+    /// x for pan and y for tilt. Each point takes the same time to the next.
+    Focus {
+        #[serde(default = "new_scale")]
+        pan: u16,
+        #[serde(default = "new_scale")]
+        tilt: u16,
+    },
+    /// x for the hue, where the range is once round, and y for the saturation,
+    /// with the same times as focus. Cyan, magenta and yellow keep the strongest
+    /// of red, green and blue. White has the hue of red.
+    Colour {
+        #[serde(default = "new_scale")]
+        hue: u16,
+        #[serde(default = "new_scale")]
+        saturation: u16,
+    },
+}
+
+fn new_scale() -> u16 {
+    NEW_SCALE
+}
+
+/// x and y from -[`POINT_ONE`] to [`POINT_ONE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Point {
+    pub x: i16,
+    pub y: i16,
+}
+
+/// A closed line through [`MIN_POINTS`] to [`MAX_POINTS`] points.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shape {
+    pub points: Vec<Point>,
+    /// A curve through the points in place of straight lines.
+    #[serde(default)]
+    pub smooth: bool,
+}
+
+/// Ready-made shapes. The first five are for [`Moves::Linear`].
+impl Shape {
+    fn of(smooth: bool, points: impl IntoIterator<Item = (f64, f64)>) -> Shape {
+        let whole = |v: f64| (v * f64::from(POINT_ONE)).round() as i16;
+        let point = |(x, y)| Point {
+            x: whole(x),
+            y: whole(y),
+        };
+        Shape {
+            points: points.into_iter().map(point).collect(),
+            smooth,
+        }
+    }
+
+    /// 16 points of a turn.
+    fn turn(point: impl Fn(f64, f64) -> (f64, f64)) -> Shape {
+        let at = |i| f64::from(i) / 16.0;
+        Shape::of(
+            true,
+            (0..16).map(|i| point(at(i), at(i) * std::f64::consts::TAU)),
+        )
+    }
+
+    pub fn sine() -> Shape {
+        Shape::turn(|part, angle| (2.0 * part - 1.0, angle.sin()))
+    }
+
+    pub fn triangle() -> Shape {
+        Shape::of(false, [(-1.0, 0.0), (-0.5, 1.0), (0.5, -1.0)])
+    }
+
+    /// Up in the first half of the cycle.
+    pub fn square_wave() -> Shape {
+        let points = [(-1.0, 1.0), (0.0, 1.0), (0.0, -1.0), (1.0, -1.0)];
+        Shape::of(false, points)
+    }
+
+    pub fn saw_up() -> Shape {
+        Shape::of(false, [(-1.0, -1.0), (1.0, 1.0)])
+    }
+
+    pub fn saw_down() -> Shape {
+        Shape::of(false, [(-1.0, 1.0), (1.0, -1.0)])
+    }
+
+    /// For focus and colour, clockwise from the top.
+    pub fn circle() -> Shape {
+        Shape::turn(|_, angle| (angle.sin(), angle.cos()))
+    }
+
+    pub fn figure_eight() -> Shape {
+        Shape::turn(|_, angle| (angle.sin(), (2.0 * angle).sin()))
+    }
+
+    /// For focus, clockwise from the top left corner.
+    pub fn square() -> Shape {
+        let points = [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+        Shape::of(false, points)
+    }
+
+    /// For focus, from left to right and back.
+    pub fn line() -> Shape {
+        Shape::of(false, [(-1.0, 0.0), (1.0, 0.0)])
+    }
+
+    fn point(&self, i: usize) -> (f64, f64) {
+        let p = self.points[i % self.points.len()];
+        let one = f64::from(POINT_ONE);
+        (f64::from(p.x) / one, f64::from(p.y) / one)
+    }
+
+    /// x and y after this part of the cycle, with the same time between points.
+    fn around(&self, part: f64) -> (f64, f64) {
+        let n = self.points.len();
+        let along = part * n as f64;
+        let (i, t) = (along.floor() as usize % n, along - along.floor());
+        let (before, from) = (self.point(i + n - 1), self.point(i));
+        let (to, after) = (self.point(i + 1), self.point(i + 2));
+        let value = |before: f64, from: f64, to: f64, after: f64| match self.smooth {
+            true => {
+                let out = hermite(t, (from, (to - before) / 2.0), (to, (after - from) / 2.0));
+                out.clamp(-1.0, 1.0)
+            }
+            false => from + (to - from) * t,
+        };
+        (
+            value(before.0, from.0, to.0, after.0),
+            value(before.1, from.1, to.1, after.1),
+        )
+    }
+
+    /// y after this part of the cycle, with x as the time. At the `end` of a
+    /// pass, a jump at that time has not happened.
+    fn over(&self, part: f64, end: bool) -> f64 {
+        let n = self.points.len();
+        let x = if end { 1.0 } else { 2.0 * part - 1.0 };
+        let passed = self.points.partition_point(|p| {
+            let at = f64::from(p.x) / f64::from(POINT_ONE);
+            at < x || (!end && at == x)
+        });
+        // The point `k` places on from the first, also from rounds before.
+        let at = |k: usize| {
+            let (px, py) = self.point(k % n);
+            (px + 2.0 * (k / n) as f64 - 2.0, py)
+        };
+        let from = passed + n - 1;
+        let (a, b) = (at(from), at(from + 1));
+        let h = b.0 - a.0;
+        let t = if h > 0.0 { (x - a.0) / h } else { 0.0 };
+        if !self.smooth {
+            return a.1 + (b.1 - a.1) * t;
+        }
+        // The slope at a point, which does not see jumps.
+        let slope = |k: usize| {
+            let (before, here, after) = (at(k - 1), at(k), at(k + 1));
+            let (left, right) = (here.0 - before.0, after.0 - here.0);
+            match (left > 1e-12, right > 1e-12) {
+                (true, true) => (after.1 - before.1) / (left + right),
+                (false, true) => (after.1 - here.1) / right,
+                (true, false) => (here.1 - before.1) / left,
+                (false, false) => 0.0,
+            }
+        };
+        let out = hermite(t, (a.1, slope(from) * h), (b.1, slope(from + 1) * h));
+        out.clamp(-1.0, 1.0)
+    }
+}
+
+/// The cubic curve from one value and slope to another, at `t` from 0 to 1.
+fn hermite(t: f64, (from, out): (f64, f64), (to, into): (f64, f64)) -> f64 {
+    let (t2, t3) = (t * t, t * t * t);
+    (2.0 * t3 - 3.0 * t2 + 1.0) * from
+        + (t3 - 2.0 * t2 + t) * out
+        + (-2.0 * t3 + 3.0 * t2) * to
+        + (t3 - t2) * into
+}
+
+/// Cyan, magenta and yellow after a change of hue, in turns, and saturation.
+fn recolour(cmy: [f64; 3], hue: f64, saturation: f64) -> [f64; 3] {
+    let full = f64::from(u16::MAX);
+    let rgb = cmy.map(|c| full - c);
+    let [r, g, b] = rgb;
+    let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+    let range = high - low;
+    let sixth = if range <= 0.0 {
+        0.0
+    } else if high == r {
+        ((g - b) / range).rem_euclid(6.0)
+    } else if high == g {
+        (b - r) / range + 2.0
+    } else {
+        (r - g) / range + 4.0
+    };
+    let sixth = (sixth + 6.0 * hue).rem_euclid(6.0);
+    let own = if high > 0.0 { range / high } else { 0.0 };
+    let range = high * (own + saturation).clamp(0.0, 1.0);
+    [5.0, 3.0, 1.0].map(|n: f64| {
+        let k = (n + sixth).rem_euclid(6.0);
+        full - (high - range * k.min(4.0 - k).clamp(0.0, 1.0))
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +668,67 @@ fn check_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// Count units against [`MAX_UNIT_LEVELS`] and check their names.
+fn check_units<'a>(
+    units: impl ExactSizeIterator<Item = &'a String>,
+    unit_levels: &mut usize,
+) -> Result<(), String> {
+    *unit_levels = unit_levels.saturating_add(units.len());
+    if *unit_levels > MAX_UNIT_LEVELS {
+        return Err(format!(
+            "there are at most {MAX_UNIT_LEVELS} levels for single units"
+        ));
+    }
+    units.into_iter().try_for_each(|unit| check_name(unit))
+}
+
+fn check_levels(levels: &BTreeMap<String, Level>, unit_levels: &mut usize) -> Result<(), String> {
+    if levels.len() > MAX_LEVELS {
+        return Err(format!("an action has at most {MAX_LEVELS} levels"));
+    }
+    for (attribute, level) in levels {
+        check_name(attribute)?;
+        if let Level::Units(units) = level {
+            check_units(units.keys(), unit_levels)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_step(step: &Step, unit_levels: &mut usize) -> Result<(), String> {
+    let times = [step.step_us, step.in_us, step.dwell_us, step.decay_us];
+    if !times.iter().all(|t| (0..=MAX_TIME_US).contains(t)) {
+        return Err("a time is from 0 to 24 hours".into());
+    }
+    if step.step_us == 0 {
+        return Err("each step must take some time".into());
+    }
+    check_units(step.units.iter(), unit_levels)?;
+    check_levels(&step.on, unit_levels)?;
+    check_levels(&step.off, unit_levels)
+}
+
+fn check_relative(relative: &Relative) -> Result<(), String> {
+    let points = &relative.shape.points;
+    if !(MIN_POINTS..=MAX_POINTS).contains(&points.len()) {
+        return Err(format!("a shape has {MIN_POINTS} to {MAX_POINTS} points"));
+    }
+    let fits = |v: i16| (-POINT_ONE..=POINT_ONE).contains(&v);
+    if !points.iter().all(|p| fits(p.x) && fits(p.y)) {
+        return Err("x and y of a point are from -1 to 1".into());
+    }
+    if let Moves::Linear(attributes) = &relative.moves {
+        if !(1..=MAX_LEVELS).contains(&attributes.len()) {
+            return Err(format!("it moves 1 to {MAX_LEVELS} attributes"));
+        }
+        attributes.keys().try_for_each(|a| check_name(a))?;
+        if points.windows(2).any(|p| p[1].x < p[0].x) {
+            return Err("x is the time here, and does not go down".into());
+        }
+    }
+    Ok(())
+}
+
 fn check_action(action: &Action, unit_levels: &mut usize) -> Result<(), String> {
     let times = [Some(action.fade_us), Some(action.dwell_us), action.step_us];
     if !times
@@ -235,20 +741,49 @@ fn check_action(action: &Action, unit_levels: &mut usize) -> Result<(), String> 
     if action.duration_us() == 0 {
         return Err("each action must take some time".into());
     }
-    if action.levels.len() > MAX_LEVELS {
-        return Err(format!("an action has at most {MAX_LEVELS} levels"));
-    }
-    for (attribute, level) in &action.levels {
-        check_name(attribute)?;
-        if let Level::Units(units) = level {
-            *unit_levels = unit_levels.saturating_add(units.len());
-            if *unit_levels > MAX_UNIT_LEVELS {
-                return Err(format!(
-                    "there are at most {MAX_UNIT_LEVELS} levels for single units"
-                ));
-            }
-            units.keys().try_for_each(|unit| check_name(unit))?;
+    check_levels(&action.levels, unit_levels)
+}
+
+fn fits_cycle(cycle: Cycle) -> bool {
+    match cycle {
+        Cycle::Time(us) => (1..=MAX_CYCLE_US).contains(&us),
+        Cycle::Beats { beats, master } => {
+            beats > 0 && (1..=SPEED_MASTERS).contains(&usize::from(master))
         }
+    }
+}
+
+fn check_channel(channel: &Channel) -> Result<(), String> {
+    if !fits_cycle(channel.cycle) {
+        return Err("the cycle cannot be used".into());
+    }
+    let percent = [
+        channel.speed_variance,
+        channel.phase_variance,
+        channel.low_variance,
+        channel.high_variance,
+        channel.ratio,
+        channel.ratio_variance,
+        channel.attack,
+        channel.decay,
+    ];
+    if percent.iter().any(|&p| p > 100) {
+        return Err("a variance or part of the cycle is at most 100 %".into());
+    }
+    if u16::from(channel.attack) + u16::from(channel.decay) > 100 {
+        return Err("attack and decay are at most a cycle together".into());
+    }
+    if channel.phase > 360 {
+        return Err("a phase is at most 360 degrees".into());
+    }
+    let full = i32::from(u16::MAX);
+    let least = if channel.moves { -full } else { 0 };
+    let range = least..=full;
+    if !range.contains(&channel.low) || !range.contains(&channel.high) {
+        return Err(format!("low and high are from {least} to {full}"));
+    }
+    if channel.low > channel.high {
+        return Err("low is not above high".into());
     }
     Ok(())
 }
@@ -264,13 +799,7 @@ pub fn check(library: &Library) -> Result<(), String> {
         if number == 0 {
             return Err(wrong("numbers start at 1".into()));
         }
-        let fits = match effect.cycle {
-            Cycle::Time(us) => (1..=MAX_CYCLE_US).contains(&us),
-            Cycle::Beats { beats, master } => {
-                beats > 0 && (1..=SPEED_MASTERS).contains(&usize::from(master))
-            }
-        };
-        if !fits {
+        if !fits_cycle(effect.cycle) {
             return Err(wrong("the cycle cannot be used".into()));
         }
         if matches!(effect.seed, Seed::Number(n) if !(1..=MAX_SEED).contains(&n)) {
@@ -290,14 +819,35 @@ pub fn check(library: &Library) -> Result<(), String> {
         if matches!(effect.trail, Trail::Percent(p) if p > MAX_TRAIL) {
             return Err(wrong(format!("a trail is at most {MAX_TRAIL} %")));
         }
-        let Kind::Absolute(actions) = &effect.kind;
-        if !(MIN_ACTIONS..=MAX_ACTIONS).contains(&actions.len()) {
-            return Err(wrong(format!(
-                "it has {MIN_ACTIONS} to {MAX_ACTIONS} actions"
-            )));
-        }
-        for action in actions {
-            check_action(action, &mut unit_levels).map_err(wrong)?;
+        match &effect.kind {
+            Kind::Absolute(actions) => {
+                if !(MIN_ACTIONS..=MAX_ACTIONS).contains(&actions.len()) {
+                    return Err(wrong(format!(
+                        "it has {MIN_ACTIONS} to {MAX_ACTIONS} actions"
+                    )));
+                }
+                for action in actions {
+                    check_action(action, &mut unit_levels).map_err(wrong)?;
+                }
+            }
+            Kind::Step(steps) => {
+                if !(1..=MAX_STEPS).contains(&steps.steps.len()) {
+                    return Err(wrong(format!("it has 1 to {MAX_STEPS} steps")));
+                }
+                for step in &steps.steps {
+                    check_step(step, &mut unit_levels).map_err(wrong)?;
+                }
+            }
+            Kind::Relative(relative) => check_relative(relative).map_err(wrong)?,
+            Kind::Random(channels) => {
+                if !(1..=MAX_LEVELS).contains(&channels.len()) {
+                    return Err(wrong(format!("it has 1 to {MAX_LEVELS} channels")));
+                }
+                for (attribute, channel) in channels {
+                    check_name(attribute).map_err(wrong)?;
+                    check_channel(channel).map_err(wrong)?;
+                }
+            }
         }
     }
     Ok(())
@@ -326,31 +876,70 @@ pub(crate) struct Now {
     /// What a new seed is made from.
     pub(crate) seed_us: i64,
     pub(crate) now_us: i64,
+    /// Whether the clock follows a speed master.
+    pub(crate) beats: bool,
 }
 
-/// Start, time to fade and level of an action that a unit has for an attribute.
-type Step = (f64, f64, f64);
+/// What a unit does from the start of an action or step for an attribute. Times
+/// are parts of the cycle.
+#[derive(Debug, Clone, Copy, Default)]
+struct Part {
+    at: f64,
+    fade: f64,
+    /// Where it fades to, if not staying.
+    to: Option<f64>,
+    /// How long it stays there before it fades to `off`.
+    hold: f64,
+    decay: f64,
+    off: Option<f64>,
+}
 
-/// What an attribute of a unit does, at least one step.
-struct Course<'a>(&'a [Step]);
+impl Part {
+    /// How long until it does not move any more.
+    fn length(&self) -> f64 {
+        match self.off {
+            Some(_) => self.fade + self.hold + self.decay,
+            None => self.fade,
+        }
+    }
+}
+
+/// What an attribute of a unit does, at least one part.
+struct Course<'a>(&'a [Part]);
 
 impl Course<'_> {
     fn first(&self) -> f64 {
-        self.0[0].0
+        self.0[0].at
     }
 
     /// From the start of one to that of the next.
     fn lasts(&self, i: usize) -> f64 {
         match self.0.get(i + 1) {
-            Some(next) => next.0 - self.0[i].0,
-            None => 1.0 - self.0[i].0 + self.first(),
+            Some(next) => next.at - self.0[i].at,
+            None => 1.0 - self.0[i].at + self.first(),
         }
     }
 
     /// Where a fade from `from` is after so much of the cycle.
-    fn gone(from: f64, (_, fade, to): Step, time: f64) -> f64 {
-        let part = if time < fade { time / fade } else { 1.0 };
-        from + (to - from) * part
+    fn gone(from: f64, step: Part, time: f64) -> f64 {
+        let part = if time < step.fade {
+            time / step.fade
+        } else {
+            1.0
+        };
+        let on = step.to.map_or(from, |to| from + (to - from) * part);
+        let since = time - step.fade - step.hold;
+        match step.off {
+            Some(off) if since >= 0.0 => {
+                let part = if since < step.decay {
+                    since / step.decay
+                } else {
+                    1.0
+                };
+                on + (off - on) * part
+            }
+            _ => on,
+        }
     }
 
     /// Where the light is at `phase` of the cycle, from the first step on, of a
@@ -358,7 +947,7 @@ impl Course<'_> {
     /// action that starts then does not count.
     fn pass(&self, mut x: f64, phase: f64, end: bool) -> f64 {
         for (i, &step) in self.0.iter().enumerate() {
-            let into = phase - step.0;
+            let into = phase - step.at;
             let lasts = self.lasts(i);
             let here = into < lasts || (end && into <= lasts + 1e-9);
             if i + 1 == self.0.len() || here {
@@ -374,13 +963,24 @@ impl Course<'_> {
         let added = self.pass(0.0, self.first() + length, true);
         // The same with all levels at 0.
         let mut kept = 1.0;
-        for (i, &(at, fade, _)) in self.0.iter().enumerate() {
-            let into = self.first() + length - at;
+        for (i, &step) in self.0.iter().enumerate() {
+            let into = self.first() + length - step.at;
             if into <= 1e-9 && i > 0 {
                 break;
             }
-            let time = into.clamp(0.0, self.lasts(i));
-            kept *= 1.0 - Self::gone(0.0, (at, fade, 1.0), time);
+            // The last one goes on past the cycle if the next pass starts later.
+            let lasts = self.lasts(i);
+            let time = match i + 1 == self.0.len() && into > lasts + 1e-9 {
+                true => into,
+                false => into.clamp(0.0, lasts),
+            };
+            // How much of where it started is left: all levels at 0, from 1.
+            let none = Part {
+                to: step.to.map(|_| 0.0),
+                off: step.off.map(|_| 0.0),
+                ..step
+            };
+            kept *= Self::gone(1.0, none, time);
         }
         (kept, added)
     }
@@ -517,22 +1117,137 @@ impl Passes {
     }
 }
 
+/// A step, ready to be played.
+#[derive(Debug)]
+struct ReadyStep {
+    /// Its step time, and those of the steps before it.
+    step_us: i64,
+    before_us: i64,
+    fade: f64,
+    hold: f64,
+    decay: f64,
+    on: BTreeMap<String, Level>,
+    off: BTreeMap<String, Level>,
+}
+
+#[derive(Debug)]
+struct ReadySteps {
+    steps: Vec<ReadyStep>,
+    /// All step times.
+    all_us: i64,
+    build: bool,
+    /// The steps of each unit and cell, in order.
+    units: BTreeMap<String, Vec<u8>>,
+    /// With a random order, those of the last cycles that were asked for, so
+    /// that each is only worked out once. Empty otherwise.
+    mixed: Mutex<Vec<Mixed>>,
+}
+
+/// How many random orders of steps are kept: those that the look back needs,
+/// and as many for units with another seed.
+const KEPT_ORDERS: usize = 2 * LOOK_BACK;
+
+/// A random order of steps.
+#[derive(Debug, Clone, Copy)]
+struct Mixed {
+    /// The seed and the cycle.
+    of: Option<(u64, u64)>,
+    /// The steps as they follow each other.
+    steps: [u8; MAX_STEPS],
+}
+
+#[derive(Debug)]
+enum Play {
+    /// What each attribute does, in order.
+    Absolute(BTreeMap<String, Vec<Move>>),
+    Step(ReadySteps),
+    Relative(Relative),
+    Random(BTreeMap<String, Channel>),
+}
+
+/// What is under the effect on another attribute of the unit, by its name.
+type Under<'a> = &'a dyn Fn(&str) -> Option<f64>;
+
+/// Where a group is in its pass through the effect.
+enum PassNow {
+    /// It has not started the first one.
+    Before,
+    /// The run is over.
+    Over,
+    /// In a pass, `gone` cycles after its start.
+    In(Passes, f64),
+}
+
 /// An effect, ready to be played.
 #[derive(Debug)]
 pub(crate) struct Ready {
-    pub(crate) cycle: Cycle,
+    cycle: Cycle,
     seed: Seed,
     order: Order,
     pub(crate) run: Run,
     grouping: Grouping,
     trail: Trail,
-    /// What each attribute does, in order.
-    attributes: BTreeMap<String, Vec<Move>>,
+    play: Play,
+}
+
+/// The name of the cell of a unit as in `cells::id`, or of an attribute in a
+/// cell, without a `String`. None if it does not fit.
+fn joined<'a>(
+    buffer: &'a mut [u8; MAX_NAME + 1],
+    name: &str,
+    between: char,
+    cell: u64,
+) -> Option<&'a str> {
+    let mut rest = &mut buffer[..];
+    write!(rest, "{name}{between}{cell}").ok()?;
+    let used = MAX_NAME + 1 - rest.len();
+    std::str::from_utf8(&buffer[..used]).ok()
+}
+
+/// What a level is for a unit, or its cell, with `base` under the effect.
+fn target(level: &Level, (unit, cell): (&str, Option<&str>), base: f64) -> Option<f64> {
+    let full = f64::from(u16::MAX);
+    match level {
+        Level::Value(v) => Some(f64::from(*v)),
+        Level::Units(units) => {
+            let own = cell.and_then(|c| units.get(c));
+            own.or_else(|| units.get(unit)).map(|&v| f64::from(v))
+        }
+        Level::Background => Some(base),
+        Level::Plus(by) => Some((base + f64::from(*by)).min(full)),
+        Level::Minus(by) => Some((base - f64::from(*by)).max(0.0)),
+    }
 }
 
 impl Ready {
     fn new(effect: &Effect) -> Ready {
-        let Kind::Absolute(actions) = &effect.kind;
+        let play = match &effect.kind {
+            Kind::Absolute(actions) => Play::Absolute(Ready::moves(actions)),
+            Kind::Step(steps) => Play::Step(ReadySteps::new(steps, effect.order)),
+            Kind::Relative(relative) => Play::Relative(relative.clone()),
+            Kind::Random(channels) => Play::Random(channels.clone()),
+        };
+        Ready {
+            cycle: effect.cycle,
+            seed: effect.seed,
+            order: effect.order,
+            run: effect.run,
+            grouping: effect.grouping,
+            trail: effect.trail,
+            play,
+        }
+    }
+
+    /// The cycle that the clock of this attribute goes by.
+    pub(crate) fn cycle_of(&self, attribute: &str) -> Cycle {
+        let own = match &self.play {
+            Play::Random(channels) => channel_of(channels, attribute),
+            _ => None,
+        };
+        own.map_or(self.cycle, |(_, channel)| channel.cycle)
+    }
+
+    fn moves(actions: &[Action]) -> BTreeMap<String, Vec<Move>> {
         let all: i64 = actions.iter().map(Action::duration_us).sum();
         let part = |us: i64| us as f64 / all.max(1) as f64;
         let mut attributes: BTreeMap<String, Vec<Move>> = BTreeMap::new();
@@ -554,27 +1269,21 @@ impl Ready {
             }
             at += action.duration_us();
         }
-        Ready {
-            cycle: effect.cycle,
-            seed: effect.seed,
-            order: effect.order,
-            run: effect.run,
-            grouping: effect.grouping,
-            trail: effect.trail,
-            attributes,
-        }
+        attributes
     }
 
     /// Where the attribute of the unit at `place` is, with `base` under the
-    /// effect. `from` is where its first turn starts, if not there. None if the
-    /// effect does not move it now. Nothing is allocated here, and the work has
-    /// a bound.
+    /// effect. `from` is where its first turn starts, if not there. `under`
+    /// says what is under another attribute of the unit. None if the effect
+    /// does not move it now. Nothing is allocated here, and the work has a
+    /// bound.
     pub(crate) fn level(
         &self,
         name: (&str, &str),
         (place, places): Place,
         now: Now,
         (base, from): (f64, Option<f64>),
+        under: Under,
     ) -> Option<f64> {
         if let Run::Time(us) = self.run {
             if now.now_us.saturating_sub(now.start_us) >= us {
@@ -598,14 +1307,258 @@ impl Ready {
             },
         };
         let start = from.unwrap_or(base);
-        let found = self.course(name, base, |course| match self.trail {
-            Trail::Solo => self.solo(&course, orders, now, (base, start)),
-            _ if matches!(self.order, Order::Bounce | Order::Random) => {
-                self.changing(&course, orders, now, start)
+        match &self.play {
+            Play::Absolute(_) => {
+                let found = self.course(name, base, |course| match self.trail {
+                    Trail::Solo => self.solo(&course, orders, now, (base, start)),
+                    _ if self.changes() => self.changing(&course, orders, now, start),
+                    _ => self.steady(&course, orders.behind(0), now, start),
+                });
+                found.flatten()
             }
-            _ => self.steady(&course, orders.behind(0), now, start),
-        });
-        found.flatten()
+            Play::Step(steps) => self.stepped(steps, name, orders, now, (base, start)),
+            Play::Relative(relative) => self.relative(relative, name, orders, now, (base, under)),
+            Play::Random(channels) => {
+                let (own, channel) = channel_of(channels, name.1)?;
+                let of = (orders.seed, orders.group, own.as_str());
+                channel.level(of, now, self.cycles(), base)
+            }
+        }
+    }
+
+    /// Whether the order is not the same in each cycle.
+    fn changes(&self) -> bool {
+        matches!(self.order, Order::Bounce | Order::Random)
+    }
+
+    fn stepped(
+        &self,
+        steps: &ReadySteps,
+        (unit, attribute): (&str, &str),
+        orders: Orders,
+        now: Now,
+        (base, start): (f64, f64),
+    ) -> Option<f64> {
+        let cell = cells::split(attribute);
+        let (mut id, plain) = ([0; MAX_NAME + 1], cell.map(|(a, _)| a));
+        let id = cell.and_then(|(_, c)| joined(&mut id, unit, '#', c));
+        let of = |name: &str| steps.units.get(name).map_or(&[][..], Vec::as_slice);
+        // The steps of the unit and of the cell, each once.
+        let mut own = [false; MAX_STEPS];
+        for &i in of(unit).iter().chain(id.map_or(&[][..], of)) {
+            own[usize::from(i)] = true;
+        }
+        let level = |levels: &BTreeMap<String, Level>| {
+            let found = levels.get(attribute);
+            let found = found.or_else(|| levels.get(plain?));
+            found.and_then(|l| target(l, (unit, id), base))
+        };
+        let mut found = [(0, Part::default()); MAX_STEPS];
+        let mut count = 0;
+        for (i, step) in steps.steps.iter().enumerate().filter(|(i, _)| own[*i]) {
+            let (to, off) = (level(&step.on), level(&step.off));
+            if to.is_none() && off.is_none() {
+                continue;
+            }
+            let part = Part {
+                at: 0.0,
+                fade: step.fade,
+                to,
+                hold: step.hold,
+                decay: step.decay,
+                off,
+            };
+            found[count] = (i, part);
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        let found = &found[..count];
+        // The parts of the unit in the order of this cycle.
+        let course = |round: u64| {
+            let mut parts = [Part::default(); MAX_STEPS];
+            let starts = steps.starts(orders, round);
+            for (slot, &(i, part)) in parts.iter_mut().zip(found) {
+                let at = starts(i) as f64 / steps.all_us as f64;
+                let hold = match steps.build {
+                    true => (1.0 - at - part.fade).max(0.0),
+                    false => part.hold,
+                };
+                *slot = Part { at, hold, ..part };
+            }
+            parts[..count].sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
+            parts
+        };
+        let changes = self.changes();
+        let lead = if changes { now.lead } else { 0 };
+        let (more, mut phase) = split(now.phase);
+        let turns = now.turns.saturating_add(lead);
+        let mut round = turns.saturating_add_signed(more);
+        let mut parts = course(round);
+        if phase < parts[0].at {
+            // Still the cycle before.
+            let Some(before) = round.checked_sub(1) else {
+                return Some(start);
+            };
+            round = before;
+            phase += 1.0;
+            if changes {
+                parts = course(round);
+            }
+        }
+        // After the last cycle, a fade that has not ended goes on.
+        let cycles = self.cycles();
+        let over = round >= cycles || (round == cycles - 1 && phase >= 1.0);
+        if round >= cycles {
+            phase += (round - (cycles - 1)) as f64;
+            round = cycles - 1;
+            if changes {
+                parts = course(round);
+            }
+        }
+        let own = Course(&parts[..count]);
+        let last = parts[count - 1];
+        if over && phase - last.at >= last.length() {
+            return None;
+        }
+        if !changes {
+            return Some(own.turn(start, (Some(round), phase)));
+        }
+        // Where this cycle started from: what those before made of where the
+        // first one did.
+        let (mut kept, mut added) = (1.0, 0.0);
+        let mut next = own.first();
+        let mut back = 0;
+        let first = loop {
+            if round <= lead {
+                break start;
+            }
+            round -= 1;
+            let before = course(round);
+            let before = Course(&before[..count]);
+            let (k, a) = before.part(1.0 - before.first() + next);
+            added += kept * a;
+            kept *= k;
+            next = before.first();
+            back += 1;
+            if back == LOOK_BACK || kept * f64::from(u16::MAX) < 0.5 {
+                break before.settled(start);
+            }
+        };
+        Some(own.pass(added + kept * first, phase, false))
+    }
+
+    fn relative(
+        &self,
+        relative: &Relative,
+        (_, attribute): (&str, &str),
+        orders: Orders,
+        now: Now,
+        (base, under): (f64, Under),
+    ) -> Option<f64> {
+        let cell = cells::split(attribute);
+        let plain = cell.map_or(attribute, |(a, _)| a);
+        let colour = ["cyan", "magenta", "yellow"];
+        let colour = colour.iter().position(|&c| c == plain);
+        // What the attribute takes of the shape, and what it needs for it.
+        let mut cmy = [0.0; 3];
+        match &relative.moves {
+            Moves::Linear(attributes) => {
+                let found = attributes.get(attribute);
+                found.or_else(|| attributes.get(plain))?;
+            }
+            Moves::Focus { .. } => {
+                if plain != "pan" && plain != "tilt" {
+                    return None;
+                }
+            }
+            Moves::Colour { .. } => {
+                colour?;
+                for (value, name) in cmy.iter_mut().zip(["cyan", "magenta", "yellow"]) {
+                    let mut buffer = [0; MAX_NAME + 1];
+                    let name = match cell {
+                        Some((_, c)) => joined(&mut buffer, name, '.', c)?,
+                        None => name,
+                    };
+                    *value = under(name)?;
+                }
+            }
+        }
+        let (part, end) = self.along(orders, now)?;
+        let shape = &relative.shape;
+        match &relative.moves {
+            Moves::Linear(attributes) => {
+                let found = attributes.get(attribute);
+                let scale = found.or_else(|| attributes.get(plain))?;
+                Some(base + shape.over(part, end) * f64::from(*scale))
+            }
+            Moves::Focus { pan, tilt } => {
+                let (x, y) = shape.around(part);
+                Some(match plain {
+                    "pan" => base + x * f64::from(*pan),
+                    _ => base + y * f64::from(*tilt),
+                })
+            }
+            Moves::Colour { hue, saturation } => {
+                let (x, y) = shape.around(part);
+                let full = f64::from(u16::MAX);
+                let hue = x * f64::from(*hue) / full;
+                let saturation = y * f64::from(*saturation) / full;
+                Some(recolour(cmy, hue, saturation)[colour?])
+            }
+        }
+    }
+
+    /// How far through the shape the group is, 0 to 1, and whether it is at the
+    /// end of a pass. None if it does not move now.
+    fn along(&self, orders: Orders, now: Now) -> Option<(f64, bool)> {
+        let cycles = self.cycles();
+        match self.trail {
+            Trail::Solo => {
+                let (more, phase) = split(now.phase);
+                let whole = now.turns.saturating_add(now.lead);
+                let whole = whole.checked_add_signed(more)?;
+                let groups = u64::from(orders.groups);
+                let (round, slot) = (whole / groups, whole % groups);
+                let own = u64::from(orders.position(round));
+                if round >= cycles {
+                    return None;
+                }
+                if slot == own {
+                    return Some((phase, false));
+                }
+                // It stays where its last turn of its own ended.
+                let last = match slot > own {
+                    true => Some(round),
+                    false => round.checked_sub(1),
+                };
+                let moved = last.is_some_and(|r| {
+                    let at = u64::from(orders.position(r));
+                    r.saturating_mul(groups).saturating_add(at) >= now.lead
+                });
+                moved.then_some((1.0, true))
+            }
+            _ if self.changes() => match self.pass_now(orders, now, 0.0) {
+                PassNow::In(passes, gone) => {
+                    // A pass that has less than a cycle goes faster, at most
+                    // twice as fast. With less time than that it is left out,
+                    // and the group stays where the shape ends.
+                    let length = passes.length();
+                    if length >= 0.5 {
+                        Some(((gone / length).min(1.0), gone >= length))
+                    } else {
+                        (passes.round > 0 || passes.pass > 0).then_some((1.0, true))
+                    }
+                }
+                _ => None,
+            },
+            _ => {
+                let (more, phase) = split(now.phase - orders.behind(0));
+                let turn = now.turns.checked_add_signed(more)?;
+                (turn < cycles).then_some((phase, false))
+            }
+        }
     }
 
     fn cycles(&self) -> u64 {
@@ -653,14 +1606,15 @@ impl Ready {
         Some(course.pass(from, course.first() + phase, false))
     }
 
-    /// With an order that changes from cycle to cycle.
-    fn changing(&self, course: &Course, orders: Orders, now: Now, start: f64) -> Option<f64> {
+    /// The pass of a group with an order that changes, for an attribute whose
+    /// pass starts `first` into the cycle.
+    fn pass_now(&self, orders: Orders, now: Now, first: f64) -> PassNow {
         // An order lasts long enough for all groups to start in it.
         let lasts = orders.delay(orders.groups - 1).floor() as u64 + 1;
-        let (more, phase) = split(now.phase - course.first());
+        let (more, phase) = split(now.phase - first);
         let whole = now.turns.saturating_add(now.lead);
         let Some(whole) = whole.checked_add_signed(more) else {
-            return Some(start);
+            return PassNow::Before;
         };
         let mut round = whole / lasts;
         let mut into = (whole % lasts) as f64 + phase;
@@ -669,7 +1623,7 @@ impl Ready {
         if into < behind {
             // Still in the order before.
             let Some(before) = round.checked_sub(1) else {
-                return Some(start);
+                return PassNow::Before;
             };
             round = before;
             into += lasts as f64;
@@ -694,9 +1648,19 @@ impl Ready {
                 passes.start() >= end || waits
             }
         };
-        if over {
-            return None;
+        match over {
+            true => PassNow::Over,
+            false => PassNow::In(passes, gone),
         }
+    }
+
+    /// With an order that changes from cycle to cycle.
+    fn changing(&self, course: &Course, orders: Orders, now: Now, start: f64) -> Option<f64> {
+        let (mut passes, gone) = match self.pass_now(orders, now, course.first()) {
+            PassNow::Before => return Some(start),
+            PassNow::Over => return None,
+            PassNow::In(passes, gone) => (passes, gone),
+        };
         // Where this pass started from: what the passes before made of where
         // the first one did.
         let (mut kept, mut added) = (1.0, 0.0);
@@ -744,40 +1708,128 @@ impl Ready {
         base: f64,
         with: impl FnOnce(Course) -> T,
     ) -> Option<T> {
-        let cell = cells::split(attribute);
-        let moves = self.attributes.get(attribute);
-        let moves = moves.or_else(|| self.attributes.get(cell?.0))?;
-        let full = f64::from(u16::MAX);
-        // The name of the cell as in `cells::id`, without a `String`. One that
-        // does not fit cannot be in the levels.
-        let mut name = [0; MAX_NAME + 1];
-        let cell = cell.and_then(|(_, c)| {
-            let mut rest = &mut name[..];
-            write!(rest, "{unit}#{c}").ok()?;
-            let used = MAX_NAME + 1 - rest.len();
-            std::str::from_utf8(&name[..used]).ok()
-        });
-        let target = |level: &Level| match level {
-            Level::Value(v) => Some(f64::from(*v)),
-            Level::Units(units) => {
-                let own = cell.and_then(|c| units.get(c));
-                own.or_else(|| units.get(unit)).map(|&v| f64::from(v))
-            }
-            Level::Background => Some(base),
-            Level::Plus(by) => Some((base + f64::from(*by)).min(full)),
-            Level::Minus(by) => Some((base - f64::from(*by)).max(0.0)),
+        let Play::Absolute(attributes) = &self.play else {
+            return None;
         };
-        // Start, time to fade and level of those that this unit has.
-        let mut all = [(0.0, 0.0, 0.0); MAX_ACTIONS];
+        let cell = cells::split(attribute);
+        let moves = attributes.get(attribute);
+        let moves = moves.or_else(|| attributes.get(cell?.0))?;
+        // One that does not fit cannot be in the levels.
+        let mut name = [0; MAX_NAME + 1];
+        let cell = cell.and_then(|(_, c)| joined(&mut name, unit, '#', c));
+        // Those that this unit has.
+        let mut all = [Part::default(); MAX_ACTIONS];
         let mut count = 0;
-        let found = moves
-            .iter()
-            .filter_map(|m| Some((m.at, m.fade, target(&m.level)?)));
+        let found = moves.iter().filter_map(|m| {
+            Some(Part {
+                at: m.at,
+                fade: m.fade,
+                to: Some(target(&m.level, (unit, cell), base)?),
+                ..Part::default()
+            })
+        });
         for (slot, found) in all.iter_mut().zip(found) {
             *slot = found;
             count += 1;
         }
         (count > 0).then(|| with(Course(&all[..count])))
+    }
+}
+
+impl ReadySteps {
+    fn new(steps: &Steps, order: Order) -> ReadySteps {
+        let all_us: i64 = steps.steps.iter().map(|s| s.step_us).sum();
+        let all_us = all_us.max(1);
+        let part = |us: i64| us as f64 / all_us as f64;
+        let mut units: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut before_us = 0;
+        let ready = steps.steps.iter().take(MAX_STEPS).enumerate();
+        let ready = ready.map(|(i, step)| {
+            for unit in &step.units {
+                units.entry(unit.clone()).or_default().push(i as u8);
+            }
+            let (on, off) = match steps.negative {
+                true => (&step.off, &step.on),
+                false => (&step.on, &step.off),
+            };
+            let ready = ReadyStep {
+                step_us: step.step_us,
+                before_us,
+                fade: part(step.in_us),
+                hold: part(step.dwell_us),
+                decay: part(step.decay_us),
+                // The levels of single units are not copied.
+                on: on.clone(),
+                off: off.clone(),
+            };
+            before_us += step.step_us;
+            ready
+        });
+        ReadySteps {
+            steps: ready.collect(),
+            all_us,
+            build: steps.build,
+            units,
+            mixed: Mutex::new(match order {
+                Order::Random => vec![
+                    Mixed {
+                        of: None,
+                        steps: [0; MAX_STEPS],
+                    };
+                    KEPT_ORDERS
+                ],
+                _ => Vec::new(),
+            }),
+        }
+    }
+
+    /// The steps of a random order as they follow each other. It only depends
+    /// on the seed and the cycle, so all units share it.
+    fn mixed(&self, orders: Orders, round: u64) -> [u8; MAX_STEPS] {
+        let of = Some((orders.seed, round));
+        // Cycles that follow each other are kept apart.
+        let spread = orders.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+        let at = (spread.wrapping_add(round) % KEPT_ORDERS as u64) as usize;
+        let lock = || self.mixed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = lock().get(at).filter(|m| m.of == of) {
+            return found.steps;
+        }
+        let groups = self.steps.len() as u32;
+        let mut steps = [0; MAX_STEPS];
+        for step in 0..groups {
+            let slot = random_place(orders.seed, round, step, groups);
+            steps[slot as usize] = step as u8;
+        }
+        if let Some(slot) = lock().get_mut(at) {
+            *slot = Mixed { of, steps };
+        }
+        steps
+    }
+
+    /// When each step starts in this cycle. Each takes its step time with it.
+    fn starts(&self, orders: Orders, round: u64) -> impl Fn(usize) -> i64 + '_ {
+        // A random order needs all of them.
+        let mut mixed = [0; MAX_STEPS];
+        if orders.order == Order::Random {
+            let mut before = 0;
+            for &step in &self.mixed(orders, round)[..self.steps.len()] {
+                mixed[usize::from(step)] = before;
+                before += self.steps[usize::from(step)].step_us;
+            }
+        }
+        let back = match orders.order {
+            Order::Reverse => true,
+            Order::Bounce => round & 1 == 1,
+            Order::Forward | Order::Random => false,
+        };
+        move |i| {
+            let step = &self.steps[i];
+            match orders.order {
+                Order::Random => mixed[i],
+                _ if back => self.all_us - step.before_us - step.step_us,
+                _ => step.before_us,
+            }
+        }
     }
 }
 
@@ -839,5 +1891,43 @@ mod tests {
         assert_eq!(at("bar", "dimmer.2"), Some(200.0));
         assert_eq!(at("other", "dimmer.2"), None);
         assert_eq!(at(&"x".repeat(MAX_NAME), "dimmer.2"), None);
+    }
+
+    #[test]
+    fn colour_needs_all_three_of_a_unit_or_cell() {
+        let ready = Ready::new(&Effect {
+            cycle: Cycle::Time(4),
+            seed: Seed::Number(1),
+            order: Order::default(),
+            run: Run::default(),
+            grouping: Grouping::default(),
+            trail: Trail::default(),
+            kind: Kind::Relative(Relative {
+                shape: Shape::circle(),
+                moves: Moves::Colour {
+                    hue: NEW_SCALE,
+                    saturation: NEW_SCALE,
+                },
+            }),
+        });
+        let now = Now {
+            turns: 0,
+            phase: 0.25,
+            lead: 0,
+            start_us: 0,
+            seed_us: 0,
+            now_us: 1,
+            beats: false,
+        };
+        // Cell 2 has no yellow of its own, and that of the unit is not its.
+        let under = |name: &str| (name != "yellow.2").then_some(30000.0);
+        let at = |attribute| {
+            let name = ("bar", attribute);
+            ready.level(name, (0, 1), now, (30000.0, None), &under)
+        };
+        assert!(at("cyan.1").is_some() && at("yellow").is_some());
+        assert_eq!(at("cyan.2"), None);
+        assert_eq!(at("magenta.2"), None);
+        assert_eq!(at("dimmer"), None);
     }
 }
