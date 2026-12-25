@@ -222,7 +222,13 @@ fn every_action_can_be_done_as_it_says() {
             }
             // Some things are only in one kind of effect, so 2 is made that.
             let form = action.form;
-            let kind = if form.contains("set build") || form.contains("set negative") {
+            let parts = form.starts_with("effect NUMBER action");
+            let kind = if parts {
+                Some("absolute dimmer")
+            } else if form.starts_with("effect NUMBER step")
+                || form.contains("set build")
+                || form.contains("set negative")
+            {
                 Some("step dimmer")
             } else if form.contains("set ATTRIBUTE") {
                 Some("random dimmer pan")
@@ -234,6 +240,14 @@ fn every_action_can_be_done_as_it_says() {
             if let Some(kind) = kind {
                 r.command("delete effect 2", 0).unwrap();
                 r.command(&format!("effect 2 new {kind}"), 0).unwrap();
+            }
+            // One of three can lose one.
+            if parts {
+                r.command("effect 2 action 1 insert", 0).unwrap();
+            }
+            // take is for what is set by hand.
+            if form.ends_with("take") {
+                r.command("dimmer 50", 0).unwrap();
             }
             // Only one that goes by beats follows a speed master.
             if form.ends_with("set master NUMBER") {

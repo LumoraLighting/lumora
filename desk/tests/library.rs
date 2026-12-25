@@ -1217,3 +1217,434 @@ fn the_history_names_what_was_set() {
         assert_eq!(name(&line), "Shape of an effect");
     }
 }
+
+/// The pan of unit 1 at this time, in percent.
+fn pan(r: &mut Runner, at: i64) -> u32 {
+    r.tick(at).unwrap();
+    let level = u32::from(r.frames()[0][0]) * 256 + u32::from(r.frames()[0][1]);
+    (level * 100 + 32767) / 65535
+}
+
+/// Presets 1 to 3 with these pans on unit 1, and `effect 1` that moves pan and
+/// tilt with three actions of one second.
+fn three_positions() -> Runner {
+    let mut r = open("[]").unwrap();
+    for (name, pan) in [("Left", 20), ("Mid", 40), ("Right", 80)] {
+        say(&mut r, "f 1");
+        say(&mut r, &format!("pan {pan}"));
+        say(&mut r, "tilt 30");
+        say(&mut r, &format!("preset {name}"));
+        say(&mut r, "clear");
+    }
+    say(&mut r, "effect 1 new absolute pan tilt");
+    say(&mut r, "effect 1 action 3 insert");
+    say(&mut r, "effect 1 action 1 thru 3 preset 1 thru 3");
+    r
+}
+
+fn actions_of(r: &Runner) -> Value {
+    effects(r)[0]["effect"]["kind"]["Absolute"].clone()
+}
+
+fn steps_of(r: &Runner) -> Value {
+    effects(r)[0]["effect"]["kind"]["Step"]["steps"].clone()
+}
+
+/// One level of each action.
+fn each(r: &Runner, attribute: &str) -> Vec<Value> {
+    let actions = actions_of(r);
+    let actions = actions.as_array().unwrap().iter();
+    actions.map(|a| a["levels"][attribute].clone()).collect()
+}
+
+fn times(all: &Value, name: &str) -> Vec<i64> {
+    let all = all.as_array().unwrap().iter();
+    all.map(|a| a[name].as_i64().unwrap_or(-1)).collect()
+}
+
+fn cycle(r: &Runner) -> Value {
+    effects(r)[0]["effect"]["cycle"]["Time"].clone()
+}
+
+/// Do it, and check that one undo takes all of it back.
+fn one_step(r: &mut Runner, line: &str) {
+    let before = r.show();
+    say(r, line);
+    let after = r.show();
+    assert_ne!(after, before, "{line}");
+    say(r, "undo");
+    assert_eq!(r.show(), before, "{line}");
+    say(r, "redo");
+    assert_eq!(r.show(), after, "{line}");
+}
+
+#[test]
+fn lamps_go_between_positions_from_presets_and_follow_them() {
+    let mut r = three_positions();
+    assert_eq!(cycle(&r), 3 * S);
+    let preset = |n: u8| json!({ "Preset": format!("preset-{n}") });
+    assert_eq!(each(&r, "pan"), [preset(1), preset(2), preset(3)]);
+    assert_eq!(each(&r, "tilt"), [preset(1), preset(2), preset(3)]);
+    say(&mut r, "f 1");
+    say(&mut r, "effect 1");
+    say(&mut r, "store 1");
+    say(&mut r, "clear");
+    let mut r = open(&r.show()).unwrap();
+    say(&mut r, "c 1");
+    // It starts from where the lamp is, then goes round. Shown in the second
+    // turn, at each half second.
+    pan(&mut r, 0);
+    let turn = |r: &mut Runner, from: i64| [0, 1, 2, 3, 4, 5].map(|n| pan(r, from + n * S / 2));
+    assert_eq!(turn(&mut r, 4 * S), [20, 30, 40, 60, 80, 50]);
+    for line in ["f 1", "pan 60", "preset Mid", "clear"] {
+        say(&mut r, line);
+    }
+    assert_eq!(turn(&mut r, 7 * S), [20, 40, 60, 70, 80, 50]);
+    // And it follows a change of the effect.
+    say(&mut r, "effect 1 action 3 pan 0");
+    assert_eq!(turn(&mut r, 10 * S), [20, 40, 60, 30, 0, 10]);
+}
+
+#[test]
+fn a_range_of_presets_is_repeated_and_of_levels_spread() {
+    let mut r = three_positions();
+    say(&mut r, "effect 1 action 4 thru 7 insert");
+    one_step(&mut r, "effect 1 action 1 thru 7 preset 3 thru 1");
+    let preset = |n: u8| json!({ "Preset": format!("preset-{n}") });
+    assert_eq!(each(&r, "pan"), [3, 2, 1, 3, 2, 1, 3].map(preset));
+    say(&mut r, "effect 1 action 1 thru 7 preset Mid");
+    assert_eq!(each(&r, "pan"), [2; 7].map(preset));
+    one_step(&mut r, "effect 1 action 1 thru 4 dimmer 10 thru 100");
+    let values = |all: &[u16]| {
+        all.iter()
+            .map(|v| json!({ "Value": v }))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        each(&r, "dimmer")[..4],
+        values(&[6554, 26214, 45875, 65535])
+    );
+    say(&mut r, "effect 1 action 1 thru 2 dimmer dmx 0 thru 255");
+    assert_eq!(each(&r, "dimmer")[..2], values(&[0, 65280]));
+    say(&mut r, "effect 1 action 1 thru 3 pan -90 thru 90deg");
+    let found = each(&r, "pan");
+    let value = |n: usize| found[n]["Value"].as_i64().unwrap();
+    assert!((value(1) - value(0) - (value(2) - value(1))).abs() <= 1);
+    assert!(value(0) < value(1));
+    one_step(&mut r, "effect 1 action 1 dimmer background");
+    one_step(&mut r, "effect 1 action 2 dimmer background +10");
+    one_step(&mut r, "effect 1 action 3 dimmer background -10");
+    assert_eq!(
+        each(&r, "dimmer")[..3],
+        [
+            json!("Background"),
+            json!({ "Plus": 6554 }),
+            json!({ "Minus": 6554 })
+        ]
+    );
+}
+
+#[test]
+fn take_puts_in_the_programmer_for_each_unit_if_they_differ() {
+    let mut r = three_positions();
+    assert!(refused(&mut r, "effect 1 action 1 take").starts_with("the programmer has no values"));
+    for line in ["f 1 2", "dimmer 50", "f 1", "pan 10", "f 2", "pan 70"] {
+        say(&mut r, line);
+    }
+    one_step(&mut r, "effect 1 action 2 thru 3 take");
+    let pans = json!({ "Units": { ONE: 6554, TWO: 45875 } });
+    assert_eq!(each(&r, "pan")[1..], [pans.clone(), pans]);
+    let half = json!({ "Value": 32768 });
+    assert_eq!(each(&r, "dimmer")[1..], [half.clone(), half]);
+    // What was not set stays.
+    assert_eq!(each(&r, "tilt")[1], json!({ "Preset": "preset-2" }));
+    assert_eq!(each(&r, "pan")[0], json!({ "Preset": "preset-1" }));
+}
+
+#[test]
+fn actions_are_timed_inserted_and_deleted() {
+    let mut r = three_positions();
+    one_step(&mut r, "effect 1 action 2 time 0.5");
+    one_step(&mut r, "effect 1 action 2 dwell 2");
+    assert_eq!(cycle(&r), 4_500_000);
+    one_step(&mut r, "effect 1 action 1 step 3");
+    assert_eq!(times(&actions_of(&r), "step_us"), [3 * S, -1, -1]);
+    assert_eq!(cycle(&r), 6_500_000);
+    // A new one is like the one before, also in its preset.
+    one_step(&mut r, "effect 1 action 3 insert");
+    let preset = |n: u8| json!({ "Preset": format!("preset-{n}") });
+    assert_eq!(each(&r, "pan"), [1, 2, 2, 3].map(preset));
+    assert_eq!(times(&actions_of(&r), "dwell_us"), [0, 2 * S, 2 * S, 0]);
+    assert_eq!(cycle(&r), 9 * S);
+    // Before the first one is the last one.
+    one_step(&mut r, "effect 1 action 1 insert");
+    assert_eq!(each(&r, "pan"), [3, 1, 2, 2, 3].map(preset));
+    one_step(&mut r, "effect 1 action 2 thru 4 delete");
+    assert_eq!(each(&r, "pan"), [3, 3].map(preset));
+    assert_eq!(cycle(&r), 2 * S);
+    // Seconds are seconds also after the time of the cycle was set.
+    say(&mut r, "effect 1 set time 4");
+    say(&mut r, "effect 1 action 2 time 1");
+    assert_eq!(times(&actions_of(&r), "fade_us"), [2 * S, S]);
+    assert_eq!(cycle(&r), 3 * S);
+    // In beats they are parts of the cycle.
+    say(&mut r, "effect 1 set beats 4");
+    say(&mut r, "effect 1 action 2 time 7");
+    assert_eq!(times(&actions_of(&r), "fade_us"), [2 * S, 7 * S]);
+}
+
+#[test]
+fn twelve_units_go_over_six_steps() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "f 1 thru 6");
+    say(&mut r, "effect 1 new step");
+    say(&mut r, "f 1 thru 12");
+    one_step(&mut r, "effect 1 step 1 thru 6 units");
+    let steps = steps_of(&r);
+    for i in 0..6 {
+        let unit = |n: usize| format!("iforte-ltx-{n:02}");
+        assert_eq!(steps[i]["units"], json!([unit(i + 1), unit(i + 7)]));
+    }
+    assert_eq!(say(&mut r, "effect 1"), "effect 1 Effect 1 on 12 units");
+    assert_eq!(four(&mut r, S / 4), [100, 0, 0, 0]);
+    assert_eq!(four(&mut r, 3 * S / 4), [0, 100, 0, 0]);
+    say(&mut r, "f 3 4");
+    one_step(&mut r, "effect 1 step 1 units");
+    assert_eq!(
+        steps_of(&r)[0]["units"],
+        json!(["iforte-ltx-03", "iforte-ltx-04"])
+    );
+    assert_eq!(four(&mut r, S / 4 + 3 * S), [0, 0, 100, 100]);
+}
+
+#[test]
+fn steps_have_states_times_and_are_inserted_and_deleted() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "f 1");
+    say(&mut r, "pan 20");
+    say(&mut r, "preset Left");
+    say(&mut r, "clear");
+    say(&mut r, "f 1 thru 3");
+    say(&mut r, "effect 1 new step");
+    one_step(&mut r, "effect 1 step 1 thru 3 on dimmer 20 thru 60");
+    one_step(&mut r, "effect 1 step 2 off dimmer background +10");
+    one_step(&mut r, "effect 1 step 2 on preset Left");
+    let steps = steps_of(&r);
+    assert_eq!(steps[0]["on"]["dimmer"], json!({ "Value": 13107 }));
+    assert_eq!(steps[1]["on"]["dimmer"], json!({ "Value": 26214 }));
+    assert_eq!(steps[1]["on"]["pan"], json!({ "Preset": "preset-1" }));
+    assert_eq!(steps[1]["off"]["dimmer"], json!({ "Plus": 6554 }));
+    for (word, name) in [
+        ("step", "step_us"),
+        ("in", "in_us"),
+        ("dwell", "dwell_us"),
+        ("decay", "decay_us"),
+    ] {
+        one_step(&mut r, &format!("effect 1 step 2 {word} 0.25"));
+        assert_eq!(times(&steps_of(&r), name)[1], S / 4);
+    }
+    assert_eq!(cycle(&r), 1_250_000);
+    one_step(&mut r, "effect 1 step 3 insert");
+    let steps = steps_of(&r);
+    assert_eq!(steps[2], steps[1]);
+    assert_eq!(cycle(&r), 1_500_000);
+    one_step(&mut r, "effect 1 step 5 thru 6 insert");
+    assert_eq!(steps_of(&r)[5], steps_of(&r)[3]);
+    one_step(&mut r, "effect 1 step 1 thru 5 delete");
+    assert_eq!(steps_of(&r).as_array().unwrap().len(), 1);
+    assert_eq!(cycle(&r), S / 2);
+}
+
+#[test]
+fn what_cannot_be_done_with_actions_and_steps_is_refused() {
+    let mut r = three_positions();
+    say(&mut r, "f 1 2");
+    say(&mut r, "effect 2 new step");
+    say(&mut r, "effect 3 new linear");
+    assert_eq!(
+        refused(&mut r, "effect 3 action 1 dimmer 1"),
+        "effect 3 Effect 3 is of the kind linear. action is for the kind absolute"
+    );
+    assert!(refused(&mut r, "effect 1 step 1 units").contains("of the kind absolute"));
+    assert_eq!(
+        refused(&mut r, "effect 1 action 4 dimmer 1"),
+        "effect 1 Effect 1 has 3 actions"
+    );
+    assert_eq!(
+        refused(&mut r, "effect 1 action 5 insert"),
+        "effect 1 Effect 1 has 3 actions"
+    );
+    assert_eq!(
+        refused(&mut r, "effect 1 action 1 thru 48 insert"),
+        "effect 1 Effect 1 can have 50 actions"
+    );
+    assert_eq!(
+        refused(&mut r, "effect 2 step 1 thru 99 insert"),
+        "effect 2 Effect 2 can have 100 steps"
+    );
+    assert!(refused(&mut r, "effect 1 action 1 thru 2 delete").contains("2 to 50 actions"));
+    assert!(refused(&mut r, "effect 2 step 1 thru 2 delete").contains("1 to 100 steps"));
+    assert!(refused(&mut r, "effect 1 action 1 dimmer 10 thru 100").starts_with("thru spreads"));
+    for line in [
+        "effect 1 action 0 dimmer 1",
+        "effect 1 action 51 insert",
+        "effect 1 action 2 thru 1 delete",
+        "effect 1 action 1 thru 999999999 dimmer 1",
+        "effect 1 action 1 dimmer",
+        "effect 1 action 1 dimmer 101",
+        "effect 1 action 1 nothing 1",
+        "effect 1 action 1 dimmer background 10",
+        "effect 1 action 1 dimmer background +101",
+        "effect 1 action 1 preset",
+        "effect 1 action 1 preset 9",
+        "effect 1 action 1 preset 7 thru 9",
+        "effect 1 action 1 time -1",
+        "effect 1 action 1 time 86401",
+        "effect 1 action 1 time 0",
+        "effect 1 action 1 in 1",
+        "effect 1 action 1 on dimmer 1",
+        "effect 1 action 1 units",
+        "effect 9 action 1 take",
+        "effect 2 step 1 dimmer 1",
+        "effect 2 step 1 take",
+        "effect 2 step 1 time 1",
+        "effect 2 step 1 step 0",
+    ] {
+        refused(&mut r, line);
+    }
+    say(&mut r, "f 1");
+    assert!(refused(&mut r, "effect 2 step 1 thru 2 units").starts_with("select at least 2"));
+    say(&mut r, "f none");
+    assert!(refused(&mut r, "effect 2 step 1 units").starts_with("select units first"));
+}
+
+#[test]
+fn keys_and_history_know_actions_and_steps() {
+    let mut r = three_positions();
+    say(&mut r, "key F5 effect 1 action 1 preset 2");
+    say(&mut r, "renumber effect 1 6");
+    say(&mut r, "renumber preset 2 8");
+    assert!(r.show().contains("\"preset-2\""));
+    let keys = r.view(0).unwrap()["keys"].clone();
+    let mut keys = keys.as_array().unwrap().iter();
+    let line = keys.find(|k| k["key"] == "F5").unwrap()["line"].clone();
+    assert_eq!(line, "effect 6 action 1 preset 8");
+    say(&mut r, line.as_str().unwrap());
+    assert_eq!(each(&r, "pan")[0], json!({ "Preset": "preset-2" }));
+    let name = |line: &str| lumora_desk::actions::name_of(line).unwrap();
+    for (line, found) in [
+        (
+            "effect 1 action 1 thru 3 preset 1 thru 3",
+            "Preset in an action of an effect",
+        ),
+        (
+            "effect 1 action 1 dimmer 50",
+            "Level in an action of an effect",
+        ),
+        (
+            "effect 1 action 1 dwell 2",
+            "Times of an action of an effect",
+        ),
+        ("effect 1 step 1 step 2", "Times of a step of an effect"),
+        (
+            "effect 1 step 1 on dimmer background +10",
+            "Background level in a step of an effect",
+        ),
+        (
+            "effect 1 step 1 thru 6 units",
+            "Units of a step of an effect",
+        ),
+        ("effect 1", "Put an effect of the library on the units"),
+    ] {
+        assert_eq!(name(line), found, "{line}");
+    }
+}
+
+#[test]
+fn a_deleted_preset_comes_back_to_the_actions_that_had_it() {
+    let preset = |n: u8| json!({ "Preset": format!("preset-{n}") });
+    for (line, back) in [
+        ("effect 1 action 1 insert", &[3, 1, 2, 3][..]),
+        ("effect 1 action 3 insert", &[1, 2, 2, 3]),
+        ("effect 1 action 1 delete", &[2, 3]),
+        ("effect 1 action 3 delete", &[1, 2]),
+    ] {
+        let mut r = three_positions();
+        say(&mut r, "delete preset 2");
+        say(&mut r, line);
+        let mut r = open(&r.show()).unwrap();
+        say(&mut r, "restore");
+        let back: Vec<_> = back.iter().map(|&n| preset(n)).collect();
+        assert_eq!(each(&r, "pan"), back, "{line}");
+    }
+    let mut r = three_positions();
+    say(&mut r, "f 1 thru 2");
+    say(&mut r, "effect 2 new step");
+    say(&mut r, "effect 2 step 2 on preset 2");
+    say(&mut r, "delete preset 2");
+    say(&mut r, "effect 2 step 1 insert");
+    say(&mut r, "restore");
+    let steps = effects(&r)[1]["effect"]["kind"]["Step"]["steps"].clone();
+    assert_eq!(steps[0]["on"]["pan"], preset(2));
+    assert_eq!(steps[2]["on"]["pan"], preset(2));
+    assert_eq!(steps[1]["on"].get("pan"), None);
+}
+
+#[test]
+fn take_keeps_the_level_of_the_units_that_were_not_set() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "f 1 thru 4");
+    say(&mut r, "effect 1 new absolute");
+    say(&mut r, "effect 1 action 1 dimmer 80");
+    say(&mut r, "f 1 2");
+    say(&mut r, "dimmer 20");
+    one_step(&mut r, "effect 1 action 1 take");
+    let level = each(&r, "dimmer")[0]["Units"].clone();
+    assert_eq!(level.as_object().unwrap().len(), 24);
+    assert_eq!([&level[ONE], &level[TWO]], [13107, 13107]);
+    assert_eq!(level["iforte-ltx-03"], 52428);
+    // Again, over a level for each unit.
+    say(&mut r, "clear");
+    say(&mut r, "f 3");
+    say(&mut r, "dimmer 40");
+    say(&mut r, "effect 1 action 1 take");
+    let level = each(&r, "dimmer")[0]["Units"].clone();
+    assert_eq!([&level[ONE], &level["iforte-ltx-03"]], [13107, 26214]);
+    assert_eq!(level["iforte-ltx-04"], 52428);
+    // Background cannot be for some units only.
+    assert!(refused(&mut r, "effect 1 action 2 take").starts_with("dimmer is background there"));
+    say(&mut r, "f all");
+    say(&mut r, "dimmer 50");
+    say(&mut r, "effect 1 action 2 take");
+    assert_eq!(each(&r, "dimmer")[1], json!({ "Value": 32768 }));
+}
+
+#[test]
+fn a_range_of_presets_is_not_for_one_action() {
+    let mut r = three_positions();
+    assert!(refused(&mut r, "effect 1 action 1 preset 1 thru 3").starts_with("thru spreads"));
+}
+
+#[test]
+fn an_attribute_new_in_an_effect_runs_after_it_is_put_on_again() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "f 1 thru 4");
+    say(&mut r, "effect 1 new absolute");
+    say(&mut r, "effect 1");
+    say(&mut r, "store 1");
+    say(&mut r, "effect 1 action 1 pan 10");
+    say(&mut r, "effect 1 action 2 pan 90");
+    say(&mut r, "clear");
+    say(&mut r, "c 1");
+    let start = pan(&mut r, 0);
+    assert_eq!(pan(&mut r, 3 * S), start);
+    say(&mut r, "f 1 thru 4");
+    say(&mut r, "effect 1");
+    say(&mut r, "store 1");
+    say(&mut r, "clear");
+    say(&mut r, "c 1");
+    let found = [6, 7, 8, 9].map(|n| pan(&mut r, n * S / 2));
+    assert!(found.iter().any(|&p| p != start), "{found:?}");
+    let help = lumora_desk::actions::help("effect").unwrap();
+    assert!(help.contains("put it on again"));
+}

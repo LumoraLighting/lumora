@@ -23,7 +23,7 @@ use crate::mvr;
 use crate::objects::{self, About, Marks};
 use crate::show::{
     self, common_value, is_curve, own_value, preset_value, speed_number, tempo_source, Layers,
-    Level, List, Preset, PresetType, Show, Variables, CURVES, MAX_POINTS, PRIORITIES,
+    Level, List, Preset, PresetType, Shared, Show, Variables, CURVES, MAX_POINTS, PRIORITIES,
 };
 use crate::trash::{Thrown, What};
 use lumora_engine::cells;
@@ -490,6 +490,112 @@ fn change_effect(effect: &mut serde_json::Value, words: &[&str]) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// The actions or the steps of an effect as it is in the file.
+fn parts_of<'a>(
+    effect: &'a mut serde_json::Value,
+    part: &str,
+) -> Result<&'a mut Vec<serde_json::Value>, String> {
+    let kind = &mut effect["kind"];
+    let found = match part {
+        "action" => kind.get_mut("Absolute"),
+        _ => kind.get_mut("Step").and_then(|s| s.get_mut("steps")),
+    };
+    let found = found.and_then(serde_json::Value::as_array_mut);
+    found.ok_or_else(|| "the effect is gone".to_string())
+}
+
+/// The times of an action or a step.
+const TIMES: [&str; 5] = ["fade_us", "dwell_us", "step_us", "in_us", "decay_us"];
+
+/// From the start of an action or a step to that of the next one.
+fn lasts(part: &serde_json::Value) -> i64 {
+    let us = |name: &str| part[name].as_i64();
+    let both = || us("fade_us").unwrap_or(0) + us("dwell_us").unwrap_or(0);
+    us("step_us").unwrap_or_else(both)
+}
+
+/// The engine takes the times as parts of the cycle. Make them what they take,
+/// so that SECONDS are seconds also after `effect N set time`. A cycle in beats
+/// leaves them as parts.
+fn in_real_time(effect: &mut serde_json::Value, part: &str) -> Result<(), String> {
+    let cycle = effect["cycle"]["Time"].as_i64();
+    let parts = parts_of(effect, part)?;
+    let all: i64 = parts.iter().map(lasts).sum();
+    let Some(cycle) = cycle.filter(|&cycle| cycle != all && all > 0) else {
+        return Ok(());
+    };
+    let by = cycle as f64 / all as f64;
+    for one in parts {
+        for name in TIMES {
+            if let Some(us) = one[name].as_i64().filter(|&us| us > 0) {
+                one[name] = json!(((us as f64 * by).round() as i64).max(1));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A cycle that goes by time takes as long as its actions or steps.
+fn fit_cycle(effect: &mut serde_json::Value, part: &str) -> Result<(), String> {
+    if effect["cycle"]["Time"].is_i64() {
+        let all: i64 = parts_of(effect, part)?.iter().map(lasts).sum();
+        effect["cycle"] = json!(library::Cycle::Time(all.max(1)));
+    }
+    Ok(())
+}
+
+/// `K` or `K thru M` at the start of the words, and the words after it.
+fn which_parts<'a>(
+    words: &'a [&'a str],
+    part: &str,
+    most: usize,
+) -> Result<(usize, usize, &'a [&'a str]), String> {
+    let (first, last, rest) = match words {
+        [first, "thru", last, rest @ ..] => (first, last, rest),
+        [first, rest @ ..] => (first, first, rest),
+        [] => return Err(format!("which {part}?")),
+    };
+    let number = |word: &str| {
+        let n = word.parse().ok().filter(|n| (1..=most).contains(n));
+        n.ok_or_else(|| format!("{part}s are numbered from 1 to {most}, not {word}"))
+    };
+    let (first, last) = (number(first)?, number(last)?);
+    if first > last {
+        return Err(format!("give the lowest {part} first"));
+    }
+    Ok((first, last, rest))
+}
+
+/// What comes after `background`: nothing, `+10` or `-10`.
+fn background(words: &[&str]) -> Result<library::Level, String> {
+    use library::Level;
+    let wrong = || "after background comes nothing, +PERCENT or -PERCENT".to_string();
+    Ok(match words {
+        [] => Level::Background,
+        [by] => {
+            let (more, by) = match (by.strip_prefix('+'), by.strip_prefix('-')) {
+                (Some(by), _) => (true, by),
+                (_, Some(by)) => (false, by),
+                _ => return Err(wrong()),
+            };
+            let by = level(percent(by)?);
+            match more {
+                true => Level::Plus(by),
+                false => Level::Minus(by),
+            }
+        }
+        _ => return Err(wrong()),
+    })
+}
+
+/// One value if all are the same, else one for each.
+fn level_of(units: BTreeMap<String, u16>) -> library::Level {
+    match units.values().next() {
+        Some(&v) if units.values().all(|&other| other == v) => library::Level::Value(v),
+        _ => library::Level::Units(Arc::new(units)),
+    }
 }
 
 /// The selected ones that have an effect, by their number in the selection, and
@@ -2694,6 +2800,12 @@ impl Editor {
             ("effect", [which, "new" | "set", ..]) if is_number(which) => {
                 Err(actions::wrong_use(word))
             }
+            // Numbers around the word, as a name can have it in it.
+            ("effect", [which, part @ ("action" | "step"), words @ ..])
+                if is_number(which) && words.len() > 1 && is_number(words[0]) =>
+            {
+                self.change_parts(which, part, words)
+            }
             ("copy", ["effect", words @ ..]) if !words.is_empty() => {
                 let kinds = self.kinds.clone();
                 self.edit(|s, _, _| s.copy_effect(words, &kinds))
@@ -3351,6 +3463,321 @@ impl Editor {
                 "{kind} effect {} {} made",
                 about.number, about.name
             ))
+        })
+    }
+
+    /// `effect N action K ...` and `effect N step K ...`, where `words` are all
+    /// after `action` or `step`, which is `part`.
+    fn change_parts(&mut self, which: &str, part: &str, words: &[&str]) -> Result<String, String> {
+        let id = self.state.show.effects.find(which)?;
+        let object = self.state.show.effects.get(&id);
+        let object = object.ok_or("the effect is gone")?;
+        let called = format!("effect {} {}", object.about.number, object.about.name);
+        let number = object.about.number.to_string();
+        let mut effect = object.holds.json();
+        let (kind, most) = match part {
+            "action" => ("absolute", library::MAX_ACTIONS),
+            _ => ("step", library::MAX_STEPS),
+        };
+        let found = kind_of(&effect);
+        if found != kind {
+            return Err(format!(
+                "{called} is of the kind {found}. {part} is for the kind {kind}"
+            ));
+        }
+        let (first, last, rest) = which_parts(words, part, most)?;
+        let (from, count) = (first - 1, last - first + 1);
+        let len = parts_of(&mut effect, part)?.len();
+        let inserts = rest == ["insert"];
+        // New ones can also go after the last one.
+        let fits = match inserts {
+            true => first <= len + 1,
+            false => last <= len,
+        };
+        if !fits {
+            return Err(format!("{called} has {len} {part}s"));
+        }
+        // Where each action or step goes, if they get other places.
+        let mut moved: Option<Box<dyn Fn(usize) -> Vec<usize>>> = None;
+        match (part, rest) {
+            (_, ["insert"]) => {
+                if len + count > most {
+                    return Err(format!("{called} can have {most} {part}s"));
+                }
+                in_real_time(&mut effect, part)?;
+                let parts = parts_of(&mut effect, part)?;
+                // It goes round, so the last one is before the first.
+                let source = (from + len - 1) % len.max(1);
+                let before = parts.get(source);
+                let new = before.ok_or("the effect is gone")?.clone();
+                moved = Some(Box::new(move |i| {
+                    let mut to = vec![if i < from { i } else { i + count }];
+                    if i == source {
+                        to.extend(from..from + count);
+                    }
+                    to
+                }));
+                parts.splice(from..from, vec![new; count]);
+                fit_cycle(&mut effect, part)?;
+            }
+            (_, ["delete"]) => {
+                in_real_time(&mut effect, part)?;
+                parts_of(&mut effect, part)?.drain(from..last);
+                moved = Some(Box::new(move |i| match i {
+                    i if i < from => vec![i],
+                    i if i < last => Vec::new(),
+                    i => vec![i - count],
+                }));
+                // If too few are left, the engine says how many there must be.
+                fit_cycle(&mut effect, part)?;
+            }
+            ("action", [time @ ("time" | "dwell" | "step"), value])
+            | ("step", [time @ ("step" | "in" | "dwell" | "decay"), value]) => {
+                let name = match *time {
+                    "time" => "fade_us",
+                    "dwell" => "dwell_us",
+                    "step" => "step_us",
+                    "in" => "in_us",
+                    _ => "decay_us",
+                };
+                let us = seconds(value)?;
+                in_real_time(&mut effect, part)?;
+                for one in &mut parts_of(&mut effect, part)?[from..last] {
+                    one[name] = json!(us);
+                }
+                fit_cycle(&mut effect, part)?;
+            }
+            ("action", ["take"]) => {
+                let taken = self.taken()?;
+                for one in &mut parts_of(&mut effect, part)?[from..last] {
+                    for (attribute, units) in &taken {
+                        let old = one["levels"].get(attribute);
+                        let level = self.taken_into(old, attribute, units)?;
+                        one["levels"][attribute] = json!(level);
+                    }
+                }
+            }
+            ("step", ["units"]) => {
+                let ids = self.selection.iter();
+                let ids: Vec<&String> = ids.filter(|id| self.kinds.target(id).is_some()).collect();
+                if ids.is_empty() {
+                    return Err("select units first, for example f 1 thru 12".into());
+                }
+                if ids.len() < count {
+                    return Err(format!("select at least {count} units, one for each step"));
+                }
+                let steps = &mut parts_of(&mut effect, part)?[from..last];
+                // Dealt in turn, so with 12 units 1 and 7 are in the first of 6.
+                for (i, step) in steps.iter_mut().enumerate() {
+                    let own = ids.iter().skip(i).step_by(count);
+                    step["units"] = json!(own.collect::<BTreeSet<_>>());
+                }
+            }
+            ("action", [_, ..]) | ("step", ["on" | "off", _, ..]) => {
+                let (field, rest) = match part {
+                    "action" => ("levels", rest),
+                    _ => (rest[0], &rest[1..]),
+                };
+                let given = self.part_levels(rest, count)?;
+                let parts = &mut parts_of(&mut effect, part)?[from..last];
+                for (one, levels) in parts.iter_mut().zip(given) {
+                    for (attribute, level) in levels {
+                        one[field][attribute] = level;
+                    }
+                }
+            }
+            _ => return Err(actions::wrong_use("effect")),
+        }
+        let kinds = self.kinds.clone();
+        let said = format!("{called}: {part} {}", words.join(" "));
+        self.edit(|s, _, _| {
+            s.save_changed(&number, &effect, &kinds)?;
+            if let Some(to) = moved {
+                s.show.deleted.move_levels(&id, to);
+            }
+            Ok(said)
+        })
+    }
+
+    /// `ATTRIBUTE LEVEL` or `preset PRESET` for `count` actions or states: what
+    /// each of them gets, by attribute.
+    fn part_levels(
+        &self,
+        words: &[&str],
+        count: usize,
+    ) -> Result<Vec<BTreeMap<String, serde_json::Value>>, String> {
+        let one = |attribute: &str, level: library::Level| {
+            BTreeMap::from([(attribute.to_string(), json!(level))])
+        };
+        match words {
+            ["preset", which @ ..] if !which.is_empty() => {
+                let ids = self.presets_named(which)?;
+                let ranged = which.contains(&"thru")
+                    && self.state.show.presets.find(&which.join(" ")).is_err();
+                if count == 1 && ranged {
+                    return Err("thru spreads over several, as in action 1 thru 4".into());
+                }
+                let each = ids.iter().take(count).map(|id| self.preset_levels(id));
+                let each: Vec<_> = each.collect::<Result<_, _>>()?;
+                Ok(each.iter().cycle().take(count).cloned().collect())
+            }
+            [attribute, "background", by @ ..] => {
+                let attribute = self.moved(&[attribute])?.remove(0);
+                let level = background(by)?;
+                Ok(vec![one(&attribute, level); count])
+            }
+            [attribute, value @ ..] if !value.is_empty() => {
+                let attribute = self.moved(&[attribute])?.remove(0);
+                if count == 1 && value.contains(&"thru") {
+                    return Err("thru spreads over several, as in action 1 thru 4".into());
+                }
+                let mut units = vec![BTreeMap::new(); count];
+                // Degrees and kelvin can be another value on each type.
+                for t in self.kinds.having(&self.kinds.order, &attribute) {
+                    if !self.fades(&t, &attribute) {
+                        continue;
+                    }
+                    let profile = self.kinds.profile(&t.unit);
+                    let physical = profile.and_then(|p| p.physical(&t.name(&attribute)));
+                    let found = levels(&attribute, value, &vec![physical; count])?;
+                    for (units, value) in units.iter_mut().zip(found) {
+                        units.insert(cells::id(&t.unit, t.cell), value);
+                    }
+                }
+                let each = units.into_iter();
+                Ok(each.map(|u| one(&attribute, level_of(u))).collect())
+            }
+            _ => Err(actions::wrong_use("effect")),
+        }
+    }
+
+    /// The preset that these words name, or else those from one number thru
+    /// another, in that order.
+    fn presets_named(&self, words: &[&str]) -> Result<Vec<String>, String> {
+        let presets = &self.state.show.presets;
+        let error = match presets.find(&words.join(" ")) {
+            Ok(id) => return Ok(vec![id]),
+            Err(error) => error,
+        };
+        let [first, "thru", last] = words else {
+            return Err(error);
+        };
+        let (Ok(first), Ok(last)) = (first.parse::<u64>(), last.parse::<u64>()) else {
+            return Err(error);
+        };
+        let range = first.min(last)..=first.max(last);
+        let all = presets.iter().map(|(id, o)| (o.about.number, id.clone()));
+        let mut found: Vec<_> = all.filter(|(n, _)| range.contains(n)).collect();
+        found.sort();
+        if first > last {
+            found.reverse();
+        }
+        match found.is_empty() {
+            true => Err(format!("no preset from {first} thru {last}")),
+            false => Ok(found.into_iter().map(|(_, id)| id).collect()),
+        }
+    }
+
+    /// The preset as a level for each attribute that it has and lamps can move.
+    fn preset_levels(&self, id: &str) -> Result<BTreeMap<String, serde_json::Value>, String> {
+        let show = &self.state.show;
+        let object = show.presets.get(id).ok_or("the preset is gone")?;
+        let mut names: BTreeSet<&String> = object.holds.keys().collect();
+        if let Some(layers) = show.preset_shared(id) {
+            let shared = layers.types.values().chain(layers.families.values());
+            let shared = shared.chain([&layers.universal]);
+            names.extend(shared.flat_map(Shared::keys));
+        }
+        let plain = names.into_iter().filter(|n| effects::split(n).is_none());
+        let plain: BTreeSet<String> = plain.map(|n| cells::plain(n).0.to_string()).collect();
+        let moved = plain.into_iter().filter(|a| self.moved(&[a]).is_ok());
+        let level = json!({ "Preset": id });
+        let found: BTreeMap<_, _> = moved.map(|a| (a, level.clone())).collect();
+        match found.is_empty() {
+            true => {
+                let name = &object.about.name;
+                Err(format!("preset {name} has nothing that an effect can move"))
+            }
+            false => Ok(found),
+        }
+    }
+
+    /// The values of the programmer, by attribute and then by unit or cell.
+    fn taken(&self) -> Result<BTreeMap<String, BTreeMap<String, u16>>, String> {
+        let mut found: BTreeMap<String, BTreeMap<String, u16>> = BTreeMap::new();
+        for ((unit, name), entry) in self.state.own() {
+            if effects::split(name).is_some() {
+                continue;
+            }
+            let (attribute, cell) = cells::plain(name);
+            let unit = unit.clone();
+            let target = Target { unit, cell };
+            if self.fades(&target, &attribute) {
+                let units = found.entry(attribute.to_string()).or_default();
+                units.insert(cells::id(&target.unit, cell), entry.value);
+            }
+        }
+        if found.is_empty() {
+            return Err("the programmer has no values that an effect can move".into());
+        }
+        Ok(found)
+    }
+
+    /// The level of an action after `take`: what was taken, and for the units
+    /// that have none of that, what the level was before.
+    fn taken_into(
+        &self,
+        old: Option<&serde_json::Value>,
+        attribute: &str,
+        taken: &BTreeMap<String, u16>,
+    ) -> Result<library::Level, String> {
+        use library::Level;
+        let Some(old) = old else {
+            return Ok(level_of(taken.clone()));
+        };
+        let old = match old.get("Preset").and_then(serde_json::Value::as_str) {
+            Some(id) => {
+                let show = &self.state.show;
+                let sources = Sources::new(&self.kinds, &show.families, &show.variables);
+                preset_level(show, &sources, id, attribute)
+            }
+            None => Level::deserialize(old).map_err(|e| e.to_string())?,
+        };
+        let has = self.kinds.having(&self.kinds.order, attribute);
+        let has = has.iter().filter(|t| self.fades(t, attribute));
+        // A cell goes with its unit.
+        let others: Vec<String> = has
+            .filter(|t| !taken.contains_key(&t.unit))
+            .map(|t| cells::id(&t.unit, t.cell))
+            .filter(|id| !taken.contains_key(id))
+            .collect();
+        Ok(match old {
+            Level::Value(value) => {
+                let mut units: BTreeMap<_, _> = others.into_iter().map(|id| (id, value)).collect();
+                units.extend(taken.clone());
+                level_of(units)
+            }
+            Level::Units(old) => {
+                let mut units = (*old).clone();
+                units.retain(|id, _| {
+                    let unit = cells::from_id(id).map_or(id.as_str(), |(unit, _)| unit);
+                    !taken.contains_key(id) && !taken.contains_key(unit)
+                });
+                match units.is_empty() {
+                    true => level_of(taken.clone()),
+                    false => {
+                        units.extend(taken.clone());
+                        Level::Units(Arc::new(units))
+                    }
+                }
+            }
+            _ if others.is_empty() => level_of(taken.clone()),
+            _ => {
+                return Err(format!(
+                    "{attribute} is background there, which cannot be kept for only some units. \
+                     Set it on all units with {attribute}, or give the action a level first"
+                ))
+            }
         })
     }
 
@@ -6988,6 +7415,25 @@ impl State {
                     say(&words[2..]),
                 ]
             }
+            ["effect", which, "action" | "step", k, rest @ ..]
+                if is_number(which) && is_number(k) && !rest.is_empty() =>
+            {
+                let effect = Piece::Effect(show.effects.find(which)?);
+                let mut pieces = vec![say(&["effect"]), effect];
+                // One preset keeps its identity too. A range goes by numbers.
+                let at = words.iter().position(|w| *w == "preset");
+                let preset = at.and_then(|at| {
+                    let id = show.presets.find(&words[at + 1..].join(" ")).ok()?;
+                    Some((at, id))
+                });
+                match preset {
+                    Some((at, id)) => {
+                        pieces.extend([say(&words[2..=at]), Piece::Preset(id)]);
+                    }
+                    None => pieces.push(say(&words[2..])),
+                }
+                pieces
+            }
             ["effect", rest @ ..] if !rest.is_empty() => {
                 vec![
                     say(&["effect"]),
@@ -7527,6 +7973,17 @@ impl State {
         let number = object.about.number.to_string();
         let mut effect = object.holds.json();
         change_effect(&mut effect, words)?;
+        self.save_changed(&number, &effect, kinds)?;
+        Ok(format!("{called}: {}", words.join(" ")))
+    }
+
+    /// [`State::save_effect`] for one that is there, by its number.
+    fn save_changed(
+        &mut self,
+        number: &str,
+        effect: &serde_json::Value,
+        kinds: &Kinds,
+    ) -> Result<(), String> {
         // What the engine says names its own number for the effect.
         let own = |e: String| match e
             .strip_prefix("library effect ")
@@ -7535,8 +7992,8 @@ impl State {
             Some((_, why)) => why.to_string(),
             None => e,
         };
-        self.save_effect(&number, &effect, kinds).map_err(own)?;
-        Ok(format!("{called}: {}", words.join(" ")))
+        self.save_effect(number, effect, kinds).map_err(own)?;
+        Ok(())
     }
 
     /// `copy effect WHICH [FREE]`, where `words` are all after `effect`. A name
