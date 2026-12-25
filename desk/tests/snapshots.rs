@@ -49,6 +49,25 @@ fn two_snapshots_are_saved_and_loaded() {
 }
 
 #[test]
+fn a_renumbered_list_is_still_the_same_list() {
+    let mut show = Show::default();
+    let front = show.add_list(2);
+    show.lists.get_mut(&front).unwrap().name = Some("Front".into());
+    let id = show.snapshots.make("Opening").unwrap();
+    show.snapshots.get_mut(&id).unwrap().holds = vec![playing(front, "c1", 65535)];
+
+    let mut loaded = Show::loads(&show.dumps()).unwrap();
+    loaded.lists.get_mut(&front).unwrap().number = 9;
+    let other = loaded.add_list(2);
+    assert_ne!(other, front);
+
+    let again = Show::loads(&loaded.dumps()).unwrap();
+    let entry = &again.snapshots.get(&id).unwrap().holds[0];
+    let list = &again.lists[&entry.list];
+    assert_eq!((list.name.as_deref(), list.number), (Some("Front"), 9));
+}
+
+#[test]
 fn a_show_without_snapshots_is_as_before() {
     let show = Show::loads("{}").unwrap();
     assert!(show.snapshots.is_empty());

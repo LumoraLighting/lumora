@@ -12,7 +12,8 @@ pub const MAX_LISTS: usize = 500;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Playing {
-    /// The number of the cue list, from 1.
+    /// The id of the cue list, its key in [`crate::show::Show::lists`]. Not its
+    /// number, which can be changed.
     pub list: u64,
     /// The id of the cue that it was at.
     pub cue: String,
@@ -31,13 +32,16 @@ pub fn check(snapshot: &[Playing]) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for playing in snapshot {
         if playing.list == 0 {
-            return Err("cue lists have numbers from 1".into());
+            return Err("cue lists have ids from 1".into());
         }
         if playing.cue.is_empty() {
-            return Err(format!("cue list {} has no cue", playing.list));
+            return Err(format!("the cue list with id {} has no cue", playing.list));
         }
         if !seen.insert(playing.list) {
-            return Err(format!("cue list {} is there twice", playing.list));
+            return Err(format!(
+                "the cue list with id {} is there twice",
+                playing.list
+            ));
         }
     }
     Ok(())
