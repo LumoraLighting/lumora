@@ -1309,6 +1309,36 @@ fn a_speed_master_keeps_to_a_source_whose_messages_are_late() {
 }
 
 #[test]
+fn a_source_that_says_often_where_it_is_is_reached_within_a_beat() {
+    // Messages a second, and where the source is at the start: ahead, far
+    // ahead and behind.
+    for rate in [20, 48] {
+        for start in [0.5, 1.9, 3.5] {
+            let mut stage = Stage::new().unwrap();
+            follow(&mut stage, 1, TempoSource::Midi, 0);
+            // 120 BPM, so a beat is half a second.
+            let place = |t: i64| start + 2.0 * t as f64 / S as f64;
+            let mut sent = 0;
+            let mut before = 0.0;
+            for t in (0..3 * S).step_by(1_000) {
+                if t >= sent * S / rate {
+                    let timing = midi(12_000, place(t).rem_euclid(4.0));
+                    act(&mut stage, Do::Sync(timing), t).unwrap();
+                    sent += 1;
+                }
+                let beat = speed(&stage, 1, t).beat;
+                assert!(beat >= before, "back at {t}, {rate}, {start}");
+                before = beat;
+                if t >= S / 2 {
+                    let off = off(beat, place(t));
+                    assert!(off < 0.01, "{off} off at {t}, {rate}, {start}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_source_changes_tempo_and_place_and_nothing_goes_back() {
     let mut stage = Stage::new().unwrap();
     follow(&mut stage, 1, TempoSource::Midi, 0);

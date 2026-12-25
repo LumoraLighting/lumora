@@ -282,14 +282,21 @@ pub struct Beat {
     at_us: i64,
     /// Hundredths of a beat per minute, always above 0.
     tempo: u16,
-    /// Still to be added, evenly over the next beat. Never less than -1, so time
-    /// never runs backwards.
+    /// Still to be added, evenly over the next `window` beats. Never less than
+    /// `-window`, so time never runs backwards.
     correction: f64,
+    /// Above 0, at most 1. A state from before has none, which is one beat.
+    #[serde(default = "one_beat")]
+    window: f64,
     /// How many beats earlier the count was until [`Beat::restart`].
     moved: f64,
 }
 
 pub const DEFAULT_TEMPO: u16 = 12_000;
+
+fn one_beat() -> f64 {
+    1.0
+}
 
 impl Beat {
     pub fn new(tempo: u16) -> Beat {
@@ -298,6 +305,7 @@ impl Beat {
             at_us: 0,
             tempo: tempo.max(1),
             correction: 0.0,
+            window: one_beat(),
             moved: 0.0,
         }
     }
@@ -308,9 +316,15 @@ impl Beat {
 
     /// Whole numbers are beats.
     pub fn position_at(&self, now_us: i64) -> f64 {
+        let beats = self.beats_since(now_us);
+        let done = (beats / self.window).clamp(0.0, 1.0);
+        self.position + beats + self.correction * done
+    }
+
+    /// Without the correction.
+    fn beats_since(&self, now_us: i64) -> f64 {
         let minutes = now_us.saturating_sub(self.at_us) as f64 / 60e6;
-        let beats = minutes * f64::from(self.tempo) / SPEED_UNIT;
-        self.position + beats + self.correction * beats.clamp(0.0, 1.0)
+        minutes * f64::from(self.tempo) / SPEED_UNIT
     }
 
     /// Another tempo from now on, without a jump.
@@ -324,6 +338,7 @@ impl Beat {
         };
         let added = self.position - plain.position_at(now_us);
         self.correction = old.correction - added;
+        self.window = one_beat();
         self.at_us = now_us;
         self.tempo = tempo.max(1);
     }
@@ -333,13 +348,21 @@ impl Beat {
         self.position = self.position_at(now_us);
         self.at_us = now_us;
         self.correction = self.position.round() - self.position;
+        self.window = one_beat();
     }
 
     /// Take the tempo of a source without a jump, and get to its `place` during
     /// the next beat, by the shortest way. The place counts within so many beats.
-    /// One more than a beat ahead of its source waits for it for a beat, and
-    /// then goes on towards it with the next call.
+    ///
+    /// Calls during that beat do not put its end off, or a source that says often
+    /// where it is would never be reached. Only what differs from the way it is
+    /// on gets time of its own, a beat for each beat of it and at most one.
+    /// One more than a beat ahead of its source waits for it, and then goes on
+    /// towards it with the next call.
     pub fn follow(&mut self, tempo: u16, place: f64, within: f64, now_us: i64) {
+        let beats = self.beats_since(now_us);
+        let left = self.window - beats;
+        let undone = self.correction * (left / self.window).clamp(0.0, 1.0);
         self.position = self.position_at(now_us);
         self.at_us = now_us;
         self.tempo = tempo.max(1);
@@ -349,7 +372,13 @@ impl Beat {
         } else {
             ahead
         };
-        self.correction = short.max(-1.0);
+        // Less is only what rounding leaves at the end.
+        self.window = if left > 1e-6 {
+            left.max((short - undone).abs().min(1.0)).min(1.0)
+        } else {
+            one_beat()
+        };
+        self.correction = short.max(-self.window);
     }
 
     /// This is beat one: every cycle starts here.
