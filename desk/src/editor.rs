@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::actions;
 use crate::aim::{aim, direction, floor, Angles, Lamp, Travel};
-use crate::controls::{check_input, Control, Fader};
+use crate::controls::{check_input, check_midi, Control, Fader};
 use crate::earlier;
 use crate::families::{self, Families};
 use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
@@ -3129,6 +3129,10 @@ impl Editor {
                 self.edit(|s, _, _| s.set_key(key, &line))
             }
             ("map", [input, "off"]) => self.edit(|s, _, _| s.unmap(input)),
+            ("midi", [name @ .., to @ ("on" | "off")]) if !name.is_empty() => {
+                let name = name.join(" ");
+                self.edit(|s, _, _| s.use_midi(&name, *to == "on"))
+            }
             ("map", [input, "variable", name @ ..]) if !name.is_empty() => {
                 let name = name.join(" ");
                 self.edit(|s, _, _| s.map_variable(input, &name))
@@ -3459,7 +3463,7 @@ impl Editor {
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
                 | "target" | "variable" | "speedmaster" | "effects" | "effect" | "copy" | "random"
-                | "snapshot" | "capture" | "song" | "map",
+                | "snapshot" | "capture" | "song" | "map" | "midi",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -8153,6 +8157,20 @@ impl State {
         Ok(match was.filter(|was| *was != does) {
             Some(was) => format!("{input} is for: {does}. It was for: {was}"),
             None => format!("{input} is for: {does}"),
+        })
+    }
+
+    fn use_midi(&mut self, name: &str, on: bool) -> Result<String, String> {
+        let changed = match on {
+            true => self.show.midi.insert(name.to_string()),
+            false => self.show.midi.remove(name),
+        };
+        check_midi(&self.show.midi)?;
+        Ok(match (on, changed) {
+            (true, true) => format!("MIDI input {name} is used"),
+            (true, false) => format!("MIDI input {name} is used already"),
+            (false, true) => format!("MIDI input {name} is not used any more"),
+            (false, false) => format!("MIDI input {name} is not used"),
         })
     }
 

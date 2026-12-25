@@ -908,6 +908,8 @@ pub const ACTIONS: &[Action] = &[
         "What a button does when it is let go",
     ),
     a(Things, "map INPUT off", "Take away what an input does"),
+    a(Things, "midi NAME on", "Use a MIDI input"),
+    a(Things, "midi NAME off", "Use a MIDI input no more"),
     a(Rig, "patch UNITS TYPE ADDRESS", "Patch units"),
     a(Rig, "patch UNITS ADDRESS", "Move units to another address"),
     a(Rig, "unpatch UNITS", "Remove units from the patch"),
@@ -1008,6 +1010,7 @@ pub const ACTIONS: &[Action] = &[
     a(Tell, "output", "Where the universes go"),
     a(Tell, "earlier", "The versions before the last saves"),
     a(Tell, "plugins", "The plugins"),
+    a(Tell, "midi", "The MIDI inputs, and which are used"),
     a(Tell, "apps", "Other programs that are let in"),
 ];
 
@@ -1059,6 +1062,7 @@ const MORE: &[(&str, &str)] = &[
     ("smooth", "the part of each step that is spent gliding there from the one before. 0 jumps and 100 glides all the way. It is for steps"),
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),
     ("map", "INPUT is a MIDI or OSC control: cc:CHANNEL:NUMBER, note:CHANNEL:NUMBER or osc:/path, for example map cc:1:7 master or map note:1:36 do g. A button does what plays, selects, sets values or runs effects. let go is for a button that has a do, which stays when do is given again. What a fader is for can get another number or name, and so can the cue lists, cues and snapshots in a command, its groups after f or aim, its presets after use, its effects after effect, its macros after run and its targets after aim. Other names, as in master NAME, halt NAME or those of variables, are kept as they are written"),
+    ("midi", "midi lists the MIDI inputs of this computer. midi NAME on uses one and midi NAME off no more, with the name as the list has it, such as midi Launch Control XL on. The show keeps the names, also of inputs that are not plugged in. What a used input sends does what map says for cc: and note:, with the value or the velocity from 0 to 127, so a button presses from 64. Only you can choose inputs. There is MIDI on macOS and Windows"),
     ("song", "the songs are in the order of the show, and NUMBER is the place from 1, for example song 2 do c 5 or song 3 move 1. song go, next and back make a song the current one and run its command, if it has one. The things in a command can get another number or name. A command cannot start with song, and a macro cannot change the setlist"),
     ("snapshot", "a snapshot has the cue lists that are on, with their cue and level. snapshot SNAPSHOT takes each to its cue, unless it is there, gives it its level, and releases the other lists. If a list or cue of it is gone, nothing is changed. The programmer, masters, variables and speeds are not touched. When lists share attributes, which one wins can differ from when it was saved. The name cannot end in the word save or off"),
     ("record", "everything that changes the light, the selection or the show is a step. Files and what only tells something are not"),
@@ -1190,6 +1194,8 @@ fn action_of(line: &str) -> Option<&'static Action> {
         ["map", _, "do", ..] => Some("map INPUT do COMMAND"),
         ["map", _, "let", "go", ..] => Some("map INPUT let go COMMAND"),
         ["map", _, "off"] => Some("map INPUT off"),
+        ["midi"] => Some("midi"),
+        ["midi", .., "off"] => Some("midi NAME off"),
         ["spread", .., "along", _] => Some("spread [ATTRIBUTE] PERCENT along x|y|z"),
         ["spread", .., "from", _, _, _] => Some("spread [ATTRIBUTE] PERCENT from X Y Z"),
         ["effect", _, "new", "focus" | "colour", ..] => Some("effect FREE new focus|colour"),
@@ -1282,13 +1288,13 @@ pub fn snapshot_change(rest: &str) -> Option<(&str, &str)> {
 }
 
 /// Whether a macro can do this: all but what is about files or only tells
-/// something, and what changes a macro, a key, an input or the setlist, or goes
-/// back.
+/// something, and what changes a macro, a key, an input or the setlist, chooses
+/// inputs, or goes back.
 pub fn is_step(line: &str) -> bool {
     let word = line.split(' ').next().unwrap_or_default();
     let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
     let not = [
-        "undo", "redo", "record", "macro", "add", "insert", "cut", "key", "map", "song",
+        "undo", "redo", "record", "macro", "add", "insert", "cut", "key", "map", "song", "midi",
     ]
     .contains(&word);
     let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);

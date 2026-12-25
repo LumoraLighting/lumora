@@ -7,6 +7,7 @@
 //!
 //! A dry run unless both `--send` and `--interface` are given.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, Read};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
@@ -17,9 +18,11 @@ use std::time::{Duration, Instant};
 
 use lumora_desk::apps::Apps;
 use lumora_desk::autosave::{self, write_file, Found, Writer};
+use lumora_desk::controls::Feed;
 use lumora_desk::earlier;
 use lumora_desk::gdtf::{self, Imported};
 use lumora_desk::history::{self, Packer};
+use lumora_desk::midi::{self, Watcher};
 use lumora_desk::mvr;
 use lumora_desk::osc;
 use lumora_desk::package::Package;
@@ -50,6 +53,7 @@ Without --unicast, the show says where each universe goes, see output. In a new 
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
 OSC is not listened for until you say so, for example osc on 9000.
+MIDI inputs are used once you choose them, see midi and midi NAME on. The show keeps the choice.
 An engine that crashes is started again. The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
 show to take over, or use --stop-engine to end it. q ends both.";
 
@@ -79,6 +83,8 @@ enum Event {
     Places(Vec<mvr::Fixture>, mpsc::Sender<Result<Value, String>>),
     /// An OSC message waits to be done.
     Osc,
+    /// Something from a MIDI input waits to be done.
+    Midi,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -907,6 +913,20 @@ fn run(args: Args) -> Result<(), String> {
     let mut osc = osc::Listener::new(move || {
         let _ = wake.send(Event::Osc);
     });
+    let wake = tx.clone();
+    let midi = Watcher::start(midi::LOOK, midi::Computer::default).and_then(|(watcher, events)| {
+        let wake = move || {
+            let _ = wake.send(Event::Midi);
+        };
+        Ok((Feed::start(events, wake)?, watcher))
+    });
+    // Without it, all else still works.
+    let midi = midi.map_err(|e| println!("error: {e}")).ok();
+    // The inputs that were last asked for.
+    let mut chosen = BTreeSet::new();
+    if let Some((feed, _)) = &midi {
+        feed.waiting().set_buttons(runner.midi_buttons());
+    }
     let mut opened = runner.opened();
     // What an input last could not do, and when that was said.
     let mut refused: Option<(Instant, String)> = None;
@@ -937,28 +957,57 @@ fn run(args: Args) -> Result<(), String> {
             opened = runner.opened();
             osc.clear();
             osc.set_inputs(runner.osc_inputs());
+            if let Some((feed, _)) = &midi {
+                let mut waiting = feed.waiting();
+                waiting.clear();
+                waiting.set_buttons(runner.midi_buttons());
+            }
+        }
+        // What an input could not do.
+        let mut failed = Vec::new();
+        if let Some((feed, watcher)) = &midi {
+            // Opened with the show, and after each change of the choice.
+            if *runner.midi_chosen() != chosen {
+                chosen = runner.midi_chosen().clone();
+                watcher.set_wanted(chosen.clone());
+            }
+            for news in runner.set_midi(watcher.view()) {
+                println!("{news}");
+            }
+            failed = runner.let_go_midi(0);
+            // Not kept locked while it is done.
+            let moved = feed.waiting().take();
+            if let Some(moved) = moved {
+                failed.extend(runner.midi(&moved, 0).err());
+            }
         }
         // One each time round, so that everything else gets its turn.
         if let Some((input, value)) = osc.take() {
-            if let Err(e) = runner.control(&input, f64::from(value), 0) {
-                // Messages can come fast.
-                let lately = |at: Instant| at.elapsed() < Duration::from_secs(1);
-                if refused
-                    .as_ref()
-                    .is_none_or(|(at, old)| *old != e && !lately(*at))
-                {
-                    println!("error: {e}");
-                    refused = Some((Instant::now(), e));
-                }
+            failed.extend(runner.control(&input, f64::from(value), 0).err());
+        }
+        for e in failed {
+            // Messages can come fast.
+            let lately = |at: Instant| at.elapsed() < Duration::from_secs(1);
+            if refused
+                .as_ref()
+                .is_none_or(|(at, old)| *old != e && !lately(*at))
+            {
+                println!("error: {e}");
+                refused = Some((Instant::now(), e));
             }
         }
         let until = runner.due().map_or(next, |due| due.min(next));
         let until = osc.due().map_or(until, |due| due.min(until));
+        // More from MIDI is done at once.
+        let more = midi
+            .as_ref()
+            .is_some_and(|(feed, _)| !feed.waiting().is_empty());
+        let until = if more { Instant::now() } else { until };
         let event = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
         // A command can map an input anew.
         let may_map = matches!(event, Ok(Event::Web(..) | Event::Line(_)));
         match event {
-            Ok(Event::Osc) => {}
+            Ok(Event::Osc | Event::Midi) => {}
             Ok(Event::Web(call, reply)) => {
                 let result = match call {
                     Call::State => match runner.view(0) {
@@ -1186,10 +1235,14 @@ fn run(args: Args) -> Result<(), String> {
         }
         if may_map {
             osc.set_inputs(runner.osc_inputs());
+            if let Some((feed, _)) = &midi {
+                feed.waiting().set_buttons(runner.midi_buttons());
+            }
         }
     }
     // Nothing more comes in.
     drop(osc);
+    drop(midi);
     let stopped = runner.stop();
     host.finish();
     changes.writer.finish();

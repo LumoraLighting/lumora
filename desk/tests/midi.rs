@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lumora_desk::controls::check_input;
+use lumora_desk::apps::{needs, Apps, Want};
+use lumora_desk::controls::{check_input, Feed, Waiting};
 use lumora_desk::midi::{
-    read, Backend, Event, Events, Hub, Message, Port, State, Watcher, What, MAX_HELD, MAX_INPUTS,
-    MAX_NAME, MAX_QUEUE,
+    read, Backend, Event, Events, Hub, Message, Port, State, View, Watcher, What, MAX_HELD,
+    MAX_INPUTS, MAX_NAME, MAX_QUEUE,
 };
+use lumora_desk::runner::{Reply, Runner};
+use serde_json::json;
 
 type Callback = lumora_desk::midi::Came;
 
@@ -588,4 +591,386 @@ fn other_systems_have_no_midi() {
     hub.scan();
     assert_eq!(hub.inputs(), []);
     assert!(hub.problem().unwrap().contains("no MIDI"));
+}
+
+const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
+const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
+const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+
+fn open_show(show: &str) -> Runner {
+    Runner::load(PATCH, FIXTURES, PROFILE, show, 0).unwrap()
+}
+
+fn say(runner: &mut Runner, line: &str) -> String {
+    match runner.command(line, 0) {
+        Ok(Reply::Text(text)) => text,
+        other => panic!("{line}: {other:?}"),
+    }
+}
+
+fn master(runner: &Runner) -> u16 {
+    runner.look(0).unwrap().master
+}
+
+fn blackout(runner: &Runner) -> bool {
+    runner.look(0).unwrap().blackout
+}
+
+/// A desk with made-up inputs, taken as the program takes them, and no page.
+struct Desk {
+    runner: Runner,
+    fake: Fake,
+    hub: Hub<Fake>,
+    events: Events,
+    waiting: Waiting,
+    /// What was newly said to be wrong.
+    said: Vec<String>,
+}
+
+impl Desk {
+    fn new(show: &str, ports: &[(&str, &str)]) -> Desk {
+        let fake = Fake::default();
+        fake.plug(ports);
+        let (hub, events) = Hub::new(fake.clone());
+        Desk {
+            runner: open_show(show),
+            fake,
+            hub,
+            events,
+            waiting: Waiting::default(),
+            said: Vec::new(),
+        }
+    }
+
+    fn mapped(ports: &[(&str, &str)]) -> Desk {
+        let mut desk = Desk::new("[]", ports);
+        for line in [
+            "map cc:1:7 master",
+            "map note:1:36 do blackout on",
+            "map note:1:36 let go blackout off",
+        ] {
+            desk.say(line);
+        }
+        desk
+    }
+
+    fn say(&mut self, line: &str) -> String {
+        let reply = say(&mut self.runner, line);
+        self.look();
+        reply
+    }
+
+    /// What the program does each time round.
+    fn look(&mut self) {
+        self.hub.set_wanted(self.runner.midi_chosen().clone());
+        self.hub.scan();
+        let view = View {
+            inputs: self.hub.inputs(),
+            problem: self.hub.problem().map(String::from),
+        };
+        self.said.extend(self.runner.set_midi(view));
+        assert_eq!(self.runner.let_go_midi(0), [""; 0]);
+    }
+
+    fn take_in(&mut self) {
+        self.waiting.set_buttons(self.runner.midi_buttons());
+        while let Some(event) = self.events.try_recv() {
+            self.waiting.push(&event);
+        }
+    }
+
+    fn work(&mut self) {
+        self.take_in();
+        while let Some(moved) = self.waiting.take() {
+            self.runner.midi(&moved, 0).unwrap();
+        }
+    }
+
+    fn send(&mut self, id: &str, bytes: &[u8]) {
+        self.fake.send(id, bytes);
+        self.work();
+    }
+
+    fn state(&self) -> serde_json::Value {
+        self.runner.view(0).unwrap()["midi"].clone()
+    }
+}
+
+#[test]
+fn a_mapped_fader_and_button_work_without_a_page() {
+    let mut desk = Desk::mapped(&[("1", "Pad")]);
+    assert_eq!(desk.say("midi"), "Pad: not used");
+    // Nothing comes from one that is not used.
+    assert!(desk.fake.open().is_empty());
+    assert_eq!(desk.say("midi Pad on"), "MIDI input Pad is used");
+    assert_eq!(desk.say("midi"), "Pad: used");
+    desk.send("1", &[0xb0, 7, 0]);
+    assert_eq!(master(&desk.runner), 0);
+    desk.send("1", &[0xb0, 7, 127]);
+    assert_eq!(master(&desk.runner), u16::MAX);
+    desk.send("1", &[0x90, 36, 100]);
+    assert!(blackout(&desk.runner));
+    desk.send("1", &[0x90, 36, 0]);
+    assert!(!blackout(&desk.runner));
+    desk.send("1", &[0x90, 36, 100]);
+    desk.send("1", &[0x80, 36, 64]);
+    assert!(!blackout(&desk.runner));
+    let state = desk.state();
+    assert_eq!(
+        state["moved"],
+        json!({ "input": "note:1:36", "from": "Pad" })
+    );
+    assert_eq!(
+        state["inputs"],
+        json!([{ "name": "Pad", "used": true, "missing": false, "problem": null }])
+    );
+}
+
+#[test]
+fn the_show_keeps_the_names_and_opens_them() {
+    let mut desk = Desk::new("[]", &[("1", "Pad")]);
+    assert!(!desk.runner.show().contains("\"midi\""));
+    // A show from before has none, and is written the same.
+    let before = desk.runner.show();
+    assert_eq!(open_show(&before).show(), before);
+    for name in ["Pad", "Keys  on stage off (2)"] {
+        desk.say(&format!("midi {name} on"));
+    }
+    desk.runner.saved();
+    let saved = desk.runner.show();
+    assert!(saved.contains(r#""midi":["Keys on stage off (2)","Pad"]"#));
+    let again = Desk::new(&saved, &[("1", "Pad")]);
+    assert_eq!(again.runner.midi_chosen(), desk.runner.midi_chosen());
+    assert!(again.runner.is_saved());
+    assert!(Runner::load(PATCH, FIXTURES, PROFILE, r#"{"cues":[],"midi":[""]}"#, 0).is_err());
+
+    // Choosing is an undo step, and so is leaving off.
+    let reply = desk.say("midi Keys on stage off (2) off");
+    assert_eq!(
+        reply,
+        "MIDI input Keys on stage off (2) is not used any more"
+    );
+    assert!(!desk.runner.is_saved());
+    desk.say("undo");
+    assert_eq!(desk.runner.midi_chosen().len(), 2);
+    desk.say("undo");
+    desk.say("undo");
+    assert!(desk.runner.midi_chosen().is_empty());
+    assert!(!desk.runner.show().contains("\"midi\""));
+    desk.say("redo");
+    assert_eq!(desk.runner.midi_chosen().len(), 1);
+    assert!(desk.runner.command("midi on", 0).is_err());
+    assert!(desk.runner.command("midi Pad", 0).is_err());
+}
+
+#[test]
+fn an_input_that_comes_later_is_opened_and_one_missing_is_said_once() {
+    let mut desk = Desk::mapped(&[]);
+    let reply = desk.say("midi Pad on");
+    assert_eq!(reply, "MIDI input Pad is used. It is not plugged in now");
+    desk.look();
+    desk.look();
+    assert_eq!(desk.said, ["MIDI input Pad is missing"]);
+    assert_eq!(desk.say("midi"), "Pad: used, missing");
+    assert_eq!(desk.state()["inputs"][0]["missing"], json!(true));
+    desk.say("blackout on");
+    desk.say("blackout off");
+
+    desk.fake.plug(&[("1", "Pad")]);
+    desk.look();
+    desk.send("1", &[0xb0, 7, 0]);
+    assert_eq!(master(&desk.runner), 0);
+    assert_eq!(desk.said.len(), 1);
+
+    // Taken out while it holds a button, which is let go. The fader stays.
+    desk.send("1", &[0x90, 36, 100]);
+    desk.fake.plug(&[]);
+    desk.look();
+    desk.work();
+    assert!(!blackout(&desk.runner));
+    assert_eq!(master(&desk.runner), 0);
+    desk.look();
+    assert_eq!(desk.said.len(), 2);
+}
+
+#[test]
+fn a_button_is_held_until_the_last_input_lets_go() {
+    let mut desk = Desk::mapped(&[("1", "A"), ("2", "B")]);
+    desk.say("midi A on");
+    desk.say("midi B on");
+    desk.send("1", &[0x90, 36, 100]);
+    desk.send("2", &[0x90, 36, 100]);
+    desk.send("1", &[0x80, 36, 0]);
+    assert!(blackout(&desk.runner));
+    desk.send("1", &[0x90, 36, 100]);
+    // Neither is a fader moved by leaving an input off.
+    desk.send("1", &[0xb0, 7, 64]);
+    let level = master(&desk.runner);
+    desk.say("midi A off");
+    desk.work();
+    assert!(blackout(&desk.runner));
+    assert_eq!(master(&desk.runner), level);
+    desk.say("midi B off");
+    assert!(!blackout(&desk.runner));
+    desk.work();
+    assert!(!blackout(&desk.runner));
+
+    // Undo takes the choice back, and also lets go.
+    desk.say("undo");
+    desk.send("2", &[0x90, 36, 100]);
+    assert!(blackout(&desk.runner));
+    desk.say("redo");
+    assert!(!blackout(&desk.runner));
+}
+
+#[test]
+fn a_flood_ends_at_the_last_value_and_no_press_is_left_out() {
+    let mut desk = Desk::mapped(&[("1", "Pad")]);
+    desk.say("midi Pad on");
+    desk.say("map note:1:37 do master 30");
+    for i in 0..500_u32 {
+        desk.fake.send("1", &[0xb0, 7, (i % 128) as u8]);
+        if i == 100 {
+            desk.fake.send("1", &[0x90, 36, 100]);
+            desk.fake.send("1", &[0x80, 36, 0]);
+            desk.fake.send("1", &[0x90, 36, 100]);
+        }
+        // In lots, as the queue of the inputs is bounded.
+        if i % 50 == 0 {
+            desk.take_in();
+        }
+    }
+    desk.fake.send("1", &[0xb0, 7, 0]);
+    desk.take_in();
+    // The fader once, and the button down, up and down.
+    assert_eq!(desk.waiting.len(), 4);
+    desk.work();
+    assert_eq!(master(&desk.runner), 0);
+    assert!(blackout(&desk.runner));
+    assert_eq!(desk.events.dropped(), 0);
+}
+
+#[test]
+fn another_show_drops_what_waits_but_not_a_release() {
+    let mut desk = Desk::mapped(&[("1", "Pad")]);
+    desk.say("midi Pad on");
+    desk.send("1", &[0x90, 36, 100]);
+    desk.fake.send("1", &[0xb0, 7, 0]);
+    desk.fake.send("1", &[0x80, 36, 0]);
+    desk.take_in();
+    desk.waiting.clear();
+    let next = open_show(&desk.runner.show());
+    desk.runner.change_show(next, "next", 0).unwrap();
+    desk.work();
+    assert_eq!(master(&desk.runner), u16::MAX);
+    // It can be pressed in the new show.
+    desk.send("1", &[0x90, 36, 100]);
+    assert!(blackout(&desk.runner));
+}
+
+#[test]
+fn only_the_user_chooses_inputs() {
+    for line in [
+        "midi Pad on",
+        "midi Pad off",
+        "add 1 midi Pad on",
+        "key F1 midi Pad on",
+        "song 1 do midi Pad on",
+        "map cc:1:1 do midi Pad on",
+    ] {
+        assert!(needs(line).is_err(), "{line}");
+    }
+    assert!(needs("midi").is_ok());
+
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("midi apps");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let (mut apps, _) = Apps::open(&home);
+    let order = lumora_desk::apps::order("claude change").unwrap().unwrap();
+    let key = apps.order(order).unwrap().1.unwrap();
+    let mut runner = open_show("[]");
+    let mut run = |runner: &mut Runner, line: &str| {
+        let lines = vec![line.to_string()];
+        let want = Want::Run { lines, task: None };
+        let done = apps.answer(&key, want, runner, None).unwrap();
+        done["error"].as_str().unwrap_or_default().to_string()
+    };
+    assert!(run(&mut runner, "midi Pad on").contains("only the user"));
+    assert!(runner.midi_chosen().is_empty());
+    // Also not by taking back what the user chose, or bringing it back.
+    say(&mut runner, "midi Pad on");
+    assert!(run(&mut runner, "undo").contains("only the user"));
+    assert_eq!(runner.midi_chosen(), &wanted(&["Pad"]));
+    say(&mut runner, "undo");
+    assert!(run(&mut runner, "redo").contains("only the user"));
+    assert!(runner.midi_chosen().is_empty());
+
+    for line in ["map cc:1:1 do midi Pad on", "record"] {
+        let done = runner.command(line, 0);
+        assert_eq!(done.is_err(), line.starts_with("map"), "{line}");
+    }
+    say(&mut runner, "midi Pad on");
+    say(&mut runner, "blackout on");
+    say(&mut runner, "macro Dark");
+    assert!(!runner.show().contains("midi Pad on"));
+    assert!(runner.command("add 1 midi Pad off", 0).is_err());
+    // A show file edited by hand does not get round it.
+    let show = runner.show().replace("blackout on", "midi Pad off");
+    let mut edited = open_show(&show);
+    assert!(edited.command("run 1", 0).is_err());
+    assert_eq!(edited.midi_chosen(), &wanted(&["Pad"]));
+}
+
+#[test]
+fn what_comes_wakes_and_waits_to_be_done() {
+    let fake = Fake::default();
+    fake.plug(&[("1", "Pad")]);
+    let backend = fake.clone();
+    let (watcher, events) = Watcher::start(Duration::from_millis(20), move || backend).unwrap();
+    let (wake, woken) = std::sync::mpsc::channel();
+    let feed = Feed::start(events, move || {
+        let _ = wake.send(());
+    })
+    .unwrap();
+    watcher.set_wanted(wanted(&["Pad"]));
+    let started = Instant::now();
+    while fake.open().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(20), "not open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fake.send("1", &[0xb0, 7, 127]);
+    woken.recv_timeout(Duration::from_secs(20)).unwrap();
+    let moved = feed.waiting().take().unwrap();
+    assert_eq!((&*moved.from, moved.value), ("Pad", Some(1.0)));
+    drop(watcher);
+    // It ends also when nothing can send any more.
+    drop(feed);
+}
+
+#[cfg(unix)]
+mod common;
+
+/// The program itself, without `--ui`, on a system without MIDI.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn the_program_keeps_the_choice_and_says_once_that_there_is_no_midi() {
+    let stage = common::Stage::new("midi program");
+    let quit = |mut desk: common::Desk| {
+        desk.say("q\n");
+        assert!(desk.child.wait().unwrap().success());
+        let rest = desk.lines.by_ref().map(Result::unwrap);
+        rest.collect::<Vec<_>>().join("\n")
+    };
+    let mut desk = common::Desk::open(stage.play("a.json", &[]));
+    desk.say("midi Pad on\n");
+    desk.until("there is no MIDI");
+    desk.say("midi\n");
+    desk.until("Pad: used, missing");
+    desk.say("save\n");
+    desk.until("saved ");
+    assert!(!quit(desk).contains("there is no MIDI"));
+    // Opened with the show, and said without being asked.
+    let mut desk = common::Desk::open(stage.play("a.json", &[]));
+    desk.until("there is no MIDI");
+    assert!(!quit(desk).contains("there is no MIDI"));
 }
