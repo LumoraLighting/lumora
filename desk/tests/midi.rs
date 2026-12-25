@@ -5,12 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lumora_desk::apps::{needs, Apps, Want};
+use lumora_desk::clock::Reading;
 use lumora_desk::controls::{check_input, Feed, Waiting};
 use lumora_desk::midi::{
     read, Backend, Event, Events, Hub, Message, Port, State, View, Watcher, What, MAX_HELD,
     MAX_INPUTS, MAX_NAME, MAX_QUEUE,
 };
 use lumora_desk::runner::{Reply, Runner};
+use lumora_engine::wire::{SpeedMaster, TempoSource, Timing};
 use serde_json::json;
 
 type Callback = lumora_desk::midi::Came;
@@ -662,7 +664,9 @@ impl Desk {
 
     /// What the program does each time round.
     fn look(&mut self) {
-        self.hub.set_wanted(self.runner.midi_chosen().clone());
+        let (clock, lost) = (self.runner.midi_clock(), self.runner.midi_clock_lost());
+        self.waiting.follow_clock(clock, lost);
+        self.hub.set_wanted(self.runner.midi_wanted());
         self.hub.scan();
         let view = View {
             inputs: self.hub.inputs(),
@@ -868,11 +872,330 @@ fn another_show_drops_what_waits_but_not_a_release() {
     assert!(blackout(&desk.runner));
 }
 
+/// The clock of an input at made-up times. They start now and go ahead, so that
+/// no reading is too old.
+struct Ticks {
+    at: Instant,
+    /// For the jitter, which is the same in each run of a test.
+    seed: u32,
+}
+
+impl Ticks {
+    fn new() -> Ticks {
+        Ticks {
+            at: Instant::now() + Duration::from_secs(1),
+            seed: 1,
+        }
+    }
+
+    /// From -1 to 1.
+    fn any(&mut self) -> f64 {
+        self.seed = self
+            .seed
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        f64::from(self.seed >> 16) / 32_767.5 - 1.0
+    }
+
+    fn put(waiting: &mut Waiting, message: Message, at: Instant) {
+        waiting.push(&Event {
+            input: "Pad".into(),
+            at,
+            what: What::Sent(message),
+        });
+    }
+
+    /// This many clocks, each late by at most `jitter` seconds, as a message
+    /// is never early, and every `late`th of them by 15 ms more. Returns the
+    /// readings.
+    fn run(
+        &mut self,
+        waiting: &mut Waiting,
+        bpm: f64,
+        clocks: u32,
+        jitter: f64,
+        late: Option<u32>,
+    ) -> Vec<Reading> {
+        let mut all = Vec::new();
+        for i in 1..=clocks {
+            self.at += Duration::from_secs_f64(60.0 / bpm / 24.0);
+            let mut off = jitter * (self.any() + 1.0) / 2.0;
+            if late.is_some_and(|late| i % late == 0) {
+                off += 0.015;
+            }
+            let at = self.at + Duration::from_secs_f64(off);
+            Ticks::put(waiting, Message::Clock, at);
+            all.extend(waiting.take_clock());
+        }
+        all
+    }
+}
+
+fn following() -> Waiting {
+    let mut waiting = Waiting::default();
+    waiting.follow_clock(Some("Pad"), false);
+    waiting
+}
+
+#[track_caller]
+fn near(readings: &[Reading], bpm: f64) {
+    assert!(!readings.is_empty());
+    for read in readings {
+        assert!((read.tempo - bpm).abs() <= 0.2, "{} for {bpm}", read.tempo);
+    }
+}
+
+#[test]
+fn the_tempo_of_a_clock_is_found_through_jitter_and_late_clocks() {
+    let mut waiting = following();
+    let mut ticks = Ticks::new();
+    let steady = ticks.run(&mut waiting, 128.0, 24 * 60, 0.002, None);
+    // About four a second, for 28 seconds.
+    assert!((90..=115).contains(&steady.len()), "{}", steady.len());
+    near(&steady, 128.0);
+    // All of the last two beats are new after a second.
+    let changed = ticks.run(&mut waiting, 140.0, 24 * 10, 0.002, None);
+    near(&changed[6..], 140.0);
+    near(
+        &ticks.run(&mut waiting, 140.0, 24 * 10, 0.002, Some(31)),
+        140.0,
+    );
+    for bpm in [20.0, 300.0] {
+        let mut waiting = following();
+        near(&Ticks::new().run(&mut waiting, bpm, 24 * 8, 0.0, None), bpm);
+    }
+    // Held up and then all at once, it says nothing.
+    let mut waiting = following();
+    let at = Instant::now();
+    for _ in 0..60 {
+        Ticks::put(&mut waiting, Message::Clock, at);
+    }
+    assert_eq!(waiting.take_clock(), None);
+}
+
+#[test]
+fn start_continue_stop_and_song_position_give_the_place() {
+    let mut waiting = following();
+    let mut ticks = Ticks::new();
+    let all = ticks.run(&mut waiting, 120.0, 48, 0.0, None);
+    // Before a start, only the beats are known.
+    assert_eq!((all[0].within, all[0].beat), (1, 1.0));
+
+    Ticks::put(&mut waiting, Message::Start, ticks.at);
+    let read = ticks.run(&mut waiting, 120.0, 1, 0.0, None)[0];
+    assert_eq!((read.within, read.beat), (4, 0.0));
+    assert!(read.at.saturating_duration_since(ticks.at) < Duration::from_millis(1));
+
+    Ticks::put(&mut waiting, Message::Stop, ticks.at);
+    assert_eq!(ticks.run(&mut waiting, 90.0, 96, 0.0, None), []);
+    // In sixteenths: beat 4. It does not start by itself.
+    Ticks::put(&mut waiting, Message::SongPosition(16), ticks.at);
+    assert_eq!(ticks.run(&mut waiting, 90.0, 96, 0.0, None), []);
+    Ticks::put(&mut waiting, Message::Continue, ticks.at);
+    let read = ticks.run(&mut waiting, 90.0, 1, 0.0, None)[0];
+    assert_eq!((read.within, read.beat), (4, 4.0));
+    // The clocks while stopped told the tempo.
+    near(&[read], 90.0);
+
+    // After a pause the old times say nothing.
+    ticks.at += Duration::from_secs(5);
+    let after = ticks.run(&mut waiting, 100.0, 24, 0.0, None);
+    assert_eq!(after, []);
+    near(&ticks.run(&mut waiting, 100.0, 48, 0.0, None), 100.0);
+
+    // Continue alone does not tell the bar.
+    let mut waiting = following();
+    Ticks::put(&mut waiting, Message::Continue, ticks.at);
+    assert_eq!(ticks.run(&mut waiting, 100.0, 25, 0.0, None)[0].within, 1);
+}
+
+#[test]
+fn only_the_clock_of_the_chosen_input_is_read() {
+    let mut waiting = Waiting::default();
+    let mut ticks = Ticks::new();
+    assert_eq!(ticks.run(&mut waiting, 120.0, 96, 0.0, None), []);
+    waiting.follow_clock(Some("Other"), false);
+    assert_eq!(ticks.run(&mut waiting, 120.0, 96, 0.0, None), []);
+    assert!(waiting.is_empty());
+}
+
+fn speed_one(desk: &Desk, now_us: i64) -> SpeedMaster {
+    desk.runner.look(now_us).unwrap().speed_masters[0]
+}
+
+#[test]
+fn a_clock_and_a_controller_on_the_same_input_until_it_is_lost() {
+    let mut desk = Desk::mapped(&[("1", "Pad")]);
+    desk.say("speedmaster 1 sync midi");
+    assert_eq!(desk.say("midi clock Pad"), "the MIDI clock is from Pad");
+    assert_eq!(desk.say("midi"), "Pad: not used, clock");
+    assert_eq!(desk.fake.open(), ["1"]);
+    // Only the clock is read of one that is not used for controls.
+    desk.send("1", &[0xb0, 7, 0]);
+    assert_eq!(master(&desk.runner), u16::MAX);
+    desk.say("midi Pad on");
+    assert_eq!(desk.say("midi"), "Pad: used, clock");
+
+    let mut ticks = Ticks::new();
+    let mut tempo = |desk: &mut Desk| {
+        for read in ticks.run(&mut desk.waiting, 128.0, 72, 0.001, None) {
+            desk.runner.clock_sync(read, 0).unwrap();
+            desk.send("1", &[0xb0, 7, 0]);
+        }
+    };
+    tempo(&mut desk);
+    assert_eq!(master(&desk.runner), 0);
+    let one = speed_one(&desk, 0);
+    assert_eq!((one.source, one.lost), (TempoSource::Midi, false));
+    assert!(one.tempo.abs_diff(12_800) <= 20, "{}", one.tempo);
+
+    // The page sends it too, and the two must not take turns.
+    let page = Timing {
+        source: TempoSource::Midi,
+        tempo: 9000,
+        beat: 0.0,
+        within: 1,
+        ago_us: 0,
+    };
+    let refused = desk.runner.sync(page, 0).unwrap_err();
+    assert!(refused.contains("midi clock off"), "{refused}");
+    assert_eq!(speed_one(&desk, 0).tempo, one.tempo);
+    // Stopped there, nothing more is sent, and it is lost after 2 s.
+    desk.send("1", &[0xfc]);
+    desk.send("1", &[0xf8]);
+    assert_eq!(desk.waiting.take_clock(), None);
+    let stopped = speed_one(&desk, 2_100_000);
+    assert_eq!((stopped.lost, stopped.tempo), (true, one.tempo));
+    desk.send("1", &[0xfa]);
+
+    // Leaving off the controls keeps the clock.
+    desk.say("midi Pad off");
+    tempo(&mut desk);
+    assert_eq!(desk.fake.open(), ["1"]);
+    let last = speed_one(&desk, 0).tempo;
+
+    desk.fake.plug(&[]);
+    desk.look();
+    desk.look();
+    assert!(desk.runner.midi_clock_lost());
+    assert_eq!(desk.said, ["MIDI input Pad is missing"]);
+    assert_eq!(desk.state()["clock"], json!("Pad"));
+    assert_eq!(desk.state()["inputs"][0]["missing"], json!(true));
+    let lost = speed_one(&desk, 2_100_000);
+    assert_eq!((lost.lost, lost.tempo), (true, last));
+
+    // Without a choice, the page may send it again.
+    assert_eq!(
+        desk.say("midi clock off"),
+        "no MIDI input is used for the clock"
+    );
+    desk.runner.sync(page, 2_100_000).unwrap();
+    assert_eq!(speed_one(&desk, 2_100_000).tempo, 9000);
+}
+
+#[test]
+fn a_reading_that_cannot_be_used_is_not_sent() {
+    let mut desk = Desk::new("[]", &[]);
+    desk.say("speedmaster 1 sync midi");
+    let read = |tempo, ago| Reading {
+        tempo,
+        beat: 0.0,
+        within: 1,
+        at: Instant::now() - Duration::from_millis(ago),
+    };
+    // No input is chosen.
+    desk.runner.clock_sync(read(100.0, 0), 0).unwrap();
+    desk.say("midi clock Pad");
+    desk.runner.clock_sync(read(100.0, 1500), 0).unwrap();
+    assert!(speed_one(&desk, 0).lost);
+    for tempo in [19.0, 310.0] {
+        assert!(desk.runner.clock_sync(read(tempo, 0), 0).is_err());
+    }
+    desk.runner.clock_sync(read(301.0, 0), 0).unwrap();
+    assert_eq!(speed_one(&desk, 0).tempo, 30_000);
+}
+
+#[test]
+fn the_show_keeps_the_input_of_the_clock() {
+    let mut desk = Desk::new("[]", &[("1", "Pad")]);
+    assert!(!desk.runner.show().contains("midi_clock"));
+    let reply = desk.say("midi clock Keys  on stage");
+    assert_eq!(
+        reply,
+        "the MIDI clock is from Keys on stage. It is not plugged in now"
+    );
+    let saved = desk.runner.show();
+    assert!(saved.contains(r#""midi_clock":"Keys on stage""#));
+    assert_eq!(open_show(&saved).midi_clock(), Some("Keys on stage"));
+    assert!(Runner::load(
+        PATCH,
+        FIXTURES,
+        PROFILE,
+        r#"{"cues":[],"midi_clock":""}"#,
+        0
+    )
+    .is_err());
+    desk.say("undo");
+    assert_eq!(desk.runner.midi_clock(), None);
+    desk.say("redo");
+    assert_eq!(desk.runner.midi_clock(), Some("Keys on stage"));
+    desk.say("midi clock off");
+    assert!(desk.runner.midi_wanted().is_empty());
+    assert!(desk.runner.command("midi clock", 0).is_err());
+
+    // Inputs with such names.
+    desk.say("midi clock on");
+    assert_eq!(desk.runner.midi_chosen(), &wanted(&["clock"]));
+    desk.say("midi clock clock");
+    assert_eq!(desk.runner.midi_clock(), Some("clock"));
+    desk.say("midi clock off");
+    assert_eq!(desk.runner.midi_clock(), None);
+    assert_eq!(desk.runner.midi_chosen(), &wanted(&["clock"]));
+    assert_eq!(
+        desk.say("midi clock off"),
+        "MIDI input clock is not used any more"
+    );
+    assert!(desk.runner.midi_wanted().is_empty());
+}
+
+#[test]
+fn the_clock_comes_through_the_queue_with_its_times() {
+    let fake = Fake::default();
+    fake.plug(&[("1", "Pad")]);
+    let backend = fake.clone();
+    let (watcher, events) = Watcher::start(Duration::from_millis(20), move || backend).unwrap();
+    let (wake, woken) = std::sync::mpsc::channel();
+    let feed = Feed::start(events, move || {
+        let _ = wake.send(());
+    })
+    .unwrap();
+    feed.waiting().follow_clock(Some("Pad"), false);
+    watcher.set_wanted(wanted(&["Pad"]));
+    let started = Instant::now();
+    while fake.open().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(20), "not open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let first = Instant::now();
+    for _ in 0..30 {
+        fake.send("1", &[0xf8]);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    woken.recv_timeout(Duration::from_secs(20)).unwrap();
+    let read = feed.waiting().take_clock().unwrap();
+    // At least 10 ms apart, so at most 250 BPM.
+    assert!(read.tempo > 20.0 && read.tempo <= 251.0, "{}", read.tempo);
+    assert!(read.at > first && read.at < Instant::now());
+}
+
 #[test]
 fn only_the_user_chooses_inputs() {
     for line in [
         "midi Pad on",
         "midi Pad off",
+        "midi clock Pad",
+        "midi clock off",
+        "add 1 midi clock Pad",
         "add 1 midi Pad on",
         "key F1 midi Pad on",
         "song 1 do midi Pad on",
@@ -904,6 +1227,15 @@ fn only_the_user_chooses_inputs() {
     say(&mut runner, "undo");
     assert!(run(&mut runner, "redo").contains("only the user"));
     assert!(runner.midi_chosen().is_empty());
+    assert!(run(&mut runner, "midi clock Pad").contains("only the user"));
+    say(&mut runner, "midi clock Pad");
+    assert!(run(&mut runner, "undo").contains("only the user"));
+    assert_eq!(runner.midi_clock(), Some("Pad"));
+    say(&mut runner, "undo");
+    assert!(run(&mut runner, "redo").contains("only the user"));
+    assert_eq!(runner.midi_clock(), None);
+
+    assert!(runner.command("map cc:1:1 do midi clock Pad", 0).is_err());
 
     for line in ["map cc:1:1 do midi Pad on", "record"] {
         let done = runner.command(line, 0);

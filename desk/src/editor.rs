@@ -3129,9 +3129,15 @@ impl Editor {
                 self.edit(|s, _, _| s.set_key(key, &line))
             }
             ("map", [input, "off"]) => self.edit(|s, _, _| s.unmap(input)),
+            // Before the next, which would take it as an input named clock.
+            ("midi", ["clock", "off"]) => self.edit(|s, _, _| s.use_clock(None)),
             ("midi", [name @ .., to @ ("on" | "off")]) if !name.is_empty() => {
                 let name = name.join(" ");
                 self.edit(|s, _, _| s.use_midi(&name, *to == "on"))
+            }
+            ("midi", ["clock", name @ ..]) if !name.is_empty() => {
+                let name = name.join(" ");
+                self.edit(|s, _, _| s.use_clock(Some(name)))
             }
             ("map", [input, "variable", name @ ..]) if !name.is_empty() => {
                 let name = name.join(" ");
@@ -8172,6 +8178,24 @@ impl State {
             (false, true) => format!("MIDI input {name} is not used any more"),
             (false, false) => format!("MIDI input {name} is not used"),
         })
+    }
+
+    /// `midi clock NAME` and `midi clock off`.
+    fn use_clock(&mut self, name: Option<String>) -> Result<String, String> {
+        if let Some(name) = name {
+            check_midi(&BTreeSet::from([name.clone()]))?;
+            let reply = format!("the MIDI clock is from {name}");
+            self.show.midi_clock = Some(name);
+            return Ok(reply);
+        }
+        if self.show.midi_clock.take().is_some() {
+            return Ok("no MIDI input is used for the clock".into());
+        }
+        // Else an input named clock could not be left off.
+        match self.show.midi.contains("clock") {
+            true => self.use_midi("clock", false),
+            false => Ok("no MIDI input was used for the clock".into()),
+        }
     }
 
     fn unmap(&mut self, input: &str) -> Result<String, String> {

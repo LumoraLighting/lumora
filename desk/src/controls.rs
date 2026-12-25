@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use lumora_engine::effects::VARIABLES;
 
+use crate::clock::{Clock, Reading};
 use crate::keys::{self, Line};
 use crate::midi::{Event, Events, Message, What, MAX_INPUTS, MAX_NAME, MAX_QUEUE};
 
@@ -180,12 +181,15 @@ impl Moved {
 }
 
 /// What MIDI inputs did and is not done yet. Of what is not a button, only the
-/// latest value waits. Of a button, each press and release does, in turn.
+/// latest value waits. Of a button, each press and release does, in turn. What
+/// is about time goes to a [`Clock`] at once, with the time at which it came,
+/// so that nothing of it waits or is left out here.
 #[derive(Default)]
 pub struct Waiting {
     moves: VecDeque<Moved>,
     /// The inputs that are buttons.
     buttons: BTreeSet<String>,
+    clock: Clock,
 }
 
 impl Waiting {
@@ -194,7 +198,29 @@ impl Waiting {
         self.buttons = buttons;
     }
 
+    /// Read the clock of this input, see [`Clock::follow`]. `lost` says that it
+    /// is not there.
+    pub fn follow_clock(&mut self, input: Option<&str>, lost: bool) {
+        self.clock.follow(input);
+        if lost {
+            self.clock.forget();
+        }
+    }
+
+    /// See [`Clock::take`].
+    pub fn take_clock(&mut self) -> Option<Reading> {
+        self.clock.take()
+    }
+
     pub fn push(&mut self, event: &Event) {
+        if let What::Sent(message) = event.what {
+            if message.input().is_none() {
+                if self.clock.input() == Some(&*event.input) {
+                    self.clock.hear(message, event.at);
+                }
+                return;
+            }
+        }
         let Some(new) = Moved::new(event) else {
             return;
         };
@@ -219,8 +245,9 @@ impl Waiting {
         self.moves.len()
     }
 
+    /// Whether there is nothing to take.
     pub fn is_empty(&self) -> bool {
-        self.moves.is_empty()
+        self.moves.is_empty() && !self.clock.is_ready()
     }
 
     /// Forget what waits, but not that something was let go, as when another
