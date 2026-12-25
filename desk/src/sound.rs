@@ -13,6 +13,7 @@
 //! [`Block::first`] counts what was dropped too, so a gap shows it.
 
 use std::collections::BTreeSet;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -29,6 +30,8 @@ pub const MAX_BLOCKS: usize = 1024;
 pub const MAX_INPUTS: usize = 64;
 /// The most characters of the name of a device that are used.
 pub const MAX_NAME: usize = 100;
+/// The most looks that pass without opening one that keeps stopping.
+pub const MAX_WAIT: u32 = 15;
 
 /// What an input gives: the samples of its channels in turn.
 #[derive(Debug, Clone, Copy)]
@@ -299,6 +302,8 @@ struct Open<C> {
     twins: usize,
     format: Format,
     ring: Arc<Ring>,
+    /// It has not been seen running at a look after the one that opened it.
+    young: bool,
     _connection: C,
 }
 
@@ -316,6 +321,10 @@ pub struct Hub<B: Backend> {
     problem: Option<String>,
     current: Current,
     streams: u64,
+    /// How many times in a row the wanted one stopped while young, and the
+    /// looks that are still to pass before it is opened again.
+    stops: u32,
+    wait: u32,
 }
 
 impl<B: Backend> Hub<B> {
@@ -338,11 +347,16 @@ impl<B: Backend> Hub<B> {
             problem: None,
             current,
             streams: 0,
+            stops: 0,
+            wait: 0,
         }
     }
 
     /// Which to open, by [`Input::label`]. It is done at the next scan.
     pub fn set_wanted(&mut self, wanted: Option<String>) {
+        if self.wanted != wanted {
+            (self.stops, self.wait) = (0, 0);
+        }
         self.wanted = wanted;
     }
 
@@ -352,7 +366,9 @@ impl<B: Backend> Hub<B> {
     }
 
     /// Look for inputs, open the wanted one if it is there, and close one that
-    /// is not wanted, is gone, has stopped or has changed its format.
+    /// is not wanted, is gone, has stopped or has changed its format. One
+    /// that stops again and again right after it is opened is opened less
+    /// often, down to once in [`MAX_WAIT`] looks more.
     pub fn scan(&mut self) {
         let names = match self.backend.list() {
             Ok(names) => {
@@ -383,14 +399,30 @@ impl<B: Backend> Hub<B> {
             _ => false,
         };
         if keep {
+            if let Some(open) = &mut self.open {
+                open.young = false;
+                self.stops = 0;
+            }
             return;
+        }
+        let stopped = |o: &Open<_>| o.young && o.ring.failed.load(Ordering::SeqCst);
+        if self.open.as_ref().is_some_and(stopped) {
+            // The first two times it is opened again at once.
+            self.stops = self.stops.saturating_add(1);
+            self.wait = (1 << self.stops.saturating_sub(2).min(4)) - 1;
         }
         // Closed before another is opened.
         self.open = None;
         self.failed = None;
         let Some(at) = at else {
+            (self.stops, self.wait) = (0, 0);
             return;
         };
+        if self.wait > 0 {
+            self.wait -= 1;
+            self.failed = Some("it stops as soon as it is opened".into());
+            return;
+        }
         match self.open_at(at, twins) {
             Ok(open) => self.open = Some(open),
             Err(e) => self.failed = Some(e),
@@ -420,6 +452,7 @@ impl<B: Backend> Hub<B> {
             twins,
             format,
             ring,
+            young: true,
             _connection: connection,
         })
     }
@@ -482,32 +515,57 @@ pub struct Watcher {
 impl Watcher {
     /// It looks every `every`, which is [`LOOK`] but in tests. `backend` is
     /// made on the thread, which is the only one to use it.
+    ///
+    /// A panic of the system, which `cpal` has when a device goes away at the
+    /// wrong moment, closes all. At the next look it goes on with a new
+    /// backend.
     pub fn start<B: Backend>(
         every: Duration,
-        backend: impl FnOnce() -> B + Send + 'static,
+        mut backend: impl FnMut() -> B + Send + 'static,
     ) -> Result<(Watcher, Samples), String> {
         let current = Current::default();
         let samples = Samples {
             current: current.clone(),
         };
         let view: Arc<Mutex<View>> = Arc::default();
-        let (wanted, orders) = mpsc::channel();
+        let (order, orders) = mpsc::channel();
         let told = view.clone();
         let watch = move || {
-            let mut hub = Hub::with(backend(), current);
+            let mut hub: Option<Hub<B>> = None;
+            let mut wanted = None;
+            // Kept here, so that a new hub does not use a number again.
+            let mut streams = 0;
             let mut due = Instant::now();
             loop {
                 if Instant::now() >= due {
-                    hub.scan();
+                    let looked = panic::catch_unwind(AssertUnwindSafe(|| {
+                        let hub = hub.get_or_insert_with(|| {
+                            let mut new = Hub::with(backend(), current.clone());
+                            new.streams = streams;
+                            new
+                        });
+                        hub.set_wanted(wanted.clone());
+                        hub.scan();
+                        View {
+                            inputs: hub.inputs(),
+                            problem: hub.problem().map(String::from),
+                        }
+                    }));
+                    streams = hub.as_ref().map_or(streams, |hub| hub.streams);
+                    let view = looked.unwrap_or_else(|_| {
+                        // Closing can panic too.
+                        let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(hub.take())));
+                        View {
+                            inputs: Vec::new(),
+                            problem: Some("sound failed, and is tried again".into()),
+                        }
+                    });
                     due = Instant::now() + every;
-                    *lock(&told) = View {
-                        inputs: hub.inputs(),
-                        problem: hub.problem().map(String::from),
-                    };
+                    *lock(&told) = view;
                 }
                 match orders.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                    Ok(wanted) => {
-                        hub.set_wanted(wanted);
+                    Ok(new) => {
+                        wanted = new;
                         due = Instant::now();
                     }
                     Err(RecvTimeoutError::Timeout) => {}
@@ -519,7 +577,7 @@ impl Watcher {
         let thread = thread.spawn(watch).map_err(|e| format!("sound: {e}"))?;
         let watcher = Watcher {
             view,
-            wanted: Some(wanted),
+            wanted: Some(order),
             thread: Some(thread),
         };
         Ok((watcher, samples))

@@ -24,6 +24,8 @@ struct System {
     open: Vec<(usize, String)>,
     refuse: bool,
     broken: bool,
+    /// The next list panics.
+    panic: bool,
 }
 
 #[derive(Clone, Default)]
@@ -82,6 +84,9 @@ impl Backend for Fake {
     type Connection = Connection;
 
     fn list(&mut self) -> Result<Vec<String>, String> {
+        // Not while the lock is held, which would poison it.
+        let panic = std::mem::take(&mut self.system().panic);
+        assert!(!panic, "the made-up panic");
         let system = self.system();
         match system.broken {
             true => Err("broken".into()),
@@ -104,6 +109,7 @@ impl Backend for Fake {
         if system.refuse {
             return Err("in use".into());
         }
+        assert_eq!(system.open, [], "the one before is still open");
         let which = system.callbacks.len();
         let name = system.names[at].clone();
         system.callbacks.push(Some((came, failed)));
@@ -416,7 +422,7 @@ fn the_watcher_opens_and_closes() {
     let fake = Fake::new(&[]);
     let backend = fake.clone();
     let (watcher, mut samples) =
-        Watcher::start(Duration::from_millis(20), move || backend).unwrap();
+        Watcher::start(Duration::from_millis(20), move || backend.clone()).unwrap();
     watcher.set_wanted(Some("Mic".into()));
     let soon = |done: &dyn Fn() -> bool| {
         let started = Instant::now();
@@ -433,6 +439,88 @@ fn the_watcher_opens_and_closes() {
     assert_eq!(samples.try_recv().unwrap().samples, [1.0]);
     drop(watcher);
     assert_eq!(fake.open(), [""; 0]);
+}
+
+fn soon(done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(20), "too long");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_panic_is_said_and_all_is_closed() {
+    let fake = Fake::new(&["Mic"]);
+    let backend = fake.clone();
+    // Only orders make it look, within the time of this test.
+    let (watcher, _samples) =
+        Watcher::start(Duration::from_secs(3600), move || backend.clone()).unwrap();
+    watcher.set_wanted(Some("Mic".into()));
+    soon(|| fake.open() == ["Mic"]);
+    fake.system().panic = true;
+    watcher.set_wanted(Some("Mic".into()));
+    soon(|| watcher.view().problem.is_some());
+    assert_eq!(watcher.view().inputs, []);
+    soon(|| fake.open().is_empty());
+    watcher.set_wanted(Some("Mic".into()));
+    soon(|| fake.open() == ["Mic"] && watcher.view().problem.is_none());
+}
+
+#[test]
+fn it_goes_on_at_the_next_look_after_a_panic() {
+    let fake = Fake::new(&["Mic"]);
+    let backend = fake.clone();
+    let (watcher, mut samples) =
+        Watcher::start(Duration::from_millis(20), move || backend.clone()).unwrap();
+    watcher.set_wanted(Some("Mic".into()));
+    soon(|| fake.open() == ["Mic"]);
+    fake.send(Data::F32(&[0.0, 0.0]), Instant::now());
+    let before = samples.try_recv().unwrap().stream;
+    fake.system().panic = true;
+    soon(|| fake.opens() == 2 && watcher.view().problem.is_none());
+    soon(|| fake.open() == ["Mic"]);
+    let mut after = None;
+    let started = Instant::now();
+    while after.is_none() {
+        assert!(started.elapsed() < Duration::from_secs(20), "too long");
+        fake.send(Data::F32(&[0.0, 0.0]), Instant::now());
+        after = samples.try_recv().filter(|b| b.stream != before);
+    }
+}
+
+#[test]
+fn one_that_keeps_stopping_is_opened_less_often() {
+    let (fake, mut hub, _samples) = hub(&["Mic"], "Mic");
+    let mut opened = Vec::new();
+    for look in 1..=60 {
+        if !fake.open().is_empty() {
+            fake.stop();
+        }
+        let before = fake.opens();
+        hub.scan();
+        if fake.opens() > before {
+            opened.push(look);
+        } else {
+            let why = "it stops as soon as it is opened".into();
+            assert_eq!(states(&hub), [input("Mic", State::Failed(why))]);
+        }
+    }
+    assert_eq!(opened, [1, 2, 4, 8, 16, 32, 48]);
+
+    // Wanted anew, it is opened at once.
+    hub.set_wanted(None);
+    hub.scan();
+    hub.set_wanted(Some("Mic".into()));
+    hub.scan();
+    assert_eq!(fake.open(), ["Mic"]);
+    // One that ran for a look starts over.
+    hub.scan();
+    for _ in 0..2 {
+        fake.stop();
+        hub.scan();
+        assert_eq!(fake.open(), ["Mic"]);
+    }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
