@@ -166,10 +166,14 @@ struct Counts {
 
 /// Take a place, if there is one.
 fn take_place(count: &AtomicUsize, most: usize) -> bool {
-    let more = |n| (n < most).then_some(n + 1);
-    count
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, more)
-        .is_ok()
+    let mut taken = count.load(Ordering::SeqCst);
+    while taken < most {
+        match count.compare_exchange(taken, taken + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(now) => taken = now,
+        }
+    }
+    false
 }
 
 struct Queued {
