@@ -249,6 +249,7 @@ fn server_answers_its_own_page_only() {
     for (path, want) in [
         ("/", "<title>Lumora</title>"),
         ("/canvas.js", "text/javascript"),
+        ("/music.js", "text/javascript"),
         ("/canvas.css", "text/css"),
         ("/app.js", "404"),
         ("/setup.js", "function drawPatch"),

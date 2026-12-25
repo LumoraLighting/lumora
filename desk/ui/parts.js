@@ -1373,6 +1373,54 @@ const LIGHT = "Lights and values";
 const CUES = "Cues";
 const WAY = "Find your way";
 
+/** What "Follow the music" needs, for the chosen variable and the one that is
+ *  followed. `frame` shows what music.js does, which is the same in every copy. */
+function musicControls(chosen) {
+  const e = make("div", "music");
+  const follow = button("Follow the music", () => music.start(chosen()));
+  const stop = button("Stop following", () => music.stop());
+  const band = make("select");
+  band.ariaLabel = "Which sound to follow";
+  band.append(new Option("All sound", "all"), new Option("Low sound", "low"), new Option("High sound", "high"));
+  band.addEventListener("change", () => music.choose(band.value));
+  const gain = make("label", "fader slide");
+  const range = Object.assign(make("input"), { type: "range", min: 0, max: 40, step: 1 });
+  const out = make("output");
+  gain.append(make("span", "", "Gain"), range, out);
+  range.addEventListener("input", () => { music.gain = Number(range.value); });
+  const level = make("div", "level");
+  level.role = "meter";
+  level.ariaLabel = "Level of the sound";
+  Object.assign(level, { ariaValueMin: 0, ariaValueMax: 100 });
+  const bar = make("i");
+  level.append(bar);
+  const row = make("div", "row");
+  row.append(follow, stop, band);
+  const note = make("p");
+  note.role = "status";
+  e.append(row, gain, level, note);
+  const frame = () => {
+    const followed = music.number();
+    const picked = chosen();
+    const open = picked !== null || followed !== null;
+    row.hidden = gain.hidden = !open;
+    follow.hidden = picked === null || picked === followed;
+    stop.hidden = followed === null;
+    level.hidden = !music.listening();
+    if (band.value !== music.band) band.value = music.band;
+    if (Number(range.value) !== music.gain) range.value = music.gain;
+    setText(out, `+${music.gain} dB`);
+    const now = Math.round(music.level());
+    bar.style.width = `${now}%`;
+    level.ariaValueNow = now;
+    setText(note, music.note || (music.listening() ? `${music.name()} follows the music.` : ""));
+    note.classList.toggle("error", music.error);
+    note.hidden = !note.textContent;
+    e.hidden = !open && note.hidden;
+  };
+  return { e, frame };
+}
+
 /** A fader for each variable. Press a name to remove that variable. */
 function variables(body) {
   const box = make("div", "racked");
@@ -1381,7 +1429,14 @@ function variables(body) {
   let chosen = null;
 
   const about = make("span");
-  const remove = button("Delete", () => { ask(`variable ${chosen} off`); chosen = null; draw(); });
+  const remove = button("Delete", async () => {
+    const gone = chosen;
+    chosen = null;
+    draw();
+    // While it is there, so that it can be set to 0.
+    if (music.number() === gone) await music.stop();
+    ask(`variable ${gone} off`);
+  });
   const picked = make("div", "row picked");
   picked.append(about, remove);
 
@@ -1396,7 +1451,8 @@ function variables(body) {
     ask(`variable ${text} new`);
     fresh.value = "";
   });
-  box.append(rack, picked, form);
+  const sound = musicControls(() => chosen);
+  box.append(rack, picked, sound.e, form);
   body.append(box);
 
   const faderOf = (number) => {
@@ -1430,9 +1486,10 @@ function variables(body) {
     const one = all.find((v) => v.number === chosen);
     if (!one) chosen = null;
     remove.hidden = !one;
-    setText(about, one ? one.name : all.length ? "Press a name to remove the variable." : "No variables yet.");
+    setText(about, one ? one.name : all.length ? "Press a name to remove the variable or follow the music." : "No variables yet.");
+    sound.frame();
   }
-  return { draw };
+  return { draw, frame: sound.frame };
 }
 
 const parts = {
@@ -2097,7 +2154,7 @@ const parts = {
   },
 
   variables: {
-    name: "Variables", about: "Faders with names, which effects can go by. Press a name to remove one", group: CUES, size: [440, 320],
+    name: "Variables", about: "Faders with names, which effects can go by and which can follow the music", group: CUES, size: [440, 440],
     make: variables,
   },
 
