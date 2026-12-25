@@ -275,6 +275,10 @@ fn every_action_can_be_done_as_it_says() {
             if line == "record" {
                 r.command("record off", 0).unwrap();
             }
+            // Nothing is before the first song.
+            if line == "song back" {
+                r.command("song go 2", 0).unwrap();
+            }
             if line == "redo" {
                 r.command("undo", 0).unwrap();
             }
