@@ -495,6 +495,17 @@ pub struct Clock {
     /// [`AS_IT_IS`]. 0 for all others, whose `speed` is turns per minute.
     #[serde(default, skip_serializing_if = "is_zero")]
     cycle_us: i64,
+    /// The number of the library effect that it plays, 0 for all others.
+    #[serde(default, skip_serializing_if = "is_no_effect")]
+    effect: u16,
+    /// Where the light was when it went over to this library effect from
+    /// another one. Its first turn starts there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<u16>,
+}
+
+fn is_no_effect(number: &u16) -> bool {
+    *number == 0
 }
 
 fn is_zero(us: &i64) -> bool {
@@ -620,6 +631,29 @@ fn run_together(
     }
 }
 
+/// Where a library effect has an attribute, `clock` (0 to 1) into its cycle
+/// after `turns`. The unit is as far behind as its place in the order says.
+fn of_library(
+    effect: &library::Ready,
+    name: (&str, &str),
+    params: &Params,
+    (turns, clock): (u64, f64),
+    under: (f64, Option<u16>),
+) -> Option<f64> {
+    let count = params[Param::Steps.index()].max(1);
+    let order = params[Param::Phase.index()] % count;
+    // So that rounding does not leave it just before a time.
+    let here = clock - f64::from(order) / f64::from(count) + 1e-9;
+    let (turn, phase) = match here < 0.0 {
+        false => (Some(turns), here),
+        true => (turns.checked_sub(1), here + 1.0),
+    };
+    let more = phase.floor();
+    let turn = turn.map(|t| t.saturating_add(more as u64));
+    let (base, from) = under;
+    effect.at(name, (base, from.map(f64::from)), (turn, phase - more))
+}
+
 /// The values that describe an effect, by [`Param`].
 pub type Params = [u16; PARAMS.len()];
 
@@ -717,11 +751,13 @@ impl Clocks {
 
     /// Start, stop and change the speed of effects. A new one falls in with an
     /// effect that already has its speed and the same `speedby`, whatever the
-    /// level of that is, first of all one on the same unit.
+    /// level of that is, first of all one on the same unit. One that goes from a
+    /// library effect to another starts anew, from where the light is with
+    /// `values` under it.
     pub fn update(
         &mut self,
         running: &Running,
-        names: &Names,
+        (names, values, defaults): (&Names, &[Option<u16>], &[u16]),
         (variables, library): (&Variables, &library::Held),
         now_us: i64,
         masters: &SpeedMasters,
@@ -773,20 +809,38 @@ impl Clocks {
                 turns: 0,
                 origin: None,
                 cycle_us,
+                effect: number,
+                from: None,
             };
             let mut had = false;
             // What it has counted, and its cycle of the beat if that is as before.
             let mut turns = 0;
             let mut origin = None;
             match old.next_if(|(p, _)| *p == place) {
-                Some((_, old)) => {
+                Some((_, old)) if number == 0 || old.effect == number => {
                     clock.phase = old.phase_at(now_us, masters);
+                    clock.from = old.from.filter(|_| number != 0);
                     had = old.steps;
                     turns = old.turns_at(now_us, masters);
                     if (old.beats, old.master) == (beats, master) {
                         origin = old.origin;
                     }
                 }
+                // Another library effect starts anew, from where the light is.
+                Some((_, old)) if old.effect != 0 => {
+                    let at = place as usize;
+                    let offset = offset_of(params[Param::Offset.index()]);
+                    let base = i32::from(values[at].unwrap_or(defaults[at])) + offset;
+                    let base = f64::from(base.clamp(0, i32::from(u16::MAX)));
+                    let now = (old.turns_at(now_us, masters), old.phase_at(now_us, masters));
+                    let was = library.get(old.effect).zip(names.at(at));
+                    let was = was.and_then(|(effect, name)| {
+                        of_library(effect, name, &params, now, (base, old.from))
+                    });
+                    clock.from = was.map(|v| v.round().clamp(0.0, FULL) as u16);
+                }
+                // The first library effect after another kind of effect.
+                Some(_) => new.push(next.len()),
                 None => new.push(next.len()),
             }
             match origin {
@@ -854,12 +908,14 @@ impl Clocks {
                 let value = |p: Param| f64::from(params[p.index()]);
                 let part = |p| value(p) / FULL;
                 let base = f64::from(before[at].unwrap_or(defaults[at]));
-                // Only library effects ask.
-                let turns = move || clock.map_or(0, |c| c.turns_at(now_us, masters));
+                let form = Form::from_code(params[Param::Form.index()]);
+                // One of another library effect says nothing about this one.
+                let number = params[Param::Effect.index()];
+                let clock = clock.filter(|c| form != Form::Library || c.effect == number);
+                let own = clock;
                 let clock = clock.map_or(0.0, |c| c.phase_at(now_us, masters));
                 let offset = value(Param::Phase) / 65536.0;
                 let phase = (clock + offset).rem_euclid(1.0);
-                let form = Form::from_code(params[Param::Form.index()]);
                 // What snaps only has steps, and is never between two values:
                 // the effect is all there or not at all, and it jumps.
                 let snap = snaps[at];
@@ -872,21 +928,11 @@ impl Clocks {
                 // From the value underneath to where the effect is.
                 let way = match form {
                     Form::Library => {
-                        let effect = library.get(params[Param::Effect.index()])?;
-                        let count = params[Param::Steps.index()].max(1);
-                        let order = params[Param::Phase.index()] % count;
-                        let behind = f64::from(order) / f64::from(count);
-                        // So that rounding does not leave it just before a time.
-                        let here = clock - behind + 1e-9;
-                        let (turn, phase) = match here < 0.0 {
-                            false => (Some(turns()), here),
-                            true => (turns().checked_sub(1), here + 1.0),
-                        };
-                        // Its place has not had its first turn.
-                        let turn = turn?;
-                        let more = phase.floor();
-                        let when = (turn.saturating_add(more as u64), phase - more);
-                        effect.at(names.at(at)?, base, when)? - base
+                        let effect = library.get(number)?;
+                        let turns = own.map_or(0, |c| c.turns_at(now_us, masters));
+                        let under = (base, own.and_then(|c| c.from));
+                        let name = names.at(at)?;
+                        of_library(effect, name, &params, (turns, clock), under)? - base
                     }
                     Form::Steps => {
                         let count = usize::from(params[Param::Steps.index()]);

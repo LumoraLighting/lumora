@@ -2483,9 +2483,10 @@ impl Playback {
         }
         self.course = Some(course);
         let names = self.renderer.places();
+        let under = (names.as_ref(), &plain[..], self.renderer.defaults());
         self.clocks.update(
             &running,
-            names,
+            under,
             (&self.variables, &self.library),
             vt,
             &self.speed_masters,

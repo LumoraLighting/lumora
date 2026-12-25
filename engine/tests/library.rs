@@ -1,11 +1,14 @@
 //! Library effects, through the messages of the engine. Nothing is sent.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use lumora_engine::cues::CueList;
 use lumora_engine::effects::Form;
 use lumora_engine::fade::{Curve, FadeSettings};
-use lumora_engine::library::{Action, Cycle, Effect, Kind, Level, Library, MAX_ACTIONS};
+use lumora_engine::library::{
+    Action, Cycle, Effect, Kind, Level, Library, MAX_ACTIONS, MAX_CYCLE_US,
+};
 use lumora_engine::masters::{Does, Master, Masters};
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Types, Unit, Units};
@@ -292,7 +295,7 @@ fn an_attribute_without_a_level_goes_on_to_the_next_one() {
 fn a_level_for_each_unit() {
     let each = |one, two| {
         let units = [("one".to_string(), one), ("two".to_string(), two)];
-        Some(Level::Units(BTreeMap::from(units)))
+        Some(Level::Units(Arc::new(BTreeMap::from(units))))
     };
     let actions = vec![
         action(1000, 0, each(10000, 50000)),
@@ -410,6 +413,35 @@ fn a_new_version_goes_on_from_where_the_old_one_was() {
 }
 
 #[test]
+fn another_number_starts_anew_from_where_the_light_is() {
+    let up = action(1000, 0, Some(Level::Value(5000)));
+    let down = action(1000, 0, Some(Level::Value(45000)));
+    let mut library = one(two());
+    library.insert(2, effect(Cycle::Time(2 * S), vec![up, down]));
+    let mut stage = playing(show(library, 2000, &[]));
+    check(&mut stage, &[(3000, 25000)]);
+    let other = Edit {
+        values: vec![("one".into(), "dimmer.effect".into(), 2)],
+        ..Edit::default()
+    };
+    edit(&mut stage, other, 3 * S).unwrap();
+    check(
+        &mut stage,
+        &[
+            // Not 3 s into the new one.
+            (3000, 25000),
+            (3500, 15000),
+            (4000, 5000),
+            (4500, 25000),
+            (5000, 45000),
+            (6000, 5000),
+        ],
+    );
+    // The other unit goes on with the first one.
+    assert_eq!(dimmer_of(&mut stage, "two", 6 * S), 40000);
+}
+
+#[test]
 fn an_effect_that_is_not_there_moves_nothing() {
     let unknown = [("one", "effect", 2)];
     let mut stage = playing(show(one(two()), 2000, &unknown));
@@ -477,6 +509,13 @@ fn another_stage_goes_on_with_it() {
 #[test]
 fn what_cannot_be_played_is_refused_and_changes_nothing() {
     let mut stage = playing(show(one(two()), 2000, &[]));
+    // As long as a cycle can be.
+    let day = 86_400_000;
+    let longest = action(day, day, Some(Level::Value(1)));
+    let cycle = Cycle::Time(MAX_CYCLE_US);
+    let longest = effect(cycle, vec![longest; MAX_ACTIONS]);
+    assert_eq!(MAX_CYCLE_US, 100 * day * MS);
+    assert_eq!(lumora_engine::library::check(&one(longest)), Ok(()));
     let good = || action(1000, 0, Some(Level::Value(1)));
     let time = |cycle| effect(cycle, vec![good(), good()]);
     let with = |actions| effect(Cycle::Time(S), actions);

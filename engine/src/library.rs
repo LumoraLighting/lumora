@@ -25,11 +25,15 @@
 //! until the next action that has one. The cycle time or the beats are for all
 //! actions together, which are stretched to fit.
 //!
-//! The first turn starts where the light is without the effect. Where the light
+//! The first turn starts where the light is without the effect, or where
+//! another library effect had it when the unit goes over to this one. That
+//! starts it anew, while a new version of the same number goes on. On the beat,
+//! the place in the cycle is that of the beat all the same. Where the light
 //! is later is worked out from the turn and the place in the cycle, so nothing
 //! else has to be kept.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -47,8 +51,8 @@ pub const MAX_LEVELS: usize = 64;
 pub const MAX_UNIT_LEVELS: usize = 500_000;
 /// Bytes in the name of an attribute or a unit.
 pub const MAX_NAME: usize = 200;
-/// The longest cycle: all actions as long as can be.
-pub const MAX_CYCLE_US: i64 = MAX_TIME_US * MAX_ACTIONS as i64;
+/// The longest cycle: all actions as long as can be, with fade and dwell.
+pub const MAX_CYCLE_US: i64 = 2 * MAX_TIME_US * MAX_ACTIONS as i64;
 
 /// The effects by their numbers, from 1. A number is never used again.
 pub type Library = BTreeMap<u16, Effect>;
@@ -100,7 +104,8 @@ pub enum Level {
     Value(u16),
     /// By unit, or cell as in [`cells::id`]. A cell that is not there has that
     /// of its unit. A unit that is not there has no level in this action.
-    Units(BTreeMap<String, u16>),
+    /// Shared with what plays it.
+    Units(Arc<BTreeMap<String, u16>>),
     /// What the attribute has without the effect.
     Background,
     /// The background and this much more.
@@ -204,11 +209,18 @@ impl Ready {
         let mut at = 0;
         for action in actions {
             for (attribute, level) in &action.levels {
-                attributes.entry(attribute.clone()).or_default().push(Move {
+                let next = Move {
                     at: part(at),
                     fade: part(action.fade_us),
+                    // The levels of single units are not copied.
                     level: level.clone(),
-                });
+                };
+                match attributes.get_mut(attribute) {
+                    Some(moves) => moves.push(next),
+                    None => {
+                        attributes.insert(attribute.clone(), vec![next]);
+                    }
+                }
             }
             at += action.duration_us();
         }
@@ -219,21 +231,33 @@ impl Ready {
     }
 
     /// Where the attribute of this unit is, `phase` (0 to 1) into this `turn`,
-    /// with `base` under the effect. None if the effect does not move it.
+    /// with `base` under the effect. `from` is where the first turn starts, if
+    /// not there. Without a turn, the unit has not had its first one. None if
+    /// the effect does not move it. Nothing is allocated here.
     pub(crate) fn at(
         &self,
         (unit, attribute): (&str, &str),
-        base: f64,
-        (turn, phase): (u64, f64),
+        (base, from): (f64, Option<f64>),
+        (turn, phase): (Option<u64>, f64),
     ) -> Option<f64> {
         let cell = cells::split(attribute);
         let moves = self.attributes.get(attribute);
         let moves = moves.or_else(|| self.attributes.get(cell?.0))?;
         let full = f64::from(u16::MAX);
+        let start = from.unwrap_or(base);
+        // The name of the cell as in `cells::id`, without a `String`. One that
+        // does not fit cannot be in the levels.
+        let mut name = [0; MAX_NAME + 1];
+        let cell = cell.and_then(|(_, c)| {
+            let mut rest = &mut name[..];
+            write!(rest, "{unit}#{c}").ok()?;
+            let used = MAX_NAME + 1 - rest.len();
+            std::str::from_utf8(&name[..used]).ok()
+        });
         let target = |level: &Level| match level {
             Level::Value(v) => Some(f64::from(*v)),
             Level::Units(units) => {
-                let own = cell.and_then(|(_, c)| units.get(&cells::id(unit, Some(c))));
+                let own = cell.and_then(|c| units.get(c));
                 own.or_else(|| units.get(unit)).map(|&v| f64::from(v))
             }
             Level::Background => Some(base),
@@ -271,20 +295,17 @@ impl Ready {
         }
         // Before the first one, it is still the turn before.
         let early = phase < first.0;
-        let turn = match early {
-            true => match turn.checked_sub(1) {
-                Some(turn) => turn,
-                None => return Some(base),
-            },
-            false => turn,
+        let turn = turn.and_then(|turn| turn.checked_sub(u64::from(early)));
+        let Some(turn) = turn else {
+            return Some(start);
         };
-        // Where this turn began, on the way from `base` to where all turns
+        // Where this turn began, on the way from `start` to where all turns
         // begin in the end.
         let settled = match 1.0 - kept > 1e-12 {
             true => added / (1.0 - kept),
-            false => base,
+            false => start,
         };
-        let mut x = settled + f64::powf(kept, turn as f64) * (base - settled);
+        let mut x = settled + f64::powf(kept, turn as f64) * (start - settled);
         let phase = if early { phase + 1.0 } else { phase };
         for (i, &step) in all.iter().enumerate() {
             let into = phase - step.0;
@@ -321,5 +342,35 @@ impl Held {
 
     pub(crate) fn get(&self, number: u16) -> Option<&Ready> {
         self.ready.get(&number)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cell_has_its_own_level_or_that_of_its_unit() {
+        let units = [("bar".to_string(), 100), ("bar#2".to_string(), 200)];
+        let action = Action {
+            fade_us: 0,
+            dwell_us: 1,
+            step_us: None,
+            levels: BTreeMap::from([(
+                "dimmer".to_string(),
+                Level::Units(Arc::new(BTreeMap::from(units))),
+            )]),
+        };
+        let ready = Ready::new(&Effect {
+            cycle: Cycle::Time(2),
+            seed: 0,
+            kind: Kind::Absolute(vec![action.clone(), action]),
+        });
+        let at = |unit, attribute| ready.at((unit, attribute), (0.0, None), (Some(1), 0.0));
+        assert_eq!(at("bar", "dimmer"), Some(100.0));
+        assert_eq!(at("bar", "dimmer.1"), Some(100.0));
+        assert_eq!(at("bar", "dimmer.2"), Some(200.0));
+        assert_eq!(at("other", "dimmer.2"), None);
+        assert_eq!(at(&"x".repeat(MAX_NAME), "dimmer.2"), None);
     }
 }
