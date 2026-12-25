@@ -998,16 +998,17 @@ function controls(body) {
     held = input;
     what.value = command.value = "";
     draw();
+    if (input) inSight(learn, form);
   };
   const heardRow = () => {
-    const row = make("div", "controls-row");
+    const row = make("div", "controls-heard");
     const text = make("span", "controls-name");
+    const label = make("small");
     const big = make("b", "controls-input");
-    const from = make("small");
-    text.append(make("small"), big, from);
+    text.append(label, big);
     const use = button("Map", () => offer(row.input));
     row.append(text, use);
-    return { row, use, label: text.firstChild, big, from };
+    return { row, use, label, big };
   };
   const midiLast = heardRow();
   const oscLast = heardRow();
@@ -1139,42 +1140,49 @@ function controls(body) {
   oscTools.append(port, here, network, off);
   osc.append(oscState, oscTools, warning);
 
-  box.append(
+  // Learning has a space of its own under the rest, so that a form that opens by
+  // itself moves no button from under a finger.
+  const scroll = make("div", "controls-scroll");
+  scroll.append(
     note("Lumora reads MIDI and OSC itself. This page only shows and chooses, and need not be open for them to work."),
     head("MIDI inputs"), problem, noInputs, inputs,
-    head("Learn"), learnNote, last, form,
     head("Mapped"), noMap, mapped,
     head("OSC"), osc,
   );
+  const learn = make("div", "controls-learn");
+  learn.append(head("Learn"), last, learnNote, form);
+  box.append(scroll, learn);
   body.append(box);
 
   function drawForm() {
-    if (state.opened !== opened) {
-      opened = state.opened;
-      held = null;
-      what.value = command.value = "";
-    }
     const midi = state.midi.moved;
     const path = state.osc?.unmapped;
     const oscInput = path ? `osc:${path}` : null;
     const moved = midi?.input ?? null;
-    // What moved since the last look is offered.
-    for (const [input, before] of [[oscInput, heardOsc], [moved, heardMidi]]) {
-      if (input !== null && input !== before && !touched()) held = input;
+    // At first, and for another show, what moved before is only noted.
+    if (state.opened !== opened) {
+      opened = state.opened;
+      held = null;
+      what.value = command.value = "";
+    } else {
+      // What moved since the last look is offered.
+      for (const [input, before] of [[oscInput, heardOsc], [moved, heardMidi]]) {
+        if (input !== null && input !== before && !touched()) held = input;
+      }
     }
     [heardMidi, heardOsc] = [moved, oscInput];
 
-    const show = (parts, input, label, from) => {
+    const show = (parts, input, label) => {
+      // Its place is kept while there is nothing, so that the form does not move.
       parts.row.hidden = !input;
       if (!input) return;
       parts.row.input = input;
       setText(parts.label, label);
       setText(parts.big, inputWords(input));
-      setText(parts.from, from);
       parts.use.ariaLabel = `Map ${inputWords(input)}`;
     };
-    show(midiLast, moved, "Last moved", midi ? `on ${midi.from}` : "");
-    show(oscLast, oscInput, "Last OSC that was not mapped", state.controls.some((c) => c.input === oscInput) ? "mapped since" : "");
+    show(midiLast, moved, midi ? `Last moved, on ${midi.from}` : "");
+    show(oscLast, oscInput, state.controls.some((c) => c.input === oscInput) ? "Last OSC that was not mapped, mapped since" : "Last OSC that was not mapped");
 
     form.hidden = !held;
     learnNote.hidden = Boolean(held);
@@ -3115,7 +3123,7 @@ const parts = {
   },
 
   controls: {
-    name: "Controls", about: "MIDI inputs and OSC: which are used, and what each control does. Move one to map it", group: CUES, size: [420, 560],
+    name: "Controls", about: "MIDI inputs and OSC: which are used, and what each control does. Move one to map it", group: CUES, size: [420, 720],
     make: controls,
   },
 

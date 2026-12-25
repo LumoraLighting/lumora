@@ -160,8 +160,12 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .setlist-add input { flex: 1; min-width: 0; width: 0; }
 
 /* Controls */
-.controls { height: 100%; overflow: auto; display: flex; flex-direction: column; gap: var(--gap); }
-.controls > * { flex: none; }
+.controls { height: 100%; display: flex; flex-direction: column; gap: var(--gap); }
+.controls-scroll, .controls-learn { display: flex; flex-direction: column; gap: var(--gap); overflow: auto; }
+.controls-scroll { flex: 1; min-height: 0; }
+/* Of one height, whatever is in it. */
+.controls-learn { position: relative; flex: 0 0 min(320px, 60%); border-top: 1px solid var(--line); }
+.controls-scroll > *, .controls-learn > * { flex: none; }
 .controls [hidden] { display: none; }
 .controls input:focus-visible, .controls select:focus-visible { outline-offset: -2px; }
 .controls-head { margin: var(--gap) 0 0; font-size: var(--size-small); color: var(--muted); }
@@ -173,7 +177,11 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .controls-row { display: flex; flex-wrap: wrap; gap: var(--gap); align-items: center; }
 .controls-name { flex: 1; min-width: 9em; display: flex; flex-direction: column; overflow-wrap: anywhere; }
 .controls-name small, .controls-name span { color: var(--muted); font-size: var(--size-small); }
-.controls-input { font-size: 1.4em; font-variant-numeric: tabular-nums; }
+.controls-heard { display: flex; gap: var(--gap); align-items: center; height: 48px; }
+.controls .controls-heard[hidden] { display: flex; visibility: hidden; }
+.controls-heard .controls-name { min-width: 0; }
+.controls-heard small, .controls-input { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.controls-input { font-size: 1.4em; line-height: 1.25; font-variant-numeric: tabular-nums; }
 .controls-switch { min-width: 4em; }
 .controls-switch[aria-pressed=true] { background: var(--go); color: var(--on-go); }
 .controls-last, .controls-form, .controls-osc, .controls-warning { display: grid; gap: var(--gap); }
