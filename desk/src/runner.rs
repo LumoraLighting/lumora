@@ -45,7 +45,7 @@ use crate::history::{History, Made, Snapshot};
 use crate::keys::{Line, Piece};
 use crate::macros;
 use crate::masters::Scope;
-use crate::mvr::Fixture;
+use crate::mvr::{self, Fixture};
 use crate::objects::{About, Marks, Object};
 use crate::plugins::{self, Order};
 use crate::show::{List, Point, Show, CURVES};
@@ -557,6 +557,14 @@ impl Runner {
         let (reply, notes) = self.editor.places_from(fixtures)?;
         self.tell(now_us, false)?;
         Ok(json!({ "reply": reply, "notes": notes }))
+    }
+
+    /// The scene of the MVR file with the places of the units, see
+    /// [`mvr::scene`].
+    pub fn mvr_scene(&self) -> Result<String, String> {
+        let show = self.editor.show();
+        let place = |unit: &str| show.place(unit);
+        mvr::scene(self.editor.patch(), self.editor.types(), place)
     }
 
     /// Put other pages on the canvas. `known` is the count of those that were

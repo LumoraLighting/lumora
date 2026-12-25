@@ -71,6 +71,8 @@ function drawPatch({ types, units }) {
   $("patch-note").textContent = units.length
     ? "To change a unit, enter its number with the new type and address."
     : "There are no units yet. Choose a type and patch some to begin.";
+  const placed = units.filter((u) => u.place).length;
+  $("mvr-save-note").textContent = `In the file: the ${placed} of ${units.length} units that have a place. It has no GDTF files in it, only their names, so another program needs its own file for each type.`;
   $("unpatch").disabled = !units.some((u) => u.selected);
   const parts = (name) => types.find((t) => t.name === name)?.parts ?? [1];
   const suggest = (id, value) => { if (!touched[id] && document.activeElement !== $(id)) $(id).value = value; };
@@ -176,6 +178,24 @@ $("mvr-file").addEventListener("change", async () => {
   input.disabled = false;
   if (result.error) return importResult(result.error, [], true, "mvr-result");
   importResult(`${result.reply}.`, result.notes, false, "mvr-result");
+});
+
+// Fetched here and not by the link itself, to say why if there is no file.
+$("mvr-save").addEventListener("click", async (event) => {
+  event.preventDefault();
+  importResult("", [], false, "mvr-result");
+  try {
+    const response = await fetch("mvr");
+    if (!response.ok) return importResult((await response.json()).error, [], true, "mvr-result");
+    const link = make("a");
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = $("mvr-save").download;
+    link.click();
+    // Not at once, as the browser may still be reading it.
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  } catch {
+    importResult("The file was not saved. Try again.", [], true, "mvr-result");
+  }
 });
 
 // -- installing a plugin --------------------------------------------------
