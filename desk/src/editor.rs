@@ -4529,7 +4529,11 @@ impl Editor {
         let many = amount(&self.selected());
         self.edit(|s, _, _| {
             for (key, value) in values {
-                s.enter(key, value);
+                match s.own().get(&key) {
+                    // It stays as it is, with the preset that it is from.
+                    Some(entry) if entry.value == value => drop(s.touched.insert(key)),
+                    _ => s.enter(key, value),
+                }
             }
             Ok(format!("captured {many}"))
         })

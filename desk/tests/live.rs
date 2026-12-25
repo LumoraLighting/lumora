@@ -658,3 +658,24 @@ fn capture_needs_a_selection() {
     run(&mut r, 0, &["f 1"]);
     assert!(r.command("capture 1", 0).is_err());
 }
+
+#[test]
+fn capture_keeps_the_preset_of_a_value() {
+    let mut r = load("[]");
+    let lines = [
+        "f 1",
+        "dimmer 40",
+        "preset Low",
+        "clear",
+        "use Low",
+        "capture",
+        "store 1",
+        "clear",
+        "dimmer 80",
+        "preset Low",
+        "clear",
+        "g",
+    ];
+    run(&mut r, 0, &lines);
+    assert_eq!(out(&mut r, 0, DIMMER), 204);
+}
