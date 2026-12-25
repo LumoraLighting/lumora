@@ -275,18 +275,43 @@ function awayFrom(p, a, b) {
   const along = dx || dy ? Math.min(1, Math.max(0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy))) : 0;
   return Math.hypot(p[0] - a[0] - along * dx, p[1] - a[1] - along * dy);
 }
-/** The line without the points that are less than `by` from where it goes anyway. */
-function straighter(line, by) {
+/**
+ * At most `most` points of the line, those first that change its form the most,
+ * and none that is less than `by` from where it goes anyway. The first and the
+ * last one stay.
+ */
+function simpler(line, most, by) {
   if (line.length < 3) return line;
-  let [far, at] = [0, 0];
-  for (let i = 1; i < line.length - 1; i++) {
-    const d = awayFrom(line[i], line[0], line[line.length - 1]);
-    if (d > far) [far, at] = [d, i];
+  // The point between `from` and `to` that is farthest from the straight line.
+  const stretch = (from, to) => {
+    let [far, at] = [0, 0];
+    for (let i = from + 1; i < to; i++) {
+      const d = awayFrom(line[i], line[from], line[to]);
+      if (d > far) [far, at] = [d, i];
+    }
+    return { from, to, far, at };
+  };
+  const kept = new Set([0, line.length - 1]);
+  const stretches = [stretch(0, line.length - 1)];
+  while (kept.size < most) {
+    let k = 0;
+    for (let i = 1; i < stretches.length; i++) if (stretches[i].far > stretches[k].far) k = i;
+    const { from, to, far, at } = stretches[k];
+    if (far <= by) break;
+    kept.add(at);
+    stretches[k] = stretch(from, at);
+    stretches.push(stretch(at, to));
   }
-  if (far <= by) return [line[0], line[line.length - 1]];
-  return [...straighter(line.slice(0, at + 1), by).slice(0, -1), ...straighter(line.slice(at), by)];
+  return line.filter((_, i) => kept.has(i));
 }
 const MOST_POINTS = 64;
+// A stroke that gets longer than the first is thinned to the second.
+const [MOST_DRAWN, THINNED_DRAWN] = [1000, 500];
+/** Whether a stroke is wide or high enough to be a shape, and not a tap. */
+const isLine = (line) => [0, 1].some((c) => {
+  const all = line.map((p) => p[c]);
+  return all.length > 1 && Math.max(...all) - Math.min(...all) >= 0.1;
+});
 /**
  * A drawn line as the points of a shape, with x and y from -1 to 1. In a linear
  * shape x is the time. Around, the engine takes the same time from each point to
@@ -294,9 +319,7 @@ const MOST_POINTS = 64;
  */
 function shapePoints(line, linear) {
   const most = linear ? MOST_POINTS : MOST_POINTS / 2;
-  let by = 0.02;
-  let kept = straighter(line, by);
-  while (kept.length > most) kept = straighter(line, (by *= 1.3));
+  let kept = simpler(line, most, 0.02);
   if (linear) return kept;
   // The shape closes by itself, so an end at the start is not one more point.
   const apart = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
@@ -333,7 +356,7 @@ function shapePad(svg, note, tell, over) {
       drawing("path", { class: "axis", d: path([[upright, 8], [upright, height - 8]]) }),
       drawing("path", { class: "course", d: path(line.map(place)) }),
     );
-    apply.disabled = pen !== null || line.length < 2;
+    apply.disabled = pen !== null || !isLine(line);
   };
   const stop = () => {
     line = pen = null;
@@ -375,6 +398,7 @@ function shapePad(svg, note, tell, over) {
     const last = line[line.length - 1];
     if (last && linear) x = Math.max(x, last[0]);
     if (!last || Math.hypot(x - last[0], y - last[1]) > 0.005) line.push([x, y]);
+    if (line.length > MOST_DRAWN) line = simpler(line, THINNED_DRAWN, 0);
   };
   svg.addEventListener("pointerdown", (event) => {
     if (!line || pen !== null || event.button !== 0) return;
@@ -396,8 +420,8 @@ function shapePad(svg, note, tell, over) {
     // A stroke that the browser took over is not what was meant.
     if (end === "pointercancel") line = [];
     else add(event);
-    // A press without a movement is no line.
-    if (line.length < 2) line = [];
+    // A press that hardly moved is no line.
+    if (!isLine(line)) line = [];
     show();
   });
   return {
