@@ -43,6 +43,8 @@ fn show() -> Runner {
         "undo",
         "delete cue 3",
         "list 2 Song",
+        "song add Opening",
+        "song add Finale",
         "f 1 2",
         "use 1",
         "store 1",

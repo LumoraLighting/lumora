@@ -837,6 +837,15 @@ pub const ACTIONS: &[Action] = &[
     a(Things, "copy effect NUMBER [FREE]", "Copy an effect"),
     a(Things, "delete effect OLD", "Delete an effect"),
     a(Things, "restore [DELETED]", "Bring back what was deleted"),
+    a(Things, "song add NAME", "Add a song to the setlist"),
+    a(Things, "song NUMBER name NAME", "Give a song another name"),
+    a(Things, "song NUMBER do COMMAND", "Set what a song does"),
+    a(
+        Things,
+        "song NUMBER move NUMBER",
+        "Move a song in the setlist",
+    ),
+    a(Things, "song NUMBER off", "Take a song out of the setlist"),
     a(Things, "record", "Record a macro"),
     a(Things, "record off", "Stop recording and keep nothing"),
     a(
@@ -1017,6 +1026,7 @@ const MORE: &[(&str, &str)] = &[
     ("steps", "for example steps dimmer 100 0 50, with more values for more steps. It jumps from one to the next. On pan and tilt each value is a movement from where the lamp points, from -100 to 100 percent of the range or in degrees such as 10deg, and 0 is that place itself. Steps of pan and of tilt run together"),
     ("smooth", "the part of each step that is spent gliding there from the one before. 0 jumps and 100 glides all the way. It is for steps"),
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),
+    ("song", "the songs are in the order of the show, and NUMBER is the place from 1, for example song 2 do c 5 or song 3 move 1. The things in a command can get another number or name. A command cannot start with song, and a macro cannot change the setlist"),
     ("snapshot", "a snapshot has the cue lists that are on, with their cue and level. snapshot SNAPSHOT takes each to its cue, unless it is there, gives it its level, and releases the other lists. If a list or cue of it is gone, nothing is changed. The programmer, masters, variables and speeds are not touched. When lists share attributes, which one wins can differ from when it was saved. The name cannot end in the word save or off"),
     ("record", "everything that changes the light, the selection or the show is a step. Files and what only tells something are not"),
     ("run", "all steps at once, up to a wait. One undo takes back what it changed. Run it again while it waits, and it starts over"),
@@ -1102,6 +1112,12 @@ pub fn name_of(line: &str) -> Option<&'static str> {
     // A spread by place starts as the plain one too, and so do these. follow is
     // also the word for a cue that starts by itself.
     let by_form = match words[..] {
+        // First, as the name of a song can have any words in it.
+        ["song", "add", ..] => Some("song add NAME"),
+        ["song", _, "name", ..] => Some("song NUMBER name NAME"),
+        ["song", _, "do", ..] => Some("song NUMBER do COMMAND"),
+        ["song", _, "move", _] => Some("song NUMBER move NUMBER"),
+        ["song", _, "off"] => Some("song NUMBER off"),
         ["speedmaster", _, "tap"] => Some("speedmaster NUMBER tap"),
         ["speedmaster", _, "one"] => Some("speedmaster NUMBER one"),
         ["speedmaster", _, "name", ..] => Some("speedmaster NUMBER name [NAME]"),
@@ -1202,12 +1218,12 @@ pub fn snapshot_change(rest: &str) -> Option<(&str, &str)> {
 }
 
 /// Whether a macro can do this: all but what is about files or only tells
-/// something, and what changes a macro or goes back.
+/// something, and what changes a macro, a key or the setlist, or goes back.
 pub fn is_step(line: &str) -> bool {
     let word = line.split(' ').next().unwrap_or_default();
     let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
     let not = [
-        "undo", "redo", "record", "macro", "add", "insert", "cut", "key",
+        "undo", "redo", "record", "macro", "add", "insert", "cut", "key", "song",
     ]
     .contains(&word);
     let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);

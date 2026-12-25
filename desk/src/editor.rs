@@ -26,6 +26,7 @@ use crate::show::{
     Level, List, Preset, PresetType, Shared, Show, Variables, CURVES, MAX_POINTS, PRIORITIES,
 };
 use crate::snapshots::{self, Playing};
+use crate::songs::{self, Song};
 use crate::trash::{Thrown, What};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS, MAX_TIME_US};
@@ -3114,6 +3115,26 @@ impl Editor {
                 }
                 self.edit(|s, _, _| s.set_key(key, &line))
             }
+            ("song", ["add", name @ ..]) if !name.is_empty() => {
+                let name = name.join(" ");
+                self.edit(|s, _, _| s.add_song(&name))
+            }
+            ("song", [number, "name", name @ ..]) if !name.is_empty() => {
+                let name = name.join(" ");
+                self.edit(|s, _, _| s.name_song(number, &name))
+            }
+            ("song", [number, "do", command @ ..]) if !command.is_empty() => {
+                if command[0] == "song" {
+                    return Some(Err("what a song does cannot start with song".into()));
+                }
+                let line = command.join(" ");
+                if let Err(e) = self.can_wait(&line) {
+                    return Some(Err(e));
+                }
+                self.edit(|s, _, _| s.set_song(number, &line))
+            }
+            ("song", [number, "move", to]) => self.edit(|s, _, _| s.move_song(number, to)),
+            ("song", [number, "off"]) => self.edit(|s, _, _| s.remove_song(number)),
             ("history", []) => Ok(self.log_lines()),
             ("deleted", []) => Ok(self.state.deleted()),
             ("restore", [] | [_]) => {
@@ -3398,7 +3419,7 @@ impl Editor {
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
                 | "target" | "variable" | "speedmaster" | "effects" | "effect" | "copy" | "random"
-                | "snapshot" | "capture",
+                | "snapshot" | "capture" | "song",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -8036,7 +8057,66 @@ impl State {
         }
     }
 
-    /// Which keys and macros are for this, to put after an answer.
+    /// Where the song with this number is. The first is 1.
+    fn song_at(&self, number: &str) -> Result<usize, String> {
+        let at = number.parse::<usize>().ok();
+        let at = at.filter(|n| (1..=self.show.songs.len()).contains(n));
+        let at = at.ok_or_else(|| format!("there is no song {number}"))?;
+        Ok(at - 1)
+    }
+
+    fn add_song(&mut self, name: &str) -> Result<String, String> {
+        self.show.songs.push(Song {
+            name: name.into(),
+            command: None,
+        });
+        songs::check(&self.show.songs)?;
+        Ok(format!("song {} is {name}", self.show.songs.len()))
+    }
+
+    fn name_song(&mut self, number: &str, name: &str) -> Result<String, String> {
+        let at = self.song_at(number)?;
+        self.show.songs[at].name = name.into();
+        songs::check(&self.show.songs)?;
+        Ok(format!("song {} is now called {name}", at + 1))
+    }
+
+    fn set_song(&mut self, number: &str, line: &str) -> Result<String, String> {
+        let at = self.song_at(number)?;
+        let kept = self.keep_ids(line)?;
+        if !keys::fits(&kept) {
+            return Err("the command is too long".into());
+        }
+        let does = self.key_does(&kept);
+        let old = self.show.songs[at].command.replace(kept);
+        let was = old.map(|old| self.key_does(&old));
+        let name = &self.show.songs[at].name;
+        let reply = format!("song {} {name} does: {does}", at + 1);
+        Ok(match was.filter(|was| *was != does) {
+            Some(was) => format!("{reply}. It did: {was}"),
+            None => reply,
+        })
+    }
+
+    fn move_song(&mut self, number: &str, to: &str) -> Result<String, String> {
+        let (at, to) = (self.song_at(number)?, self.song_at(to)?);
+        let song = self.show.songs.remove(at);
+        let reply = format!("{} is now song {}", song.name, to + 1);
+        self.show.songs.insert(to, song);
+        Ok(reply)
+    }
+
+    fn remove_song(&mut self, number: &str) -> Result<String, String> {
+        let at = self.song_at(number)?;
+        let gone = self.show.songs.remove(at);
+        Ok(format!(
+            "song {} {} is no longer in the setlist",
+            at + 1,
+            gone.name
+        ))
+    }
+
+    /// Which keys, macros and songs are for this, to put after an answer.
     fn on_keys(&self, is: impl Fn(&Piece) -> bool) -> String {
         let keys = self.show.keys.0.iter();
         let keys = keys.filter(|(_, line)| line.iter().any(&is));
@@ -8050,6 +8130,12 @@ impl State {
         }
         if !macros.is_empty() {
             found += &format!(". In the macro {}", macros.join(", "));
+        }
+        let songs = self.show.songs.iter();
+        let songs = songs.filter(|s| s.command.iter().flatten().any(&is));
+        let songs: Vec<&str> = songs.map(|s| s.name.as_str()).collect();
+        if !songs.is_empty() {
+            found += &format!(". In the song {}", songs.join(", "));
         }
         found
     }

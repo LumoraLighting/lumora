@@ -114,6 +114,8 @@ pub fn needs(line: &str) -> Result<Right, String> {
     let inner = match *word {
         "add" | "key" => 2,
         "insert" => 3,
+        // Not `song add NAME`, where the rest is the name.
+        "song" if words.get(1) != Some(&"add") && words.get(2) == Some(&"do") => 3,
         _ => words.len(),
     };
     if inner < words.len() {
