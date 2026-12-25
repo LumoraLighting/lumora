@@ -1,12 +1,19 @@
 "use strict";
+// The two parts of Lumora that use the microphone.
+//
 // "Follow the music": the level of what the microphone hears goes to a variable.
 // The sound stays in this browser and nothing of it is kept; only a number from
 // 0 to 100 goes to Lumora. A window follows into one variable at a time, and
 // goes on while its parts are drawn again or another page of the canvas is open.
 //
-// The same file is the code that runs where the sound is. It tells the level
-// about every 10 ms, so that no timer of the page is needed, which a browser
-// slows down in a hidden tab.
+// "Beat of the sound": the tempo and beat that beats.js hears go to Lumora as
+// the tempo source "sound". Each of the two has the microphone for itself, so
+// that they can run at once, and to stop one leaves the other as it is.
+//
+// The same file is the code that runs where the sound is, and the code that
+// finds the beat beside the thread that draws the page. Both say what they have
+// about every 10 or 250 ms, so that no timer of the page is needed, which a
+// browser slows down in a hidden tab.
 
 if (typeof registerProcessor === "function") {
   registerProcessor("lumora-level", class extends AudioWorkletProcessor {
@@ -27,7 +34,105 @@ if (typeof registerProcessor === "function") {
       return true;
     }
   });
-} else globalThis.music = (() => {
+  // How much the sound rises, by beats.js, which is loaded before this is used.
+  // It goes straight to where the beat is found.
+  registerProcessor("lumora-onsets", class extends AudioWorkletProcessor {
+    constructor() {
+      super();
+      this.frames = globalThis.beats.frames(sampleRate);
+      this.count = 0; // samples given to it
+      this.to = null;
+      this.port.onmessage = (event) => { this.to = event.data; };
+    }
+    process(inputs) {
+      const channels = inputs[0];
+      const samples = new Float32Array(channels[0]?.length ?? 128);
+      for (const channel of channels) for (let i = 0; i < samples.length; i++) samples[i] += channel[i] / channels.length;
+      const before = this.count;
+      this.count += samples.length;
+      // `time` is that of the context, at the end of the frame.
+      for (const frame of this.frames.push(samples))
+        this.to?.postMessage({ ...frame, time: (currentFrame + frame.end - before) / sampleRate });
+      return true;
+    }
+  });
+} else if (typeof importScripts === "function") {
+  // Where the beat is found, about 4 times a second.
+  importScripts("beats.js");
+  onmessage = ({ data: { from, rate } }) => {
+    const tracker = globalThis.beats.tracker(rate);
+    let count = 0;
+    from.onmessage = ({ data }) => {
+      tracker.add(data);
+      if (++count % Math.round(rate / 4)) return;
+      const found = tracker.estimate();
+      // The beat as a time of the context too.
+      postMessage({ time: data.time, found: found && { tempo: found.tempo, beat: data.time - found.beat } });
+    };
+  };
+} else {
+/** What both do with a microphone. `f` gets `context`, `stream`, `source` and
+ *  `node`. */
+const microphone = (() => {
+  const REFUSED = {
+    NotAllowedError: "The browser did not allow the microphone. Allow it for this page in the browser's settings, then press again.",
+    SecurityError: "The browser did not allow the microphone. Allow it for this page in the browser's settings, then press again.",
+    NotFoundError: "No microphone was found.",
+    NotReadableError: "The microphone could not be opened. Another program may be using it.",
+  };
+
+  /** Let go of the microphone. */
+  function release(f) {
+    for (const track of f.stream?.getTracks() ?? []) track.stop();
+    if (f.context) {
+      f.context.onstatechange = null;
+      f.context.close().catch(() => {});
+    }
+  }
+
+  /** Open the microphone, and make the node `name` of these modules. `false` if
+   *  it is not `wanted` any more, or has been lost. `lost` is told why. */
+  async function open(f, wanted, modules, name, lost) {
+    const gone = (why) => { if (wanted()) lost(why); };
+    // Made while the press still counts, or it may stay silent.
+    f.context = new AudioContext();
+    // As the music is, without what a browser does for speech.
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    });
+    // It was stopped while the browser asked.
+    if (!wanted()) return stream.getTracks().forEach((track) => track.stop()), false;
+    f.stream = stream;
+    for (const track of stream.getAudioTracks())
+      track.addEventListener("ended", () => gone("The microphone was lost."));
+    for (const module of modules) await f.context.audioWorklet.addModule(module);
+    await f.context.resume();
+    if (!wanted()) return false;
+    f.source = f.context.createMediaStreamSource(stream);
+    f.node = new AudioWorkletNode(f.context, name);
+    const silent = () => gone("The sound from the microphone stopped.");
+    f.node.onprocessorerror = silent;
+    f.context.onstatechange = () => { if (f.context.state !== "running") silent(); };
+    if (f.context.state !== "running") return silent(), false;
+    return true;
+  }
+
+  return {
+    open,
+    release,
+    /** Why this page cannot have a microphone, or `null`. */
+    cannot() {
+      if (window.isSecureContext && navigator.mediaDevices?.getUserMedia && typeof AudioWorkletNode === "function") return null;
+      return window.isSecureContext
+        ? "This browser cannot listen to a microphone."
+        : "A browser gives the microphone only to a secure page. Open Lumora on this computer as http://127.0.0.1 or http://localhost.";
+    },
+    /** What to say when `open` threw `e`. */
+    failed: (e) => REFUSED[e.name] ?? `The microphone could not be used: ${e.message}`,
+  };
+})();
+
+globalThis.music = (() => {
   const EVERY = 34; // ms from one level to the next, so at most 30 a second
   const STALE = 500; // ms without a state from the page, after which it is asked for here
   const BANDS = { all: null, low: ["lowpass", 200], high: ["highpass", 2000] };
@@ -65,15 +170,6 @@ if (typeof registerProcessor === "function") {
     }
   }
 
-  /** Let go of the microphone. */
-  function release(f) {
-    for (const track of f.stream?.getTracks() ?? []) track.stop();
-    if (f.context) {
-      f.context.onstatechange = null;
-      f.context.close().catch(() => {});
-    }
-  }
-
   /** Stop following. `why` is what the part says first. Without `zero` the
    *  variable is left alone. */
   async function stop(why = "Stopped.", { zero = true, error = false } = {}) {
@@ -82,7 +178,7 @@ if (typeof registerProcessor === "function") {
     const mine = ++turn;
     now = null;
     const started = Boolean(f.stream);
-    release(f);
+    microphone.release(f);
     mark();
     if (error) say(why, true);
     if (!started || !zero) return tell(why, error);
@@ -162,49 +258,20 @@ if (typeof registerProcessor === "function") {
     f.source.connect(f.filter).connect(f.node);
   }
 
-  const REFUSED = {
-    NotAllowedError: "The browser did not allow the microphone. Allow it for this page in the browser's settings, then press again.",
-    SecurityError: "The browser did not allow the microphone. Allow it for this page in the browser's settings, then press again.",
-    NotFoundError: "No microphone was found.",
-    NotReadableError: "The microphone could not be opened. Another program may be using it.",
-  };
-
   async function start(number) {
     const variable = state.variables.find((v) => v.number === number);
     if (!variable) return;
     stop();
     turn++;
-    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || typeof AudioWorkletNode !== "function") {
-      tell(window.isSecureContext
-        ? "This browser cannot listen to a microphone."
-        : "A browser gives the microphone only to a secure page. Open Lumora on this computer as http://127.0.0.1 or http://localhost.", true);
-      return;
-    }
+    const no = microphone.cannot();
+    if (no) return tell(no, true);
     const f = { number, name: variable.name, opened: state.opened, level: 0, top: 0, sent: 0, looked: 0, busy: null };
     now = f;
     tell("Waiting for the microphone.");
     try {
-      // Made while the press still counts, or it may stay silent.
-      f.context = new AudioContext();
-      // As the music is, without what a browser does for speech.
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-      });
-      // It was stopped while the browser asked.
-      if (now !== f) return void stream.getTracks().forEach((track) => track.stop());
-      f.stream = stream;
-      for (const track of stream.getAudioTracks())
-        track.addEventListener("ended", () => { if (now === f) stop("The microphone was lost.", { error: true }); });
-      await f.context.audioWorklet.addModule("music.js");
-      await f.context.resume();
-      if (now !== f) return;
-      f.source = f.context.createMediaStreamSource(stream);
-      f.node = new AudioWorkletNode(f.context, "lumora-level");
+      const lost = (why) => stop(why, { error: true });
+      if (!(await microphone.open(f, () => now === f, ["music.js"], "lumora-level", lost))) return;
       f.node.port.onmessage = (event) => hear(f, event.data);
-      const lost = () => { if (now === f) stop("The sound from the microphone stopped.", { error: true }); };
-      f.node.onprocessorerror = lost;
-      f.context.onstatechange = () => { if (f.context.state !== "running") lost(); };
-      if (f.context.state !== "running") return lost();
       // It runs only if it leads somewhere. It puts out silence.
       f.node.connect(f.context.destination);
       wire();
@@ -214,9 +281,9 @@ if (typeof registerProcessor === "function") {
     } catch (e) {
       if (now !== f) return;
       now = null;
-      release(f);
+      microphone.release(f);
       mark();
-      tell(REFUSED[e.name] ?? `The microphone could not be used: ${e.message}`, true);
+      tell(microphone.failed(e), true);
       say(self.note, true);
     }
   }
@@ -233,7 +300,7 @@ if (typeof registerProcessor === "function") {
     for (const f of owing) post(f, 0, true);
     owing.clear();
     if (!now) return;
-    release(now);
+    microphone.release(now);
     now = null;
     mark();
     tell("Stopped, as the page was left.");
@@ -254,3 +321,170 @@ if (typeof registerProcessor === "function") {
     name: () => now?.name ?? "",
   });
 })();
+
+globalThis.soundBeat = (() => {
+  const STALE = 500; // ms without a state from the page, after which it is asked for here
+  const OLD = 1000; // ms after which what was found says nothing any more
+
+  let now = null; // what listens, or is about to
+  const others = typeof BroadcastChannel === "function" ? new BroadcastChannel("lumora-beat") : null;
+  const self = { note: "", error: false };
+
+  const tell = (note, error = false) => {
+    self.note = note;
+    self.error = error;
+  };
+  function mark() {
+    const b = $("hearing");
+    b.hidden = !now?.stream;
+    if (now?.stream) b.textContent = "Beat of the sound. Stop";
+  }
+
+  function release(c) {
+    c.worker?.terminate();
+    microphone.release(c);
+  }
+
+  /** Stop listening. `why` is what the part says. */
+  function stop(why = "Stopped.", error = false) {
+    const c = now;
+    if (!c) return;
+    now = null;
+    release(c);
+    mark();
+    tell(why, error);
+    if (error) say(why, true);
+  }
+
+  // Another show has its own speed masters, which may follow sound for another reason.
+  function watch(c, opened) {
+    if (now === c && opened !== c.opened) stop("The show was changed, so listening for the beat has stopped.", true);
+  }
+
+  /** In a hidden tab the page asks for the state only now and then. */
+  async function look(c) {
+    c.looked = performance.now();
+    try {
+      const news = await (await fetch(`state?since=${known}`, { signal: AbortSignal.timeout(2000) })).json();
+      const opened = (news.whole ?? news.set)?.opened;
+      if (opened !== undefined) watch(c, opened);
+    } catch {
+      // Sending tells that Lumora is not answering.
+    }
+  }
+
+  async function send(c) {
+    c.busy = true;
+    if (performance.now() - Math.max(heard, c.looked) > STALE) await look(c);
+    // A stop or a quiet part may have come meanwhile.
+    if (now === c && c.found) {
+      const { tempo, beat, time } = c.found;
+      // The age of the sound: since it was heard here, and on its way in, if the
+      // browser says how long that takes.
+      const latency = c.stream.getAudioTracks()[0]?.getSettings().latency ?? 0;
+      const ago = Math.round(Math.max(0, c.context.currentTime - time + latency) * 1e6);
+      const place = ((time - beat) * tempo) / 60;
+      if (tempo < 20 || tempo > 300) tell("Lumora takes a tempo of 20 to 300 BPM.", true);
+      // Older than a second is of no use.
+      else if (ago <= 1e6) {
+        let failed = null;
+        try {
+          const response = await fetch("sync", {
+            method: "POST",
+            body: JSON.stringify({ source: "sound", tempo: Math.round(tempo * 100) / 100, beat: place - Math.floor(place), within: 1, ago_us: ago, opened: c.opened }),
+            signal: AbortSignal.timeout(2000),
+          });
+          failed = response.ok ? (await response.json()).error : `Lumora answered ${response.status}`;
+        } catch {
+          failed = "Lumora is not answering";
+        }
+        // Lumora refused it, as this page did not know of the other show yet.
+        if (failed === "another show is open") watch(c, null);
+        // A quiet part or a press may have come meanwhile, after which this
+        // says nothing any more.
+        else if (now === c && c.found) tell(failed ? `Not sent: ${failed}. Still trying.` : "", Boolean(failed));
+      }
+    }
+    c.busy = false;
+  }
+
+  function hear(c, { time, found }) {
+    if (now !== c) return;
+    watch(c, state.opened);
+    if (now !== c) return;
+    c.heard = performance.now();
+    // Not sure: nothing is sent, and the speed master goes on as it was.
+    if (!found) {
+      c.found = null;
+      return tell("");
+    }
+    const scaled = beats.scaled(found, c.factor, c.last);
+    c.last = scaled.beat;
+    c.found = { ...scaled, time };
+    if (!c.busy) send(c);
+  }
+
+  async function start() {
+    if (now) return;
+    const no = microphone.cannot();
+    if (no || typeof Worker !== "function") return tell(no ?? "This browser cannot find a beat.", true);
+    const c = { opened: state.opened, factor: 1, last: null, found: null, heard: 0, looked: 0, busy: false };
+    now = c;
+    tell("Waiting for the microphone.");
+    const lost = (why) => stop(why, true);
+    try {
+      if (!(await microphone.open(c, () => now === c, ["beats.js", "music.js"], "lumora-onsets", lost))) return;
+      c.worker = new Worker("music.js");
+      c.worker.onerror = () => { if (now === c) lost("The beat could not be looked for."); };
+      c.worker.onmessage = ({ data }) => hear(c, data);
+      const { port1, port2 } = new MessageChannel();
+      const rate = c.context.sampleRate / Math.round(c.context.sampleRate / 100);
+      c.worker.postMessage({ from: port2, rate }, [port2]);
+      c.node.port.postMessage(port1, [port1]);
+      // It runs only if it leads somewhere. It puts out silence.
+      c.source.connect(c.node).connect(c.context.destination);
+      tell("");
+      mark();
+      others?.postMessage("listening");
+    } catch (e) {
+      if (now !== c) return;
+      now = null;
+      release(c);
+      mark();
+      tell(microphone.failed(e), true);
+      say(self.note, true);
+    }
+  }
+
+  // Two windows must not both send the beat. The one that began last goes on.
+  others?.addEventListener("message", () => {
+    if (now?.stream) stop("Another window listens for the beat now.");
+  });
+  addEventListener("pagehide", () => stop("Stopped, as the page was left."));
+  $("hearing").addEventListener("click", () => stop());
+
+  /** What the part says. */
+  function words() {
+    if (self.note || !now?.stream) return self.note;
+    if (!now.found || performance.now() - now.heard > OLD) return "Listening.";
+    const times = { 0.5: ", half of what it hears", 1: "", 2: ", twice what it hears" }[now.factor];
+    const unused = state.speed_masters.some((m) => m.source === "sound") ? "" : " No speed master has Sound as its source.";
+    return `${now.found.tempo.toFixed(1)} BPM${times}.${unused}`;
+  }
+
+  return Object.assign(self, {
+    start,
+    stop,
+    words,
+    /** "Half" with 0.5 and "Double" with 2. */
+    correct(by) {
+      if (!now) return;
+      now.factor = Math.min(2, Math.max(0.5, now.factor * by));
+      now.last = now.found = null;
+      tell("");
+    },
+    factor: () => now?.factor ?? 1,
+    on: () => Boolean(now),
+  });
+})();
+}
