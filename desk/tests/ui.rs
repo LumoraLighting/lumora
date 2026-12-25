@@ -1,9 +1,9 @@
 //! The control page: its state, undo of drags, and the server. Loopback only,
 //! and nothing is sent to lights.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Lines, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 use lumora_desk::canvas::Page;
 use lumora_desk::runner::{Reply, Runner};
@@ -241,6 +241,7 @@ fn server_answers_its_own_page_only() {
         Call::State => Ok(json!({"n": 1})),
         Call::Command { lines, gesture } if lines != ["bad"] => Ok(json!([lines, gesture])),
         Call::Pages { known, pages } => Ok(json!([known, pages[0].name])),
+        Call::Mvr { file } => Ok(json!(file.len())),
         _ => Err("no".into()),
     })
     .unwrap();
@@ -286,6 +287,18 @@ fn server_answers_its_own_page_only() {
     assert!(to_pages(&host, &body).ends_with("[5,\"Show\"]"));
     assert!(to_pages("example.com", &body).contains(" 403 "));
     assert!(to_pages(&host, r#"{"known":5,"pages":[1]}"#).contains(" 400 "));
+
+    // A file can be much larger than a command, but not without end.
+    let to_mvr = |origin: &str, length: usize, body: &str| {
+        ask(
+            port,
+            &format!("POST /mvr HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{origin}\r\nContent-Length: {length}\r\n\r\n{body}"),
+        )
+    };
+    let large = "x".repeat(1_000_000);
+    assert!(to_mvr(&host, large.len(), &large).ends_with("\r\n\r\n1000000"));
+    assert!(to_mvr("example.com", 1, "x").contains(" 403 "));
+    assert!(to_mvr(&host, 128 * 1024 * 1024 + 1, "").contains(" 413 "));
 
     let own = format!("127.0.0.1:{port}");
     let command = |host: &str, more: &str| {
@@ -335,8 +348,9 @@ impl Drop for Program {
     }
 }
 
-#[test]
-fn program_with_page_plays_while_it_is_asked() {
+/// The program with its page, the port of the page, and what the program says,
+/// which has to be kept while it runs.
+fn program_with_page() -> (Program, u16, Lines<BufReader<ChildStdout>>) {
     let mut program = Program(
         Command::new(env!("CARGO_BIN_EXE_lumora-play"))
             .env(
@@ -358,10 +372,18 @@ fn program_with_page_plays_while_it_is_asked() {
             break rest.trim_end_matches('/').parse().unwrap();
         }
     };
-    let state = || -> Value {
-        let reply = get(port, "/state");
-        serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
-    };
+    (program, port, lines)
+}
+
+fn state(port: u16) -> Value {
+    let reply = get(port, "/state");
+    serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[test]
+fn program_with_page_plays_while_it_is_asked() {
+    let (mut program, port, _lines) = program_with_page();
+    let state = || state(port);
     assert_eq!(state()["file"], Value::Null);
     let reply = post(port, r#"{"lines":["f 1","dimmer 100","nope","dimmer 0"]}"#);
     assert!(reply.contains("unknown command"), "{reply}");
@@ -376,6 +398,70 @@ fn program_with_page_plays_while_it_is_asked() {
     // The end of input still ends the program, though the page is open.
     drop(stdin);
     assert!(program.0.wait().unwrap().success());
+}
+
+/// An MVR file with a fixture for each of these numbers, 6 metres up.
+fn mvr(numbers: &[u32]) -> Vec<u8> {
+    let fixtures: String = numbers
+        .iter()
+        .map(|n| {
+            format!(
+                r#"<Fixture name="Spot {n}"><Matrix>{{1,0,0}}{{0,1,0}}{{0,0,1}}{{0,0,6000}}</Matrix><FixtureID>{n}</FixtureID></Fixture>"#
+            )
+        })
+        .collect();
+    let scene = format!(
+        r#"<GeneralSceneDescription><Scene><Layers><Layer><ChildList>{fixtures}</ChildList></Layer></Layers></Scene></GeneralSceneDescription>"#
+    );
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("GeneralSceneDescription.xml", options)
+        .unwrap();
+    zip.write_all(scene.as_bytes()).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+/// Send a file as the page does, and give the answer.
+fn upload(port: u16, path: &str, file: &[u8]) -> Value {
+    let host = format!("127.0.0.1:{port}");
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Length: {}\r\n\r\n",
+        file.len()
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(file).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[test]
+fn an_mvr_file_gives_the_units_their_places() {
+    let (_program, port, _lines) = program_with_page();
+    let patched = state(port)["patch"].clone();
+    let error = upload(port, "/mvr", b"no");
+    assert!(
+        error["error"].as_str().unwrap().contains("not an MVR file"),
+        "{error}"
+    );
+    let got = upload(port, "/mvr", &mvr(&[1, 2, 99]));
+    assert_eq!(
+        got,
+        json!({"reply": "2 units got a place", "notes": ["Not patched: 99"]})
+    );
+    // What the page is given shows it at once.
+    let after = state(port);
+    assert_eq!(after["units"][0]["place"]["z"], 6.0);
+    assert_eq!(after["units"][2]["place"], Value::Null);
+    assert_eq!(after["patch"], patched);
+    assert_eq!(after["saved"], false);
+    let undone = post(port, r#"{"lines":["undo"]}"#);
+    assert!(
+        undone.contains("undone: places from an MVR file"),
+        "{undone}"
+    );
+    assert_eq!(state(port)["units"][0]["place"], Value::Null);
 }
 
 #[test]

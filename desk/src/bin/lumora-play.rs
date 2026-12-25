@@ -20,6 +20,7 @@ use lumora_desk::autosave::{self, write_file, Found, Writer};
 use lumora_desk::earlier;
 use lumora_desk::gdtf::{self, Imported};
 use lumora_desk::history::{self, Packer};
+use lumora_desk::mvr;
 use lumora_desk::package::Package;
 use lumora_desk::plugins::Host;
 use lumora_desk::runner::{Reply, Runner};
@@ -72,6 +73,8 @@ enum Event {
     Offer(String, mpsc::Sender<Result<Value, String>>),
     /// The plugin that is unpacked in this folder.
     Install(String, PathBuf, mpsc::Sender<Result<Value, String>>),
+    /// The fixtures of an MVR file, for their places.
+    Places(Vec<mvr::Fixture>, mpsc::Sender<Result<Value, String>>),
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -718,6 +721,12 @@ fn serve(
                 let _one = one()?;
                 import(file, *mode, &types, &events)
             }
+            // Read here, so a large file cannot delay the lights.
+            Call::Mvr { file } => {
+                let _one = one()?;
+                let fixtures = mvr::read(file)?;
+                ask(&events, |reply| Event::Places(fixtures, reply))
+            }
             Call::Plugin {
                 file,
                 name,
@@ -975,7 +984,9 @@ fn run(args: Args) -> Result<(), String> {
                         let done = host.wish(&mut runner, &plugin, set, act);
                         done.map(|_| json!({}))
                     }
-                    Call::Gdtf { .. } | Call::Plugin { .. } => Err("not here".into()),
+                    Call::Gdtf { .. } | Call::Mvr { .. } | Call::Plugin { .. } => {
+                        Err("not here".into())
+                    }
                 };
                 // The browser may have given up.
                 let _ = reply.send(result);
@@ -983,6 +994,10 @@ fn run(args: Args) -> Result<(), String> {
             Ok(Event::NewType(name, profile, reply)) => {
                 let added = runner.add_type(&name, profile);
                 let _ = reply.send(added.map(|_| json!({})));
+            }
+            Ok(Event::Places(fixtures, reply)) => {
+                runner.set_from("page");
+                let _ = reply.send(runner.places_from_mvr(&fixtures, 0));
             }
             Ok(Event::Offer(name, reply)) => {
                 let _ = reply.send(host.offer(&name));

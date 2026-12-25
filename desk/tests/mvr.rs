@@ -3,6 +3,7 @@
 use std::io::{Cursor, Write};
 
 use lumora_desk::mvr::{read, Address, Fixture};
+use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Place;
 
 const NAME: &str = "GeneralSceneDescription.xml";
@@ -435,4 +436,159 @@ fn three_decimals_are_enough() {
     assert!(refused("{1,0,0}{0.01,1,0}{0,0,1}{0,0,0}").contains("skewed"));
     assert!(refused("{0.707,0.707,0}{0.707,-0.707,0}{0,0,1}{0,0,0}").contains("mirrored"));
     assert!(refused("{0.707,0.707,0}{0.000,0.000,0}{0,0,1}{0,0,0}").contains("flat"));
+}
+
+const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
+const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
+const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+
+/// A desk with units 1 to 24, none of which has a place.
+fn desk() -> Runner {
+    Runner::load(PATCH, FIXTURES, PROFILE, "[]", 0).unwrap()
+}
+
+/// A fixture with this number, as many metres along x as said.
+fn numbered(name: &str, number: &str, x: i32) -> String {
+    let at = matrix(&format!("{{1,0,0}}{{0,1,0}}{{0,0,1}}{{{x}000,0,6000}}"));
+    node(
+        "Fixture",
+        name,
+        &format!("{at}<FixtureID>{number}</FixtureID>"),
+    )
+}
+
+/// What the desk says when it gets this file: the reply and the notes.
+fn get_places(r: &mut Runner, fixtures: &str) -> (String, Vec<String>) {
+    let fixtures = read(&mvr(&layer(fixtures))).unwrap();
+    let got = r.places_from_mvr(&fixtures, 0).unwrap();
+    let notes = got["notes"].as_array().unwrap().iter();
+    let notes = notes.map(|n| n.as_str().unwrap().to_string()).collect();
+    (got["reply"].as_str().unwrap().to_string(), notes)
+}
+
+fn text(r: &mut Runner, line: &str) -> Result<String, String> {
+    match r.command(line, 0)? {
+        Reply::Text(t) => Ok(t),
+        _ => panic!("{line}"),
+    }
+}
+
+fn x_of(r: &Runner, unit: usize) -> Option<f64> {
+    r.view(0).unwrap()["units"][unit - 1]["place"]["x"].as_f64()
+}
+
+#[test]
+fn units_get_the_places_of_their_numbers_in_one_undo_step() {
+    let mut r = desk();
+    text(&mut r, "place 3 9 9 9").unwrap();
+    let before = r.snapshot();
+    let file = [
+        numbered("A", "1", 1),
+        numbered("B", "2", 2),
+        numbered("C", "3", 3),
+    ]
+    .concat();
+    let (reply, notes) = get_places(&mut r, &file);
+    assert_eq!(reply, "3 units got a place");
+    assert_eq!(notes, [""; 0]);
+    let got = [1, 2, 3, 4].map(|n| x_of(&r, n));
+    assert_eq!(got, [Some(1.0), Some(2.0), Some(3.0), None]);
+    assert_eq!(r.snapshot().patch, before.patch);
+    assert!(!r.is_saved());
+
+    assert_eq!(
+        text(&mut r, "undo").unwrap(),
+        "undone: places from an MVR file"
+    );
+    assert_eq!(r.snapshot(), before);
+    text(&mut r, "redo").unwrap();
+    assert_eq!(x_of(&r, 3), Some(3.0));
+}
+
+#[test]
+fn unknown_repeated_and_missing_numbers_are_named() {
+    let mut r = desk();
+    let file = [
+        numbered("A", "1", 1),
+        numbered("Twice", "2", 2),
+        numbered("Again", "2", 5),
+        numbered("Away", "100", 1),
+        numbered("Away", "101", 1),
+        numbered("Away", "102", 1),
+        numbered("Away", "200", 1),
+        numbered("Far", "300", 1),
+        numbered("Far", "300", 2),
+        node("Fixture", "Haze", ""),
+        node("Fixture", "", ""),
+    ]
+    .concat();
+    let (reply, notes) = get_places(&mut r, &file);
+    assert_eq!(reply, "1 unit got a place");
+    assert_eq!(
+        notes,
+        [
+            "Not patched: 100-102, 200",
+            "In the file more than once, so not used: 2, 300",
+            "Without a number: Haze, (no name)",
+        ]
+    );
+    assert_eq!((x_of(&r, 1), x_of(&r, 2)), (Some(1.0), None));
+}
+
+#[test]
+fn a_file_that_fits_no_unit_makes_no_undo_step() {
+    let mut r = desk();
+    text(&mut r, "place 1 7 0 0").unwrap();
+    let (reply, notes) = get_places(&mut r, &numbered("A", "100", 1));
+    assert_eq!(reply, "No unit got a place");
+    assert_eq!(notes, ["Not patched: 100"]);
+    let (_, notes) = get_places(&mut r, "");
+    assert_eq!(notes, ["The file has no fixtures"]);
+    // Nor does one that says what the show says already.
+    let same = node(
+        "Fixture",
+        "A",
+        &(matrix("{1,0,0}{0,1,0}{0,0,1}{7000,0,0}") + "<FixtureID>1</FixtureID>"),
+    );
+    assert_eq!(get_places(&mut r, &same).0, "1 unit got a place");
+    assert!(text(&mut r, "undo").unwrap().contains("place 1 7 0 0"));
+}
+
+#[test]
+fn a_long_reply_stays_short() {
+    let mut r = desk();
+    // Every other number, so that none of them run together.
+    let unknown = (0..2000).map(|i| numbered("A", &(100 + 2 * i).to_string(), 0));
+    let long = "x".repeat(100);
+    let nameless = (0..2000).map(|_| node("Fixture", &long, ""));
+    let (_, notes) = get_places(&mut r, &unknown.chain(nameless).collect::<String>());
+    assert!(notes[0].starts_with("Not patched: 100, 102, "));
+    assert!(notes[0].ends_with(", 138 and 1980 more"), "{}", notes[0]);
+    assert!(notes[1].ends_with("... and 1990 more"), "{}", notes[1]);
+    assert!(notes.iter().all(|n| n.len() < 600));
+}
+
+#[test]
+fn places_end_what_a_recording_could_redo() {
+    let mut r = desk();
+    for line in ["record", "f 1", "dimmer 50", "undo"] {
+        text(&mut r, line).unwrap();
+    }
+    get_places(&mut r, &numbered("A", "1", 1));
+    for line in ["undo", "redo", "macro 1 probe"] {
+        text(&mut r, line).unwrap();
+    }
+    let kept = r.snapshot().dumps();
+    assert!(kept.contains("\"probe\""), "{kept}");
+    assert!(!kept.contains("dimmer 50"), "{kept}");
+
+    // A file that changes nothing is no step, so Redo still can.
+    for line in ["record", "f 1", "dimmer 50", "undo"] {
+        text(&mut r, line).unwrap();
+    }
+    get_places(&mut r, &numbered("A", "100", 1));
+    for line in ["redo", "macro 2 again"] {
+        text(&mut r, line).unwrap();
+    }
+    assert!(r.snapshot().dumps().contains("dimmer 50"));
 }
