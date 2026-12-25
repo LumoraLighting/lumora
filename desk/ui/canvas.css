@@ -137,6 +137,28 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .unit[aria-pressed=true] { border-color: var(--text); background: var(--chosen); }
 .unit[aria-pressed=mixed] { border: 1px dashed var(--text); }
 
+/* Setlist */
+.setlist { display: flex; flex-direction: column; gap: var(--gap); height: 100%; overflow-y: auto; }
+.setlist [hidden] { display: none; }
+.setlist input:focus-visible { outline-offset: -2px; } /* or it is cut off at the edges */
+.setlist-play { display: grid; grid-template-columns: 1fr 2fr; gap: var(--gap); }
+.setlist-play button { min-height: 44px; font-weight: var(--weight-strong); }
+.setlist-scroll { position: relative; flex: 1 0 96px; height: 0; overflow-y: auto; }
+.setlist-songs { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.setlist-songs button { width: 100%; display: grid; grid-template-columns: 2.2em minmax(0, 1fr); column-gap: 8px; align-items: baseline; padding: 4px 8px; text-align: left; line-height: 1.25; overflow-wrap: anywhere; background: none; border: 1px solid transparent; border-left: 5px solid transparent; }
+.setlist-songs b { font-weight: var(--weight); }
+.setlist-songs small, .setlist-songs span { color: var(--muted); font-size: var(--size-small); }
+.setlist-songs span { grid-column: 2; }
+.setlist-songs [aria-current] { background: var(--live); border-left-color: var(--go); }
+.setlist-songs [aria-pressed=true] { border-color: var(--text); }
+.setlist-change { display: grid; gap: var(--gap); }
+.setlist-change input { width: 100%; min-width: 0; }
+.setlist-does { margin: 0; color: var(--muted); font-size: var(--size-small); overflow-wrap: anywhere; }
+.setlist-tools { display: flex; flex-wrap: wrap; gap: var(--gap); }
+.setlist-tools button { flex: 1; }
+.setlist-add { display: flex; gap: var(--gap); }
+.setlist-add input { flex: 1; min-width: 0; width: 0; }
+
 /* Cues */
 .cues { list-style: none; padding: 0; display: grid; gap: 2px; position: relative; }
 .cues button { width: 100%; background: none; text-align: left; display: grid; grid-template-columns: 2.6em 1fr auto; gap: 8px; align-items: center; padding: 4px 12px; border: 0; border-left: 5px solid transparent; border-radius: 0 var(--round) var(--round) 0; overflow-wrap: anywhere; }
