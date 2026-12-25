@@ -3497,6 +3497,8 @@ impl Editor {
         if !fits {
             return Err(format!("{called} has {len} {part}s"));
         }
+        // Where each action or step goes, if they get other places.
+        let mut moved: Option<Box<dyn Fn(usize) -> Vec<usize>>> = None;
         match (part, rest) {
             (_, ["insert"]) => {
                 if len + count > most {
@@ -3505,14 +3507,27 @@ impl Editor {
                 in_real_time(&mut effect, part)?;
                 let parts = parts_of(&mut effect, part)?;
                 // It goes round, so the last one is before the first.
-                let before = parts.get((from + len - 1) % len.max(1));
+                let source = (from + len - 1) % len.max(1);
+                let before = parts.get(source);
                 let new = before.ok_or("the effect is gone")?.clone();
+                moved = Some(Box::new(move |i| {
+                    let mut to = vec![if i < from { i } else { i + count }];
+                    if i == source {
+                        to.extend(from..from + count);
+                    }
+                    to
+                }));
                 parts.splice(from..from, vec![new; count]);
                 fit_cycle(&mut effect, part)?;
             }
             (_, ["delete"]) => {
                 in_real_time(&mut effect, part)?;
                 parts_of(&mut effect, part)?.drain(from..last);
+                moved = Some(Box::new(move |i| match i {
+                    i if i < from => vec![i],
+                    i if i < last => Vec::new(),
+                    i => vec![i - count],
+                }));
                 // If too few are left, the engine says how many there must be.
                 fit_cycle(&mut effect, part)?;
             }
@@ -3533,9 +3548,11 @@ impl Editor {
                 fit_cycle(&mut effect, part)?;
             }
             ("action", ["take"]) => {
-                let levels = self.taken()?;
+                let taken = self.taken()?;
                 for one in &mut parts_of(&mut effect, part)?[from..last] {
-                    for (attribute, level) in &levels {
+                    for (attribute, units) in &taken {
+                        let old = one["levels"].get(attribute);
+                        let level = self.taken_into(old, attribute, units)?;
                         one["levels"][attribute] = json!(level);
                     }
                 }
@@ -3575,6 +3592,9 @@ impl Editor {
         let said = format!("{called}: {part} {}", words.join(" "));
         self.edit(|s, _, _| {
             s.save_changed(&number, &effect, &kinds)?;
+            if let Some(to) = moved {
+                s.show.deleted.move_levels(&id, to);
+            }
             Ok(said)
         })
     }
@@ -3592,6 +3612,11 @@ impl Editor {
         match words {
             ["preset", which @ ..] if !which.is_empty() => {
                 let ids = self.presets_named(which)?;
+                let ranged = which.contains(&"thru")
+                    && self.state.show.presets.find(&which.join(" ")).is_err();
+                if count == 1 && ranged {
+                    return Err("thru spreads over several, as in action 1 thru 4".into());
+                }
                 let each = ids.iter().take(count).map(|id| self.preset_levels(id));
                 let each: Vec<_> = each.collect::<Result<_, _>>()?;
                 Ok(each.iter().cycle().take(count).cloned().collect())
@@ -3677,8 +3702,8 @@ impl Editor {
         }
     }
 
-    /// The values of the programmer as levels, by attribute.
-    fn taken(&self) -> Result<BTreeMap<String, library::Level>, String> {
+    /// The values of the programmer, by attribute and then by unit or cell.
+    fn taken(&self) -> Result<BTreeMap<String, BTreeMap<String, u16>>, String> {
         let mut found: BTreeMap<String, BTreeMap<String, u16>> = BTreeMap::new();
         for ((unit, name), entry) in self.state.own() {
             if effects::split(name).is_some() {
@@ -3695,8 +3720,65 @@ impl Editor {
         if found.is_empty() {
             return Err("the programmer has no values that an effect can move".into());
         }
-        let each = found.into_iter();
-        Ok(each.map(|(a, units)| (a, level_of(units))).collect())
+        Ok(found)
+    }
+
+    /// The level of an action after `take`: what was taken, and for the units
+    /// that have none of that, what the level was before.
+    fn taken_into(
+        &self,
+        old: Option<&serde_json::Value>,
+        attribute: &str,
+        taken: &BTreeMap<String, u16>,
+    ) -> Result<library::Level, String> {
+        use library::Level;
+        let Some(old) = old else {
+            return Ok(level_of(taken.clone()));
+        };
+        let old = match old.get("Preset").and_then(serde_json::Value::as_str) {
+            Some(id) => {
+                let show = &self.state.show;
+                let sources = Sources::new(&self.kinds, &show.families, &show.variables);
+                preset_level(show, &sources, id, attribute)
+            }
+            None => Level::deserialize(old).map_err(|e| e.to_string())?,
+        };
+        let has = self.kinds.having(&self.kinds.order, attribute);
+        let has = has.iter().filter(|t| self.fades(t, attribute));
+        // A cell goes with its unit.
+        let others: Vec<String> = has
+            .filter(|t| !taken.contains_key(&t.unit))
+            .map(|t| cells::id(&t.unit, t.cell))
+            .filter(|id| !taken.contains_key(id))
+            .collect();
+        Ok(match old {
+            Level::Value(value) => {
+                let mut units: BTreeMap<_, _> = others.into_iter().map(|id| (id, value)).collect();
+                units.extend(taken.clone());
+                level_of(units)
+            }
+            Level::Units(old) => {
+                let mut units = (*old).clone();
+                units.retain(|id, _| {
+                    let unit = cells::from_id(id).map_or(id.as_str(), |(unit, _)| unit);
+                    !taken.contains_key(id) && !taken.contains_key(unit)
+                });
+                match units.is_empty() {
+                    true => level_of(taken.clone()),
+                    false => {
+                        units.extend(taken.clone());
+                        Level::Units(Arc::new(units))
+                    }
+                }
+            }
+            _ if others.is_empty() => level_of(taken.clone()),
+            _ => {
+                return Err(format!(
+                    "{attribute} is background there, which cannot be kept for only some units. \
+                     Set it on all units with {attribute}, or give the action a level first"
+                ))
+            }
+        })
     }
 
     /// `random ATTRIBUTE LOW HIGH`
