@@ -193,8 +193,9 @@ fn every_action_can_be_done_as_it_says() {
                     r.command(line, 0).unwrap();
                 }
             }
-            // A unit is turned where it hangs.
-            if action.word() == "turn" {
+            // A unit is turned where it hangs, and a spread by place needs it too.
+            let by_place = action.form.contains(" along ") || action.form.contains(" from X");
+            if action.word() == "turn" || action.word() == "spread" && by_place {
                 r.command("place 1 thru 2 0 0 6", 0).unwrap();
             }
             // These ask about a show that is not saved.

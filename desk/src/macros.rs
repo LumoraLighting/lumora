@@ -53,6 +53,11 @@ fn shape(line: &str, sets: bool) -> Option<String> {
         "level" if words.len() > 1 => {
             words.remove(1);
         }
+        // Before the axis or the point, the value is not last.
+        "spread" if words.iter().any(|&w| w == "along" || w == "from") => {
+            let at = words.iter().position(|&w| w == "along" || w == "from")?;
+            words.remove(at.checked_sub(1)?);
+        }
         word if VALUES.contains(&word) => {
             words.pop();
         }

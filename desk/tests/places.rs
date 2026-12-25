@@ -674,3 +674,217 @@ fn a_new_show_with_the_same_lamps_keeps_the_targets() {
     assert!(new != id && new != gone);
     assert!(r.blank(false).targets.is_empty());
 }
+
+/// The phase that each unit, or each of its cells, gets for an attribute, by
+/// what is stored of the programmer. 65536 is a cycle, and one that is a part
+/// `p` of a cycle behind the first has `65536 * (1 - p)`.
+fn phases(r: &mut Runner, attribute: &str) -> Vec<(u64, u64)> {
+    run(r, "store 99");
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    run(r, "undo");
+    let name = format!("{attribute}.phase");
+    let changes = show["cues"][0]["changes"].as_array().unwrap();
+    let of = changes.iter().filter(|c| c["attribute"] == name.as_str());
+    let number = |c: &Value| c["fixture"].as_str().unwrap()["unit-".len()..].parse();
+    let mut all: Vec<(u64, u64)> = of
+        .map(|c| (number(c).unwrap(), c["value"].as_u64().unwrap()))
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+/// Units 1 to 4 with a wave on the dimmer, hung at these places.
+fn waving(places: [&str; 4]) -> Runner {
+    let mut r = patched();
+    for (n, place) in places.iter().enumerate() {
+        run(&mut r, &format!("place {} {place}", n + 1));
+    }
+    run(&mut r, "f 1 thru 4");
+    run(&mut r, "wave dimmer 100");
+    r
+}
+
+#[test]
+fn a_spread_goes_by_where_units_hang_along_each_axis() {
+    // 0, 1, 4 and 10 metres along: 0, .075, .3 and .75 of a cycle behind.
+    let along = [(1, 0), (2, 60621), (3, 45876), (4, 16384)];
+    // In another order than they are selected, and with other axes not equal.
+    for (axis, places) in [
+        ("x", ["-3 9 1", "-2 7 5", "1 5 2", "7 1 3"]),
+        ("y", ["9 -3 1", "7 -2 5", "5 1 2", "1 7 3"]),
+        ("z", ["9 1 -3", "7 5 -2", "5 2 1", "1 3 7"]),
+    ] {
+        let mut r = waving(places);
+        let line = format!("spread 100 along {axis}");
+        assert_eq!(
+            run(&mut r, &line),
+            format!("spread 100% on dimmer along {axis}")
+        );
+        assert_eq!(phases(&mut r, "dimmer"), along, "{axis}");
+    }
+    let mut r = waving(["10 0 0", "4 0 0", "1 0 0", "0 0 0"]);
+    run(&mut r, "spread dimmer 50 along x");
+    assert_eq!(
+        phases(&mut r, "dimmer"),
+        [(1, 40960), (2, 55706), (3, 63079), (4, 0)]
+    );
+}
+
+#[test]
+fn evenly_hung_units_spread_as_plain_spread_does() {
+    let mut r = waving(["0 0 0", "1 0 0", "2 0 0", "3 0 0"]);
+    run(&mut r, "spread 100");
+    let plain = phases(&mut r, "dimmer");
+    run(&mut r, "spread 0");
+    run(&mut r, "spread 100 along x");
+    assert_eq!(phases(&mut r, "dimmer"), plain);
+}
+
+#[test]
+fn a_spread_goes_by_the_distance_from_a_point() {
+    // 1, 2, 5 and 5 metres from 1 2 3: three places, so 0, 1/6, 2/3 and 2/3.
+    let mut r = waving(["2 2 3", "1 0 3", "4 6 3", "1 2 -2"]);
+    assert_eq!(
+        run(&mut r, "spread 100 from 1 2 3"),
+        "spread 100% on dimmer from 1 2 3"
+    );
+    assert_eq!(
+        phases(&mut r, "dimmer"),
+        [(1, 0), (2, 54614), (3, 21846), (4, 21846)]
+    );
+}
+
+#[test]
+fn units_within_a_millimetre_are_at_the_same_place() {
+    let mut r = waving(["1 0 0", "1.0009 0 0", "1.001 0 0", "1.0021 0 0"]);
+    run(&mut r, "spread 100 along x");
+    assert_eq!(
+        phases(&mut r, "dimmer"),
+        [(1, 0), (2, 0), (3, 0), (4, 32768)]
+    );
+    // All at one place start together.
+    run(&mut r, "spread 100 along y");
+    assert_eq!(phases(&mut r, "dimmer"), [(1, 0), (2, 0), (3, 0), (4, 0)]);
+}
+
+#[test]
+fn a_spread_by_place_gives_all_cells_of_a_unit_the_same() {
+    let mut r = patched();
+    run(&mut r, "patch 8 bar 3.1");
+    run(&mut r, "place 7 5 0 0");
+    run(&mut r, "place 8 -5 0 0");
+    run(&mut r, "f 7 8");
+    run(&mut r, "wave cyan 100");
+    run(&mut r, "spread 100 along x");
+    for cell in 1..=8 {
+        let got = phases(&mut r, &format!("cyan.{cell}"));
+        assert_eq!(got, [(7, 32768), (8, 0)], "{cell}");
+    }
+    // Also cells that are selected one by one.
+    run(&mut r, "f 7.2 8.1 7.1");
+    run(&mut r, "spread 50 along x");
+    assert_eq!(phases(&mut r, "cyan.1"), [(7, 49152), (8, 0)]);
+    // Cell 2 of unit 8 is not selected and keeps what it had.
+    assert_eq!(phases(&mut r, "cyan.2"), [(7, 49152), (8, 0)]);
+}
+
+#[test]
+fn pan_and_tilt_of_a_unit_stay_together_in_a_spread_by_place() {
+    let mut r = patched();
+    run(&mut r, "place 1 thru 3 0 thru 2 0 6");
+    // Unit 1 has only pan, so the two attributes are not on the same units.
+    run(&mut r, "f 1 thru 3");
+    run(&mut r, "steps pan 10 -10");
+    run(&mut r, "f 2 thru 3");
+    run(&mut r, "steps tilt 10 -10");
+    run(&mut r, "f 1 thru 3");
+    run(&mut r, "spread 100 along x");
+    let pan = phases(&mut r, "pan");
+    assert_eq!(pan, [(1, 0), (2, 43691), (3, 21846)]);
+    assert_eq!(phases(&mut r, "tilt"), pan[1..]);
+    // One alone is changed alone, as with plain spread.
+    run(&mut r, "spread pan 50 along x");
+    assert_eq!(phases(&mut r, "tilt"), pan[1..]);
+    assert_eq!(phases(&mut r, "pan"), [(1, 0), (2, 54614), (3, 43691)]);
+}
+
+#[test]
+fn a_spread_by_place_is_one_step_to_undo() {
+    let mut r = waving(["0 0 0", "1 0 0", "4 0 0", "10 0 0"]);
+    let before = phases(&mut r, "dimmer");
+    run(&mut r, "spread 100 along x");
+    // Reading stores and undoes, so go back before it.
+    run(&mut r, "undo");
+    assert_eq!(phases(&mut r, "dimmer"), before);
+    run(&mut r, "spread 100 along x");
+    let after = phases(&mut r, "dimmer");
+    assert_ne!(before, after);
+    run(&mut r, "spread 50 along x");
+    run(&mut r, "undo");
+    assert_eq!(phases(&mut r, "dimmer"), after);
+}
+
+#[test]
+fn a_spread_by_place_that_cannot_be_changes_nothing() {
+    let mut r = waving(["0 0 0", "1 0 0", "4 0 0", "10 0 0"]);
+    run(&mut r, "place 3 off");
+    let before = phases(&mut r, "dimmer");
+    for line in ["spread 100 along x", "spread dimmer 100 from 0 0 0"] {
+        assert_eq!(
+            r.command(line, 0).unwrap_err(),
+            "unit 3 has no place. Say first where it hangs, for example place 3 0 0 6"
+        );
+    }
+    // Also one that is selected and has no effect.
+    run(&mut r, "f 1 thru 6");
+    assert_eq!(
+        r.command("spread 100 along x", 0).unwrap_err(),
+        "units 3, 5, 6 have no place. Say first where they hang, for example place 3 0 0 6"
+    );
+    run(&mut r, "f 1 2");
+    for line in [
+        "spread -1 along x",
+        "spread 1001 from 0 0 0",
+        "spread 100 along w",
+        "spread 100 along",
+        "spread 100 from 0 0",
+        "spread 100 from 0 0 1001",
+        "spread along x",
+        "spread pan 100 along x",
+    ] {
+        assert!(r.command(line, 0).is_err(), "{line}");
+    }
+    assert_eq!(phases(&mut r, "dimmer"), before);
+}
+
+#[test]
+fn a_spread_by_place_is_named_and_recorded_as_other_actions() {
+    let mut r = waving(["0 0 0", "1 0 0", "4 0 0", "10 0 0"]);
+    run(&mut r, "key F5 spread 100 along x");
+    run(&mut r, "key F6 spread dimmer 50 from 0 0 0");
+    let keys = r.view(0).unwrap()["keys"].to_string();
+    for does in [
+        "Spread the effects by where units hang: spread 100 along x",
+        "Spread the effects by the distance from a point: spread dimmer 50 from 0 0 0",
+    ] {
+        assert!(keys.contains(does), "{keys}");
+    }
+    // Of a value that is dragged, only the last is a step.
+    run(&mut r, "record");
+    for line in [
+        "spread 10 along x",
+        "spread 20 along x",
+        "spread 30 from 0 0 0",
+        "spread 40 from 0 0 0",
+    ] {
+        r.command_in(Some(1), line, 0).unwrap();
+    }
+    run(&mut r, "macro Fan");
+    let macros = run(&mut r, "macros");
+    for gone in ["spread 10", "spread 30"] {
+        assert!(!macros.contains(gone), "{macros}");
+    }
+    for kept in ["spread 20 along x", "spread 40 from 0 0 0"] {
+        assert!(macros.contains(kept), "{macros}");
+    }
+}
