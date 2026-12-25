@@ -752,3 +752,50 @@ fn the_page_is_told_which_variables_an_effect_goes_by() {
     run(&mut r, 0, &["follow dimmer 50 my size"]);
     assert_eq!(by(&r), (json!(1), json!(0)));
 }
+
+#[test]
+fn follow_by_changes_only_the_variable_of_follows() {
+    let mut r = open("[]");
+    run(&mut r, 0, &["variable a 100", "variable b 50"]);
+    run(&mut r, 0, &["f 1", "follow dimmer 80 a"]);
+    run(&mut r, 0, &["f 2", "follow dimmer 40 a"]);
+    run(&mut r, 0, &["f 3", "wave dimmer 20"]);
+    run(&mut r, 0, &["f 1 thru 4", "follow dimmer by b"]);
+    let effect = |r: &mut Runner, unit: u16| {
+        run(r, 0, &[&format!("f {unit}")]);
+        told(r, "dimmer")
+    };
+    for (unit, to) in [(1, 80.0), (2, 40.0)] {
+        let e = effect(&mut r, unit);
+        assert_eq!((&e["name"], &e["size_by"]), (&json!("follow"), &json!(2)));
+        assert!((e["to"].as_f64().unwrap() - to).abs() < 0.01, "{unit}");
+    }
+    assert_eq!(effect(&mut r, 3)["size_by"], 0);
+    assert!(effect(&mut r, 4).is_null());
+    // A wave has none.
+    run(&mut r, 0, &["f 3"]);
+    for (line, want) in [
+        ("follow by a", "the selected units have no follow"),
+        ("follow by off", "no variable off"),
+    ] {
+        assert_eq!(r.command(line, 0).unwrap_err(), want);
+    }
+}
+
+#[test]
+fn new_never_touches_a_variable_that_is_there() {
+    let mut r = open("[]");
+    say(&mut r, "variable my size 30");
+    for name in ["My  Size", "my,size"] {
+        let line = format!("variable {name} new");
+        let e = r.command(&line, 0).unwrap_err();
+        assert_eq!(e, "variable 1 has this name already", "{name}");
+    }
+    // A number is another way to say which, and not a name.
+    for name in ["+1", "1"] {
+        assert!(r.command(&format!("variable {name} new"), 0).is_err());
+    }
+    assert_eq!(variables(&r), json!([one(1, "my size", 30.0)]));
+    say(&mut r, "variable pace new");
+    assert_eq!(variables(&r)[1], one(2, "pace", 100.0));
+}

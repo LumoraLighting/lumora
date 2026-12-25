@@ -460,9 +460,17 @@ impl Runner {
         self.set_level(number, level, now_us)
     }
 
-    /// `variable NAME PERCENT`, which makes the variable if there is none, and
-    /// `variable NAME off`.
+    /// `variable NAME PERCENT`, which makes the variable if there is none,
+    /// `variable NAME new`, which only makes it, and `variable NAME off`.
     fn variable(&mut self, words: &str, now_us: i64) -> Result<String, String> {
+        if words.split_whitespace().next_back() == Some("new") {
+            let reply = self.change("variable", words, now_us)?;
+            // The new one has the highest number.
+            let made = self.editor.show().variables.iter().last();
+            let number = made.ok_or("the variable is gone")?.0;
+            self.set_level(number, u16::MAX, now_us)?;
+            return Ok(reply);
+        }
         let found = words.rsplit_once(char::is_whitespace);
         let level = found.and_then(|(name, level)| Some((name, percent(level)?)));
         let Some((name, level)) = level else {

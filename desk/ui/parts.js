@@ -1392,10 +1392,8 @@ function variables(body) {
     event.preventDefault();
     const text = fresh.value.trim().replace(/\s+/g, " ");
     if (!text) return say("Give the variable a name first.", true);
-    // With a number first, the command would take it for the number of another.
-    if (/^\d/.test(text)) return say("Start the name with a letter.", true);
-    if (state.variables.some((v) => v.name.toLowerCase() === text.toLowerCase())) return say(`${text} is there already.`, true);
-    ask(`variable ${text} 100`);
+    // Lumora says if the name is taken. No variable that is there is changed.
+    ask(`variable ${text} new`);
     fresh.value = "";
   });
   box.append(rack, picked, form);

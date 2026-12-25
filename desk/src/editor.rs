@@ -2092,6 +2092,12 @@ impl Editor {
             ("size" | "speed", [attribute, "by", name @ ..]) if !name.is_empty() => {
                 self.by_variable(running, word, Some(attribute), &name.join(" "))
             }
+            ("follow", ["by", name @ ..]) if !name.is_empty() => {
+                self.by_variable(running, word, None, &name.join(" "))
+            }
+            ("follow", [attribute, "by", name @ ..]) if !name.is_empty() => {
+                self.by_variable(running, word, Some(attribute), &name.join(" "))
+            }
             // A number first is a cue, see below.
             ("follow", [attribute, rest @ ..])
                 if rest.len() >= 2 && attribute.parse::<f64>().is_err() =>
@@ -2150,6 +2156,11 @@ impl Editor {
             ("variable", [name @ .., "off"]) if !name.is_empty() => {
                 let name = name.join(" ");
                 self.edit(|s, _, _| s.remove_variable(&name))
+            }
+            // Only makes one, and never touches one that is there.
+            ("variable", [name @ .., "new"]) if !name.is_empty() => {
+                let name = name.join(" ");
+                self.edit(|s, _, _| s.make_variable(&name))
             }
             ("variable", [name @ .., level]) if !name.is_empty() => {
                 let name = name.join(" ");
@@ -2579,7 +2590,8 @@ impl Editor {
         self.edit(|s, _, _| s.effect(running, &units, "follow", &attributes, &goals, variable))
     }
 
-    /// `size by NAME` and `speed by NAME`, or `off` for no variable.
+    /// `size by NAME` and `speed by NAME`, or `off` for no variable, and
+    /// `follow by NAME`.
     fn by_variable(
         &mut self,
         running: &Running,
@@ -2588,7 +2600,8 @@ impl Editor {
         name: &str,
     ) -> Result<String, String> {
         let variable = match name {
-            "off" => 0,
+            // A follow cannot go without one.
+            "off" if word != "follow" => 0,
             name => self.variable(name)?,
         };
         let units = self.selected();
@@ -5119,20 +5132,26 @@ impl State {
         variable: u16,
     ) -> Result<String, String> {
         let param = match word {
-            "size" => Param::Sizeby,
-            _ => Param::Speedby,
+            "speed" => Param::Speedby,
+            _ => Param::Sizeby,
         };
+        let follow = word == "follow";
         let mut found = self.effects(running, units, only)?;
-        // The variable of a follow is what it goes by, and it has no speed.
+        // The variable of a follow is what it goes by, and it has no speed. Only
+        // `follow by` changes that one.
         found.retain(|attribute, units| {
             units.retain(|t| {
                 let (unit, name) = t.key(attribute);
-                self.param(running, &unit, &name, Param::Form) != Some(Form::Follow.code())
+                let form = self.param(running, &unit, &name, Param::Form);
+                (form == Some(Form::Follow.code())) == follow
             });
             !units.is_empty()
         });
         if found.is_empty() {
-            return Err("the selected units have no such effect, apart from follow".into());
+            return Err(match follow {
+                true => "the selected units have no follow".into(),
+                false => "the selected units have no such effect, apart from follow".into(),
+            });
         }
         for (attribute, units) in &found {
             for target in units {

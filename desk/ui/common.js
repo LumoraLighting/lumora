@@ -775,8 +775,7 @@ function effectsPanel(e) {
     stop.addEventListener("click", () => run(...attributes.map((a) => `stop ${a}`)));
     row.sizeBy = byChoice("Size by", (n) => each("size", `by ${n}`));
     row.speedBy = byChoice("Speed by", (n) => each("speed", `by ${n}`));
-    // Sent with the value that it goes towards now.
-    row.follow = byChoice("Follow", (n) => attributes.map((a) => `follow ${a} ${exact(row.goal)} ${n}`));
+    row.follow = byChoice("Follow", (n) => each("follow", `by ${n}`));
     const varied = make("div", "varied");
     varied.append(row.sizeBy.e, row.speedBy.e, row.follow.e);
     row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop, row.by.e, varied);
@@ -824,10 +823,11 @@ function effectsPanel(e) {
       // Follow has no cycle, and its value needs the name of its variable.
       const follow = effect.name === "follow";
       for (const e of [row.to.e, row.pace, row.speed.e, row.spread.e, row.by.e]) e.hidden = follow;
-      row.goal = effect.to;
       row.follow.e.hidden = !follow;
-      if (follow) row.follow.draw(effect.size_by, variables, false);
-      for (const [choice, by] of [[row.sizeBy, effect.size_by], [row.speedBy, effect.speed_by]]) {
+      // A row can have several attributes, which can differ.
+      const same = (key) => (names.every((n) => found.get(n)[key] === effect[key]) ? effect[key] : null);
+      if (follow) row.follow.draw(same("size_by"), variables, false);
+      for (const [choice, by] of [[row.sizeBy, same("size_by")], [row.speedBy, same("speed_by")]]) {
         choice.e.hidden = follow || (!variables.length && by === 0);
         if (!follow) choice.draw(by, variables, true);
       }
