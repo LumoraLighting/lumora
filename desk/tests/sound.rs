@@ -1315,3 +1315,26 @@ fn only_the_user_chooses_what_follows_the_sound() {
         assert!(runner.command(line, 0).is_err(), "{line}");
     }
 }
+
+#[test]
+fn what_is_set_right_after_following_ends_stays() {
+    let loud = sine(125.0, 0.1);
+    // As the lines of one batch, with no time to listen in between.
+    for (end, other) in [
+        ("sound follow off", 50.0),
+        ("sound follow other all", 0.0),
+        ("sound input off", 50.0),
+    ] {
+        let mut desk = follow_desk();
+        desk.say("variable other 50");
+        desk.say("sound follow size all");
+        assert_eq!(after(&mut desk, &loud), 28.2);
+        say(&mut desk.runner, end);
+        assert_eq!((level(&desk, 0), level(&desk, 1)), (0.0, other), "{end}");
+        say(&mut desk.runner, "variable size 50");
+        desk.look();
+        tick(&mut desk);
+        tick(&mut desk);
+        assert_eq!(level(&desk, 0), 50.0, "{end}");
+    }
+}

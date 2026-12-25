@@ -455,6 +455,9 @@ pub struct Runner {
     input_lost: bool,
     /// The variable that was last set from the sound.
     followed: Option<u16>,
+    /// That variable, once it is at 0 as no input is chosen. Then what else
+    /// sets it stays.
+    rested: Option<u16>,
 }
 
 /// The gesture of all faders of inputs, so that a macro that is recorded keeps
@@ -715,6 +718,7 @@ impl Runner {
             heard_at: None,
             input_lost: false,
             followed: None,
+            rested: None,
             linked: RefCell::new(None),
             places: RefCell::new(None),
             fade,
@@ -1331,6 +1335,9 @@ impl Runner {
         }
         if self.sound_input() != heard.as_deref() || self.sound_follow() != follow {
             self.forget_level();
+            // At once, so that what the next command sets is not taken back. If
+            // the engine does not take it, `listen` tries again.
+            let _ = self.set_followed(now_us);
         }
         let reply = reply?;
         if matches!(reply, Reply::Text(_)) {
@@ -1501,18 +1508,21 @@ impl Runner {
             self.set_variable(old, 0, now_us)?;
         }
         self.followed = wanted;
-        let Some(number) = wanted else {
+        let idle = self.sound_input().is_none();
+        let Some(number) = wanted.filter(|&n| !(idle && self.rested == Some(n))) else {
+            self.rested = self.rested.filter(|&n| wanted == Some(n));
             return Ok(());
         };
         let fresh = self.heard_at.is_some_and(|at| at.elapsed() < STALE);
-        let level = match fresh && !self.input_lost && self.sound_input().is_some() {
+        let level = match fresh && !self.input_lost && !idle {
             true => self.level_heard,
             false => 0,
         };
-        match self.levels[usize::from(number - 1)] == Some(level) {
-            true => Ok(()),
-            false => self.set_variable(number, level, now_us),
+        if self.levels[usize::from(number - 1)] != Some(level) {
+            self.set_variable(number, level, now_us)?;
         }
+        self.rested = idle.then_some(number);
+        Ok(())
     }
 
     /// Take in what waits of the sound, but not all at once. Returns whether
