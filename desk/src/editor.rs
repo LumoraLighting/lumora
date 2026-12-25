@@ -11,7 +11,7 @@ use std::net::SocketAddrV4;
 use std::sync::Arc;
 
 use crate::actions;
-use crate::aim::{aim, floor, Angles, Lamp, Travel};
+use crate::aim::{aim, direction, floor, Angles, Lamp, Travel};
 use crate::earlier;
 use crate::families::{self, Families};
 use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
@@ -3284,32 +3284,55 @@ impl Editor {
     /// Where the beam of a unit comes down on the floor. `None` if it has no
     /// place, it is not known where it points, or the beam does not go down.
     fn floor_spot(&self, unit: &str, now: impl Fn(&str, &str) -> Option<u16>) -> Option<[f64; 3]> {
-        let place = self.state.show.place(unit)?;
+        let (lamp, angles) = self.pose(unit, now)?;
         // From under the floor, a beam could only meet it going up.
-        if place.z < 0.0 {
+        if lamp.position[2] < 0.0 {
             return None;
         }
+        floor(&lamp, angles?)
+    }
+
+    /// The way the beam of a unit goes, for the control page. A unit without pan
+    /// and tilt in degrees has the direction of the lamp itself. `None` if it has
+    /// no place. Rounded, without -0, so that it only changes when the beam does.
+    pub fn beam(&self, unit: &str, now: impl Fn(&str, &str) -> Option<u16>) -> Option<[f64; 3]> {
+        let (lamp, angles) = self.pose(unit, now)?;
+        let beam = direction(&lamp, angles.unwrap_or_default())?;
+        Some(beam.map(|v| (v * 1e4).round() / 1e4 + 0.0))
+    }
+
+    /// How a unit hangs, and its pan and tilt by `now`, at the default of the
+    /// type where `now` has nothing. `None` if it has no place. The angles are
+    /// `None` if it has pan or tilt that is not in degrees.
+    fn pose(
+        &self,
+        unit: &str,
+        now: impl Fn(&str, &str) -> Option<u16>,
+    ) -> Option<(Lamp, Option<Angles>)> {
+        let place = self.state.show.place(unit)?;
         let profile = self.kinds.profile(unit)?;
         // A unit that cannot turn this way is in the middle.
         let angle = |axis: &str| {
-            if !profile.names().any(|name| cells::plain(name).0 == axis) {
+            // The start is looked at first, as this is asked for every unit of
+            // each state and `plain` makes a new string.
+            let is_axis = |name: &str| name.starts_with(axis) && cells::plain(name).0 == axis;
+            if !profile.names().any(is_axis) {
                 return Some(0.0);
             }
             let travel = Travel::new(profile.physical(axis)?)?;
             let default = || u16::try_from(profile.default(axis)?).ok();
             Some(travel.angle(now(unit, axis).or_else(default)?))
         };
-        let angles = Angles {
-            pan: angle("pan")?,
-            tilt: angle("tilt")?,
-        };
+        let angles = angle("pan")
+            .zip(angle("tilt"))
+            .map(|(pan, tilt)| Angles { pan, tilt });
         let lamp = Lamp {
             position: [place.x, place.y, place.z],
             rx: place.rx,
             ry: place.ry,
             rz: place.rz,
         };
-        floor(&lamp, angles)
+        Some((lamp, angles))
     }
 
     /// `output 1 thru 4 artnet 10.0.0.5`
