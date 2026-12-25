@@ -62,6 +62,7 @@ use crate::snapshots::Playing;
 use crate::songs::Song;
 use crate::sound;
 use crate::track;
+use crate::users;
 use crate::why;
 
 const APP: &str = "app NAME look, play or change lets a program in. app NAME key, app NAME remove, app all on or app all off";
@@ -270,6 +271,8 @@ pub enum Reply {
     Plugins(Order),
     /// For [`crate::apps::Apps::order`].
     Apps(apps::Order),
+    /// For [`crate::users::Users::order`].
+    Users(users::Order),
     /// For [`crate::osc::Listener::order`].
     Osc(osc::Order),
 }
@@ -2308,6 +2311,11 @@ impl Runner {
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
             ("apps", "") => return Ok(Reply::Apps(apps::Order::List)),
             ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
+            ("users", "") => return Ok(Reply::Users(users::Order::List)),
+            ("user", words) => {
+                let order = users::order(words).ok_or_else(|| actions::wrong_use("user"))?;
+                return order.map(Reply::Users);
+            }
             ("midi", "") => return Ok(Reply::Text(self.midi_text())),
             ("sound", "") => return Ok(Reply::Text(self.sound_text())),
             ("sound", "beat half") => return Ok(self.sound_beat(0.5, "half")),

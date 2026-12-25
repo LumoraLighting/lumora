@@ -37,5 +37,6 @@ pub mod songs;
 pub mod sound;
 pub mod track;
 pub mod trash;
+pub mod users;
 pub mod web;
 pub mod why;

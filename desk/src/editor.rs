@@ -3517,7 +3517,7 @@ impl Editor {
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
                 | "target" | "variable" | "speedmaster" | "effects" | "effect" | "copy" | "random"
-                | "snapshot" | "capture" | "song" | "map" | "midi" | "sound",
+                | "snapshot" | "capture" | "song" | "map" | "midi" | "sound" | "user" | "users",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
