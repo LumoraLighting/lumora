@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumora_engine::cells;
 use lumora_engine::client::Client;
-use lumora_engine::cues::{CueList, Shift};
+use lumora_engine::cues::{group_of, CueList, Shift};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT, VARIABLES};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::formula::Formula;
@@ -99,6 +99,104 @@ fn check_snapping(show: &Show, patch: &Units, types: &Types) -> Result<(), Strin
         }
     }
     Ok(())
+}
+
+/// What a preset does to colour. `None` if it sets no colour attribute, and
+/// `Some(None)` if it does, but not one colour that can be drawn: its units or
+/// cells differ, or it uses a wheel, another emitter or an effect.
+fn preset_colour(
+    preset: &Preset,
+    layers: Option<&Layers>,
+) -> Option<Option<BTreeMap<String, u16>>> {
+    const DRAWN: [&str; 5] = ["cyan", "magenta", "yellow", "white", "cto"];
+    // The values that go together: of each unit, and of each shared layer.
+    let mut sources: BTreeMap<String, Vec<(&str, u16)>> = BTreeMap::new();
+    let mut for_all = Vec::new();
+    for (name, level) in preset {
+        match level {
+            Level::All(v) => for_all.push((name.as_str(), *v)),
+            Level::Each(each) => {
+                for (unit, v) in each {
+                    let source = sources.entry(format!("unit {unit}")).or_default();
+                    source.push((name, *v));
+                }
+            }
+        }
+    }
+    if let Some(layers) = layers {
+        let types = layers.types.iter().map(|(n, s)| (format!("type {n}"), s));
+        let families = layers.families.iter();
+        let families = families.map(|(n, s)| (format!("family {n}"), s));
+        let universal = [("universal".to_string(), &layers.universal)];
+        for (source, shared) in types.chain(families).chain(universal) {
+            let values = shared.iter().map(|(n, v)| (n.as_str(), *v));
+            sources.entry(source).or_default().extend(values);
+        }
+    }
+    if !for_all.is_empty() {
+        sources.entry(String::new()).or_default();
+    }
+
+    let mut sets = false;
+    let mut drawn = true;
+    let mut shown: BTreeSet<String> = BTreeSet::new();
+    // The levels above 0, so that one that is not there is the same as one at 0.
+    let mut one: Option<BTreeMap<String, u16>> = None;
+    for values in sources.values() {
+        // What is for the whole unit, and what each cell has of its own.
+        let mut whole = BTreeMap::new();
+        let mut own: BTreeMap<u64, BTreeMap<String, u16>> = BTreeMap::new();
+        for &(name, value) in for_all.iter().chain(values) {
+            let (name, cell) = cells::plain(name);
+            let effect = effects::split(&name);
+            let attribute = effect.map_or(name.as_str(), |(a, _)| a);
+            if group_of(attribute) != "colour" {
+                continue;
+            }
+            sets = true;
+            if effect.is_some() {
+                drawn = false;
+                continue;
+            }
+            if ["green_correction", "tint"].contains(&attribute) {
+                continue;
+            }
+            if DRAWN.contains(&attribute) {
+                shown.insert(attribute.to_string());
+            } else {
+                // At 0 a wheel is open and another emitter is dark.
+                drawn &= value == 0;
+            }
+            let at = match cell {
+                Some(cell) => own.entry(cell).or_default(),
+                None => &mut whole,
+            };
+            at.insert(attribute.to_string(), value);
+        }
+        let with_whole = own.into_values().map(|cell| {
+            let mut all = whole.clone();
+            all.extend(cell);
+            all
+        });
+        let whole = (!whole.is_empty()).then(|| whole.clone());
+        for mut levels in with_whole.chain(whole) {
+            levels.retain(|_, v| *v > 0);
+            drawn &= one.get_or_insert_with(|| levels.clone()) == &levels;
+        }
+    }
+    sets.then(|| {
+        let one = one.filter(|_| drawn && !shown.is_empty())?;
+        // White at 0 and no ink says nothing of what is seen.
+        let inks = shown.iter().any(|a| a != "white" && a != "cto");
+        if !inks && shown.contains("white") && !one.contains_key("white") {
+            return None;
+        }
+        let level = |a: String| {
+            let v = one.get(&a).copied().unwrap_or(0);
+            (a, v)
+        };
+        Some(shown.into_iter().map(level).collect())
+    })
 }
 
 /// A tempo that was set this short a time ago may not be in what an engine that
@@ -2293,6 +2391,13 @@ impl Runner {
         let presets = show.presets.iter().map(|(id, p)| {
             let mut out = object(id, &p.about);
             out["type"] = json!(editor::preset_type_word(show, id));
+            // `colour` is the mark that the user put on it, as on all objects.
+            if let Some(shows) = preset_colour(&p.holds, show.preset_shared(id)) {
+                out["sets_colour"] = json!(true);
+                if let Some(levels) = shows {
+                    out["shows"] = json!(levels);
+                }
+            }
             out
         });
         let presets: Vec<Value> = presets.collect();
