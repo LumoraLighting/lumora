@@ -31,7 +31,7 @@ const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 20] = [
+const FILES: [(&str, &str, &str); 21] = [
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
@@ -51,6 +51,7 @@ const FILES: [(&str, &str, &str); 20] = [
     ("/part.js", SCRIPT, include_str!("../ui/part.js")),
     ("/part.css", STYLE, include_str!("../ui/part.css")),
     ("/parts.js", SCRIPT, include_str!("../ui/parts.js")),
+    ("/music.js", SCRIPT, include_str!("../ui/music.js")),
     ("/space.js", SCRIPT, include_str!("../ui/space.js")),
     ("/theme.css", STYLE, include_str!("../ui/theme.css")),
     ("/symbols.js", SCRIPT, include_str!("../ui/symbols.js")),
@@ -89,9 +90,14 @@ pub enum Call {
     },
     /// Set the level of the variable with this number, 65535 being 100 %. It is
     /// not a command, so a macro does not record it.
+    ///
+    /// `name` and `opened`, if given, say which variable is meant, see
+    /// [`crate::runner::Runner::is_variable`].
     Variable {
         number: u16,
         level: u16,
+        name: Option<String>,
+        opened: Option<u64>,
     },
     /// Say where a tempo source is, see [`lumora_engine::wire::Do::Sync`].
     /// Like a variable it is not a command.
@@ -619,13 +625,22 @@ struct Level {
     variable: u16,
     /// Percent.
     level: f64,
+    name: Option<String>,
+    opened: Option<u64>,
 }
 
 fn parse_level(body: &[u8]) -> Option<Call> {
-    let Level { variable, level } = serde_json::from_slice(body).ok()?;
+    let Level {
+        variable,
+        level,
+        name,
+        opened,
+    } = serde_json::from_slice(body).ok()?;
     (0.0..=100.0).contains(&level).then_some(Call::Variable {
         number: variable,
         level: (level * 655.35).round() as u16,
+        name,
+        opened,
     })
 }
 
