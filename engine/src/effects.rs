@@ -16,6 +16,12 @@
 //!   the effect does not run.
 //! * The position in the cycle is kept in [`Clocks`], so a new speed carries on
 //!   from where the effect is instead of jumping.
+//! * A [`Clock`] also counts its whole turns, from 0 when the effect starts: one
+//!   each time the cycle goes on past its start. A change of speed, beats, speed
+//!   master or tempo keeps the count, and so does a restart of the beat. Where
+//!   the place in the cycle jumps, as at such a restart, the jump counts nothing.
+//! * [`random`] and [`random_place`] give the same numbers for the same seed and
+//!   turn, everywhere and without state.
 //! * With `beats`, an effect follows a shared [`Beat`] instead of its own
 //!   speed: one cycle takes that many beats, and effects with the same number
 //!   of them on the same beat are always together.
@@ -400,6 +406,55 @@ impl Beat {
     }
 }
 
+/// Mixes all bits of `x` into all bits of the result (the end of SplitMix64).
+/// No two `x` give the same.
+fn mix(x: u64) -> u64 {
+    let x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// A number from 0 up to, but not, 1 for the lamp at `place` in the order, in
+/// this turn. `purpose` tells numbers for different things apart. The same four
+/// always give the same number, on every computer. Stored shows look as these
+/// numbers say, so they must not change.
+pub fn random(seed: u64, turn: u64, place: u32, purpose: u32) -> f64 {
+    let bits = mix(mix(mix(mix(seed) ^ turn) ^ u64::from(place)) ^ u64::from(purpose));
+    // 53 bits fit an f64 exactly.
+    (bits >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Enough to mix any number of lamps that there can be.
+const ROUNDS: u64 = 64;
+
+/// Where the lamp at `place` of `n` is in a random order of them, for this seed
+/// and turn. The places 0 to `n - 1` each come once. A `place` of `n` or more
+/// counts from the start again, and with no lamps it is 0.
+///
+/// This is the swap-or-not shuffle: in each round a lamp may change places with
+/// one partner, so no list of them is needed. Like [`random`], it must not change.
+pub fn random_place(seed: u64, turn: u64, place: u32, n: u32) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    // Apart from the numbers of `random`.
+    let key = mix(mix(!seed) ^ turn);
+    let n = u64::from(n);
+    let mut at = u64::from(place) % n;
+    for round in 0..ROUNDS {
+        let drawn = mix(key ^ round);
+        // Below `n`, from the high bits.
+        let sum = ((u128::from(drawn) * u128::from(n)) >> 64) as u64;
+        let partner = (sum + n - at) % n;
+        // Both of a pair ask the same, so they swap or neither does.
+        if mix(drawn ^ (1 << 32 | at.max(partner))) >> 63 == 1 {
+            at = partner;
+        }
+    }
+    at as u32
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Clock {
     /// Position in the cycle at `at_us`, 0 to 1.
@@ -414,18 +469,58 @@ pub struct Clock {
     /// state from an engine with one beat has none, which is the first.
     #[serde(default)]
     master: u8,
+    /// Whole turns at `at_us`. A state from an engine that did not count them has
+    /// none, which is 0.
+    #[serde(default)]
+    turns: u64,
+    /// With `beats`, the cycle of the beat that was turn 0. It only changes when
+    /// the count of the cycles does, not from one update to the next.
+    #[serde(default)]
+    origin: Option<i64>,
 }
 
 impl Clock {
+    /// The cycles of its beat so far, with `beats`.
+    fn cycles_at(&self, now_us: i64, masters: &SpeedMasters) -> f64 {
+        let beat = masters.get(usize::from(self.master));
+        let beat = beat.unwrap_or(&masters[0]);
+        beat.cycles_at(now_us, f64::from(self.beats) / 100.0)
+    }
+
+    /// With a speed of its own, the cycles since the one that it was in at `at_us`.
+    fn own_cycles_at(&self, now_us: i64) -> f64 {
+        let minutes = now_us.saturating_sub(self.at_us) as f64 / 60e6;
+        self.phase + minutes * f64::from(self.speed) / SPEED_UNIT
+    }
+
     fn phase_at(&self, now_us: i64, masters: &SpeedMasters) -> f64 {
         if self.beats > 0 {
-            let beat = masters.get(usize::from(self.master));
-            let beat = beat.unwrap_or(&masters[0]);
-            let cycles = beat.cycles_at(now_us, f64::from(self.beats) / 100.0);
-            return cycles.rem_euclid(1.0);
+            return self.cycles_at(now_us, masters).rem_euclid(1.0);
         }
-        let minutes = now_us.saturating_sub(self.at_us) as f64 / 60e6;
-        (self.phase + minutes * f64::from(self.speed) / SPEED_UNIT).rem_euclid(1.0)
+        self.own_cycles_at(now_us).rem_euclid(1.0)
+    }
+
+    /// Whole turns since the effect started.
+    fn turns_at(&self, now_us: i64, masters: &SpeedMasters) -> u64 {
+        if self.beats == 0 {
+            // Never below 0, and the cast stops at the ends.
+            let more = self.own_cycles_at(now_us).floor() as i64;
+            return self.turns.saturating_add_signed(more);
+        }
+        let Some(origin) = self.origin else {
+            return self.turns;
+        };
+        let cycle = self.cycles_at(now_us, masters).floor() as i64;
+        u64::try_from(cycle.saturating_sub(origin)).unwrap_or(0)
+    }
+
+    /// Count on from `turns`, whatever the number of the cycle that its beat is in.
+    fn count_from(&mut self, turns: u64, now_us: i64, masters: &SpeedMasters) {
+        self.turns = turns;
+        self.origin = (self.beats > 0).then(|| {
+            let cycle = self.cycles_at(now_us, masters).floor() as i64;
+            cycle.saturating_sub_unsigned(turns)
+        });
     }
 }
 
@@ -538,6 +633,30 @@ impl Clocks {
         self.0.is_empty()
     }
 
+    /// The whole turns of the effect at this place, and where it is in its cycle,
+    /// 0 to 1, without the `phase` of the unit.
+    pub fn turn_at(&self, place: u32, now_us: i64, masters: &SpeedMasters) -> Option<(u64, f64)> {
+        let at = self.0.binary_search_by_key(&place, |(p, _)| *p).ok()?;
+        let clock = &self.0[at].1;
+        let turns = clock.turns_at(now_us, masters);
+        Some((turns, clock.phase_at(now_us, masters)))
+    }
+
+    /// The beat of a speed master, by its place in [`SpeedMasters`], starts anew
+    /// at `now_us`, which counts its cycles from the start. Turns carry on.
+    pub fn restarted(
+        &mut self,
+        master: usize,
+        now_us: i64,
+        old: &SpeedMasters,
+        new: &SpeedMasters,
+    ) {
+        let on_it = |c: &Clock| c.beats > 0 && usize::from(c.master) == master;
+        for (_, clock) in self.0.iter_mut().filter(|(_, c)| on_it(c)) {
+            clock.count_from(clock.turns_at(now_us, old), now_us, new);
+        }
+    }
+
     pub fn keep(&self, names: &Arc<Names>) -> Kept {
         Kept::Here(names.clone(), self.clone())
     }
@@ -598,14 +717,27 @@ impl Clocks {
                 beats,
                 steps: Form::from_code(params[Param::Form.index()]) == Form::Steps,
                 master,
+                turns: 0,
+                origin: None,
             };
             let mut had = false;
+            // What it has counted, and its cycle of the beat if that is as before.
+            let mut turns = 0;
+            let mut origin = None;
             match old.next_if(|(p, _)| *p == place) {
                 Some((_, old)) => {
                     clock.phase = old.phase_at(now_us, masters);
                     had = old.steps;
+                    turns = old.turns_at(now_us, masters);
+                    if (old.beats, old.master) == (beats, master) {
+                        origin = old.origin;
+                    }
                 }
                 None => new.push(next.len()),
+            }
+            match origin {
+                Some(_) => (clock.turns, clock.origin) = (turns, origin),
+                None => clock.count_from(turns, now_us, masters),
             }
             stepped.push(had);
             next.push((place, clock));
