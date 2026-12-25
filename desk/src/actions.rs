@@ -106,6 +106,7 @@ pub const ACTIONS: &[Action] = &[
     a(Play, "level PERCENT [LIST]", "Level of a cue list"),
     a(Play, "run MACRO", "Run a macro"),
     a(Play, "halt [MACRO]", "Stop macros that wait"),
+    a(Play, "snapshot SNAPSHOT", "Go to a snapshot"),
     a(Play, "master PERCENT", "Master"),
     a(Play, "master MASTER PERCENT", "Level of another master"),
     a(Play, "blackout [on|off]", "Blackout on or off"),
@@ -846,6 +847,22 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(Things, "wait NUMBER [s|beats]", "Wait, in a macro"),
     a(Things, "cut MACRO STEP", "Take a step out of a macro"),
+    a(
+        Things,
+        "snapshot [NUMBER] NAME save",
+        "Save what is on as a snapshot",
+    ),
+    a(Things, "snapshot SNAPSHOT off", "Remove a snapshot"),
+    a(
+        Things,
+        "name snapshot NUMBER NAME",
+        "Give a snapshot another name",
+    ),
+    a(
+        Things,
+        "renumber snapshot NUMBER FREE",
+        "Give a snapshot another number",
+    ),
     a(Things, "key KEY COMMAND", "Give a key something to do"),
     a(Things, "key KEY off", "Take away what a key does"),
     a(Rig, "patch UNITS TYPE ADDRESS", "Patch units"),
@@ -994,6 +1011,7 @@ const MORE: &[(&str, &str)] = &[
     ("steps", "for example steps dimmer 100 0 50, with more values for more steps. It jumps from one to the next. On pan and tilt each value is a movement from where the lamp points, from -100 to 100 percent of the range or in degrees such as 10deg, and 0 is that place itself. Steps of pan and of tilt run together"),
     ("smooth", "the part of each step that is spent gliding there from the one before. 0 jumps and 100 glides all the way. It is for steps"),
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),
+    ("snapshot", "a snapshot has the cue lists that are on, with their cue and level. snapshot SNAPSHOT takes each to its cue, unless it is there, gives it its level, and releases the other lists. If a list or cue of it is gone, nothing is changed. The programmer, masters and variables are not touched. The name cannot end in the word save or off"),
     ("record", "everything that changes the light, the selection or the show is a step. Files and what only tells something are not"),
     ("run", "all steps at once, up to a wait. One undo takes back what it changed. Run it again while it waits, and it starts over"),
     ("add", "for example add 2 g 1, or add 2 wait 4 beats"),
@@ -1060,7 +1078,13 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         return ACTIONS.iter().find(|a| a.form == form).map(|a| a.name);
     }
     // These start as the plain one, and only their end tells them apart.
-    for form in ["place UNITS off", "variable NAME off", "variable NAME new"] {
+    for form in [
+        "place UNITS off",
+        "variable NAME off",
+        "variable NAME new",
+        "snapshot [NUMBER] NAME save",
+        "snapshot SNAPSHOT off",
+    ] {
         let word = form.split(' ').next().unwrap_or_default();
         let end = &form[form.rfind(' ').unwrap_or_default()..];
         if line.split(' ').next() == Some(word) && line.ends_with(end) {
@@ -1162,6 +1186,13 @@ fn set_name(words: &[&str]) -> Option<&'static str> {
         .filter_map(fits)
         .max_by_key(|f| f.0)
         .map(|f| f.1)
+}
+
+/// What comes after `snapshot`, if it saves or removes one: what it is for, and
+/// `save` or `off`. Without either, the snapshot is used.
+pub fn snapshot_change(rest: &str) -> Option<(&str, &str)> {
+    let (which, last) = rest.trim().rsplit_once(char::is_whitespace)?;
+    matches!(last, "save" | "off").then(|| (which.trim_end(), last))
 }
 
 /// Whether a macro can do this: all but what is about files or only tells

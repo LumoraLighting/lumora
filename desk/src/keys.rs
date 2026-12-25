@@ -21,6 +21,7 @@ pub enum Piece {
     Group(String),
     Preset(String),
     Macro(String),
+    Snapshot(String),
     Target(String),
     Effect(String),
 }

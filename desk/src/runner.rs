@@ -53,6 +53,7 @@ use crate::objects::{About, Marks, Object, Objects};
 use crate::plugins::{self, Order};
 use crate::show;
 use crate::show::{Layers, Level, List, Point, Preset, Show, Stored, CURVES};
+use crate::snapshots::Playing;
 use crate::track;
 use crate::why;
 
@@ -1240,6 +1241,11 @@ impl Runner {
             }
             ("run", which) if !which.is_empty() => return self.run_macro(which, now_us),
             ("halt", which) => return self.halt(which).map(Reply::Text),
+            ("snapshot", which)
+                if !which.is_empty() && actions::snapshot_change(which).is_none() =>
+            {
+                return self.recall(which, now_us).map(Reply::Text)
+            }
             ("variable", words) => return self.variable(words, now_us).map(Reply::Text),
             ("wait", words) if !words.is_empty() => {
                 let wait = self.wait(words, now_us)?;
@@ -1305,6 +1311,49 @@ impl Runner {
             self.link.act(what, now_us)?;
         }
         self.status(self.editor.list(), now_us).map(Reply::Text)
+    }
+
+    /// The cue lists that are on, as a snapshot keeps them.
+    fn on_now(&self, now_us: i64) -> Result<Vec<Playing>, String> {
+        let lists = self.look(now_us)?.lists.into_iter();
+        let on = lists.filter_map(|l| {
+            Some(Playing {
+                list: l.number,
+                cue: l.current?,
+                level: l.level,
+            })
+        });
+        Ok(on.collect())
+    }
+
+    /// `snapshot SNAPSHOT`. All of it is checked before the first order, so that
+    /// a refusal changes nothing.
+    fn recall(&mut self, which: &str, now_us: i64) -> Result<String, String> {
+        let (called, snapshot) = self.editor.snapshot_for_use(which)?;
+        let look = self.look(now_us)?;
+        let mut orders = Vec::new();
+        // First those that go, so that they take nothing back from the others.
+        for list in &look.lists {
+            let stays = snapshot.iter().any(|p| p.list == list.number);
+            if list.current.is_some() && !stays {
+                orders.push((list.number, Play::Release));
+            }
+        }
+        for wanted in snapshot {
+            let now = playing(&look, wanted.list)?;
+            // Before it starts, so that it does not come up at another level.
+            if now.level != wanted.level {
+                orders.push((wanted.list, Play::Level(wanted.level)));
+            }
+            if now.current.as_ref() != Some(&wanted.cue) {
+                orders.push((wanted.list, Play::Goto(wanted.cue)));
+            }
+        }
+        for (list, what) in orders {
+            self.link.act(Do::List(list, what), now_us)?;
+        }
+        let status = self.status(self.editor.list(), now_us)?;
+        Ok(format!("{called}. {status}"))
     }
 
     /// An order for one cue list: the one that is named last, or else the one
@@ -1501,6 +1550,14 @@ impl Runner {
             }
             _ if word == "aim" => self.aim(rest, now_us)?,
             _ if word == "select" => self.select_floor(rest, now_us)?,
+            _ if word == "snapshot" => match actions::snapshot_change(rest) {
+                Some((which, "save")) => {
+                    let on = self.on_now(now_us)?;
+                    self.editor.save_snapshot(which, on)?
+                }
+                Some((which, _)) => self.editor.remove_snapshot(which)?,
+                None => return Err(actions::wrong_use(word)),
+            },
             _ => match self.editor.command(word, rest, &running) {
                 Some(result) => result?,
                 None => return Err(actions::unknown(word)),

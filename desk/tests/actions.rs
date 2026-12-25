@@ -86,6 +86,7 @@ fn show() -> Runner {
         "f 2",
         "macro Two",
         "tag macro 2 slow, blue",
+        "snapshot 2 Two save",
         "record",
         "f 1",
         "g",
@@ -119,7 +120,7 @@ fn show() -> Runner {
 /// Something that fits a word in capitals.
 fn fill(form: &str, blank: &str) -> &'static str {
     match blank {
-        "LIST" | "CUE" | "PRESET" | "NUMBER" | "OLD" | "MACRO" | "UNIT" => "2",
+        "LIST" | "CUE" | "PRESET" | "NUMBER" | "OLD" | "MACRO" | "SNAPSHOT" | "UNIT" => "2",
         "MASTER" if form.contains(" list LIST") => "3",
         "MASTER" | "WHICH" => "2",
         "OTHER" => "1",
