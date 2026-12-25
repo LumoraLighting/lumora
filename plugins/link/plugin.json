@@ -1,0 +1,5 @@
+{
+  "about": "The tempo and the bar of an Ableton Link session, as the source link. It uses the network. Build it first, see its README.",
+  "run": ["target/release/lumora-link"],
+  "may": ["play"]
+}
