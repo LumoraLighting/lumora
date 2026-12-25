@@ -400,7 +400,9 @@ globalThis.soundBeat = (() => {
         }
         // Lumora refused it, as this page did not know of the other show yet.
         if (failed === "another show is open") watch(c, null);
-        else if (now === c) tell(failed ? `Not sent: ${failed}. Still trying.` : "", Boolean(failed));
+        // A quiet part or a press may have come meanwhile, after which this
+        // says nothing any more.
+        else if (now === c && c.found) tell(failed ? `Not sent: ${failed}. Still trying.` : "", Boolean(failed));
       }
     }
     c.busy = false;
@@ -412,7 +414,10 @@ globalThis.soundBeat = (() => {
     if (now !== c) return;
     c.heard = performance.now();
     // Not sure: nothing is sent, and the speed master goes on as it was.
-    if (!found) return void (c.found = null);
+    if (!found) {
+      c.found = null;
+      return tell("");
+    }
     const scaled = beats.scaled(found, c.factor, c.last);
     c.last = scaled.beat;
     c.found = { ...scaled, time };
@@ -476,6 +481,7 @@ globalThis.soundBeat = (() => {
       if (!now) return;
       now.factor = Math.min(2, Math.max(0.5, now.factor * by));
       now.last = now.found = null;
+      tell("");
     },
     factor: () => now?.factor ?? 1,
     on: () => Boolean(now),

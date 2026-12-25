@@ -15,8 +15,10 @@ globalThis.beats = (() => {
   const QUIET = 0.002; // of full level, under which there is nothing to hear
   const RECENT = 10; // frames that a rise has to go beyond
   const SHARP = 0.2; // of the usual height, what the strongest rises must reach
-  const SURE = 0.2; // how alike the rises must be from one beat to the next
-  const AGREE = 4; // estimates in a row that must say the same
+  const SURE = 0.4; // how alike the rises must be from one beat to the next
+  // Estimates in a row that must say the same. At 4 a second the first and the
+  // last are 3 seconds apart, so that chance in one stretch does not do.
+  const AGREE = 12;
   // Where an onset shows in the frames, before the time of the frame's end.
   const EARLY = 0.0065; // seconds
 
