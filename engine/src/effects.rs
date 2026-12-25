@@ -694,8 +694,9 @@ fn of_library(
     place: library::Place,
     now: library::Now,
     (base, from): (f64, Option<u16>),
+    under: &dyn Fn(&str) -> Option<f64>,
 ) -> Option<f64> {
-    effect.level(name, place, now, (base, from.map(f64::from)))
+    effect.level(name, place, now, (base, from.map(f64::from)), under)
 }
 
 /// The values that describe an effect, by [`Param`].
@@ -913,7 +914,11 @@ impl Clocks {
                     let was = was.and_then(|(effect, name)| {
                         let place = (old.place, old.places);
                         let now = old.now(now_us, masters);
-                        of_library(effect, name, place, now, (base, old.from))
+                        let under = |attribute: &str| {
+                            let at = names.find(name.0, attribute)?;
+                            Some(f64::from(values[at].unwrap_or(defaults[at])))
+                        };
+                        of_library(effect, name, place, now, (base, old.from), &under)
                     });
                     clock.from = was.map(|v| v.round().clamp(0.0, FULL) as u16);
                 }
@@ -1045,9 +1050,14 @@ impl Clocks {
                             },
                             |c| c.now(now_us, masters),
                         );
-                        let under = (base, own.and_then(|c| c.from));
+                        let start = (base, own.and_then(|c| c.from));
                         let name = names.at(at)?;
-                        of_library(effect, name, place_of(&params), timing, under)? - base
+                        let under = |attribute: &str| {
+                            let at = names.find(name.0, attribute)?;
+                            Some(f64::from(before[at].unwrap_or(defaults[at])))
+                        };
+                        let place = place_of(&params);
+                        of_library(effect, name, place, timing, start, &under)? - base
                     }
                     Form::Steps => {
                         let count = usize::from(params[Param::Steps.index()]);
