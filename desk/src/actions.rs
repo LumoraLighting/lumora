@@ -232,7 +232,7 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Effects,
-        "beats [ATTRIBUTE] NUMBER",
+        "beats [ATTRIBUTE] NUMBER [on NUMBER]",
         "Beats for a cycle of the effects",
     ),
     a(
@@ -260,6 +260,23 @@ pub const ACTIONS: &[Action] = &[
     a(Effects, "tap", "Tap the tempo"),
     a(Effects, "one", "This is the first beat"),
     a(Effects, "tempo BPM", "Tempo"),
+    a(Effects, "speedmaster NUMBER BPM", "Tempo of a speed master"),
+    a(Effects, "speedmaster NUMBER tap", "Tap a speed master"),
+    a(
+        Effects,
+        "speedmaster NUMBER one",
+        "This is the first beat of a speed master",
+    ),
+    a(
+        Effects,
+        "speedmaster NUMBER name [NAME]",
+        "Name a speed master",
+    ),
+    a(
+        Effects,
+        "speedmaster NUMBER sync hand|midi|link|sound",
+        "What a speed master follows",
+    ),
     a(Cues, "store CUE", "Store a cue"),
     a(Cues, "update", "Update the cue that the light comes from"),
     a(
@@ -658,7 +675,8 @@ const MORE: &[(&str, &str)] = &[
     ("fader", "PART is the dimmer if left out. A part with a curve fades in over what is under it. CURVE is linear, slow, fast, smooth, full or one of your own, and full stays whatever the fader does"),
     ("curve", "points as fader and value in percent, for example curve late 0 0 50 0 100 100"),
     ("variable", "a level with a name, for example variable size 50. A new one starts there. Setting it again is not an undo step and is not saved: a show keeps the name and the number, and each starts at 100. A show can make 64, and a number is not used again. What still refers to a removed one takes it as 100"),
-    ("beats", "a cycle takes that many beats of the tempo"),
+    ("beats", "a cycle takes that many beats of the tempo. on NUMBER lets the effects follow that speed master, and without it they stay with the one they have"),
+    ("speedmaster", "there are speed masters 1 to 10, each with a tempo and beat of its own, and tempo, tap and one are for number 1. One that follows midi, link or sound takes no tempo or taps by hand. The show keeps the name, the tempo and what each follows. name without a NAME takes the name away"),
     ("size", "the size of the effects is multiplied by the level of the variable. off takes that away. It leaves follow as it is"),
     ("speed", "by NAME multiplies the speed by the level of the variable, and off takes that away. An effect that goes by beats keeps the beat, and follow has no speed, so it is left"),
     ("follow", "follow ATTRIBUTE goes from the value underneath towards PERCENT, as far as the level of the variable says, whatever the time. On pan and tilt it is a movement from where the lamp points, as a percent of the range or in degrees"),
@@ -737,6 +755,10 @@ pub fn name_of(line: &str) -> Option<&'static str> {
     // A spread by place starts as the plain one too, and so do these. follow is
     // also the word for a cue that starts by itself.
     let by_form = match words[..] {
+        ["speedmaster", _, "tap"] => Some("speedmaster NUMBER tap"),
+        ["speedmaster", _, "one"] => Some("speedmaster NUMBER one"),
+        ["speedmaster", _, "name", ..] => Some("speedmaster NUMBER name [NAME]"),
+        ["speedmaster", _, "sync", _] => Some("speedmaster NUMBER sync hand|midi|link|sound"),
         ["speed", "by", _, ..] | ["speed", _, "by", _, ..] => Some("speed [ATTRIBUTE] by NAME|off"),
         ["follow", _, _, _, ..] => Some("follow ATTRIBUTE PERCENT NAME"),
         ["spread", .., "along", _] => Some("spread [ATTRIBUTE] PERCENT along x|y|z"),

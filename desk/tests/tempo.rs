@@ -1,7 +1,9 @@
-//! Cue names and the tempo that effects follow. Nothing is sent.
+//! Cue names, and the tempo and speed masters that effects follow. Nothing is sent.
 
+use lumora_desk::history::Packer;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_engine::effects::Beat;
+use serde_json::{json, Value};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -333,4 +335,250 @@ fn beat_one_starts_every_cycle() {
         .as_f64()
         .unwrap();
     assert!((beat - 27.1).abs() < 0.001, "{beat}");
+}
+
+/// A speed master as the state tells it.
+fn master(r: &Runner, t: i64, number: usize) -> Value {
+    r.view(t).unwrap()["speed_masters"][number - 1].clone()
+}
+
+#[test]
+fn each_speed_master_has_its_own_tempo_and_beat() {
+    let mut r = load("[]");
+    let all = r.view(0).unwrap()["speed_masters"].clone();
+    assert_eq!(all.as_array().unwrap().len(), 10);
+    assert_eq!(
+        all[9],
+        json!({"number": 10, "name": null, "tempo": 120.0, "beat": 0.0, "source": "hand", "lost": false})
+    );
+    assert_eq!(
+        run(&mut r, 0, &["speedmaster 3 90,5"]),
+        "speed master 3: tempo 90.5 BPM"
+    );
+    assert_eq!(master(&r, 0, 3)["tempo"], 90.5);
+    assert_eq!(
+        (tempo(&r, 0), &master(&r, 0, 2)["tempo"]),
+        (120.0, &json!(120.0))
+    );
+    // Speed master 1 is the one of tempo, tap and one.
+    run(&mut r, 0, &["speedmaster 1 100"]);
+    assert_eq!(tempo(&r, 0), 100.0);
+    run(&mut r, 0, &["tempo 110"]);
+    assert_eq!(master(&r, 0, 1)["tempo"], 110.0);
+
+    assert_eq!(
+        run(&mut r, S, &["speedmaster 4 tap"]),
+        "speed master 4: beat is here, tap on to set the tempo"
+    );
+    assert_eq!(
+        run(&mut r, 2 * S, &["speedmaster 4 tap"]),
+        "speed master 4: tempo 60 BPM"
+    );
+    assert_eq!(master(&r, 2 * S, 4)["tempo"], 60.0);
+    assert_eq!(
+        run(&mut r, 3 * S, &["speedmaster 4 one"]),
+        "speed master 4: this is beat 1"
+    );
+    assert_eq!(master(&r, 3 * S, 4)["beat"], 0.0);
+    assert_eq!(master(&r, 4 * S, 4)["beat"], 1.0);
+    assert_eq!(tempo(&r, 4 * S), 110.0);
+}
+
+#[test]
+fn name_and_source_are_undo_steps_and_tempo_is_not() {
+    let mut r = load("[]");
+    assert_eq!(
+        run(&mut r, 0, &["speedmaster 2 name  The  drums "]),
+        "speed master 2 is named The  drums"
+    );
+    assert_eq!(
+        run(&mut r, 0, &["speedmaster 2 sync midi"]),
+        "speed master 2 follows midi"
+    );
+    assert!(!r.is_saved());
+    assert_eq!(master(&r, 0, 2)["name"], "The  drums");
+    assert_eq!(master(&r, 0, 2)["source"], "midi");
+    // Nothing has been heard from it.
+    assert_eq!(master(&r, 0, 2)["lost"], true);
+    run(&mut r, 0, &["speedmaster 3 90", "undo"]);
+    assert_eq!(master(&r, 0, 2)["source"], "hand");
+    assert_eq!(master(&r, 0, 2)["name"], "The  drums");
+    assert_eq!(master(&r, 0, 3)["tempo"], 90.0);
+    run(&mut r, 0, &["undo"]);
+    assert!(master(&r, 0, 2)["name"].is_null());
+    assert_eq!(master(&r, 0, 3)["tempo"], 90.0);
+    assert!(r.is_saved());
+    run(&mut r, 0, &["redo", "redo"]);
+    assert_eq!(master(&r, 0, 2)["source"], "midi");
+    assert_eq!(master(&r, 0, 2)["name"], "The  drums");
+    assert_eq!(master(&r, 0, 3)["tempo"], 90.0);
+    run(&mut r, 0, &["speedmaster 2 name"]);
+    assert!(master(&r, 0, 2)["name"].is_null());
+    // Tapping along does not make the show unsaved.
+    r.saved();
+    run(&mut r, 0, &["speedmaster 3 95"]);
+    assert!(r.is_saved());
+}
+
+#[test]
+fn the_show_keeps_the_speed_masters() {
+    let mut r = load("[]");
+    assert!(!r.show().contains("speeds"));
+    run(
+        &mut r,
+        0,
+        &[
+            "speedmaster 3 60",
+            "speedmaster 3 name Drums",
+            "speedmaster 5 140",
+            "speedmaster 5 sync link",
+            "f 1",
+            "ramp dimmer 100",
+            "beats 4 on 3",
+            "f 2",
+            "ramp dimmer 100",
+            "beats 4",
+            "store 1",
+            "clear",
+        ],
+    );
+    let mut again = load(&r.show());
+    assert!(again.is_saved());
+    assert_eq!(master(&again, 0, 3)["tempo"], 60.0);
+    assert_eq!(master(&again, 0, 3)["name"], "Drums");
+    assert_eq!(master(&again, 0, 5)["tempo"], 140.0);
+    assert_eq!(master(&again, 0, 5)["source"], "link");
+    run(&mut again, 0, &["c 1"]);
+    // Unit 1 goes by speed master 3, and unit 2 by number 1.
+    assert!((dimmer(&mut again, S, 1) - 0.25).abs() < 0.001);
+    assert!((dimmer(&mut again, S, 2) - 0.5).abs() < 0.001);
+    // Without on they stay with the one that they have.
+    run(&mut again, S, &["f 1", "beats 8", "speedmaster 3 120"]);
+    let before = dimmer(&mut again, S, 1);
+    assert!((dimmer(&mut again, 2 * S, 1) - before - 0.25).abs() < 0.001);
+    // So does another form.
+    run(
+        &mut again,
+        2 * S,
+        &["wave dimmer 100", "store 2", "clear", "c 2"],
+    );
+    let before = dimmer(&mut again, 2 * S, 1);
+    run(&mut again, 2 * S, &["speedmaster 3 one"]);
+    assert_eq!(dimmer(&mut again, 2 * S, 1), before);
+}
+
+#[test]
+fn another_show_sets_every_speed_master() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "speedmaster 3 60",
+            "speedmaster 4 sync midi",
+            "speedmaster 7 70",
+        ],
+    );
+    let next = load(r#"{"speeds":{"4":{"tempo":9000,"source":"sound"}}}"#);
+    r.change_show(next, "next", 0).unwrap();
+    for (number, tempo, source) in [(3, 120.0, "hand"), (4, 90.0, "sound"), (7, 120.0, "hand")] {
+        let found = master(&r, 0, number);
+        assert_eq!(
+            (&found["tempo"], &found["source"]),
+            (&json!(tempo), &json!(source))
+        );
+    }
+}
+
+#[test]
+fn an_older_show_opens_and_wrong_ones_do_not() {
+    let r = load(r#"{"tempo":9000}"#);
+    assert_eq!(tempo(&r, 0), 90.0);
+    assert_eq!(master(&r, 0, 2)["tempo"], 120.0);
+    assert_eq!(r.show(), load(&r.show()).show());
+    assert!(!r.show().contains("speeds"));
+    for bad in [
+        r#"{"0":{}}"#,
+        r#"{"11":{}}"#,
+        r#"{"1":{"tempo":9000}}"#,
+        r#"{"2":{"tempo":1999}}"#,
+        r#"{"2":{"source":"wind"}}"#,
+        r#"{"2":{"beat":1}}"#,
+    ] {
+        let show = format!("{{\"speeds\":{bad}}}");
+        assert!(
+            Runner::load(PATCH, FIXTURES, PROFILE, &show, 0).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn what_a_speed_master_refuses() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["speedmaster 2 sync midi", "speedmaster 1 sync link"],
+    );
+    let before = r.show();
+    for bad in [
+        "speedmaster 2 100",
+        "speedmaster 2 tap",
+        "speedmaster 1 100",
+        "tempo 100",
+        "tap",
+    ] {
+        let e = r.command(bad, 0).unwrap_err();
+        assert!(e.ends_with("set it to hand first"), "{bad}: {e}");
+    }
+    for bad in [
+        "speedmaster 0 100",
+        "speedmaster 11 100",
+        "speedmaster 0 tap",
+        "speedmaster 11 one",
+        "speedmaster 0 name x",
+        "speedmaster 11 sync hand",
+    ] {
+        let e = r.command(bad, 0).unwrap_err();
+        assert_eq!(e, "there are speed masters 1 to 10", "{bad}");
+    }
+    for bad in [
+        "speedmaster",
+        "speedmaster 2",
+        "speedmaster 3 19",
+        "speedmaster 3 100 2",
+        "speedmaster 3 sync",
+        "speedmaster 3 sync wind",
+    ] {
+        assert!(r.command(bad, 0).is_err(), "{bad}");
+    }
+    assert_eq!(r.show(), before);
+    run(&mut r, 0, &["f 1", "ramp dimmer 100"]);
+    let before = r.show();
+    for bad in ["beats 4 on 0", "beats 4 on 11", "beats 4 on", "beats on 3"] {
+        assert!(r.command(bad, 0).is_err(), "{bad}");
+    }
+    assert_eq!(r.show(), before);
+}
+
+#[test]
+fn undo_after_a_restart_leaves_the_tempos() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["speedmaster 3 name Drums", "speedmaster 3 sync midi"],
+    );
+    run(&mut r, 0, &["speedmaster 4 70"]);
+    let history = Packer::default().pack(r.history());
+    let mut next = load(&r.show());
+    assert_eq!(next.remember(&history), Ok(true));
+    run(&mut next, 0, &["speedmaster 4 80", "undo", "undo"]);
+    assert!(master(&next, 0, 3)["name"].is_null());
+    assert_eq!(master(&next, 0, 3)["source"], "hand");
+    assert_eq!(master(&next, 0, 4)["tempo"], 80.0);
+    run(&mut next, 0, &["redo", "redo"]);
+    assert_eq!(master(&next, 0, 3)["name"], "Drums");
+    assert_eq!(master(&next, 0, 4)["tempo"], 80.0);
 }
