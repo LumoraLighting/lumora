@@ -386,7 +386,8 @@ function placesOf(list, id = null) {
   for (const q of pages) {
     q.parts.forEach((p, i) => {
       const kind = partOf(p);
-      const chosen = (kind.choose ?? []).some((c) => c.type === "list" && p.own?.[c.id] === list);
+      const chosen = (kind.choose ?? []).some((c) => (c.type === "list" && p.own?.[c.id] === list)
+        || (c.type === "fader" && p.own?.[c.id]?.list === list));
       const pressed = piecesOf(p).some((piece) => (id === null && piece.list === list) || (piece.cue?.[0] === list && (id === null || piece.cue[1] === id)));
       if (pressed || holdsCue(p.own ?? {}, list, id) || (id === null && ((kind.list && (p.list ?? 1) === list) || chosen)))
         found.push([`${q.name}: ${p.own?.words || (p.type === "button" && p.text) || kind.name}`, q.id, i]);
@@ -1696,6 +1697,61 @@ function speedMasters(body, o) {
   };
 }
 
+/** What a Fader part is for, as it is now. `what` is what was chosen: `list` or
+ *  `master` by id, `master: "grand"` for the one over all, or `variable` by number.
+ *  Nothing if it is gone. */
+function faderThing({ list, master, variable }) {
+  if (list !== undefined) {
+    const l = state.lists.find((q) => q.id === list);
+    return l && {
+      name: listName(l), key: `level ${list}`, level: l.level, held: l.level < 100,
+      lines: (v) => [`level ${v} ${l.number}`],
+    };
+  }
+  if (variable !== undefined) {
+    const v = state.variables.find((q) => q.number === variable);
+    return v && {
+      name: v.name, key: `variable ${variable}`, level: v.level ?? 0, held: v.level !== null && v.level !== 100,
+      text: v.level === null ? "–" : undefined,
+      fixed: v.calculated ? `${v.name} is calculated as ${v.calculated}.` : "",
+      lines: (level) => level,
+      deliver: (level, gesture) => sendLevel(variable, level, gesture),
+    };
+  }
+  if (master === "grand") {
+    return { name: "Master", key: "master grand", level: state.master, held: state.master < 100, lines: (v) => [`master ${v}`] };
+  }
+  const m = state.masters.find((q) => q.id === master);
+  return m && {
+    name: m.name, key: `master ${master}`, level: m.level, held: m.level !== 100, least: m.least, most: m.most,
+    lines: (v) => [`master ${m.number} ${v}`],
+  };
+}
+
+function oneFader(body, o) {
+  let f = null;
+  let range = null; // what a master does can change, and with it how far it goes
+  return {
+    draw() {
+      const { name, key, level, held, text, fixed, least = 0, most = 100 } = faderThing(o.own.what);
+      const fresh = range !== `${least} ${most}`;
+      if (fresh) {
+        range = `${least} ${most}`;
+        // Asked again at each move, as numbers can change under the hand.
+        const now = () => faderThing(o.own.what);
+        f = upright(name, key, most, (v) => now()?.lines(v), percent, 1, least, (lines, gesture, sendKey) => {
+          if (lines !== undefined) (now().deliver ?? send)(lines, gesture, sendKey);
+        });
+        body.replaceChildren(f.e);
+      }
+      setText(f.e.querySelector("b"), name);
+      f.e.querySelector(".track").ariaLabel = name;
+      // As in Variables, not an older level than the one that was sent last.
+      if (fresh || o.own.what.variable === undefined || settled()) f.set(level, { held, text, fixed });
+    },
+  };
+}
+
 const parts = {
   units: {
     name: "Units", about: "Every lamp, with its light. Select here", group: LIGHT, size: [760, 320],
@@ -2148,6 +2204,19 @@ const parts = {
         pause.classList.toggle("on", state.paused);
       } };
     },
+  },
+
+  fader: {
+    name: "Fader", about: "One fader for a cue list, a master or a variable", group: CUES, size: [100, 300],
+    choose: [{ id: "what", type: "fader", name: "Fader for", empty: "Choose what it moves" }],
+    why(o) {
+      const what = o.own?.what;
+      if (!what) return "Press Edit to choose what it moves.";
+      if (faderThing(what)) return null;
+      const kind = what.list !== undefined ? "cue list" : what.variable !== undefined ? "variable" : "master";
+      return `This ${kind} is gone. Press Edit to choose another.`;
+    },
+    make: oneFader,
   },
 
   level: {
