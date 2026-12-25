@@ -1112,8 +1112,22 @@ pub struct Show {
     pub midi: BTreeSet<String>,
     /// The MIDI input whose clock is the tempo source `midi`, by its label.
     pub midi_clock: Option<String>,
+    /// The sound input whose beat is the tempo source `sound`, by its label,
+    /// see [`crate::sound::Input::label`].
+    pub sound_input: Option<String>,
     /// What was deleted and can be brought back.
     pub deleted: Trash,
+}
+
+/// Whether this can be the label of a sound input.
+pub fn check_sound_input(name: &str) -> Result<(), String> {
+    // With the number of one that has the same name as others.
+    let most = crate::sound::MAX_NAME + " (64)".len();
+    let long = name.chars().count() > most;
+    match name.is_empty() || name == "off" || long || name.chars().any(char::is_control) {
+        true => Err(format!("{name:?} is not the name of a sound input")),
+        false => Ok(()),
+    }
 }
 
 /// What a show keeps of a speed master.
@@ -1237,6 +1251,7 @@ impl Default for Show {
             controls: Controls::default(),
             midi: BTreeSet::new(),
             midi_clock: None,
+            sound_input: None,
             deleted: Trash::default(),
         }
     }
@@ -1650,6 +1665,10 @@ impl Show {
             None => String::new(),
             Some(name) => format!(",\"midi_clock\":{}", json!(name)),
         };
+        let sound_input = match &self.sound_input {
+            None => String::new(),
+            Some(name) => format!(",\"sound_input\":{}", json!(name)),
+        };
         let macros = self.macros.iter();
         let macros: Map<String, Value> =
             macros.map(|(id, m)| (id.clone(), json!(m.holds))).collect();
@@ -1768,7 +1787,7 @@ impl Show {
             effects += &format!(",\"engine_numbers\":{}", self.engine_numbers.0);
         }
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{midi}{midi_clock}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{midi}{midi_clock}{sound_input}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -1931,6 +1950,12 @@ impl Show {
                     check_midi(&BTreeSet::from([name.clone()]))
                         .map_err(|e| format!("midi_clock: {e}"))?;
                     show.midi_clock = Some(name);
+                }
+                "sound_input" => {
+                    let name = String::deserialize(value);
+                    let name = name.map_err(|e| format!("sound_input: {e}"))?;
+                    check_sound_input(&name).map_err(|e| format!("sound_input: {e}"))?;
+                    show.sound_input = Some(name);
                 }
                 "programmers" => {
                     let hands = Hands::deserialize(value);

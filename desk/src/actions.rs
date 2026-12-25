@@ -916,6 +916,12 @@ pub const ACTIONS: &[Action] = &[
         "Take the clock of a MIDI input for the source midi",
     ),
     a(Things, "midi clock off", "Take the clock of no MIDI input"),
+    a(
+        Things,
+        "sound input NAME",
+        "Take the beat of a sound input for the source sound",
+    ),
+    a(Things, "sound input off", "Take the beat of no sound input"),
     a(Rig, "patch UNITS TYPE ADDRESS", "Patch units"),
     a(Rig, "patch UNITS ADDRESS", "Move units to another address"),
     a(Rig, "unpatch UNITS", "Remove units from the patch"),
@@ -1017,6 +1023,7 @@ pub const ACTIONS: &[Action] = &[
     a(Tell, "earlier", "The versions before the last saves"),
     a(Tell, "plugins", "The plugins"),
     a(Tell, "midi", "The MIDI inputs, and which are used"),
+    a(Tell, "sound", "The sound inputs, and which is used"),
     a(Tell, "apps", "Other programs that are let in"),
 ];
 
@@ -1069,6 +1076,7 @@ const MORE: &[(&str, &str)] = &[
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),
     ("map", "INPUT is a MIDI or OSC control: cc:CHANNEL:NUMBER, note:CHANNEL:NUMBER or osc:/path, for example map cc:1:7 master or map note:1:36 do g. A button does what plays, selects, sets values or runs effects. let go is for a button that has a do, which stays when do is given again. What a fader is for can get another number or name, and so can the cue lists, cues and snapshots in a command, its groups after f or aim, its presets after use, its effects after effect, its macros after run and its targets after aim. Other names, as in master NAME, halt NAME or those of variables, are kept as they are written"),
     ("midi", "midi lists the MIDI inputs of this computer. midi NAME on uses one and midi NAME off no more, with the name as the list has it, such as midi Launch Control XL on. The show keeps the names, also of inputs that are not plugged in. What a used input sends does what map says for cc: and note:, with the value or the velocity from 0 to 127, so a button presses from 64. midi clock NAME takes the clock of an input, with start, continue, stop and song position, for the speed masters that follow midi, such as after speedmaster 1 sync midi, and midi clock off that of none. The same input can also be used for controls. While one is chosen, the MIDI clock of the page is refused. Only you can choose inputs. There is MIDI on macOS and Windows"),
+    ("sound", "sound lists the sound inputs of this computer. sound input NAME takes the beat of one, with the name as the list has it, such as sound input Built-in Microphone, for the speed masters that follow sound, such as after speedmaster 1 sync sound, and sound input off that of none. The show keeps the name, also of an input that is not plugged in. While one is chosen, the beat of the sound of the page is refused. Without the permission to use the microphone an input may give only silence. Only you can choose it. There is sound on macOS and Windows"),
     ("song", "the songs are in the order of the show, and NUMBER is the place from 1, for example song 2 do c 5 or song 3 move 1. song go, next and back make a song the current one and run its command, if it has one. The things in a command can get another number or name. A command cannot start with song, and a macro cannot change the setlist"),
     ("snapshot", "a snapshot has the cue lists that are on, with their cue and level. snapshot SNAPSHOT takes each to its cue, unless it is there, gives it its level, and releases the other lists. If a list or cue of it is gone, nothing is changed. The programmer, masters, variables and speeds are not touched. When lists share attributes, which one wins can differ from when it was saved. The name cannot end in the word save or off"),
     ("record", "everything that changes the light, the selection or the show is a step. Files and what only tells something are not"),
@@ -1205,6 +1213,9 @@ fn action_of(line: &str) -> Option<&'static Action> {
         ["midi", .., "off"] => Some("midi NAME off"),
         ["midi", .., "on"] => Some("midi NAME on"),
         ["midi", "clock", ..] => Some("midi clock NAME"),
+        ["sound"] => Some("sound"),
+        ["sound", "input", "off"] => Some("sound input off"),
+        ["sound", "input", ..] => Some("sound input NAME"),
         ["spread", .., "along", _] => Some("spread [ATTRIBUTE] PERCENT along x|y|z"),
         ["spread", .., "from", _, _, _] => Some("spread [ATTRIBUTE] PERCENT from X Y Z"),
         ["effect", _, "new", "focus" | "colour", ..] => Some("effect FREE new focus|colour"),
@@ -1304,6 +1315,7 @@ pub fn is_step(line: &str) -> bool {
     let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
     let not = [
         "undo", "redo", "record", "macro", "add", "insert", "cut", "key", "map", "song", "midi",
+        "sound",
     ]
     .contains(&word);
     let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);
