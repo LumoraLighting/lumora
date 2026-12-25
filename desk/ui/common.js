@@ -765,7 +765,9 @@ function effectsPanel(e) {
     row.master.setAttribute("aria-label", "Speed master");
     master.append(row.master);
     row.master.addEventListener("change", () => {
-      send(attributes.map((a) => `beats ${a} keep on ${row.master.value}`), newGesture());
+      // One with its own speed is refused, which would stop the lines after it.
+      const paced = attributes.filter((a) => state.attributes.some((s) => s.name === a && (s.effect?.master ?? null) !== null));
+      send(paced.map((a) => `beats ${a} keep on ${row.master.value}`), newGesture());
       row.master.blur();
     });
     /** `on` is the number, 0 if the units differ, or null if none goes by beats. */
