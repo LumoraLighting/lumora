@@ -2180,7 +2180,17 @@ impl Runner {
         let effects = show.effects.iter().map(|(id, e)| {
             let mut out = object(id, &e.about);
             out["engine_number"] = json!(e.holds.engine_number());
-            out["effect"] = e.holds.json();
+            let json = e.holds.json();
+            // The units of each step by number, as the effect has their ids.
+            if let Some(steps) = json["kind"]["Step"]["steps"].as_array() {
+                let units = |s: &Value| {
+                    let ids = s["units"].as_array().into_iter().flatten();
+                    let ids = ids.filter_map(|id| id.as_str().map(str::to_string));
+                    numbers(&ids.collect::<Vec<_>>())
+                };
+                out["step_units"] = steps.iter().map(units).collect::<Vec<_>>().into();
+            }
+            out["effect"] = json;
             if self.left_out().contains(id) {
                 out["left_out"] = json!(true);
             }

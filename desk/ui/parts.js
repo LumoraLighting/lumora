@@ -670,7 +670,17 @@ function effectLibrary(body) {
   const sliders = librarySliders();
   const off = button("Off", () => ask("effect off"));
   off.title = "End the library effects on the selection";
-  controls.append(sliders.size.e, sliders.rate.e, off);
+  let editing = false; // a press on an effect opens its editor
+  let opened = null; // the id of the effect in the editor
+  let show = null; // which opening of a show that id is of
+  const shut = () => { opened = null; editing = false; edit.ariaPressed = false; };
+  const edit = button("Edit", () => { editing = !editing; edit.ariaPressed = editing; });
+  edit.ariaPressed = false;
+  edit.title = "Then press the effect to change";
+  const editor = effectEditor(() => { shut(); draw(); });
+  const ends = make("div", "row");
+  ends.append(off, edit);
+  controls.append(sliders.size.e, sliders.rate.e, ends);
   const add = make("div", "row new");
   add.setAttribute("role", "group");
   add.setAttribute("aria-label", "New effect");
@@ -688,10 +698,15 @@ function effectLibrary(body) {
     return b;
   }));
   box.append(tiles, controls, add);
-  body.append(box);
+  body.append(box, editor.e);
   const fill = filled(tiles, ([number, name, colour, kind, on, leftOut, about]) => {
     if (number === null) return make("p", "none", "No effects yet. Make one with New.");
-    const b = button("", () => ask(`effect ${number}`));
+    const b = button("", () => {
+      if (!editing) return ask(`effect ${number}`);
+      opened = state.effects.find((o) => Number(o.number) === Number(number))?.id ?? null;
+      show = state.opened;
+      draw();
+    });
     b.append(make("small", "", number), make("span", "", name), make("small", "kind", leftOut ? `${kind}, not played` : kind));
     b.title = about;
     b.className = `object${on ? " on" : ""}`;
@@ -699,14 +714,21 @@ function effectLibrary(body) {
     marked(b, colour);
     return b;
   });
-  return {
-    draw() {
-      const all = state.effects.map((o) => [o.number, o.name, o.colour, effectKind(o.effect), Boolean(o.on), Boolean(o.left_out), marksOn(o)]);
-      fill(all.length ? all : [[null]]);
-      sliders.draw(state.library_on);
-      off.disabled = !state.library_on;
-    },
+  const draw = () => {
+    // Another show can have another effect with the same id.
+    const now = show === state.opened ? state.effects.find((o) => o.id === opened) : undefined;
+    if (opened !== null && !now) shut();
+    if (!now) editor.close();
+    box.hidden = Boolean(now);
+    editor.e.hidden = !now;
+    if (now) return editor.draw(now);
+    const all = state.effects.map((o) => [o.number, o.name, o.colour, effectKind(o.effect), Boolean(o.on), Boolean(o.left_out), marksOn(o)]);
+    fill(all.length ? all : [[null]]);
+    sliders.draw(state.library_on);
+    off.disabled = !state.library_on;
+    edit.disabled = !state.effects.length;
   };
+  return { draw };
 }
 
 // Values that can have a time of their own. Single attributes can get one with a

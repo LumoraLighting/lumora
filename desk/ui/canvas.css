@@ -318,9 +318,29 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .library .object .kind { position: static; }
 .library .of-library { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 var(--gap); }
 .library .of-library > label { grid-column: 1; }
-.library .of-library > button { grid-column: 2; grid-row: 1 / span 2; }
 .library .new { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .library .new button { padding: 0 10px; }
+.library .of-library > .row { grid-column: 2; grid-row: 1 / span 2; flex-direction: column; flex-wrap: nowrap; }
+/* The editor of one effect. */
+.editor { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); }
+.editor > .top { justify-content: space-between; align-items: center; }
+.editor .general { display: flex; flex-wrap: wrap; align-items: end; gap: var(--gap); }
+.editor .general > label:not(.check) { flex-direction: column; align-items: stretch; gap: 0; font-size: var(--size-small); }
+.editor .general > label > input:not([type=checkbox]) { width: 9em; font-size: var(--size); }
+.editor .general > label > select { font-size: var(--size); max-width: 14em; }
+.editor .general > .check { min-height: var(--press); }
+.editor .tools { display: grid; gap: var(--gap); }
+.editor .chart .line { display: grid; grid-template-columns: 56px repeat(4, minmax(0, 1fr)); gap: 0 6px; align-items: center; min-height: var(--press); border-bottom: 1px solid var(--line); overflow-wrap: anywhere; font-size: var(--size-small); }
+.editor .chart.step .line { grid-template-columns: 56px minmax(0, 1.4fr) repeat(4, minmax(0, 1fr)) repeat(2, minmax(0, 1.4fr)); }
+.editor .chart .head { color: var(--muted); min-height: 0; }
+.editor .chart .which { display: flex; align-items: center; gap: 6px; padding-left: 4px; }
+.editor .chart .picked { background: var(--line); }
+@container (max-width: 620px) {
+  .editor .chart .head { display: none; }
+  .editor .chart .line, .editor .chart.step .line { grid-template-columns: 56px repeat(2, minmax(0, 1fr)); padding: 4px 0; }
+  .editor .chart .which { grid-row: 1 / span 4; }
+  .editor .chart .line > span[data-name]::before { content: attr(data-name) " "; color: var(--muted); }
+}
 .cells { display: grid; gap: var(--gap); justify-items: start; }
 .bars { display: grid; gap: var(--gap); }
 .bar { display: flex; flex-wrap: wrap; gap: 4px; }
