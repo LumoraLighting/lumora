@@ -13,6 +13,8 @@ const SPACE_LOW = -0.15;
 const SPACE_SLOP = 6;
 // How near to the middle of a lamp a press must be, in pixels.
 const SPACE_REACH = 16;
+// Lamps drawn closer than this to each other are on the same spot.
+const SPACE_SAME = 4;
 // The view is of at least so many metres, so one lamp has floor around it.
 const SPACE_LEAST = 4;
 // No beam is drawn longer than this, in metres, also one that comes down far away.
@@ -158,20 +160,29 @@ function spaceCamera({ yaw, pitch, zoom, shift }, frame, w, h) {
   };
   /** On the canvas, for one that is in front of the camera. */
   const flat = ([x, y, d]) => [w / 2 + shift[0] + (x * focal * zoom) / d, h / 2 + shift[1] - (y * focal * zoom) / d];
+  // Where the line from `a` to `b`, one on each side, goes through the nearest
+  // that the camera sees.
+  const cut = (a, b) => a.map((v, i) => v + ((b[i] - v) * (near - a[2])) / (b[2] - a[2]));
   return {
-    near,
-    eye,
-    flat,
     /** The place and distance, or nothing if it is behind the camera. */
     at(p) {
       const q = eye(p);
       return q[2] < near ? null : [...flat(q), q[2]];
     },
+    /** The corners, on the canvas, of what is in front of the camera of a shape. */
+    shape(points) {
+      const all = points.map(eye);
+      return all.flatMap((p, i) => {
+        const q = all[(i + 1) % all.length];
+        const kept = p[2] < near ? [] : [p];
+        if (p[2] < near !== q[2] < near) kept.push(cut(p, q));
+        return kept;
+      }).map(flat);
+    },
     /** Adds the line from `a` to `b` to the path, as far as it is in front. */
     line(g, a, b) {
       let [p, q] = [eye(a), eye(b)];
       if (p[2] < near && q[2] < near) return;
-      const cut = (out, inside) => out.map((v, i) => v + ((inside[i] - v) * (near - out[2])) / (inside[2] - out[2]));
       if (p[2] < near) p = cut(p, q);
       if (q[2] < near) q = cut(q, p);
       g.moveTo(...flat(p));
@@ -233,11 +244,10 @@ function spacePaint(g, scene, camera) {
   const weak = scene.many ? 0.5 : 1;
   for (const lamp of scene.lamps) {
     if (!lamp.rim) continue;
-    const rim = lamp.rim.map(camera.at);
-    const top = camera.at(lamp.at);
-    if (!top || rim.includes(null)) continue;
+    const rim = camera.shape(lamp.rim);
     if (!scene.many) {
-      path(spaceHull([top, ...rim]));
+      // The sides too, so that no edge of the cone is lost where it is cut.
+      path(spaceHull([...rim, ...lamp.rim.flatMap((p) => camera.shape([lamp.at, p]))]));
       fill(lamp.colour, 0.04 + 0.22 * lamp.level);
     }
     if (!lamp.spot) continue;
@@ -299,12 +309,15 @@ function spacePaint(g, scene, camera) {
   return spots.map(({ lamp, p: [x, y, d] }) => ({ number: lamp.number, x, y, d }));
 }
 
-/** How each copy of the part is looked at. It stays when the page is built again. */
-const spaceViews = new WeakMap();
+/** How each copy of the part is looked at, by its page and which of the 3D parts
+ *  on it it is. So it stays when the layout is taken from Lumora or by Undo,
+ *  which makes new objects of all of it. */
+const spaceViews = new Map();
 
 function spacePart(body, o) {
-  if (!spaceViews.has(o)) spaceViews.set(o, { yaw: SPACE_FIRST[0], pitch: SPACE_FIRST[1], zoom: 1, shift: [0, 0], from: SPACE_FIRST });
-  const look = spaceViews.get(o);
+  const key = `${page.id} ${page.parts.filter((q) => q.type === o.type).indexOf(o)}`;
+  if (!spaceViews.has(key)) spaceViews.set(key, { yaw: SPACE_FIRST[0], pitch: SPACE_FIRST[1], zoom: 1, shift: [0, 0], from: SPACE_FIRST, frame: null });
+  const look = spaceViews.get(key);
   const whole = make("div", "space");
   const tools = make("div", "row");
   const box = make("div", "space-box");
@@ -327,7 +340,6 @@ function spacePart(body, o) {
   let seen = false; // on the screen
   let feed = null; // what the scene was made of
   let scene = null;
-  let frame = null; // what the camera is fitted to
   let spots = []; // where the lamps were drawn
   let drawn = ""; // the size and sharpness of what is on the canvas
   let dirty = true;
@@ -365,15 +377,15 @@ function spacePart(body, o) {
     const size = `${w} ${h} ${sharp}`;
     if (!dirty && size === drawn) return;
     // While a pointer is down the view does not move to fit a changed rig.
-    if (!frame || (!pointers.size && frame.key !== scene.key) || frame.from !== look.from)
-      frame = { key: scene.key, points: [...scene.points, ...scene.lit], middle: scene.middle, from: look.from };
+    if (!look.frame || (!pointers.size && look.frame.key !== scene.key) || look.frame.from !== look.from)
+      look.frame = { key: scene.key, points: [...scene.points, ...scene.lit], middle: scene.middle, from: look.from };
     if (size !== drawn) [canvas.width, canvas.height] = [Math.max(1, Math.round(w * sharp)), Math.max(1, Math.round(h * sharp))];
     drawn = size;
     dirty = false;
     const g = canvas.getContext("2d");
     g.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0);
     g.clearRect(0, 0, w, h);
-    spots = spacePaint(g, scene, spaceCamera(look, frame, w, h));
+    spots = spacePaint(g, scene, spaceCamera(look, look.frame, w, h));
   }
 
   new IntersectionObserver((all) => {
@@ -388,16 +400,15 @@ function spacePart(body, o) {
     const zoomed = r.width / canvas.offsetWidth || 1;
     return [(event.clientX - r.left) / zoomed, (event.clientY - r.top) / zoomed, zoomed];
   };
-  /** The lamp at a press: the one with the nearest middle, and of equals the one in front. */
+  /** The lamp at a press: the one with the nearest middle, or the one in front
+   *  of those that are drawn on the same spot as it. */
   const lampAt = (event) => {
     const [x, y, zoomed] = within(event);
-    let best = null;
-    let least = Math.max(SPACE_REACH, SPACE_REACH / zoomed);
-    for (const s of spots) {
-      const far = Math.hypot(s.x - x, s.y - y);
-      if (far < least - 1 || (far <= least && (!best || s.d < best.d))) [best, least] = [s, far];
-    }
-    return best?.number ?? null;
+    const reach = Math.max(SPACE_REACH, SPACE_REACH / zoomed);
+    const far = (s) => Math.hypot(s.x - x, s.y - y);
+    const near = spots.filter((s) => far(s) <= reach).sort((a, b) => far(a) - far(b));
+    const same = near.filter((s) => Math.hypot(s.x - near[0].x, s.y - near[0].y) < SPACE_SAME);
+    return same.sort((a, b) => a.d - b.d)[0]?.number ?? null;
   };
   /** Closer by `by`, so that what is at `x`, `y` stays there. */
   const closer = (by, x, y) => {
