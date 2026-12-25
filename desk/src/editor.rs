@@ -68,6 +68,14 @@ fn phase(i: usize, n: usize, spread: f64) -> u16 {
     ((-behind).rem_euclid(1.0) * 65536.0 - 1e-6).ceil() as u32 as u16
 }
 
+/// Where an effect goes in a step, counted from 0: `to`, `to2` and so on.
+fn step_param(step: usize) -> Param {
+    match step {
+        0 => Param::To,
+        _ => Param::Next(step as u8 + 1),
+    }
+}
+
 /// A unit or one of its cells, as something with values.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Target {
@@ -1971,6 +1979,12 @@ impl Editor {
                 self.effect(running, word, &[attribute], to)
             }
             ("circle", [size]) => self.effect(running, word, &["pan", "tilt"], size),
+            ("steps", [attribute, values @ ..]) => self.steps(running, attribute, values),
+            ("smooth", [attribute @ .., n]) if attribute.len() <= 1 => {
+                let only = attribute.first().copied();
+                let units = self.selected();
+                self.edit(|s, _, _| s.smooth(running, &units, only, n))
+            }
             ("speed" | "beats" | "spread", [attribute @ .., n]) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
                 let units = self.selected();
@@ -2366,14 +2380,15 @@ impl Editor {
             ("hang", [number, time]) => self.edit(|s, _, _| s.hang(number, time)),
             (
                 "in" | "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
-                | "stop" | "offset" | "programmer" | "store" | "fadein" | "fader" | "curve"
-                | "curves" | "feature" | "features" | "priority" | "mix" | "mixes" | "release"
-                | "tracking" | "block" | "unblock" | "assert" | "time" | "shift" | "mib" | "follow"
-                | "hang" | "group" | "preset" | "use" | "delete" | "renumber" | "colour" | "note"
-                | "tag" | "history" | "insert" | "macro" | "macros" | "record" | "submaster"
-                | "holds" | "scope" | "under" | "exempt" | "masters" | "add" | "cut" | "run"
-                | "key" | "keys" | "untag" | "uses" | "deleted" | "restore" | "update" | "family"
-                | "families" | "cuepart" | "place" | "turn" | "target",
+                | "steps" | "smooth" | "stop" | "offset" | "programmer" | "store" | "fadein"
+                | "fader" | "curve" | "curves" | "feature" | "features" | "priority" | "mix"
+                | "mixes" | "release" | "tracking" | "block" | "unblock" | "assert" | "time"
+                | "shift" | "mib" | "follow" | "hang" | "group" | "preset" | "use" | "delete"
+                | "renumber" | "colour" | "note" | "tag" | "history" | "insert" | "macro"
+                | "macros" | "record" | "submaster" | "holds" | "scope" | "under" | "exempt"
+                | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
+                | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
+                | "target",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -2400,6 +2415,52 @@ impl Editor {
         attributes: &[&str],
         to: &str,
     ) -> Result<String, String> {
+        let units = self.effect_units(attributes)?;
+        let to = vec![level(percent(to)?)];
+        let goals = vec![to; units.len()];
+        self.edit(|s, _, _| s.effect(running, &units, word, attributes, &goals))
+    }
+
+    /// `steps ATTR P1 P2 ...`: go through these values in turn. On pan and tilt
+    /// each is a movement from where the lamp points.
+    fn steps(
+        &mut self,
+        running: &Running,
+        attribute: &str,
+        values: &[&str],
+    ) -> Result<String, String> {
+        let attributes = [attribute];
+        let units = self.effect_units(&attributes)?;
+        // `10 deg` is one value.
+        let values = join_units(values);
+        if !(2..=effects::MAX_STEPS).contains(&values.len()) {
+            return Err(format!(
+                "steps takes from 2 to {} values, for example steps dimmer 100 0",
+                effects::MAX_STEPS
+            ));
+        }
+        let mut goals = vec![Vec::with_capacity(values.len()); units.len()];
+        if effects::is_position(attribute) {
+            let real = |t: &Target| self.kinds.profile(&t.unit)?.physical(&t.name(attribute));
+            let real: Vec<Option<Physical>> = units.iter().map(real).collect();
+            for value in &values {
+                // Degrees are another part of the range on each type.
+                let parts = amounts(attribute, &[value.as_str()], &real)?;
+                for (goals, part) in goals.iter_mut().zip(parts) {
+                    goals.push(effects::offset_by(part));
+                }
+            }
+        } else {
+            for value in &values {
+                let value = level(percent(value)?);
+                goals.iter_mut().for_each(|goals| goals.push(value));
+            }
+        }
+        self.edit(|s, _, _| s.effect(running, &units, "steps", &attributes, &goals))
+    }
+
+    /// The selected units and cells that can have an effect on all of these.
+    fn effect_units(&self, attributes: &[&str]) -> Result<Vec<Target>, String> {
         let mut units = match attributes.first() {
             Some(a) => self.having(a, true),
             None => Vec::new(),
@@ -2415,7 +2476,7 @@ impl Editor {
                 return Err(format!("{a} cannot have an effect on the selected units"));
             }
         }
-        self.edit(|s, _, _| s.effect(running, &units, word, attributes, to))
+        Ok(units)
     }
 
     /// `in 2 dimmer 50 for 1 thru 4`: change a cue without the programmer. With
@@ -4565,19 +4626,19 @@ impl State {
     }
 
     /// Start an effect or change what it does. If it already runs on all the
-    /// units, it keeps its speed and spread.
+    /// units, it keeps its speed and spread. `goals` has for each unit where the
+    /// effect goes: one value, or one for each step.
     fn effect(
         &mut self,
         running: &Running,
         units: &[Target],
         word: &str,
         attributes: &[&str],
-        to: &str,
+        goals: &[Vec<u16>],
     ) -> Result<String, String> {
         if units.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
         }
-        let to = level(percent(to)?);
         let half = u16::MAX / 2 + 1;
         let all: Vec<Key> = units
             .iter()
@@ -4588,24 +4649,40 @@ impl State {
         let speed = all.iter().find(|k| on(self, k));
         let speed = speed.and_then(|(u, a)| self.param(running, u, a, Param::Speed));
         let speed = speed.unwrap_or((NEW_SPEED * SPEED_UNIT) as u16);
-        for (i, target) in units.iter().enumerate() {
+        // What the reply says, from the first unit.
+        let mut said = speed;
+        for (i, (target, goals)) in units.iter().zip(goals).enumerate() {
             for &a in attributes {
                 let (unit, name) = &target.key(a);
+                let stepped = self.has_steps(running, unit, name);
                 let form = match word {
                     "ramp" => Form::Ramp,
                     "step" | "chase" => Form::Step,
+                    "steps" => Form::Steps,
                     "circle" if a == "pan" => Form::Cosine,
                     _ => Form::Sine,
                 };
-                if effects::is_position(a) {
-                    self.put(unit, name, Param::Amount, to);
+                // Steps of pan and tilt are movements, written as they are.
+                if effects::is_position(a) && form != Form::Steps {
+                    self.put(unit, name, Param::Amount, goals[0]);
                 } else {
                     self.put(unit, name, Param::Amount, u16::MAX);
-                    self.put(unit, name, Param::To, to);
+                    for (n, &goal) in goals.iter().enumerate() {
+                        self.put(unit, name, step_param(n), goal);
+                    }
                 }
                 self.put(unit, name, Param::Form, form.code());
                 match word {
                     "step" => self.put(unit, name, Param::Width, half),
+                    "steps" => {
+                        // It jumps, also after a chase or a step.
+                        self.put(unit, name, Param::Width, 0);
+                        self.put(unit, name, Param::Steps, goals.len() as u16);
+                        for n in goals.len()..effects::MAX_STEPS {
+                            let key = (unit.clone(), step_param(n).of(name));
+                            self.own_mut().remove(&key);
+                        }
+                    }
                     // One unit at a time. Rounded up, so there is no gap.
                     "chase" => {
                         let width = 65536_usize.div_ceil(units.len().max(2));
@@ -4615,12 +4692,36 @@ impl State {
                     _ => {}
                 }
                 let old = |s: &State, p| s.param(running, unit, name, p).filter(|_| keep);
-                let phase = old(self, Param::Phase).unwrap_or(phase(i, units.len(), 100.0));
-                let speed = old(self, Param::Speed).unwrap_or(speed);
+                // Steps of pan and tilt run together, so one that starts takes
+                // the time of the other.
+                let other = match a {
+                    "pan" => Some("tilt"),
+                    "tilt" => Some("pan"),
+                    _ => None,
+                };
+                let other = other.filter(|_| form == Form::Steps);
+                let mate = other.map(|o| target.key(o).1);
+                let mate = mate.filter(|o| !stepped && self.has_steps(running, unit, o));
+                let mates = |s: &State, p| s.param(running, unit, mate.as_deref()?, p);
+                let phase = mates(self, Param::Phase)
+                    .or_else(|| old(self, Param::Phase))
+                    .unwrap_or(phase(i, units.len(), 100.0));
+                let speed = mates(self, Param::Speed)
+                    .or_else(|| old(self, Param::Speed))
+                    .unwrap_or(speed);
+                let beats = match mate {
+                    // Without beats on the other, those from before must go.
+                    Some(_) => mates(self, Param::Beats)
+                        .or_else(|| self.param(running, unit, name, Param::Beats).map(|_| 0)),
+                    None => old(self, Param::Beats),
+                };
                 self.put(unit, name, Param::Phase, phase);
                 self.put(unit, name, Param::Speed, speed);
-                if let Some(beats) = old(self, Param::Beats) {
+                if let Some(beats) = beats {
                     self.put(unit, name, Param::Beats, beats);
+                }
+                if i == 0 {
+                    said = speed;
                 }
             }
         }
@@ -4628,8 +4729,43 @@ impl State {
             "{word} on {} of {}, {} BPM",
             attributes.join(" and "),
             amount(units),
-            f64::from(speed) / SPEED_UNIT
+            f64::from(said) / SPEED_UNIT
         ))
+    }
+
+    fn has_steps(&self, running: &Running, unit: &str, attribute: &str) -> bool {
+        let get = |p| self.param(running, unit, attribute, p).unwrap_or(0);
+        get(Param::Amount) > 0 && Form::from_code(get(Param::Form)) == Form::Steps
+    }
+
+    /// The part of each step that is spent gliding there from the one before.
+    fn smooth(
+        &mut self,
+        running: &Running,
+        units: &[Target],
+        only: Option<&str>,
+        number: &str,
+    ) -> Result<String, String> {
+        let part = percent(number)?;
+        let mut found = self.effects(running, units, only)?;
+        found.retain(|attribute, units| {
+            units.retain(|t| {
+                let (unit, name) = t.key(attribute);
+                self.has_steps(running, &unit, &name)
+            });
+            !units.is_empty()
+        });
+        if found.is_empty() {
+            return Err("the selected units have no such steps".into());
+        }
+        for (attribute, units) in &found {
+            for target in units {
+                let (unit, attribute) = &target.key(attribute);
+                self.put(unit, attribute, Param::Width, level(part));
+            }
+        }
+        let names: Vec<&str> = found.keys().map(String::as_str).collect();
+        Ok(format!("smooth {part}% on {}", names.join(" and ")))
     }
 
     /// The units and cells that have each effect, in the order they are selected.

@@ -325,3 +325,189 @@ fn stop_leaves_nothing_behind_and_undo_works() {
     run(&mut r, 0, &["store 1", "clear", "c 1", "stop"]);
     assert_eq!(r.view(0).unwrap()["programmer"], 5);
 }
+
+/// The output in the middle of each of `count` steps of a 2 second cycle.
+fn middles(r: &mut Runner, from: i64, count: i64, n: usize, c: usize) -> Vec<i64> {
+    let step = 2 * S / count;
+    (0..count)
+        .map(|i| out(r, from + i * step + step / 2, n, c))
+        .collect()
+}
+
+#[test]
+fn steps_jump_through_their_values() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 20", "steps dimmer 100 0 60% 30"],
+    );
+    out(&mut r, 0, 1, DIMMER);
+    assert_eq!(middles(&mut r, 0, 4, 1, DIMMER), [100, 0, 60, 30]);
+    // Just before and after a change of step.
+    assert_eq!(
+        [49 * S / 100, 51 * S / 100].map(|t| out(&mut r, 2 * S + t, 1, DIMMER)),
+        [100, 0]
+    );
+    let e = effect(&r, 2 * S, "dimmer");
+    assert_eq!(
+        (&e["name"], &e["to"], &e["bpm"]),
+        (&"steps".into(), &100.0.into(), &30.0.into())
+    );
+    // Fewer steps, and nothing of the others stays.
+    run(&mut r, 4 * S, &["steps dimmer 10 90"]);
+    assert_eq!(middles(&mut r, 4 * S, 2, 1, DIMMER), [10, 90]);
+    // A colour, from a cue list that plays.
+    run(
+        &mut r,
+        6 * S,
+        &["clear", "steps cyan 0 100 40", "store 1", "clear", "c 1"],
+    );
+    out(&mut r, 6 * S, 1, CYAN);
+    assert_eq!(middles(&mut r, 6 * S, 3, 1, CYAN), [0, 100, 40]);
+}
+
+#[test]
+fn steps_keep_speed_and_spread_and_jump_after_a_chase() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["f 1 2", "chase dimmer 100", "speed 60", "spread 0"],
+    );
+    let reply = run(&mut r, 0, &["steps dimmer 100 0"]);
+    assert_eq!(reply, "steps on dimmer of 2 units, 60 BPM");
+    assert_eq!(
+        [S / 10, 4 * S / 10, 6 * S / 10, 9 * S / 10].map(|t| all(&mut r, t, 2, DIMMER)),
+        [[100, 100], [100, 100], [0, 0], [0, 0]]
+    );
+    let e = effect(&r, S, "dimmer");
+    assert_eq!((&e["bpm"], &e["spread"]), (&60.0.into(), &0.0.into()));
+    // New ones are spread as a wave is: the first one leads.
+    let mut r = load("[]");
+    run(&mut r, 0, &["f 1 2", "steps dimmer 100 0"]);
+    assert_eq!(all(&mut r, S / 2, 2, DIMMER), [100, 0]);
+}
+
+/// Pan has 540 and tilt 270 degrees on these lamps.
+#[test]
+fn steps_move_pan_and_tilt_together_from_where_the_lamp_points() {
+    for (pan, tilt) in [
+        ("steps pan 0 10 -20", "steps tilt 20 0 -10"),
+        ("steps pan 0deg 54deg -108 deg", "steps tilt 54deg 0 -27deg"),
+    ] {
+        let mut r = load("[]");
+        run(&mut r, 0, &["f 1", "pan 40", "tilt 50", pan]);
+        // Tilt starts later, at another time of the cycle, and still follows.
+        out(&mut r, 0, 1, PAN);
+        out(&mut r, 3 * S / 10, 1, PAN);
+        run(&mut r, 3 * S / 10, &[tilt]);
+        let both = |r: &mut Runner, t: i64| [PAN, TILT].map(|c| middles(r, t, 3, 1, c));
+        assert_eq!(
+            both(&mut r, 2 * S),
+            [vec![40, 50, 20], vec![70, 50, 40]],
+            "{pan}"
+        );
+        // The lamp is moved while the steps run.
+        run(&mut r, 4 * S, &["pan 60", "tilt 30"]);
+        assert_eq!(
+            both(&mut r, 4 * S),
+            [vec![60, 70, 40], vec![50, 30, 20]],
+            "{pan}"
+        );
+        run(&mut r, 6 * S, &["stop"]);
+        assert_eq!(out(&mut r, 7 * S, 1, PAN), 60);
+        assert_eq!(out(&mut r, 7 * S, 1, TILT), 30);
+    }
+    // Tilt takes the speed that pan has.
+    let mut r = load("[]");
+    run(&mut r, 0, &["f 1", "steps pan 0 10", "speed 60"]);
+    run(&mut r, 0, &["steps tilt 0 10"]);
+    assert_eq!(effect(&r, 0, "tilt")["bpm"], 60.0);
+}
+
+#[test]
+fn smooth_glides_between_the_steps() {
+    let mut r = load("[]");
+    run(&mut r, 0, &["f 1", "steps dimmer 100 0"]);
+    out(&mut r, 0, 1, DIMMER);
+    let quarters = |r: &mut Runner, t: i64| {
+        [S / 4, 3 * S / 4, 5 * S / 4, 7 * S / 4].map(|d| out(r, t + d, 1, DIMMER))
+    };
+    assert_eq!(quarters(&mut r, 0), [100, 100, 0, 0]);
+    run(&mut r, 2 * S, &["smooth 100"]);
+    assert_eq!(quarters(&mut r, 2 * S), [25, 75, 75, 25]);
+    run(&mut r, 4 * S, &["smooth dimmer 50%"]);
+    assert_eq!(quarters(&mut r, 4 * S), [50, 100, 50, 0]);
+    // New values jump again.
+    run(&mut r, 6 * S, &["steps dimmer 100 0"]);
+    assert_eq!(quarters(&mut r, 6 * S), [100, 100, 0, 0]);
+    // Only steps can be smoothed.
+    run(&mut r, 8 * S, &["wave cyan 100"]);
+    for bad in ["smooth cyan 50", "smooth pan 50", "smooth 101", "smooth"] {
+        assert!(r.command(bad, 8 * S).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn steps_are_stopped_undone_and_stored() {
+    let mut r = load("[]");
+    run(&mut r, 0, &["f 1", "dimmer 20", "steps dimmer 100 0"]);
+    run(&mut r, 0, &["stop"]);
+    assert_eq!(out(&mut r, 3 * S / 2, 1, DIMMER), 20);
+    run(&mut r, 2 * S, &["undo"]);
+    assert_eq!(middles(&mut r, 2 * S, 2, 1, DIMMER), [100, 0]);
+    run(&mut r, 4 * S, &["undo"]);
+    assert!(effect(&r, 4 * S, "dimmer").is_null());
+    assert_eq!(out(&mut r, 5 * S, 1, DIMMER), 20);
+
+    run(
+        &mut r,
+        6 * S,
+        &["steps dimmer 80 40 10", "smooth 100", "store 1", "clear"],
+    );
+    let mut again = load(&r.show());
+    run(&mut again, 0, &["c 1"]);
+    out(&mut again, 0, 1, DIMMER);
+    let ends = [2 * S / 3, 4 * S / 3, 2 * S].map(|t| out(&mut again, t - 1, 1, DIMMER));
+    assert_eq!(ends, [80, 40, 10]);
+    // What the cue runs can be changed and stopped by hand.
+    run(&mut again, 2 * S, &["f 1", "smooth 0"]);
+    assert_eq!(middles(&mut again, 2 * S, 3, 1, DIMMER), [80, 40, 10]);
+    run(&mut again, 4 * S, &["stop", "store 2", "clear", "c 2"]);
+    assert!(effect(&again, 30 * S, "dimmer").is_null());
+}
+
+#[test]
+fn the_wrong_number_of_steps_changes_nothing() {
+    let mut r = load("[]");
+    run(&mut r, 0, &["f 1", "wave dimmer 50"]);
+    let before = r.view(0).unwrap();
+    for bad in ["steps dimmer", "steps dimmer 50", "steps dimmer 1 2 3 4 5"] {
+        let e = r.command(bad, 0).unwrap_err();
+        assert!(
+            e.starts_with("steps takes from 2 to 4 values"),
+            "{bad}: {e}"
+        );
+    }
+    for bad in [
+        "steps",
+        "steps nothing 1 2",
+        "steps dimmer 0 101",
+        "steps dimmer 0 -1",
+        "steps dimmer 0 10deg",
+        "steps pan 0 101",
+        "steps pan 0 -101",
+        "steps pan 0 541deg",
+        "steps pan 0 4000K",
+        "steps tilt 0 x",
+        // These snap, so they can have no effect.
+        "steps gobo_wheel 0 50",
+        "steps colour_wheel_1 0 50",
+        "steps shutter 0 50",
+    ] {
+        assert!(r.command(bad, 0).is_err(), "{bad}");
+    }
+    assert_eq!(r.view(0).unwrap(), before);
+    assert!(load("[]").command("steps dimmer 0 1", 0).is_err());
+}

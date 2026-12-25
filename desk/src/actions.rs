@@ -204,6 +204,16 @@ pub const ACTIONS: &[Action] = &[
     a(Effects, "step ATTRIBUTE PERCENT", "Step"),
     a(Effects, "ramp ATTRIBUTE PERCENT", "Ramp"),
     a(Effects, "circle PERCENT", "Circle"),
+    a(
+        Effects,
+        "steps ATTRIBUTE PERCENT PERCENT",
+        "Go through values in turn",
+    ),
+    a(
+        Effects,
+        "smooth [ATTRIBUTE] PERCENT",
+        "Glide from step to step",
+    ),
     a(Effects, "speed [ATTRIBUTE] BPM", "Speed of the effects"),
     a(
         Effects,
@@ -618,6 +628,8 @@ const MORE: &[(&str, &str)] = &[
     ("curve", "points as fader and value in percent, for example curve late 0 0 50 0 100 100"),
     ("beats", "a cycle takes that many beats of the tempo"),
     ("spread", "0 is all units together"),
+    ("steps", "for example steps dimmer 100 0 50, with more values for more steps. It jumps from one to the next. On pan and tilt each value is a movement from where the lamp points, from -100 to 100 percent of the range or in degrees such as 10deg, and 0 is that place itself. Steps of pan and of tilt run together"),
+    ("smooth", "the part of each step that is spent gliding there from the one before. 0 jumps and 100 glides all the way. It is for steps"),
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),
     ("record", "everything that changes the light, the selection or the show is a step. Files and what only tells something are not"),
     ("run", "all steps at once, up to a wait. One undo takes back what it changed. Run it again while it waits, and it starts over"),
