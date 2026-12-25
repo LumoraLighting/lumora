@@ -313,7 +313,8 @@ fn refuse(status: &'static str) -> Response {
     }
 }
 
-/// An MVR file to save.
+/// An MVR file to save. If there is none, the status is not 200, so that a
+/// browser saves nothing, and the page shows why.
 fn mvr_file(scene: Result<Value, String>) -> Response {
     let file = scene.and_then(|s| mvr::packed(s.as_str().ok_or("no scene")?));
     match file {
@@ -323,7 +324,10 @@ fn mvr_file(scene: Result<Value, String>) -> Response {
             body,
             ..ok("", "")
         },
-        Err(_) => refuse("503 Service Unavailable"),
+        Err(error) => Response {
+            status: "409 Conflict",
+            ..ok("application/json", &json!({ "error": error }).to_string())
+        },
     }
 }
 

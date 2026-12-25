@@ -384,8 +384,20 @@ const NAMESPACE: [u8; 16] = [
 /// The `GeneralSceneDescription.xml` of the units that have a place, in the
 /// order of their numbers. Universe `u` and channel `c` are the absolute address
 /// `(u - 1) * 512 + c`, and the start addresses of a unit are the DMX breaks
-/// from 0.
-pub fn scene(units: &Units, types: &Types, place: impl Fn(&str) -> Option<Place>) -> String {
+/// from 0. More units than [`read`] takes are refused.
+pub fn scene(
+    units: &Units,
+    types: &Types,
+    place: impl Fn(&str) -> Option<Place>,
+) -> Result<String, String> {
+    let placed = units.values().filter(|u| place(&u.fixture).is_some());
+    let placed = placed.count();
+    if placed > MAX_FIXTURES {
+        return Err(format!(
+            "No file was saved: {placed} units have a place, and Lumora can read at most \
+             {MAX_FIXTURES} from an MVR file"
+        ));
+    }
     let files = gdtf_files(types);
     let modes: BTreeMap<&String, String> = types
         .iter()
@@ -414,7 +426,7 @@ pub fn scene(units: &Units, types: &Types, place: impl Fn(&str) -> Option<Place>
         }
     }
     out.push_str("</ChildList>\n</Layer>\n</Layers>\n</Scene>\n</GeneralSceneDescription>\n");
-    out
+    Ok(out)
 }
 
 /// The MVR file with this scene description and nothing else.
@@ -459,7 +471,10 @@ fn gdtf_files(types: &Types) -> BTreeMap<&String, String> {
     for kind in types.keys() {
         // One dot only, before the extension.
         let bad = |c: char| c.is_control() || "<>:\"/\\|?*.".contains(c);
-        let own: String = kind.chars().map(|c| if bad(c) { '_' } else { c }).collect();
+        let own = kind
+            .chars()
+            .filter(|c| !matches!(c, '\u{fffe}' | '\u{ffff}'));
+        let own: String = own.map(|c| if bad(c) { '_' } else { c }).collect();
         let own = if own.is_empty() { "type".into() } else { own };
         let mut name = own.clone();
         let mut n = 1;

@@ -561,7 +561,7 @@ impl Runner {
 
     /// The scene of the MVR file with the places of the units, see
     /// [`mvr::scene`].
-    pub fn mvr_scene(&self) -> String {
+    pub fn mvr_scene(&self) -> Result<String, String> {
         let show = self.editor.show();
         let place = |unit: &str| show.place(unit);
         mvr::scene(self.editor.patch(), self.editor.types(), place)

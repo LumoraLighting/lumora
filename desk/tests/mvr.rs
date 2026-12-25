@@ -3,12 +3,14 @@
 
 use std::io::{Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use lumora_desk::mvr::{packed, read, Address, Fixture};
+use lumora_desk::mvr::{self, packed, read, Address, Fixture};
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Place;
 use lumora_desk::web::{serve, Call};
 use lumora_engine::profile::Profile;
+use lumora_engine::rig::{Types, Unit, Units};
 
 const NAME: &str = "GeneralSceneDescription.xml";
 const IDENTITY: &str = "{1,0,0}{0,1,0}{0,0,1}{0,0,0}";
@@ -601,7 +603,7 @@ fn places_end_what_a_recording_could_redo() {
 
 /// The file that the desk saves, and what is in it.
 fn exported(r: &Runner) -> (String, Vec<Fixture>) {
-    let scene = r.mvr_scene();
+    let scene = r.mvr_scene().unwrap();
     let file = packed(&scene).unwrap();
     (scene, read(&file).unwrap())
 }
@@ -759,6 +761,46 @@ fn more_than_a_thousand_units() {
     assert_eq!(all.len(), 1048);
 }
 
+#[test]
+fn no_more_units_are_written_than_are_read() {
+    let types = Types::from([("unit".to_string(), Profile::loads(PROFILE).unwrap())]);
+    let unit = |n: u64| {
+        let unit = Unit {
+            fixture: format!("unit-{n}"),
+            kind: "unit".into(),
+            universe: n,
+            address: 1,
+            more: Vec::new(),
+        };
+        (n, unit)
+    };
+    let units: Units = (1..=4097).map(unit).collect();
+    // Only those with a place count.
+    let but_one = |id: &str| (id != "unit-1").then(Place::default);
+    let written = mvr::scene(&units, &types, but_one).unwrap();
+    assert_eq!(read(&packed(&written).unwrap()).unwrap().len(), 4096);
+    let refused = mvr::scene(&units, &types, |_| Some(Place::default())).unwrap_err();
+    assert_eq!(
+        refused,
+        "No file was saved: 4097 units have a place, and Lumora can read at most 4096 \
+         from an MVR file"
+    );
+}
+
+#[test]
+fn type_names_that_differ_in_what_xml_cannot_hold_get_their_own_files() {
+    let mut r = desk();
+    let profile = Profile::loads(PROFILE).unwrap();
+    for (number, name) in [(101, "a"), (102, "a\u{fffe}"), (103, "a\u{ffff}")] {
+        r.add_type(name, profile.clone()).unwrap();
+        text(&mut r, &format!("patch {number} {name} {number}.1")).unwrap();
+    }
+    text(&mut r, "place 101 thru 103 0 0 6").unwrap();
+    let (_, got) = exported(&r);
+    let gdtf: Vec<_> = got.iter().map(|f| f.gdtf.as_deref().unwrap()).collect();
+    assert_eq!(gdtf, ["a.gdtf", "a-2.gdtf", "a-3.gdtf"]);
+}
+
 /// The head and the body of the answer to a GET.
 fn get(port: u16, path: &str, host: &str) -> (String, Vec<u8>) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -774,12 +816,16 @@ fn get(port: u16, path: &str, host: &str) -> (String, Vec<u8>) {
 fn the_page_saves_the_file() {
     let mut r = desk();
     text(&mut r, "place 7 1 2 3").unwrap();
-    let scene = r.mvr_scene();
+    let scene = r.mvr_scene().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let answer = scene.clone();
+    let asked = AtomicUsize::new(0);
     serve(listener, move |call| match call {
-        Call::ExportMvr => Ok(serde_json::json!(answer)),
+        Call::ExportMvr if asked.fetch_add(1, Ordering::SeqCst) == 0 => {
+            Ok(serde_json::json!(answer))
+        }
+        Call::ExportMvr => Err("No file was saved".into()),
         other => panic!("{other:?}"),
     })
     .unwrap();
@@ -797,4 +843,9 @@ fn the_page_saves_the_file() {
     let (head, body) = get(port, "/mvr", &format!("evil.example:{port}"));
     assert!(head.starts_with("HTTP/1.1 403"), "{head}");
     assert_eq!(body, b"403 Forbidden");
+    // Nor is there anything to save if it is refused.
+    let (head, body) = get(port, "/mvr", &host);
+    assert!(head.starts_with("HTTP/1.1 409"), "{head}");
+    assert!(!head.contains("Content-Disposition"), "{head}");
+    assert_eq!(body, br#"{"error":"No file was saved"}"#);
 }

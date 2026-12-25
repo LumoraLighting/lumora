@@ -927,7 +927,7 @@ fn run(args: Args) -> Result<(), String> {
                         Err(e) => Err(e),
                     },
                     Call::Changes => Ok(runner.changes()),
-                    Call::ExportMvr => Ok(json!(runner.mvr_scene())),
+                    Call::ExportMvr => runner.mvr_scene().map(|s| json!(s)),
                     Call::Why(unit) => runner.why(&unit, 0),
                     Call::Track(list, name) => runner.track(list, &name),
                     Call::App { key, want } => {

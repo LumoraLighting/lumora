@@ -180,6 +180,24 @@ $("mvr-file").addEventListener("change", async () => {
   importResult(`${result.reply}.`, result.notes, false, "mvr-result");
 });
 
+// Fetched here and not by the link itself, to say why if there is no file.
+$("mvr-save").addEventListener("click", async (event) => {
+  event.preventDefault();
+  importResult("", [], false, "mvr-result");
+  try {
+    const response = await fetch("mvr");
+    if (!response.ok) return importResult((await response.json()).error, [], true, "mvr-result");
+    const link = make("a");
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = $("mvr-save").download;
+    link.click();
+    // Not at once, as the browser may still be reading it.
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  } catch {
+    importResult("The file was not saved. Try again.", [], true, "mvr-result");
+  }
+});
+
 // -- installing a plugin --------------------------------------------------
 
 function offerPlugin(error, ...lines) {
