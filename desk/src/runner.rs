@@ -446,6 +446,15 @@ pub struct Runner {
     /// Not saved, as on the page.
     sound_scale: f64,
     ear: Option<Ear>,
+    /// What finds the level that is followed, the last level that it gave, and
+    /// when sound last came for it.
+    follower: Option<sound::Follower>,
+    level_heard: u16,
+    heard_at: Option<Instant>,
+    /// Whether the used input is not there or cannot be used.
+    input_lost: bool,
+    /// The variable that was last set from the sound.
+    followed: Option<u16>,
 }
 
 /// The gesture of all faders of inputs, so that a macro that is recorded keeps
@@ -470,6 +479,8 @@ const HEARD_BLOCKS: usize = 64;
 const HEARD_SAMPLES: usize = 1 << 15;
 /// How many seconds of nothing but zeros are said to be a problem.
 const ZEROS_S: u64 = 5;
+/// After so long without sound, the level that is followed is 0.
+const STALE: Duration = Duration::from_millis(500);
 
 /// What is heard of the sound input of the show.
 struct Ear {
@@ -699,6 +710,11 @@ impl Runner {
             sound_said: BTreeSet::new(),
             sound_scale: 1.0,
             ear: None,
+            follower: None,
+            level_heard: 0,
+            heard_at: None,
+            input_lost: false,
+            followed: None,
             linked: RefCell::new(None),
             places: RefCell::new(None),
             fade,
@@ -876,6 +892,9 @@ impl Runner {
         name: Option<&str>,
         opened: Option<u64>,
     ) -> Result<(), String> {
+        // Only Follow the music of the page says a name. It and this would take
+        // turns.
+        let followed = self.sound_follow().map(|f| f.variable);
         if opened.is_some_and(|o| o != self.opened) {
             return Err(format!("no variable {number}: another show is open"));
         }
@@ -884,6 +903,9 @@ impl Runner {
             Some(name) if !variables.iter().any(|v| v.0 == number && v.1 == name) => {
                 Err(format!("no variable {number} named {name}"))
             }
+            Some(name) if followed == Some(number) => Err(format!(
+                "Lumora follows the sound into {name} itself: sound follow off ends that"
+            )),
             _ => Ok(()),
         }
     }
@@ -1289,6 +1311,7 @@ impl Runner {
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         let before = self.editor.revision();
         let heard = self.sound_input().map(String::from);
+        let follow = self.sound_follow();
         self.editor.set_what(line);
         if line.trim() == "undo" {
             // One that is taken back must not go on.
@@ -1305,6 +1328,9 @@ impl Runner {
         if self.sound_input() != heard.as_deref() {
             self.sound_scale = 1.0;
             self.ear = None;
+        }
+        if self.sound_input() != heard.as_deref() || self.sound_follow() != follow {
+            self.forget_level();
         }
         let reply = reply?;
         if matches!(reply, Reply::Text(_)) {
@@ -1445,13 +1471,59 @@ impl Runner {
         self.editor.show().sound_input.as_deref()
     }
 
+    /// The variable that follows the level of the sound, and how.
+    pub fn sound_follow(&self) -> Option<sound::Follow> {
+        self.editor.show().sound_follow
+    }
+
+    /// Whether [`Runner::listen`] is to be called often, for the level.
+    pub fn follows_sound(&self) -> bool {
+        self.sound_follow().is_some() && self.sound_input().is_some()
+    }
+
+    fn forget_level(&mut self) {
+        self.follower = None;
+        self.level_heard = 0;
+        self.heard_at = None;
+    }
+
+    /// Set the variable that follows the sound, and to 0 the one that no longer
+    /// does. It is no command: nothing to undo, and the show stays as saved.
+    fn set_followed(&mut self, now_us: i64) -> Result<(), String> {
+        let wanted = self.sound_follow().map(|f| f.variable);
+        let variables = &self.editor.show().variables;
+        let old = self.followed.filter(|&old| {
+            Some(old) != wanted
+                && variables.iter().any(|v| v.0 == old)
+                && variables.calculation(old).is_none()
+        });
+        if let Some(old) = old {
+            self.set_variable(old, 0, now_us)?;
+        }
+        self.followed = wanted;
+        let Some(number) = wanted else {
+            return Ok(());
+        };
+        let fresh = self.heard_at.is_some_and(|at| at.elapsed() < STALE);
+        let level = match fresh && !self.input_lost && self.sound_input().is_some() {
+            true => self.level_heard,
+            false => 0,
+        };
+        match self.levels[usize::from(number - 1)] == Some(level) {
+            true => Ok(()),
+            false => self.set_variable(number, level, now_us),
+        }
+    }
+
     /// Take in what waits of the sound, but not all at once. Returns whether
     /// more may wait, and what could not be done.
     pub fn listen(&mut self, samples: &mut sound::Samples, now_us: i64) -> (bool, Option<String>) {
         let (mut taken, mut wrong) = (0, None);
+        let mut more = true;
         for _ in 0..HEARD_BLOCKS {
             let Some(block) = samples.try_recv() else {
-                return (false, wrong);
+                more = false;
+                break;
             };
             taken += block.samples.len();
             wrong = self.hear(&block, now_us).err().or(wrong);
@@ -1459,7 +1531,8 @@ impl Runner {
                 break;
             }
         }
-        (true, wrong)
+        wrong = self.set_followed(now_us).err().or(wrong);
+        (more, wrong)
     }
 
     /// Say where the beat of the sound is, as [`Do::Sync`], if this block of
@@ -1470,6 +1543,16 @@ impl Runner {
             self.ear = None;
             return Ok(());
         };
+        if let Some(follow) = self.editor.show().sound_follow {
+            let goes_on = |f: &sound::Follower| f.goes_on(follow, block);
+            if !self.follower.as_ref().is_some_and(goes_on) {
+                self.follower = Some(sound::Follower::new(follow, block));
+            }
+            if let Some(level) = self.follower.as_mut().and_then(|f| f.hear(block)) {
+                self.level_heard = level;
+            }
+            self.heard_at = Some(Instant::now());
+        }
         // Also after dropped samples all is heard anew.
         if !self.ear.as_ref().is_some_and(|e| e.goes_on(name, block)) {
             self.ear = Some(Ear::new(name, block));
@@ -1505,6 +1588,7 @@ impl Runner {
         self.sound = view;
         let Some(name) = self.sound_input().map(String::from) else {
             self.ear = None;
+            self.input_lost = false;
             self.sound_said.clear();
             return Vec::new();
         };
@@ -1517,6 +1601,10 @@ impl Runner {
         };
         if lost.is_some() {
             self.ear = None;
+        }
+        self.input_lost = lost.is_some() || self.sound.problem.is_some();
+        if self.input_lost {
+            self.forget_level();
         }
         wrong.extend(lost);
         wrong.extend(self.silence());
@@ -1579,6 +1667,17 @@ impl Runner {
                 _ => String::new(),
             };
             lines.push(format!("{name}: {used}{state}"));
+        }
+        if let Some(follow) = self.sound_follow() {
+            let band = match follow.band {
+                sound::Band::All => "all",
+                sound::Band::Low => "low",
+                sound::Band::High => "high",
+            };
+            lines.push(format!(
+                "variable {} follows {band} sound with a gain of {} dB",
+                follow.variable, follow.gain
+            ));
         }
         lines.extend(self.silence());
         match lines.is_empty() {
@@ -1898,7 +1997,7 @@ impl Runner {
                 self.midi_chosen().clone(),
                 self.midi_clock().map(String::from),
             );
-            let heard = self.sound_input().map(String::from);
+            let heard = (self.sound_input().map(String::from), self.sound_follow());
             let back = match self.song_runs(line).as_deref().unwrap_or(line).trim() {
                 "redo" => "undo",
                 _ => "redo",
@@ -1917,11 +2016,15 @@ impl Runner {
                 Err("only the user can choose MIDI inputs".to_string())
             });
             let reply = reply.and_then(|text| {
-                if self.sound_input() == heard.as_deref() {
+                let what = if self.sound_input() != heard.0.as_deref() {
+                    "choose the sound input"
+                } else if self.sound_follow() != heard.1 {
+                    "choose what follows the sound"
+                } else {
                     return Ok(text);
-                }
+                };
                 self.command_in(Some(gesture), back, 0)?;
-                Err("only the user can choose the sound input".to_string())
+                Err(format!("only the user can {what}"))
             });
             match reply {
                 Ok(reply) => done.push(json!({ "command": line, "reply": reply })),
