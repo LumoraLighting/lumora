@@ -502,6 +502,10 @@ pub struct Clock {
     /// another one. Its first turn starts there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     from: Option<u16>,
+    /// The part of a cycle that its place in the order had it behind, at the
+    /// last update. 0 for all but library effects.
+    #[serde(default)]
+    behind: f64,
 }
 
 fn is_no_effect(number: &u16) -> bool {
@@ -631,19 +635,24 @@ fn run_together(
     }
 }
 
+/// The part of a cycle that the place of a unit in the order has it behind.
+fn behind(params: &Params) -> f64 {
+    let count = params[Param::Steps.index()].max(1);
+    let order = params[Param::Phase.index()] % count;
+    f64::from(order) / f64::from(count)
+}
+
 /// Where a library effect has an attribute, `clock` (0 to 1) into its cycle
-/// after `turns`. The unit is as far behind as its place in the order says.
+/// after `turns`, for a unit that is `behind` by a part of the cycle.
 fn of_library(
     effect: &library::Ready,
     name: (&str, &str),
-    params: &Params,
+    behind: f64,
     (turns, clock): (u64, f64),
     under: (f64, Option<u16>),
 ) -> Option<f64> {
-    let count = params[Param::Steps.index()].max(1);
-    let order = params[Param::Phase.index()] % count;
     // So that rounding does not leave it just before a time.
-    let here = clock - f64::from(order) / f64::from(count) + 1e-9;
+    let here = clock - behind + 1e-9;
     let (turn, phase) = match here < 0.0 {
         false => (Some(turns), here),
         true => (turns.checked_sub(1), here + 1.0),
@@ -811,6 +820,7 @@ impl Clocks {
                 cycle_us,
                 effect: number,
                 from: None,
+                behind: if number == 0 { 0.0 } else { behind(&params) },
             };
             let mut had = false;
             // What it has counted, and its cycle of the beat if that is as before.
@@ -835,7 +845,7 @@ impl Clocks {
                     let now = (old.turns_at(now_us, masters), old.phase_at(now_us, masters));
                     let was = library.get(old.effect).zip(names.at(at));
                     let was = was.and_then(|(effect, name)| {
-                        of_library(effect, name, &params, now, (base, old.from))
+                        of_library(effect, name, old.behind, now, (base, old.from))
                     });
                     clock.from = was.map(|v| v.round().clamp(0.0, FULL) as u16);
                 }
@@ -932,7 +942,7 @@ impl Clocks {
                         let turns = own.map_or(0, |c| c.turns_at(now_us, masters));
                         let under = (base, own.and_then(|c| c.from));
                         let name = names.at(at)?;
-                        of_library(effect, name, &params, (turns, clock), under)? - base
+                        of_library(effect, name, behind(&params), (turns, clock), under)? - base
                     }
                     Form::Steps => {
                         let count = usize::from(params[Param::Steps.index()]);

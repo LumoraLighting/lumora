@@ -442,6 +442,26 @@ fn another_number_starts_anew_from_where_the_light_is() {
 }
 
 #[test]
+fn another_number_and_place_at_once_do_not_jump() {
+    let up = action(1000, 0, Some(Level::Value(5000)));
+    let down = action(1000, 0, Some(Level::Value(45000)));
+    let mut library = one(two());
+    library.insert(2, effect(Cycle::Time(2 * S), vec![up, down]));
+    let places = [("one", "steps", 2), ("one", "phase", 1)];
+    let mut stage = playing(show(library, 2000, &places));
+    check(&mut stage, &[(3000, 40000)]);
+    let other = Edit {
+        values: vec![
+            ("one".into(), "dimmer.effect".into(), 2),
+            ("one".into(), "dimmer.phase".into(), 0),
+        ],
+        ..Edit::default()
+    };
+    edit(&mut stage, other, 3 * S).unwrap();
+    check(&mut stage, &[(3000, 40000), (3500, 22500), (4000, 5000)]);
+}
+
+#[test]
 fn an_effect_that_is_not_there_moves_nothing() {
     let unknown = [("one", "effect", 2)];
     let mut stage = playing(show(one(two()), 2000, &unknown));
