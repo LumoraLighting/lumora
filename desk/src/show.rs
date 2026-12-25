@@ -298,8 +298,13 @@ mod calculation {
                 sign if SIGNS.contains(sign) => {
                     return wrong(format!("{sign} is not expected there"));
                 }
-                // No name starts like this.
-                number if number.starts_with(|c: char| c.is_ascii_digit() || c == '.') => {
+                // No name starts with a digit, but one can start with a point.
+                number
+                    if number
+                        .strip_prefix('.')
+                        .unwrap_or(number)
+                        .starts_with(|c: char| c.is_ascii_digit()) =>
+                {
                     let digits = number.strip_suffix('%').unwrap_or(number).trim_end();
                     let value = digits.parse::<f64>().ok().filter(|n| n.is_finite());
                     let Some(value) = value else {

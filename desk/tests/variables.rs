@@ -895,6 +895,12 @@ fn what_an_expression_can_say() {
     say(&mut r, &format!("variable x = {huge}"));
     assert_eq!(levels(&r)[2], 100.0);
     assert_eq!(variables(&r).as_array().unwrap().len(), 3);
+    // A name can start with a point, and a number too.
+    say(&mut r, "variable x = .5 + 1");
+    assert_eq!(levels(&r)[2], 1.5);
+    say(&mut r, "variable .w 9");
+    say(&mut r, "variable x = .w + .5");
+    assert_eq!(levels(&r)[2], 9.5);
     // Names can be off and new.
     say(&mut r, "variable off 7");
     say(&mut r, "variable new 8");
