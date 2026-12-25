@@ -2,6 +2,8 @@
 //! Nothing is sent.
 
 use lumora_desk::runner::{Reply, Runner};
+use lumora_engine::profile::Profile;
+use lumora_engine::rig::{Rig, Types};
 use serde_json::Value;
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
@@ -559,4 +561,101 @@ fn steps_jump_on_what_snaps() {
     assert_eq!(seen(&mut again, 0), [80, 20]);
     run(&mut again, 2 * S, &["f 2", "use spin"]);
     assert!(!effect(&again, 2 * S, "gobo_wheel").is_null());
+}
+
+/// A preset that stops steps on what snaps, saved and used.
+#[test]
+fn a_preset_can_stop_steps_on_what_snaps() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["f 1", "steps gobo_wheel 20 80", "store 1", "clear", "c 1"],
+    );
+    run(&mut r, 0, &["f 1", "stop", "preset halt as selective"]);
+    let mut again = load(&r.show());
+    run(&mut again, 0, &["c 1", "f 1"]);
+    out(&mut again, 0, 1, GOBO);
+    assert!(!effect(&again, 0, "gobo_wheel").is_null());
+    run(&mut again, 0, &["use halt"]);
+    assert!(effect(&again, 0, "gobo_wheel").is_null());
+    assert_eq!(out(&mut again, 3 * S / 2, 1, GOBO), 0);
+    // An amount that starts something there still needs a form.
+    for amount in ["5", r#"{"iforte-ltx-01":5}"#] {
+        let show = format!(r#"{{"presets":{{"p":{{"gobo_wheel.amount":{amount}}}}}}}"#);
+        assert!(
+            Runner::load(PATCH, FIXTURES, PROFILE, &show, 0).is_err(),
+            "{amount}"
+        );
+    }
+}
+
+/// Pan and tilt of a unit step at the same times.
+fn together(r: &mut Runner, from: i64, n: usize) {
+    r.tick(from).unwrap();
+    let both = [PAN, TILT];
+    let mut last = both.map(|c| out(r, from, n, c));
+    let mut moves = 0;
+    for i in 1..400 {
+        let now = both.map(|c| out(r, from + i * S / 100, n, c));
+        assert_eq!(now[0] != last[0], now[1] != last[1], "unit {n} at {i}");
+        moves += usize::from(now[0] != last[0]);
+        last = now;
+    }
+    assert!(moves > 2, "unit {n} moves {moves} times");
+}
+
+#[test]
+fn steps_of_more_units_keep_pan_and_tilt_together() {
+    let mut r = load("[]");
+    run(
+        &mut r,
+        0,
+        &["f 1 thru 2", "steps pan 0 10", "steps tilt 0 10"],
+    );
+    out(&mut r, 0, 1, PAN);
+    run(&mut r, S / 4, &["f 1 thru 4", "steps pan 0 10"]);
+    together(&mut r, S / 2, 2);
+    run(&mut r, 5 * S, &["steps tilt 0 10"]);
+    for (i, n) in (1..=4).enumerate() {
+        together(&mut r, (6 + 4 * i as i64) * S, n);
+    }
+}
+
+#[test]
+fn steps_bring_pan_and_tilt_together_from_other_effects() {
+    for first in [
+        ["steps pan 0 10", "steps tilt 0 10"],
+        ["steps tilt 0 10", "steps pan 0 10"],
+    ] {
+        let mut r = load("[]");
+        run(&mut r, 0, &["f 1", "wave tilt 20", "speed 45"]);
+        out(&mut r, 0, 1, TILT);
+        out(&mut r, 7 * S / 10, 1, TILT);
+        // With and without the engine seeing the first before the second.
+        run(&mut r, 7 * S / 10, &first[..1]);
+        out(&mut r, 9 * S / 10, 1, TILT);
+        run(&mut r, 9 * S / 10, &first[1..]);
+        together(&mut r, S, 1);
+    }
+}
+
+#[test]
+fn a_fading_amount_loads_though_another_type_snaps_it() {
+    let mut fades: Value = serde_json::from_str(PROFILE).unwrap();
+    for a in fades["attributes"].as_array_mut().unwrap() {
+        if a["name"] == "gobo_wheel" {
+            a.as_object_mut().unwrap().remove("transition");
+        }
+    }
+    let load = |text: &str| Profile::loads(text).unwrap();
+    let types = Types::from([
+        ("unit".to_string(), load(&fades.to_string())),
+        ("snaps".to_string(), load(PROFILE)),
+    ]);
+    for amount in ["5", r#"{"iforte-ltx-01":5}"#] {
+        let rig = Rig::of_one_type(PATCH, FIXTURES, "unit", types.clone()).unwrap();
+        let show = format!(r#"{{"presets":{{"p":{{"gobo_wheel.amount":{amount}}}}}}}"#);
+        assert!(Runner::open(rig, &show, 0).is_ok(), "{amount}");
+    }
 }

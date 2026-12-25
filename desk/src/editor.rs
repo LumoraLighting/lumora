@@ -340,10 +340,16 @@ impl<'a> Taking<'a> {
         let found = self.held(key)?;
         let (unit, name) = key;
         match effects::split(name) {
-            // What snaps gets no effect but steps from a preset.
+            // What snaps gets no effect but steps from a preset, and can be
+            // stopped by one.
             Some((a, p)) if p != Param::Offset && self.sources.kinds.snaps(unit, a) => {
-                let form = self.held(&(unit.clone(), Param::Form.of(a)));
-                (form == Some(Form::Steps.code())).then_some(found)
+                let stops = p == Param::Amount && found == 0;
+                let fits = match self.held(&(unit.clone(), Param::Form.of(a))) {
+                    Some(form) => form == Form::Steps.code(),
+                    // Without a form, only an amount would start something.
+                    None => p != Param::Amount,
+                };
+                (stops || fits).then_some(found)
             }
             _ => Some(found),
         }
@@ -4725,7 +4731,8 @@ impl State {
                 };
                 let other = other.filter(|_| form == Form::Steps);
                 let mate = other.map(|o| target.key(o).1);
-                let mate = mate.filter(|o| !stepped && self.has_steps(running, unit, o));
+                // Unless both run already and keep what they have.
+                let mate = mate.filter(|o| !(keep && stepped) && self.has_steps(running, unit, o));
                 let mates = |s: &State, p| s.param(running, unit, mate.as_deref()?, p);
                 let phase = mates(self, Param::Phase)
                     .or_else(|| old(self, Param::Phase))

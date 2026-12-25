@@ -306,6 +306,9 @@ pub struct Clock {
     at_us: i64,
     speed: u16,
     beats: u16,
+    /// Whether it went through steps at the last update.
+    #[serde(default)]
+    steps: bool,
 }
 
 impl Clock {
@@ -345,6 +348,42 @@ impl Serialize for Kept {
 impl<'de> Deserialize<'de> for Kept {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Kept, D::Error> {
         Vec::deserialize(d).map(Kept::Read)
+    }
+}
+
+/// Steps of pan and of tilt on the same unit, with the same speed, are at the
+/// same place in their cycle. One that had other steps before follows the one
+/// that has been stepping, or else tilt follows pan. With beats they are
+/// together anyway.
+fn run_together(next: &mut [(u32, Clock)], stepped: &[bool], names: &Names) {
+    for tilt in 0..next.len() {
+        let (place, clock) = next[tilt];
+        if !clock.steps || clock.beats > 0 {
+            continue;
+        }
+        let Some((unit, name)) = names.at(place as usize) else {
+            continue;
+        };
+        let (attribute, cell) = cells::plain(name);
+        if attribute != "tilt" {
+            continue;
+        }
+        let pan = names.find(unit, &cells::of("pan", cell));
+        let pan = pan.and_then(|at| {
+            let at = u32::try_from(at).ok()?;
+            next.binary_search_by_key(&at, |(p, _)| *p).ok()
+        });
+        let Some(pan) = pan else {
+            continue;
+        };
+        let other = next[pan].1;
+        if !other.steps || other.beats > 0 || other.speed != clock.speed {
+            continue;
+        }
+        match stepped[tilt] && !stepped[pan] {
+            true => next[pan].1.phase = clock.phase,
+            false => next[tilt].1.phase = other.phase,
+        }
     }
 }
 
@@ -418,6 +457,8 @@ impl Clocks {
         let mut next = Vec::with_capacity(self.0.len());
         let mut new = Vec::new();
         let mut old = self.0.iter().peekable();
+        // Which of `next` had steps before.
+        let mut stepped = Vec::new();
         for &(place, params) in showing(running) {
             let speed = params[Param::Speed.index()];
             let beats = params[Param::Beats.index()];
@@ -427,11 +468,17 @@ impl Clocks {
                 at_us: now_us,
                 speed,
                 beats,
+                steps: Form::from_code(params[Param::Form.index()]) == Form::Steps,
             };
+            let mut had = false;
             match old.next_if(|(p, _)| *p == place) {
-                Some((_, old)) => clock.phase = old.phase_at(now_us, beat),
+                Some((_, old)) => {
+                    clock.phase = old.phase_at(now_us, beat);
+                    had = old.steps;
+                }
                 None => new.push(next.len()),
             }
+            stepped.push(had);
             next.push((place, clock));
         }
         if !new.is_empty() {
@@ -459,6 +506,7 @@ impl Clocks {
                 next[i].1.phase = phase;
             }
         }
+        run_together(&mut next, &stepped, names);
         self.0 = next;
     }
 
