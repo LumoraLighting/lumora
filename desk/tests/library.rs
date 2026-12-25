@@ -819,3 +819,401 @@ fn a_preset_for_all_gives_other_units_places_of_their_own() {
         assert_eq!([1, 3].map(|n| four(&mut r, n * S / 4)), apart, "{kind}");
     }
 }
+
+fn refused(r: &mut Runner, line: &str) -> String {
+    let before = r.show();
+    let error = r.command(line, 0).unwrap_err();
+    assert_eq!(r.show(), before, "{line}");
+    error
+}
+
+/// Whether the light is not the same all through the first seconds.
+fn moves(r: &mut Runner) -> bool {
+    let frames: Vec<_> = (1..16)
+        .map(|n| {
+            r.tick(n * S / 4).unwrap();
+            r.frames()[0].to_vec()
+        })
+        .collect();
+    frames.iter().any(|f| *f != frames[0])
+}
+
+#[test]
+fn one_of_each_kind_is_made_and_moves() {
+    for kind in ["step", "absolute", "linear", "focus", "colour", "random"] {
+        let mut r = open("[]").unwrap();
+        say(&mut r, "f 1 thru 4");
+        assert_eq!(
+            say(&mut r, &format!("effect 3 new {kind}")),
+            format!("{kind} effect 3 Effect 3 made")
+        );
+        assert!(!moves(&mut r), "{kind}: making it puts it nowhere");
+        let mut r = open(&r.show()).unwrap();
+        say(&mut r, "f 1 thru 4");
+        // An absolute one goes from 0 to what is there.
+        say(&mut r, "dimmer 50");
+        say(&mut r, "effect 3");
+        assert!(moves(&mut r), "{kind}");
+    }
+}
+
+#[test]
+fn a_new_step_effect_has_a_step_for_each_selected_unit() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "f 3 1 2");
+    say(&mut r, "effect 1 new step");
+    let steps = effects(&r)[0]["effect"]["kind"]["Step"]["steps"].clone();
+    let units: Vec<_> = (0..3).map(|i| steps[i]["units"][0].clone()).collect();
+    assert_eq!(units, [json!("iforte-ltx-03"), json!(ONE), json!(TWO)]);
+    say(&mut r, "effect 1");
+    assert_eq!(
+        [1, 3, 5].map(|n| four(&mut r, n * S / 4)),
+        [[0, 0, 100, 0], [100, 0, 0, 0], [0, 100, 0, 0]]
+    );
+    // Other attributes, each once.
+    say(&mut r, "effect 2 new absolute zoom iris zoom");
+    let levels = &effects(&r)[1]["effect"]["kind"]["Absolute"][0]["levels"];
+    let names: Vec<_> = levels.as_object().unwrap().keys().collect();
+    assert_eq!(names, ["iris", "zoom"]);
+}
+
+#[test]
+fn every_property_is_set_and_found_after_save_and_open() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "f 1 thru 4");
+    for line in [
+        "effect 1 new step",
+        "effect 2 new linear dimmer zoom",
+        "effect 3 new focus",
+        "effect 4 new random dimmer pan",
+        "effect 5 new colour",
+        "effect 1 set build on",
+        "effect 1 set negative on",
+        "effect 1 set time 4.5",
+        "effect 1 set order reverse",
+        "effect 2 set beats 2.5",
+        "effect 2 set master 3",
+        "effect 2 set order bounce",
+        "effect 2 set run 3 cycles",
+        "effect 2 set seed new",
+        "effect 2 set grouping 2",
+        "effect 2 set trail 25%",
+        "effect 2 set shape saw up",
+        "effect 2 set scale 50",
+        "effect 3 set order random",
+        "effect 3 set run 2.5",
+        "effect 3 set seed 42",
+        "effect 3 set trail solo",
+        "effect 3 set shape figure-eight",
+        "effect 3 set scale 100",
+        "effect 4 set grouping 2",
+        "effect 4 set dimmer speed 90",
+        "effect 4 set dimmer speed variance 1",
+        "effect 4 set dimmer phase 180",
+        "effect 4 set dimmer phase variance 2",
+        "effect 4 set dimmer low 10",
+        "effect 4 set dimmer low variance 3",
+        "effect 4 set dimmer high 80",
+        "effect 4 set dimmer high variance 4",
+        "effect 4 set dimmer ratio 30",
+        "effect 4 set dimmer ratio variance 5",
+        "effect 4 set dimmer attack 20",
+        "effect 4 set dimmer decay 25",
+        "effect 4 set pan beats 4",
+        "effect 4 set pan master 2",
+        "effect 5 set shape square",
+        "effect 5 set scale 0",
+    ] {
+        say(&mut r, line);
+    }
+    let all = effects(&open(&r.show()).unwrap());
+    assert_eq!(all, effects(&r));
+    let of = |n: usize| all[n]["effect"].clone();
+    // The numbers that the engine knows them by stay.
+    assert_eq!(all[3]["engine_number"], 4);
+    let step = of(0);
+    assert_eq!(step["kind"]["Step"]["build"], true);
+    assert_eq!(step["kind"]["Step"]["negative"], true);
+    assert_eq!(step["cycle"], json!({ "Time": 4_500_000 }));
+    assert_eq!(step["order"], "Reverse");
+    let linear = of(1);
+    assert_eq!(
+        linear["cycle"],
+        json!({ "Beats": { "beats": 250, "master": 3 } })
+    );
+    assert_eq!(linear["order"], "Bounce");
+    assert_eq!(linear["run"], json!({ "Cycles": 3 }));
+    assert_eq!(linear["seed"], "New");
+    assert_eq!(linear["grouping"], json!({ "Of": 2 }));
+    assert_eq!(linear["trail"], json!({ "Percent": 25 }));
+    let relative = &linear["kind"]["Relative"];
+    assert_eq!(relative["shape"]["points"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        relative["moves"],
+        json!({ "Linear": { "dimmer": 32768, "zoom": 32768 } })
+    );
+    let focus = of(2);
+    assert_eq!(focus["order"], "Random");
+    assert_eq!(focus["run"], json!({ "Time": 2_500_000 }));
+    assert_eq!(focus["seed"], json!({ "Number": 42 }));
+    assert_eq!(focus["trail"], "Solo");
+    assert_eq!(
+        focus["kind"]["Relative"]["moves"],
+        json!({ "Focus": { "pan": 65535, "tilt": 65535 } })
+    );
+    let random = of(3);
+    assert_eq!(random["grouping"], json!({ "Of": 2 }));
+    assert_eq!(
+        random["kind"]["Random"]["dimmer"],
+        json!({
+            "cycle": { "Time": 666_667 }, "speed_variance": 1, "phase": 180,
+            "phase_variance": 2, "moves": false, "low": 6554, "low_variance": 3,
+            "high": 52428, "high_variance": 4, "ratio": 30, "ratio_variance": 5,
+            "attack": 20, "decay": 25,
+        })
+    );
+    assert_eq!(
+        random["kind"]["Random"]["pan"]["cycle"],
+        json!({ "Beats": { "beats": 400, "master": 2 } })
+    );
+    let colour = &of(4)["kind"]["Relative"];
+    assert_eq!(colour["shape"]["smooth"], false);
+    assert_eq!(
+        colour["moves"],
+        json!({ "Colour": { "hue": 0, "saturation": 0 } })
+    );
+    // And back to what they were.
+    for line in [
+        "effect 2 set run on",
+        "effect 2 set grouping spread",
+        "effect 2 set trail even",
+        "effect 2 set order forward",
+    ] {
+        say(&mut r, line);
+    }
+    let linear = &effects(&r)[1]["effect"];
+    assert_eq!(linear["run"], "On");
+    assert_eq!(linear["grouping"], "Spread");
+    assert_eq!(linear["trail"], "Even");
+}
+
+#[test]
+fn what_cannot_be_made_or_set_is_refused() {
+    let mut r = open("[]").unwrap();
+    assert!(refused(&mut r, "effect 1 new step").starts_with("select the units"));
+    say(&mut r, "f 1 thru 4");
+    for line in [
+        "effect 1 new",
+        "effect 1 new wobble",
+        "effect 0 new linear",
+        "effect 100000 new linear",
+        "effect 1 new focus dimmer",
+        "effect 1 new linear nothing",
+        "effect 1 new linear gobo_wheel_1",
+    ] {
+        refused(&mut r, line);
+    }
+    say(&mut r, "effect 1 new step");
+    say(&mut r, "effect 2 new linear");
+    say(&mut r, "effect 3 new random");
+    assert_eq!(
+        refused(&mut r, "effect 1 new linear"),
+        "there is an effect 1 already"
+    );
+    assert_eq!(
+        refused(&mut r, "effect 1 set trail solo"),
+        "a step effect has no trail. It has time, beats, master, order, run, seed, build, negative"
+    );
+    assert!(refused(&mut r, "effect 2 set build on").starts_with("a linear effect has no build"));
+    let error = refused(&mut r, "effect 3 set order reverse");
+    assert!(
+        error.starts_with("a random effect has no order. It has run, seed, grouping, and for")
+            && error.contains("(dimmer) speed"),
+        "{error}"
+    );
+    assert!(refused(&mut r, "effect 3 set zoom low 1").starts_with("a random effect has no zoom"));
+    assert!(refused(&mut r, "effect 3 set dimmer wobble 1").starts_with("dimmer takes one of"));
+    assert_eq!(
+        refused(&mut r, "effect 2 set master 2"),
+        "it goes by time, so it has no speed master. Set beats first"
+    );
+    say(&mut r, "effect 3 set dimmer high 50");
+    assert_eq!(
+        refused(&mut r, "effect 3 set dimmer low 60"),
+        "low is not above high"
+    );
+    say(&mut r, "effect 3 set dimmer attack 60");
+    assert!(refused(&mut r, "effect 3 set dimmer decay 60").starts_with("attack and decay"));
+    for line in [
+        "effect 9 set time 1",
+        "effect 2 set",
+        "effect 2 set time",
+        "effect 2 set time 0",
+        "effect 2 set time 1e99",
+        "effect 2 set time 1 2",
+        "effect 2 set beats 0",
+        "effect 2 set order up",
+        "effect 2 set run 0 cycles",
+        "effect 2 set seed 0",
+        "effect 2 set grouping 0",
+        "effect 2 set trail 201",
+        "effect 2 set shape circle",
+        "effect 2 set scale 101",
+        "effect 1 set negative maybe",
+        "effect 3 set dimmer speed 0",
+        "effect 3 set dimmer phase 361",
+        "effect 3 set dimmer low -1",
+        "copy effect 9",
+        "copy effect 1 2",
+        "copy effect 1 x",
+        "random dimmer 60 40",
+        "random dimmer 0 101",
+        "random nothing 0 100",
+        "random dimmer 0",
+    ] {
+        refused(&mut r, line);
+    }
+}
+
+#[test]
+fn a_copy_is_one_of_its_own_and_keeps_presets_and_marks() {
+    let mut r = with_preset(absolute(json!({ "Preset": "preset-1" })));
+    say(&mut r, "colour effect 1 3");
+    say(&mut r, "tag effect 1 ballad");
+    assert_eq!(
+        say(&mut r, "copy effect 1"),
+        "effect 1 Pulse copied to effect 2 Pulse 2"
+    );
+    say(&mut r, "copy effect Pulse 7");
+    let all = effects(&r);
+    assert_eq!(all[2]["name"], "Pulse 3");
+    assert_eq!(all[2]["number"], 7);
+    assert_eq!(all[2]["engine_number"], 3);
+    assert_eq!(all[1]["effect"], all[0]["effect"]);
+    assert_eq!(all[1]["colour"], 3);
+    assert_eq!(all[1]["tags"], json!(["ballad"]));
+    say(&mut r, "effect 2 set time 8");
+    assert_eq!(effects(&r)[0]["effect"], all[0]["effect"]);
+    // The preset stays one through a change.
+    assert_eq!(
+        effects(&r)[1]["effect"]["kind"]["Absolute"][0]["levels"]["dimmer"],
+        json!({ "Preset": "preset-1" })
+    );
+}
+
+#[test]
+fn random_makes_one_and_puts_it_on_the_selection_in_one_step() {
+    let mut r = open("[]").unwrap();
+    assert!(refused(&mut r, "random dimmer 0 100").starts_with("select units first"));
+    say(&mut r, "f 1 thru 4");
+    let before = r.show();
+    assert_eq!(
+        say(&mut r, "random dimmer 20 80"),
+        "effect 1 Effect 1 made and put on 4 units"
+    );
+    assert_eq!(shown(&r)["library"], "Effect 1");
+    let channel = effects(&r)[0]["effect"]["kind"]["Random"]["dimmer"].clone();
+    assert_eq!([&channel["low"], &channel["high"]], [13107, 52428]);
+    for n in 1..16 {
+        let levels = four(&mut r, n * S / 4);
+        assert!(levels.iter().all(|v| [20, 80].contains(v)), "{levels:?}");
+    }
+    assert!(moves(&mut r));
+    say(&mut r, "undo");
+    // The number of the engine stays taken, as for any effect.
+    let mut after = saved(&r);
+    after.as_object_mut().unwrap().remove("engine_numbers");
+    assert_eq!(after, serde_json::from_str::<Value>(&before).unwrap());
+    assert_eq!(shown(&r), Value::Null);
+}
+
+#[test]
+fn a_change_is_one_step_and_running_cues_follow_it() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "f 1 thru 4");
+    say(&mut r, "effect 1 new absolute");
+    say(&mut r, "dimmer 80");
+    say(&mut r, "effect 1");
+    say(&mut r, "store 1");
+    let mut r = open(&r.show()).unwrap();
+    say(&mut r, "c 1");
+    let slow = four(&mut r, S / 2);
+    let before = r.show();
+    say(&mut r, "effect 1 set time 1");
+    assert_ne!(four(&mut r, 3 * S / 4), slow);
+    say(&mut r, "undo");
+    assert_eq!(r.show(), before);
+    let kept = effects(&r);
+    say(&mut r, "copy effect 1");
+    say(&mut r, "undo");
+    assert_eq!(effects(&r), kept);
+    // A key keeps the effect, not its number.
+    say(&mut r, "key F5 effect 1 set order reverse");
+    say(&mut r, "renumber effect 1 6");
+    assert!(r.show().contains("\"effect-1\""));
+    say(&mut r, "delete effect 6");
+    say(&mut r, "restore");
+    assert_eq!(effects(&r)[0]["number"], 6);
+}
+
+#[test]
+fn a_new_one_gets_a_free_name_after_a_renumber() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "f 1 thru 4");
+    say(&mut r, "effect 2 new linear");
+    say(&mut r, "renumber effect 2 1");
+    assert_eq!(
+        say(&mut r, "random dimmer 0 100"),
+        "effect 2 Effect 2 2 made and put on 4 units"
+    );
+    assert_eq!(
+        say(&mut r, "effect 3 new linear"),
+        "linear effect 3 Effect 3 made"
+    );
+    say(&mut r, "renumber effect 3 9");
+    assert_eq!(
+        say(&mut r, "effect 3 new linear"),
+        "linear effect 3 Effect 3 2 made"
+    );
+}
+
+#[test]
+fn copy_takes_a_name_of_more_words_before_a_number() {
+    let mut r = open("[]").unwrap();
+    for name in ["Big fire", "Pulse", "Pulse 2"] {
+        r.set_effect(name, &relative(), 0).unwrap();
+    }
+    assert_eq!(
+        say(&mut r, "copy effect Big fire"),
+        "effect 1 Big fire copied to effect 4 Big fire 2"
+    );
+    assert_eq!(
+        say(&mut r, "copy effect Big fire 8"),
+        "effect 1 Big fire copied to effect 8 Big fire 3"
+    );
+    // There is one with this name, so it is not Pulse to number 2.
+    assert_eq!(
+        say(&mut r, "copy effect Pulse 2"),
+        "effect 3 Pulse 2 copied to effect 9 Pulse 2 2"
+    );
+    assert_eq!(
+        say(&mut r, "copy effect Pulse 2 20"),
+        "effect 3 Pulse 2 copied to effect 20 Pulse 2 3"
+    );
+    assert_eq!(refused(&mut r, "copy effect Big ice"), "no effect Big ice");
+}
+
+#[test]
+fn the_history_names_what_was_set() {
+    let name = |line: &str| lumora_desk::actions::name_of(line).unwrap();
+    assert_eq!(name("effect 1 set run on"), "How long an effect runs");
+    assert_eq!(name("effect 1 set run 2.5"), "How long an effect runs");
+    assert_eq!(
+        name("effect 1 set run 3 cycles"),
+        "How many cycles an effect runs"
+    );
+    for shape in ["sine", "saw up", "circle", "square"] {
+        let line = format!("effect 1 set shape {shape}");
+        assert_eq!(name(&line), "Shape of an effect");
+    }
+}
