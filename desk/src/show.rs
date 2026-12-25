@@ -22,10 +22,11 @@ use crate::trash::{Trash, What};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList};
 pub use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
-use lumora_engine::effects::{self, DEFAULT_TEMPO, VARIABLES};
+use lumora_engine::effects::{self, DEFAULT_TEMPO, SPEED_MASTERS, VARIABLES};
 use lumora_engine::playback::{Key, Mix, Shape, NORMAL};
 use lumora_engine::rig::{self, Units};
 use lumora_engine::route::Routes;
+use lumora_engine::wire::TempoSource;
 use lumora_engine::wire::{Settings, MAIN};
 
 /// The furthest that a unit hangs from the middle along an axis, in metres.
@@ -451,8 +452,11 @@ pub struct Show {
     pub exempt: Exempt,
     /// Commands that run together.
     pub macros: Objects<Vec<Line>>,
-    /// The tempo to start with, in hundredths of a beat per minute.
+    /// The tempo to start with, in hundredths of a beat per minute. That of
+    /// speed master 1.
     pub tempo: u16,
+    /// By number, the speed masters that the show says something about.
+    pub(crate) speeds: BTreeMap<u16, Speed>,
     /// `None` until the patch is changed: the show uses the rig it is opened with.
     pub patch: Option<Units>,
     /// By the id of the unit, for those that have been given a place. Changed
@@ -478,6 +482,94 @@ pub struct Show {
     pub deleted: Trash,
 }
 
+/// What a show keeps of a speed master.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Speed {
+    pub name: Option<String>,
+    /// The tempo to start with. Speed master 1 has its own in [`Show::tempo`],
+    /// and this stays as it is.
+    pub(crate) tempo: u16,
+    pub source: TempoSource,
+}
+
+impl Default for Speed {
+    fn default() -> Speed {
+        Speed {
+            name: None,
+            tempo: DEFAULT_TEMPO,
+            source: TempoSource::Hand,
+        }
+    }
+}
+
+impl Speed {
+    fn json(&self) -> Value {
+        let mut out = Map::new();
+        if let Some(name) = &self.name {
+            out.insert("name".into(), json!(name));
+        }
+        if self.tempo != DEFAULT_TEMPO {
+            out.insert("tempo".into(), json!(self.tempo));
+        }
+        if self.source != TempoSource::Hand {
+            out.insert("source".into(), json!(self.source.to_string()));
+        }
+        Value::Object(out)
+    }
+}
+
+/// As the file has it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpeedPart {
+    name: Option<String>,
+    tempo: Option<u16>,
+    source: Option<String>,
+}
+
+/// The number of a speed master.
+pub fn speed_number(word: &str) -> Result<u16, String> {
+    let number = word.parse().ok();
+    let number = number.filter(|n| (1..=SPEED_MASTERS).contains(&usize::from(*n)));
+    number.ok_or_else(|| format!("there are speed masters 1 to {SPEED_MASTERS}"))
+}
+
+/// The source that a word names.
+pub fn tempo_source(word: &str) -> Option<TempoSource> {
+    use TempoSource::{Hand, Link, Midi, Sound};
+    let all = [Hand, Midi, Link, Sound];
+    all.into_iter().find(|s| s.to_string() == word)
+}
+
+fn load_speeds(value: &Value) -> Result<BTreeMap<u16, Speed>, String> {
+    let parts = BTreeMap::<String, SpeedPart>::deserialize(value);
+    let mut out = BTreeMap::new();
+    for (number, part) in parts.map_err(|e| e.to_string())? {
+        let number = speed_number(&number)?;
+        let tempo = part.tempo.unwrap_or(DEFAULT_TEMPO);
+        // Speed master 1 has its tempo in `tempo`.
+        if !(MIN_TEMPO..=MAX_TEMPO).contains(&tempo) || number == 1 && part.tempo.is_some() {
+            return Err(format!("wrong tempo of speed master {number}"));
+        }
+        let source = match &part.source {
+            None => TempoSource::Hand,
+            Some(word) => tempo_source(word).ok_or_else(|| format!("no source {word}"))?,
+        };
+        if let Some(name) = &part.name {
+            crate::editor::check_name(name)?;
+        }
+        let speed = Speed {
+            name: part.name.filter(|n| !n.is_empty()),
+            tempo,
+            source,
+        };
+        if speed != Speed::default() {
+            out.insert(number, speed);
+        }
+    }
+    Ok(out)
+}
+
 impl Default for Show {
     fn default() -> Show {
         Show {
@@ -494,6 +586,7 @@ impl Default for Show {
             exempt: Exempt::default(),
             macros: Objects::new("macro"),
             tempo: DEFAULT_TEMPO,
+            speeds: BTreeMap::new(),
             patch: None,
             places: BTreeMap::new(),
             targets: Objects::new("target"),
@@ -509,6 +602,43 @@ impl Default for Show {
 }
 
 impl Show {
+    pub fn speed(&self, number: u16) -> Speed {
+        self.speeds.get(&number).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn set_speed(&mut self, number: u16, speed: Speed) {
+        match speed == Speed::default() {
+            true => self.speeds.remove(&number),
+            false => self.speeds.insert(number, speed),
+        };
+    }
+
+    /// The tempo that a speed master starts with.
+    pub fn speed_tempo(&self, number: u16) -> u16 {
+        match number {
+            1 => self.tempo,
+            number => self.speed(number).tempo,
+        }
+    }
+
+    pub(crate) fn set_speed_tempo(&mut self, number: u16, tempo: u16) {
+        match number {
+            1 => self.tempo = tempo,
+            number => {
+                let speed = self.speed(number);
+                self.set_speed(number, Speed { tempo, ..speed });
+            }
+        }
+    }
+
+    /// Take the tempos of speed masters 2 and up from another show, as Undo and
+    /// Redo leave them alone.
+    pub(crate) fn keep_speed_tempos(&mut self, other: &Show) {
+        for number in 2..=SPEED_MASTERS as u16 {
+            self.set_speed_tempo(number, other.speed_tempo(number));
+        }
+    }
+
     pub fn main(&mut self) -> &mut List {
         self.lists.entry(MAIN).or_insert_with(|| List::new(MAIN))
     }
@@ -736,6 +866,15 @@ impl Show {
             DEFAULT_TEMPO => String::new(),
             t => format!(",\"tempo\":{t}"),
         };
+        let speeds: Map<String, Value> = self
+            .speeds
+            .iter()
+            .map(|(n, s)| (n.to_string(), s.json()))
+            .collect();
+        let speeds = match speeds.is_empty() {
+            true => String::new(),
+            false => format!(",\"speeds\":{}", Value::Object(speeds)),
+        };
         let patch = match &self.patch {
             None => String::new(),
             Some(units) => format!(",\"patch\":{}", rig::dumps(units)),
@@ -870,7 +1009,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{families}{curves}{masters}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{families}{curves}{masters}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -1050,6 +1189,9 @@ impl Show {
                     let tempo = value.as_u64().and_then(|t| u16::try_from(t).ok());
                     let tempo = tempo.filter(|t| (MIN_TEMPO..=MAX_TEMPO).contains(t));
                     show.tempo = tempo.ok_or("tempo must be 2000 to 30000")?;
+                }
+                "speeds" => {
+                    show.speeds = load_speeds(value).map_err(|e| format!("speeds: {e}"))?;
                 }
                 // Dropping it would lose data at the next save.
                 other => return Err(format!("unknown part {other}, from a newer version?")),

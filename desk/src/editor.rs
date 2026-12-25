@@ -22,8 +22,8 @@ use crate::masters::{Hold, Scope};
 use crate::mvr;
 use crate::objects::{self, About, Marks};
 use crate::show::{
-    self, common_value, is_curve, own_value, preset_value, Layers, Level, List, Preset, PresetType,
-    Show, Variables, CURVES, MAX_POINTS, PRIORITIES,
+    self, common_value, is_curve, own_value, preset_value, speed_number, tempo_source, Layers,
+    Level, List, Preset, PresetType, Show, Variables, CURVES, MAX_POINTS, PRIORITIES,
 };
 use crate::trash::{Thrown, What};
 use lumora_engine::cells;
@@ -1912,13 +1912,17 @@ impl Editor {
         if let Some((older, newer)) = place.flatten() {
             (self.older, self.newer) = (older, newer);
             let tempo = self.state.show.tempo;
-            self.state.show = Show { tempo, ..show };
+            let mut show = Show { tempo, ..show };
+            show.keep_speed_tempos(&self.state.show);
+            self.state.show = show;
             self.revision += 1;
             self.patched();
             return;
         }
         self.set_what("changes that were not saved");
         let _ = self.edit(|s, _, _| {
+            let mut show = show;
+            show.keep_speed_tempos(&s.show);
             s.show = show;
             if !s.show.lists.contains_key(&s.list) {
                 s.list = MAIN;
@@ -2103,6 +2107,17 @@ impl Editor {
                 if rest.len() >= 2 && attribute.parse::<f64>().is_err() =>
             {
                 self.follow_variable(running, attribute, rest)
+            }
+            ("beats", [attribute @ .., n, "on", master]) if attribute.len() <= 1 => {
+                let only = attribute.first().copied();
+                let units = self.selected();
+                speed_number(master).and_then(|master| {
+                    self.edit(|s, _, _| {
+                        let reply = s.adjust(running, &units, word, only, n, None)?;
+                        s.on_master(running, &units, only, master)?;
+                        Ok(format!("{reply}, following speed master {master}"))
+                    })
+                })
             }
             ("speed" | "beats" | "spread", [attribute @ .., n]) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
@@ -2509,6 +2524,14 @@ impl Editor {
             }
             ("tempo", [number, bpm]) => self.edit(|s, _, _| s.tempo(number, bpm)),
             ("follow", [number, time]) => self.edit(|s, _, _| s.follow(number, time)),
+            ("speedmaster", [number, "name", ..]) => {
+                let name = rest.trim_start().strip_prefix(number).unwrap_or("").trim();
+                let name = name.strip_prefix("name").unwrap_or("").trim();
+                self.edit(|s, _, _| s.name_speed(number, name))
+            }
+            ("speedmaster", [number, "sync", source]) => {
+                self.edit(|s, _, _| s.sync_speed(number, source))
+            }
             ("hang", [number, time]) => self.edit(|s, _, _| s.hang(number, time)),
             (
                 "in" | "wave" | "ramp" | "step" | "chase" | "circle" | "speed" | "beats" | "spread"
@@ -2520,7 +2543,7 @@ impl Editor {
                 | "macros" | "record" | "submaster" | "holds" | "scope" | "under" | "exempt"
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
-                | "target" | "variable",
+                | "target" | "variable" | "speedmaster",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -4083,6 +4106,7 @@ impl Editor {
         };
         let state = std::mem::replace(&mut self.state, Arc::unwrap_or_clone(past.state));
         self.state.show.variables.keep_made(&state.show.variables);
+        self.state.show.keep_speed_tempos(&state.show);
         let what = past.made.what.clone();
         if past.show {
             let word = if back { "undo" } else { "redo" };
@@ -4498,7 +4522,7 @@ fn list_number(word: &str) -> Result<u64, String> {
     number.ok_or_else(|| format!("lists have numbers from 1 to {MAX_LIST}"))
 }
 
-fn check_name(name: &str) -> Result<(), String> {
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
     match name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         true => Err(format!("a name has at most {MAX_NAME} characters")),
         false => Ok(()),
@@ -5072,7 +5096,7 @@ impl State {
                 let master = match mate {
                     Some(_) => mates(self, Param::Master)
                         .or_else(|| self.param(running, unit, name, Param::Master).map(|_| 0)),
-                    None => None,
+                    None => old(self, Param::Master),
                 };
                 if let Some(master) = master {
                     self.put(unit, name, Param::Master, master);
@@ -5290,6 +5314,44 @@ impl State {
         };
         let by = by.map_or("", |(_, said)| said);
         Ok(format!("{word} {n}{unit} on {}{by}", names.join(" and ")))
+    }
+
+    /// Let the running effects follow a speed master.
+    fn on_master(
+        &mut self,
+        running: &Running,
+        units: &[Target],
+        only: Option<&str>,
+        master: u16,
+    ) -> Result<(), String> {
+        for (attribute, units) in &self.effects(running, units, only)? {
+            for target in units {
+                let (unit, attribute) = &target.key(attribute);
+                self.put(unit, attribute, Param::Master, master);
+            }
+        }
+        Ok(())
+    }
+
+    fn name_speed(&mut self, number: &str, name: &str) -> Result<String, String> {
+        let number = speed_number(number)?;
+        check_name(name)?;
+        let mut speed = self.show.speed(number);
+        speed.name = Some(name.to_string()).filter(|n| !n.is_empty());
+        self.show.set_speed(number, speed);
+        Ok(match name {
+            "" => format!("speed master {number} has no name"),
+            name => format!("speed master {number} is named {name}"),
+        })
+    }
+
+    fn sync_speed(&mut self, number: &str, source: &str) -> Result<String, String> {
+        let number = speed_number(number)?;
+        let source = tempo_source(source).ok_or_else(|| actions::wrong_use("speedmaster"))?;
+        let mut speed = self.show.speed(number);
+        speed.source = source;
+        self.show.set_speed(number, speed);
+        Ok(format!("speed master {number} follows {source}"))
     }
 
     /// End effects. One that is only in the programmer is taken out of it.

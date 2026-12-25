@@ -626,6 +626,11 @@ impl Stage {
         self.playback.tempo(1)
     }
 
+    /// That of the speed master with this number.
+    pub fn speed_tempo(&self, number: u16) -> u16 {
+        self.playback.tempo(number)
+    }
+
     fn dark(&self) -> Answer {
         Answer::Dark {
             blackout: self.playback.is_blackout(),
