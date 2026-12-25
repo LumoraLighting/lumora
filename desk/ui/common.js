@@ -508,7 +508,8 @@ function effectsPanel(e) {
       row.paceShown = pace;
       row.speed.input.disabled = pace > 0;
       row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
-      row.spread.set(effect.spread);
+      // null is a spread that cannot be told, such as one from a point.
+      row.spread.set(effect.spread ?? 0, effect.spread === null ? "–" : undefined);
     }
   };
 
