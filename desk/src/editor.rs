@@ -2559,7 +2559,7 @@ impl Editor {
     }
 
     /// Whether a button of a control can do this.
-    fn can_press(&self, line: &str) -> Result<(), String> {
+    pub(crate) fn can_press(&self, line: &str) -> Result<(), String> {
         self.can_wait(line)?;
         let word = line.split_whitespace().next().unwrap_or_default();
         match actions::for_control(line, self.sets(word)) {

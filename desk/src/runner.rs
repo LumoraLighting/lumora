@@ -41,6 +41,7 @@ use serde_json::{json, Value};
 use crate::actions;
 use crate::apps;
 use crate::canvas::{self, Page};
+use crate::controls::{check_input, Control, Fader};
 use crate::editor::{self, Editor, Place, Target};
 use crate::families::Families;
 use crate::hands::{Hands, Values};
@@ -366,6 +367,8 @@ struct Waiting {
     made: Made,
     place: Place,
     due: Instant,
+    /// Whether an input started it, see [`Runner::control`].
+    from_input: bool,
 }
 
 pub struct Runner {
@@ -415,6 +418,27 @@ pub struct Runner {
     variables: BTreeSet<u16>,
     /// For release, and for cues without their own timing.
     fade: FadeSettings,
+    /// The inputs that are down, mapped or not, each with the button that it
+    /// pressed. Nothing if it pressed none, or one in another show.
+    down: BTreeMap<String, Option<Control>>,
+    /// Whether what is done now comes from an input.
+    from_input: bool,
+}
+
+/// The gesture of all faders of inputs, so that a macro that is recorded keeps
+/// only the last of their moves. The faders make no undo steps.
+const FADERS: u64 = 1 << 62;
+
+/// The most inputs that are not buttons whose being down is kept, as any number
+/// of OSC paths can come over the network. It is more than MIDI has.
+const MAX_DOWN: usize = 10_000;
+
+/// Whether an input may have this done for it by a macro or a song: what a
+/// macro can be given, and nothing with files, programs or where the light is
+/// sent.
+fn input_may(line: &str) -> bool {
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    actions::is_step(&line) && apps::needs(&line).is_ok()
 }
 
 /// Whether these words after `song` play a song, and do not change the setlist.
@@ -549,6 +573,8 @@ impl Runner {
                 ..show.clone()
             },
             editor: Editor::new(rig, show),
+            down: BTreeMap::new(),
+            from_input: false,
             linked: RefCell::new(None),
             places: RefCell::new(None),
             fade,
@@ -868,6 +894,10 @@ impl Runner {
         // So that no level of the show before is left in the engine.
         let _ = next.send_levels(now_us);
         next.tell_settings();
+        // A button that is still down does not press in the new show, and has
+        // nothing to let go there.
+        let held = std::mem::take(&mut self.down).into_keys();
+        next.down = held.map(|input| (input, None)).collect();
         *self = next;
         Ok(())
     }
@@ -1130,6 +1160,119 @@ impl Runner {
         Ok(reply)
     }
 
+    /// What a MIDI or OSC input does when it is moved to `value`, from 0 to 1.
+    /// Nothing is done for an input that is not mapped. A button presses when
+    /// it goes to 0.5 or more and lets go when it goes under, also if the press
+    /// failed. It does not let go if it was mapped anew in between. One that is
+    /// down already when it is mapped as a button must go under first.
+    pub fn control(
+        &mut self,
+        input: &str,
+        value: f64,
+        now_us: i64,
+    ) -> Result<Option<String>, String> {
+        // Not a number is in no range.
+        if !(0.0..=1.0).contains(&value) {
+            return Err(format!("{input}: {value} is not from 0 to 1"));
+        }
+        let down = value >= 0.5;
+        let Some(control) = self.editor.show().controls.0.get(input).cloned() else {
+            self.hold(input, down);
+            return Ok(None);
+        };
+        let line = match &control {
+            Control::Fader(fader) => {
+                self.hold(input, down);
+                let moved = self.as_input(input, |r| r.move_fader(fader, value, now_us));
+                return moved.map(Some);
+            }
+            Control::Button { press, release } => match down {
+                true if self.down.contains_key(input) => return Ok(None),
+                true => {
+                    // Before it is done, so that one that fails is not tried
+                    // again with each value that follows.
+                    self.down.insert(input.to_string(), Some(control.clone()));
+                    Some(press)
+                }
+                false => match self.down.remove(input) {
+                    Some(Some(pressed)) if pressed == control => release.as_ref(),
+                    _ => None,
+                },
+            },
+        };
+        let Some(line) = line else {
+            return Ok(None);
+        };
+        self.as_input(input, |r| r.press(line, now_us)).map(Some)
+    }
+
+    /// Keep whether an input that is not a button is down.
+    fn hold(&mut self, input: &str, down: bool) {
+        if !down {
+            self.down.remove(input);
+        } else if check_input(input).is_ok()
+            && (self.down.len() < MAX_DOWN || self.down.contains_key(input))
+        {
+            self.down.insert(input.to_string(), None);
+        }
+    }
+
+    /// Do something for an input, which the history then names.
+    fn as_input<T>(&mut self, input: &str, what: impl FnOnce(&mut Runner) -> T) -> T {
+        let made = self.editor.made().clone();
+        self.editor.set_from(&format!("input {input}"));
+        self.from_input = true;
+        let done = what(self);
+        self.from_input = false;
+        self.editor.set_made(made);
+        done
+    }
+
+    /// Set what a fader is for, as the page would.
+    fn move_fader(&mut self, fader: &Fader, value: f64, now_us: i64) -> Result<String, String> {
+        // To three decimals, which is finer than a level.
+        let percent = |least: f64, most: f64| {
+            let percent = least + value * (most - least);
+            ((percent * 1000.0).round() / 1000.0).clamp(least, most)
+        };
+        let show = self.editor.show();
+        let line = match fader {
+            Fader::Variable(number) => {
+                let number = *number;
+                let level = (value * f64::from(u16::MAX)).round() as u16;
+                self.set_variable(number, level, now_us)?;
+                return Ok(format!("variable {number} at {}%", master(level)));
+            }
+            Fader::Master => format!("master {}", percent(0.0, 100.0)),
+            Fader::Named(id) => {
+                let found = show.masters.get(id).ok_or("the master was deleted")?;
+                let (least, most) = found.holds.range();
+                format!("master {} {}", found.about.number, percent(least, most))
+            }
+            Fader::List(id) => {
+                let found = show.lists.get(id).ok_or("the cue list was deleted")?;
+                format!("level {} {}", percent(0.0, 100.0), found.number)
+            }
+        };
+        match self.command_in(Some(FADERS), &line, now_us)? {
+            Reply::Text(text) => Ok(text),
+            _ => Err(ODD.into()),
+        }
+    }
+
+    /// Do the command of a button.
+    fn press(&mut self, line: &Line, now_us: i64) -> Result<String, String> {
+        let line = self.editor.command_of(line)?;
+        // As it is checked, also when a show file has other spaces in it.
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Again, as a show file can have what `map` refuses.
+        self.editor.can_press(&line)?;
+        match self.command(&line, now_us)? {
+            Reply::Text(text) => Ok(text),
+            _ => Err(format!("an input cannot do {line}")),
+        }
+    }
+
     /// Do the steps of a macro, up to a wait. They are one undo step.
     fn run_macro(&mut self, which: &str, now_us: i64) -> Result<Reply, String> {
         let frame = self.frame(which)?;
@@ -1156,6 +1299,7 @@ impl Runner {
                     made: self.editor.made().clone(),
                     place: self.editor.place(),
                     due: Instant::now() + wait,
+                    from_input: self.from_input,
                 });
                 format!("{name} waits {} s at step {done} of {steps}", short(wait))
             }
@@ -1270,6 +1414,10 @@ impl Runner {
             Some(("song", _)) => return Err("a macro cannot do this".into()),
             _ => {}
         }
+        // Also in a show file edited by hand.
+        if self.from_input && !input_may(line) {
+            return Err("an input cannot do this".into());
+        }
         match self.one(line, now_us)? {
             Reply::Text(_) => Ok(None),
             _ => Err("a macro cannot do this".into()),
@@ -1305,7 +1453,9 @@ impl Runner {
             self.editor.set_place(job.place);
             self.editor.set_made(job.made.clone());
             self.editor.set_gesture(job.gesture);
+            self.from_input = job.from_input;
             let result = self.steps(&mut job.frames, now_us);
+            self.from_input = false;
             self.editor.set_gesture(None);
             self.editor.set_made(made);
             job.place = self.editor.place();
@@ -1571,6 +1721,9 @@ impl Runner {
             apps::needs(command).map_err(|_| {
                 format!("{called}: a song cannot do anything with files, plugins, other programs or where the light is sent")
             })?;
+            if self.from_input && !input_may(command) {
+                return Err(format!("{called}: an input cannot do this"));
+            }
         }
         // First, so that it follows what the command does to the setlist.
         let before = self.song.replace((at, songs));
