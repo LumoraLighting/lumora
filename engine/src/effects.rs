@@ -282,7 +282,7 @@ pub struct Beat {
     at_us: i64,
     /// Hundredths of a beat per minute, always above 0.
     tempo: u16,
-    /// Still to be added, evenly over the next beat. Less than a beat, so time
+    /// Still to be added, evenly over the next beat. Never less than -1, so time
     /// never runs backwards.
     correction: f64,
     /// How many beats earlier the count was until [`Beat::restart`].
@@ -333,6 +333,23 @@ impl Beat {
         self.position = self.position_at(now_us);
         self.at_us = now_us;
         self.correction = self.position.round() - self.position;
+    }
+
+    /// Take the tempo of a source without a jump, and get to its `place` during
+    /// the next beat, by the shortest way. The place counts within so many beats.
+    /// One more than a beat ahead of its source waits for it for a beat, and
+    /// then goes on towards it with the next call.
+    pub fn follow(&mut self, tempo: u16, place: f64, within: f64, now_us: i64) {
+        self.position = self.position_at(now_us);
+        self.at_us = now_us;
+        self.tempo = tempo.max(1);
+        let ahead = (place - self.position).rem_euclid(within);
+        let short = if ahead > within / 2.0 {
+            ahead - within
+        } else {
+            ahead
+        };
+        self.correction = short.max(-1.0);
     }
 
     /// This is beat one: every cycle starts here.

@@ -2172,6 +2172,20 @@ impl Playback {
         Ok(())
     }
 
+    /// Follow a source, see [`Beat::follow`].
+    pub fn follow_beat(
+        &mut self,
+        number: u16,
+        tempo: u16,
+        (place, within): (f64, f64),
+        now_us: i64,
+    ) -> Result<(), Error> {
+        let vt = self.virtual_time(now_us)?;
+        self.speed_masters[speed_master(number)].follow(tempo, place, within, vt);
+        self.last_us = Some(now_us);
+        Ok(())
+    }
+
     /// This is the first beat of the bar, and of all effects that follow it.
     pub fn restart_beat(&mut self, number: u16, now_us: i64) -> Result<(), Error> {
         let vt = self.virtual_time(now_us)?;

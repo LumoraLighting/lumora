@@ -335,7 +335,7 @@ impl Engine {
                             let begin = Instant::now();
                             let answer = match request {
                                 Request::Ask(ask) => self.stage.ask(&ask, now_us()),
-                                Request::Do(what) => self.stage.act(what, now_us()),
+                                Request::Do(what) => self.stage.act_from(Some(id), what, now_us()),
                                 Request::Set { values, gone } => {
                                     self.stage.set(id, &name, values, gone)
                                 }
