@@ -159,6 +159,29 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .setlist-add { display: flex; gap: var(--gap); }
 .setlist-add input { flex: 1; min-width: 0; width: 0; }
 
+/* Controls */
+.controls { height: 100%; overflow: auto; display: flex; flex-direction: column; gap: var(--gap); }
+.controls > * { flex: none; }
+.controls [hidden] { display: none; }
+.controls input:focus-visible, .controls select:focus-visible { outline-offset: -2px; }
+.controls-head { margin: var(--gap) 0 0; font-size: var(--size-small); color: var(--muted); }
+.controls-note, .controls-title { margin: 0; overflow-wrap: anywhere; }
+.controls-note { font-size: var(--size-small); color: var(--muted); }
+.controls-note.controls-warn { color: var(--held); }
+.controls-title { font-weight: var(--weight-strong); }
+.controls-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.controls-row { display: flex; flex-wrap: wrap; gap: var(--gap); align-items: center; }
+.controls-name { flex: 1; min-width: 9em; display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.controls-name small, .controls-name span { color: var(--muted); font-size: var(--size-small); }
+.controls-input { font-size: 1.4em; font-variant-numeric: tabular-nums; }
+.controls-switch { min-width: 4em; }
+.controls-switch[aria-pressed=true] { background: var(--go); color: var(--on-go); }
+.controls-last, .controls-form, .controls-osc, .controls-warning { display: grid; gap: var(--gap); }
+.controls-form select, .controls-form input { width: 100%; min-width: 0; }
+.controls-tools { display: flex; flex-wrap: wrap; gap: var(--gap); }
+.controls-tools button { flex: 1; }
+.controls-tools input { width: 6em; }
+
 /* Cues */
 .cues { list-style: none; padding: 0; display: grid; gap: 2px; position: relative; }
 .cues button { width: 100%; background: none; text-align: left; display: grid; grid-template-columns: 2.6em 1fr auto; gap: 8px; align-items: center; padding: 4px 12px; border: 0; border-left: 5px solid transparent; border-radius: 0 var(--round) var(--round) 0; overflow-wrap: anywhere; }

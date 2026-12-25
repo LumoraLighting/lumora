@@ -1466,7 +1466,21 @@ impl Runner {
             "problem": self.midi.problem,
             "clock": self.midi_clock(),
             "moved": self.moved.as_ref().map(|m| json!({ "input": m.input, "from": &*m.from })),
+            // Whether Lumora reads MIDI itself on this system. Else the page offers
+            // the MIDI of its browser for the clock.
+            "own": cfg!(any(target_os = "macos", windows)),
         })
+    }
+
+    /// The map of MIDI and OSC inputs, for the state: what each does, as it is
+    /// kept and in words.
+    fn controls_view(&self) -> Vec<Value> {
+        let all = self.editor.show().controls.0.iter();
+        all.map(|(input, control)| {
+            let does = self.editor.control_does(control);
+            json!({ "input": input, "control": control, "does": does })
+        })
+        .collect()
     }
 
     /// Keep whether an input that is not a button is down.
@@ -3150,6 +3164,7 @@ impl Runner {
             "targets": show.targets.iter().map(target).collect::<Vec<_>>(),
             "macros": macros,
             "midi": self.midi_view(),
+            "controls": self.controls_view(),
             "songs": show.songs.iter().map(|s| json!({
                 "name": s.name,
                 "command": s.command.as_ref().map(|line| self.does(line)),

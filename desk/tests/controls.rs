@@ -724,3 +724,69 @@ fn an_input_that_is_down_when_it_becomes_a_button_does_not_press() {
         assert!(dark(&r), "{before:?}");
     }
 }
+
+#[test]
+fn the_state_gives_the_map() {
+    let mut r = desk();
+    assert_eq!(r.view(0).unwrap()["controls"], json!([]));
+    for line in [
+        "map osc:/fog variable fog level",
+        "map cc:1:7 master",
+        "map cc:1:8 level The songs",
+        "map cc:1:9 master Back wall",
+        "map note:1:36 do g 2",
+        "map note:1:36 let go r 2",
+    ] {
+        run(&mut r, line);
+    }
+    let list = json!({ "list": 2 });
+    let button = json!({ "button": {
+        "press": [{ "text": "g" }, list],
+        "release": [{ "text": "r" }, list],
+    } });
+    let one = |input: &str, control: Value, does: &str| json!({ "input": input, "control": control, "does": does });
+    let view = r.view(0).unwrap();
+    let all = view["controls"].as_array().unwrap();
+    let fader = |of: Value| json!({ "fader": of });
+    assert_eq!(
+        all[0],
+        one("cc:1:7", fader(json!("master")), "the grand master")
+    );
+    assert_eq!(
+        all[1],
+        one(
+            "cc:1:8",
+            fader(list.clone()),
+            "the level of list 2 The songs"
+        )
+    );
+    assert_eq!(
+        all[2],
+        one(
+            "cc:1:9",
+            fader(json!({ "named": "master-1" })),
+            "master 1 Back wall"
+        )
+    );
+    let does = all[3]["does"].as_str().unwrap();
+    assert!(does.contains("When let go: "), "{does}");
+    assert_eq!(all[3], one("note:1:36", button, does));
+    assert_eq!(
+        all[4],
+        one(
+            "osc:/fog",
+            fader(json!({ "variable": 1 })),
+            "variable 1 fog level"
+        )
+    );
+    assert_eq!(all.len(), 5);
+    assert_eq!(view["midi"]["own"], cfg!(any(target_os = "macos", windows)));
+
+    // What is gone is still there to be removed.
+    run(&mut r, "variable half off");
+    run(&mut r, "variable 1 off");
+    let view = r.view(0).unwrap();
+    assert_eq!(view["controls"][4]["does"], "what it is for was deleted");
+    run(&mut r, "map osc:/fog off");
+    assert_eq!(r.view(0).unwrap()["controls"].as_array().unwrap().len(), 4);
+}
