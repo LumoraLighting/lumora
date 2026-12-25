@@ -2181,6 +2181,8 @@ function variables(body) {
     draw();
     // While it is there, so that it can be set to 0.
     if (music.number() === gone) await music.stop();
+    // Lumora refuses it for the one that it follows the sound into.
+    if (state.sound.own && state.sound.follow?.variable === gone) ask("sound follow off");
     ask(`variable ${gone} off`);
   });
   const picked = make("div", "row picked");
