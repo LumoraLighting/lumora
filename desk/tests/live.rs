@@ -9,6 +9,8 @@ use lumora_desk::autosave::{find, path_for, set_aside, Found, Writer};
 use lumora_desk::earlier;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Show;
+use lumora_engine::profile::Profile;
+use lumora_engine::rig::{Rig, Types, Units};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -533,4 +535,126 @@ fn a_cue_takes_what_it_sets_unless_freeze_is_on() {
     for bad in ["freeze x", "freeze on 2", "freeze off 2"] {
         assert!(r.command(bad, 100 * S).is_err(), "{bad}");
     }
+}
+
+/// All that is sent at `t`.
+fn sent(r: &mut Runner, t: i64) -> Vec<Vec<u8>> {
+    r.tick(t).unwrap();
+    r.frames().iter().map(|f| f.to_vec()).collect()
+}
+
+/// A show with cue 1 on stage, and nothing set by hand.
+fn on_stage() -> Runner {
+    let mut r = load("[]");
+    let cue = [
+        "f all",
+        "dimmer 80",
+        "cyan 40",
+        "pan 30",
+        "submaster Lights",
+        "store 1",
+        "clear",
+        "g",
+    ];
+    run(&mut r, 0, &cue);
+    r
+}
+
+#[test]
+fn capture_catches_what_the_lamps_do() {
+    let mut r = on_stage();
+    let cue = sent(&mut r, 0);
+    // Neither the grand master nor another one goes into the values.
+    run(&mut r, 0, &["master 50", "master Lights 60", "f all"]);
+    let dimmed = sent(&mut r, 0);
+    assert_ne!(dimmed, cue);
+    assert_eq!(run(&mut r, 0, &["capture"]), "captured 24 units");
+    assert_eq!(sent(&mut r, 0), dimmed);
+    // Nothing is released, and the look stays when the list is.
+    assert!(run(&mut r, 0, &["s"]).contains("cue 1"));
+    run(&mut r, 0, &["r"]);
+    assert_eq!(sent(&mut r, 0), dimmed);
+    run(&mut r, 0, &["master 100", "master Lights 100"]);
+    assert_eq!(sent(&mut r, 0), cue);
+    // One undo step.
+    assert_eq!(run(&mut r, 0, &["undo"]), "undone: capture");
+    let dark = sent(&mut r, 0);
+    assert_ne!(dark, cue);
+    run(&mut r, 0, &["redo"]);
+    assert_eq!(sent(&mut r, 0), cue);
+    // It stores as what is set by hand does.
+    run(&mut r, 0, &["store 2", "preset Caught", "clear"]);
+    assert_eq!(sent(&mut r, 0), dark);
+    run(&mut r, 0, &["c 2"]);
+    assert_eq!(sent(&mut r, 0), cue);
+}
+
+#[test]
+fn capture_takes_a_fade_where_it_is() {
+    let mut r = load("[]");
+    let cue = ["f 1", "dimmer 100", "store 1", "clear", "time 1 4", "g"];
+    run(&mut r, 0, &cue);
+    let half = out(&mut r, 2 * S, DIMMER);
+    assert!(half > 0 && half < 255);
+    run(&mut r, 2 * S, &["p", "capture"]);
+    assert_eq!(out(&mut r, 2 * S, DIMMER), half);
+    run(&mut r, 2 * S, &["p"]);
+    assert_eq!(out(&mut r, 9 * S, DIMMER), half);
+}
+
+#[test]
+fn capture_takes_what_a_cue_has_taken_and_leaves_what_is_paused() {
+    let mut r = load("[]");
+    let cue = ["f 1", "dimmer 100", "store 1", "clear", "dimmer 20", "g"];
+    run(&mut r, 0, &cue);
+    assert_eq!(out(&mut r, 0, DIMMER), 255);
+    run(&mut r, 0, &["capture", "r"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 255);
+    // What is paused shows nothing, before and after.
+    run(&mut r, 0, &["programmer pause 1", "capture"]);
+    assert_eq!(out(&mut r, 0, DIMMER), 0);
+}
+
+#[test]
+fn capture_takes_each_cell() {
+    let bar = include_str!("../../profiles/generic-bar-8-rgb.json");
+    let bar = Profile::loads(bar).unwrap();
+    let rig = Rig {
+        units: Units::new(),
+        types: Types::from([("bar".to_string(), bar)]),
+    };
+    let mut r = Runner::open(rig, "[]", 0).unwrap();
+    let cue = [
+        "patch 1 bar 1.1",
+        "f 1",
+        "dimmer 100",
+        "cyan 10 thru 80",
+        "store 1",
+        "clear",
+        "g",
+    ];
+    run(&mut r, 0, &cue);
+    let cue = sent(&mut r, 0);
+    // One cell, then the whole unit.
+    run(&mut r, 0, &["f 1.3", "capture", "r"]);
+    // The dimmer is of the whole unit, so a cell does not have it.
+    assert_eq!(sent(&mut r, 0)[0][6..9], [0, 0, 0]);
+    run(&mut r, 0, &["f 1", "dimmer 100"]);
+    let one = sent(&mut r, 0);
+    assert_eq!(one[0][6..9], cue[0][6..9]);
+    assert_ne!(one, cue);
+    run(&mut r, 0, &["g", "f 1", "capture", "r"]);
+    assert_eq!(sent(&mut r, 0), cue);
+}
+
+#[test]
+fn capture_needs_a_selection() {
+    let mut r = on_stage();
+    let before = (r.revision(), r.show(), sent(&mut r, 0));
+    run(&mut r, 0, &["f none"]);
+    let e = r.command("capture", 0).unwrap_err();
+    assert_eq!(e, "select units first, for example f 1 thru 12");
+    assert_eq!((r.revision(), r.show(), sent(&mut r, 0)), before);
+    run(&mut r, 0, &["f 1"]);
+    assert!(r.command("capture 1", 0).is_err());
 }
