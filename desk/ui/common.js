@@ -835,14 +835,17 @@ function effectsPanel(e) {
       row.shape = effect.name;
       row.name.textContent = on === "circle" ? "Circle" : `${TOGETHER[on]?.[0] ?? title(on)} ${effect.name}`;
       if (row.steps) row.steps.draw(found);
-      else row.to.set(on === "colour" ? hexOf((c) => found.get(c).to / 100) : effect.to);
+      else if (effect.name !== "library") row.to.set(on === "colour" ? hexOf((c) => found.get(c).to / 100) : effect.to);
       const pace = effect.beats ?? 0;
       if (![...row.pace.options].some((o) => Number(o.value) === pace)) addPace(row, pace);
       if (document.activeElement !== row.pace || row.paceShown !== pace) row.pace.value = pace;
       row.paceShown = pace;
       // Follow has no cycle, and its value needs the name of its variable.
       const follow = effect.name === "follow";
-      for (const e of [row.to.e, row.pace, row.speed.e, row.spread.e, row.by.e]) e.hidden = follow;
+      // A library effect has a name, and is changed with `effect`.
+      const library = effect.name === "library";
+      if (library) row.name.textContent = `${TOGETHER[on]?.[0] ?? title(on)} ${effect.library}`;
+      for (const e of [row.to.e, row.pace, row.speed.e, row.spread.e, row.by.e]) e.hidden = follow || library;
       row.follow.e.hidden = !follow;
       // A row can have several attributes, which can differ.
       const same = (key) => (names.every((n) => found.get(n)[key] === effect[key]) ? effect[key] : null);
@@ -854,7 +857,8 @@ function effectsPanel(e) {
         if (!follow) choice.draw(by, variables, true);
       }
       row.speed.input.disabled = pace > 0;
-      if (!follow) row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
+      if (!follow && !library) row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
+      if (library) continue;
       row.by.draw(effect.name);
       // null is a spread that cannot be told, such as one from a point.
       // The fader stays where it is then.

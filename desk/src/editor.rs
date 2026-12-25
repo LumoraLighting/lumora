@@ -71,6 +71,49 @@ pub struct Effect {
     pub size_by: Option<u16>,
     /// Likewise for the speed.
     pub speed_by: Option<u16>,
+    /// The name of the library effect, if `name` is `library`.
+    pub library: Option<String>,
+}
+
+/// The rate of a library effect that is as it was made.
+const RATE_AS_MADE: u16 = 10000;
+/// The most percent of a rate that a value can hold.
+const MAX_RATE: f64 = 655.0;
+
+/// The attributes that a library effect has something for.
+fn attributes_of(effect: &library::Effect) -> BTreeSet<String> {
+    fn names<V>(of: &BTreeMap<String, V>) -> impl Iterator<Item = &str> {
+        of.keys().map(String::as_str)
+    }
+    let found: Vec<&str> = match &effect.kind {
+        library::Kind::Absolute(actions) => actions.iter().flat_map(|a| names(&a.levels)).collect(),
+        library::Kind::Step(steps) => {
+            let steps = steps.steps.iter();
+            steps
+                .flat_map(|s| names(&s.on).chain(names(&s.off)))
+                .collect()
+        }
+        library::Kind::Relative(relative) => match &relative.moves {
+            library::Moves::Linear(of) => names(of).collect(),
+            library::Moves::Focus { .. } => vec!["pan", "tilt"],
+            library::Moves::Colour { .. } => vec!["cyan", "magenta", "yellow"],
+        },
+        library::Kind::Random(channels) => names(channels).collect(),
+    };
+    found.into_iter().map(str::to_string).collect()
+}
+
+/// Whether the effect itself counts this attribute in beats.
+fn in_beats(effect: &library::Effect, attribute: &str) -> bool {
+    let channel = match &effect.kind {
+        library::Kind::Random(channels) => {
+            let plain = cells::plain(attribute).0;
+            channels.get(attribute).or_else(|| channels.get(&*plain))
+        }
+        _ => None,
+    };
+    let cycle = channel.map_or(effect.cycle, |c| c.cycle);
+    matches!(cycle, library::Cycle::Beats { .. })
 }
 
 /// Where unit `i` of `n` starts, so that the first one leads.
@@ -2188,6 +2231,16 @@ impl Editor {
                 self.effect(running, word, &[attribute], to)
             }
             ("circle", [size]) => self.effect(running, word, &["pan", "tilt"], size),
+            ("effect", ["off"]) => {
+                let units = self.selected();
+                self.edit(|s, _, _| s.effect_off(running, &units))
+            }
+            ("effect", [what @ ("size" | "rate"), number]) => {
+                let units = self.selected();
+                self.edit(|s, _, _| s.set_library(running, &units, what, number))
+            }
+            ("effect", ["size" | "rate"]) => Err(actions::wrong_use(word)),
+            ("effect", [_, ..]) => self.apply_effect(running, &args.join(" ")),
             ("steps", [attribute, values @ ..]) => self.steps(running, attribute, values),
             ("smooth", [attribute @ .., n]) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
@@ -2225,10 +2278,11 @@ impl Editor {
             ("beats", [attribute @ .., n, "on", master]) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
                 let units = self.selected();
+                let library = self.library().0;
                 speed_number(master).and_then(|master| {
                     self.edit(|s, _, _| {
                         if *n == "keep" {
-                            return s.move_paced(running, &units, only, master);
+                            return s.move_paced(running, &units, only, master, &library);
                         }
                         let reply = s.adjust(running, &units, word, only, n, None)?;
                         s.on_master(running, &units, only, master)?;
@@ -2436,7 +2490,7 @@ impl Editor {
                 let tags = args[2..].join(" ");
                 self.edit(|s, _, _| s.tag(kind, which, &tags, word == "tag"))
             }
-            ("uses", [kind @ ("group" | "preset" | "macro" | "cue"), _, ..]) => {
+            ("uses", [kind @ ("group" | "preset" | "effect" | "macro" | "cue"), _, ..]) => {
                 self.state.uses(kind, &args[1..].join(" "))
             }
             ("tags", _) => self.state.tags(&args.join(" ")),
@@ -2664,7 +2718,7 @@ impl Editor {
                 | "macros" | "record" | "submaster" | "holds" | "scope" | "under" | "exempt"
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
-                | "target" | "variable" | "speedmaster" | "effects",
+                | "target" | "variable" | "speedmaster" | "effects" | "effect",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -2684,6 +2738,100 @@ impl Editor {
             _ => return None,
         };
         Some(result)
+    }
+
+    /// `effect N`: put a library effect on the selected units, for what it has
+    /// and they can fade. A step effect goes on those that are in its steps,
+    /// and without a selection on all of those.
+    fn apply_effect(&mut self, running: &Running, which: &str) -> Result<String, String> {
+        let id = self.state.show.effects.find(which)?;
+        let object = self.state.show.effects.get(&id);
+        let object = object.ok_or("the effect is gone")?;
+        let number = object.holds.engine_number();
+        let called = format!("effect {} {}", object.about.number, object.about.name);
+        let (library, left_out) = self.library();
+        if left_out.contains(&id) {
+            let why = too_many_levels();
+            return Err(format!("{why}, so {called} is not played"));
+        }
+        let effect = library.get(&number).ok_or("the effect is gone")?;
+        let ids = match &effect.kind {
+            library::Kind::Step(steps) => self.stepping(steps),
+            _ => self.selection.clone(),
+        };
+        let step = matches!(effect.kind, library::Kind::Step(_));
+        if self.selection.is_empty() && !step {
+            return Err("select units first, for example f 1 thru 12".into());
+        }
+        let attributes = attributes_of(effect);
+        let mut seen = BTreeSet::new();
+        // The keys of each that gets something, which has a place in the order.
+        let mut places: Vec<(Target, Vec<Key>)> = Vec::new();
+        for id in &ids {
+            let Some(target) = self.kinds.target(id) else {
+                continue;
+            };
+            let mut keys = Vec::new();
+            for attribute in &attributes {
+                let (plain, only) = cells::plain(attribute);
+                let found: Vec<Target> = match only {
+                    // What is for one cell goes only there.
+                    Some(cell) if target.cell.is_none_or(|c| c == cell) => {
+                        let unit = target.unit.clone();
+                        let cell = Some(cell);
+                        vec![Target { unit, cell }]
+                    }
+                    Some(_) => Vec::new(),
+                    None => self.kinds.having(std::slice::from_ref(id), &plain),
+                };
+                let found = found.iter().filter(|t| self.fades(t, &plain));
+                let keys_of = found.map(|t| t.key(&plain));
+                keys.extend(keys_of.filter(|k| seen.insert(k.clone())));
+            }
+            if !keys.is_empty() {
+                places.push((target, keys));
+            }
+        }
+        if places.is_empty() {
+            return Err(match ids.is_empty() {
+                true => format!("none of the selected units is in the steps of {called}"),
+                false => format!("the selected units have nothing that {called} moves"),
+            });
+        }
+        self.edit(|s, _, _| {
+            s.put_library(running, &places, number);
+            let targets = places.iter().map(|(t, _)| t);
+            Ok(format!("{called} on {}", amount(targets)))
+        })
+    }
+
+    /// The units and cells of the selection that are in the steps, in its order,
+    /// or all of those without a selection.
+    fn stepping(&self, steps: &library::Steps) -> Vec<String> {
+        let inside: BTreeSet<&str> = steps
+            .steps
+            .iter()
+            .flat_map(|s| s.units.iter().map(String::as_str))
+            .collect();
+        let all = match self.selection.is_empty() {
+            true => &self.kinds.order,
+            false => &self.selection,
+        };
+        let mut found = Vec::new();
+        for id in all {
+            let Some(target) = self.kinds.target(id) else {
+                continue;
+            };
+            // A cell is also in the steps of its unit.
+            if inside.contains(id.as_str()) || inside.contains(target.unit.as_str()) {
+                found.push(id.clone());
+            } else if target.cell.is_none() {
+                let cells = self.cells(&target.unit).iter();
+                let cells = cells.map(|&c| cells::id(&target.unit, Some(c)));
+                found.extend(cells.filter(|c| inside.contains(c.as_str())));
+            }
+        }
+        found
     }
 
     fn effect(
@@ -3309,7 +3457,13 @@ impl Editor {
                 false => 0,
             }
         });
+        let library = (form == Form::Library).then(|| {
+            let found = self.library_effect(get(Param::Effect).unwrap_or(0));
+            found.map_or_else(String::new, |(_, about)| about.name.clone())
+        });
+        let own = library.is_none();
         Some(Effect {
+            library,
             master,
             of: of.clone(),
             name: match form {
@@ -3327,19 +3481,28 @@ impl Editor {
                     let to = get(Param::To).unwrap_or(NO_OFFSET);
                     f64::from(effects::offset_of(to)) * 100.0 / 65535.0
                 }
-                (true, _) => f64::from(amount) * 100.0 / 65535.0,
+                // The size.
+                (true, _) | (false, Form::Library) => f64::from(amount) * 100.0 / 65535.0,
                 (false, _) => part(Param::To),
             },
-            bpm: cycles.then(|| f64::from(get(Param::Speed).unwrap_or(0)) / SPEED_UNIT),
+            // The speed of a library effect is a rate.
+            bpm: (cycles && own).then(|| f64::from(get(Param::Speed).unwrap_or(0)) / SPEED_UNIT),
             beats: get(Param::Beats)
                 .filter(|&b| b > 0 && cycles)
                 .map(|b| f64::from(b) / 100.0),
-            spread: cycles
+            spread: (cycles && own)
                 .then(|| self.spread_of(running, attribute, units))
                 .flatten(),
             size_by: by(Param::Sizeby),
             speed_by: by(Param::Speedby),
         })
+    }
+
+    /// The id and names of the library effect with this engine number.
+    pub(crate) fn library_effect(&self, number: u16) -> Option<(&String, &About)> {
+        let mut all = self.state.show.effects.iter();
+        let found = all.find(|(_, e)| e.holds.engine_number() == number);
+        found.map(|(id, e)| (id, &e.about))
     }
 
     /// The percent that these are spread by, told from where each starts: as
@@ -5138,6 +5301,124 @@ impl State {
         self.own_mut().insert(key, entry);
     }
 
+    /// Whether a library effect runs there.
+    fn plays_library(&self, running: &Running, unit: &str, attribute: &str) -> bool {
+        let get = |p| self.param(running, unit, attribute, p).unwrap_or(0);
+        get(Param::Amount) > 0 && get(Param::Form) == Form::Library.code()
+    }
+
+    /// Put the library effect with this engine number on these, which are in
+    /// their order. It takes the place of another effect. If it already runs on
+    /// all of them, they keep its size, rate, beats and variables.
+    fn put_library(&mut self, running: &Running, places: &[(Target, Vec<Key>)], number: u16) {
+        let count = u16::try_from(places.len()).unwrap_or(u16::MAX);
+        let same = |s: &State, (unit, name): &Key| {
+            s.plays_library(running, unit, name)
+                && s.param(running, unit, name, Param::Effect) == Some(number)
+        };
+        let keep = places
+            .iter()
+            .all(|(_, keys)| keys.iter().all(|k| same(self, k)));
+        for (place, (_, keys)) in places.iter().enumerate() {
+            let place = u16::try_from(place).unwrap_or(u16::MAX);
+            for (unit, name) in keys {
+                let old = |p| self.param(running, unit, name, p).filter(|_| keep);
+                let size = old(Param::Amount).unwrap_or(u16::MAX);
+                let rate = old(Param::Speed).unwrap_or(RATE_AS_MADE);
+                // 0 is what the effect itself says.
+                let beats = old(Param::Beats).unwrap_or(0);
+                let master = old(Param::Master).unwrap_or(0);
+                let by = [Param::Sizeby, Param::Speedby].map(|p| {
+                    let was = self.param(running, unit, name, p).is_some();
+                    let none = (was || self.show.variables.any_made()).then_some(0);
+                    (p, old(p).or(none))
+                });
+                // Where a phaser was going is of no use now.
+                let goals = (0..effects::MAX_STEPS).map(step_param);
+                for p in goals.chain([Param::Width]) {
+                    self.own_mut().remove(&(unit.clone(), p.of(name)));
+                }
+                for (p, value) in [
+                    (Param::Effect, number),
+                    (Param::Form, Form::Library.code()),
+                    (Param::Amount, size),
+                    (Param::Speed, rate),
+                    (Param::Phase, place),
+                    (Param::Steps, count),
+                    (Param::Beats, beats),
+                    (Param::Master, master),
+                ] {
+                    self.put(unit, name, p, value);
+                }
+                for (p, value) in by {
+                    if let Some(value) = value {
+                        self.put(unit, name, p, value);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The library effects that the units run.
+    fn library_effects(
+        &self,
+        running: &Running,
+        units: &[Target],
+    ) -> Result<BTreeMap<String, Vec<Target>>, String> {
+        let none = || "the selected units have no library effect".to_string();
+        let mut found = self.effects(running, units, None).map_err(|_| none())?;
+        found.retain(|attribute, units| {
+            units.retain(|t| {
+                let (unit, name) = t.key(attribute);
+                self.plays_library(running, &unit, &name)
+            });
+            !units.is_empty()
+        });
+        match found.is_empty() {
+            true => Err(none()),
+            false => Ok(found),
+        }
+    }
+
+    /// `effect off`
+    fn effect_off(&mut self, running: &Running, units: &[Target]) -> Result<String, String> {
+        let found = self.library_effects(running, units)?;
+        Ok(self.end(running, &found))
+    }
+
+    /// `effect size PERCENT` and `effect rate PERCENT`
+    fn set_library(
+        &mut self,
+        running: &Running,
+        units: &[Target],
+        what: &str,
+        number: &str,
+    ) -> Result<String, String> {
+        let number = number.strip_suffix('%').unwrap_or(number);
+        let (param, value) = match what {
+            "size" => {
+                let size = level(percent(number)?);
+                if size == 0 {
+                    return Err("a size is above 0. effect off ends the effects".into());
+                }
+                (Param::Amount, size)
+            }
+            _ => {
+                let rate = decimal(number, MAX_RATE)?;
+                (Param::Speed, (rate * 100.0).round() as u16)
+            }
+        };
+        let found = self.library_effects(running, units)?;
+        for (attribute, units) in &found {
+            for target in units {
+                let (unit, attribute) = &target.key(attribute);
+                self.put(unit, attribute, param, value);
+            }
+        }
+        let names: Vec<&str> = found.keys().map(String::as_str).collect();
+        Ok(format!("{what} {number}% on {}", names.join(" and ")))
+    }
+
     /// Start an effect or change what it does. If it already runs on all the
     /// units, it keeps its speed, spread and variables, but the variable that a
     /// `follow` goes by is only its own. `goals` has for each unit where the
@@ -5161,8 +5442,11 @@ impl State {
             .flat_map(|t| attributes.iter().map(move |a| t.key(a)))
             .collect();
         let on = |s: &State, (u, a): &Key| s.param(running, u, a, Param::Amount).unwrap_or(0) > 0;
-        let keep = all.iter().all(|k| on(self, k));
-        let first = all.iter().find(|k| on(self, k));
+        // Nothing is kept of a library effect: its speed is a rate and its phase
+        // a place.
+        let own = |s: &State, k: &Key| on(s, k) && !s.plays_library(running, &k.0, &k.1);
+        let keep = all.iter().all(|k| own(self, k));
+        let first = all.iter().find(|k| own(self, k));
         // The variable of a speed goes with the speed.
         let speedby = first.and_then(|(u, a)| self.param(running, u, a, Param::Speedby));
         let speed = first.and_then(|(u, a)| self.param(running, u, a, Param::Speed));
@@ -5172,6 +5456,10 @@ impl State {
         for (i, (target, goals)) in units.iter().zip(goals).enumerate() {
             for &a in attributes {
                 let (unit, name) = &target.key(a);
+                let replaces = self.plays_library(running, unit, name);
+                if self.param(running, unit, name, Param::Effect).is_some() {
+                    self.put(unit, name, Param::Effect, 0);
+                }
                 let stepped = self.has_steps(running, unit, name);
                 let followed =
                     self.param(running, unit, name, Param::Form) == Some(Form::Follow.code());
@@ -5244,7 +5532,13 @@ impl State {
                         .or_else(|| self.param(running, unit, name, Param::Master).map(|_| 0)),
                     None => old(self, Param::Master),
                 };
-                if let Some(master) = master {
+                // The beats of a library effect must go too.
+                let gone = |p| {
+                    let was = replaces && self.param(running, unit, name, p).is_some();
+                    was.then_some(0)
+                };
+                let beats = beats.or_else(|| gone(Param::Beats));
+                if let Some(master) = master.or_else(|| gone(Param::Master)) {
                     self.put(unit, name, Param::Master, master);
                 }
                 self.put(unit, name, Param::Phase, phase);
@@ -5429,7 +5723,29 @@ impl State {
             return Err(format!("{word} goes from {min} to {max}"));
         }
         let value = (n * SPEED_UNIT).round() as u16;
-        let found = self.effects(running, units, only)?;
+        let mut found = self.effects(running, units, only)?;
+        let library = |s: &State, attribute: &str, t: &Target| {
+            let (unit, name) = t.key(attribute);
+            s.plays_library(running, &unit, &name)
+        };
+        let any = found
+            .iter()
+            .any(|(a, units)| units.iter().any(|t| library(self, a, t)));
+        if any && word == "spread" {
+            return Err(
+                "spread is not for a library effect. Its Grouping and Trail say how units follow each other"
+                    .into(),
+            );
+        }
+        if any && word == "speed" {
+            found.retain(|attribute, units| {
+                units.retain(|t| !library(self, attribute, t));
+                !units.is_empty()
+            });
+            if found.is_empty() {
+                return Err("a library effect has a rate, set it with effect rate PERCENT".into());
+            }
+        }
         for (attribute, units) in &found {
             for (i, target) in units.iter().enumerate() {
                 let part = by.map(|(parts, _)| parts[&target.unit]);
@@ -5487,13 +5803,18 @@ impl State {
         units: &[Target],
         only: Option<&str>,
         master: u16,
+        library: &library::Library,
     ) -> Result<String, String> {
         let mut moved = BTreeSet::new();
         for (attribute, units) in &self.effects(running, units, only)? {
             for target in units {
                 let (unit, name) = &target.key(attribute);
                 let get = |p| self.param(running, unit, name, p).unwrap_or(0);
-                if get(Param::Beats) > 0 && get(Param::Form) != Form::Follow.code() {
+                let made = self.plays_library(running, unit, name)
+                    && library
+                        .get(&get(Param::Effect))
+                        .is_some_and(|e| in_beats(e, name));
+                if (get(Param::Beats) > 0 || made) && get(Param::Form) != Form::Follow.code() {
                     self.put(unit, name, Param::Master, master);
                     moved.insert(attribute.clone());
                 }
@@ -5535,7 +5856,11 @@ impl State {
         only: Option<&str>,
     ) -> Result<String, String> {
         let found = self.effects(running, units, only)?;
-        for (attribute, units) in &found {
+        Ok(self.end(running, &found))
+    }
+
+    fn end(&mut self, running: &Running, found: &BTreeMap<String, Vec<Target>>) -> String {
+        for (attribute, units) in found {
             for target in units {
                 let (unit, attribute) = &target.key(attribute);
                 self.own_mut().retain(|(u, name), _| {
@@ -5556,7 +5881,7 @@ impl State {
             }
         }
         let names: Vec<&str> = found.keys().map(String::as_str).collect();
-        Ok(format!("stopped {}", names.join(" and ")))
+        format!("stopped {}", names.join(" and "))
     }
 
     /// Take away offsets. One that is only in the programmer is taken out of it.
@@ -6003,6 +6328,13 @@ impl State {
                     Piece::Preset(show.presets.find(&rest.join(" "))?),
                 ]
             }
+            ["effect", "off" | "size" | "rate", ..] => vec![say(&words)],
+            ["effect", rest @ ..] if !rest.is_empty() => {
+                vec![
+                    say(&["effect"]),
+                    Piece::Effect(show.effects.find(&rest.join(" "))?),
+                ]
+            }
             ["run", rest @ ..] if !rest.is_empty() => {
                 vec![
                     say(&["run"]),
@@ -6082,6 +6414,7 @@ impl State {
                 Piece::Group(id) => format!("group {}", show.groups.get(id)?.about.number),
                 Piece::Preset(id) => show.presets.get(id)?.about.number.to_string(),
                 Piece::Target(id) => show.targets.get(id)?.about.number.to_string(),
+                Piece::Effect(id) => show.effects.get(id)?.about.number.to_string(),
                 Piece::Macro(id) => show.macros.get(id)?.about.number.to_string(),
             })
         };
@@ -6105,6 +6438,7 @@ impl State {
             Piece::Preset(id) => show.presets.get(id).map(|p| of("preset", &p.about)),
             Piece::Target(id) => show.targets.get(id).map(|t| of("target", &t.about)),
             Piece::Macro(id) => show.macros.get(id).map(|m| of("macro", &m.about)),
+            Piece::Effect(id) => show.effects.get(id).map(|e| of("effect", &e.about)),
         };
         let Ok(command) = self.command_of(line) else {
             return "what it is for was deleted".into();
@@ -6674,6 +7008,9 @@ impl State {
                 false => format!("cue {which} has preset {}", presets.join(", ")),
             } + &keys);
         }
+        if kind == "effect" {
+            return self.uses_effect(which);
+        }
         let id = show.presets.find(which)?;
         let name = show
             .presets
@@ -6803,6 +7140,74 @@ impl State {
 
     /// Write each value of the programmer whose value in the current cue comes
     /// from a preset into that preset. Returns what to say, and what was written.
+    /// The cues in which a library effect runs, and the presets that have it.
+    fn uses_effect(&self, which: &str) -> Result<String, String> {
+        let show = &self.show;
+        let id = show.effects.find(which)?;
+        let object = show.effects.get(&id).ok_or("the effect is gone")?;
+        let number = object.holds.engine_number();
+        let library = Form::Library.code();
+        // The attribute of a value that says which library effect it is.
+        let of = |name: &str| {
+            let (attribute, param) = effects::split(name)?;
+            (param == Param::Effect).then(|| attribute.to_string())
+        };
+        let mut found = Vec::new();
+        for (_, list) in show.ordered() {
+            for cue in list.cues.order() {
+                let state = list.cues.state_at(&cue).map_err(text)?;
+                let runs = state.iter().any(|((unit, name), (value, _))| {
+                    let Some(attribute) = of(name).filter(|_| *value == number) else {
+                        return false;
+                    };
+                    let has = |p: Param| {
+                        let key = (unit.clone(), p.of(&attribute));
+                        state.get(&key).map_or(0, |(v, _)| *v)
+                    };
+                    has(Param::Form) == library && has(Param::Amount) > 0
+                });
+                if runs {
+                    found.push(self.call_cue(list, &cue));
+                }
+            }
+        }
+        for (preset, object) in show.presets.iter() {
+            let values = &object.holds;
+            let own = values.iter().any(|(name, level)| {
+                let Some(form) = of(name).map(|a| Param::Form.of(&a)) else {
+                    return false;
+                };
+                let fits = |unit: &str| {
+                    let form = values.get(&form).and_then(|f| f.get(unit));
+                    form.is_none_or(|v| v == library)
+                };
+                match level {
+                    Level::All(v) => *v == number,
+                    Level::Each(all) => all.iter().any(|(u, v)| *v == number && fits(u)),
+                }
+            });
+            let shared = show.preset_shared(preset).is_some_and(|layers| {
+                let narrow = layers.types.values().chain(layers.families.values());
+                narrow.chain([&layers.universal]).any(|values| {
+                    values.iter().any(|(name, v)| {
+                        let form = of(name).map(|a| Param::Form.of(&a));
+                        *v == number
+                            && form.is_some_and(|f| values.get(&f).is_none_or(|&v| v == library))
+                    })
+                })
+            });
+            if own || shared {
+                let about = &object.about;
+                found.push(format!("preset {} {}", about.number, about.name));
+            }
+        }
+        let called = format!("effect {} {}", object.about.number, object.about.name);
+        Ok(match found.is_empty() {
+            true => format!("no cue or preset has {called}"),
+            false => format!("{called} is in {}", found.join(", ")),
+        } + &self.on_keys(|p| *p == Piece::Effect(id.clone())))
+    }
+
     fn update_presets(
         &mut self,
         current: Option<&str>,

@@ -60,9 +60,9 @@ const APP: &str = "app NAME look, play or change lets a program in. app NAME key
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
 /// Commands that depend on the effects in the cues that are playing.
-const EFFECTS: [&str; 14] = [
-    "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed", "beats", "spread",
-    "stop", "offset", "size", "follow",
+const EFFECTS: [&str; 15] = [
+    "effect", "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed", "beats",
+    "spread", "stop", "offset", "size", "follow",
 ];
 
 /// As in a cue: what snaps runs no effect without a form, so a preset cannot
@@ -1904,7 +1904,13 @@ impl Runner {
         Ok(json!({
             "unit": which,
             "sending": look.sending,
-            "attributes": why::view(&self.editor, &look, (unit, cell), &all),
+            "attributes": why::view(
+                &self.editor,
+                &look,
+                (unit, cell),
+                &all,
+                (&self.running(now_us)?, self.left_out()),
+            ),
         }))
     }
 
@@ -2035,6 +2041,9 @@ impl Runner {
                     "size_by": e.size_by,
                     "speed_by": e.speed_by,
                 });
+                if let Some(library) = &e.library {
+                    out["library"] = json!(library);
+                }
                 // As the unit that the effect is told from has them.
                 if let Some(t) = (e.name == "steps").then_some(&e.of) {
                     let (values, smooth) = self.steps_of(&running, t, name);
