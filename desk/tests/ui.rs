@@ -254,13 +254,14 @@ fn server_answers_its_own_page_only() {
             name,
             opened,
         } => Ok(json!([number, level, name, opened])),
-        Call::Sync(at) => Ok(json!([
+        Call::Sync { at, opened: None } => Ok(json!([
             at.source.to_string(),
             at.tempo,
             at.beat,
             at.within,
             at.ago_us
         ])),
+        Call::Sync { opened, .. } => Ok(json!(["opened", opened])),
         _ => Err("no".into()),
     })
     .unwrap();
@@ -346,6 +347,9 @@ fn server_answers_its_own_page_only() {
         "{reply}"
     );
     assert!(to_sync("example.com", &heard.to_string()).contains(" 403 "));
+    let mut of = heard.clone();
+    of["opened"] = json!(7);
+    assert!(to_sync(&host, &of.to_string()).ends_with(r#"["opened",7]"#));
     let with = |key: &str, value: Value| {
         let mut body = heard.clone();
         body[key] = value;

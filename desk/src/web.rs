@@ -102,7 +102,12 @@ pub enum Call {
     },
     /// Say where a tempo source is, see [`lumora_engine::wire::Do::Sync`].
     /// Like a variable it is not a command.
-    Sync(Timing),
+    /// `opened`, if given, is the show that it was meant for, see
+    /// [`crate::runner::Runner::is_show`].
+    Sync {
+        at: Timing,
+        opened: Option<u64>,
+    },
     /// Put other pages on the canvas in place of those with this count.
     Pages {
         known: u64,
@@ -654,9 +659,11 @@ struct Heard {
     beat: f64,
     within: u8,
     ago_us: u64,
+    opened: Option<u64>,
 }
 
-/// An object with all of [`Heard`] and nothing else.
+/// An object with all of [`Heard`], where `opened` can be left out, and nothing
+/// else.
 fn parse_sync(body: &[u8]) -> Option<Call> {
     // Serde would also take the values in an array, without their names.
     if !body.trim_ascii_start().starts_with(b"{") {
@@ -669,13 +676,16 @@ fn parse_sync(body: &[u8]) -> Option<Call> {
         && heard.beat.is_finite()
         && [1, 4].contains(&heard.within)
         && heard.ago_us <= 1_000_000;
-    right.then_some(Call::Sync(Timing {
-        source,
-        tempo: tempo.round() as u16,
-        beat: heard.beat,
-        within: heard.within,
-        ago_us: heard.ago_us,
-    }))
+    right.then_some(Call::Sync {
+        at: Timing {
+            source,
+            tempo: tempo.round() as u16,
+            beat: heard.beat,
+            within: heard.within,
+            ago_us: heard.ago_us,
+        },
+        opened: heard.opened,
+    })
 }
 
 #[derive(Deserialize)]

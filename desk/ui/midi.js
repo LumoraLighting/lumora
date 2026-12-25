@@ -114,22 +114,27 @@ globalThis.midiClock = (() => {
       const { each, latest } = fit(r.times);
       const tempo = 60000 / (CLOCKS * each);
       const ago = Math.max(0, Math.round((performance.now() - latest) * 1000));
-      r.tempo = tempo;
-      if (!(tempo >= 20 && tempo <= 300)) tell("Lumora takes a clock of 20 to 300 BPM.", true);
+      // Jitter can put a clock at either end a little outside.
+      const fits = tempo >= 19.5 && tempo <= 303;
+      const sent = Math.min(300, Math.max(20, tempo));
+      r.tempo = fits ? sent : tempo;
+      if (!fits) tell("Lumora takes a clock of 20 to 300 BPM.", true);
       // Older than a second is of no use.
       else if (ago <= 1e6) {
         let failed = null;
         try {
           const response = await fetch("sync", {
             method: "POST",
-            body: JSON.stringify({ source: "midi", tempo: Math.round(tempo * 100) / 100, beat: r.at / CLOCKS, within: r.within, ago_us: ago }),
+            body: JSON.stringify({ source: "midi", tempo: Math.round(sent * 100) / 100, beat: r.at / CLOCKS, within: r.within, ago_us: ago, opened: c.opened }),
             signal: AbortSignal.timeout(2000),
           });
           failed = response.ok ? (await response.json()).error : `Lumora answered ${response.status}`;
         } catch {
           failed = "Lumora is not answering";
         }
-        if (now === c) tell(failed ? `Not sent: ${failed}. Still trying.` : "", Boolean(failed));
+        // Lumora refused it, as this page did not know of the other show yet.
+        if (failed === "another show is open") watch(c, null);
+        else if (now === c) tell(failed ? `Not sent: ${failed}. Still trying.` : "", Boolean(failed));
       }
     }
     c.busy = false;

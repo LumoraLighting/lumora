@@ -598,6 +598,15 @@ impl Runner {
         self.set_level(number, level, now_us)
     }
 
+    /// Whether the show that a page means is still open: the one that was
+    /// `opened`, if it says which.
+    pub fn is_show(&self, opened: Option<u64>) -> Result<(), String> {
+        match opened {
+            Some(o) if o != self.opened => Err("another show is open".into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Say where a tempo source is, see [`Do::Sync`]. Unlike a command it is
     /// not recorded.
     pub fn sync(&mut self, at: Timing, now_us: i64) -> Result<(), String> {
