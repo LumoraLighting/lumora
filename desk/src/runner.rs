@@ -18,13 +18,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lumora_engine::cells;
 use lumora_engine::client::Client;
 use lumora_engine::cues::{CueList, Shift};
-use lumora_engine::effects::{self, Param, SPEED_UNIT};
+use lumora_engine::effects::{self, Param, NO_OFFSET, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::formula::Formula;
-use lumora_engine::masters::Masters;
+use lumora_engine::masters::{Holding, Masters};
 use lumora_engine::output::Output;
 use lumora_engine::playback::{Key, Mix, Playback, Shape};
-use lumora_engine::profile::{Frame, Profile, Transition};
+use lumora_engine::profile::{Frame, Profile, Renderer, Transition};
 use lumora_engine::rig::{self, Rig, Types, Units};
 use lumora_engine::route::Routes;
 use lumora_engine::server::allow;
@@ -40,7 +40,7 @@ use crate::actions;
 use crate::apps;
 use crate::canvas::{self, Page};
 use crate::editor::{self, Editor, Place, Target};
-use crate::hands::Hands;
+use crate::hands::{Hands, Values};
 use crate::history::{History, Made, Snapshot};
 use crate::keys::{Line, Piece};
 use crate::macros;
@@ -202,6 +202,9 @@ pub struct Runner {
     editor: Editor,
     /// Kept, as a control page asks often and big shows have many values.
     linked: RefCell<Option<Linked>>,
+    /// The places and dimmers of the patch, for [`Runner::picture`], by the
+    /// revision that they are for.
+    places: RefCell<Option<(u64, Renderer)>>,
     /// The show as last loaded or saved.
     saved: Show,
     saved_pages: Vec<Page>,
@@ -313,6 +316,7 @@ impl Runner {
             },
             editor: Editor::new(rig, show),
             linked: RefCell::new(None),
+            places: RefCell::new(None),
             fade,
         };
         runner.editor.fade = fade;
@@ -1561,15 +1565,7 @@ impl Runner {
         let unit = |(number, u): (&u64, &rig::Unit)| {
             let id = &u.fixture;
             let levels = |cell: Option<u64>| {
-                let names = if cell.is_some() {
-                    &ON_UNIT[..CELL_COLOURS]
-                } else {
-                    &ON_UNIT[..]
-                };
-                let level = |a: &str| level_in(&output, id, &cells::of(a, cell));
-                let found = names.iter().filter_map(|a| Some((a, level(a)?)));
-                let found = found.map(|(a, v)| (a.to_string(), json!(v)));
-                found.collect::<serde_json::Map<_, _>>()
+                self.drawn_levels(id, cell, |name| output.get(id, name).map(u64::from))
             };
             let held = held.get(id.as_str());
             let cell = |&c: &u64| {
@@ -1911,6 +1907,155 @@ impl Runner {
             "buttons": self.buttons(),
             "pages": { "count": self.pages_count, "pages": self.pages },
         }))
+    }
+
+    /// What a control page draws of a unit or a cell, by `now`, at the default
+    /// of the type where `now` has nothing.
+    fn drawn_levels(
+        &self,
+        unit: &str,
+        cell: Option<u64>,
+        now: impl Fn(&str) -> Option<u64>,
+    ) -> serde_json::Map<String, Value> {
+        let names = match cell {
+            Some(_) => &ON_UNIT[..CELL_COLOURS],
+            None => &ON_UNIT[..],
+        };
+        let level = |a: &str| {
+            let name = cells::of(a, cell);
+            now(&name).or_else(|| self.editor.profile(unit)?.default(&name))
+        };
+        let found = names.iter().filter_map(|a| Some((a, level(a)?)));
+        found.map(|(a, v)| (a.to_string(), json!(v))).collect()
+    }
+
+    /// The light now with the values of this programmer on top, for a picture of
+    /// the placed units. It only asks: nothing changes and nothing is sent.
+    ///
+    /// All that the programmer holds is on top, also if it is paused, another
+    /// one wins or a cue has taken it. See [`Runner::laid_over`] for what is
+    /// drawn of it. `effects` says whether it has effects, which are not run.
+    pub fn picture(&self, number: u64, now_us: i64) -> Result<Value, String> {
+        let hand = self.editor.hands().0.get(&number);
+        let hand = hand.ok_or_else(|| format!("no programmer {number}"))?;
+        let look = self.look(now_us)?;
+        let Answer::Values { output, plain } = self.link.ask(Ask::Values, now_us)? else {
+            return Err(ODD.into());
+        };
+        let over = self.laid_over(&hand.values, &look, &plain, now_us)?;
+        let placed = self.editor.patch().iter();
+        let placed = placed.filter(|(_, u)| self.editor.show().place(&u.fixture).is_some());
+        let unit = |(number, u): (&u64, &rig::Unit)| {
+            let id = u.fixture.as_str();
+            let now = |name: &str| {
+                let own = over.get(id).and_then(|all| all.get(name)).copied();
+                own.or_else(|| output.get(id, name))
+            };
+            let levels = |cell| self.drawn_levels(id, cell, |name| now(name).map(u64::from));
+            let cell = |&c: &u64| json!({ "number": c, "levels": levels(Some(c)) });
+            let mut out = json!({
+                "number": number,
+                "levels": levels(None),
+                "cells": self.editor.cells(id).iter().map(cell).collect::<Vec<_>>(),
+            });
+            if let Some(beam) = self.editor.beam(id, |_, name| now(name)) {
+                out["beam"] = json!(beam);
+            }
+            out
+        };
+        let moves =
+            |(_, name): &Key| effects::split(name).is_some_and(|(_, param)| param != Param::Offset);
+        Ok(json!({
+            "number": number,
+            "name": hand.name,
+            "effects": hand.values.iter().any(|(k, e)| moves(k) && e.value > 0),
+            "units": placed.map(unit).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// By unit and attribute, what is sent in place of the light now where
+    /// `values` say something: the value, or else what is there without offsets
+    /// and effects, then the offset, and then what the masters, the grand master
+    /// and blackout leave of it. What has a stopped effect in them is drawn without it.
+    fn laid_over<'a>(
+        &self,
+        values: &'a Values,
+        look: &Look,
+        plain: &Shown,
+        now_us: i64,
+    ) -> Result<HashMap<&'a str, HashMap<&'a str, u16>>, String> {
+        let mut said: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for ((unit, name), entry) in values {
+            match effects::split(name) {
+                None => said.insert((unit, name)),
+                Some((attribute, Param::Offset)) => said.insert((unit, attribute)),
+                Some((attribute, Param::Amount)) if entry.value == 0 => {
+                    said.insert((unit, attribute))
+                }
+                Some(_) => false,
+            };
+        }
+        let mut out: HashMap<&str, HashMap<&str, u16>> = HashMap::new();
+        if said.is_empty() {
+            return Ok(out);
+        }
+        let Answer::Targets(cues) = self.link.ask(Ask::Targets, now_us)? else {
+            return Err(ODD.into());
+        };
+        let by_hand = self.editor.hands().together(self.editor.hand());
+        let passed: HashSet<&Key> = look.passed.iter().collect();
+        // Its own, or else the one that the light has now.
+        let offset = |key: Key| {
+            let own = values.get(&key).map(|e| e.value);
+            let others = || by_hand.get(&key).filter(|_| !passed.contains(&key));
+            own.or_else(|| others().map(|(v, _)| *v))
+                .or_else(|| cues.get(&key.0)?.get(&key.1).copied())
+                .unwrap_or(NO_OFFSET)
+        };
+
+        let revision = self.editor.revision();
+        let mut places = self.places.borrow_mut();
+        if places.as_ref().is_none_or(|(at, _)| *at != revision) {
+            let renderer = rig::renderer(self.editor.patch(), self.editor.types())?;
+            *places = Some((revision, renderer));
+        }
+        let Some((_, renderer)) = places.as_ref() else {
+            return Ok(out);
+        };
+        let (names, defaults) = (renderer.places(), renderer.defaults());
+        let mut all = vec![None; names.len()];
+        let mut found = Vec::new();
+        for (unit, attribute) in said {
+            let Some(at) = names.find(unit, attribute) else {
+                continue;
+            };
+            let own = values.get(&(unit.to_string(), attribute.to_string()));
+            let base = own.map(|e| e.value).or_else(|| plain.get(unit, attribute));
+            let by = offset((unit.to_string(), Param::Offset.of(attribute)));
+            let value = i32::from(base.unwrap_or(defaults[at])) + effects::offset_of(by);
+            all[at] = Some(value.clamp(0, i32::from(u16::MAX)) as u16);
+            found.push((unit, attribute, at));
+        }
+
+        // The same sums as the engine does.
+        let mut masters = Holding::default();
+        masters.set(self.editor.show().engine_masters());
+        for (id, &level) in &look.masters {
+            masters.set_level(id, level);
+        }
+        masters.reach(names, |unit, name| {
+            let profile = self.editor.profile(unit);
+            profile.and_then(|p| p.transition(name)) == Some(Transition::Snap)
+        });
+        masters.hold(&mut all, defaults);
+        let grand = (look.master, look.blackout);
+        masters.darken(&mut all, (defaults, renderer.dimmers()), grand);
+        for (unit, attribute, at) in found {
+            if let Some(value) = all[at] {
+                out.entry(unit).or_default().insert(attribute, value);
+            }
+        }
+        Ok(out)
     }
 
     fn tempo_text(&self, now_us: i64) -> String {

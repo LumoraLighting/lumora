@@ -278,3 +278,112 @@ fn what_does_not_fit_changes_nothing() {
         );
     }
 }
+
+/// Unit `number` in the picture of a programmer, or in the state.
+fn unit(view: &Value, number: u64) -> &Value {
+    let mut all = view["units"].as_array().unwrap().iter();
+    all.find(|u| u["number"] == number).unwrap()
+}
+
+/// A level in percent.
+fn level(view: &Value, number: u64, attribute: &str) -> f64 {
+    let level = unit(view, number)["levels"][attribute].as_f64().unwrap();
+    (level / 65.535).round() / 10.0
+}
+
+/// Two programmers that are paused, over a light from a third.
+fn two() -> Runner {
+    let mut r = load("[]");
+    run(&mut r, 0, &["place 1 thru 2 0 thru 2 0 6"]);
+    run(&mut r, 0, &["f 1 2", "dimmer 40", "yellow 20"]);
+    run(
+        &mut r,
+        0,
+        &[
+            "programmer 2 Blue",
+            "f 1",
+            "dimmer 100",
+            "cyan 80",
+            "tilt 80",
+        ],
+    );
+    run(&mut r, 0, &["programmer pause 2"]);
+    run(&mut r, 0, &["programmer 3 Low", "f 1 2", "dimmer 10"]);
+    run(&mut r, 0, &["programmer pause 3", "programmer 1"]);
+    r
+}
+
+#[test]
+fn two_programmers_give_two_pictures_and_change_nothing() {
+    let mut r = two();
+    r.tick(0).unwrap();
+    let frames = r.frames().to_vec();
+    let (state, show, revision) = (r.view(0).unwrap(), r.show(), r.revision());
+
+    let blue = r.picture(2, 0).unwrap();
+    let low = r.picture(3, 0).unwrap();
+    assert_eq!(
+        (&blue["name"], &low["name"]),
+        (&"Blue".into(), &"Low".into())
+    );
+    // Only placed units are drawn.
+    assert_eq!(blue["units"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        (level(&blue, 1, "dimmer"), level(&blue, 1, "cyan")),
+        (100.0, 80.0)
+    );
+    // What it does not hold is as it is now.
+    assert_eq!(
+        (level(&blue, 1, "yellow"), level(&blue, 2, "dimmer")),
+        (20.0, 40.0)
+    );
+    assert_eq!(
+        (level(&low, 1, "dimmer"), level(&low, 2, "dimmer")),
+        (10.0, 10.0)
+    );
+    assert_ne!(unit(&blue, 1)["beam"], unit(&low, 1)["beam"]);
+    assert_eq!(unit(&low, 1)["beam"], unit(&state, 1)["beam"]);
+
+    r.tick(0).unwrap();
+    assert_eq!(r.frames(), frames);
+    assert_eq!(r.view(0).unwrap(), state);
+    assert_eq!((r.show(), r.revision()), (show, revision));
+    assert_eq!(r.picture(9, 0).unwrap_err(), "no programmer 9");
+}
+
+#[test]
+fn a_picture_is_held_back_as_the_light_would_be() {
+    let mut r = two();
+    run(&mut r, 0, &["master 50"]);
+    let blue = r.picture(2, 0).unwrap();
+    assert_eq!(
+        (level(&blue, 1, "dimmer"), level(&blue, 2, "dimmer")),
+        (50.0, 20.0)
+    );
+    run(&mut r, 0, &["blackout on"]);
+    let blue = r.picture(2, 0).unwrap();
+    assert_eq!(
+        (level(&blue, 1, "dimmer"), level(&blue, 1, "cyan")),
+        (0.0, 80.0)
+    );
+}
+
+#[test]
+fn a_picture_has_presets_and_offsets_but_runs_no_effects() {
+    let mut r = two();
+    run(&mut r, 0, &["programmer 2", "f 1", "preset Look"]);
+    run(
+        &mut r,
+        0,
+        &["f 2", "offset dimmer 20", "wave cyan 100", "programmer 1"],
+    );
+    // The preset follows what is saved in it, also in a programmer.
+    run(&mut r, 0, &["f 1", "dimmer 70", "preset Look", "clear"]);
+    run(&mut r, 0, &["f 1 2", "dimmer 40"]);
+    let blue = r.picture(2, 0).unwrap();
+    assert_eq!(level(&blue, 1, "dimmer"), 70.0);
+    assert_eq!(level(&blue, 2, "dimmer"), 60.0);
+    assert_eq!(level(&blue, 2, "cyan"), 0.0);
+    assert_eq!(blue["effects"], true);
+    assert_eq!(r.picture(3, 0).unwrap()["effects"], false);
+}
