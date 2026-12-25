@@ -551,8 +551,9 @@ const isMetres = (word) => /^[+-]?(\d+([.,]\d*)?|[.,]\d+)$/.test(word) && Math.a
 
 /** What a spread goes by: the order of the selection, or where the units hang.
  *  The state does not tell what was chosen, so it is kept here, for one
- *  selection and one effect. */
-function spreadBy() {
+ *  selection and one effect. `apply` is called with the percent and what comes
+ *  after it when something is chosen or typed. */
+function spreadBy(apply) {
   const e = make("div", "by-place");
   const choose = make("select");
   choose.setAttribute("aria-label", "Spread by");
@@ -562,7 +563,8 @@ function spreadBy() {
   const fields = ["X", "Y", "Z"].map((axis) => {
     const label = make("label", "", axis);
     const input = make("input");
-    Object.assign(input, { inputMode: "decimal", autocomplete: "off", size: 5 });
+    // The decimal keyboard of a phone has no minus.
+    Object.assign(input, { inputMode: "text", autocomplete: "off", size: 5 });
     input.setAttribute("aria-label", `${axis} of the point, in metres`);
     label.append(input);
     point.append(label);
@@ -578,10 +580,28 @@ function spreadBy() {
     point.hidden = true;
     for (const input of fields) input.value = "";
     madeFor = now();
+    by.percent = null;
   };
-  choose.addEventListener("change", () => { point.hidden = choose.value !== "from"; });
-  return {
+  const typed = () => fields.map((input) => input.value.trim());
+  const commit = () => {
+    // Chosen or typed for other units.
+    if (madeFor !== now()) return clear();
+    // Not an error: the point is still being typed.
+    const words = typed();
+    if (choose.value === "from" && words.includes("") && words.every((w) => w === "" || isMetres(w))) return;
+    const after = by.words();
+    if (after !== null && by.percent !== null) apply(by.percent, after);
+  };
+  choose.addEventListener("change", () => {
+    point.hidden = choose.value !== "from";
+    commit();
+  });
+  for (const input of fields) input.addEventListener("change", commit);
+  const by = {
     e,
+    /** That the effect has, or that was last sent. `null` if neither is known,
+     *  and then only the fader sends. */
+    percent: null,
     draw(name) {
       effect = name;
       e.hidden = !allPlaced();
@@ -593,12 +613,12 @@ function spreadBy() {
       // The selection may have changed since the row was drawn.
       if (madeFor !== now()) clear();
       if (choose.value !== "from") return choose.value && ` ${choose.value}`;
-      const typed = fields.map((input) => input.value.trim());
-      if (typed.every(isMetres)) return ` from ${typed.join(" ")}`;
+      if (typed().every(isMetres)) return ` from ${typed().join(" ")}`;
       say("X, Y and Z must each be a number from -1000 to 1000. Nothing was sent.", true);
       return null;
     },
   };
+  return by;
 }
 
 /** Starting effects, and a row for each that runs. `e` has the elements. */
@@ -690,12 +710,17 @@ function effectsPanel(e) {
       const beats = Number(row.pace.value);
       send(beats ? each("beats", beats) : each("speed", toBpm(Number(row.speed.input.value))));
     });
-    row.by = spreadBy();
     // A line for each attribute, so that pan and tilt are spread alike.
+    const spreadLines = (v, after) => each("spread", `${exact(v)}${after}`);
+    row.by = spreadBy((v, after) => send(spreadLines(v, after)));
     row.spread = slider("Spread", `spread ${on}`, { min: 0, max: 400, step: 5 }, (v) => {
-      const by = row.by.words();
-      return by === null ? null : each("spread", `${v}${by}`);
+      const after = row.by.words();
+      if (after === null) return null;
+      row.by.percent = v;
+      return spreadLines(v, after);
     }, percent);
+    // Not the middle, where a range begins.
+    row.spread.input.value = 0;
     const stop = make("button", "", "Stop");
     stop.addEventListener("click", () => run(...attributes.map((a) => `stop ${a}`)));
     row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop, row.by.e);
@@ -742,7 +767,12 @@ function effectsPanel(e) {
       row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
       row.by.draw(effect.name);
       // null is a spread that cannot be told, such as one from a point.
-      row.spread.set(effect.spread ?? 0, effect.spread === null ? "–" : undefined);
+      // The fader stays where it is then.
+      if (effect.spread === null) row.spread.set(row.spread.input.value, "–");
+      else {
+        if (row.spread.free()) row.by.percent = effect.spread;
+        row.spread.set(effect.spread);
+      }
     }
   };
 
