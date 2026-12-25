@@ -129,8 +129,8 @@ fn malformed_data_gives_nothing() {
         // Padding that is not zeros.
         b"/a\0x,\0\0\0",
         b"/a\0\0,\0\0x",
-        b"/a\0\0,s\0\0a\0\0x",
-        b"/a\0\0,b\0\0\0\0\0\x01\x09\0\0x",
+        b"/a\0\0,Ts\0a\0\0x",
+        b"/a\0\0,Tb\0\0\0\0\x01\x09\0\0x",
         // Bytes after the last argument.
         b"/a\0\0,\0\0\0\0\0\0\0",
         // A first argument of another type.
@@ -145,6 +145,13 @@ fn malformed_data_gives_nothing() {
     ];
     for data in cases {
         assert_eq!(read(data), None, "{data:?}");
+    }
+    // With zeros there, the string and the blob are taken.
+    for data in [
+        &b"/a\0\0,Ts\0a\0\0\0"[..],
+        b"/a\0\0,Tb\0\0\0\0\x01\x09\0\0\0",
+    ] {
+        assert_eq!(read(data), Some(("/a", Some(1.0))), "{data:?}");
     }
     let huge = message("/a", ",Tb", &i32::MAX.to_be_bytes());
     assert_eq!(read(&huge), None);
