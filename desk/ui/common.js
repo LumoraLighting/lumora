@@ -12,6 +12,27 @@ const COLOUR = ["cyan", "magenta", "yellow"];
 
 let state = null;
 
+// -- the key of a user ------------------------------------------------------
+
+// Over the network, the link to the page ends in #key=KEY. What is after # is
+// not sent to the server. The page takes the key from there and from the
+// address bar, keeps it for this tab, and sends it with all that it asks. This
+// comes before the other scripts, so that theirs ask with it too.
+const given = new URLSearchParams(location.hash.slice(1)).get("key");
+if (given) {
+  sessionStorage.setItem("lumora-key", given);
+  history.replaceState(null, "", location.pathname + location.search);
+}
+const userKey = sessionStorage.getItem("lumora-key");
+if (userKey) {
+  const plain = window.fetch.bind(window);
+  window.fetch = (url, options = {}) => plain(url, { ...options, headers: { ...options.headers, Authorization: `Bearer ${userKey}` } });
+}
+// Another link in the same tab loads nothing by itself.
+window.addEventListener("hashchange", () => {
+  if (location.hash.startsWith("#key=")) location.reload();
+});
+
 // -- units ------------------------------------------------------------------
 
 // How values are shown. That is for each screen.
@@ -118,6 +139,10 @@ async function poll() {
     // Only what has changed comes, unless Lumora does not know what is here.
     const asked = performance.now();
     const response = await fetch(`state?since=${known}`, { signal: AbortSignal.timeout(3000) });
+    if (response.status === 401) {
+      alertText("Lumora does not know this key. Open the link with the key of a user, which ends in #key= and the key.");
+      return setTimeout(poll, 1000);
+    }
     const news = await response.json();
     if (news.error) throw new Error(news.error);
     if (news.whole) state = news.whole;

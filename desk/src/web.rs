@@ -1,14 +1,21 @@
-//! A small HTTP server for the control page, for this computer only.
+//! A small HTTP server for the control page, for this computer and, if asked
+//! for, for users on a network.
 //!
-//! It must listen on a loopback address. A web page from elsewhere cannot
-//! control the lights either: `Host` must be this server, which stops DNS
-//! rebinding, and a command must come from its own page (`Origin`).
+//! The page for this computer must listen on a loopback address. A web page
+//! from elsewhere cannot control the lights either: `Host` must be this server,
+//! which stops DNS rebinding, and a command must come from its own page
+//! (`Origin`).
+//!
+//! On the network, all but the files of the page also needs the key of a user,
+//! and their role decides what they may, see [`crate::users`]. Nothing is
+//! encrypted.
 //!
 //! Other programs come in at `/api/` and `/mcp`, with a key, see [`crate::apps`].
+//! Only on this computer.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,11 +28,12 @@ use lumora_engine::effects::SPEED_UNIT;
 use lumora_engine::wire::{TempoSource, Timing};
 
 use crate::actions;
-use crate::apps::{Want, NOBODY};
+use crate::apps::{Right, Want, NOBODY};
 use crate::canvas::Page;
 use crate::mcp;
 use crate::mvr;
 use crate::show::tempo_source;
+use crate::users::Users;
 
 const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
@@ -71,6 +79,9 @@ const MAX_PAGES: usize = 4 * 1024 * 1024;
 const MAX_FILE: usize = 128 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// For all of a request from the network to come, so that one that drips does
+/// not keep its place.
+const NETWORK_REQUEST: Duration = Duration::from_secs(20);
 
 /// What the page asks for.
 #[derive(Debug, Clone, PartialEq)]
@@ -128,6 +139,14 @@ pub enum Call {
         plugin: String,
         set: Map<String, Value>,
         act: Option<Value>,
+    },
+    /// Commands or other pages from a user on the network, who may only as far
+    /// as their role goes, see [`crate::runner::Runner::work_as`] and
+    /// [`crate::runner::Runner::set_pages_as`].
+    User {
+        name: String,
+        right: Right,
+        call: Box<Call>,
     },
     /// What another program wants, which has this key.
     App {
@@ -237,10 +256,40 @@ pub fn serve(
     listener: TcpListener,
     handle: impl Fn(Call) -> Result<Value, String> + Send + Sync + 'static,
 ) -> io::Result<()> {
+    serve_all(listener, None, handle)
+}
+
+/// Whether the page can be served to a network at this address: it must be one
+/// address, and not all that there are.
+pub fn can_serve_at(address: IpAddr) -> bool {
+    let address = address.to_canonical();
+    let everyone = matches!(address, IpAddr::V4(a) if a.is_broadcast());
+    !(address.is_unspecified() || address.is_multicast() || everyone)
+}
+
+/// Like [`serve`], and also on the `network` listener, where `users` come in
+/// with their keys.
+pub fn serve_all(
+    listener: TcpListener,
+    network: Option<(TcpListener, Users)>,
+    handle: impl Fn(Call) -> Result<Value, String> + Send + Sync + 'static,
+) -> io::Result<()> {
     let address = listener.local_addr()?;
     if !address.ip().is_loopback() {
         return Err(io::Error::other("the page is for this computer only"));
     }
+    let network = match network {
+        Some((listener, users)) => {
+            let address = listener.local_addr()?;
+            if !can_serve_at(address.ip()) {
+                return Err(io::Error::other(
+                    "the page needs one address of the network",
+                ));
+            }
+            Some((listener, address, users))
+        }
+        None => None,
+    };
     let states = Mutex::new(States::new());
     let handle = Arc::new(move |ask: Ask| {
         let states = || states.lock().unwrap_or_else(PoisonError::into_inner);
@@ -261,6 +310,22 @@ pub fn serve(
             }
         }
     });
+    if let Some((network, address, users)) = network {
+        listen(network, address, Some(users), handle.clone());
+    }
+    listen(listener, address, None, handle);
+    Ok(())
+}
+
+/// Each listener has its own limit of connections, so that the network cannot
+/// keep the page at this computer waiting.
+fn listen(
+    listener: TcpListener,
+    address: SocketAddr,
+    users: Option<Users>,
+    handle: Arc<impl Fn(Ask) -> Result<Value, String> + Send + Sync + 'static>,
+) {
+    let users = users.map(Arc::new);
     let open = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || loop {
         let Ok((stream, _)) = listener.accept() else {
@@ -271,14 +336,13 @@ pub fn serve(
             open.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
-        let (handle, open) = (handle.clone(), open.clone());
+        let (handle, open, users) = (handle.clone(), open.clone(), users.clone());
         std::thread::spawn(move || {
             // The browser going away is not a problem.
-            let _ = answer(stream, address, &*handle);
+            let _ = answer(stream, address, users.as_deref(), &*handle);
             open.fetch_sub(1, Ordering::SeqCst);
         });
     });
-    Ok(())
 }
 
 enum Ask {
@@ -295,6 +359,33 @@ struct Response {
     /// The name of the file, if it is one to save.
     save: Option<&'static str>,
     body: Vec<u8>,
+}
+
+/// What a user on the network needs for a request, other than for the files of
+/// the page. `Some(None)` is what the page asks but no user may, and `None` is
+/// all else, which is refused as well.
+fn needed(method: &str, path: &str) -> Option<Option<Right>> {
+    let look = Some(Some(Right::Look));
+    let change = Some(Some(Right::Change));
+    let route = path.split('?').next().unwrap_or("");
+    match (method, path) {
+        ("GET", "/state" | "/actions" | "/changes" | "/mvr") => look,
+        ("GET", _) if path.starts_with("/state?since=") => look,
+        ("GET", _)
+            if ["/why/", "/track/", "/programmer/"]
+                .iter()
+                .any(|p| path.starts_with(p)) =>
+        {
+            look
+        }
+        // Which commands, their role decides for each, see `Runner::work_as`.
+        ("POST", "/command") => look,
+        ("POST", "/action" | "/pages" | "/variable" | "/sync") => change,
+        // Files, shows and plugins are for the user at this computer.
+        ("GET", "/shows") => Some(None),
+        ("POST", _) if ["/part", "/mvr", "/gdtf", "/plugin"].contains(&route) => Some(None),
+        _ => None,
+    }
 }
 
 /// Lumora's own pages.
@@ -367,11 +458,12 @@ fn mvr_file(scene: Result<Value, String>) -> Response {
 fn answer(
     mut stream: TcpStream,
     address: SocketAddr,
+    users: Option<&Users>,
     handle: &dyn Fn(Ask) -> Result<Value, String>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    let r = respond(&mut stream, address, handle)?;
+    let r = respond(&mut stream, address, users, handle)?;
     let about = match r.save {
         None => "; charset=utf-8".to_string(),
         Some(name) => format!("\r\nContent-Disposition: attachment; filename=\"{name}\""),
@@ -400,10 +492,12 @@ fn answer(
 fn respond(
     stream: &mut TcpStream,
     address: SocketAddr,
+    users: Option<&Users>,
     handle: &dyn Fn(Ask) -> Result<Value, String>,
 ) -> io::Result<Response> {
     let mut data = Vec::new();
     let mut part = [0; 4096];
+    let deadline = users.map(|_| Instant::now() + NETWORK_REQUEST);
     let end = loop {
         if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
             break i;
@@ -411,6 +505,7 @@ fn respond(
         if data.len() > MAX_HEAD {
             return Ok(refuse("431 Request Header Fields Too Large"));
         }
+        in_time(deadline)?;
         match stream.read(&mut part)? {
             0 => return Err(io::ErrorKind::UnexpectedEof.into()),
             n => data.extend_from_slice(&part[..n]),
@@ -428,22 +523,60 @@ fn respond(
         let mut found = headers.iter().filter(|(k, _)| k == name);
         found.next().filter(|_| found.next().is_none()).map(|h| h.1)
     };
-    let names = [address.to_string(), format!("localhost:{}", address.port())];
+    let mut names = vec![address.to_string()];
+    if users.is_none() {
+        names.push(format!("localhost:{}", address.port()));
+    }
     let Some(host) = header("host").filter(|h| names.iter().any(|n| n == h)) else {
         return Ok(refuse("403 Forbidden"));
     };
     let json = |v: Value| ok("application/json", &v.to_string());
     let result = |r: Result<Value, String>| json(r.unwrap_or_else(|e| json!({ "error": e })));
+    // The user on the network who asks, and their role.
+    let mut user = None;
+    if let Some(users) = users {
+        // No page from elsewhere, also one that knows a key.
+        if header("origin").is_some_and(|o| o != format!("http://{host}")) {
+            return Ok(refuse("403 Forbidden"));
+        }
+        let [method, path, _] = request[..] else {
+            return Ok(refuse("400 Bad Request"));
+        };
+        // The files of the page tell nothing of the show.
+        if !(method == "GET" && FILES.iter().any(|(at, ..)| *at == path)) {
+            // In a frame, which cannot send a key. So it says this and no more.
+            if method == "GET" && path.starts_with("/part/") {
+                let text = "<p>Parts of plugins are not shown over the network.</p>";
+                return Ok(part_page(host, text));
+            }
+            let Some((name, right)) = users.by_key(bearer(header("authorization"))) else {
+                return Ok(refuse("401 Unauthorized"));
+            };
+            match needed(method, path) {
+                Some(Some(needed)) if needed <= right => user = Some((name, right)),
+                Some(needed) => {
+                    let why = match needed {
+                        Some(needed) => format!(
+                            "this needs the right to {}, and {name} may only {}",
+                            needed.word(),
+                            right.word()
+                        ),
+                        None => "only the user at the computer can do this".to_string(),
+                    };
+                    return Ok(result(Err(why)));
+                }
+                None => return Ok(refuse("403 Forbidden")),
+            }
+        }
+    }
     if let ["GET" | "POST" | "DELETE", path, _] = request[..] {
-        if path == "/mcp" || path.starts_with("/api/") {
+        if users.is_none() && (path == "/mcp" || path.starts_with("/api/")) {
             // No page from elsewhere, also one that knows a key.
             let own = format!("http://{host}");
             if header("origin").is_some_and(|o| o != own) {
                 return Ok(refuse("403 Forbidden"));
             }
-            let key = header("authorization").and_then(|h| h.split_once(' '));
-            let key = key.filter(|(how, _)| how.eq_ignore_ascii_case("bearer"));
-            let key = key.map_or("", |(_, key)| key.trim()).to_string();
+            let key = bearer(header("authorization")).to_string();
             let ask = |want| {
                 let key = key.clone();
                 handle(Ask::Call(Call::App { key, want }))
@@ -461,7 +594,7 @@ fn respond(
                 if length > MAX_WORK {
                     return Ok(refuse("413 Content Too Large"));
                 }
-                body = read_body(stream, data.split_off(end + 4), length)?;
+                body = read_body(stream, data.split_off(end + 4), length, None)?;
             }
             return Ok(for_app(request[0], path, &body, &ask));
         }
@@ -541,7 +674,7 @@ fn respond(
             if length > most {
                 return Ok(refuse("413 Content Too Large"));
             }
-            let body = read_body(stream, data.split_off(end + 4), length)?;
+            let body = read_body(stream, data.split_off(end + 4), length, deadline)?;
             let call = match path {
                 "/command" => parse_command(&body),
                 "/action" => match parse_command(&body) {
@@ -563,6 +696,14 @@ fn respond(
                 "/mvr" => Some(Call::Mvr { file: body }),
                 _ => parse_file(path, body),
             };
+            // What can go further than their role is checked where it is done.
+            let call = call.map(|call| match (user, call) {
+                (Some((name, right)), call @ (Call::Command { .. } | Call::Pages { .. })) => {
+                    let call = Box::new(call);
+                    Call::User { name, right, call }
+                }
+                (_, call) => call,
+            });
             match call {
                 Some(call) => result(handle(Ask::Call(call))),
                 None => refuse("400 Bad Request"),
@@ -573,14 +714,37 @@ fn respond(
     })
 }
 
+/// The key in an `Authorization` header, or nothing.
+fn bearer(header: Option<&str>) -> &str {
+    let key = header.and_then(|h| h.split_once(' '));
+    let key = key.filter(|(how, _)| how.eq_ignore_ascii_case("bearer"));
+    key.map_or("", |(_, key)| key.trim())
+}
+
+fn in_time(deadline: Option<Instant>) -> io::Result<()> {
+    match deadline.is_some_and(|end| Instant::now() > end) {
+        true => Err(io::ErrorKind::TimedOut.into()),
+        false => Ok(()),
+    }
+}
+
 /// `body` is what has come already.
-fn read_body(stream: &mut TcpStream, mut body: Vec<u8>, length: usize) -> io::Result<Vec<u8>> {
+fn read_body(
+    stream: &mut TcpStream,
+    mut body: Vec<u8>,
+    length: usize,
+    deadline: Option<Instant>,
+) -> io::Result<Vec<u8>> {
     body.truncate(length);
-    let left = (length - body.len()) as u64;
     // Grows as it arrives, whatever length was promised.
-    stream.take(left).read_to_end(&mut body)?;
-    if body.len() < length {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+    let mut part = [0; 65536];
+    while body.len() < length {
+        in_time(deadline)?;
+        let most = part.len().min(length - body.len());
+        match stream.read(&mut part[..most])? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => body.extend_from_slice(&part[..n]),
+        }
     }
     Ok(body)
 }

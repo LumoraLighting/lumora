@@ -1,0 +1,494 @@
+//! The page on the network. Only loopback addresses are used, where 127.0.0.1
+//! also stands for the address on the network. Nothing is sent.
+
+use std::io::{BufRead, BufReader, Lines, Read, Write};
+use std::net::{IpAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use lumora_desk::apps::Right;
+use lumora_desk::runner::Runner;
+use lumora_desk::users::{order, Users};
+use lumora_desk::web::can_serve_at;
+
+const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
+const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
+const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+
+fn tell(home: &Path, words: &str) -> Option<String> {
+    let (users, _) = Users::open(home);
+    users.order(order(words).unwrap().unwrap()).unwrap().1
+}
+
+struct Program {
+    child: Child,
+    home: PathBuf,
+    /// The ports of the page at this computer and on the network.
+    local: u16,
+    network: u16,
+    /// The keys of a user of each role.
+    look: String,
+    play: String,
+    change: String,
+    /// Kept while it runs.
+    said: Lines<BufReader<ChildStdout>>,
+    told: String,
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn program(name: &str) -> Program {
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("web-{name}"));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let key = |role| tell(&home, &format!("add {role} {role}")).unwrap();
+    let (look, play, change) = (key("look"), key("play"), key("change"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lumora-play"))
+        .env("LUMORA_HOME", &home)
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+        .args(["--rig", "rigs/iforte-ltx-24", "--ui", "0"])
+        .args(["--network", "127.0.0.1"])
+        .args(["--profile", "profiles/robe-iforte-ltx-mode-1.json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut told = String::new();
+    let mut port = |start: &str| loop {
+        let line = said.next().unwrap().unwrap();
+        told += &line;
+        if let Some(rest) = line.strip_prefix(start) {
+            return rest.split('/').next().unwrap().parse().unwrap();
+        }
+    };
+    let local = port("Control page: http://127.0.0.1:");
+    let network = port("For users on the network: http://127.0.0.1:");
+    assert!(told.contains("not encrypted"), "{told}");
+    Program {
+        child,
+        home,
+        local,
+        network,
+        look,
+        play,
+        change,
+        said,
+        told,
+    }
+}
+
+/// The status and the body.
+fn send(port: u16, request: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.write_all(request.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    let out = String::from_utf8_lossy(&out);
+    let status = out.split(' ').nth(1).unwrap().parse().unwrap();
+    let body = out.split_once("\r\n\r\n").unwrap().1;
+    (status, body.to_string())
+}
+
+/// As the page asks. Without a body it is a `GET`.
+fn request(port: u16, key: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    let host = format!("127.0.0.1:{port}");
+    let key = match key {
+        "" => String::new(),
+        key => format!("Authorization: Bearer {key}\r\n"),
+    };
+    let text = match body {
+        None => format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{key}\r\n"),
+        Some(body) => format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n{key}\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    };
+    send(port, &text)
+}
+
+fn answer(port: u16, key: &str, path: &str, body: Option<&str>) -> Value {
+    let (status, text) = request(port, key, path, body);
+    assert_eq!(status, 200, "{path}: {text}");
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}: {text}"))
+}
+
+impl Program {
+    fn state(&self) -> Value {
+        answer(self.local, "", "/state", None)
+    }
+
+    fn get(&self, key: &str, path: &str) -> (u16, String) {
+        request(self.network, key, path, None)
+    }
+
+    /// Commands from the network. The error, if there is one.
+    fn run(&self, key: &str, lines: &[&str]) -> Option<String> {
+        let body = json!({ "lines": lines }).to_string();
+        let reply = answer(self.network, key, "/command", Some(&body));
+        reply["error"].as_str().map(str::to_string)
+    }
+
+    /// Commands from the page at this computer, which can do all.
+    fn here(&self, lines: &[&str]) {
+        let body = json!({ "lines": lines }).to_string();
+        let reply = answer(self.local, "", "/command", Some(&body));
+        assert_eq!(reply["error"], Value::Null, "{lines:?}: {reply}");
+    }
+}
+
+const GETS: [&str; 10] = [
+    "/state",
+    "/state?since=0",
+    "/actions",
+    "/changes",
+    "/why/1",
+    "/track/1/dimmer",
+    "/programmer/1",
+    "/mvr",
+    "/shows",
+    "/api/me",
+];
+const POSTS: [&str; 11] = [
+    "/command",
+    "/action",
+    "/pages",
+    "/variable",
+    "/sync",
+    "/part",
+    "/mvr",
+    "/gdtf",
+    "/plugin?name=a.zip",
+    "/api/run",
+    "/mcp",
+];
+
+#[test]
+fn a_key_is_needed_for_all_but_the_files_of_the_page() {
+    let p = program("key");
+    for key in [&p.look, &p.play, &p.change] {
+        assert!(p.get(key, "/state").1.contains("\"units\""));
+    }
+    let wrong = "0".repeat(64);
+    let longer = format!("{}0", p.change);
+    let empty = r#"{"lines":["f 1"]}"#;
+    for key in ["", &wrong, &longer, &p.change[1..]] {
+        for path in GETS.into_iter().chain(["/", "/nothing"]) {
+            let (status, body) = p.get(key, path);
+            match path {
+                "/" => assert_eq!(status, 200),
+                _ => assert_eq!((status, &*body), (401, "401 Unauthorized"), "{path}"),
+            }
+        }
+        for path in POSTS {
+            let (status, _) = request(p.network, key, path, Some(empty));
+            assert_eq!(status, 401, "{path}");
+        }
+    }
+    // The key is not taken from the address.
+    assert_eq!(p.get("", &format!("/state#key={}", p.change)).0, 401);
+    assert_eq!(p.get("", &format!("/state?key={}", p.change)).0, 401);
+    assert_eq!(p.state()["selection"], json!([]));
+    for path in ["/common.js", "/canvas.js", "/theme.css"] {
+        assert_eq!(p.get("", path).0, 200, "{path}");
+    }
+
+    // Gone at once, also for one that had asked before.
+    tell(&p.home, "remove change");
+    assert_eq!(p.get(&p.change, "/state").0, 401);
+    assert_eq!(
+        request(p.network, &p.change, "/command", Some(empty)).0,
+        401
+    );
+    assert_eq!(p.get(&p.play, "/state").0, 200);
+    assert_eq!(p.state()["selection"], json!([]));
+}
+
+#[test]
+fn host_and_origin_are_checked_against_the_address() {
+    let p = program("host");
+    let port = p.network;
+    let key = &p.change;
+    let ask = |host: &str, more: &str| {
+        let text = format!(
+            "GET /state HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {key}\r\n{more}\r\n"
+        );
+        send(port, &text).0
+    };
+    let own = format!("127.0.0.1:{port}");
+    assert_eq!(ask(&own, ""), 200);
+    assert_eq!(ask(&own, &format!("Origin: http://{own}\r\n")), 200);
+    assert_eq!(ask(&own, "Origin: http://evil.test\r\n"), 403);
+    for host in [
+        "evil.test",
+        &format!("localhost:{port}"),
+        &format!("127.0.0.1:{}", p.local),
+        "127.0.0.1",
+    ] {
+        assert_eq!(ask(host, ""), 403, "{host}");
+    }
+    let body = r#"{"lines":["f 1"]}"#;
+    for origin in ["", "Origin: http://evil.test\r\n"] {
+        let text = format!(
+            "POST /command HTTP/1.1\r\nHost: {own}\r\n{origin}Authorization: Bearer {key}\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(send(port, &text).0, 403);
+    }
+    assert_eq!(p.state()["selection"], json!([]));
+}
+
+#[test]
+fn each_role_does_no_more_than_it_may() {
+    let mut p = program("roles");
+    p.here(&["f 1", "dimmer 100", "store 1", "clear", "f none"]);
+    p.here(&["output all artnet 127.0.0.1"]);
+    let outputs = p.state()["outputs"].clone();
+    let (look, play, change) = (p.look.clone(), p.play.clone(), p.change.clone());
+
+    // Reading. Files and shows are for none of them, nor are other programs.
+    for key in [&look, &play, &change] {
+        for path in ["/actions", "/changes", "/why/1", "/programmer/1", "/mvr"] {
+            assert_eq!(p.get(key, path).0, 200, "{path}");
+        }
+        assert!(p
+            .get(key, "/shows")
+            .1
+            .contains("only the user at the computer"));
+        assert_eq!(p.get(key, "/api/me").0, 403);
+        assert_eq!(p.get(key, "/nothing").0, 403);
+        for path in ["/part", "/mvr", "/gdtf", "/plugin?name=a.zip"] {
+            let (status, body) = request(p.network, key, path, Some("{}"));
+            assert_eq!(status, 200);
+            assert!(body.contains("only the user at the computer"), "{body}");
+        }
+        for path in ["/api/run", "/mcp"] {
+            assert_eq!(request(p.network, key, path, Some("{}")).0, 403, "{path}");
+        }
+        let (status, body) = p.get(key, "/part/any/thing");
+        assert_eq!(status, 200);
+        assert!(body.contains("not shown over the network"), "{body}");
+    }
+    let pages = json!({ "known": p.state()["pages"]["count"], "pages": [] }).to_string();
+    for key in [&look, &play] {
+        let level = r#"{"variable":1,"level":1}"#;
+        let heard = r#"{"source":"midi","tempo":120,"beat":0,"within":4,"ago_us":0}"#;
+        let line = r#"{"lines":["g"]}"#;
+        for (path, body) in [
+            ("/variable", level),
+            ("/sync", heard),
+            ("/action", line),
+            ("/pages", &pages),
+        ] {
+            let reply = answer(p.network, key, path, Some(body));
+            let error = reply["error"].as_str().unwrap();
+            assert!(
+                error.starts_with("this needs the right to change"),
+                "{path}"
+            );
+        }
+    }
+    assert!(answer(p.network, &change, "/action", Some(r#"{"lines":["g"]}"#))[0].is_array());
+
+    // Commands.
+    let before = p.state();
+    for line in ["", "g", "f 1", "store 2", "run 1", "master 50", "undo"] {
+        let error = p.run(&look, &[line]).expect(line);
+        assert!(error.contains("may only look"), "{error}");
+    }
+    assert_eq!(p.run(&look, &["why 1"]), None);
+    assert_eq!(p.state()["edits"], before["edits"]);
+    assert_eq!(p.state()["master"], before["master"]);
+
+    assert_eq!(p.run(&play, &["g", "master 50"]), None);
+    assert_eq!(p.state()["master"], 50.0);
+    for line in ["f 1", "store 2", "dimmer 10", "undo", "record", "key T g"] {
+        let error = p.run(&play, &[line]).expect(line);
+        assert!(error.contains("may only play"), "{line}: {error}");
+    }
+    // Nothing is done if something cannot be.
+    assert!(p.run(&play, &["master 10", "f 1"]).is_some());
+    assert_eq!(p.state()["master"], 50.0);
+
+    assert_eq!(p.run(&change, &["f 2", "dimmer 10", "store 2"]), None);
+    for key in [&play, &change] {
+        for line in [
+            "save x.json",
+            "open! x.json",
+            "new! x.json",
+            "earlier",
+            "output all sacn",
+            "output 1 off",
+            "midi x on",
+            "midi clock x",
+            "sound input x",
+            "sound follow 1 all",
+            "osc on 9000",
+            "app eve change",
+            "app all off",
+            "apps",
+            "plugin x on",
+            "plugins",
+            "user add eve change",
+            "user remove look",
+            "users",
+            "q!",
+            "add 1 output all sacn",
+            "key T user add eve change",
+            "song 1 do open! x.json",
+            "map cc:1:1 do output 1 off",
+            "map cc:1:1 let go user add eve change",
+        ] {
+            assert!(p.run(key, &[line]).is_some(), "{line}");
+        }
+    }
+    assert_eq!(p.state()["outputs"], outputs);
+    assert_eq!(Users::open(&p.home).0.by_key(&look).unwrap().1, Right::Look);
+
+    // A song and a macro do no more than the role.
+    p.here(&["song add One", "song 1 do store 3"]);
+    let error = p.run(&play, &["song go 1"]).unwrap();
+    assert!(error.contains("right to change"), "{error}");
+    p.here(&["record", "f 3", "macro Pick"]);
+    assert_eq!(p.run(&play, &["run 1"]), None);
+    assert!(p.run(&look, &["run 1"]).is_some());
+
+    // Undo does not move where the light is sent.
+    p.here(&["output all artnet 127.0.0.2"]);
+    let outputs = p.state()["outputs"].clone();
+    let error = p.run(&change, &["undo"]).unwrap();
+    assert!(error.contains("where the light is sent"), "{error}");
+    assert_eq!(p.state()["outputs"], outputs);
+    // And what was said in the history says who.
+    let changes = answer(p.local, "", "/changes", None).to_string();
+    assert!(changes.contains("user change"), "{changes}");
+
+    // No key was said.
+    drop(p.child.stdin.take());
+    for line in p.said.by_ref() {
+        p.told += &line.unwrap();
+    }
+    for key in [&look, &play, &change] {
+        assert!(!p.told.contains(key.as_str()));
+    }
+}
+
+#[test]
+fn a_button_cannot_be_given_more_than_the_role() {
+    let p = program("buttons");
+    let button = |x: i32, text: &str, line: &str| {
+        json!({ "type": "button", "x": x, "y": 0, "w": 100, "h": 100, "text": text,
+                "own": { "press": [[{ "text": line }]] } })
+    };
+    let save = |port: u16, key: &str, parts: Vec<Value>| {
+        let known = p.state()["pages"]["count"].clone();
+        let pages = json!([{ "id": "a", "name": "A", "parts": parts }]);
+        let body = json!({ "known": known, "pages": pages }).to_string();
+        answer(port, key, "/pages", Some(&body))["error"]
+            .as_str()
+            .map(str::to_string)
+    };
+    let own = button(0, "Open", "open! x.json");
+    assert_eq!(save(p.local, "", vec![own.clone()]), None);
+    let no = |parts| {
+        let error = save(p.network, &p.change, parts).unwrap();
+        assert!(error.contains("only the user"), "{error}");
+    };
+    for line in ["user add eve change", "output 1 off", "key T save x"] {
+        no(vec![own.clone(), button(200, "Go", line)]);
+    }
+    // Not one like the user's under another name, nor one more of it.
+    no(vec![button(0, "Go", "open! x.json")]);
+    no(vec![own.clone(), button(200, "Open", "open! x.json")]);
+    // The user's can be moved, and others made.
+    let moved = button(200, "Open", "open! x.json");
+    let go = button(0, "Go", "g");
+    assert_eq!(save(p.network, &p.change, vec![moved, go]), None);
+}
+
+#[test]
+fn what_waits_in_a_macro_is_no_more_than_for_an_input() {
+    let mut r = Runner::load(PATCH, FIXTURES, PROFILE, "[]", 0).unwrap();
+    for line in ["record", "f 1", "macro One"] {
+        r.command(line, 0).unwrap();
+    }
+    // As a show file that was edited by hand can have it.
+    for (step, wait) in [("output all sacn", false), ("user add eve change", true)] {
+        let mut show: Value = serde_json::from_str(&r.show()).unwrap();
+        let steps = show["macros"].to_string();
+        let mut new = vec![json!([{ "text": step }])];
+        if wait {
+            new.insert(0, json!([{ "text": "wait 0.01" }]));
+        }
+        let steps = steps.replace(r#"[[{"text":"f 1"}]]"#, &json!(new).to_string());
+        assert_ne!(steps, show["macros"].to_string(), "{}", show["macros"]);
+        show["macros"] = serde_json::from_str(&steps).unwrap();
+        let mut edited = Runner::load(PATCH, FIXTURES, PROFILE, &show.to_string(), 0).unwrap();
+        let done = edited.work_as("Kim", Right::Play, None, &["run 1".into()]);
+        let wrong = match wait {
+            false => vec![done.unwrap_err()],
+            true => {
+                done.unwrap();
+                edited.go_on(Instant::now() + Duration::from_secs(1), 0)
+            }
+        };
+        assert!(wrong[0].contains("cannot do this"), "{wrong:?}");
+    }
+}
+
+#[test]
+fn the_network_cannot_keep_the_page_at_this_computer_waiting() {
+    let p = program("many");
+    let idle: Vec<_> = (0..50)
+        .map(|_| TcpStream::connect(("127.0.0.1", p.network)).unwrap())
+        .collect();
+    let started = Instant::now();
+    assert!(p.state()["units"].is_array());
+    assert!(started.elapsed() < Duration::from_secs(4));
+    drop(idle);
+}
+
+#[test]
+fn only_one_address_can_be_served() {
+    for (address, can) in [
+        ("192.168.1.5", true),
+        ("127.0.0.2", true),
+        ("fe80::1", true),
+        ("0.0.0.0", false),
+        ("::", false),
+        ("::ffff:0.0.0.0", false),
+        ("224.0.0.1", false),
+        ("239.255.0.1", false),
+        ("ff02::1", false),
+        ("255.255.255.255", false),
+    ] {
+        assert_eq!(
+            can_serve_at(address.parse::<IpAddr>().unwrap()),
+            can,
+            "{address}"
+        );
+    }
+    for args in [
+        &["--ui", "0", "--network", "0.0.0.0"][..],
+        &["--network", "127.0.0.1"],
+    ] {
+        let done = Command::new(env!("CARGO_BIN_EXE_lumora-play"))
+            .args(["--cues", "none.json"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!done.status.success(), "{args:?}");
+    }
+}

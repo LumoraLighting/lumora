@@ -39,7 +39,7 @@ use lumora_engine::wire::{
 use serde_json::{json, Value};
 
 use crate::actions;
-use crate::apps;
+use crate::apps::{self, Right};
 use crate::beat::{scaled, Estimate, Frames, Tracker};
 use crate::canvas::{self, Page};
 use crate::clock::Reading;
@@ -377,7 +377,8 @@ struct Waiting {
     made: Made,
     place: Place,
     due: Instant,
-    /// Whether an input started it, see [`Runner::control`].
+    /// Whether an input or a user on the network started it, see
+    /// [`Runner::control`] and [`Runner::work_as`].
     from_input: bool,
 }
 
@@ -431,7 +432,7 @@ pub struct Runner {
     /// The inputs that are down, mapped or not, each with the button that it
     /// pressed. Nothing if it pressed none, or one in another show.
     down: BTreeMap<String, Option<Control>>,
-    /// Whether what is done now comes from an input.
+    /// Whether what is done now comes from an input or a user on the network.
     from_input: bool,
     /// The MIDI inputs that hold each `cc:` and `note:` at 0.5 or more.
     holds: BTreeMap<String, BTreeSet<Arc<str>>>,
@@ -470,6 +471,32 @@ const FADERS: u64 = 1 << 62;
 /// The most inputs that are not buttons whose being down is kept, as any number
 /// of OSC paths can come over the network. It is more than MIDI has.
 const MAX_DOWN: usize = 10_000;
+
+/// The error of the first of these that may not be done, and its place.
+fn all_may(
+    lines: &[String],
+    may: &impl Fn(&str) -> Result<(), String>,
+) -> Result<(), (usize, String)> {
+    for (i, line) in lines.iter().enumerate() {
+        if let Err(e) = may(line) {
+            let e = format!("command {} ({line}): {e}. Nothing was done", i + 1);
+            return Err((i, e));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a user on the network with this right may give this command.
+fn may_do(name: &str, right: Right, line: &str) -> Result<(), String> {
+    match apps::needs(line)? {
+        needs if needs <= right => Ok(()),
+        needs => Err(format!(
+            "this needs the right to {}, and {name} may only {}",
+            needs.word(),
+            right.word()
+        )),
+    }
+}
 
 /// Whether an input may have this done for it by a macro or a song: what a
 /// macro can be given, and nothing with files, programs or where the light is
@@ -2018,16 +2045,78 @@ impl Runner {
         may: impl Fn(&str) -> Result<(), String>,
     ) -> Value {
         // Nothing is done if something in it cannot be.
-        for (i, line) in lines.iter().enumerate() {
-            if let Err(e) = may(line) {
-                let e = format!("command {} ({line}): {e}. Nothing was done", i + 1);
-                return json!({ "done": [], "error": e });
-            }
+        if let Err((_, e)) = all_may(lines, &may) {
+            return json!({ "done": [], "error": e });
         }
         let (here, made) = (self.editor.place(), self.editor.made().clone());
         let there = place.take().unwrap_or_else(|| self.editor.nowhere());
         self.editor.set_place(there);
         self.editor.set_from(&format!("app {name}"));
+        let (done, error) = self.work(Some(gesture), lines, &may);
+        *place = Some(self.editor.place());
+        self.editor.set_place(here);
+        self.editor.set_made(made);
+        json!({ "done": done, "error": error })
+    }
+
+    /// Do the commands of a user on the network, until one fails. Their page
+    /// works where the page at this computer does. They can do what a program
+    /// with their right can, and what a macro or a song does for them is as
+    /// little as what it may do for an input. Returns the last reply.
+    pub fn work_as(
+        &mut self,
+        name: &str,
+        right: Right,
+        gesture: Option<u64>,
+        lines: &[String],
+    ) -> Result<String, String> {
+        let may = |line: &str| may_do(name, right, line);
+        all_may(lines, &may).map_err(|(_, e)| e)?;
+        self.editor.set_from(&format!("user {name}"));
+        self.from_input = true;
+        let (mut done, error) = self.work(gesture, lines, &may);
+        self.from_input = false;
+        if let Some(e) = error {
+            return Err(e);
+        }
+        let last = done.pop().unwrap_or_default();
+        Ok(last["reply"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// [`Runner::set_pages`] for a user on the network. A button with a command
+    /// that they may not give can stay as it is, but they cannot make one.
+    pub fn set_pages_as(
+        &mut self,
+        right: Right,
+        known: u64,
+        pages: Vec<Page>,
+    ) -> Result<Value, String> {
+        let may = |line: &Line| {
+            let line = self.editor.command_of(line);
+            line.is_ok_and(|line| apps::needs(&line).is_ok_and(|needs| needs <= right))
+        };
+        let parts = self.pages.iter().flat_map(|p| &p.parts);
+        let mut there: Vec<_> = parts.map(|p| (&p.kind, &p.text, &p.own)).collect();
+        for part in pages.iter().flat_map(|p| &p.parts) {
+            if part.lines()?.iter().all(&may) {
+                continue;
+            }
+            let same = |p: &(_, _, _)| *p == (&part.kind, &part.text, &part.own);
+            let Some(at) = there.iter().position(same) else {
+                return Err("only the user can make or change a button that does this".into());
+            };
+            there.swap_remove(at);
+        }
+        self.set_pages(known, pages)
+    }
+
+    /// Do commands until one fails, each only if it `may`. Returns what was done.
+    fn work(
+        &mut self,
+        gesture: Option<u64>,
+        lines: &[String],
+        may: &impl Fn(&str) -> Result<(), String>,
+    ) -> (Vec<Value>, Option<String>) {
         let mut done = Vec::new();
         let mut error = None;
         for (i, line) in lines.iter().enumerate() {
@@ -2039,11 +2128,12 @@ impl Runner {
                 self.midi_clock().map(String::from),
             );
             let heard = (self.sound_input().map(String::from), self.sound_follow());
+            let outputs = self.editor.show().outputs.clone();
             let back = match self.song_runs(line).as_deref().unwrap_or(line).trim() {
                 "redo" => "undo",
                 _ => "redo",
             };
-            let reply = may_run.and_then(|()| match self.command_in(Some(gesture), line, 0) {
+            let reply = may_run.and_then(|()| match self.command_in(gesture, line, 0) {
                 Ok(Reply::Text(text)) => Ok(text),
                 Ok(_) => Err("only the user can do this".to_string()),
                 Err(e) => Err(e),
@@ -2053,7 +2143,7 @@ impl Runner {
                 if *self.midi_chosen() == chosen.0 && self.midi_clock() == chosen.1.as_deref() {
                     return Ok(text);
                 }
-                self.command_in(Some(gesture), back, 0)?;
+                self.command_in(gesture, back, 0)?;
                 Err("only the user can choose MIDI inputs".to_string())
             });
             let reply = reply.and_then(|text| {
@@ -2064,8 +2154,16 @@ impl Runner {
                 } else {
                     return Ok(text);
                 };
-                self.command_in(Some(gesture), back, 0)?;
+                self.command_in(gesture, back, 0)?;
                 Err(format!("only the user can {what}"))
+            });
+            // For a user on the network, it must not move the light either.
+            let reply = reply.and_then(|text| {
+                if !self.from_input || self.editor.show().outputs == outputs {
+                    return Ok(text);
+                }
+                self.command_in(gesture, back, 0)?;
+                Err("only the user can choose where the light is sent".to_string())
             });
             match reply {
                 Ok(reply) => done.push(json!({ "command": line, "reply": reply })),
@@ -2075,10 +2173,7 @@ impl Runner {
                 }
             }
         }
-        *place = Some(self.editor.place());
-        self.editor.set_place(here);
-        self.editor.set_made(made);
-        json!({ "done": done, "error": error })
+        (done, error)
     }
 
     fn frame(&self, which: &str) -> Result<Begun, String> {
