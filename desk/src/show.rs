@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::canvas::{self, Page};
-use crate::controls::Controls;
+use crate::controls::{check_midi, Controls};
 use crate::families::{self, Families};
 use crate::hands::{Entry, Hand, Hands};
 use crate::keys::{self, Keys, Line};
@@ -1107,6 +1107,9 @@ pub struct Show {
     pub keys: Keys,
     /// What MIDI and OSC inputs do.
     pub controls: Controls,
+    /// The names of the MIDI inputs that are used, see
+    /// [`crate::midi::Input::label`].
+    pub midi: BTreeSet<String>,
     /// What was deleted and can be brought back.
     pub deleted: Trash,
 }
@@ -1230,6 +1233,7 @@ impl Default for Show {
             hands: Hands::default(),
             keys: Keys::default(),
             controls: Controls::default(),
+            midi: BTreeSet::new(),
             deleted: Trash::default(),
         }
     }
@@ -1635,6 +1639,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"controls\":{}", json!(self.controls)),
         };
+        let midi = match self.midi.is_empty() {
+            true => String::new(),
+            false => format!(",\"midi\":{}", json!(self.midi)),
+        };
         let macros = self.macros.iter();
         let macros: Map<String, Value> =
             macros.map(|(id, m)| (id.clone(), json!(m.holds))).collect();
@@ -1753,7 +1761,7 @@ impl Show {
             effects += &format!(",\"engine_numbers\":{}", self.engine_numbers.0);
         }
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{midi}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -1904,6 +1912,11 @@ impl Show {
                     show.controls = all.map_err(|e| format!("controls: {e}"))?;
                     let check = show.controls.check();
                     check.map_err(|e| format!("controls: {e}"))?;
+                }
+                "midi" => {
+                    let all = BTreeSet::deserialize(value);
+                    show.midi = all.map_err(|e| format!("midi: {e}"))?;
+                    check_midi(&show.midi).map_err(|e| format!("midi: {e}"))?;
                 }
                 "programmers" => {
                     let hands = Hands::deserialize(value);

@@ -41,7 +41,7 @@ use serde_json::{json, Value};
 use crate::actions;
 use crate::apps;
 use crate::canvas::{self, Page};
-use crate::controls::{check_input, Control, Fader};
+use crate::controls::{check_input, Control, Fader, Moved};
 use crate::editor::{self, Editor, Place, Target};
 use crate::families::Families;
 use crate::hands::{Hands, Values};
@@ -49,6 +49,7 @@ use crate::history::{History, Made, Snapshot};
 use crate::keys::{Line, Piece};
 use crate::macros;
 use crate::masters::Scope;
+use crate::midi;
 use crate::mvr::{self, Fixture};
 use crate::objects::{About, Marks, Object, Objects};
 use crate::osc;
@@ -426,6 +427,14 @@ pub struct Runner {
     down: BTreeMap<String, Option<Control>>,
     /// Whether what is done now comes from an input.
     from_input: bool,
+    /// The MIDI inputs that hold each `cc:` and `note:` at 0.5 or more.
+    holds: BTreeMap<String, BTreeSet<Arc<str>>>,
+    /// The MIDI inputs of the computer, as they were last told.
+    midi: midi::View,
+    /// What moved last on a used MIDI input, and on which.
+    moved: Option<Moved>,
+    /// What was said to be wrong with MIDI, and still is.
+    midi_said: BTreeSet<String>,
 }
 
 /// The gesture of all faders of inputs, so that a macro that is recorded keeps
@@ -578,6 +587,10 @@ impl Runner {
             editor: Editor::new(rig, show),
             down: BTreeMap::new(),
             from_input: false,
+            holds: BTreeMap::new(),
+            midi: midi::View::default(),
+            moved: None,
+            midi_said: BTreeSet::new(),
             linked: RefCell::new(None),
             places: RefCell::new(None),
             fade,
@@ -901,6 +914,9 @@ impl Runner {
         // nothing to let go there.
         let held = std::mem::take(&mut self.down).into_keys();
         next.down = held.map(|input| (input, None)).collect();
+        next.holds = std::mem::take(&mut self.holds);
+        next.midi = std::mem::take(&mut self.midi);
+        next.moved = self.moved.take();
         *self = next;
         Ok(())
     }
@@ -1241,6 +1257,157 @@ impl Runner {
         wrong
     }
 
+    /// The names of the MIDI inputs that the show uses.
+    pub fn midi_chosen(&self) -> &BTreeSet<String> {
+        &self.editor.show().midi
+    }
+
+    /// The MIDI inputs that are mapped as buttons, for [`crate::controls::Waiting`].
+    pub fn midi_buttons(&self) -> BTreeSet<String> {
+        let all = self.editor.show().controls.0.iter();
+        let buttons = all
+            .filter(|(input, c)| !input.starts_with("osc:") && matches!(c, Control::Button { .. }));
+        buttons.map(|(input, _)| input.clone()).collect()
+    }
+
+    /// Do what a MIDI input did, as [`Runner::control`] does. Several inputs can
+    /// hold the same button, which is let go when the last of them does. One
+    /// that is closed, or not used, lets go of buttons and moves nothing.
+    pub fn midi(&mut self, moved: &Moved, now_us: i64) -> Result<Option<String>, String> {
+        let Moved { from, input, value } = moved;
+        let value = value.filter(|_| self.midi_chosen().contains(&**from));
+        let down = value.is_some_and(|v| v >= 0.5);
+        let held = if down {
+            let holds = self.holds.entry(input.clone()).or_default();
+            holds.insert(from.clone());
+            false
+        } else {
+            let holds = self.holds.get_mut(input);
+            let was = holds.is_some_and(|h| h.remove(from));
+            self.holds.retain(|_, h| !h.is_empty());
+            // Nothing to let go of for one that did not hold it.
+            if value.is_none() && !was {
+                return Ok(None);
+            }
+            self.holds.contains_key(input)
+        };
+        let control = self.editor.show().controls.0.get(input);
+        let fader = matches!(control, Some(Control::Fader(_)));
+        let button = matches!(control, Some(Control::Button { .. }));
+        if value.is_some() {
+            self.moved = Some(moved.clone());
+        }
+        match value {
+            Some(_) if held && !fader => Ok(None),
+            Some(value) => self.control(input, value, now_us),
+            None if held => Ok(None),
+            None if button => self.control(input, 0.0, now_us),
+            None => {
+                self.down.remove(input);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Let go of what MIDI inputs hold that are not used any more, at once and
+    /// not only when they have closed. Returns what could not be done.
+    pub fn let_go_midi(&mut self, now_us: i64) -> Vec<String> {
+        let chosen = self.midi_chosen();
+        let gone: Vec<Moved> = self
+            .holds
+            .iter()
+            .flat_map(|(input, holds)| {
+                let gone = holds.iter().filter(|from| !chosen.contains(&***from));
+                gone.map(|from| Moved {
+                    from: from.clone(),
+                    input: input.clone(),
+                    value: None,
+                })
+            })
+            .collect();
+        gone.iter()
+            .filter_map(|moved| self.midi(moved, now_us).err())
+            .collect()
+    }
+
+    /// Say which MIDI inputs there are. Returns what is newly wrong with the
+    /// used ones, each only once for as long as it lasts.
+    pub fn set_midi(&mut self, view: midi::View) -> Vec<String> {
+        self.midi = view;
+        let chosen = self.midi_chosen();
+        let mut wrong = BTreeSet::new();
+        if let Some(problem) = self.midi.problem.as_ref().filter(|_| !chosen.is_empty()) {
+            wrong.insert(problem.clone());
+        }
+        for input in self
+            .midi
+            .inputs
+            .iter()
+            .filter(|i| chosen.contains(&i.label))
+        {
+            let name = &input.label;
+            match &input.state {
+                midi::State::Missing => wrong.insert(format!("MIDI input {name} is missing")),
+                midi::State::Failed(e) => wrong.insert(format!("MIDI input {name}: {e}")),
+                _ => false,
+            };
+        }
+        let new = wrong.difference(&self.midi_said).cloned().collect();
+        self.midi_said = wrong;
+        new
+    }
+
+    /// The inputs that there are and those that are used: the name, whether it
+    /// is used, whether it is missing, and why it cannot be opened.
+    fn midi_inputs(&self) -> Vec<(&str, bool, bool, Option<&str>)> {
+        let chosen = self.midi_chosen();
+        let mut all: BTreeMap<&str, (bool, bool, Option<&str>)> = chosen
+            .iter()
+            .map(|name| (name.as_str(), (true, true, None)))
+            .collect();
+        for input in &self.midi.inputs {
+            let used = chosen.contains(&input.label);
+            let (missing, why) = match &input.state {
+                midi::State::Missing => (true, None),
+                midi::State::Failed(e) => (false, Some(e.as_str())),
+                _ => (false, None),
+            };
+            if used || !missing {
+                all.insert(&input.label, (used, missing, why.filter(|_| used)));
+            }
+        }
+        let row = |(name, (used, missing, why))| (name, used, missing, why);
+        all.into_iter().map(row).collect()
+    }
+
+    /// `midi`
+    fn midi_text(&self) -> String {
+        let mut lines: Vec<String> = self.midi.problem.iter().cloned().collect();
+        for (name, used, missing, why) in self.midi_inputs() {
+            let used = if used { "used" } else { "not used" };
+            let state = match (missing, why) {
+                (true, _) => ", missing".to_string(),
+                (false, Some(why)) => format!(", {why}"),
+                _ => String::new(),
+            };
+            lines.push(format!("{name}: {used}{state}"));
+        }
+        match lines.is_empty() {
+            true => "there are no MIDI inputs".into(),
+            false => lines.join("\n"),
+        }
+    }
+
+    /// For the state.
+    fn midi_view(&self) -> Value {
+        let row = |(name, used, missing, problem)| json!({ "name": name, "used": used, "missing": missing, "problem": problem });
+        json!({
+            "inputs": self.midi_inputs().into_iter().map(row).collect::<Vec<_>>(),
+            "problem": self.midi.problem,
+            "moved": self.moved.as_ref().map(|m| json!({ "input": m.input, "from": &*m.from })),
+        })
+    }
+
     /// Keep whether an input that is not a button is down.
     fn hold(&mut self, input: &str, down: bool) {
         if !down {
@@ -1368,10 +1535,23 @@ impl Runner {
             // What a song does needs its own right, and only now it is known
             // which song that is.
             let may_run = self.song_runs(line).map_or(Ok(()), |command| may(&command));
+            let chosen = self.midi_chosen().clone();
+            let back = match self.song_runs(line).as_deref().unwrap_or(line).trim() {
+                "redo" => "undo",
+                _ => "redo",
+            };
             let reply = may_run.and_then(|()| match self.command_in(Some(gesture), line, 0) {
                 Ok(Reply::Text(text)) => Ok(text),
                 Ok(_) => Err("only the user can do this".to_string()),
                 Err(e) => Err(e),
+            });
+            // Undo and redo can bring back another choice of inputs.
+            let reply = reply.and_then(|text| {
+                if *self.midi_chosen() == chosen {
+                    return Ok(text);
+                }
+                self.command_in(Some(gesture), back, 0)?;
+                Err("only the user can choose MIDI inputs".to_string())
             });
             match reply {
                 Ok(reply) => done.push(json!({ "command": line, "reply": reply })),
@@ -1447,6 +1627,7 @@ impl Runner {
             // Also in a show file edited by hand, so that a song cannot run
             // itself through a macro.
             Some(("song", _)) => return Err("a macro cannot do this".into()),
+            Some(("midi", _)) => return Err("a macro cannot do this".into()),
             _ => {}
         }
         // Also in a show file edited by hand.
@@ -1616,6 +1797,7 @@ impl Runner {
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
             ("apps", "") => return Ok(Reply::Apps(apps::Order::List)),
             ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
+            ("midi", "") => return Ok(Reply::Text(self.midi_text())),
             ("osc", words) => {
                 let order = osc::order(words).ok_or_else(|| actions::wrong_use("osc"))?;
                 return Ok(Reply::Osc(order));
@@ -2067,6 +2249,16 @@ impl Runner {
         if word == "output" {
             if let Some(to) = self.only_to() {
                 reply += &format!(". For now everything goes to {to} only, because Lumora was started with --unicast");
+            }
+        }
+        if let ("midi", [ref name @ .., "on"]) = (word, &words[..]) {
+            let name = name.join(" ");
+            let inputs = self.midi_inputs();
+            if inputs
+                .iter()
+                .any(|&(n, _, missing, _)| n == name && missing)
+            {
+                reply += ". It is not plugged in now";
             }
         }
         if self.universes != before {
@@ -2888,6 +3080,7 @@ impl Runner {
             "library_on": library_on.first.map(|(size, rate)| json!({ "size": size, "rate": rate })),
             "targets": show.targets.iter().map(target).collect::<Vec<_>>(),
             "macros": macros,
+            "midi": self.midi_view(),
             "songs": show.songs.iter().map(|s| json!({
                 "name": s.name,
                 "command": s.command.as_ref().map(|line| self.does(line)),
