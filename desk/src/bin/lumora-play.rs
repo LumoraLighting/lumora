@@ -21,6 +21,7 @@ use lumora_desk::earlier;
 use lumora_desk::gdtf::{self, Imported};
 use lumora_desk::history::{self, Packer};
 use lumora_desk::mvr;
+use lumora_desk::osc;
 use lumora_desk::package::Package;
 use lumora_desk::plugins::Host;
 use lumora_desk::runner::{Reply, Runner};
@@ -48,6 +49,7 @@ Without --unicast, the show says where each universe goes, see output. In a new 
 --unicast sends everything to one receiver only, as sACN, whatever the show says.
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
+OSC is not listened for until you say so, for example osc on 9000.
 An engine that crashes is started again. The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
 show to take over, or use --stop-engine to end it. q ends both.";
 
@@ -75,6 +77,8 @@ enum Event {
     Install(String, PathBuf, mpsc::Sender<Result<Value, String>>),
     /// The fixtures of an MVR file, for their places.
     Places(Vec<mvr::Fixture>, mpsc::Sender<Result<Value, String>>),
+    /// An OSC message waits to be done.
+    Osc,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -884,6 +888,13 @@ fn run(args: Args) -> Result<(), String> {
         let types = types_folder(base.profile.as_ref()).join(IMPORTED);
         serve(port, tx.clone(), types, own)?;
     }
+    let wake = tx.clone();
+    let mut osc = osc::Listener::new(move || {
+        let _ = wake.send(Event::Osc);
+    });
+    let mut opened = runner.opened();
+    // What an input last could not do, and when that was said.
+    let mut refused: Option<(Instant, String)> = None;
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
@@ -906,9 +917,33 @@ fn run(args: Args) -> Result<(), String> {
         }
         // Plugins can have been turned on or off.
         runner.set_mixes(host.mixes());
+        // What waited for the show before is not for this one.
+        if runner.opened() != opened {
+            opened = runner.opened();
+            osc.clear();
+            osc.set_inputs(runner.osc_inputs());
+        }
+        // One each time round, so that everything else gets its turn.
+        if let Some((input, value)) = osc.take() {
+            if let Err(e) = runner.control(&input, f64::from(value), 0) {
+                // Messages can come fast.
+                let lately = |at: Instant| at.elapsed() < Duration::from_secs(1);
+                if refused
+                    .as_ref()
+                    .is_none_or(|(at, old)| *old != e && !lately(*at))
+                {
+                    println!("error: {e}");
+                    refused = Some((Instant::now(), e));
+                }
+            }
+        }
         let until = runner.due().map_or(next, |due| due.min(next));
+        let until = osc.due().map_or(until, |due| due.min(until));
         let event = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+        // A command can map an input anew.
+        let may_map = matches!(event, Ok(Event::Web(..) | Event::Line(_)));
         match event {
+            Ok(Event::Osc) => {}
             Ok(Event::Web(call, reply)) => {
                 let result = match call {
                     Call::State => match runner.view(0) {
@@ -916,6 +951,7 @@ fn run(args: Args) -> Result<(), String> {
                             view["file"] = json!(show.as_ref().map(|p| p.display().to_string()));
                             view["installed"] = host.view();
                             view["apps"] = apps.view();
+                            view["osc"] = osc.view();
                             view["parts"] = host.view_parts(&runner);
                             last = view.clone();
                             Ok(view)
@@ -970,6 +1006,7 @@ fn run(args: Args) -> Result<(), String> {
                                 key = new;
                                 Ok(text)
                             }
+                            Reply::Osc(order) => osc.order(order, runner.osc_inputs()),
                         };
                         let replies: Result<Vec<String>, String> =
                             lines.iter().map(&mut run).collect();
@@ -1039,6 +1076,10 @@ fn run(args: Args) -> Result<(), String> {
                     },
                     Ok(Reply::Apps(order)) => match apps.order(order) {
                         Ok((reply, _)) => println!("{reply}"),
+                        Err(e) => println!("error: {e}"),
+                    },
+                    Ok(Reply::Osc(order)) => match osc.order(order, runner.osc_inputs()) {
+                        Ok(reply) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
                     },
                     Ok(Reply::Save(file)) => {
@@ -1128,7 +1169,12 @@ fn run(args: Args) -> Result<(), String> {
                 break;
             }
         }
+        if may_map {
+            osc.set_inputs(runner.osc_inputs());
+        }
     }
+    // Nothing more comes in.
+    drop(osc);
     let stopped = runner.stop();
     host.finish();
     changes.writer.finish();

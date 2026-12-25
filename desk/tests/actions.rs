@@ -167,6 +167,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "INPUT" => "cc:1:1",
         "COMMAND" => "g 2",
         "PLUGIN" | "APP" => "mine",
+        "PORT" => "9000",
         other => panic!("nothing for {other} in {form}"),
     }
 }

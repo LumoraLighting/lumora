@@ -51,6 +51,7 @@ use crate::macros;
 use crate::masters::Scope;
 use crate::mvr::{self, Fixture};
 use crate::objects::{About, Marks, Object, Objects};
+use crate::osc;
 use crate::plugins::{self, Order};
 use crate::show;
 use crate::show::{Layers, Level, List, Point, Preset, Show, Stored, CURVES};
@@ -265,6 +266,8 @@ pub enum Reply {
     Plugins(Order),
     /// For [`crate::apps::Apps::order`].
     Apps(apps::Order),
+    /// For [`crate::osc::Listener::order`].
+    Osc(osc::Order),
 }
 
 /// The engine: a program of its own, or one in here that is given the time.
@@ -1160,6 +1163,19 @@ impl Runner {
         Ok(reply)
     }
 
+    /// Which show is open: another number for each that is opened.
+    pub fn opened(&self) -> u64 {
+        self.opened
+    }
+
+    /// The OSC inputs that are mapped, and which of them are faders.
+    pub fn osc_inputs(&self) -> BTreeMap<String, bool> {
+        let all = self.editor.show().controls.0.iter();
+        let osc = all.filter(|(input, _)| input.starts_with("osc:"));
+        osc.map(|(input, c)| (input.clone(), matches!(c, Control::Fader(_))))
+            .collect()
+    }
+
     /// What a MIDI or OSC input does when it is moved to `value`, from 0 to 1.
     /// Nothing is done for an input that is not mapped. A button presses when
     /// it goes to 0.5 or more and lets go when it goes under, also if the press
@@ -1581,6 +1597,10 @@ impl Runner {
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
             ("apps", "") => return Ok(Reply::Apps(apps::Order::List)),
             ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
+            ("osc", words) => {
+                let order = osc::order(words).ok_or_else(|| actions::wrong_use("osc"))?;
+                return Ok(Reply::Osc(order));
+            }
             ("plugins", "") => return Ok(Reply::Plugins(Order::List)),
             ("plugin", words) => return order(words).map(Reply::Plugins),
             ("why", words) => return self.why_text(words, now_us).map(Reply::Text),

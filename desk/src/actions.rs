@@ -973,6 +973,9 @@ pub const ACTIONS: &[Action] = &[
     a(File, "app APP key", "Give a program a new key"),
     a(File, "app APP remove", "Let a program in no more"),
     a(File, "app all on|off", "Turn all other programs on or off"),
+    a(File, "osc", "Whether OSC is listened for"),
+    a(File, "osc on PORT [network]", "Listen for OSC"),
+    a(File, "osc off", "Listen for OSC no more"),
     a(File, "q", "Quit"),
     a(File, "q!", "Quit without saving"),
     a(Tell, "help [WORD]", "What can be done"),
@@ -1065,6 +1068,7 @@ const MORE: &[(&str, &str)] = &[
     ("wait", "while a macro is recorded it is a step. The desk can be used while a macro waits"),
     ("delete", "a name works as well as a number"),
     ("app", "APP is a name that you choose, for example app claude change. look sees everything, play runs what is there, and change programs the show"),
+    ("osc", "it is off each time Lumora starts, and no show keeps it. osc on PORT, such as osc on 9000, listens for this computer only, and with network on all addresses, so that anyone on the network can work what is mapped. A message does what map says for osc: and its address, and one without a value presses and lets go. At most 200 a second are done, and of a flood the last value. Lumora sends nothing back"),
     ("plugin", "what a plugin of your own may do can be more than one of them"),
 ];
 
