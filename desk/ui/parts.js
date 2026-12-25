@@ -1492,6 +1492,62 @@ function variables(body) {
   return { draw, frame: sound.frame };
 }
 
+/** A row for each speed master, or for those that are chosen. */
+function speedMasters(body, o) {
+  const box = make("div", "speeds");
+  body.append(box);
+  const rows = Array.from({ length: 10 }, (_, i) => {
+    const n = i + 1;
+    const set = (what) => `speedmaster ${n} ${what}`;
+    const e = make("div", "speed");
+    e.setAttribute("role", "group");
+    e.setAttribute("aria-label", `Speed master ${n}`);
+    const name = make("span", "name");
+    const light = make("i", "light");
+    const lost = make("span", "lost", "Lost");
+    const bpm = field(`Tempo of speed master ${n}`, { inputMode: "decimal", placeholder: "BPM" });
+    bpm.addEventListener("change", () => { if (bpm.value.trim()) run(set(bpm.value.trim())); });
+    bpm.addEventListener("keydown", (event) => { if (event.key === "Enter") bpm.blur(); });
+    const tap = beatButton("Tap", set("tap"));
+    const one = beatButton("One", set("one"));
+    one.title = "Press on the first beat of the bar";
+    const source = make("select");
+    source.setAttribute("aria-label", `Source of speed master ${n}`);
+    for (const [value, text] of [["hand", "Hand"], ["midi", "MIDI"], ["link", "Link"], ["sound", "Sound"]]) source.add(new Option(text, value));
+    source.addEventListener("change", () => { run(set(`sync ${source.value}`)); source.blur(); });
+    // On a line of their own where the part is narrow.
+    const keys = make("div", "keys");
+    keys.append(tap, one, source);
+    e.append(make("b", "", n), name, light, bpm, keys, lost);
+    box.append(e);
+    return { n, e, name, light, lost, bpm, tap, source };
+  });
+  return {
+    draw() {
+      const chosen = rows.filter((r) => o.own?.[`master${r.n}`]);
+      for (const row of rows) {
+        row.e.hidden = chosen.length > 0 && !chosen.includes(row);
+        const m = state.speed_masters[row.n - 1];
+        setText(row.name, m.name ?? "");
+        row.lost.hidden = !m.lost;
+        const followed = m.source !== "hand";
+        row.bpm.disabled = row.tap.disabled = followed;
+        // Not what is being typed or chosen, or older than what was sent.
+        if (followed || (document.activeElement !== row.bpm && settled())) row.bpm.value = Number(m.tempo.toFixed(2));
+        if (document.activeElement !== row.source && settled()) row.source.value = m.source;
+      }
+    },
+    // Between two states the beats go on by themselves.
+    frame(now) {
+      for (const row of rows) {
+        const m = state.speed_masters[row.n - 1];
+        const at = m.beat + (state.paused ? 0 : ((now - heard) / 60000) * m.tempo);
+        row.light.classList.toggle("on", at - Math.floor(at) < 0.25);
+      }
+    },
+  };
+}
+
 const parts = {
   units: {
     name: "Units", about: "Every lamp, with its light. Select here", group: LIGHT, size: [760, 320],
@@ -2384,6 +2440,13 @@ const parts = {
         },
       };
     },
+  },
+
+  speeds: {
+    name: "Speed masters", about: "The tempo and beat of each speed master, and where it has them from", group: CUES, size: [560, 440],
+    // With none of these on, all are shown.
+    choose: Array.from({ length: 10 }, (_, i) => ({ id: `master${i + 1}`, type: "switch", name: `Only ${i + 1}` })),
+    make: speedMasters,
   },
 
   jump: {

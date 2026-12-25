@@ -685,7 +685,7 @@ const MORE: &[(&str, &str)] = &[
     ("fader", "PART is the dimmer if left out. A part with a curve fades in over what is under it. CURVE is linear, slow, fast, smooth, full or one of your own, and full stays whatever the fader does"),
     ("curve", "points as fader and value in percent, for example curve late 0 0 50 0 100 100"),
     ("variable", "a level with a name, for example variable size 50. A new one starts there. Setting it again is not an undo step and is not saved: a show keeps the name and the number, and each starts at 100. A show can make 64, and a number is not used again. What still refers to a removed one takes it as 100"),
-    ("beats", "a cycle takes that many beats of the tempo. on NUMBER lets the effects follow that speed master, and without it they stay with the one they have"),
+    ("beats", "a cycle takes that many beats of the tempo. on NUMBER lets the effects follow that speed master, and without it they stay with the one they have. keep on NUMBER in place of the beats moves only the effects that go by beats, and each keeps its own"),
     ("speedmaster", "there are speed masters 1 to 10, each with a tempo and beat of its own, and tempo, tap and one are for number 1. One that follows midi, link or sound takes no tempo or taps by hand. The show keeps the name, the tempo and what each follows. name without a NAME takes the name away"),
     ("size", "the size of the effects is multiplied by the level of the variable. off takes that away. It leaves follow as it is"),
     ("speed", "by NAME multiplies the speed by the level of the variable, and off takes that away. An effect that goes by beats keeps the beat, and follow has no speed, so it is left"),
