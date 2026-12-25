@@ -2020,10 +2020,101 @@ const LIGHT = "Lights and values";
 const CUES = "Cues";
 const WAY = "Find your way";
 
+/** The sound input, where Lumora hears it itself. `draw` shows the one that is
+ *  chosen, and in `note` what is wrong with it or whether sound is heard. */
+function soundInput() {
+  const input = make("select");
+  input.ariaLabel = "Sound input";
+  input.addEventListener("change", () => {
+    // Each option is the input that it shows, and "" is none.
+    ask(`sound input ${input.value || "off"}`);
+    input.blur();
+  });
+  const note = make("p");
+  note.role = "status";
+  let listed;
+  const draw = (more = "") => {
+    const { sound } = state;
+    // Not while it is open, or older than what was sent.
+    if (document.activeElement !== input && settled()) {
+      const text = JSON.stringify(sound.inputs.map((i) => [i.name, i.missing]));
+      if (text !== listed) {
+        listed = text;
+        input.replaceChildren(new Option("No sound input", ""), ...sound.inputs.map((i) =>
+          new Option(i.missing ? `${i.name} (missing)` : i.name, i.name)));
+      }
+      if (input.value !== (sound.input ?? "")) input.value = sound.input ?? "";
+    }
+    const chosen = sound.inputs.find((i) => i.name === sound.input);
+    const wrong = sound.problem
+      ?? (chosen?.missing ? `${chosen.name} is missing.` : chosen?.problem ? `${chosen.name}: ${chosen.problem}` : null);
+    const is = sound.input === null
+      ? (sound.inputs.length ? "" : "No sound inputs. Connect one.")
+      : `${sound.heard ? "Sound is heard" : "No sound is heard"} from ${sound.input}.`;
+    // What Lumora says is wrong has no full stop of its own.
+    const first = wrong && !wrong.endsWith(".") ? `${wrong}.` : wrong ?? is;
+    setText(note, [first, more].filter(Boolean).join(" "));
+    note.classList.toggle("error", Boolean(wrong));
+    note.hidden = !note.textContent;
+  };
+  return { input, note, draw };
+}
+
+/** "Follow the music" where Lumora hears the sound itself. The show keeps which
+ *  variable follows, so all of it is shown from the state. */
+function deskMusic(chosen) {
+  const e = make("div", "sound-desk");
+  const input = soundInput();
+  let target = null; // the variable that a change of the band or gain is for
+  const send = (number) => ask(`sound follow ${number} ${band.value} ${range.value}`);
+  const follow = button("Follow the music", () => send(chosen()));
+  const stop = button("Stop following", () => ask("sound follow off"));
+  const band = make("select");
+  band.ariaLabel = "Which sound to follow";
+  band.append(new Option("All sound", "all"), new Option("Low sound", "low"), new Option("High sound", "high"));
+  band.addEventListener("change", () => { if (target !== null) send(target); band.blur(); });
+  const gain = make("label", "fader slide");
+  const range = Object.assign(make("input"), { type: "range", min: 0, max: 40, step: 1, value: 12 });
+  const out = make("output", "", "+12 dB");
+  gain.append(make("span", "", "Gain"), range, out);
+  let dragged = false;
+  range.addEventListener("pointerdown", () => { dragged = true; });
+  for (const type of ["pointerup", "pointercancel", "blur"]) range.addEventListener(type, () => { dragged = false; });
+  range.addEventListener("input", () => setText(out, `+${range.value} dB`));
+  range.addEventListener("change", () => { dragged = false; if (target !== null) send(target); });
+  const row = make("div", "row sound-row");
+  row.append(follow, stop, band);
+  e.append(input.input, row, gain, input.note);
+  const draw = () => {
+    const followed = state.sound.follow;
+    const picked = chosen();
+    const one = state.variables.find((v) => v.number === followed?.variable);
+    // What is chosen for another variable stays until it is followed.
+    const its = followed !== null && (picked === null || picked === followed.variable);
+    target = its ? followed.variable : null;
+    if (its && settled()) {
+      if (document.activeElement !== band) band.value = followed.band;
+      if (!dragged) {
+        range.value = followed.gain;
+        setText(out, `+${followed.gain} dB`);
+      }
+    }
+    // One that is calculated cannot be set. The buttons stay where they are.
+    const fixed = state.variables.some((v) => v.number === picked && v.calculated);
+    follow.disabled = picked === null || picked === followed?.variable || fixed;
+    stop.disabled = followed === null;
+    input.draw(followed === null ? ""
+      : `${one?.name ?? `Variable ${followed.variable}`} follows the music${state.sound.input === null ? " once an input is chosen" : ""}.`);
+  };
+  return { e, draw };
+}
+
 /** What "Follow the music" needs, for the chosen variable and the one that is
- *  followed. `frame` shows what music.js does, which is the same in every copy. */
+ *  followed. Where Lumora hears the sound itself, it is `deskMusic`. Else `frame`
+ *  shows what music.js does, which is the same in every copy. */
 function musicControls(chosen) {
   const e = make("div", "music");
+  const desk = deskMusic(chosen);
   const follow = button("Follow the music", () => music.start(chosen()));
   const stop = button("Stop following", () => music.stop());
   const band = make("select");
@@ -2045,8 +2136,14 @@ function musicControls(chosen) {
   row.append(follow, stop, band);
   const note = make("p");
   note.role = "status";
-  e.append(row, gain, level, note);
+  e.append(row, gain, level, note, desk.e);
   const frame = () => {
+    desk.e.hidden = !state.sound.own;
+    if (state.sound.own) {
+      row.hidden = gain.hidden = level.hidden = note.hidden = true;
+      e.hidden = false;
+      return desk.draw();
+    }
     const followed = music.number();
     const picked = chosen();
     const open = picked !== null || followed !== null;
@@ -2084,6 +2181,8 @@ function variables(body) {
     draw();
     // While it is there, so that it can be set to 0.
     if (music.number() === gone) await music.stop();
+    // Lumora refuses it for the one that it follows the sound into.
+    if (state.sound.own && state.sound.follow?.variable === gone) ask("sound follow off");
     ask(`variable ${gone} off`);
   });
   const picked = make("div", "row picked");
@@ -2217,8 +2316,9 @@ function clockControls() {
   return { e, frame };
 }
 
-/** "Beat of the sound", with "Half" and "Double". `frame` shows what music.js
- *  does, which is the same in every copy. */
+/** "Beat of the sound", with "Half" and "Double". Where Lumora hears the sound
+ *  itself, it is a choice of input, and `half`, `normal` or `double` of which one
+ *  is on. Else `frame` shows what music.js does, which is the same in every copy. */
 function soundControls() {
   const e = make("div", "music");
   const on = button("Beat of the sound", () => soundBeat.start());
@@ -2231,8 +2331,32 @@ function soundControls() {
   row.append(on, off, half, double);
   const note = make("p");
   note.role = "status";
-  e.append(row, note);
+  const input = soundInput();
+  const steps = [["half", "Half"], ["normal", "Normal"], ["double", "Double"]].map(([value, text]) => {
+    const step = button(text, () => ask(`sound beat ${value}`), "sound-step");
+    step.value = value;
+    return step;
+  });
+  steps[0].title = half.title;
+  steps[1].title = "The tempo as it is heard";
+  steps[2].title = double.title;
+  const own = make("div", "row sound-row");
+  own.append(input.input, ...steps);
+  e.append(row, note, own, input.note);
+  const drawOwn = () => {
+    const { sound, speed_masters: all } = state;
+    if (settled()) for (const step of steps) step.ariaPressed = step.value === sound.beat;
+    for (const step of steps) step.disabled = sound.input === null;
+    input.draw(sound.input === null || all.some((m) => m.source === "sound") ? "" : "No speed master has Sound as its source.");
+  };
   const frame = () => {
+    own.hidden = !state.sound.own;
+    if (state.sound.own) {
+      row.hidden = note.hidden = true;
+      return drawOwn();
+    }
+    row.hidden = false;
+    input.note.hidden = true;
     on.hidden = soundBeat.on();
     off.hidden = half.hidden = double.hidden = !soundBeat.on();
     half.disabled = soundBeat.factor() <= 0.5;

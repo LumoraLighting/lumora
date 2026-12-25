@@ -484,6 +484,9 @@ const HEARD_SAMPLES: usize = 1 << 15;
 const ZEROS_S: u64 = 5;
 /// After so long without sound, the level that is followed is 0.
 const STALE: Duration = Duration::from_millis(500);
+/// Sound is heard for this long after it last came, which is longer than the
+/// program waits before it takes in more.
+const HEARD: Duration = Duration::from_secs(3);
 
 /// What is heard of the sound input of the show.
 struct Ear {
@@ -501,6 +504,8 @@ struct Ear {
     zeros: u64,
     /// The beat last sent, as [`scaled`] takes it.
     last: Option<f64>,
+    /// When the last block came.
+    came: Instant,
 }
 
 impl Ear {
@@ -518,6 +523,7 @@ impl Ear {
             count: 0,
             zeros: 0,
             last: None,
+            came: Instant::now(),
         }
     }
 
@@ -531,6 +537,7 @@ impl Ear {
     /// scaled by `factor` as [`scaled`] does, and when the sound was heard that
     /// this goes by.
     fn hear(&mut self, block: &sound::Block, factor: f64) -> Vec<(Estimate, Instant)> {
+        self.came = Instant::now();
         self.next += block.samples.len() as u64;
         for &v in &block.samples {
             self.zeros = if v == 0.0 { self.zeros + 1 } else { 0 };
@@ -568,6 +575,13 @@ impl Ear {
 
     fn silent(&self) -> bool {
         self.zeros >= ZEROS_S * u64::from(self.rate)
+    }
+
+    /// Whether something else than zeros came in the last second of sound, and
+    /// lately.
+    fn heard(&self) -> bool {
+        let within = (self.next - self.from).min(u64::from(self.rate));
+        self.zeros < within && self.came.elapsed() < HEARD
     }
 }
 
@@ -1698,11 +1712,25 @@ impl Runner {
 
     /// For the state.
     fn sound_view(&self) -> Value {
+        let ear = self.ear.as_ref();
+        let ear = ear.filter(|e| Some(e.name.as_str()) == self.sound_input());
+        // Only these three are ever set.
+        let beat = match self.sound_scale {
+            s if s < 1.0 => "half",
+            s if s > 1.0 => "double",
+            _ => "normal",
+        };
         let row = |(name, used, missing, problem)| json!({ "name": name, "used": used, "missing": missing, "problem": problem });
         json!({
             "inputs": self.sound_inputs().into_iter().map(row).collect::<Vec<_>>(),
             "problem": self.sound.problem.clone().or_else(|| self.silence()),
             "input": self.sound_input(),
+            "heard": ear.is_some_and(Ear::heard),
+            "beat": beat,
+            "follow": self.sound_follow(),
+            // Whether Lumora hears itself on this system. Else the page offers
+            // the microphone of its browser.
+            "own": cfg!(any(target_os = "macos", windows)),
         })
     }
 

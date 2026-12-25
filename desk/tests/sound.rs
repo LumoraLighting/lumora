@@ -1338,3 +1338,52 @@ fn what_is_set_right_after_following_ends_stays() {
         assert_eq!(level(&desk, 0), 50.0, "{end}");
     }
 }
+
+#[test]
+fn the_state_tells_the_page_what_it_shows() {
+    let mut desk = Desk::new(&["Mic"]);
+    let sound = |desk: &Desk| desk.runner.view(desk.now_us()).unwrap()["sound"].clone();
+    assert_eq!(
+        sound(&desk),
+        json!({
+            "inputs": [{ "name": "Mic", "used": false, "missing": false, "problem": null }],
+            "problem": null,
+            "input": null,
+            "heard": false,
+            "beat": "normal",
+            "follow": null,
+            "own": cfg!(any(target_os = "macos", windows)),
+        })
+    );
+
+    desk.say("variable size 50");
+    desk.say("sound input Mic");
+    desk.say("sound follow size low 18");
+    desk.say("sound beat half");
+    let state = sound(&desk);
+    assert_eq!(state["input"], "Mic");
+    assert_eq!(state["beat"], "half");
+    assert_eq!(
+        state["follow"],
+        json!({ "variable": 1, "band": "low", "gain": 18 })
+    );
+    // An input that is open and gives only zeros is not heard.
+    desk.hear(1, |_| 0.0, NOW);
+    assert_eq!(sound(&desk)["heard"], false);
+    desk.hear(1, sine(125.0, 0.1), NOW);
+    assert_eq!(sound(&desk)["heard"], true);
+    // Nor after a second of them.
+    desk.hear(10, |_| 0.0, NOW);
+    assert_eq!(sound(&desk)["heard"], false);
+
+    desk.say("sound beat double");
+    assert_eq!(sound(&desk)["beat"], "double");
+    desk.hear(1, sine(125.0, 0.1), NOW);
+    desk.say("sound input off");
+    desk.say("sound follow off");
+    let state = sound(&desk);
+    assert_eq!(state["heard"], false);
+    assert_eq!(state["follow"], json!(null));
+    // Another input starts with the beat as it is.
+    assert_eq!(state["beat"], "normal");
+}
