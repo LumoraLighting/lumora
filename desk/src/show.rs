@@ -18,6 +18,7 @@ use crate::keys::{self, Keys, Line};
 use crate::masters::{Exempt, Hold};
 use crate::objects::{self, Marks, Objects, Register};
 use crate::selection::NamedGroups;
+use crate::snapshots::{self, Snapshot};
 use crate::trash::{Trash, What};
 use calculation::{Step, Wrong};
 use lumora_engine::cells;
@@ -1072,6 +1073,8 @@ pub struct Show {
     pub exempt: Exempt,
     /// Commands that run together.
     pub macros: Objects<Vec<Line>>,
+    /// Which cue lists were on, to go back to.
+    pub snapshots: Objects<Snapshot>,
     /// The tempo to start with, in hundredths of a beat per minute. That of
     /// speed master 1.
     pub tempo: u16,
@@ -1207,6 +1210,7 @@ impl Default for Show {
             masters: Objects::new("master"),
             exempt: Exempt::default(),
             macros: Objects::new("macro"),
+            snapshots: Objects::new("snapshot"),
             tempo: DEFAULT_TEMPO,
             speeds: BTreeMap::new(),
             patch: None,
@@ -1545,6 +1549,7 @@ impl Show {
             ("groups", self.groups.register()),
             ("presets", self.presets.register()),
             ("macros", self.macros.register()),
+            ("snapshots", self.snapshots.register()),
             ("masters", self.masters.register()),
             ("targets", self.targets.register()),
             ("effects", self.effects.register()),
@@ -1624,6 +1629,14 @@ impl Show {
         let macros = match macros.is_empty() {
             true => String::new(),
             false => format!(",\"macros\":{}", Value::Object(macros)),
+        };
+        let snapshots = self.snapshots.iter();
+        let snapshots: Map<String, Value> = snapshots
+            .map(|(id, s)| (id.clone(), json!(s.holds)))
+            .collect();
+        let snapshots = match snapshots.is_empty() {
+            true => String::new(),
+            false => format!(",\"snapshots\":{}", Value::Object(snapshots)),
         };
         let features = match self.features.is_empty() {
             true => String::new(),
@@ -1724,7 +1737,7 @@ impl Show {
             effects += &format!(",\"engine_numbers\":{}", self.engine_numbers.0);
         }
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -1804,6 +1817,7 @@ impl Show {
         let mut objects = Registers::default();
         let mut macros: BTreeMap<String, Vec<Line>> = BTreeMap::new();
         let mut masters: BTreeMap<String, Hold> = BTreeMap::new();
+        let mut snapshots: BTreeMap<String, Snapshot> = BTreeMap::new();
         let mut shared: BTreeMap<String, Layers> = BTreeMap::new();
         let mut targets: BTreeMap<String, Point> = BTreeMap::new();
         let mut effects: BTreeMap<String, Stored> = BTreeMap::new();
@@ -1850,6 +1864,14 @@ impl Show {
                     macros = BTreeMap::deserialize(value).map_err(|e| format!("macros: {e}"))?;
                     if !macros.values().flatten().all(keys::fits) {
                         return Err("macros: a step is empty or too long".into());
+                    }
+                }
+                "snapshots" => {
+                    let all = BTreeMap::deserialize(value);
+                    snapshots = all.map_err(|e| format!("snapshots: {e}"))?;
+                    for (id, snapshot) in &snapshots {
+                        let check = snapshots::check(snapshot);
+                        check.map_err(|e| format!("snapshots: {id}: {e}"))?;
                     }
                 }
                 "keys" => {
@@ -1939,6 +1961,7 @@ impl Show {
         show.presets = Objects::load("preset", presets, objects.presets)?;
         show.macros = Objects::load("macro", macros, objects.macros)?;
         show.masters = Objects::load("master", masters, objects.masters)?;
+        show.snapshots = Objects::load("snapshot", snapshots, objects.snapshots)?;
         show.targets = Objects::load("target", targets, objects.targets)?;
         show.effects = Objects::load("effect", effects, objects.effects)?;
         show.check_effects().map_err(|e| format!("effects: {e}"))?;
@@ -1966,6 +1989,7 @@ struct Registers {
     groups: Register,
     presets: Register,
     macros: Register,
+    snapshots: Register,
     masters: Register,
     targets: Register,
     effects: Register,

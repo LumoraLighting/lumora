@@ -27,6 +27,7 @@ pub mod plugins;
 pub mod runner;
 pub mod selection;
 pub mod show;
+pub mod snapshots;
 pub mod track;
 pub mod trash;
 pub mod web;
