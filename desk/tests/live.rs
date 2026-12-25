@@ -737,3 +737,38 @@ fn colour_presets_are_marked_in_the_state() {
         assert_eq!(one["shows"][attribute], 65535, "{one}");
     }
 }
+
+/// What the state says of the only preset that is made with `lines`.
+fn preset_of(profile: &str, lines: &[&str]) -> serde_json::Value {
+    let rig = Rig {
+        units: Units::new(),
+        types: [("lamp".to_string(), Profile::loads(profile).unwrap())].into(),
+    };
+    let mut r = Runner::open(rig, "[]", 0).unwrap();
+    run(&mut r, 0, &["patch 1 lamp 1.1", "patch 2 lamp 2.1"]);
+    run(&mut r, 0, lines);
+    run(&mut r, 0, &["preset Look"]);
+    r.view(0).unwrap()["presets"][0].clone()
+}
+
+#[test]
+fn a_preset_is_drawn_only_if_it_makes_one_colour() {
+    let bar = include_str!("../../profiles/generic-bar-8-rgb.json");
+    let rgbw = include_str!("../../profiles/generic-rgbw.json");
+    // Cells that set different attributes are not one colour.
+    let lines = ["f 1.1", "cyan 100", "f 1.2", "magenta 100"];
+    let cells = preset_of(bar, &lines);
+    assert_eq!(cells["sets_colour"], true);
+    assert!(cells["shows"].is_null(), "{cells}");
+    let same = preset_of(bar, &["f 1.1 1.2 2.3", "cyan 100"]);
+    assert_eq!(same["shows"]["cyan"], 65535, "{same}");
+    // White alone at 0 would be drawn black.
+    let dark = preset_of(rgbw, &["f 1", "white 0"]);
+    assert_eq!(dark["sets_colour"], true);
+    assert!(dark["shows"].is_null(), "{dark}");
+    // An attribute at 0 is the same as one that is not there.
+    let lines = ["f 1 2", "cyan 100", "f 2", "magenta 0"];
+    let equal = preset_of(rgbw, &lines);
+    assert_eq!(equal["shows"]["cyan"], 65535, "{equal}");
+    assert_eq!(equal["shows"]["magenta"], 0, "{equal}");
+}

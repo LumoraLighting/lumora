@@ -139,11 +139,15 @@ fn preset_colour(
 
     let mut sets = false;
     let mut drawn = true;
+    let mut shown: BTreeSet<String> = BTreeSet::new();
+    // The levels above 0, so that one that is not there is the same as one at 0.
     let mut one: Option<BTreeMap<String, u16>> = None;
     for values in sources.values() {
-        let mut here = BTreeMap::new();
+        // What is for the whole unit, and what each cell has of its own.
+        let mut whole = BTreeMap::new();
+        let mut own: BTreeMap<u64, BTreeMap<String, u16>> = BTreeMap::new();
         for &(name, value) in for_all.iter().chain(values) {
-            let name = cells::plain(name).0;
+            let (name, cell) = cells::plain(name);
             let effect = effects::split(&name);
             let attribute = effect.map_or(name.as_str(), |(a, _)| a);
             if group_of(attribute) != "colour" {
@@ -152,21 +156,47 @@ fn preset_colour(
             sets = true;
             if effect.is_some() {
                 drawn = false;
-            } else if DRAWN.contains(&attribute) {
-                // Cells that differ make more than one colour.
-                drawn &= here
-                    .insert(attribute.to_string(), value)
-                    .is_none_or(|v| v == value);
-            } else if !["green_correction", "tint"].contains(&attribute) {
+                continue;
+            }
+            if ["green_correction", "tint"].contains(&attribute) {
+                continue;
+            }
+            if DRAWN.contains(&attribute) {
+                shown.insert(attribute.to_string());
+            } else {
                 // At 0 a wheel is open and another emitter is dark.
                 drawn &= value == 0;
             }
+            let at = match cell {
+                Some(cell) => own.entry(cell).or_default(),
+                None => &mut whole,
+            };
+            at.insert(attribute.to_string(), value);
         }
-        if !here.is_empty() {
-            drawn &= one.get_or_insert_with(|| here.clone()) == &here;
+        let with_whole = own.into_values().map(|cell| {
+            let mut all = whole.clone();
+            all.extend(cell);
+            all
+        });
+        let whole = (!whole.is_empty()).then(|| whole.clone());
+        for mut levels in with_whole.chain(whole) {
+            levels.retain(|_, v| *v > 0);
+            drawn &= one.get_or_insert_with(|| levels.clone()) == &levels;
         }
     }
-    sets.then(|| one.filter(|_| drawn))
+    sets.then(|| {
+        let one = one.filter(|_| drawn && !shown.is_empty())?;
+        // White at 0 and no ink says nothing of what is seen.
+        let inks = shown.iter().any(|a| a != "white" && a != "cto");
+        if !inks && shown.contains("white") && !one.contains_key("white") {
+            return None;
+        }
+        let level = |a: String| {
+            let v = one.get(&a).copied().unwrap_or(0);
+            (a, v)
+        };
+        Some(shown.into_iter().map(level).collect())
+    })
 }
 
 /// A tempo that was set this short a time ago may not be in what an engine that
