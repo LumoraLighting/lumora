@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumora_engine::cells;
 use lumora_engine::client::Client;
-use lumora_engine::cues::{CueList, Shift};
+use lumora_engine::cues::{group_of, CueList, Shift};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT, VARIABLES};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::formula::Formula;
@@ -99,6 +99,74 @@ fn check_snapping(show: &Show, patch: &Units, types: &Types) -> Result<(), Strin
         }
     }
     Ok(())
+}
+
+/// What a preset does to colour. `None` if it sets no colour attribute, and
+/// `Some(None)` if it does, but not one colour that can be drawn: its units or
+/// cells differ, or it uses a wheel, another emitter or an effect.
+fn preset_colour(
+    preset: &Preset,
+    layers: Option<&Layers>,
+) -> Option<Option<BTreeMap<String, u16>>> {
+    const DRAWN: [&str; 5] = ["cyan", "magenta", "yellow", "white", "cto"];
+    // The values that go together: of each unit, and of each shared layer.
+    let mut sources: BTreeMap<String, Vec<(&str, u16)>> = BTreeMap::new();
+    let mut for_all = Vec::new();
+    for (name, level) in preset {
+        match level {
+            Level::All(v) => for_all.push((name.as_str(), *v)),
+            Level::Each(each) => {
+                for (unit, v) in each {
+                    let source = sources.entry(format!("unit {unit}")).or_default();
+                    source.push((name, *v));
+                }
+            }
+        }
+    }
+    if let Some(layers) = layers {
+        let types = layers.types.iter().map(|(n, s)| (format!("type {n}"), s));
+        let families = layers.families.iter();
+        let families = families.map(|(n, s)| (format!("family {n}"), s));
+        let universal = [("universal".to_string(), &layers.universal)];
+        for (source, shared) in types.chain(families).chain(universal) {
+            let values = shared.iter().map(|(n, v)| (n.as_str(), *v));
+            sources.entry(source).or_default().extend(values);
+        }
+    }
+    if !for_all.is_empty() {
+        sources.entry(String::new()).or_default();
+    }
+
+    let mut sets = false;
+    let mut drawn = true;
+    let mut one: Option<BTreeMap<String, u16>> = None;
+    for values in sources.values() {
+        let mut here = BTreeMap::new();
+        for &(name, value) in for_all.iter().chain(values) {
+            let name = cells::plain(name).0;
+            let effect = effects::split(&name);
+            let attribute = effect.map_or(name.as_str(), |(a, _)| a);
+            if group_of(attribute) != "colour" {
+                continue;
+            }
+            sets = true;
+            if effect.is_some() {
+                drawn = false;
+            } else if DRAWN.contains(&attribute) {
+                // Cells that differ make more than one colour.
+                drawn &= here
+                    .insert(attribute.to_string(), value)
+                    .is_none_or(|v| v == value);
+            } else if !["green_correction", "tint"].contains(&attribute) {
+                // At 0 a wheel is open and another emitter is dark.
+                drawn &= value == 0;
+            }
+        }
+        if !here.is_empty() {
+            drawn &= one.get_or_insert_with(|| here.clone()) == &here;
+        }
+    }
+    sets.then(|| one.filter(|_| drawn))
 }
 
 /// A tempo that was set this short a time ago may not be in what an engine that
@@ -2293,6 +2361,13 @@ impl Runner {
         let presets = show.presets.iter().map(|(id, p)| {
             let mut out = object(id, &p.about);
             out["type"] = json!(editor::preset_type_word(show, id));
+            // `colour` is the mark that the user put on it, as on all objects.
+            if let Some(shows) = preset_colour(&p.holds, show.preset_shared(id)) {
+                out["sets_colour"] = json!(true);
+                if let Some(levels) = shows {
+                    out["shows"] = json!(levels);
+                }
+            }
             out
         });
         let presets: Vec<Value> = presets.collect();

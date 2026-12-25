@@ -679,3 +679,61 @@ fn capture_keeps_the_preset_of_a_value() {
     run(&mut r, 0, &lines);
     assert_eq!(out(&mut r, 0, DIMMER), 204);
 }
+
+#[test]
+fn colour_presets_are_marked_in_the_state() {
+    let mut r = load("[]");
+    let lines = [
+        "f 1 thru 2",
+        "cyan 100",
+        "preset Deep cyan",
+        "clear",
+        "f 1",
+        "dimmer 50",
+        "preset Half",
+        "clear",
+        "f 1",
+        "cyan 100",
+        "f 2",
+        "magenta 100",
+        "f 1 thru 2",
+        "preset Two colours as selective",
+        "clear",
+        "f 1",
+        "yellow 100",
+        "preset Sun as global",
+        "clear",
+        "f 1",
+        "yellow 100",
+        "preset Sun too as universal",
+        "clear",
+        "f 1",
+        "magenta 100",
+        "preset Rose as family",
+        "colour preset 1 3",
+    ];
+    run(&mut r, 0, &lines);
+    let view = r.view(0).unwrap();
+    let preset = |name: &str| {
+        let all = view["presets"].as_array().unwrap();
+        all.iter().find(|p| p["name"] == name).unwrap().clone()
+    };
+    let cyan = preset("Deep cyan");
+    assert_eq!(cyan["sets_colour"], true);
+    assert_eq!(cyan["shows"]["cyan"], 65535);
+    // The mark of the user stays what it was.
+    assert_eq!(cyan["colour"], 3);
+    assert!(preset("Half")["sets_colour"].is_null());
+    let two = preset("Two colours");
+    assert_eq!(two["sets_colour"], true);
+    assert!(two["shows"].is_null(), "{two}");
+    for (name, attribute) in [
+        ("Sun", "yellow"),
+        ("Sun too", "yellow"),
+        ("Rose", "magenta"),
+    ] {
+        let one = preset(name);
+        assert_eq!(one["sets_colour"], true, "{one}");
+        assert_eq!(one["shows"][attribute], 65535, "{one}");
+    }
+}

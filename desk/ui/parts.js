@@ -2062,6 +2062,51 @@ const parts = {
     },
   },
 
+  matrix: {
+    name: "Colour matrix", about: "Give a group a colour with one press", group: LIGHT, size: [360, 260],
+    make(body) {
+      const box = make("div", "matrix");
+      const none = make("p", "none");
+      body.append(none, box);
+      const fill = filled(box, ([kind, text, mark, group, preset, levels]) => {
+        if (kind === "matrix-corner") return make("span", "matrix-corner");
+        if (kind !== "press") {
+          const e = make("span", kind, text);
+          e.title = text;
+          marked(e, mark);
+          return e;
+        }
+        // Both in one request: the preset is not used if the group cannot be
+        // selected, and nothing else comes between them.
+        const b = button(levels ? "" : text, () => run(`f group ${group}`, `use ${preset}`));
+        b.title = b.ariaLabel = `${mark}: ${text}`;
+        if (levels) b.style.background = colourOf(levels);
+        return b;
+      });
+      return { draw() {
+        const groups = state.groups;
+        const presets = state.presets.filter((p) => p.sets_colour);
+        const missing = [
+          ...(groups.length ? [] : ["a group in Groups"]),
+          ...(presets.length ? [] : ["a preset with a colour in Presets"]),
+        ];
+        setText(none, missing.length ? `Make ${missing.join(" and ")}.` : "");
+        none.hidden = !missing.length;
+        box.hidden = !none.hidden;
+        if (box.hidden) return;
+        box.style.setProperty("--columns", presets.length);
+        fill([
+          ["matrix-corner"],
+          ...presets.map((p) => ["column", p.name, p.colour]),
+          ...groups.flatMap((g) => [
+            ["row-name", g.name, g.colour],
+            ...presets.map((p) => ["press", p.name, g.name, g.number, p.number, p.shows]),
+          ]),
+        ]);
+      } };
+    },
+  },
+
   programmer: {
     name: "Set by hand", about: "Clear the values, undo and redo", group: LIGHT, size: [300, 110],
     make(body) {
