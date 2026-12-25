@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lumora_engine::cells;
 use lumora_engine::client::Client;
 use lumora_engine::cues::{CueList, Shift};
-use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_UNIT};
+use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_UNIT, VARIABLES};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::formula::Formula;
 use lumora_engine::masters::{Holding, Masters};
@@ -267,6 +267,11 @@ pub struct Runner {
     saved_settings: BTreeMap<String, Settings>,
     /// How many times they have changed.
     settings_count: u64,
+    /// What the engine has as the level of each variable, from number 1. It does
+    /// not tell, so `None` if an engine that was playing already has it.
+    levels: [Option<u16>; VARIABLES as usize],
+    /// The variables that there were when the engine was last told.
+    variables: BTreeSet<u16>,
     /// For release, and for cues without their own timing.
     fade: FadeSettings,
 }
@@ -349,6 +354,8 @@ impl Runner {
             saved_settings: settings.clone(),
             settings,
             settings_count: 0,
+            levels: [Some(u16::MAX); VARIABLES as usize],
+            variables: show.variables.iter().map(|(n, _)| n).collect(),
             pages,
             macros_run: 0,
             waiting: Vec::new(),
@@ -388,9 +395,13 @@ impl Runner {
             let values = values.into_iter().map(|(u, a, v)| ((u, a), v));
             self.editor.hold(values.collect());
         }
+        if loaded {
+            self.levels = [None; VARIABLES as usize];
+        }
         self.tell(0, false)?;
         if !loaded {
             self.link.act(Do::Tempo(tempo), 0)?;
+            self.send_levels(0)?;
         }
         self.tell_settings();
         Ok(())
@@ -410,6 +421,45 @@ impl Runner {
         self.sent = Sent::default();
         self.tell_settings();
         self.tell(0, false).is_ok()
+    }
+
+    /// Give the engine the level of every number, also of those without a
+    /// variable, as it may have some from before. It cannot forget one.
+    fn send_levels(&mut self, now_us: i64) -> Result<(), String> {
+        for (number, level) in (1..=VARIABLES).zip(self.levels) {
+            let level = level.unwrap_or(u16::MAX);
+            self.link.act(Do::Variable(number, level), now_us)?;
+        }
+        Ok(())
+    }
+
+    fn set_level(&mut self, number: u16, level: u16, now_us: i64) -> Result<(), String> {
+        self.link.act(Do::Variable(number, level), now_us)?;
+        self.levels[usize::from(number - 1)] = Some(level);
+        Ok(())
+    }
+
+    /// `variable NAME PERCENT`, which makes the variable if there is none, and
+    /// `variable NAME off`.
+    fn variable(&mut self, words: &str, now_us: i64) -> Result<String, String> {
+        let found = words.rsplit_once(char::is_whitespace);
+        let level = found.and_then(|(name, level)| Some((name, percent(level)?)));
+        let Some((name, level)) = level else {
+            // Removing, or wrong.
+            return self.change("variable", words, now_us);
+        };
+        let number = match self.editor.show().variables.find(name) {
+            Some(number) => number,
+            None => {
+                self.change("variable", words, now_us)?;
+                let made = self.editor.show().variables.find(name);
+                made.ok_or("the variable is gone")?
+            }
+        };
+        self.set_level(number, level, now_us)?;
+        let mut all = self.editor.show().variables.iter();
+        let (_, name) = all.find(|(n, _)| *n == number).ok_or(ODD)?;
+        Ok(format!("variable {number} {name} at {}%", master(level)))
     }
 
     /// Say which show it is, so that nobody takes over the engine with another.
@@ -439,6 +489,8 @@ impl Runner {
         let tempo = Do::Tempo(next.editor.show().tempo);
         // The show has come, so there is no way back.
         let _ = next.link.act(tempo, now_us);
+        // So that no level of the show before is left in the engine.
+        let _ = next.send_levels(now_us);
         next.tell_settings();
         *self = next;
         Ok(())
@@ -955,6 +1007,7 @@ impl Runner {
             }
             ("run", which) if !which.is_empty() => return self.run_macro(which, now_us),
             ("halt", which) => return self.halt(which).map(Reply::Text),
+            ("variable", words) => return self.variable(words, now_us).map(Reply::Text),
             ("wait", words) if !words.is_empty() => {
                 let wait = self.wait(words, now_us)?;
                 if self.editor.recorded().is_none() {
@@ -1508,6 +1561,14 @@ impl Runner {
             return Err(ODD.into());
         };
         self.universes = universes;
+        // One that has gone counts as 100 %, also when it comes back.
+        let variables = self.editor.show().variables.iter();
+        let variables: BTreeSet<u16> = variables.map(|(n, _)| n).collect();
+        let gone: Vec<u16> = self.variables.difference(&variables).copied().collect();
+        for number in gone {
+            self.set_level(number, u16::MAX, now_us)?;
+        }
+        self.variables = variables;
         self.sent.lists = self.editor.show().lists.clone();
         self.sent.features = self.editor.show().features.clone();
         self.sent.curves = self.editor.show().curves.clone();
@@ -1945,6 +2006,11 @@ impl Runner {
             "macros": macros,
             "features": show.features,
             "curves": curves,
+            "variables": show.variables.iter().map(|(number, name)| json!({
+                "number": number,
+                "name": name,
+                "level": self.levels[usize::from(number - 1)].map(master),
+            })).collect::<Vec<_>>(),
             "mixes": self.editor.mixes().iter().map(|f| json!({
                 "id": f.id(),
                 "name": f.name(),

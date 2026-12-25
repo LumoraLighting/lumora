@@ -2109,6 +2109,14 @@ impl Editor {
                     self.edit(|s, _, _| s.target(&text, show::Point { x, y, z }))
                 })
             }
+            ("variable", [name @ .., "off"]) if !name.is_empty() => {
+                let name = name.join(" ");
+                self.edit(|s, _, _| s.remove_variable(&name))
+            }
+            ("variable", [name @ .., level]) if !name.is_empty() => {
+                let name = name.join(" ");
+                percent(level).and_then(|_| self.edit(|s, _, _| s.make_variable(&name)))
+            }
             ("cells", []) => self.select_cells(),
             ("sort", [axis @ ("x" | "y" | "z")]) => self.sort(axis, false),
             ("sort", [axis @ ("x" | "y" | "z"), "down"]) => self.sort(axis, true),
@@ -2463,7 +2471,7 @@ impl Editor {
                 | "macros" | "record" | "submaster" | "holds" | "scope" | "under" | "exempt"
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
-                | "target",
+                | "target" | "variable",
                 _,
             ) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -5910,6 +5918,19 @@ impl State {
         };
         self.show.deleted.remove(thrown.number);
         Ok(format!("{what} is back"))
+    }
+
+    /// Its level is not part of the show, so the runner sets that.
+    fn make_variable(&mut self, name: &str) -> Result<String, String> {
+        let number = self.show.variables.make(name)?;
+        Ok(format!("variable {number} is made"))
+    }
+
+    fn remove_variable(&mut self, which: &str) -> Result<String, String> {
+        let number = self.show.variables.find(which);
+        let gone = number.and_then(|n| Some((n, self.show.variables.remove(n)?)));
+        let (number, name) = gone.ok_or_else(|| format!("no variable {which}"))?;
+        Ok(format!("variable {number} {name} is removed"))
     }
 
     fn rename_list(&mut self, which: &str, name: &str) -> Result<String, String> {

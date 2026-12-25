@@ -1,5 +1,5 @@
-//! A show: cue lists, named groups, presets, targets, the tempo and the patch in
-//! one file.
+//! A show: cue lists, named groups, presets, targets, variables, the tempo and the
+//! patch in one file.
 //!
 //! A cue keeps the value of a preset as well as its name, so cues play without
 //! looking presets up. Changing a preset rewrites the cues that use it.
@@ -16,13 +16,13 @@ use crate::families::{self, Families};
 use crate::hands::{Entry, Hand, Hands};
 use crate::keys::{self, Keys, Line};
 use crate::masters::{Exempt, Hold};
-use crate::objects::{Marks, Objects, Register};
+use crate::objects::{self, Marks, Objects, Register};
 use crate::selection::NamedGroups;
 use crate::trash::{Trash, What};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList};
 pub use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
-use lumora_engine::effects::{self, DEFAULT_TEMPO};
+use lumora_engine::effects::{self, DEFAULT_TEMPO, VARIABLES};
 use lumora_engine::playback::{Key, Mix, Shape, NORMAL};
 use lumora_engine::rig::{self, Units};
 use lumora_engine::route::Routes;
@@ -91,6 +91,72 @@ impl Point {
         };
         let Place { x, y, z, .. } = place.checked()?;
         Ok(Point { x, y, z })
+    }
+}
+
+/// The variables of a show: their numbers and names. A level is not part of the
+/// show, see [`crate::runner::Runner`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Variables {
+    /// The highest number that was given. None is given again, as what refers
+    /// to a removed variable must not get another one.
+    made: u16,
+    names: BTreeMap<u16, String>,
+}
+
+impl Variables {
+    /// Numbers and names, by number.
+    pub fn iter(&self) -> impl Iterator<Item = (u16, &str)> {
+        self.names.iter().map(|(n, name)| (*n, name.as_str()))
+    }
+
+    /// The number for a number or a name.
+    pub fn find(&self, text: &str) -> Option<u16> {
+        let number = text.trim().parse::<u16>().ok();
+        let name = objects::plain(text);
+        let mut all = self.iter();
+        let found = all.find(|(n, other)| match number {
+            Some(number) => *n == number,
+            None => objects::plain(other) == name,
+        });
+        found.map(|(n, _)| n)
+    }
+
+    /// Make one with a name that no other has, and give its number.
+    pub fn make(&mut self, name: &str) -> Result<u16, String> {
+        let name = objects::check(name)?;
+        if let Some(n) = self.find(&name) {
+            return Err(format!("variable {n} has this name already"));
+        }
+        if self.made >= VARIABLES {
+            return Err(format!(
+                "a show can make {VARIABLES} variables, and a number is not used again"
+            ));
+        }
+        self.made += 1;
+        self.names.insert(self.made, name);
+        Ok(self.made)
+    }
+
+    /// Remove one, and give its name.
+    pub fn remove(&mut self, number: u16) -> Option<String> {
+        self.names.remove(&number)
+    }
+
+    /// Whether they could have been made with the methods here.
+    fn check(&self) -> Result<(), String> {
+        let mut same = BTreeSet::new();
+        for (n, name) in &self.names {
+            let own = objects::check(name)? == *name && same.insert(objects::plain(name));
+            if !own || !(1..=self.made).contains(n) {
+                return Err(format!("variable {n} has a wrong name or number"));
+            }
+        }
+        match self.made <= VARIABLES {
+            true => Ok(()),
+            false => Err(format!("there are at most {VARIABLES}")),
+        }
     }
 }
 
@@ -383,6 +449,8 @@ pub struct Show {
     pub(crate) places: BTreeMap<String, Place>,
     /// Named points to aim at. Put in and moved with [`Show::set_target`].
     pub targets: Objects<Point>,
+    /// Levels that effects and others can go by.
+    pub variables: Variables,
     /// Where the universes go.
     pub outputs: Routes,
     /// The canvas. Empty until it is changed. [`crate::runner::Runner`] has the
@@ -418,6 +486,7 @@ impl Default for Show {
             patch: None,
             places: BTreeMap::new(),
             targets: Objects::new("target"),
+            variables: Variables::default(),
             outputs: Routes::default(),
             pages: Vec::new(),
             plugins: BTreeMap::new(),
@@ -672,6 +741,10 @@ impl Show {
             true => String::new(),
             false => format!(",\"targets\":{}", Value::Object(targets)),
         };
+        let variables = match self.variables == Variables::default() {
+            true => String::new(),
+            false => format!(",\"variables\":{}", json!(self.variables)),
+        };
         let outputs = match self.outputs == Routes::default() {
             true => String::new(),
             false => format!(",\"outputs\":{}", json!(self.outputs)),
@@ -786,7 +859,7 @@ impl Show {
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{places}{targets}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{families}{curves}{masters}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{families}{curves}{masters}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -894,6 +967,12 @@ impl Show {
                         let point = point.map_err(|e| format!("targets: {id}: {e}"))?;
                         targets.insert(id, point);
                     }
+                }
+                "variables" => {
+                    let all = Variables::deserialize(value);
+                    show.variables = all.map_err(|e| format!("variables: {e}"))?;
+                    let check = show.variables.check();
+                    check.map_err(|e| format!("variables: {e}"))?;
                 }
                 "macros" => {
                     macros = BTreeMap::deserialize(value).map_err(|e| format!("macros: {e}"))?;

@@ -236,6 +236,12 @@ pub const ACTIONS: &[Action] = &[
         "Spread the effects by the distance from a point",
     ),
     a(Effects, "stop [ATTRIBUTE]", "Stop the effects on the units"),
+    a(
+        Effects,
+        "variable NAME PERCENT",
+        "Make a variable, or set its level",
+    ),
+    a(Effects, "variable NAME off", "Remove a variable"),
     a(Effects, "tap", "Tap the tempo"),
     a(Effects, "one", "This is the first beat"),
     a(Effects, "tempo BPM", "Tempo"),
@@ -636,6 +642,7 @@ const MORE: &[(&str, &str)] = &[
     ("fadein", "goes for all that the first cue sets, in place of its times and shifts. off is as the cue says"),
     ("fader", "PART is the dimmer if left out. A part with a curve fades in over what is under it. CURVE is linear, slow, fast, smooth, full or one of your own, and full stays whatever the fader does"),
     ("curve", "points as fader and value in percent, for example curve late 0 0 50 0 100 100"),
+    ("variable", "a level with a name, for example variable size 50. A new one starts there. Setting it again is not an undo step and is not saved: a show keeps the name and the number, and each starts at 100. A show can make 64, and a number is not used again. What still refers to a removed one takes it as 100"),
     ("beats", "a cycle takes that many beats of the tempo"),
     ("spread", "0 is all units together. Without along or from, the units follow the order they are selected in. along x, y or z goes by where they hang, from the lowest to the highest, and from X Y Z by how far they are from that point, in metres from -1000 to 1000. Each starts in proportion: the lowest or nearest first, and the last of n different places PERCENT of a cycle times (n-1)/n behind it. From the lowest up, a place takes all that are at most 1 mm above its first one, and they start together. The next one further on begins a new place, also if it is close to the one before. A cell hangs where its unit does. All selected units need a place"),
     ("steps", "for example steps dimmer 100 0 50, with more values for more steps. It jumps from one to the next. On pan and tilt each value is a movement from where the lamp points, from -100 to 100 percent of the range or in degrees such as 10deg, and 0 is that place itself. Steps of pan and of tilt run together"),
@@ -700,10 +707,12 @@ pub fn wrong_use(word: &str) -> String {
 
 /// What a command does, as the name of its action.
 pub fn name_of(line: &str) -> Option<&'static str> {
-    // It starts as the plain one, and only its end tells them apart.
-    if line.starts_with("place ") && line.ends_with(" off") {
-        let off = ACTIONS.iter().find(|a| a.form == "place UNITS off");
-        return off.map(|a| a.name);
+    // These start as the plain one, and only their end tells them apart.
+    for form in ["place UNITS off", "variable NAME off"] {
+        let word = form.split(' ').next().unwrap_or_default();
+        if line.split(' ').next() == Some(word) && line.ends_with(" off") {
+            return ACTIONS.iter().find(|a| a.form == form).map(|a| a.name);
+        }
     }
     // A group can have `at target` in its name, before a point.
     let words: Vec<&str> = line.split(' ').collect();
