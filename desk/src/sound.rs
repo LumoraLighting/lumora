@@ -277,9 +277,10 @@ fn clean(name: &str) -> String {
     }
 }
 
-/// A label for each name, all different.
+/// A label for each name, all different, and none `off`, which `sound input
+/// off` takes for no input.
 fn labels(names: &[String]) -> Vec<String> {
-    let mut taken = BTreeSet::new();
+    let mut taken = BTreeSet::from(["off".to_string()]);
     names
         .iter()
         .map(|name| {

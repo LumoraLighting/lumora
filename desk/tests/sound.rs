@@ -3,10 +3,15 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use lumora_desk::actions::is_step;
+use lumora_desk::apps::{needs, Apps, Want};
+use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::sound::{
-    Backend, Block, Came, Data, Failed, Format, Hub, Input, Samples, State, Watcher, MAX_BLOCKS,
-    MAX_INPUTS, MAX_NAME, MAX_SAMPLES,
+    Backend, Block, Came, Data, Failed, Format, Hub, Input, Samples, State, View, Watcher,
+    MAX_BLOCKS, MAX_INPUTS, MAX_NAME, MAX_SAMPLES,
 };
+use lumora_engine::wire::{SpeedMaster, TempoSource, Timing};
+use serde_json::json;
 
 const STEREO: Format = Format {
     rate: 48_000,
@@ -531,4 +536,320 @@ fn other_systems_have_no_inputs() {
     hub.scan();
     assert!(hub.problem().unwrap().contains("macOS and Windows"));
     assert_eq!(hub.inputs(), []);
+}
+
+const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
+const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
+const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+
+fn open_show(show: &str) -> Runner {
+    Runner::load(PATCH, FIXTURES, PROFILE, show, 0).unwrap()
+}
+
+fn say(runner: &mut Runner, line: &str) -> String {
+    match runner.command(line, 0) {
+        Ok(Reply::Text(text)) => text,
+        other => panic!("{line}: {other:?}"),
+    }
+}
+
+/// Samples a second, and those of a block of 0.1 s.
+const RATE: u32 = 8000;
+const BLOCK: usize = 800;
+/// 128 BPM.
+const BEAT: usize = 3750;
+
+/// A desk with a made-up input of one channel, taken as the program takes it.
+struct Desk {
+    runner: Runner,
+    fake: Fake,
+    hub: Hub<Fake>,
+    samples: Samples,
+    /// Samples that were sent, and what was newly said to be wrong.
+    sent: usize,
+    said: Vec<String>,
+}
+
+impl Desk {
+    fn new(names: &[&str]) -> Desk {
+        let fake = Fake::new(names);
+        fake.system().format = Some(Format {
+            rate: RATE,
+            channels: 1,
+        });
+        let (hub, samples) = Hub::new(fake.clone());
+        let mut desk = Desk {
+            runner: open_show("[]"),
+            fake,
+            hub,
+            samples,
+            sent: 0,
+            said: Vec::new(),
+        };
+        desk.look();
+        desk
+    }
+
+    fn say(&mut self, line: &str) -> String {
+        let reply = say(&mut self.runner, line);
+        self.look();
+        reply
+    }
+
+    /// What the program does each time round, apart from listening.
+    fn look(&mut self) {
+        self.hub
+            .set_wanted(self.runner.sound_input().map(String::from));
+        self.hub.scan();
+        let view = View {
+            inputs: self.hub.inputs(),
+            problem: self.hub.problem().map(String::from),
+        };
+        self.said.extend(self.runner.set_sound(view));
+    }
+
+    /// The time of the engine at the end of what was sent.
+    fn now_us(&self) -> i64 {
+        (self.sent as i64) * 1_000_000 / i64::from(RATE)
+    }
+
+    /// Hear so many blocks, each just now, `late` more than that.
+    fn hear(&mut self, blocks: usize, level: impl Fn(usize) -> f32, late: Duration) {
+        for _ in 0..blocks {
+            let data: Vec<f32> = (self.sent..self.sent + BLOCK).map(&level).collect();
+            let at = Instant::now() - Duration::from_millis(100) - late;
+            self.fake.send(Data::F32(&data), at);
+            self.sent += BLOCK;
+            let now_us = self.now_us();
+            assert_eq!(self.runner.listen(&mut self.samples, now_us), (false, None));
+        }
+        self.look();
+    }
+
+    fn speed(&self, now_us: i64) -> SpeedMaster {
+        self.runner.look(now_us).unwrap().speed_masters[0]
+    }
+}
+
+/// A low knock at each beat.
+fn knocks(at: usize) -> f32 {
+    let since = at % BEAT;
+    if since >= BLOCK {
+        return 0.001 * ((at * 7919 % 100) as f32 / 100.0 - 0.5);
+    }
+    let fade = 1.0 - since as f32 / BLOCK as f32;
+    let wave = (since as f32 * std::f32::consts::TAU * 100.0 / RATE as f32).sin();
+    0.6 * fade * wave
+}
+
+const NOW: Duration = Duration::ZERO;
+
+#[test]
+fn a_beat_of_the_input_reaches_the_engine() {
+    let mut desk = Desk::new(&["Mic"]);
+    desk.say("speedmaster 1 sync sound");
+    // Nothing is heard before the input is chosen.
+    assert_eq!(desk.fake.opens(), 0);
+    desk.say("sound input Mic");
+    assert_eq!(desk.fake.open(), ["Mic"]);
+    desk.hear(120, knocks, NOW);
+    let now = desk.now_us();
+    let speed = desk.speed(now);
+    assert_eq!((speed.source, speed.lost), (TempoSource::Sound, false));
+    assert!(speed.tempo.abs_diff(12_800) <= 100, "{}", speed.tempo);
+    // The beats of the engine are where the knocks were.
+    let knock = (desk.sent % BEAT) as f64 / BEAT as f64;
+    let off = (speed.beat - knock).rem_euclid(1.0);
+    assert!(off.min(1.0 - off) < 0.12, "{off}");
+
+    // The page cannot send it as well.
+    let page = Timing {
+        source: TempoSource::Sound,
+        tempo: 9000,
+        beat: 0.0,
+        within: 1,
+        ago_us: 0,
+    };
+    let refused = desk.runner.sync(page, now).unwrap_err();
+    assert!(refused.contains("sound input off"), "{refused}");
+    assert_eq!(desk.speed(now).tempo, speed.tempo);
+
+    // After the sound has stopped, nothing more is sent, and it is lost.
+    desk.hear(30, |_| 0.0, NOW);
+    let tempo = desk.speed(desk.now_us()).tempo;
+    desk.hear(30, |_| 0.0, NOW);
+    let stopped = desk.speed(desk.now_us());
+    assert_eq!((stopped.lost, stopped.tempo), (true, tempo));
+
+    desk.say("sound input off");
+    let now = desk.now_us();
+    desk.runner.sync(page, now).unwrap();
+    assert_eq!(desk.speed(now).tempo, 9000);
+    assert_eq!(desk.fake.open(), [""; 0]);
+}
+
+#[test]
+fn the_age_of_the_beat_is_that_of_the_sound() {
+    let mut desk = Desk::new(&["Mic"]);
+    desk.say("speedmaster 1 sync sound");
+    desk.say("sound input Mic");
+    // Read 0.2 s after it was heard, which is 0.43 beats.
+    desk.hear(120, knocks, Duration::from_millis(200));
+    let speed = desk.speed(desk.now_us());
+    let knock = (desk.sent % BEAT) as f64 / BEAT as f64;
+    let ahead = (speed.beat - knock).rem_euclid(1.0);
+    assert!((ahead - 0.2 * 128.0 / 60.0).abs() < 0.12, "{ahead}");
+}
+
+#[test]
+fn old_sound_and_sound_after_a_gap_say_nothing() {
+    let mut desk = Desk::new(&["Mic"]);
+    desk.say("speedmaster 1 sync sound");
+    desk.say("sound input Mic");
+    desk.hear(120, knocks, Duration::from_secs(2));
+    assert!(desk.speed(desk.now_us()).lost);
+
+    // Another stream is heard anew, so not sure at once.
+    desk.fake.stop();
+    desk.look();
+    assert_eq!(desk.fake.opens(), 2);
+    desk.hear(40, knocks, NOW);
+    assert!(desk.speed(desk.now_us()).lost);
+    desk.hear(80, knocks, NOW);
+    assert!(!desk.speed(desk.now_us()).lost);
+}
+
+#[test]
+fn only_zeros_are_said_to_be_a_problem() {
+    let mut desk = Desk::new(&["Mic"]);
+    desk.say("speedmaster 1 sync sound");
+    desk.say("sound input Mic");
+    desk.hear(49, |_| 0.0, NOW);
+    assert_eq!(desk.said, [""; 0]);
+    assert_eq!(desk.say("sound"), "Mic: used");
+    desk.hear(1, |_| 0.0, NOW);
+    desk.hear(10, |_| 0.0, NOW);
+    assert_eq!(desk.said.len(), 1, "once: {:?}", desk.said);
+    assert!(desk.said[0].contains("permission to use the microphone"));
+    assert!(desk
+        .say("sound")
+        .contains("permission to use the microphone"));
+    let state = desk.runner.view(0).unwrap();
+    assert!(state["sound"]["problem"].as_str().is_some());
+    assert!(desk.speed(desk.now_us()).lost);
+
+    // Any sound ends it, however faint.
+    desk.hear(1, |_| 1e-6, NOW);
+    assert_eq!(desk.say("sound"), "Mic: used");
+    assert_eq!(
+        desk.runner.view(0).unwrap()["sound"]["problem"],
+        json!(null)
+    );
+}
+
+#[test]
+fn the_commands_list_and_choose() {
+    let mut desk = Desk::new(&["Mic", "Line  in"]);
+    assert_eq!(desk.say("sound"), "Line in: not used\nMic: not used");
+    assert_eq!(
+        desk.say("sound input Line in"),
+        "the beat of the sound is from Line in"
+    );
+    assert_eq!(desk.say("sound"), "Line in: used\nMic: not used");
+    assert_eq!(
+        desk.say("sound input Desk mic on"),
+        "the beat of the sound is from Desk mic on. It is not plugged in now"
+    );
+    assert_eq!(
+        desk.say("sound"),
+        "Desk mic on: used, missing\nLine in: not used\nMic: not used"
+    );
+    assert_eq!(desk.said, ["sound input Desk mic on is missing"]);
+    assert_eq!(desk.say("sound input off"), "no sound input is used");
+    assert_eq!(desk.say("sound input off"), "no sound input was used");
+    for line in ["sound input", "sound Mic", "sound off"] {
+        assert!(desk.runner.command(line, 0).is_err(), "{line}");
+    }
+    assert_eq!(Desk::new(&[]).say("sound"), "there are no sound inputs");
+}
+
+#[test]
+fn an_input_named_off_can_be_chosen_and_left() {
+    let mut desk = Desk::new(&["off"]);
+    assert_eq!(desk.say("sound"), "off (2): not used");
+    desk.say("sound input off (2)");
+    assert_eq!(desk.fake.open(), ["off"]);
+    desk.say("sound input off");
+    assert_eq!(desk.runner.sound_input(), None);
+    assert_eq!(desk.fake.open(), [""; 0]);
+}
+
+#[test]
+fn the_show_keeps_the_sound_input() {
+    let mut runner = open_show("[]");
+    assert!(!runner.show().contains("sound_input"));
+    say(&mut runner, "sound input USB  Audio");
+    let saved = runner.show();
+    assert!(saved.contains(r#""sound_input":"USB Audio""#), "{saved}");
+    assert_eq!(open_show(&saved).sound_input(), Some("USB Audio"));
+    // One from before has none.
+    assert_eq!(open_show(r#"{"cues":[]}"#).sound_input(), None);
+    for name in ["", "off"] {
+        let show = format!(r#"{{"cues":[],"sound_input":"{name}"}}"#);
+        assert!(Runner::load(PATCH, FIXTURES, PROFILE, &show, 0).is_err());
+    }
+    say(&mut runner, "undo");
+    assert_eq!(runner.sound_input(), None);
+    say(&mut runner, "redo");
+    assert_eq!(runner.sound_input(), Some("USB Audio"));
+}
+
+#[test]
+fn only_the_user_chooses_the_sound_input() {
+    for line in [
+        "sound input Mic",
+        "sound input off",
+        "add 1 sound input Mic",
+        "key F1 sound input Mic",
+        "song 1 do sound input Mic",
+        "map cc:1:1 do sound input Mic",
+    ] {
+        assert!(needs(line).is_err(), "{line}");
+    }
+    assert!(needs("sound").is_ok());
+    assert!(!is_step("sound input Mic"));
+
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("sound apps");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let (mut apps, _) = Apps::open(&home);
+    let order = lumora_desk::apps::order("claude change").unwrap().unwrap();
+    let key = apps.order(order).unwrap().1.unwrap();
+    let mut runner = open_show("[]");
+    let mut run = |runner: &mut Runner, line: &str| {
+        let lines = vec![line.to_string()];
+        let want = Want::Run { lines, task: None };
+        let done = apps.answer(&key, want, runner, None).unwrap();
+        done["error"].as_str().unwrap_or_default().to_string()
+    };
+    assert_eq!(run(&mut runner, "sound"), "");
+    assert!(run(&mut runner, "sound input Mic").contains("only the user"));
+    assert_eq!(runner.sound_input(), None);
+    // Also not by taking back what the user chose, or bringing it back.
+    say(&mut runner, "sound input Mic");
+    assert!(run(&mut runner, "undo").contains("only the user"));
+    assert_eq!(runner.sound_input(), Some("Mic"));
+    say(&mut runner, "undo");
+    assert!(run(&mut runner, "redo").contains("only the user"));
+    assert_eq!(runner.sound_input(), None);
+
+    // Neither an input nor a macro of a show edited by hand can.
+    for line in ["map cc:1:1 do sound input Mic", "add 1 sound input Mic"] {
+        assert!(runner.command(line, 0).is_err(), "{line}");
+    }
+    let edited = r#"{"cues":[],
+        "controls":{"cc:1:1":{"button":{"press":[{"text":"sound input Mic"}]}}}}"#;
+    let mut runner = open_show(edited);
+    assert!(runner.control("cc:1:1", 1.0, 0).is_err());
+    assert_eq!(runner.sound_input(), None);
 }

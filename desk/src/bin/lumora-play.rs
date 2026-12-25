@@ -28,6 +28,7 @@ use lumora_desk::osc;
 use lumora_desk::package::Package;
 use lumora_desk::plugins::Host;
 use lumora_desk::runner::{Reply, Runner};
+use lumora_desk::sound;
 use lumora_desk::web::{self, Call};
 use lumora_engine::client::{Client, LOST};
 use lumora_engine::guard;
@@ -922,6 +923,10 @@ fn run(args: Args) -> Result<(), String> {
     });
     // Without it, all else still works.
     let midi = midi.map_err(|e| println!("error: {e}")).ok();
+    let sound = sound::Watcher::start(sound::LOOK, sound::Computer::default);
+    let mut sound = sound.map_err(|e| println!("error: {e}")).ok();
+    // The sound input that was last asked for.
+    let mut hearing = None;
     // The inputs that were last asked for.
     let mut chosen = BTreeSet::new();
     if let Some((feed, _)) = &midi {
@@ -988,6 +993,21 @@ fn run(args: Args) -> Result<(), String> {
                 failed.extend(runner.midi(&moved, 0).err());
             }
         }
+        // Nothing wakes it for sound, but it comes here at least every LOOK,
+        // which is often enough for what waits to fit.
+        let mut more_sound = false;
+        if let Some((watcher, samples)) = &mut sound {
+            if runner.sound_input() != hearing.as_deref() {
+                hearing = runner.sound_input().map(String::from);
+                watcher.set_wanted(hearing.clone());
+            }
+            let (more, wrong) = runner.listen(samples, 0);
+            more_sound = more;
+            failed.extend(wrong);
+            for news in runner.set_sound(watcher.view()) {
+                println!("{news}");
+            }
+        }
         // One each time round, so that everything else gets its turn.
         if let Some((input, value)) = osc.take() {
             failed.extend(runner.control(&input, f64::from(value), 0).err());
@@ -1005,10 +1025,11 @@ fn run(args: Args) -> Result<(), String> {
         }
         let until = runner.due().map_or(next, |due| due.min(next));
         let until = osc.due().map_or(until, |due| due.min(until));
-        // More from MIDI is done at once.
-        let more = midi
-            .as_ref()
-            .is_some_and(|(feed, _)| !feed.waiting().is_empty());
+        // More from MIDI or of the sound is done at once.
+        let more = more_sound
+            || midi
+                .as_ref()
+                .is_some_and(|(feed, _)| !feed.waiting().is_empty());
         let until = if more { Instant::now() } else { until };
         let event = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
         // A command can map an input anew.

@@ -23,8 +23,9 @@ use crate::masters::{Hold, Scope};
 use crate::mvr;
 use crate::objects::{self, About, Marks};
 use crate::show::{
-    self, common_value, is_curve, own_value, preset_value, speed_number, tempo_source, Layers,
-    Level, List, Preset, PresetType, Shared, Show, Variables, CURVES, MAX_POINTS, PRIORITIES,
+    self, check_sound_input, common_value, is_curve, own_value, preset_value, speed_number,
+    tempo_source, Layers, Level, List, Preset, PresetType, Shared, Show, Variables, CURVES,
+    MAX_POINTS, PRIORITIES,
 };
 use crate::snapshots::{self, Playing};
 use crate::songs::{self, Song};
@@ -3144,6 +3145,11 @@ impl Editor {
                 let name = name.join(" ");
                 self.edit(|s, _, _| s.use_clock(Some(name)))
             }
+            ("sound", ["input", "off"]) => self.edit(|s, _, _| s.use_sound(None)),
+            ("sound", ["input", name @ ..]) if !name.is_empty() => {
+                let name = name.join(" ");
+                self.edit(|s, _, _| s.use_sound(Some(name)))
+            }
             ("map", [input, "variable", name @ ..]) if !name.is_empty() => {
                 let name = name.join(" ");
                 self.edit(|s, _, _| s.map_variable(input, &name))
@@ -3474,7 +3480,7 @@ impl Editor {
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
                 | "target" | "variable" | "speedmaster" | "effects" | "effect" | "copy" | "random"
-                | "snapshot" | "capture" | "song" | "map" | "midi",
+                | "snapshot" | "capture" | "song" | "map" | "midi" | "sound",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -8201,6 +8207,20 @@ impl State {
             true => self.use_midi("clock", false),
             false => Ok("no MIDI input was used for the clock".into()),
         }
+    }
+
+    /// `sound input NAME` and `sound input off`.
+    fn use_sound(&mut self, name: Option<String>) -> Result<String, String> {
+        if let Some(name) = name {
+            check_sound_input(&name)?;
+            let reply = format!("the beat of the sound is from {name}");
+            self.show.sound_input = Some(name);
+            return Ok(reply);
+        }
+        Ok(match self.show.sound_input.take() {
+            Some(_) => "no sound input is used".into(),
+            None => "no sound input was used".into(),
+        })
     }
 
     fn unmap(&mut self, input: &str) -> Result<String, String> {

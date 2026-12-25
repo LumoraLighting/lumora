@@ -40,6 +40,7 @@ use serde_json::{json, Value};
 
 use crate::actions;
 use crate::apps;
+use crate::beat::{Estimate, Frames, Tracker};
 use crate::canvas::{self, Page};
 use crate::clock::Reading;
 use crate::controls::{check_input, Control, Fader, Moved};
@@ -59,6 +60,7 @@ use crate::show;
 use crate::show::{Layers, Level, List, Point, Preset, Show, Stored, CURVES};
 use crate::snapshots::Playing;
 use crate::songs::Song;
+use crate::sound;
 use crate::track;
 use crate::why;
 
@@ -436,6 +438,11 @@ pub struct Runner {
     moved: Option<Moved>,
     /// What was said to be wrong with MIDI, and still is.
     midi_said: BTreeSet<String>,
+    /// The sound inputs that there are, what was said to be wrong with the used
+    /// one, and what is heard of it.
+    sound: sound::View,
+    sound_said: BTreeSet<String>,
+    ear: Option<Ear>,
 }
 
 /// The gesture of all faders of inputs, so that a macro that is recorded keeps
@@ -452,6 +459,82 @@ const MAX_DOWN: usize = 10_000;
 fn input_may(line: &str) -> bool {
     let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
     actions::is_step(&line) && apps::needs(&line).is_ok()
+}
+
+/// The most blocks and samples of the sound that are taken in at a time, so
+/// that all else gets its turn. One block can take it over the samples.
+const HEARD_BLOCKS: usize = 64;
+const HEARD_SAMPLES: usize = 1 << 15;
+/// How many seconds of nothing but zeros are said to be a problem.
+const ZEROS_S: u64 = 5;
+
+/// What is heard of the sound input of the show.
+struct Ear {
+    name: String,
+    stream: u64,
+    rate: u32,
+    /// The sample that comes next, and the one that the frames began with.
+    next: u64,
+    from: u64,
+    frames: Frames,
+    tracker: Tracker,
+    /// Frames that were taken in.
+    count: u64,
+    /// How many samples up to now are zeros.
+    zeros: u64,
+}
+
+impl Ear {
+    fn new(name: &str, block: &sound::Block) -> Ear {
+        let frames = Frames::new(block.rate);
+        let tracker = Tracker::new(frames.rate());
+        Ear {
+            name: name.to_string(),
+            stream: block.stream,
+            rate: block.rate,
+            next: block.first,
+            from: block.first,
+            frames,
+            tracker,
+            count: 0,
+            zeros: 0,
+        }
+    }
+
+    /// Whether this goes on where the last block ended.
+    fn goes_on(&self, name: &str, block: &sound::Block) -> bool {
+        (&*self.name, self.stream, self.rate, self.next)
+            == (name, block.stream, block.rate, block.first)
+    }
+
+    /// Take in a block. Returns what it sounds like, about four times a second,
+    /// and when the sound was heard that this goes by.
+    fn hear(&mut self, block: &sound::Block) -> Vec<(Estimate, Instant)> {
+        self.next += block.samples.len() as u64;
+        for &v in &block.samples {
+            self.zeros = if v == 0.0 { self.zeros + 1 } else { 0 };
+        }
+        let every = (self.frames.rate() / 4.0).round().max(1.0) as u64;
+        let mut found = Vec::new();
+        for frame in self.frames.push(&block.samples) {
+            self.tracker.add(frame);
+            self.count += 1;
+            if !self.count.is_multiple_of(every) {
+                continue;
+            }
+            if let Some(estimate) = self.tracker.estimate() {
+                // The end of the frame is in this block.
+                let into = (self.from + frame.end).saturating_sub(block.first);
+                let into = Duration::from_secs_f64(into as f64 / f64::from(self.rate));
+                found.push((estimate, block.at + into));
+            }
+        }
+        found
+    }
+
+    fn silent(&self) -> bool {
+        self.zeros >= ZEROS_S * u64::from(self.rate)
+    }
 }
 
 /// Whether these words after `song` play a song, and do not change the setlist.
@@ -592,6 +675,9 @@ impl Runner {
             midi: midi::View::default(),
             moved: None,
             midi_said: BTreeSet::new(),
+            sound: sound::View::default(),
+            sound_said: BTreeSet::new(),
+            ear: None,
             linked: RefCell::new(None),
             places: RefCell::new(None),
             fade,
@@ -846,6 +932,14 @@ impl Runner {
                 "Lumora reads the MIDI clock itself, from {name}: midi clock off ends that"
             ));
         }
+        if let Some(name) = self
+            .sound_input()
+            .filter(|_| at.source == TempoSource::Sound)
+        {
+            return Err(format!(
+                "Lumora hears the beat itself, from {name}: sound input off ends that"
+            ));
+        }
         self.link.act(Do::Sync(at), now_us).map(drop)
     }
 
@@ -924,6 +1018,8 @@ impl Runner {
         next.holds = std::mem::take(&mut self.holds);
         next.midi = std::mem::take(&mut self.midi);
         next.moved = self.moved.take();
+        next.sound = std::mem::take(&mut self.sound);
+        next.ear = self.ear.take();
         *self = next;
         Ok(())
     }
@@ -1313,6 +1409,147 @@ impl Runner {
         self.link.act(Do::Sync(at), now_us).map(drop)
     }
 
+    /// The name of the sound input whose beat the show uses.
+    pub fn sound_input(&self) -> Option<&str> {
+        self.editor.show().sound_input.as_deref()
+    }
+
+    /// Take in what waits of the sound, but not all at once. Returns whether
+    /// more may wait, and what could not be done.
+    pub fn listen(&mut self, samples: &mut sound::Samples, now_us: i64) -> (bool, Option<String>) {
+        let (mut taken, mut wrong) = (0, None);
+        for _ in 0..HEARD_BLOCKS {
+            let Some(block) = samples.try_recv() else {
+                return (false, wrong);
+            };
+            taken += block.samples.len();
+            wrong = self.hear(&block, now_us).err().or(wrong);
+            if taken >= HEARD_SAMPLES {
+                break;
+            }
+        }
+        (true, wrong)
+    }
+
+    /// Say where the beat of the sound is, as [`Do::Sync`], if this block of
+    /// the chosen input tells. Silence and what is not sure send nothing, and
+    /// neither does a sound that was heard more than a second ago.
+    fn hear(&mut self, block: &sound::Block, now_us: i64) -> Result<(), String> {
+        let Some(name) = self.editor.show().sound_input.as_deref() else {
+            self.ear = None;
+            return Ok(());
+        };
+        // Also after dropped samples all is heard anew.
+        if !self.ear.as_ref().is_some_and(|e| e.goes_on(name, block)) {
+            self.ear = Some(Ear::new(name, block));
+        }
+        let found = self.ear.as_mut().map(|e| e.hear(block));
+        for (Estimate { tempo, beat }, at) in found.unwrap_or_default() {
+            let ago = at.elapsed();
+            if ago > Duration::from_secs(1) {
+                continue;
+            }
+            let speed = (tempo * SPEED_UNIT).round();
+            let at = Timing {
+                source: TempoSource::Sound,
+                tempo: speed.clamp(f64::from(MIN_TEMPO), f64::from(MAX_TEMPO)) as u16,
+                // How far it was from one beat to the next then.
+                beat: (beat * tempo / 60.0).rem_euclid(1.0),
+                within: 1,
+                ago_us: ago.as_micros() as u64,
+            };
+            self.link.act(Do::Sync(at), now_us)?;
+        }
+        Ok(())
+    }
+
+    /// Say which sound inputs there are. Returns what is newly wrong with the
+    /// used one, each only once for as long as it lasts.
+    pub fn set_sound(&mut self, view: sound::View) -> Vec<String> {
+        self.sound = view;
+        let Some(name) = self.sound_input().map(String::from) else {
+            self.ear = None;
+            self.sound_said.clear();
+            return Vec::new();
+        };
+        let mut wrong: BTreeSet<String> = self.sound.problem.iter().cloned().collect();
+        let found = self.sound.inputs.iter().find(|i| i.label == name);
+        let lost = match found.map(|i| &i.state) {
+            Some(sound::State::Missing) => Some(format!("sound input {name} is missing")),
+            Some(sound::State::Failed(e)) => Some(format!("sound input {name}: {e}")),
+            _ => None,
+        };
+        if lost.is_some() {
+            self.ear = None;
+        }
+        wrong.extend(lost);
+        wrong.extend(self.silence());
+        let new = wrong.difference(&self.sound_said).cloned().collect();
+        self.sound_said = wrong;
+        new
+    }
+
+    /// What to say when the used sound input gives nothing but zeros.
+    fn silence(&self) -> Option<String> {
+        let name = self.sound_input()?;
+        self.ear.as_ref().filter(|e| e.name == name && e.silent())?;
+        Some(format!(
+            "sound input {name} gives only silence. Give Lumora, or the terminal that it runs in, the permission to use the microphone: on macOS under System Settings, Privacy & Security, Microphone, and on Windows under Settings, Privacy & security, Microphone. Or it is muted"
+        ))
+    }
+
+    /// The sound inputs that there are and the one that is used: the name,
+    /// whether it is used, whether it is missing, and why it cannot be opened.
+    fn sound_inputs(&self) -> Vec<(&str, bool, bool, Option<&str>)> {
+        let chosen = self.sound_input();
+        let mut all: BTreeMap<&str, (bool, bool, Option<&str>)> = chosen
+            .iter()
+            .map(|&name| (name, (true, true, None)))
+            .collect();
+        for input in &self.sound.inputs {
+            let used = chosen == Some(input.label.as_str());
+            let (missing, why) = match &input.state {
+                sound::State::Missing => (true, None),
+                sound::State::Failed(e) => (false, Some(e.as_str())),
+                _ => (false, None),
+            };
+            if used || !missing {
+                all.insert(&input.label, (used, missing, why.filter(|_| used)));
+            }
+        }
+        let row = |(name, (used, missing, why))| (name, used, missing, why);
+        all.into_iter().map(row).collect()
+    }
+
+    /// `sound`
+    fn sound_text(&self) -> String {
+        let mut lines: Vec<String> = self.sound.problem.iter().cloned().collect();
+        for (name, used, missing, why) in self.sound_inputs() {
+            let used = if used { "used" } else { "not used" };
+            let state = match (missing, why) {
+                (true, _) => ", missing".to_string(),
+                (false, Some(why)) => format!(", {why}"),
+                _ => String::new(),
+            };
+            lines.push(format!("{name}: {used}{state}"));
+        }
+        lines.extend(self.silence());
+        match lines.is_empty() {
+            true => "there are no sound inputs".into(),
+            false => lines.join("\n"),
+        }
+    }
+
+    /// For the state.
+    fn sound_view(&self) -> Value {
+        let row = |(name, used, missing, problem)| json!({ "name": name, "used": used, "missing": missing, "problem": problem });
+        json!({
+            "inputs": self.sound_inputs().into_iter().map(row).collect::<Vec<_>>(),
+            "problem": self.sound.problem.clone().or_else(|| self.silence()),
+            "input": self.sound_input(),
+        })
+    }
+
     /// The MIDI inputs that are mapped as buttons, for [`crate::controls::Waiting`].
     pub fn midi_buttons(&self) -> BTreeSet<String> {
         let all = self.editor.show().controls.0.iter();
@@ -1614,6 +1851,7 @@ impl Runner {
                 self.midi_chosen().clone(),
                 self.midi_clock().map(String::from),
             );
+            let heard = self.sound_input().map(String::from);
             let back = match self.song_runs(line).as_deref().unwrap_or(line).trim() {
                 "redo" => "undo",
                 _ => "redo",
@@ -1630,6 +1868,13 @@ impl Runner {
                 }
                 self.command_in(Some(gesture), back, 0)?;
                 Err("only the user can choose MIDI inputs".to_string())
+            });
+            let reply = reply.and_then(|text| {
+                if self.sound_input() == heard.as_deref() {
+                    return Ok(text);
+                }
+                self.command_in(Some(gesture), back, 0)?;
+                Err("only the user can choose the sound input".to_string())
             });
             match reply {
                 Ok(reply) => done.push(json!({ "command": line, "reply": reply })),
@@ -1705,7 +1950,7 @@ impl Runner {
             // Also in a show file edited by hand, so that a song cannot run
             // itself through a macro.
             Some(("song", _)) => return Err("a macro cannot do this".into()),
-            Some(("midi", _)) => return Err("a macro cannot do this".into()),
+            Some(("midi" | "sound", _)) => return Err("a macro cannot do this".into()),
             _ => {}
         }
         // Also in a show file edited by hand.
@@ -1876,6 +2121,7 @@ impl Runner {
             ("apps", "") => return Ok(Reply::Apps(apps::Order::List)),
             ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
             ("midi", "") => return Ok(Reply::Text(self.midi_text())),
+            ("sound", "") => return Ok(Reply::Text(self.sound_text())),
             ("osc", words) => {
                 let order = osc::order(words).ok_or_else(|| actions::wrong_use("osc"))?;
                 return Ok(Reply::Osc(order));
@@ -2337,6 +2583,16 @@ impl Runner {
         // Not for `midi NAME off`, which looks like a clock of one named NAME off.
         if let Some(name) = added.filter(|_| words.last() != Some(&"off")) {
             let inputs = self.midi_inputs();
+            if inputs
+                .iter()
+                .any(|&(n, _, missing, _)| n == name && missing)
+            {
+                reply += ". It is not plugged in now";
+            }
+        }
+        if let ("sound", ["input", name @ ..]) = (word, &words[..]) {
+            let name = name.join(" ");
+            let inputs = self.sound_inputs();
             if inputs
                 .iter()
                 .any(|&(n, _, missing, _)| n == name && missing)
@@ -3164,6 +3420,7 @@ impl Runner {
             "targets": show.targets.iter().map(target).collect::<Vec<_>>(),
             "macros": macros,
             "midi": self.midi_view(),
+            "sound": self.sound_view(),
             "controls": self.controls_view(),
             "songs": show.songs.iter().map(|s| json!({
                 "name": s.name,

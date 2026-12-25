@@ -127,6 +127,10 @@ pub fn needs(line: &str) -> Result<Right, String> {
     if *word == "midi" && words.len() > 1 {
         return Err("only the user can choose MIDI inputs".into());
     }
+    // It opens a microphone.
+    if *word == "sound" && words.len() > 1 {
+        return Err("only the user can choose the sound input".into());
+    }
     // These run what is there. What the song does needs its own right, which is
     // checked when it is known which song it is.
     if matches!(words[..], ["song", "next" | "back"] | ["song", "go", _]) {
