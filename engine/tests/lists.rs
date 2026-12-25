@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use lumora_engine::cues::{time_of, CueList, Times};
+use lumora_engine::effects::{random, random_place};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::formula::Formula;
 use lumora_engine::masters::{Does, Master, Masters};
@@ -1903,4 +1904,291 @@ fn the_engine_takes_tempo_tap_and_first_beat_for_each_speed_master() {
         }
     }
     assert_eq!(told(&stage, 3 * S), before);
+}
+
+/// Every kind of thing that moves a clock, and what is sent after each.
+fn a_busy_evening() -> Vec<[u16; 3]> {
+    let effect = |attribute: &str, form: u16, speed: u16, beats: u16| {
+        [
+            ("form", form),
+            ("speed", speed),
+            ("beats", beats),
+            ("amount", 65_535),
+        ]
+        .map(|(p, v)| (format!("{attribute}.{p}"), v))
+    };
+    let mut first = vec![("dimmer.to".to_string(), 50_000)];
+    first.extend(effect("dimmer", RAMP, 6000, 0));
+    first.extend(effect("pan", 0, 0, 300));
+    let mut second = effect("tilt", RAMP, 6000, 0).to_vec();
+    second.push(("pan.beats".to_string(), 500));
+    let first: Vec<(&str, u16)> = first.iter().map(|(a, v)| (a.as_str(), *v)).collect();
+    let second: Vec<(&str, u16)> = second.iter().map(|(a, v)| (a.as_str(), *v)).collect();
+    let list = cues(&[&first, &second]);
+    let mut p = started(&list);
+    let mut seen = vec![at(&mut p, 7 * S / 10)];
+    p.set_tempo(1, 9_000, S).unwrap();
+    seen.push(at(&mut p, 17 * S / 10));
+    p.go(1, &list, 2 * S, NOW).unwrap();
+    seen.push(at(&mut p, 2 * S));
+    p.align_beat(1, 23 * S / 10).unwrap();
+    seen.push(at(&mut p, 26 * S / 10));
+    p.follow_beat(1, 13_000, (0.5, 4.0), 3 * S).unwrap();
+    seen.push(at(&mut p, 32 * S / 10));
+    p.restart_beat(1, 41 * S / 10).unwrap();
+    seen.push(at(&mut p, 42 * S / 10));
+    p.pause(5 * S).unwrap();
+    seen.push(at(&mut p, 9 * S));
+    p.resume(9 * S).unwrap();
+    seen.push(at(&mut p, 123 * S / 10));
+    seen
+}
+
+#[test]
+fn old_effects_give_the_same_output_as_before() {
+    let seen = [
+        [35_000, 64_819, 32_768],
+        [35_000, 180, 32_768],
+        [0, 42_894, 1],
+        [30_000, 8_257, 39_322],
+        [10_000, 1_541, 13_107],
+        [10_000, 50_045, 13_107],
+        [0, 58_016, 1],
+        [15_000, 18_816, 19_661],
+    ];
+    assert_eq!(a_busy_evening(), seen);
+}
+
+/// The whole turns of the effect on an attribute at `t`, after a frame then.
+fn turns(p: &mut Playback, attribute: &str, t: i64) -> u64 {
+    at(p, t);
+    p.turn_at("f", attribute, t).unwrap().unwrap().0
+}
+
+#[test]
+fn turns_count_from_the_start_over_a_change_of_speed() {
+    let mut p = started(&varied());
+    assert_eq!(turns(&mut p, "dimmer", 0), 0);
+    assert_eq!(turns(&mut p, "dimmer", 9 * S / 10), 0);
+    assert_eq!(turns(&mut p, "dimmer", S), 1);
+    // Also over frames that are many cycles apart.
+    assert_eq!(turns(&mut p, "dimmer", 13 * S / 4), 3);
+    // Half the speed, and then none.
+    set(&mut p, 2, HALF);
+    assert_eq!(turns(&mut p, "dimmer", 13 * S / 4), 3);
+    assert_eq!(turns(&mut p, "dimmer", 17 * S / 4), 3);
+    assert_eq!(turns(&mut p, "dimmer", 6 * S), 4);
+    set(&mut p, 2, 0);
+    assert_eq!(turns(&mut p, "dimmer", 6 * S), 4);
+    assert_eq!(turns(&mut p, "dimmer", 60 * S), 4);
+    // A pause holds them.
+    set(&mut p, 2, 65_535);
+    at(&mut p, 60 * S);
+    p.pause(60 * S).unwrap();
+    assert_eq!(turns(&mut p, "dimmer", 90 * S), 4);
+    p.resume(90 * S).unwrap();
+    assert_eq!(turns(&mut p, "dimmer", 91 * S), 5);
+    assert_eq!(p.turn_at("f", "tilt", 91 * S).unwrap(), None);
+}
+
+#[test]
+fn a_new_effect_that_falls_in_starts_at_turn_0() {
+    let mut list = varied();
+    list.add_cue("2", "2", &[]).unwrap();
+    for (param, value) in [("speed", 6000), ("amount", 32_768), ("speedby", 2)] {
+        let name = format!("tilt.{param}");
+        list.set_value("2", "f", &name, value, true).unwrap();
+    }
+    let mut p = started(&list);
+    at(&mut p, 11 * S / 4);
+    p.go(1, &list, 11 * S / 4, NOW).unwrap();
+    at(&mut p, 11 * S / 4);
+    let turn = |p: &Playback, a: &str| p.turn_at("f", a, 11 * S / 4).unwrap().unwrap();
+    assert_eq!(turn(&p, "dimmer"), (2, 0.75));
+    assert_eq!(turn(&p, "tilt"), (0, 0.75));
+    assert_eq!(turns(&mut p, "tilt", 3 * S), 1);
+}
+
+#[test]
+fn turns_on_the_beat_keep_count_over_tempo_beats_and_master() {
+    // Cycles of 4 beats, 2 s at 120.
+    let mut list = on_masters(None, None);
+    list.add_cue("2", "2", &[]).unwrap();
+    list.set_value("2", "f", "dimmer.beats", 100, true).unwrap();
+    list.add_cue("3", "3", &[]).unwrap();
+    list.set_value("3", "f", "dimmer.master", 2, true).unwrap();
+    list.add_cue("4", "4", &[]).unwrap();
+    list.set_value("4", "f", "dimmer.beats", 0, true).unwrap();
+    let mut p = started(&list);
+    assert_eq!(turns(&mut p, "dimmer", 5 * S), 2);
+    p.set_tempo(1, 24_000, 5 * S).unwrap();
+    assert_eq!(turns(&mut p, "dimmer", 5 * S), 2);
+    assert_eq!(turns(&mut p, "dimmer", 6 * S), 3);
+    // 14 beats. One beat for a cycle is cycle 14 of the beat, not 11 more turns.
+    p.go(1, &list, 6 * S, NOW).unwrap();
+    assert_eq!(turns(&mut p, "dimmer", 6 * S), 3);
+    assert_eq!(turns(&mut p, "dimmer", 13 * S / 2), 5);
+    // Speed master 2 has 13 beats and is at 120.
+    p.go(1, &list, 13 * S / 2, NOW).unwrap();
+    assert_eq!(turns(&mut p, "dimmer", 13 * S / 2), 5);
+    assert_eq!(turns(&mut p, "dimmer", 15 * S / 2), 7);
+    // To a speed of its own, at one cycle a second.
+    p.go(1, &list, 15 * S / 2, NOW).unwrap();
+    assert_eq!(turns(&mut p, "dimmer", 15 * S / 2), 7);
+    assert_eq!(turns(&mut p, "dimmer", 17 * S / 2), 8);
+}
+
+#[test]
+fn corrections_of_the_beat_neither_lose_nor_double_a_turn() {
+    let mut p = started(&on_masters(None, None));
+    let mut last = 0;
+    let mut wraps = 0;
+    let mut was = 0.0;
+    for frame in 0..2_000 {
+        let t = frame * S / 50;
+        match frame % 90 {
+            30 => p.align_beat(1, t).unwrap(),
+            60 => {
+                let place = f64::from(u32::try_from(frame % 7).unwrap()) / 2.0;
+                p.follow_beat(1, 9_000, (place, 4.0), t).unwrap();
+            }
+            _ => {}
+        }
+        at(&mut p, t);
+        let (turns, phase) = p.turn_at("f", "dimmer", t).unwrap().unwrap();
+        wraps += u64::from(phase < was);
+        assert_eq!(turns, wraps, "frame {frame}");
+        assert!(turns >= last);
+        (last, was) = (turns, phase);
+    }
+    assert!(last > 10);
+}
+
+#[test]
+fn a_restart_of_the_beat_keeps_the_turns() {
+    // Just before and just after the start of a cycle of 2 s.
+    for (t, before, after) in [(58 * S / 10, 2, 3), (62 * S / 10, 3, 3)] {
+        let mut p = started(&on_masters(None, None));
+        assert_eq!(turns(&mut p, "dimmer", t), before);
+        p.restart_beat(1, t).unwrap();
+        assert_eq!(turns(&mut p, "dimmer", t), before);
+        // Where it gets during the first beat, going on or back.
+        assert_eq!(turns(&mut p, "dimmer", t + S / 2), after);
+        assert_eq!(turns(&mut p, "dimmer", t + 3 * S / 2), after);
+        assert_eq!(turns(&mut p, "dimmer", t + 5 * S / 2), after + 1);
+        // Twice with no frame between.
+        p.restart_beat(1, t + 5 * S / 2).unwrap();
+        p.restart_beat(1, t + 5 * S / 2).unwrap();
+        assert_eq!(turns(&mut p, "dimmer", t + 5 * S / 2), after + 1);
+    }
+}
+
+#[test]
+fn turns_are_kept_and_an_older_state_begins_at_0() {
+    let mut p = two_tempos();
+    set(&mut p, 1, HALF);
+    at(&mut p, 9 * S);
+    let kept = serde_json::to_value(p.save()).unwrap();
+    let mut next = head();
+    next.restore(serde_json::from_value(kept.clone()).unwrap());
+    assert_eq!(turns(&mut next, "dimmer", 9 * S), 4);
+    assert_eq!(turns(&mut next, "pan", 9 * S), 2);
+    assert_eq!(turns(&mut next, "dimmer", 10 * S), 5);
+
+    // With a speed of its own, too.
+    let mut own = started(&varied());
+    at(&mut own, 7 * S / 2);
+    let state = serde_json::to_string(&own.save()).unwrap();
+    let mut again = head();
+    again.restore(serde_json::from_str(&state).unwrap());
+    assert_eq!(turns(&mut again, "dimmer", 4 * S), 4);
+
+    // As an engine that did not count them kept it.
+    let mut old = kept;
+    for clock in old["clocks"].as_array_mut().unwrap() {
+        let fields = clock[1].as_object_mut().unwrap();
+        assert!(fields.remove("turns").is_some());
+        assert!(fields.remove("origin").is_some());
+    }
+    let mut next = head();
+    next.restore(serde_json::from_value(old).unwrap());
+    assert_eq!(turns(&mut next, "dimmer", 9 * S), 0);
+    assert_eq!(turns(&mut next, "dimmer", 10 * S), 1);
+}
+
+#[test]
+fn random_numbers_are_the_same_everywhere() {
+    let numbers = [
+        random(0, 0, 0, 0),
+        random(1, 0, 0, 0),
+        random(1, 1, 0, 0),
+        random(1, 1, 1, 0),
+        random(1, 1, 1, 1),
+        random(u64::MAX, u64::MAX, u32::MAX, u32::MAX),
+    ];
+    let fixed = [
+        0.1296456182997474,
+        0.8847898165349132,
+        0.7867101553239042,
+        0.24463888341219708,
+        0.8834677013996491,
+        0.8247763105834313,
+    ];
+    assert_eq!(numbers, fixed);
+    let order: Vec<u32> = (0..10).map(|place| random_place(1, 0, place, 10)).collect();
+    assert_eq!(order, [2, 5, 8, 6, 9, 4, 3, 0, 1, 7]);
+    let next: Vec<u32> = (0..10).map(|place| random_place(1, 1, place, 10)).collect();
+    assert_eq!(next, [5, 0, 7, 2, 4, 8, 9, 3, 6, 1]);
+    assert_eq!(
+        random_place(u64::MAX, u64::MAX, u32::MAX - 1, u32::MAX),
+        4_212_337_306
+    );
+    assert_eq!([random_place(5, 5, 3, 0), random_place(5, 5, 3, 1)], [0, 0]);
+    assert_eq!(random_place(1, 0, 12, 10), random_place(1, 0, 2, 10));
+}
+
+#[test]
+fn each_lamp_gets_a_place_of_its_own() {
+    for n in 1..=500 {
+        for (seed, turn) in [(0, 0), (7, u64::from(n))] {
+            let mut taken = vec![false; n as usize];
+            for place in 0..n {
+                let to = random_place(seed, turn, place, n) as usize;
+                assert!(!std::mem::replace(&mut taken[to], true), "{n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn random_numbers_and_places_are_spread_evenly() {
+    // 100 000 numbers in 10 parts, over each of the four in turn.
+    for which in 0..4 {
+        let mut parts = [0u32; 10];
+        for i in 0..100_000u32 {
+            let mut four = [3, 5, 7, 11];
+            four[which] = i;
+            let [seed, turn, place, purpose] = four;
+            let number = random(seed.into(), turn.into(), place, purpose);
+            assert!((0.0..1.0).contains(&number));
+            parts[(number * 10.0) as usize] += 1;
+        }
+        let even = parts.iter().all(|&n| (9_600..10_400).contains(&n));
+        assert!(even, "{which}: {parts:?}");
+    }
+    // Every lamp comes to every place about as often, over turns and over seeds.
+    for n in [2, 3, 5, 8, 13] {
+        for over_turns in [true, false] {
+            let mut seen = vec![0u32; (n * n) as usize];
+            for i in 0..1_000 * u64::from(n) {
+                let (seed, turn) = if over_turns { (9, i) } else { (i, 9) };
+                for place in 0..n {
+                    let to = random_place(seed, turn, place, n);
+                    seen[(place * n + to) as usize] += 1;
+                }
+            }
+            let even = seen.iter().all(|c| (850..1_150).contains(c));
+            assert!(even, "{n} {over_turns}: {seen:?}");
+        }
+    }
 }
