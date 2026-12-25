@@ -352,24 +352,3 @@ fn a_cue_with_a_tempo_leaves_the_speeds() {
     run(&mut r, S, &["c 1 1"]);
     assert_eq!(tempos(&r), (15000, 6000));
 }
-
-#[test]
-fn lists_that_share_a_unit_come_back_with_the_same_winner() {
-    // Lists 2 and 3 both have unit 2, and the one started last wins.
-    for (first, last, level) in [("g 2", "g 3", 204), ("g 3", "g 2", 51)] {
-        let mut r = three();
-        run(&mut r, 0, &[first, last]);
-        assert_eq!(dimmers(&mut r, 10 * S).1, level);
-        run(&mut r, 10 * S, &["snapshot One save", "r all"]);
-        assert_eq!(dimmers(&mut r, 20 * S).1, 0);
-        run(&mut r, 20 * S, &["snapshot One"]);
-        assert_eq!(dimmers(&mut r, 30 * S).1, level);
-        // Also when it is saved again after that.
-        run(
-            &mut r,
-            30 * S,
-            &["snapshot Two save", "r all", "snapshot Two"],
-        );
-        assert_eq!(dimmers(&mut r, 40 * S).1, level);
-    }
-}

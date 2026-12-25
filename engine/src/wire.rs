@@ -565,9 +565,6 @@ pub struct ListLook {
     /// Until the next cue starts by itself, by a follow or a hang.
     pub follow_left_us: Option<i64>,
     pub level: u16,
-    /// Higher for the list that a cue was started in later.
-    #[serde(default)]
-    pub turn: u64,
 }
 
 /// How one speed master goes, see [`crate::effects::Beat`].

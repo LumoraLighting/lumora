@@ -724,9 +724,6 @@ struct Playing {
     /// engine from before.
     #[serde(default)]
     complete_us: Option<i64>,
-    /// The count of the command that last started a cue of it or released it.
-    #[serde(default)]
-    turn: u64,
 }
 
 impl Default for Playing {
@@ -743,7 +740,6 @@ impl Default for Playing {
             rate: None,
             ready: BTreeSet::new(),
             complete_us: None,
-            turn: 0,
         }
     }
 }
@@ -1473,11 +1469,6 @@ impl Playback {
 
     pub fn level(&self, list: u64) -> u16 {
         self.lists.get(&list).map_or(FULL, |l| l.level)
-    }
-
-    /// Higher for the list that a cue was started in later.
-    pub fn turn(&self, list: u64) -> u64 {
-        self.lists.get(&list).map_or(0, |l| l.turn)
     }
 
     pub fn set_level(&mut self, list: u64, level: u16) {
@@ -3424,7 +3415,6 @@ impl Playback {
         playing.complete_us = None;
         // The caller has already computed this difference without overflow.
         playing.started_us = now_us.checked_sub(offset);
-        playing.turn = self.count + 1;
         self.replace(tracks);
         self.count += 1;
     }

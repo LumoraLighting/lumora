@@ -650,7 +650,6 @@ impl Stage {
                 current: self.playback.current_cue(number).map(str::to_string),
                 follow_left_us: self.following(number, now_us)?.map(|(_, left)| left),
                 level: self.playback.level(number),
-                turn: self.playback.turn(number),
             })
         };
         let lists = self.lists.keys().map(list);

@@ -1315,10 +1315,7 @@ impl Runner {
 
     /// The cue lists that are on, as a snapshot keeps them.
     fn on_now(&self, now_us: i64) -> Result<Vec<Playing>, String> {
-        let mut lists = self.look(now_us)?.lists;
-        // In the order they were started, as the last one wins where they share.
-        lists.sort_by_key(|l| l.turn);
-        let lists = lists.into_iter();
+        let lists = self.look(now_us)?.lists.into_iter();
         let on = lists.filter_map(|l| {
             Some(Playing {
                 list: l.number,
