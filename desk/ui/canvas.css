@@ -273,6 +273,10 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .effect > :nth-child(1) { font-weight: var(--weight-strong); }
 .effect > :nth-child(6) { justify-self: end; }
 .effect > :nth-child(2), .effect > :nth-child(4), .effect > :nth-child(5) { order: 2; }
+.effect > .steps { grid-column: 1 / -1; order: 3; display: grid; gap: 4px; justify-items: start; }
+.steps ol { list-style: none; padding: 0; display: grid; gap: 4px; }
+.steps li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap); }
+.steps li > span { min-width: 4em; }
 @container (max-width: 560px) {
   .effect { grid-template-columns: 1fr auto auto; }
   .effect > :nth-child(2), .effect > :nth-child(4), .effect > :nth-child(5) { grid-column: 1 / -1; }
