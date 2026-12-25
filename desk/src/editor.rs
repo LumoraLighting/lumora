@@ -2694,9 +2694,9 @@ impl Editor {
             ("effect", [which, "new" | "set", ..]) if is_number(which) => {
                 Err(actions::wrong_use(word))
             }
-            ("copy", ["effect", which, to @ ..]) if to.len() < 2 => {
+            ("copy", ["effect", words @ ..]) if !words.is_empty() => {
                 let kinds = self.kinds.clone();
-                self.edit(|s, _, _| s.copy_effect(which, to.first().copied(), &kinds))
+                self.edit(|s, _, _| s.copy_effect(words, &kinds))
             }
             ("random", [attribute, low, high]) => self.random_effect(running, attribute, low, high),
             ("effect", [_, ..]) => self.apply_effect(running, &args.join(" ")),
@@ -3343,7 +3343,9 @@ impl Editor {
         let effect = json!(made_effect(kind, &attributes, &units)?);
         let kinds = self.kinds.clone();
         self.edit(|s, _, _| {
-            let id = s.save_effect(which, &effect, &kinds)?;
+            // The usual name can be that of one with another number by now.
+            let name = s.free_name(&format!("Effect {which}"));
+            let id = s.save_effect(&format!("{which} {name}"), &effect, &kinds)?;
             let about = &s.show.effects.get(&id).ok_or("the effect is gone")?.about;
             Ok(format!(
                 "{kind} effect {} {} made",
@@ -3371,8 +3373,9 @@ impl Editor {
         let places = self.places(&effect, "a random effect")?;
         let (effect, kinds) = (json!(effect), self.kinds.clone());
         self.edit(|s, _, _| {
-            let number = s.free_effect().to_string();
-            let id = s.save_effect(&number, &effect, &kinds)?;
+            let number = s.free_effect();
+            let name = s.free_name(&format!("Effect {number}"));
+            let id = s.save_effect(&format!("{number} {name}"), &effect, &kinds)?;
             let object = s.show.effects.get(&id).ok_or("the effect is gone")?;
             let called = format!("effect {} {}", object.about.number, object.about.name);
             let engine = object.holds.engine_number();
@@ -7479,6 +7482,19 @@ impl State {
         all.map(|(_, o)| o.about.number).max().unwrap_or(0) + 1
     }
 
+    /// `name`, or if an effect has it, `name` with a number that none has.
+    fn free_name(&self, name: &str) -> String {
+        let mut found = name.to_string();
+        let mut n = 2;
+        while self.show.effects.find(&found).is_ok() {
+            let end = format!(" {n}");
+            let start: String = name.chars().take(MAX_NAME - end.len()).collect();
+            found = start.trim_end().to_string() + &end;
+            n += 1;
+        }
+        found
+    }
+
     /// See [`Editor::set_effect`].
     fn save_effect(
         &mut self,
@@ -7523,34 +7539,30 @@ impl State {
         Ok(format!("{called}: {}", words.join(" ")))
     }
 
-    /// `copy effect NUMBER [FREE]`
-    fn copy_effect(
-        &mut self,
-        which: &str,
-        to: Option<&str>,
-        kinds: &Kinds,
-    ) -> Result<String, String> {
-        let id = self.show.effects.find(which)?;
+    /// `copy effect WHICH [FREE]`, where `words` are all after `effect`. A name
+    /// that ends in a number goes before a name and a number.
+    fn copy_effect(&mut self, words: &[&str], kinds: &Kinds) -> Result<String, String> {
+        let all = words.join(" ");
+        let (which, to) = match words {
+            [name @ .., to] if !name.is_empty() && is_number(to) => {
+                match self.show.effects.find(&all) {
+                    Ok(_) => (all, None),
+                    Err(_) => (name.join(" "), Some(*to)),
+                }
+            }
+            _ => (all, None),
+        };
+        let id = self.show.effects.find(&which)?;
         let object = self.show.effects.get(&id).ok_or("the effect is gone")?;
         let (about, effect) = (object.about.clone(), object.holds.json());
         let number = match to {
-            Some(to) if !is_number(to) => return Err(format!("{to} is not a number")),
             Some(to) if self.show.effects.find(to).is_ok() => {
                 return Err(format!("there is an effect {to} already"))
             }
             Some(to) => to.to_string(),
             None => self.free_effect().to_string(),
         };
-        let mut n = 2;
-        let name = loop {
-            let end = format!(" {n}");
-            let start: String = about.name.chars().take(MAX_NAME - end.len()).collect();
-            let name = start.trim_end().to_string() + &end;
-            if self.show.effects.find(&name).is_err() {
-                break name;
-            }
-            n += 1;
-        };
+        let name = self.free_name(&about.name);
         let new = self.save_effect(&format!("{number} {name}"), &effect, kinds)?;
         *self.show.effects.marks(&new)? = about.marks;
         Ok(format!(

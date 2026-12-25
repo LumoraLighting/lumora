@@ -1155,3 +1155,65 @@ fn a_change_is_one_step_and_running_cues_follow_it() {
     say(&mut r, "restore");
     assert_eq!(effects(&r)[0]["number"], 6);
 }
+
+#[test]
+fn a_new_one_gets_a_free_name_after_a_renumber() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "f 1 thru 4");
+    say(&mut r, "effect 2 new linear");
+    say(&mut r, "renumber effect 2 1");
+    assert_eq!(
+        say(&mut r, "random dimmer 0 100"),
+        "effect 2 Effect 2 2 made and put on 4 units"
+    );
+    assert_eq!(
+        say(&mut r, "effect 3 new linear"),
+        "linear effect 3 Effect 3 made"
+    );
+    say(&mut r, "renumber effect 3 9");
+    assert_eq!(
+        say(&mut r, "effect 3 new linear"),
+        "linear effect 3 Effect 3 2 made"
+    );
+}
+
+#[test]
+fn copy_takes_a_name_of_more_words_before_a_number() {
+    let mut r = open("[]").unwrap();
+    for name in ["Big fire", "Pulse", "Pulse 2"] {
+        r.set_effect(name, &relative(), 0).unwrap();
+    }
+    assert_eq!(
+        say(&mut r, "copy effect Big fire"),
+        "effect 1 Big fire copied to effect 4 Big fire 2"
+    );
+    assert_eq!(
+        say(&mut r, "copy effect Big fire 8"),
+        "effect 1 Big fire copied to effect 8 Big fire 3"
+    );
+    // There is one with this name, so it is not Pulse to number 2.
+    assert_eq!(
+        say(&mut r, "copy effect Pulse 2"),
+        "effect 3 Pulse 2 copied to effect 9 Pulse 2 2"
+    );
+    assert_eq!(
+        say(&mut r, "copy effect Pulse 2 20"),
+        "effect 3 Pulse 2 copied to effect 20 Pulse 2 3"
+    );
+    assert_eq!(refused(&mut r, "copy effect Big ice"), "no effect Big ice");
+}
+
+#[test]
+fn the_history_names_what_was_set() {
+    let name = |line: &str| lumora_desk::actions::name_of(line).unwrap();
+    assert_eq!(name("effect 1 set run on"), "How long an effect runs");
+    assert_eq!(name("effect 1 set run 2.5"), "How long an effect runs");
+    assert_eq!(
+        name("effect 1 set run 3 cycles"),
+        "How many cycles an effect runs"
+    );
+    for shape in ["sine", "saw up", "circle", "square"] {
+        let line = format!("effect 1 set shape {shape}");
+        assert_eq!(name(&line), "Shape of an effect");
+    }
+}

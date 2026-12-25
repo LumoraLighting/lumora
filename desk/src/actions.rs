@@ -334,12 +334,12 @@ pub const ACTIONS: &[Action] = &[
     a(
         Effects,
         "effect NUMBER set shape sine|triangle|square|saw-up|saw-down",
-        "Shape of a linear effect",
+        "Shape of an effect",
     ),
     a(
         Effects,
         "effect NUMBER set shape circle|figure-eight|square|line",
-        "Shape of a focus or colour effect",
+        "Shape of an effect",
     ),
     a(
         Effects,
@@ -984,6 +984,9 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         ["effect", _, "new", ..] => {
             Some("effect FREE new step|absolute|linear|random [ATTRIBUTES]")
         }
+        // The value tells these two apart, not the words before it.
+        ["effect", _, "set", "run", _, "cycles"] => Some("effect NUMBER set run NUMBER cycles"),
+        ["effect", _, "set", "run", _] => Some("effect NUMBER set run on|SECONDS"),
         ["effect", _, "set", ..] => return set_name(&words[3..]),
         _ => None,
     };
