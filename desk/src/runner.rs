@@ -530,12 +530,23 @@ impl Ear {
                 continue;
             }
             if let Some(estimate) = self.tracker.estimate() {
-                let shown = scaled(estimate, factor, self.last);
-                self.last = Some(shown.beat);
                 // The end of the frame is in this block.
                 let into = (self.from + frame.end).saturating_sub(block.first);
                 let into = Duration::from_secs_f64(into as f64 / f64::from(self.rate));
-                found.push((shown, block.at + into));
+                // `scaled` takes the beat as a time from the start of the sound,
+                // so that the one it goes on from is the same beat.
+                let end = (self.from + frame.end) as f64 / f64::from(self.rate);
+                let absolute = Estimate {
+                    tempo: estimate.tempo,
+                    beat: end - estimate.beat,
+                };
+                let shown = scaled(absolute, factor, self.last);
+                self.last = Some(shown.beat);
+                let before = Estimate {
+                    tempo: shown.tempo,
+                    beat: end - shown.beat,
+                };
+                found.push((before, block.at + into));
             }
         }
         found
@@ -1030,6 +1041,10 @@ impl Runner {
         next.moved = self.moved.take();
         next.sound = std::mem::take(&mut self.sound);
         next.ear = self.ear.take();
+        if let Some(ear) = next.ear.as_mut() {
+            ear.last = None;
+        }
+        // `next` starts with the beat as it is, as on a new start of the page.
         *self = next;
         Ok(())
     }
@@ -1273,6 +1288,7 @@ impl Runner {
     /// Run one command line. A failed command changes nothing.
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         let before = self.editor.revision();
+        let heard = self.sound_input().map(String::from);
         self.editor.set_what(line);
         if line.trim() == "undo" {
             // One that is taken back must not go on.
@@ -1285,6 +1301,11 @@ impl Runner {
             self.song_taken_out(text.strip_prefix("redone: ").unwrap_or(line));
         }
         self.follow_song();
+        // A new input is heard anew, and the beat of it is as it is.
+        if self.sound_input() != heard.as_deref() {
+            self.sound_scale = 1.0;
+            self.ear = None;
+        }
         let reply = reply?;
         if matches!(reply, Reply::Text(_)) {
             self.editor.record(line, before);
@@ -1460,6 +1481,10 @@ impl Runner {
             if ago > Duration::from_secs(1) {
                 continue;
             }
+            // As the page: a tempo of 20 to 300 BPM, after the factor, is sent.
+            if !(20.0..=300.0).contains(&tempo) {
+                continue;
+            }
             let speed = (tempo * SPEED_UNIT).round();
             let at = Timing {
                 source: TempoSource::Sound,
@@ -1537,9 +1562,13 @@ impl Runner {
     /// change of the show, so it is not saved nor taken back.
     fn sound_beat(&mut self, factor: f64, name: &str) -> Reply {
         self.sound_scale = factor;
+        if let Some(ear) = self.ear.as_mut() {
+            ear.last = None;
+        }
         Reply::Text(format!("the beat of the sound is {name}"))
     }
 
+    /// `sound`
     fn sound_text(&self) -> String {
         let mut lines: Vec<String> = self.sound.problem.iter().cloned().collect();
         for (name, used, missing, why) in self.sound_inputs() {
