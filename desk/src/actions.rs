@@ -348,6 +348,21 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Effects,
+        "effect NUMBER set scale ATTRIBUTE PERCENT",
+        "How far an effect moves",
+    ),
+    a(
+        Effects,
+        "effect NUMBER add ATTRIBUTE",
+        "Add a channel to a random effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER remove ATTRIBUTE",
+        "Remove a channel of a random effect",
+    ),
+    a(
+        Effects,
         "effect NUMBER set build on|off",
         "Whether units stay on in a step effect",
     ),
@@ -1058,6 +1073,8 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         ["effect", _, "set", "run", _, "cycles"] => Some("effect NUMBER set run NUMBER cycles"),
         ["effect", _, "set", "run", _] => Some("effect NUMBER set run on|SECONDS"),
         ["effect", _, "set", ..] => return set_name(&words[3..]),
+        ["effect", _, "add", _] => Some("effect NUMBER add ATTRIBUTE"),
+        ["effect", _, "remove", _] => Some("effect NUMBER remove ATTRIBUTE"),
         ["effect", _, part @ ("action" | "step"), _, "thru", _, ref rest @ ..] => {
             part_form(part, rest)
         }

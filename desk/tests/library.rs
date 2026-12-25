@@ -1678,3 +1678,74 @@ fn the_desk_is_told_what_runs_on_the_selection() {
     say(&mut r, "effect off");
     assert_eq!(r.view(0).unwrap()["library_on"], Value::Null);
 }
+
+#[test]
+fn channels_are_added_and_removed_each_as_one_step() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "f 1 thru 4");
+    say(&mut r, "effect 1 new random dimmer");
+    say(&mut r, "effect 2 new focus");
+    let channels = |r: &Runner| effects(r)[0]["effect"]["kind"]["Random"].clone();
+    let one = channels(&r);
+    say(&mut r, "effect 1 add pan");
+    let two = channels(&r);
+    assert_eq!(two["dimmer"], one["dimmer"]);
+    assert_eq!(two["pan"], one["dimmer"]);
+    assert_eq!(effects(&open(&r.show()).unwrap()), effects(&r));
+    say(&mut r, "undo");
+    assert_eq!(channels(&r), one);
+    say(&mut r, "redo");
+    say(&mut r, "effect 1 remove dimmer");
+    assert_eq!(channels(&r), json!({ "pan": two["pan"] }));
+    say(&mut r, "undo");
+    assert_eq!(channels(&r), two);
+    let before = r.show();
+    for (line, why) in [
+        ("effect 1 add pan", "has pan already"),
+        ("effect 1 add nothing", "no lamp has a nothing"),
+        ("effect 1 remove zoom", "has no channel zoom"),
+        ("effect 2 add zoom", "is for the kind random"),
+        ("effect 2 remove pan", "is for the kind random"),
+        ("effect 9 add zoom", "no effect 9"),
+        ("effect 1 add", "wrong use"),
+        ("effect 1 remove pan dimmer", "wrong use"),
+    ] {
+        let said = refused(&mut r, line);
+        assert!(said.contains(why), "{line}: {said}");
+    }
+    assert_eq!(r.show(), before);
+    say(&mut r, "effect 1 remove pan");
+    assert_eq!(
+        refused(&mut r, "effect 1 remove dimmer"),
+        "a random effect has at least one channel"
+    );
+}
+
+#[test]
+fn one_scale_is_set_or_all_of_them() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "effect 1 new focus");
+    say(&mut r, "effect 2 new linear dimmer zoom");
+    say(&mut r, "effect 3 new colour");
+    say(&mut r, "effect 1 set scale tilt 100");
+    say(&mut r, "effect 2 set scale zoom 0");
+    say(&mut r, "effect 3 set scale hue 50");
+    let moves = |r: &Runner, n: usize| effects(r)[n]["effect"]["kind"]["Relative"]["moves"].clone();
+    assert_eq!(
+        moves(&r, 0),
+        json!({ "Focus": { "pan": 16384, "tilt": 65535 } })
+    );
+    assert_eq!(
+        moves(&r, 1),
+        json!({ "Linear": { "dimmer": 16384, "zoom": 0 } })
+    );
+    assert_eq!(
+        moves(&r, 2),
+        json!({ "Colour": { "hue": 32768, "saturation": 16384 } })
+    );
+    assert_eq!(
+        refused(&mut r, "effect 1 set scale hue 5"),
+        "it has no hue scale. It has pan, tilt"
+    );
+    refused(&mut r, "effect 1 set scale pan 101");
+}
