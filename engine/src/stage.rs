@@ -340,6 +340,12 @@ impl Stage {
                     false => Err(format!("no master {id}")),
                 };
             }
+            Do::Variable(number, level) => {
+                return match self.playback.set_variable(number, level) {
+                    true => Ok(Answer::Done),
+                    false => Err(format!("no variable {number}")),
+                };
+            }
             Do::Freeze(on) => {
                 let on = on.unwrap_or(!self.playback.is_freeze());
                 self.playback.set_freeze(on);
@@ -370,7 +376,12 @@ impl Stage {
                 self.edit(*edit, now_us)?;
                 return Ok(Answer::Universes(self.universes()));
             }
-            Do::Blackout(_) | Do::Master(_) | Do::Submaster(..) | Do::Freeze(_) | Do::Stop => {}
+            Do::Blackout(_)
+            | Do::Master(_)
+            | Do::Submaster(..)
+            | Do::Variable(..)
+            | Do::Freeze(_)
+            | Do::Stop => {}
         }
         Ok(Answer::Done)
     }

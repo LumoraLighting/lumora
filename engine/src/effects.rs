@@ -17,6 +17,12 @@
 //! * With `beats`, an effect follows the shared [`Beat`] instead of its own
 //!   speed: one cycle takes that many beats, and effects with the same number
 //!   are always together.
+//! * `sizeby` and `speedby` are numbers of [`Variables`], 0 for none. The level
+//!   of the first multiplies `amount`, that of the second the own speed. An
+//!   effect on the beat keeps the beat.
+//! * [`Form::Follow`] has no cycle. It goes from the value underneath towards
+//!   `to`, as far as `amount` times the level of `sizeby`. On pan and tilt `to`
+//!   is a movement from the value underneath, as a step is.
 //!
 //! `dimmer.offset` is no effect, but lies next to the attribute in the same way. It
 //! is added to the value, before effects. [`NO_OFFSET`] is nothing, 0 takes the
@@ -37,6 +43,16 @@ const FULL: f64 = 65535.0;
 pub const MAX_STEPS: usize = 4;
 /// Speeds are stored in hundredths of a cycle per minute.
 pub const SPEED_UNIT: f64 = 100.0;
+/// Variables have the numbers 1 to this.
+pub const VARIABLES: u16 = 64;
+
+/// The level of each variable that has been set, by its number. 65535 is 100 %.
+pub type Variables = BTreeMap<u16, u16>;
+
+/// The level of a variable. One that is not set, and none, is 100 %.
+fn level_of(variables: &Variables, number: u16) -> u16 {
+    variables.get(&number).copied().unwrap_or(u16::MAX)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Param {
@@ -56,6 +72,10 @@ pub enum Param {
     Steps,
     /// `to2` and so on: a step after `to`, by its number.
     Next(u8),
+    /// The variable that multiplies `amount`.
+    Sizeby,
+    /// The variable that multiplies `speed`.
+    Speedby,
 }
 
 /// The value of [`Param::Offset`] that adds nothing.
@@ -76,7 +96,7 @@ pub fn is_offset(name: &str) -> bool {
     name.ends_with(".offset")
 }
 
-const PARAMS: [(Param, &str); 8 + MAX_STEPS] = [
+const PARAMS: [(Param, &str); 10 + MAX_STEPS] = [
     (Param::Amount, "amount"),
     (Param::To, "to"),
     (Param::Form, "form"),
@@ -89,6 +109,8 @@ const PARAMS: [(Param, &str); 8 + MAX_STEPS] = [
     (Param::Next(2), "to2"),
     (Param::Next(3), "to3"),
     (Param::Next(4), "to4"),
+    (Param::Sizeby, "sizeby"),
+    (Param::Speedby, "speedby"),
 ];
 
 impl Param {
@@ -106,6 +128,9 @@ impl Param {
             Param::Steps => 8,
             // `to2` is the first after those.
             Param::Next(number) => 7 + number as usize,
+            // After the last step.
+            Param::Sizeby => 8 + MAX_STEPS,
+            Param::Speedby => 9 + MAX_STEPS,
         }
     }
 
@@ -167,6 +192,8 @@ pub enum Form {
     Cosine,
     /// Through `to`, `to2` and so on, each for an equal part of the cycle.
     Steps,
+    /// As far towards `to` as the variable in `sizeby` says, whatever the time.
+    Follow,
 }
 
 impl Form {
@@ -181,6 +208,7 @@ impl Form {
             2 => Form::Step,
             3 => Form::Cosine,
             4 => Form::Steps,
+            5 => Form::Follow,
             _ => Form::Sine,
         }
     }
@@ -195,6 +223,8 @@ impl Form {
             Form::Ramp => phase,
             Form::Step => f64::from(u8::from(phase < width)),
             Form::Steps => 0.0,
+            // All the way. The size says how far it goes.
+            Form::Follow => 1.0,
         }
     }
 }
@@ -373,6 +403,17 @@ pub fn shift(values: &mut [Option<u16>], running: &Running, defaults: &[u16]) {
 /// Effects in order of the place of the attribute that they move, which is first.
 pub type Running = [(u32, Params)];
 
+/// Make the own speed of each effect what its variable leaves of it.
+pub fn pace(running: &mut Running, variables: &Variables) {
+    for (_, params) in running {
+        let level = level_of(variables, params[Param::Speedby.index()]);
+        let speed = &mut params[Param::Speed.index()];
+        let full = u32::from(u16::MAX);
+        let paced = (u32::from(*speed) * u32::from(level) + full / 2) / full;
+        *speed = u16::try_from(paced).unwrap_or(u16::MAX);
+    }
+}
+
 /// Those that show.
 fn showing(running: &Running) -> impl Iterator<Item = &(u32, Params)> {
     running.iter().filter(|(_, p)| p[Param::Amount.index()] > 0)
@@ -466,6 +507,7 @@ impl Clocks {
         values: &mut [Option<u16>],
         running: &Running,
         (names, defaults): (&Names, &[u16]),
+        variables: &Variables,
         now_us: i64,
         beat: &Beat,
     ) {
@@ -505,10 +547,14 @@ impl Clocks {
                             }
                         })
                     }
+                    Form::Follow if position => f64::from(offset_of(params[Param::To.index()])),
                     _ if position => (turn() - 0.5) * FULL,
                     _ => turn() * (part(Param::To) * FULL - base),
                 };
-                let out = base + way * part(Param::Amount);
+                // Not before now: at a level of 0 the cycle still goes on.
+                let level = level_of(variables, params[Param::Sizeby.index()]);
+                let size = part(Param::Amount) * (f64::from(level) / FULL);
+                let out = base + way * size;
                 (at, out.round().clamp(0.0, FULL) as u16)
             });
             each.collect::<Vec<_>>()
