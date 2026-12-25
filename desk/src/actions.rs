@@ -428,6 +428,76 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Effects,
+        "effect NUMBER action NUMBER ATTRIBUTE PERCENT",
+        "Level in an action of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER action NUMBER ATTRIBUTE background [AMOUNT]",
+        "Background level in an action of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER action NUMBER preset PRESET",
+        "Preset in an action of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER action NUMBER time|dwell|step SECONDS",
+        "Times of an action of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER action NUMBER take",
+        "Take the programmer into an action of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER action NUMBER insert",
+        "Insert an action into an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER action NUMBER delete",
+        "Delete an action of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER step NUMBER units",
+        "Units of a step of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER step NUMBER on|off ATTRIBUTE PERCENT",
+        "Level in a step of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER step NUMBER on|off ATTRIBUTE background [AMOUNT]",
+        "Background level in a step of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER step NUMBER on|off preset PRESET",
+        "Preset in a step of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER step NUMBER step|in|dwell|decay SECONDS",
+        "Times of a step of an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER step NUMBER insert",
+        "Insert a step into an effect",
+    ),
+    a(
+        Effects,
+        "effect NUMBER step NUMBER delete",
+        "Delete a step of an effect",
+    ),
+    a(
+        Effects,
         "random ATTRIBUTE PERCENT PERCENT",
         "Make a random effect and put it on the units",
     ),
@@ -895,7 +965,7 @@ const MORE: &[(&str, &str)] = &[
     ("speed", "by NAME multiplies the speed by the level of the variable, and off takes that away. An effect that goes by beats keeps the beat, and follow has no speed, so it is left"),
     ("follow", "follow ATTRIBUTE goes from the value underneath towards PERCENT, as far as the level of the variable says, whatever the time. On pan and tilt it is a movement from where the lamp points, as a percent of the range or in degrees. by NAME gives the follows that run another variable, and each keeps its PERCENT"),
     ("spread", "0 is all units together. Without along or from, the units follow the order they are selected in. along x, y or z goes by where they hang, from the lowest to the highest, and from X Y Z by how far they are from that point, in metres from -1000 to 1000. Each starts in proportion: the lowest or nearest first, and the last of n different places PERCENT of a cycle times (n-1)/n behind it. From the lowest up, a place takes all that are at most 1 mm above its first one, and they start together. The next one further on begins a new place, also if it is close to the one before. A cell hangs where its unit does. All selected units need a place"),
-    ("effect", "it goes on the selection in its order, for what the effect has and each unit can fade, and takes the place of another effect there. A step effect goes on those that are in its steps, and without a selection on all of them. size is from the light without it to its levels, and rate 100 is as it was made. beats, stop, size by and speed by work on it as on other effects. On the beat the rate does not count, and effect NUMBER again gives it its own time back. spread does not: its Grouping and Trail say how units follow each other. new makes an effect, with a step for each selected unit in a step effect, and set changes one thing of it, also while it runs. A linear effect takes the shapes sine, triangle, square, saw-up and saw-down, and focus and colour take circle, figure-eight, square and line. In a random effect each attribute has a speed and levels of its own"),
+    ("effect", "it goes on the selection in its order, for what the effect has and each unit can fade, and takes the place of another effect there. A step effect goes on those that are in its steps, and without a selection on all of them. size is from the light without it to its levels, and rate 100 is as it was made. beats, stop, size by and speed by work on it as on other effects. On the beat the rate does not count, and effect NUMBER again gives it its own time back. spread does not: its Grouping and Trail say how units follow each other. new makes an effect, with a step for each selected unit in a step effect, and set changes one thing of it, also while it runs. A linear effect takes the shapes sine, triangle, square, saw-up and saw-down, and focus and colour take circle, figure-eight, square and line. In a random effect each attribute has a speed and levels of its own. action is for an absolute effect and step for a step effect, and their NUMBER can be K thru M for several. A level is as for in, such as 50, 45deg or dmx 128, or background with +10 or -10. Over several, 10 thru 100 is spread evenly and preset 1 thru 3 is repeated until all have one. preset sets what the preset has, and follows it. take puts in what is set by hand, for each unit if they differ. units takes the selection and deals it over the steps in turn. insert makes new ones before the number, each like the one before it, and one past the last adds at the end. SECONDS are seconds, and the cycle is then as long as all of them, except in beats, where the times are parts of the cycle"),
     ("steps", "for example steps dimmer 100 0 50, with more values for more steps. It jumps from one to the next. On pan and tilt each value is a movement from where the lamp points, from -100 to 100 percent of the range or in degrees such as 10deg, and 0 is that place itself. Steps of pan and of tilt run together"),
     ("smooth", "the part of each step that is spent gliding there from the one before. 0 jumps and 100 glides all the way. It is for steps"),
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),
@@ -988,6 +1058,10 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         ["effect", _, "set", "run", _, "cycles"] => Some("effect NUMBER set run NUMBER cycles"),
         ["effect", _, "set", "run", _] => Some("effect NUMBER set run on|SECONDS"),
         ["effect", _, "set", ..] => return set_name(&words[3..]),
+        ["effect", _, part @ ("action" | "step"), _, "thru", _, ref rest @ ..] => {
+            part_form(part, rest)
+        }
+        ["effect", _, part @ ("action" | "step"), _, ref rest @ ..] => part_form(part, rest),
         _ => None,
     };
     if let Some(form) = by_form {
@@ -1014,6 +1088,24 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         }
     }
     best.map(|a| a.name)
+}
+
+/// The form for `effect NUMBER action K` or `step K` with these words after it.
+fn part_form(part: &str, rest: &[&str]) -> Option<&'static str> {
+    let end = match rest {
+        ["take"] => "take",
+        ["units"] => "units",
+        ["insert"] => "insert",
+        ["delete"] => "delete",
+        ["preset", ..] | ["on" | "off", "preset", ..] => "preset PRESET",
+        ["time" | "dwell" | "step" | "in" | "decay", _] => "SECONDS",
+        [_, "background", ..] | ["on" | "off", _, "background", ..] => "background [AMOUNT]",
+        [_, ..] => "ATTRIBUTE PERCENT",
+        [] => return None,
+    };
+    let start = format!("effect NUMBER {part} NUMBER ");
+    let fits = |a: &&Action| a.form.starts_with(&start) && a.form.ends_with(end);
+    ACTIONS.iter().find(fits).map(|a| a.form)
 }
 
 /// The name of the action for `effect NUMBER set` with these words after it.
