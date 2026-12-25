@@ -1616,3 +1616,26 @@ fn the_engine_takes_the_level_of_a_variable() {
         assert!(stage.act(Do::Variable(number, 0), 0).is_err());
     }
 }
+
+#[test]
+fn a_new_effect_falls_in_by_its_own_speed_and_variable() {
+    let effect = |attribute: &str, speed: u16| {
+        [("speed", speed), ("speedby", 2), ("amount", 32_768)]
+            .map(|(p, v)| (format!("{attribute}.{p}"), v))
+    };
+    let mut first = vec![("dimmer.to".to_string(), 50_000)];
+    first.extend(effect("dimmer", 6000));
+    // Pan is half as fast as the dimmer, tilt as fast.
+    let mut second = effect("pan", 3000).to_vec();
+    second.extend(effect("tilt", 6000));
+    let first: Vec<(&str, u16)> = first.iter().map(|(a, v)| (a.as_str(), *v)).collect();
+    let second: Vec<(&str, u16)> = second.iter().map(|(a, v)| (a.as_str(), *v)).collect();
+    let list = cues(&[&first, &second]);
+    let mut p = started(&list);
+    at(&mut p, S / 4);
+    set(&mut p, 2, 0);
+    at(&mut p, S / 4);
+    p.go(1, &list, S / 4, NOW).unwrap();
+    // Pan starts its cycle. Tilt is with the dimmer, a quarter into it.
+    assert_eq!(at(&mut p, S / 4)[1..], [16_384, 32_768]);
+}

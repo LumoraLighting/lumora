@@ -2390,7 +2390,6 @@ impl Playback {
         let mut course = self.course();
         self.go_on(&mut course, vt);
         let (plain, mut running) = self.override_with(&course, now_us);
-        effects::pace(&mut running, &self.variables);
         for holding in self.held_by(vt) {
             holding.damp(&mut running);
         }
@@ -2408,13 +2407,13 @@ impl Playback {
         self.go_on(&mut course, vt);
         self.glides.retain(|_, g| !g.is_over(now_us));
         let (plain, mut running) = self.override_with(&course, now_us);
-        effects::pace(&mut running, &self.variables);
         for holding in self.held_by(vt) {
             holding.damp(&mut running);
         }
         self.course = Some(course);
         let names = self.renderer.places();
-        self.clocks.update(&running, names, vt, &self.beat);
+        self.clocks
+            .update(&running, names, &self.variables, vt, &self.beat);
         let drawn = self.finish(plain, &running, vt);
         self.renderer.draw(drawn.output.values(), frames)?;
         Ok(drawn)

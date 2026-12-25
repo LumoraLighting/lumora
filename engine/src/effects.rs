@@ -403,20 +403,16 @@ pub fn shift(values: &mut [Option<u16>], running: &Running, defaults: &[u16]) {
 /// Effects in order of the place of the attribute that they move, which is first.
 pub type Running = [(u32, Params)];
 
-/// Make the own speed of each effect what its variable leaves of it.
-pub fn pace(running: &mut Running, variables: &Variables) {
-    for (_, params) in running {
-        let level = level_of(variables, params[Param::Speedby.index()]);
-        let speed = &mut params[Param::Speed.index()];
-        let full = u32::from(u16::MAX);
-        let paced = (u32::from(*speed) * u32::from(level) + full / 2) / full;
-        *speed = u16::try_from(paced).unwrap_or(u16::MAX);
-    }
-}
-
 /// Those that show.
 fn showing(running: &Running) -> impl Iterator<Item = &(u32, Params)> {
     running.iter().filter(|(_, p)| p[Param::Amount.index()] > 0)
+}
+
+/// A speed of its own, as far as its variable leaves of it.
+fn paced(speed: u16, level: u16) -> u16 {
+    let full = u32::from(u16::MAX);
+    let paced = (u32::from(speed) * u32::from(level) + full / 2) / full;
+    u16::try_from(paced).unwrap_or(u16::MAX)
 }
 
 impl Clocks {
@@ -452,13 +448,26 @@ impl Clocks {
     }
 
     /// Start, stop and change the speed of effects. A new one falls in with an
-    /// effect that already has its speed, first of all one on the same unit.
-    pub fn update(&mut self, running: &Running, names: &Names, now_us: i64, beat: &Beat) {
+    /// effect that already has its speed and the same `speedby`, whatever the
+    /// level of that is, first of all one on the same unit.
+    pub fn update(
+        &mut self,
+        running: &Running,
+        names: &Names,
+        variables: &Variables,
+        now_us: i64,
+        beat: &Beat,
+    ) {
         let mut next = Vec::with_capacity(self.0.len());
+        // What each has in common with those that it can fall in with.
+        let mut kinds = Vec::with_capacity(self.0.len());
         let mut new = Vec::new();
         let mut old = self.0.iter().peekable();
         for &(place, params) in showing(running) {
-            let speed = params[Param::Speed.index()];
+            let own = params[Param::Speed.index()];
+            let by = params[Param::Speedby.index()];
+            let by = if by > VARIABLES { 0 } else { by };
+            let speed = paced(own, level_of(variables, by));
             let beats = params[Param::Beats.index()];
             while old.next_if(|(p, _)| *p < place).is_some() {}
             let mut clock = Clock {
@@ -472,26 +481,29 @@ impl Clocks {
                 None => new.push(next.len()),
             }
             next.push((place, clock));
+            kinds.push((own, by));
         }
         if !new.is_empty() {
             let old = |i: &usize| new.binary_search(i).is_err();
-            // The first of all that has each speed.
-            let mut first: BTreeMap<u16, f64> = BTreeMap::new();
-            for (_, (_, clock)) in next.iter().enumerate().filter(|(i, _)| old(i)) {
+            // The first of all of each kind.
+            let mut first: BTreeMap<(u16, u16), f64> = BTreeMap::new();
+            for (i, (_, clock)) in next.iter().enumerate().filter(|(i, _)| old(i)) {
                 if clock.beats == 0 {
-                    first.entry(clock.speed).or_insert(clock.phase);
+                    first.entry(kinds[i]).or_insert(clock.phase);
                 }
             }
             let phase = |&i: &usize| {
-                let (place, Clock { speed, .. }) = next[i];
+                let (place, kind) = (next[i].0, kinds[i]);
                 let unit = names.around(place as usize);
                 let from = next.partition_point(|(p, _)| (*p as usize) < unit.start);
                 let near = next[from..].iter().enumerate();
                 let mut near = near
                     .take_while(|(_, (p, _))| (*p as usize) < unit.end)
-                    .filter(|(n, (_, c))| c.speed == speed && c.beats == 0 && old(&(from + n)));
+                    .filter(|(n, (_, c))| {
+                        kinds[from + n] == kind && c.beats == 0 && old(&(from + n))
+                    });
                 let near = near.next().map(|(_, (_, c))| c.phase);
-                near.or_else(|| first.get(&speed).copied()).unwrap_or(0.0)
+                near.or_else(|| first.get(&kind).copied()).unwrap_or(0.0)
             };
             let phases: Vec<f64> = new.iter().map(phase).collect();
             for (i, phase) in new.into_iter().zip(phases) {
