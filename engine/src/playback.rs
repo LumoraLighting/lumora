@@ -2189,9 +2189,28 @@ impl Playback {
     /// This is the first beat of the bar, and of all effects that follow it.
     pub fn restart_beat(&mut self, number: u16, now_us: i64) -> Result<(), Error> {
         let vt = self.virtual_time(now_us)?;
-        self.speed_masters[speed_master(number)].restart(vt);
+        let before = self.speed_masters;
+        let master = speed_master(number);
+        self.speed_masters[master].restart(vt);
+        self.clocks
+            .restarted(master, vt, &before, &self.speed_masters);
         self.last_us = Some(now_us);
         Ok(())
+    }
+
+    /// The whole turns of the effect on an attribute since it started, and where it
+    /// is in its cycle, 0 to 1, without the `phase` of the unit. None if no effect
+    /// runs there, as of the last [`Playback::render_into`].
+    pub fn turn_at(
+        &self,
+        fixture: &str,
+        attribute: &str,
+        now_us: i64,
+    ) -> Result<Option<(u64, f64)>, Error> {
+        let vt = self.virtual_time(now_us)?;
+        let place = self.renderer.places().find(fixture, attribute);
+        let place = place.and_then(|at| u32::try_from(at).ok());
+        Ok(place.and_then(|at| self.clocks.turn_at(at, vt, &self.speed_masters)))
     }
 
     /// The level of a variable, for the effects that name it. 65535 is 100 %,
