@@ -610,10 +610,39 @@ impl Runner {
         {
             return Err(format!("no variable {number}"));
         }
+        self.by_hand(number)?;
         if let Link::Here(stage) = &mut self.link {
             stage.advance(now_us)?;
         }
-        self.set_level(number, level, now_us)
+        self.set_level(number, level, now_us)?;
+        self.calculate(now_us)
+    }
+
+    /// Refuse to set one that is calculated.
+    fn by_hand(&self, number: u16) -> Result<(), String> {
+        match self.editor.show().variables.calculation(number) {
+            None => Ok(()),
+            Some(text) => Err(format!(
+                "variable {number} is calculated as {text}, so it cannot be set"
+            )),
+        }
+    }
+
+    /// Give the engine the level of each calculated variable that has changed.
+    fn calculate(&mut self, now_us: i64) -> Result<(), String> {
+        let levels = self.editor.show().variables.levels(&self.levels);
+        for (number, level) in levels {
+            let at = usize::from(number - 1);
+            match level {
+                Some(level) if self.levels[at] != Some(level) => {
+                    self.set_level(number, level, now_us)?
+                }
+                Some(_) => {}
+                // The engine keeps what it has, which is not known here.
+                None => self.levels[at] = None,
+            }
+        }
+        Ok(())
     }
 
     /// Whether the show that a page means is still open: the one that was
@@ -634,6 +663,9 @@ impl Runner {
     /// `variable NAME PERCENT`, which makes the variable if there is none,
     /// `variable NAME new`, which only makes it, and `variable NAME off`.
     fn variable(&mut self, words: &str, now_us: i64) -> Result<String, String> {
+        if words.split_whitespace().any(|w| w == "=") {
+            return self.change("variable", words, now_us);
+        }
         if words.split_whitespace().next_back() == Some("new") {
             let reply = self.change("variable", words, now_us)?;
             // The new one has the highest number.
@@ -649,7 +681,10 @@ impl Runner {
             return self.change("variable", words, now_us);
         };
         let number = match self.editor.show().variables.find(name) {
-            Some(number) => number,
+            Some(number) => {
+                self.by_hand(number)?;
+                number
+            }
             None => {
                 self.change("variable", words, now_us)?;
                 let made = self.editor.show().variables.find(name);
@@ -657,6 +692,7 @@ impl Runner {
             }
         };
         self.set_level(number, level, now_us)?;
+        self.calculate(now_us)?;
         let mut all = self.editor.show().variables.iter();
         let (_, name) = all.find(|(n, _)| *n == number).ok_or(ODD)?;
         Ok(format!("variable {number} {name} at {}%", master(level)))
@@ -1822,7 +1858,8 @@ impl Runner {
         self.sent.outputs = Some(self.editor.show().outputs.clone());
         self.sent.values = over;
         self.sent.revision = revision;
-        Ok(())
+        // As a calculation, or what there is to read, can have changed.
+        self.calculate(now_us)
     }
 
     /// Save or change an effect, see [`Show::set_effect`], and give its id.
@@ -2309,11 +2346,14 @@ impl Runner {
             "macros": macros,
             "features": show.features,
             "curves": curves,
-            "variables": show.variables.iter().map(|(number, name)| json!({
-                "number": number,
-                "name": name,
-                "level": self.levels[usize::from(number - 1)].map(master),
-            })).collect::<Vec<_>>(),
+            "variables": show.variables.iter().map(|(number, name)| {
+                let level = self.levels[usize::from(number - 1)].map(master);
+                let mut one = json!({ "number": number, "name": name, "level": level });
+                if let Some(text) = show.variables.calculation(number) {
+                    one["calculated"] = json!(text);
+                }
+                one
+            }).collect::<Vec<_>>(),
             "mixes": self.editor.mixes().iter().map(|f| json!({
                 "id": f.id(),
                 "name": f.name(),

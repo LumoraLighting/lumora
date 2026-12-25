@@ -43,7 +43,7 @@ function upright(name, key, most, lines, show = percent, by = 1, least = 0, deli
   e.append(track, make("b", "", name));
   Object.assign(track, { tabIndex: 0, role: "slider", ariaLabel: name, ariaOrientation: "vertical", ariaValueMin: least, ariaValueMax: most });
   let now = 0;
-  let allowed = true;
+  let refusal = ""; // why it cannot be moved, if it cannot
   const place = (value, text = show(value)) => {
     now = value;
     // From zero, which can be in the middle.
@@ -59,7 +59,7 @@ function upright(name, key, most, lines, show = percent, by = 1, least = 0, deli
     track.ariaValueText = text;
   };
   const put = (value, gesture) => {
-    if (!allowed) return say("Select units first.", true);
+    if (refusal) return say(refusal, true);
     place(value);
     deliver(lines(value), gesture, key);
   };
@@ -79,8 +79,9 @@ function upright(name, key, most, lines, show = percent, by = 1, least = 0, deli
   return {
     e,
     free: hand.free,
-    set(value, { text, held = false, off = false } = {}) {
-      allowed = !off;
+    set(value, { text, held = false, off = false, fixed = "" } = {}) {
+      refusal = off ? "Select units first." : fixed;
+      track.ariaReadOnly = Boolean(fixed);
       e.classList.toggle("held", held);
       e.classList.toggle("off", off);
       if (hand.free()) place(value, off ? "" : text);
@@ -1480,7 +1481,9 @@ function musicControls(chosen) {
     const picked = chosen();
     const open = picked !== null || followed !== null;
     row.hidden = gain.hidden = !open;
-    follow.hidden = picked === null || picked === followed;
+    // One that is calculated cannot be set.
+    const fixed = state.variables.some((v) => v.number === picked && v.calculated);
+    follow.hidden = picked === null || picked === followed || fixed;
     stop.hidden = followed === null;
     level.hidden = !music.listening();
     if (band.value !== music.band) band.value = music.band;
@@ -1557,12 +1560,13 @@ function variables(body) {
       f.e.querySelector(".track").ariaLabel = v.name;
       // Not an older level than the one that was sent last. It is null if the
       // engine played before Lumora was started, and does not say what it has.
-      if (settled()) f.set(v.level ?? 0, { text: v.level === null ? "–" : undefined, held: v.level !== null && v.level !== 100 });
+      const fixed = v.calculated ? `${v.name} is calculated as ${v.calculated}.` : "";
+      if (settled()) f.set(v.level ?? 0, { text: v.level === null ? "–" : undefined, held: v.level !== null && v.level !== 100, fixed });
     });
     const one = all.find((v) => v.number === chosen);
     if (!one) chosen = null;
     remove.hidden = !one;
-    setText(about, one ? one.name : all.length ? "Press a name to remove the variable or follow the music." : "No variables yet.");
+    setText(about, one ? (one.calculated ? `${one.name} = ${one.calculated}` : one.name) : all.length ? "Press a name to remove the variable or follow the music." : "No variables yet.");
     sound.frame();
   }
   return { draw, frame: sound.frame };

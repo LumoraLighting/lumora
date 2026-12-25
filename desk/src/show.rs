@@ -19,6 +19,7 @@ use crate::masters::{Exempt, Hold};
 use crate::objects::{self, Marks, Objects, Register};
 use crate::selection::NamedGroups;
 use crate::trash::{Trash, What};
+use calculation::{Step, Wrong};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList};
 pub use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
@@ -96,6 +97,233 @@ impl Point {
     }
 }
 
+/// What a variable that is calculated from others says, such as
+/// `min(wash, 2 * side) + 10`. It is like [`lumora_engine::formula`], but it
+/// reads variables by name and all numbers are percent: a variable at 50 is the
+/// number 50. Only the desk reads it, and the engine gets levels.
+///
+/// A name is the words between the signs, so it can have spaces, and one with a
+/// sign in it cannot be read here. `min`, `max`, `abs` and `sqrt` are functions
+/// only where `(` follows, and names elsewhere. Dividing by 0, the root of a
+/// negative number and what is not a number give 0, and the result is kept in
+/// 0 to 100.
+mod calculation {
+    const MOST_LETTERS: usize = 200;
+    /// Parentheses, functions and minus signs inside each other.
+    const DEEP: usize = 32;
+    const SIGNS: &str = "+-*/(),=";
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(super) enum Step {
+        Number(f64),
+        Variable(u16),
+        Add,
+        Subtract,
+        Multiply,
+        Divide,
+        Min,
+        Max,
+        Negate,
+        Abs,
+        Sqrt,
+    }
+
+    pub(super) enum Wrong {
+        /// No variable has this name.
+        Unknown(String),
+        Text(String),
+    }
+
+    fn wrong<T>(why: impl Into<String>) -> Result<T, Wrong> {
+        Err(Wrong::Text(why.into()))
+    }
+
+    /// Values first, and then what is done with them. `find` gives the number
+    /// of the variable with a name.
+    pub(super) fn read(text: &str, find: impl Fn(&str) -> Option<u16>) -> Result<Vec<Step>, Wrong> {
+        if text.chars().count() > MOST_LETTERS {
+            return wrong(format!("a calculation has at most {MOST_LETTERS} letters"));
+        }
+        let mut reader = Reader {
+            words: words(text),
+            at: 0,
+            deep: 0,
+            steps: Vec::new(),
+            find,
+        };
+        reader.sum()?;
+        match reader.peek() {
+            Some(word) => wrong(format!("{word} is not expected there")),
+            None => Ok(reader.steps),
+        }
+    }
+
+    /// The level that comes out, 65535 being 100 %. `None` if `level` does not
+    /// know one that is read.
+    pub(super) fn value(steps: &[Step], mut level: impl FnMut(u16) -> Option<u16>) -> Option<u16> {
+        let full = f64::from(u16::MAX);
+        let mut stack: Vec<f64> = Vec::new();
+        for &step in steps {
+            let value = match step {
+                Step::Number(n) => n,
+                Step::Variable(n) => f64::from(level(n)?) * 100.0 / full,
+                Step::Negate => -stack.pop()?,
+                Step::Abs => stack.pop()?.abs(),
+                Step::Sqrt => stack.pop()?.max(0.0).sqrt(),
+                _ => {
+                    let (b, a) = (stack.pop()?, stack.pop()?);
+                    match step {
+                        Step::Add => a + b,
+                        Step::Subtract => a - b,
+                        Step::Multiply => a * b,
+                        Step::Min => a.min(b),
+                        Step::Max => a.max(b),
+                        _ if b == 0.0 => 0.0,
+                        _ => a / b,
+                    }
+                }
+            };
+            // So that min and max do not pass over it.
+            stack.push(if value.is_nan() { 0.0 } else { value });
+        }
+        Some((stack.pop()?.clamp(0.0, 100.0) * full / 100.0).round() as u16)
+    }
+
+    /// Signs, and what is between them with single spaces.
+    fn words(text: &str) -> Vec<String> {
+        let mut spaced = String::new();
+        for c in text.chars() {
+            match SIGNS.contains(c) {
+                true => spaced.extend(['\n', c, '\n']),
+                false => spaced.push(c),
+            }
+        }
+        let parts = spaced.split('\n');
+        let words = parts.map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "));
+        words.filter(|w| !w.is_empty()).collect()
+    }
+
+    struct Reader<F> {
+        words: Vec<String>,
+        at: usize,
+        deep: usize,
+        steps: Vec<Step>,
+        find: F,
+    }
+
+    impl<F: Fn(&str) -> Option<u16>> Reader<F> {
+        fn peek(&self) -> Option<&str> {
+            self.words.get(self.at).map(String::as_str)
+        }
+
+        /// The next word, if it is one of these.
+        fn take(&mut self, of: &[&str]) -> Option<String> {
+            let word = self.peek().filter(|w| of.contains(w))?.to_string();
+            self.at += 1;
+            Some(word)
+        }
+
+        fn need(&mut self, word: &str) -> Result<(), Wrong> {
+            match (self.take(&[word]), self.peek()) {
+                (Some(_), _) => Ok(()),
+                (None, Some(other)) => wrong(format!("{word} is expected before {other}")),
+                (None, None) => wrong(format!("{word} is missing at the end")),
+            }
+        }
+
+        fn sum(&mut self) -> Result<(), Wrong> {
+            self.product()?;
+            while let Some(word) = self.take(&["+", "-"]) {
+                self.product()?;
+                self.steps.push(match word.as_str() {
+                    "+" => Step::Add,
+                    _ => Step::Subtract,
+                });
+            }
+            Ok(())
+        }
+
+        fn product(&mut self) -> Result<(), Wrong> {
+            self.value()?;
+            while let Some(word) = self.take(&["*", "/"]) {
+                self.value()?;
+                self.steps.push(match word.as_str() {
+                    "*" => Step::Multiply,
+                    _ => Step::Divide,
+                });
+            }
+            Ok(())
+        }
+
+        fn value(&mut self) -> Result<(), Wrong> {
+            let Some(word) = self.peek().map(str::to_string) else {
+                return wrong("something is missing at the end");
+            };
+            self.at += 1;
+            // This calls itself.
+            self.deep += 1;
+            if self.deep > DEEP {
+                return wrong("the calculation has too many parentheses or signs");
+            }
+            let called = self.peek() == Some("(");
+            match word.as_str() {
+                "-" => {
+                    self.value()?;
+                    self.steps.push(Step::Negate);
+                }
+                "(" => {
+                    self.sum()?;
+                    self.need(")")?;
+                }
+                "abs" | "sqrt" if called => {
+                    self.need("(")?;
+                    self.sum()?;
+                    self.need(")")?;
+                    self.steps.push(match word.as_str() {
+                        "abs" => Step::Abs,
+                        _ => Step::Sqrt,
+                    });
+                }
+                "min" | "max" if called => {
+                    self.need("(")?;
+                    self.sum()?;
+                    self.need(",")?;
+                    self.sum()?;
+                    self.need(")")?;
+                    self.steps.push(match word.as_str() {
+                        "min" => Step::Min,
+                        _ => Step::Max,
+                    });
+                }
+                sign if SIGNS.contains(sign) => {
+                    return wrong(format!("{sign} is not expected there"));
+                }
+                // No name starts with a digit, but one can start with a point.
+                number
+                    if number
+                        .strip_prefix('.')
+                        .unwrap_or(number)
+                        .starts_with(|c: char| c.is_ascii_digit()) =>
+                {
+                    let digits = number.strip_suffix('%').unwrap_or(number).trim_end();
+                    let value = digits.parse::<f64>().ok().filter(|n| n.is_finite());
+                    let Some(value) = value else {
+                        return wrong(format!("{number} is not a number"));
+                    };
+                    self.steps.push(Step::Number(value));
+                }
+                name => {
+                    let found = (self.find)(name);
+                    let found = found.ok_or_else(|| Wrong::Unknown(name.to_string()))?;
+                    self.steps.push(Step::Variable(found));
+                }
+            }
+            self.deep -= 1;
+            Ok(())
+        }
+    }
+}
+
 /// The variables of a show: their numbers and names. A level is not part of the
 /// show, see [`crate::runner::Runner`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +333,9 @@ pub struct Variables {
     /// to a removed variable must not get another one.
     made: u16,
     names: BTreeMap<u16, String>,
+    /// What is calculated from others, by number, as it was written.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    calculated: BTreeMap<u16, String>,
 }
 
 impl Variables {
@@ -152,9 +383,119 @@ impl Variables {
         Ok(self.made)
     }
 
-    /// Remove one, and give its name.
-    pub fn remove(&mut self, number: u16) -> Option<String> {
-        self.names.remove(&number)
+    /// Remove one, and give its name. One that others are calculated from
+    /// stays.
+    pub fn remove(&mut self, number: u16) -> Result<String, String> {
+        let gone = || format!("no variable {number}");
+        let name = self.names.get(&number).ok_or_else(gone)?;
+        let reader = self.calculated.keys().find(|&&n| {
+            let steps = self.steps_of(n);
+            steps.contains(&Step::Variable(number))
+        });
+        if let Some(reader) = reader {
+            let reader = &self.names[reader];
+            return Err(format!(
+                "{reader} is calculated from {name}. Remove {reader} or change its calculation first"
+            ));
+        }
+        self.calculated.remove(&number);
+        self.names.remove(&number).ok_or_else(gone)
+    }
+
+    /// The expression of one that is calculated.
+    pub fn calculation(&self, number: u16) -> Option<&str> {
+        self.calculated.get(&number).map(String::as_str)
+    }
+
+    /// Say that the variable `name` is calculated from others, which is made
+    /// if there is none. Gives its number.
+    pub fn calculate(&mut self, name: &str, expression: &str) -> Result<u16, String> {
+        let text = expression.split_whitespace().collect::<Vec<_>>().join(" ");
+        let own = self.find(name);
+        let steps = self.read(&text).map_err(|e| match e {
+            Wrong::Unknown(other) if objects::plain(&other) == objects::plain(name) => {
+                format!("{name} cannot be calculated from itself")
+            }
+            Wrong::Unknown(other) => format!("no variable {other}"),
+            Wrong::Text(e) => e,
+        })?;
+        if let Some(own) = own {
+            let mut seen = BTreeSet::new();
+            for step in &steps {
+                let Step::Variable(n) = *step else {
+                    continue;
+                };
+                if self.reads(n, own, &mut seen) {
+                    let (a, b) = (&self.names[&own], &self.names[&n]);
+                    return Err(match n == own {
+                        true => format!("{a} cannot be calculated from itself"),
+                        false => {
+                            format!("{b} is calculated from {a}, so this would go in a circle")
+                        }
+                    });
+                }
+            }
+        }
+        let number = match own {
+            Some(number) => number,
+            None => self.make(name)?,
+        };
+        self.calculated.insert(number, text);
+        Ok(number)
+    }
+
+    /// The level of each calculated variable, from the levels `has` of all
+    /// from number 1. `None` if it reads one whose level is not known.
+    pub(crate) fn levels(&self, has: &[Option<u16>]) -> BTreeMap<u16, Option<u16>> {
+        let mut done = BTreeMap::new();
+        for &number in self.calculated.keys() {
+            self.level(number, has, &mut done);
+        }
+        done
+    }
+
+    fn level(
+        &self,
+        number: u16,
+        has: &[Option<u16>],
+        done: &mut BTreeMap<u16, Option<u16>>,
+    ) -> Option<u16> {
+        if !self.calculated.contains_key(&number) {
+            return has[usize::from(number - 1)];
+        }
+        if let Some(&level) = done.get(&number) {
+            return level;
+        }
+        // Loading and `calculate` see to it that there is no circle.
+        let level = calculation::value(&self.steps_of(number), |n| self.level(n, has, done));
+        done.insert(number, level);
+        level
+    }
+
+    fn read(&self, text: &str) -> Result<Vec<Step>, Wrong> {
+        calculation::read(text, |name| {
+            let name = objects::plain(name);
+            let mut all = self.iter();
+            let found = all.find(|(_, other)| objects::plain(other) == name);
+            found.map(|(n, _)| n)
+        })
+    }
+
+    /// Nothing for one that is not calculated.
+    fn steps_of(&self, number: u16) -> Vec<Step> {
+        let text = self.calculated.get(&number);
+        text.and_then(|t| self.read(t).ok()).unwrap_or_default()
+    }
+
+    /// Whether `from` is `target`, or is calculated from it, also through
+    /// others.
+    fn reads(&self, from: u16, target: u16, seen: &mut BTreeSet<u16>) -> bool {
+        from == target
+            || seen.insert(from)
+                && self
+                    .steps_of(from)
+                    .iter()
+                    .any(|step| matches!(*step, Step::Variable(n) if self.reads(n, target, seen)))
     }
 
     /// Whether they could have been made with the methods here.
@@ -166,10 +507,26 @@ impl Variables {
                 return Err(format!("variable {n} has a wrong name or number"));
             }
         }
-        match self.made <= VARIABLES {
-            true => Ok(()),
-            false => Err(format!("there are at most {VARIABLES}")),
+        if self.made > VARIABLES {
+            return Err(format!("there are at most {VARIABLES}"));
         }
+        for (&n, text) in &self.calculated {
+            let wrong = |why: &str| Err(format!("the calculation of variable {n} {why}"));
+            if !self.names.contains_key(&n) {
+                return wrong("has no variable");
+            }
+            let Ok(steps) = self.read(text) else {
+                return wrong("cannot be read");
+            };
+            let mut seen = BTreeSet::new();
+            let circle = steps
+                .iter()
+                .any(|step| matches!(*step, Step::Variable(m) if self.reads(m, n, &mut seen)));
+            if circle {
+                return wrong("goes in a circle");
+            }
+        }
+        Ok(())
     }
 }
 
