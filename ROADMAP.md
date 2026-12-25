@@ -125,6 +125,29 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-153 draw a shape: `effect N shape X,Y X,Y ...`, drawn with a finger or the mouse in the editor
    - Later: more than four steps; a time and a curve for each step; steps of phasers that are presets; the other entry and exit modes of Eos; a bitmap generator; a free node editor, after the view of LUM-132 has been tried
 7. **Concerts** (118–120, 127–130, 138–150, 177, 178, 325–331): pages, snapshots, colour matrix, setlists, recording, MIDI and OSC. MIDI and OSC also drive variables (maintainer, 2026-12-25).
+   - LUM-154 a fader part for one thing
+   - LUM-155 pinned parts in the show
+   - LUM-156 pinned parts on the canvas
+   - LUM-157 snapshots in the show
+   - LUM-158 save and use snapshots
+   - LUM-159 snapshots on the page
+   - LUM-160 catch what the lamps do (`capture`)
+   - LUM-161 colour matrix
+   - LUM-162 busking page, with New page
+   - LUM-163 the setlist in the show
+   - LUM-164 make and change the setlist (`song add`, `name`, `do`, `move`, `off`)
+   - LUM-165 go through the setlist (`song go`, `song next`, `song back`)
+   - LUM-166 setlist part
+   - LUM-167 what controls do, in the show
+   - LUM-168 map an input (`map`)
+   - LUM-169 apply an input; inputs cannot undo or redo
+   - LUM-170 read OSC messages
+   - LUM-171 listen for OSC (`osc on PORT`)
+   - LUM-172 read MIDI from the computer (not tried on a real Mac)
+   - LUM-173 use MIDI inputs (`midi NAME on`)
+   - LUM-174 controls part for MIDI and OSC
+   - LUM-175 document step 7
+   - LUM-176 MIDI clock (`midi clock NAME`, `speedmaster NUMBER sync midi`; not tried with real equipment)
 8. **Several people and backup** (7, 151–170, 201–215).
 
 ### D. Extensions
