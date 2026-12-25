@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lumora_engine::cells;
 use lumora_engine::client::Client;
 use lumora_engine::cues::{CueList, Shift};
-use lumora_engine::effects::{self, Param, NO_OFFSET, SPEED_UNIT};
+use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::formula::Formula;
 use lumora_engine::masters::{Holding, Masters};
@@ -1373,7 +1373,7 @@ impl Runner {
 
     /// The value of each step on one unit, and the part of a step that is spent
     /// gliding, both in percent. Steps of pan and tilt are movements, from -100
-    /// to 100.
+    /// to 100. A unit that has no steps there has no values.
     fn steps_of(
         &self,
         running: &BTreeMap<Key, u16>,
@@ -1387,6 +1387,9 @@ impl Runner {
             own.or_else(|| running.get(&key).copied()).unwrap_or(0)
         };
         let part = |v: f64| v * 100.0 / f64::from(u16::MAX);
+        if get(Param::Amount) == 0 || Form::from_code(get(Param::Form)) != Form::Steps {
+            return (Vec::new(), 0.0);
+        }
         let value = |n: u8| {
             let v = get(match n {
                 0 => Param::To,
@@ -1710,6 +1713,21 @@ impl Runner {
                 // As the first unit has them.
                 if let Some(t) = first.filter(|_| e.name == "steps") {
                     let (values, smooth) = self.steps_of(&running, t, name);
+                    // Whether editing the list changes units that are not as the first.
+                    let others: Vec<_> = having[1..]
+                        .iter()
+                        .map(|o| self.steps_of(&running, o, name))
+                        .collect();
+                    out["differs"] = json!(others.iter().any(|(v, _)| *v != values));
+                    out["smooth_differs"] = json!(others.iter().any(|(_, s)| *s != smooth));
+                    // How many degrees a step can move on all of them.
+                    let span = |t: &Target| {
+                        let p = self.editor.profile(&t.unit)?.physical(&t.name(name))?;
+                        let (from, to) = p.ends();
+                        (p.unit().name() == "deg").then(|| (to - from).abs())
+                    };
+                    let spans: Option<Vec<_>> = having.iter().map(span).collect();
+                    out["most_deg"] = json!(spans.and_then(|s| s.into_iter().reduce(f64::min)));
                     out["steps"] = json!(values);
                     out["smooth"] = json!(smooth);
                 }

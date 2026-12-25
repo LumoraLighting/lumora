@@ -409,15 +409,33 @@ function firstSteps(on, to) {
 // As many digits as it takes to send a value back as it is.
 const exact = (v) => (typeof v === "number" ? Number(v.toFixed(3)) : v);
 
+const NUMBER = /^([+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+))(%|°|deg|degrees)?$/i;
+/** Whether Lumora takes this as a step. All are looked at before any is sent,
+ *  so that no line of a change fails after another. */
+function isStep(value, position, mostDeg) {
+  if (typeof value === "number") return true;
+  const [, digits, unit = "%"] = NUMBER.exec(value) ?? [];
+  if (digits === undefined) return false;
+  const n = Number(digits.replace(",", "."));
+  if (unit === "%") return position ? Math.abs(n) <= 100 : n >= 0 && n <= 100;
+  return position && mostDeg !== null && Math.abs(n) <= mostDeg;
+}
+
+const stepText = (v) => String(typeof v === "number" ? Number(v.toFixed(1)) : v);
+
 /** The steps of a running effect: a field for each value, and Smooth. `values`
  *  and `smooth` are what was last sent or heard, by attribute. */
 function stepList(on, attributes) {
-  const list = { values: null, smooth: {}, snaps: new Set() };
+  const list = { values: null, smooth: {}, mostDeg: {}, selection: "", snaps: new Set() };
+  // The list is only for the units it was read from.
+  const current = () => list.values !== null && String(state.selection) === list.selection;
   const smooths = () => attributes.filter((a) => !list.snaps.has(a));
   // `steps` makes them jump, so Smooth goes with it.
   const resend = () => send([
-    ...attributes.map((a) => `steps ${a} ${list.values[a].map(exact).join(" ")}`),
-    ...smooths().filter((a) => list.smooth[a] > 0).map((a) => `smooth ${a} ${exact(list.smooth[a])}`),
+    ...attributes.flatMap((a) => [
+      `steps ${a} ${list.values[a].map(exact).join(" ")}`,
+      ...(!list.snaps.has(a) && list.smooth[a] > 0 ? [`smooth ${a} ${exact(list.smooth[a])}`] : []),
+    ]),
   ], newGesture());
   const smooth = slider("Smooth", `smooth ${on}`, { min: 0, max: 100, step: 1 }, (v) => smooths().map((a) => {
     list.smooth[a] = v;
@@ -428,12 +446,14 @@ function stepList(on, attributes) {
   const add = make("button", "", "Add step");
   add.type = "button";
   add.addEventListener("click", () => {
-    if (count() >= state.max_steps) return;
+    if (!current() || count() >= state.max_steps) return;
     for (const a of attributes) list.values[a].push(list.values[a].at(-1));
     paint();
     resend();
   });
-  box.append(rows, add);
+  const differs = make("p", "differs",
+    "The selected units differ. Shown is the first. A change here gives all of them this list and its Smooth.");
+  box.append(differs, rows, add);
   const count = () => list.values[attributes[0]].length;
 
   function stepRow(i) {
@@ -445,9 +465,15 @@ function stepList(on, attributes) {
       Object.assign(input, { inputMode: "decimal", autocomplete: "off", size: 6 });
       input.setAttribute("aria-label", `Step ${i + 1} of ${title(a)}`);
       input.addEventListener("change", () => {
-        // `10 deg` is one value, and nothing is none.
+        // Typed for other units, or in a list that has gone.
+        if (!current() || i >= count()) return list.values && paint(true);
+        // `10 deg` is one value.
         const value = input.value.replace(/\s/g, "");
-        if (!value || i >= count()) return paint(true);
+        if (value === stepText(list.values[a][i])) return;
+        if (!isStep(value, POSITION.includes(a), list.mostDeg[a])) {
+          if (value) say(`${input.value} is not a value for ${a}. Nothing was sent.`, true);
+          return paint(true);
+        }
         list.values[a][i] = value;
         resend();
       });
@@ -459,7 +485,7 @@ function stepList(on, attributes) {
     remove.type = "button";
     remove.setAttribute("aria-label", `Remove step ${i + 1}`);
     remove.addEventListener("click", () => {
-      if (count() <= 2) return;
+      if (!current() || count() <= 2) return;
       for (const a of attributes) list.values[a].splice(i, 1);
       paint(true);
       resend();
@@ -480,7 +506,7 @@ function stepList(on, attributes) {
       attributes.forEach((a, k) => {
         const input = row.inputs[k];
         const v = list.values[a][i];
-        const text = String(typeof v === "number" ? Number(v.toFixed(1)) : v);
+        const text = stepText(v);
         // Not while it is typed in.
         if ((moved || document.activeElement !== input) && input.value !== text) input.value = text;
       });
@@ -491,14 +517,21 @@ function stepList(on, attributes) {
 
   list.draw = (found) => {
     // What was sent is newer than a state that was asked for before.
+    let moved = false;
     if (list.values === null || settled()) {
+      // What was typed for another selection is dropped.
+      moved = list.values === null || list.selection !== String(state.selection);
+      list.selection = String(state.selection);
+      for (const a of attributes) list.mostDeg[a] = found.get(a).most_deg;
       list.values = Object.fromEntries(attributes.map((a) => [a, [...found.get(a).steps]]));
       for (const a of attributes) list.smooth[a] = found.get(a).smooth;
     }
     list.snaps = new Set(state.attributes.filter((a) => a.snap).map((a) => a.name));
     smooth.e.hidden = !smooths().length;
-    if (!smooth.e.hidden) smooth.set(Math.round(list.smooth[smooths()[0]]));
-    paint();
+    const smoothDiffers = smooths().some((a) => found.get(a).smooth_differs);
+    if (!smooth.e.hidden) smooth.set(Math.round(list.smooth[smooths()[0]]), smoothDiffers ? "differs" : undefined);
+    differs.hidden = !smoothDiffers && !attributes.some((a) => found.get(a).differs);
+    paint(moved);
   };
   list.smoothSlider = smooth;
   list.box = box;
