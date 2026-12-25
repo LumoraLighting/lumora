@@ -33,7 +33,7 @@ use lumora_engine::shown::Shown;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
     decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Origin, Patched,
-    Play, Plugin, Plugins, Request, Rhythm, Rights, Settings, TempoSource, MAIN,
+    Play, Plugin, Plugins, Request, Rhythm, Rights, Settings, TempoSource, Timing, MAIN,
 };
 use serde_json::{json, Value};
 
@@ -575,6 +575,12 @@ impl Runner {
             stage.advance(now_us)?;
         }
         self.set_level(number, level, now_us)
+    }
+
+    /// Say where a tempo source is, see [`Do::Sync`]. Unlike a command it is
+    /// not recorded.
+    pub fn sync(&mut self, at: Timing, now_us: i64) -> Result<(), String> {
+        self.link.act(Do::Sync(at), now_us).map(drop)
     }
 
     /// `variable NAME PERCENT`, which makes the variable if there is none,
@@ -1917,6 +1923,7 @@ impl Runner {
                     "to": e.to,
                     "bpm": e.bpm,
                     "beats": e.beats,
+                    "master": e.master,
                     "spread": e.spread,
                     "size_by": e.size_by,
                     "speed_by": e.speed_by,

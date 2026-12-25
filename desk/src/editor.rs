@@ -60,6 +60,9 @@ pub struct Effect {
     pub bpm: Option<f64>,
     /// Beats for a cycle, if it follows the tempo.
     pub beats: Option<f64>,
+    /// The speed master that those of the selected units that go by beats
+    /// follow, and 0 if they differ. `None` if none goes by beats.
+    pub master: Option<u16>,
     /// `None` if it cannot be told from where the units start.
     pub spread: Option<f64>,
     /// The number of the variable of the size, or of a `follow`, and 0 for
@@ -2113,6 +2116,9 @@ impl Editor {
                 let units = self.selected();
                 speed_number(master).and_then(|master| {
                     self.edit(|s, _, _| {
+                        if *n == "keep" {
+                            return s.move_paced(running, &units, only, master);
+                        }
                         let reply = s.adjust(running, &units, word, only, n, None)?;
                         s.on_master(running, &units, only, master)?;
                         Ok(format!("{reply}, following speed master {master}"))
@@ -3176,7 +3182,20 @@ impl Editor {
             let own = get(p).unwrap_or(0);
             all.all(|t| value(t, p).unwrap_or(0) == own).then_some(own)
         };
+        let paced =
+            |t: &&Target| runs(t) && !follows(t) && value(t, Param::Beats).is_some_and(|b| b > 0);
+        let mut masters = units.iter().filter(paced);
+        // None is number 1.
+        let on = |t| value(t, Param::Master).unwrap_or(0).max(1);
+        let master = masters.next().map(|first| {
+            let first = on(first);
+            match masters.all(|t| on(t) == first) {
+                true => first,
+                false => 0,
+            }
+        });
         Some(Effect {
+            master,
             of: of.clone(),
             name: match form {
                 Form::Sine | Form::Cosine => "wave",
@@ -5331,6 +5350,33 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// Let the effects that go by beats follow another speed master. Each
+    /// keeps its beats, and the others are left as they are.
+    fn move_paced(
+        &mut self,
+        running: &Running,
+        units: &[Target],
+        only: Option<&str>,
+        master: u16,
+    ) -> Result<String, String> {
+        let mut moved = BTreeSet::new();
+        for (attribute, units) in &self.effects(running, units, only)? {
+            for target in units {
+                let (unit, name) = &target.key(attribute);
+                let get = |p| self.param(running, unit, name, p).unwrap_or(0);
+                if get(Param::Beats) > 0 && get(Param::Form) != Form::Follow.code() {
+                    self.put(unit, name, Param::Master, master);
+                    moved.insert(attribute.clone());
+                }
+            }
+        }
+        if moved.is_empty() {
+            return Err("the selected units have no effect that goes by beats".into());
+        }
+        let names = Vec::from_iter(moved).join(" and ");
+        Ok(format!("{names} following speed master {master}"))
     }
 
     fn name_speed(&mut self, number: &str, name: &str) -> Result<String, String> {
