@@ -22,6 +22,10 @@ const SURE: f64 = 0.4; // how alike the rises must be from one beat to the next
 const AGREE: usize = 12;
 /// Where an onset shows in the frames, before the time of the frame's end.
 const EARLY: f64 = 0.0065; // seconds
+/// The sample rates that give frames, and the frame rates that are tracked.
+/// Others give nothing, so that memory stays bounded.
+const SAMPLE_RATES: std::ops::RangeInclusive<u32> = 100..=1_000_000;
+const FRAME_RATES: std::ops::RangeInclusive<f64> = 50.0..=200.0;
 
 /// What 10 ms of the sound were like.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,12 +60,18 @@ pub struct Frames {
 }
 
 impl Frames {
+    /// A sample rate below 100 Hz or above 1 MHz gives no frames.
     pub fn new(sample_rate: u32) -> Frames {
+        let usable = SAMPLE_RATES.contains(&sample_rate);
         let sample_rate = f64::from(sample_rate);
-        let hop = (sample_rate / 100.0).round();
+        let hop = if usable {
+            (sample_rate / 100.0).round()
+        } else {
+            0.0
+        };
         Frames {
             hop: hop as u32,
-            rate: sample_rate / hop,
+            rate: if usable { sample_rate / hop } else { 0.0 },
             k: 1.0 - ((-2.0 * PI * LOW) / sample_rate).exp(),
             one: 0.0,
             two: 0.0,
@@ -79,11 +89,15 @@ impl Frames {
         self.rate
     }
 
-    /// The frames that are complete with these samples.
+    /// The frames that are complete with these samples. A sample that is not a
+    /// finite number counts as silence.
     pub fn push(&mut self, samples: &[f32]) -> Vec<Frame> {
         let mut out = Vec::new();
+        if self.hop == 0 {
+            return out;
+        }
         for &v in samples {
-            let v = f64::from(v);
+            let v = if v.is_finite() { f64::from(v) } else { 0.0 };
             self.one += self.k * (v - self.one);
             self.two += self.k * (self.one - self.two);
             self.low += self.two * self.two;
@@ -175,7 +189,11 @@ impl Tracker {
     pub fn new(rate: f64) -> Tracker {
         Tracker {
             rate,
-            size: (KEPT * rate).round() as usize,
+            size: if FRAME_RATES.contains(&rate) {
+                (KEPT * rate).round() as usize
+            } else {
+                0
+            },
             kept: VecDeque::new(),
             said: VecDeque::new(),
             held: None,
@@ -192,7 +210,7 @@ impl Tracker {
     /// Nothing while it is not sure.
     pub fn estimate(&mut self) -> Option<Estimate> {
         let n = self.kept.len();
-        if (n as f64) < LEAST * self.rate {
+        if self.size == 0 || (n as f64) < LEAST * self.rate {
             return None;
         }
         let raw: Vec<f64> = self.kept.iter().map(|f| f.low + f.all).collect();
