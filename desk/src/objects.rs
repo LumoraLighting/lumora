@@ -187,7 +187,7 @@ pub fn plain(name: &str) -> String {
 
 /// With single spaces, if it can be a name. It must not look like a number, as
 /// both can be used to say which object is meant.
-fn check(name: &str) -> Result<String, String> {
+pub(crate) fn check(name: &str) -> Result<String, String> {
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     let plain = plain(&name);
     if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {

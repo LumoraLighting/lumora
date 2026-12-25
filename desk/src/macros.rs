@@ -58,6 +58,10 @@ fn shape(line: &str, sets: bool) -> Option<String> {
             let at = words.iter().position(|&w| w == "along" || w == "from")?;
             words.remove(at.checked_sub(1)?);
         }
+        // Removing is not a level.
+        "variable" if words.last() != Some(&"off") => {
+            words.pop();
+        }
         word if VALUES.contains(&word) => {
             words.pop();
         }

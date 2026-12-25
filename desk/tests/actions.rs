@@ -52,6 +52,7 @@ fn show() -> Runner {
         "priority 8 2 colour",
         "feature store iris",
         "curve store 0 0 100 50",
+        "variable store 40",
         "fader linear 2 dimmer",
         "fader linear 2 colour",
         "shift 2 3",

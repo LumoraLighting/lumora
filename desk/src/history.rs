@@ -117,6 +117,14 @@ fn plain(show: &Show) -> Value {
         for part in ["tempo", "pages", "plugins"] {
             parts.remove(part);
         }
+        // Nor the numbers of variables that were given.
+        if let Some(Value::Object(variables)) = parts.get_mut("variables") {
+            variables.remove("made");
+            let names = variables.get("names").and_then(Value::as_object);
+            if names.is_none_or(Map::is_empty) {
+                parts.remove("variables");
+            }
+        }
     }
     value
 }
@@ -247,7 +255,15 @@ impl Step {
         if print(&value) != *wanted {
             return Err(lost.into());
         }
+        // The numbers of those that are there, so that it can be loaded.
+        if let Some(variables) = value.get_mut("variables") {
+            let names = variables.get("names").and_then(Value::as_object);
+            let numbers = names.into_iter().flat_map(Map::keys);
+            let made = numbers.filter_map(|n| n.parse::<u16>().ok()).max();
+            variables["made"] = json!(made.unwrap_or(0));
+        }
         let mut new = Show::loads(&value.to_string())?;
+        new.variables.keep_made(&show.variables);
         new.tempo = show.tempo;
         let list = if new.lists.contains_key(&list) {
             list
