@@ -1749,3 +1749,23 @@ fn one_scale_is_set_or_all_of_them() {
     );
     refused(&mut r, "effect 1 set scale pan 101");
 }
+
+#[test]
+fn the_desk_tells_what_a_channel_can_be_added_for() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "effect 1 new random dimmer");
+    let all = r.view(0).unwrap()["attributes"].as_array().unwrap().clone();
+    assert!(all.iter().any(|a| a["moveable"] == false));
+    for a in all {
+        let name = a["name"].as_str().unwrap();
+        if name == "dimmer" {
+            continue;
+        }
+        let line = format!("effect 1 add {name}");
+        if a["moveable"] == true {
+            say(&mut r, &line);
+        } else {
+            assert!(refused(&mut r, &line).starts_with("no lamp has"), "{name}");
+        }
+    }
+}

@@ -352,10 +352,12 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .picture .lamp { fill: var(--panel); stroke: var(--text); stroke-width: 2; }
 .picture .lamps { fill: var(--text); font-size: 10px; text-anchor: middle; dominant-baseline: central; }
 .editor .channels { overflow-x: auto; }
-.editor .channels table { border-collapse: collapse; font-size: var(--size-small); }
+/* Not collapsed, as then the sticky column stops short of the edge. */
+.editor .channels table { border-collapse: separate; border-spacing: 0; font-size: var(--size-small); }
 .editor .channels th, .editor .channels td { padding: 2px 3px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }
 .editor .channels thead th { font-weight: var(--weight); color: var(--muted); }
-.editor .channels tr > th:first-child { position: sticky; left: 0; background: var(--panel); box-shadow: -4px 0 0 var(--panel); }
+/* Over the fields, also faded ones, and past the edge, which is not on a whole pixel. */
+.editor .channels tr > th:first-child { position: sticky; z-index: 1; left: -1px; padding-left: 4px; background: var(--panel); }
 .editor .channels td input { width: 5em; padding: 0 6px; font-size: var(--size); }
 .editor .channels td select { max-width: 9em; font-size: var(--size); }
 .editor .adding { flex-wrap: wrap; align-items: end; gap: var(--gap); }

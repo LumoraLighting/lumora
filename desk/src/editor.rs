@@ -2400,6 +2400,12 @@ impl Editor {
         how == Some(Transition::Fade)
     }
 
+    /// Whether an effect can move this on some patched lamp.
+    pub fn moveable(&self, attribute: &str) -> bool {
+        let all = self.kinds.having(&self.kinds.order, attribute);
+        all.iter().any(|t| self.fades(t, attribute))
+    }
+
     /// The first place in the rig that has the attribute.
     pub fn example(&self, attribute: &str) -> Option<Target> {
         let mut units = self.units.values();
@@ -3442,11 +3448,7 @@ impl Editor {
         }
         let mut found: Vec<String> = Vec::new();
         for &name in names {
-            let moves = self.is_attribute(name) && {
-                let all = self.kinds.having(&self.kinds.order, name);
-                all.iter().any(|t| self.fades(t, name))
-            };
-            if !moves {
+            if !(self.is_attribute(name) && self.moveable(name)) {
                 return Err(format!("no lamp has a {name} that an effect can move"));
             }
             if !found.iter().any(|f| f == name) {

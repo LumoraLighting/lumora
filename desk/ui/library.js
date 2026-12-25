@@ -394,9 +394,14 @@ function effectEditor(done) {
     drawnAs = key;
     drawShape(figure, effect, places);
     const what = { Linear: "Left to right is one cycle, up and down the movement.", Focus: "Across is pan, up is tilt.", Colour: "Across is hue, up is saturation." }[kind];
-    const changes = effect.order === "Bounce" || effect.order === "Random" ? " The order changes from cycle to cycle. This is the first one." : "";
+    // With an order that changes, the first cycle starts them one by one, so no
+    // one moment looks like this.
+    const changes = effect.order === "Bounce" || effect.order === "Random";
     const unknown = effect.order === "Random" && effect.seed === "New" ? " Each start has another order, so this is only an example." : "";
-    const label = `${what} Arrows show the direction. Numbers are the first lamps of ${places}${state.selection.length > 1 ? " selected" : ""}, when a cycle starts.${changes}${unknown}`;
+    const moment = changes
+      ? "placed to show only their order and spacing in the first cycle, not one moment. The order changes from cycle to cycle."
+      : "when a cycle starts.";
+    const label = `${what} Arrows show the direction. Numbers are the first lamps of ${places}${state.selection.length > 1 ? " selected" : ""}, ${moment}${unknown}`;
     setText(figureNote, label);
     figure.setAttribute("aria-label", `${title(is || "own")} shape. ${label}`);
   };
@@ -485,7 +490,7 @@ function effectEditor(done) {
       drawChannel(row.svg, effect, name, c);
       row.svg.setAttribute("aria-label", `${title(name)}: ${DRAWN_CYCLES} cycles of ${RANDOM_LAMPS} lamps`);
     }
-    const rest = state.attributes.map((a) => a.name).filter((a) => !(a in channels));
+    const rest = state.attributes.filter((a) => a.moveable && !(a.name in channels)).map((a) => a.name);
     const was = more.value;
     if (fillMore(rest) && rest.includes(was)) more.value = was;
     addChannel.disabled = !rest.length;
