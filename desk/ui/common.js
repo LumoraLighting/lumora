@@ -58,6 +58,10 @@ function make(tag, name, text) {
 // from the same movement replaces the one that waits.
 const waiting = [];
 let sending = false;
+let answeredAt = 0; // when the last command was answered
+let stateAsked = 0; // when the state that is shown was asked for
+/** Whether the state tells what has come of all that was sent. */
+const settled = () => !sending && !waiting.length && stateAsked > answeredAt;
 
 function send(lines, gesture = null, key = null) {
   const last = waiting[waiting.length - 1];
@@ -83,6 +87,7 @@ async function pump() {
       waiting.length = 0;
       say("Not sent. Lumora is not answering.", true);
     }
+    answeredAt = performance.now();
   }
   sending = false;
 }
@@ -97,6 +102,7 @@ let heard = 0; // when it came
 async function poll() {
   try {
     // Only what has changed comes, unless Lumora does not know what is here.
+    const asked = performance.now();
     const response = await fetch(`state?since=${known}`, { signal: AbortSignal.timeout(3000) });
     const news = await response.json();
     if (news.error) throw new Error(news.error);
@@ -106,6 +112,7 @@ async function poll() {
       if (Object.keys(news.units).length) state.units = Object.assign([...state.units], news.units);
     }
     known = news.count;
+    stateAsked = asked;
     heard = performance.now();
     draw();
     alertText(state.problem ? `Output problem: ${state.problem}` : "");
@@ -378,7 +385,7 @@ const duration = (up, down, delay) =>
 // -- effects ----------------------------------------------------------------
 
 // Pan with tilt, and the three inks, are handled as one effect.
-const TOGETHER = { circle: ["Circle", POSITION], colour: ["Colour", COLOUR] };
+const TOGETHER = { circle: ["Circle", POSITION], colour: ["Colour", COLOUR], position: ["Pan and tilt", POSITION] };
 
 function effectLines(shape, on, to) {
   if (on === "circle") return [`circle ${to}`];
@@ -393,6 +400,144 @@ const toBpm = (v) => {
 };
 const fromBpm = (bpm) => (1000 * Math.log(Math.max(bpm, 0.5) / 0.5)) / Math.log(600);
 
+/** The commands that start steps from the panel: two, to be changed in the row. */
+function firstSteps(on, to) {
+  if (on === "position") return [`steps pan -${to} ${to}`, "steps tilt 0 0"];
+  return [`steps ${on} 100 ${to}`];
+}
+
+// As many digits as it takes to send a value back as it is.
+const exact = (v) => (typeof v === "number" ? Number(v.toFixed(3)) : v);
+
+const NUMBER = /^([+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+))(%|°|deg|degrees)?$/i;
+/** Whether Lumora takes this as a step. All are looked at before any is sent,
+ *  so that no line of a change fails after another. */
+function isStep(value, position, mostDeg) {
+  if (typeof value === "number") return true;
+  const [, digits, unit = "%"] = NUMBER.exec(value) ?? [];
+  if (digits === undefined) return false;
+  const n = Number(digits.replace(",", "."));
+  if (unit === "%") return position ? Math.abs(n) <= 100 : n >= 0 && n <= 100;
+  return position && mostDeg !== null && Math.abs(n) <= mostDeg;
+}
+
+const stepText = (v) => String(typeof v === "number" ? Number(v.toFixed(1)) : v);
+
+/** The steps of a running effect: a field for each value, and Smooth. `values`
+ *  and `smooth` are what was last sent or heard, by attribute. */
+function stepList(on, attributes) {
+  const list = { values: null, smooth: {}, mostDeg: {}, selection: "", snaps: new Set() };
+  // The list is only for the units it was read from.
+  const current = () => list.values !== null && String(state.selection) === list.selection;
+  const smooths = () => attributes.filter((a) => !list.snaps.has(a));
+  // `steps` makes them jump, so Smooth goes with it.
+  const resend = () => send([
+    ...attributes.flatMap((a) => [
+      `steps ${a} ${list.values[a].map(exact).join(" ")}`,
+      ...(!list.snaps.has(a) && list.smooth[a] > 0 ? [`smooth ${a} ${exact(list.smooth[a])}`] : []),
+    ]),
+  ], newGesture());
+  const smooth = slider("Smooth", `smooth ${on}`, { min: 0, max: 100, step: 1 }, (v) => smooths().map((a) => {
+    list.smooth[a] = v;
+    return `smooth ${a} ${v}`;
+  }), percent);
+  const box = make("div", "steps");
+  const rows = make("ol");
+  const add = make("button", "", "Add step");
+  add.type = "button";
+  add.addEventListener("click", () => {
+    if (!current() || count() >= state.max_steps) return;
+    for (const a of attributes) list.values[a].push(list.values[a].at(-1));
+    paint();
+    resend();
+  });
+  const differs = make("p", "differs",
+    "The selected units differ. Shown is the first. A change here gives all of them this list and its Smooth.");
+  box.append(differs, rows, add);
+  const count = () => list.values[attributes[0]].length;
+
+  function stepRow(i) {
+    const e = make("li");
+    e.append(make("span", "", `Step ${i + 1}`));
+    const inputs = attributes.map((a) => {
+      const label = make("label", "", attributes.length > 1 ? title(a) : "");
+      const input = make("input");
+      Object.assign(input, { inputMode: "decimal", autocomplete: "off", size: 6 });
+      input.setAttribute("aria-label", `Step ${i + 1} of ${title(a)}`);
+      input.addEventListener("change", () => {
+        // Typed for other units, or in a list that has gone.
+        if (!current() || i >= count()) return list.values && paint(true);
+        // `10 deg` is one value.
+        const value = input.value.replace(/\s/g, "");
+        if (value === stepText(list.values[a][i])) return;
+        if (!isStep(value, POSITION.includes(a), list.mostDeg[a])) {
+          if (value) say(`${input.value} is not a value for ${a}. Nothing was sent.`, true);
+          return paint(true);
+        }
+        list.values[a][i] = value;
+        resend();
+      });
+      label.append(input, "%");
+      e.append(label);
+      return input;
+    });
+    const remove = make("button", "", "Remove");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Remove step ${i + 1}`);
+    remove.addEventListener("click", () => {
+      if (!current() || count() <= 2) return;
+      for (const a of attributes) list.values[a].splice(i, 1);
+      paint(true);
+      resend();
+    });
+    e.append(remove);
+    return { e, inputs, remove };
+  }
+
+  const shown = [];
+  /** `moved` if steps have changed places, so a focused field must follow. */
+  function paint(moved = false) {
+    while (shown.length > count()) shown.pop().e.remove();
+    while (shown.length < count()) {
+      shown.push(stepRow(shown.length));
+      rows.append(shown.at(-1).e);
+    }
+    shown.forEach((row, i) => {
+      attributes.forEach((a, k) => {
+        const input = row.inputs[k];
+        const v = list.values[a][i];
+        const text = stepText(v);
+        // Not while it is typed in.
+        if ((moved || document.activeElement !== input) && input.value !== text) input.value = text;
+      });
+      row.remove.disabled = count() <= 2;
+    });
+    add.disabled = count() >= state.max_steps;
+  }
+
+  list.draw = (found) => {
+    // What was sent is newer than a state that was asked for before.
+    let moved = false;
+    if (list.values === null || settled()) {
+      // What was typed for another selection is dropped.
+      moved = list.values === null || list.selection !== String(state.selection);
+      list.selection = String(state.selection);
+      for (const a of attributes) list.mostDeg[a] = found.get(a).most_deg;
+      list.values = Object.fromEntries(attributes.map((a) => [a, [...found.get(a).steps]]));
+      for (const a of attributes) list.smooth[a] = found.get(a).smooth;
+    }
+    list.snaps = new Set(state.attributes.filter((a) => a.snap).map((a) => a.name));
+    smooth.e.hidden = !smooths().length;
+    const smoothDiffers = smooths().some((a) => found.get(a).smooth_differs);
+    if (!smooth.e.hidden) smooth.set(Math.round(list.smooth[smooths()[0]]), smoothDiffers ? "differs" : undefined);
+    differs.hidden = !smoothDiffers && !attributes.some((a) => found.get(a).differs);
+    paint(moved);
+  };
+  list.smoothSlider = smooth;
+  list.box = box;
+  return list;
+}
+
 /** Starting effects, and a row for each that runs. `e` has the elements. */
 function effectsPanel(e) {
   let shownMoves = null;
@@ -403,7 +548,7 @@ function effectsPanel(e) {
     const before = e.on.value;
     e.on.replaceChildren();
     const has = (names) => names.every((n) => moves.includes(n));
-    const first = ["dimmer", "colour", "circle", "pan", "tilt"];
+    const first = ["dimmer", "colour", "circle", "position", "pan", "tilt"];
     const rest = moves.filter((n) => !first.includes(n));
     for (const name of [...first, ...rest]) {
       const group = TOGETHER[name];
@@ -419,12 +564,16 @@ function effectsPanel(e) {
 
   function chooseEffect() {
     const on = e.on.value;
-    const position = on === "circle" || POSITION.includes(on);
+    const position = ["circle", "position", ...POSITION].includes(on);
     e.toRow.hidden = on === "colour";
     e.colourRow.hidden = on !== "colour";
     e.toName.textContent = position ? "size" : "to";
     e.to.value = position ? 20 : 0;
-    for (const b of e.form.querySelectorAll("button")) b.hidden = on === "circle" && b.value !== "wave";
+    for (const b of e.form.querySelectorAll("button")) {
+      // Pan and tilt step together, and a colour has no steps here.
+      if (b.value === "steps") b.hidden = ["circle", "colour", ...POSITION].includes(on);
+      else b.hidden = on === "position" || (on === "circle" && b.value !== "wave");
+    }
     e.form.querySelector("[value=wave]").textContent = on === "circle" ? "Start" : "Wave";
   }
 
@@ -435,11 +584,14 @@ function effectsPanel(e) {
   }
 
   const effectRows = new Map();
-  function effectRow(on, attributes) {
+  function effectRow(on, attributes, stepped) {
     const position = on === "circle" || POSITION.includes(on);
     const row = { shape: "wave", e: make("div", "effect") };
     row.name = make("span");
-    if (on === "colour") {
+    if (stepped) {
+      row.steps = stepList(on, attributes);
+      row.to = row.steps.smoothSlider;
+    } else if (on === "colour") {
       const label = make("label", "", "To ");
       const input = make("input");
       input.type = "color";
@@ -479,6 +631,7 @@ function effectsPanel(e) {
     const stop = make("button", "", "Stop");
     stop.addEventListener("click", () => run(...attributes.map((a) => `stop ${a}`)));
     row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop);
+    if (stepped) row.e.append(row.steps.box);
     e.running.append(row.e);
     return row;
   }
@@ -487,21 +640,31 @@ function effectsPanel(e) {
     drawEffectChoice(attributes);
     for (const f of e.form.elements) f.disabled = !enabled;
     const found = new Map(attributes.filter((a) => a.effect).map((a) => [a.name, a.effect]));
+    const stepped = (n) => found.get(n)?.name === "steps";
     const shown = new Map();
-    for (const [on, [, names]] of Object.entries(TOGETHER)) {
-      if (!names.every((n) => found.has(n))) continue;
-      shown.set(on, names);
+    // Steps of pan and tilt are one list if they have as many of them.
+    if (POSITION.every(stepped) && found.get("pan").steps.length === found.get("tilt").steps.length)
+      shown.set("position", POSITION);
+    for (const on of ["circle", "colour"]) {
+      const names = TOGETHER[on][1];
+      if (names.every((n) => found.has(n) && !stepped(n))) shown.set(on, names);
     }
     for (const name of found.keys())
       if (![...shown.values()].some((names) => names.includes(name))) shown.set(name, [name]);
-    for (const [on, row] of effectRows) row.e.hidden = !shown.has(on);
-    for (const [on, names] of shown) {
-      if (!effectRows.has(on)) effectRows.set(on, effectRow(on, names));
-      const row = effectRows.get(on);
+    // A list of steps looks different from other effects.
+    const keys = new Map([...shown].map(([on, names]) => [stepped(names[0]) ? `${on} steps` : on, [on, names]]));
+    for (const [key, row] of effectRows) {
+      row.e.hidden = !keys.has(key);
+      if (row.e.hidden && row.steps) row.steps.values = null;
+    }
+    for (const [key, [on, names]] of keys) {
+      if (!effectRows.has(key)) effectRows.set(key, effectRow(on, names, stepped(names[0])));
+      const row = effectRows.get(key);
       const effect = found.get(names[0]);
       row.shape = effect.name;
       row.name.textContent = on === "circle" ? "Circle" : `${TOGETHER[on]?.[0] ?? title(on)} ${effect.name}`;
-      row.to.set(on === "colour" ? hexOf((c) => found.get(c).to / 100) : effect.to);
+      if (row.steps) row.steps.draw(found);
+      else row.to.set(on === "colour" ? hexOf((c) => found.get(c).to / 100) : effect.to);
       const pace = effect.beats ?? 0;
       if (![...row.pace.options].some((o) => Number(o.value) === pace)) addPace(row, pace);
       if (document.activeElement !== row.pace || row.paceShown !== pace) row.pace.value = pace;
@@ -518,7 +681,9 @@ function effectsPanel(e) {
     event.preventDefault();
     const on = e.on.value;
     const to = on === "colour" ? e.colour.value : e.to.value.trim();
-    run(...effectLines(event.submitter?.value ?? "wave", on, to));
+    // Enter presses the first button, also when it is hidden.
+    const shape = on === "position" ? "steps" : event.submitter?.value ?? "wave";
+    run(...(shape === "steps" ? firstSteps(on, to) : effectLines(shape, on, to)));
   });
   return draw;
 }

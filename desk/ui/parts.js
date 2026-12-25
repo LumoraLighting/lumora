@@ -1559,7 +1559,7 @@ const parts = {
       const [colourRow, colour] = [make("label", "", "to "), make("input")];
       Object.assign(colour, { type: "color", value: "#0040ff" });
       colourRow.append(colour);
-      form.append(on, toRow, colourRow, ...["Wave", "Chase", "Step", "Ramp"].map((text) => Object.assign(make("button", "", text), { value: text.toLowerCase() })));
+      form.append(on, toRow, colourRow, ...["Wave", "Chase", "Step", "Ramp", "Steps"].map((text) => Object.assign(make("button", "", text), { value: text.toLowerCase() })));
       const running = make("div", "running");
       const none = make("p", "none");
       body.append(form, none, running);

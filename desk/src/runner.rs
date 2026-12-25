@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lumora_engine::cells;
 use lumora_engine::client::Client;
 use lumora_engine::cues::{CueList, Shift};
-use lumora_engine::effects::{self, Param, NO_OFFSET, SPEED_UNIT};
+use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::formula::Formula;
 use lumora_engine::masters::{Holding, Masters};
@@ -1371,6 +1371,40 @@ impl Runner {
         })
     }
 
+    /// The value of each step on one unit, and the part of a step that is spent
+    /// gliding, both in percent. Steps of pan and tilt are movements, from -100
+    /// to 100. A unit that has no steps there has no values.
+    fn steps_of(
+        &self,
+        running: &BTreeMap<Key, u16>,
+        target: &Target,
+        attribute: &str,
+    ) -> (Vec<f64>, f64) {
+        let name = target.name(attribute);
+        let get = |p: Param| {
+            let key = (target.unit.clone(), p.of(&name));
+            let own = self.editor.own(&key.0, &key.1);
+            own.or_else(|| running.get(&key).copied()).unwrap_or(0)
+        };
+        let part = |v: f64| v * 100.0 / f64::from(u16::MAX);
+        if get(Param::Amount) == 0 || Form::from_code(get(Param::Form)) != Form::Steps {
+            return (Vec::new(), 0.0);
+        }
+        let value = |n: u8| {
+            let v = get(match n {
+                0 => Param::To,
+                n => Param::Next(n + 1),
+            });
+            match effects::is_position(attribute) {
+                true => part(f64::from(effects::offset_of(v))),
+                false => part(f64::from(v)),
+            }
+        };
+        let count = usize::from(get(Param::Steps)).clamp(2, effects::MAX_STEPS);
+        let values = (0..count).map(|n| value(n as u8)).collect();
+        (values, part(f64::from(get(Param::Width))))
+    }
+
     /// The effects that cues are running.
     fn running(&self, now_us: i64) -> Result<BTreeMap<Key, u16>, String> {
         let Answer::Targets(units) = self.link.ask(Ask::Targets, now_us)? else {
@@ -1668,6 +1702,37 @@ impl Runner {
             let physical = shown.and_then(real);
             let physical = physical.filter(|p| having.iter().all(|t| real(t) == Some(*p)));
             let offset = self.editor.offset_on(&running, name);
+            let effect = self.editor.effect_on(&running, name).map(|e| {
+                let mut out = json!({
+                    "name": e.name,
+                    "to": e.to,
+                    "bpm": e.bpm,
+                    "beats": e.beats,
+                    "spread": e.spread,
+                });
+                // As the first unit has them.
+                if let Some(t) = first.filter(|_| e.name == "steps") {
+                    let (values, smooth) = self.steps_of(&running, t, name);
+                    // Whether editing the list changes units that are not as the first.
+                    let others: Vec<_> = having[1..]
+                        .iter()
+                        .map(|o| self.steps_of(&running, o, name))
+                        .collect();
+                    out["differs"] = json!(others.iter().any(|(v, _)| *v != values));
+                    out["smooth_differs"] = json!(others.iter().any(|(_, s)| *s != smooth));
+                    // How many degrees a step can move on all of them.
+                    let span = |t: &Target| {
+                        let p = self.editor.profile(&t.unit)?.physical(&t.name(name))?;
+                        let (from, to) = p.ends();
+                        (p.unit().name() == "deg").then(|| (to - from).abs())
+                    };
+                    let spans: Option<Vec<_>> = having.iter().map(span).collect();
+                    out["most_deg"] = json!(spans.and_then(|s| s.into_iter().reduce(f64::min)));
+                    out["steps"] = json!(values);
+                    out["smooth"] = json!(smooth);
+                }
+                out
+            });
             json!({
                 "name": name,
                 "physical": physical.map(why::physical),
@@ -1681,13 +1746,7 @@ impl Runner {
                 // Nothing selected shows what there is.
                 "available": selection.is_empty() || first.is_some(),
                 "snap": snap == Some(Transition::Snap),
-                "effect": self.editor.effect_on(&running, name).map(|e| json!({
-                    "name": e.name,
-                    "to": e.to,
-                    "bpm": e.bpm,
-                    "beats": e.beats,
-                    "spread": e.spread,
-                })),
+                "effect": effect,
                 "moves": snap != Some(Transition::Snap),
                 "value": shown.and_then(of),
                 "mixed": having.iter().any(|id| Some(of(id)) != first.map(of)),
@@ -1876,6 +1935,7 @@ impl Runner {
             // Another each time something was edited.
             "edits": self.editor.revision(),
             "selection": numbers(selection),
+            "max_steps": effects::MAX_STEPS,
             "attributes": self.editor.attributes().iter().map(attribute).collect::<Vec<_>>(),
             "cues": cues,
             "lists": lists,
