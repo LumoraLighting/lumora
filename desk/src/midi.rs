@@ -15,7 +15,7 @@
 //! an input is closed or gone, [`What::LetGo`] comes for what it still held.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -221,7 +221,9 @@ struct Link {
     counts: Arc<Counts>,
     /// What has a place kept for its release.
     held: Bits,
-    closed: AtomicBool,
+    /// Locked while a message is taken and while all is let go, so that no
+    /// press can follow. Nothing waits while it has it.
+    closed: Mutex<bool>,
 }
 
 impl Link {
@@ -247,10 +249,12 @@ impl Link {
         let _ = self.queue.try_send(Queued { event, release });
     }
 
-    /// Take what came, without waiting.
+    /// Take what came. It waits only if the input is being closed, and then
+    /// only while what it held is put in the queue.
     fn came(&self, bytes: &[u8]) {
         let at = Instant::now();
-        if self.closed.load(Ordering::SeqCst) {
+        let closed = lock(&self.closed);
+        if *closed {
             return;
         }
         let Some(message) = read(bytes) else {
@@ -280,9 +284,10 @@ impl Link {
         self.send(at, What::Sent(message), false);
     }
 
-    /// Let go of all that is held. The input is closed before this.
+    /// Take no more, and let go of all that is held.
     fn let_go(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        let mut closed = lock(&self.closed);
+        *closed = true;
         let at = Instant::now();
         for bit in 0..self.held.len() * 64 {
             if self.unmark(bit) {
@@ -315,6 +320,13 @@ pub trait Backend {
     /// Open the input at `at` in what [`Backend::list`] gave last, and call
     /// `came` with each message.
     fn open(&mut self, at: usize, came: Came) -> Result<Self::Connection, String>;
+
+    /// Close an open input. `gone` says that the last list did not have it,
+    /// so that nothing more can come from it.
+    fn close(&mut self, connection: Self::Connection, gone: bool) {
+        let _ = gone;
+        drop(connection);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,7 +379,7 @@ fn label(name: &str, number: usize) -> String {
 struct Open<C> {
     id: String,
     link: Arc<Link>,
-    /// Dropped before the link lets go.
+    /// Closed before the link lets go.
     connection: Option<C>,
 }
 
@@ -432,8 +444,10 @@ impl<B: Backend> Hub<B> {
     /// Look for inputs, open those that are wanted and there, and close the
     /// others.
     pub fn scan(&mut self) {
+        let mut listed = false;
         let ports = match self.backend.list() {
             Ok(ports) => {
+                listed = true;
                 self.problem = None;
                 ports
             }
@@ -448,7 +462,12 @@ impl<B: Backend> Hub<B> {
             let want = slot.at.filter(|_| self.wanted.contains(&*label));
             // Closed also when it is another one to the system now.
             if want.is_none() || slot.open.as_ref().is_some_and(|o| o.id != slot.id) {
-                slot.open = None;
+                if let Some(mut open) = slot.open.take() {
+                    let gone = listed && ports.iter().all(|port| port.id != open.id);
+                    if let Some(connection) = open.connection.take() {
+                        self.backend.close(connection, gone);
+                    }
+                }
                 slot.failed = None;
             }
             let Some(at) = want.filter(|_| slot.open.is_none()) else {
@@ -459,7 +478,7 @@ impl<B: Backend> Hub<B> {
                 queue: self.queue.clone(),
                 counts: self.counts.clone(),
                 held: std::array::from_fn(|_| AtomicU64::new(0)),
-                closed: AtomicBool::new(false),
+                closed: Mutex::new(false),
             });
             let callback = link.clone();
             let came = Box::new(move |bytes: &[u8]| callback.came(bytes));
@@ -597,7 +616,7 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A thread that scans every [`LOOK`], until this is dropped.
+/// A thread that scans again and again, until this is dropped.
 pub struct Watcher {
     view: Arc<Mutex<View>>,
     wanted: Option<Sender<BTreeSet<String>>>,
@@ -605,8 +624,10 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// `backend` is made on the thread, which is the only one to use it.
+    /// It looks every `every`, which is [`LOOK`] but in tests. `backend` is
+    /// made on the thread, which is the only one to use it.
     pub fn start<B: Backend>(
+        every: Duration,
         backend: impl FnOnce() -> B + Send + 'static,
     ) -> Result<(Watcher, Events), String> {
         let (queue, events) = channel();
@@ -620,7 +641,7 @@ impl Watcher {
             loop {
                 if Instant::now() >= due {
                     hub.scan();
-                    due = Instant::now() + LOOK;
+                    due = Instant::now() + every;
                     *lock(&told) = View {
                         inputs: hub.inputs(),
                         problem: hub.problem().map(String::from),
@@ -685,10 +706,15 @@ mod system {
     }
 
     /// The MIDI of this computer.
+    ///
+    /// On macOS each [`MidiInput`] is a CoreMIDI client, which `coremidi`
+    /// never disposes of. So they are used again where that can be done.
     #[derive(Default)]
     pub struct Computer {
-        /// Kept, as macOS does not take well to the last client going away.
+        /// Kept for listing, as a new one for each look would pile up.
         lister: Option<MidiInput>,
+        /// Those that are not in use.
+        spare: Vec<MidiInput>,
         ports: Vec<MidiInputPort>,
     }
 
@@ -731,11 +757,30 @@ mod system {
 
         fn open(&mut self, at: usize, mut came: Came) -> Result<Self::Connection, String> {
             let port = self.ports.get(at).ok_or("it is gone")?;
-            let mut midi = client()?;
+            let mut midi = match self.spare.pop() {
+                Some(midi) => midi,
+                None => client()?,
+            };
             // Not used, and they can be long or come often.
             midi.ignore(Ignore::SysexAndActiveSense);
             midi.connect(port, CLIENT, move |_, bytes, ()| came(bytes), ())
-                .map_err(|e| format!("it cannot be opened: {e}"))
+                .map_err(|e| {
+                    let why = format!("it cannot be opened: {e}");
+                    // For the next try, which is at the next look.
+                    self.spare.push(e.into_inner());
+                    why
+                })
+        }
+
+        fn close(&mut self, connection: Self::Connection, gone: bool) {
+            // `close` gives the client back. On macOS `midir` 0.10 lets go of
+            // its lock there before the port is disposed of, and a message
+            // that comes in between panics. So one that is still there is
+            // dropped, which leaves its client behind: that happens only
+            // when it is no longer wanted.
+            if gone || cfg!(not(target_os = "macos")) {
+                self.spare.push(connection.close().0);
+            }
         }
     }
 }

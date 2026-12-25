@@ -17,7 +17,11 @@ type Callback = lumora_desk::midi::Came;
 struct System {
     ports: Vec<Port>,
     /// The callbacks of the open inputs, by id.
-    open: BTreeMap<String, Callback>,
+    open: BTreeMap<String, Shared>,
+    /// Those of closed ones, which a driver may still call.
+    late: Vec<Shared>,
+    /// What was closed, and whether it was said to be gone.
+    closed: Vec<(String, bool)>,
     opens: usize,
     refuse: bool,
     broken: bool,
@@ -30,9 +34,13 @@ struct Connection(Fake, String);
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.0 .0.lock().unwrap().open.remove(&self.1);
+        let mut system = self.0 .0.lock().unwrap();
+        let callback = system.open.remove(&self.1);
+        system.late.extend(callback);
     }
 }
+
+type Shared = Arc<Mutex<Callback>>;
 
 impl Fake {
     /// The ids and names of what is plugged in.
@@ -45,8 +53,18 @@ impl Fake {
     }
 
     fn send(&self, id: &str, bytes: &[u8]) {
-        let mut system = self.0.lock().unwrap();
-        (system.open.get_mut(id).expect("not open"))(bytes);
+        let callback = self.callback(id);
+        (callback.lock().unwrap())(bytes);
+    }
+
+    fn callback(&self, id: &str) -> Shared {
+        self.0
+            .lock()
+            .unwrap()
+            .open
+            .get(id)
+            .expect("not open")
+            .clone()
     }
 
     fn open(&self) -> Vec<String> {
@@ -71,9 +89,14 @@ impl Backend for Fake {
             return Err("in use".into());
         }
         let id = system.ports[at].id.clone();
-        system.open.insert(id.clone(), came);
+        system.open.insert(id.clone(), Arc::new(Mutex::new(came)));
         system.opens += 1;
         Ok(Connection(self.clone(), id))
+    }
+
+    fn close(&mut self, connection: Connection, gone: bool) {
+        let closed = (connection.1.clone(), gone);
+        self.0.lock().unwrap().closed.push(closed);
     }
 }
 
@@ -257,6 +280,7 @@ fn only_what_is_wanted_is_open() {
     hub.set_wanted(wanted(&[]));
     hub.scan();
     assert_eq!(fake.open(), [""; 0]);
+    assert_eq!(fake.0.lock().unwrap().closed, [("2".into(), false)]);
 }
 
 #[test]
@@ -291,6 +315,62 @@ fn one_is_plugged_in_taken_out_and_back() {
     assert_eq!(states(&hub), [("Pad".into(), State::Open)]);
     assert_eq!(fake.open(), ["9"]);
     assert_eq!(whats(&events), []);
+}
+
+#[test]
+fn one_with_another_id_is_opened_again() {
+    let (fake, mut hub, events) = pad();
+    fake.send("1", &[0x90, 36, 100]);
+    // Taken out and put back between two looks.
+    fake.plug(&[("9", "Pad")]);
+    hub.scan();
+    assert_eq!(fake.open(), ["9"]);
+    assert_eq!(fake.0.lock().unwrap().closed, [("1".into(), true)]);
+    assert_eq!(states(&hub), [("Pad".into(), State::Open)]);
+    assert_eq!(whats(&events), [What::Sent(on(36)), What::LetGo(off(36))]);
+    fake.send("9", &[0xf8]);
+    assert_eq!(whats(&events), [What::Sent(Message::Clock)]);
+}
+
+#[test]
+fn nothing_is_taken_from_one_that_is_closed() {
+    let (fake, mut hub, events) = pad();
+    let late = fake.callback("1");
+    hub.set_wanted(wanted(&[]));
+    hub.scan();
+    for bytes in [&[0x90, 36, 100][..], &[0xb0, 7, 127], &[0xf8]] {
+        (late.lock().unwrap())(bytes);
+    }
+    assert_eq!(whats(&events), []);
+}
+
+#[test]
+fn a_press_that_comes_while_it_closes_is_let_go() {
+    for _ in 0..200 {
+        let (fake, mut hub, events) = pad();
+        let callback = fake.callback("1");
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let start = started.clone();
+        let presses = std::thread::spawn(move || {
+            start.wait();
+            for note in 0..128 {
+                (callback.lock().unwrap())(&[0x90, note, 100]);
+            }
+        });
+        started.wait();
+        hub.set_wanted(wanted(&[]));
+        hub.scan();
+        presses.join().unwrap();
+        let mut down = BTreeSet::new();
+        for what in whats(&events) {
+            match what {
+                What::Sent(Message::NoteOn { note, .. }) => assert!(down.insert(note)),
+                What::LetGo(Message::NoteOff { note, .. }) => assert!(down.remove(&note)),
+                what => panic!("{what:?}"),
+            }
+        }
+        assert_eq!(down, BTreeSet::new());
+    }
 }
 
 #[test]
@@ -478,7 +558,8 @@ fn the_places_for_releases_are_bounded_and_come_back() {
 fn the_watcher_looks_by_itself() {
     let fake = Fake::default();
     let backend = fake.clone();
-    let (watcher, events) = Watcher::start(move || backend).unwrap();
+    let every = Duration::from_millis(20);
+    let (watcher, events) = Watcher::start(every, move || backend).unwrap();
     watcher.set_wanted(wanted(&["Pad"]));
     let soon = |done: &dyn Fn() -> bool| {
         let started = Instant::now();
@@ -487,9 +568,11 @@ fn the_watcher_looks_by_itself() {
             std::thread::sleep(Duration::from_millis(10));
         }
     };
-    // Plugged in later.
+    let is = |state: State| watcher.view().inputs.iter().any(|i| i.state == state);
+    // The look that the order made is over, so only the next can find it.
+    soon(&|| is(State::Missing));
     fake.plug(&[("1", "Pad")]);
-    soon(&|| watcher.view().inputs.iter().any(|i| i.state == State::Open));
+    soon(&|| is(State::Open));
     fake.send("1", &[0xfa]);
     let came = events.recv_timeout(Duration::from_secs(20)).unwrap();
     assert_eq!(came.what, What::Sent(Message::Start));
