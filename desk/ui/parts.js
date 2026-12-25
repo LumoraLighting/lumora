@@ -657,6 +657,241 @@ function objects(body, { word, first = [], use, again, none, types = false }) {
   return draw;
 }
 
+// -- the setlist ---------------------------------------------------------------
+
+// Songs have numbers only, and a number can be another song by the time it is
+// used. So a song is followed by its name and its command, which is kept by id,
+// and its number is looked up when the state tells all that was sent before.
+const songJobs = [];
+let songClock = null;
+const SONG_WAIT = 10000; // ms before what could not be sent is given up
+function songTurn(job) {
+  songJobs.push({ job, since: performance.now() });
+  if (songClock === null) songPump();
+}
+function songPump() {
+  songClock = null;
+  if (!songJobs.length) return;
+  if (settled()) songJobs.shift().job();
+  else if (performance.now() - songJobs[0].since > SONG_WAIT) {
+    songJobs.length = 0;
+    say("Lumora is not answering. The setlist was not changed.", true);
+  }
+  if (songJobs.length) songClock = setTimeout(songPump, 30);
+}
+const songCommand = (s) => JSON.stringify(s.command?.[0] ?? null);
+function songRef(at) {
+  const s = state.songs[at];
+  return { at, name: s.name, line: songCommand(s), unique: state.songs.filter((o) => o.name === s.name).length === 1 };
+}
+/** Where the song of `ref` is now, or -1 if it cannot be told. */
+function songAt(ref) {
+  const songs = state.songs;
+  const is = (i, name) => songs[i]?.name === name && songCommand(songs[i]) === ref.line;
+  const all = songs.map((_, i) => i);
+  const nearest = (found) => found.sort((a, b) => Math.abs(a - ref.at) - Math.abs(b - ref.at))[0] ?? -1;
+  let i = is(ref.at, ref.name) ? ref.at : -1;
+  // A new name that was refused.
+  if (i < 0 && ref.was !== undefined && is(ref.at, ref.was)) [i, ref.name] = [ref.at, ref.was];
+  if (i < 0) i = nearest(all.filter((n) => is(n, ref.name)));
+  // Its command has changed. Of songs with one name, this cannot be told.
+  if (i < 0 && ref.loose && songs[ref.at]?.name === ref.name) i = ref.at;
+  if (i < 0 && ref.unique) {
+    const named = all.filter((n) => songs[n].name === ref.name);
+    if (named.length === 1) i = named[0];
+  }
+  if (i >= 0) Object.assign(ref, songRef(i), { loose: false, was: undefined });
+  return i;
+}
+
+/** The songs in order, with the current one marked. While they are edited, a
+ *  press chooses one to change instead of going to it. */
+function setlist(body) {
+  const box = make("div", "setlist");
+  const play = make("div", "setlist-play");
+  // At once, unless a change is still on its way.
+  const step = (line) => songTurn(() => run(line));
+  play.append(button("Back", () => step("song back")), button("Next", () => step("song next")));
+  const scroll = make("div", "setlist-scroll");
+  const rows = make("ol", "setlist-songs");
+  const none = make("p", "none", "No songs yet. Write the name of one below and add it.");
+  scroll.append(none, rows);
+
+  const change = make("form", "setlist-change");
+  const name = field("Name", { ariaLabel: "Name of the song", maxLength: 60 });
+  const command = field("Command, such as c 5", { ariaLabel: "What the song does", spellcheck: false, autocapitalize: "off" });
+  const does = make("p", "setlist-does");
+  const up = button("Up", () => move(-1));
+  const down = button("Down", () => move(1));
+  const remove = button("Remove", () => {
+    change_((n) => `song ${n} off`);
+    chosen = null;
+    draw();
+  });
+  const done = button("Done", () => turn(false));
+  const tools = make("div", "setlist-tools");
+  tools.append(up, down, remove, done);
+  change.append(name, command, does, tools);
+
+  const form = make("form", "setlist-add");
+  const fresh = field("Name of a new song", { maxLength: 60 });
+  const edit = button("Edit", () => turn(true));
+  form.append(fresh, make("button", "", "Add"), edit);
+  box.append(play, scroll, change, form);
+  body.append(box);
+
+  let editing = false;
+  let chosen = null; // the song that is being changed, followed as by `songAt`
+  let loaded = {}; // what was put in the fields
+  let current = null; // the song that was last scrolled to
+  const oneLine = (text) => text.replace(/\s+/g, " ").trim();
+
+  /** Send `line` for the chosen song with the number it has then. */
+  function change_(line, after = () => {}) {
+    const ref = chosen;
+    songTurn(() => {
+      const at = songAt(ref);
+      if (at < 0) return say(`The setlist has changed. ${ref.name} was not changed.`, true);
+      ask(line(at + 1));
+      after(ref, at);
+    });
+  }
+  function move(by) {
+    const ref = chosen;
+    songTurn(() => {
+      const at = songAt(ref);
+      if (at < 0) return say(`The setlist has changed. ${ref.name} was not moved.`, true);
+      const to = at + by;
+      if (to < 0 || to >= state.songs.length) return;
+      ask(`song ${at + 1} move ${to + 1}`);
+      ref.at = to;
+    });
+  }
+  /** A field was left with something new in it. */
+  function keep(input, line, after) {
+    const typed = input.value;
+    const before = loaded[input.ariaLabel];
+    loaded[input.ariaLabel] = typed;
+    const ref = chosen;
+    let sent = false;
+    change_(line, (r, at) => { sent = true; after(r, at); });
+    // What was refused stays in the field, to be put right.
+    songTurn(() => {
+      if (chosen !== ref || input.value !== typed) return;
+      const now = sent && songAt(ref) >= 0 ? shownIn(input, state.songs[ref.at]) : before;
+      if (now === before && typed !== before) loaded[input.ariaLabel] = before;
+    });
+  }
+  const shownIn = (input, s) => (input === name ? s.name : (s.command?.[1] ?? ""));
+  name.addEventListener("change", () => {
+    const text = oneLine(name.value);
+    if (!chosen) return;
+    if (!text) {
+      name.value = loaded[name.ariaLabel];
+      return say("A song needs a name.", true);
+    }
+    name.value = text;
+    keep(name, (n) => `song ${n} name ${text}`, (ref) => Object.assign(ref, { was: ref.name, name: text }));
+  });
+  command.addEventListener("change", () => {
+    const text = oneLine(command.value);
+    if (!chosen) return;
+    if (!text) {
+      command.value = loaded[command.ariaLabel];
+      return say("A command cannot be emptied. Remove the song and add it again.", true);
+    }
+    command.value = text;
+    keep(command, (n) => `song ${n} do ${text}`, (ref) => { ref.loose = true; });
+  });
+  change.addEventListener("submit", (event) => { event.preventDefault(); document.activeElement.blur(); });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const text = oneLine(fresh.value);
+    if (!text) return say("Give the song a name first.", true);
+    songTurn(() => ask(`song add ${text}`));
+    fresh.value = "";
+  });
+
+  function turn(on) {
+    editing = on;
+    chosen = null;
+    draw();
+  }
+  function choose(ref) {
+    chosen = { ...ref };
+    loaded = {};
+    name.value = command.value = "";
+    draw();
+  }
+  /** Buttons stay where they are, so that none vanishes under a finger. */
+  function row() {
+    const li = make("li");
+    const b = button("", () => (editing ? choose(li.ref) : songTurn(() => {
+      const at = songAt(li.ref);
+      if (at < 0) return say(`The setlist has changed. ${li.ref.name} was not started.`, true);
+      run(`song go ${at + 1}`);
+    })));
+    b.append(make("small"), make("b"), make("span"));
+    li.append(b);
+    return li;
+  }
+
+  function draw() {
+    const songs = state.songs ?? [];
+    if (!songs.length) editing = false;
+    // Only a state that has all that was sent says where the chosen song is.
+    const known = chosen && settled() && !songJobs.length;
+    let gone = false;
+    if (known && songAt(chosen) < 0) {
+      // What is typed is not thrown away under the hands.
+      const typing = [name, command].some((f) => document.activeElement === f || f.value !== (loaded[f.ariaLabel] ?? ""));
+      if (typing) gone = true;
+      else chosen = null;
+    }
+    while (rows.children.length > songs.length) rows.lastChild.remove();
+    while (rows.children.length < songs.length) rows.append(row());
+    songs.forEach((s, i) => {
+      const li = rows.children[i];
+      li.ref = songRef(i);
+      const b = li.firstChild;
+      const [number, called, about] = b.children;
+      setText(number, String(i + 1));
+      setText(called, s.name);
+      setText(about, s.command?.[2] ?? "");
+      if (state.song === i + 1) b.setAttribute("aria-current", "true");
+      else b.removeAttribute("aria-current");
+      if (editing) b.setAttribute("aria-pressed", Boolean(chosen) && chosen.at === i);
+      else b.removeAttribute("aria-pressed");
+    });
+    none.hidden = songs.length > 0;
+    if (state.song !== current) {
+      current = state.song;
+      const li = rows.children[current - 1];
+      if (li) inSight(scroll, li);
+    }
+    play.hidden = editing;
+    edit.hidden = editing || !songs.length;
+    change.hidden = !editing;
+    const s = chosen && !gone ? songs[chosen.at] : null;
+    name.hidden = command.hidden = up.hidden = down.hidden = remove.hidden = !chosen;
+    if (!chosen) return setText(does, "Press the song you want to change.");
+    up.disabled = down.disabled = remove.disabled = gone;
+    if (gone) return setText(does, "This song is no longer in the setlist.");
+    if (!s || !(known || loaded[name.ariaLabel] === undefined)) return;
+    up.disabled = chosen.at === 0;
+    down.disabled = chosen.at === songs.length - 1;
+    setText(does, s.command ? s.command[2] : "Does nothing yet.");
+    for (const input of [name, command]) {
+      const value = shownIn(input, s);
+      // What is being typed stays, whatever else is changed.
+      if (input.value !== (loaded[input.ariaLabel] ?? "")) continue;
+      if (input.value !== value) input.value = value;
+      loaded[input.ariaLabel] = value;
+    }
+  }
+  return { draw };
+}
+
 const NEW_EFFECTS = ["step", "absolute", "linear", "focus", "colour", "random"];
 /** The kind of a library effect, as `effect N new KIND` names it. */
 const effectKind = ({ kind }) => {
@@ -2506,6 +2741,11 @@ const parts = {
       };
       return { draw };
     },
+  },
+
+  setlist: {
+    name: "Setlist", about: "The songs in order. Press one to go to it, or go back and forth", group: CUES, size: [340, 420],
+    make: setlist,
   },
 
   masters: {
