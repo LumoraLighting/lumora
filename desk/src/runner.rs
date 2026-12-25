@@ -2043,6 +2043,7 @@ impl Runner {
                 });
                 if let Some(library) = &e.library {
                     out["library"] = json!(library);
+                    out["rate"] = json!(e.rate);
                 }
                 // As the unit that the effect is told from has them.
                 if let Some(t) = (e.name == "steps").then_some(&e.of) {
@@ -2175,12 +2176,16 @@ impl Runner {
             out
         });
         let presets: Vec<Value> = presets.collect();
+        let library_on = self.editor.library_on(&running);
         let effects = show.effects.iter().map(|(id, e)| {
             let mut out = object(id, &e.about);
             out["engine_number"] = json!(e.holds.engine_number());
             out["effect"] = e.holds.json();
             if self.left_out().contains(id) {
                 out["left_out"] = json!(true);
+            }
+            if library_on.all.contains(&e.holds.engine_number()) {
+                out["on"] = json!(true);
             }
             out
         });
@@ -2287,6 +2292,7 @@ impl Runner {
             "groups": show.groups.iter().map(group).collect::<Vec<_>>(),
             "presets": presets,
             "effects": effects,
+            "library_on": library_on.first.map(|(size, rate)| json!({ "size": size, "rate": rate })),
             "targets": show.targets.iter().map(target).collect::<Vec<_>>(),
             "macros": macros,
             "features": show.features,

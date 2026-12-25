@@ -655,6 +655,60 @@ function objects(body, { word, first = [], use, again, none, types = false }) {
   return draw;
 }
 
+const NEW_EFFECTS = ["step", "absolute", "linear", "focus", "colour", "random"];
+/** The kind of a library effect, as `effect N new KIND` names it. */
+const effectKind = ({ kind }) => {
+  const [name, of] = Object.entries(kind)[0];
+  return title((name === "Relative" ? Object.keys(of.moves)[0] : name).toLowerCase());
+};
+
+/** The effects of the library as buttons, and what is done with them. */
+function effectLibrary(body) {
+  const box = make("div", "many library");
+  const tiles = make("div", "tiles");
+  const controls = make("div", "of-library");
+  const sliders = librarySliders();
+  const off = button("Off", () => ask("effect off"));
+  off.title = "End the library effects on the selection";
+  controls.append(sliders.size.e, sliders.rate.e, off);
+  const add = make("div", "row new");
+  add.setAttribute("role", "group");
+  add.setAttribute("aria-label", "New effect");
+  let made = 0; // the number that was asked for last
+  add.append(make("span", "", "New"), ...NEW_EFFECTS.map((kind) => {
+    const b = button(title(kind), () => {
+      const used = new Set(state.effects.map((o) => Number(o.number)));
+      let n = 1;
+      // The state may not tell yet of the one that was just asked for.
+      while (used.has(n) || (!settled() && n <= made)) n++;
+      made = n;
+      ask(`effect ${n} new ${kind}`);
+    });
+    b.setAttribute("aria-label", `New ${kind} effect`);
+    return b;
+  }));
+  box.append(tiles, controls, add);
+  body.append(box);
+  const fill = filled(tiles, ([number, name, colour, kind, on, leftOut, about]) => {
+    if (number === null) return make("p", "none", "No effects yet. Make one with New.");
+    const b = button("", () => ask(`effect ${number}`));
+    b.append(make("small", "", number), make("span", "", name), make("small", "kind", leftOut ? `${kind}, not played` : kind));
+    b.title = about;
+    b.className = `object${on ? " on" : ""}`;
+    b.ariaPressed = on;
+    marked(b, colour);
+    return b;
+  });
+  return {
+    draw() {
+      const all = state.effects.map((o) => [o.number, o.name, o.colour, effectKind(o.effect), Boolean(o.on), Boolean(o.left_out), marksOn(o)]);
+      fill(all.length ? all : [[null]]);
+      sliders.draw(state.library_on);
+      off.disabled = !state.library_on;
+    },
+  };
+}
+
 // Values that can have a time of their own. Single attributes can get one with a
 // command, and then have a row as well.
 const OWN = ["dimmer", "position", "colour", "beam"];
@@ -1818,6 +1872,11 @@ const parts = {
         setText(none, state.selection.length ? "No effect is running on these units." : "Select units to start an effect.");
       } };
     },
+  },
+
+  library: {
+    name: "Effect library", about: "The effects of the show as buttons, with size and rate", group: LIGHT, size: [380, 360],
+    make: effectLibrary,
   },
 
   cells: {

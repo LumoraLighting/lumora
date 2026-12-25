@@ -1648,3 +1648,33 @@ fn an_attribute_new_in_an_effect_runs_after_it_is_put_on_again() {
     let help = lumora_desk::actions::help("effect").unwrap();
     assert!(help.contains("put it on again"));
 }
+
+#[test]
+fn the_desk_is_told_what_runs_on_the_selection() {
+    let mut r = open("{}").unwrap();
+    say(&mut r, "effect 1 new random");
+    say(&mut r, "effect 2 new focus");
+    say(&mut r, "f 1 thru 2");
+    say(&mut r, "effect 1");
+    say(&mut r, "effect size 40");
+    let view = r.view(0).unwrap();
+    assert_eq!(view["effects"][0]["on"], true);
+    assert_eq!(view["effects"][1].get("on"), None);
+    assert_eq!(view["library_on"]["rate"], 100.0);
+    assert!((view["library_on"]["size"].as_f64().unwrap() - 40.0).abs() < 0.01);
+    // Not on all of them.
+    say(&mut r, "f 1 thru 3");
+    assert_eq!(r.view(0).unwrap()["effects"][0].get("on"), None);
+    // On the beat a rate does not count.
+    say(&mut r, "effect 2 set beats 4");
+    say(&mut r, "effect 2");
+    say(&mut r, "beats pan keep on 2");
+    let view = r.view(0).unwrap();
+    assert_eq!(view["library_on"]["rate"], Value::Null);
+    let all = view["attributes"].as_array().unwrap();
+    let pan = all.iter().find(|a| a["name"] == "pan").unwrap();
+    assert_eq!(pan["effect"]["rate"], Value::Null);
+    assert_eq!(pan["effect"]["master"], 2);
+    say(&mut r, "effect off");
+    assert_eq!(r.view(0).unwrap()["library_on"], Value::Null);
+}

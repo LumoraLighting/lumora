@@ -75,6 +75,19 @@ pub struct Effect {
     pub speed_by: Option<u16>,
     /// The name of the library effect, if `name` is `library`.
     pub library: Option<String>,
+    /// Its rate in percent. `None` if it is on the beat, so a rate does not
+    /// count, and for other effects.
+    pub rate: Option<f64>,
+}
+
+/// The library effects on the selection.
+#[derive(Debug, Default)]
+pub struct LibraryOn {
+    /// The engine numbers of those that run on all of the selected units.
+    pub all: BTreeSet<u16>,
+    /// The size and rate in percent of the first that runs, if one does. The
+    /// rate is `None` if one is on the beat, as `effect rate` is then refused.
+    pub first: Option<(f64, Option<f64>)>,
 }
 
 /// The rate of a library effect that is as it was made.
@@ -655,8 +668,8 @@ fn place_again(new: &mut Values, given: &[Vec<Key>], preset: &Preset) {
     }
 }
 
-/// Whether the effect itself counts this attribute in beats.
-fn in_beats(effect: &library::Effect, attribute: &str) -> bool {
+/// The cycle that the effect itself has for this attribute.
+fn cycle_in(effect: &library::Effect, attribute: &str) -> library::Cycle {
     let channel = match &effect.kind {
         library::Kind::Random(channels) => {
             let plain = cells::plain(attribute).0;
@@ -664,8 +677,12 @@ fn in_beats(effect: &library::Effect, attribute: &str) -> bool {
         }
         _ => None,
     };
-    let cycle = channel.map_or(effect.cycle, |c| c.cycle);
-    matches!(cycle, library::Cycle::Beats { .. })
+    channel.map_or(effect.cycle, |c| c.cycle)
+}
+
+/// Whether the effect itself counts this attribute in beats.
+fn in_beats(effect: &library::Effect, attribute: &str) -> bool {
+    matches!(cycle_in(effect, attribute), library::Cycle::Beats { .. })
 }
 
 /// Where unit `i` of `n` starts, so that the first one leads.
@@ -4504,11 +4521,28 @@ impl Editor {
             let own = get(p).unwrap_or(0);
             all.all(|t| value(t, p).unwrap_or(0) == own).then_some(own)
         };
-        let paced =
-            |t: &&Target| runs(t) && !follows(t) && value(t, Param::Beats).is_some_and(|b| b > 0);
+        // The effect of the library that a unit plays.
+        let made = |t: &Target| {
+            (value(t, Param::Form) == Some(Form::Library.code()))
+                .then(|| self.stored_effect(value(t, Param::Effect).unwrap_or(0)))
+                .flatten()
+        };
+        // The master that the effect of the library goes by, if it has beats.
+        let its = |t: &Target| match cycle_in(made(t)?, &t.name(attribute)) {
+            library::Cycle::Beats { master, .. } => Some(master),
+            library::Cycle::Time(_) => None,
+        };
+        let paced = |t: &&Target| {
+            runs(t)
+                && !follows(t)
+                && (value(t, Param::Beats).is_some_and(|b| b > 0) || its(t).is_some())
+        };
         let mut masters = units.iter().filter(paced);
-        // None is number 1.
-        let on = |t| value(t, Param::Master).unwrap_or(0).max(1);
+        // None is that of the effect, or number 1.
+        let on = |t: &Target| {
+            let own = value(t, Param::Master).filter(|&m| m > 0);
+            own.or_else(|| its(t)).unwrap_or(0).max(1)
+        };
         let master = masters.next().map(|first| {
             let first = on(first);
             match masters.all(|t| on(t) == first) {
@@ -4521,8 +4555,12 @@ impl Editor {
             found.map_or_else(String::new, |(_, about)| about.name.clone())
         });
         let own = library.is_none();
+        let on_beat = get(Param::Beats).is_some_and(|b| b > 0)
+            || made(of).is_some_and(|e| in_beats(e, &of.name(attribute)));
+        let rate = (!own && !on_beat).then(|| f64::from(get(Param::Speed).unwrap_or(0)) / 100.0);
         Some(Effect {
             library,
+            rate,
             master,
             of: of.clone(),
             name: match form {
@@ -4555,6 +4593,51 @@ impl Editor {
             size_by: by(Param::Sizeby),
             speed_by: by(Param::Speedby),
         })
+    }
+
+    fn stored_effect(&self, number: u16) -> Option<&library::Effect> {
+        let mut all = self.state.show.effects.iter();
+        let found = all.find(|(_, e)| e.holds.engine_number() == number);
+        found.map(|(_, e)| e.holds.effect())
+    }
+
+    /// See [`LibraryOn`].
+    pub fn library_on(&self, running: &Running) -> LibraryOn {
+        let mut found = LibraryOn::default();
+        if self.state.show.effects.is_empty() {
+            return found;
+        }
+        let mut all: Option<BTreeSet<u16>> = None;
+        let mut on_beat = false;
+        for id in &self.selection {
+            let mut here = BTreeSet::new();
+            for attribute in &self.attributes {
+                for t in self.kinds.having(std::slice::from_ref(id), attribute) {
+                    let (unit, name) = t.key(attribute);
+                    let get = |p| self.state.param(running, &unit, &name, p).unwrap_or(0);
+                    if !self.state.plays_library(running, &unit, &name) {
+                        continue;
+                    }
+                    let Some(effect) = self.stored_effect(get(Param::Effect)) else {
+                        continue;
+                    };
+                    here.insert(get(Param::Effect));
+                    on_beat |= get(Param::Beats) > 0 || in_beats(effect, &name);
+                    let size = f64::from(get(Param::Amount)) * 100.0 / 65535.0;
+                    let rate = f64::from(get(Param::Speed)) / 100.0;
+                    found.first.get_or_insert((size, Some(rate)));
+                }
+            }
+            match &mut all {
+                Some(all) => all.retain(|n| here.contains(n)),
+                None => all = Some(here),
+            }
+        }
+        found.all = all.unwrap_or_default();
+        if let (true, Some((_, rate))) = (on_beat, &mut found.first) {
+            *rate = None;
+        }
+        found
     }
 
     /// The id and names of the library effect with this engine number.
