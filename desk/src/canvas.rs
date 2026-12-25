@@ -62,6 +62,9 @@ pub struct Part {
     pub to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// It belongs to its page, but is shown on all pages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     /// What was chosen for this copy of a part from a plugin.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub own: Map<String, Value>,
