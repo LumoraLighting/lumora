@@ -1558,6 +1558,8 @@ impl Runner {
             values_us: hands_us.filter(|us| *us > 0),
             patch,
             masters: new_masters.then(|| masters.clone()),
+            // The desk has no library yet.
+            library: None,
             routes: (self.sent.outputs.as_ref() != Some(outputs)).then(|| outputs.clone()),
         };
         let Answer::Universes(universes) = self.link.act(Do::Edit(Box::new(edit)), now_us)? else {

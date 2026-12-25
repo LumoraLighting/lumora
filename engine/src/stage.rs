@@ -22,6 +22,7 @@ use std::sync::Arc;
 use crate::cues::{self, CueList, MAX_TEMPO, MIN_TEMPO};
 use crate::effects::{self, speed_master, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
+use crate::library::{self, Library};
 use crate::masters::Masters;
 use crate::news::Snapshot;
 use crate::output::{self, Output};
@@ -82,6 +83,7 @@ pub struct Loaded {
     fade: FadeSettings,
     routes: Routes,
     masters: Masters,
+    library: Arc<Library>,
 }
 
 impl Loaded {
@@ -107,6 +109,7 @@ impl Loaded {
             fade: Some(self.fade),
             routes: Some(self.routes.clone()),
             masters: Some(self.masters.clone()),
+            library: Some(Library::clone(&self.library)),
             ..Edit::default()
         }
     }
@@ -257,6 +260,7 @@ impl Stage {
             fade: self.fade,
             routes: self.routes.clone(),
             masters: self.playback.masters().clone(),
+            library: self.playback.library().clone(),
         }
     }
 
@@ -874,6 +878,7 @@ impl Stage {
             Some(patch) => Some(rig::renderer(&patch.units, &patch.types)?),
             None => None,
         };
+        let library = edit.library.map(library::Held::new).transpose()?;
         let new_patch = renderer.is_some();
         let new_routes = edit.routes.is_some();
         let routes = edit.routes.unwrap_or_else(|| self.routes.clone());
@@ -904,6 +909,7 @@ impl Stage {
             || new_routes
             || edit.whole
             || edit.show.is_some()
+            || library.is_some()
             || !edit.lists.is_empty()
             || !edit.lists_gone.is_empty()
         {
@@ -927,6 +933,9 @@ impl Stage {
         self.fade = edit.fade.unwrap_or(self.fade);
         if let Some(masters) = edit.masters {
             self.playback.set_masters(masters);
+        }
+        if let Some(library) = library {
+            self.playback.set_library(library);
         }
         let new_cues = edit.whole || !edit.lists.is_empty();
         let mut gone = edit.lists_gone;
