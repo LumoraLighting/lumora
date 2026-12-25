@@ -1,4 +1,4 @@
-//! Variables: levels with a name. Nothing is sent.
+//! Variables: levels with a name, and effects that go by them. Nothing is sent.
 
 use lumora_desk::history::Packer;
 use lumora_desk::runner::{Reply, Runner};
@@ -8,6 +8,9 @@ use serde_json::{json, Value};
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
 const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+const S: i64 = 1_000_000;
+const PAN: usize = 1;
+const DIMMER: usize = 53;
 
 fn open(show: &str) -> Runner {
     Runner::load(PATCH, FIXTURES, PROFILE, show, 0).unwrap()
@@ -225,4 +228,479 @@ fn a_macro_keeps_the_last_level_of_a_movement() {
     let steps = view["recording"].as_array().unwrap().iter();
     let steps: Vec<&str> = steps.map(|s| s[1].as_str().unwrap()).collect();
     assert_eq!(steps, ["variable a 40", "variable b 30", "variable a off"]);
+}
+
+fn run(r: &mut Runner, t: i64, lines: &[&str]) {
+    for line in lines {
+        if let Err(e) = r.command(line, t) {
+            panic!("{line}: {e}");
+        }
+        // Effects start and change speed when the light is made.
+        r.tick(t).unwrap();
+    }
+}
+
+/// Channel `c` of unit 1, 0 to 100, at time `t`.
+fn out(r: &mut Runner, t: i64, c: usize) -> i64 {
+    r.tick(t).unwrap();
+    (f64::from(r.frames()[0][c - 1]) / 2.55).round() as i64
+}
+
+/// How many values are set by hand.
+fn set_by_hand(r: &Runner) -> Value {
+    r.view(0).unwrap()["programmer"].clone()
+}
+
+/// A wave from 100 down to 0 that takes 2 s, so it is lowest at 1 s.
+fn waving() -> Runner {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &["variable deep 50", "f 1", "dimmer 100", "wave dimmer 0"],
+    );
+    r
+}
+
+/// A ramp from 0 to 100 that takes 2 s.
+fn ramping() -> Runner {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &["variable rate 50", "f 1", "dimmer 0", "ramp dimmer 100"],
+    );
+    r
+}
+
+#[test]
+fn size_by_a_variable() {
+    let mut r = waving();
+    assert_eq!(out(&mut r, S, DIMMER), 0);
+    assert_eq!(say(&mut r, "size by deep"), "size by variable 1 on dimmer");
+    assert_eq!(out(&mut r, S, DIMMER), 50);
+    run(&mut r, S, &["variable deep 20"]);
+    assert_eq!(out(&mut r, S, DIMMER), 80);
+    // Removed, it counts as all of it.
+    run(&mut r, S, &["variable deep off"]);
+    assert_eq!(out(&mut r, S, DIMMER), 0);
+
+    // By number, on one attribute, and no longer.
+    run(&mut r, S, &["variable other 40", "size dimmer by 2"]);
+    assert_eq!(out(&mut r, S, DIMMER), 60);
+    assert_eq!(
+        say(&mut r, "size dimmer by off"),
+        "size by no variable on dimmer"
+    );
+    assert_eq!(out(&mut r, S, DIMMER), 0);
+    run(&mut r, S, &["variable other 10"]);
+    assert_eq!(out(&mut r, S, DIMMER), 0);
+}
+
+#[test]
+fn speed_by_a_variable() {
+    let mut r = ramping();
+    run(&mut r, 0, &["speed by rate"]);
+    assert_eq!(out(&mut r, S, DIMMER), 25);
+    // No jump, and then at full speed.
+    run(&mut r, S, &["variable rate 100"]);
+    assert_eq!(out(&mut r, S, DIMMER), 25);
+    assert_eq!(out(&mut r, 2 * S, DIMMER), 75);
+    // Removed, it counts as all of it.
+    run(&mut r, 2 * S, &["variable rate 0"]);
+    assert_eq!(out(&mut r, 3 * S, DIMMER), 75);
+    run(&mut r, 3 * S, &["variable rate off"]);
+    assert_eq!(out(&mut r, 7 * S / 2, DIMMER), 0);
+
+    run(&mut r, 4 * S, &["variable slow 0", "speed dimmer by slow"]);
+    assert_eq!(out(&mut r, 5 * S, DIMMER), 25);
+    run(&mut r, 5 * S, &["speed dimmer by off"]);
+    assert_eq!(out(&mut r, 6 * S, DIMMER), 75);
+}
+
+#[test]
+fn follow_a_variable() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &["variable big wash 50", "f 1", "dimmer 20", "pan 50"],
+    );
+    assert_eq!(
+        say(&mut r, "follow dimmer 100 big wash"),
+        "follow on dimmer of 1 units, by variable 1"
+    );
+    run(&mut r, 0, &["follow pan 10 big wash"]);
+    let both = |r: &mut Runner, t| [out(r, t, DIMMER), out(r, t, PAN)];
+    for t in [0, S / 2, 7 * S] {
+        assert_eq!(both(&mut r, t), [60, 55]);
+    }
+    run(&mut r, 7 * S, &["variable big wash 25"]);
+    assert_eq!(both(&mut r, 7 * S), [40, 53]);
+    run(&mut r, 7 * S, &["variable big wash off"]);
+    assert_eq!(both(&mut r, 7 * S), [100, 60]);
+    // In degrees too, of the 540 that the unit has.
+    run(
+        &mut r,
+        7 * S,
+        &["variable turn 50", "follow pan 108 deg turn"],
+    );
+    assert_eq!(out(&mut r, 7 * S, PAN), 60);
+    run(&mut r, 7 * S, &["stop"]);
+    assert_eq!(both(&mut r, 8 * S), [20, 50]);
+}
+
+#[test]
+fn stop_removes_them_all() {
+    let mut r = waving();
+    run(&mut r, 0, &["size by deep", "speed by deep"]);
+    run(&mut r, 0, &["stop"]);
+    assert_eq!(out(&mut r, S, DIMMER), 100);
+    // Only the dimmer itself is left.
+    assert_eq!(set_by_hand(&r), 1);
+    // A new effect has neither.
+    run(&mut r, 2 * S, &["wave dimmer 0"]);
+    assert_eq!(out(&mut r, 3 * S, DIMMER), 0);
+
+    // Also when they are in a cue.
+    run(
+        &mut r,
+        4 * S,
+        &["size by deep", "speed by deep", "store 1", "clear", "g"],
+    );
+    run(&mut r, 20 * S, &["f 1", "stop"]);
+    assert_eq!(out(&mut r, 21 * S, DIMMER), 100);
+    run(&mut r, 22 * S, &["wave dimmer 0"]);
+    assert_eq!(out(&mut r, 23 * S, DIMMER), 0);
+}
+
+#[test]
+fn a_new_effect_keeps_or_drops_the_variables() {
+    // Changed while it runs, it keeps both.
+    let mut r = waving();
+    run(
+        &mut r,
+        0,
+        &["size by deep", "speed by deep", "wave dimmer 20"],
+    );
+    assert_eq!(out(&mut r, 2 * S, DIMMER), 60);
+
+    // The variable of follow is not the size of what comes after it.
+    let mut r = waving();
+    run(&mut r, 0, &["follow dimmer 0 deep", "wave dimmer 0"]);
+    assert_eq!(out(&mut r, S, DIMMER), 0);
+    // Nor is the size of a wave what follow goes by.
+    run(
+        &mut r,
+        2 * S,
+        &["size by deep", "variable far 20", "follow dimmer 0 far"],
+    );
+    assert_eq!(out(&mut r, 2 * S, DIMMER), 80);
+
+    // With more units it starts over, but the speed and its variable stay.
+    let mut r = ramping();
+    run(&mut r, 0, &["speed by rate", "size by rate"]);
+    run(&mut r, 0, &["f 1 2", "ramp dimmer 100", "spread 0"]);
+    assert_eq!(out(&mut r, S, DIMMER), 25);
+}
+
+#[test]
+fn a_cue_keeps_what_an_effect_goes_by() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "variable deep 50",
+            "variable rate 50",
+            "variable near 50",
+            "f 1",
+            "dimmer 100",
+            "pan 50",
+            "wave dimmer 0",
+            "size by deep",
+            "speed by rate",
+            "follow pan 10 near",
+            "store 1",
+            "clear",
+        ],
+    );
+    let saved = r.show();
+    assert_eq!(out(&mut r, S, DIMMER), 0);
+    // Half the speed, so lowest at 2 s.
+    run(&mut r, 10 * S, &["g"]);
+    assert_eq!(out(&mut r, 12 * S, DIMMER), 50);
+    assert_eq!(out(&mut r, 12 * S, PAN), 55);
+    run(&mut r, 12 * S, &["variable deep 20", "variable near 100"]);
+    assert_eq!(out(&mut r, 12 * S, DIMMER), 80);
+    assert_eq!(out(&mut r, 12 * S, PAN), 60);
+
+    // A show that is opened starts with all of each, also on the same engine.
+    run(&mut r, 12 * S, &["variable deep 0", "variable near 0"]);
+    r.change_show(open(&saved), "other", 20 * S).unwrap();
+    // What was on stage has faded out.
+    r.tick(30 * S).unwrap();
+    run(&mut r, 40 * S, &["g"]);
+    assert_eq!(out(&mut r, 41 * S, DIMMER), 0);
+    assert_eq!(out(&mut r, 41 * S, PAN), 60);
+    run(&mut r, 41 * S, &["variable deep 50", "variable near 50"]);
+    assert_eq!(out(&mut r, 41 * S, DIMMER), 50);
+    assert_eq!(out(&mut r, 41 * S, PAN), 55);
+}
+
+#[test]
+fn a_preset_keeps_what_an_effect_goes_by() {
+    let mut r = waving();
+    run(&mut r, 0, &["size by deep", "preset Deep", "clear"]);
+    run(&mut r, 0, &["f 1", "dimmer 100", "use Deep"]);
+    assert_eq!(out(&mut r, S, DIMMER), 50);
+    run(&mut r, S, &["variable deep 20"]);
+    assert_eq!(out(&mut r, S, DIMMER), 80);
+}
+
+#[test]
+fn what_cannot_go_by_a_variable() {
+    let mut r = waving();
+    let before = r.show();
+    let set = set_by_hand(&r);
+    for bad in [
+        "size",
+        "size 50",
+        "size by",
+        "size dimmer by",
+        "size by missing",
+        "size by 2",
+        "size pan by deep",
+        "size pan by off",
+        "size dimmer pan by deep",
+        "speed by missing",
+        "speed pan by deep",
+        "follow dimmer 50",
+        "follow dimmer 50 missing",
+        "follow dimmer 101 deep",
+        "follow dimmer half deep",
+        "follow pan 101 deep",
+        "follow gobo 50 deep",
+        "follow nothing 50 deep",
+        "follow 1 50 deep",
+    ] {
+        assert!(r.command(bad, 0).is_err(), "{bad:?}");
+    }
+    assert_eq!(set_by_hand(&r), set);
+    assert_eq!(out(&mut r, S, DIMMER), 0);
+    assert_eq!(r.show(), before);
+    run(&mut r, 0, &["clear"]);
+    for bad in ["size by deep", "speed by off"] {
+        assert!(r.command(bad, 0).is_err(), "{bad:?}");
+    }
+    // Without a selection there is nothing to start it on.
+    let mut r = open("[]");
+    run(&mut r, 0, &["variable deep 50"]);
+    assert!(r.command("follow dimmer 50 deep", 0).is_err());
+}
+
+const TILT: usize = 3;
+
+/// The dimmer of unit 2, 0 to 100, at time `t`.
+fn second(r: &mut Runner, t: i64) -> i64 {
+    r.tick(t).unwrap();
+    (f64::from(r.frames()[0][54 + DIMMER - 1]) / 2.55).round() as i64
+}
+
+#[test]
+fn a_preset_effect_goes_by_no_variable_of_the_one_before() {
+    let mut r = open("[]");
+    // Saved before there is a variable, so it names none.
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 100",
+            "wave dimmer 0",
+            "preset Plain",
+            "clear",
+        ],
+    );
+    run(
+        &mut r,
+        0,
+        &[
+            "variable deep 20",
+            "f 1",
+            "dimmer 100",
+            "follow dimmer 0 deep",
+        ],
+    );
+    run(&mut r, 0, &["use Plain"]);
+    assert_eq!(out(&mut r, S, DIMMER), 0);
+}
+
+#[test]
+fn a_stored_effect_does_not_track_the_variables_of_the_one_before() {
+    for before in [
+        &["follow dimmer 0 v"][..],
+        &["wave dimmer 0", "size by v", "speed by v"],
+    ] {
+        let mut r = open("[]");
+        run(&mut r, 0, &["variable v 20", "f 1", "dimmer 100"]);
+        run(&mut r, 0, before);
+        run(&mut r, 0, &["store 1", "clear"]);
+        // Cue 2 is made while nothing plays.
+        run(
+            &mut r,
+            0,
+            &["f 1", "dimmer 100", "wave dimmer 0", "store 2", "clear"],
+        );
+        run(&mut r, 10 * S, &["g"]);
+        run(&mut r, 20 * S, &["g"]);
+        let seen = [40, 41, 42, 43].map(|half| out(&mut r, half * S / 2, DIMMER));
+        // All the way, and there and back in 2 s.
+        assert_eq!((seen[0] + seen[2], seen[1] + seen[3]), (100, 100));
+        assert_eq!(
+            seen[0].abs_diff(seen[2]).max(seen[1].abs_diff(seen[3])),
+            100
+        );
+    }
+}
+
+#[test]
+fn a_changed_effect_gives_no_unit_the_variable_of_another() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &["variable rate 50", "f 1 2", "ramp dimmer 100", "spread 0"],
+    );
+    run(
+        &mut r,
+        0,
+        &["f 1", "speed by rate", "f 1 2", "ramp dimmer 100"],
+    );
+    assert_eq!(out(&mut r, S, DIMMER), 25);
+    assert_eq!(second(&mut r, S), 50);
+}
+
+#[test]
+fn steps_of_pan_and_tilt_go_by_the_same() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "variable v 50",
+            "f 1",
+            "pan 50",
+            "tilt 50",
+            "wave tilt 20",
+            "speed tilt by v",
+            "steps pan 10 -10",
+            "steps tilt 10 -10",
+        ],
+    );
+    for t in [S / 2, 3 * S / 2, 5 * S / 2, 7 * S / 2] {
+        assert_eq!(out(&mut r, t, PAN), out(&mut r, t, TILT), "{t}");
+    }
+}
+
+#[test]
+fn size_and_speed_by_leave_follow_alone() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "variable far 20",
+            "variable deep 50",
+            "f 1",
+            "dimmer 100",
+            "follow dimmer 0 far",
+            "f 2",
+            "dimmer 100",
+            "wave dimmer 0",
+        ],
+    );
+    run(&mut r, 0, &["f 1 2", "size by deep", "speed by deep"]);
+    assert_eq!(out(&mut r, 2 * S, DIMMER), 80);
+    assert_eq!(second(&mut r, 2 * S), 50);
+    run(&mut r, 2 * S, &["f 1"]);
+    for bad in ["size by deep", "size by off", "speed by deep"] {
+        assert!(r.command(bad, 2 * S).is_err(), "{bad:?}");
+    }
+    assert_eq!(out(&mut r, 2 * S, DIMMER), 80);
+}
+
+#[test]
+fn the_page_is_told_what_follow_does() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &["variable v 50", "f 1", "pan 50", "follow pan -10 v"],
+    );
+    let view = r.view(0).unwrap();
+    let mut all = view["attributes"].as_array().unwrap().iter();
+    let effect = &all.find(|a| a["name"] == "pan").unwrap()["effect"];
+    assert_eq!(effect["name"], "follow");
+    assert!((effect["to"].as_f64().unwrap() + 10.0).abs() < 0.01);
+    for none in ["bpm", "beats", "spread"] {
+        assert!(effect[none].is_null(), "{none}");
+    }
+}
+
+/// What the page is told runs on this attribute.
+fn told(r: &Runner, name: &str) -> Value {
+    let view = r.view(0).unwrap();
+    let mut all = view["attributes"].as_array().unwrap().iter();
+    all.find(|a| a["name"] == name).unwrap()["effect"].clone()
+}
+
+#[test]
+fn a_follow_is_only_told_if_all_the_effects_are() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "variable v 50",
+            "f 1",
+            "dimmer 100",
+            "follow dimmer 0 v",
+            "f 2",
+            "dimmer 100",
+            "wave dimmer 20",
+        ],
+    );
+    for (units, name) in [("f 1 2", "wave"), ("f 2 1", "wave"), ("f 1", "follow")] {
+        run(&mut r, 0, &[units]);
+        assert_eq!(told(&r, "dimmer")["name"], name, "{units}");
+    }
+    run(&mut r, 0, &["f 1 2"]);
+    let effect = told(&r, "dimmer");
+    assert_eq!(effect["bpm"], 30.0);
+    assert!((effect["to"].as_f64().unwrap() - 20.0).abs() < 0.01);
+}
+
+#[test]
+fn update_preset_takes_no_variable_as_nothing_said() {
+    let mut r = open("[]");
+    // Stored before there is a variable, so the cue says nothing about one.
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 100",
+            "wave dimmer 0",
+            "preset Deep",
+            "store 1",
+        ],
+    );
+    run(&mut r, 0, &["clear", "variable v 50", "g"]);
+    run(&mut r, S, &["f 1", "use Deep"]);
+    let nothing = r.command("update preset", S).unwrap_err();
+    assert!(!nothing.contains("without a preset"), "{nothing}");
+    run(&mut r, S, &["dimmer 60"]);
+    let done = say(&mut r, "update preset");
+    assert!(!done.contains("settings of effects"), "{done}");
 }

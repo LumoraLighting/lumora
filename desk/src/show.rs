@@ -112,6 +112,11 @@ impl Variables {
         self.made = self.made.max(other.made);
     }
 
+    /// Whether one was ever made, so that something can refer to it.
+    pub(crate) fn any_made(&self) -> bool {
+        self.made > 0
+    }
+
     /// Numbers and names, by number.
     pub fn iter(&self) -> impl Iterator<Item = (u16, &str)> {
         self.names.iter().map(|(n, name)| (*n, name.as_str()))

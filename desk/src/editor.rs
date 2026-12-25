@@ -23,7 +23,7 @@ use crate::mvr;
 use crate::objects::{self, About, Marks};
 use crate::show::{
     self, common_value, is_curve, own_value, preset_value, Layers, Level, List, Preset, PresetType,
-    Show, CURVES, MAX_POINTS, PRIORITIES,
+    Show, Variables, CURVES, MAX_POINTS, PRIORITIES,
 };
 use crate::trash::{Thrown, What};
 use lumora_engine::cells;
@@ -51,10 +51,13 @@ const PLACE_EXAMPLE: &str = "place 1 thru 4 -3 thru 3 0 6";
 /// The effect that an attribute has on the selected units.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effect {
+    /// The unit or cell that this is told from.
+    pub of: Target,
     pub name: &'static str,
     /// Percent: the value it moves to, or the size for pan and tilt.
     pub to: f64,
-    pub bpm: f64,
+    /// `None` for `follow`, which has no cycle.
+    pub bpm: Option<f64>,
     /// Beats for a cycle, if it follows the tempo.
     pub beats: Option<f64>,
     /// `None` if it cannot be told from where the units start.
@@ -306,17 +309,24 @@ struct Sources<'a> {
     /// The family of each type in the patch that has one. Looked up once, as it
     /// takes reading the profile.
     families: BTreeMap<&'a str, String>,
+    /// Whether the show has made variables. An effect of a preset then says
+    /// that it goes by none, if it does not name one.
+    varied: bool,
 }
 
 impl<'a> Sources<'a> {
-    fn new(kinds: &'a Kinds, said: &Families) -> Sources<'a> {
+    fn new(kinds: &'a Kinds, said: &Families, variables: &Variables) -> Sources<'a> {
         let patched: BTreeSet<&str> = kinds.of.values().map(String::as_str).collect();
         let family = |kind: &'a str| {
             let family = families::of(said, kind, kinds.types.get(kind))?;
             Some((kind, family.to_string()))
         };
         let families = patched.into_iter().filter_map(family).collect();
-        Sources { kinds, families }
+        Sources {
+            kinds,
+            families,
+            varied: variables.any_made(),
+        }
     }
 
     /// `layers` are the shared values, if the preset is recorded in layers.
@@ -378,7 +388,7 @@ impl<'a> Taking<'a> {
     /// family or all, and never that of another unit. Pan and tilt, also in
     /// effects, belong to each unit, so they are never taken.
     fn value(&self, key: &Key) -> Option<u16> {
-        let found = self.held(key)?;
+        let found = self.held(key).or_else(|| self.no_variable(key))?;
         let (unit, name) = key;
         match effects::split(name) {
             // What snaps gets no effect but steps from a preset, and can be
@@ -394,6 +404,17 @@ impl<'a> Taking<'a> {
             }
             _ => Some(found),
         }
+    }
+
+    /// What the preset says about a variable of an effect that it has but names
+    /// none for: none, so that one from before does not stay.
+    fn no_variable(&self, (unit, name): &Key) -> Option<u16> {
+        let (attribute, param) = effects::split(name)?;
+        if !self.sources.varied || !matches!(param, Param::Sizeby | Param::Speedby) {
+            return None;
+        }
+        self.held(&(unit.clone(), Param::Form.of(attribute)))?;
+        Some(0)
     }
 
     fn held(&self, key: &Key) -> Option<u16> {
@@ -2060,6 +2081,18 @@ impl Editor {
                 let only = attribute.first().copied();
                 point([x, y, z]).and_then(|at| self.spread_by(running, only, n, By::From(at)))
             }
+            ("size" | "speed", ["by", name @ ..]) if !name.is_empty() => {
+                self.by_variable(running, word, None, &name.join(" "))
+            }
+            ("size" | "speed", [attribute, "by", name @ ..]) if !name.is_empty() => {
+                self.by_variable(running, word, Some(attribute), &name.join(" "))
+            }
+            // A number first is a cue, see below.
+            ("follow", [attribute, rest @ ..])
+                if rest.len() >= 2 && attribute.parse::<f64>().is_err() =>
+            {
+                self.follow_variable(running, attribute, rest)
+            }
             ("speed" | "beats" | "spread", [attribute @ .., n]) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
                 let units = self.selected();
@@ -2474,6 +2507,8 @@ impl Editor {
                 | "target" | "variable",
                 _,
             ) => Err(actions::wrong_use(word)),
+            // A unit could have an attribute with this name.
+            ("size", _) if !self.sets(word) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
                 && effects::split(word)
                     .is_none_or(|_| self.attributes.iter().any(|a| a == word)) =>
@@ -2501,7 +2536,64 @@ impl Editor {
         let units = self.effect_units(attributes, false)?;
         let to = vec![level(percent(to)?)];
         let goals = vec![to; units.len()];
-        self.edit(|s, _, _| s.effect(running, &units, word, attributes, &goals))
+        self.edit(|s, _, _| s.effect(running, &units, word, attributes, &goals, 0))
+    }
+
+    /// `follow ATTR PERCENT NAME`: go towards this value as far as the variable
+    /// says. On pan and tilt it is a movement from where the lamp points.
+    fn follow_variable(
+        &mut self,
+        running: &Running,
+        attribute: &str,
+        words: &[&str],
+    ) -> Result<String, String> {
+        let attributes = [attribute];
+        let units = self.effect_units(&attributes, false)?;
+        let position = effects::is_position(attribute);
+        // `10 deg` is one value. Elsewhere `deg` or `k` can begin a name.
+        let words = match position {
+            true => join_units(words),
+            false => words.iter().map(|w| w.to_string()).collect(),
+        };
+        let (value, name) = match words.split_first() {
+            Some((value, name)) if !name.is_empty() => (value, name.join(" ")),
+            _ => return Err(actions::wrong_use("follow")),
+        };
+        let variable = self.variable(&name)?;
+        let goals = if position {
+            let real = |t: &Target| self.kinds.profile(&t.unit)?.physical(&t.name(attribute));
+            let real: Vec<Option<Physical>> = units.iter().map(real).collect();
+            let parts = amounts(attribute, &[value.as_str()], &real)?;
+            parts
+                .into_iter()
+                .map(|p| vec![effects::offset_by(p)])
+                .collect()
+        } else {
+            vec![vec![level(percent(value)?)]; units.len()]
+        };
+        self.edit(|s, _, _| s.effect(running, &units, "follow", &attributes, &goals, variable))
+    }
+
+    /// `size by NAME` and `speed by NAME`, or `off` for no variable.
+    fn by_variable(
+        &mut self,
+        running: &Running,
+        word: &str,
+        only: Option<&str>,
+        name: &str,
+    ) -> Result<String, String> {
+        let variable = match name {
+            "off" => 0,
+            name => self.variable(name)?,
+        };
+        let units = self.selected();
+        self.edit(|s, _, _| s.by_variable(running, &units, word, only, variable))
+    }
+
+    /// The number of a variable of the show, by its number or name.
+    fn variable(&self, which: &str) -> Result<u16, String> {
+        let found = self.state.show.variables.find(which);
+        found.ok_or_else(|| format!("no variable {which}"))
     }
 
     /// `steps ATTR P1 P2 ...`: go through these values in turn. On pan and tilt
@@ -2539,7 +2631,7 @@ impl Editor {
                 goals.iter_mut().for_each(|goals| goals.push(value));
             }
         }
-        self.edit(|s, _, _| s.effect(running, &units, "steps", &attributes, &goals))
+        self.edit(|s, _, _| s.effect(running, &units, "steps", &attributes, &goals, 0))
     }
 
     /// The selected units and cells that can have an effect on all of these.
@@ -3015,36 +3107,53 @@ impl Editor {
         }
     }
 
-    /// The effect that runs on this attribute of the first selected unit.
+    /// The effect that runs on this attribute of the first selected unit. If
+    /// that is a `follow` and another selected unit has another effect, it is
+    /// the first of those, so it is `follow` only if all of them are.
     pub fn effect_on(&self, running: &Running, attribute: &str) -> Option<Effect> {
         let units = &self.having(attribute, false);
-        let get = |i: usize, p| {
-            let t = units.get(i)?;
-            self.state.param(running, &t.unit, &t.name(attribute), p)
+        let value = |t: &Target, p| self.state.param(running, &t.unit, &t.name(attribute), p);
+        let runs = |t: &Target| value(t, Param::Amount).is_some_and(|a| a > 0);
+        let follows = |t: &Target| value(t, Param::Form) == Some(Form::Follow.code());
+        let first = units.first().filter(|t| runs(t))?;
+        let cycling = || units.iter().find(|t| runs(t) && !follows(t));
+        let of = match follows(first) {
+            true => cycling().unwrap_or(first),
+            false => first,
         };
-        let part = |p| f64::from(get(0, p).unwrap_or(0)) * 100.0 / 65535.0;
-        let amount = get(0, Param::Amount).filter(|&a| a > 0)?;
+        let get = |p| value(of, p);
+        let part = |p| f64::from(get(p).unwrap_or(0)) * 100.0 / 65535.0;
+        let amount = get(Param::Amount)?;
         let position = effects::is_position(attribute);
         let half = u16::MAX / 2 + 1;
+        let form = Form::from_code(get(Param::Form).unwrap_or(0));
+        let cycles = form != Form::Follow;
         Some(Effect {
-            name: match Form::from_code(get(0, Param::Form).unwrap_or(0)) {
+            of: of.clone(),
+            name: match form {
                 Form::Sine | Form::Cosine => "wave",
                 Form::Ramp => "ramp",
-                Form::Step if get(0, Param::Width) == Some(half) => "step",
+                Form::Step if get(Param::Width) == Some(half) => "step",
                 Form::Step => "chase",
                 Form::Steps => "steps",
                 Form::Follow => "follow",
             },
-            to: if position {
-                f64::from(amount) * 100.0 / 65535.0
-            } else {
-                part(Param::To)
+            to: match (position, form) {
+                // The movement, not the size.
+                (true, Form::Follow) => {
+                    let to = get(Param::To).unwrap_or(NO_OFFSET);
+                    f64::from(effects::offset_of(to)) * 100.0 / 65535.0
+                }
+                (true, _) => f64::from(amount) * 100.0 / 65535.0,
+                (false, _) => part(Param::To),
             },
-            bpm: f64::from(get(0, Param::Speed).unwrap_or(0)) / SPEED_UNIT,
-            beats: get(0, Param::Beats)
-                .filter(|&b| b > 0)
+            bpm: cycles.then(|| f64::from(get(Param::Speed).unwrap_or(0)) / SPEED_UNIT),
+            beats: get(Param::Beats)
+                .filter(|&b| b > 0 && cycles)
                 .map(|b| f64::from(b) / 100.0),
-            spread: self.spread_of(running, attribute, units),
+            spread: cycles
+                .then(|| self.spread_of(running, attribute, units))
+                .flatten(),
         })
     }
 
@@ -4832,8 +4941,10 @@ impl State {
     }
 
     /// Start an effect or change what it does. If it already runs on all the
-    /// units, it keeps its speed and spread. `goals` has for each unit where the
-    /// effect goes: one value, or one for each step.
+    /// units, it keeps its speed, spread and variables, but the variable that a
+    /// `follow` goes by is only its own. `goals` has for each unit where the
+    /// effect goes: one value, or one for each step. `variable` is the one for
+    /// `follow`, else 0.
     fn effect(
         &mut self,
         running: &Running,
@@ -4841,6 +4952,7 @@ impl State {
         word: &str,
         attributes: &[&str],
         goals: &[Vec<u16>],
+        variable: u16,
     ) -> Result<String, String> {
         if units.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
@@ -4852,8 +4964,10 @@ impl State {
             .collect();
         let on = |s: &State, (u, a): &Key| s.param(running, u, a, Param::Amount).unwrap_or(0) > 0;
         let keep = all.iter().all(|k| on(self, k));
-        let speed = all.iter().find(|k| on(self, k));
-        let speed = speed.and_then(|(u, a)| self.param(running, u, a, Param::Speed));
+        let first = all.iter().find(|k| on(self, k));
+        // The variable of a speed goes with the speed.
+        let speedby = first.and_then(|(u, a)| self.param(running, u, a, Param::Speedby));
+        let speed = first.and_then(|(u, a)| self.param(running, u, a, Param::Speed));
         let speed = speed.unwrap_or((NEW_SPEED * SPEED_UNIT) as u16);
         // What the reply says, from the first unit.
         let mut said = speed;
@@ -4861,15 +4975,19 @@ impl State {
             for &a in attributes {
                 let (unit, name) = &target.key(a);
                 let stepped = self.has_steps(running, unit, name);
+                let followed =
+                    self.param(running, unit, name, Param::Form) == Some(Form::Follow.code());
                 let form = match word {
                     "ramp" => Form::Ramp,
                     "step" | "chase" => Form::Step,
                     "steps" => Form::Steps,
+                    "follow" => Form::Follow,
                     "circle" if a == "pan" => Form::Cosine,
                     _ => Form::Sine,
                 };
-                // Steps of pan and tilt are movements, written as they are.
-                if effects::is_position(a) && form != Form::Steps {
+                // Steps and follow of pan and tilt are movements, written as
+                // they are.
+                if effects::is_position(a) && !matches!(form, Form::Steps | Form::Follow) {
                     self.put(unit, name, Param::Amount, goals[0]);
                 } else {
                     self.put(unit, name, Param::Amount, u16::MAX);
@@ -4936,17 +5054,83 @@ impl State {
                 if let Some(beats) = beats {
                     self.put(unit, name, Param::Beats, beats);
                 }
+                let sizeby = match form {
+                    Form::Follow => Some(variable),
+                    _ => old(self, Param::Sizeby).filter(|_| !followed),
+                };
+                // It goes with the speed: that of the mate, the own one, or
+                // the one that all are given. Follow has no cycle.
+                let speedby = match form {
+                    Form::Follow => None,
+                    _ if mate.is_some() => mates(self, Param::Speedby),
+                    _ if keep => old(self, Param::Speedby),
+                    _ => speedby,
+                };
+                for (p, value) in [(Param::Sizeby, sizeby), (Param::Speedby, speedby)] {
+                    // One from before must go, also one that only a cue before
+                    // this has, which tracks into the cue that gets the effect.
+                    let none = || {
+                        let was = self.param(running, unit, name, p).is_some();
+                        (was || self.show.variables.any_made()).then_some(0)
+                    };
+                    let value = value.or_else(none);
+                    if let Some(value) = value {
+                        self.put(unit, name, p, value);
+                    }
+                }
                 if i == 0 {
                     said = speed;
                 }
             }
         }
+        let how = match word {
+            "follow" => format!("by variable {variable}"),
+            _ => format!("{} BPM", f64::from(said) / SPEED_UNIT),
+        };
         Ok(format!(
-            "{word} on {} of {}, {} BPM",
+            "{word} on {} of {}, {how}",
             attributes.join(" and "),
-            amount(units),
-            f64::from(said) / SPEED_UNIT
+            amount(units)
         ))
+    }
+
+    /// Set what the size or the speed of running effects goes by, 0 for nothing.
+    fn by_variable(
+        &mut self,
+        running: &Running,
+        units: &[Target],
+        word: &str,
+        only: Option<&str>,
+        variable: u16,
+    ) -> Result<String, String> {
+        let param = match word {
+            "size" => Param::Sizeby,
+            _ => Param::Speedby,
+        };
+        let mut found = self.effects(running, units, only)?;
+        // The variable of a follow is what it goes by, and it has no speed.
+        found.retain(|attribute, units| {
+            units.retain(|t| {
+                let (unit, name) = t.key(attribute);
+                self.param(running, &unit, &name, Param::Form) != Some(Form::Follow.code())
+            });
+            !units.is_empty()
+        });
+        if found.is_empty() {
+            return Err("the selected units have no such effect, apart from follow".into());
+        }
+        for (attribute, units) in &found {
+            for target in units {
+                let (unit, attribute) = &target.key(attribute);
+                self.put(unit, attribute, param, variable);
+            }
+        }
+        let names: Vec<&str> = found.keys().map(String::as_str).collect();
+        let by = match variable {
+            0 => "no variable".to_string(),
+            n => format!("variable {n}"),
+        };
+        Ok(format!("{word} by {by} on {}", names.join(" and ")))
     }
 
     fn has_steps(&self, running: &Running, unit: &str, attribute: &str) -> bool {
@@ -5093,6 +5277,13 @@ impl State {
                 if running.get(&key).is_some_and(|&v| v > 0) {
                     self.put(unit, attribute, Param::Amount, 0);
                 }
+                // The cues can have variables, which a later effect must not get.
+                for p in [Param::Sizeby, Param::Speedby] {
+                    let key = (unit.clone(), p.of(attribute));
+                    if running.get(&key).is_some_and(|&v| v > 0) {
+                        self.put(unit, attribute, p, 0);
+                    }
+                }
             }
         }
         let names: Vec<&str> = found.keys().map(String::as_str).collect();
@@ -5205,7 +5396,7 @@ impl State {
         let mut layers = layers.cloned().unwrap_or_default();
         let object = self.show.presets.get_mut(&id).ok_or("the preset is gone")?;
         let preset = &mut object.holds;
-        let sources = Sources::new(kinds, &self.show.families);
+        let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
         // One value on all cells is a value for the unit, which other types of
         // units can use too.
         let whole = whole_units(kinds, &new).into_iter();
@@ -5242,7 +5433,7 @@ impl State {
             return 0;
         };
         let preset = &object.holds;
-        let sources = Sources::new(kinds, &self.show.families);
+        let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
         let taking = sources.of(preset, self.show.preset_shared.get(id));
         let linked = |e: &Entry| e.preset.as_deref() == Some(id);
         for hand in self.hands.0.values_mut() {
@@ -5269,7 +5460,7 @@ impl State {
             let Some(object) = self.show.presets.get(&id) else {
                 continue;
             };
-            let sources = Sources::new(kinds, &self.show.families);
+            let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
             let taking = sources.of(&object.holds, self.show.preset_shared.get(&id));
             let mut without = Vec::new();
             for (&at, list) in &self.show.lists {
@@ -5298,7 +5489,7 @@ impl State {
         if units.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
         }
-        let sources = Sources::new(kinds, &self.show.families);
+        let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
         let taking = sources.of(preset, self.show.preset_shared.get(&from));
         let mut hit = 0;
         let mut new = Values::new();
@@ -5306,7 +5497,17 @@ impl State {
         for (id, target) in units.iter().zip(&targets) {
             let mut any = false;
             let kind = kinds.of.get(&target.unit).map(String::as_str);
-            for attribute in taking.names(kind) {
+            let names = taking.names(kind).flat_map(|name| {
+                // With an effect go its variables, also if the preset has none.
+                let of = match effects::split(name) {
+                    Some((of, Param::Form)) => Some(of),
+                    _ => None,
+                };
+                let more = of.map(|of| [Param::Sizeby.of(of), Param::Speedby.of(of)]);
+                std::iter::once(name.clone()).chain(more.into_iter().flatten())
+            });
+            for attribute in names {
+                let attribute = &attribute;
                 // Values for a cell go only there, the others where they fit.
                 let keys: Vec<Key> = match cells::plain(attribute) {
                     (_, Some(c)) => {
@@ -5789,7 +5990,7 @@ impl State {
         }
         away.retain(|unit| kinds.target(unit).is_none());
         cues.forget_units(&away.into_iter().collect::<Vec<_>>());
-        let sources = Sources::new(kinds, &self.show.families);
+        let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
         for id in cues.linked_presets() {
             let preset = self.show.presets.get(&id);
             let shared = self.show.preset_shared.get(&id);
@@ -5837,7 +6038,7 @@ impl State {
                 self.show.set_preset_type(id, alone.preset_type(id))?;
                 self.show
                     .set_preset_shared(id, alone.preset_shared(id).cloned())?;
-                let sources = Sources::new(kinds, &self.show.families);
+                let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
                 let taking = sources.of(&holds, self.show.preset_shared.get(id));
                 // The cues that still have its values use it again.
                 for (at, cue, keys) in used {
@@ -6277,6 +6478,15 @@ impl State {
         let (mut without, mut other, mut same) = (Vec::new(), Vec::new(), Vec::new());
         for (key, entry) in &own {
             let there = state.get(key);
+            // A recalled effect says that it goes by no variable, which is the
+            // same as a cue that says nothing about one.
+            let variable = matches!(
+                effects::split(&key.1),
+                Some((_, Param::Sizeby | Param::Speedby))
+            );
+            if variable && entry.value == 0 && there.is_none_or(|(value, _)| *value == 0) {
+                continue;
+            }
             let preset = there.and_then(|(_, from)| cues.link_in(from, key));
             match (preset, &entry.preset) {
                 (None, _) => without.push(key.clone()),
@@ -6321,7 +6531,7 @@ impl State {
             match layers {
                 // Into the layer that each value comes from.
                 Some(mut layers) => {
-                    let sources = Sources::new(kinds, &self.show.families);
+                    let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
                     let from = values.iter().map(|(key, &value)| {
                         let at = sources.taken_from(preset, &layers, key);
                         (key.clone(), (value, at))

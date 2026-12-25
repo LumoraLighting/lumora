@@ -217,6 +217,21 @@ pub const ACTIONS: &[Action] = &[
     a(Effects, "speed [ATTRIBUTE] BPM", "Speed of the effects"),
     a(
         Effects,
+        "speed [ATTRIBUTE] by NAME|off",
+        "Let a variable set the speed of effects",
+    ),
+    a(
+        Effects,
+        "size [ATTRIBUTE] by NAME|off",
+        "Let a variable set the size of effects",
+    ),
+    a(
+        Effects,
+        "follow ATTRIBUTE PERCENT NAME",
+        "Go towards a value as far as a variable says",
+    ),
+    a(
+        Effects,
         "beats [ATTRIBUTE] NUMBER",
         "Beats for a cycle of the effects",
     ),
@@ -644,6 +659,9 @@ const MORE: &[(&str, &str)] = &[
     ("curve", "points as fader and value in percent, for example curve late 0 0 50 0 100 100"),
     ("variable", "a level with a name, for example variable size 50. A new one starts there. Setting it again is not an undo step and is not saved: a show keeps the name and the number, and each starts at 100. A show can make 64, and a number is not used again. What still refers to a removed one takes it as 100"),
     ("beats", "a cycle takes that many beats of the tempo"),
+    ("size", "the size of the effects is multiplied by the level of the variable. off takes that away. It leaves follow as it is"),
+    ("speed", "by NAME multiplies the speed by the level of the variable, and off takes that away. An effect that goes by beats keeps the beat, and follow has no speed, so it is left"),
+    ("follow", "follow ATTRIBUTE goes from the value underneath towards PERCENT, as far as the level of the variable says, whatever the time. On pan and tilt it is a movement from where the lamp points, as a percent of the range or in degrees"),
     ("spread", "0 is all units together. Without along or from, the units follow the order they are selected in. along x, y or z goes by where they hang, from the lowest to the highest, and from X Y Z by how far they are from that point, in metres from -1000 to 1000. Each starts in proportion: the lowest or nearest first, and the last of n different places PERCENT of a cycle times (n-1)/n behind it. From the lowest up, a place takes all that are at most 1 mm above its first one, and they start together. The next one further on begins a new place, also if it is close to the one before. A cell hangs where its unit does. All selected units need a place"),
     ("steps", "for example steps dimmer 100 0 50, with more values for more steps. It jumps from one to the next. On pan and tilt each value is a movement from where the lamp points, from -100 to 100 percent of the range or in degrees such as 10deg, and 0 is that place itself. Steps of pan and of tilt run together"),
     ("smooth", "the part of each step that is spent gliding there from the one before. 0 jumps and 100 glides all the way. It is for steps"),
@@ -716,13 +734,16 @@ pub fn name_of(line: &str) -> Option<&'static str> {
     }
     // A group can have `at target` in its name, before a point.
     let words: Vec<&str> = line.split(' ').collect();
-    // A spread by place starts as the plain one too.
-    let by_place = match words[..] {
+    // A spread by place starts as the plain one too, and so do these. follow is
+    // also the word for a cue that starts by itself.
+    let by_form = match words[..] {
+        ["speed", "by", _, ..] | ["speed", _, "by", _, ..] => Some("speed [ATTRIBUTE] by NAME|off"),
+        ["follow", _, _, _, ..] => Some("follow ATTRIBUTE PERCENT NAME"),
         ["spread", .., "along", _] => Some("spread [ATTRIBUTE] PERCENT along x|y|z"),
         ["spread", .., "from", _, _, _] => Some("spread [ATTRIBUTE] PERCENT from X Y Z"),
         _ => None,
     };
-    if let Some(form) = by_place {
+    if let Some(form) = by_form {
         return ACTIONS.iter().find(|a| a.form == form).map(|a| a.name);
     }
     let point = matches!(words[..], [.., "at", _, _, _]);
