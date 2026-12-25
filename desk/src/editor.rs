@@ -6080,9 +6080,13 @@ fn exempt_from(what: &str) -> &'static str {
 /// `snapshot NAME off` and `snapshot NAME save` must not be read as the use of a
 /// snapshot with such a name, or the other way round.
 fn check_snapshot_name(name: &str) -> Result<(), String> {
-    match actions::snapshot_change(name) {
-        Some((_, last)) => Err(format!("the name of a snapshot cannot end in {last}")),
-        None => Ok(()),
+    let name = name.trim().to_lowercase();
+    let last = name.split_whitespace().next_back();
+    match last {
+        Some(last @ ("save" | "off")) => {
+            Err(format!("the name of a snapshot cannot end in {last}"))
+        }
+        _ => Ok(()),
     }
 }
 

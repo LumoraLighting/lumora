@@ -1011,7 +1011,7 @@ const MORE: &[(&str, &str)] = &[
     ("steps", "for example steps dimmer 100 0 50, with more values for more steps. It jumps from one to the next. On pan and tilt each value is a movement from where the lamp points, from -100 to 100 percent of the range or in degrees such as 10deg, and 0 is that place itself. Steps of pan and of tilt run together"),
     ("smooth", "the part of each step that is spent gliding there from the one before. 0 jumps and 100 glides all the way. It is for steps"),
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),
-    ("snapshot", "a snapshot has the cue lists that are on, with their cue and level. snapshot SNAPSHOT takes each to its cue, unless it is there, gives it its level, and releases the other lists. If a list or cue of it is gone, nothing is changed. The programmer, masters and variables are not touched. The name cannot end in the word save or off"),
+    ("snapshot", "a snapshot has the cue lists that are on, with their cue and level. snapshot SNAPSHOT takes each to its cue, unless it is there, gives it its level, and releases the other lists. If a list or cue of it is gone, nothing is changed. The programmer, masters, variables and speeds are not touched. The name cannot end in the word save or off"),
     ("record", "everything that changes the light, the selection or the show is a step. Files and what only tells something are not"),
     ("run", "all steps at once, up to a wait. One undo takes back what it changed. Run it again while it waits, and it starts over"),
     ("add", "for example add 2 g 1, or add 2 wait 4 beats"),

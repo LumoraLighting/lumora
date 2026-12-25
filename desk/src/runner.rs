@@ -1315,7 +1315,10 @@ impl Runner {
 
     /// The cue lists that are on, as a snapshot keeps them.
     fn on_now(&self, now_us: i64) -> Result<Vec<Playing>, String> {
-        let lists = self.look(now_us)?.lists.into_iter();
+        let mut lists = self.look(now_us)?.lists;
+        // In the order they were started, as the last one wins where they share.
+        lists.sort_by_key(|l| l.turn);
+        let lists = lists.into_iter();
         let on = lists.filter_map(|l| {
             Some(Playing {
                 list: l.number,
@@ -1351,6 +1354,13 @@ impl Runner {
         }
         for (list, what) in orders {
             self.link.act(Do::List(list, what), now_us)?;
+        }
+        // A cue with a tempo has set it, but a snapshot leaves the speeds.
+        let after = self.look(now_us)?.speed_masters;
+        for (number, (was, is)) in (1..).zip(look.speed_masters.iter().zip(after)) {
+            if was.source == TempoSource::Hand && was.tempo != is.tempo {
+                self.rhythm(number, Rhythm::Tempo(was.tempo), now_us)?;
+            }
         }
         let status = self.status(self.editor.list(), now_us)?;
         Ok(format!("{called}. {status}"))

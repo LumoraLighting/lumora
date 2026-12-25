@@ -298,6 +298,11 @@ fn a_name_cannot_be_read_as_a_command() {
         "snapshot All off save",
         "snapshot 2 Night save save",
         "name snapshot 1 All off",
+        "snapshot off save",
+        "snapshot 5 save save",
+        "snapshot 5 Off save",
+        "name snapshot 1 save",
+        "name snapshot 1 off",
     ] {
         let e = r.command(line, 0).unwrap_err();
         assert!(e.contains("cannot end in"), "{line}: {e}");
@@ -329,4 +334,42 @@ fn a_key_and_a_macro_keep_the_snapshot_when_it_gets_another_number() {
         reply,
         "snapshot 8 First removed. On the key F5, F6. In the macro Back"
     );
+}
+
+#[test]
+fn a_cue_with_a_tempo_leaves_the_speeds() {
+    let mut r = three();
+    run(&mut r, 0, &["tempo 1 150", "g 1", "snapshot One save"]);
+    run(&mut r, 0, &["r all", "tempo 90", "speedmaster 2 60"]);
+    run(&mut r, S, &["snapshot One"]);
+    let tempos = |r: &Runner| {
+        let all = r.look(S).unwrap().speed_masters;
+        (all[0].tempo, all[1].tempo)
+    };
+    assert_eq!(lists(&r)[0], at("1", 100.0));
+    assert_eq!(tempos(&r), (9000, 6000));
+    // The cue does set it when it is started in another way.
+    run(&mut r, S, &["c 1 1"]);
+    assert_eq!(tempos(&r), (15000, 6000));
+}
+
+#[test]
+fn lists_that_share_a_unit_come_back_with_the_same_winner() {
+    // Lists 2 and 3 both have unit 2, and the one started last wins.
+    for (first, last, level) in [("g 2", "g 3", 204), ("g 3", "g 2", 51)] {
+        let mut r = three();
+        run(&mut r, 0, &[first, last]);
+        assert_eq!(dimmers(&mut r, 10 * S).1, level);
+        run(&mut r, 10 * S, &["snapshot One save", "r all"]);
+        assert_eq!(dimmers(&mut r, 20 * S).1, 0);
+        run(&mut r, 20 * S, &["snapshot One"]);
+        assert_eq!(dimmers(&mut r, 30 * S).1, level);
+        // Also when it is saved again after that.
+        run(
+            &mut r,
+            30 * S,
+            &["snapshot Two save", "r all", "snapshot Two"],
+        );
+        assert_eq!(dimmers(&mut r, 40 * S).1, level);
+    }
 }
