@@ -2,7 +2,8 @@
 //!
 //! Each has an id that never changes, and a number, a name and [`Marks`] that
 //! people can change as they like. Everything else in the show points to the id,
-//! so another name or number breaks nothing. Groups and presets are [`Objects`].
+//! so another name or number breaks nothing. Groups, presets and effects are
+//! [`Objects`].
 //! Cue lists and cues have the same, but the engine knows their ids and numbers
 //! too, so they are in [`crate::show::List`].
 
@@ -356,6 +357,11 @@ impl<T> Objects<T> {
     where
         T: Default,
     {
+        self.make_with(text, T::default)
+    }
+
+    /// As [`Objects::make`], with what a new one holds.
+    pub fn make_with(&mut self, text: &str, new: impl FnOnce() -> T) -> Result<String, String> {
         let words = text.trim();
         let (first, rest) = words.split_once(char::is_whitespace).unwrap_or((words, ""));
         let (number, name) = match first.parse::<u64>() {
@@ -394,7 +400,7 @@ impl<T> Objects<T> {
             name,
             marks: Marks::default(),
         };
-        let holds = T::default();
+        let holds = new();
         self.all.insert(id.clone(), Object { about, holds });
         Ok(id)
     }

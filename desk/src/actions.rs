@@ -532,6 +532,33 @@ pub const ACTIONS: &[Action] = &[
         "Take tags from a target",
     ),
     a(Things, "delete target OLD", "Delete a target"),
+    a(
+        Things,
+        "name effect NUMBER NAME",
+        "Give an effect another name",
+    ),
+    a(
+        Things,
+        "renumber effect NUMBER FREE",
+        "Give an effect another number",
+    ),
+    a(
+        Things,
+        "colour effect NUMBER COLOUR|off",
+        "Mark an effect with a colour",
+    ),
+    a(
+        Things,
+        "note effect NUMBER [TEXT|off]",
+        "Write or read the note of an effect",
+    ),
+    a(Things, "tag effect NUMBER TAGS", "Add tags to an effect"),
+    a(
+        Things,
+        "untag effect NUMBER TAGS",
+        "Take tags from an effect",
+    ),
+    a(Things, "delete effect OLD", "Delete an effect"),
     a(Things, "restore [DELETED]", "Bring back what was deleted"),
     a(Things, "record", "Record a macro"),
     a(Things, "record off", "Stop recording and keep nothing"),
@@ -628,6 +655,7 @@ pub const ACTIONS: &[Action] = &[
     a(Tell, "curves", "The curves for faders"),
     a(Tell, "features", "The feature groups and what is in them"),
     a(Tell, "presets", "The presets"),
+    a(Tell, "effects", "The effects"),
     a(Tell, "attributes", "The names of what units can do"),
     a(Tell, "tags [TAG]", "What has which tag"),
     a(

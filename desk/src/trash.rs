@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 
 use lumora_engine::cues::CueList;
+use lumora_engine::library::Level;
 use lumora_engine::playback::Key;
 
-use crate::show::Show;
+use crate::show::{Show, Slot};
 
 /// The oldest go when there are more.
 const MOST: usize = 50;
@@ -19,8 +20,10 @@ const MOST: usize = 50;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
     Group(String),
-    /// Also the list, cue and values that it was used for.
-    Preset(String, Vec<(u64, String, Vec<Key>)>),
+    /// Also the list, cue and values that it was used for, and the levels of
+    /// effects that it was.
+    Preset(String, Vec<(u64, String, Vec<Key>)>, Vec<Left>),
+    Effect(String),
     Macro(String),
     Master(String),
     Target(String),
@@ -41,6 +44,9 @@ pub struct Thrown {
     text: String,
 }
 
+/// An effect, where in it, and the level that it got in place of a preset.
+pub type Left = (String, Slot, Level);
+
 /// Oldest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Trash(Vec<Arc<Thrown>>);
@@ -59,6 +65,8 @@ struct Entry<'a> {
     next: Option<&'a RawValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     used: Vec<(u64, String, Vec<Key>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    levels: Vec<Left>,
 }
 
 impl Thrown {
@@ -69,9 +77,14 @@ impl Thrown {
             What::Cue(_, _, Some(next)) => Some(raw(next.dumps())?),
             _ => None,
         };
+        let levels = match &what {
+            What::Preset(_, _, levels) => levels.clone(),
+            _ => vec![],
+        };
         let (kind, id, list, used) = match &what {
             What::Group(id) => ("group", json!(id), None, vec![]),
-            What::Preset(id, used) => ("preset", json!(id), None, used.clone()),
+            What::Preset(id, used, _) => ("preset", json!(id), None, used.clone()),
+            What::Effect(id) => ("effect", json!(id), None, vec![]),
             What::Macro(id) => ("macro", json!(id), None, vec![]),
             What::Master(id) => ("master", json!(id), None, vec![]),
             What::Target(id) => ("target", json!(id), None, vec![]),
@@ -86,6 +99,7 @@ impl Thrown {
             list,
             next: next.as_deref(),
             used,
+            levels,
         });
         Ok(Thrown {
             number,
@@ -104,8 +118,9 @@ impl Thrown {
         let what = match (e.kind.as_str(), name, e.id.as_u64(), e.list) {
             ("group", Some(id), ..) if alone.groups.get(&id).is_some() => What::Group(id),
             ("preset", Some(id), ..) if alone.presets.get(&id).is_some() => {
-                What::Preset(id, e.used)
+                What::Preset(id, e.used, e.levels)
             }
+            ("effect", Some(id), ..) if alone.effects.get(&id).is_some() => What::Effect(id),
             ("macro", Some(id), ..) if alone.macros.get(&id).is_some() => What::Macro(id),
             ("master", Some(id), ..) if alone.masters.get(&id).is_some() => What::Master(id),
             ("target", Some(id), ..) if alone.targets.get(&id).is_some() => What::Target(id),
