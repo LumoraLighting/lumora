@@ -116,6 +116,8 @@ pub fn needs(line: &str) -> Result<Right, String> {
         "insert" => 3,
         // Not `song add NAME`, where the rest is the name.
         "song" if words.get(1) != Some(&"add") && words.get(2) == Some(&"do") => 3,
+        "map" if words.get(2) == Some(&"do") => 3,
+        "map" if words.get(2..4) == Some(&["let", "go"][..]) => 4,
         _ => words.len(),
     };
     if inner < words.len() {

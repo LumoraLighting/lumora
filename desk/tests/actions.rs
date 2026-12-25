@@ -164,6 +164,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "STEP" => "1",
         "WAY" => "blends/screen",
         "KEY" => "T",
+        "INPUT" => "cc:1:1",
         "COMMAND" => "g 2",
         "PLUGIN" | "APP" => "mine",
         other => panic!("nothing for {other} in {form}"),
@@ -274,6 +275,14 @@ fn every_action_can_be_done_as_it_says() {
             }
             if line == "record" {
                 r.command("record off", 0).unwrap();
+            }
+            // A master that has the name which is filled in.
+            if action.form == "map INPUT master [NAME]" {
+                r.command("name master 2 store", 0).unwrap();
+            }
+            // Only a button can be let go, and only what is there taken away.
+            if ["map INPUT let go COMMAND", "map INPUT off"].contains(&action.form) {
+                r.command("map cc:1:1 do g", 0).unwrap();
             }
             // Nothing is before the first song.
             if line == "song back" {
