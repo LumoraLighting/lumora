@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 /// How often it looks for inputs.
 pub const LOOK: Duration = Duration::from_secs(2);
 /// The most samples that wait to be read: 2.7 seconds at 48 kHz.
@@ -604,6 +606,148 @@ impl Drop for Watcher {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// Which sound the level of is followed, as on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Band {
+    All,
+    Low,
+    High,
+}
+
+/// The gain of a level when none is said, and the most, both in dB, as on the
+/// page.
+pub const GAIN: u8 = 12;
+pub const MAX_GAIN: u8 = 40;
+/// The samples that one level is of.
+const LEVEL_SAMPLES: u32 = 512;
+/// Milliseconds from one level to the next, so at most 30 a second.
+const LEVEL_EVERY: u64 = 34;
+
+/// The variable that the level of the sound goes to, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Follow {
+    pub variable: u16,
+    pub band: Band,
+    /// In dB.
+    pub gain: u8,
+}
+
+/// The filter of a `BiquadFilterNode` of Web Audio, with the Q of 1 that it
+/// has when none is said, which for these two is in dB.
+struct Biquad {
+    b: [f64; 3],
+    a: [f64; 2],
+    x: [f64; 2],
+    y: [f64; 2],
+}
+
+impl Biquad {
+    fn new(band: Band, rate: u32) -> Option<Biquad> {
+        let (frequency, low): (f64, bool) = match band {
+            Band::All => return None,
+            Band::Low => (200.0, true),
+            Band::High => (2000.0, false),
+        };
+        let nyquist = f64::from(rate) / 2.0;
+        let w = std::f64::consts::PI * (frequency / nyquist).min(1.0);
+        let alpha = w.sin() / (2.0 * 10f64.powf(1.0 / 20.0));
+        let cos = w.cos();
+        let b = match low {
+            // At the top or over it, all goes through or nothing does.
+            true if frequency >= nyquist => return None,
+            false if frequency >= nyquist => [0.0; 3],
+            true => [(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0],
+            false => [(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0],
+        };
+        let a0 = 1.0 + alpha;
+        Some(Biquad {
+            b: b.map(|b| b / a0),
+            a: [-2.0 * cos / a0, (1.0 - alpha) / a0],
+            x: [0.0; 2],
+            y: [0.0; 2],
+        })
+    }
+
+    fn step(&mut self, x: f64) -> f64 {
+        let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1]
+            - self.a[0] * self.y[0]
+            - self.a[1] * self.y[1];
+        self.x = [x, self.x[0]];
+        self.y = [y, self.y[0]];
+        y
+    }
+}
+
+/// Finds the level of a sound, as `desk/ui/music.js` does.
+pub struct Follower {
+    follow: Follow,
+    stream: u64,
+    rate: u32,
+    /// The sample that comes next.
+    next: u64,
+    filter: Option<Biquad>,
+    /// Of the squares of the samples of the level that is being found.
+    sum: f64,
+    count: u32,
+    /// The highest level since one was given, in percent.
+    top: f64,
+    /// Samples since one was given.
+    since: u64,
+}
+
+impl Follower {
+    /// For what goes on from `block`.
+    pub fn new(follow: Follow, block: &Block) -> Follower {
+        Follower {
+            follow,
+            stream: block.stream,
+            rate: block.rate,
+            next: block.first,
+            filter: Biquad::new(follow.band, block.rate),
+            sum: 0.0,
+            count: 0,
+            top: 0.0,
+            // The first is given at once.
+            since: u64::from(block.rate),
+        }
+    }
+
+    /// Whether `block` goes on where the last one ended, followed as `follow`.
+    pub fn goes_on(&self, follow: Follow, block: &Block) -> bool {
+        (self.follow, self.stream, self.rate, self.next)
+            == (follow, block.stream, block.rate, block.first)
+    }
+
+    /// Take in a block. Returns the level for the variable, 65535 being
+    /// 100 %, if it is time for one: the last one, if for more than one.
+    pub fn hear(&mut self, block: &Block) -> Option<u16> {
+        self.next += block.samples.len() as u64;
+        let gain = 10f64.powf(f64::from(self.follow.gain) / 20.0);
+        let mut given = None;
+        for &v in &block.samples {
+            let v = if v.is_finite() { f64::from(v) } else { 0.0 };
+            let v = self.filter.as_mut().map_or(v, |f| f.step(v));
+            self.sum += v * v;
+            self.count += 1;
+            self.since += 1;
+            if self.count < LEVEL_SAMPLES {
+                continue;
+            }
+            let rms = (self.sum / f64::from(self.count)).sqrt();
+            (self.sum, self.count) = (0.0, 0);
+            let level = ((rms * gain * 1000.0).round() / 10.0).min(100.0);
+            self.top = self.top.max(level);
+            if self.since * 1000 >= LEVEL_EVERY * u64::from(self.rate) {
+                given = Some((self.top * 655.35).round() as u16);
+                (self.top, self.since) = (0.0, 0);
+            }
+        }
+        given
     }
 }
 

@@ -21,6 +21,7 @@ use crate::objects::{self, Marks, Objects, Register};
 use crate::selection::NamedGroups;
 use crate::snapshots::{self, Snapshot};
 use crate::songs::{self, Song};
+use crate::sound::{Follow, MAX_GAIN};
 use crate::trash::{Trash, What};
 use calculation::{Step, Wrong};
 use lumora_engine::cells;
@@ -1115,6 +1116,8 @@ pub struct Show {
     /// The sound input whose beat is the tempo source `sound`, by its label,
     /// see [`crate::sound::Input::label`].
     pub sound_input: Option<String>,
+    /// The variable that follows the level of that input.
+    pub sound_follow: Option<Follow>,
     /// What was deleted and can be brought back.
     pub deleted: Trash,
 }
@@ -1252,6 +1255,7 @@ impl Default for Show {
             midi: BTreeSet::new(),
             midi_clock: None,
             sound_input: None,
+            sound_follow: None,
             deleted: Trash::default(),
         }
     }
@@ -1669,6 +1673,10 @@ impl Show {
             None => String::new(),
             Some(name) => format!(",\"sound_input\":{}", json!(name)),
         };
+        let sound_follow = match &self.sound_follow {
+            None => String::new(),
+            Some(follow) => format!(",\"sound_follow\":{}", json!(follow)),
+        };
         let macros = self.macros.iter();
         let macros: Map<String, Value> =
             macros.map(|(id, m)| (id.clone(), json!(m.holds))).collect();
@@ -1787,7 +1795,7 @@ impl Show {
             effects += &format!(",\"engine_numbers\":{}", self.engine_numbers.0);
         }
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{midi}{midi_clock}{sound_input}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{midi}{midi_clock}{sound_input}{sound_follow}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -1814,6 +1822,14 @@ impl Show {
     /// Parse `dumps` output, or a plain cue list without groups and presets.
     pub fn loads(text: &str) -> Result<Show, String> {
         let mut show = Show::loads_part(text)?;
+        if let Some(Follow { variable, .. }) = show.sound_follow {
+            let there = show.variables.iter().any(|(n, _)| n == variable);
+            if !there || show.variables.calculation(variable).is_some() {
+                return Err(format!(
+                    "sound_follow: variable {variable} is not one that can be set"
+                ));
+            }
+        }
         for id in show.lists.values().flat_map(|l| l.cues.linked_presets()) {
             if show.presets.get(&id).is_none() {
                 return Err(format!("a cue uses preset {id}, which does not exist"));
@@ -1956,6 +1972,14 @@ impl Show {
                     let name = name.map_err(|e| format!("sound_input: {e}"))?;
                     check_sound_input(&name).map_err(|e| format!("sound_input: {e}"))?;
                     show.sound_input = Some(name);
+                }
+                "sound_follow" => {
+                    let follow = Follow::deserialize(value);
+                    let follow = follow.map_err(|e| format!("sound_follow: {e}"))?;
+                    if follow.gain > MAX_GAIN {
+                        return Err("sound_follow: the gain is 0 to 40 dB".into());
+                    }
+                    show.sound_follow = Some(follow);
                 }
                 "programmers" => {
                     let hands = Hands::deserialize(value);

@@ -1031,6 +1031,11 @@ fn run(args: Args) -> Result<(), String> {
                 .as_ref()
                 .is_some_and(|(feed, _)| !feed.waiting().is_empty());
         let until = if more { Instant::now() } else { until };
+        // A level that is followed changes often.
+        let until = match sound.is_some() && runner.follows_sound() {
+            true => until.min(Instant::now() + Duration::from_millis(10)),
+            false => until,
+        };
         let event = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
         // A command can map an input anew.
         let may_map = matches!(event, Ok(Event::Web(..) | Event::Line(_)));

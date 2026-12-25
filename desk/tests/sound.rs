@@ -7,8 +7,8 @@ use lumora_desk::actions::is_step;
 use lumora_desk::apps::{needs, Apps, Want};
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::sound::{
-    Backend, Block, Came, Data, Failed, Format, Hub, Input, Samples, State, View, Watcher,
-    MAX_BLOCKS, MAX_INPUTS, MAX_NAME, MAX_SAMPLES,
+    Backend, Band, Block, Came, Data, Failed, Follow, Follower, Format, Hub, Input, Samples, State,
+    View, Watcher, MAX_BLOCKS, MAX_INPUTS, MAX_NAME, MAX_SAMPLES,
 };
 use lumora_engine::wire::{SpeedMaster, TempoSource, Timing};
 use serde_json::json;
@@ -1003,4 +1003,338 @@ fn half_and_back_to_normal_and_out_of_range_is_not_sent() {
     fast.say("sound beat double");
     fast.hear(120, &knocks_fast, NOW);
     assert!(fast.speed(fast.now_us()).lost);
+}
+
+/// A sine of `hertz` with a peak of `peak`.
+fn sine(hertz: f32, peak: f32) -> impl Fn(usize) -> f32 {
+    move |at| {
+        let turn = hertz * (at % RATE as usize) as f32 / RATE as f32;
+        peak * (std::f32::consts::TAU * turn).sin()
+    }
+}
+
+/// The program goes round with nothing new to hear.
+fn tick(desk: &mut Desk) {
+    let now = desk.now_us();
+    desk.runner.listen(&mut desk.samples, now);
+}
+
+/// A desk with a variable `size` and the input chosen.
+fn follow_desk() -> Desk {
+    let mut desk = Desk::new(&["Mic"]);
+    desk.say("variable size 50");
+    desk.say("sound input Mic");
+    desk
+}
+
+/// The level of the variable at `at` in the state, in percent.
+fn level(desk: &Desk, at: usize) -> f64 {
+    desk.runner.view(desk.now_us()).unwrap()["variables"][at]["level"]
+        .as_f64()
+        .unwrap()
+}
+
+/// The level after a second of this.
+fn after(desk: &mut Desk, sound: impl Fn(usize) -> f32) -> f64 {
+    desk.hear(10, sound, NOW);
+    level(desk, 0)
+}
+
+#[test]
+fn all_low_and_high_sound_are_followed_as_on_the_page() {
+    // A sine with a peak of 0.1 is 7.07 %, and 28.2 % with 12 dB more. The
+    // filters of Web Audio with their Q of 1 dB make 125 Hz 1.21 times as much
+    // under 200 Hz, and 3000 Hz 1.10 times over 2000 Hz.
+    for (band, hertz, expected) in [
+        ("all", 125.0, 28.2),
+        ("all", 3000.0, 28.2),
+        ("low", 125.0, 34.1),
+        ("low", 3000.0, 0.0),
+        ("high", 125.0, 0.1),
+        ("high", 3000.0, 31.0),
+    ] {
+        let mut desk = follow_desk();
+        desk.say(&format!("sound follow size {band}"));
+        let found = after(&mut desk, sine(hertz, 0.1));
+        assert_eq!(found, expected, "{band} {hertz}");
+    }
+}
+
+#[test]
+fn the_gain_is_12_db_unless_said() {
+    for (words, expected) in [
+        ("all", 28.2),
+        ("all 12", 28.2),
+        ("all 0", 7.1),
+        ("all 20", 70.7),
+        ("all 40", 100.0),
+    ] {
+        let mut desk = follow_desk();
+        desk.say(&format!("sound follow size {words}"));
+        assert_eq!(after(&mut desk, sine(125.0, 0.1)), expected, "{words}");
+    }
+}
+
+#[test]
+fn silence_and_no_sound_give_0() {
+    let mut desk = follow_desk();
+    assert_eq!(
+        desk.say("sound follow size all"),
+        "the level of the sound goes to variable 1"
+    );
+    // Before any sound.
+    desk.hear(0, |_| 0.0, NOW);
+    assert_eq!(desk.runner.listen(&mut desk.samples, 0), (false, None));
+    assert_eq!(level(&desk, 0), 0.0);
+    let loud = sine(125.0, 0.1);
+    assert_eq!(after(&mut desk, &loud), 28.2);
+    assert_eq!(after(&mut desk, |_| 0.0), 0.0);
+
+    // Sound that stops coming.
+    assert_eq!(after(&mut desk, &loud), 28.2);
+    std::thread::sleep(Duration::from_millis(600));
+    tick(&mut desk);
+    assert_eq!(level(&desk, 0), 0.0);
+
+    // An input that is lost, and one that is off.
+    assert_eq!(after(&mut desk, &loud), 28.2);
+    desk.fake.plug(&[]);
+    desk.look();
+    tick(&mut desk);
+    assert_eq!(level(&desk, 0), 0.0);
+    desk.fake.plug(&["Mic"]);
+    desk.look();
+    assert_eq!(after(&mut desk, &loud), 28.2);
+    desk.say("sound input off");
+    tick(&mut desk);
+    assert_eq!(level(&desk, 0), 0.0);
+    assert!(desk.say("sound follow size all").contains("it is at 0"));
+}
+
+#[test]
+fn follow_off_and_another_variable_leave_0_behind() {
+    let mut desk = follow_desk();
+    desk.say("variable the other one 50");
+    desk.say("sound follow size all");
+    let loud = sine(125.0, 0.1);
+    assert_eq!(after(&mut desk, &loud), 28.2);
+    assert_eq!(level(&desk, 1), 50.0);
+    // A name of more words.
+    desk.say("sound follow the other one all 0");
+    desk.hear(10, &loud, NOW);
+    assert_eq!((level(&desk, 0), level(&desk, 1)), (0.0, 7.1));
+    assert_eq!(
+        desk.say("sound"),
+        "Mic: used\nvariable 2 follows all sound with a gain of 0 dB"
+    );
+    assert_eq!(
+        desk.say("sound follow off"),
+        "the sound is followed no more"
+    );
+    tick(&mut desk);
+    assert_eq!(level(&desk, 1), 0.0);
+    // Then it is left alone.
+    desk.say("variable the other one 30");
+    assert_eq!(after(&mut desk, &loud), 0.0);
+    assert_eq!(level(&desk, 1), 30.0);
+    assert_eq!(desk.say("sound follow off"), "the sound was not followed");
+}
+
+#[test]
+fn what_cannot_follow_is_refused() {
+    let mut desk = follow_desk();
+    desk.say("variable twice = size * 2");
+    for (line, why) in [
+        ("sound follow twice all", "calculated"),
+        ("sound follow nothing all", "no variable nothing"),
+        ("sound follow size mid", "sound follow"),
+        ("sound follow size all 41", "0 to 40"),
+        ("sound follow size all -1", "0 to 40"),
+        ("sound follow size all loud", "0 to 40"),
+        ("sound follow size", "sound follow"),
+        ("sound follow all", "sound follow"),
+        ("sound follow all 12", "sound follow"),
+    ] {
+        let refused = desk.runner.command(line, 0).unwrap_err();
+        assert!(refused.contains(why), "{line}: {refused}");
+    }
+    assert_eq!(desk.runner.sound_follow(), None);
+    // One that follows stays one that can be set.
+    desk.say("sound follow size all");
+    for line in ["variable size off", "variable size = 3"] {
+        let refused = desk.runner.command(line, 0).unwrap_err();
+        assert!(refused.contains("sound follow off"), "{line}: {refused}");
+    }
+}
+
+#[test]
+fn the_show_keeps_what_follows_and_no_level() {
+    let mut runner = open_show("[]");
+    assert!(!runner.show().contains("sound_follow"));
+    say(&mut runner, "variable size 50");
+    say(&mut runner, "sound follow size high 7");
+    let saved = runner.show();
+    let kept = r#""sound_follow":{"band":"high","gain":7,"variable":1}"#;
+    assert!(saved.contains(kept), "{saved}");
+    let follow = Follow {
+        variable: 1,
+        band: Band::High,
+        gain: 7,
+    };
+    assert_eq!(open_show(&saved).sound_follow(), Some(follow));
+    say(&mut runner, "undo");
+    assert_eq!(runner.sound_follow(), None);
+    say(&mut runner, "redo");
+    assert_eq!(runner.sound_follow(), Some(follow));
+
+    let mut opened = open_show(&saved);
+    let (_, mut samples) = Hub::new(Fake::new(&[]));
+    assert_eq!(opened.listen(&mut samples, 0), (false, None));
+    assert_eq!(opened.view(0).unwrap()["variables"][0]["level"], json!(0.0));
+    assert!(opened.is_saved());
+
+    // Edited by hand.
+    for bad in [
+        saved.replace(r#""gain":7"#, r#""gain":41"#),
+        saved.replace(r#""variable":1}"#, r#""variable":2}"#),
+        saved.replace(r#""band":"high""#, r#""band":"mid""#),
+    ] {
+        assert!(Runner::load(PATCH, FIXTURES, PROFILE, &bad, 0).is_err());
+    }
+
+    // A level is no change of the show and no undo step.
+    let mut desk = follow_desk();
+    desk.say("sound follow size all");
+    let saved = desk.runner.show();
+    let edits = desk.runner.view(0).unwrap()["edits"].clone();
+    let unsaved = desk.runner.is_saved();
+    assert_eq!(after(&mut desk, sine(125.0, 0.1)), 28.2);
+    assert_eq!(desk.runner.show(), saved);
+    assert_eq!(desk.runner.is_saved(), unsaved);
+    let now = desk.now_us();
+    assert_eq!(desk.runner.view(now).unwrap()["edits"], edits);
+    desk.say("undo");
+    assert_eq!(desk.runner.sound_follow(), None);
+}
+
+#[test]
+fn follow_the_music_of_the_page_is_refused_for_it() {
+    let mut desk = follow_desk();
+    desk.say("variable other 50");
+    desk.say("sound follow size all");
+    let refused = desk.runner.is_variable(1, Some("size"), None).unwrap_err();
+    assert!(refused.contains("sound follow off"), "{refused}");
+    // A fader says no name, and another variable is free.
+    desk.runner.is_variable(1, None, None).unwrap();
+    desk.runner.is_variable(2, Some("other"), None).unwrap();
+    desk.say("sound follow off");
+    desk.runner.is_variable(1, Some("size"), None).unwrap();
+}
+
+#[test]
+fn the_level_and_the_beat_are_heard_at_once() {
+    let mut desk = follow_desk();
+    desk.say("speedmaster 1 sync sound");
+    desk.say("sound follow size all");
+    let mut seen = Vec::new();
+    for _ in 0..120 {
+        desk.hear(1, knocks, NOW);
+        seen.push(level(&desk, 0));
+    }
+    let speed = desk.speed(desk.now_us());
+    assert_eq!((speed.source, speed.lost), (TempoSource::Sound, false));
+    assert!(speed.tempo.abs_diff(12_800) <= 100, "{}", speed.tempo);
+    assert!(seen.iter().any(|&l| l > 50.0), "{seen:?}");
+    assert!(seen.iter().any(|&l| l < 5.0), "{seen:?}");
+}
+
+#[test]
+fn at_most_30_levels_a_second() {
+    for rate in [8000, 44_100, 48_000] {
+        let follow = Follow {
+            variable: 1,
+            band: Band::All,
+            gain: 0,
+        };
+        let block = |first: u64| Block {
+            stream: 1,
+            rate,
+            first,
+            at: Instant::now(),
+            samples: vec![0.5; 64],
+        };
+        let mut follower = Follower::new(follow, &block(0));
+        let blocks = u64::from(rate) / 64;
+        let given = (0..blocks).filter(|&i| follower.hear(&block(i * 64)).is_some());
+        let given = given.count();
+        assert!((10..=30).contains(&given), "{rate}: {given}");
+    }
+}
+
+#[test]
+fn only_the_user_chooses_what_follows_the_sound() {
+    for line in [
+        "sound follow size all",
+        "sound follow off",
+        "add 1 sound follow size all",
+        "key F1 sound follow off",
+        "song 1 do sound follow size low",
+        "map cc:1:1 do sound follow off",
+    ] {
+        assert!(needs(line).is_err(), "{line}");
+    }
+    assert!(!is_step("sound follow size all"));
+
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("sound follow apps");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let (mut apps, _) = Apps::open(&home);
+    let order = lumora_desk::apps::order("claude change").unwrap().unwrap();
+    let key = apps.order(order).unwrap().1.unwrap();
+    let mut runner = open_show("[]");
+    let mut run = |runner: &mut Runner, line: &str| {
+        let lines = vec![line.to_string()];
+        let want = Want::Run { lines, task: None };
+        let done = apps.answer(&key, want, runner, None).unwrap();
+        done["error"].as_str().unwrap_or_default().to_string()
+    };
+    say(&mut runner, "variable size 50");
+    assert!(run(&mut runner, "sound follow size all").contains("only the user"));
+    say(&mut runner, "sound follow size all");
+    let follow = runner.sound_follow();
+    assert!(run(&mut runner, "undo").contains("only the user"));
+    assert_eq!(runner.sound_follow(), follow);
+    say(&mut runner, "undo");
+    assert!(run(&mut runner, "redo").contains("only the user"));
+    assert_eq!(runner.sound_follow(), None);
+
+    for line in [
+        "map cc:1:1 do sound follow size all",
+        "add 1 sound follow off",
+    ] {
+        assert!(runner.command(line, 0).is_err(), "{line}");
+    }
+}
+
+#[test]
+fn what_is_set_right_after_following_ends_stays() {
+    let loud = sine(125.0, 0.1);
+    // As the lines of one batch, with no time to listen in between.
+    for (end, other) in [
+        ("sound follow off", 50.0),
+        ("sound follow other all", 0.0),
+        ("sound input off", 50.0),
+    ] {
+        let mut desk = follow_desk();
+        desk.say("variable other 50");
+        desk.say("sound follow size all");
+        assert_eq!(after(&mut desk, &loud), 28.2);
+        say(&mut desk.runner, end);
+        assert_eq!((level(&desk, 0), level(&desk, 1)), (0.0, other), "{end}");
+        say(&mut desk.runner, "variable size 50");
+        desk.look();
+        tick(&mut desk);
+        tick(&mut desk);
+        assert_eq!(level(&desk, 0), 50.0, "{end}");
+    }
 }

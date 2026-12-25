@@ -29,6 +29,7 @@ use crate::show::{
 };
 use crate::snapshots::{self, Playing};
 use crate::songs::{self, Song};
+use crate::sound::{Band, Follow, GAIN, MAX_GAIN};
 use crate::trash::{Thrown, What};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS, MAX_TIME_US};
@@ -1908,6 +1909,36 @@ fn at_target<'a, 'b>(
     none.filter(|_| !point).map(Err)
 }
 
+/// `VARIABLE all|low|high [GAIN]`, the variable of which can be more words.
+fn follow_words(words: &[&str]) -> Result<(String, Band, u8), String> {
+    let band = |word: &str| match word {
+        "all" => Some(Band::All),
+        "low" => Some(Band::Low),
+        "high" => Some(Band::High),
+        _ => None,
+    };
+    let (name, last) = words.split_at(words.len() - 1);
+    let (name, band, gain) = match (band(last[0]), name) {
+        (Some(band), name) => (name, band, None),
+        (None, [name @ .., before]) => match band(before) {
+            Some(band) => (name, band, Some(last[0])),
+            None => return Err(actions::wrong_use("sound")),
+        },
+        (None, []) => return Err(actions::wrong_use("sound")),
+    };
+    if name.is_empty() {
+        return Err(actions::wrong_use("sound"));
+    }
+    let gain = match gain {
+        None => GAIN,
+        Some(word) => {
+            let gain = word.parse().ok().filter(|&g| g <= MAX_GAIN);
+            gain.ok_or("the gain is a whole number of dB from 0 to 40")?
+        }
+    };
+    Ok((name.join(" "), band, gain))
+}
+
 fn percent(word: &str) -> Result<f64, String> {
     decimal(word.strip_suffix('%').unwrap_or(word), 100.0)
 }
@@ -3144,6 +3175,12 @@ impl Editor {
             ("midi", ["clock", name @ ..]) if !name.is_empty() => {
                 let name = name.join(" ");
                 self.edit(|s, _, _| s.use_clock(Some(name)))
+            }
+            ("sound", ["follow", "off"]) => self.edit(|s, _, _| s.follow_sound(None)),
+            ("sound", ["follow", words @ ..]) if words.len() > 1 => {
+                follow_words(words).and_then(|(name, band, gain)| {
+                    self.edit(|s, _, _| s.follow_sound(Some((&name, band, gain))))
+                })
             }
             ("sound", ["input", "off"]) => self.edit(|s, _, _| s.use_sound(None)),
             ("sound", ["input", name @ ..]) if !name.is_empty() => {
@@ -8223,6 +8260,43 @@ impl State {
         })
     }
 
+    /// `sound follow VARIABLE all|low|high [GAIN]` and `sound follow off`.
+    fn follow_sound(&mut self, follow: Option<(&str, Band, u8)>) -> Result<String, String> {
+        let Some((which, band, gain)) = follow else {
+            return Ok(match self.show.sound_follow.take() {
+                Some(_) => "the sound is followed no more".into(),
+                None => "the sound was not followed".into(),
+            });
+        };
+        let found = self.show.variables.find(which);
+        let variable = found.ok_or_else(|| format!("no variable {which}"))?;
+        if let Some(text) = self.show.variables.calculation(variable) {
+            return Err(format!(
+                "variable {variable} is calculated as {text}, so it cannot be set"
+            ));
+        }
+        self.show.sound_follow = Some(Follow {
+            variable,
+            band,
+            gain,
+        });
+        let mut reply = format!("the level of the sound goes to variable {variable}");
+        if self.show.sound_input.is_none() {
+            reply += ". No sound input is chosen, so it is at 0";
+        }
+        Ok(reply)
+    }
+
+    /// Refuse to remove or calculate the variable that follows the sound.
+    fn not_followed(&self, number: u16) -> Result<(), String> {
+        match self.show.sound_follow {
+            Some(f) if f.variable == number => Err(format!(
+                "the sound is followed into variable {number}: sound follow off ends that"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn unmap(&mut self, input: &str) -> Result<String, String> {
         check_input(input)?;
         let old = self.show.controls.0.remove(input);
@@ -8563,6 +8637,9 @@ impl State {
     }
 
     fn calculate_variable(&mut self, name: &str, expression: &str) -> Result<String, String> {
+        if let Some(number) = self.show.variables.find(name) {
+            self.not_followed(number)?;
+        }
         let number = self.show.variables.calculate(name, expression)?;
         let text = self.show.variables.calculation(number).unwrap_or_default();
         Ok(format!("variable {number} is calculated as {text}"))
@@ -8571,6 +8648,7 @@ impl State {
     fn remove_variable(&mut self, which: &str) -> Result<String, String> {
         let number = self.show.variables.find(which);
         let number = number.ok_or_else(|| format!("no variable {which}"))?;
+        self.not_followed(number)?;
         let name = self.show.variables.remove(number)?;
         Ok(format!("variable {number} {name} is removed"))
     }
