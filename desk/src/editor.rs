@@ -4747,6 +4747,15 @@ impl State {
                         .or_else(|| self.param(running, unit, name, Param::Beats).map(|_| 0)),
                     None => old(self, Param::Beats),
                 };
+                // Beats count on a speed master, which must be the same too.
+                let master = match mate {
+                    Some(_) => mates(self, Param::Master)
+                        .or_else(|| self.param(running, unit, name, Param::Master).map(|_| 0)),
+                    None => None,
+                };
+                if let Some(master) = master {
+                    self.put(unit, name, Param::Master, master);
+                }
                 self.put(unit, name, Param::Phase, phase);
                 self.put(unit, name, Param::Speed, speed);
                 if let Some(beats) = beats {

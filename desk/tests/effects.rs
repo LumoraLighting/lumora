@@ -659,3 +659,31 @@ fn a_fading_amount_loads_though_another_type_snaps_it() {
         assert!(Runner::open(rig, &show, 0).is_ok(), "{amount}");
     }
 }
+
+#[test]
+fn tilt_takes_the_speed_master_of_pan_with_its_beats() {
+    let pan = [
+        ("pan.form", 4),
+        ("pan.steps", 2),
+        ("pan.amount", 65_535),
+        ("pan.to", 36_000),
+        ("pan.to2", 30_000),
+        ("pan.beats", 400),
+        ("pan.master", 2),
+    ];
+    let changes = pan.map(|(name, value)| {
+        format!(r#"{{"fixture":"iforte-ltx-01","attribute":"{name}","value":{value}}}"#)
+    });
+    let show = format!(
+        r#"[{{"id":"a","number":"1","block":false,"changes":[{}]}}]"#,
+        changes.join(",")
+    );
+    let mut r = load(&show);
+    run(&mut r, 0, &["c 1", "f 1", "steps tilt 0 10", "store 2"]);
+    let saved: Value = serde_json::from_str(&r.show()).unwrap();
+    let text = saved.to_string();
+    for (name, value) in [("tilt.beats", 400), ("tilt.master", 2)] {
+        let one = format!(r#""attribute":"{name}","fixture":"iforte-ltx-01","value":{value}"#);
+        assert!(text.contains(&one), "{name}: {text}");
+    }
+}

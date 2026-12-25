@@ -16,9 +16,13 @@
 //!   the effect does not run.
 //! * The position in the cycle is kept in [`Clocks`], so a new speed carries on
 //!   from where the effect is instead of jumping.
-//! * With `beats`, an effect follows the shared [`Beat`] instead of its own
+//! * With `beats`, an effect follows a shared [`Beat`] instead of its own
 //!   speed: one cycle takes that many beats, and effects with the same number
-//!   are always together.
+//!   of them on the same beat are always together.
+//! * There are [`SPEED_MASTERS`] such beats, each with a tempo of its own, and
+//!   `master` says which one an effect with `beats` follows. They are not the
+//!   masters of [`crate::masters`], of which those for speed hold back effects
+//!   with a speed of their own.
 //! * `sizeby` and `speedby` are numbers of [`Variables`], 0 for none. The level
 //!   of the first multiplies `amount`, that of the second the own speed. An
 //!   effect on the beat keeps the beat.
@@ -47,6 +51,22 @@ pub const MAX_STEPS: usize = 4;
 pub const SPEED_UNIT: f64 = 100.0;
 /// Variables have the numbers 1 to this.
 pub const VARIABLES: u16 = 64;
+/// Speed masters have the numbers 1 to this. Each is a [`Beat`].
+pub const SPEED_MASTERS: usize = 10;
+
+/// Where the speed master with this number is in [`SpeedMasters`]. A number
+/// that there is none of, such as 0, is number 1.
+pub fn speed_master(number: u16) -> usize {
+    let at = usize::from(number).saturating_sub(1);
+    if at < SPEED_MASTERS {
+        at
+    } else {
+        0
+    }
+}
+
+/// The beats that effects can follow, number 1 first.
+pub type SpeedMasters = [Beat; SPEED_MASTERS];
 
 /// The level of each variable that has been set, by its number. 65535 is 100 %.
 pub type Variables = BTreeMap<u16, u16>;
@@ -78,6 +98,9 @@ pub enum Param {
     Sizeby,
     /// The variable that multiplies `speed`.
     Speedby,
+    /// The speed master that an effect with `beats` follows, see
+    /// [`speed_master`].
+    Master,
 }
 
 /// The value of [`Param::Offset`] that adds nothing.
@@ -98,7 +121,7 @@ pub fn is_offset(name: &str) -> bool {
     name.ends_with(".offset")
 }
 
-const PARAMS: [(Param, &str); 10 + MAX_STEPS] = [
+const PARAMS: [(Param, &str); 11 + MAX_STEPS] = [
     (Param::Amount, "amount"),
     (Param::To, "to"),
     (Param::Form, "form"),
@@ -113,6 +136,7 @@ const PARAMS: [(Param, &str); 10 + MAX_STEPS] = [
     (Param::Next(4), "to4"),
     (Param::Sizeby, "sizeby"),
     (Param::Speedby, "speedby"),
+    (Param::Master, "master"),
 ];
 
 impl Param {
@@ -133,6 +157,7 @@ impl Param {
             // After the last step.
             Param::Sizeby => 8 + MAX_STEPS,
             Param::Speedby => 9 + MAX_STEPS,
+            Param::Master => 10 + MAX_STEPS,
         }
     }
 
@@ -249,7 +274,7 @@ fn steps(phase: f64, width: f64, count: usize, step: impl Fn(usize) -> f64) -> f
     from
 }
 
-/// The tempo that effects can follow.
+/// A tempo that effects can follow: that of one speed master.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Beat {
     /// Beats since the start, at `at_us`.
@@ -339,11 +364,17 @@ pub struct Clock {
     /// Whether it went through steps at the last update.
     #[serde(default)]
     steps: bool,
+    /// Where in [`SpeedMasters`] the beat is that it follows with `beats`. A
+    /// state from an engine with one beat has none, which is the first.
+    #[serde(default)]
+    master: u8,
 }
 
 impl Clock {
-    fn phase_at(&self, now_us: i64, beat: &Beat) -> f64 {
+    fn phase_at(&self, now_us: i64, masters: &SpeedMasters) -> f64 {
         if self.beats > 0 {
+            let beat = masters.get(usize::from(self.master));
+            let beat = beat.unwrap_or(&masters[0]);
             let cycles = beat.cycles_at(now_us, f64::from(self.beats) / 100.0);
             return cycles.rem_euclid(1.0);
         }
@@ -383,8 +414,8 @@ impl<'de> Deserialize<'de> for Kept {
 
 /// Steps of pan and of tilt on the same unit, with the same speed and
 /// `speedby`, are at the same place in their cycle. One that had other steps before follows the one
-/// that has been stepping, or else tilt follows pan. With beats they are
-/// together anyway.
+/// that has been stepping, or else tilt follows pan. With beats their place
+/// comes from the beat, so they are together on the same speed master.
 fn run_together(next: &mut [(u32, Clock)], kinds: &[(u16, u16)], stepped: &[bool], names: &Names) {
     for tilt in 0..next.len() {
         let (place, clock) = next[tilt];
@@ -497,7 +528,7 @@ impl Clocks {
         names: &Names,
         variables: &Variables,
         now_us: i64,
-        beat: &Beat,
+        masters: &SpeedMasters,
     ) {
         let mut next = Vec::with_capacity(self.0.len());
         // What each has in common with those that it can fall in with.
@@ -512,6 +543,7 @@ impl Clocks {
             let by = if by > VARIABLES { 0 } else { by };
             let speed = paced(own, level_of(variables, by));
             let beats = params[Param::Beats.index()];
+            let master = speed_master(params[Param::Master.index()]) as u8;
             while old.next_if(|(p, _)| *p < place).is_some() {}
             let mut clock = Clock {
                 phase: 0.0,
@@ -519,11 +551,12 @@ impl Clocks {
                 speed,
                 beats,
                 steps: Form::from_code(params[Param::Form.index()]) == Form::Steps,
+                master,
             };
             let mut had = false;
             match old.next_if(|(p, _)| *p == place) {
                 Some((_, old)) => {
-                    clock.phase = old.phase_at(now_us, beat);
+                    clock.phase = old.phase_at(now_us, masters);
                     had = old.steps;
                 }
                 None => new.push(next.len()),
@@ -571,7 +604,7 @@ impl Clocks {
         (names, defaults, snaps): (&Names, &[u16], &[bool]),
         variables: &Variables,
         now_us: i64,
-        beat: &Beat,
+        masters: &SpeedMasters,
     ) {
         // The clocks are those of the last update.
         let mut clocks = self.0.iter().peekable();
@@ -589,7 +622,7 @@ impl Clocks {
                 let value = |p: Param| f64::from(params[p.index()]);
                 let part = |p| value(p) / FULL;
                 let base = f64::from(before[at].unwrap_or(defaults[at]));
-                let clock = clock.map_or(0.0, |c| c.phase_at(now_us, beat));
+                let clock = clock.map_or(0.0, |c| c.phase_at(now_us, masters));
                 let offset = value(Param::Phase) / 65536.0;
                 let phase = (clock + offset).rem_euclid(1.0);
                 let form = Form::from_code(params[Param::Form.index()]);
