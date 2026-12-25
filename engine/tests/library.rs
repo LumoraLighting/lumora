@@ -1,14 +1,15 @@
 //! Library effects, through the messages of the engine. Nothing is sent.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use lumora_engine::cues::{CueList, Direction, Shift};
 use lumora_engine::effects::Form;
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::library::{
-    Action, Cycle, Effect, Grouping, Kind, Level, Library, Order, Run, Seed, Trail, MAX_ACTIONS,
-    MAX_CYCLE_US,
+    Action, Cycle, Effect, Grouping, Kind, Level, Library, Moves, Order, Point, Relative, Run,
+    Seed, Shape, Step, Steps, Trail, MAX_ACTIONS, MAX_CYCLE_US, MAX_POINTS, MAX_STEPS, NEW_SCALE,
+    POINT_ONE,
 };
 use lumora_engine::masters::{Does, Master, Masters};
 use lumora_engine::profile::Profile;
@@ -1103,5 +1104,630 @@ fn a_long_trail_repeats_every_cycle_in_any_order() {
                 assert_eq!(seen, expected, "{order:?} {run:?} at {s} s");
             }
         }
+    }
+}
+
+/// A step for the dimmers of these units, from `on` to 0. Step time, in, dwell
+/// and decay.
+fn step(units: &[&str], [step, fade, dwell, decay]: [i64; 4], on: u16) -> Step {
+    let dimmer = |level| BTreeMap::from([("dimmer".to_string(), level)]);
+    Step {
+        units: units.iter().map(|u| u.to_string()).collect::<BTreeSet<_>>(),
+        step_us: step * MS,
+        in_us: fade * MS,
+        dwell_us: dwell * MS,
+        decay_us: decay * MS,
+        on: dimmer(Level::Value(on)),
+        off: dimmer(Level::Value(0)),
+    }
+}
+
+fn steps(seconds: i64, steps: Vec<Step>) -> Effect {
+    let mut effect = effect(Cycle::Time(seconds * S), Vec::new());
+    effect.kind = Kind::Step(Steps {
+        steps,
+        ..Steps::default()
+    });
+    effect
+}
+
+fn set_steps(effect: &mut Effect, build: bool, negative: bool) {
+    let Kind::Step(steps) = &mut effect.kind else {
+        panic!()
+    };
+    (steps.build, steps.negative) = (build, negative);
+}
+
+/// The first four of the row, over `under`.
+fn four(effect: Effect, under: u16) -> Stage {
+    playing(show_of(&ROW[..4], one(effect), under, &[]))
+}
+
+fn check_four(stage: &mut Stage, expected: &[(i64, [u16; 4])]) {
+    for &(ms, values) in expected {
+        let seen = [0, 1, 2, 3].map(|n| dimmer_of(stage, ROW[n], ms * MS));
+        assert_eq!(seen, values, "at {ms} ms");
+    }
+}
+
+/// Four steps of 1, 2, 3 and 4 s, each on for its step time.
+fn chase_of_four() -> Vec<Step> {
+    (1..=4)
+        .map(|n| {
+            step(
+                &[ROW[n - 1]],
+                [n as i64 * 1000, 0, n as i64 * 1000, 0],
+                40000,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_chase_of_four_steps_with_different_times() {
+    const ON: u16 = 40000;
+    let mut stage = four(steps(10, chase_of_four()), 0);
+    check_four(
+        &mut stage,
+        &[
+            (0, [ON, 0, 0, 0]),
+            (999, [ON, 0, 0, 0]),
+            (1000, [0, ON, 0, 0]),
+            (2999, [0, ON, 0, 0]),
+            (3000, [0, 0, ON, 0]),
+            (5999, [0, 0, ON, 0]),
+            (6000, [0, 0, 0, ON]),
+            (9999, [0, 0, 0, ON]),
+            (10000, [ON, 0, 0, 0]),
+            (11000, [0, ON, 0, 0]),
+        ],
+    );
+    // The cycle time stretches the step times.
+    let mut stage = four(steps(20, chase_of_four()), 0);
+    check_four(
+        &mut stage,
+        &[
+            (1999, [ON, 0, 0, 0]),
+            (2000, [0, ON, 0, 0]),
+            (12000, [0, 0, 0, ON]),
+        ],
+    );
+    // Each step keeps its time in reverse.
+    let mut reverse = steps(10, chase_of_four());
+    reverse.order = Order::Reverse;
+    let mut stage = four(reverse, 0);
+    check_four(
+        &mut stage,
+        &[
+            (3999, [0, 0, 0, ON]),
+            (4000, [0, 0, ON, 0]),
+            (7000, [0, ON, 0, 0]),
+            (9000, [ON, 0, 0, 0]),
+            (10000, [0, 0, 0, ON]),
+        ],
+    );
+}
+
+#[test]
+fn random_order_mixes_the_steps() {
+    let mut effect = steps(10, chase_of_four());
+    effect.order = Order::Random;
+    let mut stage = four(effect, 0);
+    let mut orders = BTreeSet::new();
+    for cycle in 0..8 {
+        // How long each was on, in the middle of each second.
+        let mut on = [0; 4];
+        let mut order = Vec::new();
+        for s in 0..10 {
+            let ms = (cycle * 10 + s) * 1000 + 500;
+            let seen = lit(&mut stage, 4, ms);
+            assert_eq!(seen.len(), 1, "at {ms}");
+            on[seen[0]] += 1;
+            if order.last() != Some(&seen[0]) {
+                order.push(seen[0]);
+            }
+        }
+        assert_eq!(on, [1, 2, 3, 4], "cycle {cycle}");
+        orders.insert(order);
+    }
+    assert!(orders.len() > 2, "{orders:?}");
+}
+
+#[test]
+fn fades_longer_than_a_step() {
+    let effect = steps(
+        10,
+        vec![
+            step(&["u0"], [1000, 2000, 1000, 2000], 40000),
+            step(&["u1"], [1000, 2000, 1000, 2000], 40000),
+            step(&[], [8000, 0, 0, 0], 0),
+        ],
+    );
+    let mut stage = four(effect, 0);
+    check_four(
+        &mut stage,
+        &[
+            (0, [0, 0, 0, 0]),
+            (1000, [20000, 0, 0, 0]),
+            (2000, [40000, 20000, 0, 0]),
+            (3000, [40000, 40000, 0, 0]),
+            (4000, [20000, 40000, 0, 0]),
+            (5000, [0, 20000, 0, 0]),
+            (6000, [0, 0, 0, 0]),
+            (11000, [20000, 0, 0, 0]),
+        ],
+    );
+}
+
+#[test]
+fn a_unit_in_two_steps_and_units_in_none() {
+    let effect = steps(
+        4,
+        vec![
+            step(&["u0"], [1000, 2000, 0, 1000], 40000),
+            step(&["u0"], [3000, 1000, 1000, 1000], 10000),
+        ],
+    );
+    let mut stage = four(effect, 3000);
+    // The last that started counts, from where the light is. The first one
+    // starts from what is under the effect.
+    check_four(
+        &mut stage,
+        &[
+            (0, [3000, 3000, 3000, 3000]),
+            (1000, [21500, 3000, 3000, 3000]),
+            (1500, [15750, 3000, 3000, 3000]),
+            (2000, [10000, 3000, 3000, 3000]),
+            (3000, [10000, 3000, 3000, 3000]),
+            (3500, [5000, 3000, 3000, 3000]),
+            (4000, [0, 3000, 3000, 3000]),
+            (4500, [10000, 3000, 3000, 3000]),
+            (5500, [15000, 3000, 3000, 3000]),
+        ],
+    );
+}
+
+#[test]
+fn build_keeps_units_on_until_the_end_of_the_cycle() {
+    let each = [1000, 0, 0, 1000];
+    let mut effect = steps(3, (0..3).map(|n| step(&[ROW[n]], each, 40000)).collect());
+    set_steps(&mut effect, true, false);
+    let mut stage = four(effect, 0);
+    check_four(
+        &mut stage,
+        &[
+            (500, [40000, 0, 0, 0]),
+            (1500, [40000, 40000, 0, 0]),
+            (2500, [40000, 40000, 40000, 0]),
+            (2999, [40000, 40000, 40000, 0]),
+            (3500, [40000, 20000, 20000, 0]),
+            (4000, [40000, 40000, 0, 0]),
+        ],
+    );
+}
+
+#[test]
+fn negative_changes_the_states_with_each_other() {
+    let both = vec![
+        step(&["u0"], [1000, 0, 500, 0], 40000),
+        step(&["u1"], [1000, 0, 500, 0], 40000),
+    ];
+    let mut effect = steps(2, both);
+    set_steps(&mut effect, false, true);
+    let mut stage = four(effect, 3000);
+    check_four(
+        &mut stage,
+        &[
+            (0, [0, 3000, 3000, 3000]),
+            (499, [0, 3000, 3000, 3000]),
+            (500, [40000, 3000, 3000, 3000]),
+            (1000, [40000, 0, 3000, 3000]),
+            (1500, [40000, 40000, 3000, 3000]),
+            (2000, [0, 40000, 3000, 3000]),
+        ],
+    );
+}
+
+#[test]
+fn a_unit_that_is_on_at_the_end_of_the_cycle_finishes_its_fade() {
+    let mut off = step(&["u1"], [1000, 0, 0, 4000], 40000);
+    off.off = BTreeMap::from([("dimmer".to_string(), Level::Background)]);
+    let mut effect = steps(2, vec![step(&["u0"], [1000, 0, 0, 0], 40000), off]);
+    let mut stage = four(effect.clone(), 4000);
+    check_four(
+        &mut stage,
+        &[
+            (2000, [0, 31000, 4000, 4000]),
+            (2500, [0, 26500, 4000, 4000]),
+        ],
+    );
+    effect.run = Run::Cycles(1);
+    let mut stage = four(effect, 4000);
+    check_four(
+        &mut stage,
+        &[
+            (1000, [0, 40000, 4000, 4000]),
+            (1999, [0, 31009, 4000, 4000]),
+            // The cycle is over: the first has the background again.
+            (2000, [4000, 31000, 4000, 4000]),
+            (3000, [4000, 22000, 4000, 4000]),
+            (4999, [4000, 4009, 4000, 4000]),
+            (5000, [4000, 4000, 4000, 4000]),
+            (9000, [4000, 4000, 4000, 4000]),
+        ],
+    );
+}
+
+#[test]
+fn steps_in_a_changing_order_do_not_jump() {
+    for (order, build) in [
+        (Order::Bounce, false),
+        (Order::Random, false),
+        (Order::Random, true),
+    ] {
+        let times = [1000, 1500, 500, 1500];
+        let all = (0..4).map(|n| step(&[ROW[n], ROW[(n + 1) % 4]], times, 40000));
+        let mut effect = steps(4, all.collect());
+        effect.order = order;
+        set_steps(&mut effect, build, false);
+        let mut stage = four(effect, 0);
+        let mut last = [0; 4];
+        for ms in (0..40_000).step_by(20) {
+            let seen = [0, 1, 2, 3].map(|n| dimmer_of(&mut stage, ROW[n], ms * MS));
+            for (seen, last) in seen.into_iter().zip(last) {
+                // The fastest fade is all the way in 1500 ms.
+                assert!(seen.abs_diff(last) <= 600, "{order:?} {build} at {ms}");
+            }
+            last = seen;
+        }
+    }
+}
+
+/// Unit "one" with these values, and library effect 1 on each of them.
+fn moving(effect: Effect, under: &[(&str, u16)]) -> Edit {
+    let mut values = Vec::new();
+    for &(attribute, value) in under {
+        values.push((attribute.to_string(), value));
+        for (name, value) in [
+            ("effect", 1),
+            ("form", Form::Library.code()),
+            ("amount", FULL),
+            ("speed", 10000),
+        ] {
+            values.push((format!("{attribute}.{name}"), value));
+        }
+    }
+    let values: Vec<_> = values
+        .iter()
+        .map(|(a, v)| ("one", a.as_str(), Some(i64::from(*v))))
+        .collect();
+    let mut cues = CueList::new();
+    cues.add_cue("a", "1", &values).unwrap();
+    let mut edit = show_of(&["one"], one(effect), 0, &[]);
+    edit.lists[0].cues = cues;
+    edit
+}
+
+fn relative(seconds: i64, shape: Shape, moves: Moves) -> Effect {
+    let mut effect = effect(Cycle::Time(seconds * S), Vec::new());
+    effect.kind = Kind::Relative(Relative { shape, moves });
+    effect
+}
+
+fn linear() -> Moves {
+    Moves::Linear(BTreeMap::from([("dimmer".to_string(), NEW_SCALE)]))
+}
+
+const FOCUS: Moves = Moves::Focus {
+    pan: NEW_SCALE,
+    tilt: NEW_SCALE,
+};
+
+/// Values of unit "one" at a time.
+fn values_of<const N: usize>(stage: &mut Stage, names: [&str; N], ms: i64) -> [u16; N] {
+    stage.tick(ms * MS).unwrap();
+    let Answer::Values { output, .. } = stage.ask(&Ask::Values, ms * MS).unwrap() else {
+        panic!()
+    };
+    let values = output.to_values();
+    names.map(|n| u16::try_from(values["one"][n]).unwrap())
+}
+
+#[test]
+fn each_ready_made_shape_for_linear() {
+    for (shape, expected) in [
+        (Shape::sine(), [30000, 46384, 30000, 13616]),
+        (Shape::triangle(), [30000, 46384, 30000, 13616]),
+        (Shape::square_wave(), [46384, 46384, 13616, 13616]),
+        (Shape::saw_up(), [13616, 21808, 30000, 38192]),
+        (Shape::saw_down(), [46384, 38192, 30000, 21808]),
+    ] {
+        let effect = relative(4, shape.clone(), linear());
+        let mut stage = playing(moving(effect, &[("dimmer", 30000)]));
+        let seen = [0, 1000, 2000, 3000].map(|ms| values_of(&mut stage, ["dimmer"], ms)[0]);
+        assert_eq!(seen, expected, "{shape:?}");
+    }
+    // At an eighth, which tells the sine from the triangle.
+    for (shape, expected) in [(Shape::sine(), 41585), (Shape::triangle(), 38192)] {
+        let mut stage = playing(moving(relative(4, shape, linear()), &[("dimmer", 30000)]));
+        assert_eq!(values_of(&mut stage, ["dimmer"], 500), [expected]);
+    }
+}
+
+#[test]
+fn each_ready_made_shape_for_focus() {
+    const LOW: u16 = 13616;
+    const MID: u16 = 30000;
+    const HIGH: u16 = 46384;
+    // 0.7071 of the scale.
+    const RIGHT: u16 = 41585;
+    const LEFT: u16 = 18415;
+    let quarters = [0, 1000, 2000, 3000];
+    for (shape, times, expected) in [
+        (
+            Shape::circle(),
+            quarters,
+            [[MID, HIGH], [HIGH, MID], [MID, LOW], [LOW, MID]],
+        ),
+        (
+            Shape::figure_eight(),
+            [500, 1500, 2500, 3500],
+            [[RIGHT, HIGH], [RIGHT, LOW], [LEFT, HIGH], [LEFT, LOW]],
+        ),
+        (
+            Shape::square(),
+            quarters,
+            [[LOW, HIGH], [HIGH, HIGH], [HIGH, LOW], [LOW, LOW]],
+        ),
+        (
+            Shape::line(),
+            quarters,
+            [[LOW, MID], [MID, MID], [HIGH, MID], [MID, MID]],
+        ),
+    ] {
+        let effect = relative(4, shape.clone(), FOCUS);
+        let mut stage = playing(moving(effect, &[("pan", MID), ("tilt", MID)]));
+        let seen = times.map(|ms| values_of(&mut stage, ["pan", "tilt"], ms));
+        assert_eq!(seen, expected, "{shape:?}");
+    }
+}
+
+const CMY: [&str; 3] = ["cyan", "magenta", "yellow"];
+const RED: [(&str, u16); 3] = [("cyan", 0), ("magenta", FULL), ("yellow", FULL)];
+
+#[test]
+fn the_ready_made_circle_for_colour() {
+    let moves = Moves::Colour {
+        hue: NEW_SCALE,
+        saturation: NEW_SCALE,
+    };
+    let effect = relative(4, Shape::circle(), moves);
+    let mut stage = playing(moving(effect, &RED));
+    let seen = [0, 1000, 2000, 3000].map(|ms| values_of(&mut stage, CMY, ms));
+    let expected = [
+        // More saturation than there can be.
+        [0, FULL, FULL],
+        // A quarter round, towards green.
+        [32769, 0, FULL],
+        // A quarter less saturation.
+        [0, 49151, 49151],
+        [32769, FULL, 0],
+    ];
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn red_goes_round_the_hues_and_back() {
+    let at = |x| Point { x, y: 0 };
+    let shape = Shape {
+        points: vec![at(0), at(POINT_ONE)],
+        smooth: false,
+    };
+    let moves = Moves::Colour {
+        hue: FULL,
+        saturation: NEW_SCALE,
+    };
+    let mut stage = playing(moving(relative(12, shape, moves), &RED));
+    let [red, yellow, green] = [[0, FULL, FULL], [0, 0, FULL], [FULL, 0, FULL]];
+    let [cyan, blue, magenta] = [[FULL, 0, 0], [FULL, FULL, 0], [0, FULL, 0]];
+    let round = [
+        red, yellow, green, cyan, blue, magenta, red, magenta, blue, cyan, green, yellow, red,
+    ];
+    for (s, expected) in (0..).zip(round) {
+        let seen = values_of(&mut stage, CMY, s * 1000);
+        let near = seen.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1);
+        assert!(near, "at {s} s: {seen:?}, not {expected:?}");
+    }
+}
+
+#[test]
+fn a_shape_of_five_points() {
+    let p = |x, y| Point { x, y };
+    let points = vec![
+        p(0, 0),
+        p(10000, 0),
+        p(5000, 10000),
+        p(-5000, 10000),
+        p(-10000, 0),
+    ];
+    let shape = |smooth| Shape {
+        points: points.clone(),
+        smooth,
+    };
+    let under = [("pan", 30000), ("tilt", 30000)];
+    let mut stage = playing(moving(relative(5, shape(false), FOCUS), &under));
+    for (ms, expected) in [
+        (0, [30000, 30000]),
+        (1000, [46384, 30000]),
+        (2000, [38192, 46384]),
+        (2500, [30000, 46384]),
+        (3000, [21808, 46384]),
+        (4000, [13616, 30000]),
+        (4500, [21808, 30000]),
+        (5000, [30000, 30000]),
+    ] {
+        assert_eq!(values_of(&mut stage, ["pan", "tilt"], ms), expected, "{ms}");
+    }
+    let mut stage = playing(moving(relative(5, shape(true), FOCUS), &under));
+    assert_eq!(values_of(&mut stage, ["pan", "tilt"], 2000), [38192, 46384]);
+    assert_eq!(values_of(&mut stage, ["pan", "tilt"], 3500), [15664, 38192]);
+    // For linear, x is the time.
+    let points = vec![
+        p(-10000, 0),
+        p(-5000, 10000),
+        p(0, 10000),
+        p(0, -10000),
+        p(5000, 0),
+    ];
+    let shape = Shape {
+        points,
+        smooth: false,
+    };
+    let mut stage = playing(moving(relative(8, shape, linear()), &[("dimmer", 30000)]));
+    for (ms, expected) in [
+        (1000, 38192),
+        (2000, 46384),
+        (3999, 46384),
+        (4000, 13616),
+        (5000, 21808),
+        (6000, 30000),
+        (7000, 30000),
+    ] {
+        assert_eq!(values_of(&mut stage, ["dimmer"], ms), [expected], "{ms}");
+    }
+}
+
+#[test]
+fn moving_the_lamp_under_a_shape() {
+    let effect = relative(4, Shape::circle(), FOCUS);
+    let mut stage = playing(moving(effect, &[("pan", 30000), ("tilt", 30000)]));
+    let names = ["pan", "tilt"];
+    assert_eq!(values_of(&mut stage, names, 1000), [46384, 30000]);
+    let moved = Edit {
+        values: vec![("one".into(), "pan".into(), 10000)],
+        ..Edit::default()
+    };
+    edit(&mut stage, moved, S).unwrap();
+    assert_eq!(values_of(&mut stage, names, 1000), [26384, 30000]);
+    assert_eq!(values_of(&mut stage, names, 3000), [0, 30000]);
+    assert_eq!(values_of(&mut stage, names, 4000), [10000, 46384]);
+}
+
+#[test]
+fn a_shape_stays_in_the_range() {
+    let effect = relative(4, Shape::circle(), FOCUS);
+    let mut stage = playing(moving(effect, &[("pan", 60000), ("tilt", 5000)]));
+    let names = ["pan", "tilt"];
+    assert_eq!(values_of(&mut stage, names, 1000), [FULL, 5000]);
+    assert_eq!(values_of(&mut stage, names, 2000), [60000, 0]);
+    assert_eq!(values_of(&mut stage, names, 3000), [43616, 5000]);
+}
+
+#[test]
+fn relative_follows_the_order_and_the_places() {
+    let effect = relative(4, Shape::saw_up(), linear());
+    let mut stage = playing(row_show(2, effect.clone(), 30000));
+    // The second is half a cycle behind, and does not move before its pass.
+    for (ms, expected) in [(1000, [21808, 30000]), (3000, [38192, 21808])] {
+        let seen = [0, 1].map(|n| dimmer_of(&mut stage, ROW[n], ms * MS));
+        assert_eq!(seen, expected, "at {ms}");
+    }
+    let mut solo = effect;
+    solo.trail = Trail::Solo;
+    let mut stage = playing(row_show(2, solo, 30000));
+    // One that has had its turn stays where the shape ends.
+    for (ms, expected) in [(1000, [21808, 30000]), (5000, [46384, 21808])] {
+        let seen = [0, 1].map(|n| dimmer_of(&mut stage, ROW[n], ms * MS));
+        assert_eq!(seen, expected, "solo at {ms}");
+    }
+}
+
+#[test]
+fn steps_and_shapes_that_cannot_be_played_are_refused() {
+    let good = || step(&["one"], [1000, 0, 0, 0], 1);
+    let mut no_time = good();
+    no_time.step_us = 0;
+    let mut negative = good();
+    negative.decay_us = -1;
+    let mut long_name = good();
+    long_name.units = BTreeSet::from(["a".repeat(201)]);
+    let p = |x, y| Point { x, y };
+    let of = |points| Shape {
+        points,
+        smooth: true,
+    };
+    let bad = [
+        steps(1, Vec::new()),
+        steps(1, vec![good(); MAX_STEPS + 1]),
+        steps(1, vec![no_time]),
+        steps(1, vec![negative]),
+        steps(1, vec![long_name]),
+        relative(1, of(vec![p(0, 0)]), FOCUS),
+        relative(1, of(vec![p(0, 0); MAX_POINTS + 1]), FOCUS),
+        relative(1, of(vec![p(0, 0), p(0, 10001)]), FOCUS),
+        relative(1, of(vec![p(1, 0), p(0, 0)]), linear()),
+        relative(1, Shape::sine(), Moves::Linear(BTreeMap::new())),
+    ];
+    let mut stage = playing(show(one(two()), 2000, &[]));
+    for effect in bad {
+        let edit_of = Edit {
+            library: Some(one(effect.clone())),
+            ..Edit::default()
+        };
+        assert!(edit(&mut stage, edit_of, S).is_err(), "{effect:?}");
+    }
+    // All points at one time is odd but can be played.
+    let odd = relative(1, of(vec![p(0, 0); MAX_POINTS]), linear());
+    let edit_of = Edit {
+        library: Some(one(odd)),
+        ..Edit::default()
+    };
+    assert!(edit(&mut stage, edit_of, S).is_ok());
+    dimmer(&mut stage, 2 * S);
+}
+
+#[test]
+fn a_shape_does_not_jump_in_any_order() {
+    for order in [Order::Forward, Order::Bounce, Order::Random] {
+        for trail in [
+            Trail::Even,
+            Trail::Percent(10),
+            Trail::Percent(150),
+            Trail::Solo,
+        ] {
+            let mut effect = relative(4, Shape::sine(), linear());
+            (effect.order, effect.trail) = (order, trail);
+            let mut stage = playing(row_show(4, effect, 30000));
+            let mut last = [30000; 4];
+            for ms in (0..60_000).step_by(20) {
+                let seen = [0, 1, 2, 3].map(|n| dimmer_of(&mut stage, ROW[n], ms * MS));
+                for (seen, last) in seen.into_iter().zip(last) {
+                    // Twice as fast as the sine goes at most.
+                    assert!(
+                        seen.abs_diff(last) <= 1100,
+                        "{order:?} {trail:?} at {ms}: {last} to {seen}"
+                    );
+                }
+                last = seen;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pass_with_less_than_a_cycle_goes_faster() {
+    let mut effect = relative(4, Shape::saw_up(), linear());
+    effect.order = Order::Bounce;
+    let mut stage = playing(row_show(2, effect, 30000));
+    // The second starts at 2 s and next at 4 s, so it goes twice as fast. The
+    // first then waits where the shape ends.
+    for (ms, expected) in [
+        (1000, [21808, 30000]),
+        (3000, [38192, 30000]),
+        (3500, [42288, 38192]),
+        (5000, [46384, 21808]),
+    ] {
+        let seen = [0, 1].map(|n| dimmer_of(&mut stage, ROW[n], ms * MS));
+        assert_eq!(seen, expected, "at {ms}");
     }
 }
