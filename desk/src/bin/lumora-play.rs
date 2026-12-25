@@ -980,6 +980,7 @@ fn run(args: Args) -> Result<(), String> {
                         let set = runner.set_variable(number, level, 0);
                         set.map(|()| json!({}))
                     }
+                    Call::Sync(at) => runner.sync(at, 0).map(|()| json!({})),
                     Call::Pages { known, pages } => runner.set_pages(known, pages),
                     Call::Action(line) => runner.action(&line),
                     Call::PartPage { plugin, part } => {
