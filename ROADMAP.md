@@ -91,7 +91,40 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-118 the 3D part: floor, lamps, beams and targets
    - LUM-119 one programmer in the 3D part
 6. **Effects** (30–34, 100, 373–376): one engine with a simple view and nodes, driven by place, music, variables and faders.
-7. **Concerts** (118–120, 127–130, 138–150, 177, 178, 325–331): pages, snapshots, colour matrix, setlists, recording, MIDI and OSC.
+   - LUM-121 steps in the engine: up to four values on any attribute, with fades when steps come and go
+   - LUM-122 the `steps` command on the selection, with `smooth`; on attributes that snap only steps run, and they always jump
+   - LUM-123 steps on the page: a field for each value, Add step, Remove and Smooth
+   - LUM-124 spread an effect by place, `spread PERCENT along x|y|z` or from a point
+   - LUM-125 spread by place on the page
+   - LUM-126 variables in the engine: 64 levels, `sizeby` and `speedby`, and the Follow form
+   - LUM-127 variables in the desk and the show file: `variable NAME PERCENT` and `variable NAME off`
+   - LUM-128 size and speed by a variable, and `follow` with a variable
+   - LUM-129 variables on the page, with a fader for each
+   - LUM-130 Follow the music: the microphone level to a variable, at most 30 times a second
+   - LUM-131 a variable calculated from others, `variable NAME = EXPRESSION`
+   - LUM-132 effects as nodes: the Nodes part shows running effects as boxes, with the same commands as the effect panel
+   - LUM-134 ten speed masters in the engine, and the effect value `master` for an effect that goes by beats
+   - LUM-135 speed masters follow hand, midi, link or sound, without a jump (not tried with real equipment)
+   - LUM-136 speed masters in the desk: `speedmaster NUMBER BPM|tap|one|name|sync`, kept in the show
+   - LUM-137 speed masters on the page, and a choice of speed master for effects that go by beats
+   - LUM-138 MIDI clock: the clock of a chosen MIDI input sets the tempo of a speed master (not tried with real equipment)
+   - LUM-139 beat of the sound: the microphone finds the tempo and beat for a speed master, with `Half` and `Double` (not tried with real music)
+   - LUM-140 Ableton Link plugin in plugins/link, separate from Lumora: it sends Link's tempo and place to the engine (not tried). A DJ app that turns Link on after the plugin is on takes the 120 BPM of the session that the plugin started
+   - LUM-141 turn counts and seeded random numbers in the engine, for effects (nothing used them when merged)
+   - LUM-142 library effects in the engine, absolute kind: 2 to 50 actions that fade to levels by attribute
+   - LUM-143 order, run, seed, grouping and trail for library effects
+   - LUM-144 the kinds step (1 to 100 steps) and relative (linear, focus, colour shapes)
+   - LUM-145 the kind random: a channel for each attribute, with its own cycle and variances
+   - LUM-146 effects in the show, kept as groups and presets are
+   - LUM-147 put a library effect on lamps: `effect N`, `effect size`, `effect rate` and `effect off`
+   - LUM-148 make and change effects: `effect N new`, `effect N set`, `copy effect N` and `random ATTR LOW HIGH`
+   - LUM-149 steps and actions of an effect changed one by one: `effect N action K` and `effect N step K`
+   - LUM-150 the effect library in the desk, with a button for each effect
+   - LUM-151 the effect editor: name, time or beats, speed master, order, run, random number, grouping, trail and the chart of steps or actions
+   - LUM-152 drawings for relative and random effects, `effect N add ATTRIBUTE`, `effect N remove ATTRIBUTE` and `effect N set scale NAME PERCENT`
+   - LUM-153 draw a shape: `effect N shape X,Y X,Y ...`, drawn with a finger or the mouse in the editor
+   - Later: more than four steps; a time and a curve for each step; steps of phasers that are presets; the other entry and exit modes of Eos; a bitmap generator; a free node editor, after the view of LUM-132 has been tried
+7. **Concerts** (118–120, 127–130, 138–150, 177, 178, 325–331): pages, snapshots, colour matrix, setlists, recording, MIDI and OSC. MIDI and OSC also drive variables (maintainer, 2026-12-25).
 8. **Several people and backup** (7, 151–170, 201–215).
 
 ### D. Extensions
