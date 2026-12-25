@@ -110,6 +110,7 @@ fn an_input_is_written_in_one_way() {
         "osc:",
         "osc:/",
         "osc:a",
+        "osc:ab",
         "osc:/a b",
         "osc:/a\n",
         "osc:/å",
