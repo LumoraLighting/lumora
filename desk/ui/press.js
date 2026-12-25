@@ -39,6 +39,7 @@ function pressed(b, own) {
   let after = false; // whether letting go does something
   let timer = null;
   let second = null; // waits for another press
+  let over = null; // listens for the end of this press
   const has = (way) => own[way]?.length > 0;
   const settle = (way) => { settled = true; doAll(own[way]); };
   const start = (shift) => {
@@ -59,6 +60,7 @@ function pressed(b, own) {
   const end = () => {
     if (!down) return;
     down = false;
+    over?.abort(); // or it would end the next press
     clearTimeout(timer);
     b.classList.remove("down");
     if (settled) { if (after) doAll(own.let_go); return; }
@@ -70,8 +72,8 @@ function pressed(b, own) {
     if (event.button !== 0 || down) return;
     start(event.shiftKey);
     // Wherever it is let go, and also if the button is no longer there.
-    const over = new AbortController();
-    const up = (e) => { if (e.type === "blur" || e.pointerId === event.pointerId) { over.abort(); end(); } };
+    over = new AbortController();
+    const up = (e) => { if (e.type === "blur" || e.pointerId === event.pointerId) end(); };
     for (const name of ["pointerup", "pointercancel", "blur"]) addEventListener(name, up, { signal: over.signal });
   });
   // A long press with a finger is not a wish for a menu.
@@ -79,9 +81,15 @@ function pressed(b, own) {
   b.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || !["Enter", " "].includes(event.key)) return;
     event.preventDefault();
-    if (!event.repeat) start(event.shiftKey);
+    if (event.repeat || down) return;
+    start(event.shiftKey);
+    // As with the pointer: the button can be gone when the key comes up.
+    over = new AbortController();
+    const up = (e) => { if (e.type === "blur" || e.key === event.key) end(); };
+    for (const name of ["keyup", "blur"]) addEventListener(name, up, { signal: over.signal });
   });
-  b.addEventListener("keyup", (event) => { if (["Enter", " "].includes(event.key)) { event.preventDefault(); end(); } });
+  // The window ends the press. A key from an earlier one must not.
+  b.addEventListener("keyup", (event) => { if (["Enter", " "].includes(event.key)) event.preventDefault(); });
   b.addEventListener("blur", end);
   // From a program that reads the screen, there is only this.
   b.addEventListener("click", (event) => { if (event.detail === 0 && !down) { start(false); end(); } });
@@ -138,7 +146,7 @@ function waysOf(o, put) {
         const response = await fetch("action", { method: "POST", body: JSON.stringify({ lines: [line] }) });
         const kept = await response.json();
         if (kept.error) return say(kept.error[0].toUpperCase() + kept.error.slice(1), true);
-        if (!page.parts.includes(o)) return say("The button was changed meanwhile. Try again.", true);
+        if (!pageOf(o)) return say("The button was changed meanwhile. Try again.", true);
         fresh.set(JSON.stringify(kept[0]), kept);
         put(wayShown, [...(o.own?.[wayShown] ?? []), kept[0]]);
       } catch {
