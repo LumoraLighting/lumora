@@ -267,6 +267,151 @@ function drawShape(svg, effect, places) {
   }
 }
 
+// -- a shape of one's own -------------------------------------------------------
+
+/** How far the point `p` is from the straight line from `a` to `b`. */
+function awayFrom(p, a, b) {
+  const [dx, dy] = [b[0] - a[0], b[1] - a[1]];
+  const along = dx || dy ? Math.min(1, Math.max(0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy))) : 0;
+  return Math.hypot(p[0] - a[0] - along * dx, p[1] - a[1] - along * dy);
+}
+/** The line without the points that are less than `by` from where it goes anyway. */
+function straighter(line, by) {
+  if (line.length < 3) return line;
+  let [far, at] = [0, 0];
+  for (let i = 1; i < line.length - 1; i++) {
+    const d = awayFrom(line[i], line[0], line[line.length - 1]);
+    if (d > far) [far, at] = [d, i];
+  }
+  if (far <= by) return [line[0], line[line.length - 1]];
+  return [...straighter(line.slice(0, at + 1), by).slice(0, -1), ...straighter(line.slice(at), by)];
+}
+const MOST_POINTS = 64;
+/**
+ * A drawn line as the points of a shape, with x and y from -1 to 1. In a linear
+ * shape x is the time. Around, the engine takes the same time from each point to
+ * the next, so a long stretch gets more of them.
+ */
+function shapePoints(line, linear) {
+  const most = linear ? MOST_POINTS : MOST_POINTS / 2;
+  let by = 0.02;
+  let kept = straighter(line, by);
+  while (kept.length > most) kept = straighter(line, (by *= 1.3));
+  if (linear) return kept;
+  // The shape closes by itself, so an end at the start is not one more point.
+  const apart = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  if (kept.length > 2 && apart(kept[0], kept[kept.length - 1]) < 0.15) kept = kept.slice(0, -1);
+  const next = (i) => kept[(i + 1) % kept.length];
+  const step = kept.reduce((all, p, i) => all + apart(p, next(i)), 0) / (MOST_POINTS - kept.length);
+  return kept.flatMap((a, i) => {
+    const b = next(i);
+    const parts = Math.max(1, Math.floor(apart(a, b) / step));
+    return Array.from({ length: parts }, (_, k) => [0, 1].map((c) => a[c] + ((b[c] - a[c]) * k) / parts));
+  });
+}
+
+/**
+ * Lets a new shape be drawn in `svg`, in place of the one that is shown there.
+ * `tell` gets the words for the command, and `over` is called when the drawing
+ * is left, so that the shape is shown again.
+ */
+function shapePad(svg, note, tell, over) {
+  let line = null; // what is drawn, or null while the shape is shown
+  let pen = null; // the pointer that draws
+  let linear = false;
+  // How large the picture is, and how long 1 is in it, as `drawShape` has it.
+  const frame = () => (linear ? { size: [320, 150], one: [144, 57] } : { size: [240, 240], one: [100, 100] });
+  const place = ([x, y]) => {
+    const { size, one } = frame();
+    return [size[0] / 2 + x * one[0], size[1] / 2 - y * one[1]];
+  };
+  const show = () => {
+    const [width, height] = frame().size;
+    const upright = linear ? 16 : width / 2;
+    svg.replaceChildren(
+      drawing("path", { class: "axis", d: path([[8, height / 2], [width - 8, height / 2]]) }),
+      drawing("path", { class: "axis", d: path([[upright, 8], [upright, height - 8]]) }),
+      drawing("path", { class: "course", d: path(line.map(place)) }),
+    );
+    apply.disabled = pen !== null || line.length < 2;
+  };
+  const stop = () => {
+    line = pen = null;
+    svg.classList.remove("sketch");
+    start.hidden = false;
+    apply.hidden = cancel.hidden = true;
+  };
+  const leave = () => { stop(); over(); };
+  const start = button("Draw", () => {
+    line = [];
+    pen = null;
+    start.hidden = true;
+    apply.hidden = cancel.hidden = false;
+    svg.setAttribute("viewBox", `0 0 ${frame().size.join(" ")}`);
+    svg.setAttribute("class", `picture sketch ${linear ? "over" : "around"}`);
+    svg.setAttribute("aria-label", "Draw the shape here");
+    setText(note, linear
+      ? "Draw one line from left to right, which is one cycle."
+      : "Draw one line. The effect goes along it and back to where it started.");
+    show();
+  });
+  const apply = button("Apply", () => {
+    const percent = (v) => Math.round(v * 10000) / 100;
+    const points = shapePoints(line, linear);
+    tell(`shape ${points.map(([x, y]) => `${percent(x)},${percent(y)}`).join(" ")}`);
+    leave();
+  });
+  const cancel = button("Cancel", leave);
+  const row = make("div", "row");
+  row.append(start, apply, cancel);
+  stop();
+
+  const add = (event) => {
+    const box = svg.getBoundingClientRect();
+    const { size, one } = frame();
+    const within = (v) => Math.min(1, Math.max(-1, v));
+    let x = within((((event.clientX - box.left) / box.width) * size[0] - size[0] / 2) / one[0]);
+    const y = within((size[1] / 2 - ((event.clientY - box.top) / box.height) * size[1]) / one[1]);
+    const last = line[line.length - 1];
+    if (last && linear) x = Math.max(x, last[0]);
+    if (!last || Math.hypot(x - last[0], y - last[1]) > 0.005) line.push([x, y]);
+  };
+  svg.addEventListener("pointerdown", (event) => {
+    if (!line || pen !== null || event.button !== 0) return;
+    event.preventDefault();
+    pen = event.pointerId;
+    svg.setPointerCapture(pen);
+    line = [];
+    add(event);
+    show();
+  });
+  svg.addEventListener("pointermove", (event) => {
+    if (event.pointerId !== pen) return;
+    add(event);
+    show();
+  });
+  for (const end of ["pointerup", "pointercancel"]) svg.addEventListener(end, (event) => {
+    if (event.pointerId !== pen) return;
+    pen = null;
+    // A stroke that the browser took over is not what was meant.
+    if (end === "pointercancel") line = [];
+    else add(event);
+    // A press without a movement is no line.
+    if (line.length < 2) line = [];
+    show();
+  });
+  return {
+    row,
+    stop,
+    busy: () => line !== null,
+    /** Which shapes are drawn. Another sort ends a drawing. */
+    sort: (linearNow) => {
+      if (line && linearNow !== linear) stop();
+      linear = linearNow;
+    },
+  };
+}
+
 const DRAWN_CYCLES = 4;
 const RANDOM_LAMPS = 3;
 /** A few cycles of the first lamps for one channel, from the start. */
@@ -365,13 +510,23 @@ function effectEditor(done) {
 
   // -- a relative effect: its shape and scales, and a drawing of them --
   const relative = make("div", "relative");
-  const shapeChoice = choice("Shape", [], (v) => set(`shape ${v}`));
+  // A ready shape also ends a drawing.
+  const shapeChoice = choice("Shape", [], (v) => {
+    set(`shape ${v}`);
+    redraw();
+  });
   const fillShapes = filled(shapeChoice, ([value, text]) => new Option(text, value));
   const shaped = make("div", "general");
   const scales = new Map(); // name of a scale to its field
   const figure = drawing("svg", { role: "img" });
   const figureNote = make("p", "none");
-  relative.append(shaped, figure, figureNote);
+  const redraw = () => {
+    pad.stop();
+    drawnAs = "";
+    drawRelative(o.effect, false);
+  };
+  const pad = shapePad(figure, figureNote, (words) => tell(`effect ${o.number} ${words}`), redraw);
+  relative.append(shaped, pad.row, figure, figureNote);
   let drawnAs = ""; // what the drawings were made from
   const drawRelative = (effect, fresh) => {
     const { shape, moves } = effect.kind.Relative;
@@ -388,6 +543,9 @@ function effectEditor(done) {
       shaped.replaceChildren(shapeChoice.row, ...[...scales.values()].map((f) => f.row));
     }
     for (const [key, field] of scales) holds(field, String(Number(((of[key] / 65535) * 100).toFixed(1))), fresh);
+    pad.sort(kind === "Linear");
+    // What is being drawn stays until it is applied or left.
+    if (pad.busy()) return;
     const places = state.selection.length > 1 ? state.selection.length : 8;
     const key = JSON.stringify([effect, places]);
     if (key === drawnAs) return;
@@ -666,6 +824,10 @@ function effectEditor(done) {
     // Another kind has other rows and fields.
     const fresh = o?.id !== now.id || Object.keys(o.effect.kind)[0] !== kind;
     o = now;
+    if (fresh) {
+      pad.stop();
+      drawnAs = "";
+    }
     setText(heading, `${o.number}: ${effectKind(effect)} effect`);
     if (fresh) {
       chosen = new Set();
@@ -727,6 +889,6 @@ function effectEditor(done) {
     showChosen(fresh);
   };
   /** The next effect starts afresh, also if it is the same one. */
-  const close = () => { o = null; drawnAs = ""; };
+  const close = () => { o = null; drawnAs = ""; pad.stop(); };
   return { e, draw, close };
 }

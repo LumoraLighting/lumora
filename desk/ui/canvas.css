@@ -346,6 +346,8 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .picture { display: block; width: 100%; background: var(--well); border-radius: var(--round); }
 .picture.over { max-width: 480px; }
 .picture.around { max-width: 280px; }
+/* While a shape is drawn, a finger draws and does not scroll. */
+.picture.sketch { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: crosshair; outline: 2px dashed var(--muted); outline-offset: -2px; }
 .picture .axis { fill: none; stroke: var(--line); vector-effect: non-scaling-stroke; }
 .picture .course { fill: none; stroke: var(--muted); stroke-width: 2; stroke-linejoin: round; }
 .picture .arrow { fill: var(--text); }

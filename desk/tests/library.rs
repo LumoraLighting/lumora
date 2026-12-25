@@ -1769,3 +1769,87 @@ fn the_desk_tells_what_a_channel_can_be_added_for() {
         }
     }
 }
+
+#[test]
+fn a_shape_of_its_own_is_followed_saved_and_undone() {
+    let mut r = open("[]").unwrap();
+    r.set_effect("E", &relative(), 0).unwrap();
+    say(&mut r, "f 1 thru 4");
+    say(&mut r, "dimmer 20");
+    say(&mut r, "effect 1");
+    let before = r.show();
+    let was = quarters(&mut r);
+    // Up in the first half of the cycle and down in the second, at the scale of
+    // 25 percent.
+    assert_eq!(
+        say(&mut r, "effect 1 shape -100,0 -50,100 0,0 50,-50.0"),
+        "effect 1 E: a shape of 4 points"
+    );
+    let of = |r: &Runner| effects(r)[0]["effect"]["kind"]["Relative"]["shape"].clone();
+    let drawn = json!({ "smooth": false, "points": [
+        { "x": -10000, "y": 0 }, { "x": -5000, "y": 10000 },
+        { "x": 0, "y": 0 }, { "x": 5000, "y": -5000 },
+    ] });
+    assert_eq!(of(&r), drawn);
+    // The cycle of 2 s started at the first tick, so unit 1 is at the top here and
+    // at the bottom a second later.
+    assert_eq!(four(&mut r, 11 * S / 4)[0], 45);
+    assert_eq!(four(&mut r, 15 * S / 4)[0], 7);
+    let again = open(&r.show()).unwrap();
+    assert_eq!(of(&again), drawn);
+    // One step.
+    say(&mut r, "undo");
+    assert_eq!(r.show(), before);
+    assert_eq!(quarters(&mut r), was);
+    say(&mut r, "redo");
+    assert_eq!(of(&r), drawn);
+}
+
+#[test]
+fn shapes_that_cannot_be_are_refused() {
+    let mut r = open("[]").unwrap();
+    say(&mut r, "f 1 thru 4");
+    say(&mut r, "effect 1 new linear dimmer");
+    say(&mut r, "effect 2 new focus");
+    say(&mut r, "effect 3 new step dimmer");
+    say(&mut r, "effect 4 new random dimmer");
+    say(&mut r, "effect 5 new absolute dimmer");
+    let before = r.show();
+    let points = |n: usize| vec!["0,0"; n].join(" ");
+    let cases = [
+        ("shape".to_string(), "wrong use of effect"),
+        ("shape 0,0".into(), "a shape has 2 to 64 points"),
+        (
+            format!("shape {}", points(65)),
+            "a shape has 2 to 64 points",
+        ),
+        ("shape 0,0 101,0".into(), "101 is not from -100 to 100"),
+        (
+            "shape 0,0 0,-100.1".into(),
+            "-100.1 is not from -100 to 100",
+        ),
+        ("shape 0,0 0,nan".into(), "nan is not from -100 to 100"),
+        ("shape 0,0 a,0".into(), "a is not a number"),
+        ("shape 0,0 50".into(), "50 is not a point"),
+        ("shape 0,0 1,2,3".into(), "2,3 is not a number"),
+        ("shape 50,0 -50,0".into(), "x is the time here"),
+    ];
+    for (words, why) in cases {
+        let line = format!("effect 1 {words}");
+        let error = r.command(&line, 0).unwrap_err();
+        assert!(error.contains(why), "{line}: {error}");
+    }
+    for (number, why) in [
+        (3, "a step effect has no shape"),
+        (4, "a random effect has no shape"),
+        (5, "an absolute effect has no shape"),
+    ] {
+        let line = format!("effect {number} shape 0,0 100,100");
+        assert_eq!(r.command(&line, 0).unwrap_err(), why);
+    }
+    assert!(r.command("effect 9 shape 0,0 100,100", 0).is_err());
+    assert_eq!(r.show(), before);
+    // Around, x can go back. 64 points are the most.
+    say(&mut r, "effect 2 shape 50,0 -50,0");
+    say(&mut r, &format!("effect 1 shape {}", points(64)));
+}
