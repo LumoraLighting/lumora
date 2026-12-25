@@ -1527,12 +1527,41 @@ function clockControls() {
   return { e, frame };
 }
 
+/** "Beat of the sound", with "Half" and "Double". `frame` shows what music.js
+ *  does, which is the same in every copy. */
+function soundControls() {
+  const e = make("div", "music");
+  const on = button("Beat of the sound", () => soundBeat.start());
+  const off = button("Stop beat of the sound", () => soundBeat.stop());
+  const half = button("Half", () => soundBeat.correct(0.5));
+  half.title = "Half the tempo, when it hears it twice as fast as it is";
+  const double = button("Double", () => soundBeat.correct(2));
+  double.title = "Twice the tempo, when it hears it half as fast as it is";
+  const row = make("div", "row");
+  row.append(on, off, half, double);
+  const note = make("p");
+  note.role = "status";
+  e.append(row, note);
+  const frame = () => {
+    on.hidden = soundBeat.on();
+    off.hidden = half.hidden = double.hidden = !soundBeat.on();
+    half.disabled = soundBeat.factor() <= 0.5;
+    double.disabled = soundBeat.factor() >= 2;
+    setText(note, soundBeat.words());
+    note.classList.toggle("error", soundBeat.error);
+    note.hidden = !note.textContent;
+  };
+  frame();
+  return { e, frame };
+}
+
 /** A row for each speed master, or for those that are chosen. */
 function speedMasters(body, o) {
   const box = make("div", "speeds");
   body.append(box);
   const clock = clockControls();
-  box.append(clock.e);
+  const sound = soundControls();
+  box.append(clock.e, sound.e);
   const rows = Array.from({ length: 10 }, (_, i) => {
     const n = i + 1;
     const set = (what) => `speedmaster ${n} ${what}`;
@@ -1577,6 +1606,7 @@ function speedMasters(body, o) {
     // Between two states the beats go on by themselves.
     frame(now) {
       clock.frame();
+      sound.frame();
       for (const row of rows) {
         const m = state.speed_masters[row.n - 1];
         const at = m.beat + (state.paused ? 0 : ((now - heard) / 60000) * m.tempo);
