@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::actions::{is_blank, Kind, ACTIONS};
+use crate::actions::{is_blank, snapshot_change, Kind, ACTIONS};
 use crate::autosave::write_private;
 use crate::editor::Place;
 use crate::plugins::is_name;
@@ -118,6 +118,10 @@ pub fn needs(line: &str) -> Result<Right, String> {
     };
     if inner < words.len() {
         needs(&words[inner..].join(" "))?;
+    }
+    // To use a snapshot only runs what is there. Saving and removing does not.
+    if *word == "snapshot" && words.len() > 1 && snapshot_change(&words[1..].join(" ")).is_none() {
+        return Ok(Right::Play);
     }
     let all = || {
         ACTIONS

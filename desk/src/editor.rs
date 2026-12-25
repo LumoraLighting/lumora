@@ -25,6 +25,7 @@ use crate::show::{
     self, common_value, is_curve, own_value, preset_value, speed_number, tempo_source, Layers,
     Level, List, Preset, PresetType, Shared, Show, Variables, CURVES, MAX_POINTS, PRIORITIES,
 };
+use crate::snapshots::{self, Playing};
 use crate::trash::{Thrown, What};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS, MAX_TIME_US};
@@ -2524,6 +2525,21 @@ impl Editor {
         }
     }
 
+    /// `snapshot NAME save`, with the lists that are on. One undo step.
+    pub fn save_snapshot(&mut self, text: &str, on: Vec<Playing>) -> Result<String, String> {
+        self.edit(|s, _, _| s.save_snapshot(text, on))
+    }
+
+    /// `snapshot SNAPSHOT off`
+    pub fn remove_snapshot(&mut self, which: &str) -> Result<String, String> {
+        self.edit(|s, _, _| s.remove_snapshot(which))
+    }
+
+    /// What to call a snapshot and what it holds, if all of it is still there.
+    pub fn snapshot_for_use(&self, which: &str) -> Result<(String, Vec<Playing>), String> {
+        self.state.snapshot_for_use(which)
+    }
+
     /// A command as it is kept for a button, and what it does.
     pub fn action(&self, line: &str) -> Result<(Line, String), String> {
         self.can_wait(line)?;
@@ -3114,7 +3130,7 @@ impl Editor {
             }
             (
                 "name",
-                [kind @ ("group" | "preset" | "effect" | "macro" | "master" | "target"), which, _, ..],
+                [kind @ ("group" | "preset" | "effect" | "macro" | "master" | "target" | "snapshot"), which, _, ..],
             ) => {
                 let name = args[2..].join(" ");
                 self.edit(|s, _, _| s.rename_object(kind, which, &name))
@@ -3122,7 +3138,8 @@ impl Editor {
             ("renumber", ["cue", old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
             (
                 "renumber",
-                [kind @ ("group" | "preset" | "effect" | "macro" | "master" | "list" | "target"), old, new],
+                [kind @ ("group" | "preset" | "effect" | "macro" | "master" | "list" | "target"
+                | "snapshot"), old, new],
             ) => self.edit(|s, _, _| s.renumber_object(kind, old, new)),
             (
                 "colour",
@@ -3380,7 +3397,8 @@ impl Editor {
                 | "macros" | "record" | "submaster" | "holds" | "scope" | "under" | "exempt"
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
-                | "target" | "variable" | "speedmaster" | "effects" | "effect" | "copy" | "random",
+                | "target" | "variable" | "speedmaster" | "effects" | "effect" | "copy" | "random"
+                | "snapshot",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -6059,6 +6077,19 @@ fn exempt_from(what: &str) -> &'static str {
     }
 }
 
+/// `snapshot NAME off` and `snapshot NAME save` must not be read as the use of a
+/// snapshot with such a name, or the other way round.
+fn check_snapshot_name(name: &str) -> Result<(), String> {
+    let name = name.trim().to_lowercase();
+    let last = name.split_whitespace().next_back();
+    match last {
+        Some(last @ ("save" | "off")) => {
+            Err(format!("the name of a snapshot cannot end in {last}"))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn list_name(list: &List) -> String {
     let number = list.number;
     match &list.name {
@@ -7645,6 +7676,16 @@ impl State {
                     Piece::Macro(show.macros.find(&rest.join(" "))?),
                 ]
             }
+            ["snapshot", rest @ ..] if !rest.is_empty() => {
+                let rest = rest.join(" ");
+                let id = |which: &str| show.snapshots.find(which).map(Piece::Snapshot);
+                match actions::snapshot_change(&rest) {
+                    // It names what is to be, not what is there.
+                    Some((_, "save")) => vec![say(&words)],
+                    Some((which, off)) => vec![say(&["snapshot"]), id(which)?, say(&[off])],
+                    None => vec![say(&["snapshot"]), id(&rest)?],
+                }
+            }
             ["f", "group", number] => vec![say(&["f"]), Piece::Group(show.groups.find(number)?)],
             ["aim", rest @ ..] => self.keep_aim(rest)?.unwrap_or_else(|| vec![say(&words)]),
             ["f", rest @ ..]
@@ -7720,6 +7761,7 @@ impl State {
                 Piece::Target(id) => show.targets.get(id)?.about.number.to_string(),
                 Piece::Effect(id) => show.effects.get(id)?.about.number.to_string(),
                 Piece::Macro(id) => show.macros.get(id)?.about.number.to_string(),
+                Piece::Snapshot(id) => show.snapshots.get(id)?.about.number.to_string(),
             })
         };
         let words: Option<Vec<String>> = line.iter().map(word).collect();
@@ -7742,6 +7784,7 @@ impl State {
             Piece::Preset(id) => show.presets.get(id).map(|p| of("preset", &p.about)),
             Piece::Target(id) => show.targets.get(id).map(|t| of("target", &t.about)),
             Piece::Macro(id) => show.macros.get(id).map(|m| of("macro", &m.about)),
+            Piece::Snapshot(id) => show.snapshots.get(id).map(|s| of("snapshot", &s.about)),
             Piece::Effect(id) => show.effects.get(id).map(|e| of("effect", &e.about)),
         };
         let Ok(command) = self.command_of(line) else {
@@ -7784,6 +7827,86 @@ impl State {
         object.holds = lines;
         let About { number, name, .. } = &object.about;
         Ok(format!("macro {number} {name} has {steps} steps"))
+    }
+
+    fn save_snapshot(&mut self, text: &str, on: Vec<Playing>) -> Result<String, String> {
+        // A list can stay at a cue that was deleted while it was on.
+        let gone = |p: &&Playing| {
+            let list = self.show.lists.get(&p.list);
+            list.is_none_or(|l| l.cues.number(&p.cue).is_err())
+        };
+        if let Some(playing) = on.iter().find(gone) {
+            let list = self.show.lists.get(&playing.list);
+            let list = list.map_or("a list".into(), call_list);
+            return Err(format!(
+                "{list} is at a cue that was deleted. Start another cue in it, or release it"
+            ));
+        }
+        snapshots::check(&on)?;
+        let id = self.show.snapshots.make(text)?;
+        let object = self.show.snapshots.get_mut(&id);
+        let object = object.ok_or("the snapshot is gone")?;
+        check_snapshot_name(&object.about.name)?;
+        let lists = match on.len() {
+            1 => "1 cue list".into(),
+            n => format!("{n} cue lists"),
+        };
+        object.holds = on;
+        let About { number, name, .. } = &object.about;
+        Ok(format!("snapshot {number} {name} has {lists}"))
+    }
+
+    fn remove_snapshot(&mut self, which: &str) -> Result<String, String> {
+        let id = self.show.snapshots.find(which)?;
+        let gone = self.show.snapshots.remove(&id);
+        let gone = gone.ok_or("the snapshot is gone")?;
+        let About { number, name, .. } = gone.about;
+        let found = self.on_keys(|p| *p == Piece::Snapshot(id.clone()));
+        Ok(format!("snapshot {number} {name} removed{found}"))
+    }
+
+    fn snapshot_for_use(&self, which: &str) -> Result<(String, Vec<Playing>), String> {
+        let id = self.show.snapshots.find(which)?;
+        let object = self.show.snapshots.get(&id);
+        let object = object.ok_or("the snapshot is gone")?;
+        let About { number, name, .. } = &object.about;
+        let called = format!("snapshot {number} {name}");
+        for playing in &object.holds {
+            let gone = match self.show.lists.get(&playing.list) {
+                None => self.gone_list(playing.list),
+                Some(list) if list.cues.number(&playing.cue).is_err() => {
+                    self.gone_cue(playing.list, list, &playing.cue)
+                }
+                Some(_) => continue,
+            };
+            return Err(format!("{called} needs {gone}. Nothing was changed"));
+        }
+        Ok((called, object.holds.clone()))
+    }
+
+    /// What to call a list that is not there any more.
+    fn gone_list(&self, id: u64) -> String {
+        let kept = self.show.deleted.iter().find_map(|t| match t.what {
+            What::List(list) if list == id => t.alone.lists.get(&id),
+            _ => None,
+        });
+        match kept {
+            Some(list) => format!("{}, which was deleted", call_list(list)),
+            None => "a cue list that is gone".into(),
+        }
+    }
+
+    /// The same for a cue of a list that is there.
+    fn gone_cue(&self, at: u64, list: &List, id: &str) -> String {
+        let kept = self.show.deleted.iter().find_map(|t| match &t.what {
+            What::Cue(of, cue, _) if *of == at && cue == id => t.alone.lists.get(&at),
+            _ => None,
+        });
+        let list = call_list(list);
+        match kept {
+            Some(kept) => format!("{} of {list}, which was deleted", call_cue(kept, id)),
+            None => format!("a cue of {list} that is gone"),
+        }
     }
 
     /// Before the step `before`, or last.
@@ -8260,6 +8383,10 @@ impl State {
         match kind {
             "master" => show.masters.rename(&show.masters.find(which)?, name)?,
             "macro" => show.macros.rename(&show.macros.find(which)?, name)?,
+            "snapshot" => {
+                check_snapshot_name(name)?;
+                show.snapshots.rename(&show.snapshots.find(which)?, name)?
+            }
             "group" => show.groups.rename(&show.groups.find(which)?, name)?,
             "target" => show.targets.rename(&show.targets.find(which)?, name)?,
             "effect" => show.effects.rename(&show.effects.find(which)?, name)?,
@@ -8273,6 +8400,7 @@ impl State {
         match kind {
             "master" => show.masters.renumber(&show.masters.find(old)?, new)?,
             "macro" => show.macros.renumber(&show.macros.find(old)?, new)?,
+            "snapshot" => show.snapshots.renumber(&show.snapshots.find(old)?, new)?,
             "group" => show.groups.renumber(&show.groups.find(old)?, new)?,
             "target" => show.targets.renumber(&show.targets.find(old)?, new)?,
             "effect" => show.effects.renumber(&show.effects.find(old)?, new)?,
