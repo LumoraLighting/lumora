@@ -202,6 +202,7 @@ mod tests {
             speed_masters: vec![SpeedMaster {
                 tempo: 12_000,
                 beat,
+                ..SpeedMaster::default()
             }],
             paused,
             follow_left_us: Some(left),

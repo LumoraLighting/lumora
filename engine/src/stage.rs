@@ -32,10 +32,14 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::wire::{
     Answer, Ask, Cue, Do, Edit, List, ListEdit, ListLook, Look, Origin, Patched, Play, Rhythm,
-    RigUnit, Source, SpeedMaster, Why, MAIN,
+    RigUnit, Source, SpeedMaster, TempoSource, Timing, Why, MAIN,
 };
 use serde::{Deserialize, Serialize};
 
+/// A source that says nothing for this long is lost, and free for another sender.
+const SILENT_US: i64 = 2_000_000;
+/// A source may not tell of a time longer ago than this.
+const OLDEST_US: u64 = 1_000_000;
 /// Taps further apart than this start over.
 const TAP_PAUSE_US: i64 = 3_000_000;
 const TAPS: usize = 8;
@@ -115,6 +119,9 @@ pub struct Live {
     /// The lists where the current cue may start the next one.
     follow: Vec<u64>,
     values: Vec<(String, String, u16)>,
+    /// What each speed master follows, number 1 first.
+    #[serde(default)]
+    sources: Vec<TempoSource>,
 }
 
 impl Live {
@@ -149,6 +156,10 @@ pub struct Stage {
     drawn: Option<(i64, Drawn)>,
     /// Times of the latest taps in one row, of each speed master.
     taps: [Vec<i64>; SPEED_MASTERS],
+    /// What each speed master follows.
+    sources: [TempoSource; SPEED_MASTERS],
+    /// Who sent each source last, none for the desk, and when.
+    heard: BTreeMap<TempoSource, (Option<u64>, i64)>,
     problem: Option<String>,
 }
 
@@ -181,6 +192,8 @@ impl Stage {
             },
             drawn: None,
             taps: Default::default(),
+            sources: Default::default(),
+            heard: BTreeMap::new(),
             problem: None,
         })
     }
@@ -256,6 +269,7 @@ impl Stage {
             values: values
                 .map(|((u, a), &v)| (u.clone(), a.clone(), v))
                 .collect(),
+            sources: self.sources.to_vec(),
         }
     }
 
@@ -265,6 +279,8 @@ impl Stage {
         self.drawn = None;
         let passed = live.playback.passed.clone();
         self.playback.restore(live.playback);
+        let mut sources = live.sources.into_iter();
+        self.sources = std::array::from_fn(|_| sources.next().unwrap_or_default());
         for (&number, list) in &self.lists {
             // Without the current cue there is nothing to get ready for.
             let _ = self.playback.replan(number, &list.cues);
@@ -321,6 +337,17 @@ impl Stage {
 
     /// One that fails changes nothing.
     pub fn act(&mut self, what: Do, now_us: i64) -> Result<Answer, String> {
+        self.act_from(None, what, now_us)
+    }
+
+    /// As [`Stage::act`], for a plugin by its number as in [`Stage::set`], or
+    /// for the desk with none. It matters only for [`Do::Sync`].
+    pub fn act_from(
+        &mut self,
+        sender: Option<u64>,
+        what: Do,
+        now_us: i64,
+    ) -> Result<Answer, String> {
         if let Do::SpeedMaster(number, _) = what {
             if !(1..=SPEED_MASTERS).contains(&usize::from(number)) {
                 return Err(format!("no speed master {number}"));
@@ -375,6 +402,7 @@ impl Stage {
             Do::One => return self.rhythm(1, Rhythm::One, now_us),
             Do::Tempo(tempo) => return self.rhythm(1, Rhythm::Tempo(tempo), now_us),
             Do::SpeedMaster(number, what) => return self.rhythm(number, what, now_us),
+            Do::Sync(timing) => self.sync(sender, timing, now_us)?,
             Do::Edit(edit) => {
                 self.edit(*edit, now_us)?;
                 return Ok(Answer::Universes(self.universes()));
@@ -391,7 +419,17 @@ impl Stage {
 
     /// Do something to the beat of a speed master that there is.
     fn rhythm(&mut self, number: u16, what: Rhythm, now_us: i64) -> Result<Answer, String> {
+        let source = self.sources[speed_master(number)];
+        if source != TempoSource::Hand && matches!(what, Rhythm::Tap | Rhythm::Tempo(_)) {
+            return Err(format!(
+                "speed master {number} follows {source}, set it to hand first"
+            ));
+        }
         match what {
+            Rhythm::Source(source) => {
+                self.taps[speed_master(number)].clear();
+                self.sources[speed_master(number)] = source;
+            }
             Rhythm::Tap => return self.tap(number, now_us).map(Answer::Tapped),
             Rhythm::One => {
                 let done = self.playback.restart_beat(number, now_us);
@@ -400,6 +438,49 @@ impl Stage {
             Rhythm::Tempo(tempo) => self.set_tempo(number, tempo, now_us)?,
         }
         Ok(Answer::Done)
+    }
+
+    /// See [`Do::Sync`].
+    fn sync(&mut self, sender: Option<u64>, at: Timing, now_us: i64) -> Result<(), String> {
+        let source = at.source;
+        if source == TempoSource::Hand {
+            return Err("hand is not a source that can be sent".into());
+        }
+        if !(MIN_TEMPO..=MAX_TEMPO).contains(&at.tempo) {
+            return Err("the tempo must be 20 to 300 BPM".into());
+        }
+        if !at.beat.is_finite() {
+            return Err("the place is not a number of beats".into());
+        }
+        if ![1, 4].contains(&at.within) {
+            return Err("a place counts within 1 or 4 beats".into());
+        }
+        if at.ago_us > OLDEST_US {
+            return Err("the time is more than a second old".into());
+        }
+        let other = |&(who, _): &(Option<u64>, i64)| who != sender;
+        if !self.silent(source, now_us) && self.heard.get(&source).is_some_and(other) {
+            return Err(format!("another sender has {source}"));
+        }
+        self.heard.insert(source, (sender, now_us));
+        let within = f64::from(at.within);
+        let since = at.ago_us as f64 / 60e6 * f64::from(at.tempo) / SPEED_UNIT;
+        // Within first, so that a huge number loses nothing of what is added.
+        let place = at.beat.rem_euclid(within) + since;
+        for (number, of) in (1..).zip(self.sources) {
+            if of == source {
+                let done = self
+                    .playback
+                    .follow_beat(number, at.tempo, (place, within), now_us);
+                done.map_err(text)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn silent(&self, source: TempoSource, now_us: i64) -> bool {
+        let heard = self.heard.get(&source);
+        heard.is_none_or(|&(_, at)| now_us.saturating_sub(at) >= SILENT_US)
     }
 
     /// A tempo that is given, which ends what was tapped.
@@ -567,7 +648,10 @@ impl Stage {
         let main = lists.iter().find(|l| l.number == MAIN);
         let name = |(id, n)| Some((self.plugins.get(&id)?.clone(), n));
         let master = |number| {
+            let source = self.sources[speed_master(number)];
             Ok::<_, String>(SpeedMaster {
+                source,
+                lost: source != TempoSource::Hand && self.silent(source, now_us),
                 tempo: self.playback.tempo(number),
                 beat: self.playback.beat_at(number, now_us).map_err(text)?,
             })
@@ -990,7 +1074,9 @@ impl Stage {
             .goto(number, &list.cues, id, now_us, fade)
             .map_err(text)?;
         list.follow = follow;
-        if let Some(tempo) = list.cues.tempo(id).map_err(text)? {
+        // A speed master that follows a source keeps to it.
+        let tempo = list.cues.tempo(id).map_err(text)?;
+        if let Some(tempo) = tempo.filter(|_| self.sources[0] == TempoSource::Hand) {
             self.set_tempo(1, tempo, now_us)?;
         }
         Ok(())

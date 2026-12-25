@@ -57,15 +57,56 @@ pub struct Effect {
     pub bpm: f64,
     /// Beats for a cycle, if it follows the tempo.
     pub beats: Option<f64>,
-    pub spread: f64,
+    /// `None` if it cannot be told from where the units start.
+    pub spread: Option<f64>,
 }
 
 /// Where unit `i` of `n` starts, so that the first one leads.
 fn phase(i: usize, n: usize, spread: f64) -> u16 {
-    let behind = spread / 100.0 * i as f64 / n.max(1) as f64;
+    starts(spread / 100.0 * i as f64 / n.max(1) as f64)
+}
+
+/// The phase of one that starts `behind` cycles after the first.
+fn starts(behind: f64) -> u16 {
     // Rounded up like the width of a chase, so that the last unit is off when
     // the first one starts. 65536 is the start again.
     ((-behind).rem_euclid(1.0) * 65536.0 - 1e-6).ceil() as u32 as u16
+}
+
+/// Units that are this close together, in metres, are at the same place.
+const SAME_PLACE_M: f64 = 0.001;
+
+/// What a spread by place goes by.
+#[derive(Clone, Copy)]
+enum By<'a> {
+    /// `along x`, `along y` or `along z`.
+    Along(&'a str),
+    /// `from X Y Z`: the distance from this point.
+    From([f64; 3]),
+}
+
+/// How far behind the first each of these is, as a part of the spread. The
+/// smallest gets 0, the others are in proportion, and the largest of `n`
+/// different ones gets (n - 1) / n. One that is at most [`SAME_PLACE_M`] above
+/// the lowest of those at a place is there too, and gets the same.
+fn parts(mut at: Vec<(String, f64)>) -> BTreeMap<String, f64> {
+    at.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut places: Vec<f64> = Vec::new();
+    let mut found = Vec::with_capacity(at.len());
+    for (unit, value) in at {
+        // What is exactly that far apart is not always so as a float.
+        let near = |&place: &f64| value - place <= SAME_PLACE_M + 1e-9;
+        if !places.last().is_some_and(near) {
+            places.push(value);
+        }
+        found.push((unit, places.len() - 1));
+    }
+    let n = places.len();
+    let part = |i: usize| match n {
+        0 | 1 => 0.0,
+        _ => (places[i] - places[0]) / (places[n - 1] - places[0]) * (n - 1) as f64 / n as f64,
+    };
+    found.into_iter().map(|(unit, i)| (unit, part(i))).collect()
 }
 
 /// Where an effect goes in a step, counted from 0: `to`, `to2` and so on.
@@ -2010,10 +2051,19 @@ impl Editor {
                 let kinds = self.kinds.clone();
                 self.edit(|s, _, _| s.smooth(running, &units, only, n, &kinds))
             }
+            ("spread", [attribute @ .., n, "along", axis @ ("x" | "y" | "z")])
+                if attribute.len() <= 1 =>
+            {
+                self.spread_by(running, attribute.first().copied(), n, By::Along(axis))
+            }
+            ("spread", [attribute @ .., n, "from", x, y, z]) if attribute.len() <= 1 => {
+                let only = attribute.first().copied();
+                point([x, y, z]).and_then(|at| self.spread_by(running, only, n, By::From(at)))
+            }
             ("speed" | "beats" | "spread", [attribute @ .., n]) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
                 let units = self.selected();
-                self.edit(|s, _, _| s.adjust(running, &units, word, only, n))
+                self.edit(|s, _, _| s.adjust(running, &units, word, only, n, None))
             }
             ("stop", attribute) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
@@ -2901,6 +2951,62 @@ impl Editor {
         Ok(format!("{many} sorted by {axis}{down}"))
     }
 
+    /// `spread` along an axis or from a point.
+    fn spread_by(
+        &mut self,
+        running: &Running,
+        only: Option<&str>,
+        number: &str,
+        by: By,
+    ) -> Result<String, String> {
+        let units = self.selected();
+        // Over all selected units, so that pan and tilt of one stay together.
+        let parts = self.by_place(&units, by)?;
+        let said = match by {
+            By::Along(axis) => format!(" along {axis}"),
+            By::From([x, y, z]) => format!(" from {x} {y} {z}"),
+        };
+        let by = Some((&parts, said.as_str()));
+        self.edit(|s, _, _| s.adjust(running, &units, "spread", only, number, by))
+    }
+
+    /// The part of a spread for each of these units by where it hangs. A cell
+    /// hangs where its unit does. All must have a place.
+    fn by_place(&self, units: &[Target], by: By) -> Result<BTreeMap<String, f64>, String> {
+        let mut at = Vec::new();
+        let mut without: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for Target { unit, .. } in units {
+            if !seen.insert(unit) {
+                continue;
+            }
+            let Some(place) = self.state.show.place(unit) else {
+                without.push(self.number(unit).unwrap_or_default());
+                continue;
+            };
+            let value = match by {
+                By::Along("x") => place.x,
+                By::Along("y") => place.y,
+                By::Along(_) => place.z,
+                By::From([x, y, z]) => {
+                    let [x, y, z] = [place.x - x, place.y - y, place.z - z];
+                    (x * x + y * y + z * z).sqrt()
+                }
+            };
+            at.push((unit.clone(), value));
+        }
+        match &without[..] {
+            [] => Ok(parts(at)),
+            [n] => Err(format!(
+                "unit {n} has no place. Say first where it hangs, for example place {n} 0 0 6"
+            )),
+            [n, ..] => Err(format!(
+                "units {} have no place. Say first where they hang, for example place {n} 0 0 6",
+                without.join(", ")
+            )),
+        }
+    }
+
     /// The effect that runs on this attribute of the first selected unit.
     pub fn effect_on(&self, running: &Running, attribute: &str) -> Option<Effect> {
         let units = &self.having(attribute, false);
@@ -2911,7 +3017,6 @@ impl Editor {
         let part = |p| f64::from(get(0, p).unwrap_or(0)) * 100.0 / 65535.0;
         let amount = get(0, Param::Amount).filter(|&a| a > 0)?;
         let position = effects::is_position(attribute);
-        let turn = |i| f64::from(get(i, Param::Phase).unwrap_or(0)) / 65536.0;
         let half = u16::MAX / 2 + 1;
         Some(Effect {
             name: match Form::from_code(get(0, Param::Form).unwrap_or(0)) {
@@ -2931,11 +3036,72 @@ impl Editor {
             beats: get(0, Param::Beats)
                 .filter(|&b| b > 0)
                 .map(|b| f64::from(b) / 100.0),
-            spread: match units.len() {
-                0 | 1 => 0.0,
-                n => (turn(0) - turn(1)).rem_euclid(1.0) * n as f64 * 100.0,
-            },
+            spread: self.spread_of(running, attribute, units),
         })
+    }
+
+    /// The percent that these are spread by, told from where each starts: as
+    /// plain `spread` does it, else along x, y or z. A spread from a point
+    /// that is not like one of those cannot be told.
+    fn spread_of(&self, running: &Running, attribute: &str, units: &[Target]) -> Option<f64> {
+        let get = |t: &Target, p| {
+            let name = t.name(attribute);
+            self.state.param(running, &t.unit, &name, p)
+        };
+        let on: Vec<(&Target, u16)> = units
+            .iter()
+            .filter(|t| get(t, Param::Amount).is_some_and(|a| a > 0))
+            .map(|t| (t, get(t, Param::Phase).unwrap_or(0)))
+            .collect();
+        let n = on.len();
+        if n < 2 {
+            return Some(0.0);
+        }
+        // Phases are rounded, and so is what is worked out from one of them.
+        let near = |a: u16, b: u16, by: usize| {
+            let apart = a.wrapping_sub(b);
+            usize::from(apart.min(apart.wrapping_neg())) <= by
+        };
+        let turn = |i: usize| f64::from(on[i].1) / 65536.0;
+        let plain = (turn(0) - turn(1)).rem_euclid(1.0) * n as f64 * 100.0;
+        let fits = |(i, &(_, at)): (usize, &(&Target, u16))| near(at, phase(i, n, plain), i + 1);
+        if on.iter().enumerate().all(fits) {
+            return Some(plain);
+        }
+        let selected = self.selected();
+        let mut found: Option<f64> = None;
+        for axis in ["x", "y", "z"] {
+            // All selected units, as the spread itself takes them.
+            let Ok(parts) = self.by_place(&selected, By::Along(axis)) else {
+                continue;
+            };
+            let part = |t: &Target| parts.get(&t.unit).copied().unwrap_or(0.0);
+            // The one furthest behind tells it best.
+            let &(last, at) = on.iter().max_by(|a, b| part(a.0).total_cmp(&part(b.0)))?;
+            let far = part(last);
+            if far == 0.0 {
+                continue;
+            }
+            let behind = f64::from(at.wrapping_neg()) / 65536.0;
+            // The smallest that fits, as whole cycles more look the same.
+            let percent = (0..=10)
+                .map(|cycles| (behind + f64::from(cycles)) / far * 100.0)
+                .map(|p| (p * 100.0).round() / 100.0)
+                .take_while(|&p| p <= 1000.0)
+                .find(|p| {
+                    on.iter()
+                        .all(|&(t, at)| near(at, starts(p / 100.0 * part(t)), 2))
+                });
+            let Some(percent) = percent else {
+                continue;
+            };
+            // Two axes that say different things do not tell.
+            if found.is_some_and(|other| (other - percent).abs() > 0.05) {
+                return None;
+            }
+            found = Some(percent);
+        }
+        found
     }
 
     /// Apply a change to a copy, and keep it with an undo step if it worked.
@@ -4853,6 +5019,7 @@ impl State {
         word: &str,
         only: Option<&str>,
         number: &str,
+        by: Option<(&BTreeMap<String, f64>, &str)>,
     ) -> Result<String, String> {
         let (min, max) = match word {
             "speed" => (0.1, MAX_SPEED),
@@ -4868,6 +5035,7 @@ impl State {
         let found = self.effects(running, units, only)?;
         for (attribute, units) in &found {
             for (i, target) in units.iter().enumerate() {
+                let part = by.map(|(parts, _)| parts[&target.unit]);
                 let (unit, attribute) = &target.key(attribute);
                 match word {
                     "beats" => self.put(unit, attribute, Param::Beats, value),
@@ -4878,7 +5046,10 @@ impl State {
                         }
                     }
                     _ => {
-                        let value = phase(i, units.len(), n);
+                        let value = match part {
+                            Some(part) => starts(n / 100.0 * part),
+                            None => phase(i, units.len(), n),
+                        };
                         self.put(unit, attribute, Param::Phase, value);
                     }
                 }
@@ -4890,7 +5061,8 @@ impl State {
             "beats" => "",
             _ => "%",
         };
-        Ok(format!("{word} {n}{unit} on {}", names.join(" and ")))
+        let by = by.map_or("", |(_, said)| said);
+        Ok(format!("{word} {n}{unit} on {}{by}", names.join(" and ")))
     }
 
     /// End effects. One that is only in the programmer is taken out of it.

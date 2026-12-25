@@ -42,7 +42,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 26;
+pub const VERSION: u32 = 27;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -268,6 +268,8 @@ pub enum Do {
     /// The same for the speed master with a number, 1 to
     /// [`crate::effects::SPEED_MASTERS`].
     SpeedMaster(u16, Rhythm),
+    /// Where a source is. Every speed master that follows it goes with it.
+    Sync(Timing),
     /// On, off or the other one.
     Blackout(Option<bool>),
     /// 65535 is full.
@@ -294,6 +296,50 @@ pub enum Rhythm {
     One,
     /// As [`Do::Tempo`].
     Tempo(u16),
+    /// Follow this source from now on. Unless it is [`TempoSource::Hand`], taps
+    /// and tempos are refused, and cues with a tempo leave it as it is.
+    Source(TempoSource),
+}
+
+/// Where a speed master has its tempo and beat from.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum TempoSource {
+    /// Taps, tempos and cues.
+    #[default]
+    Hand,
+    Midi,
+    Link,
+    Sound,
+}
+
+impl std::fmt::Display for TempoSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TempoSource::Hand => "hand",
+            TempoSource::Midi => "midi",
+            TempoSource::Link => "link",
+            TempoSource::Sound => "sound",
+        })
+    }
+}
+
+/// Where a source is, see [`Do::Sync`]. The first sender of a source keeps it
+/// until it is silent for two seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Timing {
+    /// Not [`TempoSource::Hand`].
+    pub source: TempoSource,
+    /// Hundredths of a beat per minute, 20 to 300 beats.
+    pub tempo: u16,
+    /// The place in beats. Whole numbers are beats.
+    pub beat: f64,
+    /// How many beats the place counts within: 1 if it only knows the beats, 4
+    /// if it knows the bar, which starts at 0.
+    pub within: u8,
+    /// How long ago it was there, at most a second.
+    pub ago_us: u64,
 }
 
 /// What one cue list is to do.
@@ -524,6 +570,10 @@ pub struct SpeedMaster {
     pub tempo: u16,
     /// Beats since beat one.
     pub beat: f64,
+    pub source: TempoSource,
+    /// Its source has been silent for two seconds, and it goes on at the last
+    /// tempo.
+    pub lost: bool,
 }
 
 /// How it goes.
