@@ -178,6 +178,35 @@ impl Trash {
         }
     }
 
+    /// Follow the actions or steps of an effect that got new places, in the
+    /// levels that deleted presets left. `to` is where the one at a place is
+    /// now: nowhere if it is gone, and more than one place if it was copied.
+    pub(crate) fn move_levels(&mut self, effect: &str, to: impl Fn(usize) -> Vec<usize>) {
+        for thrown in &mut self.0 {
+            let What::Preset(id, used, left) = &thrown.what else {
+                continue;
+            };
+            let mut moved = Vec::new();
+            for (of, slot, level) in left {
+                if of != effect {
+                    moved.push((of.clone(), slot.clone(), level.clone()));
+                    continue;
+                }
+                for at in to(slot.1) {
+                    let slot = (slot.0, at, slot.2.clone());
+                    moved.push((of.clone(), slot, level.clone()));
+                }
+            }
+            if moved != *left {
+                let what = What::Preset(id.clone(), used.clone(), moved);
+                // Only copies make it longer, and an effect has few places.
+                if let Ok(new) = Thrown::new(thrown.number, what, thrown.alone.clone()) {
+                    *thrown = Arc::new(new);
+                }
+            }
+        }
+    }
+
     pub fn remove(&mut self, number: u64) {
         self.0.retain(|t| t.number != number);
     }
