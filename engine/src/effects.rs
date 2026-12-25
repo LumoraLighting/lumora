@@ -7,6 +7,8 @@
 //! * An effect moves between the value the attribute has without it and `to`.
 //!   Pan and tilt instead move around that value, and `amount` is the whole
 //!   width of the movement as a part of the range.
+//! * An attribute that snaps can only have [`Form::Steps`], and jumps whatever
+//!   `width` says. It never has a value between those of its steps.
 //! * [`Form::Steps`] goes through `to`, `to2` and so on, `steps` of them. On
 //!   pan and tilt each of them is a movement from the value underneath, stored as
 //!   an offset is, and `amount` scales it.
@@ -465,7 +467,7 @@ impl Clocks {
         &self,
         values: &mut [Option<u16>],
         running: &Running,
-        (names, defaults): (&Names, &[u16]),
+        (names, defaults, snaps): (&Names, &[u16], &[bool]),
         now_us: i64,
         beat: &Beat,
     ) {
@@ -480,7 +482,7 @@ impl Clocks {
             .collect();
         let before = &*values;
         let moved = crew::split(&running, 2000, |running| {
-            let each = running.iter().map(|&(&(place, params), clock)| {
+            let each = running.iter().filter_map(|&(&(place, params), clock)| {
                 let at = place as usize;
                 let value = |p: Param| f64::from(params[p.index()]);
                 let part = |p| value(p) / FULL;
@@ -489,6 +491,16 @@ impl Clocks {
                 let offset = value(Param::Phase) / 65536.0;
                 let phase = (clock + offset).rem_euclid(1.0);
                 let form = Form::from_code(params[Param::Form.index()]);
+                // What snaps only has steps, and is never between two values:
+                // the effect is all there or not at all, and it jumps.
+                let snap = snaps[at];
+                if snap && (form != Form::Steps || part(Param::Amount) <= 0.5) {
+                    return None;
+                }
+                let (amount, width) = match snap {
+                    true => (1.0, 0.0),
+                    false => (part(Param::Amount), part(Param::Width)),
+                };
                 let position = names.at(at).is_some_and(|(_, a)| is_position(a));
                 let turn = || form.at(phase, value(Param::Width) / 65536.0);
                 // From the value underneath to where the effect is.
@@ -496,7 +508,7 @@ impl Clocks {
                     Form::Steps => {
                         let count = usize::from(params[Param::Steps.index()]);
                         let count = count.clamp(2, MAX_STEPS);
-                        steps(phase, part(Param::Width), count, |n| {
+                        steps(phase, width, count, |n| {
                             let step = params[Param::step(n).index()];
                             if position {
                                 f64::from(offset_of(step))
@@ -508,8 +520,8 @@ impl Clocks {
                     _ if position => (turn() - 0.5) * FULL,
                     _ => turn() * (part(Param::To) * FULL - base),
                 };
-                let out = base + way * part(Param::Amount);
-                (at, out.round().clamp(0.0, FULL) as u16)
+                let out = base + way * amount;
+                Some((at, out.round().clamp(0.0, FULL) as u16))
             });
             each.collect::<Vec<_>>()
         });

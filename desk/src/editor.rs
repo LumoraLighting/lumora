@@ -207,6 +207,11 @@ impl Kinds {
         self.profile(unit).is_some_and(|p| rig::takes(p, name))
     }
 
+    fn snaps(&self, unit: &str, name: &str) -> bool {
+        let how = self.profile(unit).and_then(|p| p.transition(name));
+        how == Some(Transition::Snap)
+    }
+
     /// What a selected id is, if it is still there.
     fn target(&self, id: &str) -> Option<Target> {
         if self.of.contains_key(id) {
@@ -332,6 +337,19 @@ impl<'a> Taking<'a> {
     /// family or all, and never that of another unit. Pan and tilt, also in
     /// effects, belong to each unit, so they are never taken.
     fn value(&self, key: &Key) -> Option<u16> {
+        let found = self.held(key)?;
+        let (unit, name) = key;
+        match effects::split(name) {
+            // What snaps gets no effect but steps from a preset.
+            Some((a, p)) if p != Param::Offset && self.sources.kinds.snaps(unit, a) => {
+                let form = self.held(&(unit.clone(), Param::Form.of(a)));
+                (form == Some(Form::Steps.code())).then_some(found)
+            }
+            _ => Some(found),
+        }
+    }
+
+    fn held(&self, key: &Key) -> Option<u16> {
         let own = match self.layers {
             Some(_) => own_value(self.preset, key),
             None => preset_value(self.preset, key),
@@ -1983,7 +2001,8 @@ impl Editor {
             ("smooth", [attribute @ .., n]) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
                 let units = self.selected();
-                self.edit(|s, _, _| s.smooth(running, &units, only, n))
+                let kinds = self.kinds.clone();
+                self.edit(|s, _, _| s.smooth(running, &units, only, n, &kinds))
             }
             ("speed" | "beats" | "spread", [attribute @ .., n]) if attribute.len() <= 1 => {
                 let only = attribute.first().copied();
@@ -2415,7 +2434,7 @@ impl Editor {
         attributes: &[&str],
         to: &str,
     ) -> Result<String, String> {
-        let units = self.effect_units(attributes)?;
+        let units = self.effect_units(attributes, false)?;
         let to = vec![level(percent(to)?)];
         let goals = vec![to; units.len()];
         self.edit(|s, _, _| s.effect(running, &units, word, attributes, &goals))
@@ -2430,7 +2449,7 @@ impl Editor {
         values: &[&str],
     ) -> Result<String, String> {
         let attributes = [attribute];
-        let units = self.effect_units(&attributes)?;
+        let units = self.effect_units(&attributes, true)?;
         // `10 deg` is one value.
         let values = join_units(values);
         if !(2..=effects::MAX_STEPS).contains(&values.len()) {
@@ -2460,15 +2479,20 @@ impl Editor {
     }
 
     /// The selected units and cells that can have an effect on all of these.
-    fn effect_units(&self, attributes: &[&str]) -> Result<Vec<Target>, String> {
+    /// Steps can also run on what snaps.
+    fn effect_units(&self, attributes: &[&str], steps: bool) -> Result<Vec<Target>, String> {
         let mut units = match attributes.first() {
-            Some(a) => self.having(a, true),
+            Some(a) => self.having(a, !steps),
             None => Vec::new(),
         };
         for a in attributes {
-            units.retain(|t| self.fades(t, a));
-            let moves =
-                |p: &Profile, cell| p.transition(&cells::of(a, cell)) == Some(Transition::Fade);
+            if !steps {
+                units.retain(|t| self.fades(t, a));
+            }
+            let moves = |p: &Profile, cell| {
+                let how = p.transition(&cells::of(a, cell));
+                how == Some(Transition::Fade) || steps && how == Some(Transition::Snap)
+            };
             let mut types = self.types.values();
             let possible =
                 types.any(|p| moves(p, None) || p.cells().iter().any(|&c| moves(p, Some(c))));
@@ -2873,7 +2897,7 @@ impl Editor {
 
     /// The effect that runs on this attribute of the first selected unit.
     pub fn effect_on(&self, running: &Running, attribute: &str) -> Option<Effect> {
-        let units = &self.having(attribute, true);
+        let units = &self.having(attribute, false);
         let get = |i: usize, p| {
             let t = units.get(i)?;
             self.state.param(running, &t.unit, &t.name(attribute), p)
@@ -4745,13 +4769,15 @@ impl State {
         units: &[Target],
         only: Option<&str>,
         number: &str,
+        kinds: &Kinds,
     ) -> Result<String, String> {
         let part = percent(number)?;
         let mut found = self.effects(running, units, only)?;
+        // What snaps always jumps.
         found.retain(|attribute, units| {
             units.retain(|t| {
                 let (unit, name) = t.key(attribute);
-                self.has_steps(running, &unit, &name)
+                !kinds.snaps(&unit, &name) && self.has_steps(running, &unit, &name)
             });
             !units.is_empty()
         });

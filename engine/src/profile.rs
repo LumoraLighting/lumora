@@ -644,6 +644,8 @@ pub struct Renderer {
     names: Arc<Names>,
     /// By place.
     defaults: Vec<u16>,
+    /// Whether the attribute snaps, by place.
+    snaps: Vec<bool>,
     sources: Vec<Source>,
     /// The dimmers of whole fixtures.
     dimmers: Vec<usize>,
@@ -671,6 +673,7 @@ impl Renderer {
         let mut kinds: Vec<Arc<Kind>> = Vec::new();
         let mut by_fixture = BTreeMap::new();
         let (mut defaults, mut sources, mut dimmers) = (Vec::new(), Vec::new(), Vec::new());
+        let mut snaps = Vec::new();
         for (fixture, parts) in found {
             let profile = profiles.get(&fixture).ok_or(Error::MissingProfile)?;
             let has = parts.iter().map(|(&part, &(channels, _))| (part, channels));
@@ -698,6 +701,7 @@ impl Renderer {
                 // Profiles have no value above that.
                 let default = profile.default(name).unwrap_or(0);
                 defaults.push(u16::try_from(default).unwrap_or(u16::MAX));
+                snaps.push(profile.transition(name) == Some(Transition::Snap));
             }
             by_fixture.insert(fixture, kind);
         }
@@ -708,6 +712,7 @@ impl Renderer {
             by_fixture,
             names,
             defaults,
+            snaps,
             sources,
             dimmers,
         })
@@ -747,6 +752,11 @@ impl Renderer {
     /// Default values, by place.
     pub fn defaults(&self) -> &[u16] {
         &self.defaults
+    }
+
+    /// Whether each attribute snaps, by place.
+    pub fn snaps(&self) -> &[bool] {
+        &self.snaps
     }
 
     /// Places of the dimmers for a whole fixture.

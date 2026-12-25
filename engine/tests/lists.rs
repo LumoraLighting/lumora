@@ -1407,3 +1407,60 @@ fn a_step_that_goes_with_its_effect_stays_while_that_fades_out() {
     p.go(1, &list, S, TEN).unwrap();
     assert_eq!(at(&mut p, 6 * S + 3 * S / 4)[0], 17_000);
 }
+
+/// What is sent to `gobo`, 40 times a second for one second.
+fn gobo(p: &mut Playback, from: i64) -> Vec<u8> {
+    let mut frames = [[0; FRAME_SIZE]; 1];
+    let mut seen: Vec<u8> = (0..40)
+        .map(|i| {
+            p.render_into(from + i * S / 40, &mut frames).unwrap();
+            frames[0][2]
+        })
+        .collect();
+    seen.dedup();
+    seen
+}
+
+#[test]
+fn what_snaps_has_steps_that_jump_and_no_other_effect() {
+    // Steps through 10, 200 and 90, asked to glide all the way.
+    let steps: Set = &[
+        ("gobo", 0),
+        ("gobo.amount", 65_535),
+        ("gobo.form", STEPS),
+        ("gobo.steps", 3),
+        ("gobo.width", 65_535),
+        ("gobo.to", 10 * 257),
+        ("gobo.to2", 200 * 257),
+        ("gobo.to3", 90 * 257),
+        ("gobo.speed", 6000),
+    ];
+    let sine: Set = &[("gobo.form", 0)];
+    let list = cues(&[steps, sine]);
+    let mut p = playback();
+    p.go(1, &list, 0, TEN).unwrap();
+    assert_eq!(gobo(&mut p, 0), [10, 200, 90]);
+    // A cue that makes it a sine stops it: a wheel never runs one.
+    p.go(1, &list, 20 * S, TEN).unwrap();
+    assert_eq!(gobo(&mut p, 20 * S), [0]);
+    // Released, it stays on its values until it is gone.
+    p.goto(1, &list, "1", 40 * S, NOW).unwrap();
+    assert_eq!(gobo(&mut p, 40 * S), [10, 200, 90]);
+    p.release(1, 41 * S, TEN).unwrap();
+    for t in 0..12 {
+        let seen = gobo(&mut p, (41 + t) * S);
+        assert!(
+            seen.iter().all(|v| [0, 10, 90, 200].contains(v)),
+            "{seen:?}"
+        );
+    }
+
+    // By hand the other forms are refused, and an amount needs a form.
+    let mut p = playback();
+    for form in 0..STEPS {
+        assert!(p.set_programmer("f", "gobo.form", form.into()).is_err());
+    }
+    p.set_programmer("f", "gobo.form", STEPS.into()).unwrap();
+    let alone = cues(&[&[("gobo.amount", 65_535), ("gobo.to", 9000)]]);
+    assert!(p.go(1, &alone, 0, NOW).is_err());
+}

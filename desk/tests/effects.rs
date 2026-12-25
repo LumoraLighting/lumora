@@ -34,6 +34,7 @@ const PAN: usize = 1;
 const TILT: usize = 3;
 const CYAN: usize = 14;
 const DIMMER: usize = 53;
+const GOBO: usize = 28;
 
 fn all(r: &mut Runner, t: i64, units: usize, c: usize) -> Vec<i64> {
     (1..=units).map(|n| out(r, t, n, c)).collect()
@@ -501,13 +502,61 @@ fn the_wrong_number_of_steps_changes_nothing() {
         "steps pan 0 541deg",
         "steps pan 0 4000K",
         "steps tilt 0 x",
-        // These snap, so they can have no effect.
-        "steps gobo_wheel 0 50",
-        "steps colour_wheel_1 0 50",
-        "steps shutter 0 50",
+        // Locked, so nothing can set it.
+        "steps special_functions 0 50",
     ] {
         assert!(r.command(bad, 0).is_err(), "{bad}");
     }
     assert_eq!(r.view(0).unwrap(), before);
     assert!(load("[]").command("steps dimmer 0 1", 0).is_err());
+}
+
+#[test]
+fn steps_jump_on_what_snaps() {
+    let mut r = load("[]");
+    run(&mut r, 0, &["f 1", "steps gobo_wheel 20 80 40", "speed 30"]);
+    out(&mut r, 0, 1, GOBO);
+    // All the time on one of the values, also when asked to glide.
+    let seen = |r: &mut Runner, from: i64| -> Vec<i64> {
+        let mut seen: Vec<i64> = (0..60)
+            .map(|i| out(r, from + i * S / 30, 1, GOBO))
+            .collect();
+        seen.dedup();
+        seen
+    };
+    assert_eq!(seen(&mut r, 0), [20, 80, 40]);
+    assert_eq!(effect(&r, 2 * S, "gobo_wheel")["name"], "steps");
+    for bad in [
+        "smooth 100",
+        "smooth gobo_wheel 50",
+        "wave gobo_wheel 50",
+        "chase gobo_wheel 50",
+    ] {
+        assert!(r.command(bad, 2 * S).is_err(), "{bad}");
+    }
+    // With a dimmer beside it, only that one glides.
+    run(&mut r, 2 * S, &["steps dimmer 0 100", "smooth 100"]);
+    assert_eq!(seen(&mut r, 2 * S), [20, 80, 40]);
+    run(&mut r, 4 * S, &["stop"]);
+    assert_eq!(seen(&mut r, 4 * S), [0]);
+
+    // A cue with a fade time, and a preset, after a reload.
+    run(
+        &mut r,
+        6 * S,
+        &[
+            "steps gobo_wheel 80 20",
+            "preset spin",
+            "clear",
+            "f 1",
+            "use spin",
+        ],
+    );
+    run(&mut r, 6 * S, &["store 1", "time 1 3", "clear"]);
+    let mut again = load(&r.show());
+    run(&mut again, 0, &["c 1"]);
+    out(&mut again, 0, 1, GOBO);
+    assert_eq!(seen(&mut again, 0), [80, 20]);
+    run(&mut again, 2 * S, &["f 2", "use spin"]);
+    assert!(!effect(&again, 2 * S, "gobo_wheel").is_null());
 }

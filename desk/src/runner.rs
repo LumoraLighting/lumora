@@ -275,6 +275,19 @@ impl Runner {
                 let name = &preset.about.name;
                 return Err(format!("preset {name}: {a} cannot be set"));
             }
+            // As in a cue: what snaps runs no effect without a form.
+            let lacks = preset.holds.keys().find(|a| {
+                let amount = effects::split(a).filter(|(_, p)| *p == Param::Amount);
+                amount.is_some_and(|(of, _)| {
+                    let snaps = |p: &Profile| p.transition(of) == Some(Transition::Snap);
+                    let form = Param::Form.of(of);
+                    rig.types.values().any(snaps) && !preset.holds.contains_key(&form)
+                })
+            });
+            if let Some(a) = lacks {
+                let name = &preset.about.name;
+                return Err(format!("preset {name}: {a} cannot be set"));
+            }
         }
         let playback = || rig::renderer(&patch, &rig.types).map(Playback::new);
         let fade = FadeSettings {
