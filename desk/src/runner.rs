@@ -57,9 +57,9 @@ const APP: &str = "app NAME look, play or change lets a program in. app NAME key
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
 /// Commands that depend on the effects in the cues that are playing.
-const EFFECTS: [&str; 12] = [
+const EFFECTS: [&str; 14] = [
     "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed", "beats", "spread",
-    "stop", "offset",
+    "stop", "offset", "size", "follow",
 ];
 
 /// As in a cue: what snaps runs no effect without a form, so a preset cannot
@@ -1776,12 +1776,13 @@ impl Runner {
                     "beats": e.beats,
                     "spread": e.spread,
                 });
-                // As the first unit has them.
-                if let Some(t) = first.filter(|_| e.name == "steps") {
+                // As the unit that the effect is told from has them.
+                if let Some(t) = (e.name == "steps").then_some(&e.of) {
                     let (values, smooth) = self.steps_of(&running, t, name);
                     // Whether editing the list changes units that are not as the first.
-                    let others: Vec<_> = having[1..]
+                    let others: Vec<_> = having
                         .iter()
+                        .filter(|o| **o != e.of)
                         .map(|o| self.steps_of(&running, o, name))
                         .collect();
                     out["differs"] = json!(others.iter().any(|(v, _)| *v != values));
