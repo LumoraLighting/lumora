@@ -187,9 +187,10 @@ function fit(all) {
   const z = Math.max(LEAST_ZOOM, Math.min(2, (w - 2 * edge) / (right - x), (h - 2 * edge) / (bottom - y)));
   return { z, x: (w - (x + right) * z) / 2, y: (h - (y + bottom) * z) / 2 };
 }
+const EMPTY = { x: 40, y: 60, z: 1 }; // the view of a page with nothing on it
 function everything(on) {
   const all = onPage(on);
-  return all.length ? fit(all) : { x: 40, y: 60, z: 1 };
+  return all.length ? fit(all) : EMPTY;
 }
 
 let flight = 0;
@@ -217,7 +218,9 @@ function fly(to) {
 /** Be there at once. */
 function stand(on, area) {
   cancelAnimationFrame(flight);
-  Object.assign(view, area ? fit([area]) : everything(on));
+  // With nothing of its own it opens as an empty page, whatever is pinned.
+  const bare = !on.areas.length && !on.parts.length;
+  Object.assign(view, area ? fit([area]) : bare ? { ...EMPTY } : everything(on));
   look();
 }
 
