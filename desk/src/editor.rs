@@ -3137,6 +3137,7 @@ impl Editor {
                 Form::Step => "chase",
                 Form::Steps => "steps",
                 Form::Follow => "follow",
+                Form::Library => "library",
             },
             to: match (position, form) {
                 // The movement, not the size.

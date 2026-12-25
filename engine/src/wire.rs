@@ -35,6 +35,7 @@ use serde_json::Value;
 
 use crate::cues::CueList;
 use crate::fade::FadeSettings;
+use crate::library::Library;
 use crate::masters::{Levels, Masters};
 use crate::playback::{Mix, Shape};
 use crate::profile::{Profile, Values};
@@ -42,7 +43,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 27;
+pub const VERSION: u32 = 28;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -382,6 +383,9 @@ pub struct Edit {
     /// All masters but the grand master, and what is free of that one.
     #[serde(default)]
     pub masters: Option<Masters>,
+    /// All library effects, see [`crate::library`].
+    #[serde(default)]
+    pub library: Option<Library>,
     /// Where the universes go.
     pub routes: Option<Routes>,
     /// For release of lists without their own time, and for cues without theirs.

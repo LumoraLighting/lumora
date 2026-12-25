@@ -92,6 +92,7 @@ use crate::effects::{
 pub use crate::fade::FadeSettings;
 use crate::fade::{self, Fade};
 use crate::formula::Formula;
+use crate::library;
 use crate::masters::{Does, Holding, Levels, Masters, AS_IT_IS};
 use crate::merge;
 use crate::profile::{self, Frame, Renderer, Transition, DIMMER};
@@ -899,6 +900,8 @@ pub struct Playback {
     speed_masters: SpeedMasters,
     /// See [`Playback::set_variable`].
     variables: Variables,
+    /// See [`Playback::set_library`].
+    library: library::Held,
     /// 65535 is full.
     master: u16,
     blackout: bool,
@@ -928,6 +931,7 @@ impl Playback {
             clocks: Clocks::default(),
             speed_masters: [Beat::new(DEFAULT_TEMPO); SPEED_MASTERS],
             variables: Variables::new(),
+            library: library::Held::default(),
             master: u16::MAX,
             blackout: false,
             holding: Holding::default(),
@@ -2224,6 +2228,16 @@ impl Playback {
         is_one
     }
 
+    /// The library effects, in place of those from before. One that runs goes on
+    /// from where it is in its cycle.
+    pub fn set_library(&mut self, library: library::Held) {
+        self.library = library;
+    }
+
+    pub fn library(&self) -> &Arc<library::Library> {
+        self.library.all()
+    }
+
     pub fn master(&self) -> u16 {
         self.master
     }
@@ -2423,7 +2437,7 @@ impl Playback {
             &mut out,
             running,
             rig,
-            &self.variables,
+            (&self.variables, &self.library),
             vt,
             &self.speed_masters,
         );
@@ -2469,8 +2483,14 @@ impl Playback {
         }
         self.course = Some(course);
         let names = self.renderer.places();
-        self.clocks
-            .update(&running, names, &self.variables, vt, &self.speed_masters);
+        let under = (names.as_ref(), &plain[..], self.renderer.defaults());
+        self.clocks.update(
+            &running,
+            under,
+            (&self.variables, &self.library),
+            vt,
+            &self.speed_masters,
+        );
         let drawn = self.finish(plain, &running, vt);
         self.renderer.draw(drawn.output.values(), frames)?;
         Ok(drawn)
