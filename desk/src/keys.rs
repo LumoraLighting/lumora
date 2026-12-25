@@ -22,6 +22,7 @@ pub enum Piece {
     Preset(String),
     Macro(String),
     Target(String),
+    Effect(String),
 }
 
 pub type Line = Vec<Piece>;

@@ -258,6 +258,26 @@ pub const ACTIONS: &[Action] = &[
     a(Effects, "stop [ATTRIBUTE]", "Stop the effects on the units"),
     a(
         Effects,
+        "effect NUMBER",
+        "Put an effect of the library on the units",
+    ),
+    a(
+        Effects,
+        "effect size PERCENT",
+        "Size of the library effects on the units",
+    ),
+    a(
+        Effects,
+        "effect rate PERCENT",
+        "Rate of the library effects on the units",
+    ),
+    a(
+        Effects,
+        "effect off",
+        "End the library effects on the units",
+    ),
+    a(
+        Effects,
         "variable NAME PERCENT",
         "Make a variable, or set its level",
     ),
@@ -660,7 +680,7 @@ pub const ACTIONS: &[Action] = &[
     a(Tell, "tags [TAG]", "What has which tag"),
     a(
         Tell,
-        "uses cue|group|preset|macro NUMBER",
+        "uses cue|group|preset|effect|macro NUMBER",
         "Where it is used",
     ),
     a(Tell, "programmers", "The programmers and what they hold"),
@@ -719,6 +739,7 @@ const MORE: &[(&str, &str)] = &[
     ("speed", "by NAME multiplies the speed by the level of the variable, and off takes that away. An effect that goes by beats keeps the beat, and follow has no speed, so it is left"),
     ("follow", "follow ATTRIBUTE goes from the value underneath towards PERCENT, as far as the level of the variable says, whatever the time. On pan and tilt it is a movement from where the lamp points, as a percent of the range or in degrees. by NAME gives the follows that run another variable, and each keeps its PERCENT"),
     ("spread", "0 is all units together. Without along or from, the units follow the order they are selected in. along x, y or z goes by where they hang, from the lowest to the highest, and from X Y Z by how far they are from that point, in metres from -1000 to 1000. Each starts in proportion: the lowest or nearest first, and the last of n different places PERCENT of a cycle times (n-1)/n behind it. From the lowest up, a place takes all that are at most 1 mm above its first one, and they start together. The next one further on begins a new place, also if it is close to the one before. A cell hangs where its unit does. All selected units need a place"),
+    ("effect", "it goes on the selection in its order, for what the effect has and each unit can fade, and takes the place of another effect there. A step effect goes on those that are in its steps, and without a selection on all of them. size is from the light without it to its levels, and rate 100 is as it was made. beats, stop, size by and speed by work on it as on other effects. On the beat the rate does not count, and effect NUMBER again gives it its own time back. spread does not: its Grouping and Trail say how units follow each other"),
     ("steps", "for example steps dimmer 100 0 50, with more values for more steps. It jumps from one to the next. On pan and tilt each value is a movement from where the lamp points, from -100 to 100 percent of the range or in degrees such as 10deg, and 0 is that place itself. Steps of pan and of tilt run together"),
     ("smooth", "the part of each step that is spent gliding there from the one before. 0 jumps and 100 glides all the way. It is for steps"),
     ("key", "for example key F5 g 2, key Space g or key Shift+A f Front. The things in it can get another number or name"),

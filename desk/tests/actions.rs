@@ -216,6 +216,10 @@ fn every_action_can_be_done_as_it_says() {
                 let name = line.split(' ').next_back().unwrap();
                 r.command(&format!("follow dimmer 50 {name}"), 0).unwrap();
             }
+            // Only a library effect that is on the units can be changed.
+            if ["effect size PERCENT", "effect rate PERCENT", "effect off"].contains(&action.form) {
+                r.command("effect 2", 0).unwrap();
+            }
             // And one can only be made new if none has the name.
             if action.form == "variable NAME new" {
                 let name = line.split(' ').nth(1).unwrap();

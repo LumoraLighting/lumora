@@ -3,8 +3,10 @@
 //! The engine knows what wants something for each attribute, see
 //! [`lumora_engine::wire::Why`], and the show knows what those things are called.
 
+use std::collections::BTreeMap;
+
 use lumora_engine::cells;
-use lumora_engine::effects::{offset_of, Param};
+use lumora_engine::effects::{offset_of, Form, Param};
 use lumora_engine::masters::Does;
 use lumora_engine::playback::{Key, Mix, NORMAL};
 use lumora_engine::profile::{Physical, DIMMER};
@@ -31,6 +33,10 @@ struct Teller<'a> {
     editor: &'a Editor,
     look: &'a Look,
     unit: &'a str,
+    /// The values of the effects that run, and the ids of the library effects
+    /// that there is no room for.
+    running: &'a BTreeMap<Key, u16>,
+    left_out: &'a [String],
 }
 
 impl Teller<'_> {
@@ -43,6 +49,27 @@ impl Teller<'_> {
         let preset = id.and_then(|id| self.editor.show().presets.get(&id));
         let about = preset.map(|p| format!(", preset {} {}", p.about.number, p.about.name));
         about.unwrap_or_default()
+    }
+
+    /// The library effect that moves this attribute, if it is one.
+    fn library(&self, attribute: &str) -> Option<String> {
+        let value = |param: Param| {
+            let key = (self.unit.to_string(), param.of(attribute));
+            let held = self.editor.holders(&key);
+            let held = held.first().map(|(_, _, entry)| entry.value);
+            held.or_else(|| self.running.get(&key).copied())
+        };
+        if value(Param::Form) != Some(Form::Library.code()) {
+            return None;
+        }
+        let Some((id, about)) = self.editor.library_effect(value(Param::Effect)?) else {
+            return Some("a deleted library effect is here and moves nothing, from".into());
+        };
+        let called = format!("library effect {} {}", about.number, about.name);
+        Some(match self.left_out.contains(id) {
+            true => format!("{called} is not played, as there is no room for it"),
+            false => format!("{called} moves it"),
+        })
     }
 
     fn hand(&self, (number, hand, entry): &(u64, &Hand, &Entry)) -> String {
@@ -161,7 +188,9 @@ impl Teller<'_> {
         }
         if let Some(effect) = why.effect.last() {
             let from = self.source(&format!("{}.amount", why.attribute), effect);
-            then.push(format!("an effect moves it: {from}"));
+            let what = self.library(&why.attribute);
+            let what = what.unwrap_or_else(|| "an effect moves it".into());
+            then.push(format!("{what}: {from}"));
         }
         let show = self.editor.show();
         for does in [Does::Effects, Does::Speed, Does::Values] {
@@ -235,8 +264,15 @@ pub fn view(
     look: &Look,
     (unit, cell): (&str, Option<u64>),
     why: &[Why],
+    (running, left_out): (&BTreeMap<Key, u16>, &[String]),
 ) -> Vec<Value> {
-    let teller = Teller { editor, look, unit };
+    let teller = Teller {
+        editor,
+        look,
+        unit,
+        running,
+        left_out,
+    };
     let mine = |w: &&Why| match (cell, cells::split(&w.attribute)) {
         (Some(cell), Some((_, of))) => cell == of,
         _ => true,
