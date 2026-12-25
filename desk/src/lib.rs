@@ -9,6 +9,7 @@ pub mod actions;
 pub mod aim;
 pub mod apps;
 pub mod autosave;
+pub mod beat;
 pub mod canvas;
 pub mod clock;
 pub mod controls;
