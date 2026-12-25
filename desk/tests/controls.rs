@@ -401,3 +401,265 @@ fn an_app_needs_the_right_of_the_command_inside() {
         assert!(needs(line).is_err(), "{line}");
     }
 }
+
+/// The dimmer of unit 1, 0 to 255, at time `t`.
+fn dimmer(r: &mut Runner, t: i64) -> u8 {
+    r.tick(t).unwrap();
+    r.frames()[0][52]
+}
+
+fn moved(r: &mut Runner, input: &str, value: f64) {
+    r.control(input, value, 0)
+        .unwrap_or_else(|e| panic!("{input} {value}: {e}"));
+}
+
+/// The desk with a show that was changed by hand.
+fn by_hand(r: &Runner, change: impl FnOnce(&mut Value)) -> Runner {
+    let mut show: Value = serde_json::from_str(&r.show()).unwrap();
+    change(&mut show);
+    let unit = lumora_engine::profile::Profile::loads(PROFILE).unwrap();
+    let types = Types::from([("unit".to_string(), unit)]);
+    let rig = Rig::of_one_type(PATCH, FIXTURES, "unit", types).unwrap();
+    Runner::open(rig, &show.to_string(), 0).unwrap()
+}
+
+#[test]
+fn a_master_fader_sets_its_master_without_an_undo_step() {
+    for what in ["master", "master Back wall"] {
+        let mut r = desk();
+        run(&mut r, &format!("map cc:1:1 {what}"));
+        run(&mut r, "f 1");
+        run(&mut r, "dimmer 100");
+        assert_eq!(dimmer(&mut r, 0), 255, "{what}");
+        let before = (r.show(), r.changes());
+        for (value, out) in [(0.0, 0), (0.5, 128), (0.2, 51), (1.0, 255), (0.0, 0)] {
+            moved(&mut r, "cc:1:1", value);
+            assert_eq!(dimmer(&mut r, 0), out, "{what} {value}");
+        }
+        assert_eq!((r.show(), r.changes()), before, "{what}");
+    }
+}
+
+#[test]
+fn a_list_fader_sets_the_level_of_its_list() {
+    let mut r = desk();
+    run(&mut r, "f 1");
+    run(&mut r, "dimmer 100");
+    run(&mut r, "list 2");
+    run(&mut r, "store 1");
+    run(&mut r, "clear");
+    run(&mut r, "list 1");
+    run(&mut r, "map cc:1:1 level 2");
+    run(&mut r, "g 2");
+    assert_eq!(dimmer(&mut r, 0), 255);
+    let before = r.changes();
+    for (value, out) in [(0.5, 128), (0.0, 0), (1.0, 255)] {
+        moved(&mut r, "cc:1:1", value);
+        assert_eq!(dimmer(&mut r, 0), out, "{value}");
+    }
+    assert_eq!(r.changes(), before);
+}
+
+#[test]
+fn a_variable_fader_drives_the_size_of_an_effect() {
+    let mut r = desk();
+    for line in ["f 1", "dimmer 0", "wave dimmer 100", "size by fog level"] {
+        run(&mut r, line);
+    }
+    run(&mut r, "map cc:1:1 variable fog level");
+    let mut t = 0;
+    let mut highest = |r: &mut Runner| {
+        let all = (0..100).map(|_| {
+            t += 37_000;
+            dimmer(r, t)
+        });
+        all.max().unwrap()
+    };
+    let before = (r.show(), r.changes(), r.revision());
+    for (value, least, most) in [(1.0, 250, 255), (0.0, 0, 0), (0.5, 124, 129)] {
+        moved(&mut r, "cc:1:1", value);
+        let top = highest(&mut r);
+        assert!((least..=most).contains(&top), "{value}: {top}");
+    }
+    assert_eq!((r.show(), r.changes(), r.revision()), before);
+}
+
+#[test]
+fn a_fader_for_what_is_gone_or_calculated_changes_nothing() {
+    let mut r = by_hand(&desk(), |show| {
+        show["controls"] = json!({
+            "cc:1:1": { "fader": { "variable": 9 } },
+            "cc:1:2": { "fader": { "variable": 2 } },
+            "cc:1:3": { "fader": { "named": "master-9" } },
+            "cc:1:4": { "fader": { "list": 9 } },
+        });
+    });
+    let before = r.show();
+    for n in 1..=4 {
+        assert!(r.control(&format!("cc:1:{n}"), 0.3, 0).is_err(), "{n}");
+    }
+    assert_eq!(r.show(), before);
+}
+
+#[test]
+fn an_input_that_is_not_mapped_and_a_wrong_value_do_nothing() {
+    let mut r = desk();
+    let before = r.show();
+    assert_eq!(r.control("cc:1:1", 1.0, 0), Ok(None));
+    assert_eq!(r.control("nonsense", 1.0, 0), Ok(None));
+    run(&mut r, "map note:1:1 do blackout");
+    let mapped = r.show();
+    for value in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+        assert!(r.control("note:1:1", value, 0).is_err(), "{value}");
+    }
+    assert_eq!(r.show(), mapped);
+    assert_ne!(mapped, before);
+    assert!(!dark(&r));
+}
+
+fn dark(r: &Runner) -> bool {
+    r.look(0).unwrap().blackout
+}
+
+#[test]
+fn a_button_presses_and_lets_go_once() {
+    let mut r = desk();
+    run(&mut r, "map note:1:1 do blackout");
+    // Nothing was pressed, so there is nothing to let go.
+    run(&mut r, "map note:1:2 do clear");
+    run(&mut r, "map note:1:2 let go blackout on");
+    moved(&mut r, "note:1:2", 0.0);
+    assert!(!dark(&r));
+    // It is a switch, so a second press would show.
+    for value in [0.5, 1.0, 0.7, 0.5] {
+        moved(&mut r, "note:1:1", value);
+        assert!(dark(&r), "{value}");
+    }
+    moved(&mut r, "note:1:1", 0.49);
+    assert!(dark(&r));
+    moved(&mut r, "note:1:1", 1.0);
+    assert!(!dark(&r));
+    moved(&mut r, "note:1:2", 1.0);
+    moved(&mut r, "note:1:2", 0.0);
+    assert!(dark(&r));
+}
+
+#[test]
+fn a_press_that_fails_is_not_tried_again_until_let_go() {
+    let mut r = desk();
+    run(&mut r, "map note:1:1 do run Blue");
+    run(&mut r, "delete macro Blue");
+    assert!(r.control("note:1:1", 1.0, 0).is_err());
+    assert_eq!(r.control("note:1:1", 1.0, 0), Ok(None));
+    assert_eq!(r.control("note:1:1", 0.0, 0), Ok(None));
+    assert!(r.control("note:1:1", 1.0, 0).is_err());
+}
+
+#[test]
+fn a_button_that_was_mapped_anew_or_is_in_another_show_does_not_let_go() {
+    let mut r = desk();
+    run(&mut r, "map note:1:1 do clear");
+    moved(&mut r, "note:1:1", 1.0);
+    run(&mut r, "map note:1:1 let go blackout on");
+    moved(&mut r, "note:1:1", 1.0);
+    moved(&mut r, "note:1:1", 0.0);
+    assert!(!dark(&r));
+
+    moved(&mut r, "note:1:1", 1.0);
+    let next = by_hand(&r, |_| {});
+    r.change_show(next, "next", 0).unwrap();
+    // Still down: it neither presses again nor lets go.
+    moved(&mut r, "note:1:1", 1.0);
+    moved(&mut r, "note:1:1", 0.0);
+    assert!(!dark(&r));
+    moved(&mut r, "note:1:1", 1.0);
+    moved(&mut r, "note:1:1", 0.0);
+    assert!(dark(&r));
+}
+
+#[test]
+fn a_command_of_the_wrong_kind_in_a_show_file_is_not_run() {
+    let text = |line: &str| json!({ "button": { "press": [{ "text": line }] } });
+    let lines = [
+        "save",
+        " save  shows/x.json",
+        "open! shows/x.json",
+        "plugin mine on",
+        "output 1 off",
+        "store 3",
+        "map cc:1:1 master",
+    ];
+    let mut r = by_hand(&desk(), |show| {
+        for (i, line) in lines.iter().enumerate() {
+            show["controls"][format!("note:1:{i}")] = text(line);
+        }
+    });
+    let before = r.show();
+    for (i, line) in lines.iter().enumerate() {
+        let e = r.control(&format!("note:1:{i}"), 1.0, 0).unwrap_err();
+        assert!(!e.is_empty(), "{line}");
+    }
+    assert_eq!(r.show(), before);
+}
+
+#[test]
+fn a_macro_or_song_that_an_input_runs_cannot_reach_files_or_the_output() {
+    let steps = ["save", "output 1 off", "plugin mine on", "undo"];
+    for step in steps {
+        let mut r = by_hand(&desk(), |show| {
+            show["macros"]["macro-1"] = json!([[{ "text": step }]]);
+            show["songs"] = json!([{ "name": "One", "command": [{ "text": "run Blue" }] }]);
+            show["controls"] = json!({
+                "note:1:1": { "button": { "press": [{ "text": "run Blue" }] } },
+                "note:1:2": { "button": { "press": [{ "text": "song next" }] } },
+            });
+        });
+        let before = r.show();
+        for input in ["note:1:1", "note:1:2"] {
+            let e = r.control(input, 1.0, 0).unwrap_err();
+            assert!(e.contains("an input cannot do this"), "{step}: {e}");
+        }
+        assert_eq!(r.show(), before, "{step}");
+    }
+}
+
+#[test]
+fn a_macro_that_waits_is_still_from_the_input_afterwards() {
+    let mut r = by_hand(&desk(), |show| {
+        show["macros"]["macro-1"] = json!([[{ "text": "wait 1" }], [{ "text": "output 1 off" }]]);
+        show["controls"] = json!({
+            "note:1:1": { "button": { "press": [{ "text": "run Blue" }] } },
+        });
+    });
+    moved(&mut r, "note:1:1", 1.0);
+    let wrong = r.go_on(r.due().unwrap(), 0);
+    assert!(wrong[0].contains("an input cannot do this"), "{wrong:?}");
+}
+
+#[test]
+fn a_macro_of_the_user_may_store_and_the_history_names_the_input() {
+    let mut r = desk();
+    for line in ["record", "f 1", "dimmer 100", "store 3", "clear", "macro S"] {
+        run(&mut r, line);
+    }
+    run(&mut r, "delete cue 3");
+    run(&mut r, "map note:1:1 do run S");
+    moved(&mut r, "note:1:1", 1.0);
+    assert_eq!(r.changes()[0]["from"], "input note:1:1");
+    run(&mut r, "c 3");
+    assert_eq!(dimmer(&mut r, 0), 255);
+}
+
+#[test]
+fn a_macro_keeps_the_last_move_of_a_fader_and_no_variable() {
+    let mut r = desk();
+    run(&mut r, "map cc:1:1 master");
+    run(&mut r, "map cc:1:2 variable fog level");
+    run(&mut r, "record");
+    for value in [0.1, 0.4, 0.25] {
+        moved(&mut r, "cc:1:1", value);
+        moved(&mut r, "cc:1:2", value);
+    }
+    let reply = run(&mut r, "macro Fade");
+    assert!(reply.ends_with("has 1 steps"), "{reply}");
+}
