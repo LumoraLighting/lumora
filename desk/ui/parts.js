@@ -1900,6 +1900,11 @@ const parts = {
     },
   },
 
+  nodes: {
+    name: "Nodes", about: "The running effects of the selection as boxes joined by lines", group: LIGHT, size: [760, 300],
+    make: (body) => nodesPart(body),
+  },
+
   library: {
     name: "Effect library", about: "The effects of the show as buttons, with size and rate", group: LIGHT, size: [380, 360],
     make: effectLibrary,

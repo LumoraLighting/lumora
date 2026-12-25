@@ -561,11 +561,15 @@ function allPlaced() {
 /** Whether Lumora takes this as an x, y or z of a point. */
 const isMetres = (word) => /^[+-]?(\d+([.,]\d*)?|[.,]\d+)$/.test(word) && Math.abs(Number(word.replace(",", "."))) <= 1000;
 
+/** What was chosen, typed and last sent for a spread, by the row it is in. It
+ *  is the same in every panel. */
+const spreadChoices = new Map();
+
 /** What a spread goes by: the order of the selection, or where the units hang.
  *  The state does not tell what was chosen, so it is kept here, for one
- *  selection and one effect. `apply` is called with the percent and what comes
- *  after it when something is chosen or typed. */
-function spreadBy(apply) {
+ *  selection and one effect of one show. `apply` is called with the percent and
+ *  what comes after it when something is chosen or typed. */
+function spreadBy(on, apply) {
   const e = make("div", "by-place");
   const choose = make("select");
   choose.setAttribute("aria-label", "Spread by");
@@ -585,47 +589,62 @@ function spreadBy(apply) {
   point.append("m");
   e.append(choose, point);
   let effect = null; // that the row shows now
-  let madeFor = null; // what was chosen and typed is for this
-  const now = () => `${state.selection} ${effect}`;
-  const clear = () => {
-    choose.value = "";
-    point.hidden = true;
-    for (const input of fields) input.value = "";
-    madeFor = now();
-    by.percent = null;
+  let madeFor = null; // what the controls show is for this
+  const now = () => `${state.opened} ${state.selection} ${effect}`;
+  const kept = () => {
+    let found = spreadChoices.get(on);
+    if (found?.for !== now()) spreadChoices.set(on, found = { for: now(), choice: "", point: ["", "", ""], percent: null });
+    return found;
   };
-  const typed = () => fields.map((input) => input.value.trim());
+  /** Show what was chosen and typed, here or in another panel. */
+  const sync = () => {
+    const found = kept();
+    madeFor = found.for;
+    if (choose.value !== found.choice) choose.value = found.choice;
+    point.hidden = found.choice !== "from";
+    fields.forEach((input, i) => { if (input.value !== found.point[i]) input.value = found.point[i]; });
+    return found;
+  };
   const commit = () => {
     // Chosen or typed for other units.
-    if (madeFor !== now()) return clear();
+    if (madeFor !== now()) return void sync();
     // Not an error: the point is still being typed.
-    const words = typed();
+    const words = sync().point.map((w) => w.trim());
     if (choose.value === "from" && words.includes("") && words.every((w) => w === "" || isMetres(w))) return;
     const after = by.words();
     if (after !== null && by.percent !== null) apply(by.percent, after);
   };
   choose.addEventListener("change", () => {
-    point.hidden = choose.value !== "from";
+    if (madeFor === now()) kept().choice = choose.value;
     commit();
   });
-  for (const input of fields) input.addEventListener("change", commit);
+  fields.forEach((input, i) => {
+    input.addEventListener("input", () => { if (madeFor === now()) kept().point[i] = input.value; });
+    input.addEventListener("change", commit);
+  });
   const by = {
     e,
     /** That the effect has, or that was last sent. `null` if neither is known,
      *  and then only the fader sends. */
-    percent: null,
+    get percent() { return kept().percent; },
+    set percent(v) { kept().percent = v; },
     draw(name) {
       effect = name;
       e.hidden = !allPlaced();
-      if (e.hidden || madeFor !== now()) clear();
+      if (e.hidden) by.forget();
+      else sync();
     },
-    forget() { madeFor = null; },
+    forget() {
+      if (spreadChoices.get(on)?.for === madeFor) spreadChoices.delete(on);
+      madeFor = null;
+    },
     /** What comes after the percent, or `null` if nothing can be sent. */
     words() {
       // The selection may have changed since the row was drawn.
-      if (madeFor !== now()) clear();
-      if (choose.value !== "from") return choose.value && ` ${choose.value}`;
-      if (typed().every(isMetres)) return ` from ${typed().join(" ")}`;
+      const found = sync();
+      if (found.choice !== "from") return found.choice && ` ${found.choice}`;
+      const words = found.point.map((w) => w.trim());
+      if (words.every(isMetres)) return ` from ${words.join(" ")}`;
       say("X, Y and Z must each be a number from -1000 to 1000. Nothing was sent.", true);
       return null;
     },
@@ -652,7 +671,9 @@ function librarySliders() {
   return { size, rate, draw };
 }
 
-/** Starting effects, and a row for each that runs. `e` has the elements. */
+/** Starting effects, and a row for each that runs. `e` has the elements. Without
+ *  `e.form` none are started. `e.lay(row, stop)` puts the controls of a row in
+ *  `row.e` its own way, and then sets `row.form` and `row.boxes`. */
 function effectsPanel(e) {
   let shownMoves = null;
   function drawEffectChoice(attributes) {
@@ -801,7 +822,7 @@ function effectsPanel(e) {
     };
     // A line for each attribute, so that pan and tilt are spread alike.
     const spreadLines = (v, after) => each("spread", `${exact(v)}${after}`);
-    row.by = spreadBy((v, after) => send(spreadLines(v, after)));
+    row.by = spreadBy(on, (v, after) => send(spreadLines(v, after)));
     row.spread = slider("Spread", `spread ${on}`, { min: 0, max: 400, step: 5 }, (v) => {
       const after = row.by.words();
       if (after === null) return null;
@@ -820,17 +841,22 @@ function effectsPanel(e) {
     row.library = librarySliders();
     row.ofLibrary = make("div", "of-library");
     row.ofLibrary.append(row.library.size.e, row.library.rate.e);
-    row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop, row.by.e, varied, row.ofLibrary);
-    if (stepped) row.e.append(row.steps.box);
+    if (e.lay) e.lay(row, stop);
+    else {
+      row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop, row.by.e, varied, row.ofLibrary);
+      if (stepped) row.e.append(row.steps.box);
+    }
     e.running.append(row.e);
     return row;
   }
 
   const draw = (attributes, enabled, variables) => {
-    drawEffectChoice(attributes);
-    variableChoice(e.followBy, variables, []);
-    e.followRow.hidden = !variables.length || e.form.querySelector("[value=follow]").hidden;
-    for (const f of e.form.elements) f.disabled = !enabled;
+    if (e.form) {
+      drawEffectChoice(attributes);
+      variableChoice(e.followBy, variables, []);
+      e.followRow.hidden = !variables.length || e.form.querySelector("[value=follow]").hidden;
+      for (const f of e.form.elements) f.disabled = !enabled;
+    }
     const found = new Map(attributes.filter((a) => a.effect).map((a) => [a.name, a.effect]));
     const stepped = (n) => found.get(n)?.name === "steps";
     const shown = new Map();
@@ -870,6 +896,14 @@ function effectsPanel(e) {
       for (const e of [row.to.e, row.pace, row.speed.e, row.spread.e, row.by.e]) e.hidden = follow || library;
       row.follow.e.hidden = !follow;
       row.ofLibrary.hidden = !library;
+      // In boxes, the attribute and what moves it are said apart.
+      if (row.boxes) {
+        row.name.textContent = TOGETHER[on]?.[0] ?? title(on);
+        setText(row.form, library ? effect.library : title(effect.name));
+        row.library.size.e.hidden = row.library.rate.e.hidden = !library;
+        row.boxes.spread.hidden = follow || library;
+        row.boxes.size.hidden = follow;
+      }
       // `to` is the size of a library effect.
       // `effect rate` is refused if any of them is on the beat.
       if (library) row.library.draw({ size: effect.to, rate: state.library_on?.rate === null ? null : effect.rate });
@@ -884,20 +918,30 @@ function effectsPanel(e) {
       }
       row.speed.input.disabled = pace > 0;
       if (!follow && !library) row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
-      if (library) continue;
+      if (follow || library) { row.by.forget(); continue; }
       row.by.draw(effect.name);
       // null is a spread that cannot be told, such as one from a point.
       // The fader stays where it is then.
-      if (effect.spread === null) row.spread.set(row.spread.input.value, "–");
+      if (effect.spread === null) row.spread.set(row.by.percent ?? row.spread.input.value, "–");
       else {
-        if (row.spread.free()) row.by.percent = effect.spread;
+        if (row.spread.free() && settled()) row.by.percent = effect.spread;
         row.spread.set(effect.spread);
       }
     }
   };
 
-  e.on.addEventListener("change", chooseEffect);
-  e.form.addEventListener("submit", (event) => {
+  /** Drop all rows, and what was typed or chosen in them. */
+  draw.reset = () => {
+    for (const row of effectRows.values()) {
+      row.by.forget();
+      if (row.steps) row.steps.values = null;
+      row.e.remove();
+    }
+    effectRows.clear();
+  };
+
+  e.on?.addEventListener("change", chooseEffect);
+  e.form?.addEventListener("submit", (event) => {
     event.preventDefault();
     const on = e.on.value;
     const to = on === "colour" ? e.colour.value : e.to.value.trim();
