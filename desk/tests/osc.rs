@@ -310,6 +310,16 @@ fn only_the_latest_value_of_a_fader_waits() {
     assert_eq!(values(&mut queue, "osc:/fader"), [0.6]);
 }
 
+/// Else a flood of them would wake the desk for each one.
+#[test]
+fn a_message_without_a_value_does_not_wait_for_a_fader() {
+    let mut queue = queue();
+    for _ in 0..1000 {
+        queue.push("/fader", None);
+        assert!(queue.is_empty());
+    }
+}
+
 #[test]
 fn a_flood_keeps_the_press_and_the_release_of_a_button() {
     let mut queue = queue();
@@ -617,6 +627,37 @@ mod listening {
         dry.say("song go 1", "a song cannot do anything with");
         dry.say("osc", "OSC is off");
         assert!(nothing_listens(dry.osc));
+        dry.quit();
+    }
+
+    #[test]
+    fn what_is_held_is_let_go_when_it_stops_listening_there() {
+        let stage = Stage::new("osc let go");
+        let mut dry = Dry::open(&stage);
+        mapped(&mut dry);
+        dry.on();
+        // A fader that is up stays where it is.
+        dry.send("/master", Some(0.8));
+        dry.wait_for("/master", json!(80.0));
+        dry.send("/dark", Some(1.0));
+        dry.wait_for("/blackout", json!(true));
+        dry.say("osc off", "OSC is off");
+        dry.wait_for("/blackout", json!(false));
+        assert_eq!(dry.state()["master"], json!(80.0));
+        // It can be pressed again, and another port lets go too.
+        dry.on();
+        dry.send("/dark", Some(1.0));
+        dry.wait_for("/blackout", json!(true));
+        let before = dry.osc;
+        dry.osc = free();
+        dry.on();
+        dry.wait_for("/blackout", json!(false));
+        assert!(nothing_listens(before));
+        dry.send("/dark", Some(1.0));
+        dry.wait_for("/blackout", json!(true));
+        // The same again changes nothing.
+        dry.on();
+        assert_eq!(dry.state()["blackout"], json!(true));
         dry.quit();
     }
 

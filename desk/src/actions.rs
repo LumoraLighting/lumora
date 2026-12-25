@@ -1068,7 +1068,7 @@ const MORE: &[(&str, &str)] = &[
     ("wait", "while a macro is recorded it is a step. The desk can be used while a macro waits"),
     ("delete", "a name works as well as a number"),
     ("app", "APP is a name that you choose, for example app claude change. look sees everything, play runs what is there, and change programs the show"),
-    ("osc", "it is off each time Lumora starts, and no show keeps it. osc on PORT, such as osc on 9000, listens for this computer only, and with network on all addresses, so that anyone on the network can work what is mapped. A message does what map says for osc: and its address, and one without a value presses and lets go. At most 200 a second are done, and of a flood the last value. Lumora sends nothing back"),
+    ("osc", "it is off each time Lumora starts, and no show keeps it. osc on PORT, such as osc on 9000, listens for this computer only, and with network on all addresses, so that anyone on the network can work what is mapped. A message does what map says for osc: and its address, and one without a value presses and lets go. At most 200 a second are done, and of a flood the last value. osc off, and osc on with something else, let go of the buttons that are held. Lumora sends nothing back"),
     ("plugin", "what a plugin of your own may do can be more than one of them"),
 ];
 

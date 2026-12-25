@@ -1222,6 +1222,25 @@ impl Runner {
         self.as_input(input, |r| r.press(line, now_us)).map(Some)
     }
 
+    /// Let go of the OSC buttons that are down, as their release may never
+    /// come. Faders stay where they are. Returns what could not be done.
+    pub fn let_go_osc(&mut self, now_us: i64) -> Vec<String> {
+        let down = self.down.keys().filter(|input| input.starts_with("osc:"));
+        let down: Vec<String> = down.cloned().collect();
+        let mut wrong = Vec::new();
+        for input in down {
+            match self.editor.show().controls.0.get(&input) {
+                Some(Control::Button { .. }) => {
+                    wrong.extend(self.control(&input, 0.0, now_us).err());
+                }
+                _ => {
+                    self.down.remove(&input);
+                }
+            }
+        }
+        wrong
+    }
+
     /// Keep whether an input that is not a button is down.
     fn hold(&mut self, input: &str, down: bool) {
         if !down {

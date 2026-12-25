@@ -154,6 +154,21 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     })
 }
 
+/// Do what the user wants with OSC.
+fn order_osc(
+    osc: &mut osc::Listener,
+    runner: &mut Runner,
+    order: osc::Order,
+) -> Result<String, String> {
+    let reply = osc.order(order, runner.osc_inputs());
+    if osc.take_closed() {
+        for wrong in runner.let_go_osc(0) {
+            println!("error: {wrong}");
+        }
+    }
+    reply
+}
+
 /// Where `save` or `save FILE` goes. Another show is never overwritten.
 fn save_path(current: Option<&PathBuf>, file: Option<String>) -> Result<PathBuf, String> {
     match (file.map(PathBuf::from), current) {
@@ -1006,7 +1021,7 @@ fn run(args: Args) -> Result<(), String> {
                                 key = new;
                                 Ok(text)
                             }
-                            Reply::Osc(order) => osc.order(order, runner.osc_inputs()),
+                            Reply::Osc(order) => order_osc(&mut osc, &mut runner, order),
                         };
                         let replies: Result<Vec<String>, String> =
                             lines.iter().map(&mut run).collect();
@@ -1078,7 +1093,7 @@ fn run(args: Args) -> Result<(), String> {
                         Ok((reply, _)) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
                     },
-                    Ok(Reply::Osc(order)) => match osc.order(order, runner.osc_inputs()) {
+                    Ok(Reply::Osc(order)) => match order_osc(&mut osc, &mut runner, order) {
                         Ok(reply) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
                     },

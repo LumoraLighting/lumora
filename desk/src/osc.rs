@@ -193,12 +193,17 @@ impl Queue {
     }
 
     /// Keep a message, as [`read`] gives it. One without a value presses and
-    /// lets go.
+    /// lets go, and is not kept for a fader, which it says nothing to.
     pub fn push(&mut self, path: &str, value: Option<f32>) {
         let input = format!("osc:{path}");
-        let mapped = self.inputs.contains_key(&input);
+        let fader = self.inputs.get(&input).copied();
+        let mapped = fader.is_some();
         if !mapped {
             self.unmapped = Some(path.to_string());
+        }
+        // Each would be thrown away at once, and the next would wake again.
+        if fader == Some(true) && value.is_none() {
+            return;
         }
         let values = match value {
             Some(value) => vec![value],
@@ -374,6 +379,8 @@ impl Listening {
 pub struct Listener {
     queue: Arc<Mutex<Queue>>,
     on: Option<Listening>,
+    /// Whether a socket was closed since [`Listener::take_closed`].
+    closed: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -384,6 +391,7 @@ impl Listener {
         Listener {
             queue: Arc::default(),
             on: None,
+            closed: false,
             wake: Arc::new(wake),
         }
     }
@@ -398,10 +406,7 @@ impl Listener {
         self.set_inputs(inputs);
         match order {
             Order::Tell => {}
-            Order::Off => {
-                self.on = None;
-                self.clear();
-            }
+            Order::Off => self.close(),
             Order::On { port, network } => self.listen(port, network)?,
         }
         Ok(match &self.on {
@@ -411,14 +416,14 @@ impl Listener {
     }
 
     fn listen(&mut self, port: u16, network: bool) -> Result<(), String> {
-        let start =
-            |network| Listening::start(port, network, self.queue.clone(), self.wake.clone());
+        let (queue, wake) = (self.queue.clone(), self.wake.clone());
+        let start = move |network| Listening::start(port, network, queue.clone(), wake.clone());
         let before = self.on.as_ref().map(|on| (on.port, on.network));
         match before {
             Some(same) if same == (port, network) => {}
             // The port has to be let go first.
             Some((old, was)) if old == port => {
-                self.on = None;
+                self.close();
                 match start(network) {
                     Ok(on) => self.on = Some(on),
                     Err(e) => {
@@ -427,9 +432,27 @@ impl Listener {
                     }
                 }
             }
-            _ => self.on = Some(start(network)?),
+            _ => {
+                let on = start(network)?;
+                self.close();
+                self.on = Some(on);
+            }
         }
         Ok(())
+    }
+
+    /// Stop listening, if it does, and forget what waits.
+    fn close(&mut self) {
+        if self.on.take().is_some() {
+            self.closed = true;
+            self.clear();
+        }
+    }
+
+    /// Whether it has stopped listening somewhere since this was last asked. A
+    /// release may then never come, see [`crate::runner::Runner::let_go_osc`].
+    pub fn take_closed(&mut self) -> bool {
+        std::mem::take(&mut self.closed)
     }
 
     /// See [`Queue::set_inputs`].
