@@ -103,6 +103,63 @@ fn attributes_of(effect: &library::Effect) -> BTreeSet<String> {
     found.into_iter().map(str::to_string).collect()
 }
 
+/// The selected ones that have an effect, by their number in the selection, and
+/// the unit and attribute of each value.
+type Having<'a> = BTreeMap<usize, Vec<(&'a str, &'a str)>>;
+
+/// Where a preset gives several units the same place in a library effect, as it
+/// takes it from another unit, they get places in the order of the selection.
+/// `given` are the keys of each selected one.
+fn place_again(new: &mut Values, given: &[Vec<Key>], preset: &Preset) {
+    let value = |new: &Values, unit: &str, name: String| {
+        new.get(&(unit.to_string(), name)).map(|e| e.value)
+    };
+    // By effect: for each selected one that has it, its attributes.
+    let mut effects: BTreeMap<u16, Having> = BTreeMap::new();
+    for (at, keys) in given.iter().enumerate() {
+        for (unit, name) in keys {
+            let Some((attribute, Param::Effect)) = effects::split(name) else {
+                continue;
+            };
+            let form = value(new, unit, Param::Form.of(attribute));
+            let number = value(new, unit, name.clone()).unwrap_or(0);
+            if form == Some(Form::Library.code()) && number > 0 {
+                let of = effects.entry(number).or_default();
+                of.entry(at).or_default().push((unit, attribute));
+            }
+        }
+    }
+    for of in effects.into_values() {
+        let mut places = BTreeSet::new();
+        let (mut same, mut borrowed) = (false, false);
+        for keys in of.values() {
+            let mut own = BTreeSet::new();
+            for &(unit, attribute) in keys {
+                let phase = Param::Phase.of(attribute);
+                borrowed |=
+                    !matches!(preset.get(&phase), Some(Level::Each(all)) if all.contains_key(unit));
+                own.extend(value(new, unit, phase));
+            }
+            same |= own.iter().any(|p| places.contains(p));
+            places.append(&mut own);
+        }
+        if !(same && borrowed) {
+            continue;
+        }
+        let count = u16::try_from(of.len()).unwrap_or(u16::MAX);
+        for (place, keys) in of.values().enumerate() {
+            let place = u16::try_from(place).unwrap_or(u16::MAX);
+            for &(unit, attribute) in keys {
+                for (p, value) in [(Param::Phase, place), (Param::Steps, count)] {
+                    // Not from the preset, so that it does not take them back.
+                    let preset = None;
+                    new.insert((unit.to_string(), p.of(attribute)), Entry { value, preset });
+                }
+            }
+        }
+    }
+}
+
 /// Whether the effect itself counts this attribute in beats.
 fn in_beats(effect: &library::Effect, attribute: &str) -> bool {
     let channel = match &effect.kind {
@@ -2237,7 +2294,8 @@ impl Editor {
             }
             ("effect", [what @ ("size" | "rate"), number]) => {
                 let units = self.selected();
-                self.edit(|s, _, _| s.set_library(running, &units, what, number))
+                let library = self.library().0;
+                self.edit(|s, _, _| s.set_library(running, &units, what, number, &library))
             }
             ("effect", ["size" | "rate"]) => Err(actions::wrong_use(word)),
             ("effect", [_, ..]) => self.apply_effect(running, &args.join(" ")),
@@ -2784,7 +2842,9 @@ impl Editor {
                     Some(_) => Vec::new(),
                     None => self.kinds.having(std::slice::from_ref(id), &plain),
                 };
-                let found = found.iter().filter(|t| self.fades(t, &plain));
+                let found = found
+                    .iter()
+                    .filter(|t| self.fades(t, &plain) && self.gets(effect, t, &plain));
                 let keys_of = found.map(|t| t.key(&plain));
                 keys.extend(keys_of.filter(|k| seen.insert(k.clone())));
             }
@@ -2803,6 +2863,51 @@ impl Editor {
             let targets = places.iter().map(|(t, _)| t);
             Ok(format!("{called} on {}", amount(targets)))
         })
+    }
+
+    /// Whether the effect has something for this attribute of this unit, as the
+    /// engine reads it.
+    fn gets(&self, effect: &library::Effect, target: &Target, attribute: &str) -> bool {
+        let unit = target.unit.as_str();
+        let cell = target.cell.map(|c| cells::id(unit, Some(c)));
+        let name = target.name(attribute);
+        let has = |levels: &BTreeMap<String, library::Level>| {
+            let level = levels.get(&name).or_else(|| levels.get(attribute));
+            level.is_some_and(|level| match level {
+                library::Level::Units(units) => {
+                    units.contains_key(unit) || cell.as_ref().is_some_and(|c| units.contains_key(c))
+                }
+                _ => true,
+            })
+        };
+        match &effect.kind {
+            library::Kind::Absolute(actions) => actions.iter().any(|a| has(&a.levels)),
+            library::Kind::Step(steps) => steps
+                .steps
+                .iter()
+                .filter(|s| {
+                    s.units
+                        .iter()
+                        .any(|u| u == unit || Some(u) == cell.as_ref())
+                })
+                .any(|s| has(&s.on) || has(&s.off)),
+            library::Kind::Relative(relative) => match &relative.moves {
+                library::Moves::Linear(of) => of.contains_key(&name) || of.contains_key(attribute),
+                library::Moves::Focus { .. } => matches!(attribute, "pan" | "tilt"),
+                // A colour is worked out from all three.
+                library::Moves::Colour { .. } => {
+                    let all = ["cyan", "magenta", "yellow"];
+                    all.contains(&attribute)
+                        && all.iter().all(|a| {
+                            let key = (target.unit.clone(), target.name(a));
+                            self.kinds.takes(&key)
+                        })
+                }
+            },
+            library::Kind::Random(channels) => {
+                channels.contains_key(&name) || channels.contains_key(attribute)
+            }
+        }
     }
 
     /// The units and cells of the selection that are in the steps, in its order,
@@ -3423,7 +3528,14 @@ impl Editor {
     pub fn effect_on(&self, running: &Running, attribute: &str) -> Option<Effect> {
         let units = &self.having(attribute, false);
         let value = |t: &Target, p| self.state.param(running, &t.unit, &t.name(attribute), p);
-        let runs = |t: &Target| value(t, Param::Amount).is_some_and(|a| a > 0);
+        // A library effect that is deleted moves nothing.
+        let gone = |t: &Target| {
+            value(t, Param::Form) == Some(Form::Library.code())
+                && self
+                    .library_effect(value(t, Param::Effect).unwrap_or(0))
+                    .is_none()
+        };
+        let runs = |t: &Target| value(t, Param::Amount).is_some_and(|a| a > 0) && !gone(t);
         let follows = |t: &Target| value(t, Param::Form) == Some(Form::Follow.code());
         let first = units.first().filter(|t| runs(t))?;
         let cycling = || units.iter().find(|t| runs(t) && !follows(t));
@@ -5308,8 +5420,9 @@ impl State {
     }
 
     /// Put the library effect with this engine number on these, which are in
-    /// their order. It takes the place of another effect. If it already runs on
-    /// all of them, they keep its size, rate, beats and variables.
+    /// their order. It takes the place of another effect, and goes in its own
+    /// time. If it already runs on all of them, they keep its size, rate and
+    /// variables.
     fn put_library(&mut self, running: &Running, places: &[(Target, Vec<Key>)], number: u16) {
         let count = u16::try_from(places.len()).unwrap_or(u16::MAX);
         let same = |s: &State, (unit, name): &Key| {
@@ -5325,9 +5438,6 @@ impl State {
                 let old = |p| self.param(running, unit, name, p).filter(|_| keep);
                 let size = old(Param::Amount).unwrap_or(u16::MAX);
                 let rate = old(Param::Speed).unwrap_or(RATE_AS_MADE);
-                // 0 is what the effect itself says.
-                let beats = old(Param::Beats).unwrap_or(0);
-                let master = old(Param::Master).unwrap_or(0);
                 let by = [Param::Sizeby, Param::Speedby].map(|p| {
                     let was = self.param(running, unit, name, p).is_some();
                     let none = (was || self.show.variables.any_made()).then_some(0);
@@ -5345,8 +5455,9 @@ impl State {
                     (Param::Speed, rate),
                     (Param::Phase, place),
                     (Param::Steps, count),
-                    (Param::Beats, beats),
-                    (Param::Master, master),
+                    // 0 is what the effect itself says.
+                    (Param::Beats, 0),
+                    (Param::Master, 0),
                 ] {
                     self.put(unit, name, p, value);
                 }
@@ -5393,6 +5504,7 @@ impl State {
         units: &[Target],
         what: &str,
         number: &str,
+        library: &library::Library,
     ) -> Result<String, String> {
         let number = number.strip_suffix('%').unwrap_or(number);
         let (param, value) = match what {
@@ -5409,6 +5521,19 @@ impl State {
             }
         };
         let found = self.library_effects(running, units)?;
+        let on_beats = |attribute: &str, target: &Target| {
+            let (unit, name) = target.key(attribute);
+            let get = |p| self.param(running, &unit, &name, p).unwrap_or(0);
+            let made = library.get(&get(Param::Effect));
+            get(Param::Beats) > 0 || made.is_some_and(|e| in_beats(e, &name))
+        };
+        if param == Param::Speed
+            && found
+                .iter()
+                .any(|(a, units)| units.iter().any(|t| on_beats(a, t)))
+        {
+            return Err("an effect here goes by beats, so a rate does not count. beats NUMBER says how long a cycle takes, and effect NUMBER puts it on again with its own time".into());
+        }
         for (attribute, units) in &found {
             for target in units {
                 let (unit, attribute) = &target.key(attribute);
@@ -6087,9 +6212,12 @@ impl State {
         let taking = sources.of(preset, self.show.preset_shared.get(&from));
         let mut hit = 0;
         let mut new = Values::new();
+        // The keys that each of the selected ones got.
+        let mut given: Vec<Vec<Key>> = Vec::new();
         let targets: Vec<Target> = units.iter().filter_map(|id| kinds.target(id)).collect();
         for (id, target) in units.iter().zip(&targets) {
             let mut any = false;
+            let mut got = Vec::new();
             let kind = kinds.of.get(&target.unit).map(String::as_str);
             let names = taking.names(kind).flat_map(|name| {
                 // With an effect go its variables, also if the preset has none.
@@ -6120,12 +6248,14 @@ impl State {
                 for key in keys {
                     if let Some(value) = taking.value(&key) {
                         let preset = Some(from.clone());
+                        got.push(key.clone());
                         new.insert(key, Entry { value, preset });
                         any = true;
                     }
                 }
             }
             hit += usize::from(any);
+            given.push(got);
         }
         if hit == 0 {
             return Err(format!(
@@ -6133,6 +6263,7 @@ impl State {
             ));
         }
         let reply = format!("{name} on {hit} of {}", amount(&targets));
+        place_again(&mut new, &given, preset);
         self.touched.extend(new.keys().cloned());
         self.own_mut().extend(new);
         Ok(reply)

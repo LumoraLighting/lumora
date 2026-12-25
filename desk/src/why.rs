@@ -62,7 +62,9 @@ impl Teller<'_> {
         if value(Param::Form) != Some(Form::Library.code()) {
             return None;
         }
-        let (id, about) = self.editor.library_effect(value(Param::Effect)?)?;
+        let Some((id, about)) = self.editor.library_effect(value(Param::Effect)?) else {
+            return Some("a deleted library effect is here and moves nothing, from".into());
+        };
         let called = format!("library effect {} {}", about.number, about.name);
         Some(match self.left_out.contains(id) {
             true => format!("{called} is not played, as there is no room for it"),

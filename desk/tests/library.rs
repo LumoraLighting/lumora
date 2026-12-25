@@ -735,3 +735,87 @@ fn one_that_there_is_no_room_for_is_not_put_on() {
     let error = r.command("effect Even", 0).unwrap_err();
     assert!(error.ends_with("so effect 6 Even is not played"), "{error}");
 }
+
+#[test]
+fn a_rate_is_refused_on_the_beat_and_putting_it_on_again_ends_that() {
+    let mut r = on_four(&full_level());
+    say(&mut r, "effect size 50");
+    say(&mut r, "beats 4");
+    let error = r.command("effect rate 200", 0).unwrap_err();
+    assert!(error.contains("goes by beats"), "{error}");
+    say(&mut r, "effect 1");
+    assert_eq!(shown(&r)["beats"], Value::Null);
+    assert_eq!(shown(&r)["to"].as_f64().map(f64::round), Some(50.0));
+    say(&mut r, "effect rate 200");
+
+    // Also one that was made in beats.
+    let mut beats = full_level();
+    beats["cycle"] = json!({ "Beats": { "beats": 200, "master": 1 } });
+    let mut r = on_four(&beats);
+    let error = r.command("effect rate 200", 0).unwrap_err();
+    assert!(error.contains("goes by beats"), "{error}");
+}
+
+#[test]
+fn a_unit_keeps_its_phaser_where_the_effect_gives_it_nothing() {
+    // Levels for single units, and steps with something else for each.
+    let each = absolute(json!({ "Units": { ONE: 65535 } }));
+    let mut each = each;
+    each["kind"]["Absolute"][1]["levels"]["dimmer"] = json!({ "Units": { ONE: 0 } });
+    let step = |unit: &str, attribute: &str| {
+        json!({
+            "units": [unit], "step_us": S, "in_us": 0, "dwell_us": S, "decay_us": 0,
+            "on": { attribute: { "Value": 65535 } }, "off": {},
+        })
+    };
+    let steps = of(json!({ "Step": { "steps": [step(ONE, "dimmer"), step(TWO, "zoom")] } }));
+    for (effect, reply) in [(each, "1 units"), (steps, "2 units")] {
+        let mut r = open("[]").unwrap();
+        r.set_effect("E", &effect, 0).unwrap();
+        say(&mut r, "f 1 2");
+        say(&mut r, "wave dimmer 100");
+        assert_eq!(say(&mut r, "effect 1"), format!("effect 1 E on {reply}"));
+        say(&mut r, "f 1");
+        assert_eq!(shown(&r)["name"], "library");
+        say(&mut r, "f 2");
+        assert_eq!(shown(&r)["name"], "wave");
+    }
+}
+
+#[test]
+fn a_deleted_effect_is_not_shown_as_running() {
+    let mut r = on_four(&full_level());
+    say(&mut r, "store 1");
+    let mut r = open(&r.show()).unwrap();
+    say(&mut r, "c 1");
+    say(&mut r, "f 1 thru 4");
+    say(&mut r, "delete effect E");
+    assert_eq!(shown(&r), Value::Null);
+    let why = say(&mut r, "why 1 dimmer");
+    assert!(!why.contains("moves it"), "{why}");
+    assert!(
+        why.contains("a deleted library effect is here and moves nothing"),
+        "{why}"
+    );
+    say(&mut r, "undo");
+    assert_eq!(shown(&r)["library"], "E");
+}
+
+#[test]
+fn a_preset_for_all_gives_other_units_places_of_their_own() {
+    for kind in ["global", "universal"] {
+        let mut r = open("[]").unwrap();
+        r.set_effect("E", &full_level(), 0).unwrap();
+        say(&mut r, "f 1");
+        say(&mut r, "effect 1");
+        say(&mut r, &format!("preset Moving as {kind}"));
+        say(&mut r, "clear");
+        say(&mut r, "f 1 thru 4");
+        say(&mut r, "use 1");
+        say(&mut r, "store 1");
+        let apart = [[100, 0, 0, 0], [100, 100, 0, 0]];
+        let mut r = open(&r.show()).unwrap();
+        say(&mut r, "c 1");
+        assert_eq!([1, 3].map(|n| four(&mut r, n * S / 4)), apart, "{kind}");
+    }
+}
