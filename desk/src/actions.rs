@@ -232,6 +232,11 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Effects,
+        "follow [ATTRIBUTE] by NAME",
+        "Let another variable say how far a follow goes",
+    ),
+    a(
+        Effects,
         "beats [ATTRIBUTE] NUMBER [on NUMBER]",
         "Beats for a cycle of the effects",
     ),
@@ -255,6 +260,11 @@ pub const ACTIONS: &[Action] = &[
         Effects,
         "variable NAME PERCENT",
         "Make a variable, or set its level",
+    ),
+    a(
+        Effects,
+        "variable NAME new",
+        "Make a variable that is not there",
     ),
     a(Effects, "variable NAME off", "Remove a variable"),
     a(Effects, "tap", "Tap the tempo"),
@@ -679,7 +689,7 @@ const MORE: &[(&str, &str)] = &[
     ("speedmaster", "there are speed masters 1 to 10, each with a tempo and beat of its own, and tempo, tap and one are for number 1. One that follows midi, link or sound takes no tempo or taps by hand. The show keeps the name, the tempo and what each follows. name without a NAME takes the name away"),
     ("size", "the size of the effects is multiplied by the level of the variable. off takes that away. It leaves follow as it is"),
     ("speed", "by NAME multiplies the speed by the level of the variable, and off takes that away. An effect that goes by beats keeps the beat, and follow has no speed, so it is left"),
-    ("follow", "follow ATTRIBUTE goes from the value underneath towards PERCENT, as far as the level of the variable says, whatever the time. On pan and tilt it is a movement from where the lamp points, as a percent of the range or in degrees"),
+    ("follow", "follow ATTRIBUTE goes from the value underneath towards PERCENT, as far as the level of the variable says, whatever the time. On pan and tilt it is a movement from where the lamp points, as a percent of the range or in degrees. by NAME gives the follows that run another variable, and each keeps its PERCENT"),
     ("spread", "0 is all units together. Without along or from, the units follow the order they are selected in. along x, y or z goes by where they hang, from the lowest to the highest, and from X Y Z by how far they are from that point, in metres from -1000 to 1000. Each starts in proportion: the lowest or nearest first, and the last of n different places PERCENT of a cycle times (n-1)/n behind it. From the lowest up, a place takes all that are at most 1 mm above its first one, and they start together. The next one further on begins a new place, also if it is close to the one before. A cell hangs where its unit does. All selected units need a place"),
     ("steps", "for example steps dimmer 100 0 50, with more values for more steps. It jumps from one to the next. On pan and tilt each value is a movement from where the lamp points, from -100 to 100 percent of the range or in degrees such as 10deg, and 0 is that place itself. Steps of pan and of tilt run together"),
     ("smooth", "the part of each step that is spent gliding there from the one before. 0 jumps and 100 glides all the way. It is for steps"),
@@ -744,9 +754,10 @@ pub fn wrong_use(word: &str) -> String {
 /// What a command does, as the name of its action.
 pub fn name_of(line: &str) -> Option<&'static str> {
     // These start as the plain one, and only their end tells them apart.
-    for form in ["place UNITS off", "variable NAME off"] {
+    for form in ["place UNITS off", "variable NAME off", "variable NAME new"] {
         let word = form.split(' ').next().unwrap_or_default();
-        if line.split(' ').next() == Some(word) && line.ends_with(" off") {
+        let end = &form[form.rfind(' ').unwrap_or_default()..];
+        if line.split(' ').next() == Some(word) && line.ends_with(end) {
             return ACTIONS.iter().find(|a| a.form == form).map(|a| a.name);
         }
     }
@@ -760,6 +771,7 @@ pub fn name_of(line: &str) -> Option<&'static str> {
         ["speedmaster", _, "name", ..] => Some("speedmaster NUMBER name [NAME]"),
         ["speedmaster", _, "sync", _] => Some("speedmaster NUMBER sync hand|midi|link|sound"),
         ["speed", "by", _, ..] | ["speed", _, "by", _, ..] => Some("speed [ATTRIBUTE] by NAME|off"),
+        ["follow", "by", _, ..] | ["follow", _, "by", _, ..] => Some("follow [ATTRIBUTE] by NAME"),
         ["follow", _, _, _, ..] => Some("follow ATTRIBUTE PERCENT NAME"),
         ["spread", .., "along", _] => Some("spread [ATTRIBUTE] PERCENT along x|y|z"),
         ["spread", .., "from", _, _, _] => Some("spread [ATTRIBUTE] PERCENT from X Y Z"),

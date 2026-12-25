@@ -199,6 +199,16 @@ fn every_action_can_be_done_as_it_says() {
             if action.word() == "turn" || action.word() == "spread" && by_place {
                 r.command("place 1 thru 2 0 0 6", 0).unwrap();
             }
+            // Only a follow that runs can go by another variable.
+            if action.form == "follow [ATTRIBUTE] by NAME" {
+                let name = line.split(' ').next_back().unwrap();
+                r.command(&format!("follow dimmer 50 {name}"), 0).unwrap();
+            }
+            // And one can only be made new if none has the name.
+            if action.form == "variable NAME new" {
+                let name = line.split(' ').nth(1).unwrap();
+                r.command(&format!("variable {name} off"), 0).unwrap();
+            }
             // These ask about a show that is not saved.
             if ["open", "new", "earlier", "q"].contains(&action.word()) {
                 r.saved();

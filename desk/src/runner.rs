@@ -559,9 +559,35 @@ impl Runner {
         Ok(())
     }
 
-    /// `variable NAME PERCENT`, which makes the variable if there is none, and
-    /// `variable NAME off`.
+    /// Set the level of a variable that there is, as a fader does, 65535 being
+    /// 100 %. Unlike the command it is not recorded.
+    pub fn set_variable(&mut self, number: u16, level: u16, now_us: i64) -> Result<(), String> {
+        if !self
+            .editor
+            .show()
+            .variables
+            .iter()
+            .any(|(n, _)| n == number)
+        {
+            return Err(format!("no variable {number}"));
+        }
+        if let Link::Here(stage) = &mut self.link {
+            stage.advance(now_us)?;
+        }
+        self.set_level(number, level, now_us)
+    }
+
+    /// `variable NAME PERCENT`, which makes the variable if there is none,
+    /// `variable NAME new`, which only makes it, and `variable NAME off`.
     fn variable(&mut self, words: &str, now_us: i64) -> Result<String, String> {
+        if words.split_whitespace().next_back() == Some("new") {
+            let reply = self.change("variable", words, now_us)?;
+            // The new one has the highest number.
+            let made = self.editor.show().variables.iter().last();
+            let number = made.ok_or("the variable is gone")?.0;
+            self.set_level(number, u16::MAX, now_us)?;
+            return Ok(reply);
+        }
         let found = words.rsplit_once(char::is_whitespace);
         let level = found.and_then(|(name, level)| Some((name, percent(level)?)));
         let Some((name, level)) = level else {
@@ -1892,6 +1918,8 @@ impl Runner {
                     "bpm": e.bpm,
                     "beats": e.beats,
                     "spread": e.spread,
+                    "size_by": e.size_by,
+                    "speed_by": e.speed_by,
                 });
                 // As the unit that the effect is told from has them.
                 if let Some(t) = (e.name == "steps").then_some(&e.of) {
