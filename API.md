@@ -67,7 +67,7 @@ map osc:/lumora/master master
 
 OSC reads one message in each UDP packet of at most 1472 bytes. The value is that of the first argument, a float or an integer, kept from 0 to 1; `T` and `F` are 1 and 0. A message with no argument presses and lets go of a button. A message whose first argument is of another type, such as a double or a string, is not taken, and arguments after the first are not used. Bundles are not taken. At most 256 paths wait, and when 256 wait a new path is dropped, but a mapped one can take the place of one that is not mapped. At most 200 values a second are done. Of a flood a button keeps its press and its release, and a fader its latest value. Lumora sends nothing back.
 
-Real controllers have not been tried, and neither has MIDI on a real Mac.
+MIDI has been tried on a real Mac with a virtual CoreMIDI device. A physical controller, Windows and OSC from a real device have not been tried.
 
 ## How safe it is
 Only programs on the same computer can connect, and no web page from elsewhere can. The keys are in `apps.json` in Lumora's own folder, `.lumora` in your home folder. They tell the programs apart and hold each to what it may do. They do not protect against harmful programs that run as you on the same computer, because those can read your files and use the control page.

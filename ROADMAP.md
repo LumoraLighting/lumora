@@ -143,11 +143,11 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-169 apply an input; inputs cannot undo or redo
    - LUM-170 read OSC messages
    - LUM-171 listen for OSC (`osc on PORT`)
-   - LUM-172 read MIDI from the computer (not tried on a real Mac)
+   - LUM-172 read MIDI from the computer (tried on a Mac with a virtual device, not with a physical controller or on Windows)
    - LUM-173 use MIDI inputs (`midi NAME on`)
    - LUM-174 controls part for MIDI and OSC
    - LUM-175 document step 7
-   - LUM-176 MIDI clock (`midi clock NAME`, `speedmaster NUMBER sync midi`; not tried with real equipment)
+   - LUM-176 MIDI clock (`midi clock NAME`, `speedmaster NUMBER sync midi`; tried on a Mac with a virtual device, not with a physical controller)
 8. **Several people and backup** (7, 151–170, 201–215).
 
 ### D. Extensions
