@@ -79,7 +79,12 @@ function pressed(b, own) {
   b.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || !["Enter", " "].includes(event.key)) return;
     event.preventDefault();
-    if (!event.repeat) start(event.shiftKey);
+    if (event.repeat || down) return;
+    start(event.shiftKey);
+    // As with the pointer: the button can be gone when the key comes up.
+    const over = new AbortController();
+    const up = (e) => { if (e.type === "blur" || e.key === event.key) { over.abort(); end(); } };
+    for (const name of ["keyup", "blur"]) addEventListener(name, up, { signal: over.signal });
   });
   b.addEventListener("keyup", (event) => { if (["Enter", " "].includes(event.key)) { event.preventDefault(); end(); } });
   b.addEventListener("blur", end);
@@ -138,7 +143,7 @@ function waysOf(o, put) {
         const response = await fetch("action", { method: "POST", body: JSON.stringify({ lines: [line] }) });
         const kept = await response.json();
         if (kept.error) return say(kept.error[0].toUpperCase() + kept.error.slice(1), true);
-        if (!page.parts.includes(o)) return say("The button was changed meanwhile. Try again.", true);
+        if (!pageOf(o)) return say("The button was changed meanwhile. Try again.", true);
         fresh.set(JSON.stringify(kept[0]), kept);
         put(wayShown, [...(o.own?.[wayShown] ?? []), kept[0]]);
       } catch {

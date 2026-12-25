@@ -345,7 +345,8 @@ function spaceWarn(g, words, w, h) {
 }
 
 function spacePart(body, o) {
-  const key = `${page.id} ${page.parts.filter((q) => q.type === o.type).indexOf(o)}`;
+  const on = pageOf(o); // not the open one, if it is pinned
+  const key = `${on.id} ${on.parts.filter((q) => q.type === o.type).indexOf(o)}`;
   // `hand` is the programmer that is shown, or nothing for the light now.
   // `busy` while a picture is on its way, and `next` is when to ask again. They
   // are here so that a part that is made anew does not ask twice at once.

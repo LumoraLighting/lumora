@@ -43,6 +43,7 @@ let page = null;
 let editing = false;
 let chosen = null; // the part or area that is being changed
 let shown = []; // of the parts on this page: what `make` gave
+const kept = new Map(); // of the pinned parts: what was drawn, for the next page
 const elements = new Map(); // of what is on this page
 const view = { x: 0, y: 0, z: 1 };
 
@@ -71,6 +72,31 @@ let saving = false;
 let holding = false; // something is being dragged
 let history = [];
 
+// A pinned part belongs to one page and is on all of them.
+const pinned = () => pages.flatMap((q) => q.parts.filter((o) => o.pinned));
+const pageOf = (o) => pages.find((q) => q.parts.includes(o));
+/** What is on the page `on`, the pinned last so that they are on top on every page. */
+const onPage = (on) => [...on.areas, ...on.parts.filter((o) => !o.pinned), ...pinned()];
+/** All of a part but its place, in words that do not change with the order. */
+const looks = (o) => JSON.stringify({ ...o, x: 0, y: 0 }, (_, v) =>
+  (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort()) : v));
+/** Pinned parts that are as before stay the same objects in `next`, so that what
+ *  is drawn for them stays, with a finger on it too. */
+function keepPinned(next) {
+  for (const q of next) {
+    const old = pages?.find((p) => p.id === q.id)?.parts.filter((o) => o.pinned) ?? [];
+    q.parts = q.parts.map((o) => {
+      if (!o.pinned) return o;
+      const like = old.filter((p) => looks(p) === looks(o));
+      const same = like.find((p) => p.x === o.x && p.y === o.y) ?? like[0];
+      if (!same) return o;
+      old.splice(old.indexOf(same), 1);
+      return Object.assign(same, { x: o.x, y: o.y });
+    });
+  }
+  return next;
+}
+
 /** Take over pages that are newer than those here. */
 function takePages() {
   if (saving || unsaved || holding || state.pages.count <= count) return;
@@ -79,7 +105,7 @@ function takePages() {
   count = state.pages.count;
   history = [];
   if (JSON.stringify(now) === JSON.stringify(pages)) return;
-  pages = now;
+  pages = keepPinned(now);
   const moved = !pages.some((q) => q.id === page?.id); // another show
   page = pages.find((q) => q.id === page?.id) ?? pages[0];
   chosen = null;
@@ -122,7 +148,7 @@ function change(action) {
 
 function undoCanvas() {
   if (!history.length) return;
-  pages = JSON.parse(history.pop());
+  pages = keepPinned(JSON.parse(history.pop()));
   page = pages.find((q) => q.id === page.id) ?? pages[0];
   chosen = null;
   savePages();
@@ -162,7 +188,7 @@ function fit(all) {
   return { z, x: (w - (x + right) * z) / 2, y: (h - (y + bottom) * z) / 2 };
 }
 function everything(on) {
-  const all = [...on.parts, ...on.areas];
+  const all = onPage(on);
   return all.length ? fit(all) : { x: 40, y: 60, z: 1 };
 }
 
@@ -328,12 +354,13 @@ function partElement(o) {
   body.inert = editing;
   const gone = make("p", "none");
   let made = null;
-  shown.push({
+  const entry = {
     o,
     draw() {
       const text = partTitle(o);
-      if (e.ariaLabel !== text) {
-        e.ariaLabel = text;
+      const label = o.pinned ? `${text}, pinned` : text;
+      if (e.ariaLabel !== label) {
+        e.ariaLabel = label;
         setText(name, text);
       }
       // Its list can be deleted, and come back with Undo.
@@ -352,8 +379,16 @@ function partElement(o) {
     },
     frame: (now) => made?.frame?.(now),
     fit: () => made?.fit?.(),
-  });
-  return [e, e];
+  };
+  e.classList.toggle("pinned", Boolean(o.pinned));
+  return [e, e, entry];
+}
+
+/** What a part was made from. A pinned one is made anew only if this changes. */
+function madeFrom(o) {
+  const to = o.type === "jump" ? target(o.to) : null;
+  const { name, bare } = partOf(o);
+  return JSON.stringify([looks(o), editing, name, bare, to?.name, to?.page?.name, to?.area?.colour]);
 }
 
 /** Build the page that is open. */
@@ -372,13 +407,28 @@ function show() {
   $("remove-page").disabled = pages.length < 2;
   shown = [];
   elements.clear();
-  $("world").replaceChildren(...[...page.areas, ...page.parts].map((o) => {
-    const [e, grip] = page.areas.includes(o) ? areaElement(o) : partElement(o);
+  const before = new Map(kept);
+  kept.clear();
+  const all = onPage(page).map((o) => {
+    const from = isArea(o) ? null : madeFrom(o);
+    const old = before.get(o);
+    const [e, grip, entry] = old && old.from === from ? old.made : isArea(o) ? areaElement(o) : partElement(o);
     lay(e, o);
     elements.set(o, e);
-    if (editing) movable(e, o, grip);
+    if (entry) shown.push(entry);
+    if (editing && old?.made[0] !== e) movable(e, o, grip);
+    if (o.pinned) kept.set(o, { from, made: [e, grip, entry] });
     return e;
-  }));
+  });
+  // What stays is not taken out, or it would lose the finger, the focus and, in a
+  // frame, its page.
+  const world = $("world");
+  for (const e of [...world.children]) if (!all.includes(e)) e.remove();
+  let next = world.firstChild;
+  for (const e of all) {
+    if (e === next) next = next.nextSibling;
+    else world.insertBefore(e, next);
+  }
   choose(chosen);
   draw();
 }
@@ -463,12 +513,22 @@ function movable(e, o, grip) {
 
 function remove(o) {
   change(() => {
-    page.parts = page.parts.filter((q) => q !== o);
+    for (const q of pages) q.parts = q.parts.filter((p) => p !== o);
     page.areas = page.areas.filter((q) => q !== o);
   });
   chosen = null;
   show();
-  tell("Removed. Undo brings it back.");
+  tell(o.pinned ? "Removed from all pages. Undo brings it back." : "Removed. Undo brings it back.");
+}
+
+/** Put a part on all pages, or back on its own only. */
+function pin(o) {
+  change(() => { o.pinned = o.pinned ? undefined : true; });
+  const on = pageOf(o);
+  if (on !== page) chosen = null;
+  show();
+  if (o.pinned) tell(`On all pages now. It goes if the page ${on.name} is removed.`);
+  else if (on !== page) tell(`It is now only on the page ${on.name}.`);
 }
 
 function add(o, area = false) {
@@ -558,6 +618,10 @@ function buildTools() {
       colours(o.own?.colour, (n) => own({ colour: o.own?.colour === n ? undefined : n }));
       ways = waysOf(o, (way, lines) => set(() => own({ [way]: lines.length ? lines : undefined })));
     }
+    const all = button("On all pages", () => pin(o));
+    all.ariaPressed = Boolean(o.pinned);
+    all.title = `It belongs to the page ${pageOf(o).name}`;
+    box.append(all);
     const another = signed("copy", "", () => add({ ...o, x: o.x + 2 * STEP, y: o.y + 2 * STEP }));
     another.title = another.ariaLabel = "Copy";
     box.append(another);
@@ -654,14 +718,30 @@ $("page-name").addEventListener("change", () => {
   if (name && name !== page.name) change(() => { page.name = name; });
   show();
 });
-$("remove-page").addEventListener("click", () => {
-  const i = pages.indexOf(page);
+function removePage(id) {
+  const i = pages.findIndex((q) => q.id === id);
+  if (i < 0 || pages.length < 2) return;
+  const open = pages[i] === page;
   change(() => pages.splice(i, 1));
-  page = pages[Math.max(0, i - 1)];
+  if (open) page = pages[Math.max(0, i - 1)];
   chosen = null;
   show();
-  stand(page, page.areas[0]);
+  if (open) stand(page, page.areas[0]);
   tell("The page was removed. Undo brings it back.");
+}
+$("remove-page").addEventListener("click", () => {
+  closeAll();
+  const { id, name } = page;
+  const n = page.parts.filter((o) => o.pinned).length;
+  if (!n) return removePage(id);
+  // What is lost here is also lost from the other pages, so ask first.
+  const ask = make("div", "menu ask-remove");
+  const what = n === 1 ? "1 pinned part, which is shown on all pages, is" : `${n} pinned parts, which are shown on all pages, are`;
+  const row = make("div", "row");
+  row.append(button("Remove page", () => { closeAll(); removePage(id); }), button("Cancel", closeAll));
+  ask.append(make("h3", "", `Remove the page ${name}?`), make("p", "", `${what} removed with it.`), row);
+  $("tabs").append(ask);
+  row.lastChild.focus();
 });
 
 // -- the top ------------------------------------------------------------------------------
