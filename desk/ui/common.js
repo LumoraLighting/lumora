@@ -170,7 +170,9 @@ function slider(name, key, range, lines, show) {
     f.gesture ??= newGesture();
     f.until = performance.now() + 400;
     out.textContent = show(Number(input.value));
-    send(lines(Number(input.value)), f.gesture, key);
+    // No lines: what goes with the value is not filled in.
+    const made = lines(Number(input.value));
+    if (made) send(made, f.gesture, key);
   });
   // A drag that ends where it began gives no change event.
   for (const end of ["change", "pointerup", "pointercancel", "blur"])
@@ -538,6 +540,67 @@ function stepList(on, attributes) {
   return list;
 }
 
+/** Whether every selected unit has a place. A cell hangs where its unit does. */
+function allPlaced() {
+  const placed = new Set(state.units.filter((u) => u.place !== null).map((u) => String(u.number)));
+  return state.selection.length > 0 && state.selection.every((s) => placed.has(String(s).split(".")[0]));
+}
+
+/** Whether Lumora takes this as an x, y or z of a point. */
+const isMetres = (word) => /^[+-]?(\d+([.,]\d*)?|[.,]\d+)$/.test(word) && Math.abs(Number(word.replace(",", "."))) <= 1000;
+
+/** What a spread goes by: the order of the selection, or where the units hang.
+ *  The state does not tell what was chosen, so it is kept here, for one
+ *  selection and one effect. */
+function spreadBy() {
+  const e = make("div", "by-place");
+  const choose = make("select");
+  choose.setAttribute("aria-label", "Spread by");
+  const choices = [["", "By selection"], ["along x", "Along X"], ["along y", "Along Y"], ["along z", "Along Z"], ["from", "From a point"]];
+  for (const [value, text] of choices) choose.append(Object.assign(make("option", "", text), { value }));
+  const point = make("span", "point");
+  const fields = ["X", "Y", "Z"].map((axis) => {
+    const label = make("label", "", axis);
+    const input = make("input");
+    Object.assign(input, { inputMode: "decimal", autocomplete: "off", size: 5 });
+    input.setAttribute("aria-label", `${axis} of the point, in metres`);
+    label.append(input);
+    point.append(label);
+    return input;
+  });
+  point.append("m");
+  e.append(choose, point);
+  let effect = null; // that the row shows now
+  let madeFor = null; // what was chosen and typed is for this
+  const now = () => `${state.selection} ${effect}`;
+  const clear = () => {
+    choose.value = "";
+    point.hidden = true;
+    for (const input of fields) input.value = "";
+    madeFor = now();
+  };
+  choose.addEventListener("change", () => { point.hidden = choose.value !== "from"; });
+  return {
+    e,
+    draw(name) {
+      effect = name;
+      e.hidden = !allPlaced();
+      if (e.hidden || madeFor !== now()) clear();
+    },
+    forget() { madeFor = null; },
+    /** What comes after the percent, or `null` if nothing can be sent. */
+    words() {
+      // The selection may have changed since the row was drawn.
+      if (madeFor !== now()) clear();
+      if (choose.value !== "from") return choose.value && ` ${choose.value}`;
+      const typed = fields.map((input) => input.value.trim());
+      if (typed.every(isMetres)) return ` from ${typed.join(" ")}`;
+      say("X, Y and Z must each be a number from -1000 to 1000. Nothing was sent.", true);
+      return null;
+    },
+  };
+}
+
 /** Starting effects, and a row for each that runs. `e` has the elements. */
 function effectsPanel(e) {
   let shownMoves = null;
@@ -627,10 +690,15 @@ function effectsPanel(e) {
       const beats = Number(row.pace.value);
       send(beats ? each("beats", beats) : each("speed", toBpm(Number(row.speed.input.value))));
     });
-    row.spread = slider("Spread", `spread ${on}`, { min: 0, max: 400, step: 5 }, (v) => each("spread", v), percent);
+    row.by = spreadBy();
+    // A line for each attribute, so that pan and tilt are spread alike.
+    row.spread = slider("Spread", `spread ${on}`, { min: 0, max: 400, step: 5 }, (v) => {
+      const by = row.by.words();
+      return by === null ? null : each("spread", `${v}${by}`);
+    }, percent);
     const stop = make("button", "", "Stop");
     stop.addEventListener("click", () => run(...attributes.map((a) => `stop ${a}`)));
-    row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop);
+    row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop, row.by.e);
     if (stepped) row.e.append(row.steps.box);
     e.running.append(row.e);
     return row;
@@ -656,6 +724,7 @@ function effectsPanel(e) {
     for (const [key, row] of effectRows) {
       row.e.hidden = !keys.has(key);
       if (row.e.hidden && row.steps) row.steps.values = null;
+      if (row.e.hidden) row.by.forget();
     }
     for (const [key, [on, names]] of keys) {
       if (!effectRows.has(key)) effectRows.set(key, effectRow(on, names, stepped(names[0])));
@@ -671,6 +740,7 @@ function effectsPanel(e) {
       row.paceShown = pace;
       row.speed.input.disabled = pace > 0;
       row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
+      row.by.draw(effect.name);
       // null is a spread that cannot be told, such as one from a point.
       row.spread.set(effect.spread ?? 0, effect.spread === null ? "–" : undefined);
     }
