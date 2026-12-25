@@ -871,7 +871,8 @@ function effectsPanel(e) {
       row.follow.e.hidden = !follow;
       row.ofLibrary.hidden = !library;
       // `to` is the size of a library effect.
-      if (library) row.library.draw({ size: effect.to, rate: effect.rate });
+      // `effect rate` is refused if any of them is on the beat.
+      if (library) row.library.draw({ size: effect.to, rate: state.library_on?.rate === null ? null : effect.rate });
       // A row can have several attributes, which can differ.
       const same = (key) => (names.every((n) => found.get(n)[key] === effect[key]) ? effect[key] : null);
       const masters = new Set(names.map((n) => found.get(n).master).filter((m) => m !== null));
