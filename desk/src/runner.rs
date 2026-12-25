@@ -2128,11 +2128,26 @@ impl Runner {
                 self.midi_clock().map(String::from),
             );
             let heard = (self.sound_input().map(String::from), self.sound_follow());
-            let outputs = self.editor.show().outputs.clone();
             let back = match self.song_runs(line).as_deref().unwrap_or(line).trim() {
                 "redo" => "undo",
                 _ => "redo",
             };
+            // For a user on the network, Undo and Redo must not move the light
+            // either. It is seen before, so that nothing reaches the engine.
+            let may_run = may_run.and_then(|()| {
+                let undo = match line.trim() {
+                    "undo" => true,
+                    "redo" => false,
+                    _ => return Ok(()),
+                };
+                let after = self.editor.outputs_after(undo);
+                match after.is_some_and(|after| after != self.editor.show().outputs) {
+                    true if self.from_input => {
+                        Err("only the user can choose where the light is sent".to_string())
+                    }
+                    _ => Ok(()),
+                }
+            });
             let reply = may_run.and_then(|()| match self.command_in(gesture, line, 0) {
                 Ok(Reply::Text(text)) => Ok(text),
                 Ok(_) => Err("only the user can do this".to_string()),
@@ -2156,14 +2171,6 @@ impl Runner {
                 };
                 self.command_in(gesture, back, 0)?;
                 Err(format!("only the user can {what}"))
-            });
-            // For a user on the network, it must not move the light either.
-            let reply = reply.and_then(|text| {
-                if !self.from_input || self.editor.show().outputs == outputs {
-                    return Ok(text);
-                }
-                self.command_in(gesture, back, 0)?;
-                Err("only the user can choose where the light is sent".to_string())
             });
             match reply {
                 Ok(reply) => done.push(json!({ "command": line, "reply": reply })),

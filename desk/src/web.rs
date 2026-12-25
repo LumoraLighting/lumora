@@ -13,11 +13,11 @@
 //! Other programs come in at `/api/` and `/mcp`, with a key, see [`crate::apps`].
 //! Only on this computer.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -82,6 +82,15 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// For all of a request from the network to come, so that one that drips does
 /// not keep its place.
 const NETWORK_REQUEST: Duration = Duration::from_secs(20);
+/// For its headers, which come before anyone says who they are.
+const NETWORK_HEAD: Duration = Duration::from_secs(3);
+/// Connections from one address on the network. A browser opens up to six.
+const MAX_PER_PEER: usize = 12;
+/// Commands in one request from the network, and the pages in one.
+const NETWORK_LINES: usize = 100;
+const NETWORK_PAGES: usize = 512 * 1024;
+/// How long a request from the network waits for those before it.
+const TURN_WAIT: Duration = Duration::from_secs(1);
 
 /// What the page asks for.
 #[derive(Debug, Clone, PartialEq)]
@@ -140,13 +149,16 @@ pub enum Call {
         set: Map<String, Value>,
         act: Option<Value>,
     },
-    /// Commands or other pages from a user on the network, who may only as far
-    /// as their role goes, see [`crate::runner::Runner::work_as`] and
-    /// [`crate::runner::Runner::set_pages_as`].
+    /// What a user on the network wants. Commands and other pages they may
+    /// only give as far as their role goes, see
+    /// [`crate::runner::Runner::work_as`] and
+    /// [`crate::runner::Runner::set_pages_as`]. Keep `turn` until all of it is
+    /// done.
     User {
         name: String,
         right: Right,
         call: Box<Call>,
+        turn: Turn,
     },
     /// What another program wants, which has this key.
     App {
@@ -171,6 +183,85 @@ pub enum Call {
         name: String,
         install: bool,
     },
+}
+
+/// The network has one request at a time in the main loop, so that what waits
+/// there of it has a bound. The turn is over when this and its copies are gone.
+#[derive(Debug, Clone)]
+pub struct Turn {
+    _held: Arc<Held>,
+}
+
+impl PartialEq for Turn {
+    fn eq(&self, other: &Turn) -> bool {
+        Arc::ptr_eq(&self._held, &other._held)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Turns {
+    taken: Mutex<bool>,
+    free: Condvar,
+}
+
+#[derive(Debug)]
+struct Held(Arc<Turns>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        *self.0.taken.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        self.0.free.notify_one();
+    }
+}
+
+/// The next turn, or nothing if none comes soon.
+fn take_turn(turns: &Arc<Turns>) -> Option<Turn> {
+    let taken = turns.taken.lock().unwrap_or_else(PoisonError::into_inner);
+    let waited = turns
+        .free
+        .wait_timeout_while(taken, TURN_WAIT, |taken| *taken);
+    let (mut taken, _) = waited.unwrap_or_else(PoisonError::into_inner);
+    if *taken {
+        return None;
+    }
+    *taken = true;
+    let held = Arc::new(Held(turns.clone()));
+    Some(Turn { _held: held })
+}
+
+/// A user on the network who has a turn.
+#[derive(Clone)]
+struct User {
+    name: String,
+    right: Right,
+    turn: Turn,
+}
+
+impl User {
+    fn asks(self, call: Call) -> Call {
+        Call::User {
+            name: self.name,
+            right: self.right,
+            call: Box::new(call),
+            turn: self.turn,
+        }
+    }
+}
+
+/// Whether it changes nothing, so that the state stays as it is.
+fn only_reads(call: &Call) -> bool {
+    match call {
+        Call::User { call, .. } => only_reads(call),
+        call => matches!(
+            call,
+            Call::State
+                | Call::Shows
+                | Call::Why(_)
+                | Call::Track(..)
+                | Call::Picture(_)
+                | Call::ExportMvr
+        ),
+    }
 }
 
 /// Pages that ask at about the same time get the same state.
@@ -294,15 +385,11 @@ pub fn serve_all(
     let handle = Arc::new(move |ask: Ask| {
         let states = || states.lock().unwrap_or_else(PoisonError::into_inner);
         match ask {
-            Ask::Since(known) => states().since(known, || handle(Call::State)),
-            Ask::Call(
-                call @ (Call::State
-                | Call::Shows
-                | Call::Why(_)
-                | Call::Track(..)
-                | Call::Picture(_)
-                | Call::ExportMvr),
-            ) => handle(call),
+            Ask::Since(known, user) => states().since(known, || match &user {
+                Some(user) => handle(user.clone().asks(Call::State)),
+                None => handle(Call::State),
+            }),
+            Ask::Call(call) if only_reads(&call) => handle(call),
             Ask::Call(call) => {
                 let result = handle(call);
                 states().at = None;
@@ -325,10 +412,12 @@ fn listen(
     users: Option<Users>,
     handle: Arc<impl Fn(Ask) -> Result<Value, String> + Send + Sync + 'static>,
 ) {
-    let users = users.map(Arc::new);
+    let users = users.map(|users| Arc::new((users, Arc::new(Turns::default()))));
     let open = Arc::new(AtomicUsize::new(0));
+    // How many connections each address on the network has.
+    let peers = Arc::new(Mutex::new(HashMap::<IpAddr, usize>::new()));
     std::thread::spawn(move || loop {
-        let Ok((stream, _)) = listener.accept() else {
+        let Ok((stream, peer)) = listener.accept() else {
             std::thread::sleep(Duration::from_millis(50));
             continue;
         };
@@ -336,10 +425,30 @@ fn listen(
             open.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
+        let peer = users.is_some().then(|| peer.ip());
+        if let Some(peer) = peer {
+            let mut peers = peers.lock().unwrap_or_else(PoisonError::into_inner);
+            let count = peers.entry(peer).or_default();
+            if *count >= MAX_PER_PEER {
+                open.fetch_sub(1, Ordering::SeqCst);
+                continue;
+            }
+            *count += 1;
+        }
         let (handle, open, users) = (handle.clone(), open.clone(), users.clone());
+        let peers = peers.clone();
         std::thread::spawn(move || {
             // The browser going away is not a problem.
             let _ = answer(stream, address, users.as_deref(), &*handle);
+            if let Some(peer) = peer {
+                let mut peers = peers.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(count) = peers.get_mut(&peer) {
+                    *count -= 1;
+                    if *count == 0 {
+                        peers.remove(&peer);
+                    }
+                }
+            }
             open.fetch_sub(1, Ordering::SeqCst);
         });
     });
@@ -347,8 +456,9 @@ fn listen(
 
 enum Ask {
     Call(Call),
-    /// What has changed in the state since the one with this number.
-    Since(u64),
+    /// What has changed in the state since the one with this number, for the
+    /// user on the network if it is one.
+    Since(u64, Option<User>),
 }
 
 struct Response {
@@ -458,7 +568,7 @@ fn mvr_file(scene: Result<Value, String>) -> Response {
 fn answer(
     mut stream: TcpStream,
     address: SocketAddr,
-    users: Option<&Users>,
+    users: Option<&(Users, Arc<Turns>)>,
     handle: &dyn Fn(Ask) -> Result<Value, String>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
@@ -483,7 +593,9 @@ fn answer(
     // Closing with something unread would throw away the answer on its way, so
     // read what is left of a request that was refused, but not for ever.
     stream.shutdown(Shutdown::Write)?;
-    let end = Instant::now() + TIMEOUT;
+    let wait = users.map_or(TIMEOUT, |_| NETWORK_HEAD);
+    stream.set_read_timeout(Some(wait))?;
+    let end = Instant::now() + wait;
     let mut part = [0; 65536];
     while Instant::now() < end && stream.read(&mut part)? > 0 {}
     Ok(())
@@ -492,12 +604,13 @@ fn answer(
 fn respond(
     stream: &mut TcpStream,
     address: SocketAddr,
-    users: Option<&Users>,
+    users: Option<&(Users, Arc<Turns>)>,
     handle: &dyn Fn(Ask) -> Result<Value, String>,
 ) -> io::Result<Response> {
     let mut data = Vec::new();
     let mut part = [0; 4096];
     let deadline = users.map(|_| Instant::now() + NETWORK_REQUEST);
+    let head_end = users.map(|_| Instant::now() + NETWORK_HEAD);
     let end = loop {
         if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
             break i;
@@ -505,12 +618,19 @@ fn respond(
         if data.len() > MAX_HEAD {
             return Ok(refuse("431 Request Header Fields Too Large"));
         }
-        in_time(deadline)?;
+        if let Some(end) = head_end {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            stream.set_read_timeout(Some(left))?;
+        }
         match stream.read(&mut part)? {
             0 => return Err(io::ErrorKind::UnexpectedEof.into()),
             n => data.extend_from_slice(&part[..n]),
         }
     };
+    stream.set_read_timeout(Some(TIMEOUT))?;
     let head = String::from_utf8_lossy(&data[..end]).into_owned();
     let mut lines = head.split("\r\n");
     let request: Vec<&str> = lines.next().unwrap_or("").split(' ').collect();
@@ -530,11 +650,15 @@ fn respond(
     let Some(host) = header("host").filter(|h| names.iter().any(|n| n == h)) else {
         return Ok(refuse("403 Forbidden"));
     };
+    // Given twice it would count as missing, which for this one lets through.
+    if headers.iter().filter(|(k, _)| k == "origin").count() > 1 {
+        return Ok(refuse("403 Forbidden"));
+    }
     let json = |v: Value| ok("application/json", &v.to_string());
     let result = |r: Result<Value, String>| json(r.unwrap_or_else(|e| json!({ "error": e })));
     // The user on the network who asks, and their role.
     let mut user = None;
-    if let Some(users) = users {
+    if let Some((users, _)) = users {
         // No page from elsewhere, also one that knows a key.
         if header("origin").is_some_and(|o| o != format!("http://{host}")) {
             return Ok(refuse("403 Forbidden"));
@@ -569,6 +693,22 @@ fn respond(
             }
         }
     }
+    // A request from the network waits its turn before it goes on.
+    let direct = handle;
+    let handle = |ask: Ask| {
+        let (Some((name, right)), Some((_, turns))) = (&user, users) else {
+            return direct(ask);
+        };
+        let user = User {
+            name: name.clone(),
+            right: *right,
+            turn: take_turn(turns).ok_or("Lumora is busy. Try again")?,
+        };
+        direct(match ask {
+            Ask::Call(call) => Ask::Call(user.asks(call)),
+            Ask::Since(known, _) => Ask::Since(known, Some(user)),
+        })
+    };
     if let ["GET" | "POST" | "DELETE", path, _] = request[..] {
         if users.is_none() && (path == "/mcp" || path.starts_with("/api/")) {
             // No page from elsewhere, also one that knows a key.
@@ -603,7 +743,7 @@ fn respond(
         ["GET", "/state", _] => result(handle(Ask::Call(Call::State))),
         ["GET", path, _] if path.starts_with("/state?since=") => {
             match path["/state?since=".len()..].parse() {
-                Ok(known) => result(handle(Ask::Since(known))),
+                Ok(known) => result(handle(Ask::Since(known, None))),
                 Err(_) => refuse("400 Bad Request"),
             }
         }
@@ -668,6 +808,7 @@ fn respond(
             };
             let most = match path {
                 "/command" | "/action" | "/part" | "/variable" | "/sync" => MAX_BODY,
+                "/pages" if user.is_some() => NETWORK_PAGES,
                 "/pages" => MAX_PAGES,
                 _ => MAX_FILE,
             };
@@ -696,15 +837,13 @@ fn respond(
                 "/mvr" => Some(Call::Mvr { file: body }),
                 _ => parse_file(path, body),
             };
-            // What can go further than their role is checked where it is done.
-            let call = call.map(|call| match (user, call) {
-                (Some((name, right)), call @ (Call::Command { .. } | Call::Pages { .. })) => {
-                    let call = Box::new(call);
-                    Call::User { name, right, call }
-                }
-                (_, call) => call,
-            });
             match call {
+                Some(Call::Command { lines, .. })
+                    if user.is_some() && lines.len() > NETWORK_LINES =>
+                {
+                    let most = format!("at most {NETWORK_LINES} commands at a time");
+                    result(Err(most))
+                }
                 Some(call) => result(handle(Ask::Call(call))),
                 None => refuse("400 Bad Request"),
             }

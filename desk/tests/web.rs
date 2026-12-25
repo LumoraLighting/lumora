@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Lines, Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -365,11 +366,21 @@ fn each_role_does_no_more_than_it_may() {
     assert!(p.run(&look, &["run 1"]).is_some());
 
     // Undo does not move where the light is sent.
-    p.here(&["output all artnet 127.0.0.2"]);
-    let outputs = p.state()["outputs"].clone();
-    let error = p.run(&change, &["undo"]).unwrap();
-    assert!(error.contains("where the light is sent"), "{error}");
-    assert_eq!(p.state()["outputs"], outputs);
+    for (step, refused) in [(None, "undo"), (Some("undo"), "redo")] {
+        p.here(&["output all artnet 127.0.0.2"]);
+        if let Some(step) = step {
+            p.here(&[step]);
+        }
+        let before = p.state();
+        let history = answer(p.local, "", "/changes", None);
+        let error = p.run(&change, &[refused]).unwrap();
+        assert!(error.contains("where the light is sent"), "{error}");
+        assert_eq!(p.state()["outputs"], before["outputs"]);
+        // Nothing was done and then taken back.
+        assert_eq!(p.state()["edits"], before["edits"]);
+        assert_eq!(answer(p.local, "", "/changes", None), history);
+    }
+    assert_eq!(p.run(&change, &["f 1", "dimmer 3", "undo"]), None);
     // And what was said in the history says who.
     let changes = answer(p.local, "", "/changes", None).to_string();
     assert!(changes.contains("user change"), "{changes}");
@@ -447,6 +458,77 @@ fn what_waits_in_a_macro_is_no_more_than_for_an_input() {
     }
 }
 
+/// The reply of a command from the network, or nothing if there were too many
+/// connections and it was closed.
+fn try_run(port: u16, key: &str, lines: &[&str]) -> Option<String> {
+    let body = json!({ "lines": lines }).to_string();
+    let host = format!("127.0.0.1:{port}");
+    let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let text = format!(
+        "POST /command HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
+         Authorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(text.as_bytes()).ok()?;
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).ok()?;
+    let out = String::from_utf8_lossy(&out);
+    Some(out.split_once("\r\n\r\n")?.1.to_string())
+}
+
+#[test]
+fn a_flood_of_commands_leaves_the_page_at_this_computer_answering() {
+    let p = program("flood");
+    let many = vec!["why 1"; 101];
+    let error = p.run(&p.look, &many).unwrap();
+    assert!(error.contains("at most 100"), "{error}");
+
+    let stop = AtomicBool::new(false);
+    let replies = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..40 {
+            scope.spawn(|| {
+                let mut lines = vec!["why 1"; 99];
+                lines.push("master 10");
+                while !stop.load(Ordering::SeqCst) {
+                    if let Some(reply) = try_run(p.network, &p.play, &lines) {
+                        // Done or busy, and never left in the main loop.
+                        assert!(!reply.contains("not answering"), "{reply}");
+                        replies.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            let asked = Instant::now();
+            p.here(&["master 77"]);
+            assert!(p.state()["units"].is_array());
+            assert!(asked.elapsed() < Duration::from_secs(3));
+        }
+        stop.store(true, Ordering::SeqCst);
+    });
+    assert!(replies.load(Ordering::SeqCst) > 0);
+    // All have their answer, so nothing comes after this.
+    p.here(&["master 77"]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(p.state()["master"], 77.0);
+}
+
+#[test]
+fn an_origin_given_twice_is_refused() {
+    let p = program("origin");
+    for (port, path) in [(p.network, "/state"), (p.local, "/api/me")] {
+        let text = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n\
+             Origin: http://evil.test\r\nOrigin: http://127.0.0.1:{port}\r\n\r\n",
+            p.change
+        );
+        assert_eq!(send(port, &text).0, 403, "{path}");
+    }
+}
+
 #[test]
 fn the_network_cannot_keep_the_page_at_this_computer_waiting() {
     let p = program("many");
@@ -455,7 +537,10 @@ fn the_network_cannot_keep_the_page_at_this_computer_waiting() {
         .collect();
     let started = Instant::now();
     assert!(p.state()["units"].is_array());
-    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Those that say nothing are soon gone, though they stay open.
+    std::thread::sleep(Duration::from_millis(3500));
+    assert_eq!(p.get(&p.look, "/state").0, 200);
     drop(idle);
 }
 

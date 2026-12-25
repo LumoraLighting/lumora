@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lumora_desk::apps::Apps;
+use lumora_desk::apps::{Apps, Right};
 use lumora_desk::autosave::{self, write_file, Found, Writer};
 use lumora_desk::controls::Feed;
 use lumora_desk::earlier;
@@ -1077,16 +1077,29 @@ fn run(args: Args) -> Result<(), String> {
         let may_map = matches!(event, Ok(Event::Web(..) | Event::Line(_)));
         match event {
             Ok(Event::Osc | Event::Midi) => {}
-            Ok(Event::Web(call, reply)) => {
+            Ok(Event::Web(mut call, reply)) => {
+                // The turn of the network is held until all of this is done.
+                let (mut user, mut _turn) = (None, None);
+                if let Call::User {
+                    name,
+                    right,
+                    call: asked,
+                    turn,
+                } = call
+                {
+                    (user, _turn, call) = (Some((name, right)), Some(turn), *asked);
+                }
                 let result = match call {
-                    Call::User { name, right, call } => match *call {
-                        Call::Command { lines, gesture } => {
-                            let done = runner.work_as(&name, right, gesture, &lines);
-                            done.map(|reply| json!({ "reply": reply, "key": null }))
-                        }
-                        Call::Pages { known, pages } => runner.set_pages_as(right, known, pages),
-                        _ => Err("not here".into()),
-                    },
+                    Call::Command { lines, gesture } if user.is_some() => {
+                        let (name, right) = user.unwrap_or((String::new(), Right::Look));
+                        let done = runner.work_as(&name, right, gesture, &lines);
+                        done.map(|reply| json!({ "reply": reply, "key": null }))
+                    }
+                    Call::Pages { known, pages } if user.is_some() => {
+                        let right = user.map_or(Right::Look, |(_, right)| right);
+                        runner.set_pages_as(right, known, pages)
+                    }
+                    Call::User { .. } => Err("not here".into()),
                     Call::State => match runner.view(0) {
                         Ok(mut view) => {
                             view["file"] = json!(show.as_ref().map(|p| p.display().to_string()));
@@ -1272,38 +1285,7 @@ fn run(args: Args) -> Result<(), String> {
                 }
                 shown = runner.cue();
             }
-            // Only a macro that goes on.
-            Err(RecvTimeoutError::Timeout) if Instant::now() < next => {}
-            Err(RecvTimeoutError::Timeout) => {
-                if runner.reconnect() {
-                    println!("The engine had stopped and was started again. The light goes on from where it was");
-                    // Not a cue that started by itself.
-                    shown = runner.cue();
-                }
-                // Report a problem once.
-                let look = runner.look(0);
-                let result = look.map_or_else(Some, |look| look.problem);
-                if result != problem {
-                    match &result {
-                        Some(e) => println!("error: {e}"),
-                        None => println!("output works again"),
-                    }
-                    problem = result;
-                }
-                let cue = runner.cue();
-                if cue != shown && problem.as_deref() != Some(LOST) {
-                    // A cue started by itself.
-                    if let Ok(Reply::Text(t)) = runner.command("s", 0) {
-                        println!("{t}");
-                    }
-                    shown = cue;
-                }
-                for news in host.tick(&runner) {
-                    println!("{news}");
-                }
-                changes.keep_now_and_then(&runner, show.as_deref());
-                next = Instant::now() + LOOK;
-            }
+            Err(RecvTimeoutError::Timeout) => {}
             Ok(Event::EndOfInput) | Err(RecvTimeoutError::Disconnected) => {
                 changes.remember(&runner, show.as_deref());
                 if !runner.is_saved() {
@@ -1318,6 +1300,37 @@ fn run(args: Args) -> Result<(), String> {
                 }
                 break;
             }
+        }
+        // Also while events keep coming.
+        if Instant::now() >= next {
+            if runner.reconnect() {
+                println!("The engine had stopped and was started again. The light goes on from where it was");
+                // Not a cue that started by itself.
+                shown = runner.cue();
+            }
+            // Report a problem once.
+            let look = runner.look(0);
+            let result = look.map_or_else(Some, |look| look.problem);
+            if result != problem {
+                match &result {
+                    Some(e) => println!("error: {e}"),
+                    None => println!("output works again"),
+                }
+                problem = result;
+            }
+            let cue = runner.cue();
+            if cue != shown && problem.as_deref() != Some(LOST) {
+                // A cue started by itself.
+                if let Ok(Reply::Text(t)) = runner.command("s", 0) {
+                    println!("{t}");
+                }
+                shown = cue;
+            }
+            for news in host.tick(&runner) {
+                println!("{news}");
+            }
+            changes.keep_now_and_then(&runner, show.as_deref());
+            next = Instant::now() + LOOK;
         }
         if may_map {
             osc.set_inputs(runner.osc_inputs());
