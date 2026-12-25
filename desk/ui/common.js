@@ -652,7 +652,9 @@ function librarySliders() {
   return { size, rate, draw };
 }
 
-/** Starting effects, and a row for each that runs. `e` has the elements. */
+/** Starting effects, and a row for each that runs. `e` has the elements. Without
+ *  `e.form` none are started. `e.lay(row, stop)` puts the controls of a row in
+ *  `row.e` its own way, and then sets `row.form` and `row.boxes`. */
 function effectsPanel(e) {
   let shownMoves = null;
   function drawEffectChoice(attributes) {
@@ -820,17 +822,22 @@ function effectsPanel(e) {
     row.library = librarySliders();
     row.ofLibrary = make("div", "of-library");
     row.ofLibrary.append(row.library.size.e, row.library.rate.e);
-    row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop, row.by.e, varied, row.ofLibrary);
-    if (stepped) row.e.append(row.steps.box);
+    if (e.lay) e.lay(row, stop);
+    else {
+      row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop, row.by.e, varied, row.ofLibrary);
+      if (stepped) row.e.append(row.steps.box);
+    }
     e.running.append(row.e);
     return row;
   }
 
   const draw = (attributes, enabled, variables) => {
-    drawEffectChoice(attributes);
-    variableChoice(e.followBy, variables, []);
-    e.followRow.hidden = !variables.length || e.form.querySelector("[value=follow]").hidden;
-    for (const f of e.form.elements) f.disabled = !enabled;
+    if (e.form) {
+      drawEffectChoice(attributes);
+      variableChoice(e.followBy, variables, []);
+      e.followRow.hidden = !variables.length || e.form.querySelector("[value=follow]").hidden;
+      for (const f of e.form.elements) f.disabled = !enabled;
+    }
     const found = new Map(attributes.filter((a) => a.effect).map((a) => [a.name, a.effect]));
     const stepped = (n) => found.get(n)?.name === "steps";
     const shown = new Map();
@@ -870,6 +877,14 @@ function effectsPanel(e) {
       for (const e of [row.to.e, row.pace, row.speed.e, row.spread.e, row.by.e]) e.hidden = follow || library;
       row.follow.e.hidden = !follow;
       row.ofLibrary.hidden = !library;
+      // In boxes, the attribute and what moves it are said apart.
+      if (row.boxes) {
+        row.name.textContent = TOGETHER[on]?.[0] ?? title(on);
+        setText(row.form, library ? effect.library : title(effect.name));
+        row.library.size.e.hidden = row.library.rate.e.hidden = !library;
+        row.boxes.spread.hidden = follow || library;
+        row.boxes.size.hidden = follow;
+      }
       // `to` is the size of a library effect.
       // `effect rate` is refused if any of them is on the beat.
       if (library) row.library.draw({ size: effect.to, rate: state.library_on?.rate === null ? null : effect.rate });
@@ -896,8 +911,18 @@ function effectsPanel(e) {
     }
   };
 
-  e.on.addEventListener("change", chooseEffect);
-  e.form.addEventListener("submit", (event) => {
+  /** Drop all rows, and what was typed or chosen in them. */
+  draw.reset = () => {
+    for (const row of effectRows.values()) {
+      row.by.forget();
+      if (row.steps) row.steps.values = null;
+      row.e.remove();
+    }
+    effectRows.clear();
+  };
+
+  e.on?.addEventListener("change", chooseEffect);
+  e.form?.addEventListener("submit", (event) => {
     event.preventDefault();
     const on = e.on.value;
     const to = on === "colour" ? e.colour.value : e.to.value.trim();

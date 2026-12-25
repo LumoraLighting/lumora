@@ -312,6 +312,22 @@ label { display: flex; align-items: center; gap: var(--gap); }
 }
 .effect > .of-library { grid-column: 1 / -1; order: 2; display: grid; gap: 0 18px; }
 .effect > .of-library[hidden] { display: none; }
+/* An effect as boxes: the source, and what it goes through to the attribute. */
+.graph { display: flex; align-items: center; gap: 24px; padding: 6px 0; border-top: 1px solid var(--line); }
+.node { position: relative; flex: 1; min-width: 0; display: grid; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
+.node:last-child { flex: 0.6; justify-items: start; }
+.node + .node::before { content: ""; position: absolute; right: 100%; top: 50%; width: 25px; border-top: 2px solid var(--muted); }
+.node h3 { margin: 0; color: var(--muted); font-size: var(--size-small); }
+.node > b { overflow-wrap: anywhere; }
+.node select { min-width: 0; max-width: 100%; }
+.node .by-place { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap); }
+.node .steps { display: grid; gap: 4px; justify-items: start; }
+.graph[hidden], .graph [hidden] { display: none; }
+@container (max-width: 640px) {
+  .graph { flex-direction: column; align-items: stretch; gap: 16px; }
+  .node, .node:last-child { flex: none; }
+  .node + .node::before { right: auto; left: 50%; top: auto; bottom: 100%; width: 0; height: 17px; border-top: 0; border-left: 2px solid var(--muted); }
+}
 /* The library of effects. */
 .many.library { grid-template-rows: minmax(48px, 1fr) auto auto; }
 .library .tiles .object { display: flex; flex-direction: column; justify-content: center; padding: 14px 4px 3px; }
