@@ -5853,6 +5853,21 @@ impl Editor {
         Ok(what)
     }
 
+    /// Where the light would be sent after the next Undo, or Redo.
+    pub fn outputs_after(&self, back: bool) -> Option<Routes> {
+        let (from, old) = match back {
+            true => (&self.undo, &self.older),
+            false => (&self.redo, &self.newer),
+        };
+        match from.last() {
+            Some(past) => Some(past.state.show.outputs.clone()),
+            None => {
+                let step = old.last()?.go(&self.state.show, back).ok()?;
+                Some(step.0.outputs)
+            }
+        }
+    }
+
     /// Who makes the changes from now on.
     pub fn set_who(&mut self, who: &str) {
         self.made.who = who.to_string();

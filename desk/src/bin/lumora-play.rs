@@ -9,14 +9,14 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, Read};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lumora_desk::apps::Apps;
+use lumora_desk::apps::{Apps, Right};
 use lumora_desk::autosave::{self, write_file, Found, Writer};
 use lumora_desk::controls::Feed;
 use lumora_desk::earlier;
@@ -39,7 +39,7 @@ use lumora_engine::rig::{Rig, Types, Units};
 use lumora_engine::wire::{Config, Send};
 use serde_json::{json, Value};
 
-const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT]
+const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT [--network ADDRESS]]
                    [--send --interface ADDRESS [--unicast ADDRESS[:PORT]]]
        lumora-play --stop-engine
 
@@ -54,6 +54,7 @@ Without --unicast, the show says where each universe goes, see output. In a new 
 --unicast sends everything to one receiver only, as sACN, whatever the show says.
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
+--network also serves it on this address of this computer, for users on the network, each with their key, see user. Nothing of it is encrypted.
 OSC is not listened for until you say so, for example osc on 9000.
 MIDI inputs are used once you choose them, see midi, midi NAME on and midi clock NAME. The show keeps the choice.
 An engine that crashes is started again. The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
@@ -69,6 +70,7 @@ struct Args {
     interface: Option<Ipv4Addr>,
     unicast: Option<SocketAddrV4>,
     ui: Option<u16>,
+    network: Option<IpAddr>,
 }
 
 /// Something for the main loop to do between frames.
@@ -92,6 +94,7 @@ enum Event {
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut rig, mut profile, mut cues) = (None, None, None);
     let (mut interface, mut unicast, mut ui) = (None, None, None);
+    let mut network = None;
     let (mut fade_us, mut rate, mut send) = (3_000_000, 40, false);
     while let Some(name) = args.next() {
         if name == "--send" {
@@ -107,6 +110,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--interface",
             "--unicast",
             "--ui",
+            "--network",
         ]
         .contains(&name.as_str())
         {
@@ -132,6 +136,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
             }
             "--ui" => ui = Some(value.parse().map_err(|_| bad())?),
+            "--network" => {
+                let address = value.parse().ok().filter(|a| web::can_serve_at(*a));
+                network = Some(address.ok_or_else(bad)?);
+            }
             "--interface" => interface = Some(value.parse().map_err(|_| bad())?),
             _ => {
                 let with_port = value.parse::<SocketAddrV4>();
@@ -139,6 +147,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 unicast = Some(with_port.or(plain).map_err(|_| bad())?);
             }
         }
+    }
+    if network.is_some() && ui.is_none() {
+        return Err("--network needs --ui".into());
     }
     if send && interface.is_none() {
         return Err("--send needs --interface".into());
@@ -159,6 +170,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         interface,
         unicast,
         ui,
+        network,
     })
 }
 
@@ -729,9 +741,11 @@ fn import(
     }))
 }
 
-/// Serve the control page. Its calls are answered by the main loop.
+/// Serve the control page, also to the users on a `network` if there is an
+/// address of it. Its calls are answered by the main loop.
 fn serve(
     port: u16,
+    network: Option<(IpAddr, Users)>,
     events: mpsc::Sender<Event>,
     types: PathBuf,
     plugins: PathBuf,
@@ -739,8 +753,20 @@ fn serve(
     let failed = |e| format!("--ui {port}: {e}");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(failed)?;
     let address = listener.local_addr().map_err(failed)?;
+    let network = match network {
+        Some((ip, users)) => {
+            let failed = |e| format!("--network {ip}: {e}");
+            let listener = TcpListener::bind((ip, port)).map_err(failed)?;
+            Some((listener, users))
+        }
+        None => None,
+    };
+    let shared = match &network {
+        Some((listener, _)) => Some(listener.local_addr().map_err(|e| e.to_string())?),
+        None => None,
+    };
     let importing = Mutex::new(());
-    web::serve(listener, move |call| {
+    web::serve_all(listener, network, move |call| {
         // One at a time, so two cannot take the same name.
         let one = || importing.lock().map_err(|_| "an earlier import failed");
         match &call {
@@ -767,6 +793,9 @@ fn serve(
     })
     .map_err(failed)?;
     println!("Control page: http://{address}/");
+    if let Some(address) = shared {
+        println!("For users on the network: http://{address}/#key=THEIR-KEY. It is not encrypted, so others on the network can read it, keys too");
+    }
     Ok(())
 }
 
@@ -888,6 +917,7 @@ fn run(args: Args) -> Result<(), String> {
     // Those that come with Lumora, and the user's own.
     let folder = std::path::absolute(PLUGINS).map_err(|e| e.to_string())?;
     let home = home()?;
+    let home_folder = home.clone();
     let own = Host::own(&home);
     let (mut apps, wrong) = Apps::open(&home);
     if let Some(e) = wrong {
@@ -913,7 +943,8 @@ fn run(args: Args) -> Result<(), String> {
     };
     if let Some(port) = args.ui {
         let types = types_folder(base.profile.as_ref()).join(IMPORTED);
-        serve(port, tx.clone(), types, own)?;
+        let network = args.network.map(|ip| (ip, Users::open(&home_folder).0));
+        serve(port, network, tx.clone(), types, own)?;
     }
     let wake = tx.clone();
     let mut osc = osc::Listener::new(move || {
@@ -1046,8 +1077,29 @@ fn run(args: Args) -> Result<(), String> {
         let may_map = matches!(event, Ok(Event::Web(..) | Event::Line(_)));
         match event {
             Ok(Event::Osc | Event::Midi) => {}
-            Ok(Event::Web(call, reply)) => {
+            Ok(Event::Web(mut call, reply)) => {
+                // The turn of the network is held until all of this is done.
+                let (mut user, mut _turn) = (None, None);
+                if let Call::User {
+                    name,
+                    right,
+                    call: asked,
+                    turn,
+                } = call
+                {
+                    (user, _turn, call) = (Some((name, right)), Some(turn), *asked);
+                }
                 let result = match call {
+                    Call::Command { lines, gesture } if user.is_some() => {
+                        let (name, right) = user.unwrap_or((String::new(), Right::Look));
+                        let done = runner.work_as(&name, right, gesture, &lines);
+                        done.map(|reply| json!({ "reply": reply, "key": null }))
+                    }
+                    Call::Pages { known, pages } if user.is_some() => {
+                        let right = user.map_or(Right::Look, |(_, right)| right);
+                        runner.set_pages_as(right, known, pages)
+                    }
+                    Call::User { .. } => Err("not here".into()),
                     Call::State => match runner.view(0) {
                         Ok(mut view) => {
                             view["file"] = json!(show.as_ref().map(|p| p.display().to_string()));
@@ -1233,38 +1285,7 @@ fn run(args: Args) -> Result<(), String> {
                 }
                 shown = runner.cue();
             }
-            // Only a macro that goes on.
-            Err(RecvTimeoutError::Timeout) if Instant::now() < next => {}
-            Err(RecvTimeoutError::Timeout) => {
-                if runner.reconnect() {
-                    println!("The engine had stopped and was started again. The light goes on from where it was");
-                    // Not a cue that started by itself.
-                    shown = runner.cue();
-                }
-                // Report a problem once.
-                let look = runner.look(0);
-                let result = look.map_or_else(Some, |look| look.problem);
-                if result != problem {
-                    match &result {
-                        Some(e) => println!("error: {e}"),
-                        None => println!("output works again"),
-                    }
-                    problem = result;
-                }
-                let cue = runner.cue();
-                if cue != shown && problem.as_deref() != Some(LOST) {
-                    // A cue started by itself.
-                    if let Ok(Reply::Text(t)) = runner.command("s", 0) {
-                        println!("{t}");
-                    }
-                    shown = cue;
-                }
-                for news in host.tick(&runner) {
-                    println!("{news}");
-                }
-                changes.keep_now_and_then(&runner, show.as_deref());
-                next = Instant::now() + LOOK;
-            }
+            Err(RecvTimeoutError::Timeout) => {}
             Ok(Event::EndOfInput) | Err(RecvTimeoutError::Disconnected) => {
                 changes.remember(&runner, show.as_deref());
                 if !runner.is_saved() {
@@ -1279,6 +1300,37 @@ fn run(args: Args) -> Result<(), String> {
                 }
                 break;
             }
+        }
+        // Also while events keep coming.
+        if Instant::now() >= next {
+            if runner.reconnect() {
+                println!("The engine had stopped and was started again. The light goes on from where it was");
+                // Not a cue that started by itself.
+                shown = runner.cue();
+            }
+            // Report a problem once.
+            let look = runner.look(0);
+            let result = look.map_or_else(Some, |look| look.problem);
+            if result != problem {
+                match &result {
+                    Some(e) => println!("error: {e}"),
+                    None => println!("output works again"),
+                }
+                problem = result;
+            }
+            let cue = runner.cue();
+            if cue != shown && problem.as_deref() != Some(LOST) {
+                // A cue started by itself.
+                if let Ok(Reply::Text(t)) = runner.command("s", 0) {
+                    println!("{t}");
+                }
+                shown = cue;
+            }
+            for news in host.tick(&runner) {
+                println!("{news}");
+            }
+            changes.keep_now_and_then(&runner, show.as_deref());
+            next = Instant::now() + LOOK;
         }
         if may_map {
             osc.set_inputs(runner.osc_inputs());
