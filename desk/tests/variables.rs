@@ -822,3 +822,194 @@ fn a_level_for_another_show_or_variable_is_refused() {
     );
     assert_eq!(variables(&r), json!([one(1, "size", 100.0)]));
 }
+
+fn levels(r: &Runner) -> Vec<f64> {
+    let all = variables(r);
+    let all = all.as_array().unwrap().iter();
+    all.map(|v| (v["level"].as_f64().unwrap() * 10.0).round() / 10.0)
+        .collect()
+}
+
+#[test]
+fn a_chain_of_calculations_drives_an_effect() {
+    let mut r = waving();
+    // `deep` is 50.
+    run(
+        &mut r,
+        0,
+        &[
+            "variable half = deep / 2",
+            "variable size = min(half + 5, 100)",
+            "size by size",
+        ],
+    );
+    assert_eq!(levels(&r), [50.0, 25.0, 30.0]);
+    assert_eq!(out(&mut r, S, DIMMER), 70);
+    run(&mut r, S, &["variable deep 90"]);
+    assert_eq!(levels(&r), [90.0, 45.0, 50.0]);
+    assert_eq!(out(&mut r, S, DIMMER), 50);
+    // A fader too.
+    r.set_variable(1, 0, S).unwrap();
+    assert_eq!(levels(&r), [0.0, 0.0, 5.0]);
+    assert_eq!(out(&mut r, S, DIMMER), 95);
+    assert_eq!(variables(&r)[1]["calculated"], "deep / 2");
+    assert!(variables(&r)[0].get("calculated").is_none());
+
+    // Another calculation counts at once, also back and forth with undo.
+    r.set_variable(1, u16::MAX, S).unwrap();
+    run(&mut r, S, &["variable half = deep - 20"]);
+    assert_eq!(levels(&r), [100.0, 80.0, 85.0]);
+    run(&mut r, S, &["undo"]);
+    assert_eq!(levels(&r), [100.0, 50.0, 55.0]);
+    run(&mut r, S, &["redo"]);
+    assert_eq!(levels(&r), [100.0, 80.0, 85.0]);
+    assert_eq!(out(&mut r, S, DIMMER), 15);
+}
+
+#[test]
+fn what_an_expression_can_say() {
+    let mut r = open("[]");
+    say(&mut r, "variable big wash 40");
+    say(&mut r, "variable min 10");
+    for (expression, want) in [
+        ("big wash + min", 50.0),
+        ("Big   Wash*2", 80.0),
+        ("min(big wash, min)", 10.0),
+        ("max (big wash, min) - min", 30.0),
+        ("abs(min - big wash)", 30.0),
+        ("sqrt(big wash * min)", 20.0),
+        ("-min + 25%", 15.0),
+        ("(min + 2) * 3 - 6 / 2", 33.0),
+        ("12.5", 12.5),
+        ("big wash * 3", 100.0),
+        ("min - big wash", 0.0),
+        ("big wash / 0", 0.0),
+        ("sqrt(0 - 4) + 1", 1.0),
+    ] {
+        say(&mut r, &format!("variable x = {expression}"));
+        assert_eq!(levels(&r)[2], want, "{expression}");
+    }
+    // Too large for any number, and what is left of that.
+    let huge = format!("1{}", "0".repeat(60));
+    let huge = [huge.as_str(); 3].join(" * ");
+    say(&mut r, &format!("variable x = {huge}"));
+    assert_eq!(levels(&r)[2], 100.0);
+    assert_eq!(variables(&r).as_array().unwrap().len(), 3);
+    // Names can be off and new.
+    say(&mut r, "variable off 7");
+    say(&mut r, "variable new 8");
+    say(&mut r, "variable x = off");
+    assert_eq!(levels(&r)[2], 7.0);
+    say(&mut r, "variable x = off + new");
+    assert_eq!(levels(&r)[2], 15.0);
+}
+
+#[test]
+fn what_is_refused_for_a_calculation() {
+    let mut r = open("[]");
+    say(&mut r, "variable a 10");
+    say(&mut r, "variable b = a * 2");
+    say(&mut r, "variable c = b + 1");
+    let (show, before) = (r.show(), variables(&r));
+    for (line, want) in [
+        ("variable a = a", "a cannot be calculated from itself"),
+        ("variable d = d + 1", "d cannot be calculated from itself"),
+        (
+            "variable a = b",
+            "b is calculated from a, so this would go in a circle",
+        ),
+        (
+            "variable a = 1 + c",
+            "c is calculated from a, so this would go in a circle",
+        ),
+        ("variable d = a + nothing", "no variable nothing"),
+        ("variable d = a a", "no variable a a"),
+    ] {
+        assert_eq!(r.command(line, 0).unwrap_err(), want, "{line}");
+    }
+    let deep = format!("variable d = {}a{}", "(".repeat(40), ")".repeat(40));
+    let signs = format!("variable d = {}a", "-".repeat(40));
+    let long = format!("variable d = a{}", " + 1".repeat(60));
+    for bad in [
+        "variable d =",
+        "variable = a",
+        "variable d = a +",
+        "variable d = (a",
+        "variable d = a)",
+        "variable d = a = 1",
+        "variable d = min(a)",
+        "variable d = pow(a, 2)",
+        "variable d = 2 a",
+        "variable d = 1.2.3",
+        "variable 9 = a",
+        &deep,
+        &signs,
+        &long,
+    ] {
+        assert!(r.command(bad, 0).is_err(), "{bad:?}");
+    }
+    // It cannot be set by hand, whichever way.
+    let set = "variable 2 is calculated as a * 2, so it cannot be set";
+    assert_eq!(r.command("variable b 50", 0).unwrap_err(), set);
+    assert_eq!(r.command_in(Some(1), "variable 2 0", 0).unwrap_err(), set);
+    assert_eq!(r.set_variable(2, 0, 0).unwrap_err(), set);
+    assert!(r.command("variable b new", 0).is_err());
+    assert_eq!(r.show(), show);
+    assert_eq!(variables(&r), before);
+}
+
+#[test]
+fn a_variable_that_is_read_stays() {
+    let mut r = open("[]");
+    say(&mut r, "variable a 10");
+    say(&mut r, "variable b = a * 2");
+    assert_eq!(
+        r.command("variable a off", 0).unwrap_err(),
+        "b is calculated from a. Remove b or change its calculation first"
+    );
+    assert_eq!(levels(&r), [10.0, 20.0]);
+    say(&mut r, "variable b off");
+    say(&mut r, "variable a off");
+    assert_eq!(variables(&r), json!([]));
+    // Both come back, and the calculation is done again.
+    say(&mut r, "undo");
+    say(&mut r, "undo");
+    assert_eq!(levels(&r), [100.0, 100.0]);
+    say(&mut r, "variable a 30");
+    assert_eq!(levels(&r), [30.0, 60.0]);
+}
+
+#[test]
+fn the_show_keeps_the_calculation() {
+    let mut r = open("[]");
+    say(&mut r, "variable a 10");
+    say(&mut r, "variable b = a  / 2");
+    // One made before what it is calculated from.
+    say(&mut r, "variable c 1");
+    say(&mut r, "variable a = c - 40");
+    let saved = r.show();
+    let file: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(
+        file["variables"]["calculated"],
+        json!({ "1": "c - 40", "2": "a / 2" })
+    );
+    let mut again = open(&saved);
+    assert!(again.is_saved());
+    assert_eq!(levels(&again), [60.0, 30.0, 100.0]);
+    say(&mut again, "variable c 50");
+    assert_eq!(levels(&again), [10.0, 5.0, 50.0]);
+    // Also when changes that were not saved are taken up again.
+    let mut next = open("[]");
+    next.recover(&saved, 0).unwrap();
+    assert_eq!(levels(&next), [60.0, 30.0, 100.0]);
+
+    for wrong in [
+        r#"{"made":1,"names":{"1":"a"},"calculated":{"2":"1"}}"#,
+        r#"{"made":1,"names":{"1":"a"},"calculated":{"1":"a"}}"#,
+        r#"{"made":1,"names":{"1":"a"},"calculated":{"1":"b"}}"#,
+        r#"{"made":2,"names":{"1":"a","2":"b"},"calculated":{"1":"b","2":"a"}}"#,
+    ] {
+        let show = format!(r#"{{"variables":{wrong}}}"#);
+        assert!(Show::loads(&show).is_err(), "{wrong}");
+    }
+}

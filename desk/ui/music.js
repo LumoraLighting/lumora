@@ -207,6 +207,8 @@ globalThis.music = (() => {
     if (opened !== f.opened) stop("The show was changed, so following has stopped.", { zero: false, error: true });
     else if (!variables.some((v) => v.number === f.number && v.name === f.name))
       stop(`${f.name} was removed, so following has stopped.`, { zero: false, error: true });
+    else if (variables.some((v) => v.number === f.number && v.calculated))
+      stop(`${f.name} is calculated now, so following has stopped.`, { zero: false, error: true });
   }
 
   /** In a hidden tab the page asks for the state only now and then. */

@@ -2993,6 +2993,15 @@ impl Editor {
                     self.edit(|s, _, _| s.target(&text, show::Point { x, y, z }))
                 })
             }
+            // First, as a calculation can end in a variable named off or new.
+            ("variable", words) if words.contains(&"=") => {
+                let (name, expression) = rest.split_once('=').unwrap_or_default();
+                let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+                match name.is_empty() || expression.trim().is_empty() {
+                    true => Err(actions::wrong_use(word)),
+                    false => self.edit(|s, _, _| s.calculate_variable(&name, expression)),
+                }
+            }
             ("variable", [name @ .., "off"]) if !name.is_empty() => {
                 let name = name.join(" ");
                 self.edit(|s, _, _| s.remove_variable(&name))
@@ -8094,10 +8103,16 @@ impl State {
         Ok(format!("variable {number} is made"))
     }
 
+    fn calculate_variable(&mut self, name: &str, expression: &str) -> Result<String, String> {
+        let number = self.show.variables.calculate(name, expression)?;
+        let text = self.show.variables.calculation(number).unwrap_or_default();
+        Ok(format!("variable {number} is calculated as {text}"))
+    }
+
     fn remove_variable(&mut self, which: &str) -> Result<String, String> {
         let number = self.show.variables.find(which);
-        let gone = number.and_then(|n| Some((n, self.show.variables.remove(n)?)));
-        let (number, name) = gone.ok_or_else(|| format!("no variable {which}"))?;
+        let number = number.ok_or_else(|| format!("no variable {which}"))?;
+        let name = self.show.variables.remove(number)?;
         Ok(format!("variable {number} {name} is removed"))
     }
 

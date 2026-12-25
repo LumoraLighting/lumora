@@ -125,6 +125,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "OTHER" => "1",
         "PARTS" => "dimmer colour",
         "PERCENT" => "50",
+        "EXPRESSION" => "2 * 20",
         "UNITS" if form.contains("TYPE") => "31 thru 32",
         "UNITS" => "1 thru 2",
         "X" | "Y" | "Z" | "RX" | "RY" | "RZ" => "2",

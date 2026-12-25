@@ -531,6 +531,11 @@ pub const ACTIONS: &[Action] = &[
         "variable NAME new",
         "Make a variable that is not there",
     ),
+    a(
+        Effects,
+        "variable NAME = EXPRESSION",
+        "Calculate a variable from others",
+    ),
     a(Effects, "variable NAME off", "Remove a variable"),
     a(Effects, "tap", "Tap the tempo"),
     a(Effects, "one", "This is the first beat"),
@@ -978,7 +983,7 @@ const MORE: &[(&str, &str)] = &[
     ("fadein", "goes for all that the first cue sets, in place of its times and shifts. off is as the cue says"),
     ("fader", "PART is the dimmer if left out. A part with a curve fades in over what is under it. CURVE is linear, slow, fast, smooth, full or one of your own, and full stays whatever the fader does"),
     ("curve", "points as fader and value in percent, for example curve late 0 0 50 0 100 100"),
-    ("variable", "a level with a name, for example variable size 50. A new one starts there. Setting it again is not an undo step and is not saved: a show keeps the name and the number, and each starts at 100. A show can make 64, and a number is not used again. What still refers to a removed one takes it as 100"),
+    ("variable", "a level with a name, for example variable size 50. A new one starts there. Setting it again is not an undo step and is not saved: a show keeps the name and the number, and each starts at 100. A show can make 64, and a number is not used again. What still refers to a removed one takes it as 100. variable NAME = EXPRESSION, with spaces around =, calculates it from others, and it cannot be set by hand. The expression has numbers in percent, names of variables, + - * /, parentheses, min(a, b), max(a, b), abs(a) and sqrt(a), for example variable dim = min(wash, 2 * side) + 10. A variable at 50 is the number 50, the result is kept in 0 to 100, and dividing by 0 gives 0. A name with one of + - * / ( ) , = in it cannot be read there. One that others are calculated from cannot be removed"),
     ("beats", "a cycle takes that many beats of the tempo. on NUMBER lets the effects follow that speed master, and without it they stay with the one they have. keep on NUMBER in place of the beats moves only the effects that go by beats, and each keeps its own"),
     ("speedmaster", "there are speed masters 1 to 10, each with a tempo and beat of its own, and tempo, tap and one are for number 1. One that follows midi, link or sound takes no tempo or taps by hand. The show keeps the name, the tempo and what each follows. name without a NAME takes the name away"),
     ("size", "the size of the effects is multiplied by the level of the variable. off takes that away. It leaves follow as it is"),
@@ -1048,6 +1053,12 @@ pub fn wrong_use(word: &str) -> String {
 
 /// What a command does, as the name of its action.
 pub fn name_of(line: &str) -> Option<&'static str> {
+    // Before the forms by their end, as an expression can end in off or new.
+    let mut said = line.split(' ');
+    if said.next() == Some("variable") && said.any(|w| w == "=") {
+        let form = "variable NAME = EXPRESSION";
+        return ACTIONS.iter().find(|a| a.form == form).map(|a| a.name);
+    }
     // These start as the plain one, and only their end tells them apart.
     for form in ["place UNITS off", "variable NAME off", "variable NAME new"] {
         let word = form.split(' ').next().unwrap_or_default();
