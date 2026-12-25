@@ -283,7 +283,40 @@ fn all_read(given: &Value, read: &Value) -> bool {
     }
 }
 
+/// How many levels and steps are for single units, as [`library::check`] counts.
+pub(crate) fn unit_levels(effect: &library::Effect) -> usize {
+    let of = |levels: &BTreeMap<String, library::Level>| {
+        let units = levels.values().map(|level| match level {
+            library::Level::Units(units) => units.len(),
+            _ => 0,
+        });
+        units.sum::<usize>()
+    };
+    match &effect.kind {
+        library::Kind::Absolute(actions) => actions.iter().map(|a| of(&a.levels)).sum(),
+        library::Kind::Step(steps) => {
+            let steps = steps.steps.iter();
+            steps.map(|s| s.units.len() + of(&s.on) + of(&s.off)).sum()
+        }
+        library::Kind::Relative(_) | library::Kind::Random(_) => 0,
+    }
+}
+
+/// Take out of a level the units and cells that do not stay.
+pub(crate) fn retain_level(level: &mut library::Level, stays: impl Fn(&String) -> bool) {
+    if let library::Level::Units(units) = level {
+        if !units.keys().all(&stays) {
+            Arc::make_mut(units).retain(|unit, _| stays(unit));
+        }
+    }
+}
+
 impl Stored {
+    /// Without what presets add, see [`unit_levels`].
+    pub(crate) fn unit_levels(&self) -> usize {
+        unit_levels(&self.effect)
+    }
+
     /// Whether it can be played is for [`Show::check_effects`].
     fn parse(engine_number: u16, value: &Value) -> Result<Stored, String> {
         let mut value = value.clone();
@@ -385,15 +418,24 @@ impl Stored {
         }
         for (_, _, levels) in levels_mut(&mut self.effect) {
             for level in levels.values_mut() {
-                if let library::Level::Units(units) = level {
-                    if !units.keys().all(&stays) {
-                        Arc::make_mut(units).retain(|unit, _| stays(unit));
-                    }
-                }
+                retain_level(level, &stays);
             }
         }
     }
 }
+
+/// The highest number that was given. It is not a change of the show, so two
+/// shows that differ only in it are the same, and Undo leaves a show saved.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Given(pub u16);
+
+impl PartialEq for Given {
+    fn eq(&self, _: &Given) -> bool {
+        true
+    }
+}
+
+impl Eq for Given {}
 
 /// An effect in a file.
 #[derive(Deserialize)]
@@ -654,7 +696,7 @@ pub struct Show {
     pub effects: Objects<Stored>,
     /// The highest number that the engine knew an effect by. Cues have these
     /// numbers, so none is given again, and Undo does not take that back.
-    pub(crate) engine_numbers: u16,
+    pub(crate) engine_numbers: Given,
     /// Groups of attributes that people have made, by name. An attribute is in no
     /// more than one.
     pub features: BTreeMap<String, BTreeSet<String>>,
@@ -796,7 +838,7 @@ impl Default for Show {
             preset_types: BTreeMap::new(),
             preset_shared: BTreeMap::new(),
             effects: Objects::new("effect"),
-            engine_numbers: 0,
+            engine_numbers: Given::default(),
             features: BTreeMap::new(),
             families: Families::new(),
             curves: BTreeMap::new(),
@@ -915,7 +957,7 @@ impl Show {
 
     /// Do not give a number again that `other` has given.
     pub(crate) fn keep_engine_numbers(&mut self, other: &Show) {
-        self.engine_numbers = self.engine_numbers.max(other.engine_numbers);
+        self.engine_numbers.0 = self.engine_numbers.0.max(other.engine_numbers.0);
     }
 
     /// Save the effect for `NAME`, `NUMBER` or `NUMBER NAME`, or change the one
@@ -932,7 +974,7 @@ impl Show {
         };
         let before = next.effects.ids();
         let id = next.effects.make_with(text, || new.clone())?;
-        let mut made = self.engine_numbers;
+        let mut made = self.engine_numbers.0;
         new.engine_number = match before.contains(&id) {
             true => next.effects.get(&id).map_or(0, |e| e.holds.engine_number),
             false => {
@@ -948,7 +990,7 @@ impl Show {
         next.effects.get_mut(&id).ok_or("the effect is gone")?.holds = new;
         next.check_effects()?;
         self.effects = next.effects;
-        self.engine_numbers = made;
+        self.engine_numbers.0 = made;
         Ok(id)
     }
 
@@ -978,7 +1020,7 @@ impl Show {
         let gone = self.effects.remove(id);
         let gone = gone.ok_or_else(|| format!("no effect {id}"))?;
         // As it is read again.
-        alone.engine_numbers = gone.holds.engine_number;
+        alone.engine_numbers.0 = gone.holds.engine_number;
         self.deleted.put(What::Effect(id.to_string()), alone)?;
         Ok(gone.about.name)
     }
@@ -1114,6 +1156,8 @@ impl Show {
         for effect in self.effects.all_mut() {
             effect.holds.retain_units(stays);
         }
+        // So that a preset that is brought back still finds what it left.
+        self.deleted.retain_levels(stays);
     }
 
     pub fn dumps(&self) -> String {
@@ -1314,8 +1358,8 @@ impl Show {
             true => String::new(),
             false => format!(",\"effects\":{}", Value::Object(effects)),
         };
-        if self.engine_numbers > 0 {
-            effects += &format!(",\"engine_numbers\":{}", self.engine_numbers);
+        if self.engine_numbers.0 > 0 {
+            effects += &format!(",\"engine_numbers\":{}", self.engine_numbers.0);
         }
         format!(
             "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{deleted}}}",
@@ -1493,7 +1537,7 @@ impl Show {
                 }
                 "engine_numbers" => {
                     let made = value.as_u64().and_then(|n| u16::try_from(n).ok());
-                    show.engine_numbers = made.ok_or("engine_numbers must be 0 to 65535")?;
+                    show.engine_numbers.0 = made.ok_or("engine_numbers must be 0 to 65535")?;
                 }
                 "masters" => {
                     masters = BTreeMap::deserialize(value).map_err(|e| format!("masters: {e}"))?;
@@ -1537,10 +1581,10 @@ impl Show {
         show.effects = Objects::load("effect", effects, objects.effects)?;
         show.check_effects().map_err(|e| format!("effects: {e}"))?;
         // Also without the count, as after Undo, none is given again.
-        let deleted = show.deleted.iter().map(|t| t.alone.engine_numbers);
+        let deleted = show.deleted.iter().map(|t| t.alone.engine_numbers.0);
         let here = show.effects.iter().map(|(_, e)| e.holds.engine_number);
         let highest = deleted.chain(here).max().unwrap_or(0);
-        show.engine_numbers = show.engine_numbers.max(highest);
+        show.engine_numbers.0 = show.engine_numbers.0.max(highest);
         let mut typed = show.preset_types.keys();
         if let Some(id) = typed.find(|id| show.presets.get(id).is_none()) {
             return Err(format!("preset_types: there is no preset {id}"));

@@ -12,7 +12,7 @@ use lumora_engine::cues::CueList;
 use lumora_engine::library::Level;
 use lumora_engine::playback::Key;
 
-use crate::show::{Show, Slot};
+use crate::show::{retain_level, Show, Slot};
 
 /// The oldest go when there are more.
 const MOST: usize = 50;
@@ -156,6 +156,26 @@ impl Trash {
             self.0.remove(0);
         }
         Ok(())
+    }
+
+    /// Take units that are gone out of the levels that deleted presets left.
+    pub(crate) fn retain_levels(&mut self, stays: impl Fn(&String) -> bool) {
+        for thrown in &mut self.0 {
+            let What::Preset(id, used, left) = &thrown.what else {
+                continue;
+            };
+            let mut kept = left.clone();
+            for (_, _, level) in &mut kept {
+                retain_level(level, &stays);
+            }
+            if kept != *left {
+                let what = What::Preset(id.clone(), used.clone(), kept);
+                // It was written before with more in it, so it can be again.
+                if let Ok(new) = Thrown::new(thrown.number, what, thrown.alone.clone()) {
+                    *thrown = Arc::new(new);
+                }
+            }
+        }
     }
 
     pub fn remove(&mut self, number: u64) {

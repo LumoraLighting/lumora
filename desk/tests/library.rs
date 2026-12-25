@@ -320,3 +320,90 @@ fn an_older_show_opens_as_before() {
         assert!(now.get("effects").is_none() && now.get("engine_numbers").is_none());
     }
 }
+
+/// Effects with so many units in their steps that there is room for only `room`
+/// more levels for single units.
+fn full(r: &mut Runner, room: usize) {
+    for n in 0..5 {
+        let count = 100_000 - if n == 4 { room } else { 0 };
+        let units: Vec<String> = (0..count).map(|u| format!("x{u}")).collect();
+        let step = json!({
+            "units": units, "step_us": S, "in_us": 0, "dwell_us": 0, "decay_us": 0,
+            "on": {}, "off": {},
+        });
+        let effect = of(json!({ "Step": { "steps": [step] } }));
+        r.set_effect(&format!("full{n}"), &effect, 0).unwrap();
+    }
+}
+
+#[test]
+fn levels_of_presets_count_and_none_is_left_out_silently() {
+    let level = json!({ "Preset": "preset-1" });
+    let mut r = open("[]").unwrap();
+    for line in ["f 1 thru 2", "dimmer 20", "preset Low", "clear"] {
+        say(&mut r, line);
+    }
+    full(&mut r, 1);
+    // One value for all units takes no room.
+    r.set_effect("Even", &absolute(level.clone()), 0).unwrap();
+    let one = absolute(json!({ "Units": { ONE: 1 } }));
+    r.set_effect("One", &one, 0).unwrap();
+    say(&mut r, "delete effect One");
+
+    // A change of the preset makes it need more, which is said.
+    for line in ["f 1", "dimmer 20", "f 2", "dimmer 60"] {
+        say(&mut r, line);
+    }
+    let reply = say(&mut r, "preset Low");
+    assert!(reply.ends_with("so effect 6 Even is not played"), "{reply}");
+    assert_eq!(effects(&r)[5]["left_out"], true);
+    // Also a new one, or a change, that does not fit is refused.
+    let before = r.show();
+    for which in ["New", "Even"] {
+        let error = r
+            .set_effect(which, &absolute(level.clone()), 0)
+            .unwrap_err();
+        assert!(
+            error.starts_with("there are at most 500000 levels"),
+            "{error}"
+        );
+    }
+    assert_eq!(r.show(), before);
+
+    // The preset can be deleted all the same, and brought back.
+    let reply = say(&mut r, "delete preset Low");
+    assert!(
+        reply.ends_with("so effect 6 Even got no values from it"),
+        "{reply}"
+    );
+    let mut r = open(&r.show()).unwrap();
+    say(&mut r, "restore");
+    let levels = &effects(&r)[5]["effect"]["kind"]["Absolute"][0]["levels"];
+    assert_eq!(levels["dimmer"], level);
+}
+
+#[test]
+fn a_preset_comes_back_after_a_unit_has_left() {
+    let level = json!({ "Preset": "preset-1" });
+    let mut r = with_preset(absolute(level.clone()));
+    say(&mut r, "delete preset Low");
+    say(&mut r, "unpatch 2");
+    let mut r = open(&r.show()).unwrap();
+    say(&mut r, "restore 1");
+    let levels = &effects(&r)[0]["effect"]["kind"]["Absolute"][0]["levels"];
+    assert_eq!(levels["dimmer"], level);
+}
+
+#[test]
+fn undoing_a_new_effect_leaves_the_show_saved() {
+    let mut r = open("[]").unwrap();
+    r.saved();
+    r.set_effect("a", &relative(), 0).unwrap();
+    assert!(!r.is_saved());
+    say(&mut r, "undo");
+    assert!(r.is_saved());
+    // Saved now, the number is in the file.
+    let mut next = open(&r.show()).unwrap();
+    next.set_effect("b", &relative(), 0).unwrap();
+    assert_eq!(effects(&next)[0]["engine_number"], 2);
+}

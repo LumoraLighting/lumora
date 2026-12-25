@@ -222,13 +222,17 @@ struct Sent {
     curves: BTreeMap<String, Shape>,
     masters: Option<Masters>,
     /// The library that the engine has, and what it was made from.
-    library: Option<(Option<LibraryOf>, Library)>,
+    library: Option<SentLibrary>,
     patch: Option<Units>,
     outputs: Option<Routes>,
     values: BTreeMap<Key, u16>,
     /// What each speed master follows, number 1 first. `None` if not known.
     sources: Option<Vec<TempoSource>>,
 }
+
+/// What the library was made from, the library, and the ids of the effects
+/// that there was no room for in it.
+type SentLibrary = (Option<LibraryOf>, Library, Vec<String>);
 
 /// All that the values of the effects in the library come from.
 #[derive(PartialEq)]
@@ -1483,7 +1487,9 @@ impl Runner {
             "update" => self.editor.stored().cloned(),
             _ => None,
         };
+        let played = self.left_out().to_vec();
         self.tell(now_us, false)?;
+        reply += &self.newly_left_out(&played);
         if let Some((_, cue, written)) = updated {
             reply += &self.gone_ahead(&cue, &written, now_us)?;
         }
@@ -1499,6 +1505,30 @@ impl Runner {
             reply += &format!(". Universes: {:?}", self.universes);
         }
         Ok(reply)
+    }
+
+    /// The ids of the effects that the engine does not have, as there is no
+    /// room for them.
+    fn left_out(&self) -> &[String] {
+        self.sent.library.as_ref().map_or(&[], |(_, _, ids)| ids)
+    }
+
+    /// What to say about effects that were played before a change.
+    fn newly_left_out(&self, before: &[String]) -> String {
+        let new = self.left_out().iter().filter(|id| !before.contains(id));
+        let effects = &self.editor.show().effects;
+        let names: Vec<String> = new
+            .filter_map(|id| effects.get(id))
+            .map(|e| format!("effect {} {}", e.about.number, e.about.name))
+            .collect();
+        match names.is_empty() {
+            true => String::new(),
+            false => format!(
+                ". {}, so {} is not played",
+                editor::too_many_levels(),
+                names.join(", ")
+            ),
+        }
     }
 
     /// The one receiver that gets everything, whatever the show says.
@@ -1740,11 +1770,11 @@ impl Runner {
         });
         // Only made again if something that it comes from has changed.
         let sent = self.sent.library.as_ref();
-        let library = match sent {
-            Some((from, library)) if *from == of => library.clone(),
+        let (library, left_out) = match sent {
+            Some((from, library, left_out)) if *from == of => (library.clone(), left_out.clone()),
             _ => self.editor.library(),
         };
-        let new_library = sent.is_none_or(|(_, sent)| *sent != library);
+        let new_library = sent.is_none_or(|(_, sent, _)| *sent != library);
         let edit = Edit {
             whole,
             show: self.id.clone().filter(|_| whole),
@@ -1787,7 +1817,7 @@ impl Runner {
         self.sent.features = self.editor.show().features.clone();
         self.sent.curves = self.editor.show().curves.clone();
         self.sent.masters = Some(masters);
-        self.sent.library = Some((of, library));
+        self.sent.library = Some((of, library, left_out));
         self.sent.patch = Some(self.editor.patch().clone());
         self.sent.outputs = Some(self.editor.show().outputs.clone());
         self.sent.values = over;
@@ -2140,6 +2170,9 @@ impl Runner {
             let mut out = object(id, &e.about);
             out["engine_number"] = json!(e.holds.engine_number());
             out["effect"] = e.holds.json();
+            if self.left_out().contains(id) {
+                out["left_out"] = json!(true);
+            }
             out
         });
         let effects: Vec<Value> = effects.collect();

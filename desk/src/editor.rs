@@ -361,23 +361,36 @@ fn preset_level(show: &Show, sources: &Sources, id: &str, attribute: &str) -> li
     }
 }
 
-/// How many levels and steps are for single units, as [`library::check`] counts.
-fn unit_levels(effect: &library::Effect) -> usize {
-    let of = |levels: &BTreeMap<String, library::Level>| {
-        let units = levels.values().map(|level| match level {
-            library::Level::Units(units) => units.len(),
-            _ => 0,
-        });
-        units.sum::<usize>()
-    };
-    match &effect.kind {
-        library::Kind::Absolute(actions) => actions.iter().map(|a| of(&a.levels)).sum(),
-        library::Kind::Step(steps) => {
-            let steps = steps.steps.iter();
-            steps.map(|s| s.units.len() + of(&s.on) + of(&s.off)).sum()
-        }
-        library::Kind::Relative(_) | library::Kind::Random(_) => 0,
+/// What is said when effects do not all fit.
+pub(crate) fn too_many_levels() -> String {
+    format!(
+        "there are at most {} levels for single units in all effects",
+        library::MAX_UNIT_LEVELS
+    )
+}
+
+/// See [`Editor::library`]. The engine refuses all of them if there are too many
+/// levels for single units, so those that do not fit are not in it.
+fn expand(show: &Show, kinds: &Kinds) -> (library::Library, Vec<String>) {
+    let mut all = library::Library::new();
+    let mut left_out = Vec::new();
+    if show.effects.is_empty() {
+        return (all, left_out);
     }
+    let sources = Sources::new(kinds, &show.families, &show.variables);
+    let mut levels = 0;
+    for (id, object) in show.effects.iter() {
+        let stored = &object.holds;
+        let effect = stored.resolve(|id, name| preset_level(show, &sources, id, name));
+        let own = show::unit_levels(&effect);
+        if levels + own <= library::MAX_UNIT_LEVELS {
+            levels += own;
+            all.insert(stored.engine_number(), effect);
+        } else {
+            left_out.push(id.clone());
+        }
+    }
+    (all, left_out)
 }
 
 /// What presets give to units, also those that have no value of their own in
@@ -1970,34 +1983,30 @@ impl Editor {
         &self.state.show
     }
 
-    /// See [`Show::set_effect`]. One undo step.
+    /// See [`Show::set_effect`]. One undo step. Refused if, with the values of
+    /// its presets, it or another effect would no longer be played.
     pub fn set_effect(&mut self, text: &str, effect: &serde_json::Value) -> Result<String, String> {
+        let kinds = Kinds::new(self.patch(), &self.types);
         let mut id = String::new();
         self.edit(|s, _, _| {
+            let before = expand(&s.show, &kinds).1;
             id = s.show.set_effect(text, effect)?;
+            let after = expand(&s.show, &kinds).1;
+            if after.iter().any(|e| *e == id || !before.contains(e)) {
+                return Err(format!(
+                    "{}, and this goes over it with the values of its presets",
+                    too_many_levels()
+                ));
+            }
             Ok(String::new())
         })?;
         Ok(id)
     }
 
-    /// The effects as the engine plays them, with the values of presets in place.
-    pub(crate) fn library(&self) -> library::Library {
-        let show = &self.state.show;
-        let sources = Sources::new(&self.kinds, &show.families, &show.variables);
-        let mut all = library::Library::new();
-        let mut levels = 0;
-        for (_, object) in show.effects.iter() {
-            let stored = &object.holds;
-            let effect = stored.resolve(|id, name| preset_level(show, &sources, id, name));
-            // The engine refuses all of them if there are too many levels for
-            // single units, so those that do not fit are left out.
-            let own = unit_levels(&effect);
-            if levels + own <= library::MAX_UNIT_LEVELS {
-                levels += own;
-                all.insert(stored.engine_number(), effect);
-            }
-        }
-        all
+    /// The effects as the engine plays them, with the values of presets in place,
+    /// and the ids of those that there is no room for.
+    pub(crate) fn library(&self) -> (library::Library, Vec<String>) {
+        expand(&self.state.show, &self.kinds)
     }
 
     /// Another number means that something may have changed.
@@ -5886,18 +5895,34 @@ impl State {
             "preset" => {
                 let id = self.show.presets.find(word)?;
                 // Effects keep the values too, as they are now, which takes its layers.
+                // Where there is no room for them, the levels are left empty.
                 let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
+                let left_out = expand(&self.show, kinds).1;
+                let mut order: Vec<_> = self.show.effects.iter().collect();
+                // Those that are played come first.
+                order.sort_by_key(|(effect, _)| left_out.contains(effect));
+                let mut levels: usize = order.iter().map(|(_, o)| o.holds.unit_levels()).sum();
                 let mut kept = Vec::new();
                 let mut left = Vec::new();
-                for (effect, object) in self.show.effects.iter() {
+                let mut emptied = Vec::new();
+                for (effect, object) in order {
                     let mut stored = object.holds.clone();
-                    let changed = stored.let_go(&id, |name| {
+                    let mut changed = stored.let_go(&id, |name| {
                         preset_level(&self.show, &sources, &id, name)
                     });
-                    if !changed.is_empty() {
-                        kept.push((effect.clone(), stored));
-                        left.extend(changed.into_iter().map(|(at, l)| (effect.clone(), at, l)));
+                    if changed.is_empty() {
+                        continue;
                     }
+                    let before = object.holds.unit_levels();
+                    if levels - before + stored.unit_levels() > library::MAX_UNIT_LEVELS {
+                        stored = object.holds.clone();
+                        changed = stored.let_go(&id, |_| library::Level::Units(Arc::default()));
+                        let about = &object.about;
+                        emptied.push(format!("effect {} {}", about.number, about.name));
+                    }
+                    levels = levels - before + stored.unit_levels();
+                    kept.push((effect.clone(), stored));
+                    left.extend(changed.into_iter().map(|(at, l)| (effect.clone(), at, l)));
                 }
                 for (effect, stored) in kept {
                     let object = self.show.effects.get_mut(&effect);
@@ -5929,10 +5954,15 @@ impl State {
                 for hand in self.hands.0.values_mut() {
                     self.show.fit(hand, |_| true);
                 }
-                Ok(format!(
+                let mut reply = format!(
                     "preset {} deleted, cues keep their values",
                     gone.about.name
-                ))
+                );
+                if !emptied.is_empty() {
+                    let all = emptied.join(", ");
+                    reply += &format!(". {}, so {all} got no values from it", too_many_levels());
+                }
+                Ok(reply)
             }
             _ => Err(
                 "delete cue NUMBER, delete list NUMBER, delete group NAME, delete preset NAME or delete macro NAME. A number works for all"
