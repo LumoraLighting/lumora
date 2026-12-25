@@ -16,6 +16,7 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate-flate
 # Not on Linux, where it would need the ALSA headers, also for the checks.
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 midir = "0.10"
+cpal = "0.16"
 
 # For the run loop, see `midi.rs`. It is what midir has already.
 [target.'cfg(target_os = "macos")'.dependencies]

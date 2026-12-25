@@ -34,6 +34,7 @@ pub mod selection;
 pub mod show;
 pub mod snapshots;
 pub mod songs;
+pub mod sound;
 pub mod track;
 pub mod trash;
 pub mod web;
