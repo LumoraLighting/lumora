@@ -337,6 +337,11 @@ impl Stored {
         self.engine_number
     }
 
+    /// The effect, without the levels that are presets.
+    pub(crate) fn effect(&self) -> &library::Effect {
+        &self.effect
+    }
+
     /// The effect as it is in the file and for a page.
     pub fn json(&self) -> Value {
         let mut value = json!(self.effect);

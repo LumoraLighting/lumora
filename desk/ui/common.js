@@ -633,6 +633,25 @@ function spreadBy(apply) {
   return by;
 }
 
+/** Size and rate of the library effects. The commands are for all of them on the
+ *  selection, not for one. */
+function librarySliders() {
+  const size = slider("Size", "library size", { min: 1, max: 100, step: 1 }, (v) => [`effect size ${v}`], percent);
+  const rate = slider("Rate", "library rate", { min: 0, max: 400, step: 5 }, (v) => [`effect rate ${v}`], percent);
+  size.input.setAttribute("aria-label", "Size of library effects");
+  rate.input.setAttribute("aria-label", "Rate of library effects");
+  size.e.title = rate.e.title = "Of all library effects on the selection";
+  /** `now` has the size and rate in percent, or is `null` if none runs. The
+   *  rate is `null` on the beat, where it does not count. */
+  const draw = (now) => {
+    size.input.disabled = !now;
+    rate.input.disabled = (now?.rate ?? null) === null;
+    size.set(now?.size ?? 100, now ? undefined : "–");
+    rate.set(now?.rate ?? 100, !now ? "–" : now.rate === null ? "on beats" : undefined);
+  };
+  return { size, rate, draw };
+}
+
 /** Starting effects, and a row for each that runs. `e` has the elements. */
 function effectsPanel(e) {
   let shownMoves = null;
@@ -798,7 +817,10 @@ function effectsPanel(e) {
     row.follow = byChoice("Follow", (n) => each("follow", `by ${n}`));
     const varied = make("div", "varied");
     varied.append(master, row.sizeBy.e, row.speedBy.e, row.follow.e);
-    row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop, row.by.e, varied);
+    row.library = librarySliders();
+    row.ofLibrary = make("div", "of-library");
+    row.ofLibrary.append(row.library.size.e, row.library.rate.e);
+    row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop, row.by.e, varied, row.ofLibrary);
     if (stepped) row.e.append(row.steps.box);
     e.running.append(row.e);
     return row;
@@ -847,6 +869,10 @@ function effectsPanel(e) {
       if (library) row.name.textContent = `${TOGETHER[on]?.[0] ?? title(on)} ${effect.library}`;
       for (const e of [row.to.e, row.pace, row.speed.e, row.spread.e, row.by.e]) e.hidden = follow || library;
       row.follow.e.hidden = !follow;
+      row.ofLibrary.hidden = !library;
+      // `to` is the size of a library effect.
+      // `effect rate` is refused if any of them is on the beat.
+      if (library) row.library.draw({ size: effect.to, rate: state.library_on?.rate === null ? null : effect.rate });
       // A row can have several attributes, which can differ.
       const same = (key) => (names.every((n) => found.get(n)[key] === effect[key]) ? effect[key] : null);
       const masters = new Set(names.map((n) => found.get(n).master).filter((m) => m !== null));
