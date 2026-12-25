@@ -40,7 +40,7 @@ use serde_json::{json, Value};
 
 use crate::actions;
 use crate::apps;
-use crate::beat::{Estimate, Frames, Tracker};
+use crate::beat::{scaled, Estimate, Frames, Tracker};
 use crate::canvas::{self, Page};
 use crate::clock::Reading;
 use crate::controls::{check_input, Control, Fader, Moved};
@@ -442,6 +442,9 @@ pub struct Runner {
     /// one, and what is heard of it.
     sound: sound::View,
     sound_said: BTreeSet<String>,
+    /// What the beat of the sound is taken at: 0.5, 1 or 2 times its tempo.
+    /// Not saved, as on the page.
+    sound_scale: f64,
     ear: Option<Ear>,
 }
 
@@ -482,6 +485,8 @@ struct Ear {
     count: u64,
     /// How many samples up to now are zeros.
     zeros: u64,
+    /// The beat last sent, as [`scaled`] takes it.
+    last: Option<f64>,
 }
 
 impl Ear {
@@ -498,6 +503,7 @@ impl Ear {
             tracker,
             count: 0,
             zeros: 0,
+            last: None,
         }
     }
 
@@ -508,8 +514,9 @@ impl Ear {
     }
 
     /// Take in a block. Returns what it sounds like, about four times a second,
-    /// and when the sound was heard that this goes by.
-    fn hear(&mut self, block: &sound::Block) -> Vec<(Estimate, Instant)> {
+    /// scaled by `factor` as [`scaled`] does, and when the sound was heard that
+    /// this goes by.
+    fn hear(&mut self, block: &sound::Block, factor: f64) -> Vec<(Estimate, Instant)> {
         self.next += block.samples.len() as u64;
         for &v in &block.samples {
             self.zeros = if v == 0.0 { self.zeros + 1 } else { 0 };
@@ -523,10 +530,12 @@ impl Ear {
                 continue;
             }
             if let Some(estimate) = self.tracker.estimate() {
+                let shown = scaled(estimate, factor, self.last);
+                self.last = Some(shown.beat);
                 // The end of the frame is in this block.
                 let into = (self.from + frame.end).saturating_sub(block.first);
                 let into = Duration::from_secs_f64(into as f64 / f64::from(self.rate));
-                found.push((estimate, block.at + into));
+                found.push((shown, block.at + into));
             }
         }
         found
@@ -677,6 +686,7 @@ impl Runner {
             midi_said: BTreeSet::new(),
             sound: sound::View::default(),
             sound_said: BTreeSet::new(),
+            sound_scale: 1.0,
             ear: None,
             linked: RefCell::new(None),
             places: RefCell::new(None),
@@ -1443,7 +1453,8 @@ impl Runner {
         if !self.ear.as_ref().is_some_and(|e| e.goes_on(name, block)) {
             self.ear = Some(Ear::new(name, block));
         }
-        let found = self.ear.as_mut().map(|e| e.hear(block));
+        let factor = self.sound_scale;
+        let found = self.ear.as_mut().map(|e| e.hear(block, factor));
         for (Estimate { tempo, beat }, at) in found.unwrap_or_default() {
             let ago = at.elapsed();
             if ago > Duration::from_secs(1) {
@@ -1522,6 +1533,13 @@ impl Runner {
     }
 
     /// `sound`
+    /// `sound beat half`, `sound beat double` and `sound beat normal`. Not a
+    /// change of the show, so it is not saved nor taken back.
+    fn sound_beat(&mut self, factor: f64, name: &str) -> Reply {
+        self.sound_scale = factor;
+        Reply::Text(format!("the beat of the sound is {name}"))
+    }
+
     fn sound_text(&self) -> String {
         let mut lines: Vec<String> = self.sound.problem.iter().cloned().collect();
         for (name, used, missing, why) in self.sound_inputs() {
@@ -2122,6 +2140,9 @@ impl Runner {
             ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
             ("midi", "") => return Ok(Reply::Text(self.midi_text())),
             ("sound", "") => return Ok(Reply::Text(self.sound_text())),
+            ("sound", "beat half") => return Ok(self.sound_beat(0.5, "half")),
+            ("sound", "beat double") => return Ok(self.sound_beat(2.0, "double")),
+            ("sound", "beat normal") => return Ok(self.sound_beat(1.0, "normal")),
             ("osc", words) => {
                 let order = osc::order(words).ok_or_else(|| actions::wrong_use("osc"))?;
                 return Ok(Reply::Osc(order));
