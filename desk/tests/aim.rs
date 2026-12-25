@@ -1035,3 +1035,19 @@ fn without_pan_and_tilt_in_degrees_the_beam_is_that_of_the_lamp() {
     run(&mut r, "turn 4 180 0 0");
     beams(&r, 4, [0.0, 0.0, 1.0]);
 }
+
+#[test]
+fn the_beam_in_the_state_is_where_the_light_is_now() {
+    let mut r = rigged();
+    run(&mut r, "place 1 0 0 6");
+    // At 45 degrees of tilt it goes upstage and down alike.
+    for line in ["f 1", "tilt 45deg"] {
+        run(&mut r, line);
+    }
+    beams(&r, 1, [0.0, 1.0, -1.0]);
+    // An offset lies on top of the value and moves the beam.
+    run(&mut r, "offset tilt -45deg");
+    beams(&r, 1, [0.0, 0.0, -1.0]);
+    run(&mut r, "offset off");
+    beams(&r, 1, [0.0, 1.0, -1.0]);
+}
