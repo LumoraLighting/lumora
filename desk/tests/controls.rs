@@ -361,6 +361,8 @@ fn only_what_plays_selects_sets_values_or_runs_effects_is_taken() {
         "key T tap",
         "map cc:1:2 master",
         "wait 2",
+        "undo",
+        "redo",
         "record",
         "help",
         "fly",
@@ -588,6 +590,8 @@ fn a_command_of_the_wrong_kind_in_a_show_file_is_not_run() {
         "output 1 off",
         "store 3",
         "map cc:1:1 master",
+        "undo",
+        " redo ",
     ];
     let mut r = by_hand(&desk(), |show| {
         for (i, line) in lines.iter().enumerate() {
@@ -662,4 +666,61 @@ fn a_macro_keeps_the_last_move_of_a_fader_and_no_variable() {
     }
     let reply = run(&mut r, "macro Fade");
     assert!(reply.ends_with("has 1 steps"), "{reply}");
+}
+
+#[test]
+fn a_button_cannot_take_back_that_an_output_was_turned_off() {
+    let mut r = desk();
+    run(&mut r, "output 1 off");
+    for line in ["undo", "redo"] {
+        let e = refused(&mut r, &format!("map note:1:1 do {line}"));
+        assert!(e.starts_with("an input cannot do"), "{e}");
+    }
+    let mut r = by_hand(&r, |show| {
+        show["controls"] = json!({
+            "note:1:1": { "button": { "press": [{ "text": "undo" }] } },
+        });
+    });
+    // So that there is something to undo.
+    run(&mut r, "output 1 sacn");
+    run(&mut r, "output 1 off");
+    let before = r.show();
+    assert!(r.control("note:1:1", 1.0, 0).is_err());
+    assert_eq!(r.show(), before);
+}
+
+#[test]
+fn a_song_that_an_input_plays_cannot_undo_or_reach_the_output() {
+    for command in ["undo", " redo", "output 1 off", "save"] {
+        let mut r = by_hand(&desk(), |show| {
+            show["songs"] = json!([{ "name": "One", "command": [{ "text": command }] }]);
+            show["controls"] = json!({
+                "note:1:1": { "button": { "press": [{ "text": "song next" }] } },
+            });
+        });
+        run(&mut r, "output 1 off");
+        let before = r.show();
+        assert!(r.control("note:1:1", 1.0, 0).is_err(), "{command}");
+        assert_eq!(r.show(), before, "{command}");
+    }
+}
+
+#[test]
+fn an_input_that_is_down_when_it_becomes_a_button_does_not_press() {
+    for before in [None, Some("master")] {
+        let mut r = desk();
+        if let Some(fader) = before {
+            run(&mut r, &format!("map note:1:1 {fader}"));
+        }
+        moved(&mut r, "note:1:1", 1.0);
+        run(&mut r, "map note:1:1 do blackout");
+        run(&mut r, "map note:1:1 let go blackout");
+        moved(&mut r, "note:1:1", 0.8);
+        assert!(!dark(&r), "{before:?}");
+        // It pressed nothing, so there is nothing to let go.
+        moved(&mut r, "note:1:1", 0.0);
+        assert!(!dark(&r), "{before:?}");
+        moved(&mut r, "note:1:1", 1.0);
+        assert!(dark(&r), "{before:?}");
+    }
 }

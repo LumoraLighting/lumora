@@ -1122,9 +1122,13 @@ pub fn name_of(line: &str) -> Option<&'static str> {
 
 /// Whether a button of a MIDI or OSC control can do this: what plays, selects,
 /// sets values or runs effects. `sets` is whether the first word is something
-/// that a unit can do.
+/// that a unit can do. Not undo and redo: they can bring back where the light
+/// was sent before, and inputs come over the network.
 pub fn for_control(line: &str, sets: bool) -> bool {
     let word = line.split(' ').next().unwrap_or_default();
+    if matches!(word, "undo" | "redo") {
+        return false;
+    }
     match action_of(line) {
         Some(a) => matches!(a.kind, Play | Select | Values | Effects),
         // A value of the units is not in the list by name.
