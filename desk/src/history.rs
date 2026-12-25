@@ -114,7 +114,8 @@ pub struct Step {
 fn plain(show: &Show) -> Value {
     let mut value = serde_json::from_str(&show.dumps()).unwrap_or(Value::Null);
     if let Value::Object(parts) = &mut value {
-        for part in ["tempo", "pages", "plugins"] {
+        // Nor the numbers of effects that were given.
+        for part in ["tempo", "pages", "plugins", "engine_numbers"] {
             parts.remove(part);
         }
         // Nor the tempos of the other speed masters.
@@ -274,6 +275,7 @@ impl Step {
         }
         let mut new = Show::loads(&value.to_string())?;
         new.variables.keep_made(&show.variables);
+        new.keep_engine_numbers(show);
         new.tempo = show.tempo;
         new.keep_speed_tempos(show);
         let list = if new.lists.contains_key(&list) {

@@ -1,5 +1,5 @@
-//! A show: cue lists, named groups, presets, targets, variables, the tempo and the
-//! patch in one file.
+//! A show: cue lists, named groups, presets, effects, targets, variables, the
+//! tempo and the patch in one file.
 //!
 //! A cue keeps the value of a preset as well as its name, so cues play without
 //! looking presets up. Changing a preset rewrites the cues that use it.
@@ -23,6 +23,7 @@ use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList};
 pub use lumora_engine::cues::{MAX_TEMPO, MIN_TEMPO};
 use lumora_engine::effects::{self, DEFAULT_TEMPO, SPEED_MASTERS, VARIABLES};
+use lumora_engine::library;
 use lumora_engine::playback::{Key, Mix, Shape, NORMAL};
 use lumora_engine::rig::{self, Units};
 use lumora_engine::route::Routes;
@@ -192,6 +193,257 @@ impl Level {
 
 /// Attribute name to level.
 pub type Preset = BTreeMap<String, Level>;
+
+/// Where a level is in an effect: the part, the index of the action or step, and
+/// the attribute. The parts are [`IN_ACTION`], [`IN_ON`] and [`IN_OFF`].
+pub(crate) type Slot = (u8, usize, String);
+const IN_ACTION: u8 = 0;
+const IN_ON: u8 = 1;
+const IN_OFF: u8 = 2;
+
+/// In the JSON of an effect, `{"Preset": id}` in place of a level.
+const PRESET: &str = "Preset";
+
+/// What an effect of the show holds: the effect as the engine has it, apart from
+/// the levels that are presets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    /// What the engine and the cues know it by. Never used again.
+    engine_number: u16,
+    /// Where a level is a preset, this has [`library::Level::Background`].
+    effect: library::Effect,
+    /// The id of the preset for each such level.
+    presets: BTreeMap<Slot, String>,
+}
+
+/// The levels of the actions and of the states of the steps.
+fn levels_mut(
+    effect: &mut library::Effect,
+) -> Vec<(u8, usize, &mut BTreeMap<String, library::Level>)> {
+    match &mut effect.kind {
+        library::Kind::Absolute(actions) => {
+            let all = actions.iter_mut().enumerate();
+            all.map(|(i, a)| (IN_ACTION, i, &mut a.levels)).collect()
+        }
+        library::Kind::Step(steps) => {
+            let all = steps.steps.iter_mut().enumerate();
+            all.flat_map(|(i, s)| [(IN_ON, i, &mut s.on), (IN_OFF, i, &mut s.off)])
+                .collect()
+        }
+        library::Kind::Relative(_) | library::Kind::Random(_) => Vec::new(),
+    }
+}
+
+/// Take `{"Preset": id}` out of the levels in the JSON of an effect.
+fn take_presets(value: &mut Value) -> Result<BTreeMap<Slot, String>, String> {
+    let mut found = BTreeMap::new();
+    let mut take = |part, at, levels: Option<&mut Value>| {
+        let levels = levels.and_then(Value::as_object_mut);
+        for (attribute, level) in levels.into_iter().flatten() {
+            let Some(preset) = level.get(PRESET) else {
+                continue;
+            };
+            let alone = level.as_object().is_some_and(|l| l.len() == 1);
+            let id = preset.as_str().filter(|_| alone);
+            let id = id.ok_or("a preset level is {\"Preset\": ID}")?;
+            found.insert((part, at, attribute.clone()), id.to_string());
+            *level = json!("Background");
+        }
+        Ok::<(), String>(())
+    };
+    let Some(kind) = value.get_mut("kind") else {
+        return Ok(found);
+    };
+    if let Some(actions) = kind.get_mut("Absolute").and_then(Value::as_array_mut) {
+        for (i, action) in actions.iter_mut().enumerate() {
+            take(IN_ACTION, i, action.get_mut("levels"))?;
+        }
+    }
+    let steps = kind.get_mut("Step").and_then(|s| s.get_mut("steps"));
+    if let Some(steps) = steps.and_then(Value::as_array_mut) {
+        for (i, step) in steps.iter_mut().enumerate() {
+            take(IN_ON, i, step.get_mut("on"))?;
+            take(IN_OFF, i, step.get_mut("off"))?;
+        }
+    }
+    Ok(found)
+}
+
+/// Whether all that is in `given` is in `read` too. The engine skips what it does
+/// not know, which would be lost at the next save.
+fn all_read(given: &Value, read: &Value) -> bool {
+    match (given, read) {
+        (Value::Object(a), Value::Object(b)) => a
+            .iter()
+            .all(|(k, v)| b.get(k).is_some_and(|w| all_read(v, w))),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(v, w)| all_read(v, w))
+        }
+        _ => true,
+    }
+}
+
+/// How many levels and steps are for single units, as [`library::check`] counts.
+pub(crate) fn unit_levels(effect: &library::Effect) -> usize {
+    let of = |levels: &BTreeMap<String, library::Level>| {
+        let units = levels.values().map(|level| match level {
+            library::Level::Units(units) => units.len(),
+            _ => 0,
+        });
+        units.sum::<usize>()
+    };
+    match &effect.kind {
+        library::Kind::Absolute(actions) => actions.iter().map(|a| of(&a.levels)).sum(),
+        library::Kind::Step(steps) => {
+            let steps = steps.steps.iter();
+            steps.map(|s| s.units.len() + of(&s.on) + of(&s.off)).sum()
+        }
+        library::Kind::Relative(_) | library::Kind::Random(_) => 0,
+    }
+}
+
+/// Take out of a level the units and cells that do not stay.
+pub(crate) fn retain_level(level: &mut library::Level, stays: impl Fn(&String) -> bool) {
+    if let library::Level::Units(units) = level {
+        if !units.keys().all(&stays) {
+            Arc::make_mut(units).retain(|unit, _| stays(unit));
+        }
+    }
+}
+
+impl Stored {
+    /// Without what presets add, see [`unit_levels`].
+    pub(crate) fn unit_levels(&self) -> usize {
+        unit_levels(&self.effect)
+    }
+
+    /// Whether it can be played is for [`Show::check_effects`].
+    fn parse(engine_number: u16, value: &Value) -> Result<Stored, String> {
+        let mut value = value.clone();
+        let presets = take_presets(&mut value)?;
+        let effect = library::Effect::deserialize(&value).map_err(|e| e.to_string())?;
+        let read = serde_json::to_value(&effect).map_err(|e| e.to_string())?;
+        if !all_read(&value, &read) {
+            return Err("it has something that is not known".into());
+        }
+        Ok(Stored {
+            engine_number,
+            effect,
+            presets,
+        })
+    }
+
+    pub fn engine_number(&self) -> u16 {
+        self.engine_number
+    }
+
+    /// The effect as it is in the file and for a page.
+    pub fn json(&self) -> Value {
+        let mut value = json!(self.effect);
+        for ((part, at, attribute), id) in &self.presets {
+            let kind = &mut value["kind"];
+            let levels = match *part {
+                IN_ACTION => &mut kind["Absolute"][*at]["levels"],
+                IN_ON => &mut kind["Step"]["steps"][*at]["on"],
+                _ => &mut kind["Step"]["steps"][*at]["off"],
+            };
+            levels[attribute] = json!({ PRESET: id });
+        }
+        value
+    }
+
+    /// The ids of the presets that are levels.
+    pub fn presets(&self) -> impl Iterator<Item = &String> {
+        self.presets.values()
+    }
+
+    /// The effect as the engine plays it, with `of` a preset and an attribute in
+    /// place of each preset.
+    pub(crate) fn resolve(
+        &self,
+        mut of: impl FnMut(&str, &str) -> library::Level,
+    ) -> library::Effect {
+        let mut effect = self.effect.clone();
+        for (part, at, levels) in levels_mut(&mut effect) {
+            for (attribute, level) in levels {
+                if let Some(id) = self.presets.get(&(part, at, attribute.clone())) {
+                    *level = of(id, attribute);
+                }
+            }
+        }
+        effect
+    }
+
+    /// Put levels in place of a preset, and give what was changed.
+    pub(crate) fn let_go(
+        &mut self,
+        preset: &str,
+        mut of: impl FnMut(&str) -> library::Level,
+    ) -> Vec<(Slot, library::Level)> {
+        let mut changed = Vec::new();
+        for (part, at, levels) in levels_mut(&mut self.effect) {
+            for (attribute, level) in levels {
+                let slot = (part, at, attribute.clone());
+                if self.presets.get(&slot).is_some_and(|id| id == preset) {
+                    *level = of(attribute);
+                    changed.push((slot, level.clone()));
+                }
+            }
+        }
+        for (slot, _) in &changed {
+            self.presets.remove(slot);
+        }
+        changed
+    }
+
+    /// Make a level the preset again, if it still is what [`Stored::let_go`] put.
+    pub(crate) fn take_again(&mut self, preset: &str, slot: &Slot, was: &library::Level) {
+        for (part, at, levels) in levels_mut(&mut self.effect) {
+            if (part, at) != (slot.0, slot.1) || self.presets.contains_key(slot) {
+                continue;
+            }
+            if let Some(level) = levels.get_mut(&slot.2).filter(|l| *l == was) {
+                *level = library::Level::Background;
+                self.presets.insert(slot.clone(), preset.to_string());
+            }
+        }
+    }
+
+    /// Take out of the steps and levels the units and cells that do not stay.
+    pub(crate) fn retain_units(&mut self, stays: impl Fn(&String) -> bool) {
+        if let library::Kind::Step(steps) = &mut self.effect.kind {
+            for step in &mut steps.steps {
+                step.units.retain(&stays);
+            }
+        }
+        for (_, _, levels) in levels_mut(&mut self.effect) {
+            for level in levels.values_mut() {
+                retain_level(level, &stays);
+            }
+        }
+    }
+}
+
+/// The highest number that was given. It is not a change of the show, so two
+/// shows that differ only in it are the same, and Undo leaves a show saved.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Given(pub u16);
+
+impl PartialEq for Given {
+    fn eq(&self, _: &Given) -> bool {
+        true
+    }
+}
+
+impl Eq for Given {}
+
+/// An effect in a file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EffectPart {
+    engine_number: u16,
+    effect: Value,
+}
 
 /// Which lamps a preset is for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,6 +691,12 @@ pub struct Show {
     /// By the id of the preset, for those that are recorded in layers. Changed
     /// with [`Show::set_preset_shared`].
     pub(crate) preset_shared: BTreeMap<String, Layers>,
+    /// Changed with [`Show::set_effect`]. Their levels can point to a preset by
+    /// its id.
+    pub effects: Objects<Stored>,
+    /// The highest number that the engine knew an effect by. Cues have these
+    /// numbers, so none is given again, and Undo does not take that back.
+    pub(crate) engine_numbers: Given,
     /// Groups of attributes that people have made, by name. An attribute is in no
     /// more than one.
     pub features: BTreeMap<String, BTreeSet<String>>,
@@ -579,6 +837,8 @@ impl Default for Show {
             presets: Objects::new("preset"),
             preset_types: BTreeMap::new(),
             preset_shared: BTreeMap::new(),
+            effects: Objects::new("effect"),
+            engine_numbers: Given::default(),
             features: BTreeMap::new(),
             families: Families::new(),
             curves: BTreeMap::new(),
@@ -695,6 +955,76 @@ impl Show {
         Ok(())
     }
 
+    /// Do not give a number again that `other` has given.
+    pub(crate) fn keep_engine_numbers(&mut self, other: &Show) {
+        self.engine_numbers.0 = self.engine_numbers.0.max(other.engine_numbers.0);
+    }
+
+    /// Save the effect for `NAME`, `NUMBER` or `NUMBER NAME`, or change the one
+    /// that is there, and give its id. `effect` is as the engine has it, where a
+    /// level can also be `{"Preset": id}`. Nothing changes if it is refused.
+    pub fn set_effect(&mut self, text: &str, effect: &Value) -> Result<String, String> {
+        let mut new = Stored::parse(0, effect)?;
+        if let Some(id) = new.presets().find(|id| self.presets.get(id).is_none()) {
+            return Err(format!("there is no preset {id}"));
+        }
+        let mut next = Show {
+            effects: self.effects.clone(),
+            ..Show::default()
+        };
+        let before = next.effects.ids();
+        let id = next.effects.make_with(text, || new.clone())?;
+        let mut made = self.engine_numbers.0;
+        new.engine_number = match before.contains(&id) {
+            true => next.effects.get(&id).map_or(0, |e| e.holds.engine_number),
+            false => {
+                made = made.checked_add(1).ok_or_else(|| {
+                    format!(
+                        "a show can make {} effects, and a number is not used again",
+                        u16::MAX
+                    )
+                })?;
+                made
+            }
+        };
+        next.effects.get_mut(&id).ok_or("the effect is gone")?.holds = new;
+        next.check_effects()?;
+        self.effects = next.effects;
+        self.engine_numbers.0 = made;
+        Ok(id)
+    }
+
+    /// Whether the engine can play all effects, apart from what presets add.
+    pub(crate) fn check_effects(&self) -> Result<(), String> {
+        if self.effects.len() > library::MAX_EFFECTS {
+            return Err(format!("there can be {} effects", library::MAX_EFFECTS));
+        }
+        let mut all = library::Library::new();
+        for (_, object) in self.effects.iter() {
+            let stored = &object.holds;
+            let number = stored.engine_number;
+            if all.insert(number, stored.effect.clone()).is_some() {
+                return Err(format!("two effects have engine number {number}"));
+            }
+        }
+        library::check(&all)
+    }
+
+    /// Delete the effect with this id, so that it can be brought back, and give
+    /// its name.
+    pub fn delete_effect(&mut self, id: &str) -> Result<String, String> {
+        let mut alone = Show {
+            effects: self.effects.only(id),
+            ..Show::default()
+        };
+        let gone = self.effects.remove(id);
+        let gone = gone.ok_or_else(|| format!("no effect {id}"))?;
+        // As it is read again.
+        alone.engine_numbers.0 = gone.holds.engine_number;
+        self.deleted.put(What::Effect(id.to_string()), alone)?;
+        Ok(gone.about.name)
+    }
+
     /// Where the unit with this id hangs, if that has been said.
     pub fn place(&self, unit: &str) -> Option<Place> {
         self.places.get(unit).copied()
@@ -803,7 +1133,8 @@ impl Show {
         id
     }
 
-    /// Take units out of the groups and presets. A group without units goes too.
+    /// Take units out of the groups, presets and effects. A group without units
+    /// goes too.
     pub fn remove_units(&mut self, units: &[String]) {
         // One that was empty before stays.
         let had = |ids: &Vec<String>| !ids.is_empty();
@@ -822,6 +1153,11 @@ impl Show {
             }
         }
         self.places.retain(|id, _| !units.contains(id));
+        for effect in self.effects.all_mut() {
+            effect.holds.retain_units(stays);
+        }
+        // So that a preset that is brought back still finds what it left.
+        self.deleted.retain_levels(stays);
     }
 
     pub fn dumps(&self) -> String {
@@ -849,6 +1185,7 @@ impl Show {
             ("macros", self.macros.register()),
             ("masters", self.masters.register()),
             ("targets", self.targets.register()),
+            ("effects", self.effects.register()),
         ] {
             if let Some(register) = register {
                 objects.insert(kind.into(), json!(register));
@@ -1008,8 +1345,24 @@ impl Show {
             true => String::new(),
             false => format!(",\"lists\":{}", Value::Object(lists)),
         };
+        let effects = self.effects.iter().map(|(id, e)| {
+            let number = e.holds.engine_number;
+            let effect = e.holds.json();
+            (
+                id.clone(),
+                json!({ "engine_number": number, "effect": effect }),
+            )
+        });
+        let effects: Map<String, Value> = effects.collect();
+        let mut effects = match effects.is_empty() {
+            true => String::new(),
+            false => format!(",\"effects\":{}", Value::Object(effects)),
+        };
+        if self.engine_numbers.0 > 0 {
+            effects += &format!(",\"engine_numbers\":{}", self.engine_numbers.0);
+        }
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{families}{curves}{masters}{keys}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -1039,6 +1392,12 @@ impl Show {
         for id in show.lists.values().flat_map(|l| l.cues.linked_presets()) {
             if show.presets.get(&id).is_none() {
                 return Err(format!("a cue uses preset {id}, which does not exist"));
+            }
+        }
+        for (_, effect) in show.effects.iter() {
+            let mut presets = effect.holds.presets();
+            if let Some(id) = presets.find(|id| show.presets.get(id).is_none()) {
+                return Err(format!("an effect uses preset {id}, which does not exist"));
             }
         }
         // The preset decides if a file was edited by hand.
@@ -1085,6 +1444,7 @@ impl Show {
         let mut masters: BTreeMap<String, Hold> = BTreeMap::new();
         let mut shared: BTreeMap<String, Layers> = BTreeMap::new();
         let mut targets: BTreeMap<String, Point> = BTreeMap::new();
+        let mut effects: BTreeMap<String, Stored> = BTreeMap::new();
         for (key, value) in &data {
             match key.as_str() {
                 "cues" => {
@@ -1166,6 +1526,19 @@ impl Show {
                         return Err("curves: the points must go from left to right".into());
                     }
                 }
+                "effects" => {
+                    let all: BTreeMap<String, EffectPart> =
+                        BTreeMap::deserialize(value).map_err(|e| format!("effects: {e}"))?;
+                    for (id, part) in all {
+                        let stored = Stored::parse(part.engine_number, &part.effect);
+                        let stored = stored.map_err(|e| format!("effects: {id}: {e}"))?;
+                        effects.insert(id, stored);
+                    }
+                }
+                "engine_numbers" => {
+                    let made = value.as_u64().and_then(|n| u16::try_from(n).ok());
+                    show.engine_numbers.0 = made.ok_or("engine_numbers must be 0 to 65535")?;
+                }
                 "masters" => {
                     masters = BTreeMap::deserialize(value).map_err(|e| format!("masters: {e}"))?;
                 }
@@ -1205,6 +1578,13 @@ impl Show {
         show.macros = Objects::load("macro", macros, objects.macros)?;
         show.masters = Objects::load("master", masters, objects.masters)?;
         show.targets = Objects::load("target", targets, objects.targets)?;
+        show.effects = Objects::load("effect", effects, objects.effects)?;
+        show.check_effects().map_err(|e| format!("effects: {e}"))?;
+        // Also without the count, as after Undo, none is given again.
+        let deleted = show.deleted.iter().map(|t| t.alone.engine_numbers.0);
+        let here = show.effects.iter().map(|(_, e)| e.holds.engine_number);
+        let highest = deleted.chain(here).max().unwrap_or(0);
+        show.engine_numbers.0 = show.engine_numbers.0.max(highest);
         let mut typed = show.preset_types.keys();
         if let Some(id) = typed.find(|id| show.presets.get(id).is_none()) {
             return Err(format!("preset_types: there is no preset {id}"));
@@ -1226,6 +1606,7 @@ struct Registers {
     macros: Register,
     masters: Register,
     targets: Register,
+    effects: Register,
     lists_gone: BTreeSet<u64>,
 }
 

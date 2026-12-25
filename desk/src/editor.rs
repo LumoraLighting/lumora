@@ -31,6 +31,7 @@ use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_UNIT};
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::formula::Formula;
+use lumora_engine::library;
 use lumora_engine::masters::Does;
 use lumora_engine::playback::{Key, Mix, Shape, NORMAL};
 use lumora_engine::profile::{Physical, Profile, Transition, Unit as Real};
@@ -308,6 +309,88 @@ impl Kinds {
         }
         out
     }
+}
+
+/// What a preset is as a level of an effect, for an attribute: one value if all
+/// units and cells that can have it get the same, else one for each.
+fn preset_level(show: &Show, sources: &Sources, id: &str, attribute: &str) -> library::Level {
+    let Some(object) = show.presets.get(id) else {
+        return library::Level::Units(Arc::default());
+    };
+    let preset = &object.holds;
+    let layers = show.preset_shared(id);
+    // Without layers this is for every unit, whatever is patched.
+    if let (None, Some(Level::All(v))) = (layers, preset.get(attribute)) {
+        let cell = |name: &String| matches!(cells::plain(name), (p, Some(_)) if p == attribute);
+        if !preset.keys().any(cell) {
+            return library::Level::Value(*v);
+        }
+    }
+    let taking = sources.of(preset, layers);
+    let mut units = BTreeMap::new();
+    let mut without = false;
+    for unit in &sources.kinds.order {
+        let Some(profile) = sources.kinds.profile(unit) else {
+            continue;
+        };
+        // `None` if it cannot have it, and then `Some(None)` if it gets none.
+        let value = |name: String| {
+            let key = (unit.clone(), name);
+            sources.kinds.takes(&key).then(|| taking.value(&key))
+        };
+        let whole = value(attribute.to_string());
+        match whole {
+            Some(Some(v)) => drop(units.insert(unit.clone(), v)),
+            Some(None) => without = true,
+            None => {}
+        }
+        for &cell in profile.cells() {
+            match value(format!("{attribute}.{cell}")) {
+                // One that is as its unit needs none of its own.
+                Some(Some(v)) if whole != Some(Some(v)) => {
+                    units.insert(cells::id(unit, Some(cell)), v);
+                }
+                Some(None) => without = true,
+                _ => {}
+            }
+        }
+    }
+    match units.values().next() {
+        Some(&v) if !without && units.values().all(|&other| other == v) => library::Level::Value(v),
+        _ => library::Level::Units(Arc::new(units)),
+    }
+}
+
+/// What is said when effects do not all fit.
+pub(crate) fn too_many_levels() -> String {
+    format!(
+        "there are at most {} levels for single units in all effects",
+        library::MAX_UNIT_LEVELS
+    )
+}
+
+/// See [`Editor::library`]. The engine refuses all of them if there are too many
+/// levels for single units, so those that do not fit are not in it.
+fn expand(show: &Show, kinds: &Kinds) -> (library::Library, Vec<String>) {
+    let mut all = library::Library::new();
+    let mut left_out = Vec::new();
+    if show.effects.is_empty() {
+        return (all, left_out);
+    }
+    let sources = Sources::new(kinds, &show.families, &show.variables);
+    let mut levels = 0;
+    for (id, object) in show.effects.iter() {
+        let stored = &object.holds;
+        let effect = stored.resolve(|id, name| preset_level(show, &sources, id, name));
+        let own = show::unit_levels(&effect);
+        if levels + own <= library::MAX_UNIT_LEVELS {
+            levels += own;
+            all.insert(stored.engine_number(), effect);
+        } else {
+            left_out.push(id.clone());
+        }
+    }
+    (all, left_out)
 }
 
 /// What presets give to units, also those that have no value of their own in
@@ -1900,6 +1983,32 @@ impl Editor {
         &self.state.show
     }
 
+    /// See [`Show::set_effect`]. One undo step. Refused if, with the values of
+    /// its presets, it or another effect would no longer be played.
+    pub fn set_effect(&mut self, text: &str, effect: &serde_json::Value) -> Result<String, String> {
+        let kinds = Kinds::new(self.patch(), &self.types);
+        let mut id = String::new();
+        self.edit(|s, _, _| {
+            let before = expand(&s.show, &kinds).1;
+            id = s.show.set_effect(text, effect)?;
+            let after = expand(&s.show, &kinds).1;
+            if after.iter().any(|e| *e == id || !before.contains(e)) {
+                return Err(format!(
+                    "{}, and this goes over it with the values of its presets",
+                    too_many_levels()
+                ));
+            }
+            Ok(String::new())
+        })?;
+        Ok(id)
+    }
+
+    /// The effects as the engine plays them, with the values of presets in place,
+    /// and the ids of those that there is no room for.
+    pub(crate) fn library(&self) -> (library::Library, Vec<String>) {
+        expand(&self.state.show, &self.kinds)
+    }
+
     /// Another number means that something may have changed.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -1917,6 +2026,7 @@ impl Editor {
             let tempo = self.state.show.tempo;
             let mut show = Show { tempo, ..show };
             show.keep_speed_tempos(&self.state.show);
+            show.keep_engine_numbers(&self.state.show);
             self.state.show = show;
             self.revision += 1;
             self.patched();
@@ -1926,6 +2036,7 @@ impl Editor {
         let _ = self.edit(|s, _, _| {
             let mut show = show;
             show.keep_speed_tempos(&s.show);
+            show.keep_engine_numbers(&s.show);
             s.show = show;
             if !s.show.lists.contains_key(&s.list) {
                 s.list = MAIN;
@@ -2164,6 +2275,7 @@ impl Editor {
             }
             ("groups", []) => Ok(self.groups()),
             ("presets", []) => Ok(self.presets()),
+            ("effects", []) => Ok(self.effects()),
             ("group", [_, ..]) => {
                 let kinds = self.kinds.clone();
                 self.edit(|s, selection, _| s.group(rest, selection, &kinds))
@@ -2214,7 +2326,8 @@ impl Editor {
             }
             ("delete", [what, _, ..]) => {
                 let which = args[1..].join(" ");
-                self.edit(|s, _, _| s.delete(what, &which))
+                let kinds = Kinds::new(self.patch(), &self.types);
+                self.edit(|s, _, _| s.delete(what, &which, &kinds))
             }
             ("macros", []) => Ok(self.state.macro_lines()),
             ("record", []) => match self.recording {
@@ -2285,7 +2398,7 @@ impl Editor {
             }
             (
                 "name",
-                [kind @ ("group" | "preset" | "macro" | "master" | "target"), which, _, ..],
+                [kind @ ("group" | "preset" | "effect" | "macro" | "master" | "target"), which, _, ..],
             ) => {
                 let name = args[2..].join(" ");
                 self.edit(|s, _, _| s.rename_object(kind, which, &name))
@@ -2293,15 +2406,16 @@ impl Editor {
             ("renumber", ["cue", old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
             (
                 "renumber",
-                [kind @ ("group" | "preset" | "macro" | "master" | "list" | "target"), old, new],
+                [kind @ ("group" | "preset" | "effect" | "macro" | "master" | "list" | "target"), old, new],
             ) => self.edit(|s, _, _| s.renumber_object(kind, old, new)),
             (
                 "colour",
-                [kind @ ("group" | "preset" | "macro" | "master" | "list" | "cue" | "target"), which, colour],
+                [kind @ ("group" | "preset" | "effect" | "macro" | "master" | "list" | "cue"
+                | "target"), which, colour],
             ) => self.edit(|s, _, _| s.colour_object(kind, which, colour)),
             (
                 "note",
-                [kind @ ("group" | "preset" | "macro" | "master" | "list" | "cue"), which, ..],
+                [kind @ ("group" | "preset" | "effect" | "macro" | "master" | "list" | "cue"), which, ..],
             ) => {
                 // As it was written, with its lines.
                 let after =
@@ -2316,7 +2430,8 @@ impl Editor {
             }
             (
                 "tag" | "untag",
-                [kind @ ("group" | "preset" | "macro" | "master" | "list" | "cue" | "target"), which, _, ..],
+                [kind @ ("group" | "preset" | "effect" | "macro" | "master" | "list" | "cue"
+                | "target"), which, _, ..],
             ) => {
                 let tags = args[2..].join(" ");
                 self.edit(|s, _, _| s.tag(kind, which, &tags, word == "tag"))
@@ -2549,7 +2664,7 @@ impl Editor {
                 | "macros" | "record" | "submaster" | "holds" | "scope" | "under" | "exempt"
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
-                | "target" | "variable" | "speedmaster",
+                | "target" | "variable" | "speedmaster" | "effects",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -4125,6 +4240,7 @@ impl Editor {
         };
         let state = std::mem::replace(&mut self.state, Arc::unwrap_or_clone(past.state));
         self.state.show.variables.keep_made(&state.show.variables);
+        self.state.show.keep_engine_numbers(&state.show);
         self.state.show.keep_speed_tempos(&state.show);
         let what = past.made.what.clone();
         if past.show {
@@ -4345,6 +4461,17 @@ impl Editor {
             return "no groups".into();
         }
         lines.join("\n")
+    }
+
+    fn effects(&self) -> String {
+        let all = self.state.show.effects.iter();
+        let lines: Vec<String> = all
+            .map(|(_, e)| format!("{} {}", e.about.number, e.about.name))
+            .collect();
+        match lines.is_empty() {
+            true => "no effects".into(),
+            false => lines.join("\n"),
+        }
     }
 
     fn presets(&self) -> String {
@@ -5686,7 +5813,7 @@ impl State {
         Ok(reply)
     }
 
-    fn delete(&mut self, what: &str, word: &str) -> Result<String, String> {
+    fn delete(&mut self, what: &str, word: &str, kinds: &Kinds) -> Result<String, String> {
         match what {
             "cue" => {
                 let id = self.cue(word)?;
@@ -5760,8 +5887,48 @@ impl State {
                 self.show.deleted.put(What::Macro(id), alone)?;
                 Ok(format!("macro {} deleted", gone.about.name))
             }
+            "effect" => {
+                let id = self.show.effects.find(word)?;
+                let name = self.show.delete_effect(&id)?;
+                Ok(format!("effect {name} deleted"))
+            }
             "preset" => {
                 let id = self.show.presets.find(word)?;
+                // Effects keep the values too, as they are now, which takes its layers.
+                // Where there is no room for them, the levels are left empty.
+                let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
+                let left_out = expand(&self.show, kinds).1;
+                let mut order: Vec<_> = self.show.effects.iter().collect();
+                // Those that are played come first.
+                order.sort_by_key(|(effect, _)| left_out.contains(effect));
+                let mut levels: usize = order.iter().map(|(_, o)| o.holds.unit_levels()).sum();
+                let mut kept = Vec::new();
+                let mut left = Vec::new();
+                let mut emptied = Vec::new();
+                for (effect, object) in order {
+                    let mut stored = object.holds.clone();
+                    let mut changed = stored.let_go(&id, |name| {
+                        preset_level(&self.show, &sources, &id, name)
+                    });
+                    if changed.is_empty() {
+                        continue;
+                    }
+                    let before = object.holds.unit_levels();
+                    if levels - before + stored.unit_levels() > library::MAX_UNIT_LEVELS {
+                        stored = object.holds.clone();
+                        changed = stored.let_go(&id, |_| library::Level::Units(Arc::default()));
+                        let about = &object.about;
+                        emptied.push(format!("effect {} {}", about.number, about.name));
+                    }
+                    levels = levels - before + stored.unit_levels();
+                    kept.push((effect.clone(), stored));
+                    left.extend(changed.into_iter().map(|(at, l)| (effect.clone(), at, l)));
+                }
+                for (effect, stored) in kept {
+                    let object = self.show.effects.get_mut(&effect);
+                    object.ok_or("the effect is gone")?.holds = stored;
+                }
+                self.show.check_effects()?;
                 let mut alone = Show {
                     presets: self.show.presets.only(&id),
                     ..Show::default()
@@ -5780,17 +5947,22 @@ impl State {
                         }
                     }
                 }
-                self.show.deleted.put(What::Preset(id.clone(), used), alone)?;
+                self.show.deleted.put(What::Preset(id.clone(), used, left), alone)?;
                 for list in self.show.lists.values_mut() {
                     list.cues.update_links(&id, |_| None);
                 }
                 for hand in self.hands.0.values_mut() {
                     self.show.fit(hand, |_| true);
                 }
-                Ok(format!(
+                let mut reply = format!(
                     "preset {} deleted, cues keep their values",
                     gone.about.name
-                ))
+                );
+                if !emptied.is_empty() {
+                    let all = emptied.join(", ");
+                    reply += &format!(". {}, so {all} got no values from it", too_many_levels());
+                }
+                Ok(reply)
             }
             _ => Err(
                 "delete cue NUMBER, delete list NUMBER, delete group NAME, delete preset NAME or delete macro NAME. A number works for all"
@@ -6093,10 +6265,11 @@ impl State {
             };
             match &t.what {
                 What::Group(id) => of("group", t.alone.groups.get(id).map(|o| &o.about)),
-                What::Preset(id, _) => of("preset", t.alone.presets.get(id).map(|o| &o.about)),
+                What::Preset(id, ..) => of("preset", t.alone.presets.get(id).map(|o| &o.about)),
                 What::Master(id) => of("master", t.alone.masters.get(id).map(|o| &o.about)),
                 What::Macro(id) => of("macro", t.alone.macros.get(id).map(|o| &o.about)),
                 What::Target(id) => of("target", t.alone.targets.get(id).map(|o| &o.about)),
+                What::Effect(id) => of("effect", t.alone.effects.get(id).map(|o| &o.about)),
                 What::List(id) => t.alone.lists.get(id).map_or(String::new(), call_list),
                 What::Cue(list, id, _) => {
                     let kept = t.alone.lists.get(list);
@@ -6168,7 +6341,7 @@ impl State {
                 let about = &self.show.groups.get(id).ok_or(lost)?.about;
                 format!("group {} {}", about.number, about.name)
             }
-            What::Preset(id, used) => {
+            What::Preset(id, used, left) => {
                 let mut preset = alone.presets.get(id).ok_or(lost)?.clone();
                 for level in preset.holds.values_mut() {
                     if let Level::Each(each) = level {
@@ -6196,8 +6369,30 @@ impl State {
                         }
                     }
                 }
+                // So do the effects whose levels are still as they were left.
+                for (effect, at, was) in left {
+                    if let Some(object) = self.show.effects.get_mut(effect) {
+                        object.holds.take_again(id, at, was);
+                    }
+                }
                 let about = &self.show.presets.get(id).ok_or(lost)?.about;
                 format!("preset {} {}", about.number, about.name)
+            }
+            What::Effect(id) => {
+                let mut kept = alone.effects.get(id).ok_or(lost)?.clone();
+                let gone = |p: &String| self.show.presets.get(p).is_none();
+                let missing = kept.holds.presets().any(gone);
+                if missing {
+                    let name = kept.about.name;
+                    return Err(format!(
+                        "a preset of effect {name} is deleted. Bring that back first"
+                    ));
+                }
+                kept.holds.retain_units(|unit| kinds.target(unit).is_some());
+                self.show.effects.put(id, kept)?;
+                self.show.check_effects()?;
+                let about = &self.show.effects.get(id).ok_or(lost)?.about;
+                format!("effect {} {}", about.number, about.name)
             }
             What::Master(id) => {
                 let kept = alone.masters.get(id).ok_or(lost)?.clone();
@@ -6295,6 +6490,7 @@ impl State {
             "macro" => show.macros.rename(&show.macros.find(which)?, name)?,
             "group" => show.groups.rename(&show.groups.find(which)?, name)?,
             "target" => show.targets.rename(&show.targets.find(which)?, name)?,
+            "effect" => show.effects.rename(&show.effects.find(which)?, name)?,
             _ => show.presets.rename(&show.presets.find(which)?, name)?,
         }
         Ok(format!("{kind} {which} is now called {name}"))
@@ -6307,6 +6503,7 @@ impl State {
             "macro" => show.macros.renumber(&show.macros.find(old)?, new)?,
             "group" => show.groups.renumber(&show.groups.find(old)?, new)?,
             "target" => show.targets.renumber(&show.targets.find(old)?, new)?,
+            "effect" => show.effects.renumber(&show.effects.find(old)?, new)?,
             "list" => {
                 let id = self.find_list(old)?;
                 let number = list_number(new)?;
@@ -6334,6 +6531,7 @@ impl State {
             "macro" => change(show.macros.marks(&show.macros.find(which)?)?),
             "group" => change(show.groups.marks(&show.groups.find(which)?)?),
             "target" => change(show.targets.marks(&show.targets.find(which)?)?),
+            "effect" => change(show.effects.marks(&show.effects.find(which)?)?),
             "preset" => change(show.presets.marks(&show.presets.find(which)?)?),
             "list" => {
                 let id = self.find_list(which)?;
@@ -6410,6 +6608,9 @@ impl State {
         }
         for (_, o) in self.show.presets.iter() {
             all.push((call("preset", &o.about), &o.about.marks));
+        }
+        for (_, o) in self.show.effects.iter() {
+            all.push((call("effect", &o.about), &o.about.marks));
         }
         for (_, o) in self.show.macros.iter() {
             all.push((call("macro", &o.about), &o.about.marks));

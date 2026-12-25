@@ -101,6 +101,18 @@ fn show() -> Runner {
     ] {
         r.command(line, 0).unwrap_or_else(|e| panic!("{line}: {e}"));
     }
+    let effect = serde_json::json!({
+        "cycle": { "Time": 1_000_000 },
+        "seed": "New",
+        "kind": { "Relative": {
+            "shape": { "points": [{ "x": -10000, "y": 0 }, { "x": 10000, "y": 10000 }] },
+            "moves": { "Linear": { "dimmer": 100 } },
+        } },
+    });
+    for name in ["Ramp", "Other"] {
+        r.set_effect(name, &effect, 0).unwrap();
+    }
+    r.command("tag effect 2 slow, blue", 0).unwrap();
     r
 }
 
