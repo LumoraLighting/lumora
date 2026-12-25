@@ -17,6 +17,12 @@
 //! * With `beats`, an effect follows the shared [`Beat`] instead of its own
 //!   speed: one cycle takes that many beats, and effects with the same number
 //!   are always together.
+//! * `sizeby` and `speedby` are numbers of [`Variables`], 0 for none. The level
+//!   of the first multiplies `amount`, that of the second the own speed. An
+//!   effect on the beat keeps the beat.
+//! * [`Form::Follow`] has no cycle. It goes from the value underneath towards
+//!   `to`, as far as `amount` times the level of `sizeby`. On pan and tilt `to`
+//!   is a movement from the value underneath, as a step is.
 //!
 //! `dimmer.offset` is no effect, but lies next to the attribute in the same way. It
 //! is added to the value, before effects. [`NO_OFFSET`] is nothing, 0 takes the
@@ -37,6 +43,16 @@ const FULL: f64 = 65535.0;
 pub const MAX_STEPS: usize = 4;
 /// Speeds are stored in hundredths of a cycle per minute.
 pub const SPEED_UNIT: f64 = 100.0;
+/// Variables have the numbers 1 to this.
+pub const VARIABLES: u16 = 64;
+
+/// The level of each variable that has been set, by its number. 65535 is 100 %.
+pub type Variables = BTreeMap<u16, u16>;
+
+/// The level of a variable. One that is not set, and none, is 100 %.
+fn level_of(variables: &Variables, number: u16) -> u16 {
+    variables.get(&number).copied().unwrap_or(u16::MAX)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Param {
@@ -56,6 +72,10 @@ pub enum Param {
     Steps,
     /// `to2` and so on: a step after `to`, by its number.
     Next(u8),
+    /// The variable that multiplies `amount`.
+    Sizeby,
+    /// The variable that multiplies `speed`.
+    Speedby,
 }
 
 /// The value of [`Param::Offset`] that adds nothing.
@@ -76,7 +96,7 @@ pub fn is_offset(name: &str) -> bool {
     name.ends_with(".offset")
 }
 
-const PARAMS: [(Param, &str); 8 + MAX_STEPS] = [
+const PARAMS: [(Param, &str); 10 + MAX_STEPS] = [
     (Param::Amount, "amount"),
     (Param::To, "to"),
     (Param::Form, "form"),
@@ -89,6 +109,8 @@ const PARAMS: [(Param, &str); 8 + MAX_STEPS] = [
     (Param::Next(2), "to2"),
     (Param::Next(3), "to3"),
     (Param::Next(4), "to4"),
+    (Param::Sizeby, "sizeby"),
+    (Param::Speedby, "speedby"),
 ];
 
 impl Param {
@@ -106,6 +128,9 @@ impl Param {
             Param::Steps => 8,
             // `to2` is the first after those.
             Param::Next(number) => 7 + number as usize,
+            // After the last step.
+            Param::Sizeby => 8 + MAX_STEPS,
+            Param::Speedby => 9 + MAX_STEPS,
         }
     }
 
@@ -167,6 +192,8 @@ pub enum Form {
     Cosine,
     /// Through `to`, `to2` and so on, each for an equal part of the cycle.
     Steps,
+    /// As far towards `to` as the variable in `sizeby` says, whatever the time.
+    Follow,
 }
 
 impl Form {
@@ -181,6 +208,7 @@ impl Form {
             2 => Form::Step,
             3 => Form::Cosine,
             4 => Form::Steps,
+            5 => Form::Follow,
             _ => Form::Sine,
         }
     }
@@ -195,6 +223,8 @@ impl Form {
             Form::Ramp => phase,
             Form::Step => f64::from(u8::from(phase < width)),
             Form::Steps => 0.0,
+            // All the way. The size says how far it goes.
+            Form::Follow => 1.0,
         }
     }
 }
@@ -378,6 +408,13 @@ fn showing(running: &Running) -> impl Iterator<Item = &(u32, Params)> {
     running.iter().filter(|(_, p)| p[Param::Amount.index()] > 0)
 }
 
+/// A speed of its own, as far as its variable leaves of it.
+fn paced(speed: u16, level: u16) -> u16 {
+    let full = u32::from(u16::MAX);
+    let paced = (u32::from(speed) * u32::from(level) + full / 2) / full;
+    u16::try_from(paced).unwrap_or(u16::MAX)
+}
+
 impl Clocks {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -411,13 +448,26 @@ impl Clocks {
     }
 
     /// Start, stop and change the speed of effects. A new one falls in with an
-    /// effect that already has its speed, first of all one on the same unit.
-    pub fn update(&mut self, running: &Running, names: &Names, now_us: i64, beat: &Beat) {
+    /// effect that already has its speed and the same `speedby`, whatever the
+    /// level of that is, first of all one on the same unit.
+    pub fn update(
+        &mut self,
+        running: &Running,
+        names: &Names,
+        variables: &Variables,
+        now_us: i64,
+        beat: &Beat,
+    ) {
         let mut next = Vec::with_capacity(self.0.len());
+        // What each has in common with those that it can fall in with.
+        let mut kinds = Vec::with_capacity(self.0.len());
         let mut new = Vec::new();
         let mut old = self.0.iter().peekable();
         for &(place, params) in showing(running) {
-            let speed = params[Param::Speed.index()];
+            let own = params[Param::Speed.index()];
+            let by = params[Param::Speedby.index()];
+            let by = if by > VARIABLES { 0 } else { by };
+            let speed = paced(own, level_of(variables, by));
             let beats = params[Param::Beats.index()];
             while old.next_if(|(p, _)| *p < place).is_some() {}
             let mut clock = Clock {
@@ -431,26 +481,29 @@ impl Clocks {
                 None => new.push(next.len()),
             }
             next.push((place, clock));
+            kinds.push((own, by));
         }
         if !new.is_empty() {
             let old = |i: &usize| new.binary_search(i).is_err();
-            // The first of all that has each speed.
-            let mut first: BTreeMap<u16, f64> = BTreeMap::new();
-            for (_, (_, clock)) in next.iter().enumerate().filter(|(i, _)| old(i)) {
+            // The first of all of each kind.
+            let mut first: BTreeMap<(u16, u16), f64> = BTreeMap::new();
+            for (i, (_, clock)) in next.iter().enumerate().filter(|(i, _)| old(i)) {
                 if clock.beats == 0 {
-                    first.entry(clock.speed).or_insert(clock.phase);
+                    first.entry(kinds[i]).or_insert(clock.phase);
                 }
             }
             let phase = |&i: &usize| {
-                let (place, Clock { speed, .. }) = next[i];
+                let (place, kind) = (next[i].0, kinds[i]);
                 let unit = names.around(place as usize);
                 let from = next.partition_point(|(p, _)| (*p as usize) < unit.start);
                 let near = next[from..].iter().enumerate();
                 let mut near = near
                     .take_while(|(_, (p, _))| (*p as usize) < unit.end)
-                    .filter(|(n, (_, c))| c.speed == speed && c.beats == 0 && old(&(from + n)));
+                    .filter(|(n, (_, c))| {
+                        kinds[from + n] == kind && c.beats == 0 && old(&(from + n))
+                    });
                 let near = near.next().map(|(_, (_, c))| c.phase);
-                near.or_else(|| first.get(&speed).copied()).unwrap_or(0.0)
+                near.or_else(|| first.get(&kind).copied()).unwrap_or(0.0)
             };
             let phases: Vec<f64> = new.iter().map(phase).collect();
             for (i, phase) in new.into_iter().zip(phases) {
@@ -466,6 +519,7 @@ impl Clocks {
         values: &mut [Option<u16>],
         running: &Running,
         (names, defaults): (&Names, &[u16]),
+        variables: &Variables,
         now_us: i64,
         beat: &Beat,
     ) {
@@ -505,10 +559,14 @@ impl Clocks {
                             }
                         })
                     }
+                    Form::Follow if position => f64::from(offset_of(params[Param::To.index()])),
                     _ if position => (turn() - 0.5) * FULL,
                     _ => turn() * (part(Param::To) * FULL - base),
                 };
-                let out = base + way * part(Param::Amount);
+                // Not before now: at a level of 0 the cycle still goes on.
+                let level = level_of(variables, params[Param::Sizeby.index()]);
+                let size = part(Param::Amount) * (f64::from(level) / FULL);
+                let out = base + way * size;
                 (at, out.round().clamp(0.0, FULL) as u16)
             });
             each.collect::<Vec<_>>()

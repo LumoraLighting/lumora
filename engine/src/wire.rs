@@ -42,7 +42,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 24;
+pub const VERSION: u32 = 25;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -272,6 +272,9 @@ pub enum Do {
     /// Another master by its id, see [`crate::masters`]. 65535 is full, and 10000 is as
     /// it is for speed and rate.
     Submaster(String, u16),
+    /// The level of a variable, 1 to [`crate::effects::VARIABLES`], for the
+    /// effects that name it. 65535 is 100 %.
+    Variable(u16, u16),
     /// Whether no cue takes anything from [`Edit::values`]. On, off or the other one.
     Freeze(Option<bool>),
     Edit(Box<Edit>),
