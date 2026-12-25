@@ -3398,7 +3398,7 @@ impl Editor {
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
                 | "target" | "variable" | "speedmaster" | "effects" | "effect" | "copy" | "random"
-                | "snapshot",
+                | "snapshot" | "capture",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -4501,6 +4501,42 @@ impl Editor {
         };
         let first = get(units.first()?);
         Some((first, units.iter().any(|t| get(t) != first)))
+    }
+
+    /// Every value that the selected units and cells have, for `capture`.
+    pub fn capture_keys(&self) -> Result<Vec<Key>, String> {
+        let mut keys = BTreeSet::new();
+        for Target { unit, cell } in self.selected() {
+            let Some(profile) = self.kinds.profile(&unit) else {
+                continue;
+            };
+            // A cell has only its own, a unit also those of its cells.
+            let its = |name: &&str| {
+                cell.is_none_or(|c| cells::split(name).is_some_and(|(_, of)| of == c))
+            };
+            let names = profile.names().filter(its);
+            let all = names.map(|name| (unit.clone(), name.to_string()));
+            keys.extend(all.filter(|key| self.kinds.takes(key)));
+        }
+        if keys.is_empty() {
+            return Err("select units first, for example f 1 thru 12".into());
+        }
+        Ok(keys.into_iter().collect())
+    }
+
+    /// Set these values by hand, as one undo step.
+    pub fn capture(&mut self, values: BTreeMap<Key, u16>) -> Result<String, String> {
+        let many = amount(&self.selected());
+        self.edit(|s, _, _| {
+            for (key, value) in values {
+                match s.own().get(&key) {
+                    // It stays as it is, with the preset that it is from.
+                    Some(entry) if entry.value == value => drop(s.touched.insert(key)),
+                    _ => s.enter(key, value),
+                }
+            }
+            Ok(format!("captured {many}"))
+        })
     }
 
     fn selected(&self) -> Vec<Target> {
