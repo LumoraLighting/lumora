@@ -23,6 +23,7 @@ pub mod masters;
 pub mod mcp;
 pub mod mvr;
 pub mod objects;
+pub mod osc;
 pub mod package;
 pub mod plugins;
 pub mod runner;
