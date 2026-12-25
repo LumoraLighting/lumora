@@ -888,3 +888,45 @@ fn a_spread_by_place_is_named_and_recorded_as_other_actions() {
         assert!(macros.contains(kept), "{macros}");
     }
 }
+
+/// The spread that the page is told for the dimmer.
+fn told(r: &Runner) -> Value {
+    let view = r.view(0).unwrap();
+    let all = view["attributes"].as_array().unwrap();
+    let dimmer = all.iter().find(|a| a["name"] == "dimmer").unwrap();
+    dimmer["effect"]["spread"].clone()
+}
+
+#[test]
+fn the_percent_of_a_spread_by_place_is_told() {
+    for places in [
+        ["0 0 0", "1 0 0", "4 0 0", "10 0 0"],
+        ["10 0 0", "4 0 0", "1 0 0", "0 0 0"],
+        ["0 0 0", "0 0 0", "4 0 0", "10 0 0"],
+        ["0 10 0", "0 4 0", "0 1 0", "0 0 0"],
+    ] {
+        let mut r = waving(places);
+        let axis = if places[0] == "0 10 0" { "y" } else { "x" };
+        for percent in [100.0, 50.0, 37.5] {
+            run(&mut r, &format!("spread {percent} along {axis}"));
+            assert_eq!(told(&r), json!(percent), "{places:?}");
+        }
+    }
+}
+
+#[test]
+fn the_percent_of_a_plain_spread_is_told_as_before() {
+    let mut r = waving(["10 0 0", "4 0 0", "1 0 0", "0 0 0"]);
+    for percent in [0.0, 50.0, 100.0, 250.0] {
+        run(&mut r, &format!("spread {percent}"));
+        let got = told(&r).as_f64().unwrap();
+        assert!((got - percent).abs() < 0.05, "{percent}: {got}");
+    }
+}
+
+#[test]
+fn a_spread_that_cannot_be_told_is_left_out() {
+    let mut r = waving(["0 0 0", "1 0 0", "4 0 0", "10 0 0"]);
+    run(&mut r, "spread 100 from 3 0 0");
+    assert_eq!(told(&r), Value::Null);
+}

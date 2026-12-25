@@ -57,7 +57,8 @@ pub struct Effect {
     pub bpm: f64,
     /// Beats for a cycle, if it follows the tempo.
     pub beats: Option<f64>,
-    pub spread: f64,
+    /// `None` if it cannot be told from where the units start.
+    pub spread: Option<f64>,
 }
 
 /// Where unit `i` of `n` starts, so that the first one leads.
@@ -3016,7 +3017,6 @@ impl Editor {
         let part = |p| f64::from(get(0, p).unwrap_or(0)) * 100.0 / 65535.0;
         let amount = get(0, Param::Amount).filter(|&a| a > 0)?;
         let position = effects::is_position(attribute);
-        let turn = |i| f64::from(get(i, Param::Phase).unwrap_or(0)) / 65536.0;
         let half = u16::MAX / 2 + 1;
         Some(Effect {
             name: match Form::from_code(get(0, Param::Form).unwrap_or(0)) {
@@ -3036,11 +3036,72 @@ impl Editor {
             beats: get(0, Param::Beats)
                 .filter(|&b| b > 0)
                 .map(|b| f64::from(b) / 100.0),
-            spread: match units.len() {
-                0 | 1 => 0.0,
-                n => (turn(0) - turn(1)).rem_euclid(1.0) * n as f64 * 100.0,
-            },
+            spread: self.spread_of(running, attribute, units),
         })
+    }
+
+    /// The percent that these are spread by, told from where each starts: as
+    /// plain `spread` does it, else along x, y or z. A spread from a point
+    /// that is not like one of those cannot be told.
+    fn spread_of(&self, running: &Running, attribute: &str, units: &[Target]) -> Option<f64> {
+        let get = |t: &Target, p| {
+            let name = t.name(attribute);
+            self.state.param(running, &t.unit, &name, p)
+        };
+        let on: Vec<(&Target, u16)> = units
+            .iter()
+            .filter(|t| get(t, Param::Amount).is_some_and(|a| a > 0))
+            .map(|t| (t, get(t, Param::Phase).unwrap_or(0)))
+            .collect();
+        let n = on.len();
+        if n < 2 {
+            return Some(0.0);
+        }
+        // Phases are rounded, and so is what is worked out from one of them.
+        let near = |a: u16, b: u16, by: usize| {
+            let apart = a.wrapping_sub(b);
+            usize::from(apart.min(apart.wrapping_neg())) <= by
+        };
+        let turn = |i: usize| f64::from(on[i].1) / 65536.0;
+        let plain = (turn(0) - turn(1)).rem_euclid(1.0) * n as f64 * 100.0;
+        let fits = |(i, &(_, at)): (usize, &(&Target, u16))| near(at, phase(i, n, plain), i + 1);
+        if on.iter().enumerate().all(fits) {
+            return Some(plain);
+        }
+        let selected = self.selected();
+        let mut found: Option<f64> = None;
+        for axis in ["x", "y", "z"] {
+            // All selected units, as the spread itself takes them.
+            let Ok(parts) = self.by_place(&selected, By::Along(axis)) else {
+                continue;
+            };
+            let part = |t: &Target| parts.get(&t.unit).copied().unwrap_or(0.0);
+            // The one furthest behind tells it best.
+            let &(last, at) = on.iter().max_by(|a, b| part(a.0).total_cmp(&part(b.0)))?;
+            let far = part(last);
+            if far == 0.0 {
+                continue;
+            }
+            let behind = f64::from(at.wrapping_neg()) / 65536.0;
+            // The smallest that fits, as whole cycles more look the same.
+            let percent = (0..=10)
+                .map(|cycles| (behind + f64::from(cycles)) / far * 100.0)
+                .map(|p| (p * 100.0).round() / 100.0)
+                .take_while(|&p| p <= 1000.0)
+                .find(|p| {
+                    on.iter()
+                        .all(|&(t, at)| near(at, starts(p / 100.0 * part(t)), 2))
+                });
+            let Some(percent) = percent else {
+                continue;
+            };
+            // Two axes that say different things do not tell.
+            if found.is_some_and(|other| (other - percent).abs() > 0.05) {
+                return None;
+            }
+            found = Some(percent);
+        }
+        found
     }
 
     /// Apply a change to a copy, and keep it with an undo step if it worked.
