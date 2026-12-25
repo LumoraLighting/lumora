@@ -2019,6 +2019,38 @@ const parts = {
     },
   },
 
+  snapshots: {
+    name: "Snapshots", about: "What is on, saved to go back to with one press", group: LIGHT, size: [300, 200],
+    make(body) {
+      const box = make("div", "many");
+      const tiles = make("div", "tiles");
+      const form = make("form");
+      const name = field("New snapshot", { maxLength: 60 });
+      form.append(name, make("button", "", "Save"));
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const text = name.value.trim();
+        if (!text) return say("Give the snapshot a name first.", true);
+        // A name that starts with a number is read as the number of a snapshot.
+        if (/^\d/.test(text)) return say("The name cannot start with a number.", true);
+        run(`snapshot ${text} save`);
+        name.value = "";
+      });
+      box.append(tiles, form);
+      body.append(box);
+      const fill = filled(tiles, (s) => {
+        if (s === null) return make("p", "none", "No snapshots yet. Set what should be on, then save it here.");
+        const b = button("", () => run(`snapshot ${s.number}`));
+        b.append(make("small", "", s.number), s.name);
+        b.title = s.name;
+        const long = s.name.split(" ").some((part) => part.length > 9);
+        b.className = `object${long ? " long" : ""}`;
+        return b;
+      });
+      return { draw: () => fill((state.snapshots ?? []).length ? state.snapshots : [null]) };
+    },
+  },
+
   groups: {
     name: "Groups", about: "Select many at once", group: LIGHT, size: [300, 200],
     make(body) {

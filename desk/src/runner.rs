@@ -2310,6 +2310,11 @@ impl Runner {
             all
         });
         let macros: Vec<Value> = macros.collect();
+        let snapshots = show
+            .snapshots
+            .iter()
+            .map(|(id, s)| json!({ "id": id, "number": s.about.number, "name": s.about.name }));
+        let snapshots: Vec<Value> = snapshots.collect();
         let recorded = self.editor.recorded();
         let recorded = recorded.map(|all| all.iter().map(|l| self.does(l)).collect::<Vec<_>>());
         let left = |l: &ListLook| l.follow_left_us.map(|left| left.max(0) as f64 / 1e6);
@@ -2408,6 +2413,7 @@ impl Runner {
             "library_on": library_on.first.map(|(size, rate)| json!({ "size": size, "rate": rate })),
             "targets": show.targets.iter().map(target).collect::<Vec<_>>(),
             "macros": macros,
+            "snapshots": snapshots,
             "features": show.features,
             "curves": curves,
             "variables": show.variables.iter().map(|(number, name)| {
