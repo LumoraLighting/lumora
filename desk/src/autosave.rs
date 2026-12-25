@@ -23,11 +23,8 @@ pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let temporary = with_ending(path, ".tmp");
-    let mut file = std::fs::File::create(&temporary)?;
-    io::Write::write_all(&mut file, text.as_bytes())?;
-    // On the disk before it takes the place of the old one.
-    file.sync_all()?;
-    std::fs::rename(&temporary, path)
+    let file = std::fs::File::create(&temporary)?;
+    put_in_place(file, &temporary, path, text)
 }
 
 /// Like [`write_file`], for what only this user may read.
@@ -35,19 +32,29 @@ pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let temporary = with_ending(path, ".tmp");
+    // One that was left could be open to others.
+    let _ = std::fs::remove_file(&temporary);
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Such from the first, as write_file fills the one that is there.
-        let temporary = with_ending(path, ".tmp");
-        let _ = std::fs::remove_file(&temporary);
-        let mut new = std::fs::OpenOptions::new();
-        new.write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(temporary)?;
-    }
-    write_file(path, text)
+    std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+    put_in_place(new.open(&temporary)?, &temporary, path, text)
+}
+
+/// Fill the temporary file and give it the name of the real one.
+fn put_in_place(
+    mut file: std::fs::File,
+    temporary: &Path,
+    path: &Path,
+    text: &str,
+) -> io::Result<()> {
+    io::Write::write_all(&mut file, text.as_bytes())?;
+    // On the disk before it takes the place of the old one.
+    file.sync_all()?;
+    // Windows does not rename one that is open.
+    drop(file);
+    std::fs::rename(temporary, path)
 }
 
 /// The autosave of a show.

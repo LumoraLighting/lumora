@@ -7,6 +7,7 @@ description = "Lumora desk: programming, show files and control page. The engine
 publish = false
 
 [dependencies]
+getrandom = "0.4"
 lumora-engine = { path = "../engine" }
 roxmltree = "0.21.3"
 serde = "1"

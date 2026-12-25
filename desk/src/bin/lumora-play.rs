@@ -29,6 +29,7 @@ use lumora_desk::package::Package;
 use lumora_desk::plugins::Host;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::sound;
+use lumora_desk::users::Users;
 use lumora_desk::web::{self, Call};
 use lumora_engine::client::{Client, LOST};
 use lumora_engine::guard;
@@ -892,6 +893,10 @@ fn run(args: Args) -> Result<(), String> {
     if let Some(e) = wrong {
         println!("No other programs are let in: {e}");
     }
+    let (users, wrong) = Users::open(&home);
+    if let Some(e) = wrong {
+        println!("No user is let in: {e}");
+    }
     let (mut host, wrong) = Host::open(vec![folder, own.clone()], home, &runner);
     if let Some(e) = wrong {
         println!("No plugins are started: {e}");
@@ -1103,6 +1108,11 @@ fn run(args: Args) -> Result<(), String> {
                                 key = new;
                                 Ok(text)
                             }
+                            Reply::Users(order) => {
+                                let (text, new) = users.order(order)?;
+                                key = new;
+                                Ok(text)
+                            }
                             Reply::Osc(order) => order_osc(&mut osc, &mut runner, order),
                         };
                         let replies: Result<Vec<String>, String> =
@@ -1172,6 +1182,10 @@ fn run(args: Args) -> Result<(), String> {
                         Err(e) => println!("error: {e}"),
                     },
                     Ok(Reply::Apps(order)) => match apps.order(order) {
+                        Ok((reply, _)) => println!("{reply}"),
+                        Err(e) => println!("error: {e}"),
+                    },
+                    Ok(Reply::Users(order)) => match users.order(order) {
                         Ok((reply, _)) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
                     },
