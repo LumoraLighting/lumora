@@ -92,7 +92,7 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-119 one programmer in the 3D part
 6. **Effects** (30–34, 100, 373–376): one engine with a simple view and nodes, driven by place, music, variables and faders.
    - LUM-121 steps in the engine: up to four values on any attribute, with fades when steps come and go
-   - LUM-122 the `steps` command on the selection, with `smooth`; refused on attributes that snap
+   - LUM-122 the `steps` command on the selection, with `smooth`; on attributes that snap only steps run, and they always jump
    - LUM-123 steps on the page: a field for each value, Add step, Remove and Smooth
    - LUM-124 spread an effect by place, `spread PERCENT along x|y|z` or from a point
    - LUM-125 spread by place on the page
@@ -109,7 +109,7 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-137 speed masters on the page, and a choice of speed master for effects that go by beats
    - LUM-138 MIDI clock: the clock of a chosen MIDI input sets the tempo of a speed master (not tried with real equipment)
    - LUM-139 beat of the sound: the microphone finds the tempo and beat for a speed master, with `Half` and `Double` (not tried with real music)
-   - LUM-140 Ableton Link plugin in plugins/link, separate from Lumora: it sends Link's tempo and place to the engine (not tried). A DJ app that turns Link on after the plugin is on takes Lumora's tempo of 120 BPM
+   - LUM-140 Ableton Link plugin in plugins/link, separate from Lumora: it sends Link's tempo and place to the engine (not tried). A DJ app that turns Link on after the plugin is on takes the 120 BPM of the session that the plugin started
    - LUM-141 turn counts and seeded random numbers in the engine, for effects (nothing used them when merged)
    - LUM-142 library effects in the engine, absolute kind: 2 to 50 actions that fade to levels by attribute
    - LUM-143 order, run, seed, grouping and trail for library effects
@@ -123,7 +123,7 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-151 the effect editor: name, time or beats, speed master, order, run, random number, grouping, trail and the chart of steps or actions
    - LUM-152 drawings for relative and random effects, `effect N add ATTRIBUTE`, `effect N remove ATTRIBUTE` and `effect N set scale NAME PERCENT`
    - LUM-153 draw a shape: `effect N shape X,Y X,Y ...`, drawn with a finger or the mouse in the editor
-   - Later: a time and a curve for each step; steps of phasers that are presets; the other entry and exit modes of Eos; a bitmap generator; a free node editor, after the view of LUM-132 has been tried
+   - Later: more than four steps; a time and a curve for each step; steps of phasers that are presets; the other entry and exit modes of Eos; a bitmap generator; a free node editor, after the view of LUM-132 has been tried
 7. **Concerts** (118–120, 127–130, 138–150, 177, 178, 325–331): pages, snapshots, colour matrix, setlists, recording, MIDI and OSC. MIDI and OSC also drive variables (maintainer, 2026-12-25).
 8. **Several people and backup** (7, 151–170, 201–215).
 
