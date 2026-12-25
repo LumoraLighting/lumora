@@ -853,3 +853,154 @@ fn only_the_user_chooses_the_sound_input() {
     assert!(runner.control("cc:1:1", 1.0, 0).is_err());
     assert_eq!(runner.sound_input(), None);
 }
+
+#[test]
+fn the_beat_is_taken_half_double_or_as_it_is() {
+    // Each on its own desk, as the tracker is kept from one to the next.
+    for (line, tempo) in [
+        ("sound beat normal", 12_800),
+        ("sound beat half", 6_400),
+        ("sound beat double", 25_600),
+    ] {
+        let mut desk = Desk::new(&["Mic"]);
+        desk.say("speedmaster 1 sync sound");
+        desk.say("sound input Mic");
+        let saved = desk.runner.show();
+        let how = line.trim_start_matches("sound beat ");
+        assert_eq!(desk.say(line), format!("the beat of the sound is {how}"));
+        // Not saved, as on the page.
+        assert_eq!(desk.runner.show(), saved, "{line}");
+        desk.hear(120, knocks, NOW);
+        let speed = desk.speed(desk.now_us());
+        assert_eq!(
+            (speed.source, speed.lost),
+            (TempoSource::Sound, false),
+            "{line}"
+        );
+        assert!(
+            speed.tempo.abs_diff(tempo) <= 100,
+            "{line}: {}",
+            speed.tempo
+        );
+    }
+
+    // Only the three words are taken.
+    let mut desk = Desk::new(&["Mic"]);
+    for line in ["sound beat", "sound beat quarter", "sound beat half 2"] {
+        assert!(desk.runner.command(line, 0).is_err(), "{line}");
+    }
+}
+
+#[test]
+fn only_the_user_scales_the_beat_of_the_sound() {
+    for line in [
+        "sound beat half",
+        "sound beat double",
+        "sound beat normal",
+        "add 1 sound beat half",
+        "key F1 sound beat double",
+        "song 1 do sound beat half",
+        "map cc:1:1 do sound beat double",
+    ] {
+        assert!(needs(line).is_err(), "{line}");
+    }
+    assert!(!is_step("sound beat half"));
+
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("sound beat apps");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let (mut apps, _) = Apps::open(&home);
+    let order = lumora_desk::apps::order("claude change").unwrap().unwrap();
+    let key = apps.order(order).unwrap().1.unwrap();
+    let mut runner = open_show("[]");
+    let mut run = |runner: &mut Runner, line: &str| {
+        let lines = vec![line.to_string()];
+        let want = Want::Run { lines, task: None };
+        let done = apps.answer(&key, want, runner, None).unwrap();
+        done["error"].as_str().unwrap_or_default().to_string()
+    };
+    // A program cannot scale the beat.
+    assert!(run(&mut runner, "sound beat half").contains("only the user"));
+    assert!(run(&mut runner, "sound beat double").contains("only the user"));
+
+    // Nor can a macro or a control.
+    for line in ["add 1 sound beat half", "map cc:1:1 do sound beat double"] {
+        assert!(runner.command(line, 0).is_err(), "{line}");
+    }
+}
+
+/// A low knock at each beat of `period` samples.
+fn knocks_every(period: usize) -> impl Fn(usize) -> f32 {
+    move |at| {
+        let since = at % period;
+        if since >= BLOCK {
+            return 0.001 * ((at * 7919 % 100) as f32 / 100.0 - 0.5);
+        }
+        let fade = 1.0 - since as f32 / BLOCK as f32;
+        let wave = (since as f32 * std::f32::consts::TAU * 100.0 / RATE as f32).sin();
+        0.6 * fade * wave
+    }
+}
+
+#[test]
+fn half_keeps_the_same_beat_over_many_estimates() {
+    let mut desk = Desk::new(&["Mic"]);
+    desk.say("speedmaster 1 sync sound");
+    desk.say("sound input Mic");
+    desk.hear(120, knocks, NOW);
+    desk.say("sound beat half");
+    // At half the tempo, the beat is every other knock, so which of the knocks
+    // it is must stay the same from one reading to the next.
+    let knock = BEAT as f64 / f64::from(RATE);
+    let period = 2.0 * knock;
+    let mut which = Vec::new();
+    for _ in 0..40 {
+        desk.hear(10, knocks, NOW);
+        let now = desk.now_us();
+        let speed = desk.speed(now);
+        assert!(!speed.lost);
+        let beat = now as f64 / 1e6 - speed.beat * period;
+        let n = beat / knock;
+        assert!((n - n.round()).abs() < 0.12, "not on a knock: {n}");
+        which.push((n.round() as i64).rem_euclid(2));
+    }
+    assert!(which.iter().all(|&w| w == which[0]), "{which:?}");
+}
+
+#[test]
+fn half_and_back_to_normal_and_out_of_range_is_not_sent() {
+    let mut desk = Desk::new(&["Mic"]);
+    desk.say("speedmaster 1 sync sound");
+    desk.say("sound input Mic");
+    desk.hear(120, knocks, NOW);
+    desk.say("sound beat half");
+    desk.hear(120, knocks, NOW);
+    let half = desk.speed(desk.now_us());
+    assert!(!half.lost);
+    assert!(half.tempo.abs_diff(6_400) <= 100, "{}", half.tempo);
+    assert_eq!(
+        desk.say("sound beat normal"),
+        "the beat of the sound is normal"
+    );
+    desk.hear(120, knocks, NOW);
+    let normal = desk.speed(desk.now_us());
+    assert!(normal.tempo.abs_diff(12_800) <= 100, "{}", normal.tempo);
+
+    // A new input is heard as it is, so the half is gone with the old one.
+    desk.say("sound beat half");
+    desk.say("sound input off");
+    desk.say("sound input Mic");
+    desk.hear(120, knocks, NOW);
+    let again = desk.speed(desk.now_us());
+    assert!(again.tempo.abs_diff(12_800) <= 100, "{}", again.tempo);
+
+    // About 167 BPM, doubled to 334, is above what the engine takes: nothing
+    // is sent for it, so the speed master is lost.
+    let mut fast = Desk::new(&["Mic"]);
+    fast.say("speedmaster 1 sync sound");
+    fast.say("sound input Mic");
+    let knocks_fast = knocks_every(2871);
+    fast.say("sound beat double");
+    fast.hear(120, &knocks_fast, NOW);
+    assert!(fast.speed(fast.now_us()).lost);
+}
