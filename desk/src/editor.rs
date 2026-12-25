@@ -51,6 +51,8 @@ const PLACE_EXAMPLE: &str = "place 1 thru 4 -3 thru 3 0 6";
 /// The effect that an attribute has on the selected units.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effect {
+    /// The unit or cell that this is told from.
+    pub of: Target,
     pub name: &'static str,
     /// Percent: the value it moves to, or the size for pan and tilt.
     pub to: f64,
@@ -3105,24 +3107,33 @@ impl Editor {
         }
     }
 
-    /// The effect that runs on this attribute of the first selected unit.
+    /// The effect that runs on this attribute of the first selected unit. If
+    /// that is a `follow` and another selected unit has another effect, it is
+    /// the first of those, so it is `follow` only if all of them are.
     pub fn effect_on(&self, running: &Running, attribute: &str) -> Option<Effect> {
         let units = &self.having(attribute, false);
-        let get = |i: usize, p| {
-            let t = units.get(i)?;
-            self.state.param(running, &t.unit, &t.name(attribute), p)
+        let value = |t: &Target, p| self.state.param(running, &t.unit, &t.name(attribute), p);
+        let runs = |t: &Target| value(t, Param::Amount).is_some_and(|a| a > 0);
+        let follows = |t: &Target| value(t, Param::Form) == Some(Form::Follow.code());
+        let first = units.first().filter(|t| runs(t))?;
+        let cycling = || units.iter().find(|t| runs(t) && !follows(t));
+        let of = match follows(first) {
+            true => cycling().unwrap_or(first),
+            false => first,
         };
-        let part = |p| f64::from(get(0, p).unwrap_or(0)) * 100.0 / 65535.0;
-        let amount = get(0, Param::Amount).filter(|&a| a > 0)?;
+        let get = |p| value(of, p);
+        let part = |p| f64::from(get(p).unwrap_or(0)) * 100.0 / 65535.0;
+        let amount = get(Param::Amount)?;
         let position = effects::is_position(attribute);
         let half = u16::MAX / 2 + 1;
-        let form = Form::from_code(get(0, Param::Form).unwrap_or(0));
+        let form = Form::from_code(get(Param::Form).unwrap_or(0));
         let cycles = form != Form::Follow;
         Some(Effect {
+            of: of.clone(),
             name: match form {
                 Form::Sine | Form::Cosine => "wave",
                 Form::Ramp => "ramp",
-                Form::Step if get(0, Param::Width) == Some(half) => "step",
+                Form::Step if get(Param::Width) == Some(half) => "step",
                 Form::Step => "chase",
                 Form::Steps => "steps",
                 Form::Follow => "follow",
@@ -3130,14 +3141,14 @@ impl Editor {
             to: match (position, form) {
                 // The movement, not the size.
                 (true, Form::Follow) => {
-                    let to = get(0, Param::To).unwrap_or(NO_OFFSET);
+                    let to = get(Param::To).unwrap_or(NO_OFFSET);
                     f64::from(effects::offset_of(to)) * 100.0 / 65535.0
                 }
                 (true, _) => f64::from(amount) * 100.0 / 65535.0,
                 (false, _) => part(Param::To),
             },
-            bpm: cycles.then(|| f64::from(get(0, Param::Speed).unwrap_or(0)) / SPEED_UNIT),
-            beats: get(0, Param::Beats)
+            bpm: cycles.then(|| f64::from(get(Param::Speed).unwrap_or(0)) / SPEED_UNIT),
+            beats: get(Param::Beats)
                 .filter(|&b| b > 0 && cycles)
                 .map(|b| f64::from(b) / 100.0),
             spread: cycles
@@ -6467,6 +6478,15 @@ impl State {
         let (mut without, mut other, mut same) = (Vec::new(), Vec::new(), Vec::new());
         for (key, entry) in &own {
             let there = state.get(key);
+            // A recalled effect says that it goes by no variable, which is the
+            // same as a cue that says nothing about one.
+            let variable = matches!(
+                effects::split(&key.1),
+                Some((_, Param::Sizeby | Param::Speedby))
+            );
+            if variable && entry.value == 0 && there.is_none_or(|(value, _)| *value == 0) {
+                continue;
+            }
             let preset = there.and_then(|(_, from)| cues.link_in(from, key));
             match (preset, &entry.preset) {
                 (None, _) => without.push(key.clone()),

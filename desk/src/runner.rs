@@ -1774,12 +1774,13 @@ impl Runner {
                     "beats": e.beats,
                     "spread": e.spread,
                 });
-                // As the first unit has them.
-                if let Some(t) = first.filter(|_| e.name == "steps") {
+                // As the unit that the effect is told from has them.
+                if let Some(t) = (e.name == "steps").then_some(&e.of) {
                     let (values, smooth) = self.steps_of(&running, t, name);
                     // Whether editing the list changes units that are not as the first.
-                    let others: Vec<_> = having[1..]
+                    let others: Vec<_> = having
                         .iter()
+                        .filter(|o| **o != e.of)
                         .map(|o| self.steps_of(&running, o, name))
                         .collect();
                     out["differs"] = json!(others.iter().any(|(v, _)| *v != values));

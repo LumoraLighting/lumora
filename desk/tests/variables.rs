@@ -647,3 +647,60 @@ fn the_page_is_told_what_follow_does() {
         assert!(effect[none].is_null(), "{none}");
     }
 }
+
+/// What the page is told runs on this attribute.
+fn told(r: &Runner, name: &str) -> Value {
+    let view = r.view(0).unwrap();
+    let mut all = view["attributes"].as_array().unwrap().iter();
+    all.find(|a| a["name"] == name).unwrap()["effect"].clone()
+}
+
+#[test]
+fn a_follow_is_only_told_if_all_the_effects_are() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "variable v 50",
+            "f 1",
+            "dimmer 100",
+            "follow dimmer 0 v",
+            "f 2",
+            "dimmer 100",
+            "wave dimmer 20",
+        ],
+    );
+    for (units, name) in [("f 1 2", "wave"), ("f 2 1", "wave"), ("f 1", "follow")] {
+        run(&mut r, 0, &[units]);
+        assert_eq!(told(&r, "dimmer")["name"], name, "{units}");
+    }
+    run(&mut r, 0, &["f 1 2"]);
+    let effect = told(&r, "dimmer");
+    assert_eq!(effect["bpm"], 30.0);
+    assert!((effect["to"].as_f64().unwrap() - 20.0).abs() < 0.01);
+}
+
+#[test]
+fn update_preset_takes_no_variable_as_nothing_said() {
+    let mut r = open("[]");
+    // Stored before there is a variable, so the cue says nothing about one.
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 100",
+            "wave dimmer 0",
+            "preset Deep",
+            "store 1",
+        ],
+    );
+    run(&mut r, 0, &["clear", "variable v 50", "g"]);
+    run(&mut r, S, &["f 1", "use Deep"]);
+    let nothing = r.command("update preset", S).unwrap_err();
+    assert!(!nothing.contains("without a preset"), "{nothing}");
+    run(&mut r, S, &["dimmer 60"]);
+    let done = say(&mut r, "update preset");
+    assert!(!done.contains("settings of effects"), "{done}");
+}
