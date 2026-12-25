@@ -976,6 +976,10 @@ fn run(args: Args) -> Result<(), String> {
                         replies.map(|r| json!({ "reply": r.last(), "key": key }))
                     }
                     Call::Shows => Ok(list_shows(show.as_ref())),
+                    Call::Variable { number, level } => {
+                        let set = runner.set_variable(number, level, 0);
+                        set.map(|()| json!({}))
+                    }
                     Call::Pages { known, pages } => runner.set_pages(known, pages),
                     Call::Action(line) => runner.action(&line),
                     Call::PartPage { plugin, part } => {

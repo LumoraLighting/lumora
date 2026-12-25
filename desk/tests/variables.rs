@@ -704,3 +704,51 @@ fn update_preset_takes_no_variable_as_nothing_said() {
     let done = say(&mut r, "update preset");
     assert!(!done.contains("settings of effects"), "{done}");
 }
+
+#[test]
+fn a_fader_sets_a_level_that_no_macro_records() {
+    let mut r = open("[]");
+    say(&mut r, "variable size 50");
+    say(&mut r, "record");
+    r.saved();
+    let undo = r.view(0).unwrap()["undo"].clone();
+    r.set_variable(1, u16::MAX / 4, 0).unwrap();
+    assert_eq!(variables(&r), json!([one(1, "size", 25.0)]));
+    assert!(r.is_saved());
+    assert_eq!(r.view(0).unwrap()["undo"], undo);
+    assert_eq!(r.view(0).unwrap()["recording"].as_array().unwrap().len(), 0);
+    assert_eq!(r.set_variable(2, 0, 0).unwrap_err(), "no variable 2");
+    assert_eq!(variables(&r), json!([one(1, "size", 25.0)]));
+}
+
+#[test]
+fn the_page_is_told_which_variables_an_effect_goes_by() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "variable my size 100",
+            "variable pace 100",
+            "f 1 2",
+            "dimmer 100",
+        ],
+    );
+    run(&mut r, 0, &["variable my size 50", "variable pace 50"]);
+    run(&mut r, 0, &["wave dimmer 0"]);
+    let by = |r: &Runner| {
+        let effect = told(r, "dimmer");
+        (effect["size_by"].clone(), effect["speed_by"].clone())
+    };
+    assert_eq!(by(&r), (json!(0), json!(0)));
+    run(
+        &mut r,
+        0,
+        &["size dimmer by my size", "speed dimmer by pace"],
+    );
+    assert_eq!(by(&r), (json!(1), json!(2)));
+    run(&mut r, 0, &["f 1", "speed dimmer by off", "f 1 2"]);
+    assert_eq!(by(&r), (json!(1), Value::Null));
+    run(&mut r, 0, &["follow dimmer 50 my size"]);
+    assert_eq!(by(&r), (json!(1), json!(0)));
+}

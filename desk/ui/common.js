@@ -70,19 +70,31 @@ function send(lines, gesture = null, key = null) {
   pump();
 }
 
+/** The level of a variable, which is not a command. It takes its turn with them,
+ *  and while it waits, a newer one of the same movement takes its place. */
+function sendLevel(variable, level, gesture) {
+  const key = `variable ${variable}`;
+  const body = { variable, level };
+  const last = waiting[waiting.length - 1];
+  if (last && last.key === key && last.gesture === gesture) last.body = body;
+  else waiting.push({ url: "variable", body, gesture, key });
+  pump();
+}
+
 async function pump() {
   if (sending) return;
   sending = true;
   while (waiting.length) {
-    const { lines, gesture, key } = waiting.shift();
+    const { url = "command", body, lines, gesture, key } = waiting.shift();
     try {
-      const response = await fetch("command", {
+      const response = await fetch(url, {
         method: "POST",
-        body: JSON.stringify({ lines, gesture }),
+        body: JSON.stringify(body ?? { lines, gesture }),
       });
       if (!response.ok) throw new Error(response.status);
       const result = await response.json();
-      say(result.error || result.reply || "", Boolean(result.error), key);
+      // A level that is set says nothing.
+      if (!body || result.error) say(result.error || result.reply || "", Boolean(result.error), key);
     } catch {
       waiting.length = 0;
       say("Not sent. Lumora is not answering.", true);
@@ -654,10 +666,48 @@ function effectsPanel(e) {
     e.to.value = position ? 20 : 0;
     for (const b of e.form.querySelectorAll("button")) {
       // Pan and tilt step together, and a colour has no steps here.
-      if (b.value === "steps") b.hidden = ["circle", "colour", ...POSITION].includes(on);
+      if (b.value === "follow") b.hidden = ["circle", "position"].includes(on);
+      else if (b.value === "steps") b.hidden = ["circle", "colour", ...POSITION].includes(on);
       else b.hidden = on === "position" || (on === "circle" && b.value !== "wave");
     }
     e.form.querySelector("[value=wave]").textContent = on === "circle" ? "Start" : "Wave";
+  }
+
+  // A list of the variables. What is chosen stays when the list is made anew.
+  function variableChoice(select, variables, first) {
+    const all = [...first, ...variables.map((v) => [String(v.number), v.name])];
+    const text = JSON.stringify(all);
+    if (select.shown === text) return;
+    select.shown = text;
+    const before = select.value;
+    select.replaceChildren(...all.map(([value, name]) => new Option(name, value)));
+    if (all.some(([value]) => value === before)) select.value = before;
+  }
+
+  // "Size by", "Speed by" or "Follow" of a row. `lines` gets the number, or off.
+  function byChoice(label, lines) {
+    const e = make("label", "", label);
+    const select = make("select");
+    select.setAttribute("aria-label", label);
+    e.append(select);
+    select.addEventListener("change", () => {
+      send(lines(select.value), newGesture());
+      select.blur();
+    });
+    /** `by` is the number, 0 for none, or null if the units differ. */
+    const draw = (by, variables, off) => {
+      // Not while it is open, or before what was chosen has come back.
+      if (document.activeElement === select || !settled()) return;
+      const value = by === null ? "mixed" : by ? String(by) : "off";
+      const more = [];
+      if (by === null) more.push(["mixed", "Mixed"]);
+      if (off) more.push(["off", "Nothing"]);
+      // One that was removed counts as 100 %.
+      if (by && !variables.some((v) => v.number === by)) more.push([value, "Removed variable"]);
+      variableChoice(select, variables, more);
+      select.value = value;
+    };
+    return { e, draw };
   }
 
   function addPace(row, beats) {
@@ -723,14 +773,22 @@ function effectsPanel(e) {
     row.spread.input.value = 0;
     const stop = make("button", "", "Stop");
     stop.addEventListener("click", () => run(...attributes.map((a) => `stop ${a}`)));
-    row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop, row.by.e);
+    row.sizeBy = byChoice("Size by", (n) => each("size", `by ${n}`));
+    row.speedBy = byChoice("Speed by", (n) => each("speed", `by ${n}`));
+    // Sent with the value that it goes towards now.
+    row.follow = byChoice("Follow", (n) => attributes.map((a) => `follow ${a} ${exact(row.goal)} ${n}`));
+    const varied = make("div", "varied");
+    varied.append(row.sizeBy.e, row.speedBy.e, row.follow.e);
+    row.e.append(row.name, row.to.e, row.pace, row.speed.e, row.spread.e, stop, row.by.e, varied);
     if (stepped) row.e.append(row.steps.box);
     e.running.append(row.e);
     return row;
   }
 
-  const draw = (attributes, enabled) => {
+  const draw = (attributes, enabled, variables) => {
     drawEffectChoice(attributes);
+    variableChoice(e.followBy, variables, []);
+    e.followRow.hidden = !variables.length || e.form.querySelector("[value=follow]").hidden;
     for (const f of e.form.elements) f.disabled = !enabled;
     const found = new Map(attributes.filter((a) => a.effect).map((a) => [a.name, a.effect]));
     const stepped = (n) => found.get(n)?.name === "steps";
@@ -766,6 +824,13 @@ function effectsPanel(e) {
       // Follow has no cycle, and its value needs the name of its variable.
       const follow = effect.name === "follow";
       for (const e of [row.to.e, row.pace, row.speed.e, row.spread.e, row.by.e]) e.hidden = follow;
+      row.goal = effect.to;
+      row.follow.e.hidden = !follow;
+      if (follow) row.follow.draw(effect.size_by, variables, false);
+      for (const [choice, by] of [[row.sizeBy, effect.size_by], [row.speedBy, effect.speed_by]]) {
+        choice.e.hidden = follow || (!variables.length && by === 0);
+        if (!follow) choice.draw(by, variables, true);
+      }
       row.speed.input.disabled = pace > 0;
       if (!follow) row.speed.set(fromBpm(effect.bpm), pace ? "tempo" : `${Number(effect.bpm.toFixed(1))} BPM`);
       row.by.draw(effect.name);
@@ -786,7 +851,8 @@ function effectsPanel(e) {
     const to = on === "colour" ? e.colour.value : e.to.value.trim();
     // Enter presses the first button, also when it is hidden.
     const shape = on === "position" ? "steps" : event.submitter?.value ?? "wave";
-    run(...(shape === "steps" ? firstSteps(on, to) : effectLines(shape, on, to)));
+    if (shape === "follow") run(...effectLines(shape, on, to).map((line) => `${line} ${e.followBy.value}`));
+    else run(...(shape === "steps" ? firstSteps(on, to) : effectLines(shape, on, to)));
   });
   return draw;
 }

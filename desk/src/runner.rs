@@ -442,6 +442,24 @@ impl Runner {
         Ok(())
     }
 
+    /// Set the level of a variable that there is, as a fader does, 65535 being
+    /// 100 %. Unlike the command it is not recorded.
+    pub fn set_variable(&mut self, number: u16, level: u16, now_us: i64) -> Result<(), String> {
+        if !self
+            .editor
+            .show()
+            .variables
+            .iter()
+            .any(|(n, _)| n == number)
+        {
+            return Err(format!("no variable {number}"));
+        }
+        if let Link::Here(stage) = &mut self.link {
+            stage.advance(now_us)?;
+        }
+        self.set_level(number, level, now_us)
+    }
+
     /// `variable NAME PERCENT`, which makes the variable if there is none, and
     /// `variable NAME off`.
     fn variable(&mut self, words: &str, now_us: i64) -> Result<String, String> {
@@ -1775,6 +1793,8 @@ impl Runner {
                     "bpm": e.bpm,
                     "beats": e.beats,
                     "spread": e.spread,
+                    "size_by": e.size_by,
+                    "speed_by": e.speed_by,
                 });
                 // As the unit that the effect is told from has them.
                 if let Some(t) = (e.name == "steps").then_some(&e.of) {

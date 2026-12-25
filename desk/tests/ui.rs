@@ -242,6 +242,7 @@ fn server_answers_its_own_page_only() {
         Call::Command { lines, gesture } if lines != ["bad"] => Ok(json!([lines, gesture])),
         Call::Pages { known, pages } => Ok(json!([known, pages[0].name])),
         Call::Mvr { file } => Ok(json!(file.len())),
+        Call::Variable { number, level } => Ok(json!([number, level])),
         _ => Err("no".into()),
     })
     .unwrap();
@@ -287,6 +288,26 @@ fn server_answers_its_own_page_only() {
     assert!(to_pages(&host, &body).ends_with("[5,\"Show\"]"));
     assert!(to_pages("example.com", &body).contains(" 403 "));
     assert!(to_pages(&host, r#"{"known":5,"pages":[1]}"#).contains(" 400 "));
+
+    // The level of a variable, only from the own page.
+    let to_variable = |origin: &str, body: &str| {
+        let n = body.len();
+        ask(
+            port,
+            &format!("POST /variable HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{origin}\r\nContent-Length: {n}\r\n\r\n{body}"),
+        )
+    };
+    let level = r#"{"variable":3,"level":100}"#;
+    assert!(to_variable(&host, level).ends_with("[3,65535]"));
+    assert!(to_variable("example.com", level).contains(" 403 "));
+    for bad in [
+        "{}",
+        r#"{"variable":3,"level":101}"#,
+        r#"{"variable":3,"level":-1}"#,
+        r#"{"variable":"3","level":1}"#,
+    ] {
+        assert!(to_variable(&host, bad).contains(" 400 "), "{bad}");
+    }
 
     // A file can be much larger than a command, but not without end.
     let to_mvr = |origin: &str, length: usize, body: &str| {

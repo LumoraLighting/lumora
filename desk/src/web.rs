@@ -82,6 +82,12 @@ pub enum Call {
         lines: Vec<String>,
         gesture: Option<u64>,
     },
+    /// Set the level of the variable with this number, 65535 being 100 %. It is
+    /// not a command, so a macro does not record it.
+    Variable {
+        number: u16,
+        level: u16,
+    },
     /// Put other pages on the canvas in place of those with this count.
     Pages {
         known: u64,
@@ -485,7 +491,15 @@ fn respond(
             None => refuse("404 Not Found"),
         },
         ["POST", path, _]
-            if ["/command", "/action", "/pages", "/part", "/mvr"].contains(&path)
+            if [
+                "/command",
+                "/action",
+                "/pages",
+                "/part",
+                "/variable",
+                "/mvr",
+            ]
+            .contains(&path)
                 || ["/gdtf", "/plugin"].contains(&path.split('?').next().unwrap_or("")) =>
         {
             if header("origin") != Some(&format!("http://{host}")) {
@@ -496,7 +510,7 @@ fn respond(
                 return Ok(refuse("411 Length Required"));
             };
             let most = match path {
-                "/command" | "/action" | "/part" => MAX_BODY,
+                "/command" | "/action" | "/part" | "/variable" => MAX_BODY,
                 "/pages" => MAX_PAGES,
                 _ => MAX_FILE,
             };
@@ -520,6 +534,7 @@ fn respond(
                     Ok(Wish { plugin, set, act }) => Some(Call::Part { plugin, set, act }),
                     Err(_) => None,
                 },
+                "/variable" => parse_level(&body),
                 "/mvr" => Some(Call::Mvr { file: body }),
                 _ => parse_file(path, body),
             };
@@ -586,6 +601,22 @@ fn for_app(
         }
         _ => refuse("404 Not Found"),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Level {
+    variable: u16,
+    /// Percent.
+    level: f64,
+}
+
+fn parse_level(body: &[u8]) -> Option<Call> {
+    let Level { variable, level } = serde_json::from_slice(body).ok()?;
+    (0.0..=100.0).contains(&level).then_some(Call::Variable {
+        number: variable,
+        level: (level * 655.35).round() as u16,
+    })
 }
 
 #[derive(Deserialize)]

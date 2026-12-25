@@ -62,6 +62,11 @@ pub struct Effect {
     pub beats: Option<f64>,
     /// `None` if it cannot be told from where the units start.
     pub spread: Option<f64>,
+    /// The number of the variable of the size, or of a `follow`, and 0 for
+    /// none. `None` if the selected units do not have the same.
+    pub size_by: Option<u16>,
+    /// Likewise for the speed.
+    pub speed_by: Option<u16>,
 }
 
 /// Where unit `i` of `n` starts, so that the first one leads.
@@ -3128,6 +3133,13 @@ impl Editor {
         let half = u16::MAX / 2 + 1;
         let form = Form::from_code(get(Param::Form).unwrap_or(0));
         let cycles = form != Form::Follow;
+        // Of those that `size by` and `speed by` would change, or `follow`.
+        let by = |p| {
+            let alike = |t: &&Target| runs(t) && follows(t) != cycles;
+            let mut all = units.iter().filter(alike);
+            let own = get(p).unwrap_or(0);
+            all.all(|t| value(t, p).unwrap_or(0) == own).then_some(own)
+        };
         Some(Effect {
             of: of.clone(),
             name: match form {
@@ -3155,6 +3167,8 @@ impl Editor {
             spread: cycles
                 .then(|| self.spread_of(running, attribute, units))
                 .flatten(),
+            size_by: by(Param::Sizeby),
+            speed_by: by(Param::Speedby),
         })
     }
 

@@ -32,8 +32,9 @@ function dragging(e, move) {
   };
 }
 
-/** A fader from `least` to `most`. `lines` turns its position into commands. */
-function upright(name, key, most, lines, show = percent, by = 1, least = 0) {
+/** A fader from `least` to `most`. `lines` turns its position into commands, or
+ *  into what `deliver` sends instead. */
+function upright(name, key, most, lines, show = percent, by = 1, least = 0, deliver = send) {
   const e = make("div", "fader");
   const track = make("div", "track");
   const fill = make("i");
@@ -60,7 +61,7 @@ function upright(name, key, most, lines, show = percent, by = 1, least = 0) {
   const put = (value, gesture) => {
     if (!allowed) return say("Select units first.", true);
     place(value);
-    send(lines(value), gesture, key);
+    deliver(lines(value), gesture, key);
   };
   const step = most > 100 ? 1 : Math.min(0.1, by / 10);
   const round = (v) => Number((Math.round(v / step) * step).toFixed(step < 0.1 ? 3 : 1));
@@ -1372,6 +1373,70 @@ const LIGHT = "Lights and values";
 const CUES = "Cues";
 const WAY = "Find your way";
 
+/** A fader for each variable. Press a name to remove that variable. */
+function variables(body) {
+  const box = make("div", "racked");
+  const rack = make("div", "faders rack");
+  const faders = new Map(); // by number
+  let chosen = null;
+
+  const about = make("span");
+  const remove = button("Delete", () => { ask(`variable ${chosen} off`); chosen = null; draw(); });
+  const picked = make("div", "row picked");
+  picked.append(about, remove);
+
+  const form = make("form", "row");
+  const fresh = field("Name of a variable", { maxLength: 60 });
+  form.append(fresh, make("button", "", "New variable"));
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const text = fresh.value.trim().replace(/\s+/g, " ");
+    if (!text) return say("Give the variable a name first.", true);
+    // With a number first, the command would take it for the number of another.
+    if (/^\d/.test(text)) return say("Start the name with a letter.", true);
+    if (state.variables.some((v) => v.name.toLowerCase() === text.toLowerCase())) return say(`${text} is there already.`, true);
+    ask(`variable ${text} 100`);
+    fresh.value = "";
+  });
+  box.append(rack, picked, form);
+  body.append(box);
+
+  const faderOf = (number) => {
+    const f = upright("", `variable ${number}`, 100, (v) => v, percent, 1, 0, (level, gesture) => sendLevel(number, level, gesture));
+    f.name = button("", () => { chosen = chosen === number ? null : number; draw(); }, "choose");
+    f.e.querySelector("b").replaceWith(f.name);
+    return f;
+  };
+  function draw() {
+    const all = state.variables;
+    for (const [number, f] of faders) {
+      if (all.some((v) => v.number === number)) continue;
+      f.e.remove();
+      faders.delete(number);
+    }
+    all.forEach((v, i) => {
+      if (!faders.has(v.number)) {
+        const f = faderOf(v.number);
+        faders.set(v.number, f);
+        // Those that are there do not move, as one may be under a finger.
+        rack.insertBefore(f.e, rack.children[i] ?? null);
+      }
+      const f = faders.get(v.number);
+      setText(f.name, v.name);
+      f.name.ariaPressed = v.number === chosen;
+      f.e.querySelector(".track").ariaLabel = v.name;
+      // Not an older level than the one that was sent last. It is null if the
+      // engine played before Lumora was started, and does not say what it has.
+      if (settled()) f.set(v.level ?? 0, { text: v.level === null ? "–" : undefined, held: v.level !== null && v.level !== 100 });
+    });
+    const one = all.find((v) => v.number === chosen);
+    if (!one) chosen = null;
+    remove.hidden = !one;
+    setText(about, one ? one.name : all.length ? "Press a name to remove the variable." : "No variables yet.");
+  }
+  return { draw };
+}
+
 const parts = {
   units: {
     name: "Units", about: "Every lamp, with its light. Select here", group: LIGHT, size: [760, 320],
@@ -1560,12 +1625,16 @@ const parts = {
       Object.assign(colour, { type: "color", value: "#0040ff" });
       colourRow.append(colour);
       form.append(on, toRow, colourRow, ...["Wave", "Chase", "Step", "Ramp", "Steps"].map((text) => Object.assign(make("button", "", text), { value: text.toLowerCase() })));
+      const [followRow, followBy] = [make("span", "follows"), make("select")];
+      followBy.ariaLabel = "Variable to follow";
+      followRow.append(followBy, Object.assign(make("button", "", "Follow"), { value: "follow" }));
+      form.append(followRow);
       const running = make("div", "running");
       const none = make("p", "none");
       body.append(form, none, running);
-      const draw = effectsPanel({ form, on, toRow, toName, to, colourRow, colour, running });
+      const draw = effectsPanel({ form, on, toRow, toName, to, colourRow, colour, followRow, followBy, running });
       return { draw() {
-        draw(state.attributes, state.selection.length > 0);
+        draw(state.attributes, state.selection.length > 0, state.variables);
         none.hidden = state.attributes.some((a) => a.effect);
         setText(none, state.selection.length ? "No effect is running on these units." : "Select units to start an effect.");
       } };
@@ -2027,6 +2096,11 @@ const parts = {
   masters: {
     name: "Masters", about: "Faders that hold back light, colour, effects, cue lists or tempo. Press a name to say what it is over", group: CUES, size: [440, 480],
     make: masters,
+  },
+
+  variables: {
+    name: "Variables", about: "Faders with names, which effects can go by. Press a name to remove one", group: CUES, size: [440, 320],
+    make: variables,
   },
 
   curves: {
