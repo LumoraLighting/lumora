@@ -7,6 +7,9 @@ use std::net::{TcpStream, UdpSocket};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use lumora_engine::client::Backup;
+use lumora_engine::wire::Offered;
+
 mod common;
 use common::{Desk, Stage, DIMMER};
 
@@ -211,6 +214,52 @@ fn worker(stage: &Stage) -> u32 {
 fn signal(pid: u32, how: &str) {
     let done = Command::new("kill").args([how, &pid.to_string()]).status();
     assert!(done.unwrap().success());
+}
+
+/// What a backup is told until a line fits.
+fn told(backup: &mut Backup, fits: impl Fn(&Offered) -> bool) {
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(10), "not told");
+        let line = backup.next(Duration::from_secs(2)).unwrap();
+        if line.is_some_and(|line| fits(&line)) {
+            return;
+        }
+    }
+}
+
+#[test]
+fn backups_follow_also_after_a_crash_of_the_engine() {
+    let stage = Stage::new("an offering engine");
+    // Free a moment ago.
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = free.local_addr().unwrap();
+    drop(free);
+    let mut c = stage.send("a.json");
+    c.args(["--offer", &at.to_string()]);
+    let mut desk = Desk::open(c);
+    let out = desk.until("It is not encrypted");
+    let key = out.split("with the key ").nth(1).unwrap();
+    let key = key.split_whitespace().next().unwrap().to_string();
+    assert_eq!(key.len(), 32);
+    let address = std::fs::read_to_string(stage.home.join("engine.json")).unwrap();
+    assert!(!address.contains(&key));
+
+    let mut backup = Backup::connect(at, &key).unwrap();
+    told(&mut backup, |l| matches!(l, Offered::State { .. }));
+    desk.say("f all\ndimmer 100\nstore 1\nclear\nc 1\n");
+    let stored = |l: &Offered| matches!(l, Offered::File(text) if text.contains("65535"));
+    told(&mut backup, stored);
+    stage.wait_for(DIMMER, 255);
+
+    signal(worker(&stage), "-9");
+    desk.until("was started again");
+    let mut backup = Backup::connect(at, &key).unwrap();
+    told(&mut backup, |l| matches!(l, Offered::State { .. }));
+    told(&mut backup, stored);
+
+    desk.say("q!\n");
+    while !stage.packet().1 {}
 }
 
 /// Send a signal to the worker, and find the pause where another process went on with the frames, and the packets

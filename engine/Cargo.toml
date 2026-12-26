@@ -7,6 +7,7 @@ description = "Lumora lighting engine: plays cues, computes DMX and sends it"
 publish = false
 
 [dependencies]
+getrandom = "0.4"
 # rc: a frame is shared with the thread that writes it to a client.
 serde = { version = "1", features = ["derive", "rc"] }
 # float_roundtrip: stored floats must load back exactly.

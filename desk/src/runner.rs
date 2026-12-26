@@ -810,6 +810,19 @@ impl Runner {
         Ok(())
     }
 
+    /// Whether the engine offers its state to backups.
+    pub fn offers(&self) -> bool {
+        matches!(&self.link, Link::There(client) if client.welcome.offer.is_some())
+    }
+
+    /// Give the engine the show file, for its backups.
+    pub fn offer_file(&self, text: String) -> Result<(), String> {
+        match &self.link {
+            Link::Here(_) => Ok(()),
+            Link::There(client) => client.request(&Request::ShowFile(text)).map(|_| ()),
+        }
+    }
+
     /// Go over to the engine that has started again after a crash, if that is
     /// what has happened. It has gone on by itself; here it gets what it may have
     /// missed. Call this now and then.
