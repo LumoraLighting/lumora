@@ -2085,6 +2085,8 @@ impl Runner {
     ) -> Result<T, String> {
         let hand = self.editor.hand_of(&users::programmer_name(name), make)?;
         let made = self.editor.made().clone();
+        // The history names them, and where they did it, as the desk is named.
+        self.editor.set_who(name);
         self.editor.set_from(&format!("{FROM_USER}{name}"));
         let seat = self.seats.remove(name);
         let keep = make || seat.is_some();
@@ -2096,6 +2098,7 @@ impl Runner {
         if keep {
             self.seats.insert(name.to_string(), seat);
         }
+        // Back to the desk, also when what was done failed.
         self.editor.set_made(made);
         Ok(result)
     }
