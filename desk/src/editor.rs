@@ -16,12 +16,13 @@ use crate::controls::{check_input, check_midi, Control, Fader};
 use crate::earlier;
 use crate::families::{self, Families};
 use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
-use crate::history::{self, History, Log, Made, Snapshot, Step};
+use crate::history::{self, History, Log, Made, Refused, Snapshot, Source, Step};
 use crate::keys::{self, Line, Piece};
 use crate::macros::{wait, Recording};
 use crate::masters::{Hold, Scope};
 use crate::mvr;
 use crate::objects::{self, About, Marks};
+use crate::runner::check_show;
 use crate::show::{
     self, check_sound_input, common_value, is_curve, own_value, preset_value, speed_number,
     tempo_source, Layers, Level, List, Preset, PresetType, Shared, Show, Variables, CURVES,
@@ -1821,6 +1822,8 @@ pub struct Editor {
     revision: u64,
     /// How many undo steps there were, also those that are forgotten.
     steps: u64,
+    /// The highest id of a step, see [`Made::id`].
+    last_id: u64,
     recording: Option<Recording>,
     /// Ways to mix from the plugins that are on.
     mixes: Vec<Arc<Formula>>,
@@ -2373,6 +2376,7 @@ impl Editor {
             made: Made::default(),
             gesture: None,
             last_gesture: None,
+            last_id: 0,
             // Undo can go back further than this run.
             steps: 1 << 32,
             recording: None,
@@ -2573,6 +2577,9 @@ impl Editor {
         if word == "wait" {
             return Err("only a macro can wait. Make a macro with it, and use run here".into());
         }
+        if actions::is_give(line) {
+            return Err("programmer give is done at once, it cannot be kept for later".into());
+        }
         match !["key", "map", "help"].contains(&word) && (actions::known(word) || self.sets(word)) {
             true => Ok(()),
             false => Err(format!("there is no action {line}. {}", actions::HOW)),
@@ -2664,29 +2671,23 @@ impl Editor {
     /// the computer made is never theirs, whatever its name. With `make`, one
     /// is made if they have none, and else that is 0.
     pub fn hand_of(&mut self, user: &str, make: bool) -> Result<u64, String> {
-        let hands = &mut self.state.hands;
-        let theirs = |h: &Hand| {
-            let owner = h.user.as_ref();
-            owner.is_some_and(|n| users::same_name(n, user))
-        };
-        if let Some((number, _)) = hands.0.iter().find(|(_, h)| theirs(h)) {
-            return Ok(*number);
+        let (number, made) = self.state.hand_of(user, make)?;
+        if made {
+            self.revision += 1;
         }
-        if !make {
-            return Ok(0);
-        }
-        let number = hands.free();
-        if number > MAX_NUMBER {
-            return Err(format!(
-                "there are {MAX_NUMBER} programmers, so there is none for you"
-            ));
-        }
-        let mut hand = Hand::new(hands.next_since());
-        hand.name = Some(users::programmer_name(user));
-        hand.user = Some(user.to_string());
-        hands.0.insert(number, hand);
-        self.revision += 1;
         Ok(number)
+    }
+
+    /// `programmer give PROGRAMMER USER`, with the words after give, and the
+    /// names of the users there are. One undo step.
+    pub fn give_hand(&mut self, words: &[&str], users: &[String]) -> Result<String, String> {
+        if words.len() < 2 {
+            return Err(actions::wrong_use("programmer"));
+        }
+        // To a user on the network, the name of their own programmer means that.
+        let own = self.desk_hand.map(|_| self.state.hand);
+        let (from, user) = giving(&self.state.hands, own, words, users)?;
+        self.edit(|s, _, _| s.give_hand(from, &user))
     }
 
     /// A user on the network works from now on, in the programmer `hand`, see
@@ -5145,6 +5146,8 @@ impl Editor {
             let mut made = self.made.clone();
             made.at = history::now();
             made.shorten();
+            // From the time, so that one that is forgotten is not given again.
+            made.id = made.at.max(self.last_id.saturating_add(1));
             let same = self.gesture.is_some() && self.gesture == self.last_gesture;
             match self.undo.last_mut().filter(|_| same) {
                 Some(past) => {
@@ -5163,6 +5166,7 @@ impl Editor {
                     if changed {
                         self.log.put(made.clone());
                     }
+                    self.last_id = made.id;
                     self.undo.push(Past {
                         state: Arc::new(old),
                         made,
@@ -5983,7 +5987,11 @@ impl Editor {
             if self.state.show.lists.contains_key(&here.1) {
                 self.state.list = here.1;
             }
-            self.state.desk_in(here.0);
+            // A user who takes back their own stays in theirs.
+            match self.desk_hand {
+                Some(_) => self.state.hand = here.0,
+                None => self.state.desk_in(here.0),
+            }
         }
         let what = past.made.what.clone();
         if past.show {
@@ -6002,6 +6010,67 @@ impl Editor {
         self.steps = if back { self.steps - 1 } else { self.steps + 1 };
         self.patched();
         Ok(what)
+    }
+
+    /// The steps that are done, each of which can be asked to be taken back,
+    /// the oldest first.
+    pub fn done_steps(&self) -> Vec<Made> {
+        let older = self.older.iter().map(|s| &s.made);
+        let here = self.undo.iter().filter(|p| p.show).map(|p| &p.made);
+        older.chain(here).cloned().collect()
+    }
+
+    /// Take back one step, also when others came after it: each part of the
+    /// show that it changed gets the value from before. `id` is [`Made::id`].
+    /// This is a step of its own, which can be taken back in the same way.
+    ///
+    /// Refused, with nothing changed, if a later step has changed one of those
+    /// parts or needs what would go. What is set by hand is not taken back.
+    pub fn take_back(&mut self, id: u64) -> Result<String, Refused> {
+        let done = self.done_steps();
+        let Some(of) = done.iter().find(|m| m.id == id) else {
+            let undone = self.redo.iter().map(|p| &p.made);
+            let mut undone = undone.chain(self.newer.iter().map(|s| &s.made));
+            return Err(Refused::new(match undone.any(|m| m.id == id) {
+                true => "that step is undone already",
+                false => "there is no such step",
+            }));
+        };
+        let here = self.undo.iter().rev().filter(|p| p.show);
+        let here = here.map(|p| Source::State(&p.state.show, &p.made));
+        let older = self.older.iter().rev().map(|s| Source::Kept(s));
+        let rig = serde_json::from_str(&rig::dumps(&self.rig)).unwrap_or_default();
+        let load = |text: &str| {
+            let show = Show::loads(text)?;
+            let patch = show.patch.as_ref().unwrap_or(&self.rig);
+            check_show(&show, patch, &self.types)?;
+            Ok(show)
+        };
+        let now = &self.state.show;
+        let mut show = history::take_back(now, &rig, id, here.chain(older), load)?;
+        show.variables.keep_made(&now.variables);
+        show.keep_engine_numbers(now);
+        show.tempo = now.tempo;
+        show.keep_speed_tempos(now);
+        let kinds = Kinds::new(show.patch.as_ref().unwrap_or(&self.rig), &self.types);
+        let what = format!("take back: {}", of.what);
+        let mine = std::mem::replace(&mut self.made.what, what.clone());
+        self.made.takes = Some(id);
+        // It is a step alone, also in the middle of a movement.
+        let gesture = self.gesture.take();
+        let edited = self.edit(|s, _, _| {
+            for hand in s.hands.0.values_mut() {
+                show.fit(hand, |key| kinds.takes(key));
+            }
+            s.show = show;
+            if !s.show.lists.contains_key(&s.list) {
+                s.list = MAIN;
+            }
+            Ok(what)
+        });
+        (self.made.what, self.made.takes, self.gesture) = (mine, None, gesture);
+        self.last_gesture = None;
+        edited.map_err(Refused::new)
     }
 
     /// Where the light would be sent after the next Undo, or Redo.
@@ -6077,6 +6146,7 @@ impl Editor {
     /// it is now, and then only the list of changes is taken.
     pub fn remember(&mut self, history: History) -> bool {
         let place = history.around(&history::print_of(&self.state.show));
+        self.last_id = self.last_id.max(history.last_id());
         self.log = history.log;
         self.revision += 1;
         let Some((older, newer)) = place else {
@@ -6479,6 +6549,58 @@ fn find_hand(hands: &Hands, word: &str) -> Result<u64, String> {
     found.ok_or_else(|| format!("no programmer {word}. programmer new makes one"))
 }
 
+/// Which programmer and which user the words after `programmer give` mean. Both
+/// can have spaces. A number first is the programmer, and all after it the
+/// user. Else they must be clear: where more than one place to part them fits,
+/// none is taken.
+fn giving(
+    hands: &Hands,
+    own: Option<u64>,
+    words: &[&str],
+    users: &[String],
+) -> Result<(u64, String), String> {
+    let number = words[0].parse::<u64>().is_ok();
+    let last = if number { 1 } else { words.len() - 1 };
+    let mut found = Vec::new();
+    let mut unknown = None;
+    for at in 1..=last {
+        let which = words[..at].join(" ");
+        // A number is the programmer with it, also for a user of that name.
+        let own = own.filter(|n| {
+            let name = hands.0.get(n).and_then(|h| h.name.as_deref());
+            which.parse::<u64>().is_err()
+                && name.map(objects::plain) == Some(objects::plain(&which))
+        });
+        let Some(from) = own.or_else(|| find_hand(hands, &which).ok()) else {
+            continue;
+        };
+        let rest = words[at..].join(" ");
+        let same = |name: &&String| {
+            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            users::same_name(&name, &rest)
+        };
+        let before = found.len();
+        found.extend(users.iter().filter(same).map(|u| (from, u.clone())));
+        if found.len() == before {
+            unknown = Some(rest);
+        }
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(match unknown {
+            Some(user) => format!("there is no user {user}. users lists them"),
+            None => format!(
+                "no programmer {}. programmers lists them",
+                words[..last].join(" ")
+            ),
+        }),
+        _ => Err(format!(
+            "{} can be read in more than one way. Use the number of the programmer",
+            words.join(" ")
+        )),
+    }
+}
+
 pub fn call_hand(number: u64, hand: &Hand) -> String {
     let name = hand.name.as_ref().map(|n| format!(" {n}"));
     format!("programmer {number}{}", name.unwrap_or_default())
@@ -6617,6 +6739,50 @@ impl State {
             "only" => format!("only {what} is on"),
             _ => format!("{what} is on"),
         }
+    }
+
+    /// The programmer of this user, and whether it was made now. See
+    /// [`Editor::hand_of`].
+    fn hand_of(&mut self, user: &str, make: bool) -> Result<(u64, bool), String> {
+        let theirs = |h: &Hand| {
+            let owner = h.user.as_ref();
+            owner.is_some_and(|n| users::same_name(n, user))
+        };
+        if let Some((number, _)) = self.hands.0.iter().find(|(_, h)| theirs(h)) {
+            return Ok((*number, false));
+        }
+        if !make {
+            return Ok((0, false));
+        }
+        let number = self.hands.free();
+        if number > MAX_NUMBER {
+            return Err(format!(
+                "there are {MAX_NUMBER} programmers, so there is none for {user}"
+            ));
+        }
+        let mut hand = Hand::new(self.hands.next_since());
+        hand.name = Some(users::programmer_name(user));
+        hand.user = Some(user.to_string());
+        self.hands.0.insert(number, hand);
+        Ok((number, true))
+    }
+
+    /// Put the values of `from` in the programmer of this user, in place of
+    /// what it had. Whether it is on stays as it is.
+    fn give_hand(&mut self, from: u64, user: &str) -> Result<String, String> {
+        let gone = "it is gone";
+        let source = self.hands.0.get(&from).ok_or(gone)?;
+        let (source, values) = (call_hand(from, source), source.values.clone());
+        // As [`Runner::as_user`] names it.
+        let (to, _) = self.hand_of(&users::programmer_name(user), true)?;
+        let hand = self.hands.0.get_mut(&to).ok_or(gone)?;
+        hand.values = values;
+        let what = call_hand(to, hand);
+        let mut reply = format!("{what} of {user} has a copy of the values of {source}");
+        if !hand.on {
+            reply += &format!(". {what} is paused, so no lamp shows it");
+        }
+        Ok(reply)
     }
 
     fn delete_hand(&mut self, number: u64) -> String {

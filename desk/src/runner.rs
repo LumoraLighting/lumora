@@ -48,7 +48,7 @@ use crate::controls::{check_input, Control, Fader, Moved};
 use crate::editor::{self, Editor, Place, Seat, Target};
 use crate::families::Families;
 use crate::hands::{Hands, Values};
-use crate::history::{History, Made, Snapshot};
+use crate::history::{History, Made, Refused, Snapshot};
 use crate::keys::{Line, Piece};
 use crate::macros;
 use crate::masters::Scope;
@@ -74,6 +74,43 @@ const EFFECTS: [&str; 15] = [
     "effect", "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed", "beats",
     "spread", "stop", "offset", "size", "follow",
 ];
+
+/// What a show must be like to be opened with a patch, apart from what
+/// [`Show::loads`] looks at. Every cue is tried, so a cue that cannot play is
+/// found here and not in a show.
+pub(crate) fn check_show(show: &Show, patch: &Units, types: &Types) -> Result<(), String> {
+    rig::check(patch, types)?;
+    let outputs = show.outputs.targets(&editor::universes(patch));
+    outputs.map_err(|e| format!("outputs: {e}"))?;
+    for (_, preset) in show.presets.iter() {
+        let known = |a: &String| types.values().any(|p| rig::reaches(p, a));
+        if let Some(a) = preset.holds.keys().find(|a| !known(a)) {
+            let name = &preset.about.name;
+            return Err(format!("preset {name}: {a} cannot be set"));
+        }
+    }
+    check_snapping(show, patch, types)?;
+    let mut trial = rig::renderer(patch, types).map(Playback::new)?;
+    let fade = FadeSettings {
+        delay_us: 0,
+        up_us: 0,
+        down_us: 0,
+        curve: Curve::Linear,
+    };
+    for (&at, list) in &show.lists {
+        let (cues, number) = (&list.cues, list.number);
+        for id in &cues.order() {
+            trial.goto(at, cues, id, 0, fade).map_err(|e| {
+                let cue = cues.number(id).unwrap_or(id);
+                match show.lists.len() {
+                    1 => format!("cue {cue}: {e}"),
+                    _ => format!("list {number} cue {cue}: {e}"),
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
 
 /// As in a cue: what snaps runs no effect without a form, so a preset cannot
 /// start one there. Each unit is taken by its own type.
@@ -389,6 +426,8 @@ pub struct Runner {
     /// The user on the network who works now, and what each keeps.
     user: Option<String>,
     seats: HashMap<String, Seat>,
+    /// Those that `programmer give` can give to.
+    users: Option<users::Users>,
     link: Link,
     /// The tempo of each speed master that was last set here, and when.
     set_tempos: [Option<(Instant, u16)>; SPEED_MASTERS],
@@ -687,18 +726,7 @@ impl Runner {
     pub fn open(rig: Rig, show: &str, fade_us: i64) -> Result<Runner, String> {
         let mut show = Show::loads(show)?;
         let patch = show.patch.clone().unwrap_or_else(|| rig.units.clone());
-        rig::check(&patch, &rig.types)?;
-        let outputs = show.outputs.targets(&editor::universes(&patch));
-        outputs.map_err(|e| format!("outputs: {e}"))?;
-        for (_, preset) in show.presets.iter() {
-            let known = |a: &String| rig.types.values().any(|p| rig::reaches(p, a));
-            if let Some(a) = preset.holds.keys().find(|a| !known(a)) {
-                let name = &preset.about.name;
-                return Err(format!("preset {name}: {a} cannot be set"));
-            }
-        }
-        check_snapping(&show, &patch, &rig.types)?;
-        let playback = || rig::renderer(&patch, &rig.types).map(Playback::new);
+        check_show(&show, &patch, &rig.types)?;
         let fade = FadeSettings {
             delay_us: 0,
             up_us: fade_us,
@@ -707,19 +735,6 @@ impl Runner {
         };
         if fade_us < 0 {
             return Err("fade time must not be negative".into());
-        }
-        let mut trial = playback()?;
-        for (&at, list) in &show.lists {
-            let (cues, number) = (&list.cues, list.number);
-            for id in &cues.order() {
-                trial.goto(at, cues, id, 0, fade).map_err(|e| {
-                    let cue = cues.number(id).unwrap_or(id);
-                    match show.lists.len() {
-                        1 => format!("cue {cue}: {e}"),
-                        _ => format!("list {number} cue {cue}: {e}"),
-                    }
-                })?;
-            }
         }
         let tempos = std::array::from_fn(|at| show.speed_tempo(at as u16 + 1));
         let pages = std::mem::take(&mut show.pages);
@@ -730,6 +745,7 @@ impl Runner {
         let mut runner = Runner {
             user: None,
             seats: HashMap::new(),
+            users: None,
             // Unlike those of an earlier start too.
             opened: since.as_ref().map_or(0, |t| t.as_millis() as u64) + count,
             saved_pages: pages.clone(),
@@ -1358,6 +1374,30 @@ impl Runner {
 
     pub fn history(&self) -> Snapshot {
         self.editor.history()
+    }
+
+    /// The steps that are done, see [`Editor::done_steps`].
+    pub fn done_steps(&self) -> Vec<Made> {
+        self.editor.done_steps()
+    }
+
+    /// Take back one step, also when others came after it, see
+    /// [`Editor::take_back`]. No command does this yet.
+    pub fn take_back(&mut self, id: u64, now_us: i64) -> Result<String, Refused> {
+        let heard = self.sound_input().map(String::from);
+        let follow = self.sound_follow();
+        let what = self.editor.take_back(id)?;
+        self.follow_song();
+        if self.sound_input() != heard.as_deref() {
+            self.sound_scale = 1.0;
+            self.ear = None;
+        }
+        if self.sound_input() != heard.as_deref() || self.sound_follow() != follow {
+            self.forget_level();
+            let _ = self.set_followed(now_us);
+        }
+        self.tell(now_us, false).map_err(Refused::new)?;
+        Ok(what)
     }
 
     /// What was changed, the latest first, for the page.
@@ -2092,6 +2132,11 @@ impl Runner {
         json!({ "done": done, "error": error })
     }
 
+    /// The users of this computer, for `programmer give`.
+    pub fn set_users(&mut self, users: users::Users) {
+        self.users = Some(users);
+    }
+
     /// Do `what` as a user on the network: with their selection, list and
     /// recording, and in their programmer. With `make`, one that has none gets
     /// one. Without it, nothing is kept for one who has not done anything.
@@ -2327,6 +2372,7 @@ impl Runner {
             // itself through a macro.
             Some(("song", _)) => return Err("a macro cannot do this".into()),
             Some(("midi" | "sound", _)) => return Err("a macro cannot do this".into()),
+            _ if actions::is_give(line) => return Err("a macro cannot do this".into()),
             _ => {}
         }
         // Also in a show file edited by hand.
@@ -2666,6 +2712,9 @@ impl Runner {
             apps::needs(command).map_err(|_| {
                 format!("{called}: a song cannot do anything with files, plugins, other programs or where the light is sent")
             })?;
+            if actions::is_give(command) {
+                return Err(format!("{called}: a song cannot give a programmer"));
+            }
             if self.from_input && !input_may(command) {
                 return Err(format!("{called}: an input cannot do this"));
             }
@@ -2927,6 +2976,10 @@ impl Runner {
         let mut reply = match words[..] {
             ["by", ref amount @ ..] if self.editor.sets(word) => {
                 self.change_by(word, amount, now_us)?
+            }
+            ["give", ref words @ ..] if word == "programmer" => {
+                let names = self.users.as_ref().map(users::Users::names).transpose()?;
+                self.editor.give_hand(words, &names.unwrap_or_default())?
             }
             _ if word == "aim" => self.aim(rest, now_us)?,
             _ if word == "capture" && words.is_empty() => self.capture(now_us)?,

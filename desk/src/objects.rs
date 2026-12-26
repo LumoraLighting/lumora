@@ -446,6 +446,20 @@ impl<T> Objects<T> {
         }
     }
 
+    /// Those that `other` does not have like this.
+    pub(crate) fn differing(&self, other: &Self) -> Self
+    where
+        T: Clone + PartialEq,
+    {
+        let all = self.all.iter();
+        let all = all.filter(|(id, o)| other.all.get(*id) != Some(*o));
+        Objects {
+            kind: self.kind,
+            made: self.made,
+            all: all.map(|(id, o)| (id.clone(), o.clone())).collect(),
+        }
+    }
+
     /// Put back an object that was removed. If its number or name is taken, it
     /// gets another one.
     pub fn put(&mut self, id: &str, mut object: Object<T>) -> Result<(), String> {
