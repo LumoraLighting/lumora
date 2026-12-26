@@ -45,9 +45,20 @@ pub struct Emitter {
     pub spectrum: Vec<(f64, f64)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Not `Deserialize`: [`LampData::read`] is the way in, with its checks.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LampData {
+    revision: u32,
+    manufacturer: String,
+    model: String,
+    mode: String,
+    emitters: Vec<Emitter>,
+}
+
+/// The JSON form, before it is checked.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
     revision: u32,
     manufacturer: String,
     model: String,
@@ -91,9 +102,9 @@ impl LampData {
                 "the emitter data has revision {revision}, only {REVISION} can be read"
             ));
         }
-        let data: LampData = serde_json::from_slice(file).map_err(bad)?;
-        data.check()?;
-        Ok(data)
+        let read: File = serde_json::from_slice(file).map_err(bad)?;
+        debug_assert_eq!(read.revision, revision);
+        Self::new(read.manufacturer, read.model, read.mode, read.emitters)
     }
 
     pub fn write(&self) -> String {

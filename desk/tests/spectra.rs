@@ -201,3 +201,16 @@ fn keeps_to_the_limits() {
     file.push(b' ');
     says(LampData::read(&file).unwrap_err(), "larger than");
 }
+
+/// Does not compile if `LampData` can be deserialized past the checks of `read`:
+/// then both traits fit and `_` cannot be told.
+#[test]
+fn can_only_be_read_with_the_checks() {
+    trait OnlyChecked<A> {
+        fn holds() {}
+    }
+    struct Deserializable;
+    impl<T> OnlyChecked<()> for T {}
+    impl<T: serde::de::DeserializeOwned> OnlyChecked<Deserializable> for T {}
+    <LampData as OnlyChecked<_>>::holds();
+}
