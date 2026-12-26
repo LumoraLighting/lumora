@@ -1507,16 +1507,21 @@ impl Runner {
         let heard = self.sound_input().map(String::from);
         let follow = self.sound_follow();
         self.editor.set_what(line);
-        if line.trim() == "undo" {
-            // One that is taken back must not go on.
-            let last = self.editor.last_gesture();
-            // A user on the network stops only their own.
+        let words: Vec<&str> = line.split_whitespace().collect();
+        // The movement of what Undo takes back, which is seen before it.
+        let undone = match words[..] {
+            ["undo"] => self.editor.undo_gesture(false),
+            ["undo", "all"] => self.editor.undo_gesture(true),
+            _ => None,
+        };
+        let reply = self.one(line, now_us);
+        if reply.is_ok() && undone.is_some() {
+            // One that is taken back must not go on. A user on the network
+            // stops only their own.
             let user = &self.user;
             let other = |w: &Waiting| user.is_some() && w.user != *user;
-            self.waiting
-                .retain(|w| last.is_none() || w.gesture != last || other(w));
+            self.waiting.retain(|w| w.gesture != undone || other(w));
         }
-        let reply = self.one(line, now_us);
         if let Ok(Reply::Text(text)) = &reply {
             // Redo says which command it did again.
             self.song_taken_out(text.strip_prefix("redone: ").unwrap_or(line));
@@ -2379,27 +2384,16 @@ impl Runner {
                 "redo" => "undo",
                 _ => "redo",
             };
-            // For a user on the network, Undo and Redo must not move the light
-            // either. It is seen before, so that nothing reaches the engine.
-            let may_run = may_run.and_then(|()| {
-                let undo = match line.trim() {
-                    "undo" => true,
-                    "redo" => false,
-                    _ => return Ok(()),
-                };
-                let after = self.editor.outputs_after(undo);
-                match after.is_some_and(|after| after != self.editor.show().outputs) {
-                    true if self.from_input => {
-                        Err("only the user can choose where the light is sent".to_string())
-                    }
-                    _ => Ok(()),
-                }
-            });
+            // For a user on the network or a program, Undo and Redo must not
+            // move the light either.
+            let program = self.editor.made().from.starts_with("app ");
+            self.editor.keep_outputs(self.from_input || program);
             let reply = may_run.and_then(|()| match self.command_in(gesture, line, 0) {
                 Ok(Reply::Text(text)) => Ok(text),
                 Ok(_) => Err("only the user can do this".to_string()),
                 Err(e) => Err(e),
             });
+            self.editor.keep_outputs(false);
             // Undo and redo can bring back another choice of inputs.
             let reply = reply.and_then(|text| {
                 if *self.midi_chosen() == chosen.0 && self.midi_clock() == chosen.1.as_deref() {
@@ -3620,6 +3614,7 @@ impl Runner {
     /// Everything a control page shows. Levels are 0 to 65535.
     pub fn view(&self, now_us: i64) -> Result<Value, String> {
         let look = self.look(now_us)?;
+        let next = self.editor.next();
         let Answer::Values { output, plain } = self.link.ask(Ask::Values, now_us)? else {
             return Err(ODD.into());
         };
@@ -4021,8 +4016,8 @@ impl Runner {
                 "name": f.name(),
                 "formula": f.text(),
             })).collect::<Vec<_>>(),
-            "undo": self.editor.next().0,
-            "redo": self.editor.next().1,
+            "undo": next.0,
+            "redo": next.1,
             "changes": self.editor.log().0.last(),
             "recording": recorded,
             "waiting": self.waiting.iter().map(|w| json!({
@@ -4034,8 +4029,13 @@ impl Runner {
             "deleted": self.editor.deleted(),
             "keys": self.editor.keys().into_iter().map(|(key, line, does, pieces)| json!({
                 "key": key,
+                // With what it would take back, or bring back.
+                "does": match (line.as_deref(), &next) {
+                    (Some("undo"), (Some(what), _)) => format!("{does} {what}"),
+                    (Some("redo"), (_, Some(what))) => format!("{does} {what}"),
+                    _ => does,
+                },
                 "line": line,
-                "does": does,
                 "for": pieces,
             })).collect::<Vec<_>>(),
             "active": chosen.current.is_some(),

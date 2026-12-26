@@ -1781,11 +1781,242 @@ pub struct Away {
 }
 
 /// The state on the other side of a step.
+#[derive(Clone)]
 struct Past {
     state: Arc<State>,
     made: Made,
     /// Whether the show was changed, and not only values set by hand.
     show: bool,
+    /// What the step changed that is not the show.
+    change: HandChange,
+    /// Who undid it, while it is one that Redo brings back.
+    by: Option<Made>,
+    /// Its count in [`Editor::steps`], by which a recording knows it.
+    num: u64,
+    /// The movement it belongs to, see [`Editor::gesture`].
+    gesture: Option<u64>,
+    /// Whether more of the movement still belongs to it: until its maker asks
+    /// for an Undo or Redo.
+    open: bool,
+}
+
+/// What a step changed of the programmers, and of where its maker works: each
+/// as it was before and after.
+#[derive(Clone, Default)]
+struct HandChange {
+    hands: BTreeMap<u64, (Option<Hand>, Option<Hand>)>,
+    list: Option<(u64, u64)>,
+    hand: Option<(u64, u64)>,
+}
+
+impl HandChange {
+    fn between(a: &State, b: &State) -> HandChange {
+        let numbers: BTreeSet<&u64> = a.hands.0.keys().chain(b.hands.0.keys()).collect();
+        let hands = numbers.into_iter().filter_map(|n| {
+            let (was, is) = (a.hands.0.get(n), b.hands.0.get(n));
+            (was != is).then(|| (*n, (was.cloned(), is.cloned())))
+        });
+        HandChange {
+            hands: hands.collect(),
+            list: (a.list != b.list).then_some((a.list, b.list)),
+            hand: (a.hand != b.hand).then_some((a.hand, b.hand)),
+        }
+    }
+
+    /// Put what was changed next after this one.
+    fn then(&mut self, next: HandChange) {
+        for (number, (was, is)) in next.hands {
+            self.hands.entry(number).or_insert((was, None)).1 = is;
+        }
+        let join = |a: &mut Option<(u64, u64)>, b: Option<(u64, u64)>| {
+            if let Some((was, is)) = b {
+                *a = Some((a.map_or(was, |a| a.0), is));
+            }
+        };
+        join(&mut self.list, next.list);
+        join(&mut self.hand, next.hand);
+    }
+
+    fn reversed(&self) -> HandChange {
+        let turn = |(a, b): (u64, u64)| (b, a);
+        let hands = self.hands.iter();
+        HandChange {
+            hands: hands
+                .map(|(n, (a, b))| (*n, (b.clone(), a.clone())))
+                .collect(),
+            list: self.list.map(turn),
+            hand: self.hand.map(turn),
+        }
+    }
+
+    /// Whether it changed this value of the programmer with this number.
+    fn changed_value(&self, number: u64, key: &Key) -> bool {
+        self.hands.get(&number).is_some_and(|(was, is)| {
+            let of = |h: &Option<Hand>| h.as_ref().and_then(|h| h.values.get(key).cloned());
+            of(was) != of(is)
+        })
+    }
+}
+
+/// What steps taken together changed of the programmers and of where their
+/// maker works. What others did between them is not in it.
+#[derive(Default)]
+struct Net {
+    hands: BTreeMap<u64, NetHand>,
+    list: Option<(u64, u64)>,
+    hand: Option<(u64, u64)>,
+}
+
+/// A programmer before the first of the steps that changed it, and after the
+/// last. Its values are only those that the steps themselves changed.
+struct NetHand {
+    was: Option<Hand>,
+    is: Option<Hand>,
+    values: BTreeMap<Key, NetValue>,
+}
+
+struct NetValue {
+    was: Option<Entry>,
+    is: Option<Entry>,
+    /// The places of the first and last of the steps that changed it.
+    first: usize,
+    last: usize,
+}
+
+impl Net {
+    /// `steps` are the oldest first, each with its place.
+    fn of(steps: &[(usize, &Past)]) -> Net {
+        let mut net = Net::default();
+        let mut others = HandChange::default();
+        for &(at, past) in steps {
+            for (&number, (was, is)) in &past.change.hands {
+                let hand = net.hands.entry(number).or_insert_with(|| NetHand {
+                    was: was.clone(),
+                    is: is.clone(),
+                    values: BTreeMap::new(),
+                });
+                match (&mut hand.is, is) {
+                    // Only what this step changed, or what others did between
+                    // them would be taken back too.
+                    (Some(all), Some(is)) => {
+                        let was = was.as_ref().unwrap_or(is);
+                        if was.name != is.name {
+                            all.name.clone_from(&is.name);
+                        }
+                        if was.priority != is.priority {
+                            all.priority = is.priority;
+                        }
+                        if was.on != is.on {
+                            (all.on, all.asleep) = (is.on, is.asleep);
+                        }
+                    }
+                    (all, is) => all.clone_from(is),
+                }
+                let of =
+                    |h: &Option<Hand>| h.as_ref().map(|h| h.values.clone()).unwrap_or_default();
+                let (was, is) = (of(was), of(is));
+                let keys: BTreeSet<&Key> = was.keys().chain(is.keys()).collect();
+                for key in keys {
+                    let (was, is) = (was.get(key), is.get(key));
+                    if was == is {
+                        continue;
+                    }
+                    let value = hand.values.entry(key.clone()).or_insert_with(|| NetValue {
+                        was: was.cloned(),
+                        is: None,
+                        first: at,
+                        last: at,
+                    });
+                    (value.is, value.last) = (is.cloned(), at);
+                }
+            }
+            others.then(HandChange {
+                hands: BTreeMap::new(),
+                ..past.change.clone()
+            });
+        }
+        (net.list, net.hand) = (others.list, others.hand);
+        net
+    }
+}
+
+/// Who asks for an Undo or Redo, and what is theirs.
+struct Asker {
+    made: Made,
+    /// For `undo all`, when all is theirs.
+    all: bool,
+}
+
+impl Asker {
+    fn program(&self) -> bool {
+        !self.made.user && self.made.from.starts_with("app ")
+    }
+
+    fn desk(&self) -> bool {
+        !self.made.user && !self.program()
+    }
+
+    /// The person at the computer also answers for what programs did there.
+    fn owns(&self, made: &Made) -> bool {
+        if self.all {
+            true
+        } else if self.made.user {
+            made.user && users::same_name(&made.who, &self.made.who)
+        } else {
+            !made.user && (self.desk() || made.from == self.made.from)
+        }
+    }
+
+    fn owns_hand(&self, hand: &Hand) -> bool {
+        match &hand.user {
+            _ if self.all => true,
+            Some(user) => {
+                let mine = users::programmer_name(&self.made.who);
+                self.made.user && users::same_name(user, &mine)
+            }
+            None => !self.made.user,
+        }
+    }
+}
+
+/// Whether two steps were made by the same person, programs counting as the one
+/// at the computer.
+fn same_person(a: &Made, b: &Made) -> bool {
+    a.user == b.user && (!a.user || users::same_name(&a.who, &b.who))
+}
+
+/// The ids of the steps that a later step has taken back.
+fn taken<'a>(steps: impl DoubleEndedIterator<Item = &'a Made>) -> BTreeSet<u64> {
+    let mut taken = BTreeSet::new();
+    for made in steps.rev() {
+        if !taken.contains(&made.id) {
+            taken.extend(made.taken());
+        }
+    }
+    taken
+}
+
+/// As a refusal names them.
+fn who(made: &Made) -> &str {
+    match made.who.as_str() {
+        "" => "somebody",
+        who => who,
+    }
+}
+
+/// What Undo and Redo change, to try one and go back.
+struct Backup {
+    state: State,
+    selection: Vec<String>,
+    undo: Vec<Past>,
+    redo: Vec<Past>,
+    older: Vec<Arc<Step>>,
+    newer: Vec<Arc<Step>>,
+    log: Log,
+    steps: u64,
+    last_id: u64,
+    revision: u64,
+    moved: Vec<u64>,
 }
 
 pub struct Editor {
@@ -1814,10 +2045,15 @@ pub struct Editor {
     log: Log,
     /// Who does what now.
     made: Made,
-    /// The mouse or touch movement that edits belong to now, and the one the
-    /// last undo step was made for. One movement is one undo step.
+    /// The mouse or touch movement that edits belong to now. One movement is
+    /// one undo step for each who makes it.
     gesture: Option<u64>,
-    last_gesture: Option<u64>,
+    /// The next change is a step, also if it changes nothing.
+    keep_empty: bool,
+    /// Refuse an Undo or Redo that would change where the light is sent.
+    keep_outputs: bool,
+    /// The counts of the steps that the last Undo or Redo was about.
+    moved: Vec<u64>,
     /// Counts changes, also undo and redo.
     revision: u64,
     /// How many undo steps there were, also those that are forgotten.
@@ -1839,6 +2075,20 @@ pub struct Editor {
 }
 
 const MAX_STEPS: usize = 200;
+
+/// Of all that is kept for Undo, with each piece of a movement.
+const MAX_PIECES: usize = 20 * MAX_UNDO;
+
+/// As [`history::take_back`] ends what it says of such a step.
+const NOT_IN_SHOW: &str = "changed nothing in the show";
+
+/// What to say when a step could not be taken back.
+fn refusal(asker: &Asker, word: &str, e: Refused) -> String {
+    match (&e.by, asker.desk()) {
+        (Some(_), false) => format!("you can only {word} what you did yourself, and {e}"),
+        _ => e.to_string(),
+    }
+}
 
 /// Of the history, in the terminal.
 const MAX_LINES: usize = 30;
@@ -2375,7 +2625,9 @@ impl Editor {
             log: Log::default(),
             made: Made::default(),
             gesture: None,
-            last_gesture: None,
+            keep_empty: false,
+            keep_outputs: false,
+            moved: Vec::new(),
             last_id: 0,
             // Undo can go back further than this run.
             steps: 1 << 32,
@@ -2656,8 +2908,10 @@ impl Editor {
     }
 
     /// The gesture that made the step that Undo takes back next, if one did.
-    pub fn last_gesture(&self) -> Option<u64> {
-        self.last_gesture
+    /// From now on, refuse an Undo or Redo that would change where the light
+    /// is sent, for those who cannot choose that.
+    pub fn keep_outputs(&mut self, keep: bool) {
+        self.keep_outputs = keep;
     }
 
     pub fn place(&self) -> Place {
@@ -2821,8 +3075,10 @@ impl Editor {
         };
         let words: Vec<&str> = line.split_whitespace().collect();
         let line = match &words[..] {
-            ["undo"] => return recording.undone(self.steps + 1),
-            ["redo"] => return recording.redone(self.steps),
+            ["undo"] | ["undo", "all"] => {
+                return self.moved.iter().for_each(|&n| recording.undone(n))
+            }
+            ["redo"] => return self.moved.iter().for_each(|&n| recording.redone(n)),
             [] => "g".to_string(),
             words => words.join(" "),
         };
@@ -3456,11 +3712,15 @@ impl Editor {
             ("tags", _) => self.state.tags(&args.join(" ")),
             ("renumber", [old, new]) => self.edit(|s, _, _| s.renumber(old, new)),
             ("undo", []) => {
-                let done = self.go(true);
+                let done = self.back(true, false);
+                done.map(|what| format!("undone: {what}"))
+            }
+            ("undo", ["all"]) => {
+                let done = self.back(true, true);
                 done.map(|what| format!("undone: {what}"))
             }
             ("redo", []) => {
-                let done = self.go(false);
+                let done = self.back(false, false);
                 done.map(|what| format!("done again: {what}"))
             }
             ("clear", []) => self.edit(|s, _, _| {
@@ -5202,7 +5462,9 @@ impl Editor {
             new.wake(&self.state);
         }
         self.touched.append(&mut new.touched);
-        if new != self.state {
+        if new != self.state || self.keep_empty {
+            self.settle_others();
+            let change = HandChange::between(&self.state, &new);
             let old = std::mem::replace(&mut self.state, new);
             if old.show.patch != self.state.show.patch {
                 self.patched();
@@ -5214,14 +5476,18 @@ impl Editor {
             made.shorten();
             // From the time, so that one that is forgotten is not given again.
             made.id = made.at.max(self.last_id.saturating_add(1));
-            let same = self.gesture.is_some() && self.gesture == self.last_gesture;
-            match self.undo.last_mut().filter(|_| same) {
+            // Each call of a program is a step of its own, or its task.
+            made.movement = self.gesture.filter(|g| g >> 62 != 1);
+            let gesture = self.gesture;
+            let same = |p: &&mut Past| p.open && gesture.is_some() && p.gesture == gesture;
+            match self.undo.last_mut().filter(same) {
                 Some(past) => {
                     let begun = past.show;
                     if past.made.what != what {
                         past.made.also(&what);
                     }
                     past.show |= changed;
+                    past.change.then(change);
                     match self.log.0.last_mut() {
                         Some(last) if begun => *last = past.made.clone(),
                         _ if changed => self.log.put(past.made.clone()),
@@ -5233,26 +5499,47 @@ impl Editor {
                         self.log.put(made.clone());
                     }
                     self.last_id = made.id;
+                    self.steps += 1;
                     self.undo.push(Past {
                         state: Arc::new(old),
                         made,
                         show: changed,
+                        change,
+                        by: None,
+                        num: self.steps,
+                        gesture: self.gesture,
+                        open: true,
                     });
-                    self.steps += 1;
                 }
             }
-            self.last_gesture = self.gesture;
-            if self.older.len() + self.undo.len() > MAX_UNDO {
-                match self.older.is_empty() {
-                    true => drop(self.undo.remove(0)),
-                    false => drop(self.older.remove(0)),
-                }
-            }
+            self.forget_oldest();
             self.redo.clear();
             self.newer.clear();
             self.revision += 1;
         }
         Ok(reply)
+    }
+
+    /// At most [`MAX_UNDO`] steps of work are kept. All pieces of a movement
+    /// that others interrupt are one, and a step that takes others back is no
+    /// work of its own, so neither pushes anything out. There is also a limit on
+    /// all of them.
+    fn forget_oldest(&mut self) {
+        loop {
+            let older = self.older.iter().map(|s| &s.made);
+            let all = older.chain(self.undo.iter().map(|p| &p.made));
+            let mut movements = BTreeSet::new();
+            let work =
+                all.filter(|m| m.takes.is_none() && m.movement.is_none_or(|g| movements.insert(g)));
+            let work = work.count();
+            if work <= MAX_UNDO && self.older.len() + self.undo.len() <= MAX_PIECES {
+                return;
+            }
+            match self.older.is_empty() {
+                true => drop(self.undo.remove(0)),
+                false => drop(self.older.remove(0)),
+            }
+        }
     }
 
     /// `patch 25 thru 30 TYPE 4.1`. Without a type, units that exist move.
@@ -5992,22 +6279,8 @@ impl Editor {
         lines.join("\n")
     }
 
-    /// Undo, or redo. Gives what that was.
+    /// Undo, or redo, the step on top. Gives what that was.
     fn go(&mut self, back: bool) -> Result<String, String> {
-        // A user on the network takes back only what they did themselves, as a
-        // step holds what was set in all programmers.
-        if self.desk_hand.is_some() {
-            let (from, old) = match back {
-                true => (&self.undo, &self.older),
-                false => (&self.redo, &self.newer),
-            };
-            let made = from.last().map(|p| &p.made);
-            let made = made.or(old.last().map(|s| &s.made));
-            if made.is_some_and(|m| m.user != self.made.user || m.who != self.made.who) {
-                let what = if back { "undo" } else { "redo" };
-                return Err(format!("you can only {what} what you did yourself"));
-            }
-        }
         let here = (self.state.hand, self.state.list);
         let (from, old) = match back {
             true => (&mut self.undo, &mut self.older),
@@ -6037,12 +6310,17 @@ impl Editor {
                     }),
                     made,
                     show: true,
+                    change: HandChange::default(),
+                    by: None,
+                    num: 0,
+                    gesture: None,
+                    open: false,
                 }
             }
             (None, None) if back => return Err("nothing to undo".into()),
             (None, None) => return Err("nothing to redo".into()),
         };
-        self.last_gesture = None;
+        self.close();
         let state = std::mem::replace(&mut self.state, Arc::unwrap_or_clone(past.state));
         self.state.show.variables.keep_made(&state.show.variables);
         self.state.show.keep_engine_numbers(&state.show);
@@ -6067,15 +6345,598 @@ impl Editor {
             made.what = format!("{word}: {what}");
             self.log.put(made);
         }
+        self.moved = vec![past.num];
+        let by = back.then(|| self.made.clone());
         let to = if back { &mut self.redo } else { &mut self.undo };
         to.push(Past {
             state: Arc::new(state),
+            by,
             ..past
         });
         self.revision += 1;
         self.steps = if back { self.steps - 1 } else { self.steps + 1 };
         self.patched();
         Ok(what)
+    }
+
+    /// Undo, or redo, what the one who asks did last. With `all`, what anybody
+    /// did last, which only the person at the computer can ask for. While only
+    /// one has made changes, that is the same.
+    fn back(&mut self, back: bool, all: bool) -> Result<String, String> {
+        if !self.keep_outputs {
+            return self.back_to(back, all);
+        }
+        let backup = self.backup();
+        let done = self.back_to(back, all);
+        if done.is_ok() && self.state.show.outputs != backup.state.show.outputs {
+            self.restore_backup(backup);
+            return Err("only the user can choose where the light is sent".into());
+        }
+        done
+    }
+
+    fn back_to(&mut self, back: bool, all: bool) -> Result<String, String> {
+        let mut asker = self.asker();
+        self.moved.clear();
+        if all && !asker.desk() {
+            return Err("only the person at the computer can undo all".into());
+        }
+        if self.alone(&asker) {
+            return self.go(back);
+        }
+        asker.all = all;
+        match back {
+            true => self.undo_own(&asker),
+            false => self.redo_own(&asker),
+        }
+    }
+
+    fn asker(&self) -> Asker {
+        Asker {
+            made: self.made.clone(),
+            all: false,
+        }
+    }
+
+    /// All steps as if each Undo that Redo can still bring back was a step of
+    /// its own, the oldest first.
+    fn timeline(&self) -> Vec<Made> {
+        let older = self.older.iter().map(|s| s.made.clone());
+        let here = self.undo.iter().map(|p| p.made.clone());
+        let mut all: Vec<Made> = older.chain(here).collect();
+        let redo = self.redo.iter().rev();
+        let redo = redo.map(|p| (&p.made, p.by.as_ref().unwrap_or(&p.made)));
+        let newer = self.newer.iter().rev().map(|s| (&s.made, &s.made));
+        let undone: Vec<_> = redo.chain(newer).collect();
+        all.extend(undone.iter().map(|(made, _)| (*made).clone()));
+        all.extend(undone.iter().rev().map(|(made, by)| {
+            let mut undo = (*by).clone();
+            undo.what = format!("undo: {}", made.what);
+            (undo.id, undo.takes) = (0, Some(made.id));
+            (undo.takes_too, undo.movement) = (Vec::new(), None);
+            undo
+        }));
+        all
+    }
+
+    /// Whether nobody else has made any change, so that Undo and Redo are those
+    /// of one stack. The person at the computer can also be alone with what one
+    /// user did.
+    fn alone(&self, asker: &Asker) -> bool {
+        let all = self.timeline();
+        let mut mades = all.iter();
+        if mades.clone().all(|m| asker.owns(m)) {
+            return true;
+        }
+        let first = mades.next();
+        asker.desk() && first.is_some_and(|first| mades.all(|m| same_person(first, m)))
+    }
+
+    /// The steps that an Undo of this one takes back, the latest first: the
+    /// last that they did, with all the pieces of its movement. Others may have
+    /// made steps between the pieces, but they have not.
+    fn own_done(&self, asker: &Asker) -> Vec<Made> {
+        let all = self.timeline();
+        let taken = taken(all.iter());
+        let mut mine = all
+            .iter()
+            .rev()
+            .filter(|m| m.takes.is_none() && !taken.contains(&m.id) && asker.owns(m));
+        let Some(first) = mine.next() else {
+            return Vec::new();
+        };
+        let mut found = vec![first.clone()];
+        if first.movement.is_some() && !asker.all {
+            let same = mine.take_while(|m| m.movement == first.movement);
+            found.extend(same.cloned());
+        }
+        found
+    }
+
+    /// The step that a Redo of this one brings back: its id and what it was.
+    fn own_undone(&self, asker: &Asker) -> Option<(u64, String)> {
+        let all = self.timeline();
+        let taken = taken(all.iter());
+        let by_id: BTreeMap<u64, &Made> = all.iter().map(|m| (m.id, m)).collect();
+        for made in all.iter().rev() {
+            let Some(of) = made.takes else {
+                // What they did since is in the way of what they undid before.
+                if asker.owns(made) && !taken.contains(&made.id) {
+                    break;
+                }
+                continue;
+            };
+            let Some(of) = by_id.get(&of) else {
+                continue;
+            };
+            if of.takes.is_some() || taken.contains(&made.id) || !asker.owns(made) {
+                continue;
+            }
+            // Also a new step of theirs after it that is undone by now.
+            let mut since = all.iter().rev().take_while(|m| *m != made);
+            if since.any(|m| m.takes.is_none() && made.id > 0 && m.id > made.id && asker.owns(m)) {
+                break;
+            }
+            let what = made.what.strip_prefix("undo: ").unwrap_or(&made.what);
+            return Some((of.id, what.to_string()));
+        }
+        None
+    }
+
+    /// Why there is nothing for this one, with whose step it is that they might
+    /// have meant.
+    fn none_of_yours(&self, asker: &Asker, word: &str) -> String {
+        let all = self.timeline();
+        let other = all.iter().rev().find(|m| !asker.owns(m));
+        let why = match (other, asker.desk()) {
+            (None, _) => return format!("nothing to {word}"),
+            (Some(_), false) if asker.program() => {
+                format!("only the user can {word} that, you can only {word} what you did yourself")
+            }
+            (Some(_), false) => format!("you can only {word} what you did yourself"),
+            (Some(_), true) => {
+                format!("you have nothing to {word}. undo all takes back the latest step of anyone")
+            }
+        };
+        // A Redo is often of what another took back.
+        let mine = |id| all.iter().any(|m| m.id == id && asker.owns(m));
+        let took = all.iter().rev();
+        let mut took = took.filter(|m| word == "redo" && !asker.owns(m));
+        let other = took.find(|m| m.takes.is_some_and(mine)).or(other);
+        match other {
+            Some(made) => format!("{why}. {} did \"{}\"", who(made), made.what),
+            None => why,
+        }
+    }
+
+    fn undo_own(&mut self, asker: &Asker) -> Result<String, String> {
+        let found = self.own_done(asker);
+        let Some(first) = found.first() else {
+            return Err(self.none_of_yours(asker, "undo"));
+        };
+        let top = self.undo.last().map(|p| &p.made);
+        let top = top.or(self.older.last().map(|s| &s.made));
+        if found.len() == 1 && top.is_some_and(|top| top.id == first.id) {
+            return self.go(true);
+        }
+        let backup = self.backup();
+        self.settle();
+        let ids: Vec<u64> = found.iter().map(|m| m.id).collect();
+        let moved = self.counts_of(&ids);
+        let called = format!("undo: {}", first.what);
+        if let Err(e) = self.retake(asker, &ids, called) {
+            self.restore_backup(backup);
+            return Err(refusal(asker, "undo", e));
+        }
+        self.moved = moved;
+        Ok(first.what.clone())
+    }
+
+    fn redo_own(&mut self, asker: &Asker) -> Result<String, String> {
+        let top = self.redo.last().map(|p| p.by.as_ref().unwrap_or(&p.made));
+        let top = top.or(self.newer.last().map(|s| &s.made));
+        if top.is_some_and(|by| asker.owns(by)) {
+            return self.go(false);
+        }
+        let Some((of, what)) = self.own_undone(asker) else {
+            return Err(self.none_of_yours(asker, "redo"));
+        };
+        let backup = self.backup();
+        self.settle();
+        let all = self.older.iter().map(|s| &s.made);
+        let all: Vec<&Made> = all.chain(self.undo.iter().map(|p| &p.made)).collect();
+        let taken = taken(all.iter().copied());
+        let mut undos = all.iter().rev();
+        let undo = undos.find(|m| m.takes == Some(of) && !taken.contains(&m.id));
+        let pieces: Vec<u64> = undo.map_or_else(Vec::new, |m| m.taken().collect());
+        let undo = undo.map(|m| m.id);
+        let moved = self.counts_of(&pieces);
+        let retaken = match undo {
+            Some(undo) => self
+                .retake(asker, &[undo], format!("redo: {what}"))
+                .map(|()| undo),
+            None => Err(Refused::new("there is no such step")),
+        };
+        match retaken {
+            Ok(undo) => self.drop_pair(undo),
+            Err(e) => {
+                self.restore_backup(backup);
+                return Err(refusal(asker, "redo", e));
+            }
+        }
+        self.moved = moved;
+        Ok(what)
+    }
+
+    /// The counts of the steps with these ids, see [`Past::num`].
+    fn counts_of(&self, ids: &[u64]) -> Vec<u64> {
+        let found = self.undo.iter().filter(|p| ids.contains(&p.made.id));
+        found.map(|p| p.num).collect()
+    }
+
+    /// An Undo and the Redo right after it leave things as they were, so both
+    /// can go. `undo` is the id of the Undo.
+    fn drop_pair(&mut self, undo: u64) {
+        let [.., first, last] = &self.undo[..] else {
+            return;
+        };
+        if first.made.id == undo && last.made.takes == Some(undo) {
+            self.undo.truncate(self.undo.len() - 2);
+        }
+    }
+
+    /// Movements of the one who asks now end here. For `undo all`, all do.
+    fn close(&mut self) {
+        let asker = &self.made;
+        let desk = !asker.user;
+        for past in &mut self.undo {
+            if desk || same_person(&past.made, asker) {
+                past.open = false;
+            }
+        }
+    }
+
+    /// Before a step of one, make steps of what others can still redo, so that
+    /// it is not lost for them.
+    fn settle_others(&mut self) {
+        let other = |by: &Made| !same_person(by, &self.made);
+        let redo = self.redo.iter();
+        let mut redo = redo.map(|p| p.by.as_ref().unwrap_or(&p.made));
+        if redo.any(other) || self.newer.iter().any(|s| other(&s.made)) {
+            self.settle();
+        }
+    }
+
+    /// Turn each Undo that Redo can bring back into a step, after the step that
+    /// it undid. The show and the programmers stay as they are.
+    fn settle(&mut self) {
+        // Each step with the state after it.
+        let mut at = Arc::new(self.state.clone());
+        let mut passed: Vec<(Arc<State>, Past)> = Vec::new();
+        while let Some(past) = self.redo.pop() {
+            let after = past.state.clone();
+            passed.push((std::mem::replace(&mut at, after), past));
+        }
+        while let Some(step) = self.newer.pop() {
+            let Ok((show, list)) = step.go(&at.show, false) else {
+                self.newer.clear();
+                break;
+            };
+            let after = Arc::new(State {
+                show,
+                list,
+                ..(*at).clone()
+            });
+            let past = Past {
+                state: after.clone(),
+                made: step.made.clone(),
+                show: true,
+                change: HandChange::default(),
+                by: None,
+                num: 0,
+                gesture: None,
+                open: false,
+            };
+            passed.push((std::mem::replace(&mut at, after), past));
+        }
+        if passed.is_empty() {
+            return;
+        }
+        let mut undos = Vec::new();
+        for (before, past) in passed {
+            let mut made = past.by.clone().unwrap_or_else(|| past.made.clone());
+            made.what = format!("undo: {}", past.made.what);
+            made.shorten();
+            made.at = history::now();
+            made.takes = Some(past.made.id);
+            (made.takes_too, made.movement) = (Vec::new(), None);
+            undos.push(Past {
+                state: past.state.clone(),
+                made,
+                show: past.show,
+                change: past.change.reversed(),
+                by: None,
+                num: 0,
+                gesture: None,
+                open: false,
+            });
+            self.steps = self.steps.max(past.num);
+            self.undo.push(Past {
+                state: before,
+                by: None,
+                ..past
+            });
+        }
+        while let Some(mut undo) = undos.pop() {
+            undo.made.id = undo.made.at.max(self.last_id.saturating_add(1));
+            self.last_id = undo.made.id;
+            self.steps += 1;
+            undo.num = self.steps;
+            self.undo.push(undo);
+        }
+    }
+
+    fn backup(&self) -> Backup {
+        Backup {
+            state: self.state.clone(),
+            selection: self.selection.clone(),
+            undo: self.undo.clone(),
+            redo: self.redo.clone(),
+            older: self.older.clone(),
+            newer: self.newer.clone(),
+            log: self.log.clone(),
+            steps: self.steps,
+            last_id: self.last_id,
+            revision: self.revision,
+            moved: self.moved.clone(),
+        }
+    }
+
+    fn restore_backup(&mut self, b: Backup) {
+        (self.state, self.undo, self.redo) = (b.state, b.undo, b.redo);
+        (self.older, self.newer, self.log) = (b.older, b.newer, b.log);
+        (self.steps, self.last_id, self.revision) = (b.steps, b.last_id, b.revision);
+        self.moved = b.moved;
+        self.patched();
+        self.selection = b.selection;
+    }
+
+    /// The movement of the step that Undo, or `undo all`, would take back now.
+    pub fn undo_gesture(&self, all: bool) -> Option<u64> {
+        let mut asker = self.asker();
+        if all && !asker.desk() {
+            return None;
+        }
+        let top = self.undo.last();
+        if self.alone(&asker) {
+            return top.and_then(|p| p.gesture);
+        }
+        asker.all = all;
+        let first = self.own_done(&asker).into_iter().next()?;
+        let past = self.undo.iter().find(|p| p.made.id == first.id);
+        past.and_then(|p| p.gesture)
+    }
+
+    /// Take back steps as one step of its own, as far as they are of the one
+    /// who asks: the parts of the show, and what they did to their programmer.
+    /// `ids` are the latest first. Nothing is changed if a later step of
+    /// another is in the way of one of them.
+    fn retake(&mut self, asker: &Asker, ids: &[u64], what: String) -> Result<(), Refused> {
+        let ids: BTreeSet<u64> = ids.iter().copied().collect();
+        let pieces = self.undo.iter().enumerate();
+        let pieces: Vec<(usize, &Past)> =
+            pieces.filter(|(_, p)| ids.contains(&p.made.id)).collect();
+        let older = pieces.len() < ids.len();
+        let change = Net::of(&pieces);
+        let had_show = older || pieces.iter().any(|(_, p)| p.show);
+        let person = pieces.first().map(|(_, p)| p.made.clone());
+
+        // What was done after the first of them, and not taken back since.
+        let from = match older {
+            true => 0,
+            false => pieces.first().map_or(0, |(at, _)| at + 1),
+        };
+        let later = self.undo.iter().enumerate().skip(from);
+        let later: Vec<(usize, &Past)> = later.collect();
+        let taken = taken(later.iter().map(|(_, p)| &p.made));
+        let there: BTreeSet<u64> = later.iter().map(|(_, p)| p.made.id).collect();
+        let later: Vec<(usize, &Past)> = later
+            .into_iter()
+            .filter(|(_, p)| !ids.contains(&p.made.id) && !taken.contains(&p.made.id))
+            .filter(|(_, p)| p.made.takes.is_none() || !p.made.taken().all(|t| there.contains(&t)))
+            .collect();
+        // Without a step that is known to be in the way, the latest of another.
+        let latest = later.iter().rev().find(|(_, p)| !asker.owns(&p.made));
+        let latest = latest.map(|(_, p)| Box::new(p.made.clone()));
+        let blamed = |mut e: Refused| {
+            if e.by.is_none() && latest.is_some() {
+                e.by.clone_from(&latest);
+                e.why = format!("and {}", e.why);
+            }
+            e
+        };
+        // The latest step of another that did this.
+        let other = |did: &dyn Fn(usize, &HandChange) -> bool, why: &str| {
+            let mut found = later.iter().rev().filter(|(_, p)| !asker.owns(&p.made));
+            found
+                .find(|(at, p)| did(*at, &p.change))
+                .map(|(_, p)| Refused {
+                    by: Some(Box::new(p.made.clone())),
+                    why: why.to_string(),
+                })
+        };
+
+        // Values of this run are of pieces of this run. Those of the show are
+        // looked at with the values that are in the show.
+        let in_show: BTreeSet<u64> = ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                let past = self.undo.iter().find(|p| p.made.id == *id);
+                past.is_none_or(|p| p.show)
+            })
+            .collect();
+        let show = match (!in_show.is_empty()).then(|| self.show_without(&in_show)) {
+            None => None,
+            Some(Ok(show)) => Some(show),
+            // Such as one that changed only what Undo does not look at.
+            Some(Err(e)) if !change.hands.is_empty() && e.why.ends_with(NOT_IN_SHOW) => None,
+            Some(Err(e)) => return Err(blamed(e)),
+        };
+
+        let mut hands = self.state.hands.clone();
+        for (&number, net) in &change.hands {
+            let (was, is) = (&net.was, &net.is);
+            let theirs = |h: &Option<Hand>| h.as_ref().is_some_and(|h| asker.owns_hand(h));
+            let own = theirs(was) || theirs(is);
+            // Of others only what the step was for, as with `programmer give`.
+            if !own && had_show {
+                continue;
+            }
+            let whose = match own {
+                true => "your programmer",
+                false => "that programmer",
+            };
+            let why = format!("which changed {whose} too");
+            let since = || blamed(Refused::new(format!("{whose} has changed since")));
+            let in_way =
+                || other(&|_, c| c.hands.contains_key(&number), &why).unwrap_or_else(since);
+            // Between two of these that set a value, another did.
+            for (key, value) in &net.values {
+                let between = |at, c: &HandChange| {
+                    value.first < at && at < value.last && c.changed_value(number, key)
+                };
+                if let Some(e) = other(&between, &why) {
+                    return Err(e);
+                }
+            }
+            let Some(now) = hands.0.get(&number).cloned() else {
+                match (was, is) {
+                    // It deleted the programmer.
+                    (Some(was), None) => drop(hands.0.insert(number, was.clone())),
+                    (None, _) => {}
+                    _ => return Err(in_way()),
+                }
+                continue;
+            };
+            if was.is_some() && is.is_none() {
+                return Err(in_way());
+            }
+            let mut new = now.clone();
+            for (key, value) in &net.values {
+                let (old, set) = (value.was.as_ref(), value.is.as_ref());
+                if old == set {
+                    continue;
+                }
+                let here = now.values.get(key);
+                if here != set {
+                    let after =
+                        |at, c: &HandChange| at > value.last && c.changed_value(number, key);
+                    if let Some(e) = other(&after, &why) {
+                        return Err(e);
+                    }
+                    if here != old {
+                        return Err(since());
+                    }
+                }
+                let values = Arc::make_mut(&mut new.values);
+                match old {
+                    Some(old) => drop(values.insert(key.clone(), old.clone())),
+                    None => drop(values.remove(key)),
+                }
+            }
+            if let (Some(was), Some(is)) = (was, is) {
+                if was.name != is.name && now.name == is.name {
+                    new.name.clone_from(&was.name);
+                }
+                if was.priority != is.priority && now.priority == is.priority {
+                    new.priority = was.priority;
+                }
+                if was.on != is.on && now.on == is.on {
+                    (new.on, new.asleep) = (was.on, was.asleep);
+                }
+            }
+            // One that the step made goes, if nothing else is in it.
+            match was.is_none() && new.values.is_empty() && number != self.state.hand {
+                true => drop(hands.0.remove(&number)),
+                false => drop(hands.0.insert(number, new)),
+            }
+        }
+
+        if let Some(show) = &show {
+            let kinds = Kinds::new(show.patch.as_ref().unwrap_or(&self.rig), &self.types);
+            for (number, hand) in &mut hands.0 {
+                let had = hand.values.clone();
+                show.fit(hand, |key| kinds.takes(key));
+                if asker.owns_hand(hand) {
+                    continue;
+                }
+                // Values that another set on what would go.
+                for key in had.keys().filter(|key| !hand.values.contains_key(*key)) {
+                    let why = "which set values that would be lost";
+                    if let Some(e) = other(&|_, c| c.changed_value(*number, key), why) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        // Where others work stays as it is.
+        let here = person.is_some_and(|p| same_person(&p, &self.made));
+        let list = change.list.filter(|l| here && self.state.list == l.1);
+        let hand = change.hand.filter(|h| here && self.state.hand == h.1);
+        let (list, hand) = (list.map(|l| l.0), hand.map(|h| h.0));
+        let mine = std::mem::replace(&mut self.made.what, what);
+        let mut latest_first = ids.iter().rev().copied();
+        self.made.takes = latest_first.next();
+        self.made.takes_too = latest_first.collect();
+        let gesture = self.gesture.take();
+        self.keep_empty = true;
+        self.close();
+        let edited = self.edit(|s, _, _| {
+            s.hands = hands;
+            if let Some(show) = show {
+                s.show = show;
+            }
+            if let Some(list) = list {
+                s.list = list;
+            }
+            if !s.show.lists.contains_key(&s.list) {
+                s.list = MAIN;
+            }
+            let back = hand.filter(|n| s.hands.0.contains_key(n));
+            let gone = !s.hands.0.contains_key(&s.hand);
+            if let Some(number) = back.or(gone.then_some(s.hand)) {
+                s.desk_in(number);
+            }
+            Ok(String::new())
+        });
+        (self.made.what, self.made.takes, self.gesture) = (mine, None, gesture);
+        self.made.takes_too.clear();
+        self.keep_empty = false;
+        edited.map(drop).map_err(Refused::new)
+    }
+
+    /// The show without the steps with these ids, with what Undo does not
+    /// change as it is now.
+    fn show_without(&self, ids: &BTreeSet<u64>) -> Result<Show, Refused> {
+        let here = self.undo.iter().rev().filter(|p| p.show);
+        let here = here.map(|p| Source::State(&p.state.show, &p.made));
+        let older = self.older.iter().rev().map(|s| Source::Kept(s));
+        let rig = serde_json::from_str(&rig::dumps(&self.rig)).unwrap_or_default();
+        let load = |text: &str| {
+            let show = Show::loads(text)?;
+            let patch = show.patch.as_ref().unwrap_or(&self.rig);
+            check_show(&show, patch, &self.types)?;
+            Ok(show)
+        };
+        let now = &self.state.show;
+        let mut show = history::take_back(now, &rig, ids, here.chain(older), load)?;
+        show.variables.keep_made(&now.variables);
+        show.keep_engine_numbers(now);
+        show.tempo = now.tempo;
+        show.keep_speed_tempos(now);
+        Ok(show)
     }
 
     /// The steps that are done, each of which can be asked to be taken back,
@@ -6102,28 +6963,14 @@ impl Editor {
                 false => "there is no such step",
             }));
         };
-        let here = self.undo.iter().rev().filter(|p| p.show);
-        let here = here.map(|p| Source::State(&p.state.show, &p.made));
-        let older = self.older.iter().rev().map(|s| Source::Kept(s));
-        let rig = serde_json::from_str(&rig::dumps(&self.rig)).unwrap_or_default();
-        let load = |text: &str| {
-            let show = Show::loads(text)?;
-            let patch = show.patch.as_ref().unwrap_or(&self.rig);
-            check_show(&show, patch, &self.types)?;
-            Ok(show)
-        };
-        let now = &self.state.show;
-        let mut show = history::take_back(now, &rig, id, here.chain(older), load)?;
-        show.variables.keep_made(&now.variables);
-        show.keep_engine_numbers(now);
-        show.tempo = now.tempo;
-        show.keep_speed_tempos(now);
+        let show = self.show_without(&BTreeSet::from([id]))?;
         let kinds = Kinds::new(show.patch.as_ref().unwrap_or(&self.rig), &self.types);
         let what = format!("take back: {}", of.what);
         let mine = std::mem::replace(&mut self.made.what, what.clone());
         self.made.takes = Some(id);
         // It is a step alone, also in the middle of a movement.
         let gesture = self.gesture.take();
+        self.undo.iter_mut().for_each(|p| p.open = false);
         let edited = self.edit(|s, _, _| {
             for hand in s.hands.0.values_mut() {
                 show.fit(hand, |key| kinds.takes(key));
@@ -6135,23 +6982,7 @@ impl Editor {
             Ok(what)
         });
         (self.made.what, self.made.takes, self.gesture) = (mine, None, gesture);
-        self.last_gesture = None;
         edited.map_err(Refused::new)
-    }
-
-    /// Where the light would be sent after the next Undo, or Redo.
-    pub fn outputs_after(&self, back: bool) -> Option<Routes> {
-        let (from, old) = match back {
-            true => (&self.undo, &self.older),
-            false => (&self.redo, &self.newer),
-        };
-        match from.last() {
-            Some(past) => Some(past.state.show.outputs.clone()),
-            None => {
-                let step = old.last()?.go(&self.state.show, back).ok()?;
-                Some(step.0.outputs)
-            }
-        }
     }
 
     /// Who makes the changes from now on.
@@ -6174,12 +7005,25 @@ impl Editor {
         self.made.what = what.split_whitespace().collect::<Vec<_>>().join(" ");
     }
 
-    /// What Undo and Redo would do.
-    pub fn next(&self) -> (Option<&str>, Option<&str>) {
-        (
-            newest(&self.undo, &self.older),
-            newest(&self.redo, &self.newer),
-        )
+    /// What Undo and Redo of the one who asks would do.
+    pub fn next(&self) -> (Option<String>, Option<String>) {
+        let asker = self.asker();
+        if self.alone(&asker) {
+            let owned = |what: Option<&str>| what.map(str::to_string);
+            return (
+                owned(newest(&self.undo, &self.older)),
+                owned(newest(&self.redo, &self.newer)),
+            );
+        }
+        let undo = self.own_done(&asker).into_iter().next().map(|m| m.what);
+        let top = self.redo.last().map(|p| (p.by.as_ref(), &p.made));
+        let top = top.or(self.newer.last().map(|s| (None, &s.made)));
+        let top = top.filter(|(by, made)| asker.owns(by.unwrap_or(made)));
+        let redo = match top {
+            Some((_, made)) => Some(made.what.clone()),
+            None => self.own_undone(&asker).map(|u| u.1),
+        };
+        (undo, redo)
     }
 
     pub fn log(&self) -> &Log {

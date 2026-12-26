@@ -209,6 +209,7 @@ pub const ACTIONS: &[Action] = &[
         "Delete a programmer",
     ),
     a(Values, "undo", "Undo"),
+    a(Values, "undo all", "Undo what anybody did last"),
     a(Values, "redo", "Redo"),
     a(
         Values,
