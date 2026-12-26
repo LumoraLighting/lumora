@@ -28,6 +28,7 @@ pub mod macros;
 pub mod masters;
 pub mod mcp;
 pub mod midi;
+pub mod mix;
 pub mod mvr;
 pub mod objects;
 pub mod osc;
