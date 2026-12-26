@@ -2016,6 +2016,74 @@ function placesPart(body) {
   return { draw, fit: plan.draw };
 }
 
+/** The gel books: search, sort and swatches. Lumora keeps what each user looks
+ *  at and chooses, so all of it is shown from the state. Choosing changes no
+ *  light. All that comes from the books is set as text. */
+function gelsPart(body) {
+  const box = make("div", "gels");
+  const book = make("select");
+  book.ariaLabel = "Gel book";
+  book.addEventListener("change", () => { run(`gels book ${book.value}`); book.blur(); });
+  const find = field("Search number or name", { type: "search", maxLength: 200 });
+  // A newer text takes the place of one that still waits to be sent.
+  find.addEventListener("input", () => send([`gels find ${find.value}`], 0, "gels find"));
+  const sorts = [["number", "Number"], ["hue", "Hue"], ["name", "Name"]].map(([value, text]) => {
+    const b = button(text, () => run(`gels sort ${value}`));
+    b.value = value;
+    return b;
+  });
+  const top = make("div", "row");
+  top.append(book, find, ...sorts);
+  const swatches = make("div", "swatches");
+  const chosen = make("p");
+  chosen.role = "status";
+  const rest = make("p", "about");
+  const about = make("p", "about", "Choosing changes no light. Screen colours are a guide: a clear filter in 3200 K light is shown as white.");
+  const foot = make("div");
+  foot.append(rest, chosen, about);
+  box.append(top, swatches, foot);
+  body.append(box);
+  const words = (f) => `${f.number} ${f.name}`;
+  let books;
+  let listed;
+  const draw = () => {
+    const { gels } = state;
+    const text = JSON.stringify(gels.books);
+    if (text !== books) {
+      books = text;
+      book.replaceChildren(...gels.books.map((name) => new Option(name, name)));
+    }
+    // Not while it is used, or older than what was sent.
+    if (settled()) {
+      if (document.activeElement !== book) book.value = gels.book ?? "";
+      if (document.activeElement !== find) find.value = gels.find;
+      for (const b of sorts) b.ariaPressed = b.value === gels.sort;
+    }
+    const more = gels.found > gels.filters.length;
+    rest.hidden = !more;
+    setText(rest, more ? `The first ${gels.filters.length} of ${gels.found} filters are shown. Search to find the others.` : "");
+    const now = JSON.stringify([gels.book, gels.filters]);
+    if (now !== listed) {
+      listed = now;
+      const all = gels.filters.map((f) => {
+        const b = button("", () => run(`gels choose ${f.number}`));
+        b.value = f.number;
+        b.title = f.colour ? words(f) : `${words(f)}: no curve`;
+        const patch = make("i", f.colour ? "" : "unknown");
+        if (f.colour) patch.style.background = f.colour;
+        b.append(patch, make("b", "", f.number), make("span", "", f.name));
+        return b;
+      });
+      const none = !gels.books.length ? "No gel books. Put them in the folder colour/books beside the show." : "No filter has that number or name.";
+      swatches.replaceChildren(...(all.length ? all : [make("p", "none", none)]));
+    }
+    const { chosen: is } = gels;
+    for (const b of swatches.querySelectorAll("button")) b.ariaPressed = is?.book === gels.book && is.number === b.value;
+    setText(chosen, is ? `Chosen: ${words(is)}, from ${is.book}` : "No filter is chosen.");
+  };
+  return { draw };
+}
+
 const LIGHT = "Lights and values";
 const CUES = "Cues";
 const WAY = "Find your way";
@@ -3193,6 +3261,11 @@ const parts = {
       });
       return { draw: () => draw(state.groups) };
     },
+  },
+
+  gels: {
+    name: "Gels", about: "Find a filter in the gel books", group: LIGHT, size: [420, 360],
+    make: gelsPart,
   },
 
   matrix: {

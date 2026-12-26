@@ -237,6 +237,17 @@ fn every_action_can_be_done_as_it_says() {
                     r.command("gel Examples EX1", 0).unwrap();
                 }
             }
+            // The Gels part needs a book with what is named.
+            if action.word() == "gels" {
+                let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("actions-gels");
+                std::fs::create_dir_all(home.join("colour/books")).unwrap();
+                let last = line.split(' ').next_back().unwrap();
+                let book = serde_json::json!({"revision": 1, "name": last, "filters": [
+                    {"number": last, "name": "made up", "source": "made up for a test"},
+                ]});
+                std::fs::write(home.join("colour/books/one.json"), book.to_string()).unwrap();
+                r.follow_colours(Some(&home.join("show.json")));
+            }
             // A unit is turned where it hangs, and a spread by place needs it too.
             let by_place = action.form.contains(" along ") || action.form.contains(" from X");
             if action.word() == "turn" || action.word() == "spread" && by_place {

@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use lumora_desk::apps::{needs, Right};
-use lumora_desk::runner::{Reply, Runner};
+use lumora_desk::apps::{needs, order as app, Apps, Right, Want};
+use lumora_desk::runner::{Reply, Runner, GELS_SHOWN};
 use lumora_desk::spectra::{Emitter, LampData, Quality};
 use lumora_desk::users::{order, Users};
 use lumora_engine::profile::Profile;
@@ -436,6 +436,206 @@ fn check_needs_only_look() {
     assert!(error.unwrap_err().contains("select units first"));
 }
 
+/// The books of this test: the example, and a made up one with a clear filter,
+/// a name that is markup and one without a curve.
+fn books(name: &str) -> Runner {
+    let mut r = desk(name);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("gels-desk-{name}"));
+    let filter = |number: &str, name: &str, curve: serde_json::Value| {
+        let mut one = json!({"number": number, "name": name, "source": "made up for a test"});
+        if !curve.is_null() {
+            one["curve"] = curve;
+        }
+        one
+    };
+    let book = json!({"revision": 1, "name": "More <b>", "filters": [
+        filter("10", "Clear", json!([[380, 1.0], [780, 1.0]])),
+        filter("9", "<i>No curve</i>", json!(null)),
+    ]});
+    std::fs::write(dir.join("colour/books/more.json"), book.to_string()).unwrap();
+    r.reread_colours();
+    r
+}
+
+fn told(r: &Runner) -> serde_json::Value {
+    r.view(0).unwrap()["gels"].clone()
+}
+
+fn numbers(gels: &serde_json::Value) -> Vec<&str> {
+    let all = gels["filters"].as_array().unwrap().iter();
+    all.map(|f| f["number"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn the_page_is_told_the_books_and_swatches() {
+    let mut r = books("told");
+    let gels = told(&r);
+    assert_eq!(gels["books"], json!(["Examples", "More <b>"]));
+    assert_eq!(gels["book"], "Examples");
+    assert_eq!(
+        (&gels["find"], &gels["sort"]),
+        (&json!(""), &json!("number"))
+    );
+    assert_eq!(gels["chosen"], json!(null));
+    assert_eq!(numbers(&gels), ["EX1", "EX2", "EX3", "EX4", "EX5"]);
+    // No curves are sent.
+    assert_eq!(
+        gels["filters"][4],
+        json!({"number": "EX5", "name": "Example without a curve", "colour": null})
+    );
+    let first = gels["filters"][0].as_object().unwrap();
+    assert_eq!(
+        first.keys().collect::<Vec<_>>(),
+        ["colour", "name", "number"]
+    );
+    // Half of the light in 3200 K is a grey on the screen, not orange.
+    let grey = gels["filters"][3]["colour"].as_str().unwrap();
+    for at in [1, 3, 5] {
+        let part = u8::from_str_radix(&grey[at..at + 2], 16).unwrap();
+        assert!(part.abs_diff(188) <= 1, "{grey}");
+    }
+
+    say(&mut r, "gels sort hue");
+    assert_eq!(numbers(&told(&r)), ["EX1", "EX2", "EX3", "EX4", "EX5"]);
+    say(&mut r, "gels sort name");
+    assert_eq!(numbers(&told(&r)), ["EX3", "EX2", "EX4", "EX1", "EX5"]);
+    say(&mut r, "gels find  GRE ");
+    let gels = told(&r);
+    assert_eq!(
+        (&gels["find"], numbers(&gels)),
+        (&json!("GRE"), vec!["EX2", "EX4"])
+    );
+    say(&mut r, "gels find");
+    assert_eq!(numbers(&told(&r)).len(), 5);
+
+    say(&mut r, "gels book more <B>");
+    say(&mut r, "gels sort number");
+    let gels = told(&r);
+    assert_eq!(gels["book"], "More <b>");
+    assert_eq!(
+        gels["filters"],
+        json!([
+            {"number": "9", "name": "<i>No curve</i>", "colour": null},
+            {"number": "10", "name": "Clear", "colour": "#ffffff"},
+        ])
+    );
+}
+
+#[test]
+fn choosing_changes_no_light_and_nothing_in_the_show() {
+    let mut r = books("choose");
+    for line in ["f 1 thru 7", "dimmer 70"] {
+        say(&mut r, line);
+    }
+    let state = |r: &mut Runner| {
+        let mut view = r.view(0).unwrap();
+        view.as_object_mut().unwrap().remove("gels");
+        (dmx(r), r.show(), view)
+    };
+    let before = state(&mut r);
+    let reply = say(&mut r, "gels choose ex2");
+    assert_eq!(reply, "EX2 Example green is chosen. No light changes");
+    assert_eq!(state(&mut r), before);
+    let chosen = told(&r)["chosen"].clone();
+    assert_eq!(
+        (&chosen["book"], &chosen["number"], &chosen["name"]),
+        (&json!("Examples"), &json!("EX2"), &json!("Example green"))
+    );
+    // It stays when it is searched away or another book is looked at.
+    say(&mut r, "gels find blue");
+    say(&mut r, "gels book More <b>");
+    assert_eq!(told(&r)["chosen"], chosen);
+    assert_eq!(state(&mut r), before);
+    // Undo takes back the dimmer, not the choice.
+    say(&mut r, "undo");
+    assert_eq!(told(&r)["chosen"], chosen);
+
+    for (line, why) in [
+        ("gels choose EX1", "has no filter EX1"),
+        ("gels book Other", "no gel book Other"),
+        ("gels sort size", "wrong use of gels"),
+        ("gels choose", "wrong use of gels"),
+        ("gels", "wrong use of gels"),
+    ] {
+        let error = fail(&mut r, line);
+        assert!(error.contains(why), "{line}: {error}");
+    }
+}
+
+#[test]
+fn each_user_has_their_own_choice() {
+    let mut r = books("own");
+    say(&mut r, "gels choose EX1");
+    let theirs =
+        |r: &mut Runner, name: &str| r.as_user(name, "127.0.0.1", false, |r| told(r)).unwrap();
+    assert_eq!(theirs(&mut r, "Kim")["chosen"], json!(null));
+    // To only look is enough.
+    assert_eq!(needs("gels choose EX3").unwrap(), Right::Look);
+    for (name, line) in [("Kim", "gels choose EX3"), ("Ann", "gels sort name")] {
+        let lines = [line.to_string()];
+        r.work_as(name, "127.0.0.1", Right::Look, None, &lines)
+            .unwrap();
+    }
+    assert_eq!(theirs(&mut r, "Kim")["chosen"]["number"], "EX3");
+    assert_eq!(theirs(&mut r, "Kim")["sort"], "number");
+    assert_eq!(theirs(&mut r, "Ann")["sort"], "name");
+    assert_eq!(told(&r)["chosen"]["number"], "EX1");
+    assert_eq!(told(&r)["sort"], "number");
+    r.forget_user("Kim");
+    assert_eq!(theirs(&mut r, "Kim")["chosen"], json!(null));
+}
+
+#[test]
+fn a_program_sees_its_own_choice() {
+    let mut r = books("program");
+    say(&mut r, "gels choose EX1");
+    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gels-desk-program-apps");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let mut apps = Apps::open(&home).0;
+    let (_, key) = apps.order(app("Ai look").unwrap().unwrap()).unwrap();
+    let key = key.unwrap();
+    let ask = |apps: &mut Apps, r: &mut Runner, want| apps.answer(&key, want, r, None).unwrap();
+    let look = || Want::Look("/gels".into());
+    assert_eq!(ask(&mut apps, &mut r, look())["chosen"], json!(null));
+    let lines = vec!["gels choose EX3".to_string()];
+    ask(&mut apps, &mut r, Want::Run { lines, task: None });
+    assert_eq!(ask(&mut apps, &mut r, look())["chosen"]["number"], "EX3");
+    assert_eq!(told(&r)["chosen"]["number"], "EX1");
+    // Removed, and let in again under the name, it starts anew.
+    r.forget_program("ai");
+    assert_eq!(ask(&mut apps, &mut r, look())["chosen"], json!(null));
+}
+
+#[test]
+fn a_large_book_is_told_in_part_and_anew_when_read_again() {
+    let mut r = books("large");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gels-desk-large");
+    let write = |name: &str| {
+        let filters: Vec<_> = (1..=GELS_SHOWN + 50)
+            .map(|i| json!({"number": i.to_string(), "name": name, "source": "made up"}))
+            .collect();
+        let book = json!({"revision": 1, "name": "Aa", "filters": filters});
+        std::fs::write(dir.join("colour/books/large.json"), book.to_string()).unwrap();
+    };
+    write("made up");
+    r.reread_colours();
+    let gels = told(&r);
+    assert_eq!(numbers(&gels).len(), GELS_SHOWN);
+    assert_eq!(gels["found"], GELS_SHOWN + 50);
+    // The others are found by search, and can be chosen.
+    say(&mut r, "gels find 25");
+    assert!(numbers(&told(&r)).contains(&"250"));
+    say(&mut r, "gels find");
+    say(&mut r, "gels choose 250");
+    assert_eq!(told(&r)["chosen"]["number"], "250");
+
+    write("other");
+    assert_eq!(told(&r)["filters"][0]["name"], "made up");
+    r.reread_colours();
+    assert_eq!(told(&r)["filters"][0]["name"], "other");
+}
+
 #[test]
 fn blend_moves_the_applied_filter() {
     let mut r = desk("blend");
@@ -681,4 +881,16 @@ fn a_book_can_be_named_blend() {
     let hybrid = dmx(&mut r);
     say(&mut r, "gel blend 100");
     assert_ne!(dmx(&mut r), hybrid);
+}
+
+#[test]
+fn the_gels_part_leaves_the_applied_filter_to_blend() {
+    let mut r = desk_with_many("blend-and-part");
+    say(&mut r, "gel Examples EX2");
+    let applied = dmx(&mut r);
+    say(&mut r, "gels choose EX1");
+    say(&mut r, "gels sort hue");
+    assert_eq!(dmx(&mut r), applied);
+    say(&mut r, "gel blend 100");
+    assert_ne!(dmx(&mut r), applied);
 }
