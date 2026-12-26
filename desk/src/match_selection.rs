@@ -213,7 +213,7 @@ fn levels(
 }
 
 /// The attributes that a profile lists as inverted, with their cells.
-fn inverted(profile: &Profile) -> BTreeSet<String> {
+pub(crate) fn inverted(profile: &Profile) -> BTreeSet<String> {
     let form = colour_library::form(profile);
     let list = form.as_ref().and_then(|f| f["inverted"].as_array());
     let names = list.into_iter().flatten();

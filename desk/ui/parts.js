@@ -2116,6 +2116,96 @@ function gelsPart(body) {
   return { draw };
 }
 
+/** What the emitters and inks look like on a screen, only as a mark. */
+const EMITTERS = {
+  red: "#ff2a1f", green: "#19d84a", blue: "#2b55ff", white: "#f4f6ff", warm_white: "#ffd59a", cool_white: "#dce9ff",
+  amber: "#ffae00", lime: "#c3f23c", light_blue: "#2fa8ff", cyan_led: "#00d5e0", blue_green: "#00d9a8", purple: "#8a2be2",
+  pink: "#ff6fae", magenta_led: "#e93ae0", yellow_led: "#ffe11f", uv: "#5b21b6", cyan: "#00bcd4", magenta: "#e5309a", yellow: "#ffd600",
+};
+const PRIMARY = { cyan: "red", magenta: "green", yellow: "blue" };
+
+/** A row for each colour attribute of the selection, with its value as it is
+ *  in `attributes`, a fader and a number field. Where a lamp gives red, green
+ *  and blue, the row shows that light, and sets the other way round what Lumora
+ *  stores as cyan, magenta and yellow. Only a move or an entry sends. */
+function rawPart(body) {
+  const box = make("div", "raw");
+  const none = make("p", "about");
+  const list = make("div", "raw-rows");
+  box.append(none, list);
+  body.append(box);
+  let rows = new Map(); // by attribute
+  let built = "";
+  const rowOf = ({ name, way, light }, snap) => {
+    const percentages = !snap;
+    const most = percentages ? 100 : 255;
+    // The level is what is taken away from the light.
+    const turned = way === "light";
+    const label = title(turned ? name.replace(/^(cyan|magenta|yellow)/, (ink) => PRIMARY[ink]) : name);
+    const full = way === "ink" ? `${label} ink` : way === "both" ? `${label} ink (LED: ${PRIMARY[name.split("_")[0]]} is 100% less this)` : label;
+    const stored = (v) => (turned ? most - v : v);
+    const line = (v) => (percentages ? `${name} ${Number(stored(v).toFixed(2))}` : `${name} dmx ${Math.round(stored(v))}`);
+    const e = make("div", "raw-row");
+    const chip = make("i", light ? "" : "unknown");
+    if (light) chip.style.background = EMITTERS[light] ?? "";
+    const f = slider(full, `raw ${name}`, { min: 0, max: most, step: percentages ? 0.1 : 1 }, (v) => [line(v)],
+      (v) => (percentages ? percent(v) : `dmx ${Math.round(v)}`));
+    const number = make("input");
+    Object.assign(number, { type: "number", min: 0, max: most, step: "any", ariaLabel: `${full}, ${percentages ? "percent" : "DMX"}` });
+    const row = { e, f, number, turned, shown: "" };
+    let typed = null; // the selection that was there when typing began
+    number.addEventListener("input", () => { typed ??= String(state.selection); });
+    number.addEventListener("change", () => {
+      const of = typed ?? String(state.selection);
+      typed = null;
+      // Typed for other units, or in a row that has gone.
+      if (!number.isConnected || rows.get(name) !== row || of !== String(state.selection)) {
+        number.value = row.shown;
+        return;
+      }
+      const v = Number(number.value);
+      if (number.value === "" || !(v >= 0 && v <= most)) return say(`Give a number from 0 to ${most}.`, true);
+      send([line(v)]);
+    });
+    number.addEventListener("keydown", (event) => { if (event.key === "Enter") number.blur(); });
+    const lack = make("small");
+    e.append(chip, f.e, number, lack);
+    return Object.assign(row, { lack });
+  };
+  const draw = () => {
+    const { raw } = state;
+    const found = raw.map((r) => [r, attribute(r.name)]).filter(([, a]) => a);
+    const now = JSON.stringify(found.map(([r, a]) => [r.name, r.way, r.light, a.snap]));
+    if (now !== built) {
+      built = now;
+      rows = new Map(found.map(([r, a]) => [r.name, rowOf(r, a.snap)]));
+      list.replaceChildren(...[...rows.values()].map((row) => row.e));
+    }
+    none.hidden = found.length > 0;
+    setText(none, state.selection.length ? "The selected lamps have no colour attributes." : "Select units first.");
+    // A user who may only look, or only play, sees the values.
+    const may = !state.you || state.you.role === "change";
+    for (const [r, a] of found) {
+      const row = rows.get(r.name);
+      const lacking = r.have < r.of;
+      row.e.classList.toggle("lack", lacking);
+      setText(row.lack, lacking ? `${r.of - r.have} of ${r.of} lamps lack it` : "");
+      const level = a.snap ? a.value >> 8 : (a.value / FULL) * 100;
+      const value = row.turned ? (a.snap ? 255 : 100) - level : level;
+      row.f.input.disabled = row.number.disabled = !may;
+      row.f.e.classList.toggle("held", a.programmer);
+      // Not older than what was sent.
+      if (!settled()) continue;
+      row.f.set(value, a.mixed ? "mixed" : undefined);
+      row.shown = a.mixed ? "" : String(Number(value.toFixed(a.snap ? 0 : 1)));
+      if (document.activeElement === row.number) continue;
+      row.number.value = row.shown;
+      row.number.placeholder = a.mixed ? "mixed" : "";
+    }
+  };
+  return { draw };
+}
+
 const LIGHT = "Lights and values";
 const CUES = "Cues";
 const WAY = "Find your way";
@@ -3298,6 +3388,11 @@ const parts = {
   gels: {
     name: "Gels", about: "Find a filter in the gel books", group: LIGHT, size: [420, 500],
     make: gelsPart,
+  },
+
+  raw: {
+    name: "Raw", about: "Each emitter and colour value of what is selected", group: LIGHT, size: [420, 320],
+    make: rawPart,
   },
 
   matrix: {

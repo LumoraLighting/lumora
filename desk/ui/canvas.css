@@ -737,3 +737,15 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .gels .why { color: var(--muted); }
 .gels .act { display: flex; align-items: center; gap: var(--gap); }
 .gels .act > .fader { flex: 1; min-width: 0; }
+
+.raw { height: 100%; overflow: auto; }
+.raw p { margin: 0; }
+.raw [hidden] { display: none; }
+.raw-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 5.5em; gap: 0 8px; align-items: center; }
+.raw-row > i { width: 18px; height: 18px; border: 1px solid var(--muted); border-radius: 50%; }
+.raw-row > i.unknown { border-style: dashed; }
+.raw-row > input { min-width: 0; width: 100%; }
+.raw-row > small { grid-column: 2 / -1; color: var(--muted); }
+.raw-row > small:empty { display: none; }
+.raw-row.lack > :not(small) { opacity: .5; }
+.raw-row .fader.slide { grid-template-columns: minmax(5em, 9em) minmax(40px, 1fr) 4.6em; }
