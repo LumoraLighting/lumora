@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use lumora_desk::apps::{needs, order as app, Apps, Right, Want};
+use lumora_desk::gels::Book;
 use lumora_desk::runner::{Reply, Runner, GELS_SHOWN};
 use lumora_desk::spectra::{Emitter, LampData, Quality};
 use lumora_desk::users::{order, Users};
@@ -1234,4 +1235,190 @@ fn raw_tells_that_a_snapping_colour_is_light() {
     // What the page sends for DMX 200 of red light.
     say(&mut r, "cyan dmx 55");
     assert_eq!(dmx(&mut r)[400], 200);
+}
+
+/// Another run of the desk on the same folder, as after a restart.
+fn again(name: &str) -> Runner {
+    let kept = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("gels-desk-{name}/colour"));
+    let books: Vec<_> = std::fs::read_dir(kept.join("books"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| (p.file_name().unwrap().to_owned(), std::fs::read(p).unwrap()))
+        .collect();
+    // The desk starts from an empty folder, so the books are put back.
+    let mut r = desk(name);
+    for (file, bytes) in books {
+        std::fs::write(kept.join("books").join(file), bytes).unwrap();
+    }
+    r.reread_colours();
+    r
+}
+
+fn books_of(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("gels-desk-{name}/colour/books"))
+}
+
+#[test]
+fn a_saved_colour_comes_back_and_other_types_keep_theirs() {
+    let mut r = desk("save");
+    for line in ["f 2", "cyan 10", "magenta 20", "yellow 30", "white 40"] {
+        say(&mut r, line);
+    }
+    let reply = say(&mut r, "gel save My colours 1 Warm straw");
+    assert!(
+        reply.starts_with("saved 1 in My colours: 1 type, lamps: 1"),
+        "{reply}"
+    );
+    assert!(reply.contains("set by hand"), "{reply}");
+    let file = books_of("save").join("own-my-colours.json");
+    assert!(file.is_file(), "{reply}");
+    // Another type is added, and the first stays. Its inks are inverted.
+    for line in ["f 1", "cyan 70", "magenta 5", "yellow 15", "yellow_led 25"] {
+        say(&mut r, line);
+    }
+    say(&mut r, "gel save my COLOURS 1");
+    for line in ["f 5", "cyan 60", "magenta 0", "yellow 0"] {
+        say(&mut r, line);
+    }
+    say(&mut r, "f 5.2");
+    say(&mut r, "yellow 90");
+    say(&mut r, "f 5");
+    say(&mut r, "gel save My colours 1");
+    say(&mut r, "f 1 2 5");
+    say(&mut r, "dimmer 100");
+    let want = dmx(&mut r);
+
+    let mut r = again("save");
+    say(&mut r, "f 1 2 5");
+    say(&mut r, "dimmer 100");
+    let reply = say(&mut r, "gel my colours 1");
+    assert!(
+        reply.contains("Warm straw from My colours: no score"),
+        "{reply}"
+    );
+    assert!(reply.ends_with("3 with the saved mix"), "{reply}");
+    assert_eq!(dmx(&mut r), want);
+
+    // No curve: a type without a saved mix is skipped.
+    say(&mut r, "f 2 4");
+    let reply = say(&mut r, "gel My colours 1");
+    assert!(reply.contains("1 skipped"), "{reply}");
+    assert!(reply.ends_with("only saved types can be set"), "{reply}");
+    say(&mut r, "f 4");
+    assert!(fail(&mut r, "gel check My colours 1").contains("has no curve"));
+    // And there is no calculated mix to move to.
+    say(&mut r, "f 2");
+    say(&mut r, "gel My colours 1");
+    assert!(fail(&mut r, "gel blend 80").contains("has no curve"));
+    let examples = std::fs::read_to_string(books_of("save").join("examples.json")).unwrap();
+    assert_eq!(examples, include_str!("../../gels/examples.json"));
+}
+
+#[test]
+fn moving_the_fader_goes_back_to_the_calculated_mix() {
+    let mut r = desk("fader");
+    // A book of your own with a curve.
+    let own = include_str!("../../gels/examples.json");
+    let mut book: serde_json::Value = serde_json::from_str(own).unwrap();
+    book["name"] = json!("Mine");
+    book["own"] = json!(true);
+    let number = "9";
+    book["filters"][0]["number"] = json!(number);
+    std::fs::write(books_of("fader").join("by-hand.json"), book.to_string()).unwrap();
+    r.reread_colours();
+    for line in ["f 2", "gel Mine 9", "gel blend 70", "cyan 11", "magenta 22"] {
+        say(&mut r, line);
+    }
+    let reply = say(&mut r, "gel save Mine 9");
+    assert!(reply.contains("fader at 70"), "{reply}");
+    // The file that the book was in, and no new one.
+    assert!(!books_of("fader").join("own-mine.json").exists());
+    say(&mut r, "dimmer 100");
+    let want = dmx(&mut r);
+    say(&mut r, "f 2");
+    let reply = say(&mut r, "gel Mine 9");
+    assert!(reply.ends_with("1 with the saved mix"), "{reply}");
+    assert_eq!(dmx(&mut r), want);
+    let reply = say(&mut r, "gel blend 20");
+    assert!(reply.contains("with the calculated mix"), "{reply}");
+    assert!(reply.contains("lowest score"), "{reply}");
+    assert_ne!(dmx(&mut r), want);
+    say(&mut r, "gel blend 70");
+    assert_eq!(dmx(&mut r), want);
+}
+
+#[test]
+fn what_cannot_be_saved_is_refused() {
+    let mut r = desk("refused");
+    let books = books_of("refused");
+    assert!(fail(&mut r, "gel save Mine 1").contains("select units first"));
+    say(&mut r, "f 3");
+    assert!(fail(&mut r, "gel save Mine 1").contains("colour channels"));
+    say(&mut r, "f 2");
+    for (line, why) in [
+        ("gel save Examples 1", "not one of your own"),
+        ("gel save Mine one", "starts with a digit"),
+        ("gel save 1 2", "starts with a digit"),
+        ("gel save Mine 123456789012345678901", "longer than"),
+        ("key F5 gel save Mine 1", "cannot"),
+        ("add 1 gel save Mine 1", "cannot"),
+    ] {
+        let result = r.command(line, 0);
+        let error = result.expect_err(line);
+        assert!(error.contains(why) || why == "cannot", "{line}: {error}");
+    }
+    // Two lamps of one type that differ.
+    for line in ["patch 8 rgbw 1.301", "f 2", "cyan 10", "f 8", "cyan 20"] {
+        say(&mut r, line);
+    }
+    say(&mut r, "f 2 8");
+    let error = fail(&mut r, "gel save Mine 1");
+    assert!(error.contains("different values of cyan"), "{error}");
+    assert_eq!(std::fs::read_dir(&books).unwrap().count(), 1);
+
+    // Not for a user on the network or another program.
+    say(&mut r, "f 2");
+    let lines = ["f 2".to_string(), "gel save Mine 1".to_string()];
+    assert!(r
+        .work_as("Kim", "127.0.0.1", Right::Change, None, &lines)
+        .is_err());
+    assert!(needs("gel save Mine 1").is_err());
+    // Nor for a plugin, an input or a macro.
+    for from in ["plugin mine", "input cc:1:1"] {
+        r.set_from(from);
+        assert!(fail(&mut r, "gel save Mine 1").contains("only the person"));
+    }
+    r.set_from("page");
+    assert!(r.command("add 1 gel save Mine 1", 0).is_err());
+    // Saved mixes are only read in a book of your own.
+    let mix = json!({"manufacturer": "a", "model": "b", "mode": "c", "fader": 50,
+        "levels": {"red": 1}});
+    let filter = json!({"number": "1", "name": "n", "source": "s", "saved": [mix]});
+    let book = json!({"revision": 1, "name": "Theirs", "filters": [filter]});
+    let error = Book::read(book.to_string().as_bytes()).unwrap_err();
+    assert!(error.contains("your own"), "{error}");
+    assert_eq!(needs("gel Mine 1"), Ok(Right::Change));
+    assert_eq!(std::fs::read_dir(&books).unwrap().count(), 1);
+
+    // A name cannot lead elsewhere, and no file that is there is taken.
+    std::fs::write(books.join("own-etc-x.json"), "not a book").unwrap();
+    say(&mut r, "gel save ../../etc/x 1");
+    assert_eq!(
+        std::fs::read_to_string(books.join("own-etc-x.json")).unwrap(),
+        "not a book"
+    );
+    assert!(books.join("own-etc-x-2.json").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_book_is_not_written_through_a_link() {
+    let mut r = desk("link");
+    say(&mut r, "f 2");
+    let books = books_of("link");
+    let aside = books.parent().unwrap().join("aside");
+    std::fs::rename(&books, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &books).unwrap();
+    assert!(fail(&mut r, "gel save Mine 1").contains("is a link"));
+    assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 1);
 }
