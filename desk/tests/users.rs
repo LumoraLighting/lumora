@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use lumora_desk::apps::{self, needs, Apps, Right, Want};
 use lumora_desk::canvas::Page;
 use lumora_desk::editor::Editor;
+use lumora_desk::history::Packer;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Show;
 use lumora_desk::users::{order, Order, Users};
@@ -1165,4 +1166,168 @@ fn a_redo_stays_when_another_makes_a_change() {
     run(&mut r, "Bo", &["dimmer 35"]).unwrap();
     run(&mut r, "Kim", &["redo"]).unwrap_err();
     assert_eq!(output(&r), [0, 50, 35]);
+}
+
+/// One message of a drag by a user, or by the computer without a name.
+fn drag(r: &mut Runner, name: &str, gesture: u64, line: &str) {
+    match name {
+        "" => drop(r.command_in(Some(gesture), line, 0).unwrap()),
+        name => drop(
+            r.work_as(name, at(name), Right::Change, Some(gesture), &[line.into()])
+                .unwrap(),
+        ),
+    }
+}
+
+#[test]
+fn two_who_drag_at_once_make_one_step_each() {
+    let mut r = three();
+    for i in 0..150 {
+        drag(&mut r, "Kim", 1, &format!("name 2 Kim{i}"));
+        drag(&mut r, "Bo", 2, &format!("name 3 Bo{i}"));
+    }
+    let names = |r: &Runner| cues(r).into_iter().map(|c| c.1).collect::<Vec<_>>();
+    assert_eq!(names(&r), ["", "Kim149", "Bo149"]);
+    // The earlier steps are still there: three of show, and both movements.
+    assert_eq!(r.done_steps().len(), 5);
+    // The steps follow each other, so that they are there after a restart.
+    let mut next = reopened(&r.show());
+    let file = Packer::default().pack(r.history());
+    assert_eq!(next.remember(&file), Ok(true));
+    assert_eq!(next.done_steps(), r.done_steps());
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(names(&r), ["", "", "Bo149"]);
+    run(&mut r, "Kim", &["redo"]).unwrap();
+    assert_eq!(names(&r), ["", "Kim149", "Bo149"]);
+    run(&mut r, "Bo", &["undo"]).unwrap();
+    assert_eq!(names(&r), ["", "Kim149", ""]);
+    run(&mut r, "Kim", &["undo", "undo", "undo"]).unwrap();
+    run(&mut r, "Bo", &["undo", "undo"]).unwrap();
+    assert_eq!(numbers(&r), ["1"]);
+    assert_eq!(output(&r), [10, 0, 0]);
+
+    // Also when both move the same thing: each takes back their own, and what
+    // the other set then shows.
+    let mut r = three();
+    for i in 0..150 {
+        drag(&mut r, "Kim", 1, &format!("name 1 Kim{i}"));
+        drag(&mut r, "Bo", 2, &format!("name 1 Bo{i}"));
+    }
+    assert_eq!(r.done_steps().len(), 5);
+    run(&mut r, "Bo", &["undo"]).unwrap();
+    assert_eq!(cues(&r)[0].1, "Kim149");
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(cues(&r)[0].1, "");
+
+    // And for what is set by hand.
+    let mut r = three();
+    for i in 0..150 {
+        drag(&mut r, "Kim", 1, &format!("dimmer {}", i % 90));
+        drag(&mut r, "", 2, &format!("dimmer {}", i % 80));
+    }
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(output(&r), [69, 20, 30]);
+    r.command("undo", 0).unwrap();
+    assert_eq!(output(&r), [10, 20, 30]);
+}
+
+#[test]
+fn every_redo_is_still_there_after_another_makes_a_change() {
+    let mut r = runner();
+    run(&mut r, "Kim", &["f 2"]).unwrap();
+    for i in 0..180 {
+        run(&mut r, "Kim", &[&format!("dimmer {}", 1 + i % 50)]).unwrap();
+    }
+    for _ in 0..180 {
+        run(&mut r, "Kim", &["undo"]).unwrap();
+    }
+    run(&mut r, "Bo", &["f 3", "dimmer 30"]).unwrap();
+    for i in 0..180 {
+        let done = run(&mut r, "Kim", &["redo"]);
+        assert!(done.is_ok(), "{i}: {done:?}");
+    }
+    assert_eq!(output(&r), [0, 30, 30]);
+    // And all of them can be taken back once more.
+    for i in 0..180 {
+        let done = run(&mut r, "Kim", &["undo"]);
+        assert!(done.is_ok(), "{i}: {done:?}");
+    }
+    assert_eq!(output(&r), [0, 0, 30]);
+}
+
+#[test]
+fn undo_all_stops_the_macro_of_the_step_that_it_takes_back() {
+    let mut r = runner();
+    for line in [
+        "record",
+        "f 1",
+        "dimmer 50",
+        "wait 9",
+        "clear",
+        "macro Slow",
+    ] {
+        r.command(line, 0).unwrap();
+    }
+    r.command("clear", 0).unwrap();
+    run(&mut r, "Kim", &["f 2", "dimmer 20"]).unwrap();
+    r.command("run Slow", 0).unwrap();
+    // Taken back from under the step of the macro.
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    let waiting = |r: &Runner| r.view(0).unwrap()["waiting"].as_array().unwrap().len();
+    assert_eq!(waiting(&r), 1);
+    let reply = say(&mut r, "undo all").unwrap();
+    assert_eq!(reply, "undone: run Slow");
+    assert_eq!(waiting(&r), 0);
+}
+
+#[test]
+fn a_program_that_takes_back_never_changes_where_light_is_sent() {
+    // Only a show file that was edited by hand has a macro that does this.
+    let mut r = runner();
+    for line in ["record", "f 1", "macro Out"] {
+        r.command(line, 0).unwrap();
+    }
+    let mut show: Value = serde_json::from_str(&r.show()).unwrap();
+    show["macros"]["macro-1"] = json!([[{ "text": "output all artnet 127.0.0.2" }]]);
+    let mut r = reopened(&show.to_string());
+    r.command("f 2", 0).unwrap();
+    let (mut apps, _) = Apps::open(&home("output-apps"));
+    let order = apps::order("eve change").unwrap().unwrap();
+    let key = apps.order(order).unwrap().1.unwrap();
+    let mut ask = |r: &mut Runner, line: &str| {
+        let want = Want::Run {
+            lines: vec![line.into()],
+            task: None,
+        };
+        let answer = apps.answer(&key, want, r, None).unwrap();
+        answer["error"].as_str().unwrap_or_default().to_string()
+    };
+    let outputs = |r: &Runner| r.view(0).unwrap()["outputs"].clone();
+    let before = outputs(&r);
+    assert_eq!(ask(&mut r, "run Out"), "");
+    let moved = outputs(&r);
+    assert_ne!(moved, before);
+    let e = ask(&mut r, "undo");
+    assert!(e.contains("where the light is sent"), "{e}");
+    assert_eq!(outputs(&r), moved);
+}
+
+#[test]
+fn a_refused_redo_says_whose_step_and_what() {
+    let mut r = three();
+    // The computer takes back what Kim did: it is not for Kim to bring back.
+    for _ in 0..3 {
+        r.command("undo all", 0).unwrap();
+    }
+    let e = run(&mut r, "Kim", &["redo"]).unwrap_err();
+    assert!(e.contains("did \"undo: store 2\""), "{e}");
+
+    // What another did since is in the way.
+    let mut r = three();
+    run(&mut r, "Kim", &["name 2 Kims", "undo"]).unwrap();
+    run(&mut r, "Bo", &["delete cue 2"]).unwrap();
+    let before = r.show();
+    let e = run(&mut r, "Kim", &["redo"]).unwrap_err();
+    assert!(e.contains("Bo did \"delete cue 2\" later"), "{e}");
+    assert_eq!(r.show(), before);
 }

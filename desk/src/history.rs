@@ -411,7 +411,10 @@ pub(crate) enum Source<'a> {
 }
 
 /// A part of the show: the way to it in what [`split`] gives.
-type Part = Vec<String>;
+pub(crate) type Part = Vec<String>;
+
+/// Parts of a show, each with a value, or nothing if it is not there.
+pub(crate) type Parts = BTreeMap<Part, Option<Value>>;
 
 /// A part with what it was before a step and after it.
 type Edit = (Part, Option<Value>, Option<Value>);
@@ -936,6 +939,33 @@ fn differing(a: &Show, b: &Show) -> (Show, Show) {
         }
     }
     (x, y)
+}
+
+/// The parts in which two shows differ, each with what it is in the first.
+pub(crate) fn differs(a: &Show, b: &Show, rig: &Value) -> Parts {
+    if a == b {
+        return Parts::new();
+    }
+    let (x, y) = differing(a, b);
+    let parts = edits(&split(plain(&x), rig), &split(plain(&y), rig));
+    parts
+        .into_iter()
+        .map(|(part, was, _)| (part, was))
+        .collect()
+}
+
+/// `show` with these parts put in, and what is not of Undo as it was.
+pub(crate) fn with_parts(show: &Show, parts: &Parts, rig: &Value) -> Result<Show, String> {
+    let mut split = split(plain(show), rig);
+    for (part, value) in parts {
+        set(&mut split, part, value.clone());
+    }
+    let mut new = Show::loads(&join(&split, rig, show.patch.is_some()).to_string())?;
+    new.variables.keep_made(&show.variables);
+    new.keep_engine_numbers(show);
+    new.tempo = show.tempo;
+    new.keep_speed_tempos(show);
+    Ok(new)
 }
 
 /// The parts that differ between what [`split`] gives of two shows.

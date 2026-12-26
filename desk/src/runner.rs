@@ -1428,20 +1428,20 @@ impl Runner {
         let follow = self.sound_follow();
         self.editor.set_what(line);
         let words: Vec<&str> = line.split_whitespace().collect();
-        let all = words == ["undo", "all"];
-        if (words == ["undo"] || all) && self.editor.show_after(true, all).is_some() {
-            // One that is taken back must not go on.
-            let last = match all {
-                true => self.editor.last_gesture(),
-                false => self.editor.undo_gesture(),
-            };
-            // A user on the network stops only their own.
+        // The movement of what Undo takes back, which is seen before it.
+        let undone = match words[..] {
+            ["undo"] => self.editor.undo_gesture(false),
+            ["undo", "all"] => self.editor.undo_gesture(true),
+            _ => None,
+        };
+        let reply = self.one(line, now_us);
+        if reply.is_ok() && undone.is_some() {
+            // One that is taken back must not go on. A user on the network
+            // stops only their own.
             let user = &self.user;
             let other = |w: &Waiting| user.is_some() && w.user != *user;
-            self.waiting
-                .retain(|w| last.is_none() || w.gesture != last || other(w));
+            self.waiting.retain(|w| w.gesture != undone || other(w));
         }
-        let reply = self.one(line, now_us);
         if let Ok(Reply::Text(text)) = &reply {
             // Redo says which command it did again.
             self.song_taken_out(text.strip_prefix("redone: ").unwrap_or(line));
@@ -2281,28 +2281,16 @@ impl Runner {
                 "redo" => "undo",
                 _ => "redo",
             };
-            // For a user on the network, Undo and Redo must not move the light
-            // either. It is seen before, so that nothing reaches the engine.
-            let may_run = may_run.and_then(|()| {
-                let (undo, all) = match line.split_whitespace().collect::<Vec<_>>()[..] {
-                    ["undo"] => (true, false),
-                    ["undo", "all"] => (true, true),
-                    ["redo"] => (false, false),
-                    _ => return Ok(()),
-                };
-                let after = self.editor.show_after(undo, all);
-                match after.is_some_and(|after| after.outputs != self.editor.show().outputs) {
-                    true if self.from_input => {
-                        Err("only the user can choose where the light is sent".to_string())
-                    }
-                    _ => Ok(()),
-                }
-            });
+            // For a user on the network or a program, Undo and Redo must not
+            // move the light either.
+            let program = self.editor.made().from.starts_with("app ");
+            self.editor.keep_outputs(self.from_input || program);
             let reply = may_run.and_then(|()| match self.command_in(gesture, line, 0) {
                 Ok(Reply::Text(text)) => Ok(text),
                 Ok(_) => Err("only the user can do this".to_string()),
                 Err(e) => Err(e),
             });
+            self.editor.keep_outputs(false);
             // Undo and redo can bring back another choice of inputs.
             let reply = reply.and_then(|text| {
                 if *self.midi_chosen() == chosen.0 && self.midi_clock() == chosen.1.as_deref() {
