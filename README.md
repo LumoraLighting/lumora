@@ -23,3 +23,7 @@ The Python modules in `lumora/` remain the reference for the engine. Needs Rust 
 - `bash test.sh` runs everything: Python tests, the vector check, `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test`.
 - `cargo build` builds everything; `cargo test` runs only the Rust tests.
 - Shared test vectors live in `vectors/` and are generated from the Python modules. After changing Python behaviour run `python3 tools/gen_vectors.py` and commit the result. `test.sh` fails if they are out of date. For a new module add `tools/vectors_<name>.py` and `engine/tests/<name>.rs`.
+
+## Licences of libraries
+Lumora is GPL-3.0-only, so a library must have a licence that goes with that.
+- `jiff` (dates, times and time zones, `desk/src/when.rs`), with its parts `jiff-core`, `jiff-static` and `jiff-tzdb*` (the time zone data for Windows), is under the Unlicense or MIT. Both go with GPLv3.
