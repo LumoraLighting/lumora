@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use crate::stage::{Live, Loaded};
 use crate::wire::{
     decode, encode, BackupHello, BackupProof, Check, Given, MainChallenge, MainProof, Offer,
-    Readiness, OLD, VERSION,
+    Readiness, Twin, OLD, VERSION,
 };
 
 /// The longest line before a backup has shown that it has the key.
@@ -84,8 +84,12 @@ struct Latest {
     file: (u64, Arc<str>),
     /// Of the latest live state, and empty when there is a newer one.
     check: (u64, Arc<str>),
-    /// How often a backup was asked for its state, and which one the last time.
-    give: (u64, u64),
+    /// How often a backup was asked for its state, and on which connections the
+    /// last time.
+    give: (u64, Vec<u64>),
+    /// How often a state was put here. Unlike the counts above it never starts
+    /// again, see [`Offered::Seq`].
+    seq: u64,
 }
 
 /// The counts in [`Latest`] of what one backup has got.
@@ -106,6 +110,10 @@ enum Publish {
 
 struct Shared {
     key: String,
+    /// See [`MainProof::run`].
+    run: String,
+    /// On how many addresses backups are let in.
+    networks: AtomicUsize,
     /// Of what the engine sends, if it does.
     priority: Option<u8>,
     clock: Box<dyn Fn() -> i64 + std::marker::Send + Sync>,
@@ -141,6 +149,8 @@ struct Follows {
     sends: Option<String>,
     /// [`BackupProof::light`]
     light: bool,
+    /// [`BackupHello::twin`]
+    twin: Option<Twin>,
     heard: Arc<Mutex<Heard>>,
 }
 
@@ -150,6 +160,9 @@ struct Heard {
     ready: Option<Readiness>,
     /// Where its state goes, once it has been asked for.
     wanted: Option<Sender<String>>,
+    /// How many states that were asked for too long ago are still to come.
+    /// They are old, and are dropped.
+    late: u32,
 }
 
 const ONE_SENDS: &str = "another backup that sends is following it, and two would send at the same priority. Quit that one first, or follow without --send";
@@ -165,11 +178,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+impl Follows {
+    /// What is the same on all connections of one backup, if that is known.
+    fn who(&self) -> Option<&str> {
+        let twin = self.twin.as_ref().map(|t| t.id.as_str());
+        self.sends.as_deref().or(twin)
+    }
+
+    /// Whether it may still be there.
+    fn there(&self) -> bool {
+        self.sends.is_none() || lock(&self.heard).at.elapsed() < SILENT
+    }
+}
+
 /// What an engine offers. It ends when this is dropped.
 pub struct Offering {
     shared: Arc<Shared>,
     states: Sender<Publish>,
     address: SocketAddr,
+    /// That on a second network.
+    second: Option<SocketAddr>,
 }
 
 impl Offering {
@@ -198,6 +226,8 @@ impl Offering {
         let address = address.unwrap_or(offer.address);
         let shared = Arc::new(Shared {
             key: offer.key.clone(),
+            run: nonce()?,
+            networks: AtomicUsize::new(1),
             priority,
             clock: Box::new(clock),
             latest: Mutex::default(),
@@ -242,6 +272,7 @@ impl Offering {
             shared,
             states,
             address,
+            second: None,
         })
     }
 
@@ -249,20 +280,47 @@ impl Offering {
         self.address
     }
 
+    /// Let backups in on `address` of a second network too, with the same key.
+    /// `listener` is as in [`Offering::start`].
+    pub fn also_at(&mut self, address: SocketAddr, listener: Option<TcpListener>) {
+        let bound = listener.as_ref().and_then(|l| l.local_addr().ok());
+        let address = bound.unwrap_or(address);
+        self.second = Some(address);
+        self.shared.networks.store(2, Ordering::SeqCst);
+        let shared = self.shared.clone();
+        std::thread::spawn(move || accept(&shared, listener, address));
+    }
+
+    pub fn second_address(&self) -> Option<SocketAddr> {
+        self.second
+    }
+
     /// How many backups there are. One that sends and has been silent for some
-    /// seconds is taken to be lost, also while its connection is there.
+    /// seconds is taken to be lost, also while its connection is there. The two
+    /// connections of one backup are one.
     pub fn backups(&self) -> usize {
-        let there = |b: &&Follows| b.sends.is_none() || lock(&b.heard).at.elapsed() < SILENT;
-        lock(&self.shared.backups).iter().filter(there).count()
+        let backups = lock(&self.shared.backups);
+        let there: Vec<_> = backups.iter().filter(|b| b.there()).collect();
+        let again = |(n, b): &(usize, &&Follows)| {
+            b.who().is_some() && there[..*n].iter().any(|a| a.who() == b.who())
+        };
+        there.iter().enumerate().filter(|b| !again(b)).count()
     }
 
     /// How the backup that sends is, if there is one: what it last said, or
-    /// that this is old.
+    /// that this is old. Of two connections the one that was heard last counts.
     pub fn readiness(&self) -> Option<Readiness> {
         let backups = lock(&self.shared.backups);
-        let heard = lock(&backups.iter().find(|b| b.sends.is_some())?.heard);
-        Some(match heard.at.elapsed() < OLD {
-            true => heard.ready.unwrap_or(Readiness::Waiting),
+        let sends = backups.iter().filter(|b| b.sends.is_some());
+        let heard = sends.map(|b| {
+            let heard = lock(&b.heard);
+            (heard.at, heard.ready)
+        });
+        // One that has said something goes before one that has just come.
+        let (at, ready) =
+            heard.max_by_key(|&(at, ready)| (at.elapsed() < OLD && ready.is_some(), at))?;
+        Some(match at.elapsed() < OLD {
+            true => ready.unwrap_or(Readiness::Waiting),
             false => Readiness::Old,
         })
     }
@@ -294,11 +352,11 @@ impl Offering {
     }
 
     /// Whether the backup that sends and is there has the light. `None` without
-    /// one.
+    /// one. It has it if it said so on any of its connections.
     pub(crate) fn light(&self) -> Option<bool> {
         let backups = lock(&self.shared.backups);
-        let there = |b: &&Follows| b.sends.is_some() && lock(&b.heard).at.elapsed() < SILENT;
-        backups.iter().find(there).map(|b| b.light)
+        let sends = backups.iter().filter(|b| b.sends.is_some() && b.there());
+        sends.map(|b| b.light).reduce(|a, b| a || b)
     }
 
     /// Whether a computer that has taken over was heard lately.
@@ -309,20 +367,31 @@ impl Offering {
     /// Ask the backup that has the light for its state. It is not checked here.
     pub(crate) fn fetch(&self, wait: Duration) -> Result<Given, String> {
         let (tx, rx) = mpsc::channel();
-        let id = {
+        // All its connections, as one of them may be dead. The first answer
+        // counts.
+        let asked: Vec<(u64, Arc<Mutex<Heard>>)> = {
             let backups = lock(&self.shared.backups);
-            let has =
-                |b: &&Follows| b.sends.is_some() && b.light && lock(&b.heard).at.elapsed() < SILENT;
-            let backup = backups.iter().find(has);
-            let backup = backup.ok_or("no backup that has the light is heard")?;
-            lock(&backup.heard).wanted = Some(tx);
-            backup.id
+            let live = || backups.iter().filter(|b| b.sends.is_some() && b.there());
+            if !live().any(|b| b.light) {
+                return Err("no backup that has the light is heard".into());
+            }
+            live().map(|b| (b.id, b.heard.clone())).collect()
         };
+        for (_, heard) in &asked {
+            lock(heard).wanted = Some(tx.clone());
+        }
+        drop(tx);
         let mut latest = lock(&self.shared.latest);
-        latest.give = (latest.give.0 + 1, id);
+        latest.give = (latest.give.0 + 1, asked.iter().map(|(id, _)| *id).collect());
         drop(latest);
         self.shared.new.notify_all();
         let line = rx.recv_timeout(wait);
+        for (_, heard) in &asked {
+            let mut heard = lock(heard);
+            if heard.wanted.take().is_some() {
+                heard.late += 1;
+            }
+        }
         let line = line.map_err(|_| "the backup did not give its state")?;
         let answer: Result<Given, String> = decode(&line)?;
         answer.map_err(|why| {
@@ -359,8 +428,10 @@ impl Drop for Offering {
             let _ = backup.stream.shutdown(Shutdown::Both);
         }
         self.shared.new.notify_all();
-        // Wakes the thread that waits for the next one.
-        let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(200));
+        // Wakes the threads that wait for the next one.
+        for address in [Some(self.address), self.second].into_iter().flatten() {
+            let _ = TcpStream::connect_timeout(&address, Duration::from_millis(200));
+        }
     }
 }
 
@@ -382,6 +453,7 @@ impl Shared {
             latest.show = (latest.show.0 + 1, show.into());
         }
         latest.live = (latest.live.0 + 1, live.into());
+        latest.seq += 1;
         latest.check.1 = "".into();
         drop(latest);
         self.new.notify_all();
@@ -396,7 +468,7 @@ impl Shared {
     }
 
     /// Send all that is new to one backup until that fails.
-    fn serve(&self, stream: &TcpStream, id: u64) -> io::Result<()> {
+    fn serve(&self, stream: &TcpStream, id: u64, twin: bool) -> io::Result<()> {
         // Not what was asked of an earlier one.
         let mut got = Got {
             give: lock(&self.latest).give.0,
@@ -417,7 +489,7 @@ impl Shared {
                     || l.live.0 > got.live
                     || l.file.0 > got.file
                     || l.check.0 > got.check;
-                let asked = l.give.0 > got.give && l.give.1 == id;
+                let asked = l.give.0 > got.give && l.give.1.contains(&id);
                 !(l.show.0 > 0 && new || asked) && !self.closed.load(Ordering::SeqCst)
             });
             let latest = waited.unwrap_or_else(PoisonError::into_inner).0;
@@ -428,11 +500,20 @@ impl Shared {
             let check =
                 (latest.show.0 > 0 && latest.check.0 > got.check).then(|| latest.check.clone());
             got.show = latest.show.0;
-            let asked = latest.give.0 > got.give && latest.give.1 == id;
+            let asked = latest.give.0 > got.give && latest.give.1.contains(&id);
+            let seq = latest.seq;
             got.give = latest.give.0;
             drop(latest);
+            // Before a line, for one that has two connections.
+            let count = |n: u64| match twin {
+                true => send(stream, &[&format!("{{\"Seq\":{n}}}\n")]),
+                false => Ok(()),
+            };
             if asked {
                 send(stream, &["\"Give\"\n"])?;
+            }
+            if live.is_some() {
+                count(seq)?;
             }
             match (show, live) {
                 (Some(show), Some((count, live))) => {
@@ -446,14 +527,16 @@ impl Shared {
                 }
                 _ => {}
             }
-            if let Some((count, check)) = check {
-                got.check = count;
+            if let Some((n, check)) = check {
+                got.check = n;
                 if !check.is_empty() {
+                    count(seq)?;
                     send(stream, &["{\"Check\":", &check, "}\n"])?;
                 }
             }
-            if let Some((count, file)) = file {
-                got.file = count;
+            if let Some((n, file)) = file {
+                got.file = n;
+                count(n)?;
                 send(stream, &["{\"File\":", &file, "}\n"])?;
             }
         }
@@ -555,7 +638,9 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
         at: Instant::now(),
         ready: None,
         wanted: None,
+        late: 0,
     }));
+    let twin = hello.twin.is_some();
     let refused = match said.taken {
         true => {
             *lock(&shared.taken) = Some(Instant::now());
@@ -567,6 +652,7 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
                 stream: copy,
                 sends: hello.sends,
                 light: sends && said.light,
+                twin: hello.twin,
                 heard: heard.clone(),
             };
             let refused = let_in(shared, follows).err();
@@ -581,6 +667,8 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
         priority: shared.priority,
         refused: refused.map(String::from),
         listens: shared.listens.load(Ordering::SeqCst),
+        // Not with a refusal, which would make the line too long.
+        run: (twin && refused.is_none()).then(|| shared.run.clone()),
     };
     let told = refused.is_none();
     let written = encode(&proof).map(|line| (&stream).write_all((line + "\n").as_bytes()));
@@ -589,7 +677,7 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
             // It ends with the connection.
             let _ = std::thread::Builder::new().spawn(move || hear(&from, &heard));
         }
-        let _ = shared.serve(&stream, id);
+        let _ = shared.serve(&stream, id, twin);
     }
     let _ = stream.shutdown(Shutdown::Both);
     lock(&shared.backups).retain(|other| other.id != id);
@@ -607,7 +695,7 @@ fn hear(mut from: &TcpStream, heard: &Mutex<Heard>) {
     while let Ok(n @ 1..) = from.read(&mut buffer) {
         let mut heard = lock(heard);
         heard.at = Instant::now();
-        if heard.wanted.is_none() {
+        if heard.wanted.is_none() && heard.late == 0 {
             line.clear();
             let ready = buffer[..n]
                 .iter()
@@ -627,7 +715,11 @@ fn hear(mut from: &TcpStream, heard: &Mutex<Heard>) {
             }
             let whole = std::mem::take(&mut line);
             if whole.first() == Some(&b'{') {
-                if let (Some(to), Ok(text)) = (heard.wanted.take(), String::from_utf8(whole)) {
+                // The answers come in the order of the questions.
+                if heard.late > 0 {
+                    heard.late -= 1;
+                } else if let (Some(to), Ok(text)) = (heard.wanted.take(), String::from_utf8(whole))
+                {
                     let _ = to.send(text);
                 }
             } else {
@@ -649,22 +741,28 @@ fn let_in(shared: &Shared, new: Follows) -> Result<(), &'static str> {
         if backups.iter().any(there) {
             return Err(ONE_SENDS);
         }
-        // The same one again, or one that has fallen silent.
-        backups.retain(|b| {
-            let old = b.sends.is_some();
-            if old {
-                let _ = b.stream.shutdown(Shutdown::Both);
-            }
-            !old
-        });
     }
+    // The same one again, or one that sends and has fallen silent. The other
+    // connection of the same one stays.
+    let path = |b: &Follows| b.twin.as_ref().map(|t| t.path);
+    backups.retain(|b| {
+        let same = b.who().is_some() && b.who() == new.who();
+        let other_path = path(b).zip(path(&new)).is_some_and(|(a, b)| a != b);
+        let another_sender = new.sends.is_some() && b.sends.is_some() && b.sends != new.sends;
+        let old = same && !other_path && b.sends.is_some() == new.sends.is_some() || another_sender;
+        if old {
+            let _ = b.stream.shutdown(Shutdown::Both);
+        }
+        !old
+    });
     // One that lost the network may not be found out for a long time. The one
     // that sends stays, so that no second one can get its place.
-    while backups.len() >= MAX_BACKUPS {
+    while backups.len() >= MAX_BACKUPS * shared.networks.load(Ordering::SeqCst) {
         let oldest = backups.iter().position(|b| b.sends.is_none());
-        if let Some(old) = oldest.and_then(|at| backups.remove(at)) {
-            let _ = old.stream.shutdown(Shutdown::Both);
-        }
+        let Some(old) = oldest.and_then(|at| backups.remove(at)) else {
+            break;
+        };
+        let _ = old.stream.shutdown(Shutdown::Both);
     }
     backups.push_back(new);
     Ok(())

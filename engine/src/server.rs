@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -221,6 +221,8 @@ struct Engine {
     plugins: Vec<Kept>,
     /// Where backups are let in, if they are, and the listener for them.
     offer: Option<(Offer, Option<TcpListener>)>,
+    /// And that for [`crate::wire::Config::second_offer`].
+    second_offer: Option<(SocketAddr, Option<TcpListener>)>,
     /// The show file of the desk, for backups.
     show_file: Option<String>,
     /// The output of a backup until it has a state to send.
@@ -283,6 +285,14 @@ impl Engine {
                 Err(e) => return Err(e),
             },
         };
+        let second_offer = match config.second_offer.filter(|_| offer.is_some()) {
+            None => None,
+            Some(address) => match offer::listen(address) {
+                Ok(backups) => Some((address, Some(backups))),
+                Err(_) if start.resume.is_some() => Some((address, None)),
+                Err(e) => return Err(e),
+            },
+        };
         let address = Address {
             port: listener.local_addr().map_err(|e| e.to_string())?.port(),
             key: start.key,
@@ -298,6 +308,7 @@ impl Engine {
             loaded: false,
             plugins: Vec::new(),
             offer,
+            second_offer,
             show_file: None,
             held,
             main_show: None,
@@ -553,7 +564,11 @@ impl Engine {
         let offering = self.offer.take().and_then(|(offer, listener)| {
             // Only a key that is too short, which the desk does not make.
             let priority = self.config.send.as_ref().map(|s| s.priority);
-            Offering::start_sending(&offer, listener, priority, now_us).ok()
+            let mut offering = Offering::start_sending(&offer, listener, priority, now_us).ok()?;
+            if let Some((address, listener)) = self.second_offer.take() {
+                offering.also_at(address, listener);
+            }
+            Some(offering)
         });
         match &offering {
             Some(offering) if self.gate != Held::No => {
@@ -588,6 +603,7 @@ impl Engine {
                     address: offering.as_ref().map_or(offer.address, Offering::address),
                     ..offer
                 }),
+            second_offered: offering.as_ref().and_then(Offering::second_address),
             offering,
             standby: Mutex::new(self.standby),
             taken: AtomicBool::new(false),
@@ -929,6 +945,7 @@ struct Door {
     offering: Option<Offering>,
     /// What the desk is told about it.
     offered: Option<Offer>,
+    second_offered: Option<SocketAddr>,
     standby: Mutex<Standby>,
     taken: AtomicBool,
     loaded: AtomicBool,
@@ -1025,6 +1042,7 @@ impl Door {
         };
         Ok(Welcome {
             offer: self.offered.clone().filter(|_| plugin.is_none()),
+            second_offer: self.second_offered.filter(|_| plugin.is_none()),
             show,
             send: self.send().clone(),
             loaded: self.loaded.load(Ordering::SeqCst),

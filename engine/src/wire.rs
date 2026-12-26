@@ -73,6 +73,10 @@ pub struct Config {
     /// Let backups follow it.
     #[serde(default)]
     pub offer: Option<Offer>,
+    /// The address on a second network where the same backups are let in,
+    /// with the same key.
+    #[serde(default)]
+    pub second_offer: Option<SocketAddr>,
     /// It is the engine of a backup: it does what [`Request::TakeOver`] says
     /// and no other command, sends nothing before the first of these and
     /// nothing as Art-Net.
@@ -119,6 +123,19 @@ pub struct BackupHello {
     /// five loses its place to another.
     #[serde(default)]
     pub sends: Option<String>,
+    /// Set by a backup that connects on two networks, on both connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twin: Option<Twin>,
+}
+
+/// One of the two connections of a backup. Both count as one backup. It is
+/// sent [`Offered::Seq`], to tell which of two lines is newer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Twin {
+    /// What is the same on both.
+    pub id: String,
+    /// 0 or 1. A new one takes the place of an earlier one with the same.
+    pub path: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,6 +209,10 @@ pub struct MainProof {
     /// It sends nothing yet and listens for one that has the light.
     #[serde(default)]
     pub listens: bool,
+    /// For a [`BackupHello::twin`] that is let in: which run of the engine this
+    /// is. The counts of [`Offered::Seq`] are of one run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
 }
 
 /// A line from the main computer to a backup. The times in `live` are of the
@@ -214,6 +235,11 @@ pub enum Offered {
     /// The main computer waits, and the person at it has typed `main take`:
     /// say what is live here, as a `Result` of [`Given`] in one line.
     Give,
+    /// Only for a [`BackupHello::twin`]: the count of the line that comes next,
+    /// which is a `State`, `Live`, `Check` or `File`. It only goes up within one
+    /// run. That of a `Check` is that of the state that it is of. Files are
+    /// counted on their own.
+    Seq(u64),
 }
 
 /// A comparison that is older than this says nothing about now.
@@ -406,6 +432,9 @@ pub struct Welcome {
     /// What it offers to backups. Only the desk is told.
     #[serde(default)]
     pub offer: Option<Offer>,
+    /// And on the second network, see [`Config::second_offer`].
+    #[serde(default)]
+    pub second_offer: Option<SocketAddr>,
 }
 
 /// What a plugin may do besides asking.

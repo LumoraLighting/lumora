@@ -15,7 +15,7 @@ use crate::offer;
 use crate::server::{read_address, write_address};
 use crate::wire::{
     decode, encode, Address, Answer, BackupHello, BackupProof, Config, Given, Hello, Line,
-    MainChallenge, MainProof, News, Offered, Readiness, Request, Welcome, OLD, VERSION,
+    MainChallenge, MainProof, News, Offered, Readiness, Request, Twin, Welcome, OLD, VERSION,
 };
 
 /// An engine that takes longer than this to answer is lost.
@@ -286,6 +286,7 @@ pub fn offers_at(address: SocketAddr, wait: Duration) -> bool {
             lumora: VERSION,
             nonce: offer::nonce()?,
             sends: None,
+            twin: None,
         };
         let hello = encode(&hello)? + "\n";
         (&stream).write_all(hello.as_bytes()).map_err(failed)?;
@@ -299,6 +300,7 @@ pub struct Backup {
     lines: Lines,
     priority: Option<u8>,
     listens: bool,
+    run: Option<String>,
     says: Says,
 }
 
@@ -384,7 +386,7 @@ impl Backup {
         key: &str,
         sends: Option<&str>,
     ) -> Result<Backup, Refused> {
-        Backup::greet(address, key, sends, false, false)
+        Backup::greet(address, key, sends, false, false, None)
     }
 
     /// As [`Backup::try_connect`], and says whether this backup has the light,
@@ -395,14 +397,26 @@ impl Backup {
         sends: Option<&str>,
         light: bool,
     ) -> Result<Backup, Refused> {
-        Backup::greet(address, key, sends, light, false)
+        Backup::greet(address, key, sends, light, false, None)
+    }
+
+    /// As [`Backup::try_connect_with`], for one of the two connections of a
+    /// backup, see [`BackupHello::twin`]. [`Backup::run`] is then set.
+    pub fn try_connect_twin(
+        address: SocketAddr,
+        key: &str,
+        sends: Option<&str>,
+        light: bool,
+        twin: Twin,
+    ) -> Result<Backup, Refused> {
+        Backup::greet(address, key, sends, light, false, Some(twin))
     }
 
     /// Tell a main computer at `address` that this one has taken over, see
     /// [`BackupProof::taken`]. Whether one with this key heard it.
     pub fn say_taken(address: SocketAddr, key: &str) -> bool {
         // It is never let in.
-        let told = Backup::greet(address, key, None, false, true);
+        let told = Backup::greet(address, key, None, false, true, None);
         matches!(told, Err(refused) if refused.why.contains("has taken over"))
     }
 
@@ -412,6 +426,7 @@ impl Backup {
         sends: Option<&str>,
         light: bool,
         taken: bool,
+        twin: Option<Twin>,
     ) -> Result<Backup, Refused> {
         let failed = |e: io::Error| format!("{address}: {e}");
         let for_good = |why: String| Refused {
@@ -434,6 +449,7 @@ impl Backup {
             lumora: VERSION,
             nonce: mine.clone(),
             sends: sends.map(String::from),
+            twin: twin.clone(),
         })?)?;
         let main: MainChallenge = decode(&hear()?)?;
         if main.lumora != VERSION {
@@ -456,6 +472,10 @@ impl Backup {
         if let Some(why) = proof.refused {
             return Err(for_good(format!("{address} refused this backup: {why}")));
         }
+        if twin.is_some() && proof.run.is_none() {
+            let why = format!("{address} is from a Lumora that cannot be followed on two networks");
+            return Err(for_good(why));
+        }
         let says = Says::default();
         if sends.is_some() {
             let said = says.clone();
@@ -476,6 +496,7 @@ impl Backup {
             },
             priority: proof.priority,
             listens: proof.listens,
+            run: proof.run,
             says,
         })
     }
@@ -483,6 +504,11 @@ impl Backup {
     /// Whether the main computer held back and listened when this one came.
     pub fn listens(&self) -> bool {
         self.listens
+    }
+
+    /// Which run of the engine this is, see [`MainProof::run`].
+    pub fn run(&self) -> Option<&str> {
+        self.run.as_deref()
     }
 
     /// Where to say how this backup is. Only one that sends is heard.
