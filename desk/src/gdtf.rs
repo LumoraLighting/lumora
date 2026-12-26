@@ -9,7 +9,8 @@
 //! `MeasurementPoint`s of the measurement at 100 %, and `LuminousIntensity`, in
 //! candela, says how strong it is. Each curve is scaled so that it gives that
 //! many candela, so all are in W/sr/nm, however the energies in the file are
-//! scaled. An emitter without both is not stored, and nothing is made up.
+//! scaled. An emitter without both is not stored, and nothing is made up. The
+//! cells of an attribute share one entry, named without the cell.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
@@ -32,6 +33,9 @@ const MAX_DEPTH: usize = 32;
 /// The part of the energy of a curve that the eye must see, as weighed by ȳ.
 /// With less, its candela says next to nothing about its strength.
 const LEAST_SEEN: f64 = 1e-3;
+/// How far the energy of a curve on the grid of the colour sums may be from
+/// that of the curve, as a part of it.
+const MOST_WRONG: f64 = 0.05;
 
 /// Not commands now, but they were kept free from the start.
 const RESERVED: [&str; 3] = ["back", "go", "x"];
@@ -451,20 +455,27 @@ struct Channel<'a> {
     default: u64,
     transition: Transition,
     physical: Option<Physical>,
-    emitters: BTreeSet<String>,
+    emitters: [Option<&'a str>; 2],
 }
 
-/// The emitters that the functions of a channel name.
-fn emitters_of(channel: Node) -> BTreeSet<String> {
+/// The emitters that the functions of a channel name: none, one, or the first
+/// two of several, which is all that matters. A file can name very many, and a
+/// channel can have very many copies.
+fn emitters_of<'a>(channel: Node<'a, '_>) -> [Option<&'a str>; 2] {
     let functions = channel
         .descendants()
         .filter(|n| n.tag_name().name() == "ChannelFunction");
     let named = functions.filter_map(|f| f.attribute("Emitter"));
     let named = named.map(|e| e.rsplit('.').next().unwrap_or(e).trim());
-    named
-        .filter(|e| !e.is_empty())
-        .map(str::to_string)
-        .collect()
+    let mut named = named.filter(|e| !e.is_empty());
+    let first = named.next();
+    [first, named.find(|&e| Some(e) != first)]
+}
+
+/// A copy of a name that is short enough to keep for every mode. A longer one
+/// is cut, and is then of no emitter in the file.
+fn kept(name: &str) -> String {
+    name.chars().take(spectra::MAX_TEXT + 1).collect()
 }
 
 /// The number of the cell that each channel belongs to, in DMX order. `None` is
@@ -601,6 +612,7 @@ fn import(
         if plain == "Dimmer" || emits(gdtf) {
             default = 0;
         }
+        let named = emitters_of(*node);
         let geometry = node.attribute("Geometry").unwrap_or("");
         let number = node.attribute("DMXBreak").unwrap_or("1").trim();
         let mut found = false;
@@ -623,7 +635,7 @@ fn import(
                 default,
                 transition,
                 physical: physical_of(*node, &plain),
-                emitters: emitters_of(*node),
+                emitters: named,
             };
             // Cells may share their channels.
             let same = |c: &Channel| {
@@ -765,8 +777,11 @@ fn import(
     let emitters = channels
         .iter()
         .zip(&names)
-        .filter(|(c, _)| emits(c.gdtf) || (!mixes && c.base == DIMMER && !c.emitters.is_empty()))
-        .map(|(c, name)| (name.clone(), c.emitters.clone()))
+        .filter(|(c, _)| emits(c.gdtf) || (!mixes && c.base == DIMMER && c.emitters[0].is_some()))
+        .map(|(c, name)| {
+            let named = c.emitters.iter().flatten().map(|e| kept(e)).collect();
+            (name.clone(), named)
+        })
         .collect();
     Ok(Imported {
         name: type_name(&[manufacturer, model, mode_name]),
@@ -826,6 +841,14 @@ fn spectrum_of(emitter: Node) -> Result<Vec<(f64, f64)>, String> {
     let grid = colour::resample(&checked.spectrum);
     let seen = colour::xyz(&grid).y;
     let energy: f64 = grid.iter().sum::<f64>() * colour::STEP;
+    let lines = energy_between(&checked.spectrum);
+    // A curve that goes on past the range has half a step at its ends.
+    let ends = (grid[0] + grid[colour::COUNT - 1]) * colour::STEP / 2.0;
+    if (energy - ends - lines).abs() > lines * MOST_WRONG
+        && (energy - lines).abs() > lines * MOST_WRONG
+    {
+        return Err("its curve is too narrow for the colour sums, which look every 5 nm".into());
+    }
     if !(seen > 0.0 && seen >= energy * LEAST_SEEN) {
         return Err(
             "too little of its light is visible for candela to give its relative output".into(),
@@ -835,6 +858,22 @@ fn spectrum_of(emitter: Node) -> Result<Vec<(f64, f64)>, String> {
     checked.spectrum.iter_mut().for_each(|p| p.1 *= scale);
     checked.check().map_err(unusable)?;
     Ok(checked.spectrum)
+}
+
+/// The energy under the straight lines of a curve, in the range of the colour
+/// sums.
+fn energy_between(points: &[(f64, f64)]) -> f64 {
+    let (first, last) = (colour::FIRST, colour::wavelength(colour::COUNT - 1));
+    let part = |pair: &[(f64, f64)]| {
+        let ((from, low), (to, high)) = (pair[0], pair[1]);
+        let at = |w: f64| low + (high - low) * (w - from) / (to - from);
+        let (a, b) = (from.max(first), to.min(last));
+        match a < b {
+            true => (at(a) + at(b)) / 2.0 * (b - a),
+            false => 0.0,
+        }
+    };
+    points.windows(2).map(part).sum()
 }
 
 /// The day of the newest revision of the file, or else of today.
@@ -915,7 +954,25 @@ fn fill(description: &str, made: &Imported, out: &mut Colour) -> Result<(), Stri
     let mut curves = BTreeMap::new();
     let mut missing: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     let mut found = Vec::new();
-    for (attribute, names) in &made.emitters {
+    // The cells of an attribute are one emitter, under the name without a cell.
+    let mut attributes: Vec<(&str, Option<&BTreeSet<String>>)> = Vec::new();
+    let mut at = BTreeMap::new();
+    for (name, named) in &made.emitters {
+        let attribute = cells::split(name).map_or(&**name, |(a, _)| a);
+        let i = *at.entry(attribute).or_insert_with(|| {
+            attributes.push((attribute, Some(named)));
+            attributes.len() - 1
+        });
+        if attributes[i].1 != Some(named) {
+            attributes[i].1 = None;
+        }
+    }
+    for (attribute, names) in attributes {
+        let Some(names) = names else {
+            let why = "its cells do not use the same emitter".to_string();
+            missing.entry(why).or_default().push(attribute);
+            continue;
+        };
         let mut names = names.iter();
         let curve = match (names.next(), names.next()) {
             _ if known.is_empty() => Err("the file has no emitter measurements".to_string()),
@@ -947,7 +1004,7 @@ fn fill(description: &str, made: &Imported, out: &mut Colour) -> Result<(), Stri
         return Err(format!("there are more than {most} emitters in this mode"));
     }
     let emitters = found.into_iter().map(|(attribute, spectrum)| Emitter {
-        attribute: attribute.clone(),
+        attribute: attribute.to_string(),
         source: source.clone(),
         date: date.clone(),
         quality: Quality::Manufacturer,

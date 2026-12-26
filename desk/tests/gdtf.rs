@@ -578,3 +578,77 @@ fn a_file_without_emitter_data() {
     let found = coloured(&file(BODY, &[channel("1", "", "Dimmer", "")]));
     assert_eq!((found.data, found.notes.len()), (None, 0));
 }
+
+/// A bar of `count` cells with red, green and blue. `red` is the emitter of the
+/// red channel in each cell.
+fn lit_bar(count: u32, red: impl Fn(u32) -> &'static str) -> String {
+    let geometries: String = (1..=count)
+        .map(|n| format!(r#"<Beam Name="C{n}"/>"#))
+        .collect();
+    let channels: Vec<String> = (1..=count)
+        .flat_map(|n| {
+            let letters = [("R", red(n)), ("G", "G"), ("B", "B")];
+            letters.into_iter().enumerate().map(move |(i, (c, e))| {
+                let a = format!("ColorAdd_{c}");
+                let f = format!(r#"<ChannelFunction Attribute="{a}" Emitter="{e}"/>"#);
+                let at = ((n - 1) * 3 + i as u32 + 1).to_string();
+                channel(&at, &format!(r#"Geometry="C{n}""#), &a, &f)
+            })
+        })
+        .collect();
+    let emitters: String = [("R", 620), ("G", 530), ("B", 460)]
+        .map(|(n, peak)| emitter(n, FULL, peak))
+        .concat();
+    let physical = format!(
+        r#"<PhysicalDescriptions><Emitters>{emitters}</Emitters></PhysicalDescriptions><Geometries>"#
+    );
+    let body = format!(r#"<Geometry Name="Body">{geometries}</Geometry>"#);
+    file(&body, &channels).replace("<Geometries>", &physical)
+}
+
+#[test]
+fn the_cells_of_a_bar_share_their_emitters() {
+    let names = |found: &Colour| -> Vec<String> {
+        let data = found.data.as_ref().unwrap();
+        data.emitters()
+            .iter()
+            .map(|e| e.attribute.clone())
+            .collect()
+    };
+    let text = lit_bar(12, |_| "R");
+    assert_eq!(made(&text).profile.cells().len(), 12);
+    let found = coloured(&text);
+    assert_eq!(found.notes, Vec::<String>::new());
+    assert_eq!(names(&found), ["cyan", "magenta", "yellow"]);
+    // One cell with another emitter: there is no one answer for red.
+    let found = coloured(&lit_bar(12, |n| if n == 7 { "G" } else { "R" }));
+    assert_eq!(names(&found), ["magenta", "yellow"]);
+    assert_eq!(
+        found.notes,
+        ["No emitter data is stored for cyan: its cells do not use the same emitter"]
+    );
+}
+
+#[test]
+fn many_emitter_names_and_narrow_lines() {
+    // Only whether a channel names none, one or several is kept.
+    let many: String = (0..2000)
+        .map(|i| format!(r#"<ChannelFunction Attribute="ColorAdd_R" Emitter="E{i}"/>"#))
+        .collect();
+    let text = file(BODY, &[channel("1", "", "ColorAdd_R", &many)]);
+    let m = made(&text);
+    assert_eq!(m.emitters[0].1.len(), 2);
+    let notes = colour_data(&lit(&emitter("R", FULL, 620)), &m).notes;
+    assert!(notes[0].contains("more than one emitter"), "{notes:?}");
+    // A line between two steps of the colour sums, and one on a step.
+    for peak in [622, 620] {
+        let line: String = [(peak - 1, 0), (peak, 1), (peak + 1, 0)]
+            .map(|(w, e)| format!(r#"<MeasurementPoint WaveLength="{w}" Energy="{e}"/>"#))
+            .concat();
+        let line =
+            format!(r#"<Emitter Name="R"><Measurement {FULL}>{line}</Measurement></Emitter>"#);
+        let found = coloured(&lit(&line));
+        assert_eq!(found.data, None);
+        assert!(found.notes.join(" ").contains("too narrow"));
+    }
+}
