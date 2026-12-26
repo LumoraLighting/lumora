@@ -371,6 +371,7 @@ dependencies = [
 name = "lumora-engine"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "serde",
  "serde_json",
  "socket2",

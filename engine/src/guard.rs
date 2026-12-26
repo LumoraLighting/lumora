@@ -26,8 +26,9 @@ use crate::wire::{decode, encode, Address, Config};
 /// The argument that makes the program a worker.
 pub const WORKER: &str = "--worker";
 
-/// The show, what goes on in it, and the plugins that are let in.
-pub const PARTS: [u8; 3] = *b"slp";
+/// The show, what goes on in it, the plugins that are let in, and the show file
+/// of the desk for backups.
+pub const PARTS: [u8; 4] = *b"slpf";
 
 /// Receivers wait 2.5 seconds for the next frame, so this is long enough to be
 /// sure and short enough to matter.

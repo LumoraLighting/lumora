@@ -1,17 +1,23 @@
 //! A stage that runs takes over the state of another one, with a clock of its
-//! own, and then sends the same frames. Nothing is sent to a network.
+//! own, and then sends the same frames. And an engine offers that state to
+//! backups. Nothing is sent to a network.
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::time::{Duration, Instant};
+
+use lumora_engine::client::Backup;
 
 use lumora_engine::cues::CueList;
 use lumora_engine::fade::{Curve, FadeSettings};
 use lumora_engine::masters::{Does, Master, Masters};
+use lumora_engine::offer::{self, Offering, MAX_BACKUPS};
 use lumora_engine::output::{Config, Destination, Output};
 use lumora_engine::profile::{Frame, Profile};
 use lumora_engine::rig::{Types, Unit, Units};
 use lumora_engine::stage::{Stage, Transfer};
 use lumora_engine::wire::{
-    decode, encode, Answer, Ask, Do, Edit, ListEdit, Patched, Play, Rhythm, MAIN,
+    decode, encode, Answer, Ask, Do, Edit, ListEdit, Offer, Offered, Patched, Play, Rhythm, MAIN,
 };
 
 const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
@@ -412,4 +418,319 @@ fn the_output_stays_and_its_sequence_goes_on() {
         let after = receive();
         assert_eq!(after, (universe, sequence + 1, options, dimmer));
     }
+}
+
+const KEY: &str = "0123456789abcdef0123456789abcdef";
+/// What the clock of the offering engine reads.
+const CLOCK_US: i64 = 4_000 * S;
+
+/// On this computer only.
+fn offering() -> Offering {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let offer = Offer {
+        address,
+        key: KEY.into(),
+    };
+    let listener = offer::listen(address).unwrap();
+    let start = Instant::now();
+    let clock = move || CLOCK_US + start.elapsed().as_micros() as i64;
+    Offering::start(&offer, Some(listener), clock).unwrap()
+}
+
+/// The next line that is not the clock.
+fn hear(backup: &mut Backup) -> Offered {
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(5), "nothing came");
+        match backup.next(Duration::from_secs(2)).unwrap() {
+            Some(Offered::Clock(_)) | None => {}
+            Some(line) => return line,
+        }
+    }
+}
+
+/// Whether the other side closes without saying more than `most` lines.
+fn closes(mut stream: &TcpStream, most: usize) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut said: Vec<u8> = Vec::new();
+    let mut buffer = [0; 256];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => said.extend(&buffer[..n]),
+            // Closed with something of ours unread.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("{e}"),
+        }
+        assert!(said.len() < 1000);
+    }
+    said.iter().filter(|&&b| b == b'\n').count() <= most
+}
+
+#[test]
+fn only_one_with_the_key_is_told_anything() {
+    let main = offering();
+    let stage = stage(show());
+    main.publish(Some(stage.loaded()), stage.keep());
+    let at = main.address();
+    for wrong in ["", "0123456789abcdef0123456789abcde0"] {
+        let why = Backup::connect(at, wrong).err().unwrap();
+        assert!(why.contains("did not accept the key"), "{why}");
+    }
+
+    let connect = || TcpStream::connect(at).unwrap();
+    // A wrong proof gets the number to prove it with, and no more.
+    let mut stream = connect();
+    let nonce = "0".repeat(32);
+    writeln!(stream, "{{\"lumora\":33,\"nonce\":\"{nonce}\"}}").unwrap();
+    writeln!(stream, "{{\"proof\":\"{KEY}\"}}").unwrap();
+    assert!(closes(&stream, 1));
+    // Something else, and a line without end.
+    let mut stream = connect();
+    writeln!(stream, "{{\"Ask\":\"Look\"}}").unwrap();
+    assert!(closes(&stream, 0));
+    let mut stream = connect();
+    stream.write_all(&[b'x'; 300]).unwrap();
+    assert!(closes(&stream, 0));
+    assert_eq!(main.backups(), 0);
+
+    // The key may be written in capitals.
+    let mut backup = Backup::connect(at, &KEY.to_uppercase()).unwrap();
+    assert!(matches!(hear(&mut backup), Offered::State { .. }));
+}
+
+#[test]
+fn who_says_nothing_is_not_waited_for() {
+    let main = offering();
+    let connect = || TcpStream::connect(main.address()).unwrap();
+    let start = Instant::now();
+    let silent = [connect(), connect()];
+    // No more from one address until those are done with.
+    assert!(closes(&connect(), 0));
+    assert!(start.elapsed() < Duration::from_millis(1500));
+    for stream in &silent {
+        assert!(closes(stream, 0));
+    }
+    assert!(start.elapsed() < Duration::from_secs(4));
+    Backup::connect(main.address(), KEY).unwrap();
+}
+
+/// From another address of this computer, which Linux has many of.
+#[cfg(target_os = "linux")]
+fn connect_from(last: u8, to: SocketAddr) -> TcpStream {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    let from = SocketAddr::from((Ipv4Addr::new(127, 0, 0, last), 0));
+    socket.bind(&from.into()).unwrap();
+    socket.connect(&to.into()).unwrap();
+    socket.into()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn silent_ones_from_many_addresses_do_not_keep_a_backup_out() {
+    let main = offering();
+    let stage = stage(show());
+    main.publish(Some(stage.loaded()), stage.keep());
+    let start = Instant::now();
+    let silent: Vec<TcpStream> = [2, 2, 3, 3, 4, 4, 5, 5]
+        .map(|from| connect_from(from, main.address()))
+        .into();
+    let mut backup = Backup::connect(main.address(), KEY).unwrap();
+    assert!(matches!(hear(&mut backup), Offered::State { .. }));
+    // The oldest made room, and not because its time was up.
+    assert!(closes(&silent[0], 0));
+    assert!(start.elapsed() < Duration::from_millis(1500));
+    silent[1].set_nonblocking(true).unwrap();
+    let still = (&silent[1]).read(&mut [0]).unwrap_err();
+    assert_eq!(still.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn the_show_file_does_not_come_before_the_state() {
+    let main = offering();
+    main.file("\"early\"");
+    let mut backup = Backup::connect(main.address(), KEY).unwrap();
+    for _ in 0..2 {
+        let line = backup.next(Duration::from_secs(2)).unwrap();
+        assert!(matches!(line, Some(Offered::Clock(_))), "{line:?}");
+    }
+    let stage = stage(show());
+    main.publish(Some(stage.loaded()), stage.keep());
+    assert!(matches!(hear(&mut backup), Offered::State { .. }));
+    assert!(matches!(hear(&mut backup), Offered::File(text) if text == "early"));
+}
+
+#[test]
+fn not_on_every_address() {
+    for wrong in ["0.0.0.0:0", "[::]:0", "224.0.0.1:0", "255.255.255.255:0"] {
+        assert!(offer::listen(wrong.parse().unwrap()).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn a_backup_gets_the_state_at_once_and_each_change() {
+    let main = offering();
+    let mut first = stage(show());
+    first.act(Do::Go, S).unwrap();
+    first.tick(2 * S).unwrap();
+    main.publish(Some(first.loaded()), first.keep());
+    main.file("\"the show file\"");
+    let mut backup = Backup::connect(main.address(), KEY).unwrap();
+
+    let line = backup.next(Duration::from_secs(5)).unwrap();
+    assert!(matches!(line, Some(Offered::Clock(at)) if at >= CLOCK_US));
+    let Offered::State { show, live } = hear(&mut backup) else {
+        panic!("no state first")
+    };
+    let Offered::File(file) = hear(&mut backup) else {
+        panic!("no show file")
+    };
+    assert_eq!(file, "the show file");
+    let mut second = Stage::new().unwrap();
+    let transfer = Transfer {
+        show: *show,
+        live: *live,
+        offset_us: 0,
+    };
+    second.take_over(transfer, 2 * S).unwrap();
+    second.tick(2 * S).unwrap();
+    assert_eq!(second.frames(), first.frames());
+
+    // A change without one of the show.
+    first.act(Do::Master(1_000), 2 * S).unwrap();
+    first.tick(3 * S).unwrap();
+    main.publish(None, first.keep());
+    let Offered::Live(live) = hear(&mut backup) else {
+        panic!("no change")
+    };
+    let transfer = Transfer {
+        show: first.loaded().edit(),
+        live: *live,
+        offset_us: 0,
+    };
+    second.take_over(transfer, 3 * S).unwrap();
+    second.tick(3 * S).unwrap();
+    assert_eq!(second.frames(), first.frames());
+
+    // The clock goes on by itself, at least once a second.
+    let mut last = Instant::now();
+    for _ in 0..3 {
+        let line = backup.next(Duration::from_secs(2)).unwrap();
+        assert!(matches!(line, Some(Offered::Clock(_))), "{line:?}");
+        assert!(last.elapsed() < Duration::from_secs(1));
+        last = Instant::now();
+    }
+}
+
+#[test]
+fn a_backup_that_does_not_read_does_not_stop_the_output() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let SocketAddr::V4(to) = receiver.local_addr().unwrap() else {
+        panic!()
+    };
+    let mut config = Config::new(Ipv4Addr::LOCALHOST, vec![1], [8; 16]);
+    config.destination = Destination::Unicast(to);
+    let mut running = stage(show());
+    running.attach(Output::new(config).unwrap()).unwrap();
+
+    let main = offering();
+    main.publish(Some(running.loaded()), running.keep());
+    let mut reads = Backup::connect(main.address(), KEY).unwrap();
+    let _does_not = Backup::connect(main.address(), KEY).unwrap();
+    let start = Instant::now();
+    while main.backups() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let reader = std::thread::spawn(move || loop {
+        if let Offered::File(text) = hear(&mut reads) {
+            if text == "last" {
+                return;
+            }
+        }
+    });
+
+    // Much more than the system holds for one that does not read.
+    let large = format!("\"{}\"", "x".repeat(1 << 20));
+    let mut packet = [0; 1024];
+    let mut now = S;
+    let mut slowest = Duration::ZERO;
+    let start = Instant::now();
+    while main.backups() > 1 {
+        assert!(start.elapsed() < Duration::from_secs(20), "still there");
+        let frame = Instant::now();
+        now += STEP;
+        running.tick(now).unwrap();
+        main.publish(Some(running.loaded()), running.keep());
+        main.file(&large);
+        slowest = slowest.max(frame.elapsed());
+        for _ in 0..2 {
+            receiver.recv(&mut packet).expect("the light stopped");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(slowest < Duration::from_millis(500), "{slowest:?}");
+    // The one that reads is still there, and gets the newest.
+    main.file("\"last\"");
+    reader.join().unwrap();
+}
+
+#[test]
+fn a_backup_never_goes_back_and_gets_the_newest() {
+    let main = offering();
+    let mut source = stage(show());
+    main.publish(Some(source.loaded()), source.keep());
+    let mut backup = Backup::connect(main.address(), KEY).unwrap();
+    let Offered::State { show, .. } = hear(&mut backup) else {
+        panic!("no state first")
+    };
+    for n in 1..=200 {
+        source
+            .act(Do::Tempo(3_000 + n), i64::from(n) * 1_000)
+            .unwrap();
+        let loaded = (n % 7 == 0).then(|| source.loaded());
+        main.publish(loaded, source.keep());
+    }
+    let mut taken = Stage::new().unwrap();
+    let mut tempo = 0;
+    while tempo < 3_200 {
+        let (show, live) = match hear(&mut backup) {
+            Offered::State { show, live } => (*show, live),
+            Offered::Live(live) => ((*show).clone(), live),
+            other => panic!("{other:?}"),
+        };
+        let transfer = Transfer {
+            show,
+            live: *live,
+            offset_us: 0,
+        };
+        taken.take_over(transfer, S).unwrap();
+        assert!(taken.speed_tempo(1) >= tempo);
+        tempo = taken.speed_tempo(1);
+    }
+}
+
+#[test]
+fn a_new_backup_puts_out_the_oldest() {
+    let main = offering();
+    let stage = stage(show());
+    main.publish(Some(stage.loaded()), stage.keep());
+    let mut all: Vec<Backup> = Vec::new();
+    for _ in 0..=MAX_BACKUPS {
+        let mut backup = Backup::connect(main.address(), KEY).unwrap();
+        hear(&mut backup);
+        all.push(backup);
+    }
+    let start = Instant::now();
+    while all[0].next(Duration::from_millis(100)).is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    assert!(all[1].next(Duration::from_secs(2)).is_ok());
+    assert_eq!(main.backups(), MAX_BACKUPS);
 }

@@ -103,6 +103,7 @@ type Text = Box<dyn FnOnce() -> String + Send>;
 enum Job {
     /// Without a text, the file goes.
     Write(PathBuf, Option<Text>),
+    Run(Box<dyn FnOnce() + Send>),
     Tell(mpsc::Sender<()>),
 }
 
@@ -123,6 +124,10 @@ impl Writer {
             for job in rx {
                 let (path, text) = match job {
                     Job::Write(path, text) => (path, text),
+                    Job::Run(run) => {
+                        run();
+                        continue;
+                    }
                     Job::Tell(done) => {
                         // Somebody else may change the files now.
                         written.clear();
@@ -175,6 +180,11 @@ impl Writer {
 
     pub fn remove(&self, show: &Path) {
         let _ = self.jobs.send(Job::Write(path_for(show), None));
+    }
+
+    /// Call `run` in the thread, after all that is before it.
+    pub fn run(&self, run: impl FnOnce() + Send + 'static) {
+        let _ = self.jobs.send(Job::Run(Box::new(run)));
     }
 
     /// Wait until everything so far is written, and go on.
