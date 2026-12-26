@@ -786,6 +786,10 @@ impl Engine {
                         let _ = self.send_held(now);
                     }
                     let _ = self.stage.tick(now);
+                    // A card that is missing is said also while nothing is sent.
+                    if let Some(held) = &self.held {
+                        self.stage.note_cards(held);
+                    }
                     guard.alive(now, self.stage.sequence());
                     let changes = self.stage.changes();
                     if door.board.is_followed() {

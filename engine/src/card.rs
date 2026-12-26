@@ -86,7 +86,60 @@ fn device(_: Ipv4Addr) -> io::Result<Device> {
 /// So that nothing leaves by another card, whatever the routing table says.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn tie(socket: &Socket, (name, _): &Device) -> io::Result<()> {
-    socket.bind_device(Some(name.as_bytes()))
+    socket
+        .bind_device(Some(name.as_bytes()))
+        .map_err(cannot_tie)
+}
+
+/// Linux before 5.7 lets only those with `CAP_NET_RAW` tie a socket to a card.
+/// Without that, what is sent to one receiver could leave by any card, so two
+/// networks are refused.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn cannot_tie(e: io::Error) -> io::Error {
+    if e.kind() != io::ErrorKind::PermissionDenied {
+        return e;
+    }
+    let why = format!("the system does not let Lumora tie a socket to a network card ({e}), so packets could leave by a card that was not chosen. Two networks need Linux 5.7 or newer, or the right CAP_NET_RAW for lumora-play");
+    io::Error::new(e.kind(), why)
+}
+
+/// Whether this system lets a socket be tied to a card.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn may_tie() -> io::Result<()> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    match socket.bind_device(Some(b"lo")).map_err(cannot_tie) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn may_tie() -> io::Result<()> {
+    Ok(())
+}
+
+/// The number of the card, where it can be told. Not on Windows.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn number(address: Ipv4Addr) -> Option<u32> {
+    device(address).ok().map(|(_, number)| number)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn number(_: Ipv4Addr) -> Option<u32> {
+    None
+}
+
+/// Whether the two addresses are on one card, by what `number` says of them.
+/// Those of the loopback are taken for two, so that all can be tried there.
+fn one_card(a: Ipv4Addr, b: Ipv4Addr, number: impl Fn(Ipv4Addr) -> Option<u32>) -> bool {
+    if a.is_loopback() && b.is_loopback() {
+        return false;
+    }
+    number(a).is_some_and(|n| number(b) == Some(n))
+}
+
+pub(crate) fn same_card(a: Ipv4Addr, b: Ipv4Addr) -> bool {
+    one_card(a, b, number)
 }
 
 #[cfg(target_os = "macos")]
@@ -102,6 +155,8 @@ fn tie(_: &Socket, _: &Device) -> io::Result<()> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Setup {
     pub interface: Ipv4Addr,
+    /// The address on the other card.
+    pub other: Ipv4Addr,
     pub ttl: u32,
     pub multicast_loop: bool,
 }
@@ -109,6 +164,11 @@ pub(crate) struct Setup {
 impl Setup {
     fn open(&self) -> io::Result<(Socket, Device)> {
         let found = device(self.interface)?;
+        // Also for one that is found later.
+        if same_card(self.interface, self.other) {
+            let why = format!("it is on the same network card as {}", self.other);
+            return Err(io::Error::other(why));
+        }
         let socket = socket(self.interface, self.ttl, self.multicast_loop)?;
         tie(&socket, &found)?;
         // So that the thread gets to look at the card also when it is stuck.
@@ -374,6 +434,7 @@ mod tests {
     fn setup(last: u8) -> Setup {
         Setup {
             interface: Ipv4Addr::new(127, 0, 0, last),
+            other: Ipv4Addr::new(127, 0, 0, 3 - last),
             ttl: 1,
             multicast_loop: true,
         }
@@ -391,6 +452,35 @@ mod tests {
             #[cfg(target_os = "linux")]
             assert_eq!(socket.device().unwrap(), Some(_device.0.into_bytes()));
         }
+    }
+
+    #[test]
+    fn two_addresses_of_one_card_are_told() {
+        let [a, b, c] = [1, 2, 3].map(|n| Ipv4Addr::new(10, 0, 0, n));
+        let number = |address: Ipv4Addr| match address.octets()[3] {
+            1 | 2 => Some(4),
+            3 => Some(5),
+            _ => None,
+        };
+        assert!(one_card(a, b, number));
+        assert!(!one_card(a, c, number));
+        // A missing one is on none.
+        let none = Ipv4Addr::new(10, 0, 0, 9);
+        assert!(!one_card(none, none, number));
+        let loopback = [Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2)];
+        assert!(!one_card(loopback[0], loopback[1], |_| Some(1)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_system_that_cannot_tie_is_told_what_is_needed() {
+        let why = cannot_tie(io::ErrorKind::PermissionDenied.into()).to_string();
+        assert!(
+            why.contains("Linux 5.7") && why.contains("CAP_NET_RAW"),
+            "{why}"
+        );
+        let other = cannot_tie(io::ErrorKind::NotFound.into());
+        assert!(!other.to_string().contains("CAP_NET_RAW"), "{other}");
     }
 
     #[test]

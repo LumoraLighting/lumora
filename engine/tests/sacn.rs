@@ -309,6 +309,7 @@ fn a_card_that_is_taken_away_is_named_and_the_other_goes_on_without_a_gap() {
             "{why}"
         );
         assert!(!why.contains(named[1 - gone]), "{why}");
+        assert_eq!(output.lone_trouble(), Some((gone as u8, why)));
 
         // Put back, it is found again, and goes on with the numbers of the other.
         output.pull(gone, false);

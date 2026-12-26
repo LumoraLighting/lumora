@@ -36,6 +36,10 @@ pub enum Error {
     InvalidDestination,
     /// The second interface is the first one, or not one address.
     Second,
+    /// The two interface addresses are on one network card.
+    SameCard(Ipv4Addr, Ipv4Addr),
+    /// The system cannot keep packets to their card.
+    CannotTie(std::io::Error),
     /// Neither of two network cards can be used.
     Cards(String),
     /// The universe list is empty.
@@ -66,6 +70,11 @@ impl fmt::Display for Error {
             Error::Second => f.write_str(
                 "the second interface must be the address of another network card than the first",
             ),
+            Error::SameCard(a, b) => write!(
+                f,
+                "{a} and {b} are on the same network card, and the second interface must be on another one"
+            ),
+            Error::CannotTie(e) => write!(f, "two networks cannot be used: {e}"),
             Error::Cards(why) => write!(f, "neither network card can be used: {why}"),
             Error::NoUniverses => f.write_str("universe list must not be empty"),
             Error::Universe(u) => write!(f, "universe {u} is invalid or not configured"),
@@ -337,6 +346,20 @@ impl Output {
         (!wrong.is_empty()).then(|| wrong.join(". "))
     }
 
+    /// The card that has trouble, 0 or 1, if the other one has none, and what
+    /// [`Output::trouble`] says then.
+    pub fn lone_trouble(&self) -> Option<(u8, String)> {
+        let Net::Two(cards) = &self.net else {
+            return None;
+        };
+        let first = cards[0].trouble("--interface");
+        match (first, cards[1].trouble("--second")) {
+            (Some(why), None) => Some((0, why)),
+            (None, Some(why)) => Some((1, why)),
+            _ => None,
+        }
+    }
+
     /// Do not send frames that still wait for a card: nothing is to be sent.
     pub fn discard(&mut self) {
         if let Net::Two(cards) = &self.net {
@@ -433,15 +456,20 @@ fn two_cards(config: &Config, second: Second) -> Result<Box<[Card; 2]>, Error> {
     {
         return Err(Error::InvalidDestination);
     }
-    let start = |interface| {
+    card::may_tie().map_err(Error::CannotTie)?;
+    if card::same_card(config.interface, other) {
+        return Err(Error::SameCard(config.interface, other));
+    }
+    let start = |interface, other| {
         Card::start(Setup {
             interface,
+            other,
             ttl: config.ttl,
             multicast_loop: config.multicast_loop,
         })
     };
-    let (first, one) = start(config.interface);
-    let (second, two) = start(other);
+    let (first, one) = start(config.interface, other);
+    let (second, two) = start(other, config.interface);
     match (one, two) {
         (Err(one), Err(two)) => Err(Error::Cards(format!(
             "{}: {one}; {other}: {two}",

@@ -442,6 +442,11 @@ struct Follower {
     /// What was last said about these, so that each is said once.
     refused: String,
     problem: Option<String>,
+    /// The only one of two network cards that `problem` is about.
+    one_card: Option<u8>,
+    /// An output that sends nothing and watches the network cards until there
+    /// is an engine to do that.
+    watch: Option<Output>,
     artnet: Option<String>,
     /// Where the main computer is told whether this backup is ready.
     says: Says,
@@ -655,7 +660,7 @@ impl Follower {
             Readiness::NoEngine
         } else if !self.following || self.failed.is_some() {
             Readiness::NotFollowing
-        } else if self.problem.is_some() {
+        } else if self.problem.is_some() && self.one_card.is_none() {
             Readiness::CannotSend
         } else if self.differences >= DIFFERENCES {
             Readiness::Differs
@@ -666,7 +671,11 @@ impl Follower {
         } else if !self.matched {
             Readiness::Waiting
         } else {
-            Readiness::Ready
+            match self.one_card {
+                None => Readiness::Ready,
+                Some(0) => Readiness::ReadyNotFirst,
+                Some(_) => Readiness::ReadyNotSecond,
+            }
         }
     }
 
@@ -689,6 +698,9 @@ impl Follower {
 
     fn status(&self) {
         say(&self.readiness().to_string());
+        if let Some(problem) = &self.problem {
+            say(&format!("error: {problem}"));
+        }
         if self.refuses && self.down.is_none() {
             return self.tell_refuses();
         }
@@ -859,11 +871,14 @@ impl Follower {
             }
         }
         let Some(engine) = &self.engine else {
+            let watch = self.watch.as_ref();
+            let lone = watch.and_then(Output::lone_trouble).map(|(card, _)| card);
+            self.see_problem(watch.and_then(Output::trouble), lone);
             return Ok(());
         };
-        let problem = match engine.request(&Request::Ask(Ask::Look)) {
-            Ok(Answer::Look(look)) => look.problem,
-            Ok(_) => None,
+        let (problem, one_card) = match engine.request(&Request::Ask(Ask::Look)) {
+            Ok(Answer::Look(look)) => (look.problem, look.one_card),
+            Ok(_) => (None, None),
             Err(_) => {
                 if let Some(again) = engine.again() {
                     say("The engine had stopped and was started again");
@@ -888,6 +903,13 @@ impl Follower {
             }
         };
         self.down = None;
+        self.see_problem(problem, one_card);
+        Ok(())
+    }
+
+    /// What is wrong with what is sent, said when it changes.
+    fn see_problem(&mut self, problem: Option<String>, one_card: Option<u8>) {
+        self.one_card = one_card;
         if problem != self.problem {
             match &problem {
                 Some(e) => say(&format!("error: {e}")),
@@ -895,7 +917,6 @@ impl Follower {
             }
             self.problem = problem;
         }
-        Ok(())
     }
 
     /// `backup take`. One that fails leaves the backup as it was.
@@ -1053,6 +1074,7 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
     // The rate is in it, as the engine tells nothing else of it.
     let id = format!("backup of {} at {} Hz", options.address, options.rate);
     let mut sends = None;
+    let (mut watch, mut wrong) = (None, None);
     if let Some((interface, to)) = options.send {
         // Find out now whether it can send, not when it has to. Sends nothing.
         let mut config = output::Config::new(interface, vec![1], [0; 16]);
@@ -1061,9 +1083,11 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
         }
         config.second = options.second;
         let output = Output::new(config).map_err(|e| e.to_string())?;
-        if let Some(wrong) = output.trouble() {
+        wrong = output.trouble();
+        if let Some(wrong) = &wrong {
             say(&format!("!!! {wrong}"));
         }
+        watch = Some(output);
         sends = Some(identity(&options.home.join("backup"))?);
     }
     // Also without --send, so that nothing is said to be silent that is not.
@@ -1152,7 +1176,9 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
         gone: None,
         failed: None,
         refused: String::new(),
-        problem: None,
+        problem: wrong,
+        one_card: None,
+        watch,
         artnet: None,
         says: Says::default(),
         light,
