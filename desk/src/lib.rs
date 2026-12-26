@@ -26,6 +26,7 @@ pub mod hands;
 pub mod history;
 pub mod keys;
 pub mod locks;
+pub mod ltc;
 pub mod macros;
 pub mod masters;
 pub mod match_selection;
