@@ -1051,3 +1051,52 @@ fn apply_never_says_another_command() {
     assert_eq!(match_and_fader(&r).1, json!(null));
     assert!(told(&r)["fader_why"].as_str().unwrap().contains("blend"));
 }
+
+#[test]
+fn a_filter_that_was_read_anew_is_not_blended() {
+    let book = include_str!("../../gels/examples.json");
+    let renamed = book.replacen("\"Example green\"", "\"Other green\"", 1);
+    let mut recurved: serde_json::Value = serde_json::from_str(book).unwrap();
+    recurved["filters"][1]["curve"] = json!([[380, 0.5], [780, 0.5]]);
+    for (name, changed) in [("name", renamed), ("curve", recurved.to_string())] {
+        let name = format!("reread-{name}");
+        let mut r = desk_with_many(&name);
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("gels-desk-{name}"));
+        say(&mut r, "gels choose EX2");
+        say(&mut r, "gel Examples EX2");
+        r.reread_colours();
+        assert_eq!(match_and_fader(&r).1, json!(50.0), "{name}");
+        std::fs::write(dir.join("colour/books/examples.json"), changed).unwrap();
+        r.reread_colours();
+        let before = dmx(&mut r);
+        assert_eq!(match_and_fader(&r).1, json!(null), "{name}");
+        assert!(fail(&mut r, "gel blend 80").contains("changed in the library"));
+        assert_eq!(dmx(&mut r), before);
+        say(&mut r, "gel Examples EX2");
+        assert_eq!(match_and_fader(&r).1, json!(50.0), "{name}");
+    }
+}
+
+#[test]
+fn a_book_name_with_space_before_it_is_applied_not_checked() {
+    let mut r = desk_with_many("part-spaces");
+    let home = folder("part-spaces-books");
+    let book = include_str!("../../gels/examples.json");
+    for (file, name) in [("check", " check Examples "), ("plain", " Plain")] {
+        let named = book.replacen("\"Examples\"", &format!("\"{name}\""), 1);
+        std::fs::write(home.join(format!("colour/books/{file}.json")), named).unwrap();
+    }
+    assert!(r.follow_colours(Some(&home.join("show.json"))).is_empty());
+    say(&mut r, "f 8");
+    for (name, line) in [
+        (" check Examples ", "gel Check Examples EX2"),
+        (" Plain", "gel Plain EX2"),
+    ] {
+        say(&mut r, &format!("gels book {name}"));
+        say(&mut r, "gels choose EX2");
+        assert_eq!(told(&r)["chosen"]["book"], name);
+        assert_eq!(match_and_fader(&r).0["apply"], line);
+        assert!(say(&mut r, line).contains(&format!("from {name}")));
+        assert_eq!(match_and_fader(&r).1, json!(50.0), "{name}");
+    }
+}

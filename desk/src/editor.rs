@@ -3069,13 +3069,15 @@ impl Editor {
         if number.contains(char::is_whitespace) {
             return None;
         }
-        // A book whose name starts with `check ` is said with a capital, which
-        // is not the word, and books are found without regard to case.
-        let said = match book.strip_prefix("check") {
+        // `gel` trims what it gets, and books are found without the space
+        // around their names. A book whose name starts with `check ` is said with a capital, which
+        // is not the word, as books are also found without regard to case.
+        let short = book.trim();
+        let said = match short.strip_prefix("check") {
             Some(rest) => format!("Check{rest}"),
-            None => book.to_string(),
+            None => short.to_string(),
         };
-        [book.to_string(), said].into_iter().find_map(|name| {
+        [short.to_string(), said].into_iter().find_map(|name| {
             let text = format!("{name} {number}");
             let (check, after) = after_check(&text);
             let (name, last) = after.rsplit_once(char::is_whitespace)?;
@@ -3127,11 +3129,23 @@ impl Editor {
                     .into(),
             );
         }
+        if !self.still_there(&applied) {
+            return Err("the filter has changed in the library, so use gel again".into());
+        }
         if !self.unchanged(&applied) {
             return Err("what gel set has changed since, so use gel again".into());
         }
         let (book, filter) = (applied.book.clone(), applied.filter.clone());
         self.apply(book, filter, fader / 100.0, applied.run)
+    }
+
+    /// Whether the library still has the filter as it was applied, also after
+    /// it was read again.
+    fn still_there(&self, applied: &Applied) -> bool {
+        let book = self.colours.book(&applied.book);
+        let number = applied.filter.number();
+        let now = book.and_then(|b| b.filters().iter().find(|f| f.number() == number));
+        now == Some(&applied.filter)
     }
 
     /// Whether what `gel` set is still there as it was.
@@ -3150,7 +3164,7 @@ impl Editor {
     /// its fader is, from 0 to 100, and what it has set.
     pub(crate) fn blendable(&self) -> Option<(&str, &str, f64, &BTreeMap<Key, u16>)> {
         let applied = self.applied.as_deref().filter(|a| a.editor == self.id)?;
-        self.unchanged(applied).then(|| {
+        (self.still_there(applied) && self.unchanged(applied)).then(|| {
             let number = applied.filter.number();
             let percent = applied.fader * 100.0;
             (applied.book.as_str(), number, percent, &applied.values)
