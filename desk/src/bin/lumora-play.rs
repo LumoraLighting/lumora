@@ -594,6 +594,8 @@ struct Changes {
     /// The show file for backups, from the thread that writes it, if the engine
     /// offers its state.
     offer: Option<(mpsc::Sender<String>, mpsc::Receiver<String>)>,
+    /// The latest of it, until the engine has it.
+    unsent: Option<String>,
 }
 
 impl Changes {
@@ -614,11 +616,7 @@ impl Changes {
             if std::mem::take(&mut self.kept) {
                 self.writer.remove(show);
             }
-            if let Some((tx, _)) = &self.offer {
-                // After what is still being made into text, which is older.
-                self.writer.wait();
-                let _ = tx.send(runner.show());
-            }
+            self.offer_saved(runner);
             return;
         }
         let now = runner.snapshot();
@@ -633,12 +631,29 @@ impl Changes {
         self.kept = true;
     }
 
-    /// Give the engine the latest show file, if there is a new one.
-    fn offer_latest(&self, runner: &Runner) {
-        let latest = self.offer.as_ref().and_then(|(_, rx)| rx.try_iter().last());
-        if let Some(Err(e)) = latest.map(|text| runner.offer_file(text)) {
-            println!("error: the show file did not reach the backups: {e}");
+    /// The show as it is, for backups. The writer makes it into text, after what
+    /// it has still to write, which is older.
+    fn offer_saved(&self, runner: &Runner) {
+        let Some((tx, _)) = &self.offer else { return };
+        let (tx, now) = (tx.clone(), runner.snapshot());
+        self.writer.run(move || {
+            let _ = tx.send(now.dumps());
+        });
+    }
+
+    /// Give the engine the latest show file, if it does not have it. While the
+    /// engine is lost it is kept, and given to the one that starts again.
+    fn offer_latest(&mut self, runner: &Runner) {
+        if let Some(new) = self.offer.as_ref().and_then(|(_, rx)| rx.try_iter().last()) {
+            self.unsent = Some(new);
         }
+        let Some(text) = &self.unsent else { return };
+        match runner.offer_file(text) {
+            Err(e) if e == LOST => return,
+            Err(e) => println!("error: the show file did not reach the backups: {e}"),
+            Ok(()) => {}
+        }
+        self.unsent = None;
     }
 
     fn keep_now_and_then(&mut self, runner: &Runner, show: Option<&Path>) {
@@ -1050,11 +1065,10 @@ fn run(args: Args) -> Result<(), String> {
         next: Instant::now(),
         writer: Writer::new(|problem| println!("error: {problem}")),
         offer: runner.offers().then(mpsc::channel),
+        unsent: None,
     };
     // What they start with, before anything changes.
-    if let Some((tx, _)) = &changes.offer {
-        let _ = tx.send(runner.show());
-    }
+    changes.offer_saved(&runner);
     if let Some(port) = args.ui {
         let types = types_folder(base.profile.as_ref()).join(IMPORTED);
         let network = args.network.map(|ip| (ip, Users::open(&home_folder).0));

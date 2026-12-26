@@ -27,9 +27,14 @@ use crate::wire::{
 pub(crate) const MAX_PROOF_LINE: usize = 256;
 /// All that comes before that must be done within this time.
 const PROVE: Duration = Duration::from_secs(2);
-/// Connections that have not shown it yet, in all and from one address.
+/// Connections that have not shown it yet, in all and from one address. When
+/// there are that many in all, one more puts out the oldest, so that silent ones
+/// cannot keep backups out. One from an address that has its share is refused.
 const MAX_PENDING: usize = 8;
 const MAX_PENDING_FROM: usize = 2;
+/// The wait after one is put out or refused. A flood gets no more of this
+/// computer than this, and a new one has some time before it is the oldest.
+const AFTER_FULL: Duration = Duration::from_millis(5);
 /// One more backup puts out the one that has been there longest.
 pub const MAX_BACKUPS: usize = 4;
 /// How often the clock is sent, so that there is at least one line a second.
@@ -80,11 +85,18 @@ struct Shared {
     clock: Box<dyn Fn() -> i64 + std::marker::Send + Sync>,
     latest: Mutex<Latest>,
     new: Condvar,
-    /// Where those come from that have not shown the key yet.
-    pending: Mutex<Vec<IpAddr>>,
+    /// Those that have not shown the key yet, the one that came first in front.
+    pending: Mutex<VecDeque<Pending>>,
     /// The backups, the one that came first in front.
     backups: Mutex<VecDeque<(u64, TcpStream)>>,
     closed: AtomicBool,
+}
+
+/// A connection that has not shown the key yet.
+struct Pending {
+    id: u64,
+    from: IpAddr,
+    stream: TcpStream,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -212,15 +224,15 @@ impl Shared {
             let wait = CLOCK.saturating_sub(clock.map_or(CLOCK, |at| at.elapsed()));
             let latest = lock(&self.latest);
             let waited = self.new.wait_timeout_while(latest, wait, |l| {
-                // Nothing before the first state.
-                let state = l.show.0 > 0 && (l.show.0 > got.show || l.live.0 > got.live);
-                !state && l.file.0 <= got.file && !self.closed.load(Ordering::SeqCst)
+                // Nothing before the first state, also not the show file.
+                let new = l.show.0 > got.show || l.live.0 > got.live || l.file.0 > got.file;
+                !(l.show.0 > 0 && new) && !self.closed.load(Ordering::SeqCst)
             });
             let latest = waited.unwrap_or_else(PoisonError::into_inner).0;
             let show = (latest.show.0 > got.show).then(|| latest.show.1.clone());
             let live = (latest.show.0 > 0 && latest.live.0 > got.live).then(|| latest.live.clone());
-            let file = (latest.file.0 > got.file).then(|| latest.file.1.clone());
-            (got.show, got.file) = (latest.show.0, latest.file.0);
+            let file = (latest.show.0 > 0 && latest.file.0 > got.file).then(|| latest.file.clone());
+            got.show = latest.show.0;
             drop(latest);
             match (show, live) {
                 (Some(show), Some((count, live))) => {
@@ -234,7 +246,8 @@ impl Shared {
                 }
                 _ => {}
             }
-            if let Some(file) = file {
+            if let Some((count, file)) = file {
+                got.file = count;
                 send(stream, &["{\"File\":", &file, "}\n"])?;
             }
         }
@@ -278,38 +291,53 @@ fn accept(shared: &Arc<Shared>, mut listener: Option<TcpListener>, address: Sock
             return;
         }
         let from = from.ip();
+        let Ok(copy) = stream.try_clone() else {
+            continue;
+        };
+        id += 1;
+        let mut full = false;
         {
             let mut pending = lock(&shared.pending);
-            let same = pending.iter().filter(|a| **a == from).count();
-            if pending.len() >= MAX_PENDING || same >= MAX_PENDING_FROM {
+            if pending.iter().filter(|p| p.from == from).count() >= MAX_PENDING_FROM {
                 drop(pending);
-                drop(stream);
-                // A flood gets no more of this computer than this.
-                std::thread::sleep(Duration::from_millis(1));
+                std::thread::sleep(AFTER_FULL);
                 continue;
             }
-            pending.push(from);
+            if pending.len() >= MAX_PENDING {
+                if let Some(oldest) = pending.pop_front() {
+                    let _ = oldest.stream.shutdown(Shutdown::Both);
+                    full = true;
+                }
+            }
+            pending.push_back(Pending {
+                id,
+                from,
+                stream: copy,
+            });
         }
-        id += 1;
         let worker = shared.clone();
-        let spawned = std::thread::Builder::new().spawn(move || backup(&worker, stream, from, id));
+        let spawned = std::thread::Builder::new().spawn(move || backup(&worker, stream, id));
         if spawned.is_err() {
-            release(shared, from);
+            release(shared, id);
+        }
+        if full {
+            std::thread::sleep(AFTER_FULL);
         }
     }
 }
 
-fn release(shared: &Shared, from: IpAddr) {
+/// It is not pending any more. `false` if it has been put out before.
+fn release(shared: &Shared, id: u64) -> bool {
     let mut pending = lock(&shared.pending);
-    if let Some(at) = pending.iter().position(|a| *a == from) {
-        pending.swap_remove(at);
-    }
+    let at = pending.iter().position(|p| p.id == id);
+    at.map(|at| pending.remove(at)).is_some()
 }
 
-fn backup(shared: &Shared, stream: TcpStream, from: IpAddr, id: u64) {
+fn backup(shared: &Shared, stream: TcpStream, id: u64) {
     let proven = prove(&shared.key, &stream);
-    release(shared, from);
-    if proven.is_err() || stream.set_write_timeout(Some(STALL)).is_err() {
+    // One that was put out must not put out a backup.
+    let there = release(shared, id);
+    if !there || proven.is_err() || stream.set_write_timeout(Some(STALL)).is_err() {
         return;
     }
     let Ok(copy) = stream.try_clone() else { return };

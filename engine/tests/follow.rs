@@ -517,6 +517,52 @@ fn who_says_nothing_is_not_waited_for() {
     Backup::connect(main.address(), KEY).unwrap();
 }
 
+/// From another address of this computer, which Linux has many of.
+#[cfg(target_os = "linux")]
+fn connect_from(last: u8, to: SocketAddr) -> TcpStream {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    let from = SocketAddr::from((Ipv4Addr::new(127, 0, 0, last), 0));
+    socket.bind(&from.into()).unwrap();
+    socket.connect(&to.into()).unwrap();
+    socket.into()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn silent_ones_from_many_addresses_do_not_keep_a_backup_out() {
+    let main = offering();
+    let stage = stage(show());
+    main.publish(Some(stage.loaded()), stage.keep());
+    let start = Instant::now();
+    let silent: Vec<TcpStream> = [2, 2, 3, 3, 4, 4, 5, 5]
+        .map(|from| connect_from(from, main.address()))
+        .into();
+    let mut backup = Backup::connect(main.address(), KEY).unwrap();
+    assert!(matches!(hear(&mut backup), Offered::State { .. }));
+    // The oldest made room, and not because its time was up.
+    assert!(closes(&silent[0], 0));
+    assert!(start.elapsed() < Duration::from_millis(1500));
+    silent[1].set_nonblocking(true).unwrap();
+    let still = (&silent[1]).read(&mut [0]).unwrap_err();
+    assert_eq!(still.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn the_show_file_does_not_come_before_the_state() {
+    let main = offering();
+    main.file("\"early\"");
+    let mut backup = Backup::connect(main.address(), KEY).unwrap();
+    for _ in 0..2 {
+        let line = backup.next(Duration::from_secs(2)).unwrap();
+        assert!(matches!(line, Some(Offered::Clock(_))), "{line:?}");
+    }
+    let stage = stage(show());
+    main.publish(Some(stage.loaded()), stage.keep());
+    assert!(matches!(hear(&mut backup), Offered::State { .. }));
+    assert!(matches!(hear(&mut backup), Offered::File(text) if text == "early"));
+}
+
 #[test]
 fn not_on_every_address() {
     for wrong in ["0.0.0.0:0", "[::]:0", "224.0.0.1:0", "255.255.255.255:0"] {
