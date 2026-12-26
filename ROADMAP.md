@@ -183,7 +183,7 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
 
 ### D. Extensions
 
-9. **Colour, time and pixels** (71–75, 281–320): Spectra, timecode, timeline, sound, video, pixel mapping.
+9. **Colour** (71–75): Spectra.
    - LUM-207 Emitter data for a lamp type
    - LUM-208 Colour sums
    - LUM-209 Gel books

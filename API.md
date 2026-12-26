@@ -108,7 +108,7 @@ Spectra are the colour of lamps and the transmission of gel filters. The data is
 - `colour/books/NAME.json` is a gel book. `gels/examples.json` in the repository is one to copy into `colour/books`: its book is called Examples, with the filters EX1 to EX5. Its curves are made up for Lumora and are not measured. EX5 has no curve, so it cannot be applied.
 - `colour/lamps/NAME.json` is the emitter data of one lamp type in one mode. The file name is free: a lamp type is found by its manufacturer, model and mode, without regard to case or to spaces around them.
 - Only files that end in `.json` and do not start with a dot are read, and no folders below `colour/books` or `colour/lamps`. A JSON file directly in `colour` is not read and is named as a problem. Links are not followed. A folder holds at most 64 books and 256 lamp files, 32 MB in all. A file that cannot be used is left out, and the problem is given with its path.
-- GDTF: in the Patch menu of the page, choose "Add a type from a GDTF file", then the mode, then "Import type". The emitter measurements are stored as data of quality manufacturer, with the GDTF file as source and its revision date. Each curve is scaled to the luminous intensity in the file. An emitter that cannot be told apart is left out, and a note says why. Data that is already there for the lamp type is kept, and different data is not written over it.
+- GDTF: in the Patch menu of the page, choose "Add a type from a GDTF file", then the mode, then "Import type". The emitter measurements are stored as data of quality manufacturer, with the GDTF file as source and its revision date. Each curve is scaled to the luminous intensity in the file. An emitter that cannot be told apart, or has no usable curve and luminous intensity, is left out, and a note says why. Data that is already there for the lamp type is kept, and different data is not written over it.
 
 CSV files have a header, then one row for each point. The first line that is not empty is the header, with two columns separated by a comma or a semicolon. Case and spaces around a column do not matter.
 
@@ -148,26 +148,26 @@ gel blend 30
 gel save Mine 1 Warm
 ```
 
-- `gel BOOK NUMBER` sets the selected lamps to the filter. Each lamp type gets its own mix of its emitters, from its data or else from an estimate. Only its emitters are set, and other emitters that give light are set dark, also in all cells. Units that cannot mix colours are skipped. The fader is at 50 with `gel`.
+- `gel BOOK NUMBER` sets the selected lamps to the filter. Each lamp type gets its own mix of its emitters, from its data or else from an estimate. Only its emitters are set, and other emitters that give light are set dark, also in all cells. Units that cannot mix colours are skipped. The fader is at 50 with `gel`, or where it was saved if all selected lamps have a mix saved at one position. `gel blend` away from a saved position goes back to the calculated mix.
 - `gel check BOOK NUMBER` says the same and changes nothing.
-- `gel blend PERCENT` moves the fader of the applied filter: 0 is the most light, 100 the spectrum most like the filter. It works until there is a new selection, or what `gel` set, the patch or a cue has changed, and after undo or redo.
+- `gel blend PERCENT` moves the fader of the applied filter: 0 is the most light, 100 the spectrum most like the filter. It stops working after a new selection, after what `gel` set or the patch has changed, after a cue has taken what it set, and after undo or redo. Then use `gel` again.
 - `gel save BOOK NUMBER [NAME]` keeps the colour channels of the selected lamps in a book of your own, for each lamp type with the position of the fader. Those are what is set by hand, and else what is on now. The NUMBER must begin with a digit. Only the person at the computer can save. Two lamps of one type with different values are refused. Then `gel` sets the saved mix for those types.
 - `gels book NAME`, `gels find [TEXT]`, `gels sort number|hue|name` and `gels choose NUMBER` are what the Gels part does. Choosing a filter changes no light.
 
 The reply has the form `EX1 Example red from Examples: lowest score N (estimate). N selected, N estimated, N skipped`. The score is that of the lamp type that matches worst, and `(estimate)` is there when a lamp uses an estimate.
 
 ### The score
-The score is from 0 to 100 and is a first proposal. It is 50 × (1 − Δu′v′ / 0.02), not below 0, plus 50 × the cosine of the angle between the spectrum of the mix and that of the filter. A higher score is nearer. The page also says whether the colour can be reached. Where it cannot, each lamp type goes as near as its emitters allow.
+The score is from 0 to 100 and is a first proposal. It is 50 × (1 − Δu′v′ / 0.02), not below 0, plus 50 × the cosine of the angle between the spectrum of the mix and that of 3200 K light through the filter. A higher score is nearer. The page also says whether the colour can be reached. Where it cannot, each lamp type goes as near as its emitters allow.
 
 ### When Lumora guesses
-- A lamp type with no data, or with data for only some of its emitters, is estimated from made-up curves in `typical.rs`, for names such as red, green, blue, white and amber. Data that is there is kept, but all emitters of that type are then marked as estimated. The reply shows `(estimate)` and counts the estimated lamps. The page's Gels part says "Would gain from data" for the units whose data would change the mix.
+- A lamp type with no data, or with data for only some of its emitters, is estimated from made-up curves in `typical.rs`, for names such as red, green, blue, white and amber. Data that is there is kept, but all emitters of that type are then marked as estimated. The reply shows `(estimate)` and counts the estimated lamps. The page's Gels part says "Would gain from data" with the lamp types that are estimated (not those guessed from flags).
 - A lamp with cyan, magenta and yellow flags (inks, not inverted) and no emitters that can mix colours is guessed. The light is taken as a 6500 K source, and each flag takes away its part of it. Its score is N/A: the reply says `score N/A (estimate)`, and with other lamps that have a score, `N guessed from flags, score N/A`. The fader does nothing for these lamps, also with a saved mix. Their whites, wheels and CTO are not moved. A lamp with flags and emitters that can mix uses the emitters, and its flags stay as they are.
 - Two coloured emitters are needed to mix a colour. White, warm white, cool white and UV do not count. Cells that cannot mix are set dark and counted as parts set dark. A unit that cannot mix at all is skipped, and if no selected unit can mix, `gel` refuses.
 
 ### The Gels and Raw parts
 - The Gels part, "Find a filter in the gel books", has a list of books, a search by number or name, and sorting by Number, Hue or Name. Its colours are only a guide: a clear filter in 3200 K light shows as white. For the chosen filter it shows the score, "Apply" (which runs `gel` for it) and a "Brightest–Spectral" slider (`gel blend`). "Import your own" is for the person at the computer.
 - The Raw part, "Each emitter and colour value of what is selected", has a row for each colour attribute of the selection, with its value, a fader and a number field. Where a lamp gives red, green and blue, the row shows that light, while Lumora stores cyan, magenta and yellow. "Import your own" is `emitter import` with a file chosen in the page.
-- Both need a show. Start it with `lumora-play --cues shows/my-show.json --ui 7070`.
+- The gel books and both imports need a show: start it with `lumora-play --cues shows/my-show.json --ui 7070`.
 
 ### Not tried yet
 - No real measurements. The curves in `gels/examples.json` and the typical emitters are made up, and no measured filter or lamp has been imported and checked. Scores and colours are a guide.
