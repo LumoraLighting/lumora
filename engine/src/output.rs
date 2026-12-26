@@ -101,6 +101,9 @@ pub struct Config {
     /// The count of the first packet. Above 0 when another sender goes on for
     /// one with the same `cid`.
     pub sequence: u32,
+    /// Leave out what the routes send as Art-Net, which has no priority. For a
+    /// backup, which must not be heard while the main computer is there.
+    pub sacn_only: bool,
 }
 
 impl Config {
@@ -116,6 +119,7 @@ impl Config {
             source_name: "Lumora".to_string(),
             priority: 100,
             sequence: 0,
+            sacn_only: false,
         }
     }
 }
@@ -202,7 +206,12 @@ impl Output {
                 Routes { all, own }.targets(universes)
             }
         };
-        let targets = targets.map_err(Error::Routes)?;
+        let mut targets = targets.map_err(Error::Routes)?;
+        if self.config.sacn_only {
+            for to in targets.values_mut() {
+                to.retain(|t| t.protocol == Protocol::Sacn);
+            }
+        }
         // In step with the others, so that one number is enough for all.
         let sequence = self.sequence();
         if self.enabled {
@@ -433,6 +442,22 @@ mod tests {
         assert!(matches!(Output::new(c), Err(Error::NoUniverses)));
         let c = Config::new(LO, vec![0], CID);
         assert!(matches!(Output::new(c), Err(Error::Universe(0))));
+    }
+
+    #[test]
+    fn with_sacn_only_nothing_goes_as_artnet() {
+        let (_rx, addr) = receiver();
+        let routes = Routes {
+            all: vec![Route::sacn(Some(addr)), Route::artnet(addr)],
+            own: BTreeMap::from([(2, vec![Route::artnet(addr)])]),
+        };
+        let mut config = Config::new(LO, vec![1], CID);
+        config.sacn_only = true;
+        let mut out = Output::new(config).unwrap();
+        out.set(&[1, 2], &routes).unwrap();
+        assert_eq!(out.targets(1).len(), 1);
+        assert_eq!(out.targets(1)[0].protocol, Protocol::Sacn);
+        assert!(out.targets(2).is_empty());
     }
 
     #[test]

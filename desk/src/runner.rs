@@ -1642,6 +1642,18 @@ impl Runner {
     /// Take in what waits of the sound, but not all at once. Returns whether
     /// more may wait, and what could not be done.
     pub fn listen(&mut self, samples: &mut sound::Samples, now_us: i64) -> (bool, Option<String>) {
+        self.listen_at(samples, now_us, Instant::now())
+    }
+
+    /// Like [`Runner::listen`], with `now` the moment that `now_us` is. An
+    /// engine in here counts how long ago a sound was heard from there, so the
+    /// beat does not move by the time that it takes to listen.
+    pub fn listen_at(
+        &mut self,
+        samples: &mut sound::Samples,
+        now_us: i64,
+        now: Instant,
+    ) -> (bool, Option<String>) {
         let (mut taken, mut wrong) = (0, None);
         let mut more = true;
         for _ in 0..HEARD_BLOCKS {
@@ -1650,7 +1662,7 @@ impl Runner {
                 break;
             };
             taken += block.samples.len();
-            wrong = self.hear(&block, now_us).err().or(wrong);
+            wrong = self.hear(&block, now_us, now).err().or(wrong);
             if taken >= HEARD_SAMPLES {
                 break;
             }
@@ -1662,7 +1674,7 @@ impl Runner {
     /// Say where the beat of the sound is, as [`Do::Sync`], if this block of
     /// the chosen input tells. Silence and what is not sure send nothing, and
     /// neither does a sound that was heard more than a second ago.
-    fn hear(&mut self, block: &sound::Block, now_us: i64) -> Result<(), String> {
+    fn hear(&mut self, block: &sound::Block, now_us: i64, now: Instant) -> Result<(), String> {
         let Some(name) = self.editor.show().sound_input.as_deref() else {
             self.ear = None;
             return Ok(());
@@ -1684,7 +1696,11 @@ impl Runner {
         let factor = self.sound_scale;
         let found = self.ear.as_mut().map(|e| e.hear(block, factor));
         for (Estimate { tempo, beat }, at) in found.unwrap_or_default() {
-            let ago = at.elapsed();
+            // An engine of its own takes it as of when it gets it.
+            let ago = match self.link {
+                Link::Here(_) => now.saturating_duration_since(at),
+                Link::There(_) => at.elapsed(),
+            };
             if ago > Duration::from_secs(1) {
                 continue;
             }

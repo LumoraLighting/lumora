@@ -20,6 +20,7 @@ use lumora_desk::apps::{Apps, Right};
 use lumora_desk::autosave::{self, write_file, Found, Writer};
 use lumora_desk::controls::Feed;
 use lumora_desk::earlier;
+use lumora_desk::follow;
 use lumora_desk::gdtf::{self, Imported};
 use lumora_desk::history::{self, Packer};
 use lumora_desk::midi::{self, Watcher};
@@ -42,7 +43,8 @@ use serde_json::{json, Value};
 
 const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT [--network ADDRESS]]
                    [--send --interface ADDRESS [--unicast ADDRESS[:PORT]] [--priority N]] [--offer ADDRESS:PORT]
-       lumora-play --stop-engine
+       lumora-play --backup ADDRESS:PORT --key KEY [--rate HZ] [--send --interface ADDRESS [--unicast ADDRESS[:PORT]]]
+       lumora-play --stop-engine | --stop-backup
 
 Nothing is sent without --send.
 --rig is a folder with patch.json, fixtures.json and cues.json, where all units have the type in --profile.
@@ -60,6 +62,9 @@ Without --unicast, the show says where each universe goes, see output. In a new 
 --offer listens on this address of this computer for backups, and prints the key that they need. A backup gets the show and what is live, and can change nothing. Nothing of it is encrypted.
 OSC is not listened for until you say so, for example osc on 9000.
 MIDI inputs are used once you choose them, see midi, midi NAME on and midi clock NAME. The show keeps the choice.
+--backup follows a main computer that was started with --offer at that address, with the key that it printed. It sends the same as that one, only as sACN and with a priority one lower,
+so universes that the show sends only as Art-Net are not backed up. It takes no commands, and goes on by itself when the main computer is gone. A copy of the show is kept in the folder backup next to the engine's files.
+Values that plugins hold on the main computer are not backed up. The main computer lets in one connected backup that sends at a time; the engine of one that has lost its connection or its program can still send. Only q ends what a backup sends: without input it goes on until killed, and --stop-backup ends its engine.
 An engine that crashes is started again. The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
 show to take over, or use --stop-engine to end it. q ends both.";
 
@@ -157,11 +162,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--priority" => {
                 priority = value.parse().ok().filter(|p| *p <= 200).ok_or_else(bad)?;
             }
-            _ => {
-                let with_port = value.parse::<SocketAddrV4>();
-                let plain = value.parse().map(|ip| SocketAddrV4::new(ip, SACN_PORT));
-                unicast = Some(with_port.or(plain).map_err(|_| bad())?);
-            }
+            _ => unicast = Some(receiver(&value).ok_or_else(bad)?),
         }
     }
     if network.is_some() && ui.is_none() {
@@ -190,6 +191,57 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         network,
         offer,
     })
+}
+
+/// The arguments of a backup. All that is not named here is refused, so that
+/// nothing that could change the light gets in.
+fn parse_backup(mut args: impl Iterator<Item = String>) -> Result<follow::Options, String> {
+    let (mut address, mut key, mut interface, mut unicast) = (None, None, None, None);
+    let (mut rate, mut send) = (40, false);
+    while let Some(name) = args.next() {
+        if name == "--send" {
+            send = true;
+            continue;
+        }
+        if !["--backup", "--key", "--rate", "--interface", "--unicast"].contains(&name.as_str()) {
+            return Err(format!("{name} cannot be used with --backup"));
+        }
+        let value = args.next().ok_or(format!("{name} needs a value"))?;
+        // The value can be the key.
+        let bad = || format!("invalid value for {name}");
+        match name.as_str() {
+            "--backup" => {
+                let at = value.parse::<SocketAddr>().ok();
+                address = Some(at.filter(|a| a.port() != 0).ok_or_else(bad)?);
+            }
+            "--key" => key = Some(value),
+            "--rate" => {
+                let hz = value.parse().ok().filter(|r| (1..=44).contains(r));
+                rate = hz.ok_or_else(bad)?;
+            }
+            "--interface" => interface = Some(value.parse().map_err(|_| bad())?),
+            _ => unicast = Some(receiver(&value).ok_or_else(bad)?),
+        }
+    }
+    if send && interface.is_none() {
+        return Err("--send needs --interface".into());
+    }
+    let send = interface.filter(|_| send);
+    Ok(follow::Options {
+        address: address.ok_or("--backup needs a value")?,
+        key: key.ok_or("--backup needs --key with the key that the main computer printed")?,
+        send: send.map(|interface| (interface, unicast)),
+        rate,
+        home: home()?,
+        engine_file: backup_engine_file()?,
+    })
+}
+
+/// A receiver for `--unicast`, with the usual port if none is given.
+fn receiver(value: &str) -> Option<SocketAddrV4> {
+    let with_port = value.parse::<SocketAddrV4>();
+    let plain = value.parse().map(|ip| SocketAddrV4::new(ip, SACN_PORT));
+    with_port.or(plain).ok()
 }
 
 /// Do what the user wants with OSC.
@@ -477,6 +529,11 @@ fn engine_file() -> Result<PathBuf, String> {
     Ok(home()?.join("engine.json"))
 }
 
+/// That of a backup, which may run beside the main computer.
+fn backup_engine_file() -> Result<PathBuf, String> {
+    Ok(home()?.join("backup-engine.json"))
+}
+
 fn home() -> Result<PathBuf, String> {
     let folder = std::env::var_os("LUMORA_HOME").map(PathBuf::from);
     let home = || std::env::var_os("HOME").or(std::env::var_os("USERPROFILE"));
@@ -495,6 +552,9 @@ fn begin(
 ) -> Result<bool, String> {
     let file = engine_file();
     let offer = offer.map(new_offer).transpose()?;
+    if backup_engine_file().is_ok_and(|f| f.exists()) {
+        println!("Note: a backup may be sending on this computer, under what this sends");
+    }
     let Some(send) = send else {
         // Looking must not disturb it.
         if file.is_ok_and(|f| f.exists()) {
@@ -506,6 +566,7 @@ fn begin(
             send: None,
             file: None,
             offer,
+            backup: false,
         })?;
         let offered = client.welcome.offer.clone();
         runner.connect(client)?;
@@ -533,6 +594,7 @@ fn begin(
             send: Some(send.clone()),
             file: Some(file),
             offer: offer.clone(),
+            backup: false,
         })?,
     };
     let offered = client.welcome.offer.clone();
@@ -1513,23 +1575,18 @@ fn main() -> ExitCode {
     match only.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--engine"] => return guard::main(),
         ["--engine", guard::WORKER] => return lumora_engine::server::main(),
-        ["--stop-engine"] => {
-            return match engine_file().and_then(|f| Client::stop(&f)) {
-                Ok(true) => {
-                    println!("The engine has stopped sending");
-                    ExitCode::SUCCESS
-                }
-                Ok(false) => {
-                    println!("No engine is sending");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        ["--stop-engine"] => return stop_engine(engine_file(), "engine"),
+        ["--stop-backup"] => return stop_engine(backup_engine_file(), "engine of a backup"),
         _ => {}
+    }
+    if std::env::args().any(|a| a == "--backup") {
+        return match parse_backup(std::env::args().skip(1)) {
+            Ok(options) => report(follow::run(options)),
+            Err(e) => {
+                eprintln!("error: {e}\n\n{USAGE}");
+                ExitCode::from(2)
+            }
+        };
     }
     let args = match parse(std::env::args().skip(1)) {
         Ok(args) => args,
@@ -1538,7 +1595,20 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(args) {
+    report(run(args))
+}
+
+/// End the engine that `file` tells of.
+fn stop_engine(file: Result<PathBuf, String>, what: &str) -> ExitCode {
+    let done = file.and_then(|f| Client::stop(&f)).map(|was| match was {
+        true => println!("The {what} has stopped sending"),
+        false => println!("No {what} is sending"),
+    });
+    report(done)
+}
+
+fn report(done: Result<(), String>) -> ExitCode {
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");

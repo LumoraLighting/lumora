@@ -484,7 +484,7 @@ fn only_one_with_the_key_is_told_anything() {
     // A wrong proof gets the number to prove it with, and no more.
     let mut stream = connect();
     let nonce = "0".repeat(32);
-    writeln!(stream, "{{\"lumora\":33,\"nonce\":\"{nonce}\"}}").unwrap();
+    writeln!(stream, "{{\"lumora\":34,\"nonce\":\"{nonce}\"}}").unwrap();
     writeln!(stream, "{{\"proof\":\"{KEY}\"}}").unwrap();
     assert!(closes(&stream, 1));
     // Something else, and a line without end.
@@ -732,5 +732,36 @@ fn a_new_backup_puts_out_the_oldest() {
         assert!(start.elapsed() < Duration::from_secs(5));
     }
     assert!(all[1].next(Duration::from_secs(2)).is_ok());
+    assert_eq!(main.backups(), MAX_BACKUPS);
+}
+
+#[test]
+fn only_one_backup_that_sends_is_let_in() {
+    let main = offering();
+    let stage = stage(show());
+    main.publish(Some(stage.loaded()), stage.keep());
+    let try_as = |sends| Backup::try_connect(main.address(), KEY, sends);
+    let (one, two) = ("1".repeat(32), "2".repeat(32));
+    let mut first = try_as(Some(&one)).unwrap();
+    hear(&mut first);
+    let why = try_as(Some(&two)).err().unwrap();
+    assert!(why.why.contains("another backup that sends"), "{why:?}");
+    // The same one again takes the place of its old connection.
+    let mut again = try_as(Some(&one)).unwrap();
+    hear(&mut again);
+    let start = Instant::now();
+    while first.next(Duration::from_millis(100)).is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    // Those that do not send cannot push it out, so the place stays taken.
+    let _others: Vec<Backup> = (0..MAX_BACKUPS)
+        .map(|_| {
+            let mut backup = try_as(None).unwrap();
+            hear(&mut backup);
+            backup
+        })
+        .collect();
+    assert!(again.next(Duration::from_secs(2)).is_ok());
+    assert!(try_as(Some(&two)).is_err());
     assert_eq!(main.backups(), MAX_BACKUPS);
 }

@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -22,6 +22,9 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 pub const LOST: &str =
     "the engine has stopped or does not answer. It normally starts again by itself within seconds. If the lights stay out, save, quit and start Lumora again";
+
+/// How often a backup that sends says that it is there.
+const BEAT: Duration = Duration::from_secs(1);
 
 /// An engine that crashed is back within this time.
 const BACK: Duration = Duration::from_millis(1500);
@@ -271,13 +274,55 @@ fn known(file: &Path) -> Result<Option<Address>, String> {
 }
 
 /// A connection to a main computer that offers its state, see [`crate::offer`].
-pub struct Backup(Lines);
+pub struct Backup {
+    lines: Lines,
+    priority: Option<u8>,
+}
+
+/// Why there is no connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    /// The key or the version does not fit, so trying again does not help
+    /// unless something is changed.
+    pub for_good: bool,
+    pub why: String,
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Refused {
+        Refused {
+            for_good: false,
+            why,
+        }
+    }
+}
+
+impl Drop for Backup {
+    fn drop(&mut self) {
+        // Also for the thread that says that it is there.
+        let _ = self.lines.from.get_ref().shutdown(Shutdown::Both);
+    }
+}
 
 impl Backup {
     /// Connect to the engine at `address` with the key that it printed. It is
     /// not sent. Fails also if the other side does not have it.
     pub fn connect(address: SocketAddr, key: &str) -> Result<Backup, String> {
+        Backup::try_connect(address, key, None).map_err(|refused| refused.why)
+    }
+
+    /// As [`Backup::connect`], and says whether it is any use to try again. A
+    /// backup that sends gives [`BackupHello::sends`].
+    pub fn try_connect(
+        address: SocketAddr,
+        key: &str,
+        sends: Option<&str>,
+    ) -> Result<Backup, Refused> {
         let failed = |e: io::Error| format!("{address}: {e}");
+        let for_good = |why: String| Refused {
+            for_good: true,
+            why,
+        };
         let key = key.trim().to_ascii_lowercase();
         let stream = TcpStream::connect_timeout(&address, PATIENCE).map_err(failed)?;
         stream.set_write_timeout(Some(PATIENCE)).map_err(failed)?;
@@ -293,38 +338,60 @@ impl Backup {
         say(encode(&BackupHello {
             lumora: VERSION,
             nonce: mine.clone(),
+            sends: sends.map(String::from),
         })?)?;
         let main: MainChallenge = decode(&hear()?)?;
         if main.lumora != VERSION {
-            return Err(format!("{address} is from another version of Lumora"));
+            let why = format!("{address} is from another version of Lumora");
+            return Err(for_good(why));
         }
         say(encode(&BackupProof {
             proof: offer::proof_of(&key, "backup", &mine, &main.nonce),
         })?)?;
-        let refused = |_| format!("{address} did not accept the key");
+        let refused = |_| for_good(format!("{address} did not accept the key"));
         let proof: MainProof = decode(&hear().map_err(refused)?)?;
         if !offer::same(
             &proof.proof,
             &offer::proof_of(&key, "main", &mine, &main.nonce),
         ) {
-            return Err(format!("{address} does not have the key"));
+            return Err(for_good(format!("{address} does not have the key")));
         }
-        Ok(Backup(Lines {
-            from: BufReader::new(stream),
-            part: Vec::new(),
-            news: VecDeque::new(),
-        }))
+        if let Some(why) = proof.refused {
+            return Err(for_good(format!("{address} refused this backup: {why}")));
+        }
+        if sends.is_some() {
+            let mut beat = stream.try_clone().map_err(failed)?;
+            // It ends with the connection.
+            std::thread::spawn(move || {
+                while beat.write_all(b"\n").is_ok() {
+                    std::thread::sleep(BEAT);
+                }
+            });
+        }
+        Ok(Backup {
+            lines: Lines {
+                from: BufReader::new(stream),
+                part: Vec::new(),
+                news: VecDeque::new(),
+            },
+            priority: proof.priority,
+        })
     }
 
-    /// The next line, or `None` if it takes longer than `wait`. After an error
-    /// there are no more; connect again. A main computer that is there sends at
-    /// least one line a second, unless a large one is still on its way.
+    /// The sACN priority that the main computer sends with, if it sends.
+    pub fn priority(&self) -> Option<u8> {
+        self.priority
+    }
+
+    /// The next line, or `None` if nothing at all has come for this long. After
+    /// an error there are no more; connect again. A main computer that is there
+    /// sends at least one line a second, unless a large one is still on its way.
     ///
     /// For the clock difference, which [`crate::stage::Transfer::offset_us`]
     /// wants: read the own clock when [`Offered::Clock`] arrives and take off
     /// what it says. That is too large by the time the line took, so the least
     /// of the latest ones is the best.
     pub fn next(&mut self, wait: Duration) -> Result<Option<Offered>, String> {
-        self.0.next(wait)
+        self.lines.next(wait)
     }
 }
