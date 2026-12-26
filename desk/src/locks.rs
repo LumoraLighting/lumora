@@ -153,6 +153,7 @@ pub(crate) fn changed(old: &Show, new: &Show) -> Vec<Thing> {
         calendar: _,
         calendar_place: _,
         calendar_off: _,
+        timecode: _,
         tempo: _,
         speeds: _,
         patch: _,

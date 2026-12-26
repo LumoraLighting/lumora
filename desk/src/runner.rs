@@ -73,7 +73,9 @@ use crate::show::{Layers, Level, List, Point, Preset, Show, Stored, CURVES};
 use crate::snapshots::Playing;
 use crate::songs::Song;
 use crate::sound;
+use crate::timecode::Timecode;
 use crate::track;
+use crate::tracks::{self, Source};
 use crate::typical;
 use crate::users;
 use crate::why;
@@ -544,6 +546,8 @@ pub struct Ran {
 }
 
 pub struct Runner {
+    /// Where the timecode tracks are.
+    timecode: tracks::Running,
     /// The user on the network who works now, and what each keeps.
     user: Option<String>,
     /// Whether what is done now is only tried, see [`Runner::rehearse`].
@@ -975,6 +979,7 @@ impl Runner {
             editor: Editor::new(rig, show),
             down: BTreeMap::new(),
             from_input: false,
+            timecode: tracks::Running::default(),
             holds: BTreeMap::new(),
             midi: midi::View::default(),
             moved: None,
@@ -3257,7 +3262,9 @@ impl Runner {
             // itself through a macro.
             Some(("song", _)) => return Err("a macro cannot do this".into()),
             Some(("midi" | "sound", _)) => return Err("a macro cannot do this".into()),
-            _ if actions::is_give(line) => return Err("a macro cannot do this".into()),
+            _ if actions::is_give(line) || actions::is_source(line) => {
+                return Err("a macro cannot do this".into())
+            }
             _ => {}
         }
         // A macro can do more than an entry of the calendar.
@@ -3389,6 +3396,22 @@ impl Runner {
             true => "no macro waits".into(),
             false => lines.join("\n"),
         })
+    }
+
+    /// A source of timecode read `position` at `now_us`, see [`crate::tracks`].
+    pub fn timecode_in(&mut self, source: &Source, position: Timecode, now_us: i64) {
+        let tracks = &self.editor.show().timecode;
+        self.timecode.feed(tracks, source, position, now_us);
+    }
+
+    /// Where the timecode tracks are at `now_us`.
+    pub fn timecode_tracks(&mut self, now_us: i64) -> Vec<tracks::Status> {
+        self.timecode.status(&self.editor.show().timecode, now_us)
+    }
+
+    fn timecode_text(&mut self, now_us: i64) -> String {
+        let status = self.timecode_tracks(now_us);
+        self.editor.show().timecode.lines(&status)
     }
 
     /// [`Runner::command`] without recording it.
@@ -3528,6 +3551,7 @@ impl Runner {
             }
             ("user", words) => return self.user_order(words).map(Reply::Users),
             ("midi", "") => return Ok(Reply::Text(self.midi_text())),
+            ("timecode", "") => return Ok(Reply::Text(self.timecode_text(now_us))),
             ("sound", "") => return Ok(Reply::Text(self.sound_text())),
             ("sound", "beat half") => return Ok(self.sound_beat(0.5, "half")),
             ("sound", "beat double") => return Ok(self.sound_beat(2.0, "double")),

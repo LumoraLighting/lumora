@@ -1884,6 +1884,7 @@ fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
         calendar,
         calendar_place,
         calendar_off,
+        timecode,
         variables,
         keys,
         controls,
@@ -1916,6 +1917,7 @@ fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
         (*calendar == new.calendar, "the calendar"),
         (*calendar_place == new.calendar_place, "the calendar"),
         (*calendar_off == new.calendar_off, "the calendar"),
+        (*timecode == new.timecode, "the timecode tracks"),
         (*variables == new.variables, "the variables"),
         (*keys == new.keys, "the keys"),
         (*controls == new.controls, "the inputs"),
@@ -3806,6 +3808,9 @@ impl Editor {
         if actions::changes_calendar(line) {
             return Err("the calendar is changed at once, it cannot be kept for later".into());
         }
+        if actions::is_source(line) {
+            return Err("a timecode source is chosen at once, it cannot be kept for later".into());
+        }
         if actions::is_give(line) {
             return Err("programmer give is done at once, it cannot be kept for later".into());
         }
@@ -3951,6 +3956,23 @@ impl Editor {
             && old.calendar_off == new.calendar_off;
         match self.calendar_kept_from() {
             Some(who) if !same => Err(format!("{who} cannot change the calendar")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Who does what is done now, if they cannot choose a timecode source.
+    /// Only the person at the computer can.
+    fn sources_kept_from(&self) -> Option<&'static str> {
+        let user = self.made.user.then_some("a user on the network");
+        self.calendar_kept_from().or(user)
+    }
+
+    /// As [`Editor::check_calendar`], for the sources of the timecode tracks.
+    fn check_sources(&self, old: &Show, new: &Show) -> Result<(), String> {
+        match self.sources_kept_from() {
+            Some(who) if old.timecode.sources_differ(&new.timecode) => {
+                Err(format!("{who} cannot choose a timecode source"))
+            }
             _ => Ok(()),
         }
     }
@@ -4949,6 +4971,10 @@ impl Editor {
             }
             ("song", [number, "move", to]) => self.edit(|s, _, _| s.move_song(number, to)),
             ("song", [number, "off"]) => self.edit(|s, _, _| s.remove_song(number)),
+            ("timecode", []) => Ok(self.state.show.timecode.lines(&[])),
+            ("timecode", [which, words @ ..]) if !words.is_empty() => {
+                self.edit(|s, _, _| s.show.timecode.change(which, words))
+            }
             ("calendar", []) => Ok(self.state.calendar_lines()),
             ("calendar", ["add", words @ ..]) => match add_words(words) {
                 Ok((name, timing, missed, command)) => {
@@ -5313,8 +5339,8 @@ impl Editor {
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
                 | "target" | "variable" | "speedmaster" | "effects" | "effect" | "copy" | "random"
-                | "snapshot" | "capture" | "song" | "calendar" | "map" | "midi" | "sound" | "user"
-                | "users",
+                | "snapshot" | "capture" | "song" | "calendar" | "timecode" | "map" | "midi"
+                | "sound" | "user" | "users",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -6840,6 +6866,7 @@ impl Editor {
         let mut things = Vec::new();
         if new != self.state {
             self.check_calendar(&self.state.show, &new.show)?;
+            self.check_sources(&self.state.show, &new.show)?;
             if let Err(what) = self.check_limits(&self.state, &new) {
                 return Err(self.deny(&what));
             }
@@ -7768,7 +7795,7 @@ impl Editor {
 
     fn back_locked(&mut self, who: &Person, back: bool, all: bool) -> Result<String, String> {
         let locked = self.locks.others(who);
-        let kept = self.calendar_kept_from().is_some();
+        let kept = self.sources_kept_from().is_some();
         if !locked && !kept && !self.keep_outputs && self.limits.is_none() {
             let before = self.state.show.clone();
             let done = self.back_to(back, all);
@@ -7792,6 +7819,11 @@ impl Editor {
                 return Err(self.deny(&what));
             }
             if let Err(e) = self.check_calendar(&backup.state.show, &self.state.show) {
+                self.restore_backup(backup);
+                self.locks.held = held;
+                return Err(e);
+            }
+            if let Err(e) = self.check_sources(&backup.state.show, &self.state.show) {
                 self.restore_backup(backup);
                 self.locks.held = held;
                 return Err(e);

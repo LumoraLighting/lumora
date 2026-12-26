@@ -266,6 +266,8 @@ fn each_step_of_a_macro_is_checked_also_after_a_wait() {
         &["wait 1", "output 1 sacn"],
         &["wait 1", "calendar off"],
         &["wait 1", "delete calendar 1"],
+        &["timecode 1 source artnet"],
+        &["wait 1", "timecode 1 source artnet"],
     ] {
         let mut r = with_macro(steps);
         let before = r.snapshot().clone();
@@ -283,6 +285,7 @@ fn each_step_of_a_macro_is_checked_also_after_a_wait() {
         let after = r.snapshot();
         assert_eq!(after.outputs, before.outputs, "{steps:?}");
         assert_eq!(after.calendar, before.calendar, "{steps:?}");
+        assert_eq!(after.timecode, before.timecode, "{steps:?}");
     }
 }
 
@@ -404,6 +407,14 @@ fn the_desk_and_the_calendar_can_wait_in_the_same_macro() {
         let waiting = r.view(0).unwrap()["waiting"].clone();
         assert_eq!(waiting.as_array().unwrap().len(), 2, "{waiting}");
     }
+}
+
+#[test]
+fn an_entry_cannot_choose_a_timecode_source() {
+    let mut r = desk(&[]);
+    let add = "calendar add Source at 18:00 daily do timecode 1 source artnet";
+    assert!(r.command(add, 0).is_err());
+    assert!(r.snapshot().calendar.is_empty());
 }
 
 /// The program itself, with its own clock.

@@ -653,6 +653,33 @@ const LINES: &[(&str, &[&str])] = &[
     ("calendar place LATITUDE LONGITUDE", &["calendar place 1 1"]),
     ("calendar place off", &["calendar place off"]),
     ("delete calendar OLD", &["delete calendar 1"]),
+    ("timecode NUMBER name [NAME]", &["timecode 1 name X"]),
+    (
+        "timecode NUMBER source mtc NAME",
+        &["timecode 1 source mtc x"],
+    ),
+    (
+        "timecode NUMBER source ltc NAME",
+        &["timecode 1 source ltc x"],
+    ),
+    (
+        "timecode NUMBER source artnet",
+        &["timecode 1 source artnet"],
+    ),
+    ("timecode NUMBER source off", &["timecode 1 source off"]),
+    (
+        "timecode NUMBER rate RATE|received",
+        &["timecode 1 rate 25"],
+    ),
+    (
+        "timecode NUMBER offset OFFSET|off",
+        &["timecode 1 offset 00:00:01:00"],
+    ),
+    ("timecode NUMBER loss stop", &["timecode 1 loss stop"]),
+    (
+        "timecode NUMBER loss run SECONDS",
+        &["timecode 1 loss run 5"],
+    ),
     ("record", &["record"]),
     ("record off", &["record off"]),
     ("macro [NUMBER] NAME", &["macro 9 New"]),
