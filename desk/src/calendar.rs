@@ -2,18 +2,24 @@
 //! entries as [`crate::objects::Objects`], with the place that sun times are for
 //! and one switch for all of the calendar.
 //!
-//! Nothing here runs an entry.
+//! Which entries are due is worked out here, from the moment that the caller
+//! gives, see [`Memory`]; [`crate::runner::Runner::run_calendar`] runs them.
+//! Nothing here reads the clock.
 //!
 //! In commands, when an entry is for is written as
 //! `at TIME|sunrise|sunset [OFFSET] REPEAT [until DATE] [skip|catch up]`, see
 //! [`read_timing`] and [`timing_words`].
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use jiff::civil::{Date, Time};
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{self, Line};
+use crate::objects::Objects;
 use crate::sun::{self, MAX_OFFSET};
 use crate::when::{Day, Repeat, When};
 
@@ -85,6 +91,164 @@ impl Timing {
             return Err(sun::SunError::Date.to_string());
         }
         Ok(())
+    }
+}
+
+impl Timing {
+    /// The latest time that is after `from` and not after `to`. A time by the
+    /// sun needs the place.
+    pub fn latest(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+        zone: &TimeZone,
+        place: Option<sun::Place>,
+    ) -> Option<Timestamp> {
+        let sun = match self {
+            Timing::Clock(when) => return when.missed(from, to, zone),
+            Timing::Sun(sun) => sun,
+        };
+        let place = place?;
+        // The dates of the rule, each as its midnight in UTC.
+        let days = When {
+            time: Time::midnight(),
+            repeat: sun.repeat.clone(),
+            until: sun.until,
+        };
+        // A time of the sun is less than three days from that of its date.
+        let around = SignedDuration::from_hours(3 * 24);
+        let first = from.checked_sub(around).ok()?;
+        let mut last = to.checked_add(around).ok()?;
+        loop {
+            let midnight = days.missed(first, last, &TimeZone::UTC)?;
+            let date = TimeZone::UTC.to_datetime(midnight).date();
+            let date = sun::Date {
+                year: date.year().into(),
+                month: date.month().unsigned_abs(),
+                day: date.day().unsigned_abs(),
+            };
+            let event = sun::sun_day(date, place).ok().and_then(|day| {
+                let event = match sun.event {
+                    SunEvent::Sunrise => day.sunrise,
+                    SunEvent::Sunset => day.sunset,
+                };
+                event.offset(sun.offset).ok()
+            });
+            if let Some(sun::Event::At(at)) = event {
+                let at = Timestamp::from_second(at).ok()?;
+                if at <= from {
+                    return None;
+                }
+                if at <= to {
+                    return Some(at);
+                }
+            }
+            last = midnight.checked_sub(SignedDuration::from_secs(1)).ok()?;
+        }
+    }
+}
+
+/// A time that is noticed later than this was missed.
+pub const LATE: SignedDuration = SignedDuration::from_secs(60);
+/// How far back missed times are looked for when nothing is remembered.
+pub const UNKNOWN: SignedDuration = SignedDuration::from_hours(24);
+/// A remembered time that is further ahead than this is from a clock that was
+/// wrong, and is forgotten.
+const AHEAD: SignedDuration = SignedDuration::from_hours(48);
+
+/// What is remembered of the calendar of one show on one computer, so that each
+/// time of an entry is taken once, also over a restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Memory {
+    /// When the calendar was last looked at.
+    upto: Option<Timestamp>,
+    /// By the id of the entry, its latest time that has been taken: run, or
+    /// left out as it was missed or switched off.
+    #[serde(default)]
+    ran: BTreeMap<String, Timestamp>,
+    /// The entries that are said to have no place.
+    #[serde(skip)]
+    unplaced: BTreeSet<String>,
+}
+
+/// What a look at the calendar gave.
+#[derive(Debug, Default)]
+pub struct Due {
+    /// The ids of the entries to run now, in this order.
+    pub run: Vec<String>,
+    /// The ids of entries that cannot run, as there is no place for the sun.
+    /// Each is given once.
+    pub unplaced: Vec<String>,
+}
+
+impl Memory {
+    /// Nothing before `now` is missed.
+    pub fn starting(now: Timestamp) -> Memory {
+        Memory {
+            upto: Some(now),
+            ..Memory::default()
+        }
+    }
+
+    /// The times that have been taken, by the id of the entry.
+    pub fn ran(&self) -> &BTreeMap<String, Timestamp> {
+        &self.ran
+    }
+
+    /// What is due at `now`, which is taken as done. `thing` says what an entry
+    /// works on: of the missed times for the same thing, only the latest can be
+    /// caught up, and only if nothing for it is due later.
+    pub fn due(
+        &mut self,
+        entries: &Objects<Entry>,
+        off: bool,
+        place: Option<sun::Place>,
+        zone: &TimeZone,
+        now: Timestamp,
+        thing: impl Fn(&Entry) -> String,
+    ) -> Due {
+        let mut due = Due::default();
+        let ahead = now.checked_add(AHEAD).unwrap_or(Timestamp::MAX);
+        self.ran.retain(|_, at| *at <= ahead);
+        let unknown = || now.checked_sub(UNKNOWN).unwrap_or(now);
+        // A clock that is set back is followed. What has run is in `ran`.
+        let upto = self.upto.map_or_else(unknown, |upto| upto.min(now));
+        self.upto = Some(now);
+        let mut found = Vec::new();
+        for (id, object) in entries.iter() {
+            let entry = &object.holds;
+            let on = entry.on && !off;
+            if matches!(entry.when, Timing::Sun(_)) && place.is_none() {
+                if on && self.unplaced.insert(id.clone()) {
+                    due.unplaced.push(id.clone());
+                }
+                continue;
+            }
+            self.unplaced.remove(id);
+            let from = self.ran.get(id).map_or(upto, |ran| upto.max(*ran));
+            if from >= now {
+                continue;
+            }
+            let Some(at) = entry.when.latest(from, now, zone, place) else {
+                continue;
+            };
+            self.ran.insert(id.clone(), at);
+            if on {
+                found.push((at, object.about.number, id, entry));
+            }
+        }
+        found.sort_by_key(|(at, number, ..)| (*at, *number));
+        let things: Vec<String> = found.iter().map(|f| thing(f.3)).collect();
+        let last: BTreeMap<&String, usize> = things.iter().zip(0..).collect();
+        for (i, (at, _, id, entry)) in found.into_iter().enumerate() {
+            let missed = now.duration_since(at) > LATE;
+            let caught = entry.missed == Missed::CatchUp && last.get(&things[i]) == Some(&i);
+            if !missed || caught {
+                due.run.push(id.clone());
+            }
+        }
+        due
     }
 }
 

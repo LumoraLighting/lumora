@@ -7,7 +7,7 @@
 //!
 //! A dry run unless both `--send` and `--interface` are given.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
@@ -16,8 +16,11 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use lumora_desk::apps::{self, Apps, Right};
 use lumora_desk::autosave::{self, write_file, Found, Writer};
+use lumora_desk::calendar::Memory;
 use lumora_desk::colour_import::Imported as Brought;
 use lumora_desk::colour_library::{self, Library};
 use lumora_desk::controls::Feed;
@@ -1483,6 +1486,115 @@ fn run(args: Args) -> Result<(), String> {
     desk(base, runner, show, kept, args.ui, networks, false)
 }
 
+/// The calendar of the show that is open, and what is remembered of it in
+/// calendar.json next to the engine's files, by show.
+struct Calendar {
+    file: PathBuf,
+    shows: BTreeMap<String, Memory>,
+    /// The show that was last looked at: which opening of it, and its id.
+    open: Option<(u64, String)>,
+    /// A backup that has taken over has missed nothing: its light stays.
+    taken: Option<Timestamp>,
+    zone: TimeZone,
+    next: Instant,
+    written: Instant,
+    /// Whether the last write failed, which is said once.
+    failed: bool,
+}
+
+/// How often the calendar is looked at.
+const CALENDAR: Duration = Duration::from_millis(500);
+/// How often what is remembered is written when nothing has run.
+const CALENDAR_KEPT: Duration = Duration::from_secs(10);
+
+impl Calendar {
+    fn open(home: &Path, taken: Option<Timestamp>) -> Calendar {
+        let file = home.join("calendar.json");
+        let shows = match std::fs::read(&file) {
+            Ok(text) => serde_json::from_slice(&text)
+                .map_err(|e| e.to_string())
+                .unwrap_or_else(|e| {
+                    println!(
+                        "error: what the calendar had run is not known: {}: {e}",
+                        file.display()
+                    );
+                    BTreeMap::new()
+                }),
+            Err(_) => BTreeMap::new(),
+        };
+        Calendar {
+            file,
+            shows,
+            open: None,
+            taken,
+            zone: TimeZone::system(),
+            next: Instant::now(),
+            written: Instant::now(),
+            failed: false,
+        }
+    }
+
+    fn run(&mut self, runner: &mut Runner) {
+        if Instant::now() < self.next {
+            return;
+        }
+        self.next = Instant::now() + CALENDAR;
+        let id = runner.id().unwrap_or_default().to_string();
+        // Saved under another name, it is the same calendar.
+        if let Some((opened, old)) = &self.open {
+            if *opened == runner.opened() && *old != id {
+                if let Some(memory) = self.shows.get(old) {
+                    self.shows.insert(id.clone(), memory.clone());
+                }
+            }
+        }
+        self.open = Some((runner.opened(), id.clone()));
+        let light = runner.has_light();
+        let new = !self.shows.contains_key(&id);
+        let mut memory = match self.taken.take() {
+            Some(now) => Memory::starting(now),
+            None => self.shows.get(&id).cloned().unwrap_or_default(),
+        };
+        let before = memory.ran().clone();
+        let empty = runner.no_calendar();
+        let due = self.written.elapsed() >= CALENDAR_KEPT;
+        let zone = self.zone.clone();
+        let ran = runner.run_calendar(&mut memory, light, Timestamp::now(), &zone, |memory| {
+            self.shows.insert(id, memory.clone());
+            // A show without entries needs no file.
+            if !empty && (new || due || *memory.ran() != before) {
+                self.write();
+            }
+        });
+        for ran in ran {
+            match ran.failed {
+                true => println!("error: {}", ran.text),
+                false => println!("{}", ran.text),
+            }
+        }
+    }
+
+    fn write(&mut self) {
+        self.written = Instant::now();
+        let next = self.file.with_extension("new");
+        let done = serde_json::to_vec(&self.shows)
+            .map_err(std::io::Error::from)
+            .and_then(|text| std::fs::write(&next, text))
+            .and_then(|()| std::fs::rename(&next, &self.file));
+        match done {
+            Ok(()) => self.failed = false,
+            Err(e) if !self.failed => {
+                self.failed = true;
+                println!(
+                    "error: what the calendar has run is not remembered: {}: {e}",
+                    self.file.display()
+                );
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 /// Run a desk that has its engine, until the user quits, or also until input
 /// ends unless it `goes_on`, as one that has taken over does: there only `q`
 /// ends what is sent.
@@ -1576,6 +1688,7 @@ fn desk(
     // For the control page when the engine does not answer.
     let mut last = json!(null);
     let mut backups = Backups::default();
+    let mut calendar = Calendar::open(&home_folder, goes_on.then(Timestamp::now));
     loop {
         // Read at the start, and when a show in another folder is chosen.
         for wrong in runner.follow_colours(show.as_deref()) {
@@ -1585,6 +1698,7 @@ fn desk(
         for wrong in runner.go_on(Instant::now(), 0) {
             println!("error: {wrong}");
         }
+        calendar.run(&mut runner);
         // Plugins can have been turned on or off.
         runner.set_mixes(host.mixes());
         // What waited for the show before is not for this one.
