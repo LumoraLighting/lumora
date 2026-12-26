@@ -2488,6 +2488,9 @@ function oneFader(body, o) {
 // -- users ----------------------------------------------------------------------
 
 const USERS_EVERY = 3000; // ms between asking for all users, at the computer
+// The user who is being added, and then their key, until Done. Only here in
+// memory, so that the link is not lost when the canvas is built anew.
+let newUser = null; // { name, key }, the key null until it has come
 
 /** Who is there, and a programmer for them. At the computer, which has no key,
  *  also all users, to add and remove them. */
@@ -2553,7 +2556,7 @@ function usersPart(body) {
       if (result.error) say(result.error, true);
       else {
         tell(result.reply);
-        if (linkOf === name) done();
+        if (newUser?.name === name) done();
       }
     } catch {
       notSent();
@@ -2565,17 +2568,22 @@ function usersPart(body) {
   confirm.append(question, answers);
   confirm.hidden = true;
 
-  // The link of a new user, which has their key. It is only here, until Done.
+  // The link of a new user, which has their key.
   const fresh = make("div", "users-fresh");
   fresh.hidden = true;
-  let linkOf = null;
-  const done = () => {
+  let told = null; // the new user whose link is in it
+  const clear = () => {
     for (const input of fresh.querySelectorAll("input")) input.value = "";
     fresh.replaceChildren();
     fresh.hidden = true;
-    linkOf = null;
+    told = null;
   };
-  const tellLink = (name, key) => {
+  const done = () => {
+    newUser = null;
+    clear();
+  };
+  const tellLink = () => {
+    const { name, key } = newUser;
     const link = `http://${state.network ?? "ADDRESS:PORT"}/#key=${key}`;
     const input = Object.assign(make("input"), { value: link, readOnly: true, ariaLabel: "Link of the new user", spellcheck: false, autocomplete: "off" });
     input.addEventListener("focus", () => input.select());
@@ -2591,7 +2599,7 @@ function usersPart(body) {
     answers.append(copy, button("Done", done));
     const how = state.network ? "" : " Put the address and port of --network in place of ADDRESS:PORT.";
     fresh.replaceChildren(make("h3", "", `Link for ${name}`), make("p", "", `It is shown only now. Whoever has it can come in as them.${how}`), input, answers);
-    linkOf = name;
+    told = newUser;
     fresh.hidden = false;
     fresh.scrollIntoView({ block: "nearest" });
   };
@@ -2605,7 +2613,9 @@ function usersPart(body) {
     event.preventDefault();
     const called = name.value.trim();
     if (!called) return say("Give the user a name first.", true);
-    if (linkOf !== null) return say(`Take the link for ${linkOf} first, then press Done.`, true);
+    if (newUser) return say(newUser.key ? `Take the link for ${newUser.name} first, then press Done.` : `${newUser.name} is being added.`, true);
+    const adding = { name: called, key: null };
+    newUser = adding;
     add.disabled = true;
     try {
       // The reply has the key, so it is not said.
@@ -2613,14 +2623,16 @@ function usersPart(body) {
       if (result.error || !result.key) say(result.error || "No key came.", true);
       else {
         if (name.value.trim() === called) name.value = "";
+        adding.key = result.key;
         tell(`${called} is added.`);
-        tellLink(called, result.key);
       }
     } catch {
       notSent();
     }
-    add.disabled = false;
+    // The part may have been built anew by now; that one shows the link.
+    if (!adding.key) newUser = null;
     askedAt = -Infinity;
+    if (box.isConnected) draw();
   });
   const network = make("p", "users-note", "Lumora is not on a network, so nobody can come in. Start it with --ui PORT --network ADDRESS, where ADDRESS is that of this computer on the network.");
   if (manage) foot.append(confirm, fresh, form, network);
@@ -2696,6 +2708,10 @@ function usersPart(body) {
     setText(none, problem || (made.size ? "" : manage ? (all ? "No users yet." : "") : "Nobody is there on the network."));
     none.hidden = !none.textContent;
     network.hidden = Boolean(state.network);
+    add.disabled = newUser !== null && !newUser.key;
+    if (manage && newUser?.key) {
+      if (told !== newUser) tellLink();
+    } else if (told) clear();
   }
   return { draw };
 }
