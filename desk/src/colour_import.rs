@@ -213,10 +213,14 @@ fn gel(
         let called = name.map(str::trim).filter(|n| !n.is_empty());
         let new = Book::importing(old, book, number, called, &stem, &from, curve)?;
         let in_book = new.name();
-        if let Some(filter) = there.filter(|f| f.curve().is_some()) {
+        if let Some(filter) = there {
             if !replace {
+                let what = match filter.curve() {
+                    Some(_) => "Replace its curve?",
+                    None => "It has no curve. Add this one and replace its source?",
+                };
                 let asked = format!(
-                    "{in_book} has a filter {} already, {}, from {}. Replace its curve?",
+                    "{in_book} has a filter {} already, {}, from {}. {what}",
                     filter.number(),
                     filter.name(),
                     filter.source()

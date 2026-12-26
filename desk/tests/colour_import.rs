@@ -221,3 +221,54 @@ fn only_the_person_at_the_computer() {
     assert!(matches!(r.import_upload(&upload), Ok(Imported::Ask(_))));
     assert!(say(&mut r, "emitter own-lamp").contains("from the file red.csv"));
 }
+
+#[test]
+fn a_file_that_cannot_be_read_stops_writing() {
+    let dir = folder("unread");
+    let mut r = open(&dir);
+    let file = |name: &str| format!("\"{}\"", dir.join(name).display());
+    let gel = format!("gel import Mine 1 {}", file("my red filter.csv"));
+    let emitter = format!("emitter import own-lamp red {} measured", file("red.csv"));
+    for (kind, line) in [("books", &gel), ("lamps", &emitter)] {
+        let broken = dir.join("colour").join(kind).join("mine.json");
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        std::fs::write(&broken, "{ half").unwrap();
+        let kept = all(&dir);
+        let mut lines = vec![line.clone(), line.replacen("import", "import!", 1)];
+        if kind == "books" {
+            say(&mut r, "patch 1 own-lamp 1.1");
+            say(&mut r, "f 1");
+            say(&mut r, "cyan 50");
+            lines.push("gel save Mine 1".into());
+        }
+        for line in &lines {
+            let refused = fail(&mut r, line);
+            assert!(refused.contains("mine.json cannot be read"), "{refused}");
+        }
+        assert_eq!(all(&dir), kept);
+        std::fs::remove_file(broken).unwrap();
+        say(&mut r, line);
+    }
+}
+
+#[test]
+fn a_filter_without_a_curve_is_only_replaced_if_asked() {
+    let dir = folder("no curve");
+    let books = dir.join("colour/books");
+    std::fs::create_dir_all(&books).unwrap();
+    let book = json!({"revision": 1, "name": "Mine", "own": true, "filters": [
+        {"number": "1", "name": "Kept", "source": "made up for a test"},
+    ]});
+    std::fs::write(books.join("mine.json"), book.to_string()).unwrap();
+    let mut r = open(&dir);
+    let file = dir.join("my red filter.csv").display().to_string();
+    let kept = all(&dir);
+    let asked = fail(&mut r, &format!("gel import Mine 1 \"{file}\" Other"));
+    assert!(asked.contains("It has no curve"), "{asked}");
+    assert_eq!(all(&dir), kept);
+    say(&mut r, &format!("gel import! Mine 1 \"{file}\""));
+    let library = Library::read(&dir.join("colour"));
+    let filter = &library.book("Mine").unwrap().filters()[0];
+    assert_eq!(filter.name(), "Kept");
+    assert!(filter.curve().is_some());
+}

@@ -1443,12 +1443,15 @@ fn what_cannot_be_saved_is_refused() {
     assert_eq!(std::fs::read_dir(&books).unwrap().count(), 1);
 
     // A name cannot lead elsewhere, and no file that is there is taken.
-    std::fs::write(books.join("own-etc-x.json"), "not a book").unwrap();
+    let there = books.join("own-etc-x.json");
+    std::fs::write(&there, "not a book").unwrap();
+    assert!(fail(&mut r, "gel save ../../etc/x 1").contains("cannot be read"));
+    let other = json!({"revision": 1, "name": "Other", "filters": [
+        {"number": "1", "name": "n", "source": "made up for a test"}]})
+    .to_string();
+    std::fs::write(&there, &other).unwrap();
     say(&mut r, "gel save ../../etc/x 1");
-    assert_eq!(
-        std::fs::read_to_string(books.join("own-etc-x.json")).unwrap(),
-        "not a book"
-    );
+    assert_eq!(std::fs::read_to_string(&there).unwrap(), other);
     assert!(books.join("own-etc-x-2.json").is_file());
 }
 

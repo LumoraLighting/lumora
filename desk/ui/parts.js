@@ -2046,12 +2046,19 @@ function csvImport(fields, target, missing) {
   const box = make("details", "csv");
   const file = make("input");
   Object.assign(file, { type: "file", accept: ".csv,text/csv", hidden: true });
-  const choose = button("Choose a CSV file", () => { if (target()) file.click(); else say(missing, true); });
+  let asked = null; // where to, when the file was asked for
+  const choose = button("Choose a CSV file", () => {
+    asked = JSON.stringify(target());
+    if (target()) file.click(); else say(missing, true);
+  });
   file.addEventListener("change", async () => {
     const [chosen] = file.files;
     const to = target();
     file.value = ""; // so that the same file can be chosen again
-    if (chosen && to) await sendCsv(chosen, to);
+    if (!chosen) return;
+    // The form may have changed while the file was chosen.
+    if (!to || JSON.stringify(to) !== asked) return say("The form changed, so nothing was sent. Choose the file again.", true);
+    await sendCsv(chosen, to);
   });
   const row = make("div", "row");
   row.append(...fields, choose, file);
@@ -2195,6 +2202,10 @@ function rawPart(body) {
   }, "Select a lamp and give an emitter first.");
   box.append(none, list, bring);
   let kinds = "";
+  let held = ""; // the lamp type, once the form is used
+  for (const used of ["click", "input", "change"]) {
+    bring.lastElementChild.addEventListener(used, () => { held = kind.value || held; });
+  }
   body.append(box);
   let rows = new Map(); // by attribute
   let built = "";
@@ -2243,6 +2254,8 @@ function rawPart(body) {
     if (JSON.stringify(types) !== kinds) {
       kinds = JSON.stringify(types);
       kind.replaceChildren(...types.map((t) => new Option(typeLabel(t), t)));
+      // Nothing is chosen if it is gone, so nothing is sent for another.
+      if (held) kind.value = held;
     }
     const found = raw.map((r) => [r, attribute(r.name)]).filter(([, a]) => a);
     const now = JSON.stringify(found.map(([r, a]) => [r.name, r.way, r.light, a.snap]));

@@ -68,6 +68,8 @@ pub struct Library {
     /// The file of the data of each lamp type.
     lamp_files: BTreeMap<Kind, PathBuf>,
     problems: Vec<String>,
+    /// Files whose content is not known, as they could not be read.
+    unread: Vec<PathBuf>,
     generation: u64,
 }
 
@@ -175,6 +177,22 @@ impl Library {
         self.lamp(field("manufacturer")?, field("model")?, field("mode")?)
     }
 
+    /// Refuse to write in `folder` while a file there cannot be read: it may
+    /// be the one that should be written, and a second one would hide it.
+    fn all_read(&self, folder: &Path) -> Result<(), String> {
+        match self
+            .unread
+            .iter()
+            .find(|path| path.parent() == Some(folder))
+        {
+            Some(path) => Err(format!(
+                "{} cannot be read, so nothing is written there. Repair it or move it away first",
+                path.display()
+            )),
+            None => Ok(()),
+        }
+    }
+
     fn problem(&mut self, path: &Path, what: &str) {
         let text = format!("{}: {what}", path.display());
         // Nothing from a file or its name may control the terminal.
@@ -218,12 +236,18 @@ impl Library {
                 names.len() - most
             );
             self.problem(&folder.join(&names[most]), &what);
+            self.unread.push(folder.join(&names[most]));
             names.truncate(most);
         }
         for name in &names {
             let path = folder.join(name);
-            let done = read_file(&path, largest.min(*left)).and_then(|bytes| {
+            let found = read_file(&path, largest.min(*left));
+            if found.is_err() {
+                self.unread.push(path.clone());
+            }
+            let done = found.and_then(|bytes| {
                 let Some(bytes) = bytes else {
+                    self.unread.push(path.clone());
                     return Err(if *left < largest {
                         format!("is left out: the library is limited to {MAX_TOTAL_BYTES} bytes")
                     } else {
@@ -240,7 +264,7 @@ impl Library {
     }
 
     fn add_book(&mut self, path: &Path, bytes: &[u8]) -> Result<(), String> {
-        let book = Book::read(bytes)?;
+        let book = Book::read(bytes).inspect_err(|_| self.unread.push(path.to_path_buf()))?;
         let key = compared(book.name());
         if let Some(first) = self.books.get(&key) {
             return Err(format!(
@@ -254,7 +278,7 @@ impl Library {
     }
 
     fn add_lamp(&mut self, path: &Path, bytes: &[u8]) -> Result<(), String> {
-        let lamp = LampData::read(bytes)?;
+        let lamp = LampData::read(bytes).inspect_err(|_| self.unread.push(path.to_path_buf()))?;
         let key = kind(lamp.manufacturer(), lamp.model(), lamp.mode());
         if self.lamps.contains_key(&key) {
             return Err(format!(
@@ -322,7 +346,8 @@ pub fn store_lamp(folder: &Path, name: &str, data: &LampData) -> Result<Option<P
 /// Write the gel book of your own that is called `name`, as `change` makes it
 /// from the one that is there, which is read now. It goes into its file, or
 /// into a new one with a name made from that of the book. It is there whole or
-/// not at all. No other file is changed.
+/// not at all. No other file is changed. Nothing is written while a book there
+/// cannot be read.
 pub fn store_gel(
     folder: &Path,
     name: &str,
@@ -330,6 +355,7 @@ pub fn store_gel(
 ) -> Result<PathBuf, String> {
     let books = plain_folder(folder, BOOKS)?;
     let library = Library::read(folder);
+    library.all_read(&books)?;
     let old = library.book(name);
     let file = library.files.get(&compared(name));
     let new = change(old)?;
@@ -350,6 +376,7 @@ pub fn store_emitters(
 ) -> Result<PathBuf, String> {
     let lamps = plain_folder(folder, LAMPS)?;
     let library = Library::read(folder);
+    library.all_read(&lamps)?;
     let old = library.lamp(manufacturer, model, mode);
     let file = library.lamp_files.get(&kind(manufacturer, model, mode));
     let new = change(old)?;
