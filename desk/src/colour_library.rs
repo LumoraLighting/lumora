@@ -19,13 +19,16 @@
 //! followed, and only regular files are opened. The show file does not know
 //! about the library.
 //!
+//! [`store_lamp`] adds a file with lamp data. It never changes one that is
+//! there.
+//!
 //! For a lamp type without data, or with data for only some of its emitters,
 //! [`crate::typical::colour_data`] gives an estimate.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use lumora_engine::profile::Profile;
@@ -111,6 +114,14 @@ impl Library {
         }
         *self = folder.map(|f| Library::read(&f)).unwrap_or_default();
         true
+    }
+
+    /// Read the folder that was read last once more, as after a file was added
+    /// to it.
+    pub fn reread(&mut self) {
+        if let Some(folder) = &self.folder {
+            *self = Library::read(folder);
+        }
     }
 
     /// The folder that was read, whether it is there or not.
@@ -239,6 +250,76 @@ impl Library {
         self.lamps.insert(key, lamp);
         Ok(())
     }
+}
+
+/// Add `data` to the library in `folder`, in a new file called after `name`, a
+/// word without dots or slashes. The file is there whole or not at all, and no
+/// file that is there is changed: with data for the lamp type already, that is
+/// kept. Returns the new file, or `None` if the same data was there.
+pub fn store_lamp(folder: &Path, name: &str, data: &LampData) -> Result<Option<PathBuf>, String> {
+    let lamps = folder.join(LAMPS);
+    for part in [folder, &lamps] {
+        if fs::symlink_metadata(part).is_ok_and(|found| found.is_symlink()) {
+            return Err(format!(
+                "{} is a link, which is not followed",
+                part.display()
+            ));
+        }
+    }
+    let library = Library::read(folder);
+    if let Some(there) = library.lamp(data.manufacturer(), data.model(), data.mode()) {
+        // The day does not make it other data.
+        let same = there.emitters().len() == data.emitters().len()
+            && there.emitters().iter().zip(data.emitters()).all(|(a, b)| {
+                (&a.attribute, &a.source, a.quality, &a.spectrum)
+                    == (&b.attribute, &b.source, b.quality, &b.spectrum)
+            });
+        return match same {
+            true => Ok(None),
+            false => Err("there is other data for this lamp type and mode already, \
+                          which is kept"
+                .into()),
+        };
+    }
+    let failed = |e: std::io::Error| format!("{}: {e}", lamps.display());
+    fs::create_dir_all(&lamps).map_err(failed)?;
+    let there = names(&lamps).map_err(failed)?;
+    if there.is_none_or(|n| n.iter().filter(|n| is_json(n)).count() >= MAX_LAMPS) {
+        return Err(format!("{} is full", lamps.display()));
+    }
+    // With a dot, so that it is not read before all of it is there.
+    let new = lamps.join(format!(".{name}.{}.new", std::process::id()));
+    // Of an earlier one that was cut short.
+    let _ = fs::remove_file(&new);
+    let done = fs::File::create_new(&new)
+        .and_then(|mut file| {
+            file.write_all(data.write().as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| give_name(&new, &lamps, name));
+    let _ = fs::remove_file(&new);
+    done.map(Some).map_err(failed)
+}
+
+/// Give the file `new` the first free name in `folder`.
+fn give_name(new: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
+    for n in 1..=MAX_ENTRIES {
+        let path = folder.join(match n {
+            1 => format!("{name}.json"),
+            n => format!("{name}-{n}.json"),
+        });
+        if fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        // A link is never put where there is something.
+        match fs::hard_link(new, &path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            // Some drives have no hard links. The name was free just now.
+            Err(_) => return fs::rename(new, &path).map(|()| path),
+        }
+    }
+    Err(ErrorKind::AlreadyExists.into())
 }
 
 /// The JSON form of a profile, the only way to some of what is in it.

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use lumora_desk::apps::{Apps, Right};
 use lumora_desk::autosave::{self, write_file, Found, Writer};
+use lumora_desk::colour_library::{self, Library};
 use lumora_desk::controls::Feed;
 use lumora_desk::earlier;
 use lumora_desk::follow;
@@ -102,6 +103,8 @@ enum Event {
     EndOfInput,
     Web(Call, mpsc::Sender<Result<Value, String>>),
     NewType(String, Profile, mpsc::Sender<Result<Value, String>>),
+    /// Emitter data is in the colour library, which is to be read again.
+    StoredColour(mpsc::Sender<Result<Value, String>>),
     /// Whether a plugin with this name can be installed.
     Offer(String, mpsc::Sender<Result<Value, String>>),
     /// The plugin that is unpacked in this folder.
@@ -1041,7 +1044,8 @@ fn import(
     folder: &Path,
     events: &mpsc::Sender<Event>,
 ) -> Result<Value, String> {
-    let mut modes = gdtf::modes(&gdtf::description(file)?)?;
+    let description = gdtf::description(file)?;
+    let mut modes = gdtf::modes(&description)?;
     let Some(mode) = mode else {
         let list = modes.iter().map(|(name, made)| {
             json!({
@@ -1060,13 +1064,50 @@ fn import(
     let name = store_type(folder, &made)?;
     let profile = made.profile.clone();
     let new = |reply| Event::NewType(name.clone(), profile, reply);
-    ask(events, new)?;
+    let added = ask(events, new)?;
+    let library = added["colour"].as_str().map(Path::new);
+    let mut notes = made.notes.clone();
+    let (more, stored) = store_colour(&description, &made, &name, library);
+    notes.extend(more);
+    if stored {
+        // Before the answer, so that it is used from then on. The type is
+        // imported also if this is not heard.
+        let _ = ask(events, Event::StoredColour);
+    }
     Ok(json!({
         "type": name,
         "label": made.profile.label(),
         "channels": made.profile.channels(),
-        "notes": made.notes,
+        "notes": notes,
     }))
+}
+
+/// Store the emitter data of an imported type in the colour library of the show.
+/// Returns what to tell about it, and whether the data is in the library now.
+/// The type is imported whatever happens here.
+fn store_colour(
+    description: &str,
+    made: &Imported,
+    name: &str,
+    library: Option<&Path>,
+) -> (Vec<String>, bool) {
+    let colour = gdtf::colour_data(description, made);
+    let mut notes = colour.notes;
+    let Some(data) = colour.data else {
+        return (notes, false);
+    };
+    let stored = library
+        .ok_or_else(|| "the show has no file".to_string())
+        .and_then(|folder| colour_library::store_lamp(folder, name, &data));
+    let names: Vec<&str> = data.emitters().iter().map(|e| &*e.attribute).collect();
+    let names = names.join(", ");
+    let there = stored.is_ok();
+    notes.push(match stored {
+        Ok(Some(file)) => format!("Emitter data for {names} is stored in {}", file.display()),
+        Ok(None) => format!("Emitter data for {names} was stored already"),
+        Err(e) => format!("Emitter data for {names} is not stored: {e}"),
+    });
+    (notes, there)
 }
 
 const NOT_A_BACKUP: &str =
@@ -1807,7 +1848,15 @@ fn desk(
             }
             Ok(Event::NewType(name, profile, reply)) => {
                 let added = runner.add_type(&name, profile);
-                let _ = reply.send(added.map(|_| json!({})));
+                // Where emitter data of the type goes.
+                let colour = show.as_deref().map(Library::beside);
+                let _ = reply.send(added.map(|_| json!({ "colour": colour })));
+            }
+            Ok(Event::StoredColour(reply)) => {
+                for wrong in runner.reread_colours() {
+                    println!("Colour library: {wrong}");
+                }
+                let _ = reply.send(Ok(json!({})));
             }
             Ok(Event::Places(fixtures, reply)) => {
                 runner.set_from("page");

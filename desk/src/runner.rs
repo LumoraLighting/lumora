@@ -1518,6 +1518,11 @@ impl Runner {
         }
     }
 
+    /// See [`Editor::reread_colours`]. Called after a file was added.
+    pub fn reread_colours(&mut self) -> &[String] {
+        self.editor.reread_colours()
+    }
+
     /// See [`Editor::follow_colours`]. Called with the show that is open.
     pub fn follow_colours(&mut self, show: Option<&Path>) -> &[String] {
         self.editor.follow_colours(show)

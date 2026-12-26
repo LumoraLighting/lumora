@@ -2950,6 +2950,12 @@ impl Editor {
         }
     }
 
+    /// Read the colour library again. What was left out and why.
+    pub fn reread_colours(&mut self) -> &[String] {
+        self.colours.reread();
+        self.colours.problems()
+    }
+
     /// `gel BOOK NUMBER`, and with `check` before it, to only say what it would
     /// do.
     fn gel(&mut self, rest: &str) -> Result<String, String> {
