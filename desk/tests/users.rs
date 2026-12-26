@@ -1,12 +1,16 @@
 //! Users and their roles. Nothing is sent.
 
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use lumora_desk::apps::{self, needs, Apps, Right, Want};
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::users::{order, Order, Users};
+use lumora_desk::web::{self, Call};
+use serde_json::{json, Value};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -218,6 +222,228 @@ fn the_key_is_only_in_the_reply_and_the_file() {
             let kept = std::fs::read(&path).unwrap();
             let kept = String::from_utf8_lossy(&kept);
             assert!(!kept.contains(key), "{}", path.display());
+        }
+    }
+}
+
+fn run(r: &mut Runner, name: &str, lines: &[&str]) -> Result<String, String> {
+    let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    r.work_as(name, Right::Change, None, &lines)
+}
+
+fn state(r: &mut Runner, name: &str) -> Value {
+    r.as_user(name, false, |r| r.view(0)).unwrap().unwrap()
+}
+
+/// The dimmer of units 1 to 3 as it is sent, in percent.
+fn output(r: &Runner) -> [u64; 3] {
+    let view = r.view(0).unwrap();
+    [0, 1, 2]
+        .map(|i| (view["units"][i]["levels"]["dimmer"].as_u64().unwrap() * 100 + 32767) / 65535)
+}
+
+/// The names of the programmers, and how many values each has.
+fn programmers(view: &Value) -> Vec<(String, u64, bool)> {
+    let all = view["programmers"].as_array().unwrap().iter();
+    let one = |p: &Value| {
+        let name = p["name"].as_str().unwrap_or_default().to_string();
+        (name, p["values"].as_u64().unwrap(), p["chosen"] == true)
+    };
+    all.map(one).collect()
+}
+
+#[test]
+fn each_user_has_a_selection_and_a_programmer() {
+    let mut r = runner();
+    r.command("f 1", 0).unwrap();
+    r.command("dimmer 10", 0).unwrap();
+    // To look makes no programmer, and leaves the show as saved.
+    r.saved();
+    assert_eq!(state(&mut r, "Kim")["selection"], json!([]));
+    r.work_as("Eve", Right::Look, None, &["why 1".into()])
+        .unwrap();
+    assert!(r.is_saved());
+    assert_eq!(programmers(&r.view(0).unwrap()).len(), 1);
+
+    run(&mut r, "Kim", &["f 2"]).unwrap();
+    run(&mut r, "Bo", &["f 3"]).unwrap();
+    // Without a selection of their own, this would go to the last one.
+    run(&mut r, "Kim", &["dimmer 20"]).unwrap();
+    run(&mut r, "Bo", &["dimmer 30"]).unwrap();
+    r.command("dimmer 40", 0).unwrap();
+    assert_eq!(output(&r), [40, 20, 30]);
+
+    let desk = r.view(0).unwrap();
+    assert_eq!(desk["selection"], json!([1]));
+    assert_eq!(desk["programmer"], 1);
+    let all = |chosen: usize| {
+        let names = ["", "Kim", "Bo"].iter().enumerate();
+        let one = |(i, n): (usize, &&str)| (n.to_string(), 1, i == chosen);
+        names.map(one).collect::<Vec<_>>()
+    };
+    assert_eq!(programmers(&desk), all(0));
+    for (name, unit, at) in [("Kim", 2, 1), ("Bo", 3, 2)] {
+        let view = state(&mut r, name);
+        assert_eq!(view["selection"], json!([unit]), "{name}");
+        assert_eq!(view["programmer"], 1);
+        assert_eq!(programmers(&view), all(at));
+    }
+
+    // Where two set the same, the one at the computer wins, whoever was last.
+    run(&mut r, "Kim", &["f 1", "dimmer 90"]).unwrap();
+    assert_eq!(output(&r)[0], 40);
+    run(&mut r, "Kim", &["clear", "f 2", "dimmer 20"]).unwrap();
+
+    // No other programmer, by number or name, and the own one stays theirs.
+    for line in [
+        "programmer 1",
+        "programmer 3",
+        "programmer Bo",
+        "programmer 2 Blue",
+        "programmer new",
+        "programmer copy 1",
+        "programmer pause 1",
+        "programmer on Bo",
+        "programmer only 2",
+        "programmer delete 3",
+        "programmer priority 2 9",
+    ] {
+        let e = run(&mut r, "Kim", &[line]).unwrap_err();
+        assert!(e.contains("your own programmer"), "{line}: {e}");
+    }
+    assert_eq!(output(&r), [40, 20, 30]);
+
+    // Turned off at the computer, and the user says so.
+    r.command("programmer pause Kim", 0).unwrap();
+    let reply = run(&mut r, "Kim", &["dimmer 25"]).unwrap();
+    assert!(reply.contains("is paused"), "{reply}");
+    assert_eq!(output(&r), [40, 0, 30]);
+    run(&mut r, "Kim", &["programmer on Kim"]).unwrap();
+    assert_eq!(output(&r), [40, 25, 30]);
+    // Removed there, they get a new one, with their selection.
+    r.command("programmer delete Kim", 0).unwrap();
+    assert_eq!(state(&mut r, "Kim")["programmer"], 0);
+    run(&mut r, "Kim", &["dimmer 35"]).unwrap();
+    assert_eq!(output(&r), [40, 35, 30]);
+}
+
+#[test]
+fn a_user_takes_back_only_their_own() {
+    let mut r = runner();
+    r.command("f 1", 0).unwrap();
+    run(&mut r, "Kim", &["f 2", "dimmer 20"]).unwrap();
+    r.command("dimmer 10", 0).unwrap();
+    let e = run(&mut r, "Kim", &["undo"]).unwrap_err();
+    assert!(e.contains("you did yourself"), "{e}");
+    assert_eq!(output(&r), [10, 20, 0]);
+    r.command("undo", 0).unwrap();
+    // The one at the computer takes back what a user did, and stays where
+    // they are.
+    r.command("undo", 0).unwrap();
+    assert_eq!(output(&r), [0, 0, 0]);
+    r.command("redo", 0).unwrap();
+    assert_eq!(output(&r), [0, 20, 0]);
+    r.command("dimmer 10", 0).unwrap();
+    assert_eq!(output(&r), [10, 20, 0]);
+
+    run(&mut r, "Kim", &["dimmer 30"]).unwrap();
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(output(&r), [10, 20, 0]);
+    run(&mut r, "Kim", &["redo"]).unwrap();
+    assert_eq!(output(&r), [10, 30, 0]);
+}
+
+#[test]
+fn a_macro_of_a_user_goes_on_as_theirs() {
+    let mut r = runner();
+    // What one records has nothing of what another does.
+    run(&mut r, "Kim", &["record", "f 2", "dimmer 20"]).unwrap();
+    r.command("f 1", 0).unwrap();
+    r.command("dimmer 10", 0).unwrap();
+    assert_eq!(r.view(0).unwrap()["recording"], Value::Null);
+    run(&mut r, "Kim", &["wait 0.01", "dimmer 50", "macro Kims"]).unwrap();
+    run(&mut r, "Bo", &["f 3", "clear"]).unwrap();
+    run(&mut r, "Kim", &["clear", "run Kims"]).unwrap();
+    r.command("f 3", 0).unwrap();
+    assert_eq!(
+        r.go_on(Instant::now() + Duration::from_secs(1), 0),
+        Vec::<String>::new()
+    );
+    assert_eq!(output(&r), [10, 50, 0]);
+    assert_eq!(r.view(0).unwrap()["selection"], json!([3]));
+
+    // One who is removed has no macro that goes on, and no selection.
+    run(&mut r, "Kim", &["clear", "run Kims"]).unwrap();
+    r.forget_user("kim");
+    let later = Instant::now() + Duration::from_secs(1);
+    assert_eq!(r.go_on(later, 0), Vec::<String>::new());
+    assert_eq!(output(&r), [10, 20, 0]);
+    assert_eq!(state(&mut r, "Kim")["selection"], json!([]));
+}
+
+#[test]
+fn a_long_name_still_names_a_programmer() {
+    let mut r = runner();
+    let names = ["a", "b"].map(|end| "x".repeat(63) + end);
+    for name in &names {
+        run(&mut r, name, &["f 1", "dimmer 20"]).unwrap();
+    }
+    let all = programmers(&r.view(0).unwrap());
+    assert_eq!(all.len(), 3);
+    assert!(all[1].0.chars().count() <= 60 && all[1].0 != all[2].0);
+    // It is one that a show file may have.
+    Runner::load(PATCH, FIXTURES, PROFILE, &r.show(), 0).unwrap();
+}
+
+/// What is asked over one connection, without the headers of the answer.
+fn get(port: u16, key: &str, path: &str) -> Value {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let key = match key {
+        "" => String::new(),
+        key => format!("Authorization: Bearer {key}\r\n"),
+    };
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{key}\r\n"
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[test]
+fn no_user_gets_the_state_of_another() {
+    let home = home("states");
+    let (users, _) = Users::open(&home);
+    let kim = tell(&users, "add Kim play").unwrap().1.unwrap();
+    let bo = tell(&users, "add Bo play").unwrap().1.unwrap();
+    let listen = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let (local, network) = (listen(), listen());
+    let ports = [&local, &network].map(|l| l.local_addr().unwrap().port());
+    web::serve_all(local, Some((network, users)), |call| {
+        Ok(match call {
+            Call::User { name, .. } => json!({ "who": name }),
+            _ => json!({ "who": "desk" }),
+        })
+    })
+    .unwrap();
+    let asked = [(ports[0], ""), (ports[1], &kim), (ports[1], &bo)];
+    let names = ["desk", "Kim", "Bo"];
+    let mut counts = Vec::new();
+    // At once, so that the states are still fresh.
+    for ((port, key), name) in asked.iter().zip(names) {
+        let state = get(*port, key, "/state?since=0");
+        assert_eq!(state["whole"]["who"], name);
+        counts.push(state["count"].as_u64().unwrap());
+    }
+    // Also with the number of the state of another.
+    for ((port, key), name) in asked.iter().zip(names) {
+        for count in &counts {
+            let state = get(*port, key, &format!("/state?since={count}"));
+            let new = state["whole"]["who"].as_str();
+            assert!(new.is_none_or(|who| who == name), "{state}");
+            assert!(state["set"]["who"].is_null(), "{state}");
         }
     }
 }

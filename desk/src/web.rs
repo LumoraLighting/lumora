@@ -264,16 +264,24 @@ fn only_reads(call: &Call) -> bool {
     }
 }
 
-/// Pages that ask at about the same time get the same state.
+/// Pages of one user that ask at about the same time get the same state.
 const FRESH: Duration = Duration::from_millis(40);
 /// A page that has not asked for longer than so many states gets all of it.
 const STATES: usize = 50;
 
 /// The states that pages may have, so that each gets only what has changed.
-/// However many pages there are, the show is looked at once.
+/// However many pages a user has, the show is looked at once for them.
 struct States {
-    /// Unlike those of an earlier start.
+    /// Unlike those of an earlier start. One for all, so that the number of a
+    /// state never means that of another user.
     count: u64,
+    /// Of the page at this computer, without a name, and of each user on the
+    /// network, who all see something else.
+    seen: HashMap<Option<String>, Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
     latest: VecDeque<(u64, Value)>,
     /// When the last one was made, until a command changes something.
     at: Option<Instant>,
@@ -284,29 +292,35 @@ impl States {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         States {
             count: since.map_or(1, |t| t.as_millis() as u64),
-            latest: VecDeque::new(),
-            at: None,
+            seen: HashMap::new(),
         }
+    }
+
+    /// Something was changed, so each must be looked at again.
+    fn changed(&mut self) {
+        self.seen.values_mut().for_each(|s| s.at = None);
     }
 
     fn since(
         &mut self,
+        who: Option<&str>,
         known: u64,
         state: impl Fn() -> Result<Value, String>,
     ) -> Result<Value, String> {
-        if self.at.is_none_or(|at| at.elapsed() >= FRESH) {
+        let seen = self.seen.entry(who.map(String::from)).or_default();
+        if seen.at.is_none_or(|at| at.elapsed() >= FRESH) {
             let new = state()?;
-            self.at = Some(Instant::now());
-            if self.latest.back().is_none_or(|(_, last)| *last != new) {
+            seen.at = Some(Instant::now());
+            if seen.latest.back().is_none_or(|(_, last)| *last != new) {
                 self.count += 1;
-                self.latest.push_back((self.count, new));
+                seen.latest.push_back((self.count, new));
             }
-            if self.latest.len() > STATES {
-                self.latest.pop_front();
+            if seen.latest.len() > STATES {
+                seen.latest.pop_front();
             }
         }
-        let (count, now) = self.latest.back().ok_or("nothing to show")?;
-        let old = self.latest.iter().find(|(n, _)| *n == known);
+        let (count, now) = seen.latest.back().ok_or("nothing to show")?;
+        let old = seen.latest.iter().find(|(n, _)| *n == known);
         let new = old.and_then(|(_, old)| changes(old, now));
         let mut out = new.unwrap_or_else(|| json!({ "whole": now }));
         out["count"] = json!(count);
@@ -385,14 +399,17 @@ pub fn serve_all(
     let handle = Arc::new(move |ask: Ask| {
         let states = || states.lock().unwrap_or_else(PoisonError::into_inner);
         match ask {
-            Ask::Since(known, user) => states().since(known, || match &user {
-                Some(user) => handle(user.clone().asks(Call::State)),
-                None => handle(Call::State),
-            }),
+            Ask::Since(known, user) => {
+                let who = user.as_ref().map(|u| u.name.as_str());
+                states().since(who, known, || match &user {
+                    Some(user) => handle(user.clone().asks(Call::State)),
+                    None => handle(Call::State),
+                })
+            }
             Ask::Call(call) if only_reads(&call) => handle(call),
             Ask::Call(call) => {
                 let result = handle(call);
-                states().at = None;
+                states().changed();
                 result
             }
         }

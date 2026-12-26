@@ -31,6 +31,7 @@ use crate::snapshots::{self, Playing};
 use crate::songs::{self, Song};
 use crate::sound::{Band, Follow, GAIN, MAX_GAIN};
 use crate::trash::{Thrown, What};
+use crate::users;
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS, MAX_TIME_US};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT};
@@ -1764,6 +1765,23 @@ pub struct Place {
     list: u64,
 }
 
+/// What a user on the network keeps between their calls: where they work, and
+/// the macro that they record. See [`Editor::enter`].
+#[derive(Default)]
+pub struct Seat {
+    place: Option<Place>,
+    recording: Option<Recording>,
+}
+
+/// What the person at the computer has, while a user on the network works.
+pub struct Away {
+    place: Place,
+    recording: Option<Recording>,
+}
+
+/// How the changes of a user on the network say where they were made.
+pub(crate) const FROM_USER: &str = "user ";
+
 /// The state on the other side of a step.
 struct Past {
     state: Arc<State>,
@@ -1786,6 +1804,9 @@ pub struct Editor {
     /// Selected ids in the order they were given.
     selection: Vec<String>,
     state: State,
+    /// While a user on the network works, the programmer of the person at the
+    /// computer. `state.hand` is then that of the user, or 0 for none.
+    desk_hand: Option<u64>,
     undo: Vec<Past>,
     redo: Vec<Past>,
     /// Steps of earlier runs before the first of these, and after the last. The
@@ -2358,6 +2379,7 @@ impl Editor {
             // Undo can go back further than this run.
             steps: 1 << 32,
             recording: None,
+            desk_hand: None,
             mixes: Vec::new(),
             revision: 0,
             stored: None,
@@ -2628,6 +2650,61 @@ impl Editor {
         }
     }
 
+    /// The programmer of the user with this name, the first that has it. With
+    /// `make`, one is made if there is none, and else that is 0.
+    pub fn hand_of(&mut self, name: &str, make: bool) -> Result<u64, String> {
+        let hands = &mut self.state.hands;
+        let theirs = |h: &Hand| {
+            let found = h.name.as_ref();
+            found.is_some_and(|n| users::same_name(n, name))
+        };
+        if let Some((number, _)) = hands.0.iter().find(|(_, h)| theirs(h)) {
+            return Ok(*number);
+        }
+        if !make {
+            return Ok(0);
+        }
+        let number = hands.free();
+        if number > MAX_NUMBER {
+            return Err(format!(
+                "there are {MAX_NUMBER} programmers, so there is none for you"
+            ));
+        }
+        let mut hand = Hand::new(hands.next_since());
+        hand.name = Some(name.to_string());
+        hands.0.insert(number, hand);
+        self.revision += 1;
+        Ok(number)
+    }
+
+    /// A user on the network works from now on, in the programmer `hand`, see
+    /// [`Editor::hand_of`], with what they had in `seat`.
+    pub fn enter(&mut self, hand: u64, seat: Seat) -> Away {
+        let away = Away {
+            place: self.place(),
+            recording: std::mem::replace(&mut self.recording, seat.recording),
+        };
+        self.desk_hand = Some(self.state.hand);
+        self.state.hand = hand;
+        let place = seat.place.unwrap_or_else(|| self.nowhere());
+        self.set_place(place);
+        away
+    }
+
+    /// Back to the person at the computer. Returns what the user keeps.
+    pub fn leave(&mut self, away: Away) -> Seat {
+        let seat = Seat {
+            place: Some(self.place()),
+            recording: std::mem::replace(&mut self.recording, away.recording),
+        };
+        if let Some(hand) = self.desk_hand.take() {
+            self.state.hand = hand;
+            self.state.keep_hand();
+        }
+        self.set_place(away.place);
+        seat
+    }
+
     /// The same list with nothing selected.
     pub fn nowhere(&self) -> Place {
         Place {
@@ -2845,9 +2922,16 @@ impl Editor {
         hands
     }
 
+    /// The programmer that goes before others of its priority: that of the
+    /// person at the computer, also while a user on the network works, so that
+    /// the light does not depend on who did something last.
+    pub fn chosen(&self) -> u64 {
+        self.desk_hand.unwrap_or(self.state.hand)
+    }
+
     /// What all programmers that are on set over the cues.
     pub fn over_cues(&self) -> BTreeMap<Key, u16> {
-        let all = self.state.hands.together(self.state.hand).into_iter();
+        let all = self.state.hands.together(self.chosen()).into_iter();
         all.map(|(k, (v, _))| (k.clone(), v)).collect()
     }
 
@@ -2867,7 +2951,7 @@ impl Editor {
 
     /// The programmers that are on and set this, the one that wins first.
     pub fn holders(&self, key: &Key) -> Vec<(u64, &Hand, &Entry)> {
-        let active = self.state.hands.active(self.state.hand).into_iter();
+        let active = self.state.hands.active(self.chosen()).into_iter();
         let holds = active.filter_map(|(n, h)| Some((n, h, h.values.get(key)?)));
         holds.rev().collect()
     }
@@ -4513,6 +4597,19 @@ impl Editor {
     }
 
     fn hand_command(&mut self, args: &[&str]) -> Result<String, String> {
+        // A user on the network changes no programmer but theirs, and stays in
+        // it.
+        if self.desk_hand.is_some() {
+            let own = match args {
+                ["on" | "pause", which @ ..] if !which.is_empty() => {
+                    hand_and_time(&self.state.hands, which)?.0 == self.state.hand
+                }
+                _ => false,
+            };
+            if !own {
+                return Err("over the network you work in your own programmer, and can only use programmer on or pause with it".into());
+            }
+        }
         match args {
             [word @ ("on" | "pause" | "only"), which @ ..] if !which.is_empty() => {
                 let (number, us) = hand_and_time(&self.state.hands, which)?;
@@ -5797,6 +5894,21 @@ impl Editor {
     /// Undo, or redo. Gives what that was.
     fn go(&mut self, back: bool) -> Result<String, String> {
         self.last_gesture = None;
+        // A user on the network takes back only what they did themselves, as a
+        // step holds what was set in all programmers.
+        if self.desk_hand.is_some() {
+            let (from, old) = match back {
+                true => (&self.undo, &self.older),
+                false => (&self.redo, &self.newer),
+            };
+            let made = from.last().map(|p| &p.made);
+            let made = made.or(old.last().map(|s| &s.made));
+            if made.is_some_and(|m| m.from != self.made.from) {
+                let what = if back { "undo" } else { "redo" };
+                return Err(format!("you can only {what} what you did yourself"));
+            }
+        }
+        let here = (self.state.hand, self.state.list);
         let (from, old) = match back {
             true => (&mut self.undo, &mut self.older),
             false => (&mut self.redo, &mut self.newer),
@@ -5834,6 +5946,15 @@ impl Editor {
         self.state.show.variables.keep_made(&state.show.variables);
         self.state.show.keep_engine_numbers(&state.show);
         self.state.show.keep_speed_tempos(&state.show);
+        // What a user on the network did moves nobody else to their programmer
+        // or their list.
+        if past.made.from.starts_with(FROM_USER) {
+            self.state.hand = here.0;
+            if self.state.show.lists.contains_key(&here.1) {
+                self.state.list = here.1;
+            }
+            self.state.keep_hand();
+        }
         let what = past.made.what.clone();
         if past.show {
             let word = if back { "undo" } else { "redo" };
@@ -6326,9 +6447,20 @@ pub fn call_hand(number: u64, hand: &Hand) -> String {
 }
 
 impl State {
-    /// The values of the programmer that is worked in.
+    /// The values of the programmer that is worked in. A user on the network
+    /// who has none yet has no values.
     fn own(&self) -> &Values {
-        &self.hands.0[&self.hand].values
+        static NONE: Values = Values::new();
+        self.hands.0.get(&self.hand).map_or(&NONE, |h| &h.values)
+    }
+
+    /// Make sure that the programmer that is worked in is there.
+    fn keep_hand(&mut self) {
+        if self.hand > 0 {
+            let since = self.hands.next_since();
+            let hand = self.hands.0.entry(self.hand);
+            hand.or_insert_with(|| Hand::new(since));
+        }
     }
 
     fn own_mut(&mut self) -> &mut Values {

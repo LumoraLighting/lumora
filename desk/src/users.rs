@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::apps::{new_key, same, Right, KEY_BYTES};
 use crate::autosave::write_private;
+use crate::hands;
 
 /// In letters.
 const MAX_NAME: usize = 64;
@@ -50,8 +51,24 @@ fn name_of(text: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-fn same_name(a: &str, b: &str) -> bool {
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
+}
+
+/// The name of the programmer of a user: theirs, or if that is too long for a
+/// programmer, its start and a number that is made from all of it. It is kept in
+/// the show, so it must be the same in each version of Lumora.
+pub fn programmer_name(user: &str) -> String {
+    if user.chars().count() <= hands::MAX_NAME {
+        return user.to_string();
+    }
+    // FNV-1a.
+    let all = user.to_lowercase();
+    let number = all.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |n, b| {
+        (n ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    let start: String = user.chars().take(hands::MAX_NAME - 17).collect();
+    format!("{start}~{number:016x}")
 }
 
 #[derive(Serialize, Deserialize)]
