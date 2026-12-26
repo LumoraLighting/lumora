@@ -148,6 +148,17 @@ impl Timing {
     }
 }
 
+/// Whether this computer has the light.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Light {
+    Has,
+    /// Not now, and no other computer is known to have had it: a dry run, or an
+    /// engine that listens or does not answer.
+    Not,
+    /// A backup or another computer has it, or may have.
+    Elsewhere,
+}
+
 /// A time that is noticed later than this was missed.
 pub const LATE: SignedDuration = SignedDuration::from_secs(60);
 /// How far back missed times are looked for when nothing is remembered.
@@ -163,6 +174,9 @@ const AHEAD: SignedDuration = SignedDuration::from_hours(48);
 pub struct Memory {
     /// When the calendar was last looked at.
     upto: Option<Timestamp>,
+    /// Another computer has had the light since then.
+    #[serde(default)]
+    elsewhere: bool,
     /// By the id of the entry, its latest time that has been taken: run, or
     /// left out as it was missed or switched off.
     #[serde(default)]
@@ -194,6 +208,19 @@ impl Memory {
     /// The times that have been taken, by the id of the entry.
     pub fn ran(&self) -> &BTreeMap<String, Timestamp> {
         &self.ran
+    }
+
+    /// Another computer has the light, and runs what it runs.
+    pub fn given_away(&mut self) {
+        self.elsewhere = true;
+    }
+
+    /// The light is here at `now`. If another computer had it, all times up to
+    /// now are taken as done, so that nothing that it ran is run again.
+    pub fn come_back(&mut self, now: Timestamp) {
+        if std::mem::take(&mut self.elsewhere) {
+            self.upto = Some(now);
+        }
     }
 
     /// What is due at `now`, which is taken as done. `thing` says what an entry

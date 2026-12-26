@@ -47,7 +47,7 @@ use jiff::Timestamp;
 use crate::actions::{self, Kind};
 use crate::apps::{self, Right};
 use crate::beat::{scaled, Estimate, Frames, Tracker};
-use crate::calendar;
+use crate::calendar::{self, Light};
 use crate::canvas::{self, Page};
 use crate::clock::Reading;
 use crate::colour;
@@ -727,6 +727,15 @@ fn may_do(name: &str, right: Right, line: &str) -> Result<(), String> {
             right.word()
         )),
     }
+}
+
+fn no_light(frame: &Begun) -> String {
+    format!(
+        "{} of the calendar stopped at step {} of {}: this computer does not have the light",
+        frame.name,
+        frame.at,
+        frame.lines.len()
+    )
 }
 
 /// Whether an input may have this done for it by a macro or a song: what a
@@ -1914,22 +1923,39 @@ impl Runner {
     /// Whether this computer has the light: not one that only looks, nor one
     /// that waits for a backup or listens for it. One with its engine in here
     /// has it.
-    pub fn has_light(&self) -> bool {
+    pub fn light(&self) -> Light {
         let Link::There(client) = &self.link else {
-            return true;
+            return Light::Has;
         };
         if client.welcome.send.is_none() || client.is_lost() {
-            return false;
+            return Light::Not;
         }
-        !self.offers()
-            || matches!(
-                self.backups(),
-                Some((
-                    _,
-                    _,
-                    Standby::Sends | Standby::NoneHeard | Standby::NotTheirs | Standby::Taken
-                ))
-            )
+        if !self.offers() {
+            return Light::Has;
+        }
+        match self.backups() {
+            Some((
+                _,
+                _,
+                Standby::Sends | Standby::NoneHeard | Standby::NotTheirs | Standby::Taken,
+            )) => Light::Has,
+            Some((_, _, Standby::Listens)) | None => Light::Not,
+            Some(_) => Light::Elsewhere,
+        }
+    }
+
+    /// Stop the macros that wait which the calendar started.
+    fn halt_calendar(&mut self) -> Vec<Ran> {
+        let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|w| w.calendar);
+        self.waiting = stay;
+        let stopped = |w: Waiting| {
+            let text = no_light(&w.frames[0]);
+            self.wrong = (self.wrong.0 + 1, text.clone());
+            Ran { text, failed: true }
+        };
+        gone.into_iter().map(stopped).collect()
     }
 
     /// How the engine knows the show.
@@ -1944,19 +1970,25 @@ impl Runner {
 
     /// Run what is due in the calendar at `now`, and say what came of each.
     /// Call this about once a second. Nothing is done, and nothing is taken as
-    /// done, without the `light`. `save` gets what to remember, before anything
+    /// done, without the `light`, and macros of the calendar that wait are
+    /// stopped. What passed while another computer had it is left. `save` gets what to remember, before anything
     /// runs, so that a restart does not run it again.
     pub fn run_calendar(
         &mut self,
         memory: &mut calendar::Memory,
-        light: bool,
+        light: Light,
         now: Timestamp,
         zone: &TimeZone,
         save: impl FnOnce(&calendar::Memory),
     ) -> Vec<Ran> {
-        if !light {
-            return Vec::new();
+        if light != Light::Has {
+            if light == Light::Elsewhere {
+                memory.given_away();
+                save(memory);
+            }
+            return self.halt_calendar();
         }
+        memory.come_back(now);
         let show = self.editor.show();
         let (off, place) = (show.calendar_off, show.calendar_place());
         let due = memory.due(&show.calendar, off, place, zone, now, |entry| {
@@ -2039,10 +2071,8 @@ impl Runner {
         self.editor.set_user(false);
         self.editor.set_gesture(None);
         self.editor.set_in_calendar(true);
-        self.editor.keep_outputs(true);
         // The engine keeps the time, as for a waiting macro.
         let done = self.command(&line, 0);
-        self.editor.keep_outputs(false);
         self.editor.set_in_calendar(false);
         self.editor.set_gesture(gesture);
         self.editor.set_made(made);
@@ -2684,9 +2714,9 @@ impl Runner {
     fn run_macro(&mut self, which: &str, now_us: i64) -> Result<Reply, String> {
         let frame = self.frame(which)?;
         // It starts over. Each user on the network has their own.
-        let user = &self.user;
+        let (user, calendar) = (&self.user, self.editor.in_calendar());
         self.waiting
-            .retain(|w| w.frames[0].id != frame.id || w.user != *user);
+            .retain(|w| w.frames[0].id != frame.id || w.user != *user || w.calendar != calendar);
         let gesture = self.editor.gesture();
         if gesture.is_none() {
             // Unlike those of a page, which are smaller.
@@ -3267,6 +3297,12 @@ impl Runner {
                 return wrong;
             };
             let job = self.waiting.remove(i);
+            if job.calendar && self.light() != Light::Has {
+                let text = no_light(&job.frames[0]);
+                self.wrong = (self.wrong.0 + 1, text.clone());
+                wrong.push(text);
+                continue;
+            }
             let done = match job.user.clone() {
                 None => self.go_on_with(job, now_us),
                 // Removed by another Lumora, so their limits are gone too.
@@ -3298,7 +3334,8 @@ impl Runner {
     fn go_on_with(&mut self, mut job: Waiting, now_us: i64) -> Result<(), String> {
         // It works where it was, and so does the user.
         let (here, made) = (self.editor.place(), self.editor.made().clone());
-        let moved = here != job.place;
+        // What the calendar does never stays on the desk.
+        let moved = job.calendar || here != job.place;
         // Where they are the same, what `gel` applied last holds.
         let there = if moved { job.place } else { here.clone() };
         self.editor.set_place(there);
@@ -3306,7 +3343,6 @@ impl Runner {
         self.editor.set_gesture(job.gesture);
         self.from_input = job.from_input;
         self.editor.set_in_calendar(job.calendar);
-        self.editor.keep_outputs(job.calendar);
         let run = job.run;
         let before = self
             .editor
@@ -3314,7 +3350,6 @@ impl Runner {
         let result = self.steps(&mut job.frames, now_us);
         self.editor.set_in_macro(before);
         self.from_input = false;
-        self.editor.keep_outputs(false);
         self.editor.set_in_calendar(false);
         self.editor.set_gesture(None);
         self.editor.set_made(made);
@@ -3360,6 +3395,12 @@ impl Runner {
     fn one(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         let line = line.trim();
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        // They go by what the operator did last, or by their holds.
+        if self.editor.in_calendar()
+            && matches!(word, "undo" | "redo" | "restore" | "lock" | "unlock")
+        {
+            return Err(format!("the calendar cannot {word}"));
+        }
         // What the engine gets that is over more than a user with limits has.
         let over_all = match (word, rest.trim()) {
             // Only the terminal does these, but nothing before them either.

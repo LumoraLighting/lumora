@@ -34,6 +34,8 @@ pub(crate) enum Person {
     Desk,
     User(String),
     Program(String),
+    /// The calendar is nobody who is here, and has nothing of the desk's.
+    Calendar,
 }
 
 impl Person {
@@ -42,13 +44,14 @@ impl Person {
         match made.from.strip_prefix("app ") {
             _ if made.user => Person::User(made.who.clone()),
             Some(name) => Person::Program(name.to_string()),
+            None if made.from == "calendar" => Person::Calendar,
             None => Person::Desk,
         }
     }
 
     pub(crate) fn is(&self, other: &Person) -> bool {
         match (self, other) {
-            (Person::Desk, Person::Desk) => true,
+            (Person::Desk, Person::Desk) | (Person::Calendar, Person::Calendar) => true,
             (Person::User(a), Person::User(b)) => same_name(a, b),
             (Person::Program(a), Person::Program(b)) => a == b,
             _ => false,
@@ -60,6 +63,7 @@ impl Person {
             Person::Desk => "the person at the computer".into(),
             Person::User(name) => name.clone(),
             Person::Program(name) => format!("the program {name}"),
+            Person::Calendar => "the calendar".into(),
         }
     }
 }

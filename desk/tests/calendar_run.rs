@@ -6,7 +6,7 @@ mod common;
 use common::{Desk, Stage};
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
-use lumora_desk::calendar::Memory;
+use lumora_desk::calendar::{Light, Memory};
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::sun::{sun_day, Date, Event, Place};
 
@@ -39,7 +39,7 @@ fn zone(name: &str) -> TimeZone {
 
 /// Look at the calendar at `time`, and give what was said.
 fn look_in(r: &mut Runner, m: &mut Memory, time: &str, zone: &TimeZone) -> Vec<String> {
-    let ran = r.run_calendar(m, true, at(time), zone, |_| {});
+    let ran = r.run_calendar(m, Light::Has, at(time), zone, |_| {});
     ran.into_iter().map(|ran| ran.text).collect()
 }
 
@@ -194,7 +194,9 @@ fn a_backup_runs_nothing_and_takes_nothing_as_done() {
     let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
     let before = m.clone();
     let time = at("2027-03-01T18:00:00Z");
-    let ran = r.run_calendar(&mut m, false, time, &TimeZone::UTC, |_| panic!("saved"));
+    let ran = r.run_calendar(&mut m, Light::Not, time, &TimeZone::UTC, |_| {
+        panic!("saved")
+    });
     assert!(ran.is_empty());
     assert_eq!((master(&r), &m), (100.0, &before));
     // Once it has the light.
@@ -213,7 +215,7 @@ fn an_entry_that_fails_says_why_and_the_others_run() {
     ]);
     let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
     let time = at("2027-03-01T18:00:00Z");
-    let ran = r.run_calendar(&mut m, true, time, &TimeZone::UTC, |_| {});
+    let ran = r.run_calendar(&mut m, Light::Has, time, &TimeZone::UTC, |_| {});
     assert_eq!(
         ran.iter().map(|r| r.failed).collect::<Vec<_>>(),
         [true, false]
@@ -269,7 +271,7 @@ fn each_step_of_a_macro_is_checked_also_after_a_wait() {
         let before = r.snapshot().clone();
         let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
         let time = at("2027-03-01T18:00:00Z");
-        let ran = r.run_calendar(&mut m, true, time, &TimeZone::UTC, |_| {});
+        let ran = r.run_calendar(&mut m, Light::Has, time, &TimeZone::UTC, |_| {});
         let later = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let wrong = r.go_on(later, 0);
         let all = format!("{ran:?}{wrong:?}");
@@ -284,17 +286,123 @@ fn each_step_of_a_macro_is_checked_also_after_a_wait() {
     }
 }
 
+/// Run the calendar at 18:00, and give what was said, then and after waits.
+fn evening(r: &mut Runner) -> String {
+    let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
+    let ran = look(r, &mut m, "2027-03-01T18:00:00Z");
+    let wrong = r.go_on(later(), 0);
+    format!("{ran:?}{wrong:?}")
+}
+
+fn later() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(5)
+}
+
 #[test]
-fn a_timed_undo_changes_neither_the_calendar_nor_the_outputs() {
-    for change in ["calendar 1 name Other", "output 1 sacn"] {
-        let mut r = desk(&["calendar add Back at 18:00 daily do undo"]);
-        say(&mut r, change);
+fn the_calendar_does_not_undo_redo_or_restore() {
+    for word in ["undo", "redo", "restore"] {
+        let mut r = desk(&[
+            &format!("calendar add Back at 18:00 daily do {word}"),
+            "song add One",
+            "song add Two",
+            "song 2 off",
+        ]);
+        if word == "redo" {
+            say(&mut r, "undo");
+        }
         let before = r.snapshot().clone();
+        let said = evening(&mut r);
+        assert!(said.contains(&format!("cannot {word}")), "{said}");
+        assert_eq!(r.snapshot(), before, "{word}");
+
+        // Also as a step of a macro, after a wait.
+        let mut r = with_macro(&["wait 1", word]);
+        say(&mut r, "song add One");
+        let before = r.snapshot().clone();
+        let said = evening(&mut r);
+        assert!(said.contains(&format!("cannot {word}")), "{said}");
+        assert_eq!(r.snapshot(), before, "{word}");
+    }
+}
+
+#[test]
+fn what_the_desk_holds_is_kept_from_the_calendar() {
+    let mut r = desk(&[
+        "record",
+        "master 50",
+        "macro Mine",
+        "calendar add Tidy at 18:00 daily do delete macro Mine",
+    ]);
+    let said = evening(&mut r);
+    assert!(said.contains("the person at the computer has"), "{said}");
+    assert_eq!(r.snapshot().macros.len(), 1);
+}
+
+#[test]
+fn what_another_computer_had_the_light_for_is_not_run_again() {
+    let mut r = desk(&["calendar add Dim at 18:00 daily catch up do master 40"]);
+    let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
+    let zone = TimeZone::UTC;
+    let time = at("2027-03-01T18:00:00Z");
+    let mut saved = false;
+    r.run_calendar(&mut m, Light::Elsewhere, time, &zone, |_| saved = true);
+    assert!(saved);
+    // Also after a restart in between.
+    let mut m: Memory = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+    assert!(look(&mut r, &mut m, "2027-03-01T19:00:00Z").is_empty());
+    assert_eq!(master(&r), 100.0);
+    assert_eq!(look(&mut r, &mut m, "2027-03-02T18:00:00Z").len(), 1);
+}
+
+#[test]
+fn a_takeover_catches_up_from_when_the_main_computer_was_heard() {
+    let mut r = desk(&[
+        "calendar add Before at 17:00 daily catch up do blackout on",
+        "calendar add Gap at 18:00 daily catch up do master 40",
+        "calendar add Skipped at 18:30 daily do blackout on",
+    ]);
+    // The main computer was last heard at 17:30, and taken over from at 19:00.
+    let mut m = Memory::starting(at("2027-03-01T17:30:00Z"));
+    let ran = look(&mut r, &mut m, "2027-03-01T19:00:00Z");
+    assert_eq!(ran, ["calendar entry 2 Gap: master at 40%"]);
+}
+
+#[test]
+fn a_waiting_macro_of_the_calendar_leaves_the_selection_of_the_desk() {
+    let mut r = with_macro(&["wait 1", "f 1"]);
+    let before = r.view(0).unwrap()["selection"].clone();
+    evening(&mut r);
+    assert_eq!(r.view(0).unwrap()["selection"], before);
+}
+
+#[test]
+fn a_waiting_macro_of_the_calendar_stops_without_the_light() {
+    for light in [Light::Not, Light::Elsewhere] {
+        let mut r = with_macro(&["wait 1", "master 40"]);
         let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
+        look(&mut r, &mut m, "2027-03-01T18:00:00Z");
         let time = at("2027-03-01T18:00:00Z");
-        let ran = r.run_calendar(&mut m, true, time, &TimeZone::UTC, |_| {});
-        assert!(ran[0].failed, "{change}: {ran:?}");
-        assert_eq!(r.snapshot(), before, "{change}");
+        let ran = r.run_calendar(&mut m, light, time, &TimeZone::UTC, |_| {});
+        assert!(ran[0].text.contains("does not have the light"), "{ran:?}");
+        assert!(r.go_on(later(), 0).is_empty());
+        assert_eq!(master(&r), 100.0);
+    }
+}
+
+#[test]
+fn the_desk_and_the_calendar_can_wait_in_the_same_macro() {
+    for desk_first in [true, false] {
+        let mut r = with_macro(&["wait 1", "master 40"]);
+        let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
+        if desk_first {
+            say(&mut r, "run Hand");
+        }
+        look(&mut r, &mut m, "2027-03-01T18:00:00Z");
+        if !desk_first {
+            say(&mut r, "run Hand");
+        }
+        let waiting = r.view(0).unwrap()["waiting"].clone();
+        assert_eq!(waiting.as_array().unwrap().len(), 2, "{waiting}");
     }
 }
 
