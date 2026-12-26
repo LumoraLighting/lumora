@@ -149,6 +149,15 @@ impl Trash {
         self.0.iter().rev()
     }
 
+    /// Those that `other` does not have like this.
+    pub(crate) fn differing(&self, other: &Trash) -> Trash {
+        let same = |t: &&Arc<Thrown>| {
+            let number = other.0.binary_search_by_key(&t.number, |o| o.number);
+            number.is_ok_and(|at| other.0[at] == **t)
+        };
+        Trash(self.0.iter().filter(|t| !same(t)).cloned().collect())
+    }
+
     pub fn put(&mut self, what: What, alone: Show) -> Result<(), String> {
         let number = self.0.last().map_or(0, |t| t.number) + 1;
         self.0.push(Arc::new(Thrown::new(number, what, alone)?));

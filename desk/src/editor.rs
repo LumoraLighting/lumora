@@ -16,12 +16,13 @@ use crate::controls::{check_input, check_midi, Control, Fader};
 use crate::earlier;
 use crate::families::{self, Families};
 use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
-use crate::history::{self, History, Log, Made, Snapshot, Step};
+use crate::history::{self, History, Log, Made, Refused, Snapshot, Source, Step};
 use crate::keys::{self, Line, Piece};
 use crate::macros::{wait, Recording};
 use crate::masters::{Hold, Scope};
 use crate::mvr;
 use crate::objects::{self, About, Marks};
+use crate::runner::check_show;
 use crate::show::{
     self, check_sound_input, common_value, is_curve, own_value, preset_value, speed_number,
     tempo_source, Layers, Level, List, Preset, PresetType, Shared, Show, Variables, CURVES,
@@ -1821,6 +1822,8 @@ pub struct Editor {
     revision: u64,
     /// How many undo steps there were, also those that are forgotten.
     steps: u64,
+    /// The highest id of a step, see [`Made::id`].
+    last_id: u64,
     recording: Option<Recording>,
     /// Ways to mix from the plugins that are on.
     mixes: Vec<Arc<Formula>>,
@@ -2373,6 +2376,7 @@ impl Editor {
             made: Made::default(),
             gesture: None,
             last_gesture: None,
+            last_id: 0,
             // Undo can go back further than this run.
             steps: 1 << 32,
             recording: None,
@@ -5142,6 +5146,8 @@ impl Editor {
             let mut made = self.made.clone();
             made.at = history::now();
             made.shorten();
+            // From the time, so that one that is forgotten is not given again.
+            made.id = made.at.max(self.last_id.saturating_add(1));
             let same = self.gesture.is_some() && self.gesture == self.last_gesture;
             match self.undo.last_mut().filter(|_| same) {
                 Some(past) => {
@@ -5160,6 +5166,7 @@ impl Editor {
                     if changed {
                         self.log.put(made.clone());
                     }
+                    self.last_id = made.id;
                     self.undo.push(Past {
                         state: Arc::new(old),
                         made,
@@ -6005,6 +6012,67 @@ impl Editor {
         Ok(what)
     }
 
+    /// The steps that are done, each of which can be asked to be taken back,
+    /// the oldest first.
+    pub fn done_steps(&self) -> Vec<Made> {
+        let older = self.older.iter().map(|s| &s.made);
+        let here = self.undo.iter().filter(|p| p.show).map(|p| &p.made);
+        older.chain(here).cloned().collect()
+    }
+
+    /// Take back one step, also when others came after it: each part of the
+    /// show that it changed gets the value from before. `id` is [`Made::id`].
+    /// This is a step of its own, which can be taken back in the same way.
+    ///
+    /// Refused, with nothing changed, if a later step has changed one of those
+    /// parts or needs what would go. What is set by hand is not taken back.
+    pub fn take_back(&mut self, id: u64) -> Result<String, Refused> {
+        let done = self.done_steps();
+        let Some(of) = done.iter().find(|m| m.id == id) else {
+            let undone = self.redo.iter().map(|p| &p.made);
+            let mut undone = undone.chain(self.newer.iter().map(|s| &s.made));
+            return Err(Refused::new(match undone.any(|m| m.id == id) {
+                true => "that step is undone already",
+                false => "there is no such step",
+            }));
+        };
+        let here = self.undo.iter().rev().filter(|p| p.show);
+        let here = here.map(|p| Source::State(&p.state.show, &p.made));
+        let older = self.older.iter().rev().map(|s| Source::Kept(s));
+        let rig = serde_json::from_str(&rig::dumps(&self.rig)).unwrap_or_default();
+        let load = |text: &str| {
+            let show = Show::loads(text)?;
+            let patch = show.patch.as_ref().unwrap_or(&self.rig);
+            check_show(&show, patch, &self.types)?;
+            Ok(show)
+        };
+        let now = &self.state.show;
+        let mut show = history::take_back(now, &rig, id, here.chain(older), load)?;
+        show.variables.keep_made(&now.variables);
+        show.keep_engine_numbers(now);
+        show.tempo = now.tempo;
+        show.keep_speed_tempos(now);
+        let kinds = Kinds::new(show.patch.as_ref().unwrap_or(&self.rig), &self.types);
+        let what = format!("take back: {}", of.what);
+        let mine = std::mem::replace(&mut self.made.what, what.clone());
+        self.made.takes = Some(id);
+        // It is a step alone, also in the middle of a movement.
+        let gesture = self.gesture.take();
+        let edited = self.edit(|s, _, _| {
+            for hand in s.hands.0.values_mut() {
+                show.fit(hand, |key| kinds.takes(key));
+            }
+            s.show = show;
+            if !s.show.lists.contains_key(&s.list) {
+                s.list = MAIN;
+            }
+            Ok(what)
+        });
+        (self.made.what, self.made.takes, self.gesture) = (mine, None, gesture);
+        self.last_gesture = None;
+        edited.map_err(Refused::new)
+    }
+
     /// Where the light would be sent after the next Undo, or Redo.
     pub fn outputs_after(&self, back: bool) -> Option<Routes> {
         let (from, old) = match back {
@@ -6078,6 +6146,7 @@ impl Editor {
     /// it is now, and then only the list of changes is taken.
     pub fn remember(&mut self, history: History) -> bool {
         let place = history.around(&history::print_of(&self.state.show));
+        self.last_id = self.last_id.max(history.last_id());
         self.log = history.log;
         self.revision += 1;
         let Some((older, newer)) = place else {
