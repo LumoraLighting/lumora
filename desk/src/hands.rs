@@ -14,6 +14,7 @@ use lumora_engine::playback::{Key, NORMAL};
 use serde::{Deserialize, Serialize};
 
 use crate::show::PRIORITIES;
+use crate::users;
 
 pub const MAX_NUMBER: u64 = 9999;
 pub const MAX_NAME: usize = 60;
@@ -32,6 +33,13 @@ pub type Values = BTreeMap<Key, Entry>;
 pub struct Hand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The user on the network whose it is. One without is of the person at the
+    /// computer, also if it has the name of a user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Paused only because its show was opened, and not by anybody.
+    #[serde(skip)]
+    pub asleep: bool,
     pub on: bool,
     pub priority: u8,
     /// Goes up each time one is turned on.
@@ -44,6 +52,8 @@ impl Hand {
     pub fn new(since: u64) -> Hand {
         Hand {
             name: None,
+            user: None,
+            asleep: false,
             on: true,
             priority: NORMAL,
             since,
@@ -53,7 +63,7 @@ impl Hand {
 
     /// Whether anybody would miss it.
     pub fn matters(&self) -> bool {
-        self.name.is_some() || !self.values.is_empty()
+        self.name.is_some() || self.user.is_some() || !self.values.is_empty()
     }
 }
 
@@ -71,8 +81,13 @@ impl Hands {
                     && n.chars().count() <= MAX_NAME
                     && !n.chars().any(char::is_control)
             });
-            if !(1..=MAX_NUMBER).contains(number) || !PRIORITIES.contains(&hand.priority) || !named
-            {
+            let owned = hand.user.as_ref().is_none_or(|n| {
+                !n.trim().is_empty()
+                    && n.chars().count() <= users::MAX_NAME
+                    && !n.chars().any(char::is_control)
+            });
+            let number_fits = (1..=MAX_NUMBER).contains(number);
+            if !number_fits || !PRIORITIES.contains(&hand.priority) || !named || !owned {
                 return Err(format!("programmers: {number} cannot be like that"));
             }
         }
@@ -94,16 +109,18 @@ impl Hands {
         each.collect()
     }
 
-    /// What makes the show unsaved: not which are on, and not a single one
-    /// without a name, which is only what is in hand right now.
+    /// What makes the show unsaved: not which are on, not an empty one of a
+    /// user on the network, and not a single one without a name, which is only
+    /// what is in hand right now.
     pub fn worth(&self) -> Hands {
         let mut all = self.clone();
-        all.0.retain(|_, h| h.matters());
+        all.0
+            .retain(|_, h| h.matters() && (h.user.is_none() || !h.values.is_empty()));
         if all.0.len() == 1 && all.0.values().all(|h| h.name.is_none()) {
             all.0.clear();
         }
         for hand in all.0.values_mut() {
-            (hand.on, hand.since) = (false, 0);
+            (hand.on, hand.since, hand.asleep) = (false, 0, false);
         }
         all
     }

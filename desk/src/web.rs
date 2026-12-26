@@ -268,6 +268,11 @@ fn only_reads(call: &Call) -> bool {
 const FRESH: Duration = Duration::from_millis(40);
 /// A page that has not asked for longer than so many states gets all of it.
 const STATES: usize = 50;
+/// The same for a user on the network, as there can be many of them.
+const USER_STATES: usize = 4;
+/// The states of a user who has not asked for so long are forgotten, as of one
+/// who is no user any more.
+const IDLE: Duration = Duration::from_secs(60);
 
 /// The states that pages may have, so that each gets only what has changed.
 /// However many pages a user has, the show is looked at once for them.
@@ -285,6 +290,7 @@ struct Seen {
     latest: VecDeque<(u64, Value)>,
     /// When the last one was made, until a command changes something.
     at: Option<Instant>,
+    asked: Option<Instant>,
 }
 
 impl States {
@@ -307,7 +313,11 @@ impl States {
         known: u64,
         state: impl Fn() -> Result<Value, String>,
     ) -> Result<Value, String> {
+        self.seen
+            .retain(|who, seen| who.is_none() || seen.asked.is_some_and(|at| at.elapsed() < IDLE));
+        let most = if who.is_some() { USER_STATES } else { STATES };
         let seen = self.seen.entry(who.map(String::from)).or_default();
+        seen.asked = Some(Instant::now());
         if seen.at.is_none_or(|at| at.elapsed() >= FRESH) {
             let new = state()?;
             seen.at = Some(Instant::now());
@@ -315,7 +325,7 @@ impl States {
                 self.count += 1;
                 seen.latest.push_back((self.count, new));
             }
-            if seen.latest.len() > STATES {
+            if seen.latest.len() > most {
                 seen.latest.pop_front();
             }
         }
@@ -1066,4 +1076,34 @@ fn parse_command(body: &[u8]) -> Option<Call> {
         lines: lines.collect::<Option<_>>()?,
         gesture,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_states_of_users_are_bounded() {
+        let mut states = States::new();
+        for n in 0..10 {
+            for who in [None, Some("Kim"), Some("Bo")] {
+                states.changed();
+                states.since(who, 0, || Ok(json!({ "n": n }))).unwrap();
+            }
+        }
+        let kept = |states: &States, who: Option<&str>| {
+            let seen = states.seen.get(&who.map(String::from));
+            seen.map(|s| s.latest.len())
+        };
+        assert_eq!(kept(&states, None), Some(10));
+        assert_eq!(kept(&states, Some("Kim")), Some(USER_STATES));
+        // One who does not ask any more, as one who was removed.
+        let long_ago = Instant::now().checked_sub(IDLE);
+        for seen in states.seen.values_mut() {
+            seen.asked = long_ago;
+        }
+        states.since(Some("Bo"), 0, || Ok(json!({}))).unwrap();
+        assert_eq!(kept(&states, Some("Kim")), None);
+        assert!(kept(&states, None).is_some());
+    }
 }

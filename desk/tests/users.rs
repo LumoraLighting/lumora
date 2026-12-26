@@ -7,9 +7,13 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lumora_desk::apps::{self, needs, Apps, Right, Want};
+use lumora_desk::editor::Editor;
 use lumora_desk::runner::{Reply, Runner};
+use lumora_desk::show::Show;
 use lumora_desk::users::{order, Order, Users};
 use lumora_desk::web::{self, Call};
+use lumora_engine::profile::Profile;
+use lumora_engine::rig::{Rig, Types};
 use serde_json::{json, Value};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
@@ -446,4 +450,141 @@ fn no_user_gets_the_state_of_another() {
             assert!(state["set"]["who"].is_null(), "{state}");
         }
     }
+}
+
+/// The dimmer of units 1 to 3 in this programmer.
+fn held(r: &Runner, number: u64) -> [Option<u64>; 3] {
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    let values = show["programmers"][number.to_string()]["values"].clone();
+    let values = values.as_array().cloned().unwrap_or_default();
+    let mut out = [None; 3];
+    for (place, row) in out.iter_mut().zip(&values) {
+        *place = row[2].as_u64().map(|v| (v * 100 + 32767) / 65535);
+    }
+    out
+}
+
+fn reopened(show: &str) -> Runner {
+    Runner::load(PATCH, FIXTURES, PROFILE, show, 0).unwrap()
+}
+
+#[test]
+fn a_programmer_of_the_computer_is_never_a_users() {
+    let mut r = runner();
+    for line in ["programmer 1 Anna", "f 1", "dimmer 40"] {
+        r.command(line, 0).unwrap();
+    }
+    run(&mut r, "anna", &["f 2", "dimmer 20", "clear", "dimmer 30"]).unwrap();
+    assert_eq!(output(&r), [40, 30, 0]);
+    // Her name means hers to her, and the other to the one at the computer.
+    run(&mut r, "anna", &["programmer pause anna"]).unwrap();
+    assert_eq!(output(&r), [40, 0, 0]);
+    run(&mut r, "anna", &["programmer on anna"]).unwrap();
+    r.command("programmer pause anna", 0).unwrap();
+    assert_eq!(output(&r), [0, 30, 0]);
+    r.command("programmer on 1", 0).unwrap();
+
+    // Nobody at the computer is put in hers.
+    let e = r.command("programmer 2", 0).err().unwrap();
+    assert!(e.contains("over the network"), "{e}");
+    r.command("programmer only 2", 0).unwrap();
+    r.command("programmer on 1", 0).unwrap();
+    r.command("programmer delete 1", 0).unwrap();
+    let view = r.view(0).unwrap();
+    let chosen = programmers(&view).iter().position(|p| p.2);
+    assert_eq!(view["programmers"][chosen.unwrap()]["name"], Value::Null);
+    // A copy is of the one who made it.
+    r.command("programmer copy 2 Mine", 0).unwrap();
+    run(&mut r, "anna", &["clear"]).unwrap();
+    assert_eq!(output(&r), [0, 30, 0]);
+
+    // Whose it is, is kept in the show.
+    let mut again = reopened(&r.show());
+    run(&mut again, "Anna", &["f 3", "dimmer 10"]).unwrap();
+    assert_eq!(programmers(&again.view(0).unwrap()).len(), 3);
+}
+
+#[test]
+fn a_restart_never_puts_the_computer_in_a_users_programmer() {
+    let mut r = runner();
+    run(&mut r, "Kim", &["f 2", "dimmer 20"]).unwrap();
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    // As an engine that goes on still holds what the show has.
+    let row = &show["programmers"]["2"]["values"][0];
+    let text = |i: usize| row[i].as_str().unwrap().to_string();
+    let value = u16::try_from(row[2].as_u64().unwrap()).unwrap();
+    let profile = Profile::loads(PROFILE).unwrap();
+    let types = Types::from([("unit".to_string(), profile)]);
+    let rig = Rig::of_one_type(PATCH, FIXTURES, "unit", types).unwrap();
+    let mut editor = Editor::new(rig, Show::loads(&r.show()).unwrap());
+    editor.hold([((text(0), text(1)), value)].into_iter().collect());
+    assert_ne!(editor.hand(), 2);
+    assert_eq!(editor.hands().0[&editor.hand()].user, None);
+    // And theirs goes on as it was.
+    assert!(editor.hands().0[&2].on);
+}
+
+#[test]
+fn a_refused_undo_leaves_a_movement_as_one_step() {
+    let mut r = runner();
+    r.command("f 1", 0).unwrap();
+    r.command_in(Some(5), "dimmer 10", 0).unwrap();
+    run(&mut r, "Kim", &["undo"]).unwrap_err();
+    r.command_in(Some(5), "dimmer 20", 0).unwrap();
+    r.command("undo", 0).unwrap();
+    assert_eq!(output(&r), [0, 0, 0]);
+}
+
+#[test]
+fn a_user_halts_only_their_own_macros() {
+    let mut r = runner();
+    for line in ["record", "wait 9", "f 1", "macro Slow"] {
+        r.command(line, 0).unwrap();
+    }
+    r.command("run Slow", 0).unwrap();
+    for name in ["Kim", "Bo"] {
+        run(&mut r, name, &["run Slow"]).unwrap();
+    }
+    let waiting = |r: &Runner| r.view(0).unwrap()["waiting"].as_array().unwrap().len();
+    assert_eq!(waiting(&r), 3);
+    for line in ["halt", "halt Slow"] {
+        run(&mut r, "Kim", &[line]).unwrap();
+        assert_eq!(waiting(&r), 2);
+    }
+    r.command("halt", 0).unwrap();
+    assert_eq!(waiting(&r), 0);
+}
+
+#[test]
+fn what_a_user_sets_shows_after_the_show_is_opened() {
+    let mut r = runner();
+    run(&mut r, "Kim", &["f 2", "dimmer 20"]).unwrap();
+    run(&mut r, "Bo", &["f 3", "dimmer 30"]).unwrap();
+    let mut r = reopened(&r.show());
+    assert_eq!(output(&r), [0, 0, 0]);
+    // Selecting changes no light.
+    run(&mut r, "Kim", &["f 2"]).unwrap();
+    assert_eq!(output(&r), [0, 0, 0]);
+    let reply = run(&mut r, "Kim", &["dimmer 20"]).unwrap();
+    assert!(!reply.contains("paused"), "{reply}");
+    assert_eq!(output(&r), [0, 20, 0]);
+    // One that was paused on purpose stays so.
+    r.command("programmer pause Bo", 0).unwrap();
+    let reply = run(&mut r, "Bo", &["f 3", "dimmer 35"]).unwrap();
+    assert!(reply.contains("paused"), "{reply}");
+    run(&mut r, "Kim", &["programmer pause Kim", "dimmer 25"]).unwrap();
+    assert_eq!(output(&r), [0, 0, 0]);
+    assert_eq!(held(&r, 2)[0], Some(25));
+}
+
+#[test]
+fn a_user_who_only_selects_leaves_the_show_saved() {
+    let mut r = runner();
+    r.saved();
+    run(&mut r, "Kim", &["f 2"]).unwrap();
+    assert!(r.is_saved());
+    run(&mut r, "Kim", &["dimmer 20"]).unwrap();
+    assert!(!r.is_saved());
+    run(&mut r, "Kim", &["clear"]).unwrap();
+    assert!(r.is_saved());
 }

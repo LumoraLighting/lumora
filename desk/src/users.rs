@@ -15,7 +15,7 @@ use crate::autosave::write_private;
 use crate::hands;
 
 /// In letters.
-const MAX_NAME: usize = 64;
+pub(crate) const MAX_NAME: usize = 64;
 
 /// What the user at the computer wants with them.
 #[derive(Debug, Clone, PartialEq, Eq)]

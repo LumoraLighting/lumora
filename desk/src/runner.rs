@@ -2382,9 +2382,14 @@ impl Runner {
             "" => None,
             which => Some(self.editor.macro_id(which)?),
         };
+        // A user on the network stops only their own.
+        let user = &self.user;
         let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting)
             .into_iter()
-            .partition(|w| id.as_ref().is_none_or(|id| w.frames[0].id == *id));
+            .partition(|w| {
+                (user.is_none() || w.user == *user)
+                    && id.as_ref().is_none_or(|id| w.frames[0].id == *id)
+            });
         self.waiting = stay;
         let tell = |w: &Waiting| {
             let f = &w.frames[0];

@@ -2513,7 +2513,11 @@ impl Editor {
         }
         hands.0.retain(|_, h| h.matters());
         self.asleep = hands.clone();
-        hands.0.values_mut().for_each(|h| h.on = false);
+        for hand in hands.0.values_mut() {
+            hand.on = false;
+            // It wakes when its user sets something, see [`Editor::edit`].
+            hand.asleep = hand.user.is_some();
+        }
         let new = hands.free();
         hands.0.insert(new, Hand::new(hands.next_since()));
         self.state.hands = hands;
@@ -2528,9 +2532,20 @@ impl Editor {
         let same = self.asleep.together(0);
         let same =
             same.len() == values.len() && same.iter().all(|(k, (v, _))| values.get(*k) == Some(v));
-        if let Some(last) = last.filter(|_| same && !values.is_empty()) {
-            self.state.hands = self.asleep.clone();
-            self.state.hand = last;
+        if last.is_some() && same && !values.is_empty() {
+            let mut hands = self.asleep.clone();
+            for hand in hands.0.values_mut() {
+                hand.asleep = hand.user.is_some() && !hand.on;
+            }
+            // The person at the computer is never put in that of a user.
+            let own = hands.active(0).into_iter().rev();
+            let own = own.filter(|(_, h)| h.user.is_none()).map(|(n, _)| n);
+            let own = own.take(1).next();
+            let number = own.unwrap_or_else(|| hands.free());
+            let since = hands.next_since();
+            hands.0.entry(number).or_insert_with(|| Hand::new(since));
+            self.state.hands = hands;
+            self.state.hand = number;
         } else {
             let values = values.into_iter().filter(|(key, _)| self.kinds.takes(key));
             let entry = |(key, value)| {
@@ -2650,13 +2665,14 @@ impl Editor {
         }
     }
 
-    /// The programmer of the user with this name, the first that has it. With
-    /// `make`, one is made if there is none, and else that is 0.
-    pub fn hand_of(&mut self, name: &str, make: bool) -> Result<u64, String> {
+    /// The programmer that is the user's with this name. One that the person at
+    /// the computer made is never theirs, whatever its name. With `make`, one
+    /// is made if they have none, and else that is 0.
+    pub fn hand_of(&mut self, user: &str, make: bool) -> Result<u64, String> {
         let hands = &mut self.state.hands;
         let theirs = |h: &Hand| {
-            let found = h.name.as_ref();
-            found.is_some_and(|n| users::same_name(n, name))
+            let owner = h.user.as_ref();
+            owner.is_some_and(|n| users::same_name(n, user))
         };
         if let Some((number, _)) = hands.0.iter().find(|(_, h)| theirs(h)) {
             return Ok(*number);
@@ -2671,7 +2687,8 @@ impl Editor {
             ));
         }
         let mut hand = Hand::new(hands.next_since());
-        hand.name = Some(name.to_string());
+        hand.name = Some(users::programmer_name(user));
+        hand.user = Some(user.to_string());
         hands.0.insert(number, hand);
         self.revision += 1;
         Ok(number)
@@ -2698,8 +2715,7 @@ impl Editor {
             recording: std::mem::replace(&mut self.recording, away.recording),
         };
         if let Some(hand) = self.desk_hand.take() {
-            self.state.hand = hand;
-            self.state.keep_hand();
+            self.state.desk_in(hand);
         }
         self.set_place(away.place);
         seat
@@ -4597,18 +4613,8 @@ impl Editor {
     }
 
     fn hand_command(&mut self, args: &[&str]) -> Result<String, String> {
-        // A user on the network changes no programmer but theirs, and stays in
-        // it.
         if self.desk_hand.is_some() {
-            let own = match args {
-                ["on" | "pause", which @ ..] if !which.is_empty() => {
-                    hand_and_time(&self.state.hands, which)?.0 == self.state.hand
-                }
-                _ => false,
-            };
-            if !own {
-                return Err("over the network you work in your own programmer, and can only use programmer on or pause with it".into());
-            }
+            return self.own_hand_command(args);
         }
         match args {
             [word @ ("on" | "pause" | "only"), which @ ..] if !which.is_empty() => {
@@ -4648,6 +4654,32 @@ impl Editor {
             }
             _ => self.edit(|s, _, _| s.choose_hand(args)),
         }
+    }
+
+    /// A user on the network changes no programmer but theirs, and stays in it.
+    /// Its name means theirs, also if another has it too.
+    fn own_hand_command(&mut self, args: &[&str]) -> Result<String, String> {
+        let number = self.state.hand;
+        let hand = self.state.hands.0.get(&number);
+        let name = hand.and_then(|h| h.name.as_deref()).map(objects::plain);
+        let own = |words: &[&str]| {
+            let words = words.join(" ");
+            words == number.to_string() || name == Some(objects::plain(&words))
+        };
+        let asked = match args {
+            [word @ ("on" | "pause"), which @ ..] if !which.is_empty() => match which {
+                _ if own(which) => Some((*word, 0)),
+                [which @ .., time] if own(which) => Some((*word, seconds(time)?)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((word, us)) = asked else {
+            return Err("over the network you work in your own programmer, and can only use programmer on or pause with it".into());
+        };
+        let reply = self.edit(|s, _, _| Ok(s.hand_on(word, number)))?;
+        self.hands_us = Some(us);
+        Ok(reply)
     }
 
     fn hand_lines(&self) -> String {
@@ -5103,6 +5135,10 @@ impl Editor {
         let mut new = self.state.clone();
         let units: Vec<String> = self.units.values().cloned().collect();
         let reply = change(&mut new, &self.selection, &units)?;
+        // The first that a user sets after their show was opened shows.
+        if self.desk_hand.is_some() {
+            new.wake(&self.state);
+        }
         self.touched.append(&mut new.touched);
         if new != self.state {
             let old = std::mem::replace(&mut self.state, new);
@@ -5893,7 +5929,6 @@ impl Editor {
 
     /// Undo, or redo. Gives what that was.
     fn go(&mut self, back: bool) -> Result<String, String> {
-        self.last_gesture = None;
         // A user on the network takes back only what they did themselves, as a
         // step holds what was set in all programmers.
         if self.desk_hand.is_some() {
@@ -5942,6 +5977,7 @@ impl Editor {
             (None, None) if back => return Err("nothing to undo".into()),
             (None, None) => return Err("nothing to redo".into()),
         };
+        self.last_gesture = None;
         let state = std::mem::replace(&mut self.state, Arc::unwrap_or_clone(past.state));
         self.state.show.variables.keep_made(&state.show.variables);
         self.state.show.keep_engine_numbers(&state.show);
@@ -5949,11 +5985,10 @@ impl Editor {
         // What a user on the network did moves nobody else to their programmer
         // or their list.
         if past.made.from.starts_with(FROM_USER) {
-            self.state.hand = here.0;
             if self.state.show.lists.contains_key(&here.1) {
                 self.state.list = here.1;
             }
-            self.state.keep_hand();
+            self.state.desk_in(here.0);
         }
         let what = past.made.what.clone();
         if past.show {
@@ -6435,7 +6470,10 @@ fn find_hand(hands: &Hands, word: &str) -> Result<u64, String> {
         Err(_) => {
             let wanted = objects::plain(word);
             let named = |h: &Hand| h.name.as_ref().is_some_and(|n| objects::plain(n) == wanted);
-            hands.0.iter().find(|(_, h)| named(h)).map(|(n, _)| *n)
+            // Of two with the name, that of the person at the computer.
+            let all = hands.0.iter().filter(|(_, h)| named(h));
+            all.min_by_key(|(n, h)| (h.user.is_some(), **n))
+                .map(|(n, _)| *n)
         }
     };
     found.ok_or_else(|| format!("no programmer {word}. programmer new makes one"))
@@ -6454,12 +6492,27 @@ impl State {
         self.hands.0.get(&self.hand).map_or(&NONE, |h| &h.values)
     }
 
-    /// Make sure that the programmer that is worked in is there.
-    fn keep_hand(&mut self) {
-        if self.hand > 0 {
-            let since = self.hands.next_since();
-            let hand = self.hands.0.entry(self.hand);
-            hand.or_insert_with(|| Hand::new(since));
+    /// Put the person at the computer in the programmer with this number, or
+    /// in a new one if that is now of a user on the network.
+    fn desk_in(&mut self, number: u64) {
+        let users = self.hands.0.get(&number).is_some_and(|h| h.user.is_some());
+        self.hand = if users { self.hands.free() } else { number };
+        let since = self.hands.next_since();
+        let hand = self.hands.0.entry(self.hand);
+        hand.or_insert_with(|| Hand::new(since));
+    }
+
+    /// Turn on the programmer that is worked in, if it is paused only because
+    /// its show was opened and something is now set in it.
+    fn wake(&mut self, before: &State) {
+        let old = before.own();
+        let new = self.own().iter();
+        let set = !self.touched.is_empty() || new.into_iter().any(|(k, e)| old.get(k) != Some(e));
+        let since = self.hands.next_since();
+        if let Some(hand) = self.hands.0.get_mut(&self.hand) {
+            if set && hand.asleep {
+                (hand.on, hand.asleep, hand.since) = (true, false, since);
+            }
         }
     }
 
@@ -6490,6 +6543,15 @@ impl State {
             _ => (find_hand(&self.hands, &words.join(" "))?, String::new()),
         };
         check_name(&name)?;
+        // It would be shared, and what one clears the other would lose.
+        if let Some(hand) = self.hands.0.get(&number) {
+            if let Some(user) = &hand.user {
+                return Err(format!(
+                    "{} is that of {user}, who works in it over the network. programmer copy {number} makes one like it",
+                    call_hand(number, hand)
+                ));
+            }
+        }
         let hand = self.work_in(number);
         if !name.is_empty() {
             hand.name = Some(name);
@@ -6508,6 +6570,7 @@ impl State {
         };
         hand.name = Some(name.to_string()).filter(|n| !n.is_empty());
         hand.since = since;
+        (hand.user, hand.asleep) = (None, false);
         // One that is empty now makes room.
         let old = self.hand;
         self.hands.0.retain(|n, h| h.matters() || Some(*n) == like);
@@ -6537,8 +6600,13 @@ impl State {
                 hand.since = since;
             }
             hand.on = on;
+            // Now somebody has said how it is.
+            if *n == number || word == "only" {
+                hand.asleep = false;
+            }
         }
-        if word == "only" {
+        let users = self.hands.0.get(&number).is_some_and(|h| h.user.is_some());
+        if word == "only" && !users {
             self.work_in(number);
         }
         let what = call_hand(number, &self.hands.0[&number]);
@@ -6553,9 +6621,15 @@ impl State {
         let gone = self.hands.0.remove(&number);
         let what = gone.map_or(String::new(), |h| call_hand(number, &h));
         if number == self.hand {
-            let on = self.hands.active(0).last().map(|(n, _)| *n);
-            let next = on.or(self.hands.0.keys().next().copied());
-            self.work_in(next.unwrap_or(1));
+            let free = |(_, h): &(u64, &Hand)| h.user.is_none();
+            let on = self.hands.active(0).into_iter().rev().find(free);
+            let first = || {
+                let mut all = self.hands.0.iter().map(|(n, h)| (*n, h));
+                all.find(free)
+            };
+            let next = on.or_else(first).map(|(n, _)| n);
+            let next = next.unwrap_or_else(|| self.hands.free());
+            self.work_in(next);
         }
         format!("{what} deleted")
     }
