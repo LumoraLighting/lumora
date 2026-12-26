@@ -1,8 +1,13 @@
 //! sACN encoder against `vectors/sacn.json` (from `tools/vectors_sacn.py`).
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::Path;
+use std::time::Duration;
 
+use lumora_engine::output::{Config, Output};
+use lumora_engine::route::{Route, Routes};
 use lumora_engine::sacn::{
     encode_data_packet, encode_data_packet_into, multicast_address, PACKET_SIZE,
 };
@@ -107,4 +112,46 @@ fn extreme_values_return_errors() {
     }
     assert!(encode_data_packet(1, &data, &cid, "", i64::MAX, 0, 0).is_err());
     assert!(encode_data_packet(1, &data, &cid, "", 100, i64::MIN, 0).is_err());
+}
+
+/// The priority is byte 108 of a data packet.
+#[test]
+fn every_sent_frame_has_the_priority_of_the_output() {
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let SocketAddr::V4(to) = rx.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let routes = |shift| Routes {
+        all: vec![Route {
+            shift,
+            ..Route::sacn(Some(to))
+        }],
+        own: BTreeMap::new(),
+    };
+    let priority = || {
+        let mut packet = [0; PACKET_SIZE];
+        assert_eq!(rx.recv(&mut packet).unwrap(), PACKET_SIZE);
+        (packet[108], packet[112] != 0)
+    };
+    for wanted in [0, 200] {
+        let mut config = Config::new(Ipv4Addr::LOCALHOST, vec![1], [7; 16]);
+        config.priority = i64::from(wanted);
+        let mut output = Output::new(config).unwrap();
+        output.set(&[1], &routes(0)).unwrap();
+        output.enable();
+        output.send(1, &[0; 512]).unwrap();
+        assert_eq!(priority(), (wanted, false));
+        // Another route ends the stream to the old place.
+        output.set(&[1], &routes(1)).unwrap();
+        for _ in 0..3 {
+            assert_eq!(priority(), (wanted, true));
+        }
+        output.send(1, &[0; 512]).unwrap();
+        assert_eq!(priority(), (wanted, false));
+        assert!(output.stop().is_empty());
+        for _ in 0..3 {
+            assert_eq!(priority(), (wanted, true));
+        }
+    }
 }
