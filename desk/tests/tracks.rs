@@ -154,7 +154,8 @@ fn loss_stops_or_runs_on() {
     let start = tc(Rate::Fps25, "00:01:00:00");
     let t = run(&mut r, &artnet(), start, 1, 26, 0);
     assert_eq!(at(&mut r, 1, t + 200_000).0, State::Locked);
-    assert_eq!(at(&mut r, 1, t + 2_000_000), is(State::Lost, "00:01:01:00"));
+    assert_eq!(at(&mut r, 1, t + 300_000), is(State::Locked, "00:01:01:07"));
+    assert_eq!(at(&mut r, 1, t + 2_000_000), is(State::Lost, "00:01:01:07"));
     assert_eq!(
         at(&mut r, 2, t + 2_000_000),
         is(State::RunningOn, "00:01:03:00")
@@ -338,4 +339,92 @@ fn only_the_person_at_the_computer_chooses_a_source() {
     show["songs"][0]["command"] = json!([{ "text": "timecode 1 source off" }]);
     let mut r = desk(&show.to_string(), &[]);
     refused(&mut r, "song go 1");
+}
+
+#[test]
+fn an_offset_that_is_not_text_of_numbers_is_refused() {
+    let mut r = desk("[]", &["timecode 1 rate 29.97df"]);
+    for offset in ["00:00:00\u{e9}0", "0000000\u{e9}00", "00:00:0\u{20ac}0"] {
+        refused(&mut r, &format!("timecode 1 offset {offset}"));
+        let track = json!({ "rate": "29.97df", "offset": offset });
+        let text = json!({ "timecode": { "1": track } }).to_string();
+        assert!(Show::loads(&text).is_err(), "{offset}");
+    }
+}
+
+#[test]
+fn one_repeated_position_does_not_take_a_track_back() {
+    let mut r = desk("[]", &["timecode 1 source artnet", "timecode 1 loss run 5"]);
+    let start = tc(Rate::Fps25, "00:01:00:00");
+    let t = run(&mut r, &artnet(), start, 1, 26, 0);
+    for after in [200_000, 1_000_000] {
+        r.timecode_in(&artnet(), start.offset(25), t + after);
+        let (_, position) = at(&mut r, 1, t + after);
+        assert_ne!(position, "00:01:01:00", "{after}");
+    }
+    // Several of them are a source that stands still.
+    let t = run(&mut r, &artnet(), start.offset(25), 0, 10, t + 2_000_000);
+    assert_eq!(at(&mut r, 1, t), is(State::Stopped, "00:01:01:00"));
+}
+
+#[test]
+fn the_loss_setting_counts_as_it_was_at_the_loss() {
+    let mut r = desk(
+        "[]",
+        &[
+            "timecode 1 source artnet",
+            "timecode 2 source artnet",
+            "timecode 2 loss run 5",
+        ],
+    );
+    let start = tc(Rate::Fps25, "00:01:00:00");
+    let t = run(&mut r, &artnet(), start, 1, 26, 0);
+    say(&mut r, "timecode 1 loss run 60");
+    // Nothing asked between the loss and the change.
+    r.command("timecode 1 loss run 60", t + 1_000_000).unwrap();
+    assert_eq!(at(&mut r, 2, t + 1_000_000).0, State::RunningOn);
+    r.command("timecode 2 loss stop", t + 2_000_000).unwrap();
+    assert_eq!(at(&mut r, 2, t + 3_000_000).0, State::RunningOn);
+    r.command("timecode 1 loss stop", t + 3_000_000).unwrap();
+    r.command("timecode 1 loss run 60", t + 4_000_000).unwrap();
+    assert_eq!(at(&mut r, 2, t + 9_000_000), is(State::Lost, "00:01:06:00"));
+}
+
+#[test]
+fn a_lost_track_is_not_started_by_a_new_setting() {
+    let mut r = desk("[]", &["timecode 1 source artnet"]);
+    let start = tc(Rate::Fps25, "00:01:00:00");
+    let t = run(&mut r, &artnet(), start, 1, 26, 0);
+    r.command("timecode 1 loss run 60", t + 1_000_000).unwrap();
+    assert_eq!(at(&mut r, 1, t + 2_000_000), is(State::Lost, "00:01:01:07"));
+}
+
+#[test]
+fn one_reading_at_another_rate_keeps_the_lock() {
+    let mut r = desk("[]", &["timecode 1 source artnet"]);
+    let start = tc(Rate::Fps25, "00:01:00:00");
+    let t = run(&mut r, &artnet(), start, 1, 26, 0);
+    let other = tc(Rate::Fps30, "00:01:01:00");
+    r.timecode_in(&artnet(), other, t + 40_000);
+    assert_eq!(at(&mut r, 1, t + 40_000), is(State::Locked, "00:01:01:01"));
+    r.timecode_in(&artnet(), start.offset(27), t + 80_000);
+    assert_eq!(at(&mut r, 1, t + 80_000), is(State::Locked, "00:01:01:02"));
+    // Several in a row are the rate of the source now.
+    let t = run(&mut r, &artnet(), other, 1, 5, t + 120_000);
+    assert_eq!(at(&mut r, 1, t), is(State::Locked, "00:01:01:04"));
+    assert_eq!(track(&mut r, 1, t).position.unwrap().rate(), Rate::Fps30);
+}
+
+#[test]
+fn twice_the_speed_is_not_followed() {
+    let mut r = desk("[]", &["timecode 1 source artnet"]);
+    let start = tc(Rate::Fps25, "00:01:00:00");
+    for step in [2, -2] {
+        let t = run(&mut r, &artnet(), start, step, 50, 0);
+        assert_eq!(at(&mut r, 1, t), is(State::None, ""), "{step}");
+    }
+    // Nor after it was locked.
+    let t = run(&mut r, &artnet(), start, 1, 26, 10_000_000);
+    let t = run(&mut r, &artnet(), start.offset(27), 2, 50, t + 40_000);
+    assert_eq!(at(&mut r, 1, t).0, State::Lost);
 }

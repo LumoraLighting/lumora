@@ -133,7 +133,8 @@ fn check_offset(rate: Rate, text: &str) -> Result<String, String> {
         None => ("", kept.as_str()),
     };
     let mut at_rate = numbers.to_string();
-    if rate.drops() && at_rate.len() == 11 && at_rate.is_char_boundary(8) {
+    // Only a colon, so that other text is never cut in the middle.
+    if rate.drops() && at_rate.len() == 11 && at_rate.as_bytes()[8] == b':' {
         at_rate.replace_range(8..9, ";");
     }
     Timecode::parse(rate, &at_rate)?;
@@ -317,6 +318,8 @@ struct Run {
     count: u32,
     /// The position last read, and since when it has been that.
     read: (i64, i64),
+    /// The first position, and its time.
+    start: (i64, i64),
 }
 
 impl Run {
@@ -327,6 +330,7 @@ impl Run {
             dir: None,
             count: 1,
             read: (pos, at),
+            start: (pos, at),
         }
     }
 
@@ -340,7 +344,8 @@ impl Run {
         if dt < 0 {
             return false;
         }
-        if p == self.read.0 && t - self.read.1 > TOLERANCE_US {
+        // A repeat after a gap has to fit like any other position.
+        if p == self.read.0 && t - self.read.1 > TOLERANCE_US && dt <= LOSS_US / 2 {
             (self.dir, self.pos) = (Some(0), p);
         } else {
             let delta = way(self.pos, p, day);
@@ -380,31 +385,46 @@ impl Run {
         self.count = self.count.saturating_add(1);
         true
     }
+
+    /// Whether it has moved about as far as time has, and not at twice the
+    /// speed or half of it. `frame` is the length of one.
+    fn steady(&self, frame: i64, day: i64) -> bool {
+        let elapsed = self.at - self.start.1;
+        let moved = way(self.start.0, self.read.0, day) * self.speed();
+        self.speed() == 0 || (moved - elapsed).abs() <= elapsed / 2 + frame / 2
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 struct Follower {
     /// What the rest is for: the source and rate of the track.
     set: (Option<Source>, Option<Rate>),
+    /// The loss setting, as it was when timecode was last there.
+    run_on: Option<u32>,
     /// The rate of the positions.
     rate: Option<Rate>,
     run: Option<Run>,
     locked: bool,
-    /// Positions that do not fit `run`, which may be where the source is now.
-    next: Option<Run>,
+    /// Positions that do not fit `run`, or are at another rate, which may be
+    /// where the source is now.
+    next: Option<(Rate, Run)>,
     /// The rate and time of the last position at a rate that is not followed.
     wrong: Option<(Rate, i64)>,
 }
 
 impl Follower {
-    /// Forget all if the track has another source or rate now.
-    fn follow(&mut self, track: &Track) {
+    /// Forget all if the track has another source or rate now. The loss
+    /// setting is taken only while timecode is not lost.
+    fn follow(&mut self, track: &Track, t: i64) {
         let set = (track.source.clone(), track.rate());
         if self.set != set {
             *self = Follower {
                 set,
                 ..Follower::default()
             };
+        }
+        if self.run.is_none_or(|run| t - run.at <= LOSS_US) {
+            self.run_on = track.run_on;
         }
     }
 
@@ -422,37 +442,54 @@ impl Follower {
             return;
         }
         self.wrong = None;
-        if self.rate != Some(rate) {
-            (self.rate, self.run, self.next, self.locked) = (Some(rate), None, None, false);
+        self.take(rate, position.micros(), t);
+        // It is back, so the setting of now counts again.
+        if self.run.is_some_and(|run| run.at == t) {
+            self.run_on = track.run_on;
         }
-        let (p, day) = (position.micros(), day_us(rate));
-        let Some(run) = &mut self.run else {
-            self.run = Some(Run::new(p, t));
-            return;
-        };
+    }
+
+    fn take(&mut self, rate: Rate, p: i64, t: i64) {
+        let day = day_us(rate);
+        let (num, den) = rate.per_second();
+        let frame = i64::from(den) * 1_000_000 / i64::from(num);
         if !self.locked {
-            if t - run.at > LOSS_US || !run.take(p, t, day) {
-                *run = Run::new(p, t);
+            let same = self.rate == Some(rate);
+            if let Some(run) = &mut self.run {
+                if same && t - run.at <= LOSS_US && run.take(p, t, day) {
+                    if run.count >= LOCK {
+                        self.locked = run.steady(frame, day);
+                        if !self.locked {
+                            *run = Run::new(p, t);
+                        }
+                    }
+                    return;
+                }
             }
-            self.locked = run.count >= LOCK;
+            (self.run, self.rate) = (Some(Run::new(p, t)), Some(rate));
             return;
         }
-        let alive = Follower::alive(run, t, track.run_on);
-        if alive && run.take(p, t, day) {
+        let Some(run) = &mut self.run else { return };
+        let same = self.rate == Some(rate);
+        let alive = Follower::alive(run, t, self.run_on);
+        if same && alive && run.take(p, t, day) {
             self.next = None;
             return;
         }
-        // After a loss it has to lock again.
-        let needed = if alive { SEEK } else { LOCK };
-        if let Some(next) = &mut self.next {
-            if t - next.at <= LOSS_US && next.take(p, t, day) {
+        // After a loss, or at another rate, it has to lock again.
+        let needed = if same && alive { SEEK } else { LOCK };
+        if let Some((of, next)) = &mut self.next {
+            if *of == rate && t - next.at <= LOSS_US && next.take(p, t, day) {
                 if next.count >= needed {
-                    self.run = self.next.take();
+                    if next.steady(frame, day) {
+                        (self.run, self.rate) = (Some(*next), Some(rate));
+                    }
+                    self.next = None;
                 }
                 return;
             }
         }
-        self.next = Some(Run::new(p, t));
+        self.next = Some((rate, Run::new(p, t)));
     }
 
     fn status(&self, number: u8, track: &Track, t: i64) -> Status {
@@ -467,16 +504,18 @@ impl Follower {
             return status;
         };
         let age = (t - run.at).max(0);
-        let on = track.run_on.map_or(0, |s| i64::from(s) * 1_000_000);
+        let on = self.run_on.map_or(0, |s| i64::from(s) * 1_000_000);
         let (state, gone) = if age <= LOSS_US {
             match run.speed() {
                 0 => (State::Stopped, 0),
                 _ => (State::Locked, age),
             }
-        } else if Follower::alive(run, t, track.run_on) {
+        } else if Follower::alive(run, t, self.run_on) {
             (State::RunningOn, age)
         } else {
-            (State::Lost, on)
+            // Held where it got to: at the end of the run on, or else where
+            // it was when the loss was seen.
+            (State::Lost, on.max(LOSS_US))
         };
         let (num, den) = rate.per_second();
         let offset =
@@ -499,7 +538,7 @@ impl Running {
     pub fn feed(&mut self, tracks: &Tracks, source: &Source, position: Timecode, now_us: i64) {
         for (number, follower) in (1..).zip(&mut self.0) {
             let track = tracks.get(number);
-            follower.follow(&track);
+            follower.follow(&track, now_us);
             if track.source.as_ref() == Some(source) {
                 follower.feed(&track, position, now_us);
             }
@@ -510,7 +549,7 @@ impl Running {
     pub fn status(&mut self, tracks: &Tracks, now_us: i64) -> Vec<Status> {
         let all = (1..).zip(&mut self.0).map(|(number, follower)| {
             let track = tracks.get(number);
-            follower.follow(&track);
+            follower.follow(&track, now_us);
             follower.status(number, &track, now_us)
         });
         all.collect()
