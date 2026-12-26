@@ -3761,8 +3761,10 @@ const parts = {
           const at = state.backups;
           const count = at && `${at.follow} backup${at.follow === 1 ? "" : "s"} follow${at.follow === 1 ? "s" : ""}`;
           const ready = state.backup_ready ? ` ${state.backup_ready}.` : "";
-          setText(text, !at ? "No backups can follow. Start Lumora with --offer." : at.lost ? `A backup is lost. ${count}.${ready}` : `${count}.${ready}`);
-          const warn = Boolean(at?.lost) || Boolean(state.backup_ready?.includes("NOT"));
+          const backups = !at ? "No backups can follow. Start Lumora with --offer." : at.lost ? `A backup is lost. ${count}.${ready}` : `${count}.${ready}`;
+          // main take is typed in the terminal, so there is no button for it.
+          setText(text, state.main_waits ? `${state.main_waits}. ${backups}` : backups);
+          const warn = Boolean(state.main_waits) || Boolean(at?.lost) || Boolean(state.backup_ready?.includes("NOT"));
           for (const name of ["controls-note", "controls-warn"]) text.classList.toggle(name, warn);
         },
       };

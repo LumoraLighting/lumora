@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod artnet;
+mod awake;
 pub mod cells;
 pub mod client;
 mod crew;
