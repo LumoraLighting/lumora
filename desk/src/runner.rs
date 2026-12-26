@@ -57,6 +57,7 @@ use crate::keys::{Line, Piece};
 use crate::locks::{Held, Person, Thing};
 use crate::macros;
 use crate::masters::Scope;
+use crate::match_selection;
 use crate::midi;
 use crate::mvr::{self, Fixture};
 use crate::objects::{About, Marks, Object, Objects};
@@ -68,6 +69,7 @@ use crate::snapshots::Playing;
 use crate::songs::Song;
 use crate::sound;
 use crate::track;
+use crate::typical;
 use crate::users;
 use crate::why;
 
@@ -458,6 +460,9 @@ impl GelSort {
     ];
 }
 
+/// What the Raw part was told of a selection in an editor, with the patch.
+type RawBuilt = HashMap<(u64, Vec<String>), (Units, Arc<Value>)>;
+
 /// The filters that the Gels part is told at most.
 pub const GELS_SHOWN: usize = 200;
 /// The lists of filters that are kept, for as many who look at others.
@@ -559,6 +564,7 @@ pub struct Runner {
     gels_built: RefCell<HashMap<GelsOf, Arc<Value>>>,
     /// Also the scores, each with the patch that it was worked out for.
     gels_scored: RefCell<HashMap<ScoreOf, (Units, Arc<Value>)>>,
+    raw_built: RefCell<RawBuilt>,
     /// The places and dimmers of the patch, for [`Runner::picture`], by the
     /// revision that they are for.
     places: RefCell<Option<(u64, Renderer)>>,
@@ -964,6 +970,7 @@ impl Runner {
             gel_choices: Vec::new(),
             gels_built: RefCell::default(),
             gels_scored: RefCell::default(),
+            raw_built: RefCell::default(),
             places: RefCell::new(None),
             fade,
         };
@@ -4531,6 +4538,104 @@ impl Runner {
         score
     }
 
+    /// The rows of the Raw part: each colour attribute that a selected lamp
+    /// has, with the `light` or ink that it is, how many of the selected lamps
+    /// have it, and the `way` of its level: `light` where it is an inverted
+    /// cyan, magenta or yellow, so that the lamp gives red, green or blue of
+    /// all that the level does not take away, `ink` where it is a true ink,
+    /// `both` where the selection has both, and `level` for all others. The
+    /// values are those of `attributes`. Worked out anew only when the
+    /// selection or the patch has changed, and nothing is changed by it.
+    fn raw_view(&self) -> Arc<Value> {
+        let selection = self.editor.selection();
+        let of = (self.editor.id(), selection.to_vec());
+        let patch = self.editor.patch();
+        let mut built = self.raw_built.borrow_mut();
+        if let Some((for_patch, view)) = built.get(&of) {
+            if for_patch == patch {
+                return view.clone();
+            }
+        }
+        // A whole unit and its cells are one lamp.
+        let lamps: BTreeSet<String> = selection
+            .iter()
+            .filter_map(|id| self.editor.target(id))
+            .map(|t| t.unit)
+            .collect();
+        // Each type is read once.
+        let mut inverted: HashMap<*const Profile, BTreeSet<String>> = HashMap::new();
+        let mut rows = Vec::new();
+        // Red, green and blue, or their inks, come first and in that order.
+        let mut names: Vec<&String> = self.editor.attributes().iter().collect();
+        names.sort_by_key(|name| match name.as_str() {
+            "cyan" => 0,
+            "magenta" => 1,
+            "yellow" => 2,
+            _ => 3,
+        });
+        for name in names {
+            if group_of(name) != "colour" {
+                continue;
+            }
+            let having = self.editor.having(name, false);
+            if having.is_empty() {
+                continue;
+            }
+            // Without the number of a second one of its kind.
+            let kind = match name.rsplit_once('_') {
+                Some((kind, n)) if n.parse::<u32>().is_ok() => kind,
+                _ => name,
+            };
+            let primary = match kind {
+                "cyan" => Some("red"),
+                "magenta" => Some("green"),
+                "yellow" => Some("blue"),
+                _ => None,
+            };
+            let (mut light, mut ink) = (false, false);
+            let mut with = BTreeSet::new();
+            for t in &having {
+                with.insert(t.unit.as_str());
+                let Some(profile) = self.editor.profile(&t.unit) else {
+                    continue;
+                };
+                if primary.is_some() {
+                    let all = inverted
+                        .entry(std::ptr::from_ref(profile))
+                        .or_insert_with(|| match_selection::inverted(profile));
+                    match all.contains(&t.name(name)) {
+                        true => light = true,
+                        false => ink = true,
+                    }
+                }
+            }
+            let way = match (light, ink) {
+                (true, false) => "light",
+                (false, true) => "ink",
+                (true, true) => "both",
+                (false, false) => "level",
+            };
+            let emitter = match primary {
+                Some(primary) if way == "light" => Some(primary),
+                Some(_) => Some(kind),
+                None => (typical::knows(kind) || kind == "yellow_led").then_some(kind),
+            };
+            rows.push(json!({
+                "name": name,
+                "way": way,
+                "light": emitter,
+                "have": with.len(),
+                "of": lamps.len(),
+            }));
+        }
+        let view = Arc::new(Value::Array(rows));
+        if built.len() >= GELS_KEPT {
+            built.clear();
+        }
+        built.insert(of, (patch.clone(), view.clone()));
+        view
+    }
+
     /// Everything a control page shows. Levels are 0 to 65535.
     pub fn view(&self, now_us: i64) -> Result<Value, String> {
         let look = self.look(now_us)?;
@@ -4914,6 +5019,7 @@ impl Runner {
             "macros": macros,
             "midi": self.midi_view(),
             "gels": self.gels_told(&passed),
+            "raw": self.raw_view(),
             "sound": self.sound_view(),
             "controls": self.controls_view(),
             "songs": show.songs.iter().map(|s| json!({

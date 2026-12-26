@@ -1100,3 +1100,112 @@ fn a_book_name_with_space_before_it_is_applied_not_checked() {
         assert_eq!(match_and_fader(&r).1, json!(50.0), "{name}");
     }
 }
+
+/// What the Raw part shows of an attribute: its row, and its value as the page
+/// has it from `attributes`, in percent.
+fn raw_row(r: &Runner, name: &str) -> Option<(serde_json::Value, f64, bool, bool)> {
+    let view = r.view(0).unwrap();
+    let find = |list: &str| {
+        let all = view[list].as_array().unwrap().iter();
+        all.into_iter().find(|a| a["name"] == name).cloned()
+    };
+    let row = find("raw")?;
+    let a = find("attributes").unwrap();
+    let percent = a["value"].as_f64().unwrap() / 655.35;
+    let flag = |f: &str| a[f].as_bool().unwrap();
+    let value = (percent * 10.0).round() / 10.0;
+    Some((row, value, flag("programmer"), flag("mixed")))
+}
+
+#[test]
+fn raw_shows_each_value_and_changes_nothing() {
+    let mut r = desk("raw-values");
+    assert_eq!(r.view(0).unwrap()["raw"], json!([]));
+    say(&mut r, "f 2");
+    let value = |r: &Runner, name: &str| {
+        let (_, value, programmer, _) = raw_row(r, name).unwrap();
+        (value, programmer)
+    };
+
+    // From the default.
+    assert_eq!(value(&r, "cyan"), (0.0, false));
+    assert_eq!(value(&r, "white"), (0.0, false));
+
+    // From the programmer.
+    say(&mut r, "cyan 30");
+    say(&mut r, "white 40");
+    assert_eq!(value(&r, "cyan"), (30.0, true));
+    assert_eq!(value(&r, "white"), (40.0, true));
+
+    // From playback.
+    for line in ["store 1", "clear", "g", "f 2"] {
+        say(&mut r, line);
+    }
+    assert_eq!(value(&r, "cyan"), (30.0, false));
+    assert_eq!(value(&r, "white"), (40.0, false));
+    assert_eq!(value(&r, "magenta"), (0.0, false));
+
+    // Opening it, which is to look, changes nothing.
+    let before = (dmx(&mut r), r.show(), r.view(0).unwrap());
+    let rows = before.2["raw"].as_array().unwrap();
+    let names: Vec<_> = rows.iter().map(|a| a["name"].clone()).collect();
+    assert_eq!(names, ["cyan", "magenta", "yellow", "white"]);
+    assert_eq!((dmx(&mut r), r.show(), r.view(0).unwrap()), before);
+}
+
+#[test]
+fn raw_tells_light_from_ink_and_who_lacks_what() {
+    let mut r = desk("raw-ways");
+    let row = |r: &Runner, name: &str| raw_row(r, name).unwrap().0;
+    let told = |name, way, light, have, of| json!({"name": name, "way": way, "light": light, "have": have, "of": of});
+
+    // An RGB lamp stores red as cyan the other way round: what the page sends
+    // for 100% red light is cyan 0, and the channel is then full.
+    say(&mut r, "f 2");
+    assert_eq!(row(&r, "cyan"), told("cyan", "light", "red", 1, 1));
+    assert_eq!(row(&r, "white"), told("white", "level", "white", 1, 1));
+    assert!(raw_row(&r, "dimmer").is_none());
+    say(&mut r, "dimmer 100");
+    say(&mut r, "cyan 0");
+    assert_eq!(dmx(&mut r)[10], 255);
+    say(&mut r, "cyan 100");
+    assert_eq!(dmx(&mut r)[10], 0);
+
+    say(&mut r, "f 6");
+    assert_eq!(row(&r, "cyan"), told("cyan", "ink", "cyan", 1, 1));
+    assert_eq!(row(&r, "cto")["light"], json!(null));
+
+    // A dimmer lacks them all, and the inks lack white.
+    say(&mut r, "f 2 3 6");
+    assert_eq!(row(&r, "cyan"), told("cyan", "both", "cyan", 2, 3));
+    assert_eq!(row(&r, "white"), told("white", "level", "white", 1, 3));
+    say(&mut r, "f 3");
+    assert_eq!(r.view(0).unwrap()["raw"], json!([]));
+
+    // Cells are one row, which is mixed where they differ.
+    say(&mut r, "f 5");
+    say(&mut r, "cyan 0");
+    assert_eq!(row(&r, "cyan"), told("cyan", "light", "red", 1, 1));
+    assert!(!raw_row(&r, "cyan").unwrap().3);
+    say(&mut r, "f 5.1");
+    say(&mut r, "cyan 50");
+    say(&mut r, "f 5");
+    assert!(raw_row(&r, "cyan").unwrap().3);
+
+    // Another patch under the same selection.
+    say(&mut r, "f 2");
+    assert_eq!(row(&r, "cyan")["way"], "light");
+    say(&mut r, "unpatch 2");
+    say(&mut r, "patch 2 inks 1.301");
+    say(&mut r, "f 2");
+    assert_eq!(row(&r, "cyan")["way"], "ink");
+}
+
+#[test]
+fn each_sees_the_raw_values_of_their_own_selection() {
+    let mut r = desk("raw-own");
+    say(&mut r, "f 2");
+    let theirs = r.as_user("Kim", "127.0.0.1", false, |r| r.view(0).unwrap());
+    assert_eq!(theirs.unwrap()["raw"], json!([]));
+    assert_eq!(r.view(0).unwrap()["raw"].as_array().unwrap().len(), 4);
+}
