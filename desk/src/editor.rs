@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::net::SocketAddrV4;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::actions;
@@ -17,13 +18,15 @@ use crate::colour_library;
 use crate::controls::{check_input, check_midi, Control, Fader};
 use crate::earlier;
 use crate::families::{self, Families};
+use crate::gels::Filter;
 use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
 use crate::history::{self, History, Log, Made, Refused, Snapshot, Source, Step};
 use crate::keys::{self, Line, Piece};
 use crate::locks::{self, Held, Locks, Person, Thing};
 use crate::macros::{wait, Recording};
 use crate::masters::{Hold, Scope};
-use crate::match_selection::match_selection;
+use crate::match_selection::{match_selection, Matched};
+use crate::mix;
 use crate::mvr;
 use crate::objects::{self, About, Marks};
 use crate::runner::check_show;
@@ -1764,11 +1767,46 @@ pub(crate) struct State {
 }
 
 /// What is worked with: the selected units and the cue list.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Place {
     selection: Vec<String>,
     list: u64,
+    applied: Option<Arc<Applied>>,
 }
+
+/// Where they are, whatever filter was applied there.
+impl PartialEq for Place {
+    fn eq(&self, other: &Place) -> bool {
+        self.selection == other.selection && self.list == other.list
+    }
+}
+
+/// The filter that `gel` applied to the selection, for `gel blend`. It is kept
+/// with the selection, and forgotten with a new one.
+struct Applied {
+    /// The [`Editor::id`] of the show that is open.
+    editor: u64,
+    /// The programmer, and what was set in it.
+    hand: u64,
+    values: BTreeMap<Key, u16>,
+    /// The patch then.
+    patch: Units,
+    book: String,
+    filter: Filter,
+    /// The [`InMacro::run`] in which `gel` applied it.
+    run: Option<u64>,
+}
+
+/// The run of a macro that is being done.
+#[derive(Clone, Copy)]
+pub(crate) struct InMacro {
+    pub run: u64,
+    /// Whether it has waited, so that others may have done things meanwhile.
+    pub waited: bool,
+}
+
+/// Tells apart the editors of the shows that were opened.
+static EDITORS: AtomicU64 = AtomicU64::new(0);
 
 /// What a user on the network keeps between their calls: where they work, and
 /// the macro that they record. See [`Editor::enter`].
@@ -2263,6 +2301,7 @@ fn who(made: &Made) -> &str {
 struct Backup {
     state: State,
     selection: Vec<String>,
+    applied: Option<Arc<Applied>>,
     undo: Vec<Past>,
     redo: Vec<Past>,
     older: Vec<Arc<Step>>,
@@ -2331,6 +2370,11 @@ pub struct Editor {
     mixes: Vec<Arc<Formula>>,
     /// Emitter data and gel books from beside the show.
     colours: colour_library::Library,
+    /// See [`Applied`].
+    applied: Option<Arc<Applied>>,
+    in_macro: Option<InMacro>,
+    /// Which of the [`EDITORS`] this is.
+    id: u64,
     stored: Option<Stored>,
     /// How long the last change of programmers takes, in microseconds.
     hands_us: Option<i64>,
@@ -2920,6 +2964,9 @@ impl Editor {
             blocked: false,
             mixes: Vec::new(),
             colours: colour_library::Library::default(),
+            applied: None,
+            in_macro: None,
+            id: EDITORS.fetch_add(1, Ordering::Relaxed),
             revision: 0,
             stored: None,
             hands_us: None,
@@ -2957,9 +3004,12 @@ impl Editor {
     }
 
     /// `gel BOOK NUMBER`, and with `check` before it, to only say what it would
-    /// do.
+    /// do. Also `gel blend PERCENT`.
     fn gel(&mut self, rest: &str) -> Result<String, String> {
         let text = rest.trim();
+        if let Some(percent) = self.blend_of(text) {
+            return self.blend(percent);
+        }
         let (check, text) = match text.split_once(char::is_whitespace) {
             // A book can be named check: then nothing is left before the number.
             Some(("check", more)) if more.trim().contains(char::is_whitespace) => {
@@ -2986,10 +3036,82 @@ impl Editor {
         if self.selection.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
         }
+        let (book, filter) = (book.name().to_string(), filter.clone());
+        if check {
+            return Ok(self.matched(&book, &filter, mix::HYBRID)?.1);
+        }
+        let run = self.in_macro.map(|m| m.run);
+        self.apply(book, filter, mix::HYBRID, run)
+    }
+
+    /// The percent of `gel blend PERCENT`, from the words after `gel`. As with
+    /// `check`, a book can be named blend: what is one of its filters is that.
+    fn blend_of<'a>(&self, rest: &'a str) -> Option<&'a str> {
+        let ["blend", last] = rest.split_whitespace().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let filter = self.colours.book("blend").is_some_and(|book| {
+            let mut numbers = book.filters().iter().map(|f| f.number().to_lowercase());
+            numbers.any(|n| n == last.to_lowercase())
+        });
+        (!filter).then_some(last)
+    }
+
+    /// What `gel blend` would set again, if `rest` says that and a filter is
+    /// applied.
+    pub(crate) fn blend_keys(&self, rest: &str) -> impl Iterator<Item = &Key> {
+        let applied = self.blend_of(rest).and(self.applied.as_deref());
+        applied.into_iter().flat_map(|a| a.values.keys())
+    }
+
+    pub(crate) fn set_in_macro(&mut self, now: Option<InMacro>) -> Option<InMacro> {
+        std::mem::replace(&mut self.in_macro, now)
+    }
+
+    /// `gel blend PERCENT`: the filter that `gel` applied, with the fader
+    /// there, from 0 for the most light to 100 for the most like the filter.
+    fn blend(&mut self, percent: &str) -> Result<String, String> {
+        let fader = percent.parse::<f64>().ok();
+        let fader = fader
+            .filter(|p| (0.0..=100.0).contains(p))
+            .ok_or_else(|| format!("{percent} is not a number from 0 to 100"))?;
+        let applied = self.applied.clone().filter(|a| a.editor == self.id);
+        let applied = applied.ok_or("use gel on this selection first, then gel blend")?;
+        if self
+            .in_macro
+            .is_some_and(|m| m.waited && applied.run != Some(m.run))
+        {
+            return Err(
+                "the macro has waited, so its gel blend moves only a filter that it applied itself"
+                    .into(),
+            );
+        }
+        let own = self.state.own();
+        let same = |(key, value): (&Key, &u16)| {
+            own.get(key)
+                .is_some_and(|e| e.value == *value && e.preset.is_none())
+        };
+        if applied.hand != self.state.hand
+            || applied.patch != *self.patch()
+            || !applied.values.iter().all(same)
+        {
+            return Err("what gel set has changed since, so use gel again".into());
+        }
+        let (book, filter) = (applied.book.clone(), applied.filter.clone());
+        self.apply(book, filter, fader / 100.0, applied.run)
+    }
+
+    /// What `filter` does to the selection with the fader there, and the reply.
+    fn matched(
+        &self,
+        book: &str,
+        filter: &Filter,
+        fader: f64,
+    ) -> Result<(Matched, String), String> {
         let targets = self.selected();
         let selected = targets.iter().map(|t| (t.unit.as_str(), t.cell));
         let kinds = &self.kinds;
-        let found = match_selection(&self.colours, filter, selected, |u| kinds.profile(u))?;
+        let found = match_selection(&self.colours, filter, fader, selected, |u| kinds.profile(u))?;
         let estimate = match found.estimated {
             0 => "",
             _ => " (estimate)",
@@ -3003,21 +3125,41 @@ impl Editor {
             "{} {} from {}: lowest score {:.0}{estimate}. {} selected, {} estimated, {} skipped{dark}",
             filter.number(),
             filter.name(),
-            book.name(),
+            book,
             found.score,
             found.selected,
             found.estimated,
             found.skipped
         );
-        if check {
-            return Ok(reply);
-        }
-        self.edit(|s, _, _| {
-            for (key, value) in found.values {
-                s.enter(key, value);
+        Ok((found, reply))
+    }
+
+    /// Set what `filter` does, as one step, and keep it for `gel blend`.
+    fn apply(
+        &mut self,
+        book: String,
+        filter: Filter,
+        fader: f64,
+        run: Option<u64>,
+    ) -> Result<String, String> {
+        let (found, reply) = self.matched(&book, &filter, fader)?;
+        let values = found.values;
+        let reply = self.edit(|s, _, _| {
+            for (key, value) in &values {
+                s.enter(key.clone(), *value);
             }
             Ok(reply)
-        })
+        })?;
+        self.applied = Some(Arc::new(Applied {
+            editor: self.id,
+            hand: self.state.hand,
+            values,
+            patch: self.patch().clone(),
+            book,
+            filter,
+            run,
+        }));
+        Ok(reply)
     }
 
     fn find_mix(&self, word: &str) -> Result<Mix, String> {
@@ -3530,6 +3672,7 @@ impl Editor {
         Place {
             selection: self.selection.clone(),
             list: self.state.list,
+            applied: self.applied.clone(),
         }
     }
 
@@ -3654,12 +3797,14 @@ impl Editor {
         Place {
             selection: Vec::new(),
             list: self.state.list,
+            applied: None,
         }
     }
 
     /// Go there, as far as it still exists.
     pub fn set_place(&mut self, place: Place) {
         self.selection = place.selection;
+        self.applied = place.applied;
         let kinds = &self.kinds;
         self.selection.retain(|id| kinds.target(id).is_some());
         if self.state.show.lists.contains_key(&place.list) {
@@ -3947,7 +4092,7 @@ impl Editor {
     ) -> Option<Result<String, String>> {
         let args: Vec<&str> = rest.split_whitespace().collect();
         let result = match (word, args.as_slice()) {
-            ("f", _) => self.select(rest),
+            ("f", _) => self.select(rest).inspect(|_| self.applied = None),
             ("gel", [_, _, ..]) => self.gel(rest),
             ("gel", _) => Err(actions::wrong_use(word)),
             ("lock", words) => self.lock(words, true),
@@ -5758,6 +5903,7 @@ impl Editor {
             return Err("the selected units have no cells".into());
         }
         self.selection = out;
+        self.applied = None;
         Ok(format!("{} selected", amount(&self.selected())))
     }
 
@@ -6547,6 +6693,7 @@ impl Editor {
         };
         let found = self.units.values().filter(within);
         self.selection = found.cloned().collect();
+        self.applied = None;
         Ok(match self.selection.is_empty() {
             true => "no units selected".into(),
             false => format!("{} selected", amount(&self.selected())),
@@ -7001,6 +7148,9 @@ impl Editor {
         self.locks.answering = matches!(who, Person::Desk);
         let done = self.back_locked(&who, back, all);
         self.locks.answering = false;
+        if done.is_ok() {
+            self.applied = None;
+        }
         done
     }
 
@@ -7472,6 +7622,7 @@ impl Editor {
         Backup {
             state: self.state.clone(),
             selection: self.selection.clone(),
+            applied: self.applied.clone(),
             undo: self.undo.clone(),
             redo: self.redo.clone(),
             older: self.older.clone(),
@@ -7491,6 +7642,7 @@ impl Editor {
         self.moved = b.moved;
         self.patched();
         self.selection = b.selection;
+        self.applied = b.applied;
     }
 
     /// The movement of the step that Undo, or `undo all`, would take back now.
@@ -7774,6 +7926,9 @@ impl Editor {
             Ok(what)
         });
         (self.made.what, self.made.takes, self.gesture) = (mine, None, gesture);
+        if edited.is_ok() {
+            self.applied = None;
+        }
         edited.map_err(Refused::new)
     }
 

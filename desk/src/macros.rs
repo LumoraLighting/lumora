@@ -68,6 +68,10 @@ fn shape(line: &str, sets: bool) -> Option<String> {
             let at = words.iter().position(|&w| w == "along" || w == "from")?;
             words.remove(at.checked_sub(1)?);
         }
+        // Not a filter of a book named blend, which is typed and has no drag.
+        "gel" if words.len() == 3 && words[1] == "blend" && words[2].parse::<f64>().is_ok() => {
+            words.pop();
+        }
         // Removing is not a level.
         "variable" if words.last() != Some(&"off") => {
             words.pop();

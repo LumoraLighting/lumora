@@ -1,6 +1,7 @@
-//! `gel BOOK NUMBER` on a desk, down to what is sent.
+//! `gel BOOK NUMBER` and `gel blend PERCENT` on a desk, down to what is sent.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use lumora_desk::apps::{needs, Right};
 use lumora_desk::runner::{Reply, Runner};
@@ -112,6 +113,47 @@ fn measured() -> String {
     data.unwrap().write()
 }
 
+/// Made up: more emitters than a colour needs, so that the fader matters.
+fn many() -> String {
+    let names = ["red", "green", "blue", "amber", "white", "lime"];
+    let attributes: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| json!({"name": name, "coarse": i + 1, "default": 0}))
+        .collect();
+    json!({
+        "manufacturer": "Test", "model": "Many", "mode": "m", "channels": 6,
+        "attributes": attributes,
+    })
+    .to_string()
+}
+
+/// Made up spectra for it, only for this test.
+fn many_data() -> String {
+    let emitters = [
+        ("red", 630.0, 15.0),
+        ("green", 525.0, 25.0),
+        ("blue", 460.0, 15.0),
+        ("amber", 595.0, 15.0),
+        ("white", 560.0, 90.0),
+        ("lime", 565.0, 40.0),
+    ]
+    .map(|(attribute, at, width): (&str, f64, f64)| Emitter {
+        attribute: attribute.into(),
+        source: "made up for a test".into(),
+        date: "2026-01-01".into(),
+        quality: Quality::Measured,
+        spectrum: (0..81)
+            .map(|i| {
+                let nm = 380.0 + 5.0 * f64::from(i);
+                (nm, (-((nm - at) / width).powi(2)).exp())
+            })
+            .collect(),
+    });
+    let data = LampData::new("Test".into(), "Many".into(), "m".into(), emitters.into());
+    data.unwrap().write()
+}
+
 /// A folder with the example book and the data above.
 fn folder(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("gels-desk-{name}"));
@@ -122,6 +164,7 @@ fn folder(name: &str) -> PathBuf {
     std::fs::write(dir.join("colour/books/examples.json"), book).unwrap();
     std::fs::write(dir.join("colour/lamps/rgbw.json"), measured()).unwrap();
     std::fs::write(dir.join("colour/lamps/parts.json"), parts_data()).unwrap();
+    std::fs::write(dir.join("colour/lamps/many.json"), many_data()).unwrap();
     dir
 }
 
@@ -152,6 +195,7 @@ fn desk(name: &str) -> Runner {
             include_str!("../../profiles/robe-iforte-ltx-mode-1.json").into(),
         ),
         ("parts", parts()),
+        ("many", many()),
     ]
     .into_iter()
     .map(|(name, text)| (name.to_string(), load(&text)))
@@ -337,6 +381,14 @@ fn a_limit_holds_for_it() {
     assert_eq!(dmx(&mut r), before);
     work(&mut r, &["f 4", "dimmer 100", "gel Examples EX1"]).unwrap();
     assert!(dmx(&mut r)[30] > 200);
+    work(&mut r, &["gel blend 80"]).unwrap();
+    // Their limits change between gel and blend.
+    say(&mut r, "f 2");
+    say(&mut r, "gel Examples EX1");
+    let before = dmx(&mut r);
+    let lines = ["f 2", "gel blend 80"];
+    assert!(work(&mut r, &lines).is_err());
+    assert_eq!(dmx(&mut r), before);
 }
 
 #[test]
@@ -382,4 +434,251 @@ fn check_needs_only_look() {
     // It is let through, and a program that only looks has nothing selected.
     let error = r.work_as("Ann", "127.0.0.1", Right::Look, None, &lines);
     assert!(error.unwrap_err().contains("select units first"));
+}
+
+#[test]
+fn blend_moves_the_applied_filter() {
+    let mut r = desk("blend");
+    say(&mut r, "patch 8 many 1.301");
+    say(&mut r, "f 8");
+    assert!(fail(&mut r, "gel blend 30").contains("use gel"));
+    let applied = say(&mut r, "gel Examples EX2");
+    let hybrid = dmx(&mut r);
+    say(&mut r, "gel blend 0");
+    let brightest = dmx(&mut r);
+    say(&mut r, "gel blend 100");
+    let like = dmx(&mut r);
+    assert_ne!(brightest, like);
+    assert_eq!(say(&mut r, "gel blend 50"), applied);
+    assert_eq!(dmx(&mut r), hybrid);
+    for line in [
+        "gel blend 101",
+        "gel blend -1",
+        "gel blend nan",
+        "gel blend x",
+    ] {
+        assert!(fail(&mut r, line).contains("from 0 to 100"), "{line}");
+    }
+    assert!(fail(&mut r, "gel blend").contains("wrong use of gel"));
+    assert_eq!(dmx(&mut r), hybrid);
+}
+
+#[test]
+fn blend_is_refused_when_it_is_not_what_gel_was_used_on() {
+    let mut r = desk("blend-stale");
+    say(&mut r, "patch 8 many 1.301");
+    let refused = |r: &mut Runner, between: &[&str]| {
+        say(r, "f 8");
+        say(r, "gel Examples EX2");
+        say(r, "gel blend 30");
+        for line in between {
+            say(r, line);
+        }
+        let before = dmx(r);
+        let error = fail(r, "gel blend 80");
+        assert!(error.contains("gel"), "{between:?}: {error}");
+        assert_eq!(dmx(r), before, "{between:?}");
+    };
+    // A new selection, also of the same lamp.
+    refused(&mut r, &["f 8"]);
+    refused(&mut r, &["f 4"]);
+    refused(&mut r, &["f none"]);
+    refused(&mut r, &["undo"]);
+    refused(&mut r, &["undo", "redo"]);
+    refused(&mut r, &["clear"]);
+    refused(&mut r, &["clear", "undo"]);
+    refused(&mut r, &["red 10"]);
+    refused(&mut r, &["patch 8 many 1.321"]);
+    // Also one of a unit that is not selected.
+    refused(&mut r, &["patch 3 dim 1.341"]);
+    // What leaves the selection and the values does not stop it.
+    say(&mut r, "f 8");
+    say(&mut r, "gel Examples EX2");
+    say(&mut r, "f 1");
+    say(&mut r, "f 8");
+    assert!(fail(&mut r, "gel blend 80").contains("use gel"));
+    say(&mut r, "gel Examples EX2");
+    say(&mut r, "gel check Examples EX3");
+    say(&mut r, "gel blend 80");
+}
+
+#[test]
+fn a_drag_is_one_undo_step() {
+    let mut r = desk("blend-drag");
+    say(&mut r, "patch 8 many 1.301");
+    say(&mut r, "patch 9 many 1.311");
+    say(&mut r, "f 8");
+    let start = dmx(&mut r);
+    say(&mut r, "gel Examples EX2");
+    let applied = dmx(&mut r);
+    let lines = |line: &str| [line.to_string()];
+    let drag = |r: &mut Runner, line: &str| {
+        r.work_as("Ann", "127.0.0.1", Right::Change, Some(7), &lines(line))
+    };
+    let own = |r: &mut Runner, line: &str| {
+        r.work_as("Ann", "127.0.0.1", Right::Change, None, &lines(line))
+    };
+    // Another user has nothing applied, also with the same lamp.
+    own(&mut r, "f 8").unwrap();
+    let error = drag(&mut r, "gel blend 10").unwrap_err();
+    assert!(error.contains("use gel"), "{error}");
+    // Theirs is kept from one call to the next, on a lamp of their own.
+    own(&mut r, "f 9").unwrap();
+    own(&mut r, "gel Examples EX2").unwrap();
+    let theirs = dmx(&mut r);
+    for line in ["gel blend 0", "gel blend 80", "gel blend 100"] {
+        drag(&mut r, line).unwrap();
+    }
+    assert_ne!(dmx(&mut r), theirs);
+    own(&mut r, "undo").unwrap();
+    assert_eq!(dmx(&mut r), theirs);
+    // A new selection in the middle of a drag.
+    own(&mut r, "gel Examples EX2").unwrap();
+    drag(&mut r, "gel blend 70").unwrap();
+    own(&mut r, "f 9").unwrap();
+    let before = dmx(&mut r);
+    assert!(drag(&mut r, "gel blend 90").is_err());
+    assert_eq!(dmx(&mut r), before);
+    // And the one at the computer still has their own.
+    own(&mut r, "clear").unwrap();
+    assert_eq!(dmx(&mut r), applied);
+    say(&mut r, "gel blend 90");
+    assert_ne!(dmx(&mut r), applied);
+    say(&mut r, "undo");
+    assert_eq!(dmx(&mut r), applied);
+    say(&mut r, "undo");
+    assert_ne!(dmx(&mut r), applied);
+    assert_eq!(dmx(&mut r)[300..306], start[300..306]);
+}
+
+#[test]
+fn blend_is_forgotten_with_another_show() {
+    let mut r = desk("blend-show");
+    let lines = |line: &str| [line.to_string()];
+    let may = |_: &str| Ok(());
+    let mut place = None;
+    let both = ["f 2".to_string(), "gel Examples EX1".to_string()];
+    r.work_for("app", &mut place, 1 << 62, &both, may);
+    let done = r.work_for("app", &mut place, 1 << 62, &lines("gel blend 20"), may);
+    assert!(done["error"].is_null(), "{done}");
+    // As when another show is opened, while the program keeps its place.
+    let mut other = desk("blend-show-2");
+    let done = other.work_for("app", &mut place, 1 << 62, &lines("gel blend 20"), may);
+    assert!(
+        done["error"].as_str().unwrap().contains("use gel"),
+        "{done}"
+    );
+}
+
+/// A desk with a lamp of many emitters as unit 8, on which the fader matters.
+fn desk_with_many(name: &str) -> Runner {
+    let mut r = desk(name);
+    say(&mut r, "patch 8 many 1.301");
+    say(&mut r, "f 8");
+    r
+}
+
+/// Run a macro of `steps`, which wait once, do `meanwhile`, and let it go on.
+/// What went wrong then.
+fn waiting_macro(r: &mut Runner, steps: &[&str], meanwhile: &[&str]) -> Vec<String> {
+    // Its first step, which selects nothing.
+    for line in ["record", "tempo 60", "macro Fade"] {
+        say(r, line);
+    }
+    for step in steps {
+        say(r, &format!("add 1 {step}"));
+    }
+    let start = Instant::now();
+    say(r, "run 1");
+    for line in meanwhile {
+        say(r, line);
+    }
+    r.go_on(start + Duration::from_secs(2), 0)
+}
+
+#[test]
+fn a_macro_that_waited_moves_only_its_own_filter() {
+    // Its own, also while the user selects something else.
+    let mut r = desk_with_many("blend-macro");
+    let steps = ["gel Examples EX2", "wait 1", "gel blend 100"];
+    assert_eq!(waiting_macro(&mut r, &steps, &["f 2"]), [""; 0]);
+    let done = dmx(&mut r);
+    say(&mut r, "f 8");
+    say(&mut r, "gel Examples EX2");
+    say(&mut r, "gel blend 100");
+    assert_eq!(dmx(&mut r), done);
+
+    // A later gel there is not overwritten.
+    for (name, later) in [("same", "gel Examples EX2"), ("other", "gel Examples EX4")] {
+        let mut r = desk_with_many(&format!("blend-macro-{name}"));
+        let wrong = waiting_macro(&mut r, &steps, &[later]);
+        assert!(wrong[0].contains("applied itself"), "{wrong:?}");
+        let mut alone = desk_with_many(&format!("blend-macro-{name}-alone"));
+        say(&mut alone, later);
+        assert_eq!(dmx(&mut r), dmx(&mut alone));
+        say(&mut r, "gel blend 0");
+    }
+
+    // Nor does it move one that was there before it.
+    let mut r = desk_with_many("blend-macro-before");
+    say(&mut r, "gel Examples EX2");
+    let before = dmx(&mut r);
+    let wrong = waiting_macro(&mut r, &["wait 1", "gel blend 100"], &[]);
+    assert!(wrong[0].contains("applied itself"), "{wrong:?}");
+    assert_eq!(dmx(&mut r), before);
+}
+
+#[test]
+fn blend_does_not_go_over_a_cue() {
+    let mut r = desk_with_many("blend-cue");
+    for line in ["red 40", "store 1", "clear", "gel Examples EX2", "g"] {
+        say(&mut r, line);
+    }
+    let cue = dmx(&mut r);
+    let error = fail(&mut r, "gel blend 100");
+    assert!(error.contains("a cue has taken"), "{error}");
+    assert_eq!(dmx(&mut r), cue);
+    say(&mut r, "gel Examples EX2");
+    say(&mut r, "gel blend 100");
+
+    // A cue of other lamps takes nothing.
+    let mut r = desk_with_many("blend-cue-other");
+    for line in ["f 2", "dimmer 40", "store 1", "clear", "f 8"] {
+        say(&mut r, line);
+    }
+    for line in ["gel Examples EX2", "g", "gel blend 100"] {
+        say(&mut r, line);
+    }
+}
+
+#[test]
+fn a_recorded_drag_is_one_step() {
+    let mut r = desk_with_many("blend-record");
+    say(&mut r, "record");
+    say(&mut r, "gel Examples EX2");
+    for percent in [10, 40, 70] {
+        r.command_in(Some(7), &format!("gel blend {percent}"), 0)
+            .unwrap();
+    }
+    say(&mut r, "macro Fade");
+    let listed = say(&mut r, "macros");
+    assert!(listed.contains("gel blend 70"), "{listed}");
+    assert!(!listed.contains("gel blend 10"), "{listed}");
+    assert!(!listed.contains("gel blend 40"), "{listed}");
+}
+
+#[test]
+fn a_book_can_be_named_blend() {
+    let mut r = desk_with_many("blend-book");
+    let home = folder("blend-book-named");
+    let book = include_str!("../../gels/examples.json");
+    let named = book.replacen("\"Examples\"", "\"blend\"", 1);
+    assert_ne!(named, book);
+    std::fs::write(home.join("colour/books/blend.json"), named).unwrap();
+    assert!(r.follow_colours(Some(&home.join("show.json"))).is_empty());
+    assert!(say(&mut r, "gel check blend EX2").contains("from blend"));
+    assert!(say(&mut r, "gel blend EX2").contains("from blend"));
+    let hybrid = dmx(&mut r);
+    say(&mut r, "gel blend 100");
+    assert_ne!(dmx(&mut r), hybrid);
 }
