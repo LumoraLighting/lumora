@@ -1,7 +1,12 @@
-//! Sound inputs of this computer: which there are, opening the one that is
-//! wanted, and giving what it hears to who reads [`Samples`]. The channels of
-//! it are mixed to one. macOS and Windows have it, through `cpal`. Elsewhere
-//! there is none.
+//! Sound inputs of this computer: which there are, opening those that are
+//! wanted, and giving what they hear to who reads [`Samples`]. macOS and
+//! Windows have it, through `cpal`. Elsewhere there is none.
+//!
+//! An input is wanted for the beat and by each LTC source of the timecode
+//! tracks, and each device is opened only once. A name can end in `channel N`,
+//! counted from 1, to take that one channel: `Interface channel 2`. Without it
+//! the beat takes all channels mixed to one, and LTC takes channel 1. A device
+//! whose own name ends so is found by that name.
 //!
 //! What touches `cpal` is behind [`Backend`], so that the rest works with a
 //! made-up one.
@@ -12,7 +17,7 @@
 //! it writes into a buffer of fixed size, and what does not fit is dropped.
 //! [`Block::first`] counts what was dropped too, so a gap shows it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -22,12 +27,17 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ltc::Decoder;
+use crate::timecode::Timecode;
+
 /// How often it looks for inputs.
 pub const LOOK: Duration = Duration::from_secs(2);
 /// The most samples that wait to be read: 2.7 seconds at 48 kHz.
 pub const MAX_SAMPLES: usize = 1 << 17;
 /// The most blocks that wait to be read, however short they are.
 pub const MAX_BLOCKS: usize = 1024;
+/// The most channels of an input that are used.
+pub const MAX_CHANNELS: u16 = 64;
 /// The most inputs that are listed.
 pub const MAX_INPUTS: usize = 64;
 /// The most characters of the name of a device that are used.
@@ -44,7 +54,7 @@ pub enum Data<'a> {
     I32(&'a [i32]),
 }
 
-/// Samples of one channel, as they were heard.
+/// Samples of one channel, or of all mixed to one, as they were heard.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     /// Another number each time an input is opened: what came before does not
@@ -74,6 +84,8 @@ struct Head {
 struct Ring {
     stream: u64,
     rate: u32,
+    /// The channels of each frame that are kept.
+    channels: usize,
     base: Instant,
     samples: Box<[AtomicU32]>,
     heads: Box<[Head]>,
@@ -87,12 +99,15 @@ struct Ring {
 }
 
 impl Ring {
-    fn new(stream: u64, rate: u32) -> Ring {
+    fn new(stream: u64, rate: u32, channels: usize) -> Ring {
         Ring {
             stream,
             rate,
+            channels,
             base: Instant::now(),
-            samples: (0..MAX_SAMPLES).map(|_| AtomicU32::new(0)).collect(),
+            samples: (0..MAX_SAMPLES * channels)
+                .map(|_| AtomicU32::new(0))
+                .collect(),
             heads: (0..MAX_BLOCKS).map(|_| Head::default()).collect(),
             written: AtomicUsize::new(0),
             read: AtomicUsize::new(0),
@@ -101,6 +116,7 @@ impl Ring {
         }
     }
 
+    /// The next block, its samples being all channels in turn.
     fn pop(&self) -> Option<Block> {
         let read = self.read.load(Ordering::Relaxed);
         if read == self.written.load(Ordering::Acquire) {
@@ -110,7 +126,10 @@ impl Ring {
         let len = head.len.load(Ordering::Relaxed);
         let taken = self.taken.load(Ordering::Relaxed);
         let samples = (0..len)
-            .map(|i| &self.samples[taken.wrapping_add(i) % MAX_SAMPLES])
+            .flat_map(|i| {
+                let at = taken.wrapping_add(i) % MAX_SAMPLES * self.channels;
+                &self.samples[at..at + self.channels]
+            })
             .map(|sample| f32::from_bits(sample.load(Ordering::Relaxed)))
             .collect();
         let nanos = head.at.load(Ordering::Relaxed) as i64;
@@ -145,14 +164,14 @@ impl Writer {
         // A sample that is not a finite number counts as silence.
         let finite = |v: f32| if v.is_finite() { f64::from(v) } else { 0.0 };
         match data {
-            Data::F32(all) => self.mix(all, at, finite),
-            Data::I16(all) => self.mix(all, at, |v| f64::from(v) / 32768.0),
-            Data::U16(all) => self.mix(all, at, |v| (f64::from(v) - 32768.0) / 32768.0),
-            Data::I32(all) => self.mix(all, at, |v| f64::from(v) / 2_147_483_648.0),
+            Data::F32(all) => self.put(all, at, finite),
+            Data::I16(all) => self.put(all, at, |v| f64::from(v) / 32768.0),
+            Data::U16(all) => self.put(all, at, |v| (f64::from(v) - 32768.0) / 32768.0),
+            Data::I32(all) => self.put(all, at, |v| f64::from(v) / 2_147_483_648.0),
         }
     }
 
-    fn mix<T: Copy>(&mut self, all: &[T], at: Instant, level: impl Fn(T) -> f64) {
+    fn put<T: Copy>(&mut self, all: &[T], at: Instant, level: impl Fn(T) -> f64) {
         let frames = all.chunks_exact(self.channels);
         let count = frames.len();
         let first = self.came;
@@ -168,10 +187,11 @@ impl Writer {
             return;
         }
         for (i, frame) in frames.take(fit).enumerate() {
-            let sum: f64 = frame.iter().map(|&v| level(v)).sum();
-            let mono = (sum / self.channels as f64) as f32;
-            let slot = &ring.samples[self.put.wrapping_add(i) % MAX_SAMPLES];
-            slot.store(mono.to_bits(), Ordering::Relaxed);
+            let start = self.put.wrapping_add(i) % MAX_SAMPLES * ring.channels;
+            let slots = &ring.samples[start..start + ring.channels];
+            for (slot, &v) in slots.iter().zip(frame) {
+                slot.store((level(v) as f32).to_bits(), Ordering::Relaxed);
+            }
         }
         self.put = self.put.wrapping_add(fit);
         let nanos = match at.checked_duration_since(ring.base) {
@@ -187,21 +207,95 @@ impl Writer {
     }
 }
 
-/// The buffer of the input that was opened last.
-type Current = Arc<Mutex<Option<Arc<Ring>>>>;
+/// Who takes what of an open input: the beat if `ltc` is `None`, else the LTC
+/// source with that name. Without a `channel`, all are mixed.
+#[derive(Debug, Clone)]
+struct Tap {
+    ltc: Option<String>,
+    channel: Option<u16>,
+}
+
+/// The buffers of the open inputs, and who takes what of each.
+type Current = Arc<Mutex<Vec<(Arc<Ring>, Vec<Tap>)>>>;
+
+/// The device and the channel that a name means, `listed` being the labels of
+/// the devices: see the top of this file.
+pub fn resolve<'a>(name: &'a str, listed: &[&str]) -> (&'a str, Option<u16>) {
+    let parts = || {
+        let (device, number) = name.rsplit_once(" channel ")?;
+        let number = number.parse().ok()?;
+        let fits = !device.is_empty() && (1..=MAX_CHANNELS).contains(&number);
+        fits.then_some((device, Some(number)))
+    };
+    match listed.contains(&name) {
+        true => (name, None),
+        false => parts().unwrap_or((name, None)),
+    }
+}
 
 /// Where what is heard is read.
 pub struct Samples {
     current: Current,
+    /// What was read and not yet given.
+    waiting: VecDeque<(Option<String>, Block)>,
+    /// The input that is read next.
+    turn: usize,
 }
 
 impl Samples {
-    /// The next block that waits. Nothing wakes who reads, as the callback
-    /// must not: ask again after a while. What was not read of an input is
-    /// gone when another is opened.
+    fn new(current: Current) -> Samples {
+        Samples {
+            current,
+            waiting: VecDeque::new(),
+            turn: 0,
+        }
+    }
+
+    /// The next block that waits, and whose it is: the beat's if `None`, else
+    /// that of the LTC source with this name. Nothing wakes who reads, as the
+    /// callback must not: ask again after a while. What was not read of an
+    /// input is gone when it is closed.
+    pub fn recv(&mut self) -> Option<(Option<String>, Block)> {
+        if self.waiting.is_empty() {
+            let current = lock(&self.current);
+            let count = current.len();
+            let mut empty = 0;
+            while self.waiting.is_empty() && empty < count {
+                self.turn %= count;
+                let (ring, taps) = &current[self.turn];
+                self.turn += 1;
+                let Some(all) = ring.pop() else {
+                    empty += 1;
+                    continue;
+                };
+                empty = 0;
+                for tap in taps {
+                    let frames = all.samples.chunks_exact(ring.channels);
+                    let samples = match tap.channel.map(usize::from) {
+                        Some(n) if n > ring.channels => continue,
+                        Some(n) => frames.map(|f| f[n - 1]).collect(),
+                        None => frames
+                            .map(|f| f.iter().map(|&v| f64::from(v)).sum::<f64>())
+                            .map(|sum| (sum / ring.channels as f64) as f32)
+                            .collect(),
+                    };
+                    let block = Block {
+                        stream: all.stream,
+                        rate: all.rate,
+                        first: all.first,
+                        at: all.at,
+                        samples,
+                    };
+                    self.waiting.push_back((tap.ltc.clone(), block));
+                }
+            }
+        }
+        self.waiting.pop_front()
+    }
+
+    /// Like [`Samples::recv`], for one who knows whose it is.
     pub fn try_recv(&mut self) -> Option<Block> {
-        let ring = lock(&self.current).clone();
-        ring?.pop()
+        self.recv().map(|(_, block)| block)
     }
 }
 
@@ -260,6 +354,8 @@ pub struct Input {
     /// name. The system tells those apart only by their order.
     pub label: String,
     pub state: State,
+    /// How many channels it has, if it is open, else 0.
+    pub channels: u16,
 }
 
 /// The name without control characters and those that change the direction of
@@ -299,7 +395,6 @@ fn labels(names: &[String]) -> Vec<String> {
 }
 
 struct Open<C> {
-    label: String,
     /// How many inputs had this name. When that changes, this may be on
     /// another device than the label says.
     twins: usize,
@@ -310,33 +405,39 @@ struct Open<C> {
     _connection: C,
 }
 
-/// The inputs, and the one that is open.
+/// How it has gone with opening one that is wanted.
+#[derive(Debug, Clone, Default)]
+struct Trouble {
+    /// Why it is not open though it is there.
+    failed: Option<String>,
+    /// How many times in a row it stopped while young, and the looks that are
+    /// still to pass before it is opened again.
+    stops: u32,
+    wait: u32,
+}
+
+/// The inputs, and those that are open.
 pub struct Hub<B: Backend> {
     backend: B,
     /// The labels of those that there are.
     listed: Vec<String>,
-    /// The label of the one to open.
+    /// The name of the one for the beat, and those of the LTC sources.
     wanted: Option<String>,
-    open: Option<Open<B::Connection>>,
-    /// Why the wanted one is not open though it is there.
-    failed: Option<String>,
+    timecode: BTreeSet<String>,
+    /// Both by label.
+    open: BTreeMap<String, Open<B::Connection>>,
+    trouble: BTreeMap<String, Trouble>,
     /// Why nothing could be listed.
     problem: Option<String>,
     current: Current,
     streams: u64,
-    /// How many times in a row the wanted one stopped while young, and the
-    /// looks that are still to pass before it is opened again.
-    stops: u32,
-    wait: u32,
 }
 
 impl<B: Backend> Hub<B> {
     /// Nothing is looked at before [`Hub::scan`].
     pub fn new(backend: B) -> (Hub<B>, Samples) {
         let current = Current::default();
-        let samples = Samples {
-            current: current.clone(),
-        };
+        let samples = Samples::new(current.clone());
         (Hub::with(backend, current), samples)
     }
 
@@ -345,22 +446,27 @@ impl<B: Backend> Hub<B> {
             backend,
             listed: Vec::new(),
             wanted: None,
-            open: None,
-            failed: None,
+            timecode: BTreeSet::new(),
+            open: BTreeMap::new(),
+            trouble: BTreeMap::new(),
             problem: None,
             current,
             streams: 0,
-            stops: 0,
-            wait: 0,
         }
     }
 
-    /// Which to open, by [`Input::label`]. It is done at the next scan.
+    /// Which to open for the beat, by [`Input::label`], with a channel or
+    /// without. It is done at the next scan.
     pub fn set_wanted(&mut self, wanted: Option<String>) {
         if self.wanted != wanted {
-            (self.stops, self.wait) = (0, 0);
+            self.trouble.clear();
         }
         self.wanted = wanted;
+    }
+
+    /// The same for the names of the LTC sources.
+    pub fn set_timecode(&mut self, names: BTreeSet<String>) {
+        self.timecode = names;
     }
 
     /// Why there are no inputs, such as that there is no sound.
@@ -368,10 +474,30 @@ impl<B: Backend> Hub<B> {
         self.problem.as_deref()
     }
 
-    /// Look for inputs, open the wanted one if it is there, and close one that
-    /// is not wanted, is gone, has stopped or has changed its format. One
-    /// that stops again and again right after it is opened is opened less
-    /// often, down to once in [`MAX_WAIT`] looks more.
+    /// Who takes what, by the label of the device.
+    fn taps(&self) -> BTreeMap<String, Vec<Tap>> {
+        let listed: Vec<&str> = self.listed.iter().map(String::as_str).collect();
+        let mut all: BTreeMap<String, Vec<Tap>> = BTreeMap::new();
+        let mut add = |name: &str, ltc: bool| {
+            let (device, channel) = resolve(name, &listed);
+            all.entry(device.to_string()).or_default().push(Tap {
+                ltc: ltc.then(|| name.to_string()),
+                channel: channel.or(ltc.then_some(1)),
+            });
+        };
+        if let Some(name) = &self.wanted {
+            add(name, false);
+        }
+        for name in &self.timecode {
+            add(name, true);
+        }
+        all
+    }
+
+    /// Look for inputs, open the wanted ones that are there, and close those
+    /// that are not wanted, are gone, have stopped or have changed their
+    /// format. One that stops again and again right after it is opened is
+    /// opened less often, down to once in [`MAX_WAIT`] looks more.
     pub fn scan(&mut self) {
         let names = match self.backend.list() {
             Ok(names) => {
@@ -385,51 +511,67 @@ impl<B: Backend> Hub<B> {
         };
         let names = &names[..names.len().min(MAX_INPUTS)];
         self.listed = labels(names);
-        let wanted = self.wanted.as_ref();
-        let at = wanted.and_then(|w| self.listed.iter().position(|l| l == w));
-        let twins = at.map_or(0, |at| {
-            let name = clean(&names[at]);
-            names.iter().filter(|n| clean(n) == name).count()
-        });
-        let keep = match (&self.open, at) {
-            (Some(open), Some(at)) => {
-                Some(&open.label) == self.wanted.as_ref()
-                    && open.twins == twins
-                    && !open.ring.failed.load(Ordering::SeqCst)
+        let taps = self.taps();
+        let there: Vec<(&String, usize, usize)> = taps
+            .keys()
+            .filter_map(|label| {
+                let at = self.listed.iter().position(|l| l == label)?;
+                let name = clean(&names[at]);
+                let twins = names.iter().filter(|n| clean(n) == name).count();
+                Some((label, at, twins))
+            })
+            .collect();
+        let found = |label: &String| there.iter().find(|t| t.0 == label);
+        self.trouble.retain(|label, _| found(label).is_some());
+        // All are closed before another is opened.
+        for (label, mut open) in std::mem::take(&mut self.open) {
+            let failed = open.ring.failed.load(Ordering::SeqCst);
+            let keep = found(&label).is_some_and(|&(_, at, twins)| {
+                open.twins == twins
+                    && !failed
                     // One that cannot be asked now is kept.
                     && self.backend.format(at).map_or(true, |f| f == open.format)
-            }
-            _ => false,
-        };
-        if keep {
-            if let Some(open) = &mut self.open {
+            });
+            let trouble = self.trouble.entry(label.clone()).or_default();
+            if keep {
                 open.young = false;
-                self.stops = 0;
+                trouble.stops = 0;
+                self.open.insert(label, open);
+            } else if open.young && failed {
+                // The first two times it is opened again at once.
+                trouble.stops = trouble.stops.saturating_add(1);
+                trouble.wait = (1 << trouble.stops.saturating_sub(2).min(4)) - 1;
             }
-            return;
         }
-        let stopped = |o: &Open<_>| o.young && o.ring.failed.load(Ordering::SeqCst);
-        if self.open.as_ref().is_some_and(stopped) {
-            // The first two times it is opened again at once.
-            self.stops = self.stops.saturating_add(1);
-            self.wait = (1 << self.stops.saturating_sub(2).min(4)) - 1;
+        self.publish(&taps);
+        for &(label, at, twins) in &there {
+            if self.open.contains_key(label) {
+                continue;
+            }
+            let trouble = self.trouble.entry(label.clone()).or_default();
+            trouble.failed = None;
+            if trouble.wait > 0 {
+                trouble.wait -= 1;
+                trouble.failed = Some("it stops as soon as it is opened".into());
+                continue;
+            }
+            match self.open_at(at, twins) {
+                Ok(open) => {
+                    self.open.insert(label.clone(), open);
+                }
+                Err(e) => self.trouble.entry(label.clone()).or_default().failed = Some(e),
+            }
         }
-        // Closed before another is opened.
-        self.open = None;
-        self.failed = None;
-        let Some(at) = at else {
-            (self.stops, self.wait) = (0, 0);
-            return;
-        };
-        if self.wait > 0 {
-            self.wait -= 1;
-            self.failed = Some("it stops as soon as it is opened".into());
-            return;
-        }
-        match self.open_at(at, twins) {
-            Ok(open) => self.open = Some(open),
-            Err(e) => self.failed = Some(e),
-        }
+        self.publish(&taps);
+    }
+
+    /// Let [`Samples`] read what is open now.
+    fn publish(&self, taps: &BTreeMap<String, Vec<Tap>>) {
+        let all = self.open.iter().filter_map(|(label, open)| {
+            let taps = taps.get(label)?;
+            Some((open.ring.clone(), taps.clone()))
+        });
+        *lock(&self.current) = all.collect();
     }
 
     fn open_at(&mut self, at: usize, twins: usize) -> Result<Open<B::Connection>, String> {
@@ -438,7 +580,8 @@ impl<B: Backend> Hub<B> {
             return Err("it has no usable format".into());
         }
         self.streams += 1;
-        let ring = Arc::new(Ring::new(self.streams, format.rate));
+        let kept = format.channels.min(MAX_CHANNELS);
+        let ring = Arc::new(Ring::new(self.streams, format.rate, kept.into()));
         let mut writer = Writer {
             ring: ring.clone(),
             channels: format.channels.into(),
@@ -449,9 +592,7 @@ impl<B: Backend> Hub<B> {
         let stopped = ring.clone();
         let failed = Box::new(move || stopped.failed.store(true, Ordering::SeqCst));
         let connection = self.backend.open(at, format, came, failed)?;
-        *lock(&self.current) = Some(ring.clone());
         Ok(Open {
-            label: self.listed[at].clone(),
             twins,
             format,
             ring,
@@ -460,34 +601,33 @@ impl<B: Backend> Hub<B> {
         })
     }
 
-    /// The inputs that there are, and the wanted one if it is not there, by
+    /// The inputs that there are, and the wanted ones that are not there, by
     /// label. None when there is a [`Hub::problem`].
     pub fn inputs(&self) -> Vec<Input> {
         if self.problem.is_some() {
             return Vec::new();
         }
-        let state = |label: &String| {
-            if self.open.as_ref().is_some_and(|o| o.label == *label) {
-                return State::Open;
-            }
-            match &self.failed {
-                Some(e) if Some(label) == self.wanted.as_ref() => State::Failed(e.clone()),
-                _ => State::Closed,
+        let input = |label: &String| {
+            let (state, channels) = match self.open.get(label) {
+                Some(open) => (State::Open, open.format.channels),
+                None => match self.trouble.get(label).and_then(|t| t.failed.clone()) {
+                    Some(e) => (State::Failed(e), 0),
+                    None => (State::Closed, 0),
+                },
+            };
+            Input {
+                label: label.clone(),
+                state,
+                channels,
             }
         };
-        let mut all: Vec<Input> = self
-            .listed
-            .iter()
-            .map(|label| Input {
-                label: label.clone(),
-                state: state(label),
-            })
-            .collect();
-        if let Some(wanted) = &self.wanted {
-            if !self.listed.contains(wanted) {
+        let mut all: Vec<Input> = self.listed.iter().map(input).collect();
+        for wanted in self.taps().into_keys() {
+            if !self.listed.contains(&wanted) {
                 all.push(Input {
-                    label: wanted.clone(),
+                    label: wanted,
                     state: State::Missing,
+                    channels: 0,
                 });
             }
         }
@@ -508,10 +648,16 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What a [`Watcher`] is told.
+enum Order {
+    Beat(Option<String>),
+    Timecode(BTreeSet<String>),
+}
+
 /// A thread that scans again and again, until this is dropped.
 pub struct Watcher {
     view: Arc<Mutex<View>>,
-    wanted: Option<Sender<Option<String>>>,
+    orders: Option<Sender<Order>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -527,15 +673,14 @@ impl Watcher {
         mut backend: impl FnMut() -> B + Send + 'static,
     ) -> Result<(Watcher, Samples), String> {
         let current = Current::default();
-        let samples = Samples {
-            current: current.clone(),
-        };
+        let samples = Samples::new(current.clone());
         let view: Arc<Mutex<View>> = Arc::default();
         let (order, orders) = mpsc::channel();
         let told = view.clone();
         let watch = move || {
             let mut hub: Option<Hub<B>> = None;
             let mut wanted = None;
+            let mut timecode = BTreeSet::new();
             // Kept here, so that a new hub does not use a number again.
             let mut streams = 0;
             let mut due = Instant::now();
@@ -548,6 +693,7 @@ impl Watcher {
                             new
                         });
                         hub.set_wanted(wanted.clone());
+                        hub.set_timecode(timecode.clone());
                         hub.scan();
                         View {
                             inputs: hub.inputs(),
@@ -567,8 +713,11 @@ impl Watcher {
                     *lock(&told) = view;
                 }
                 match orders.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                    Ok(new) => {
-                        wanted = new;
+                    Ok(order) => {
+                        match order {
+                            Order::Beat(new) => wanted = new,
+                            Order::Timecode(new) => timecode = new,
+                        }
                         due = Instant::now();
                     }
                     Err(RecvTimeoutError::Timeout) => {}
@@ -580,7 +729,7 @@ impl Watcher {
         let thread = thread.spawn(watch).map_err(|e| format!("sound: {e}"))?;
         let watcher = Watcher {
             view,
-            wanted: Some(order),
+            orders: Some(order),
             thread: Some(thread),
         };
         Ok((watcher, samples))
@@ -588,8 +737,17 @@ impl Watcher {
 
     /// See [`Hub::set_wanted`]. It is done at once.
     pub fn set_wanted(&self, wanted: Option<String>) {
-        if let Some(orders) = &self.wanted {
-            let _ = orders.send(wanted);
+        self.order(Order::Beat(wanted));
+    }
+
+    /// See [`Hub::set_timecode`]. It is done at once.
+    pub fn set_timecode(&self, names: BTreeSet<String>) {
+        self.order(Order::Timecode(names));
+    }
+
+    fn order(&self, order: Order) {
+        if let Some(orders) = &self.orders {
+            let _ = orders.send(order);
         }
     }
 
@@ -602,12 +760,90 @@ impl Watcher {
 impl Drop for Watcher {
     fn drop(&mut self) {
         // The thread ends when nothing can tell it anything.
-        self.wanted = None;
+        self.orders = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
+
+/// How many seconds of a signal without a frame are not LTC. A decoder needs
+/// up to two to give its first.
+const NOT_LTC_S: u64 = 3;
+
+/// Reads the LTC of one source, for as long as its samples follow each other.
+pub struct LtcReader {
+    stream: u64,
+    rate: u32,
+    /// The sample that comes next, and the first one.
+    next: u64,
+    from: u64,
+    decoder: Decoder,
+    /// How many samples up to now are zeros, and are without a frame.
+    zeros: u64,
+    unread: u64,
+}
+
+impl LtcReader {
+    /// For what goes on from `block`.
+    pub fn new(block: &Block) -> LtcReader {
+        LtcReader {
+            stream: block.stream,
+            rate: block.rate,
+            next: block.first,
+            from: block.first,
+            decoder: Decoder::new(block.rate),
+            zeros: 0,
+            unread: 0,
+        }
+    }
+
+    /// Whether `block` goes on where the last one ended.
+    pub fn goes_on(&self, block: &Block) -> bool {
+        (self.stream, self.rate, self.next) == (block.stream, block.rate, block.first)
+    }
+
+    /// Take in a block. Returns each position, and when it was heard, in
+    /// microseconds from [`Block::at`], which can be before it. That is where
+    /// the frame with these numbers began.
+    pub fn hear(&mut self, block: &Block) -> Vec<(Timecode, i64)> {
+        self.next += block.samples.len() as u64;
+        for &v in &block.samples {
+            self.zeros = if v == 0.0 { self.zeros + 1 } else { 0 };
+        }
+        self.unread += block.samples.len() as u64;
+        let mut found = Vec::new();
+        let (from, first, rate) = (self.from, block.first, f64::from(self.rate));
+        let (next, unread) = (self.next, &mut self.unread);
+        self.decoder.push(&block.samples, |position| {
+            let end = from + position.end;
+            *unread = next.saturating_sub(end);
+            let (num, den) = position.time.rate().per_second();
+            // Backwards, a frame ends where it began.
+            let length = match position.backwards {
+                true => 0.0,
+                false => f64::from(den) / f64::from(num),
+            };
+            let after = (end as i64 - first as i64) as f64 / rate - length;
+            found.push((position.time, (after * 1e6).round() as i64));
+        });
+        found
+    }
+
+    /// Whether only zeros have come for long.
+    pub fn silent(&self) -> bool {
+        self.zeros >= ZEROS_S * u64::from(self.rate)
+    }
+
+    /// Whether a signal has come for long with no LTC in it.
+    pub fn not_ltc(&self) -> bool {
+        let rate = u64::from(self.rate);
+        self.unread >= NOT_LTC_S * rate && self.zeros < rate
+    }
+}
+
+/// How many seconds of nothing but zeros are said to be a problem.
+pub const ZEROS_S: u64 = 5;
 
 /// Which sound the level of is followed, as on the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

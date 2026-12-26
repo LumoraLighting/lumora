@@ -1550,6 +1550,8 @@ fn desk(
     let mut sound = sound.map_err(|e| println!("error: {e}")).ok();
     // The sound input that was last asked for.
     let mut hearing = None;
+    // And the sound inputs for LTC.
+    let mut reading = BTreeSet::new();
     // The inputs that were last asked for.
     let mut chosen = BTreeSet::new();
     if let Some((feed, _)) = &midi {
@@ -1631,6 +1633,11 @@ fn desk(
                 hearing = runner.sound_input().map(String::from);
                 watcher.set_wanted(hearing.clone());
             }
+            let ltc = runner.timecode_inputs();
+            if ltc != reading {
+                watcher.set_timecode(ltc.clone());
+                reading = ltc;
+            }
             let (more, wrong) = runner.listen(samples, 0);
             more_sound = more;
             failed.extend(wrong);
@@ -1661,8 +1668,9 @@ fn desk(
                 .as_ref()
                 .is_some_and(|(feed, _)| !feed.waiting().is_empty());
         let until = if more { Instant::now() } else { until };
-        // A level that is followed changes often.
-        let until = match sound.is_some() && runner.follows_sound() {
+        // A level that is followed changes often, and timecode must not wait.
+        let often = runner.follows_sound() || !reading.is_empty();
+        let until = match sound.is_some() && often {
             true => until.min(Instant::now() + Duration::from_millis(10)),
             false => until,
         };
