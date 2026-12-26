@@ -691,3 +691,214 @@ fn the_history_names_each_user_and_the_desk() {
     let wanted = wanted.map(|(who, from, what)| (who.into(), from.into(), what.into()));
     assert_eq!(made_by(&r), wanted);
 }
+
+/// A runner that knows these users, who may change.
+fn with_users(name: &str, names: &[&str]) -> (Runner, Users) {
+    let home = home(name);
+    std::fs::create_dir_all(&home).unwrap();
+    let (users, _) = Users::open(&home);
+    for name in names {
+        tell(&users, &format!("add {name} change")).unwrap();
+    }
+    let mut r = runner();
+    r.set_users(Users::open(&home).0);
+    (r, users)
+}
+
+fn say(r: &mut Runner, line: &str) -> Result<String, String> {
+    match r.command(line, 0)? {
+        Reply::Text(text) => Ok(text),
+        _ => panic!("{line}"),
+    }
+}
+
+/// The values in the programmer that is this user's, as the show keeps them:
+/// unit, attribute, value and preset.
+fn of_user(r: &Runner, name: &str) -> Value {
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    let mut all = show["programmers"].as_object().unwrap().values();
+    let theirs = all.find(|h| h["user"] == name);
+    theirs.map_or(Value::Null, |h| h["values"].clone())
+}
+
+fn of_number(r: &Runner, number: u64) -> Value {
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    show["programmers"][number.to_string()]["values"].clone()
+}
+
+#[test]
+fn a_programmer_is_given_to_a_user() {
+    let (mut r, _) = with_users("give", &["Kim", "Bo"]);
+    for line in ["f 1", "dimmer 40", "preset Low", "use Low", "f 3", "pan 20"] {
+        r.command(line, 0).unwrap();
+    }
+    let source = of_number(&r, 1);
+    assert!(source[0][3].is_string(), "{source}");
+
+    // Kim has none yet, and gets one.
+    assert_eq!(of_user(&r, "Kim"), Value::Null);
+    let reply = say(&mut r, "programmer give 1 kim").unwrap();
+    assert_eq!(
+        reply,
+        "programmer 2 Kim of Kim has a copy of the values of programmer 1"
+    );
+    assert_eq!(of_user(&r, "Kim"), source);
+    assert_eq!(of_number(&r, 1), source);
+    // The one at the computer stays in theirs.
+    assert!(programmers(&r.view(0).unwrap())[0].2);
+    // It is one undo step, which takes away the programmer too.
+    r.command("undo", 0).unwrap();
+    assert_eq!(of_user(&r, "Kim"), Value::Null);
+    assert_eq!(of_number(&r, 1), source);
+    r.command("redo", 0).unwrap();
+    assert_eq!(of_user(&r, "Kim"), source);
+
+    // What Kim had is replaced, not added to.
+    run(&mut r, "Kim", &["clear", "f 2", "dimmer 70"]).unwrap();
+    let had = of_user(&r, "Kim");
+    say(&mut r, "programmer give 1 Kim").unwrap();
+    assert_eq!(of_user(&r, "Kim"), source);
+    r.command("undo", 0).unwrap();
+    assert_eq!(of_user(&r, "Kim"), had);
+
+    // A user who may change gives too, from any programmer.
+    run(&mut r, "Bo", &["programmer give Kim Bo"]).unwrap();
+    assert_eq!(of_user(&r, "Bo"), had);
+    assert_eq!(of_user(&r, "Kim"), had);
+}
+
+#[test]
+fn a_paused_programmer_stays_paused_when_given_to() {
+    let (mut r, _) = with_users("give-paused", &["Kim"]);
+    run(&mut r, "Kim", &["f 2", "dimmer 70", "programmer pause Kim"]).unwrap();
+    r.command("f 1", 0).unwrap();
+    r.command("dimmer 40", 0).unwrap();
+    let reply = say(&mut r, "programmer give 1 Kim").unwrap();
+    assert!(reply.ends_with("is paused, so no lamp shows it"), "{reply}");
+    assert_eq!(of_user(&r, "Kim"), of_number(&r, 1));
+    r.command("programmer pause 1", 0).unwrap();
+    assert_eq!(output(&r), [0, 0, 0]);
+    run(&mut r, "Kim", &["programmer on Kim"]).unwrap();
+    assert_eq!(output(&r), [40, 0, 0]);
+}
+
+#[test]
+fn a_user_takes_back_only_what_they_gave() {
+    let (mut r, _) = with_users("give-undo", &["Kim", "Bo"]);
+    run(&mut r, "Kim", &["f 2", "dimmer 20"]).unwrap();
+    let had = of_user(&r, "Kim");
+    r.command("f 1", 0).unwrap();
+    r.command("dimmer 40", 0).unwrap();
+    say(&mut r, "programmer give 1 Kim").unwrap();
+    // Not Kim's to take back, though it is in Kim's programmer.
+    let e = run(&mut r, "Kim", &["undo"]).unwrap_err();
+    assert!(e.contains("you did yourself"), "{e}");
+    r.command("undo", 0).unwrap();
+    run(&mut r, "Bo", &["programmer give 1 Kim"]).unwrap();
+    run(&mut r, "Kim", &["undo"]).unwrap_err();
+    run(&mut r, "Bo", &["undo"]).unwrap();
+    assert_eq!(of_user(&r, "Kim"), had);
+}
+
+#[test]
+fn a_programmer_is_given_only_to_a_user_there_is() {
+    let (mut r, users) = with_users("give-names", &["Kim Berg", "7", "Berg", "Wash Kim"]);
+    r.command("f 1", 0).unwrap();
+    r.command("dimmer 40", 0).unwrap();
+    let before = r.show();
+    for (line, wrong) in [
+        ("programmer give 1 Eve", "there is no user Eve."),
+        ("programmer give 9 Berg", "no programmer 9."),
+        ("programmer give Nothing Berg", "no programmer Nothing."),
+    ] {
+        let e = say(&mut r, line).unwrap_err();
+        assert!(e.starts_with(wrong), "{line}: {e}");
+    }
+    assert!(say(&mut r, "programmer give 1").is_err());
+    assert_eq!(r.show(), before);
+
+    // A name with spaces, and a user whose name is a number.
+    say(&mut r, "programmer give 1 kim berg").unwrap();
+    assert_eq!(of_user(&r, "Kim Berg"), of_number(&r, 1));
+    say(&mut r, "programmer give 1 7").unwrap();
+    assert_eq!(of_user(&r, "7"), of_number(&r, 1));
+    r.command("programmer 1 Front Wash", 0).unwrap();
+    say(&mut r, "programmer give Front Wash Berg").unwrap();
+    assert_eq!(of_user(&r, "Berg"), of_number(&r, 1));
+
+    // Front Wash and Kim, or Front and Wash Kim: the number says which.
+    r.command("programmer new Front", 0).unwrap();
+    tell(&users, "add Kim change").unwrap();
+    let before = r.show();
+    let e = say(&mut r, "programmer give Front Wash Kim").unwrap_err();
+    assert!(e.contains("more than one way"), "{e}");
+    assert_eq!(r.show(), before);
+    say(&mut r, "programmer give 1 Wash Kim").unwrap();
+    assert_eq!(of_user(&r, "Wash Kim"), of_number(&r, 1));
+
+    // One who is removed gets none, though their programmer is there.
+    tell(&users, "remove Berg").unwrap();
+    let e = say(&mut r, "programmer give 1 Berg").unwrap_err();
+    assert!(e.starts_with("there is no user Berg."), "{e}");
+}
+
+#[test]
+fn a_programmer_is_given_only_by_the_desk_and_who_may_change() {
+    let (mut r, _) = with_users("give-may", &["Kim", "Bo"]);
+    r.command("f 1", 0).unwrap();
+    r.command("dimmer 40", 0).unwrap();
+    let give = "programmer give 1 Kim";
+    for right in [Right::Look, Right::Play] {
+        let e = r
+            .work_as("Bo", at("Bo"), right, None, &[give.into()])
+            .unwrap_err();
+        assert!(e.contains("right to change"), "{e}");
+    }
+    assert_eq!(needs(give), Ok(Right::Change));
+
+    // Also a program that may change.
+    let (mut apps, _) = Apps::open(&home("give-apps"));
+    let order = apps::order("eve change").unwrap().unwrap();
+    let key = apps.order(order).unwrap().1.unwrap();
+    let want = Want::Run {
+        lines: vec![give.into()],
+        task: None,
+    };
+    let answer = apps.answer(&key, want, &mut r, None).unwrap();
+    let e = answer["error"].as_str().unwrap();
+    assert!(e.contains("cannot give a programmer"), "{e}");
+
+    // It is not kept for later, by anybody.
+    r.command("song add One", 0).unwrap();
+    for line in [
+        format!("key T {give}"),
+        format!("song 1 do {give}"),
+        format!("map cc:1:1 do {give}"),
+        format!("map cc:1:1 let go {give}"),
+    ] {
+        assert!(r.command(&line, 0).is_err(), "{line}");
+        assert!(run(&mut r, "Bo", &[&line]).is_err(), "{line}");
+    }
+    r.command("record", 0).unwrap();
+    r.command(give, 0).unwrap();
+    // It is not in the macro, so there is nothing to keep.
+    assert!(r.command("macro Give", 0).is_err());
+    r.command("record off", 0).unwrap();
+    r.command("record", 0).unwrap();
+    r.command("f 2", 0).unwrap();
+    r.command("macro Other", 0).unwrap();
+    assert!(r.command(&format!("add Other {give}"), 0).is_err());
+
+    // Also in a show file that was edited by hand.
+    r.command("song 1 do g", 0).unwrap();
+    let mut show: Value = serde_json::from_str(&r.show()).unwrap();
+    show["songs"][0]["command"] = json!([{ "text": give }]);
+    show["macros"]["macro-1"] = json!([[{ "text": give }]]);
+    let mut again = reopened(&show.to_string());
+    again.set_users(Users::open(&home("give-may-again")).0);
+    for line in ["song go 1", "run Other"] {
+        let e = say(&mut again, line).unwrap_err();
+        assert!(e.contains("cannot"), "{line}: {e}");
+    }
+    assert_eq!(of_user(&again, "Kim"), of_user(&r, "Kim"));
+}

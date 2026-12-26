@@ -173,6 +173,11 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Values,
+        "programmer give PROGRAMMER USER",
+        "Give a user a copy of the values of a programmer",
+    ),
+    a(
+        Values,
         "programmer only PROGRAMMER [SECONDS]",
         "Work in this programmer and pause the others",
     ),
@@ -1065,7 +1070,7 @@ const MORE: &[(&str, &str)] = &[
     ("family", "for example family TYPE Robe T, with TYPE as types shows it. It is for that type alone, so each mode has its own. What is said here goes before the families known from the start"),
     ("output", "for example output 1 thru 4 sacn, or output all artnet 10.0.0.5. UNIVERSE is the number there of the first one, and Art-Net counts from 0"),
     ("release", "off is as cues without a time"),
-    ("programmer", "each holds its own values. A paused one keeps them and changes no light. With SECONDS the light fades. The one with the highest priority wins, then the one that is worked in"),
+    ("programmer", "each holds its own values. A paused one keeps them and changes no light. With SECONDS the light fades. The one with the highest priority wins, then the one that is worked in. give puts a copy of the values of PROGRAMMER into the programmer of USER, in place of what it had, and makes one if they have none. One that is paused stays paused. A PROGRAMMER that begins with a number is that number, and all after it is USER. With a name, it must be clear where it ends and the name of the user begins, else use the number. It cannot be kept for later, so not in a macro, key, button, song or map, and other programs cannot do it"),
     ("freeze", "as on grandMA3. Without it, a cue that sets the same as you takes it from the programmer"),
     ("priority", "a list with a higher one wins, 5 is normal. PART is dimmer, position, colour, beam, an attribute or a feature group"),
     ("feature", "for example feature gobos gobo_wheel_1. It can then have a priority in a list, and a time or shift in a cue"),
@@ -1325,6 +1330,13 @@ pub fn snapshot_change(rest: &str) -> Option<(&str, &str)> {
     matches!(last, "save" | "off").then(|| (which.trim_end(), last))
 }
 
+/// Whether this is `programmer give`, which is only done by the person at the
+/// computer or a user on the network, at once. It is never kept for later.
+pub fn is_give(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    words.next() == Some("programmer") && words.next() == Some("give")
+}
+
 /// Whether a macro can do this: all but what is about files or only tells
 /// something, and what changes a macro, a key, an input or the setlist, chooses
 /// inputs, or goes back.
@@ -1337,7 +1349,10 @@ pub fn is_step(line: &str) -> bool {
     ]
     .contains(&word);
     let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);
-    !(not || tells || same.any(|a| a.kind == File || (a.kind == Tell && a.form == line)))
+    !(not
+        || tells
+        || is_give(line)
+        || same.any(|a| a.kind == File || (a.kind == Tell && a.form == line)))
 }
 
 /// For the page.

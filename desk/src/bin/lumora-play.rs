@@ -1051,6 +1051,7 @@ fn run(args: Args) -> Result<(), String> {
     if let Some(e) = wrong {
         println!("No user is let in: {e}");
     }
+    runner.set_users(Users::open(&home_folder).0);
     let (mut host, wrong) = Host::open(vec![folder, own.clone()], home, &runner);
     if let Some(e) = wrong {
         println!("No plugins are started: {e}");
