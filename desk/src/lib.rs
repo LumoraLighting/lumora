@@ -21,6 +21,7 @@ pub mod gdtf;
 pub mod hands;
 pub mod history;
 pub mod keys;
+pub mod locks;
 pub mod macros;
 pub mod masters;
 pub mod mcp;

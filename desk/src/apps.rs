@@ -312,6 +312,7 @@ impl Apps {
         let Known { on, apps } = &mut self.known;
         let mut found = apps.iter_mut().filter(|(_, app)| same(&app.key, key));
         let (name, app) = found.next().filter(|_| *on).ok_or(NOBODY)?;
+        runner.program_seen(name);
         match want {
             Want::Hello => Ok(json!({ "name": name, "may": app.may })),
             Want::Actions => Ok(actions_for(app.may)),

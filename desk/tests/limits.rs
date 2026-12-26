@@ -669,6 +669,21 @@ const LINES: &[(&str, &[&str])] = &[
         &["output 1 add artnet 127.0.0.1"],
     ),
     ("output UNIVERSES off|default", &["output 1 off"]),
+    // They change nothing in the show. A user with limits can lock only what
+    // they may change all of, see `limits_hold_for_locks`, and unlocks only
+    // their own.
+    ("lock cue CUE [LIST]", &["lock cue 1", "lock cue 1 2"]),
+    ("lock list LIST", &["lock list 2", "lock list 3"]),
+    (
+        "lock group|preset|effect|macro|snapshot NUMBER",
+        &["lock group 1", "lock preset 1", "lock macro 1"],
+    ),
+    ("unlock cue CUE [LIST]", &["unlock cue 1"]),
+    ("unlock list LIST", &["unlock list 2"]),
+    (
+        "unlock group|preset|effect|macro|snapshot NUMBER",
+        &["unlock preset 1"],
+    ),
 ];
 
 /// Lamps, families and lists of each user. `None` is all.
@@ -755,6 +770,8 @@ impl Desk {
         for line in SETUP {
             run(&mut r, line);
         }
+        // Past the time in which what was just made is still the computer's.
+        r.set_clock(|| Instant::now() + Duration::from_secs(60));
         Desk { r, home }
     }
 
@@ -1334,6 +1351,8 @@ fn the_computer_and_users_without_limits_are_as_before() {
 fn a_cue_of_theirs_does_not_break_a_chain_of_others() {
     let mut desk = Desk::limited("chain");
     desk.work("Kim", &["f 1", "dimmer 3", "store 1.5"]).unwrap();
+    // It is Kim's for a while, see `locks.rs`.
+    run(&mut desk.r, "unlock cue 1.5");
     run(&mut desk.r, "delete cue 1.5");
     run(&mut desk.r, "follow 1 3");
     refused(&mut desk, "Kim", &["f 1", "dimmer 3", "store 1.5"]);
@@ -1436,4 +1455,24 @@ fn a_group_that_is_not_in_the_show_gives_nothing() {
     let mut desk = Desk::limited("gone");
     run(&mut desk.r, "delete group 1");
     refused(&mut desk, "Kim", &["f 1", "dimmer 3"]);
+}
+
+#[test]
+fn limits_hold_for_locks() {
+    let mut desk = Desk::limited("locks");
+    // Cue 1 of list 1 and preset 1 have lamps of others, and a group, a macro
+    // and a snapshot nothing that a limit is about.
+    for line in [
+        "lock cue 1",
+        "lock list 1",
+        "lock preset 1",
+        "lock group 1",
+        "lock macro 1",
+        "lock snapshot 1",
+    ] {
+        refused(&mut desk, "Kim", &[line]);
+    }
+    desk.work("Kim", &["lock preset 2"]).unwrap();
+    refused(&mut desk, "Max", &["lock list 2"]);
+    desk.work("Max", &["lock list 3"]).unwrap();
 }

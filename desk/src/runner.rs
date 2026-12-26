@@ -51,6 +51,7 @@ use crate::families::Families;
 use crate::hands::{Hands, Values};
 use crate::history::{History, Made, Refused, Snapshot};
 use crate::keys::{Line, Piece};
+use crate::locks::Person;
 use crate::macros;
 use crate::masters::Scope;
 use crate::midi;
@@ -561,6 +562,16 @@ fn may_do(name: &str, right: Right, line: &str) -> Result<(), String> {
             needs.word(),
             right.word()
         )),
+    }
+}
+
+/// Whether this one line can do more than one thing that could be refused.
+fn is_many(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    match words.next() {
+        Some("run") => true,
+        Some("song") => is_song_order(&words.collect::<Vec<_>>().join(" ")),
+        _ => false,
     }
 }
 
@@ -1520,6 +1531,18 @@ impl Runner {
 
     /// Run one command line. A failed command changes nothing.
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
+        if !self.dry {
+            let who = Person::of(self.editor.made());
+            self.editor.locks.seen(&who);
+            // It does more than one thing, and a lock can be in the way of a
+            // later one.
+            if is_many(line) && self.editor.locks.others(&who) {
+                let refused = self.rehearse(&who, |r| r.command(line, now_us).err());
+                if let Some(Some(e)) = refused {
+                    return Err(e);
+                }
+            }
+        }
         let before = self.editor.revision();
         let heard = self.sound_input().map(String::from);
         let follow = self.sound_follow();
@@ -1544,12 +1567,14 @@ impl Runner {
             self.song_taken_out(text.strip_prefix("redone: ").unwrap_or(line));
         }
         self.follow_song();
-        // A new input is heard anew, and the beat of it is as it is.
-        if self.sound_input() != heard.as_deref() {
+        // A new input is heard anew, and the beat of it is as it is. Not for
+        // what is only tried.
+        if !self.dry && self.sound_input() != heard.as_deref() {
             self.sound_scale = 1.0;
             self.ear = None;
         }
-        if self.sound_input() != heard.as_deref() || self.sound_follow() != follow {
+        let changed = self.sound_input() != heard.as_deref() || self.sound_follow() != follow;
+        if !self.dry && changed {
             self.forget_level();
             // At once, so that what the next command sets is not taken back. If
             // the engine does not take it, `listen` tries again.
@@ -2244,7 +2269,12 @@ impl Runner {
         let there = place.take().unwrap_or_else(|| self.editor.nowhere());
         self.editor.set_place(there);
         self.editor.set_from(&format!("app {name}"));
-        let (done, error) = self.work(Some(gesture), lines, &may);
+        let who = Person::Program(name.to_string());
+        self.editor.locks.seen(&who);
+        let (done, error) = match self.locked_out(lines) {
+            Err(e) => (Vec::new(), Some(format!("{e}. Nothing was done"))),
+            Ok(()) => self.work(Some(gesture), lines, &may),
+        };
         *place = Some(self.editor.place());
         self.editor.set_place(here);
         self.editor.set_made(made);
@@ -2289,6 +2319,19 @@ impl Runner {
         make: bool,
         what: impl FnOnce(&mut Runner) -> T,
     ) -> Result<T, String> {
+        self.editor.locks.seen(&Person::User(name.to_string()));
+        self.in_seat(name, from, make, what)
+    }
+
+    /// [`Runner::as_user`] for what goes on by itself, so that they are not
+    /// taken to be here.
+    fn in_seat<T>(
+        &mut self,
+        name: &str,
+        from: &str,
+        make: bool,
+        what: impl FnOnce(&mut Runner) -> T,
+    ) -> Result<T, String> {
         let hand = self.editor.hand_of(&users::programmer_name(name), make)?;
         let made = self.editor.made().clone();
         // The history names them, and the address they came from.
@@ -2324,6 +2367,7 @@ impl Runner {
     pub fn forget_user(&mut self, name: &str) {
         let is_it = |other: &str| users::same_name(other, name);
         self.seats.retain(|user, _| !is_it(user));
+        self.editor.locks.forget(&Person::User(name.to_string()));
         self.waiting
             .retain(|w| !w.user.as_deref().is_some_and(is_it));
     }
@@ -2351,7 +2395,13 @@ impl Runner {
         });
         let (mut done, error) = self.as_user(name, from, right > Right::Look, |runner| {
             runner.from_input = true;
-            let refused = runner.rehearse(|r| r.work(gesture, lines, &may).1);
+            let who = Person::of(runner.editor.made());
+            let locked = lines.iter().any(|l| is_many(l)) || lines.len() > 1;
+            let tried = runner.editor.limited() || locked && runner.editor.locks.others(&who);
+            let refused = match tried {
+                true => runner.rehearse(&who, |r| r.work(gesture, lines, &may).1),
+                false => None,
+            };
             let worked = match refused {
                 Some(e) => (Vec::new(), e.map(|e| format!("{e}. Nothing was done"))),
                 None => runner.work(gesture, lines, &may),
@@ -2366,11 +2416,12 @@ impl Runner {
         Ok(last["reply"].as_str().unwrap_or_default().to_string())
     }
 
-    /// Try what a user with limits asks for and go back, with nothing sent to
-    /// the engine and no macro waiting, so that nothing of it is done if the
-    /// limits refuse a part. Returns what the trial gave if they did.
-    fn rehearse<T>(&mut self, run: impl FnOnce(&mut Runner) -> T) -> Option<T> {
-        if !self.editor.limited() {
+    /// Try what `who` asks for and go back, with nothing sent to the engine and
+    /// no macro waiting, so that nothing of it is done if the limits or a lock
+    /// refuse a part. Returns what the trial gave if they did.
+    fn rehearse<T>(&mut self, who: &Person, run: impl FnOnce(&mut Runner) -> T) -> Option<T> {
+        // Not in a trial, and not when nothing could refuse it.
+        if self.dry || !(self.editor.limited() || self.editor.locks.others(who)) {
             return None;
         }
         let trial = self.editor.trial();
@@ -2384,6 +2435,38 @@ impl Runner {
         self.editor.end_trial(trial);
         (self.waiting, self.song, self.macros_run) = (waiting, song, macros_run);
         denied.then_some(done)
+    }
+
+    /// Refuse lines that are done together if a lock is in the way of one of
+    /// them, before any is done.
+    pub fn locked_out(&mut self, lines: &[String]) -> Result<(), String> {
+        let who = Person::of(self.editor.made());
+        let many = lines.len() > 1 || lines.iter().any(|l| is_many(l));
+        if !many || !self.editor.locks.others(&who) {
+            return Ok(());
+        }
+        let refused = self.rehearse(&who, |r| {
+            let done = lines.iter().try_for_each(|l| r.command(l, 0).map(drop));
+            done.err()
+        });
+        refused.flatten().map_or(Ok(()), Err)
+    }
+
+    /// The page at this computer has asked for the state, so the person there
+    /// is here.
+    pub fn desk_seen(&mut self) {
+        self.editor.locks.seen(&Person::Desk);
+    }
+
+    /// Another program has asked for something.
+    pub fn program_seen(&mut self, name: &str) {
+        let who = Person::Program(name.to_string());
+        self.editor.locks.seen(&who);
+    }
+
+    /// Another clock for the locks, to test them.
+    pub fn set_clock(&mut self, now: impl Fn() -> Instant + Send + Sync + 'static) {
+        self.editor.locks.set_clock(Arc::new(now));
     }
 
     /// Refuse what a user with limits cannot do at all.
@@ -2633,7 +2716,13 @@ impl Runner {
             };
             let job = self.waiting.remove(i);
             let done = match job.user.clone() {
-                None => self.go_on_with(job, now_us),
+                None => {
+                    let who = Person::of(&job.made);
+                    match self.rehearse(&who, |r| r.go_on_with(job.clone(), now_us)) {
+                        Some(refused) => refused,
+                        None => self.go_on_with(job, now_us),
+                    }
+                }
                 // Removed by another Lumora, so their limits are gone too.
                 Some(name) if job.listed && !self.listed(&name) => Err(format!(
                     "{name} is no user any more, so their macro stopped"
@@ -2641,9 +2730,10 @@ impl Runner {
                 Some(name) => {
                     // It goes on from the address it was started from.
                     let from = job.made.from.clone();
-                    self.as_user(&name, &from, true, |r| {
-                        // The limits or the show can have changed.
-                        match r.rehearse(|r| r.go_on_with(job.clone(), now_us)) {
+                    let who = Person::of(&job.made);
+                    self.in_seat(&name, &from, true, |r| {
+                        // The limits, the locks or the show can have changed.
+                        match r.rehearse(&who, |r| r.go_on_with(job.clone(), now_us)) {
                             Some(refused) => refused,
                             None => r.go_on_with(job, now_us),
                         }
@@ -2730,6 +2820,10 @@ impl Runner {
         };
         if let Some(what) = over_all {
             self.unlimited(what)?;
+            // These need no lock, and a trial sends nothing.
+            if self.dry {
+                return Ok(Reply::Text(String::new()));
+            }
         }
         // First of all, so that no other problem can stand in the way.
         if let ("master", Some((which, level))) = (word, rest.trim().rsplit_once(' ')) {

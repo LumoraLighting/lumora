@@ -727,6 +727,28 @@ pub const ACTIONS: &[Action] = &[
         "release SECONDS|off [LIST]",
         "How long a cue list fades out",
     ),
+    a(
+        Things,
+        "lock cue CUE [LIST]",
+        "Keep a cue from being changed by others",
+    ),
+    a(
+        Things,
+        "lock list LIST",
+        "Keep a cue list from being changed by others",
+    ),
+    a(
+        Things,
+        "lock group|preset|effect|macro|snapshot NUMBER",
+        "Keep a group, preset, effect, macro or snapshot from being changed by others",
+    ),
+    a(Things, "unlock cue CUE [LIST]", "Unlock a cue"),
+    a(Things, "unlock list LIST", "Unlock a cue list"),
+    a(
+        Things,
+        "unlock group|preset|effect|macro|snapshot NUMBER",
+        "Unlock a group, preset, effect, macro or snapshot",
+    ),
     a(Things, "submaster [NUMBER] NAME", "Make a master"),
     a(
         Things,
@@ -1072,6 +1094,8 @@ pub const ACTIONS: &[Action] = &[
 
 /// More about some of the words.
 const MORE: &[(&str, &str)] = &[
+    ("lock", "what you change is yours until 30 seconds after your last change of it, and others cannot change it, also not by undo. lock keeps it until unlock, or until you have been away for a minute. A cue list covers its cues. A name can stand for NUMBER. Nothing keeps anything from being played, and no lock is in the show or lasts over a restart"),
+    ("unlock", "opens what you have. The person at the computer can also open what others have"),
     ("f", "for example f 1 thru 12, f 1 5 9, f Front, f group 2, or f 25.1 thru 25.4 for cells"),
     ("sort", "from the lowest x, y or z to the highest, and with down the other way. Those at the same place keep their order, and units without a place come last. A cell hangs where its unit does. FIRST thru LAST and effects that are started after it follow the new order. A running effect takes it with spread"),
     ("select", "the units whose beam meets the floor, z = 0, at most RADIUS metres from X Y, in place of the selection and in unit order. The beam is taken from what is sent now, with effects and offsets. A unit without pan and tilt points down as it is turned. Units without a place, with pan or tilt that are not in degrees, under the floor or with a beam that does not go down are not selected. X and Y are metres, from -1000 to 1000, and RADIUS from 0 to 1000. How bright a unit is does not matter"),
@@ -1369,7 +1393,7 @@ pub fn is_step(line: &str) -> bool {
     let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
     let not = [
         "undo", "redo", "record", "macro", "add", "insert", "cut", "key", "map", "song", "midi",
-        "sound", "backup", "main",
+        "sound", "backup", "main", "lock", "unlock",
     ]
     .contains(&word);
     let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);
