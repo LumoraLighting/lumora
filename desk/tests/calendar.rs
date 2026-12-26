@@ -147,6 +147,29 @@ fn the_desk_brings_a_deleted_entry_back() {
 }
 
 #[test]
+fn uses_names_the_calendar_entry() {
+    let mut show = Show::default();
+    let id = show.macros.make("Blackout").unwrap();
+    let entry = Entry {
+        command: vec![Piece::Text("run".into()), Piece::Macro(id)],
+        ..at_six()
+    };
+    show.set_calendar_entry("Closing", entry).unwrap();
+    let mut desk = Runner::load(
+        include_str!("../../rigs/iforte-ltx-24/patch.json"),
+        include_str!("../../rigs/iforte-ltx-24/fixtures.json"),
+        include_str!("../../profiles/robe-iforte-ltx-mode-1.json"),
+        &show.dumps(),
+        0,
+    )
+    .unwrap();
+    match desk.command("uses macro 1", 0) {
+        Ok(Reply::Text(text)) => assert_eq!(text, "In the calendar entry Closing"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn there_is_a_most_of_entries() {
     let mut show = Show::default();
     for n in 1..=MAX_ENTRIES {

@@ -11187,7 +11187,7 @@ impl State {
         ))
     }
 
-    /// Which keys, macros, songs and inputs are for this, to put after an answer.
+    /// Which keys, macros, songs, calendar entries and inputs are for this, to put after an answer.
     fn on_keys(&self, is: impl Fn(&Piece) -> bool) -> String {
         let keys = self.show.keys.0.iter();
         let keys = keys.filter(|(_, line)| line.iter().any(&is));
@@ -11207,6 +11207,12 @@ impl State {
         let songs: Vec<&str> = songs.map(|s| s.name.as_str()).collect();
         if !songs.is_empty() {
             found += &format!(". In the song {}", songs.join(", "));
+        }
+        let entries = self.show.calendar.iter();
+        let entries = entries.filter(|(_, e)| e.holds.command.iter().any(&is));
+        let entries: Vec<&str> = entries.map(|(_, e)| e.about.name.as_str()).collect();
+        if !entries.is_empty() {
+            found += &format!(". In the calendar entry {}", entries.join(", "));
         }
         let controls = self.show.controls.0.iter();
         let controls = controls.filter(|(_, control)| match control {
