@@ -59,7 +59,7 @@ Without --unicast, the show says where each universe goes, see output. In a new 
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
 --network also serves it on this address of this computer, for users on the network, each with their key, see user. Nothing of it is encrypted.
---offer listens on this address of this computer for backups, and prints the key that they need. The key is kept in the file offer-key next to the engine's files; delete it for a new one.
+--offer listens on this address of this computer for backups, and prints the key that they need. The key is kept in the file offer-key next to the engine's files. Deleting it gives a new one, but a backup with the old key may hold the light: see to the backup first.
 A backup gets the show and what is live, and can change nothing while this computer sends. Nothing of it is encrypted.
 With --offer and --send, nothing is sent for up to five seconds after the start, or after this computer has not run for more than two seconds, for example after sleep. If a backup says that it has the light,
 nothing is sent until you type main take here, which gets the show and what is live from it. main take anyway takes over also if the show here differs, or sends what is here if the backup is not heard.
@@ -594,28 +594,40 @@ fn begin(
             ));
         }
         Some(client) => client,
-        None => launch(Config {
-            show: show.clone(),
-            rate,
-            send: Some(send.clone()),
-            file: Some(file),
-            offer: offer.clone(),
-            backup: false,
-        })?,
+        None => {
+            // Of an engine that is gone.
+            follow::forget_taken(&file);
+            launch(Config {
+                show: show.clone(),
+                rate,
+                send: Some(send.clone()),
+                file: Some(file.clone()),
+                offer: offer.clone(),
+                backup: false,
+            })?
+        }
     };
     let offered = client.welcome.offer.clone();
     let now = client.welcome.send.clone().unwrap_or(send.clone());
     runner.connect(client)?;
     runner.set_id(&show);
-    if resumed {
-        println!("The engine was still running, and the light went on");
-    }
     // It may be that a backup has the light.
-    let first = match offered.is_some() && !resumed {
-        true => "Once no backup says that it has the light: ",
-        false => "",
-    };
-    println!("{first}SENDING universes {:?} {now}", runner.universes());
+    let main = runner.backups().map_or(Standby::Sends, |(_, _, main)| main);
+    let holds = waits(main) || main == Standby::Listens;
+    if resumed {
+        follow::tell_taken_again(&file);
+        match holds {
+            true => println!("The engine was still running"),
+            false => println!("The engine was still running, and the light went on"),
+        }
+    }
+    match holds {
+        true => println!(
+            "NOTHING IS SENT from this computer yet. Universes {:?} are to go {now}",
+            runner.universes()
+        ),
+        false => println!("SENDING universes {:?} {now}", runner.universes()),
+    }
     if now.to.is_none() {
         println!("{}", runner.outputs());
     }
@@ -646,7 +658,7 @@ fn offer_key(file: &Path) -> Result<String, String> {
             let key = key.trim();
             if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
                 let file = file.display();
-                return Err(format!("{file} is not a key. Delete it to get a new one"));
+                return Err(format!("{file} is not a key. A backup may have the light: LOOK AT THE BACKUP COMPUTER first. Deleting the file gives a new key, which that backup does not have"));
             }
             #[cfg(unix)]
             std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
@@ -659,15 +671,7 @@ fn offer_key(file: &Path) -> Result<String, String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|e| format!("the system gives no random key: {e}"))?;
     let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    if let Some(folder) = file.parent() {
-        std::fs::create_dir_all(folder).map_err(failed)?;
-    }
-    let mut new = options.open(file).map_err(failed)?;
-    new.write_all(key.as_bytes()).map_err(failed)?;
+    follow::write_private(file, &key).map_err(failed)?;
     Ok(key)
 }
 
@@ -964,12 +968,14 @@ const REMIND: Duration = Duration::from_secs(10);
 fn standby_text(main: Standby) -> Option<&'static str> {
     Some(match main {
         Standby::Sends | Standby::Taken => return None,
-        Standby::NoneHeard => "No backup was heard. SENDING",
+        Standby::NoneHeard => "!!! NO BACKUP WAS HEARD. SENDING. If there is a backup computer, CHECK IT NOW: if it still sends, it and this one send at once",
         Standby::NotTheirs => "A backup is there and does not have the light. SENDING",
         Standby::Listens => "Listening for a backup before anything is sent",
         Standby::Waits => "!!! THIS COMPUTER SENDS NOTHING: THE BACKUP HAS THE LIGHT. Type main take to get the show and what is live from it",
         Standby::WaitsAlone => "!!! THIS COMPUTER SENDS NOTHING, AND THE BACKUP THAT HAD THE LIGHT IS NOT HEARD. The stage may be DARK. Look, and type main take anyway to send what this computer has",
         Standby::WaitsBeside => "!!! THIS COMPUTER SENDS NOTHING, AND THE BACKUP THAT IS THERE NOW DOES NOT HAVE THE LIGHT. The stage may be DARK. Look, and type main take anyway to send what this computer has",
+        Standby::WaitsKey => "!!! THIS COMPUTER SENDS NOTHING: a backup that may have the light is there and is not let in, as it has another key or its place is taken. Look at it. main take anyway sends what this computer has",
+        Standby::WaitsVersion => "!!! THIS COMPUTER SENDS NOTHING: a backup of another version of Lumora is there and may have the light. Look at it. main take anyway sends what this computer has",
         Standby::WaitsTaken => "!!! THIS COMPUTER SENDS NOTHING: another computer has done backup take and sends. Quit it there with q, or leave it the light. main take anyway sends what this computer has",
     })
 }
@@ -977,7 +983,12 @@ fn standby_text(main: Standby) -> Option<&'static str> {
 fn waits(main: Standby) -> bool {
     matches!(
         main,
-        Standby::Waits | Standby::WaitsAlone | Standby::WaitsBeside | Standby::WaitsTaken
+        Standby::Waits
+            | Standby::WaitsAlone
+            | Standby::WaitsBeside
+            | Standby::WaitsTaken
+            | Standby::WaitsKey
+            | Standby::WaitsVersion
     )
 }
 
@@ -1795,6 +1806,12 @@ fn desk(
     drop(osc);
     drop(midi);
     let stopped = runner.stop();
+    if let Ok(file) = engine_file() {
+        // Not that of a sending engine that this desk did not have.
+        if !file.exists() {
+            follow::forget_taken(&file);
+        }
+    }
     host.finish();
     changes.writer.finish();
     // One that was lost has been reported, and the show is safe.
@@ -1837,7 +1854,12 @@ fn main() -> ExitCode {
 
 /// End the engine that `file` tells of.
 fn stop_engine(file: Result<PathBuf, String>, what: &str) -> ExitCode {
-    let done = file.and_then(|f| Client::stop(&f)).map(|was| match was {
+    let done = file.and_then(|f| {
+        let was = Client::stop(&f)?;
+        follow::forget_taken(&f);
+        Ok(was)
+    });
+    let done = done.map(|was| match was {
         true => println!("The {what} has stopped sending"),
         false => println!("No {what} is sending"),
     });
@@ -1851,5 +1873,33 @@ fn report(done: Result<(), String>) -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_key_is_private_stays_and_is_never_half_there() {
+        let folder = std::env::temp_dir().join(format!("lumora-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let file = folder.join("offer-key");
+        let key = offer_key(&file).unwrap();
+        assert_eq!(key.len(), 32);
+        assert_eq!(offer_key(&file).unwrap(), key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Nothing else is left, and a broken one is not replaced by itself.
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        std::fs::write(&file, "").unwrap();
+        let why = offer_key(&file).unwrap_err();
+        assert!(why.contains("LOOK AT THE BACKUP COMPUTER"), "{why}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

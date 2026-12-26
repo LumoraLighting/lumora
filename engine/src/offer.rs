@@ -120,6 +120,17 @@ struct Shared {
     listens: AtomicBool,
     /// When a computer that has taken over was last heard.
     taken: Mutex<Option<Instant>>,
+    /// When one that may have the light and is not let in was last heard, and
+    /// why it is not.
+    unheard: Mutex<Option<(Instant, Unheard)>>,
+}
+
+/// Why a backup that may have the light is not heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unheard {
+    /// It does not have the key, or another backup has its place.
+    Key,
+    Version,
 }
 
 /// A backup that has been let in.
@@ -196,6 +207,7 @@ impl Offering {
             closed: AtomicBool::new(false),
             listens: AtomicBool::new(false),
             taken: Mutex::default(),
+            unheard: Mutex::default(),
         });
         let (states, rx) = mpsc::channel::<Publish>();
         std::thread::spawn({
@@ -272,6 +284,13 @@ impl Offering {
             let _ = backup.stream.shutdown(Shutdown::Both);
         }
         *lock(&self.shared.taken) = None;
+        *lock(&self.shared.unheard) = None;
+    }
+
+    /// Why one that may have the light was not heard lately, if one was not.
+    pub(crate) fn unheard(&self) -> Option<Unheard> {
+        let unheard = *lock(&self.shared.unheard);
+        unheard.and_then(|(at, why)| (at.elapsed() < TAKEN_HEARD).then_some(why))
     }
 
     /// Whether the backup that sends and is there has the light. `None` without
@@ -346,6 +365,10 @@ impl Drop for Offering {
 }
 
 impl Shared {
+    fn note(&self, why: Unheard) {
+        *lock(&self.unheard) = Some((Instant::now(), why));
+    }
+
     fn put(&self, show: Option<Loaded>, live: &Live) {
         let show = match show.map(|s| encode(&s.edit())) {
             Some(Ok(text)) => Some(text),
@@ -517,7 +540,7 @@ fn release(shared: &Shared, id: u64) -> bool {
 }
 
 fn backup(shared: &Shared, stream: TcpStream, id: u64) {
-    let proven = prove(&shared.key, &stream);
+    let proven = prove(shared, &stream);
     // One that was put out must not put out a backup.
     let there = release(shared, id);
     let Ok((hello, main, said)) = proven else {
@@ -546,7 +569,11 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
                 light: sends && said.light,
                 heard: heard.clone(),
             };
-            let_in(shared, follows).err()
+            let refused = let_in(shared, follows).err();
+            if refused.is_some() && sends && said.light {
+                shared.note(Unheard::Key);
+            }
+            refused
         }
     };
     let proof = MainProof {
@@ -645,7 +672,10 @@ fn let_in(shared: &Shared, new: Follows) -> Result<(), &'static str> {
 
 /// Let the one that connected show that it has the key. Returns what it said
 /// the number that it has answered, for the proof of this side, and its proof.
-fn prove(key: &str, mut stream: &TcpStream) -> Result<(BackupHello, String, BackupProof), String> {
+fn prove(
+    shared: &Shared,
+    mut stream: &TcpStream,
+) -> Result<(BackupHello, String, BackupProof), String> {
     let failed = |e: io::Error| e.to_string();
     let until = Instant::now() + PROVE;
     stream.set_nodelay(true).map_err(failed)?;
@@ -660,10 +690,21 @@ fn prove(key: &str, mut stream: &TcpStream) -> Result<(BackupHello, String, Back
     let challenge = encode(&challenge)? + "\n";
     stream.write_all(challenge.as_bytes()).map_err(failed)?;
     if hello.lumora != VERSION || hello.nonce.len() != main.len() {
+        // It ends here, so it cannot say whether it has the light.
+        if hello.sends.is_some() {
+            shared.note(Unheard::Version);
+        }
         return Err("it is from another version of Lumora".into());
     }
     let proof: BackupProof = decode(&short_line(stream, until)?)?;
-    if !same(&proof.proof, &proof_of(key, "backup", &hello.nonce, &main)) {
+    if !same(
+        &proof.proof,
+        &proof_of(&shared.key, "backup", &hello.nonce, &main),
+    ) {
+        // What it says cannot be trusted, but the light is more than that.
+        if proof.light || proof.taken {
+            shared.note(Unheard::Key);
+        }
         return Err("wrong key".into());
     }
     Ok((hello, main, proof))

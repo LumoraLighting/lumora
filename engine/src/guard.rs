@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::awake::Moment;
 use crate::server::{cid, key, read_address};
 use crate::wire::{decode, encode, Address, Config};
 
@@ -93,7 +94,7 @@ struct Kept {
     /// has taken over must not come back as a backup.
     config: Option<Config>,
     /// When it was told, and its time and sequence number.
-    alive: Option<(Instant, i64, u32)>,
+    alive: Option<(Moment, i64, u32)>,
     held: Held,
 }
 
@@ -112,7 +113,7 @@ impl Kept {
             self.held = held.unwrap_or(self.held);
         } else if *kind == b'b' {
             let alive = std::str::from_utf8(text).ok().and_then(|t| decode(t).ok());
-            self.alive = alive.map(|(now, n)| (Instant::now(), now, n));
+            self.alive = alive.map(|(now, n)| (Moment::now(), now, n));
         }
     }
 
@@ -121,7 +122,7 @@ impl Kept {
             let since = i64::try_from(at.elapsed().as_micros()).unwrap_or(0);
             (now.saturating_add(since), n.wrapping_add(SKIP))
         });
-        let silent = |(at, ..): (Instant, i64, u32)| at.elapsed().as_micros();
+        let silent = |(at, ..): (Moment, i64, u32)| at.elapsed().as_micros();
         let silent_us = self.alive.map(silent);
         Resume {
             port,

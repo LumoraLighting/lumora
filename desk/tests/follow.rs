@@ -1161,7 +1161,7 @@ fn a_main_that_is_started_again_waits_and_main_take_goes_on() {
     let _cleanup = Cleanup(spare.home.clone());
     let at = free();
     let (mut desk, key) = start_main(&main, at, &[("LUMORA_LISTEN_MS", "200")]);
-    desk.until("No backup was heard. SENDING");
+    desk.until("NO BACKUP WAS HEARD. SENDING");
     let mut backup = backup_beside(&main, &spare, at, &key);
     backup.until("FOLLOWING");
     desk.say("f all\ndimmer 100\nstore 1\nf 1\ncyan 100\ndimmer 40\nstore 2\nclear\n");
@@ -1175,8 +1175,17 @@ fn a_main_that_is_started_again_waits_and_main_take_goes_on() {
     backup.until("THE MAIN COMPUTER IS GONE");
 
     // With the same key, and it listens for as long as it takes to be told.
-    let (mut desk, again) = start_main(&main, at, &[("LUMORA_LISTEN_MS", EVER)]);
-    assert_eq!(again, key);
+    let mut c = main.send("a.json");
+    c.args(["--offer", &at.to_string()])
+        .env("LUMORA_LISTEN_MS", EVER);
+    let mut desk = Backup::start(c);
+    let out = desk.until("It is not encrypted");
+    assert!(out.contains(&key), "another key");
+    assert!(
+        out.contains("NOTHING IS SENT from this computer yet"),
+        "{out}"
+    );
+    assert!(!out.contains("SENDING"), "{out}");
     desk.until("THIS COMPUTER SENDS NOTHING: THE BACKUP HAS THE LIGHT");
     backup.until("THE MAIN COMPUTER IS BACK AND SENDS NOTHING");
     only_the_backup_sends(&main);
@@ -1191,6 +1200,13 @@ fn a_main_that_is_started_again_waits_and_main_take_goes_on() {
     assert!(killed.unwrap().success());
     desk.until("was started again");
     desk.until("THE BACKUP HAS THE LIGHT");
+    only_the_backup_sends(&main);
+
+    // A desk that is started again does not say that anything is sent.
+    drop(desk);
+    let (mut desk, _) = start_main(&main, at, &[]);
+    let out = desk.until("THE BACKUP HAS THE LIGHT");
+    assert!(!out.contains("SENDING"), "{out}");
     only_the_backup_sends(&main);
 
     let seen = Recorder::start(&main);
@@ -1281,7 +1297,8 @@ fn a_main_waits_only_for_a_backup_that_has_the_light() {
     let _cleanup = Cleanup(spare.home.clone());
     let at = free();
     let (mut desk, key) = start_main(&main, at, &[("LUMORA_LISTEN_MS", "200")]);
-    desk.until("No backup was heard. SENDING");
+    let out = desk.until("NO BACKUP WAS HEARD. SENDING");
+    assert!(out.contains("backup computer, CHECK IT NOW"), "{out}");
     desk.say(SHOW);
     desk.say("c 1\n");
     wait_from(&main, 100, |p| p[DIMMER] == 255);
@@ -1350,7 +1367,7 @@ fn an_engine_that_has_not_run_for_a_while_listens_again() {
     let (mut desk, key) = start_main(&main, at, &[("LUMORA_STALL_MS", "1000")]);
     desk.say(SHOW);
     desk.say("c 1\n");
-    desk.until("No backup was heard. SENDING");
+    desk.until("NO BACKUP WAS HEARD. SENDING");
     let mut backup = backup_beside(&main, &spare, at, &key);
     backup.until("FOLLOWING");
     wait_from(&main, 99, |p| p[DIMMER] == 255);
@@ -1399,9 +1416,17 @@ fn a_main_waits_for_a_computer_that_has_taken_over() {
     backup.until("THE MAIN COMPUTER IS GONE");
     backup.say("backup take\n");
     backup.until("Enter or g");
+    // The desk that took over is started again, on the engine that goes on.
+    drop(backup);
+    let record = spare.home.join("engine.taken");
+    assert!(record.exists());
+    let mut c = main.send("unused.json");
+    c.env("LUMORA_HOME", &spare.home);
+    c.arg("--cues").arg(spare.home.join("backup/show-1.json"));
+    let mut backup = Backup::start(c);
+    backup.until("The engine was still running");
 
-    let (desk, _) = start_main(&main, at, &[("LUMORA_LISTEN_MS", EVER)]);
-    let mut desk = desk;
+    let (mut desk, _) = start_main(&main, at, &[("LUMORA_LISTEN_MS", EVER)]);
     desk.until("another computer has done backup take");
     backup.until("THE OLD MAIN COMPUTER IS HEARD");
     let seen = Recorder::start(&main);
@@ -1410,5 +1435,70 @@ fn a_main_waits_for_a_computer_that_has_taken_over() {
     let first = &packets[0][22..38];
     assert!(packets.iter().all(|p| &p[22..38] == first), "two send");
     quit(desk);
+    // With its engine, what was to be told goes.
     backup.say("q!\n");
+    let start = Instant::now();
+    while record.exists() {
+        assert!(start.elapsed() < Duration::from_secs(10), "still there");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The backup is there, but cannot prove that it is the one, so it cannot be
+/// known whether it holds the light.
+#[test]
+fn a_main_waits_for_a_backup_with_another_key() {
+    let main = Stage::new("main with a lost key");
+    let spare = Stage::new("backup with the lost key");
+    let _cleanup = Cleanup(spare.home.clone());
+    let at = free();
+    let (mut desk, key) = start_main(&main, at, &[("LUMORA_LISTEN_MS", "200")]);
+    let mut backup = backup_beside(&main, &spare, at, &key);
+    backup.until("FOLLOWING");
+    desk.say(SHOW);
+    desk.say("c 1\n");
+    wait_from(&main, 99, |p| p[DIMMER] == 255);
+    quit(desk);
+    backup.until("THE MAIN COMPUTER IS GONE");
+    std::fs::remove_file(main.home.join("offer-key")).unwrap();
+
+    let (mut desk, new) = start_main(&main, at, &[("LUMORA_LISTEN_MS", EVER)]);
+    assert_ne!(new, key);
+    desk.until("is not let in, as it has another key");
+    only_the_backup_sends(&main);
+    desk.say("main take\n");
+    desk.until("main take anyway takes over");
+    only_the_backup_sends(&main);
+    desk.say("main take anyway\n");
+    desk.until("CHECK THE BACKUP COMPUTER");
+    wait_from(&main, 100, |_| true);
+    backup.say("q\n");
+    backup.until("The backup has stopped");
+    quit(desk);
+}
+
+#[test]
+fn a_main_waits_for_a_backup_of_another_version() {
+    let main = Stage::new("main of a newer version");
+    let at = free();
+    let (mut desk, _) = start_main(&main, at, &[("LUMORA_LISTEN_MS", EVER)]);
+    // As a backup from before says hello, and hangs up on the answer.
+    let mut old = TcpStream::connect(at).unwrap();
+    old.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let nonce = "0".repeat(32);
+    let hello = format!("{{\"lumora\":35,\"nonce\":\"{nonce}\",\"sends\":\"old\"}}\n");
+    old.write_all(hello.as_bytes()).unwrap();
+    let mut answer = String::new();
+    BufReader::new(&old).read_line(&mut answer).unwrap();
+    drop(old);
+    desk.until("another version of Lumora is there");
+    // It goes on waiting when that one has gone.
+    desk.until("IS NOT HEARD");
+    main.rx.set_nonblocking(true).unwrap();
+    assert!(main.rx.recv(&mut [0; 1024]).is_err(), "something is sent");
+    main.rx.set_nonblocking(false).unwrap();
+    desk.say("main take anyway\n");
+    desk.until("CHECK THE BACKUP COMPUTER");
+    wait_from(&main, 100, |_| true);
+    quit(desk);
 }

@@ -859,7 +859,7 @@ impl Runner {
         let text = match client.request(&Request::MainTake { anyway })? {
             Answer::Done => "TAKEN BACK from the backup, which follows again".to_string(),
             Answer::Alone(why) => format!(
-                "!!! NOTHING WAS TAKEN FROM THE BACKUP: {why}. This computer now sends what it has"
+                "!!! NOTHING WAS TAKEN FROM THE BACKUP: {why}. This computer now sends what it has. CHECK THE BACKUP COMPUTER: if it still sends, it and this one send at once"
             ),
             _ => return Err(ODD.into()),
         };

@@ -173,6 +173,11 @@ pub enum Standby {
     WaitsBeside,
     /// It waits, as another computer has taken over and sends.
     WaitsTaken,
+    /// It waits, as a backup that may have the light is there and does not have
+    /// the key, or is refused.
+    WaitsKey,
+    /// It waits, as a backup of another version of Lumora is there.
+    WaitsVersion,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

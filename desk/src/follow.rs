@@ -201,6 +201,56 @@ fn ask_take(engine: &Client, file: Option<PathBuf>, before: Option<u8>, wait: Du
     Took::Unknown
 }
 
+/// Write a file that only this user can read, so that it is there whole or not
+/// at all, also after a power cut.
+pub fn write_private(file: &Path, text: &str) -> io::Result<()> {
+    let folder = file.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(folder)?;
+    let new = file.with_extension(format!("{}.new", std::process::id()));
+    // Of an earlier one that was cut short.
+    let _ = std::fs::remove_file(&new);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let done = options.open(&new).and_then(|mut to| {
+        to.write_all(text.as_bytes())?;
+        to.sync_all()
+    });
+    let done = done.and_then(|()| std::fs::rename(&new, file));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    // The new name too.
+    #[cfg(unix)]
+    let done = done.and_then(|()| std::fs::File::open(folder)?.sync_all());
+    done
+}
+
+/// Beside the file of an engine that was taken over: the main computer that is
+/// to be told so, also by a desk that is started again.
+fn taken_record(engine_file: &Path) -> PathBuf {
+    engine_file.with_extension("taken")
+}
+
+/// Go on telling the old main computer that the engine of `engine_file` has
+/// taken over from it, if it has.
+pub fn tell_taken_again(engine_file: &Path) {
+    let Ok(text) = std::fs::read_to_string(taken_record(engine_file)) else {
+        return;
+    };
+    let mut lines = text.lines();
+    let address = lines.next().and_then(|a| a.parse().ok());
+    if let Some((address, key)) = address.zip(lines.next()) {
+        watch(address, key.to_string());
+    }
+}
+
+/// That engine is gone.
+pub fn forget_taken(engine_file: &Path) {
+    let _ = std::fs::remove_file(taken_record(engine_file));
+}
+
 /// After a take: say when the old main computer is heard, as both may then
 /// send. It is told that this one has taken over, so that one that was started
 /// again waits. Nothing is taken from it.
@@ -459,7 +509,7 @@ impl Follower {
         if for_good && why != self.refused {
             match why.contains("did not accept the key") {
                 true => say(&format!(
-                    "error: {why}. The main computer there has another key: quit with q and start the backup again with it"
+                    "error: {why}. The main computer there has another key. To follow it, quit with q and start the backup again with that key. q ENDS WHAT THIS BACKUP SENDS, so first see that the main computer sends"
                 )),
                 false => say(&format!("error: {why}")),
             }
@@ -913,6 +963,12 @@ impl Follower {
         // Of a show that had this name before.
         let _ = autosave::set_aside(&autosave::path_for(&path));
         let _ = autosave::set_aside(&history::path_for(&path));
+        // Before it takes over, so that it is there however this ends.
+        if before.is_some() {
+            let record = taken_record(&self.options.taken_file);
+            let text = format!("{}\n{}\n", self.options.address, self.options.key);
+            write_private(&record, &text).map_err(|e| format!("{}: {e}", record.display()))?;
+        }
         let engine = self.engine.as_ref().ok_or("the engine is gone")?;
         let took = match done {
             true => Took::Yes(None),
@@ -921,6 +977,7 @@ impl Follower {
         let again = match took {
             Took::Yes(again) => again,
             Took::No(why, again) => {
+                forget_taken(&self.options.taken_file);
                 self.engine = again.or(self.engine.take());
                 self.unsure = None;
                 return Err(why);

@@ -20,13 +20,14 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::awake::Moment;
 use crate::guard::{Held, Start, CONFIG, HELD, PARTS};
 use crate::news::{Board, Snapshot};
-use crate::offer::{self, Offering};
+use crate::offer::{self, Offering, Unheard};
 use crate::output;
 use crate::stage::{Live, Loaded, Stage, Transfer};
 use crate::wire::{
@@ -405,15 +406,20 @@ impl Engine {
             Held::No => return,
             _ => (offering.taken(), offering.light()),
         };
-        let waits = match (taken, light) {
-            (true, _) => Standby::WaitsTaken,
-            (_, Some(true)) => Standby::Waits,
-            (_, Some(false)) => Standby::WaitsBeside,
-            (_, None) => Standby::WaitsAlone,
+        let waits = match (taken, light, offering.unheard()) {
+            (true, ..) => Standby::WaitsTaken,
+            (_, Some(true), _) => Standby::Waits,
+            (.., Some(Unheard::Key)) => Standby::WaitsKey,
+            (.., Some(Unheard::Version)) => Standby::WaitsVersion,
+            (_, Some(false), None) => Standby::WaitsBeside,
+            (_, None, None) => Standby::WaitsAlone,
         };
         match (self.gate, waits) {
             (Held::Waits, _) => self.standby = waits,
-            (_, Standby::Waits | Standby::WaitsTaken) => {
+            (
+                _,
+                Standby::Waits | Standby::WaitsTaken | Standby::WaitsKey | Standby::WaitsVersion,
+            ) => {
                 self.standby = waits;
                 self.set_gate(Held::Waits);
             }
@@ -640,10 +646,8 @@ impl Engine {
         let share = period / SHARE;
         // Whoever takes too long pays with the time of the next frames.
         let mut used = Duration::ZERO;
-        // The clock of the computer goes on while it sleeps, the other one may
-        // not.
         let stall = wait_of("LUMORA_STALL_MS", STALL);
-        let mut ran = (Instant::now(), SystemTime::now());
+        let mut ran = Moment::now();
         loop {
             // A frame that is due goes first, however many events are waiting.
             let left = next.saturating_duration_since(Instant::now());
@@ -683,9 +687,8 @@ impl Engine {
             };
             // Here, after the wait and before a frame, so that not one old frame
             // goes out after a sleep.
-            let slept = ran.1.elapsed().unwrap_or_default();
-            let gap = ran.0.elapsed().max(slept);
-            ran = (Instant::now(), SystemTime::now());
+            let gap = ran.elapsed();
+            ran = Moment::now();
             let offering = door.offering.as_ref();
             if let Some(offering) = offering.filter(|_| gap > stall && self.gated()) {
                 self.hold(offering);
@@ -1121,6 +1124,8 @@ impl Door {
         let given = match standby {
             Standby::Waits => offering.fetch(GIVE),
             Standby::WaitsTaken => Err("another computer has taken over".into()),
+            Standby::WaitsKey => Err("the backup that is there is not let in".into()),
+            Standby::WaitsVersion => Err("the backup is of another version of Lumora".into()),
             _ => Err("no backup that has the light is heard".into()),
         };
         let (reply, answer) = mpsc::channel();
