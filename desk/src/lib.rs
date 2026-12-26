@@ -19,6 +19,7 @@ pub mod editor;
 pub mod families;
 pub mod follow;
 pub mod gdtf;
+pub mod gels;
 pub mod hands;
 pub mod history;
 pub mod keys;
