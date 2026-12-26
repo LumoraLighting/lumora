@@ -142,6 +142,8 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "AMOUNT" => "-10",
         "PROGRAMMER" => "2",
         "USER" => "Kim",
+        "GROUP" => "2",
+        "FAMILY" => "colour",
         "PRIORITY" => "7",
         "ATTRIBUTE" => "dimmer",
         "CURVE" => "smooth",
@@ -281,6 +283,15 @@ fn every_action_can_be_done_as_it_says() {
                 let (users, _) = Users::open(&home);
                 // It can be there from the last run.
                 let _ = users.order(Order::Add("Kim".into(), Right::Change));
+                r.set_users(users);
+            }
+            // Only a user that there is can be limited.
+            if action.form.starts_with("user NAME ") {
+                let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("actions-limit");
+                std::fs::create_dir_all(&home).unwrap();
+                let (users, _) = Users::open(&home);
+                // It can be there from the last run.
+                let _ = users.order(Order::Add("store".into(), Right::Change));
                 r.set_users(users);
             }
             // These ask about a show that is not saved.

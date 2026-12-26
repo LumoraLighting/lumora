@@ -2148,9 +2148,32 @@ impl Runner {
         json!({ "done": done, "error": error })
     }
 
-    /// The users of this computer, for `programmer give`.
+    /// The users of this computer, for `programmer give` and their limits.
     pub fn set_users(&mut self, users: users::Users) {
         self.users = Some(users);
+    }
+
+    /// What `user` with these words asks for.
+    fn user_order(&mut self, words: &str) -> Result<users::Order, String> {
+        // Only a limit needs to know who there is.
+        let may_limit = words
+            .split_whitespace()
+            .any(|w| matches!(w, "units" | "attributes" | "lists"));
+        let names = match &self.users {
+            Some(users) if may_limit => users.names()?,
+            _ => Vec::new(),
+        };
+        match users::reading(words, &names)? {
+            users::Reading::Plain(order) => order.ok_or_else(|| actions::wrong_use("user"))?,
+            users::Reading::Limit { user, part, items } => {
+                // It marks the show, so not for anyone else.
+                if self.user.is_some() || self.from_input {
+                    return Err("only the person at the computer can do this".into());
+                }
+                let (limit, said) = self.editor.limit(&user, part, &items)?;
+                Ok(users::Order::Limit { user, limit, said })
+            }
+        }
     }
 
     /// Do `what` as a user on the network: with their selection, list and
@@ -2574,11 +2597,11 @@ impl Runner {
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
             ("apps", "") => return Ok(Reply::Apps(apps::Order::List)),
             ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
-            ("users", "") => return Ok(Reply::Users(users::Order::List)),
-            ("user", words) => {
-                let order = users::order(words).ok_or_else(|| actions::wrong_use("user"))?;
-                return order.map(Reply::Users);
+            ("users", "") => {
+                let names = self.editor.limit_names();
+                return Ok(Reply::Users(users::Order::ListIn(names)));
             }
+            ("user", words) => return self.user_order(words).map(Reply::Users),
             ("midi", "") => return Ok(Reply::Text(self.midi_text())),
             ("sound", "") => return Ok(Reply::Text(self.sound_text())),
             ("sound", "beat half") => return Ok(self.sound_beat(0.5, "half")),
