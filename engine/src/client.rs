@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 
+use crate::offer;
 use crate::server::{read_address, write_address};
 use crate::wire::{
-    decode, encode, Address, Answer, Config, Hello, Line, News, Request, Welcome, VERSION,
+    decode, encode, Address, Answer, BackupHello, BackupProof, Config, Hello, Line, MainChallenge,
+    MainProof, News, Offered, Request, Welcome, VERSION,
 };
 
 /// An engine that takes longer than this to answer is lost.
@@ -43,7 +45,7 @@ struct Lines {
 
 impl Lines {
     /// The next line, or `None` if it takes longer than `wait`.
-    fn next(&mut self, wait: Duration) -> Result<Option<Line>, String> {
+    fn next<T: DeserializeOwned>(&mut self, wait: Duration) -> Result<Option<T>, String> {
         use io::ErrorKind::{TimedOut, WouldBlock};
         let failed = |e: io::Error| e.to_string();
         let wait = wait.max(Duration::from_millis(1));
@@ -266,4 +268,63 @@ fn known(file: &Path) -> Result<Option<Address>, String> {
         )
     };
     read_address(file).map(Some).ok_or_else(unread)
+}
+
+/// A connection to a main computer that offers its state, see [`crate::offer`].
+pub struct Backup(Lines);
+
+impl Backup {
+    /// Connect to the engine at `address` with the key that it printed. It is
+    /// not sent. Fails also if the other side does not have it.
+    pub fn connect(address: SocketAddr, key: &str) -> Result<Backup, String> {
+        let failed = |e: io::Error| format!("{address}: {e}");
+        let key = key.trim().to_ascii_lowercase();
+        let stream = TcpStream::connect_timeout(&address, PATIENCE).map_err(failed)?;
+        stream.set_write_timeout(Some(PATIENCE)).map_err(failed)?;
+        stream.set_nodelay(true).map_err(failed)?;
+        let until = Instant::now() + PATIENCE;
+        let say = |line: String| {
+            (&stream)
+                .write_all((line + "\n").as_bytes())
+                .map_err(failed)
+        };
+        let hear = || offer::short_line(&stream, until).map_err(|e| format!("{address}: {e}"));
+        let mine = offer::nonce()?;
+        say(encode(&BackupHello {
+            lumora: VERSION,
+            nonce: mine.clone(),
+        })?)?;
+        let main: MainChallenge = decode(&hear()?)?;
+        if main.lumora != VERSION {
+            return Err(format!("{address} is from another version of Lumora"));
+        }
+        say(encode(&BackupProof {
+            proof: offer::proof_of(&key, "backup", &mine, &main.nonce),
+        })?)?;
+        let refused = |_| format!("{address} did not accept the key");
+        let proof: MainProof = decode(&hear().map_err(refused)?)?;
+        if !offer::same(
+            &proof.proof,
+            &offer::proof_of(&key, "main", &mine, &main.nonce),
+        ) {
+            return Err(format!("{address} does not have the key"));
+        }
+        Ok(Backup(Lines {
+            from: BufReader::new(stream),
+            part: Vec::new(),
+            news: VecDeque::new(),
+        }))
+    }
+
+    /// The next line, or `None` if it takes longer than `wait`. After an error
+    /// there are no more; connect again. A main computer that is there sends at
+    /// least one line a second, unless a large one is still on its way.
+    ///
+    /// For the clock difference, which [`crate::stage::Transfer::offset_us`]
+    /// wants: read the own clock when [`Offered::Clock`] arrives and take off
+    /// what it says. That is too large by the time the line took, so the least
+    /// of the latest ones is the best.
+    pub fn next(&mut self, wait: Duration) -> Result<Option<Offered>, String> {
+        self.0.next(wait)
+    }
 }

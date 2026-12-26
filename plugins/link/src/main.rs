@@ -307,6 +307,7 @@ mod tests {
             let hello: Hello = decode(&hear()).unwrap();
             assert_eq!(hello.key, "secret");
             let welcome: Result<Welcome, String> = Ok(Welcome {
+                offer: None,
                 show: String::new(),
                 send: None,
                 loaded: true,

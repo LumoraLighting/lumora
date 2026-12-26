@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, Read};
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -33,14 +33,15 @@ use lumora_desk::users::{self, Users};
 use lumora_desk::web::{self, Call};
 use lumora_engine::client::{Client, LOST};
 use lumora_engine::guard;
+use lumora_engine::offer::can_offer_at;
 use lumora_engine::output::SACN_PORT;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
-use lumora_engine::wire::{Config, Send};
+use lumora_engine::wire::{Config, Offer, Send};
 use serde_json::{json, Value};
 
 const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT [--network ADDRESS]]
-                   [--send --interface ADDRESS [--unicast ADDRESS[:PORT]] [--priority N]]
+                   [--send --interface ADDRESS [--unicast ADDRESS[:PORT]] [--priority N]] [--offer ADDRESS:PORT]
        lumora-play --stop-engine
 
 Nothing is sent without --send.
@@ -56,6 +57,7 @@ Without --unicast, the show says where each universe goes, see output. In a new 
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
 --network also serves it on this address of this computer, for users on the network, each with their key, see user. Nothing of it is encrypted.
+--offer listens on this address of this computer for backups, and prints the key that they need. A backup gets the show and what is live, and can change nothing. Nothing of it is encrypted.
 OSC is not listened for until you say so, for example osc on 9000.
 MIDI inputs are used once you choose them, see midi, midi NAME on and midi clock NAME. The show keeps the choice.
 An engine that crashes is started again. The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
@@ -73,6 +75,7 @@ struct Args {
     priority: u8,
     ui: Option<u16>,
     network: Option<IpAddr>,
+    offer: Option<SocketAddr>,
 }
 
 /// Something for the main loop to do between frames.
@@ -96,7 +99,7 @@ enum Event {
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut rig, mut profile, mut cues) = (None, None, None);
     let (mut interface, mut unicast, mut ui) = (None, None, None);
-    let mut network = None;
+    let (mut network, mut offer) = (None, None);
     let mut priority = 100;
     let (mut fade_us, mut rate, mut send) = (3_000_000, 40, false);
     while let Some(name) = args.next() {
@@ -115,6 +118,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--priority",
             "--ui",
             "--network",
+            "--offer",
         ]
         .contains(&name.as_str())
         {
@@ -143,6 +147,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--network" => {
                 let address = value.parse().ok().filter(|a| web::can_serve_at(*a));
                 network = Some(address.ok_or_else(bad)?);
+            }
+            "--offer" => {
+                let address = value.parse::<SocketAddr>().ok();
+                let fits = |a: &SocketAddr| a.port() != 0 && can_offer_at(a.ip());
+                offer = Some(address.filter(fits).ok_or_else(bad)?);
             }
             "--interface" => interface = Some(value.parse().map_err(|_| bad())?),
             "--priority" => {
@@ -179,6 +188,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         priority,
         ui,
         network,
+        offer,
     })
 }
 
@@ -476,23 +486,34 @@ fn home() -> Result<PathBuf, String> {
 
 /// Start an engine for the show, or take over the one that already sends it.
 /// Returns whether it was there.
-fn begin(runner: &mut Runner, show: String, rate: u32, send: Option<Send>) -> Result<bool, String> {
+fn begin(
+    runner: &mut Runner,
+    show: String,
+    rate: u32,
+    send: Option<Send>,
+    offer: Option<SocketAddr>,
+) -> Result<bool, String> {
     let file = engine_file();
+    let offer = offer.map(new_offer).transpose()?;
     let Some(send) = send else {
         // Looking must not disturb it.
         if file.is_ok_and(|f| f.exists()) {
             println!("Note: an engine may still be sending from an earlier start. This is a dry run and does not control it. --stop-engine ends it");
         }
-        runner.connect(launch(Config {
+        let client = launch(Config {
             show,
             rate,
             send: None,
             file: None,
-        })?)?;
+            offer,
+        })?;
+        let offered = client.welcome.offer.clone();
+        runner.connect(client)?;
         println!(
             "Dry run: universes {:?}, nothing is sent",
             runner.universes()
         );
+        tell_offer(offered.as_ref());
         return Ok(false);
     };
     let file = file?;
@@ -511,8 +532,10 @@ fn begin(runner: &mut Runner, show: String, rate: u32, send: Option<Send>) -> Re
             rate,
             send: Some(send.clone()),
             file: Some(file),
+            offer: offer.clone(),
         })?,
     };
+    let offered = client.welcome.offer.clone();
     let now = client.welcome.send.clone().unwrap_or(send.clone());
     runner.connect(client)?;
     runner.set_id(&show);
@@ -526,7 +549,28 @@ fn begin(runner: &mut Runner, show: String, rate: u32, send: Option<Send>) -> Re
     if now != send {
         println!("It keeps that until you quit with q. Then start again to send {send}");
     }
+    tell_offer(offered.as_ref());
+    let asked = offer.map(|o| o.address);
+    if asked != offered.map(|o| o.address) {
+        println!("It keeps what it offers to backups until you quit with q. Then start again to change it");
+    }
     Ok(resumed)
+}
+
+/// With a key of its own, from the secure source of the system.
+fn new_offer(address: SocketAddr) -> Result<Offer, String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|e| format!("the system gives no random key: {e}"))?;
+    let key = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Offer { address, key })
+}
+
+/// The only place where the key for backups is written.
+fn tell_offer(offer: Option<&Offer>) {
+    if let Some(Offer { address, key }) = offer {
+        println!("Backups can follow at {address} with the key {key}");
+        println!("It is not encrypted, so others on the network can read the show and what is live. The key itself is not sent");
+    }
 }
 
 fn launch(config: Config) -> Result<Client, String> {
@@ -547,6 +591,11 @@ struct Changes {
     kept: bool,
     revision: u64,
     next: Instant,
+    /// The show file for backups, from the thread that writes it, if the engine
+    /// offers its state.
+    offer: Option<(mpsc::Sender<String>, mpsc::Receiver<String>)>,
+    /// The latest of it, until the engine has it.
+    unsent: Option<String>,
 }
 
 impl Changes {
@@ -567,11 +616,44 @@ impl Changes {
             if std::mem::take(&mut self.kept) {
                 self.writer.remove(show);
             }
+            self.offer_saved(runner);
             return;
         }
         let now = runner.snapshot();
-        self.writer.write(show, move || now.dumps());
+        let offer = self.offer.as_ref().map(|(tx, _)| tx.clone());
+        self.writer.write(show, move || {
+            let text = now.dumps();
+            if let Some(offer) = offer {
+                let _ = offer.send(text.clone());
+            }
+            text
+        });
         self.kept = true;
+    }
+
+    /// The show as it is, for backups. The writer makes it into text, after what
+    /// it has still to write, which is older.
+    fn offer_saved(&self, runner: &Runner) {
+        let Some((tx, _)) = &self.offer else { return };
+        let (tx, now) = (tx.clone(), runner.snapshot());
+        self.writer.run(move || {
+            let _ = tx.send(now.dumps());
+        });
+    }
+
+    /// Give the engine the latest show file, if it does not have it. While the
+    /// engine is lost it is kept, and given to the one that starts again.
+    fn offer_latest(&mut self, runner: &Runner) {
+        if let Some(new) = self.offer.as_ref().and_then(|(_, rx)| rx.try_iter().last()) {
+            self.unsent = Some(new);
+        }
+        let Some(text) = &self.unsent else { return };
+        match runner.offer_file(text) {
+            Err(e) if e == LOST => return,
+            Err(e) => println!("error: the show file did not reach the backups: {e}"),
+            Ok(()) => {}
+        }
+        self.unsent = None;
     }
 
     fn keep_now_and_then(&mut self, runner: &Runner, show: Option<&Path>) {
@@ -948,7 +1030,7 @@ fn run(args: Args) -> Result<(), String> {
         to: args.unicast,
         priority: args.priority,
     });
-    let resumed = begin(&mut runner, id, args.rate, send)?;
+    let resumed = begin(&mut runner, id, args.rate, send, args.offer)?;
     println!("{START}");
     if resumed {
         if let Ok(Reply::Text(t)) = runner.command("s", 0) {
@@ -982,7 +1064,11 @@ fn run(args: Args) -> Result<(), String> {
         kept,
         next: Instant::now(),
         writer: Writer::new(|problem| println!("error: {problem}")),
+        offer: runner.offers().then(mpsc::channel),
+        unsent: None,
     };
+    // What they start with, before anything changes.
+    changes.offer_saved(&runner);
     if let Some(port) = args.ui {
         let types = types_folder(base.profile.as_ref()).join(IMPORTED);
         let network = args.network.map(|ip| (ip, Users::open(&home_folder).0));
@@ -1389,6 +1475,7 @@ fn run(args: Args) -> Result<(), String> {
                 println!("{news}");
             }
             changes.keep_now_and_then(&runner, show.as_deref());
+            changes.offer_latest(&runner);
             next = Instant::now() + LOOK;
         }
         if may_map {

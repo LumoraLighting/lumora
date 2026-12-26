@@ -20,6 +20,7 @@ pub mod link;
 pub mod masters;
 pub mod merge;
 pub mod news;
+pub mod offer;
 pub mod output;
 pub mod patch;
 pub mod playback;

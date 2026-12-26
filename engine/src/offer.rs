@@ -1,0 +1,541 @@
+//! Offers the state of an engine to backups on other computers.
+//!
+//! A backup connects and shows that it has the key, see [`BackupHello`]. From
+//! then on it only gets lines, each an [`Offered`], and nothing that it sends is
+//! read. The key itself never crosses the network: each side answers a number
+//! of the other one with an HMAC-SHA256 that only one with the key can make.
+//! Nothing is encrypted.
+//!
+//! The engine only hands over what has changed. Everything else happens in
+//! threads of this module: one turns the state into text, and each backup has
+//! one of its own, which always sends the latest and skips what it missed.
+
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::stage::{Live, Loaded};
+use crate::wire::{
+    decode, encode, BackupHello, BackupProof, MainChallenge, MainProof, Offer, VERSION,
+};
+
+/// The longest line before a backup has shown that it has the key.
+pub(crate) const MAX_PROOF_LINE: usize = 256;
+/// All that comes before that must be done within this time.
+const PROVE: Duration = Duration::from_secs(2);
+/// Connections that have not shown it yet, in all and from one address. When
+/// there are that many in all, one more puts out the oldest, so that silent ones
+/// cannot keep backups out. One from an address that has its share is refused.
+const MAX_PENDING: usize = 8;
+const MAX_PENDING_FROM: usize = 2;
+/// The wait after one is put out or refused. A flood gets no more of this
+/// computer than this, and a new one has some time before it is the oldest.
+const AFTER_FULL: Duration = Duration::from_millis(5);
+/// One more backup puts out the one that has been there longest.
+pub const MAX_BACKUPS: usize = 4;
+/// How often the clock is sent, so that there is at least one line a second.
+const CLOCK: Duration = Duration::from_millis(400);
+/// A backup that takes nothing for this long is put out.
+const STALL: Duration = Duration::from_secs(2);
+/// And one that takes longer than this for one line.
+const LINE_TIME: Duration = Duration::from_secs(20);
+
+/// Whether backups can be let in at this address: one of this computer, and not
+/// all of them or a group.
+pub fn can_offer_at(address: IpAddr) -> bool {
+    let address = address.to_canonical();
+    let everyone = matches!(address, IpAddr::V4(a) if a.is_broadcast());
+    !(address.is_unspecified() || address.is_multicast() || everyone)
+}
+
+/// Listen for backups.
+pub fn listen(address: SocketAddr) -> Result<TcpListener, String> {
+    if !can_offer_at(address.ip()) {
+        return Err(format!(
+            "{address} is not one address of this computer to offer the state on"
+        ));
+    }
+    TcpListener::bind(address).map_err(|e| format!("cannot offer the state on {address}: {e}"))
+}
+
+/// The latest of each, as text, and how often it has changed.
+#[derive(Default)]
+struct Latest {
+    /// The show and the live state are changed together, so that they always
+    /// fit each other.
+    show: (u64, Arc<str>),
+    live: (u64, Arc<str>),
+    file: (u64, Arc<str>),
+}
+
+/// The counts in [`Latest`] of what one backup has got.
+#[derive(Default, Clone, Copy)]
+struct Got {
+    show: u64,
+    live: u64,
+    file: u64,
+}
+
+struct Shared {
+    key: String,
+    clock: Box<dyn Fn() -> i64 + std::marker::Send + Sync>,
+    latest: Mutex<Latest>,
+    new: Condvar,
+    /// Those that have not shown the key yet, the one that came first in front.
+    pending: Mutex<VecDeque<Pending>>,
+    /// The backups, the one that came first in front.
+    backups: Mutex<VecDeque<(u64, TcpStream)>>,
+    closed: AtomicBool,
+}
+
+/// A connection that has not shown the key yet.
+struct Pending {
+    id: u64,
+    from: IpAddr,
+    stream: TcpStream,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What an engine offers. It ends when this is dropped.
+pub struct Offering {
+    shared: Arc<Shared>,
+    states: Sender<(Option<Loaded>, Live)>,
+    address: SocketAddr,
+}
+
+impl Offering {
+    /// `listener` is from [`listen`]. Without one, it keeps trying to get one.
+    /// `clock` reads the clock of the engine.
+    pub fn start(
+        offer: &Offer,
+        listener: Option<TcpListener>,
+        clock: impl Fn() -> i64 + std::marker::Send + Sync + 'static,
+    ) -> Result<Offering, String> {
+        if offer.key.len() < 32 {
+            return Err("the key for backups is too short".into());
+        }
+        let address = listener.as_ref().and_then(|l| l.local_addr().ok());
+        let address = address.unwrap_or(offer.address);
+        let shared = Arc::new(Shared {
+            key: offer.key.clone(),
+            clock: Box::new(clock),
+            latest: Mutex::default(),
+            new: Condvar::new(),
+            pending: Mutex::default(),
+            backups: Mutex::default(),
+            closed: AtomicBool::new(false),
+        });
+        let (states, rx) = mpsc::channel::<(Option<Loaded>, Live)>();
+        std::thread::spawn({
+            let shared = shared.clone();
+            move || {
+                while let Ok((mut show, mut live)) = rx.recv() {
+                    // Only the latest matters.
+                    for (newer, now) in rx.try_iter() {
+                        show = newer.or(show);
+                        live = now;
+                    }
+                    shared.put(show, &live);
+                }
+            }
+        });
+        std::thread::spawn({
+            let shared = shared.clone();
+            move || accept(&shared, listener, address)
+        });
+        Ok(Offering {
+            shared,
+            states,
+            address,
+        })
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// How many backups there are.
+    pub fn backups(&self) -> usize {
+        lock(&self.shared.backups).len()
+    }
+
+    /// The state of one moment, with the show if that has changed. It only
+    /// hands it over, so it is quick.
+    pub fn publish(&self, show: Option<Loaded>, live: Live) {
+        let _ = self.states.send((show, live));
+    }
+
+    /// The show file of the desk, as a JSON string.
+    pub fn file(&self, json: &str) {
+        let mut latest = lock(&self.shared.latest);
+        latest.file = (latest.file.0 + 1, json.into());
+        drop(latest);
+        self.shared.new.notify_all();
+    }
+}
+
+impl Drop for Offering {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+        for (_, stream) in lock(&self.shared.backups).iter() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        self.shared.new.notify_all();
+        // Wakes the thread that waits for the next one.
+        let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(200));
+    }
+}
+
+impl Shared {
+    fn put(&self, show: Option<Loaded>, live: &Live) {
+        let show = match show.map(|s| encode(&s.edit())) {
+            Some(Ok(text)) => Some(text),
+            // Without it, the live state would not fit.
+            Some(Err(_)) => return,
+            None => None,
+        };
+        let Ok(live) = encode(live) else { return };
+        let mut latest = lock(&self.latest);
+        if let Some(show) = show {
+            latest.show = (latest.show.0 + 1, show.into());
+        }
+        latest.live = (latest.live.0 + 1, live.into());
+        drop(latest);
+        self.new.notify_all();
+    }
+
+    /// Send all that is new to one backup until that fails.
+    fn serve(&self, stream: &TcpStream) -> io::Result<()> {
+        let mut got = Got::default();
+        let mut clock: Option<Instant> = None;
+        while !self.closed.load(Ordering::SeqCst) {
+            if clock.is_none_or(|at| at.elapsed() >= CLOCK) {
+                clock = Some(Instant::now());
+                let line = format!("{{\"Clock\":{}}}\n", (self.clock)());
+                send(stream, &[&line])?;
+            }
+            let wait = CLOCK.saturating_sub(clock.map_or(CLOCK, |at| at.elapsed()));
+            let latest = lock(&self.latest);
+            let waited = self.new.wait_timeout_while(latest, wait, |l| {
+                // Nothing before the first state, also not the show file.
+                let new = l.show.0 > got.show || l.live.0 > got.live || l.file.0 > got.file;
+                !(l.show.0 > 0 && new) && !self.closed.load(Ordering::SeqCst)
+            });
+            let latest = waited.unwrap_or_else(PoisonError::into_inner).0;
+            let show = (latest.show.0 > got.show).then(|| latest.show.1.clone());
+            let live = (latest.show.0 > 0 && latest.live.0 > got.live).then(|| latest.live.clone());
+            let file = (latest.show.0 > 0 && latest.file.0 > got.file).then(|| latest.file.clone());
+            got.show = latest.show.0;
+            drop(latest);
+            match (show, live) {
+                (Some(show), Some((count, live))) => {
+                    got.live = count;
+                    let parts = ["{\"State\":{\"show\":", &show, ",\"live\":", &live, "}}\n"];
+                    send(stream, &parts)?;
+                }
+                (None, Some((count, live))) => {
+                    got.live = count;
+                    send(stream, &["{\"Live\":", &live, "}\n"])?;
+                }
+                _ => {}
+            }
+            if let Some((count, file)) = file {
+                got.file = count;
+                send(stream, &["{\"File\":", &file, "}\n"])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One line, in parts.
+fn send(mut stream: &TcpStream, parts: &[&str]) -> io::Result<()> {
+    let start = Instant::now();
+    for part in parts {
+        let mut rest = part.as_bytes();
+        while !rest.is_empty() {
+            if start.elapsed() > LINE_TIME {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match stream.write(rest)? {
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                n => rest = &rest[n..],
+            }
+        }
+    }
+    Ok(())
+}
+
+fn accept(shared: &Arc<Shared>, mut listener: Option<TcpListener>, address: SocketAddr) {
+    let mut id = 0;
+    while !shared.closed.load(Ordering::SeqCst) {
+        let Some(open) = &listener else {
+            listener = listen(address).ok();
+            if listener.is_none() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            continue;
+        };
+        let Ok((stream, from)) = open.accept() else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        if shared.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let from = from.ip();
+        let Ok(copy) = stream.try_clone() else {
+            continue;
+        };
+        id += 1;
+        let mut full = false;
+        {
+            let mut pending = lock(&shared.pending);
+            if pending.iter().filter(|p| p.from == from).count() >= MAX_PENDING_FROM {
+                drop(pending);
+                std::thread::sleep(AFTER_FULL);
+                continue;
+            }
+            if pending.len() >= MAX_PENDING {
+                if let Some(oldest) = pending.pop_front() {
+                    let _ = oldest.stream.shutdown(Shutdown::Both);
+                    full = true;
+                }
+            }
+            pending.push_back(Pending {
+                id,
+                from,
+                stream: copy,
+            });
+        }
+        let worker = shared.clone();
+        let spawned = std::thread::Builder::new().spawn(move || backup(&worker, stream, id));
+        if spawned.is_err() {
+            release(shared, id);
+        }
+        if full {
+            std::thread::sleep(AFTER_FULL);
+        }
+    }
+}
+
+/// It is not pending any more. `false` if it has been put out before.
+fn release(shared: &Shared, id: u64) -> bool {
+    let mut pending = lock(&shared.pending);
+    let at = pending.iter().position(|p| p.id == id);
+    at.map(|at| pending.remove(at)).is_some()
+}
+
+fn backup(shared: &Shared, stream: TcpStream, id: u64) {
+    let proven = prove(&shared.key, &stream);
+    // One that was put out must not put out a backup.
+    let there = release(shared, id);
+    if !there || proven.is_err() || stream.set_write_timeout(Some(STALL)).is_err() {
+        return;
+    }
+    let Ok(copy) = stream.try_clone() else { return };
+    {
+        let mut backups = lock(&shared.backups);
+        // One that lost the network may not be found out for a long time.
+        while backups.len() >= MAX_BACKUPS {
+            if let Some((_, old)) = backups.pop_front() {
+                let _ = old.shutdown(Shutdown::Both);
+            }
+        }
+        backups.push_back((id, copy));
+    }
+    let _ = shared.serve(&stream);
+    let _ = stream.shutdown(Shutdown::Both);
+    lock(&shared.backups).retain(|(other, _)| *other != id);
+}
+
+/// Let the one that connected show that it has the key, and show it too.
+fn prove(key: &str, mut stream: &TcpStream) -> Result<(), String> {
+    let failed = |e: io::Error| e.to_string();
+    let until = Instant::now() + PROVE;
+    stream.set_nodelay(true).map_err(failed)?;
+    stream.set_write_timeout(Some(PROVE)).map_err(failed)?;
+    let hello: BackupHello = decode(&short_line(stream, until)?)?;
+    let main = nonce()?;
+    let challenge = MainChallenge {
+        lumora: VERSION,
+        nonce: main.clone(),
+    };
+    let challenge = encode(&challenge)? + "\n";
+    stream.write_all(challenge.as_bytes()).map_err(failed)?;
+    if hello.lumora != VERSION || hello.nonce.len() != main.len() {
+        return Err("it is from another version of Lumora".into());
+    }
+    let proof: BackupProof = decode(&short_line(stream, until)?)?;
+    if !same(&proof.proof, &proof_of(key, "backup", &hello.nonce, &main)) {
+        return Err("wrong key".into());
+    }
+    let proof = MainProof {
+        proof: proof_of(key, "main", &hello.nonce, &main),
+    };
+    let proof = encode(&proof)? + "\n";
+    stream.write_all(proof.as_bytes()).map_err(failed)
+}
+
+/// A line of at most [`MAX_PROOF_LINE`] bytes that is there before `until`.
+/// Nothing after it is read.
+pub(crate) fn short_line(mut stream: &TcpStream, until: Instant) -> Result<String, String> {
+    let mut line = Vec::new();
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || line.len() >= MAX_PROOF_LINE {
+            return Err("no answer in time, or too long a one".into());
+        }
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|e| e.to_string())?;
+        let mut byte = [0];
+        match stream.read(&mut byte) {
+            Ok(0) => return Err("it hung up".into()),
+            Ok(_) if byte[0] == b'\n' => return String::from_utf8(line).map_err(|e| e.to_string()),
+            Ok(_) => line.push(byte[0]),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A number that is used once, from the secure source of the system.
+pub(crate) fn nonce() -> Result<String, String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|e| format!("the system gives no random number: {e}"))?;
+    Ok(hex(&bytes))
+}
+
+/// What `side` answers to show that it has the key. Both nonces are of the same
+/// length, so they cannot run into each other.
+pub(crate) fn proof_of(key: &str, side: &str, backup: &str, main: &str) -> String {
+    let message = format!("lumora {side} {backup} {main}");
+    hex(&hmac(key.as_bytes(), message.as_bytes()))
+}
+
+/// Without ending early, so that the time tells nothing.
+pub(crate) fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let differ = a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b));
+    a.len() == b.len() && std::hint::black_box(differ) == 0
+}
+
+/// HMAC with SHA-256, RFC 2104.
+fn hmac(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut block = [0; 64];
+    match key.len() > block.len() {
+        true => block[..32].copy_from_slice(&sha256(key)),
+        false => block[..key.len()].copy_from_slice(key),
+    }
+    let mut inner: Vec<u8> = block.iter().map(|b| b ^ 0x36).collect();
+    inner.extend(message);
+    let mut outer: Vec<u8> = block.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend(sha256(&inner));
+    sha256(&outer)
+}
+
+/// FIPS 180-4.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend((data.len() as u64 * 8).to_be_bytes());
+    for block in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        for i in 16..64 {
+            let (a, b) = (w[i - 15], w[i - 2]);
+            let s0 = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
+            let s1 = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for (&k, &w) in K.iter().zip(&w) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(choose)
+                .wrapping_add(k)
+                .wrapping_add(w);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let most = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(most);
+            (h, g, f, e) = (g, f, e, d.wrapping_add(t1));
+            (d, c, b, a) = (c, b, a, t1.wrapping_add(t2));
+        }
+        for (all, new) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *all = all.wrapping_add(new);
+        }
+    }
+    let mut out = [0; 32];
+    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *bytes = word.to_be_bytes();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_and_hmac_give_the_published_values() {
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(hex(&sha256(b"abc")), abc);
+        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(hex(&sha256(b"")), empty);
+        // Two blocks.
+        let long = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let two = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+        assert_eq!(hex(&sha256(long)), two);
+        // RFC 4231, cases 2 and 6.
+        let short = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+        assert_eq!(hex(&hmac(b"Jefe", b"what do ya want for nothing?")), short);
+        let long = "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54";
+        let message = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        assert_eq!(hex(&hmac(&[0xaa; 131], message)), long);
+    }
+
+    #[test]
+    fn only_the_whole_key_is_the_same() {
+        assert!(same("abcd", "abcd"));
+        for other in ["", "abc", "abcde", "abce", "xbcd"] {
+            assert!(!same("abcd", other), "{other}");
+        }
+    }
+}

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumora_engine::cells;
-use lumora_engine::client::Client;
+use lumora_engine::client::{Client, LOST};
 use lumora_engine::cues::{group_of, CueList, Shift, MAX_TEMPO, MIN_TEMPO};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT, VARIABLES};
 use lumora_engine::fade::{Curve, FadeSettings};
@@ -808,6 +808,24 @@ impl Runner {
         }
         self.tell_settings();
         Ok(())
+    }
+
+    /// Whether the engine offers its state to backups.
+    pub fn offers(&self) -> bool {
+        matches!(&self.link, Link::There(client) if client.welcome.offer.is_some())
+    }
+
+    /// Give the engine the show file, for its backups.
+    pub fn offer_file(&self, text: &str) -> Result<(), String> {
+        match &self.link {
+            Link::Here(_) => Ok(()),
+            // Before a large text is copied for nothing.
+            Link::There(client) if client.is_lost() => Err(LOST.into()),
+            Link::There(client) => {
+                let request = Request::ShowFile(text.to_string());
+                client.request(&request).map(|_| ())
+            }
+        }
     }
 
     /// Go over to the engine that has started again after a crash, if that is
