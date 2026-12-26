@@ -160,9 +160,8 @@ struct Heard {
     ready: Option<Readiness>,
     /// Where its state goes, once it has been asked for.
     wanted: Option<Sender<String>>,
-    /// How many states that were asked for too long ago are still to come.
-    /// They are old, and are dropped.
-    late: u32,
+    /// The number of that question.
+    question: u64,
 }
 
 const ONE_SENDS: &str = "another backup that sends is following it, and two would send at the same priority. Quit that one first, or follow without --send";
@@ -198,6 +197,8 @@ pub struct Offering {
     address: SocketAddr,
     /// That on a second network.
     second: Option<SocketAddr>,
+    /// Whether somebody listens on each.
+    bound: Vec<(SocketAddr, Arc<AtomicBool>)>,
 }
 
 impl Offering {
@@ -264,15 +265,17 @@ impl Offering {
                 }
             }
         });
+        let bound = Arc::new(AtomicBool::new(listener.is_some()));
         std::thread::spawn({
-            let shared = shared.clone();
-            move || accept(&shared, listener, address)
+            let (shared, bound) = (shared.clone(), bound.clone());
+            move || accept(&shared, listener, address, &bound)
         });
         Ok(Offering {
             shared,
             states,
             address,
             second: None,
+            bound: vec![(address, bound)],
         })
     }
 
@@ -287,12 +290,20 @@ impl Offering {
         let address = bound.unwrap_or(address);
         self.second = Some(address);
         self.shared.networks.store(2, Ordering::SeqCst);
+        let bound = Arc::new(AtomicBool::new(listener.is_some()));
+        self.bound.push((address, bound.clone()));
         let shared = self.shared.clone();
-        std::thread::spawn(move || accept(&shared, listener, address));
+        std::thread::spawn(move || accept(&shared, listener, address, &bound));
     }
 
     pub fn second_address(&self) -> Option<SocketAddr> {
         self.second
+    }
+
+    /// The addresses where nobody listens yet.
+    pub fn not_listening(&self) -> Vec<SocketAddr> {
+        let off = self.bound.iter().filter(|(_, b)| !b.load(Ordering::SeqCst));
+        off.map(|(address, _)| *address).collect()
     }
 
     /// How many backups there are. One that sends and has been silent for some
@@ -377,20 +388,20 @@ impl Offering {
             }
             live().map(|b| (b.id, b.heard.clone())).collect()
         };
+        let mut latest = lock(&self.shared.latest);
+        let question = latest.give.0 + 1;
+        // Before it is asked, so that no answer comes too early.
         for (_, heard) in &asked {
-            lock(heard).wanted = Some(tx.clone());
+            let mut heard = lock(heard);
+            (heard.wanted, heard.question) = (Some(tx.clone()), question);
         }
         drop(tx);
-        let mut latest = lock(&self.shared.latest);
-        latest.give = (latest.give.0 + 1, asked.iter().map(|(id, _)| *id).collect());
+        latest.give = (question, asked.iter().map(|(id, _)| *id).collect());
         drop(latest);
         self.shared.new.notify_all();
         let line = rx.recv_timeout(wait);
         for (_, heard) in &asked {
-            let mut heard = lock(heard);
-            if heard.wanted.take().is_some() {
-                heard.late += 1;
-            }
+            lock(heard).wanted = None;
         }
         let line = line.map_err(|_| "the backup did not give its state")?;
         let answer: Result<Given, String> = decode(&line)?;
@@ -502,7 +513,8 @@ impl Shared {
             got.show = latest.show.0;
             let asked = latest.give.0 > got.give && latest.give.1.contains(&id);
             let seq = latest.seq;
-            got.give = latest.give.0;
+            let question = latest.give.0;
+            got.give = question;
             drop(latest);
             // Before a line, for one that has two connections.
             let count = |n: u64| match twin {
@@ -510,6 +522,7 @@ impl Shared {
                 false => Ok(()),
             };
             if asked {
+                count(question)?;
                 send(stream, &["\"Give\"\n"])?;
             }
             if live.is_some() {
@@ -562,11 +575,17 @@ fn send(mut stream: &TcpStream, parts: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-fn accept(shared: &Arc<Shared>, mut listener: Option<TcpListener>, address: SocketAddr) {
+fn accept(
+    shared: &Arc<Shared>,
+    mut listener: Option<TcpListener>,
+    address: SocketAddr,
+    bound: &AtomicBool,
+) {
     let mut id = 0;
     while !shared.closed.load(Ordering::SeqCst) {
         let Some(open) = &listener else {
             listener = listen(address).ok();
+            bound.store(listener.is_some(), Ordering::SeqCst);
             if listener.is_none() {
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -638,7 +657,7 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
         at: Instant::now(),
         ready: None,
         wanted: None,
-        late: 0,
+        question: 0,
     }));
     let twin = hello.twin.is_some();
     let refused = match said.taken {
@@ -675,7 +694,7 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
     if told && matches!(written, Ok(Ok(()))) {
         if let Some(from) = stream.try_clone().ok().filter(|_| sends) {
             // It ends with the connection.
-            let _ = std::thread::Builder::new().spawn(move || hear(&from, &heard));
+            let _ = std::thread::Builder::new().spawn(move || hear(&from, &heard, twin));
         }
         let _ = shared.serve(&stream, id, twin);
     }
@@ -685,8 +704,9 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
 
 /// Note when something comes from a backup that sends, and the last of what it
 /// says of itself. All else in it is nothing but a sign that it is there, but
-/// for a line with its state once that has been asked for.
-fn hear(mut from: &TcpStream, heard: &Mutex<Heard>) {
+/// for a line with its state once that has been asked for. A `twin` says which
+/// question it answers, so that a late answer is not taken for a new one.
+fn hear(mut from: &TcpStream, heard: &Mutex<Heard>, twin: bool) {
     if from.set_read_timeout(None).is_err() {
         return;
     }
@@ -695,7 +715,7 @@ fn hear(mut from: &TcpStream, heard: &Mutex<Heard>) {
     while let Ok(n @ 1..) = from.read(&mut buffer) {
         let mut heard = lock(heard);
         heard.at = Instant::now();
-        if heard.wanted.is_none() && heard.late == 0 {
+        if heard.wanted.is_none() && !twin {
             line.clear();
             let ready = buffer[..n]
                 .iter()
@@ -714,13 +734,20 @@ fn hear(mut from: &TcpStream, heard: &Mutex<Heard>) {
                 continue;
             }
             let whole = std::mem::take(&mut line);
-            if whole.first() == Some(&b'{') {
-                // The answers come in the order of the questions.
-                if heard.late > 0 {
-                    heard.late -= 1;
-                } else if let (Some(to), Ok(text)) = (heard.wanted.take(), String::from_utf8(whole))
-                {
-                    let _ = to.send(text);
+            let tagged = whole.first() == Some(&b'#');
+            if tagged || whole.first() == Some(&b'{') {
+                let text = String::from_utf8(whole).ok();
+                let text = text.and_then(|text| match twin {
+                    false => Some(text),
+                    true => {
+                        let (number, answer) = text.strip_prefix('#')?.split_once(' ')?;
+                        (number.parse() == Ok(heard.question)).then(|| answer.to_string())
+                    }
+                });
+                if let Some(text) = text {
+                    if let Some(to) = heard.wanted.take() {
+                        let _ = to.send(text);
+                    }
                 }
             } else {
                 let ready = whole.first().and_then(|&b| Readiness::from_code(b));
@@ -961,5 +988,26 @@ mod tests {
         for other in ["", "abc", "abcde", "abce", "xbcd"] {
             assert!(!same("abcd", other), "{other}");
         }
+    }
+
+    #[test]
+    fn a_late_answer_is_not_taken_for_a_new_one_and_a_lost_one_is_not_waited_for() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut to = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let from = listener.accept().unwrap().0;
+        let (tx, rx) = mpsc::channel();
+        // The answer to the first question never comes, and that to the second
+        // only after the third.
+        let heard = Mutex::new(Heard {
+            at: Instant::now(),
+            ready: None,
+            wanted: Some(tx),
+            question: 3,
+        });
+        to.write_all(b"#2 {old}\n1\n#3 {new}\n").unwrap();
+        drop(to);
+        hear(&from, &heard, true);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["{new}"]);
+        assert_eq!(lock(&heard).ready, Readiness::from_code(b'1'));
     }
 }

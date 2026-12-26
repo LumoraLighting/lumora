@@ -668,12 +668,13 @@ fn begin(
         })?;
         let offered = client.welcome.offer.clone();
         let second_offered = client.welcome.second_offer;
+        let off = client.welcome.not_listening.clone();
         runner.connect(client)?;
         println!(
             "Dry run: universes {:?}, nothing is sent",
             runner.universes()
         );
-        tell_offer(offered.as_ref(), second_offered);
+        tell_offer(offered.as_ref(), second_offered, &off);
         return Ok(false);
     };
     let file = file?;
@@ -703,6 +704,7 @@ fn begin(
     };
     let offered = client.welcome.offer.clone();
     let second_offered = client.welcome.second_offer;
+    let off = client.welcome.not_listening.clone();
     let now = client.welcome.send.clone().unwrap_or(send.clone());
     runner.connect(client)?;
     runner.set_id(&show);
@@ -729,7 +731,7 @@ fn begin(
     if now != send {
         println!("It keeps that until you quit with q. Then start again to send {send}");
     }
-    tell_offer(offered.as_ref(), second_offered);
+    tell_offer(offered.as_ref(), second_offered, &off);
     let asked = offer.map(|o| o.address);
     if asked != offered.map(|o| o.address) || second_offer != second_offered {
         println!("It keeps what it offers to backups until you quit with q. Then start again to change it");
@@ -771,11 +773,23 @@ fn offer_key(file: &Path) -> Result<String, String> {
 }
 
 /// The only place where the key for backups is written.
-fn tell_offer(offer: Option<&Offer>, second: Option<SocketAddr>) {
+fn tell_offer(offer: Option<&Offer>, second: Option<SocketAddr>, off: &[SocketAddr]) {
     if let Some(Offer { address, key }) = offer {
-        println!("Backups can follow at {address} with the key {key}");
-        if let Some(second) = second {
-            println!("And at {second}, on the second network. A backup is given both, each with --backup");
+        let mut on = [Some(*address), second]
+            .into_iter()
+            .flatten()
+            .filter(|a| !off.contains(a));
+        match on.next() {
+            Some(at) => println!("Backups can follow at {at} with the key {key}"),
+            None => println!("Backups are to follow with the key {key}"),
+        }
+        if let Some(at) = on.next() {
+            println!(
+                "And at {at}, on the second network. A backup is given both, each with --backup"
+            );
+        }
+        for at in off {
+            println!("!!! NOT LISTENING for backups at {at}: the address cannot be had now. It is tried again every second");
         }
         println!("It is not encrypted, so others on the network can read the show and what is live. The key itself is not sent");
     }
@@ -1190,10 +1204,13 @@ fn serve(
         Some((ips, users)) => {
             let mut listeners = Vec::new();
             for ip in ips {
-                let failed = |e| format!("--network {ip}: {e}");
-                listeners.push(TcpListener::bind((ip, port)).map_err(failed)?);
+                // The desk matters more.
+                match TcpListener::bind((ip, port)) {
+                    Ok(listener) => listeners.push(listener),
+                    Err(e) => println!("!!! NOT SERVED to users on the network at {ip}: {e}. Start again when the address is there"),
+                }
             }
-            Some((listeners, users))
+            (!listeners.is_empty()).then_some((listeners, users))
         }
         None => None,
     };

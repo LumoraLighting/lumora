@@ -1686,3 +1686,97 @@ fn main_take_works_over_the_second_network() {
     backup.until("The backup has stopped");
     quit(desk);
 }
+
+#[test]
+fn a_main_that_waits_is_not_followed_over_a_link_that_is_silent() {
+    let main = Stage::new("main that slept on two networks");
+    let spare = Stage::new("backup with a silent link");
+    let _cleanup = Cleanup(spare.home.clone());
+    let at = [free(), free()];
+    let mut c = main.send("a.json");
+    c.args(["--offer", &at[0].to_string(), "--offer", &at[1].to_string()])
+        .env("LUMORA_STALL_MS", "500");
+    let mut desk = Backup::start(c);
+    let out = desk.until("It is not encrypted");
+    let key = out.split("with the key ").nth(1).unwrap();
+    let key = key.split_whitespace().next().unwrap().to_string();
+    desk.say(SHOW);
+    desk.say("c 1\n");
+    desk.until("NO BACKUP WAS HEARD. SENDING");
+    let lines = [Line::to(at[0]), Line::to(at[1])];
+    let mut c = Backup::command(&main, lines[0].at, &key);
+    c.env("LUMORA_HOME", &spare.home)
+        .args(["--backup", &lines[1].at.to_string()]);
+    let mut backup = Backup::start(c);
+    backup.until(" too");
+    wait_from(&main, 99, |p| p[DIMMER] == 255);
+
+    // Open, and nothing comes through. Then the main computer sleeps.
+    lines[0].freeze(true);
+    let engine = worker(&main, "engine.json").to_string();
+    let signal = |which: &str| {
+        let done = Command::new("kill").args([which, &engine]).status();
+        assert!(done.unwrap().success());
+    };
+    signal("-STOP");
+    std::thread::sleep(Duration::from_millis(800));
+    signal("-CONT");
+    desk.until("THE BACKUP HAS THE LIGHT");
+    backup.until("SENDS NOTHING");
+    backup.say("s\n");
+    let out = backup.until("This backup has the light until");
+    assert!(!out.contains("Following the main computer"), "{out}");
+    desk.say("main take\n");
+    desk.until("TAKEN BACK from the backup");
+    backup.until("FOLLOWING");
+    backup.say("q\n");
+    backup.until("The backup has stopped");
+    quit(desk);
+}
+
+#[test]
+fn an_offer_address_that_cannot_be_had_does_not_stop_the_main() {
+    for taken in [0, 1] {
+        let main = Stage::new("main with one address");
+        let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = holder.local_addr().unwrap();
+        let mut at = [free(), free()];
+        at[taken] = held;
+        let mut c = main.send("a.json");
+        c.args(["--offer", &at[0].to_string(), "--offer", &at[1].to_string()])
+            .env("LUMORA_LISTEN_MS", "200");
+        let mut desk = Backup::start(c);
+        let out = desk.until("It is not encrypted");
+        assert!(
+            out.contains(&format!("NOT LISTENING for backups at {held}")),
+            "{out}"
+        );
+        assert!(!out.contains(&format!("at {held} with")), "{out}");
+        assert!(!out.contains(&format!("And at {held}")), "{out}");
+        let key = out.split("with the key ").nth(1).unwrap();
+        let key = key.split_whitespace().next().unwrap().to_string();
+        let other = at[1 - taken];
+        lumora_engine::client::Backup::connect(other, &key).unwrap();
+        // It is tried again.
+        drop(holder);
+        let start = Instant::now();
+        while let Err(why) = lumora_engine::client::Backup::connect(held, &key) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{why}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        quit(desk);
+    }
+}
+
+#[test]
+fn a_network_address_that_cannot_be_had_does_not_stop_the_desk() {
+    let main = Stage::new("desk without its network");
+    let mut c = main.send("a.json");
+    // An address for examples, which no computer has.
+    c.args(["--ui", "0", "--network", "203.0.113.1"]);
+    let mut desk = Backup::start(c);
+    desk.until("NOT SERVED to users on the network at 203.0.113.1");
+    desk.until("Control page");
+    desk.say("c 1\n");
+    quit(desk);
+}

@@ -236,9 +236,10 @@ pub enum Offered {
     /// say what is live here, as a `Result` of [`Given`] in one line.
     Give,
     /// Only for a [`BackupHello::twin`]: the count of the line that comes next,
-    /// which is a `State`, `Live`, `Check` or `File`. It only goes up within one
-    /// run. That of a `Check` is that of the state that it is of. Files are
-    /// counted on their own.
+    /// which is a `State`, `Live`, `Check`, `File` or `Give`. It only goes up
+    /// within one run. That of a `Check` is that of the state that it is of.
+    /// Files are counted on their own. That of a `Give` is the number of the
+    /// question, and the answer is `#`, that number, a space and the `Result`.
     Seq(u64),
 }
 
@@ -435,6 +436,10 @@ pub struct Welcome {
     /// And on the second network, see [`Config::second_offer`].
     #[serde(default)]
     pub second_offer: Option<SocketAddr>,
+    /// Those of the two where nobody listens yet, as the address cannot be had.
+    /// It is tried again every second.
+    #[serde(default)]
+    pub not_listening: Vec<SocketAddr>,
 }
 
 /// What a plugin may do besides asking.

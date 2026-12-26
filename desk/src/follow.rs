@@ -21,7 +21,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -109,8 +109,16 @@ enum Event {
     EndOfInput,
     /// On the connection with this number, 0 or 1. With the priority of the
     /// main computer, if it sends, where to say how this backup is, whether it
-    /// listens before it sends, and which run of it this is.
-    Connected(usize, Option<u8>, Says, bool, Option<String>),
+    /// listens before it sends, which run of it this is, and the connection,
+    /// to end it.
+    Connected(
+        usize,
+        Option<u8>,
+        Says,
+        bool,
+        Option<String>,
+        Option<TcpStream>,
+    ),
     /// And when it arrived, on the clock of this program.
     Offered(usize, Box<Offered>, i64),
     Lost(usize, String),
@@ -140,7 +148,8 @@ fn listen(
             Ok(mut main) => {
                 let run = main.run().map(String::from);
                 let (priority, says) = (main.priority(), main.says());
-                let connected = Event::Connected(path, priority, says, main.listens(), run);
+                let (listens, socket) = (main.listens(), main.socket().ok());
+                let connected = Event::Connected(path, priority, says, listens, run, socket);
                 if events.send(connected).is_err() {
                     return;
                 }
@@ -441,6 +450,13 @@ struct Way {
     seq: Option<u64>,
     /// Since when nothing comes over it while the other one is there.
     down: Option<Instant>,
+    /// Whether the main computer listened or waited when it was connected.
+    listens: bool,
+    socket: Option<TcpStream>,
+    /// The run that it was of when it was ended as old.
+    old_run: Option<String>,
+    /// Whether it has been said that another computer is there.
+    told_other: bool,
 }
 
 impl Way {
@@ -453,6 +469,17 @@ impl Way {
             says: Says::default(),
             seq: None,
             down: None,
+            listens: false,
+            socket: None,
+            old_run: None,
+            told_other: false,
+        }
+    }
+
+    /// End the connection, so that it is made anew.
+    fn close(&self) {
+        if let Some(socket) = &self.socket {
+            let _ = socket.shutdown(Shutdown::Both);
         }
     }
 }
@@ -553,21 +580,57 @@ impl Follower {
         (self.applied, self.file_seq, self.checked_us) = (0, 0, i64::MIN);
     }
 
-    fn connected(&mut self, p: usize, says: Says, run: Option<String>) -> bool {
-        // The other one is of the same run of the main computer, so all goes on.
-        let beside = run == self.run && self.paths.iter().any(|x| x.connected);
-        if run != self.run {
-            // What is left of an earlier run is old.
-            for path in &mut self.paths {
-                path.connected = false;
+    /// Returns whether all that is known of the main computer starts anew, or
+    /// `None` if the connection is not used.
+    fn connected(
+        &mut self,
+        p: usize,
+        says: Says,
+        listens: bool,
+        run: Option<String>,
+        socket: Option<TcpStream>,
+    ) -> Option<bool> {
+        let others = self.paths.iter().any(|x| x.connected);
+        let new_run = run != self.run;
+        let path = &mut self.paths[p];
+        path.socket = socket;
+        path.tried = true;
+        // A run that was left for a newer one is still there: two computers.
+        if new_run && others && run.is_some() && path.old_run == run {
+            path.close();
+            if !std::mem::replace(&mut path.told_other, true) {
+                say(&format!(
+                    "!!! ANOTHER COMPUTER answers at {}, not the one at the other address. It is not followed",
+                    path.address
+                ));
             }
+            return None;
+        }
+        // It holds back now, so what was connected before it did is old.
+        let stops =
+            listens && (self.following || self.paths.iter().any(|x| x.connected && !x.listens));
+        for (n, path) in self.paths.iter_mut().enumerate() {
+            let old = new_run || stops && !path.listens;
+            if n != p && path.connected && old {
+                (path.connected, path.down) = (false, Some(Instant::now()));
+                if new_run {
+                    path.old_run = self.run.clone();
+                }
+                path.close();
+            }
+        }
+        if new_run || stops {
             (self.show, self.live, self.news) = (None, None, false);
+            self.following = false;
+        }
+        if new_run {
             self.offsets.clear();
             self.start_counts();
             self.run = run;
         }
+        let beside = !new_run && !stops && others;
         let path = &mut self.paths[p];
-        (path.connected, path.tried, path.says) = (true, true, says);
+        (path.connected, path.says, path.listens) = (true, says, listens);
         (path.refused, path.seq, path.down) = (None, None, None);
         if beside {
             say(&format!(
@@ -575,7 +638,7 @@ impl Follower {
                 path.address
             ));
         }
-        !beside
+        Some(!beside)
     }
 
     fn disconnected(&mut self, p: usize, why: String) {
@@ -687,10 +750,14 @@ impl Follower {
             Event::EndOfInput => say(
                 "No more input. The backup goes on until it is killed, and --stop-backup then ends what it sends",
             ),
-            Event::Connected(p, priority, says, listens, run) => {
-                if !self.connected(p, says, run) {
-                    self.waiting |= listens;
-                    return Ok(true);
+            Event::Connected(p, priority, says, listens, run, socket) => {
+                match self.connected(p, says, listens, run, socket) {
+                    None => return Ok(true),
+                    Some(false) => {
+                        self.waiting |= listens;
+                        return Ok(true);
+                    }
+                    Some(true) => {}
                 }
                 self.waiting = listens;
                 if listens && self.has_light() {
@@ -761,12 +828,12 @@ impl Follower {
         Ok(())
     }
 
-    /// Whether the state that comes now on this connection is a newer one. On
-    /// one network they all are.
+    /// Whether the state that comes now on this connection is a newer one, or
+    /// the same while it is not followed. On one network they all are.
     fn newer(&mut self, p: usize) -> bool {
         match self.paths[p].seq.take() {
             None => true,
-            Some(n) if n > self.applied => {
+            Some(n) if n > self.applied || n == self.applied && !self.following => {
                 self.applied = n;
                 true
             }
@@ -790,7 +857,13 @@ impl Follower {
         let again = self
             .gave
             .is_some_and(|at| at.elapsed() < Duration::from_secs(1));
-        match (self.paths[p].says.give(&given), &given) {
+        let question = self.paths[p].seq.take();
+        let says = &self.paths[p].says;
+        let told = match question {
+            None => says.give(&given),
+            Some(question) => says.give_numbered(question, &given),
+        };
+        match (told, &given) {
             (Err(e), _) => say(&format!(
                 "error: the main computer did not get the state: {e}"
             )),
@@ -1528,6 +1601,7 @@ mod tests {
                 let mut lines = io::BufReader::new(stream);
                 lines.read_line(&mut String::new()).unwrap();
                 let welcome: Result<Welcome, String> = Ok(Welcome {
+                    not_listening: Vec::new(),
                     show: "backup".into(),
                     send: Some(Send {
                         interface: Ipv4Addr::LOCALHOST,

@@ -277,22 +277,18 @@ impl Engine {
         let listener = listener.map_err(|e| e.to_string())?;
         // One that goes on for another does so without backups rather than
         // not at all, and tries again later.
-        let offer = match config.offer.clone() {
-            None => None,
-            Some(offer) => match offer::listen(offer.address) {
-                Ok(backups) => Some((offer, Some(backups))),
-                Err(_) if start.resume.is_some() => Some((offer, None)),
-                Err(e) => return Err(e),
-            },
-        };
-        let second_offer = match config.second_offer.filter(|_| offer.is_some()) {
-            None => None,
-            Some(address) => match offer::listen(address) {
-                Ok(backups) => Some((address, Some(backups))),
-                Err(_) if start.resume.is_some() => Some((address, None)),
-                Err(e) => return Err(e),
-            },
-        };
+        // Backups get in if one of two addresses can be had. The other is tried
+        // again later.
+        let first = config.offer.as_ref().map(|o| offer::listen(o.address));
+        let second = config.second_offer.filter(|_| first.is_some());
+        let second = second.map(|address| (address, offer::listen(address)));
+        if let Some(Err(e)) = &first {
+            if start.resume.is_none() && !matches!(second, Some((_, Ok(_)))) {
+                return Err(e.clone());
+            }
+        }
+        let offer = config.offer.clone().zip(first.map(Result::ok));
+        let second_offer = second.map(|(address, listener)| (address, listener.ok()));
         let address = Address {
             port: listener.local_addr().map_err(|e| e.to_string())?.port(),
             key: start.key,
@@ -1043,6 +1039,12 @@ impl Door {
         Ok(Welcome {
             offer: self.offered.clone().filter(|_| plugin.is_none()),
             second_offer: self.second_offered.filter(|_| plugin.is_none()),
+            not_listening: self
+                .offering
+                .as_ref()
+                .filter(|_| plugin.is_none())
+                .map(Offering::not_listening)
+                .unwrap_or_default(),
             show,
             send: self.send().clone(),
             loaded: self.loaded.load(Ordering::SeqCst),

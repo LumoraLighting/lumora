@@ -328,6 +328,17 @@ impl Says {
         self.write(line.as_bytes()).map_err(|e| e.to_string())
     }
 
+    /// As [`Says::give`], on one of two connections: with the number of the
+    /// question.
+    pub fn give_numbered(
+        &self,
+        question: u64,
+        answer: &Result<Given, String>,
+    ) -> Result<(), String> {
+        let line = format!("#{question} {}\n", encode(answer)?);
+        self.write(line.as_bytes()).map_err(|e| e.to_string())
+    }
+
     fn write(&self, line: &[u8]) -> io::Result<()> {
         let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
         let gone = || io::Error::from(io::ErrorKind::NotConnected);
@@ -504,6 +515,11 @@ impl Backup {
     /// Whether the main computer held back and listened when this one came.
     pub fn listens(&self) -> bool {
         self.listens
+    }
+
+    /// Another handle of the connection, to end it from elsewhere.
+    pub fn socket(&self) -> io::Result<TcpStream> {
+        self.lines.from.get_ref().try_clone()
     }
 
     /// Which run of the engine this is, see [`MainProof::run`].
