@@ -38,7 +38,7 @@ use lumora_engine::offer::can_offer_at;
 use lumora_engine::output::SACN_PORT;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
-use lumora_engine::wire::{Config, Offer, Patched, Send};
+use lumora_engine::wire::{Config, Offer, Patched, Readiness, Send};
 use serde_json::{json, Value};
 
 const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT [--network ADDRESS]]
@@ -921,17 +921,33 @@ struct Backups {
     now: usize,
     /// One has gone, and none has come since.
     lost: bool,
+    /// Whether the one that sends is ready.
+    ready: Option<Readiness>,
 }
 
 impl Backups {
     /// Returns what to tell the user, if it is news.
-    fn see(&mut self, now: usize) -> Option<String> {
-        if now == self.now {
-            return None;
+    fn see(&mut self, (now, ready): (usize, Option<Readiness>)) -> Option<String> {
+        let mut news = Vec::new();
+        if now != self.now {
+            self.lost = now < self.now;
+            self.now = now;
+            news.push(self.say());
         }
-        self.lost = now < self.now;
-        self.now = now;
-        Some(self.say())
+        let was = std::mem::replace(&mut self.ready, ready);
+        match ready {
+            // Waiting at the start is no news.
+            Some(Readiness::Waiting) if was.is_none() => {}
+            Some(new) if was != ready => news.push(match new {
+                Readiness::Ready => new.to_string(),
+                _ => format!("!!! {new}"),
+            }),
+            None if was.is_some() => {
+                news.push("!!! BACKUP NOT READY: no backup that sends is there".into());
+            }
+            _ => {}
+        }
+        (!news.is_empty()).then(|| news.join("\n"))
     }
 
     fn say(&self) -> String {
@@ -956,6 +972,8 @@ fn page_state(
     let offers = runner.offers();
     view["backups"] = json!(offers.then(|| json!({ "follow": backups.now, "lost": backups.lost })));
     // For the links of users.
+    // Of the backup that sends, in words.
+    view["backup_ready"] = json!(backups.ready.map(|r| r.to_string()));
     view["network"] = json!(network.map(|a| a.to_string()));
     view["file"] = json!(show.map(|p| p.display().to_string()));
     view["installed"] = host.view();
@@ -1557,6 +1575,9 @@ fn desk(
                         println!("{t}");
                         if line.trim() == "s" && runner.offers() {
                             println!("{}", backups.say());
+                            if let Some(ready) = backups.ready {
+                                println!("{ready}");
+                            }
                         }
                     }
                     Ok(Reply::Take { .. }) => println!("error: {NOT_A_BACKUP}"),

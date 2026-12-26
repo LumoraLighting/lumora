@@ -48,7 +48,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 34;
+pub const VERSION: u32 = 35;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -100,7 +100,8 @@ impl std::fmt::Debug for Offer {
 /// [`MainChallenge`], the backup with a [`BackupProof`], and only if that is
 /// right the main computer with a [`MainProof`]. From then on it sends lines of
 /// [`Offered`]. It reads nothing more, except that a backup that sends says now
-/// and then that it is there.
+/// and then that it is there: an empty line, or one with the
+/// [`Readiness::code`] of how it is.
 ///
 /// A proof is the HMAC-SHA256 in hex, with the key as it is written, of
 /// `lumora SIDE BACKUPNONCE MAINNONCE`, where SIDE is `backup` or `main`.
@@ -154,6 +155,75 @@ pub enum Offered {
     Live(Box<Live>),
     /// The show file of the desk, as it was last saved or autosaved.
     File(String),
+    /// What the main computer sends at a moment, to compare with. It is of the
+    /// latest state before it.
+    Check(Check),
+}
+
+/// What an engine sends at one moment, in short. See
+/// [`crate::stage::Stage::sums`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    /// The moment, on the clock of the main computer.
+    pub at_us: i64,
+    /// A sum for each unit of the patch, in order. None for one that is not
+    /// compared: a plugin holds a value of it, or it goes only as Art-Net.
+    pub units: Vec<Option<u32>>,
+}
+
+/// Whether a backup is ready to take over, and if not, why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Readiness {
+    Ready,
+    /// Nothing has been compared yet.
+    Waiting,
+    /// What it sends differed several times in a row.
+    Differs,
+    /// Its state has not been confirmed for too long.
+    Old,
+    /// It does not take over the state of the main computer.
+    NotFollowing,
+    /// Its engine does not answer.
+    NoEngine,
+    /// Nothing that the main computer sends can be compared.
+    Unchecked,
+}
+
+impl Readiness {
+    const ALL: [Readiness; 7] = [
+        Readiness::Ready,
+        Readiness::Waiting,
+        Readiness::Differs,
+        Readiness::Old,
+        Readiness::NotFollowing,
+        Readiness::NoEngine,
+        Readiness::Unchecked,
+    ];
+
+    /// One byte for the line that a backup sends.
+    pub fn code(self) -> u8 {
+        b'0' + self as u8
+    }
+
+    pub fn from_code(code: u8) -> Option<Readiness> {
+        Self::ALL.into_iter().find(|r| r.code() == code)
+    }
+}
+
+/// What both computers say. The words are never those of the other computer.
+impl std::fmt::Display for Readiness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let why = match self {
+            Readiness::Ready => return f.write_str("BACKUP READY"),
+            Readiness::Waiting => "nothing has been compared yet",
+            Readiness::Differs => "what the backup sends differs from the main computer",
+            Readiness::Old => "the state of the backup is more than three seconds old",
+            Readiness::NotFollowing => "the backup does not follow the main computer",
+            Readiness::NoEngine => "the engine of the backup does not answer",
+            Readiness::Unchecked => "nothing that the main computer sends can be compared",
+        };
+        write!(f, "BACKUP NOT READY: {why}")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -296,6 +366,10 @@ pub enum Request {
         /// own, so the desk need not.
         main_us: i64,
     },
+    /// Compare with what the main computer sends at a moment,
+    /// [`Offered::Check`], with [`Answer::Checked`]. Only the desk of a backup
+    /// may say it, to an engine that has taken over the state before it.
+    Check(Check),
 }
 
 /// This takes the place of what was followed before. Without topics it ends.
@@ -563,8 +637,16 @@ pub enum Answer {
     /// The show that the engine has, whole.
     Show(Box<Edit>),
     /// How many backups follow. One that sends and has fallen silent is not
-    /// counted.
-    Backups(usize),
+    /// counted. `ready` is how the one that sends is, if there is one.
+    Backups {
+        follow: usize,
+        ready: Option<Readiness>,
+    },
+    /// Of the units that were compared, how many differ.
+    Checked {
+        compared: usize,
+        differ: usize,
+    },
     /// What now holds the light down, after [`Do::Blackout`] and [`Do::Master`].
     Dark {
         blackout: bool,

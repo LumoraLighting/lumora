@@ -15,9 +15,11 @@ use lumora_engine::offer::{self, Offering, MAX_BACKUPS};
 use lumora_engine::output::{Config, Destination, Output};
 use lumora_engine::profile::{Frame, Profile};
 use lumora_engine::rig::{Types, Unit, Units};
+use lumora_engine::route::{Route, Routes};
 use lumora_engine::stage::{Stage, Transfer};
 use lumora_engine::wire::{
-    decode, encode, Answer, Ask, Do, Edit, ListEdit, Offer, Offered, Patched, Play, Rhythm, MAIN,
+    decode, encode, Answer, Ask, Check, Do, Edit, ListEdit, Offer, Offered, Patched, Play,
+    Readiness, Rhythm, MAIN,
 };
 
 const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
@@ -484,7 +486,7 @@ fn only_one_with_the_key_is_told_anything() {
     // A wrong proof gets the number to prove it with, and no more.
     let mut stream = connect();
     let nonce = "0".repeat(32);
-    writeln!(stream, "{{\"lumora\":34,\"nonce\":\"{nonce}\"}}").unwrap();
+    writeln!(stream, "{{\"lumora\":35,\"nonce\":\"{nonce}\"}}").unwrap();
     writeln!(stream, "{{\"proof\":\"{KEY}\"}}").unwrap();
     assert!(closes(&stream, 1));
     // Something else, and a line without end.
@@ -764,4 +766,140 @@ fn only_one_backup_that_sends_is_let_in() {
     assert!(again.next(Duration::from_secs(2)).is_ok());
     assert!(try_as(Some(&two)).is_err());
     assert_eq!(main.backups(), MAX_BACKUPS);
+}
+
+/// The most that the sum of a unit differs.
+fn apart(a: &[Option<u32>], b: &[Option<u32>]) -> u32 {
+    assert_eq!(a.len(), b.len());
+    let both = a.iter().zip(b).filter_map(|(a, b)| a.zip(*b));
+    both.map(|(a, b)| a.abs_diff(b)).max().unwrap_or(0)
+}
+
+/// What a backup compares is of the moment that the main computer names, on the
+/// same difference of the clocks. So neither a difference that is not exact nor
+/// frames at other times make them differ.
+#[test]
+fn the_sums_of_a_moment_are_the_same_in_fades_effects_and_chasers() {
+    // Not what the clocks really are apart, and frames at other times.
+    let offset = 17 * S + 345_678;
+    let mut first = stage(show());
+    let mut now = S;
+    first.act(Do::Go, now).unwrap();
+    first.act(Do::List(2, Play::Go), now).unwrap();
+    run(&mut first, &mut now, 4 * S);
+    first.act(Do::Go, now).unwrap();
+    run(&mut first, &mut now, S / 2);
+    let mut second = Stage::new().unwrap();
+    second
+        .take_over(taken(&first, offset), now + offset)
+        .unwrap();
+    let mut sums = std::collections::BTreeSet::new();
+    let mut later = now + offset + 11_000;
+    for _ in 0..6 * S / STEP {
+        now += STEP;
+        first.tick(now).unwrap();
+        let main = first.sums(false, now).unwrap();
+        // The backup is asked some time after the moment.
+        while later < now + offset {
+            later += 31_000;
+            second.tick(later).unwrap();
+        }
+        let own = second.sums_at(now + offset).unwrap();
+        assert_eq!(apart(&main, &own), 0, "at {now}");
+        sums.insert(main);
+    }
+    assert!(sums.len() > 100);
+    // Without a frame of that moment there is nothing to say.
+    assert_eq!(first.sums(false, now + 1), None);
+}
+
+#[test]
+fn a_backup_that_differs_has_other_sums() {
+    let mut first = stage(show());
+    first.act(Do::Go, S).unwrap();
+    let mut second = Stage::new().unwrap();
+    second.take_over(taken(&first, 0), S).unwrap();
+    first.act(Do::Master(30_000), 9 * S).unwrap();
+    first.tick(9 * S).unwrap();
+    let main = first.sums(false, 9 * S).unwrap();
+    assert!(apart(&main, &second.sums_at(9 * S).unwrap()) > 100);
+    second.take_over(taken(&first, 0), 9 * S).unwrap();
+    assert_eq!(apart(&main, &second.sums_at(9 * S).unwrap()), 0);
+}
+
+#[test]
+fn what_a_backup_cannot_have_is_left_out_of_the_sums() {
+    let mut first = stage(show());
+    let held = vec![("one".into(), "focus".into(), 500)];
+    first.set(1, "plugin", held, Vec::new()).unwrap();
+    first.tick(S).unwrap();
+    let sums = first.sums(true, S).unwrap();
+    assert!(sums[0].is_none() && sums[1].is_some(), "{sums:?}");
+    first.leave(1).unwrap();
+
+    // Unit two is in universe 2.
+    let mut routes = Routes::default();
+    let node = "127.0.0.1:6454".parse().unwrap();
+    routes.own.insert(2, vec![Route::artnet(node)]);
+    let change = Edit {
+        routes: Some(routes),
+        ..Edit::default()
+    };
+    first.act(Do::Edit(Box::new(change)), S).unwrap();
+    first.tick(2 * S).unwrap();
+    let sums = first.sums(true, 2 * S).unwrap();
+    assert!(sums[0].is_some() && sums[1].is_none(), "{sums:?}");
+    let all = first.sums(false, 2 * S).unwrap();
+    assert!(all.iter().all(Option::is_some), "{all:?}");
+}
+
+/// What a backup says of itself is shown and nothing else, whatever it sends.
+#[test]
+fn what_a_backup_says_of_itself_is_bounded() {
+    let main = offering();
+    let stage = stage(show());
+    main.publish(Some(stage.loaded()), stage.keep());
+    assert_eq!(main.readiness(), None);
+    let who = "1".repeat(32);
+    let mut backup = Backup::try_connect(main.address(), KEY, Some(&who)).unwrap();
+    hear(&mut backup);
+    assert_eq!(main.readiness(), Some(Readiness::Waiting));
+    let says = backup.says();
+    for ready in [Readiness::Differs, Readiness::Ready] {
+        says.set(ready);
+        let start = Instant::now();
+        while main.readiness() != Some(ready) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    for code in 0..=u8::MAX {
+        let known = Readiness::from_code(code);
+        assert!(known.is_none_or(|r| r.code() == code && code != b'\n'));
+    }
+}
+
+/// The check comes after the state that it is of, and not after a newer one.
+#[test]
+fn a_check_follows_its_state() {
+    let main = offering();
+    let mut source = stage(show());
+    source.tick(S).unwrap();
+    main.publish(Some(source.loaded()), source.keep());
+    let check = Check {
+        at_us: S,
+        units: source.sums(false, S).unwrap(),
+    };
+    main.check(check.clone());
+    let mut backup = Backup::connect(main.address(), KEY).unwrap();
+    assert!(matches!(hear(&mut backup), Offered::State { .. }));
+    assert!(matches!(hear(&mut backup), Offered::Check(c) if c == check));
+    source.act(Do::Master(1_000), 2 * S).unwrap();
+    main.publish(None, source.keep());
+    assert!(matches!(hear(&mut backup), Offered::Live(_)));
+    // Not the old one again, only the clock.
+    for _ in 0..3 {
+        let line = backup.next(Duration::from_secs(2)).unwrap();
+        assert!(matches!(line, Some(Offered::Clock(_))), "{line:?}");
+    }
 }

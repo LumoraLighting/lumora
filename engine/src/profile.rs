@@ -764,6 +764,15 @@ impl Renderer {
         &self.dimmers
     }
 
+    /// The place, universe and coarse channel of each way, without making a list.
+    pub(crate) fn coarse(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        let all = self.sources.iter().filter(|s| s.coarse.0 != NONE);
+        all.map(|s| {
+            let (universe, channel) = s.coarse;
+            (s.place as usize, universe as usize, channel as usize)
+        })
+    }
+
     /// The ways of these places. Those without channels have none.
     pub fn ways(&self, places: Range<usize>) -> Vec<Way> {
         let mine = |s: &&Source| places.contains(&(s.place as usize));

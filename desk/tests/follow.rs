@@ -702,6 +702,10 @@ fn backup_take_goes_on_from_what_is_on_stage() {
 
 /// What the control page of this computer is told about backups.
 fn page_backups(port: u16) -> serde_json::Value {
+    page(port)["backups"].clone()
+}
+
+fn page(port: u16) -> serde_json::Value {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let ask = format!("GET /state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
@@ -709,8 +713,7 @@ fn page_backups(port: u16) -> serde_json::Value {
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     let body = out.split_once("\r\n\r\n").unwrap().1;
-    let state: serde_json::Value = serde_json::from_str(body).unwrap();
-    state["backups"].clone()
+    serde_json::from_str(body).unwrap()
 }
 
 #[test]
@@ -936,5 +939,111 @@ fn an_old_main_that_comes_back_after_a_take_is_told_of() {
     // Nothing is taken from it, and the desk goes on.
     backup.say("s\nq!\n");
     while !spare.packet().1 {}
+    desk.say("q\n");
+}
+
+/// Passes on what the main computer says, and while `on` with a master that is
+/// nearly down, so that the backup gets another state than the main has.
+fn dimming(main: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let on: Arc<AtomicBool> = Arc::default();
+    let dim = on.clone();
+    // These threads end with the test.
+    std::thread::spawn(move || {
+        for from in listener.incoming().flatten() {
+            let Ok(to) = TcpStream::connect(main) else {
+                continue;
+            };
+            let (mut up, mut said) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut up, &mut said);
+                let _ = said.shutdown(Shutdown::Both);
+            });
+            let (dim, mut down) = (dim.clone(), from);
+            std::thread::spawn(move || {
+                for line in BufReader::new(to).lines().map_while(Result::ok) {
+                    let line = match dim.load(Ordering::SeqCst) {
+                        true => line.replace("\"master\":65535", "\"master\":1000"),
+                        false => line,
+                    };
+                    if writeln!(down, "{line}").is_err() {
+                        break;
+                    }
+                }
+                let _ = down.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (at, on)
+}
+
+/// Wait for the control page of the main computer to say this of its backup.
+#[track_caller]
+fn page_says(port: u16, wanted: &str) {
+    let start = Instant::now();
+    loop {
+        let said = page(port)["backup_ready"].clone();
+        if said == wanted {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "still {said}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn both_say_whether_the_backup_is_in_step() {
+    const READY: &str = "BACKUP READY";
+    const DIFFERS: &str = "BACKUP NOT READY: what the backup sends differs from the main computer";
+    const OLD: &str = "BACKUP NOT READY: the state of the backup is more than three seconds old";
+    let main = Stage::new("main in step");
+    let spare = Stage::new("backup in step");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_with(&main, "100", &["--ui", "0"]);
+    let out = desk.until("Control page: http://127.0.0.1:");
+    let port = out.rsplit("127.0.0.1:").next().unwrap();
+    let port: u16 = port.trim().trim_end_matches('/').parse().unwrap();
+    desk.say(SHOW);
+    desk.say("c 1\n");
+    main.wait_for(DIMMER, 255);
+    assert_eq!(page(port)["backup_ready"], serde_json::Value::Null);
+
+    let line = Line::to(at);
+    let (through, dim) = dimming(line.at);
+    let mut backup = Backup::open(&spare, through, &key);
+    backup.until(READY);
+    page_says(port, READY);
+    desk.until(READY);
+
+    // The backup gets another state.
+    dim.store(true, Ordering::SeqCst);
+    desk.say("c 2\n");
+    backup.until(DIFFERS);
+    page_says(port, DIFFERS);
+    desk.until(DIFFERS);
+    // The main computer sends as before.
+    main.wait_for(CYAN, 255);
+    assert_eq!(main.packet().0[DIMMER], 102);
+    backup.say("s\n");
+    backup.until(DIFFERS);
+
+    dim.store(false, Ordering::SeqCst);
+    desk.say("c 1\n");
+    backup.until(READY);
+    page_says(port, READY);
+    desk.until(READY);
+    same_light(&main, &spare);
+
+    // Nothing comes through, in either direction.
+    line.freeze(true);
+    page_says(port, OLD);
+    desk.until(OLD);
+    backup.until("BACKUP NOT READY");
+    line.freeze(false);
+    backup.until(READY);
+    page_says(port, READY);
+    backup.say("q\n");
+    backup.until("The backup has stopped");
     desk.say("q\n");
 }

@@ -35,7 +35,7 @@ use lumora_engine::shown::Shown;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
     decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Origin, Patched,
-    Play, Plugin, Plugins, Request, Rhythm, Rights, Settings, TempoSource, Timing, MAIN,
+    Play, Plugin, Plugins, Readiness, Request, Rhythm, Rights, Settings, TempoSource, Timing, MAIN,
 };
 use serde_json::{json, Value};
 
@@ -836,13 +836,14 @@ impl Runner {
         matches!(&self.link, Link::There(client) if client.welcome.offer.is_some())
     }
 
-    /// How many backups follow, if the engine offers its state and answers.
-    pub fn backups(&self) -> Option<usize> {
+    /// How many backups follow, and whether the one that sends is ready, if the
+    /// engine offers its state and answers.
+    pub fn backups(&self) -> Option<(usize, Option<Readiness>)> {
         if !self.offers() {
             return None;
         }
         match self.link.ask(Ask::Backups, 0) {
-            Ok(Answer::Backups(count)) => Some(count),
+            Ok(Answer::Backups { follow, ready }) => Some((follow, ready)),
             _ => None,
         }
     }

@@ -24,10 +24,12 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use lumora_engine::client::{offers_at, Backup, Client, Refused, LOST};
+use lumora_engine::client::{offers_at, Backup, Client, Refused, Says, LOST};
 use lumora_engine::output::{self, Output};
 use lumora_engine::route::{Protocol, Routes};
-use lumora_engine::wire::{encode, Answer, Ask, Config, Do, Edit, Offered, Patched, Request, Send};
+use lumora_engine::wire::{
+    encode, Answer, Ask, Check, Config, Do, Edit, Offered, Patched, Readiness, Request, Send,
+};
 
 use crate::autosave::{self, write_file};
 use crate::history;
@@ -49,6 +51,10 @@ const REMIND: Duration = Duration::from_secs(10);
 const ENGINE_BACK: Duration = Duration::from_secs(5);
 /// The clock difference is the least of this many of the latest.
 const SAMPLES: usize = 10;
+/// This many differences in a row, and it is not ready.
+const DIFFERENCES: u32 = 3;
+/// Without a comparison for this long, its state is too old.
+const OLD: Duration = Duration::from_secs(3);
 
 const HELP: &str = "s: how it is | backup take: take over from the main computer | q: quit, which ends what this backup sends";
 /// What is not part of the state that a main computer offers.
@@ -92,8 +98,9 @@ pub struct Taken {
 enum Event {
     Line(String),
     EndOfInput,
-    /// With the priority of the main computer, if it sends.
-    Connected(Option<u8>),
+    /// With the priority of the main computer, if it sends, and where to say
+    /// how this backup is.
+    Connected(Option<u8>, Says),
     /// And when it arrived, on the clock of this program.
     Offered(Box<Offered>, i64),
     Lost(String),
@@ -113,7 +120,8 @@ fn listen(
         let done = match Backup::try_connect(address, &key, sends.as_deref()) {
             Err(refused) => events.send(Event::Failed(refused)),
             Ok(mut main) => {
-                if events.send(Event::Connected(main.priority())).is_err() {
+                let connected = Event::Connected(main.priority(), main.says());
+                if events.send(connected).is_err() {
                     return;
                 }
                 let why = loop {
@@ -374,12 +382,22 @@ struct Follower {
     refused: String,
     problem: Option<String>,
     artnet: Option<String>,
+    /// Where the main computer is told whether this backup is ready.
+    says: Says,
+    /// How many comparisons in a row have differed, and when the last one was.
+    differences: u32,
+    compared: Option<Instant>,
+    /// Whether the last one had nothing to compare.
+    unchecked: bool,
+    /// What was last said about being ready.
+    ready: Option<Readiness>,
 }
 
 impl Follower {
     /// Take note of a connection that is not there.
     fn lost(&mut self, why: String) {
         let was = std::mem::take(&mut self.following);
+        self.forget_checks();
         (self.show, self.live, self.news) = (None, None, false);
         self.failed = None;
         self.offsets.clear();
@@ -456,7 +474,9 @@ impl Follower {
             Event::EndOfInput => say(
                 "No more input. The backup goes on until it is killed, and --stop-backup then ends what it sends",
             ),
-            Event::Connected(priority) => {
+            Event::Connected(priority, says) => {
+                self.says = says;
+                self.forget_checks();
                 (self.there, self.refuses) = (true, false);
                 say("The main computer is there");
                 self.priority = priority;
@@ -479,6 +499,11 @@ impl Follower {
                     self.file = Some(text.clone());
                     let _ = self.copies.send(text);
                 }
+                // Of the state before it, which the engine must have.
+                Offered::Check(main) => {
+                    self.take_over()?;
+                    self.check(main);
+                }
             },
             Event::Lost(why) => {
                 (self.there, self.refuses) = (false, false);
@@ -493,7 +518,65 @@ impl Follower {
         Ok(true)
     }
 
+    fn forget_checks(&mut self) {
+        (self.differences, self.compared, self.unchecked) = (0, None, false);
+    }
+
+    /// Compare what the engine sends with what the main computer sends.
+    fn check(&mut self, main: Check) {
+        if !self.following || self.news {
+            return;
+        }
+        let Some(engine) = &self.engine else { return };
+        // One that cannot be made leaves what was compared to grow old.
+        let Ok(Answer::Checked { compared, differ }) = engine.request(&Request::Check(main)) else {
+            return;
+        };
+        self.unchecked = compared == 0;
+        self.differences = match differ {
+            0 => 0,
+            _ => self.differences.saturating_add(1),
+        };
+        self.compared = Some(Instant::now());
+    }
+
+    fn readiness(&self) -> Readiness {
+        if self.down.is_some() {
+            Readiness::NoEngine
+        } else if !self.following || self.failed.is_some() {
+            Readiness::NotFollowing
+        } else if self.differences >= DIFFERENCES {
+            Readiness::Differs
+        } else if self.compared.is_some_and(|at| at.elapsed() > OLD) {
+            Readiness::Old
+        } else if self.unchecked {
+            Readiness::Unchecked
+        } else if self.compared.is_none() || (self.differences > 0 && self.ready.is_none()) {
+            Readiness::Waiting
+        } else {
+            Readiness::Ready
+        }
+    }
+
+    /// Tell the main computer whether this backup is ready, and the user when
+    /// that changes.
+    fn judge(&mut self) {
+        let ready = self.readiness();
+        self.says.set(ready);
+        // Before it has been ready or not, the other messages say enough.
+        let quiet = matches!(ready, Readiness::Waiting | Readiness::NotFollowing);
+        if self.ready == Some(ready) || (self.ready.is_none() && quiet) {
+            return;
+        }
+        match ready {
+            Readiness::Ready => say(&ready.to_string()),
+            _ => say(&format!("!!! {ready}")),
+        }
+        self.ready = Some(ready);
+    }
+
     fn status(&self) {
+        say(&self.readiness().to_string());
         if self.refuses && self.down.is_none() {
             return self.tell_refuses();
         }
@@ -934,6 +1017,11 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
         refused: String::new(),
         problem: None,
         artnet: None,
+        says: Says::default(),
+        differences: 0,
+        compared: None,
+        unchecked: false,
+        ready: None,
     };
     let mut next = Instant::now();
     'all: loop {
@@ -963,6 +1051,7 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
         }
         if Instant::now() >= next {
             follower.look()?;
+            follower.judge();
             next = Instant::now() + LOOK;
         }
     }

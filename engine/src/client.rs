@@ -6,6 +6,8 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -14,7 +16,7 @@ use crate::offer;
 use crate::server::{read_address, write_address};
 use crate::wire::{
     decode, encode, Address, Answer, BackupHello, BackupProof, Config, Hello, Line, MainChallenge,
-    MainProof, News, Offered, Request, Welcome, VERSION,
+    MainProof, News, Offered, Readiness, Request, Welcome, VERSION,
 };
 
 /// An engine that takes longer than this to answer is lost.
@@ -297,6 +299,25 @@ pub fn offers_at(address: SocketAddr, wait: Duration) -> bool {
 pub struct Backup {
     lines: Lines,
     priority: Option<u8>,
+    says: Says,
+}
+
+/// What a backup that sends says of itself to the main computer.
+#[derive(Debug, Clone, Default)]
+pub struct Says(Arc<AtomicU8>);
+
+impl Says {
+    pub fn set(&self, ready: Readiness) {
+        self.0.store(ready.code(), Ordering::SeqCst);
+    }
+
+    /// The line to send, which is empty before anything is set.
+    fn line(&self) -> Vec<u8> {
+        match self.0.load(Ordering::SeqCst) {
+            0 => vec![b'\n'],
+            code => vec![code, b'\n'],
+        }
+    }
 }
 
 /// Why there is no connection.
@@ -379,11 +400,13 @@ impl Backup {
         if let Some(why) = proof.refused {
             return Err(for_good(format!("{address} refused this backup: {why}")));
         }
+        let says = Says::default();
         if sends.is_some() {
+            let said = says.clone();
             let mut beat = stream.try_clone().map_err(failed)?;
             // It ends with the connection.
             std::thread::spawn(move || {
-                while beat.write_all(b"\n").is_ok() {
+                while beat.write_all(&said.line()).is_ok() {
                     std::thread::sleep(BEAT);
                 }
             });
@@ -395,7 +418,13 @@ impl Backup {
                 news: VecDeque::new(),
             },
             priority: proof.priority,
+            says,
         })
+    }
+
+    /// Where to say how this backup is. Only one that sends is heard.
+    pub fn says(&self) -> Says {
+        self.says.clone()
     }
 
     /// The sACN priority that the main computer sends with, if it sends.
