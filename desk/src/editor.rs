@@ -1824,6 +1824,8 @@ struct Outlook {
     found: Matched,
     /// Lamps that get a saved mix.
     saved: usize,
+    /// Of those, the lamps with flags, which the fader does not move.
+    fixed: usize,
     /// Lamps with a saved mix that get the calculated one, as the fader is
     /// elsewhere.
     moved: usize,
@@ -3248,6 +3250,7 @@ impl Editor {
         let mut values = BTreeMap::new();
         let mut rest = Vec::new();
         let (mut saved, mut uncovered, mut others) = (0, 0, 0);
+        let mut fixed = 0;
         // Those with a saved mix that the fader is away from.
         let mut away = Vec::new();
         let mut positions = Vec::new();
@@ -3264,11 +3267,12 @@ impl Editor {
                 |mix: &Saved| blend.is_some_and(|f| (f * 100.0 - mix.fader).abs() > 1e-6);
             // The fader does not move a lamp with flags, also not from a
             // saved mix to the guess.
-            let fixed = found.as_ref().is_some_and(|f| by_flags(&self.colours, f.0));
+            let flags = found.as_ref().is_some_and(|f| by_flags(&self.colours, f.0));
             match found {
-                Some((profile, mix, channels)) if fixed || !elsewhere(mix) => {
+                Some((profile, mix, channels)) if flags || !elsewhere(mix) => {
                     saved += 1;
-                    if !fixed {
+                    fixed += usize::from(flags);
+                    if !flags {
                         positions.push(mix.fader);
                     }
                     let inverted = inverted(profile);
@@ -3334,6 +3338,7 @@ impl Editor {
         Ok(Outlook {
             found,
             saved,
+            fixed,
             moved,
             left,
             uncovered,
@@ -3341,11 +3346,11 @@ impl Editor {
         })
     }
 
-    /// What `filter` does to the selection, as `gel` would, and the lamps that
-    /// get a saved mix. Nothing is changed.
-    pub(crate) fn gel_outlook(&self, filter: &Filter) -> Result<(Matched, usize), String> {
+    /// What `filter` does to the selection, as `gel` would, the lamps that get
+    /// a saved mix, and those of them with flags. Nothing is changed.
+    pub(crate) fn gel_outlook(&self, filter: &Filter) -> Result<(Matched, usize, usize), String> {
         let outlook = self.outlook(filter, None)?;
-        Ok((outlook.found, outlook.saved))
+        Ok((outlook.found, outlook.saved, outlook.fixed))
     }
 
     /// The command that applies the filter `number` of `book`. None if no
@@ -3501,13 +3506,11 @@ impl Editor {
             found.estimated,
             found.skipped
         );
-        if found.guessed > 0 {
-            if found.score.is_some() {
-                reply += &format!(". {} guessed from flags, score N/A", found.guessed);
-            }
-            if blend.is_some() {
-                reply += ". The fader does nothing for lamps with flags";
-            }
+        if found.guessed > 0 && found.score.is_some() {
+            reply += &format!(". {} guessed from flags, score N/A", found.guessed);
+        }
+        if blend.is_some() && found.guessed + outlook.fixed > 0 {
+            reply += ". The fader does nothing for lamps with flags";
         }
         if outlook.saved > 0 {
             reply += &format!(". {} with the saved mix", outlook.saved);

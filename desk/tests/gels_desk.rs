@@ -1652,3 +1652,39 @@ fn emitters_go_before_flags_and_a_saved_colour_before_the_guess() {
     say(&mut r, "gel blend 90");
     assert_eq!(dmx(&mut r)[301..304], want);
 }
+
+#[test]
+fn the_fader_is_said_to_do_nothing_for_a_saved_colour_on_flags() {
+    let mut r = desk_with_flags("flags-fixed");
+    for line in ["cyan 10", "magenta 20", "yellow 30", "gel save Mine 1"] {
+        say(&mut r, line);
+    }
+    // The saved filter gets a curve, so that other lamps can be calculated.
+    let dir = books_of("flags-fixed");
+    let file = dir.join("own-mine.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut book: serde_json::Value = serde_json::from_str(&text).unwrap();
+    book["filters"][0]["curve"] = json!([[380, 0.1], [600, 0.9], [780, 0.9]]);
+    std::fs::write(&file, book.to_string()).unwrap();
+    r.reread_colours();
+    for line in ["gels book Mine", "gels choose 1", "gel Mine 1"] {
+        say(&mut r, line);
+    }
+    let (found, fader) = match_and_fader(&r);
+    assert_eq!(
+        (&found["saved"], &found["fixed"], &found["guessed"], fader),
+        (&json!(1), &json!(1), &json!(0), json!(null))
+    );
+    assert!(told(&r)["fader_why"].as_str().unwrap().contains("flags"));
+    let reply = say(&mut r, "gel blend 90");
+    assert!(reply.contains("fader does nothing"), "{reply}");
+
+    // With a lamp that the fader moves, it is on and still says so.
+    say(&mut r, "f 2 8");
+    say(&mut r, "gel Mine 1");
+    let (found, fader) = match_and_fader(&r);
+    assert_eq!((&found["fixed"], fader), (&json!(1), json!(50.0)));
+    assert!(told(&r)["fader_why"].as_str().unwrap().contains("flags"));
+    let reply = say(&mut r, "gel blend 90");
+    assert!(reply.contains("fader does nothing"), "{reply}");
+}

@@ -4482,10 +4482,11 @@ impl Runner {
             }
         }
         told["match"] = chosen.map_or(Value::Null, |chosen| Value::clone(&self.gel_score(chosen)));
-        let guessed = told["match"]["guessed"].as_u64().unwrap_or(0);
-        if guessed > 0 {
-            // With no score and no saved mix there is nothing else to move.
-            if told["match"]["score"].is_null() && told["match"]["saved"] == 0 {
+        let count = |field: &str| told["match"][field].as_u64().unwrap_or(0);
+        let (saved, fixed) = (count("saved"), count("fixed"));
+        if count("guessed") + fixed > 0 {
+            // With no score, and no saved mix on emitters, nothing else moves.
+            if told["match"]["score"].is_null() && saved == fixed {
                 fader = Value::Null;
             }
             fader_why = json!("the fader does nothing for lamps with flags");
@@ -4529,7 +4530,7 @@ impl Runner {
             None => Err("the filter is not there".to_string()),
         };
         let score = match outlook {
-            Ok((found, saved)) => {
+            Ok((found, saved, fixed)) => {
                 // The types that would gain from data.
                 let estimated = |u: &&rig::Unit| found.estimates.contains(&u.fixture);
                 let gain = patch.values().filter(estimated);
@@ -4542,6 +4543,7 @@ impl Runner {
                     // As the reply of `gel` rounds it.
                     "score": found.score.and_then(|s| format!("{s:.0}").parse::<u64>().ok()),
                     "saved": saved,
+                    "fixed": fixed,
                     "estimate": found.estimated > 0,
                     "selected": found.selected,
                     "estimated": found.estimated,
@@ -4564,6 +4566,7 @@ impl Runner {
                 "selected": lamps.len(),
                 "estimated": 0,
                 "guessed": 0,
+                "fixed": 0,
                 "skipped": lamps.len(),
                 "gain": [],
                 "reached": null,
