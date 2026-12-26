@@ -5,6 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 
 use lumora_engine::cues::CueList;
 use lumora_engine::fade::{Curve, FadeSettings};
+use lumora_engine::masters::{Does, Master, Masters};
 use lumora_engine::output::{Config, Destination, Output};
 use lumora_engine::profile::{Frame, Profile};
 use lumora_engine::rig::{Types, Unit, Units};
@@ -294,6 +295,51 @@ fn a_chaser_goes_on_from_a_pause() {
     pair.both(Do::Pause);
     assert!(pair.same_for(8 * S) > 100);
     assert_eq!(pair.second.current_cue(2), Some("t"));
+}
+
+/// After another show began, the masters of the one before still hold its light
+/// while that fades out.
+#[test]
+fn the_masters_of_an_old_show_go_with_its_light() {
+    let master = |does| Master {
+        does,
+        ..Master::default()
+    };
+    let mut old = show();
+    old.masters = Some(Masters {
+        all: [
+            ("half".to_string(), master(Does::Values)),
+            ("small".to_string(), master(Does::Effects)),
+        ]
+        .into(),
+        ..Masters::default()
+    });
+    let offset = 91 * S + 7;
+    let mut pair = Pair {
+        first: stage(old),
+        second: Stage::new().unwrap(),
+        now: S,
+        offset,
+    };
+    let now = &mut pair.now;
+    for what in [
+        Do::Go,
+        Do::Go,
+        Do::Submaster("half".into(), 20_000),
+        Do::Submaster("small".into(), 10_000),
+    ] {
+        pair.first.act(what, *now).unwrap();
+        run(&mut pair.first, now, 4 * S);
+    }
+    let next = Edit {
+        fresh: true,
+        ..show()
+    };
+    pair.first.act(Do::Edit(Box::new(next)), *now).unwrap();
+    run(&mut pair.first, now, S);
+
+    pair.transfer();
+    assert!(pair.same_for(6 * S) > 100);
 }
 
 #[test]

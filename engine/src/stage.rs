@@ -333,11 +333,13 @@ impl Stage {
         let moved = live.playback.move_clock(offset_us, now_us);
         moved.map_err(text)?;
         let glides = live.playback.take_glides();
+        let leaving = live.playback.take_leaving();
         // All that can fail happens in a new stage, or changes nothing.
         let mut next = Stage::new()?;
         next.edit(show, now_us)?;
         next.resume(live)?;
         next.playback.set_glides(glides);
+        next.playback.set_leaving(leaving);
         next.playback.status(now_us).map_err(text)?;
         let universes = next.universes();
         if let Some(output) = &mut self.output {

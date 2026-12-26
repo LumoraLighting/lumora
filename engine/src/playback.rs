@@ -216,10 +216,24 @@ impl Saved {
         Ok(())
     }
 
+    /// The masters of the show before, for [`Playback::set_leaving`].
+    pub(crate) fn take_leaving(&mut self) -> Option<Leaving> {
+        self.leaving.take()
+    }
+
     /// The programmer fades, for [`Playback::set_glides`].
     pub(crate) fn take_glides(&mut self) -> Glides {
         Glides(std::mem::take(&mut self.glides))
     }
+}
+
+/// The masters that the show before still has, and their levels, until a
+/// virtual time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Leaving {
+    masters: Masters,
+    levels: Levels,
+    until: i128,
 }
 
 /// Programmer values that are on their way.
@@ -660,6 +674,9 @@ pub struct Saved {
     /// [`Playback::restore`] leaves these out, see [`Playback::set_glides`].
     #[serde(default)]
     glides: Vec<(Key, Glide)>,
+    /// Left out too, see [`Playback::set_leaving`].
+    #[serde(default)]
+    leaving: Option<Leaving>,
 }
 
 fn write_tracks<S: Serializer>(tracks: &Arc<Tracks>, s: S) -> Result<S::Ok, S::Error> {
@@ -1003,7 +1020,25 @@ impl Playback {
             passed: self.passed_keys(),
             lost: self.lost.clone(),
             glides: self.glides.iter().map(|(k, g)| (k.clone(), *g)).collect(),
+            leaving: self.leaving.as_ref().map(|(holding, until)| Leaving {
+                masters: holding.masters().clone(),
+                levels: holding.levels().clone(),
+                until: *until,
+            }),
         }
+    }
+
+    /// Hold the light that is fading out as the masters of the show before did.
+    pub(crate) fn set_leaving(&mut self, leaving: Option<Leaving>) {
+        self.leaving = leaving.map(|old| {
+            let mut holding = Holding::default();
+            holding.set(old.masters);
+            for (id, level) in old.levels {
+                holding.set_level(&id, level);
+            }
+            (holding, old.until)
+        });
+        self.reach();
     }
 
     /// Go on with these programmer fades, on a playback that has the programmer
