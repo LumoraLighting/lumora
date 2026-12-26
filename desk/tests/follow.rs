@@ -1502,3 +1502,40 @@ fn a_main_waits_for_a_backup_of_another_version() {
     wait_from(&main, 100, |_| true);
     quit(desk);
 }
+
+/// No computer has an address of TEST-NET-3.
+const NO_CARD: &str = "203.0.113.1";
+
+#[test]
+fn a_missing_card_is_said_also_while_nothing_is_sent() {
+    let main = Stage::new("main that listens with a card missing");
+    let mut c = main.send("a.json");
+    c.env("LUMORA_LISTEN_MS", "600000");
+    c.args(["--offer", &free().to_string(), "--second", NO_CARD]);
+    // Not as a `Desk`, which would wait for ever for what is not said.
+    let mut desk = Backup::start(c);
+    desk.until("NOTHING IS SENT");
+    desk.until("203.0.113.1 (--second) IS MISSING");
+    main.rx.set_nonblocking(true).unwrap();
+    assert!(main.rx.recv(&mut [0; 1024]).is_err());
+    desk.say("q\n");
+}
+
+#[test]
+fn a_backup_with_one_bad_card_is_ready_and_says_which() {
+    let main = Stage::new("main of a backup with one card");
+    let spare = Stage::new("backup with one card");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_computer(&main, "100");
+    desk.say(SHOW);
+    let mut c = Backup::command(&spare, at, &key);
+    c.args(["--second", NO_CARD]);
+    let mut backup = Backup::start(c);
+    let out = backup.until("BACKUP READY, but its second network card (--second) has trouble");
+    assert!(out.contains("203.0.113.1 (--second) IS MISSING"), "{out}");
+    assert!(!out.contains("cannot send"), "{out}");
+    desk.until("BACKUP READY, but its second network card");
+    backup.say("q\n");
+    backup.until("The backup has stopped");
+    desk.say("q\n");
+}

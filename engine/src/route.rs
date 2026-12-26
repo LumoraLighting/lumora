@@ -33,6 +33,10 @@ pub struct Route {
     /// What to add to the universe to get its number there. Art-Net counts
     /// from 0, so it is -1 for the same universe.
     pub shift: i64,
+    /// The address of the same receiver on the second network, if it is
+    /// another one. Only used by an output with two network cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second: Option<SocketAddrV4>,
 }
 
 /// One place that packets go to.
@@ -42,6 +46,18 @@ pub struct Target {
     pub address: SocketAddrV4,
     /// Its number there.
     pub universe: i64,
+    /// See [`Route::second`].
+    pub second: Option<SocketAddrV4>,
+}
+
+impl Target {
+    /// Where it is on the first network, 0, or on the second one, 1.
+    pub fn on(&self, network: usize) -> SocketAddrV4 {
+        match network {
+            0 => self.address,
+            _ => self.second.unwrap_or(self.address),
+        }
+    }
 }
 
 /// Whether this is a single receiver.
@@ -57,6 +73,7 @@ impl Route {
             protocol: Protocol::Sacn,
             to,
             shift: 0,
+            second: None,
         }
     }
 
@@ -65,6 +82,7 @@ impl Route {
             protocol: Protocol::Artnet,
             to: Some(to),
             shift: -1,
+            second: None,
         }
     }
 
@@ -83,6 +101,14 @@ impl Route {
                 SocketAddrV4::new(ip.unwrap_or(Ipv4Addr::UNSPECIFIED), SACN_PORT)
             }
         };
+        if let Some(second) = self.second {
+            if self.to.is_none() {
+                return Err("multicast has no second address".into());
+            }
+            if !is_receiver(second) {
+                return Err(format!("{second} is not the address of one receiver"));
+            }
+        }
         let (known, most) = match self.protocol {
             Protocol::Sacn => (sacn::multicast_address(number).is_ok(), "1 to 63999"),
             Protocol::Artnet => (
@@ -100,6 +126,7 @@ impl Route {
             protocol: self.protocol,
             address,
             universe: number,
+            second: self.second,
         })
     }
 
@@ -114,6 +141,11 @@ impl Route {
             Some(to) if to.port() == usual => format!("{} to {}", self.protocol, to.ip()),
             Some(to) => format!("{} to {to}", self.protocol),
         };
+        match self.second {
+            None => {}
+            Some(to) if to.port() == usual => out += &format!(" (second network {})", to.ip()),
+            Some(to) => out += &format!(" (second network {to})"),
+        }
         // Always for Art-Net, since it counts in another way.
         if self.shift != 0 || self.protocol == Protocol::Artnet {
             let there = |u: i64| u.saturating_add(self.shift);
@@ -163,7 +195,8 @@ impl Routes {
     /// Where each universe goes. Two that would meet are refused, since a
     /// receiver would jump between them.
     pub fn targets(&self, universes: &[i64]) -> Result<BTreeMap<i64, Vec<Target>>, String> {
-        let mut taken: BTreeMap<Target, i64> = BTreeMap::new();
+        // On each of the two networks.
+        let mut taken: BTreeMap<(usize, Protocol, SocketAddrV4, i64), i64> = BTreeMap::new();
         let mut out = BTreeMap::new();
         for &universe in universes.iter().collect::<BTreeSet<_>>() {
             if !(1..=MAX_UNIVERSE as i64).contains(&universe) {
@@ -172,14 +205,22 @@ impl Routes {
             let mut targets = Vec::new();
             for route in self.of(universe) {
                 let target = route.target(universe)?;
-                if let Some(other) = taken.insert(target, universe) {
-                    let what = route.describe(universe, universe);
-                    return Err(match other == universe {
-                        true => format!("universe {universe} already goes to {what}"),
-                        false => {
-                            format!("universes {other} and {universe} would both go to {what}")
-                        }
-                    });
+                for network in 0..2 {
+                    let place = (
+                        network,
+                        target.protocol,
+                        target.on(network),
+                        target.universe,
+                    );
+                    if let Some(other) = taken.insert(place, universe) {
+                        let what = route.describe(universe, universe);
+                        return Err(match other == universe {
+                            true => format!("universe {universe} already goes to {what}"),
+                            false => {
+                                format!("universes {other} and {universe} would both go to {what}")
+                            }
+                        });
+                    }
                 }
                 targets.push(target);
             }

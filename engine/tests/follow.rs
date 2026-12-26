@@ -486,7 +486,7 @@ fn only_one_with_the_key_is_told_anything() {
     // A wrong proof gets the number to prove it with, and no more.
     let mut stream = connect();
     let nonce = "0".repeat(32);
-    writeln!(stream, "{{\"lumora\":36,\"nonce\":\"{nonce}\"}}").unwrap();
+    writeln!(stream, "{{\"lumora\":37,\"nonce\":\"{nonce}\"}}").unwrap();
     writeln!(stream, "{{\"proof\":\"{KEY}\"}}").unwrap();
     assert!(closes(&stream, 1));
     // Something else, and a line without end.

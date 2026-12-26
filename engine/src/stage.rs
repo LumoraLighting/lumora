@@ -179,6 +179,8 @@ pub struct Stage {
     /// Who sent each source last, none for the desk, and when.
     heard: BTreeMap<TempoSource, (Option<u64>, i64)>,
     problem: Option<String>,
+    /// See [`Look::one_card`].
+    one_card: Option<u8>,
 }
 
 fn text(e: impl Display) -> String {
@@ -213,6 +215,7 @@ impl Stage {
             sources: Default::default(),
             heard: BTreeMap::new(),
             problem: None,
+            one_card: None,
         })
     }
 
@@ -241,6 +244,7 @@ impl Stage {
             return Err((Box::new(output), text(e)));
         }
         output.enable();
+        self.note_cards(&output);
         self.output = Some(output);
         Ok(())
     }
@@ -354,7 +358,11 @@ impl Stage {
 
     /// Take the output back, so that nothing is sent until it is attached again.
     pub fn detach(&mut self) -> Option<Output> {
-        self.output.take()
+        let mut output = self.output.take();
+        if let Some(output) = &mut output {
+            output.discard();
+        }
+        output
     }
 
     /// Be as another stage is, whatever went on here before: from `now_us` on
@@ -394,6 +402,8 @@ impl Stage {
             }
         }
         next.output = self.output.take();
+        next.problem = self.problem.take();
+        next.one_card = self.one_card;
         next.changes = (self.changes.0 + 1, self.changes.1 + 1);
         *self = next;
         Ok(())
@@ -783,6 +793,7 @@ impl Stage {
             sending: self.output.is_some(),
             universes: self.universes(),
             problem: self.problem.clone(),
+            one_card: self.one_card,
         })
     }
 
@@ -1312,7 +1323,20 @@ impl Stage {
     pub fn tick(&mut self, now_us: i64) -> Result<(), String> {
         let result = self.frame(now_us);
         self.problem = result.clone().err();
+        let lone = self.output.as_ref().and_then(Output::lone_trouble);
+        // Not if something else is wrong too.
+        let lone = lone.filter(|(_, why)| Some(why) == self.problem.as_ref());
+        self.one_card = lone.map(|(card, _)| card);
         result
+    }
+
+    /// Say what is wrong with the network cards of `output` if nothing else is,
+    /// also for one that is held back and not [attached](Stage::attach).
+    pub fn note_cards(&mut self, output: &Output) {
+        if self.problem.is_none() {
+            self.problem = output.trouble();
+            self.one_card = output.lone_trouble().map(|(card, _)| card);
+        }
     }
 
     fn frame(&mut self, now_us: i64) -> Result<(), String> {
@@ -1332,6 +1356,10 @@ impl Stage {
         };
         advanced?;
         rendered.map_err(text)?;
+        // Of one of two network cards, which is more than of one universe.
+        if let Some(wrong) = self.output.as_ref().and_then(Output::trouble) {
+            return Err(wrong);
+        }
         report(failed)
     }
 

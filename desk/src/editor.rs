@@ -2823,13 +2823,20 @@ fn route(words: &[&str], from: i64) -> Result<Route, String> {
                 Protocol::Sacn => SACN_PORT,
                 Protocol::Artnet => ARTNET_PORT,
             };
-            let plain = |_| address.parse().map(|ip| SocketAddrV4::new(ip, port));
-            let to = address.parse().or_else(plain);
-            let to = to.map_err(|_| format!("{address} is not an address such as 10.0.0.5"))?;
+            let one = |address: &str| {
+                let plain = |_| address.parse().map(|ip| SocketAddrV4::new(ip, port));
+                let to = address.parse().or_else(plain);
+                to.map_err(|_| format!("{address} is not an address such as 10.0.0.5"))
+            };
+            let to = match address.split_once(',') {
+                None => (one(address)?, None),
+                Some((first, second)) => (one(first)?, Some(one(second)?)),
+            };
             (Some(to), rest)
         }
         rest => (None, rest),
     };
+    let (to, second) = (to.map(|t| t.0), to.and_then(|t| t.1));
     let shift = match rest {
         [] if protocol == Protocol::Sacn => 0,
         [] => -1,
@@ -2847,6 +2854,7 @@ fn route(words: &[&str], from: i64) -> Result<Route, String> {
         protocol,
         to,
         shift,
+        second,
     };
     route.target(from).map(|_| route)
 }
