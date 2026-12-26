@@ -2029,3 +2029,33 @@ fn a_user_and_a_program_cannot_turn_a_network_off() {
         }
     }
 }
+
+#[test]
+fn backup_take_catches_up_what_was_due_since_the_main_computer_was_heard() {
+    let main = Stage::new("gap main");
+    let spare = Stage::new("gap backup");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_computer(&main, "100");
+    let mut backup = Backup::open(&spare, at, &key);
+    backup.until("FOLLOWING");
+
+    // Due after the main computer is gone, and before the take.
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(6);
+    let local = jiff::tz::TimeZone::system().to_datetime(due);
+    desk.say(&format!(
+        "calendar add Gap at {:02}:{:02}:{:02} once {} catch up do master 40\nsave\n",
+        local.hour(),
+        local.minute(),
+        local.second(),
+        local.date()
+    ));
+    copied(&spare, "Gap");
+    desk.say("q\n");
+    backup.until("THE MAIN COMPUTER IS GONE");
+    assert!(jiff::Timestamp::now() < due, "too slow to tell");
+    while jiff::Timestamp::now() < due + jiff::SignedDuration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    backup.say("backup take\n");
+    backup.until("calendar entry 1 Gap: master at 40%");
+}
