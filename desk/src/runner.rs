@@ -3031,7 +3031,9 @@ impl Runner {
         // It works where it was, and so does the user.
         let (here, made) = (self.editor.place(), self.editor.made().clone());
         let moved = here != job.place;
-        self.editor.set_place(job.place);
+        // Where they are the same, what `gel` applied last holds.
+        let there = if moved { job.place } else { here.clone() };
+        self.editor.set_place(there);
         self.editor.set_made(job.made.clone());
         self.editor.set_gesture(job.gesture);
         self.from_input = job.from_input;
