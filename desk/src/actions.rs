@@ -97,6 +97,12 @@ const fn a(kind: Kind, form: &'static str, name: &'static str) -> Action {
 
 use Kind::*;
 pub const ACTIONS: &[Action] = &[
+    // Only for the terminal of a backup, see [`crate::follow`].
+    a(
+        Rig,
+        "backup take [anyway]",
+        "On a backup: take over from the main computer",
+    ),
     a(Play, "g [LIST]", "Go: start the next cue"),
     a(Play, "b [LIST]", "Back: the cue before"),
     a(Play, "c CUE [LIST]", "Start a cue"),
@@ -1356,7 +1362,7 @@ pub fn is_step(line: &str) -> bool {
     let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
     let not = [
         "undo", "redo", "record", "macro", "add", "insert", "cut", "key", "map", "song", "midi",
-        "sound",
+        "sound", "backup",
     ]
     .contains(&word);
     let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);
@@ -1368,8 +1374,10 @@ pub fn is_step(line: &str) -> bool {
 
 /// For the page.
 pub fn json() -> Value {
-    // Quitting is for the terminal.
-    let here = ACTIONS.iter().filter(|a| !a.word().starts_with('q'));
+    // Quitting and taking over are for the terminal.
+    let here = ACTIONS
+        .iter()
+        .filter(|a| !a.word().starts_with('q') && a.word() != "backup");
     let all = here.map(|a| {
         json!({
             "kind": a.kind.name(),

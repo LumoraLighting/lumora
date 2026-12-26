@@ -15,7 +15,7 @@ use std::fs::OpenOptions;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::guard::{Start, PARTS};
+use crate::guard::{Start, CONFIG, PARTS};
 use crate::news::{Board, Snapshot};
 use crate::offer::{self, Offering};
 use crate::output;
@@ -314,6 +314,36 @@ impl Engine {
         Ok(Answer::Done)
     }
 
+    /// See [`Request::Take`]. One that fails changes nothing.
+    fn take(&mut self, file: Option<PathBuf>, door: &Door) -> Result_<Answer> {
+        if !door.loaded.load(Ordering::SeqCst) || self.held.is_some() {
+            return Err("there is no state to take over yet".into());
+        }
+        let mut config = self.config.clone();
+        config.backup = false;
+        config.file = None;
+        if let Some(send) = &mut config.send {
+            // It is one under that of the main computer.
+            send.priority = send.priority.saturating_add(1);
+            let file = file.ok_or("an engine that sends needs a file")?;
+            write_address(&file, &self.address).map_err(|e| {
+                format!("an engine may already be sending on this computer, --stop-engine ends it: {}: {e}", file.display())
+            })?;
+            if let Err(e) = self.stage.lead(send.priority) {
+                let _ = std::fs::remove_file(&file);
+                return Err(e);
+            }
+            config.file = Some(file);
+        }
+        // Before the old file goes, so that a crash now leaves it findable.
+        tell(CONFIG, &config);
+        self.forget();
+        door.backup.store(false, Ordering::SeqCst);
+        *door.send() = config.send.clone();
+        self.config = config;
+        Ok(Answer::Done)
+    }
+
     /// Nobody can find it any more.
     fn forget(&self) {
         if let Some(file) = &self.config.file {
@@ -348,8 +378,8 @@ impl Engine {
         let door = Arc::new(Door {
             address: self.address.clone(),
             show: Mutex::new(self.config.show.clone()),
-            send: self.config.send.clone(),
-            backup: self.config.backup,
+            send: Mutex::new(self.config.send.clone()),
+            backup: AtomicBool::new(self.config.backup),
             board: Arc::default(),
             offered: offering
                 .as_ref()
@@ -439,6 +469,7 @@ impl Engine {
                                 | Request::ShowFile(_)
                                 | Request::Show(_)
                                 | Request::Follow(_)
+                                | Request::Take { .. }
                                 | Request::TakeOver { .. } => Err("not here".into()),
                             };
                             let _ = reply.send(answer);
@@ -484,6 +515,7 @@ impl Engine {
                             }
                             answer
                         }
+                        Request::Take { file } => self.take(file, &door),
                         // The door has taken care of these.
                         Request::Set { .. }
                         | Request::Plugins(_)
@@ -626,9 +658,9 @@ struct Door {
     address: Address,
     /// Which one it is now.
     show: Mutex<String>,
-    send: Option<crate::wire::Send>,
+    send: Mutex<Option<crate::wire::Send>>,
     /// See [`Config::backup`].
-    backup: bool,
+    backup: AtomicBool,
     board: Arc<Board>,
     offering: Option<Offering>,
     /// What the desk is told about it.
@@ -647,6 +679,10 @@ impl Door {
 
     fn name(&self) -> MutexGuard<'_, String> {
         self.show.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn send(&self) -> MutexGuard<'_, Option<crate::wire::Send>> {
+        self.send.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn who(&self, key: &str) -> Option<Who> {
@@ -721,7 +757,7 @@ impl Door {
         Ok(Welcome {
             offer: self.offered.clone().filter(|_| plugin.is_none()),
             show,
-            send: self.send.clone(),
+            send: self.send().clone(),
             loaded: self.loaded.load(Ordering::SeqCst),
             plugin,
         })
@@ -740,13 +776,18 @@ impl Door {
                 }
                 continue;
             }
-            let request = request.and_then(|r| desk_may(self.backup, &r).map(|()| r));
+            let backup = self.backup.load(Ordering::SeqCst);
+            let request = request.and_then(|r| desk_may(backup, &r).map(|()| r));
             let answer = request.and_then(|request| match request {
                 Request::Plugins(what) => self.manage(what),
                 Request::ShowFile(text) => self.show_file(&text),
                 Request::Set { .. } | Request::Show(_) | Request::Ask(Ask::Settings) => {
                     Err("only plugins do that".into())
                 }
+                Request::Ask(Ask::Backups) => match &self.offering {
+                    Some(offering) => Ok(Answer::Backups(offering.backups())),
+                    None => Err("it offers nothing to backups".into()),
+                },
                 request => ask(events, None, request),
             });
             if voice.answer(answer).is_err() {
@@ -965,7 +1006,7 @@ fn say_in_turn(stream: &Mutex<TcpStream>, line: &Line, is_on: impl Fn() -> bool)
 /// [`Request::TakeOver`], and only that one has it.
 fn desk_may(backup: bool, request: &Request) -> Result_<()> {
     let may = match request {
-        Request::TakeOver { .. } => backup,
+        Request::TakeOver { .. } | Request::Take { .. } => backup,
         Request::Ask(_) | Request::Follow(_) | Request::Do(Do::Stop) => true,
         _ => !backup,
     };
@@ -979,12 +1020,14 @@ fn desk_may(backup: bool, request: &Request) -> Result_<()> {
 /// Whether a plugin with these rights may ask for this.
 pub fn allow(may: Rights, request: &Request) -> Result_<()> {
     let (allowed, right) = match request {
+        Request::Ask(Ask::Show | Ask::Backups) => return Err("only the desk may do that".into()),
         Request::Ask(_) | Request::Follow(_) | Request::Show(_) => return Ok(()),
         Request::Set { .. } => (may.values, "values"),
         Request::Do(Do::Blackout(_) | Do::Master(_) | Do::Submaster(..)) => (may.master, "master"),
         Request::Do(Do::Edit(_) | Do::Stop)
         | Request::Plugins(_)
         | Request::ShowFile(_)
+        | Request::Take { .. }
         | Request::TakeOver { .. } => return Err("only the desk may do that".into()),
         Request::Do(_) => (may.play, "play"),
     };

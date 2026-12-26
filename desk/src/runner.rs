@@ -291,6 +291,11 @@ pub enum Reply {
     /// [`Runner::saved`] when that worked.
     Save(Option<String>),
     Quit,
+    /// Take over from the main computer, which only the program of a backup
+    /// can, see [`crate::follow`]. `anyway` also if the light can change.
+    Take {
+        anyway: bool,
+    },
     /// Go over to the show in this file, see [`Runner::change_show`].
     Open(String),
     /// Go over to a new one, with this file. See [`Runner::blank`].
@@ -829,6 +834,43 @@ impl Runner {
     /// Whether the engine offers its state to backups.
     pub fn offers(&self) -> bool {
         matches!(&self.link, Link::There(client) if client.welcome.offer.is_some())
+    }
+
+    /// How many backups follow, if the engine offers its state and answers.
+    pub fn backups(&self) -> Option<usize> {
+        if !self.offers() {
+            return None;
+        }
+        match self.link.ask(Ask::Backups, 0) {
+            Ok(Answer::Backups(count)) => Some(count),
+            _ => None,
+        }
+    }
+
+    /// What of this show, which has not yet gone over to another engine, is not
+    /// as in the engine that has `stage` and looks like `look`. Taking that
+    /// engine over changes the light there.
+    pub fn differs(&self, stage: &Edit, look: &Look) -> Vec<&'static str> {
+        let Link::Here(own) = &self.link else {
+            return Vec::new();
+        };
+        let own = own.loaded().edit();
+        let show = self.editor.show();
+        let speeds = (1..).zip(sources(look));
+        let speeds = speeds
+            .into_iter()
+            .any(|(n, source)| show.speed(n).source != source);
+        [
+            (own.patch != stage.patch, "the patch"),
+            (own.lists != stage.lists, "the cue lists"),
+            (own.routes != stage.routes, "where the universes go"),
+            (own.masters != stage.masters, "the masters"),
+            (own.library != stage.library, "effects and presets"),
+            (speeds, "what speed masters follow"),
+        ]
+        .into_iter()
+        .filter_map(|(differs, what)| differs.then_some(what))
+        .collect()
     }
 
     /// Give the engine the show file, for its backups.
@@ -2595,6 +2637,8 @@ impl Runner {
             }
             ("save", "") => return Ok(Reply::Save(None)),
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
+            ("backup", "take") => return Ok(Reply::Take { anyway: false }),
+            ("backup", "take anyway") => return Ok(Reply::Take { anyway: true }),
             ("apps", "") => return Ok(Reply::Apps(apps::Order::List)),
             ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
             ("users", "") => {

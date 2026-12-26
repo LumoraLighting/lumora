@@ -10,7 +10,8 @@
 //! The worker gets a [`Start`] on its standard input, and after it one line for
 //! each of the [`PARTS`]. It answers with lines that begin with one letter:
 //! `a` the port, once it can be reached, or `e` why it cannot start; `b` that it
-//! is alive, with its time and sequence number; or a new state of a part.
+//! is alive, with its time and sequence number; a new state of a part; or `c` a
+//! new [`Config`], when a backup has taken over.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -29,6 +30,8 @@ pub const WORKER: &str = "--worker";
 /// The show, what goes on in it, the plugins that are let in, and the show file
 /// of the desk for backups.
 pub const PARTS: [u8; 4] = *b"slpf";
+/// A new [`Config`] for the workers that come.
+pub const CONFIG: u8 = b'c';
 
 /// Receivers wait 2.5 seconds for the next frame, so this is long enough to be
 /// sure and short enough to matter.
@@ -68,6 +71,9 @@ pub struct Resume {
 #[derive(Default)]
 struct Kept {
     parts: [Vec<u8>; PARTS.len()],
+    /// How workers are started from now on, if that has changed: a backup that
+    /// has taken over must not come back as a backup.
+    config: Option<Config>,
     /// When it was told, and its time and sequence number.
     alive: Option<(Instant, i64, u32)>,
 }
@@ -79,6 +85,9 @@ impl Kept {
         };
         if let Some(i) = PARTS.iter().position(|p| p == kind) {
             self.parts[i] = text.to_vec();
+        } else if *kind == CONFIG {
+            let config = std::str::from_utf8(text).ok().and_then(|t| decode(t).ok());
+            self.config = config.or(self.config.take());
         } else if *kind == b'b' {
             let alive = std::str::from_utf8(text).ok().and_then(|t| decode(t).ok());
             self.alive = alive.map(|(now, n)| (Instant::now(), now, n));
@@ -240,6 +249,9 @@ pub fn main() -> ExitCode {
                     }));
                 }
                 worker.follow(&mut kept);
+                if let Some(config) = kept.config.take() {
+                    start.config = config;
+                }
                 if worker.end() {
                     return ExitCode::SUCCESS;
                 }

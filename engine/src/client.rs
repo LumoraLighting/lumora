@@ -273,6 +273,26 @@ fn known(file: &Path) -> Result<Option<Address>, String> {
     read_address(file).map(Some).ok_or_else(unread)
 }
 
+/// Whether an engine answers as one that offers its state at `address`, within
+/// `wait`. It needs no key, and is not let in as a backup.
+pub fn offers_at(address: SocketAddr, wait: Duration) -> bool {
+    let answer = || -> Result<MainChallenge, String> {
+        let failed = |e: io::Error| e.to_string();
+        let stream = TcpStream::connect_timeout(&address, wait).map_err(failed)?;
+        stream.set_write_timeout(Some(wait)).map_err(failed)?;
+        let until = Instant::now() + wait;
+        let hello = BackupHello {
+            lumora: VERSION,
+            nonce: offer::nonce()?,
+            sends: None,
+        };
+        let hello = encode(&hello)? + "\n";
+        (&stream).write_all(hello.as_bytes()).map_err(failed)?;
+        decode(&offer::short_line(&stream, until)?)
+    };
+    answer().is_ok()
+}
+
 /// A connection to a main computer that offers its state, see [`crate::offer`].
 pub struct Backup {
     lines: Lines,

@@ -276,6 +276,15 @@ pub enum Request {
     Show(Value),
     /// Tell what changes from now on, starting with how it is.
     Follow(Follow),
+    /// Stop being a backup: be an engine like any other from now on, which
+    /// sends with a priority one higher, so with that of the main computer, and
+    /// also as Art-Net. The light goes on. Only the desk of a backup may say
+    /// it, to an engine that has a state.
+    Take {
+        /// Where an engine that sends says how to reach it from now on. It must
+        /// not be there.
+        file: Option<PathBuf>,
+    },
     /// Be as the main computer is, see [`crate::stage::Stage::take_over`]. Only
     /// the desk of a backup may say it, to an engine with [`Config::backup`].
     TakeOver {
@@ -355,6 +364,11 @@ pub enum Ask {
     Programmer,
     /// [`Answer::Settings`], for the plugin that asks.
     Settings,
+    /// [`Answer::Show`], only for the desk.
+    Show,
+    /// [`Answer::Backups`], only for the desk of an engine that offers its
+    /// state.
+    Backups,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -546,6 +560,11 @@ pub struct Patched {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Answer {
     Done,
+    /// The show that the engine has, whole.
+    Show(Box<Edit>),
+    /// How many backups follow. One that sends and has fallen silent is not
+    /// counted.
+    Backups(usize),
     /// What now holds the light down, after [`Do::Blackout`] and [`Do::Master`].
     Dark {
         blackout: bool,
