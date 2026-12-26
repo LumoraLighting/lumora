@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -221,6 +221,8 @@ struct Engine {
     plugins: Vec<Kept>,
     /// Where backups are let in, if they are, and the listener for them.
     offer: Option<(Offer, Option<TcpListener>)>,
+    /// And that for [`crate::wire::Config::second_offer`].
+    second_offer: Option<(SocketAddr, Option<TcpListener>)>,
     /// The show file of the desk, for backups.
     show_file: Option<String>,
     /// The output of a backup until it has a state to send.
@@ -275,14 +277,18 @@ impl Engine {
         let listener = listener.map_err(|e| e.to_string())?;
         // One that goes on for another does so without backups rather than
         // not at all, and tries again later.
-        let offer = match config.offer.clone() {
-            None => None,
-            Some(offer) => match offer::listen(offer.address) {
-                Ok(backups) => Some((offer, Some(backups))),
-                Err(_) if start.resume.is_some() => Some((offer, None)),
-                Err(e) => return Err(e),
-            },
-        };
+        // Backups get in if one of two addresses can be had. The other is tried
+        // again later.
+        let first = config.offer.as_ref().map(|o| offer::listen(o.address));
+        let second = config.second_offer.filter(|_| first.is_some());
+        let second = second.map(|address| (address, offer::listen(address)));
+        if let Some(Err(e)) = &first {
+            if start.resume.is_none() && !matches!(second, Some((_, Ok(_)))) {
+                return Err(e.clone());
+            }
+        }
+        let offer = config.offer.clone().zip(first.map(Result::ok));
+        let second_offer = second.map(|(address, listener)| (address, listener.ok()));
         let address = Address {
             port: listener.local_addr().map_err(|e| e.to_string())?.port(),
             key: start.key,
@@ -298,6 +304,7 @@ impl Engine {
             loaded: false,
             plugins: Vec::new(),
             offer,
+            second_offer,
             show_file: None,
             held,
             main_show: None,
@@ -553,7 +560,11 @@ impl Engine {
         let offering = self.offer.take().and_then(|(offer, listener)| {
             // Only a key that is too short, which the desk does not make.
             let priority = self.config.send.as_ref().map(|s| s.priority);
-            Offering::start_sending(&offer, listener, priority, now_us).ok()
+            let mut offering = Offering::start_sending(&offer, listener, priority, now_us).ok()?;
+            if let Some((address, listener)) = self.second_offer.take() {
+                offering.also_at(address, listener);
+            }
+            Some(offering)
         });
         match &offering {
             Some(offering) if self.gate != Held::No => {
@@ -588,6 +599,7 @@ impl Engine {
                     address: offering.as_ref().map_or(offer.address, Offering::address),
                     ..offer
                 }),
+            second_offered: offering.as_ref().and_then(Offering::second_address),
             offering,
             standby: Mutex::new(self.standby),
             taken: AtomicBool::new(false),
@@ -929,6 +941,7 @@ struct Door {
     offering: Option<Offering>,
     /// What the desk is told about it.
     offered: Option<Offer>,
+    second_offered: Option<SocketAddr>,
     standby: Mutex<Standby>,
     taken: AtomicBool,
     loaded: AtomicBool,
@@ -1025,6 +1038,13 @@ impl Door {
         };
         Ok(Welcome {
             offer: self.offered.clone().filter(|_| plugin.is_none()),
+            second_offer: self.second_offered.filter(|_| plugin.is_none()),
+            not_listening: self
+                .offering
+                .as_ref()
+                .filter(|_| plugin.is_none())
+                .map(Offering::not_listening)
+                .unwrap_or_default(),
             show,
             send: self.send().clone(),
             loaded: self.loaded.load(Ordering::SeqCst),

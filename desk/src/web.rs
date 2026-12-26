@@ -493,23 +493,46 @@ pub fn serve_all_at(
     now: impl Fn() -> Instant + Send + 'static,
     handle: impl Fn(Call) -> Result<Value, String> + Send + Sync + 'static,
 ) -> io::Result<()> {
+    let network = network.map(|(network, users)| (vec![network], users));
+    serve_each_at(listener, network, now, handle)
+}
+
+/// Like [`serve_all`], with a listener for each network that the users are on.
+pub fn serve_each(
+    listener: TcpListener,
+    network: Option<(Vec<TcpListener>, Users)>,
+    handle: impl Fn(Call) -> Result<Value, String> + Send + Sync + 'static,
+) -> io::Result<()> {
+    serve_each_at(listener, network, Instant::now, handle)
+}
+
+fn serve_each_at(
+    listener: TcpListener,
+    network: Option<(Vec<TcpListener>, Users)>,
+    now: impl Fn() -> Instant + Send + 'static,
+    handle: impl Fn(Call) -> Result<Value, String> + Send + Sync + 'static,
+) -> io::Result<()> {
     let address = listener.local_addr()?;
     if !address.ip().is_loopback() {
         return Err(io::Error::other("the page is for this computer only"));
     }
     let network = match network {
-        Some((listener, users)) => {
-            let address = listener.local_addr()?;
-            if !can_serve_at(address.ip()) {
-                return Err(io::Error::other(
-                    "the page needs one address of the network",
-                ));
+        Some((listeners, users)) => {
+            let mut all = Vec::new();
+            for listener in listeners {
+                let address = listener.local_addr()?;
+                if !can_serve_at(address.ip()) {
+                    return Err(io::Error::other(
+                        "the page needs one address of the network",
+                    ));
+                }
+                all.push((listener, address));
             }
-            Some((listener, address, Arc::new(users)))
+            Some((all, Arc::new(users)))
         }
         None => None,
     };
-    let users = network.as_ref().map(|(.., users)| users.clone());
+    let users = network.as_ref().map(|(_, users)| users.clone());
     let states = Mutex::new(States::new(users, Box::new(now)));
     let handle = Arc::new(move |ask: Ask| {
         let states = || states.lock().unwrap_or_else(PoisonError::into_inner);
@@ -536,8 +559,13 @@ pub fn serve_all_at(
             }
         }
     });
-    if let Some((network, address, users)) = network {
-        listen(network, address, Some(users), handle.clone());
+    if let Some((listeners, users)) = network {
+        // The turns are shared, so that all networks together have one request
+        // at a time.
+        let users = Arc::new((users, Arc::new(Turns::default())));
+        for (network, address) in listeners {
+            listen(network, address, Some(users.clone()), handle.clone());
+        }
     }
     listen(listener, address, None, handle);
     Ok(())
@@ -548,10 +576,9 @@ pub fn serve_all_at(
 fn listen(
     listener: TcpListener,
     address: SocketAddr,
-    users: Option<Arc<Users>>,
+    users: Option<Arc<(Arc<Users>, Arc<Turns>)>>,
     handle: Arc<impl Fn(Ask) -> Result<Value, String> + Send + Sync + 'static>,
 ) {
-    let users = users.map(|users| Arc::new((users, Arc::new(Turns::default()))));
     let open = Arc::new(AtomicUsize::new(0));
     // How many connections each address on the network has.
     let peers = Arc::new(Mutex::new(HashMap::<IpAddr, usize>::new()));
