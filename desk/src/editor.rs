@@ -18,14 +18,16 @@ use crate::colour_library;
 use crate::controls::{check_input, check_midi, Control, Fader};
 use crate::earlier;
 use crate::families::{self, Families};
-use crate::gels::Filter;
+use crate::gels::{Book, Filter, Saved};
 use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
 use crate::history::{self, History, Log, Made, Refused, Snapshot, Source, Step};
 use crate::keys::{self, Line, Piece};
 use crate::locks::{self, Held, Locks, Person, Thing};
 use crate::macros::{wait, Recording};
 use crate::masters::{Hold, Scope};
-use crate::match_selection::{match_selection, Matched};
+use crate::match_selection::{
+    colour_channels, inverted, is_ink, match_selection, type_of, Matched,
+};
 use crate::mix;
 use crate::mvr;
 use crate::objects::{self, About, Marks};
@@ -1808,6 +1810,33 @@ fn after_check(text: &str) -> (bool, &str) {
     }
 }
 
+/// What comes after `save`, if the words after `gel` say to save. A book can be
+/// named save: then nothing is left before the number.
+fn after_save(text: &str) -> Option<&str> {
+    match text.split_once(char::is_whitespace) {
+        Some(("save", more)) if more.trim().contains(char::is_whitespace) => Some(more.trim()),
+        _ => None,
+    }
+}
+
+/// What a filter does to the selection, with the saved mixes.
+struct Outlook {
+    found: Matched,
+    /// Lamps that get a saved mix.
+    saved: usize,
+    /// Lamps with a saved mix that get the calculated one, as the fader is
+    /// elsewhere.
+    moved: usize,
+    /// Such lamps that get nothing, as there is no calculated mix for them.
+    left: usize,
+    /// Channels of saved lamps without a saved value, which are set dark.
+    uncovered: usize,
+    /// Whether any lamp is calculated, so that there is a score.
+    scored: bool,
+    /// Where the fader is, from [`mix::BRIGHTEST`] to [`mix::SPECTRAL`].
+    fader: f64,
+}
+
 /// The run of a macro that is being done.
 #[derive(Clone, Copy)]
 pub(crate) struct InMacro {
@@ -3026,6 +3055,9 @@ impl Editor {
         if let Some(percent) = self.blend_of(text) {
             return self.blend(percent);
         }
+        if after_save(text).is_some() {
+            return Err("gel save is only done at the desk".into());
+        }
         let (check, text) = after_check(text);
         let (name, number) = text
             .rsplit_once(char::is_whitespace)
@@ -3048,19 +3080,272 @@ impl Editor {
         }
         let (book, filter) = (book.name().to_string(), filter.clone());
         if check {
-            return Ok(self.matched(&book, &filter, mix::HYBRID)?.1);
+            return Ok(self.matched(&book, &filter, None)?.1);
         }
         let run = self.in_macro.map(|m| m.run);
-        self.apply(book, filter, mix::HYBRID, run)
+        self.apply(book, filter, None, run)
     }
 
-    /// What `filter` does to the selection with the fader in the middle, as
-    /// `gel` would. Nothing is changed.
-    pub(crate) fn gel_outlook(&self, filter: &Filter) -> Result<Matched, String> {
-        let targets = self.selected();
-        let selected = targets.iter().map(|t| (t.unit.as_str(), t.cell));
-        let profile = |u: &str| self.kinds.profile(u);
-        match_selection(&self.colours, filter, mix::HYBRID, selected, profile)
+    /// Whether this is done in a macro.
+    pub(crate) fn in_macro(&self) -> bool {
+        self.in_macro.is_some()
+    }
+
+    /// `gel save BOOK NUMBER [NAME]`, from the words after `save`. `values` are
+    /// what the selected units have, from [`Editor::capture_keys`]. With `dry`
+    /// nothing is written.
+    pub(crate) fn gel_save(
+        &mut self,
+        words: &str,
+        values: &BTreeMap<Key, u16>,
+        dry: bool,
+    ) -> Result<String, String> {
+        let (book, number, called) = self.save_words(words)?;
+        let folder = self.colours.folder().map(Path::to_path_buf);
+        let folder = folder.ok_or("there is no show, so there is no folder for the book")?;
+        let (mixes, lamps, skipped) = self.mixes_now(values)?;
+        let mut old_name = None;
+        // Where the fader was for channels that are kept and now move with it.
+        let mut moved_from = None;
+        let mut change = |old: Option<&Book>| {
+            old_name = old.map(|b| b.name().to_string());
+            let mut filters = old.into_iter().flat_map(|b| b.filters());
+            let filter = filters.find(|f| f.number().to_lowercase() == number.to_lowercase());
+            moved_from = mixes.iter().find_map(|new| {
+                let mut saved = filter?.saved().iter();
+                let old = saved.find(|m| m.is(&new.manufacturer, &new.model, &new.mode))?;
+                let kept = old.levels.keys().any(|k| !new.levels.contains_key(k));
+                (kept && (old.fader - new.fader).abs() > 1e-6).then_some(old.fader)
+            });
+            Book::saving(old, &book, &number, called.as_deref(), &mixes)
+        };
+        let file = match dry {
+            true => {
+                let old = self.colours.book(&book);
+                change(old)?;
+                None
+            }
+            false => Some(colour_library::store_gel(&folder, &book, change)?),
+        };
+        let mut reply = format!(
+            "saved {number} in {}: {}, lamps: {lamps}, skipped: {skipped}, fader at {:.0}",
+            old_name.as_ref().unwrap_or(&book),
+            match mixes.len() {
+                1 => "1 type".to_string(),
+                n => format!("{n} types"),
+            },
+            mixes[0].fader,
+        );
+        if let Some(from) = moved_from {
+            reply += &format!(
+                ". Channels saved before at fader {from:.0} are kept and now go with fader {:.0}",
+                mixes[0].fader
+            );
+        }
+        if let Some(file) = file {
+            self.colours.reread();
+            if self.colours.book(&book).is_none() {
+                return Err(format!(
+                    "{} was written but is not read: {}",
+                    file.display(),
+                    self.colours.problems().join("; ")
+                ));
+            }
+            reply += &format!(", to {}", file.display());
+        }
+        Ok(reply)
+    }
+
+    /// The book, number and name in the words after `gel save`. The book is the
+    /// longest one there that is followed by a number, or else all before the
+    /// first word that starts with a digit.
+    fn save_words(&self, words: &str) -> Result<(String, String, Option<String>), String> {
+        let words: Vec<&str> = words.split_whitespace().collect();
+        let digit = |w: &&str| w.starts_with(|c: char| c.is_ascii_digit());
+        let there = (1..words.len())
+            .rev()
+            .filter(|&i| digit(&words[i]))
+            .find(|&i| self.colours.book(&words[..i].join(" ")).is_some());
+        let at = there
+            .or_else(|| words.iter().position(digit).filter(|&i| i > 0))
+            .ok_or("say a book and then a number that starts with a digit, for example gel save Mine 1 Warm")?;
+        let called = words[at + 1..].join(" ");
+        Ok((
+            words[..at].join(" "),
+            words[at].to_string(),
+            (!called.is_empty()).then_some(called),
+        ))
+    }
+
+    /// The colour channels of the selected lamps, by type, then the lamps that
+    /// have some and those that have none.
+    fn mixes_now(&self, values: &BTreeMap<Key, u16>) -> Result<(Vec<Saved>, usize, usize), String> {
+        let fader = self.applied.as_deref().filter(|a| a.editor == self.id);
+        let fader = fader.map_or(mix::HYBRID, |a| a.fader) * 100.0;
+        let mut mixes: Vec<Saved> = Vec::new();
+        let (mut lamps, mut skipped) = (0, 0);
+        for (unit, cells_of) in self.selected_cells() {
+            let profile = self.kinds.profile(&unit);
+            let kind = profile.and_then(type_of);
+            let (Some(profile), Some([manufacturer, model, mode])) = (profile, kind) else {
+                skipped += 1;
+                continue;
+            };
+            let inverted = inverted(profile);
+            let mut levels = BTreeMap::new();
+            for name in colour_channels(profile, &cells_of, &inverted) {
+                if let Some(&value) = values.get(&(unit.clone(), name.to_string())) {
+                    let light = match inverted.contains(name) {
+                        true => u16::MAX - value,
+                        false => value,
+                    };
+                    levels.insert(name.to_string(), light);
+                }
+            }
+            if levels.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            lamps += 1;
+            match mixes
+                .iter_mut()
+                .find(|m| m.is(&manufacturer, &model, &mode))
+            {
+                Some(mix) => {
+                    for (name, level) in levels {
+                        if *mix.levels.entry(name.clone()).or_insert(level) != level {
+                            return Err(format!(
+                                "two lamps of {manufacturer} {model}, {mode} have different values of {name}. Nothing was saved"
+                            ));
+                        }
+                    }
+                }
+                None => mixes.push(Saved {
+                    manufacturer,
+                    model,
+                    mode,
+                    fader,
+                    levels,
+                }),
+            }
+        }
+        match mixes.is_empty() {
+            true => Err("select lamps with colour channels first".into()),
+            false => Ok((mixes, lamps, skipped)),
+        }
+    }
+
+    /// The selected units, each with its selected cells, `None` for all of it.
+    fn selected_cells(&self) -> BTreeMap<String, BTreeSet<Option<u64>>> {
+        let mut units: BTreeMap<String, BTreeSet<Option<u64>>> = BTreeMap::new();
+        for target in self.selected() {
+            units.entry(target.unit).or_default().insert(target.cell);
+        }
+        units
+    }
+
+    /// What `filter` does with the fader at `blend`, or as `gel` does it for
+    /// `None`: saved mixes wherever their fader was, the rest in the middle.
+    fn outlook(&self, filter: &Filter, blend: Option<f64>) -> Result<Outlook, String> {
+        let mut values = BTreeMap::new();
+        let mut rest = Vec::new();
+        let (mut saved, mut uncovered, mut others) = (0, 0, 0);
+        // Those with a saved mix that the fader is away from.
+        let mut away = Vec::new();
+        let mut positions = Vec::new();
+        for (unit, cells_of) in self.selected_cells() {
+            let found = self.kinds.profile(&unit).and_then(|profile| {
+                let [manufacturer, model, mode] = type_of(profile)?;
+                let mut all = filter.saved().iter();
+                let mix = all.find(|m| m.is(&manufacturer, &model, &mode))?;
+                let channels = colour_channels(profile, &cells_of, &inverted(profile));
+                let has = channels.iter().any(|n| mix.levels.contains_key(*n));
+                has.then_some((profile, mix, channels))
+            });
+            let elsewhere =
+                |mix: &Saved| blend.is_some_and(|f| (f * 100.0 - mix.fader).abs() > 1e-6);
+            match found {
+                Some((profile, mix, channels)) if !elsewhere(mix) => {
+                    saved += 1;
+                    positions.push(mix.fader);
+                    let inverted = inverted(profile);
+                    for name in channels {
+                        let turned = inverted.contains(name);
+                        let light = mix.levels.get(name).copied();
+                        uncovered += usize::from(light.is_none());
+                        // An ink without a value is left, an emitter is dark.
+                        if light.is_none() && is_ink(name, turned) {
+                            continue;
+                        }
+                        let light = light.unwrap_or(0);
+                        let value = if turned { u16::MAX - light } else { light };
+                        values.insert((unit.clone(), name.to_string()), value);
+                    }
+                }
+                found => {
+                    if found.is_some() {
+                        away.push(unit.clone());
+                    }
+                    others += 1;
+                    let cells = cells_of.into_iter().map(|c| (unit.clone(), c));
+                    rest.extend(cells);
+                }
+            }
+        }
+        let fader = blend.unwrap_or_else(|| match positions.first() {
+            Some(&first) if others == 0 && positions.iter().all(|&p| p == first) => first / 100.0,
+            _ => mix::HYBRID,
+        });
+        let selected = rest.iter().map(|(u, c)| (u.as_str(), *c));
+        let kinds = &self.kinds;
+        let calculated = match blend.is_none() && others == 0 && saved > 0 {
+            true => None,
+            false => Some(match_selection(
+                &self.colours,
+                filter,
+                blend.unwrap_or(mix::HYBRID),
+                selected,
+                |u| kinds.profile(u),
+            )),
+        };
+        let (mut found, scored) = match calculated {
+            Some(Ok(found)) => (found, true),
+            Some(Err(e)) if saved == 0 => return Err(e),
+            _ => {
+                let none = Matched {
+                    values: BTreeMap::new(),
+                    score: 100.0,
+                    selected: others,
+                    estimated: 0,
+                    estimates: Vec::new(),
+                    reached: true,
+                    skipped: others,
+                    dark: 0,
+                };
+                (none, false)
+            }
+        };
+        found.selected += saved;
+        let got = |unit: &&String| found.values.keys().any(|(u, _)| u == *unit);
+        let moved = away.iter().filter(got).count();
+        let left = away.len() - moved;
+        found.values.extend(values);
+        Ok(Outlook {
+            found,
+            saved,
+            moved,
+            left,
+            uncovered,
+            scored,
+            fader,
+        })
+    }
+
+    /// What `filter` does to the selection, as `gel` would, the lamps that get
+    /// a saved mix, and whether there is a score. Nothing is changed.
+    pub(crate) fn gel_outlook(&self, filter: &Filter) -> Result<(Matched, usize, bool), String> {
+        let outlook = self.outlook(filter, None)?;
+        Ok((outlook.found, outlook.saved, outlook.scored))
     }
 
     /// The command that applies the filter `number` of `book`. None if no
@@ -3073,16 +3358,17 @@ impl Editor {
         // around their names. A book whose name starts with `check ` is said with a capital, which
         // is not the word, as books are also found without regard to case.
         let short = book.trim();
-        let said = match short.strip_prefix("check") {
-            Some(rest) => format!("Check{rest}"),
-            None => short.to_string(),
+        let said = match (short.strip_prefix("check"), short.strip_prefix("save")) {
+            (Some(rest), _) => format!("Check{rest}"),
+            (_, Some(rest)) => format!("Save{rest}"),
+            _ => short.to_string(),
         };
         [short.to_string(), said].into_iter().find_map(|name| {
             let text = format!("{name} {number}");
             let (check, after) = after_check(&text);
             let (name, last) = after.rsplit_once(char::is_whitespace)?;
             let same = self.colours.book(name).is_some_and(|b| b.name() == book);
-            let plain = !check && self.blend_of(&text).is_none();
+            let plain = !check && after_save(&text).is_none() && self.blend_of(&text).is_none();
             (plain && same && last == number).then(|| format!("gel {text}"))
         })
     }
@@ -3136,7 +3422,7 @@ impl Editor {
             return Err("what gel set has changed since, so use gel again".into());
         }
         let (book, filter) = (applied.book.clone(), applied.filter.clone());
-        self.apply(book, filter, fader / 100.0, applied.run)
+        self.apply(book, filter, Some(fader / 100.0), applied.run)
     }
 
     /// Whether the library still has the filter as it was applied, also after
@@ -3182,17 +3468,16 @@ impl Editor {
         self.id
     }
 
-    /// What `filter` does to the selection with the fader there, and the reply.
+    /// What `filter` does to the selection, see [`Editor::outlook`], and the
+    /// reply.
     fn matched(
         &self,
         book: &str,
         filter: &Filter,
-        fader: f64,
-    ) -> Result<(Matched, String), String> {
-        let targets = self.selected();
-        let selected = targets.iter().map(|t| (t.unit.as_str(), t.cell));
-        let kinds = &self.kinds;
-        let found = match_selection(&self.colours, filter, fader, selected, |u| kinds.profile(u))?;
+        blend: Option<f64>,
+    ) -> Result<(Outlook, String), String> {
+        let outlook = self.outlook(filter, blend)?;
+        let found = &outlook.found;
         let estimate = match found.estimated {
             0 => "",
             _ => " (estimate)",
@@ -3202,17 +3487,41 @@ impl Editor {
             1 => ". 1 part is set dark, as it cannot mix colours".into(),
             n => format!(". {n} parts are set dark, as they cannot mix colours"),
         };
-        let reply = format!(
-            "{} {} from {}: lowest score {:.0}{estimate}. {} selected, {} estimated, {} skipped{dark}",
+        let score = match outlook.scored {
+            true => format!("lowest score {:.0}{estimate}", found.score),
+            false => "no score".into(),
+        };
+        let mut reply = format!(
+            "{} {} from {}: {score}. {} selected, {} estimated, {} skipped{dark}",
             filter.number(),
             filter.name(),
             book,
-            found.score,
             found.selected,
             found.estimated,
             found.skipped
         );
-        Ok((found, reply))
+        if outlook.saved > 0 {
+            reply += &format!(". {} with the saved mix", outlook.saved);
+        }
+        if outlook.moved > 0 {
+            reply += &format!(
+                ". The fader is not where it was saved: {} with the calculated mix",
+                outlook.moved
+            );
+        }
+        if outlook.left > 0 {
+            reply += &format!(
+                ". The fader is not where it was saved and there is no calculated mix: {} left as they are",
+                outlook.left
+            );
+        }
+        if outlook.uncovered > 0 {
+            reply += &format!(". {} channels have no saved value", outlook.uncovered);
+        }
+        if filter.curve().is_none() && found.skipped > outlook.left {
+            reply += ". Without a curve, only saved types can be set";
+        }
+        Ok((outlook, reply))
     }
 
     /// Set what `filter` does, as one step, and keep it for `gel blend`.
@@ -3220,11 +3529,12 @@ impl Editor {
         &mut self,
         book: String,
         filter: Filter,
-        fader: f64,
+        blend: Option<f64>,
         run: Option<u64>,
     ) -> Result<String, String> {
-        let (found, reply) = self.matched(&book, &filter, fader)?;
-        let values = found.values;
+        let (outlook, reply) = self.matched(&book, &filter, blend)?;
+        let fader = outlook.fader;
+        let values = outlook.found.values;
         let reply = self.edit(|s, _, _| {
             for (key, value) in &values {
                 s.enter(key.clone(), *value);
@@ -3420,6 +3730,9 @@ impl Editor {
         }
         if actions::is_switch(line) {
             return Err(SWITCH_LATER.into());
+        }
+        if actions::is_gel_save(line) {
+            return Err("gel save is done at once, it cannot be kept for later".into());
         }
         if actions::is_give(line) {
             return Err("programmer give is done at once, it cannot be kept for later".into());

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::actions::{is_blank, is_give, snapshot_change, Kind, ACTIONS};
+use crate::actions::{is_blank, is_gel_save, is_give, snapshot_change, Kind, ACTIONS};
 use crate::autosave::write_private;
 use crate::editor::Place;
 use crate::plugins::is_name;
@@ -145,6 +145,9 @@ pub fn needs(line: &str) -> Result<Right, String> {
     if *word == "snapshot" && words.len() > 1 && snapshot_change(&words[1..].join(" ")).is_none() {
         return Ok(Right::Play);
     }
+    if is_gel_save(&words.join(" ")) {
+        return Err("only the person at the computer can save a gel".into());
+    }
     let all = || {
         ACTIONS
             .iter()
@@ -160,7 +163,7 @@ pub fn needs(line: &str) -> Result<Right, String> {
     if asks || only(&[Kind::Tell]) {
         return Ok(Right::Look);
     }
-    if *word == "output" || all().any(|a| a.kind == Kind::File) {
+    if *word == "output" || all().any(|a| a.kind == Kind::File && a.word() != "gel") {
         return Err(format!(
             "only the user can do {word}: files, plugins, other programs and where the light is sent"
         ));

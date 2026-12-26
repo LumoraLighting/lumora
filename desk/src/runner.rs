@@ -3728,6 +3728,33 @@ impl Runner {
             .select_floor(rest, |unit, name| output.get(unit, name))
     }
 
+    /// `gel save`: from what is set by hand, and else what is on now.
+    fn gel_save(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
+        let from = &self.editor.made().from;
+        let other = ["app ", "plugin ", "input "];
+        if self.user.is_some()
+            || self.from_input
+            || self.editor.in_macro()
+            || other.iter().any(|o| from.starts_with(o))
+        {
+            return Err("only the person at the computer can save a gel".into());
+        }
+        let keys = self.editor.capture_keys()?;
+        let look = self.look(now_us)?;
+        let passed = self.passed(&look);
+        let by_hand = keys
+            .iter()
+            .any(|key| self.editor.own(&key.0, &key.1).is_some() && !passed.contains(key));
+        let now = self.levels_now(keys.into_iter(), now_us)?;
+        let words = rest.trim().strip_prefix("save").unwrap_or_default();
+        let reply = self.editor.gel_save(words, &now, self.dry)?;
+        let from = match by_hand {
+            true => "from what is set by hand, and else what is on now",
+            false => "from what is on now, as nothing of the selection is set by hand",
+        };
+        Ok(format!("{reply}. Taken {from}"))
+    }
+
     fn change(&mut self, word: &str, rest: &str, now_us: i64) -> Result<String, String> {
         self.can_try(word, rest, now_us)?;
         // Only commands about effects ask what is running.
@@ -3752,6 +3779,7 @@ impl Runner {
         let set = self.editor.programmer().len();
         let held = self.editor.hands().0.get(&self.editor.hand()).cloned();
         let mut reply = match words[..] {
+            ["save", _, _, ..] if word == "gel" => self.gel_save(rest, now_us)?,
             ["by", ref amount @ ..] if self.editor.sets(word) => {
                 self.change_by(word, amount, now_us)?
             }
@@ -4493,7 +4521,7 @@ impl Runner {
             None => Err("the filter is not there".to_string()),
         };
         let score = match outlook {
-            Ok(found) => {
+            Ok((found, saved, scored)) => {
                 // The types that would gain from data.
                 let estimated = |u: &&rig::Unit| found.estimates.contains(&u.fixture);
                 let gain = patch.values().filter(estimated);
@@ -4504,13 +4532,14 @@ impl Runner {
                 );
                 json!({
                     // As the reply of `gel` rounds it.
-                    "score": format!("{:.0}", found.score).parse::<u64>().ok(),
+                    "score": format!("{:.0}", found.score).parse::<u64>().ok().filter(|_| scored),
+                    "saved": saved,
                     "estimate": found.estimated > 0,
                     "selected": found.selected,
                     "estimated": found.estimated,
                     "skipped": found.skipped,
                     "gain": gain,
-                    "reached": found.reached,
+                    "reached": scored.then_some(found.reached),
                     "apply": line,
                     "why": why,
                 })
