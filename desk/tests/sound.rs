@@ -617,11 +617,15 @@ impl Desk {
     fn hear(&mut self, blocks: usize, level: impl Fn(usize) -> f32, late: Duration) {
         for _ in 0..blocks {
             let data: Vec<f32> = (self.sent..self.sent + BLOCK).map(&level).collect();
-            let at = Instant::now() - Duration::from_millis(100) - late;
+            // One moment for when it was heard and for the time of the engine,
+            // so that a busy computer does not move the beat.
+            let now = Instant::now();
+            let at = now - Duration::from_millis(100) - late;
             self.fake.send(Data::F32(&data), at);
             self.sent += BLOCK;
             let now_us = self.now_us();
-            assert_eq!(self.runner.listen(&mut self.samples, now_us), (false, None));
+            let heard = self.runner.listen_at(&mut self.samples, now_us, now);
+            assert_eq!(heard, (false, None));
         }
         self.look();
     }

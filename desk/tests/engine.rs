@@ -432,6 +432,17 @@ fn the_priority_is_on_every_frame_of_the_engine() {
     desk.until("was started again");
     stage.drain();
     assert_eq!(stage.packet().0[108], 150);
+    // The next desk gets where to send from the autosave, which is written
+    // after the light has changed. Not before it is there is this one killed.
+    let autosave = stage.home.join("a.json.autosave");
+    let start_of_wait = Instant::now();
+    while !std::fs::read_to_string(&autosave).is_ok_and(|a| a.contains(&to.to_string())) {
+        assert!(
+            start_of_wait.elapsed() < Duration::from_secs(10),
+            "no autosave"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     drop(desk);
 
     // A desk that asks for another one is told that the engine keeps its own.
