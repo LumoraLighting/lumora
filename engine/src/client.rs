@@ -298,11 +298,16 @@ impl Backup {
     /// Connect to the engine at `address` with the key that it printed. It is
     /// not sent. Fails also if the other side does not have it.
     pub fn connect(address: SocketAddr, key: &str) -> Result<Backup, String> {
-        Backup::try_connect(address, key).map_err(|refused| refused.why)
+        Backup::try_connect(address, key, None).map_err(|refused| refused.why)
     }
 
-    /// As [`Backup::connect`], and says whether it is any use to try again.
-    pub fn try_connect(address: SocketAddr, key: &str) -> Result<Backup, Refused> {
+    /// As [`Backup::connect`], and says whether it is any use to try again. A
+    /// backup that sends gives [`BackupHello::sends`].
+    pub fn try_connect(
+        address: SocketAddr,
+        key: &str,
+        sends: Option<&str>,
+    ) -> Result<Backup, Refused> {
         let failed = |e: io::Error| format!("{address}: {e}");
         let for_good = |why: String| Refused {
             for_good: true,
@@ -323,6 +328,7 @@ impl Backup {
         say(encode(&BackupHello {
             lumora: VERSION,
             nonce: mine.clone(),
+            sends: sends.map(String::from),
         })?)?;
         let main: MainChallenge = decode(&hear()?)?;
         if main.lumora != VERSION {
@@ -339,6 +345,9 @@ impl Backup {
             &offer::proof_of(&key, "main", &mine, &main.nonce),
         ) {
             return Err(for_good(format!("{address} does not have the key")));
+        }
+        if let Some(why) = proof.refused {
+            return Err(for_good(format!("{address} refused this backup: {why}")));
         }
         Ok(Backup {
             lines: Lines {

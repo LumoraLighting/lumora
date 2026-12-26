@@ -283,10 +283,14 @@ impl Engine {
             return Ok(());
         }
         self.stage.tick(now_us)?;
-        match self.held.take() {
-            Some(output) => self.stage.attach(output),
-            None => Ok(()),
-        }
+        let Some(output) = self.held.take() else {
+            return Ok(());
+        };
+        self.stage.try_attach(output).map_err(|(output, why)| {
+            // For the next time.
+            self.held = Some(*output);
+            why
+        })
     }
 
     /// See [`Request::TakeOver`].

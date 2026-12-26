@@ -109,6 +109,10 @@ pub struct BackupHello {
     pub lumora: u32,
     /// 32 characters that are used only once.
     pub nonce: String,
+    /// Set by a backup that sends, to what stays the same for it. Only one
+    /// such is let in at a time, as two would send at the same priority.
+    #[serde(default)]
+    pub sends: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,6 +132,9 @@ pub struct MainProof {
     /// The sACN priority that the main computer sends with, if it sends.
     #[serde(default)]
     pub priority: Option<u8>,
+    /// Why this backup is not let in, although it has the key.
+    #[serde(default)]
+    pub refused: Option<String>,
 }
 
 /// A line from the main computer to a backup. The times in `live` are of the

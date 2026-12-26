@@ -44,7 +44,7 @@ use serde_json::{json, Value};
 const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT [--network ADDRESS]]
                    [--send --interface ADDRESS [--unicast ADDRESS[:PORT]] [--priority N]] [--offer ADDRESS:PORT]
        lumora-play --backup ADDRESS:PORT --key KEY [--rate HZ] [--send --interface ADDRESS [--unicast ADDRESS[:PORT]]]
-       lumora-play --stop-engine
+       lumora-play --stop-engine | --stop-backup
 
 Nothing is sent without --send.
 --rig is a folder with patch.json, fixtures.json and cues.json, where all units have the type in --profile.
@@ -64,6 +64,7 @@ OSC is not listened for until you say so, for example osc on 9000.
 MIDI inputs are used once you choose them, see midi, midi NAME on and midi clock NAME. The show keeps the choice.
 --backup follows a main computer that was started with --offer at that address, with the key that it printed. It sends the same as that one, only as sACN and with a priority one lower,
 so universes that the show sends only as Art-Net are not backed up. It takes no commands, and goes on by itself when the main computer is gone. A copy of the show is kept in the folder backup next to the engine's files.
+Values that plugins hold on the main computer are not backed up. Only one backup that sends is let in. Only q ends what a backup sends: without input it goes on until killed, and --stop-backup ends its engine.
 An engine that crashes is started again. The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
 show to take over, or use --stop-engine to end it. q ends both.";
 
@@ -232,7 +233,7 @@ fn parse_backup(mut args: impl Iterator<Item = String>) -> Result<follow::Option
         send: send.map(|interface| (interface, unicast)),
         rate,
         home: home()?,
-        engine_file: engine_file()?,
+        engine_file: backup_engine_file()?,
     })
 }
 
@@ -528,6 +529,11 @@ fn engine_file() -> Result<PathBuf, String> {
     Ok(home()?.join("engine.json"))
 }
 
+/// That of a backup, which may run beside the main computer.
+fn backup_engine_file() -> Result<PathBuf, String> {
+    Ok(home()?.join("backup-engine.json"))
+}
+
 fn home() -> Result<PathBuf, String> {
     let folder = std::env::var_os("LUMORA_HOME").map(PathBuf::from);
     let home = || std::env::var_os("HOME").or(std::env::var_os("USERPROFILE"));
@@ -546,6 +552,11 @@ fn begin(
 ) -> Result<bool, String> {
     let file = engine_file();
     let offer = offer.map(new_offer).transpose()?;
+    if backup_engine_file().is_ok_and(|f| f.exists()) {
+        println!(
+            "Note: the engine of a backup may be sending on this computer. --stop-backup ends it"
+        );
+    }
     let Some(send) = send else {
         // Looking must not disturb it.
         if file.is_ok_and(|f| f.exists()) {
@@ -1555,22 +1566,8 @@ fn main() -> ExitCode {
     match only.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--engine"] => return guard::main(),
         ["--engine", guard::WORKER] => return lumora_engine::server::main(),
-        ["--stop-engine"] => {
-            return match engine_file().and_then(|f| Client::stop(&f)) {
-                Ok(true) => {
-                    println!("The engine has stopped sending");
-                    ExitCode::SUCCESS
-                }
-                Ok(false) => {
-                    println!("No engine is sending");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        ["--stop-engine"] => return stop_engine(engine_file(), "engine"),
+        ["--stop-backup"] => return stop_engine(backup_engine_file(), "engine of a backup"),
         _ => {}
     }
     if std::env::args().any(|a| a == "--backup") {
@@ -1590,6 +1587,15 @@ fn main() -> ExitCode {
         }
     };
     report(run(args))
+}
+
+/// End the engine that `file` tells of.
+fn stop_engine(file: Result<PathBuf, String>, what: &str) -> ExitCode {
+    let done = file.and_then(|f| Client::stop(&f)).map(|was| match was {
+        true => println!("The {what} has stopped sending"),
+        false => println!("No {what} is sending"),
+    });
+    report(done)
 }
 
 fn report(done: Result<(), String>) -> ExitCode {

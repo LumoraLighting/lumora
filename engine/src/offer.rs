@@ -90,9 +90,19 @@ struct Shared {
     /// Those that have not shown the key yet, the one that came first in front.
     pending: Mutex<VecDeque<Pending>>,
     /// The backups, the one that came first in front.
-    backups: Mutex<VecDeque<(u64, TcpStream)>>,
+    backups: Mutex<VecDeque<Follows>>,
     closed: AtomicBool,
 }
+
+/// A backup that has been let in.
+struct Follows {
+    id: u64,
+    stream: TcpStream,
+    /// [`BackupHello::sends`]
+    sends: Option<String>,
+}
+
+const ONE_SENDS: &str = "another backup that sends is following it, and two would send at the same priority. Quit that one first, or follow without --send";
 
 /// A connection that has not shown the key yet.
 struct Pending {
@@ -198,8 +208,8 @@ impl Offering {
 impl Drop for Offering {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::SeqCst);
-        for (_, stream) in lock(&self.shared.backups).iter() {
-            let _ = stream.shutdown(Shutdown::Both);
+        for backup in lock(&self.shared.backups).iter() {
+            let _ = backup.stream.shutdown(Shutdown::Both);
         }
         self.shared.new.notify_all();
         // Wakes the thread that waits for the next one.
@@ -348,34 +358,73 @@ fn release(shared: &Shared, id: u64) -> bool {
 }
 
 fn backup(shared: &Shared, stream: TcpStream, id: u64) {
-    let proven = prove(&shared.key, shared.priority, &stream);
+    let proven = prove(&shared.key, &stream);
     // One that was put out must not put out a backup.
     let there = release(shared, id);
-    if !there || proven.is_err() || stream.set_write_timeout(Some(STALL)).is_err() {
+    let Ok((hello, main)) = proven else { return };
+    if !there || stream.set_write_timeout(Some(STALL)).is_err() {
         return;
     }
     let Ok(copy) = stream.try_clone() else { return };
-    {
-        let mut backups = lock(&shared.backups);
-        // One that lost the network may not be found out for a long time.
-        while backups.len() >= MAX_BACKUPS {
-            if let Some((_, old)) = backups.pop_front() {
-                let _ = old.shutdown(Shutdown::Both);
-            }
-        }
-        backups.push_back((id, copy));
+    let refused = let_in(shared, id, copy, hello.sends).err();
+    let proof = MainProof {
+        proof: proof_of(&shared.key, "main", &hello.nonce, &main),
+        priority: shared.priority,
+        refused: refused.map(String::from),
+    };
+    let told = refused.is_none();
+    let said = encode(&proof).map(|line| (&stream).write_all((line + "\n").as_bytes()));
+    if told && matches!(said, Ok(Ok(()))) {
+        let _ = shared.serve(&stream);
     }
-    let _ = shared.serve(&stream);
     let _ = stream.shutdown(Shutdown::Both);
-    lock(&shared.backups).retain(|(other, _)| *other != id);
+    lock(&shared.backups).retain(|other| other.id != id);
 }
 
-/// Let the one that connected show that it has the key, and show it too.
-fn prove(key: &str, priority: Option<u8>, mut stream: &TcpStream) -> Result<(), String> {
+/// Add it to the backups, unless it sends and another one does.
+fn let_in(
+    shared: &Shared,
+    id: u64,
+    stream: TcpStream,
+    sends: Option<String>,
+) -> Result<(), &'static str> {
+    let mut backups = lock(&shared.backups);
+    if let Some(who) = &sends {
+        if backups
+            .iter()
+            .any(|b| b.sends.as_ref().is_some_and(|other| other != who))
+        {
+            return Err(ONE_SENDS);
+        }
+        // The same one again, which may have lost the network.
+        backups.retain(|b| {
+            let old = b.sends.is_some();
+            if old {
+                let _ = b.stream.shutdown(Shutdown::Both);
+            }
+            !old
+        });
+    }
+    // One that lost the network may not be found out for a long time. The one
+    // that sends stays, so that no second one can get its place.
+    while backups.len() >= MAX_BACKUPS {
+        let oldest = backups.iter().position(|b| b.sends.is_none());
+        if let Some(old) = oldest.and_then(|at| backups.remove(at)) {
+            let _ = old.stream.shutdown(Shutdown::Both);
+        }
+    }
+    backups.push_back(Follows { id, stream, sends });
+    Ok(())
+}
+
+/// Let the one that connected show that it has the key. Returns what it said
+/// and the number that it has answered, for the proof of this side.
+fn prove(key: &str, mut stream: &TcpStream) -> Result<(BackupHello, String), String> {
     let failed = |e: io::Error| e.to_string();
     let until = Instant::now() + PROVE;
     stream.set_nodelay(true).map_err(failed)?;
     stream.set_write_timeout(Some(PROVE)).map_err(failed)?;
+    // With room for what a backup that sends says of itself.
     let hello: BackupHello = decode(&short_line(stream, until)?)?;
     let main = nonce()?;
     let challenge = MainChallenge {
@@ -391,12 +440,7 @@ fn prove(key: &str, priority: Option<u8>, mut stream: &TcpStream) -> Result<(), 
     if !same(&proof.proof, &proof_of(key, "backup", &hello.nonce, &main)) {
         return Err("wrong key".into());
     }
-    let proof = MainProof {
-        proof: proof_of(key, "main", &hello.nonce, &main),
-        priority,
-    };
-    let proof = encode(&proof)? + "\n";
-    stream.write_all(proof.as_bytes()).map_err(failed)
+    Ok((hello, main))
 }
 
 /// A line of at most [`MAX_PROOF_LINE`] bytes that is there before `until`.
