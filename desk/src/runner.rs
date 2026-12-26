@@ -45,7 +45,7 @@ use crate::beat::{scaled, Estimate, Frames, Tracker};
 use crate::canvas::{self, Page};
 use crate::clock::Reading;
 use crate::controls::{check_input, Control, Fader, Moved};
-use crate::editor::{self, Editor, Place, Seat, Target, FROM_USER};
+use crate::editor::{self, Editor, Place, Seat, Target};
 use crate::families::Families;
 use crate::hands::{Hands, Values};
 use crate::history::{History, Made, Snapshot};
@@ -2098,12 +2098,16 @@ impl Runner {
     pub fn as_user<T>(
         &mut self,
         name: &str,
+        from: &str,
         make: bool,
         what: impl FnOnce(&mut Runner) -> T,
     ) -> Result<T, String> {
         let hand = self.editor.hand_of(&users::programmer_name(name), make)?;
         let made = self.editor.made().clone();
-        self.editor.set_from(&format!("{FROM_USER}{name}"));
+        // The history names them, and the address they came from.
+        self.editor.set_who(name);
+        self.editor.set_from(from);
+        self.editor.set_user(true);
         let seat = self.seats.remove(name);
         let keep = make || seat.is_some();
         let away = self.editor.enter(hand, seat.unwrap_or_default());
@@ -2114,6 +2118,7 @@ impl Runner {
         if keep {
             self.seats.insert(name.to_string(), seat);
         }
+        // Back to the desk, also when what was done failed.
         self.editor.set_made(made);
         Ok(result)
     }
@@ -2134,6 +2139,7 @@ impl Runner {
     pub fn work_as(
         &mut self,
         name: &str,
+        from: &str,
         right: Right,
         gesture: Option<u64>,
         lines: &[String],
@@ -2147,7 +2153,7 @@ impl Runner {
             (name, g).hash(&mut hasher);
             (1 << 61) | (hasher.finish() >> 3)
         });
-        let (mut done, error) = self.as_user(name, right > Right::Look, |runner| {
+        let (mut done, error) = self.as_user(name, from, right > Right::Look, |runner| {
             runner.from_input = true;
             let worked = runner.work(gesture, lines, &may);
             runner.from_input = false;
@@ -2358,9 +2364,12 @@ impl Runner {
             let job = self.waiting.remove(i);
             let done = match job.user.clone() {
                 None => self.go_on_with(job, now_us),
-                Some(name) => self
-                    .as_user(&name, true, |r| r.go_on_with(job, now_us))
-                    .and_then(|done| done),
+                Some(name) => {
+                    // It goes on from the address it was started from.
+                    let from = job.made.from.clone();
+                    self.as_user(&name, &from, true, |r| r.go_on_with(job, now_us))
+                        .and_then(|done| done)
+                }
             };
             if let Err(e) = done {
                 self.wrong = (self.wrong.0 + 1, e.clone());
