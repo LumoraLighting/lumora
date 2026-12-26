@@ -26,7 +26,7 @@ use crate::locks::{self, Held, Locks, Person, Thing};
 use crate::macros::{wait, Recording};
 use crate::masters::{Hold, Scope};
 use crate::match_selection::{
-    colour_channels, inverted, is_ink, match_selection, type_of, Matched,
+    by_flags, colour_channels, inverted, is_ink, match_selection, type_of, Matched,
 };
 use crate::mix;
 use crate::mvr;
@@ -1831,8 +1831,6 @@ struct Outlook {
     left: usize,
     /// Channels of saved lamps without a saved value, which are set dark.
     uncovered: usize,
-    /// Whether any lamp is calculated, so that there is a score.
-    scored: bool,
     /// Where the fader is, from [`mix::BRIGHTEST`] to [`mix::SPECTRAL`].
     fader: f64,
 }
@@ -3264,10 +3262,15 @@ impl Editor {
             });
             let elsewhere =
                 |mix: &Saved| blend.is_some_and(|f| (f * 100.0 - mix.fader).abs() > 1e-6);
+            // The fader does not move a lamp with flags, also not from a
+            // saved mix to the guess.
+            let fixed = found.as_ref().is_some_and(|f| by_flags(&self.colours, f.0));
             match found {
-                Some((profile, mix, channels)) if !elsewhere(mix) => {
+                Some((profile, mix, channels)) if fixed || !elsewhere(mix) => {
                     saved += 1;
-                    positions.push(mix.fader);
+                    if !fixed {
+                        positions.push(mix.fader);
+                    }
                     let inverted = inverted(profile);
                     for name in channels {
                         let turned = inverted.contains(name);
@@ -3308,22 +3311,20 @@ impl Editor {
                 |u| kinds.profile(u),
             )),
         };
-        let (mut found, scored) = match calculated {
-            Some(Ok(found)) => (found, true),
+        let mut found = match calculated {
+            Some(Ok(found)) => found,
             Some(Err(e)) if saved == 0 => return Err(e),
-            _ => {
-                let none = Matched {
-                    values: BTreeMap::new(),
-                    score: 100.0,
-                    selected: others,
-                    estimated: 0,
-                    estimates: Vec::new(),
-                    reached: true,
-                    skipped: others,
-                    dark: 0,
-                };
-                (none, false)
-            }
+            _ => Matched {
+                values: BTreeMap::new(),
+                score: None,
+                selected: others,
+                estimated: 0,
+                estimates: Vec::new(),
+                guessed: 0,
+                reached: true,
+                skipped: others,
+                dark: 0,
+            },
         };
         found.selected += saved;
         let got = |unit: &&String| found.values.keys().any(|(u, _)| u == *unit);
@@ -3336,16 +3337,15 @@ impl Editor {
             moved,
             left,
             uncovered,
-            scored,
             fader,
         })
     }
 
-    /// What `filter` does to the selection, as `gel` would, the lamps that get
-    /// a saved mix, and whether there is a score. Nothing is changed.
-    pub(crate) fn gel_outlook(&self, filter: &Filter) -> Result<(Matched, usize, bool), String> {
+    /// What `filter` does to the selection, as `gel` would, and the lamps that
+    /// get a saved mix. Nothing is changed.
+    pub(crate) fn gel_outlook(&self, filter: &Filter) -> Result<(Matched, usize), String> {
         let outlook = self.outlook(filter, None)?;
-        Ok((outlook.found, outlook.saved, outlook.scored))
+        Ok((outlook.found, outlook.saved))
     }
 
     /// The command that applies the filter `number` of `book`. None if no
@@ -3487,9 +3487,10 @@ impl Editor {
             1 => ". 1 part is set dark, as it cannot mix colours".into(),
             n => format!(". {n} parts are set dark, as they cannot mix colours"),
         };
-        let score = match outlook.scored {
-            true => format!("lowest score {:.0}{estimate}", found.score),
-            false => "no score".into(),
+        let score = match found.score {
+            Some(score) => format!("lowest score {score:.0}{estimate}"),
+            None if found.guessed > 0 => format!("score N/A{estimate}"),
+            None => "no score".into(),
         };
         let mut reply = format!(
             "{} {} from {}: {score}. {} selected, {} estimated, {} skipped{dark}",
@@ -3500,6 +3501,14 @@ impl Editor {
             found.estimated,
             found.skipped
         );
+        if found.guessed > 0 {
+            if found.score.is_some() {
+                reply += &format!(". {} guessed from flags, score N/A", found.guessed);
+            }
+            if blend.is_some() {
+                reply += ". The fader does nothing for lamps with flags";
+            }
+        }
         if outlook.saved > 0 {
             reply += &format!(". {} with the saved mix", outlook.saved);
         }
