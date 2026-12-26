@@ -41,9 +41,9 @@ use lumora_engine::rig::{Rig, Types, Units};
 use lumora_engine::wire::{Config, Offer, Patched, Readiness, Second, Send, Standby};
 use serde_json::{json, Value};
 
-const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT [--network ADDRESS]]
-                   [--send --interface ADDRESS [--second ADDRESS] [--unicast ADDRESS[:PORT][,ADDRESS[:PORT]]] [--priority N]] [--offer ADDRESS:PORT]
-       lumora-play --backup ADDRESS:PORT --key KEY [--rate HZ] [--send --interface ADDRESS [--second ADDRESS] [--unicast ADDRESS[:PORT][,ADDRESS[:PORT]]]]
+const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT [--network ADDRESS [--network ADDRESS]]]
+                   [--send --interface ADDRESS [--second ADDRESS] [--unicast ADDRESS[:PORT][,ADDRESS[:PORT]]] [--priority N]] [--offer ADDRESS:PORT [--offer ADDRESS:PORT]]
+       lumora-play --backup ADDRESS:PORT [--backup ADDRESS:PORT] --key KEY [--rate HZ] [--send --interface ADDRESS [--second ADDRESS] [--unicast ADDRESS[:PORT][,ADDRESS[:PORT]]]]
        lumora-play --stop-engine | --stop-backup
 
 Nothing is sent without --send.
@@ -61,6 +61,7 @@ A receiver can have another address on the second network: --unicast FIRST,SECON
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
 --network also serves it on this address of this computer, for users on the network, each with their key, see user. Nothing of it is encrypted.
+--offer, --backup and --network can each be given twice, with one address for each of two networks. A backup is connected on both, uses what comes first, and takes the main computer for gone only when it hears it on neither.
 --offer listens on this address of this computer for backups, and prints the key that they need. The key is kept in the file offer-key next to the engine's files. Deleting it gives a new one, but a backup with the old key may hold the light: see to the backup first.
 A backup gets the show and what is live, and can change nothing while this computer sends. Nothing of it is encrypted.
 With --offer and --send, nothing is sent for up to five seconds after the start, or after this computer has not run for more than two seconds, for example after sleep. If a backup says that it has the light,
@@ -90,6 +91,9 @@ struct Args {
     ui: Option<u16>,
     network: Option<IpAddr>,
     offer: Option<SocketAddr>,
+    /// Those on a second network.
+    second_network: Option<IpAddr>,
+    second_offer: Option<SocketAddr>,
 }
 
 /// Something for the main loop to do between frames.
@@ -114,6 +118,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut rig, mut profile, mut cues) = (None, None, None);
     let (mut interface, mut unicast, mut ui) = (None, None, None);
     let (mut network, mut offer, mut second) = (None, None, None);
+    let (mut second_network, mut second_offer) = (None, None);
     let mut priority = 100;
     let (mut fade_us, mut rate, mut send) = (3_000_000, 40, false);
     while let Some(name) = args.next() {
@@ -161,12 +166,18 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--ui" => ui = Some(value.parse().map_err(|_| bad())?),
             "--network" => {
                 let address = value.parse().ok().filter(|a| web::can_serve_at(*a));
-                network = Some(address.ok_or_else(bad)?);
+                one_or_two(
+                    &name,
+                    &mut network,
+                    &mut second_network,
+                    address.ok_or_else(bad)?,
+                )?;
             }
             "--offer" => {
                 let address = value.parse::<SocketAddr>().ok();
                 let fits = |a: &SocketAddr| a.port() != 0 && can_offer_at(a.ip());
-                offer = Some(address.filter(fits).ok_or_else(bad)?);
+                let address = address.filter(fits).ok_or_else(bad)?;
+                one_or_two(&name, &mut offer, &mut second_offer, address)?;
             }
             "--interface" => interface = Some(value.parse().map_err(|_| bad())?),
             "--second" => second = Some(value.parse().map_err(|_| bad())?),
@@ -203,7 +214,26 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         ui,
         network,
         offer,
+        second_network,
+        second_offer,
     })
+}
+
+/// An option that can be given twice, once for each network.
+fn one_or_two<T: PartialEq>(
+    name: &str,
+    first: &mut Option<T>,
+    second: &mut Option<T>,
+    value: T,
+) -> Result<(), String> {
+    if first.is_none() {
+        *first = Some(value);
+    } else if first.as_ref() == Some(&value) {
+        return Err(format!("{name} was given twice with the same address"));
+    } else if second.replace(value).is_some() {
+        return Err(format!("{name} can be given twice at most"));
+    }
+    Ok(())
 }
 
 /// The arguments of a backup. All that is not named here is refused, so that
@@ -211,6 +241,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
 fn parse_backup(mut args: impl Iterator<Item = String>) -> Result<follow::Options, String> {
     let (mut address, mut key, mut interface, mut unicast) = (None, None, None, None);
     let (mut rate, mut send, mut second) = (40, false, None);
+    let mut second_address = None;
     while let Some(name) = args.next() {
         if name == "--send" {
             send = true;
@@ -233,7 +264,8 @@ fn parse_backup(mut args: impl Iterator<Item = String>) -> Result<follow::Option
         match name.as_str() {
             "--backup" => {
                 let at = value.parse::<SocketAddr>().ok();
-                address = Some(at.filter(|a| a.port() != 0).ok_or_else(bad)?);
+                let at = at.filter(|a| a.port() != 0).ok_or_else(bad)?;
+                one_or_two(&name, &mut address, &mut second_address, at)?;
             }
             "--key" => key = Some(value),
             "--rate" => {
@@ -252,6 +284,7 @@ fn parse_backup(mut args: impl Iterator<Item = String>) -> Result<follow::Option
     let send = interface.filter(|_| send);
     Ok(follow::Options {
         address: address.ok_or("--backup needs a value")?,
+        second_address,
         key: key.ok_or("--backup needs --key with the key that the main computer printed")?,
         send: send.map(|interface| (interface, unicast.map(|u| u.0))),
         second: send.and(two_cards(second, unicast)),
@@ -612,6 +645,7 @@ fn begin(
     rate: u32,
     send: Option<Send>,
     offer: Option<SocketAddr>,
+    second_offer: Option<SocketAddr>,
 ) -> Result<bool, String> {
     let file = engine_file();
     let offer = offer.map(new_offer).transpose()?;
@@ -629,15 +663,18 @@ fn begin(
             send: None,
             file: None,
             offer,
+            second_offer,
             backup: false,
         })?;
         let offered = client.welcome.offer.clone();
+        let second_offered = client.welcome.second_offer;
+        let off = client.welcome.not_listening.clone();
         runner.connect(client)?;
         println!(
             "Dry run: universes {:?}, nothing is sent",
             runner.universes()
         );
-        tell_offer(offered.as_ref());
+        tell_offer(offered.as_ref(), second_offered, &off);
         return Ok(false);
     };
     let file = file?;
@@ -660,11 +697,14 @@ fn begin(
                 send: Some(send.clone()),
                 file: Some(file.clone()),
                 offer: offer.clone(),
+                second_offer,
                 backup: false,
             })?
         }
     };
     let offered = client.welcome.offer.clone();
+    let second_offered = client.welcome.second_offer;
+    let off = client.welcome.not_listening.clone();
     let now = client.welcome.send.clone().unwrap_or(send.clone());
     runner.connect(client)?;
     runner.set_id(&show);
@@ -691,9 +731,9 @@ fn begin(
     if now != send {
         println!("It keeps that until you quit with q. Then start again to send {send}");
     }
-    tell_offer(offered.as_ref());
+    tell_offer(offered.as_ref(), second_offered, &off);
     let asked = offer.map(|o| o.address);
-    if asked != offered.map(|o| o.address) {
+    if asked != offered.map(|o| o.address) || second_offer != second_offered {
         println!("It keeps what it offers to backups until you quit with q. Then start again to change it");
     }
     Ok(resumed)
@@ -733,9 +773,24 @@ fn offer_key(file: &Path) -> Result<String, String> {
 }
 
 /// The only place where the key for backups is written.
-fn tell_offer(offer: Option<&Offer>) {
+fn tell_offer(offer: Option<&Offer>, second: Option<SocketAddr>, off: &[SocketAddr]) {
     if let Some(Offer { address, key }) = offer {
-        println!("Backups can follow at {address} with the key {key}");
+        let mut on = [Some(*address), second]
+            .into_iter()
+            .flatten()
+            .filter(|a| !off.contains(a));
+        match on.next() {
+            Some(at) => println!("Backups can follow at {at} with the key {key}"),
+            None => println!("Backups are to follow with the key {key}"),
+        }
+        if let Some(at) = on.next() {
+            println!(
+                "And at {at}, on the second network. A backup is given both, each with --backup"
+            );
+        }
+        for at in off {
+            println!("!!! NOT LISTENING for backups at {at}: the address cannot be had now. It is tried again every second");
+        }
         println!("It is not encrypted, so others on the network can read the show and what is live. The key itself is not sent");
     }
 }
@@ -1137,7 +1192,7 @@ fn page_state(
 /// address of it. Its calls are answered by the main loop.
 fn serve(
     port: u16,
-    network: Option<(IpAddr, Users)>,
+    network: Option<(Vec<IpAddr>, Users)>,
     events: mpsc::Sender<Event>,
     types: PathBuf,
     plugins: PathBuf,
@@ -1146,19 +1201,25 @@ fn serve(
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(failed)?;
     let address = listener.local_addr().map_err(failed)?;
     let network = match network {
-        Some((ip, users)) => {
-            let failed = |e| format!("--network {ip}: {e}");
-            let listener = TcpListener::bind((ip, port)).map_err(failed)?;
-            Some((listener, users))
+        Some((ips, users)) => {
+            let mut listeners = Vec::new();
+            for ip in ips {
+                // The desk matters more.
+                match TcpListener::bind((ip, port)) {
+                    Ok(listener) => listeners.push(listener),
+                    Err(e) => println!("!!! NOT SERVED to users on the network at {ip}: {e}. Start again when the address is there"),
+                }
+            }
+            (!listeners.is_empty()).then_some((listeners, users))
         }
         None => None,
     };
-    let shared = match &network {
-        Some((listener, _)) => Some(listener.local_addr().map_err(|e| e.to_string())?),
-        None => None,
-    };
+    let mut shared = Vec::new();
+    for listener in network.iter().flat_map(|(listeners, _)| listeners) {
+        shared.push(listener.local_addr().map_err(|e| e.to_string())?);
+    }
     let importing = Mutex::new(());
-    web::serve_all(listener, network, move |call| {
+    web::serve_each(listener, network, move |call| {
         // One at a time, so two cannot take the same name.
         let one = || importing.lock().map_err(|_| "an earlier import failed");
         match &call {
@@ -1185,10 +1246,11 @@ fn serve(
     })
     .map_err(failed)?;
     println!("Control page: http://{address}/");
-    if let Some(address) = shared {
+    for address in &shared {
         println!("For users on the network: http://{address}/#key=THEIR-KEY. It is not encrypted, so others on the network can read it, keys too");
     }
-    Ok(shared)
+    // The page makes its links of the first one.
+    Ok(shared.first().copied())
 }
 
 fn read(path: PathBuf) -> Result<String, String> {
@@ -1284,7 +1346,7 @@ fn taken(taken: follow::Taken) -> Result<(), String> {
         fade_us,
         who: who(),
     };
-    desk(base, runner, Some(show), false, None, None, true)
+    desk(base, runner, Some(show), false, None, Vec::new(), true)
 }
 
 fn run(args: Args) -> Result<(), String> {
@@ -1336,14 +1398,20 @@ fn run(args: Args) -> Result<(), String> {
         priority: args.priority,
         second: two_cards(args.second, args.unicast),
     });
-    let resumed = begin(&mut runner, id, args.rate, send, args.offer)?;
+    let offers = (args.offer, args.second_offer);
+    let resumed = begin(&mut runner, id, args.rate, send, offers.0, offers.1)?;
     println!("{START}");
     if resumed {
         if let Ok(Reply::Text(t)) = runner.command("s", 0) {
             println!("{t}");
         }
     }
-    desk(base, runner, show, kept, args.ui, args.network, false)
+    let networks = args
+        .network
+        .into_iter()
+        .chain(args.second_network)
+        .collect();
+    desk(base, runner, show, kept, args.ui, networks, false)
 }
 
 /// Run a desk that has its engine, until the user quits, or also until input
@@ -1355,7 +1423,7 @@ fn desk(
     mut show: Option<PathBuf>,
     kept: bool,
     ui: Option<u16>,
-    network: Option<IpAddr>,
+    networks: Vec<IpAddr>,
     goes_on: bool,
 ) -> Result<(), String> {
     // Those that come with Lumora, and the user's own.
@@ -1393,7 +1461,7 @@ fn desk(
     let mut shared = None;
     if let Some(port) = ui {
         let types = types_folder(base.profile.as_ref()).join(IMPORTED);
-        let network = network.map(|ip| (ip, Users::open(&home_folder).0));
+        let network = (!networks.is_empty()).then(|| (networks, Users::open(&home_folder).0));
         shared = serve(port, network, tx.clone(), types, own)?;
     }
     let wake = tx.clone();

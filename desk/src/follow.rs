@@ -21,7 +21,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use lumora_engine::client::{offers_at, Backup, Client, Refused, Says, LOST};
 use lumora_engine::output::{self, Output};
 use lumora_engine::route::{Protocol, Routes};
+use lumora_engine::wire::Twin;
 use lumora_engine::wire::{
     encode, Answer, Ask, Check, Config, Do, Edit, Given, Offered, Patched, Readiness, Request,
     Second, Send, OLD,
@@ -69,6 +70,8 @@ const NOT_BACKED_UP: &str =
 pub struct Options {
     /// Where the main computer offers its state.
     pub address: SocketAddr,
+    /// And its address on a second network.
+    pub second_address: Option<SocketAddr>,
     pub key: String,
     /// The interface to send from, and one receiver for all if not where the
     /// show says. Without it, nothing is sent.
@@ -104,31 +107,49 @@ pub struct Taken {
 enum Event {
     Line(String),
     EndOfInput,
-    /// With the priority of the main computer, if it sends, where to say how
-    /// this backup is, and whether it listens before it sends.
-    Connected(Option<u8>, Says, bool),
+    /// On the connection with this number, 0 or 1. With the priority of the
+    /// main computer, if it sends, where to say how this backup is, whether it
+    /// listens before it sends, which run of it this is, and the connection,
+    /// to end it.
+    Connected(
+        usize,
+        Option<u8>,
+        Says,
+        bool,
+        Option<String>,
+        Option<TcpStream>,
+    ),
     /// And when it arrived, on the clock of this program.
-    Offered(Box<Offered>, i64),
-    Lost(String),
-    Failed(Refused),
+    Offered(usize, Box<Offered>, i64),
+    Lost(usize, String),
+    Failed(usize, Refused),
 }
 
 /// Connect, pass on all that comes, and connect again, for as long as somebody
 /// wants to hear it.
 fn listen(
-    address: SocketAddr,
+    (path, address): (usize, SocketAddr),
     key: String,
     sends: Option<String>,
+    twin: Option<Twin>,
     light: Arc<AtomicBool>,
     start: Instant,
     events: Sender<Event>,
 ) {
     loop {
         let has = light.load(Ordering::SeqCst);
-        let done = match Backup::try_connect_with(address, &key, sends.as_deref(), has) {
-            Err(refused) => events.send(Event::Failed(refused)),
+        let sends = sends.as_deref();
+        let tried = match &twin {
+            None => Backup::try_connect_with(address, &key, sends, has),
+            Some(twin) => Backup::try_connect_twin(address, &key, sends, has, twin.clone()),
+        };
+        let done = match tried {
+            Err(refused) => events.send(Event::Failed(path, refused)),
             Ok(mut main) => {
-                let connected = Event::Connected(main.priority(), main.says(), main.listens());
+                let run = main.run().map(String::from);
+                let (priority, says) = (main.priority(), main.says());
+                let (listens, socket) = (main.listens(), main.socket().ok());
+                let connected = Event::Connected(path, priority, says, listens, run, socket);
                 if events.send(connected).is_err() {
                     return;
                 }
@@ -136,7 +157,10 @@ fn listen(
                     match main.next(SILENCE) {
                         Ok(Some(line)) => {
                             let at = micros(start);
-                            if events.send(Event::Offered(Box::new(line), at)).is_err() {
+                            if events
+                                .send(Event::Offered(path, Box::new(line), at))
+                                .is_err()
+                            {
                                 return;
                             }
                         }
@@ -144,7 +168,7 @@ fn listen(
                         Err(e) => break e,
                     }
                 };
-                events.send(Event::Lost(why))
+                events.send(Event::Lost(path, why))
             }
         };
         if done.is_err() {
@@ -245,6 +269,10 @@ pub fn tell_taken_again(engine_file: &Path) {
     let address = lines.next().and_then(|a| a.parse().ok());
     if let Some((address, key)) = address.zip(lines.next()) {
         watch(address, key.to_string());
+        // Its address on a second network, if it has one.
+        if let Some(second) = lines.next().and_then(|a| a.parse().ok()) {
+            watch(second, key.to_string());
+        }
     }
 }
 
@@ -324,11 +352,15 @@ fn identity(folder: &Path) -> Result<String, String> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(failed(e)),
         _ => {}
     }
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|e| format!("the system gives no random number: {e}"))?;
-    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let id = random_id()?;
     write_file(&path, &id).map_err(failed)?;
     Ok(id)
+}
+
+fn random_id() -> Result<String, String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|e| format!("the system gives no random number: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The copy that was written last, also by an earlier start.
@@ -400,8 +432,67 @@ fn artnet_note(universes: &[i64], routes: &Routes) -> Option<String> {
     (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
+/// One of the connections to the main computer, of which there are two on two
+/// networks.
+struct Way {
+    address: SocketAddr,
+    /// Whether it is there, and of the run of the main computer that is
+    /// followed.
+    connected: bool,
+    /// Whether it has been connected or failed.
+    tried: bool,
+    /// Why the other side does not let this backup in, if it was the last time
+    /// and will not by itself.
+    refused: Option<String>,
+    /// Where the main computer is told whether this backup is ready.
+    says: Says,
+    /// The count of the line that comes next, see [`Offered::Seq`].
+    seq: Option<u64>,
+    /// Since when nothing comes over it while the other one is there.
+    down: Option<Instant>,
+    /// Whether the main computer listened or waited when it was connected.
+    listens: bool,
+    socket: Option<TcpStream>,
+    /// Whether it has been said that another run answers there.
+    told_other: bool,
+}
+
+impl Way {
+    fn new(address: SocketAddr) -> Way {
+        Way {
+            address,
+            connected: false,
+            tried: false,
+            refused: None,
+            says: Says::default(),
+            seq: None,
+            down: None,
+            listens: false,
+            socket: None,
+            told_other: false,
+        }
+    }
+
+    /// End the connection, so that it is made anew.
+    fn close(&self) {
+        if let Some(socket) = &self.socket {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 struct Follower {
     options: Options,
+    paths: Vec<Way>,
+    /// Which run of the main computer is followed, on two networks.
+    run: Option<String>,
+    /// The counts of the latest state, file and check that were used, so that an
+    /// older one that comes late on the other network is not.
+    applied: u64,
+    file_seq: u64,
+    checked_us: i64,
+    /// When it was last said that the main computer takes the state from here.
+    gave: Option<Instant>,
     /// What the engine knows this as.
     id: String,
     start: Instant,
@@ -448,8 +539,6 @@ struct Follower {
     /// is an engine to do that.
     watch: Option<Output>,
     artnet: Option<String>,
-    /// Where the main computer is told whether this backup is ready.
-    says: Says,
     /// Whether this backup has the light when the main computer does not send,
     /// for the next connection.
     light: Arc<AtomicBool>,
@@ -475,11 +564,124 @@ impl Follower {
         (self.show, self.live, self.news) = (None, None, false);
         self.failed = None;
         self.offsets.clear();
+        self.start_counts();
         // Once, until it is back or the reason is another one that matters.
         if was || self.gone.is_none() {
             self.tell_gone(&why);
             self.gone = Some((why, Instant::now()));
         }
+    }
+
+    /// Nothing that was counted before is compared with what comes now.
+    fn start_counts(&mut self) {
+        (self.applied, self.file_seq, self.checked_us) = (0, 0, i64::MIN);
+    }
+
+    /// Returns whether all that is known of the main computer starts anew, or
+    /// `None` if the connection is not used.
+    fn connected(
+        &mut self,
+        p: usize,
+        says: Says,
+        listens: bool,
+        run: Option<String>,
+        socket: Option<TcpStream>,
+    ) -> Option<bool> {
+        let others = self.paths.iter().any(|x| x.connected);
+        let new_run = run != self.run;
+        let path = &mut self.paths[p];
+        path.socket = socket;
+        path.tried = true;
+        // Another run while the one that is followed is still heard is not
+        // taken: it may be another computer. A main computer that has started
+        // again is taken once the old connection is gone.
+        if new_run && others {
+            path.close();
+            if !std::mem::replace(&mut path.told_other, true) {
+                say(&format!(
+                    "!!! What answers at {} is NOT the main computer that is heard on the other network. It is not followed while that one is heard",
+                    path.address
+                ));
+            }
+            return None;
+        }
+        path.told_other = false;
+        // It holds back now, so what was connected before it did is old.
+        let stops =
+            listens && (self.following || self.paths.iter().any(|x| x.connected && !x.listens));
+        for (n, path) in self.paths.iter_mut().enumerate() {
+            if n != p && path.connected && stops && !path.listens {
+                (path.connected, path.down) = (false, Some(Instant::now()));
+                path.close();
+            }
+        }
+        if new_run || stops {
+            (self.show, self.live, self.news) = (None, None, false);
+            self.following = false;
+        }
+        if new_run {
+            self.offsets.clear();
+            self.start_counts();
+            self.run = run;
+        }
+        let beside = !new_run && !stops && others;
+        let path = &mut self.paths[p];
+        (path.connected, path.says, path.listens) = (true, says, listens);
+        (path.refused, path.seq, path.down) = (None, None, None);
+        if beside {
+            say(&format!(
+                "The main computer is heard at {} too",
+                path.address
+            ));
+        }
+        Some(!beside)
+    }
+
+    fn disconnected(&mut self, p: usize, why: String) {
+        // One of an earlier run is counted as gone already.
+        if !std::mem::take(&mut self.paths[p].connected) {
+            return;
+        }
+        if self.paths.iter().any(|x| x.connected) {
+            let path = &mut self.paths[p];
+            path.down = Some(Instant::now());
+            say(&format!(
+                "!!! Nothing comes from the main computer at {} any more: {why}. It is still heard on the other network",
+                path.address
+            ));
+            return;
+        }
+        (self.there, self.refuses) = (false, false);
+        self.lost(why);
+    }
+
+    fn failed_to_connect(&mut self, p: usize, refused: Refused) -> Result<(), String> {
+        let for_good = refused.for_good.then(|| refused.why.clone());
+        let path = &mut self.paths[p];
+        let new = path.refused != for_good;
+        (path.tried, path.refused, path.connected) = (true, for_good, false);
+        if self.paths.iter().any(|x| x.connected) {
+            if refused.for_good && new {
+                say(&format!(
+                    "error: {}. The other network goes on",
+                    refused.why
+                ));
+            }
+            return Ok(());
+        }
+        let why = self.paths.iter().find_map(|x| x.refused.clone());
+        // One that refuses is there.
+        (self.there, self.refuses) = (why.is_some(), why.is_some());
+        // At the start all are tried before it is given up.
+        if !self.holds && self.gone.is_none() {
+            if self.paths.iter().any(|x| !x.tried) {
+                return Ok(());
+            }
+            if let Some(why) = why {
+                return Err(why);
+            }
+        }
+        self.refused(refused)
     }
 
     fn tell_gone(&self, why: &str) {
@@ -509,10 +711,6 @@ impl Follower {
 
     fn refused(&mut self, refused: Refused) -> Result<(), String> {
         let Refused { for_good, why } = refused;
-        // At the start the one who started it is there to put it right.
-        if for_good && !self.holds && self.gone.is_none() {
-            return Err(why);
-        }
         if for_good && why != self.refused {
             match why.contains("did not accept the key") {
                 true => say(&format!(
@@ -548,8 +746,15 @@ impl Follower {
             Event::EndOfInput => say(
                 "No more input. The backup goes on until it is killed, and --stop-backup then ends what it sends",
             ),
-            Event::Connected(priority, says, listens) => {
-                self.says = says;
+            Event::Connected(p, priority, says, listens, run, socket) => {
+                match self.connected(p, says, listens, run, socket) {
+                    None => return Ok(true),
+                    Some(false) => {
+                        self.waiting |= listens;
+                        return Ok(true);
+                    }
+                    Some(true) => {}
+                }
                 self.waiting = listens;
                 if listens && self.has_light() {
                     self.gone = None;
@@ -562,40 +767,74 @@ impl Follower {
                 self.has_show = false;
                 self.refused.clear();
             }
-            Event::Offered(line, at) => match *line {
-                Offered::Clock(main) => {
-                    if self.offsets.len() >= SAMPLES {
-                        self.offsets.pop_front();
-                    }
-                    self.offsets.push_back(at.saturating_sub(main));
+            Event::Offered(p, line, at) => {
+                if self.paths[p].connected {
+                    self.offered(p, *line, at)?;
                 }
-                Offered::State { show, live } => {
+            }
+            Event::Lost(p, why) => self.disconnected(p, why),
+            Event::Failed(p, refused) => self.failed_to_connect(p, refused)?,
+        }
+        Ok(true)
+    }
+
+    /// A line of the main computer. What is not newer than what came on the
+    /// other network is dropped.
+    fn offered(&mut self, p: usize, line: Offered, at: i64) -> Result<(), String> {
+        match line {
+            Offered::Seq(n) => self.paths[p].seq = Some(n),
+            Offered::Clock(main) => {
+                if self.offsets.len() >= SAMPLES * self.paths.len() {
+                    self.offsets.pop_front();
+                }
+                self.offsets.push_back(at.saturating_sub(main));
+            }
+            Offered::State { show, live } => {
+                if self.newer(p) {
                     (self.show, self.has_show) = (Some(show), false);
                     (self.live, self.news) = (encode(&live).ok(), true);
                 }
-                Offered::Live(live) => (self.live, self.news) = (encode(&live).ok(), true),
-                Offered::Give => self.give(),
-                Offered::File(text) => {
+            }
+            Offered::Live(live) => {
+                if self.newer(p) {
+                    (self.live, self.news) = (encode(&live).ok(), true);
+                }
+            }
+            Offered::Give => self.give(p),
+            Offered::File(text) => {
+                let seq = self.paths[p].seq.take();
+                if seq.is_none_or(|n| n > self.file_seq) {
+                    self.file_seq = seq.unwrap_or(0);
                     self.file = Some(text.clone());
                     let _ = self.copies.send(text);
                 }
-                // Of the state before it, which the engine must have.
-                Offered::Check(main) => {
+            }
+            // Of the state before it, which the engine must have.
+            Offered::Check(main) => {
+                // On two networks: only of the state that is here, and once.
+                let seq = self.paths[p].seq.take();
+                let fits = |n| n == self.applied && main.at_us > self.checked_us;
+                if seq.is_none_or(fits) {
+                    self.checked_us = main.at_us;
                     self.take_over()?;
                     self.check(main);
                 }
-            },
-            Event::Lost(why) => {
-                (self.there, self.refuses) = (false, false);
-                self.lost(why);
-            }
-            Event::Failed(refused) => {
-                // One that refuses is there.
-                (self.there, self.refuses) = (refused.for_good, refused.for_good);
-                self.refused(refused)?;
             }
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Whether the state that comes now on this connection is a newer one, or
+    /// the same while it is not followed. On one network they all are.
+    fn newer(&mut self, p: usize) -> bool {
+        match self.paths[p].seq.take() {
+            None => true,
+            Some(n) if n > self.applied || n == self.applied && !self.following => {
+                self.applied = n;
+                true
+            }
+            Some(_) => false,
+        }
     }
 
     /// Whether this backup sends a state of the main computer.
@@ -608,14 +847,28 @@ impl Follower {
     }
 
     /// Give the main computer, which waits, what is live here.
-    fn give(&mut self) {
+    fn give(&mut self, p: usize) {
         let given = self.given();
-        match (self.says.give(&given), &given) {
+        // It is asked on both networks, and said once.
+        let again = self
+            .gave
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+        let question = self.paths[p].seq.take();
+        let says = &self.paths[p].says;
+        let told = match question {
+            None => says.give(&given),
+            Some(question) => says.give_numbered(question, &given),
+        };
+        match (told, &given) {
             (Err(e), _) => say(&format!(
                 "error: the main computer did not get the state: {e}"
             )),
             (Ok(()), Err(why)) => say(&format!("error: the state was not given: {why}")),
-            (Ok(()), Ok(_)) => say("The main computer takes the show and what is live from here"),
+            (Ok(()), Ok(_)) if again => {}
+            (Ok(()), Ok(_)) => {
+                self.gave = Some(Instant::now());
+                say("The main computer takes the show and what is live from here");
+            }
         }
     }
 
@@ -683,7 +936,9 @@ impl Follower {
     /// that changes.
     fn judge(&mut self) {
         let ready = self.readiness();
-        self.says.set(ready, self.compared);
+        for path in &self.paths {
+            path.says.set(ready, self.compared);
+        }
         // Before it has been ready or not, the other messages say enough.
         let quiet = matches!(ready, Readiness::Waiting | Readiness::NotFollowing);
         if self.ready == Some(ready) || (self.ready.is_none() && quiet) {
@@ -708,6 +963,13 @@ impl Follower {
             true => "The main computer is there",
             false => "The main computer is NOT there",
         });
+        for path in self.paths.iter().filter(|_| self.paths.len() > 1) {
+            let how = match path.connected {
+                true => "heard",
+                false => "NOT heard",
+            };
+            say(&format!("At {}: {how}", path.address));
+        }
         if self.down.is_some() {
             return say("!!! NOTHING IS SENT: the engine of this backup does not answer");
         }
@@ -789,6 +1051,7 @@ impl Follower {
                 file: send.as_ref().map(|_| self.options.engine_file.clone()),
                 send: send.clone(),
                 offer: None,
+                second_offer: None,
                 backup: true,
             })?);
             self.has_show = false;
@@ -868,6 +1131,18 @@ impl Follower {
                 *at = Instant::now();
                 let why = why.clone();
                 self.tell_failed(&why);
+            }
+        }
+        // One network that is gone is not to be forgotten, also one that was
+        // never there.
+        let heard = self.paths.iter().any(|p| p.connected);
+        for path in self.paths.iter_mut().filter(|p| heard && !p.connected) {
+            if path.down.get_or_insert_with(Instant::now).elapsed() >= REMIND {
+                path.down = Some(Instant::now());
+                say(&format!(
+                    "!!! The main computer is NOT heard at {}, only on the other network",
+                    path.address
+                ));
             }
         }
         let Some(engine) = &self.engine else {
@@ -990,7 +1265,13 @@ impl Follower {
         // Before it takes over, so that it is there however this ends.
         if before.is_some() {
             let record = taken_record(&self.options.taken_file);
-            let text = format!("{}\n{}\n", self.options.address, self.options.key);
+            let second = self.options.second_address.map(|a| format!("{a}\n"));
+            let text = format!(
+                "{}\n{}\n{}",
+                self.options.address,
+                self.options.key,
+                second.unwrap_or_default()
+            );
             write_private(&record, &text).map_err(|e| format!("{}: {e}", record.display()))?;
         }
         let engine = self.engine.as_ref().ok_or("the engine is gone")?;
@@ -1034,7 +1315,9 @@ impl Follower {
             Some(send) => {
                 say(&format!("SENDING {send}"));
                 say("Only q ends what is sent, also when input ends. If the old main computer comes back, stop it: both would send with the same priority");
-                watch(self.options.address, self.options.key.clone());
+                for path in &self.paths {
+                    watch(path.address, self.options.key.clone());
+                }
             }
             None => say("Dry run: nothing is sent"),
         }
@@ -1112,7 +1395,12 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
             ));
         }
     }
-    say(&format!("BACKUP of {}. {HELP}", options.address));
+    let second = options.second_address.map(|a| format!(" and {a}"));
+    say(&format!(
+        "BACKUP of {}{}. {HELP}",
+        options.address,
+        second.unwrap_or_default()
+    ));
     say(NOT_BACKED_UP);
     let holds = engine.as_ref().is_some_and(|e| e.welcome.loaded);
     match engine.as_ref().and_then(|e| e.welcome.send.as_ref()) {
@@ -1126,11 +1414,24 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
     // Before the first connection, which says it.
     let sending = engine.as_ref().is_some_and(|e| e.welcome.send.is_some());
     let light = Arc::new(AtomicBool::new(holds && sending));
-    std::thread::spawn({
-        let (address, key, events) = (options.address, options.key.clone(), events.clone());
-        let light = light.clone();
-        move || listen(address, key, sends, light, start, events)
-    });
+    let addresses: Vec<_> = std::iter::once(options.address)
+        .chain(options.second_address)
+        .collect();
+    // What tells the main computer that both connections are of one backup.
+    let twin = match (addresses.len(), &sends) {
+        (1, _) => None,
+        (_, Some(id)) => Some(id.clone()),
+        (_, None) => Some(random_id()?),
+    };
+    for (path, &address) in addresses.iter().enumerate() {
+        let (key, events) = (options.key.clone(), events.clone());
+        let (light, sends) = (light.clone(), sends.clone());
+        let twin = twin.clone().map(|id| Twin {
+            id,
+            path: path as u8,
+        });
+        std::thread::spawn(move || listen((path, address), key, sends, twin, light, start, events));
+    }
     // Whether the last `backup take` worked, so that the desk that comes then
     // gets the lines after it.
     let (took, taken) = mpsc::channel::<bool>();
@@ -1153,6 +1454,12 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
         taken: false,
     }));
     let mut follower = Follower {
+        paths: addresses.into_iter().map(Way::new).collect(),
+        run: None,
+        applied: 0,
+        file_seq: 0,
+        checked_us: i64::MIN,
+        gave: None,
         copies: copier(copy.clone()),
         copy,
         file: None,
@@ -1180,7 +1487,6 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
         one_card: None,
         watch,
         artnet: None,
-        says: Says::default(),
         light,
         waiting: false,
         differences: 0,
@@ -1291,6 +1597,7 @@ mod tests {
                 let mut lines = io::BufReader::new(stream);
                 lines.read_line(&mut String::new()).unwrap();
                 let welcome: Result<Welcome, String> = Ok(Welcome {
+                    not_listening: Vec::new(),
                     show: "backup".into(),
                     send: Some(Send {
                         interface: Ipv4Addr::LOCALHOST,
@@ -1301,6 +1608,7 @@ mod tests {
                     loaded: true,
                     plugin: None,
                     offer: None,
+                    second_offer: None,
                 });
                 let welcome = encode(&welcome).unwrap() + "\n";
                 lines.get_mut().write_all(welcome.as_bytes()).unwrap();

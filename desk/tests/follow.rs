@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,6 +27,8 @@ const UNIT_1: std::ops::Range<usize> = 126..126 + 54;
 struct Line {
     at: SocketAddr,
     frozen: Arc<AtomicBool>,
+    /// How late what the main computer sends arrives, in milliseconds.
+    late: Arc<AtomicU64>,
     open: Arc<Mutex<Vec<TcpStream>>>,
 }
 
@@ -36,9 +38,11 @@ impl Line {
         let line = Line {
             at: listener.local_addr().unwrap(),
             frozen: Arc::default(),
+            late: Arc::default(),
             open: Arc::default(),
         };
         let (frozen, open) = (line.frozen.clone(), line.open.clone());
+        let late = line.late.clone();
         // These threads end with the test.
         std::thread::spawn(move || {
             for from in listener.incoming().flatten() {
@@ -62,7 +66,35 @@ impl Line {
                 let two = || (from.try_clone().unwrap(), to.try_clone().unwrap());
                 open.lock().unwrap().extend([two().0, two().1]);
                 copy(two().0, two().1, frozen.clone());
-                copy(to, from, frozen.clone());
+                // Late, and in the same order.
+                let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+                let (late, mut to) = (late.clone(), to);
+                let from = from;
+                let (mut back, frozen) = (from.try_clone().unwrap(), frozen.clone());
+                std::thread::spawn(move || {
+                    let mut buffer = [0; 4096];
+                    while let Ok(n @ 1..) = to.read(&mut buffer) {
+                        let wait = Duration::from_millis(late.load(Ordering::SeqCst));
+                        if tx
+                            .send((Instant::now() + wait, buffer[..n].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                std::thread::spawn(move || {
+                    for (due, bytes) in rx {
+                        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                        while frozen.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        if back.write_all(&bytes).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = from.shutdown(Shutdown::Both);
+                });
             }
         });
         line
@@ -1538,4 +1570,249 @@ fn a_backup_with_one_bad_card_is_ready_and_says_which() {
     backup.say("q\n");
     backup.until("The backup has stopped");
     desk.say("q\n");
+}
+
+/// A main computer on two networks, which here are two lines to two addresses.
+fn on_two_networks(stage: &Stage, envs: &str) -> (Backup, [SocketAddr; 2], String) {
+    let at = [free(), free()];
+    let mut c = stage.send("a.json");
+    c.args(["--offer", &at[0].to_string(), "--offer", &at[1].to_string()])
+        .args(["--fade", "0"])
+        .env("LUMORA_LISTEN_MS", envs);
+    let mut main = Backup::start(c);
+    let out = main.until("It is not encrypted");
+    assert!(out.contains(&format!("And at {}", at[1])), "{out}");
+    let key = out.split("with the key ").nth(1).unwrap();
+    let key = key.split_whitespace().next().unwrap().to_string();
+    (main, at, key)
+}
+
+#[test]
+fn on_two_networks_the_main_is_gone_only_when_both_are_quiet() {
+    let main = Stage::new("main on two networks");
+    let spare = Stage::new("backup on two networks");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = on_two_networks(&main, "200");
+    desk.say(SHOW);
+    desk.say("c 1\n");
+    let lines = [Line::to(at[0]), Line::to(at[1])];
+    let mut c = Backup::command(&spare, lines[0].at, &key);
+    c.args(["--backup", &lines[1].at.to_string()]);
+    let mut backup = Backup::start(c);
+    let mut out = backup.until("FOLLOWING");
+    if !out.contains(" too") {
+        out += &backup.until(" too");
+    }
+    assert!(!out.contains("another backup"), "{out}");
+    // Both connections are one backup.
+    desk.until("Backups that follow: 1");
+    desk.until("BACKUP READY");
+    same_light(&main, &spare);
+
+    // What comes late on one network does not undo what is newer.
+    lines[1].late.store(1500, Ordering::SeqCst);
+    desk.say("c 2\n");
+    spare.wait_for(CYAN, 255);
+    desk.say("c 1\n");
+    spare.wait_until(CYAN, |v| v == 0);
+    let until = Instant::now() + Duration::from_millis(2000);
+    while Instant::now() < until {
+        assert_eq!(frames(&spare)[0][CYAN], 0, "an older state came back");
+    }
+    lines[1].late.store(0, Ordering::SeqCst);
+
+    // One network goes, and then the other.
+    for (first, second) in [(0, 1), (1, 0)] {
+        lines[first].freeze(true);
+        let out = backup.until("still heard on the other network");
+        assert!(!out.contains("IS GONE"), "{out}");
+        desk.say("c 2\n");
+        spare.wait_for(CYAN, 255);
+        desk.say("c 1\n");
+        spare.wait_until(CYAN, |v| v == 0);
+        let cut = Instant::now();
+        lines[second].freeze(true);
+        backup.until("THE MAIN COMPUTER IS GONE: nothing has come for three seconds");
+        assert!(cut.elapsed() >= Duration::from_millis(2500));
+        desk.say("c 2\n");
+        main.wait_for(CYAN, 255);
+        assert_eq!(spare.packet().0[CYAN], 0);
+        // It follows again on either one.
+        lines[first].freeze(false);
+        backup.until("FOLLOWING");
+        spare.wait_for(CYAN, 255);
+        desk.say("c 1\n");
+        spare.wait_until(CYAN, |v| v == 0);
+        lines[second].freeze(false);
+        backup.until(" too");
+    }
+    backup.say("q\n");
+    backup.until("The backup has stopped");
+    quit(desk);
+}
+
+#[test]
+fn main_take_works_over_the_second_network() {
+    let main = Stage::new("main taking over one network");
+    let spare = Stage::new("backup giving over one network");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = on_two_networks(&main, "200");
+    let lines = [Line::to(at[0]), Line::to(at[1])];
+    let mut c = Backup::command(&main, lines[0].at, &key);
+    c.env("LUMORA_HOME", &spare.home)
+        .args(["--backup", &lines[1].at.to_string()]);
+    let mut backup = Backup::start(c);
+    backup.until("FOLLOWING");
+    desk.say(SHOW);
+    desk.say("c 1\nname cue 2 final\nsave\n");
+    copied(&spare, "final");
+    wait_from(&main, 99, |p| p[DIMMER] == 255);
+    quit(desk);
+    backup.until("THE MAIN COMPUTER IS GONE");
+
+    // The first network is gone when the main computer is back.
+    lines[0].freeze(true);
+    let mut c = main.send("a.json");
+    c.args(["--offer", &at[0].to_string(), "--offer", &at[1].to_string()])
+        .env("LUMORA_LISTEN_MS", EVER);
+    let mut desk = Backup::start(c);
+    desk.until("THE BACKUP HAS THE LIGHT");
+    backup.until("THE MAIN COMPUTER IS BACK AND SENDS NOTHING");
+    desk.say("main take\n");
+    desk.until("TAKEN BACK from the backup");
+    backup.until("FOLLOWING the main computer");
+    wait_from(&main, 100, |p| p[DIMMER] == 255);
+    backup.say("q\n");
+    backup.until("The backup has stopped");
+    quit(desk);
+}
+
+#[test]
+fn a_main_that_waits_is_not_followed_over_a_link_that_is_silent() {
+    let main = Stage::new("main that slept on two networks");
+    let spare = Stage::new("backup with a silent link");
+    let _cleanup = Cleanup(spare.home.clone());
+    let at = [free(), free()];
+    let mut c = main.send("a.json");
+    c.args(["--offer", &at[0].to_string(), "--offer", &at[1].to_string()])
+        .env("LUMORA_STALL_MS", "500");
+    let mut desk = Backup::start(c);
+    let out = desk.until("It is not encrypted");
+    let key = out.split("with the key ").nth(1).unwrap();
+    let key = key.split_whitespace().next().unwrap().to_string();
+    desk.say(SHOW);
+    desk.say("c 1\n");
+    desk.until("NO BACKUP WAS HEARD. SENDING");
+    let lines = [Line::to(at[0]), Line::to(at[1])];
+    let mut c = Backup::command(&main, lines[0].at, &key);
+    c.env("LUMORA_HOME", &spare.home)
+        .args(["--backup", &lines[1].at.to_string()]);
+    let mut backup = Backup::start(c);
+    backup.until(" too");
+    wait_from(&main, 99, |p| p[DIMMER] == 255);
+
+    // Open, and nothing comes through. Then the main computer sleeps.
+    lines[0].freeze(true);
+    let engine = worker(&main, "engine.json").to_string();
+    let signal = |which: &str| {
+        let done = Command::new("kill").args([which, &engine]).status();
+        assert!(done.unwrap().success());
+    };
+    signal("-STOP");
+    std::thread::sleep(Duration::from_millis(800));
+    signal("-CONT");
+    desk.until("THE BACKUP HAS THE LIGHT");
+    backup.until("SENDS NOTHING");
+    backup.say("s\n");
+    let out = backup.until("This backup has the light until");
+    assert!(!out.contains("Following the main computer"), "{out}");
+    desk.say("main take\n");
+    desk.until("TAKEN BACK from the backup");
+    backup.until("FOLLOWING");
+    backup.say("q\n");
+    backup.until("The backup has stopped");
+    quit(desk);
+}
+
+#[test]
+fn an_offer_address_that_cannot_be_had_does_not_stop_the_main() {
+    for taken in [0, 1] {
+        let main = Stage::new("main with one address");
+        let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = holder.local_addr().unwrap();
+        let mut at = [free(), free()];
+        at[taken] = held;
+        let mut c = main.send("a.json");
+        c.args(["--offer", &at[0].to_string(), "--offer", &at[1].to_string()])
+            .env("LUMORA_LISTEN_MS", "200");
+        let mut desk = Backup::start(c);
+        let out = desk.until("It is not encrypted");
+        assert!(
+            out.contains(&format!("NOT LISTENING for backups at {held}")),
+            "{out}"
+        );
+        assert!(!out.contains(&format!("at {held} with")), "{out}");
+        assert!(!out.contains(&format!("And at {held}")), "{out}");
+        let key = out.split("with the key ").nth(1).unwrap();
+        let key = key.split_whitespace().next().unwrap().to_string();
+        let other = at[1 - taken];
+        lumora_engine::client::Backup::connect(other, &key).unwrap();
+        // It is tried again.
+        drop(holder);
+        let start = Instant::now();
+        while let Err(why) = lumora_engine::client::Backup::connect(held, &key) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{why}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        quit(desk);
+    }
+}
+
+#[test]
+fn a_network_address_that_cannot_be_had_does_not_stop_the_desk() {
+    let main = Stage::new("desk without its network");
+    let mut c = main.send("a.json");
+    // An address for examples, which no computer has.
+    c.args(["--ui", "0", "--network", "203.0.113.1"]);
+    let mut desk = Backup::start(c);
+    desk.until("NOT SERVED to users on the network at 203.0.113.1");
+    desk.until("Control page");
+    desk.say("c 1\n");
+    quit(desk);
+}
+
+#[test]
+fn another_computer_with_the_key_does_not_take_the_place_of_the_main() {
+    let main = Stage::new("main that is followed");
+    let other = Stage::new("old main that comes back");
+    let spare = Stage::new("backup of one of two");
+    let _cleanup = Cleanup(spare.home.clone());
+    let at = [free(), free()];
+    let (mut desk, key) = start_main(&main, at[0], &[("LUMORA_LISTEN_MS", "200")]);
+    desk.say(SHOW);
+    desk.say("c 1\n");
+    let mut c = Backup::command(&spare, at[0], &key);
+    c.args(["--backup", &at[1].to_string()]);
+    let mut backup = Backup::start(c);
+    backup.until("FOLLOWING");
+    spare.wait_for(DIMMER, 255);
+
+    std::fs::create_dir_all(&other.home).unwrap();
+    std::fs::copy(main.home.join("offer-key"), other.home.join("offer-key")).unwrap();
+    let (old, same) = start_main(&other, at[1], &[("LUMORA_LISTEN_MS", "200")]);
+    assert_eq!(same, key);
+    let out = backup.until("is NOT the main computer");
+    // It comes again every half second, and the main computer stays.
+    std::thread::sleep(Duration::from_millis(1500));
+    desk.say("c 2\n");
+    spare.wait_for(CYAN, 255);
+    backup.say("s\n");
+    let out = out + &backup.until("Following the main computer");
+    assert!(!out.contains("IS GONE"), "{out}");
+    assert!(!out.contains("REFUSES"), "{out}");
+    assert_eq!(spare.packet().0[CYAN], 255);
+    backup.say("q\n");
+    backup.until("The backup has stopped");
+    quit(old);
+    quit(desk);
 }
