@@ -854,8 +854,11 @@ fn page_state(
     host: &Host,
     apps: &Apps,
     osc: &osc::Listener,
+    network: Option<SocketAddr>,
 ) -> Result<Value, String> {
     let mut view = runner.view(0)?;
+    // For the links of users.
+    view["network"] = json!(network.map(|a| a.to_string()));
     view["file"] = json!(show.map(|p| p.display().to_string()));
     view["installed"] = host.view();
     view["apps"] = apps.view();
@@ -872,7 +875,7 @@ fn serve(
     events: mpsc::Sender<Event>,
     types: PathBuf,
     plugins: PathBuf,
-) -> Result<(), String> {
+) -> Result<Option<SocketAddr>, String> {
     let failed = |e| format!("--ui {port}: {e}");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(failed)?;
     let address = listener.local_addr().map_err(failed)?;
@@ -919,7 +922,7 @@ fn serve(
     if let Some(address) = shared {
         println!("For users on the network: http://{address}/#key=THEIR-KEY. It is not encrypted, so others on the network can read it, keys too");
     }
-    Ok(())
+    Ok(shared)
 }
 
 fn read(path: PathBuf) -> Result<String, String> {
@@ -1070,10 +1073,11 @@ fn run(args: Args) -> Result<(), String> {
     };
     // What they start with, before anything changes.
     changes.offer_saved(&runner);
+    let mut shared = None;
     if let Some(port) = args.ui {
         let types = types_folder(base.profile.as_ref()).join(IMPORTED);
         let network = args.network.map(|ip| (ip, Users::open(&home_folder).0));
-        serve(port, network, tx.clone(), types, own)?;
+        shared = serve(port, network, tx.clone(), types, own)?;
     }
     let wake = tx.clone();
     let mut osc = osc::Listener::new(move || {
@@ -1234,24 +1238,30 @@ fn run(args: Args) -> Result<(), String> {
                     // Their own selection and programmer. Never the last state
                     // of another, also if theirs cannot be had.
                     Call::State if user.is_some() => {
-                        let (name, from) =
-                            user.map_or((String::new(), String::new()), |(n, _, f)| (n, f));
+                        let (name, right, from) =
+                            user.unwrap_or((String::new(), Right::Look, String::new()));
                         let view = runner.as_user(&name, &from, false, |runner| {
-                            page_state(runner, show.as_deref(), &host, &apps, &osc)
+                            page_state(runner, show.as_deref(), &host, &apps, &osc, shared)
                         });
-                        view.and_then(|view| view)
+                        // Who they are, and so what their page offers.
+                        view.and_then(|view| view).map(|mut view| {
+                            view["you"] = json!({ "name": name, "role": right.word() });
+                            view
+                        })
                     }
-                    Call::State => match page_state(&runner, show.as_deref(), &host, &apps, &osc) {
-                        Ok(view) => {
-                            last = view.clone();
-                            Ok(view)
+                    Call::State => {
+                        match page_state(&runner, show.as_deref(), &host, &apps, &osc, shared) {
+                            Ok(view) => {
+                                last = view.clone();
+                                Ok(view)
+                            }
+                            Err(e) if last.is_object() => {
+                                last["problem"] = json!(e);
+                                Ok(last.clone())
+                            }
+                            Err(e) => Err(e),
                         }
-                        Err(e) if last.is_object() => {
-                            last["problem"] = json!(e);
-                            Ok(last.clone())
-                        }
-                        Err(e) => Err(e),
-                    },
+                    }
                     Call::Changes => Ok(runner.changes()),
                     Call::ExportMvr => runner.mvr_scene().map(|s| json!(s)),
                     Call::Why(unit) => match user {

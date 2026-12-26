@@ -2485,6 +2485,221 @@ function oneFader(body, o) {
   };
 }
 
+// -- users ----------------------------------------------------------------------
+
+const USERS_EVERY = 3000; // ms between asking for all users, at the computer
+
+/** Who is there, and a programmer for them. At the computer, which has no key,
+ *  also all users, to add and remove them. */
+function usersPart(body) {
+  const manage = !userKey;
+  const box = make("div", "users-part");
+  const top = make("label", "users-give");
+  const which = make("select");
+  which.ariaLabel = "Programmer to give";
+  top.append(make("span", "", "Programmer to give"), which);
+  const fillWhich = filled(which, ([value, text]) => new Option(text, value));
+  let picked = null; // its number, "" when the one that was picked is gone
+  which.addEventListener("change", () => { picked = which.value; which.blur(); });
+  const scroll = make("div", "users-scroll");
+  const rows = make("ul", "users-list");
+  const none = make("p", "users-note");
+  scroll.append(rows, none);
+  const foot = make("div", "users-foot");
+  box.append(top, scroll, foot);
+  body.append(box);
+
+  let all = null; // at the computer, all users, from the reply to `users`
+  let problem = "";
+  let asking = false;
+  let askedAt = -Infinity;
+  const order = async (line) => {
+    const response = await fetch("command", { method: "POST", body: JSON.stringify({ lines: [line] }) });
+    return response.json();
+  };
+  const notSent = () => say("Not sent. Lumora is not answering.", true);
+  // The state only has those who are there. The reply to `users` has no keys.
+  const lookUp = async () => {
+    asking = true;
+    askedAt = performance.now();
+    try {
+      const result = await order("users");
+      problem = result.error ?? "";
+      if (!result.error) {
+        all = result.reply.split("\n").flatMap((line) => {
+          const found = /^(.*): may (look|play|change)$/.exec(line);
+          return found ? [{ name: found[1], role: found[2] }] : [];
+        });
+      }
+    } catch {
+      // The page says by itself that there is no contact.
+    }
+    asking = false;
+    if (box.isConnected) draw();
+  };
+
+  // A removal is asked about away from the rows, so that they stay where they are.
+  const confirm = make("div", "users-confirm");
+  const question = make("p");
+  let removing = null; // as it was shown when Remove was pressed
+  const keep = () => { removing = null; confirm.hidden = true; };
+  const yes = button("", async (event) => {
+    // The second click of a double click on Remove is not a yes.
+    if (event.detail > 1 || !removing) return;
+    const { name } = removing;
+    keep();
+    try {
+      const result = await order(`user remove ${name}`);
+      if (result.error) say(result.error, true);
+      else {
+        tell(result.reply);
+        if (linkOf === name) done();
+      }
+    } catch {
+      notSent();
+    }
+    askedAt = -Infinity;
+  });
+  const answers = make("div", "row");
+  answers.append(yes, button("Keep", keep));
+  confirm.append(question, answers);
+  confirm.hidden = true;
+
+  // The link of a new user, which has their key. It is only here, until Done.
+  const fresh = make("div", "users-fresh");
+  fresh.hidden = true;
+  let linkOf = null;
+  const done = () => {
+    for (const input of fresh.querySelectorAll("input")) input.value = "";
+    fresh.replaceChildren();
+    fresh.hidden = true;
+    linkOf = null;
+  };
+  const tellLink = (name, key) => {
+    const link = `http://${state.network ?? "ADDRESS:PORT"}/#key=${key}`;
+    const input = Object.assign(make("input"), { value: link, readOnly: true, ariaLabel: "Link of the new user", spellcheck: false, autocomplete: "off" });
+    input.addEventListener("focus", () => input.select());
+    const copy = button("Copy", async () => {
+      try {
+        await navigator.clipboard.writeText(input.value);
+        setText(copy, "Copied");
+      } catch {
+        input.focus(); // It is selected now, to be copied by hand.
+      }
+    });
+    const answers = make("div", "row");
+    answers.append(copy, button("Done", done));
+    const how = state.network ? "" : " Put the address and port of --network in place of ADDRESS:PORT.";
+    fresh.replaceChildren(make("h3", "", `Link for ${name}`), make("p", "", `It is shown only now. Whoever has it can come in as them.${how}`), input, answers);
+    linkOf = name;
+    fresh.hidden = false;
+    fresh.scrollIntoView({ block: "nearest" });
+  };
+
+  const form = make("form", "users-form");
+  const name = field("Name of a new user", { maxLength: 64, spellcheck: false });
+  const role = rightOf("What the new user may do", "look");
+  const add = make("button", "", "Add user");
+  form.append(name, role, add);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const called = name.value.trim();
+    if (!called) return say("Give the user a name first.", true);
+    if (linkOf !== null) return say(`Take the link for ${linkOf} first, then press Done.`, true);
+    add.disabled = true;
+    try {
+      // The reply has the key, so it is not said.
+      const result = await order(`user add ${called} ${role.value}`);
+      if (result.error || !result.key) say(result.error || "No key came.", true);
+      else {
+        if (name.value.trim() === called) name.value = "";
+        tell(`${called} is added.`);
+        tellLink(called, result.key);
+      }
+    } catch {
+      notSent();
+    }
+    add.disabled = false;
+    askedAt = -Infinity;
+  });
+  const network = make("p", "users-note", "Lumora is not on a network, so nobody can come in. Start it with --ui PORT --network ADDRESS, where ADDRESS is that of this computer on the network.");
+  if (manage) foot.append(confirm, fresh, form, network);
+
+  // A row for each name. New ones come last, and one who is gone stays while
+  // the pointer or the focus is on the list, so that no row moves under them.
+  const made = new Map();
+  const rowOf = (called) => {
+    if (made.has(called)) return made.get(called);
+    const e = make("li", "users-row");
+    const who = make("div", "users-who");
+    const about = make("small");
+    who.append(make("b", "", called), about);
+    const entry = { e, about, role: null };
+    entry.give = button("Give", () => {
+      if (!which.value) return say("Choose the programmer to give first.", true);
+      ask(`programmer give ${which.value} ${called}`);
+    });
+    entry.give.ariaLabel = `Give the programmer to ${called}`;
+    entry.remove = button("Remove", () => {
+      removing = { name: called, role: entry.role };
+      question.textContent = `Remove ${called}? Their link stops working.`;
+      yes.textContent = `Remove ${called}`;
+      confirm.hidden = false;
+      confirm.scrollIntoView({ block: "nearest" });
+    });
+    entry.remove.ariaLabel = `Remove ${called}`;
+    e.append(who, entry.give, entry.remove);
+    rows.append(e);
+    made.set(called, entry);
+    return entry;
+  };
+
+  function draw() {
+    if (manage && !asking && performance.now() - askedAt > USERS_EVERY) lookUp();
+    const gives = manage || state.you?.role === "change";
+    top.hidden = !gives;
+    if (gives && document.activeElement !== which) {
+      const numbers = state.programmers.map((p) => String(p.number));
+      picked ??= String(state.programmers.find((p) => p.chosen)?.number ?? "") || null;
+      if (picked && !numbers.includes(picked)) picked = "";
+      fillWhich([["", "Choose"], ...state.programmers.map((p) => [String(p.number), `${p.number} ${p.name ?? ""}`.trim()])]);
+      which.value = picked ?? "";
+    }
+    const there = new Map(state.users.map((u) => [u.name, u]));
+    const listed = manage ? all ?? [] : state.users;
+    const names = new Set(listed.map((u) => u.name));
+    for (const { name: called, role: may } of listed) {
+      const entry = rowOf(called);
+      const here = there.get(called);
+      const own = state.you?.name === called;
+      entry.role = may;
+      const where = !here ? "not here" : here.programmer === null ? "here" : `here, programmer ${here.programmer}`;
+      setText(entry.about, `${own ? "you, " : ""}may ${may}, ${where}`);
+      entry.give.hidden = !gives;
+      entry.give.classList.toggle("users-own", own);
+      entry.give.disabled = false;
+      entry.remove.hidden = !manage;
+      entry.remove.disabled = false;
+    }
+    const held = rows.matches(":hover") || rows.contains(document.activeElement);
+    for (const [called, entry] of made) {
+      if (names.has(called)) continue;
+      if (held) {
+        setText(entry.about, manage ? "removed" : "not here");
+        entry.give.disabled = entry.remove.disabled = true;
+      } else {
+        entry.e.remove();
+        made.delete(called);
+      }
+    }
+    if (removing && !listed.some((u) => u.name === removing.name && u.role === removing.role)) keep();
+    setText(none, problem || (made.size ? "" : manage ? (all ? "No users yet." : "") : "Nobody is there on the network."));
+    none.hidden = !none.textContent;
+    network.hidden = Boolean(state.network);
+  }
+  return { draw };
+}
+
 const parts = {
   units: {
     name: "Units", about: "Every lamp, with its light. Select here", group: LIGHT, size: [760, 320],
@@ -3514,6 +3729,11 @@ const parts = {
     make(body, o) { body.append(make("p", "text", o.text || "Press Edit to write here")); return {}; },
   },
 
+
+  users: {
+    name: "Users", about: "Who is there, and give them a programmer. At this computer also add and remove them", group: WAY, size: [380, 420],
+    make: usersPart,
+  },
 
   command: {
     name: "Command line", about: "For those who like to type", group: WAY, size: [420, 40], bare: true,

@@ -662,6 +662,23 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .fresh[hidden] { display: none; }
 .fresh .row { display: grid; grid-template-columns: 11em minmax(0, 1fr) auto; align-items: center; }
 .fresh > button { justify-self: start; }
+
+/* Who is there. The rows stay at the top, and what comes and goes is under them. */
+.users-part { display: grid; grid-template-rows: auto minmax(48px, 1fr) auto; grid-template-columns: minmax(0, 1fr); gap: var(--gap); height: 100%; overflow: auto; }
+.users-part [hidden] { display: none; }
+.users-give { grid-row: 1; flex-wrap: wrap; }
+.users-scroll { grid-row: 2; position: relative; overflow: auto; min-height: 0; }
+.users-list { list-style: none; padding: 0; display: grid; gap: 8px; }
+.users-row { display: flex; align-items: center; gap: 8px; }
+.users-who { flex: 1; min-width: 0; display: grid; overflow-wrap: anywhere; }
+.users-who b { font-weight: var(--weight); white-space: pre-wrap; }
+.users-who small { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.users-row .users-own { visibility: hidden; }
+.users-foot { grid-row: 3; display: grid; gap: var(--gap); }
+.users-confirm, .users-fresh { display: grid; gap: 8px; border: 1px solid var(--line); border-radius: var(--round); padding: 12px; overflow-wrap: anywhere; }
+.users-form { display: flex; flex-wrap: wrap; gap: var(--gap); }
+.users-form input { flex: 1; }
+.users-note { color: var(--muted); }
 .keys li .gone { color: var(--held); }
 .find li:hover { background: var(--chosen); }
 .find li[aria-selected=true] { background: var(--button); }
