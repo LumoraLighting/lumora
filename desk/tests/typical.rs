@@ -223,3 +223,48 @@ fn measured_data_goes_first_and_nothing_is_written() {
     assert_eq!(library.lamp_for(&lamp).unwrap().emitters().len(), 1);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn the_generic_profile_files_are_red_green_and_blue() {
+    for (file, all) in [
+        (include_str!("../../profiles/generic-rgb.json"), &RGB[..]),
+        (
+            include_str!("../../profiles/generic-rgbw.json"),
+            &["cyan", "magenta", "white", "yellow"][..],
+        ),
+    ] {
+        let data = estimate(&Profile::loads(file).unwrap());
+        assert_eq!(names(&data), all);
+        check_primaries(&data, RGB);
+    }
+}
+
+#[test]
+fn a_uv_spectrum_that_is_seen_is_never_raised() {
+    // Like a measured UV LED: much of it is above 380 nm.
+    let seen = |attribute: &str| Emitter {
+        spectrum: vec![(370.0, 0.0), (395.0, 100.0), (430.0, 0.0)],
+        ..measured(attribute)
+    };
+    let target = colour::resample(&seen("uv").spectrum);
+    let lamp = |names: &[&str]| {
+        let mut emitters: Vec<Emitter> = names.iter().map(|n| seen(n)).collect();
+        emitters.push(measured("red"));
+        LampData::new("Acme".into(), "Wash".into(), "mode".into(), emitters).unwrap()
+    };
+    for fader in [BRIGHTEST, SPECTRAL] {
+        let found = mix::mix(&lamp(&["uv", "uv_2"]), &target, fader).unwrap();
+        assert_eq!(found.levels[..2], [0.0, 0.0]);
+        assert_eq!(found.levels.len(), 3);
+        // The same curve by another name is used.
+        let other = mix::mix(&lamp(&["purple"]), &target, fader).unwrap();
+        assert!(other.levels[0] > 0.0);
+    }
+    let only = LampData::new(
+        "Acme".into(),
+        "Wash".into(),
+        "mode".into(),
+        vec![seen("uv")],
+    );
+    assert!(mix::mix(&only.unwrap(), &target, SPECTRAL).is_err());
+}
