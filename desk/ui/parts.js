@@ -2016,6 +2016,56 @@ function placesPart(body) {
   return { draw, fit: plan.draw };
 }
 
+/** Send the text of a chosen CSV file. Only its name goes with it, never a
+ *  path. What is there is only replaced after a yes. */
+async function sendCsv(file, target) {
+  // As large as the desk reads.
+  if (file.size > 1024 * 1024) return say("The file is larger than 1 MiB.", true);
+  try {
+    const text = await file.text();
+    const post = async (replace) => {
+      const body = JSON.stringify({ target, file: file.name, text, replace });
+      const response = await fetch("colour", { method: "POST", body });
+      if (!response.ok) throw new Error(response.status);
+      return response.json();
+    };
+    let result = await post(false);
+    if (result.ask) {
+      if (!confirm(result.ask)) return say("Nothing was changed.");
+      result = await post(true);
+    }
+    say(result.error || result.reply || "", Boolean(result.error));
+  } catch {
+    say("The file was not imported. Choose it again.", true);
+  }
+}
+
+/** A form that opens, with its fields and a button that chooses a file.
+ *  `target` says where the file goes, or nothing if something is missing. */
+function csvImport(fields, target, missing) {
+  const box = make("details", "csv");
+  const file = make("input");
+  Object.assign(file, { type: "file", accept: ".csv,text/csv", hidden: true });
+  let asked = null; // where to, when the file was asked for
+  const choose = button("Choose a CSV file", () => {
+    asked = JSON.stringify(target());
+    if (target()) file.click(); else say(missing, true);
+  });
+  file.addEventListener("change", async () => {
+    const [chosen] = file.files;
+    const to = target();
+    file.value = ""; // so that the same file can be chosen again
+    if (!chosen) return;
+    // The form may have changed while the file was chosen.
+    if (!to || JSON.stringify(to) !== asked) return say("The form changed, so nothing was sent. Choose the file again.", true);
+    await sendCsv(chosen, to);
+  });
+  const row = make("div", "row");
+  row.append(...fields, choose, file);
+  box.append(make("summary", "", "Import your own"), row);
+  return box;
+}
+
 /** The gel books: search, sort and swatches, and for the chosen filter what it
  *  does to the selection, Apply and the fader. Lumora keeps what each user looks
  *  at and chooses, so all of it is shown from the state. Choosing changes no
@@ -2052,7 +2102,14 @@ function gelsPart(body) {
   const match = make("div");
   match.append(score, gain, why, act);
   const foot = make("div");
-  foot.append(rest, chosen, match, about);
+  const into = field("Your own book", { maxLength: 200 });
+  const number = field("Number", { maxLength: 20 });
+  const called = field("Name, if you like", { maxLength: 200 });
+  const bring = csvImport([into, number, called], () => {
+    const [b, n] = [into.value.trim(), number.value.trim()];
+    return b && n ? { gel: { book: b, number: n, name: called.value.trim() || null } } : null;
+  }, "Give a book and a number first.");
+  foot.append(rest, chosen, match, about, bring);
   box.append(top, swatches, foot);
   body.append(box);
   const words = (f) => `${f.number} ${f.name}`;
@@ -2060,6 +2117,7 @@ function gelsPart(body) {
   let listed;
   const draw = () => {
     const { gels } = state;
+    bring.hidden = Boolean(state.you); // only at the computer
     const text = JSON.stringify(gels.books);
     if (text !== books) {
       books = text;
@@ -2132,7 +2190,22 @@ function rawPart(body) {
   const box = make("div", "raw");
   const none = make("p", "about");
   const list = make("div", "raw-rows");
-  box.append(none, list);
+  const kind = make("select");
+  kind.ariaLabel = "Lamp type";
+  const emitter = field("Emitter, such as red", { maxLength: 60 });
+  const quality = make("select");
+  quality.ariaLabel = "How good the data is";
+  quality.append(...["measured", "manufacturer", "estimated"].map((q) => new Option(title(q), q)));
+  const bring = csvImport([kind, emitter, quality], () => {
+    const attribute = emitter.value.trim();
+    return kind.value && attribute ? { emitter: { kind: kind.value, attribute, quality: quality.value } } : null;
+  }, "Select a lamp and give an emitter first.");
+  box.append(none, list, bring);
+  let kinds = "";
+  let held = ""; // the lamp type, once the form is used
+  for (const used of ["click", "input", "change"]) {
+    bring.lastElementChild.addEventListener(used, () => { held = kind.value || held; });
+  }
   body.append(box);
   let rows = new Map(); // by attribute
   let built = "";
@@ -2174,6 +2247,16 @@ function rawPart(body) {
   };
   const draw = () => {
     const { raw } = state;
+    bring.hidden = Boolean(state.you); // only at the computer
+    // The types of the selected units.
+    const numbers = new Set(state.selection.map((s) => String(s).split(".")[0]));
+    const types = [...new Set(state.units.filter((u) => numbers.has(String(u.number))).map((u) => u.type))];
+    if (JSON.stringify(types) !== kinds) {
+      kinds = JSON.stringify(types);
+      kind.replaceChildren(...types.map((t) => new Option(typeLabel(t), t)));
+      // Nothing is chosen if it is gone, so nothing is sent for another.
+      if (held) kind.value = held;
+    }
     const found = raw.map((r) => [r, attribute(r.name)]).filter(([, a]) => a);
     const now = JSON.stringify(found.map(([r, a]) => [r.name, r.way, r.light, a.snap]));
     if (now !== built) {

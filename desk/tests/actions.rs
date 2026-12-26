@@ -126,6 +126,17 @@ fn fill(form: &str, blank: &str) -> &'static str {
     match blank {
         "BOOK" if form.starts_with("gel save ") => "Mine",
         "NUMBER" if form.starts_with("gel save ") => "1",
+        "BOOK" if form.starts_with("gel import ") => "Mine",
+        "NUMBER" if form.starts_with("gel import ") => "1",
+        "FILE" if form.starts_with("gel import ") => {
+            concat!(env!("CARGO_TARGET_TMPDIR"), "/actions-import-gel.csv")
+        }
+        "FILE" if form.starts_with("emitter ") => {
+            concat!(env!("CARGO_TARGET_TMPDIR"), "/actions-import-emitter.csv")
+        }
+        "ATTRIBUTE" if form.starts_with("emitter ") => "red",
+        "TYPE" if form.starts_with("emitter ") => "bar-12-rgb",
+        "measured|manufacturer|estimated" => "measured",
         "BOOK" => "Examples",
         "PERCENT" if form.starts_with("gel ") => "30",
         "NUMBER" if form.starts_with("gel ") => "EX1",
@@ -238,6 +249,18 @@ fn every_action_can_be_done_as_it_says() {
                 if action.form.contains(" blend ") {
                     r.command("gel Examples EX1", 0).unwrap();
                 }
+            }
+            // An import needs files, and a show with no data of that yet.
+            if line.starts_with("gel import") || action.word() == "emitter" {
+                let tmp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+                let home = tmp.join("actions-import");
+                let _ = std::fs::remove_dir_all(&home);
+                for (file, column) in [("gel", "transmission (0-1)"), ("emitter", "power (W/nm)")] {
+                    let text = format!("wavelength (nm),{column}\n400,0.5\n700,1\n");
+                    let path = tmp.join(format!("actions-import-{file}.csv"));
+                    std::fs::write(path, text).unwrap();
+                }
+                r.follow_colours(Some(&home.join("show.json")));
             }
             // The Gels part needs a book with what is named.
             if action.word() == "gels" {

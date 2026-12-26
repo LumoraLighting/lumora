@@ -45,6 +45,30 @@ pub struct Emitter {
     pub spectrum: Vec<(f64, f64)>,
 }
 
+/// What the powers of a spectrum are in. All emitters of a lamp type share it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unit {
+    #[serde(rename = "W/sr/nm")]
+    WattsPerSrNm,
+    #[serde(rename = "W/nm")]
+    WattsPerNm,
+    /// On one scale of their own, such as that of one set of measurements.
+    #[serde(rename = "relative")]
+    Relative,
+}
+
+impl Unit {
+    pub const ALL: [Unit; 3] = [Unit::WattsPerSrNm, Unit::WattsPerNm, Unit::Relative];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Unit::WattsPerSrNm => "W/sr/nm",
+            Unit::WattsPerNm => "W/nm",
+            Unit::Relative => "relative",
+        }
+    }
+}
+
 /// Not `Deserialize`: [`LampData::read`] is the way in, with its checks.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LampData {
@@ -52,6 +76,9 @@ pub struct LampData {
     manufacturer: String,
     model: String,
     mode: String,
+    /// Not there in data from before units were stated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit: Option<Unit>,
     emitters: Vec<Emitter>,
 }
 
@@ -63,6 +90,8 @@ struct File {
     manufacturer: String,
     model: String,
     mode: String,
+    #[serde(default)]
+    unit: Option<Unit>,
     emitters: Vec<Emitter>,
 }
 
@@ -85,6 +114,7 @@ impl LampData {
             manufacturer,
             model,
             mode,
+            unit: None,
             emitters,
         };
         data.check()?;
@@ -104,7 +134,17 @@ impl LampData {
         }
         let read: File = serde_json::from_slice(file).map_err(bad)?;
         debug_assert_eq!(read.revision, revision);
-        Self::new(read.manufacturer, read.model, read.mode, read.emitters)
+        let data = Self::new(read.manufacturer, read.model, read.mode, read.emitters)?;
+        Ok(data.with_unit(read.unit))
+    }
+
+    pub fn with_unit(mut self, unit: Option<Unit>) -> Self {
+        self.unit = unit;
+        self
+    }
+
+    pub fn unit(&self) -> Option<Unit> {
+        self.unit
     }
 
     pub fn write(&self) -> String {

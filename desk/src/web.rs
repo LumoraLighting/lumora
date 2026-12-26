@@ -32,6 +32,7 @@ use lumora_engine::wire::{TempoSource, Timing};
 use crate::actions;
 use crate::apps::{Right, Want, NOBODY};
 use crate::canvas::Page;
+use crate::colour_import::{self, Upload};
 use crate::mcp;
 use crate::mvr;
 use crate::show::tempo_source;
@@ -174,6 +175,8 @@ pub enum Call {
         file: Vec<u8>,
         mode: Option<usize>,
     },
+    /// A CSV file with a curve, chosen in the page on this computer.
+    Import(Upload),
     /// The scene of an MVR file with the places of the units, as text.
     ExportMvr,
     /// Give the units the places that an MVR file has for their numbers.
@@ -661,7 +664,9 @@ fn needed(method: &str, path: &str) -> Option<Option<Right>> {
         ("POST", "/action" | "/pages" | "/variable" | "/sync") => change,
         // Files, shows and plugins are for the user at this computer.
         ("GET", "/shows") => Some(None),
-        ("POST", _) if ["/part", "/mvr", "/gdtf", "/plugin"].contains(&route) => Some(None),
+        ("POST", _) if ["/part", "/mvr", "/gdtf", "/plugin", "/colour"].contains(&route) => {
+            Some(None)
+        }
         _ => None,
     }
 }
@@ -974,6 +979,7 @@ fn respond(
                 "/variable",
                 "/sync",
                 "/mvr",
+                "/colour",
             ]
             .contains(&path)
                 || ["/gdtf", "/plugin"].contains(&path.split('?').next().unwrap_or("")) =>
@@ -989,6 +995,7 @@ fn respond(
                 "/command" | "/action" | "/part" | "/variable" | "/sync" => MAX_BODY,
                 "/pages" if user.is_some() => NETWORK_PAGES,
                 "/pages" => MAX_PAGES,
+                "/colour" => colour_import::MAX_UPLOAD,
                 _ => MAX_FILE,
             };
             if length > most {
@@ -1014,6 +1021,7 @@ fn respond(
                 "/variable" => parse_level(&body),
                 "/sync" => parse_sync(&body),
                 "/mvr" => Some(Call::Mvr { file: body }),
+                "/colour" => serde_json::from_slice(&body).ok().map(Call::Import),
                 _ => parse_file(path, body),
             };
             match call {

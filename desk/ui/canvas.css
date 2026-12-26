@@ -738,6 +738,11 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .gels .act { display: flex; align-items: center; gap: var(--gap); }
 .gels .act > .fader { flex: 1; min-width: 0; }
 
+.csv summary { cursor: pointer; }
+.csv .row { flex-wrap: wrap; }
+.csv .row > * { flex: 1; min-width: 110px; }
+.csv [hidden] { display: none; }
+
 .raw { height: 100%; overflow: auto; }
 .raw p { margin: 0; }
 .raw [hidden] { display: none; }

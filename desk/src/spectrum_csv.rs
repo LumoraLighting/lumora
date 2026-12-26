@@ -6,6 +6,8 @@
 //!
 //! ```text
 //! wavelength (nm),power                 an emitter spectrum
+//! wavelength (nm),power (W/sr/nm)       the same with its unit, which may also
+//!                                       be (W/nm) or (relative)
 //! wavelength (nm),transmission (0-1)    a filter transmission
 //! wavelength (nm),transmission (%)      the same in percent
 //! ```
@@ -25,15 +27,37 @@ pub const MAX_BYTES: usize = 1024 * 1024;
 /// see [`spectra::MAX_POINTS`] and [`gels::MAX_POINTS`].
 pub const MAX_ROWS: usize = 2000;
 
+/// The unit of a spectrum and its points.
+pub type Curve = (Option<spectra::Unit>, Vec<(f64, f64)>);
+
 /// Pairs of wavelength in nm and power, as [`spectra::Emitter::spectrum`].
 pub fn read_spectrum(file: &[u8]) -> Result<Vec<(f64, f64)>, String> {
+    Ok(read_emitter(file)?.1)
+}
+
+/// As [`read_spectrum`], with the unit if the header states one.
+pub fn read_emitter(file: &[u8]) -> Result<Curve, String> {
     let table = Table::read(file)?;
-    if table.value != "power" {
-        return Err(format!(
-            "the second column is \"{}\", for a spectrum it must be \"power\"",
+    let wrong = || {
+        format!(
+            "the second column is \"{}\", for a spectrum it must be \"power\", \
+             \"power (W/sr/nm)\", \"power (W/nm)\" or \"power (relative)\"",
             short(&table.value)
-        ));
-    }
+        )
+    };
+    let stated = table.value.strip_prefix("power").ok_or_else(wrong)?.trim();
+    let unit = match stated {
+        "" => None,
+        stated => {
+            let same = |u: &spectra::Unit| stated == format!("({})", u.word().to_lowercase());
+            Some(
+                spectra::Unit::ALL
+                    .into_iter()
+                    .find(same)
+                    .ok_or_else(wrong)?,
+            )
+        }
+    };
     let points = table.points(spectra::MAX_POINTS, |_| Ok(()))?;
     // The rules of the lamp data, with stand-ins for all but the spectrum.
     let emitter = spectra::Emitter {
@@ -46,7 +70,7 @@ pub fn read_spectrum(file: &[u8]) -> Result<Vec<(f64, f64)>, String> {
     let stand_in = || "CSV".to_string();
     spectra::LampData::new(stand_in(), stand_in(), stand_in(), vec![emitter])
         .map_err(|e| e.trim_start_matches("curve: ").to_string())?;
-    Ok(points)
+    Ok((unit, points))
 }
 
 /// Pairs of wavelength in nm and transmission from 0 to 1, as

@@ -886,7 +886,7 @@ fn date_of(fixture: Node) -> String {
 }
 
 /// Today in UTC as YYYY-MM-DD.
-fn today() -> String {
+pub(crate) fn today() -> String {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     let mut days = since.map_or(0, |d| d.as_secs() / 86_400);
     let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
@@ -1010,7 +1010,8 @@ fn fill(description: &str, made: &Imported, out: &mut Colour) -> Result<(), Stri
         quality: Quality::Manufacturer,
         spectrum,
     });
-    let data = LampData::new(manufacturer, model, mode, emitters.collect())?;
+    let data = LampData::new(manufacturer, model, mode, emitters.collect())?
+        .with_unit(Some(spectra::Unit::WattsPerSrNm));
     if data.write().len() > spectra::MAX_BYTES {
         return Err("it is too large".into());
     }

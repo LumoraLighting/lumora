@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use lumora_desk::apps::{self, Apps, Right};
 use lumora_desk::autosave::{self, write_file, Found, Writer};
+use lumora_desk::colour_import::Imported as Brought;
 use lumora_desk::colour_library::{self, Library};
 use lumora_desk::controls::Feed;
 use lumora_desk::earlier;
@@ -1742,6 +1743,16 @@ fn desk(
                             }
                             Err(e) => Err(e),
                         }
+                    }
+                    Call::Import(_) if user.is_some() => {
+                        Err("only the person at the computer can import".into())
+                    }
+                    Call::Import(upload) => {
+                        runner.set_from("page");
+                        runner.import_upload(&upload).map(|done| match done {
+                            Brought::Done(reply) => json!({ "reply": reply }),
+                            Brought::Ask(question) => json!({ "ask": question }),
+                        })
                     }
                     Call::Changes => Ok(runner.changes()),
                     Call::ExportMvr => runner.mvr_scene().map(|s| json!(s)),

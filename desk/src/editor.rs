@@ -3058,6 +3058,12 @@ impl Editor {
         if after_save(text).is_some() {
             return Err("gel save is only done at the desk".into());
         }
+        if text.starts_with("import ") || text.starts_with("import! ") {
+            let line = format!("gel {text}");
+            if actions::is_gel_import(&line) {
+                return Err("gel import is only done at the desk".into());
+            }
+        }
         let (check, text) = after_check(text);
         let (name, number) = text
             .rsplit_once(char::is_whitespace)
@@ -3745,6 +3751,9 @@ impl Editor {
         }
         if actions::is_gel_save(line) {
             return Err("gel save is done at once, it cannot be kept for later".into());
+        }
+        if actions::is_gel_import(line) || actions::is_emitter_import(line) {
+            return Err("an import is done at once, it cannot be kept for later".into());
         }
         if actions::is_give(line) {
             return Err("programmer give is done at once, it cannot be kept for later".into());
