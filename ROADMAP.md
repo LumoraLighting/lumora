@@ -149,6 +149,37 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-175 document step 7
    - LUM-176 MIDI clock (`midi clock NAME`, `speedmaster NUMBER sync midi`; tried on a Mac with a virtual device, not with a physical controller)
 8. **Several people and backup** (7, 151–170, 201–215).
+   - LUM-177 the beat of the sound in Rust
+   - LUM-178 sound inputs without a browser
+   - LUM-179 choose the input for the beat
+   - LUM-180 half and double the beat
+   - LUM-181 follow the music from the input
+   - LUM-182 the page chooses the sound input
+   - LUM-183 users and their roles
+   - LUM-184 the page on the network
+   - LUM-185 each user has a selection and a programmer
+   - LUM-186 the history says who
+   - LUM-187 see who is there
+   - LUM-188 give a programmer to another user
+   - LUM-189 a part for users
+   - LUM-190 choose the sACN priority
+   - LUM-191 an engine takes over another's state while it runs
+   - LUM-192 the main computer offers its state
+   - LUM-193 run as a backup
+   - LUM-194 take over by hand, and see the backup
+   - LUM-195 check that the backup is in step
+   - LUM-196 document step 8
+   - LUM-197 take back one step
+   - LUM-198 undo and redo for each user
+   - LUM-199 the main computer waits when it comes back
+   - LUM-200 limits for users
+   - LUM-201 limits take effect
+   - LUM-202 locks
+   - LUM-203 limits and locks on the page
+   - LUM-204 two networks
+   - LUM-205 both computers on two networks
+   - LUM-206 see and try the two networks
+   - Later: discovery, moving an engine, compute nodes, distributed universes and automatic balancing (152, 154–160), interfaces for roles (168), internal messages and tasks, and roaming settings
 
 ### D. Extensions
 
