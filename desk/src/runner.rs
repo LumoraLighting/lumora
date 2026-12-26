@@ -4420,21 +4420,21 @@ impl Runner {
     }
 
     /// The limits of those who have some: of all users for the person at the
-    /// computer, and for a user only their own.
-    fn limits_view(&self) -> Vec<Value> {
+    /// computer, and for a user only their own. Null if they are not known, as
+    /// the file of the users cannot be used.
+    fn limits_view(&self) -> Value {
         let Some(users) = &self.users else {
-            return Vec::new();
+            return json!([]);
         };
         let limited = match &self.user {
-            Some(name) => users.limits(name).map(|l| (name.clone(), l)).into_iter(),
-            None => None.into_iter(),
-        };
-        let all = match self.user {
-            Some(_) => Vec::new(),
+            Some(name) => users
+                .names()
+                .map(|_| users.limits(name).map(|l| (name.clone(), l)))
+                .map(|own| own.into_iter().collect()),
             None => users.all_limits(),
         };
         let row = |(name, l): (String, users::Limits)| json!({ "name": name, "units": l.units, "attributes": l.attributes, "lists": l.lists });
-        limited.chain(all).map(row).collect()
+        limited.map_or(Value::Null, |all| all.into_iter().map(row).collect())
     }
 
     /// What others have than the one who is shown the state: what it is called,

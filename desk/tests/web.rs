@@ -928,4 +928,8 @@ fn the_state_has_the_limits_and_what_others_have() {
         !look.contains("\"limits\"") && !look.contains("\"locks\""),
         "{look}"
     );
+
+    // Unknown limits are not none.
+    std::fs::write(p.home.join("users.json"), "damaged").unwrap();
+    assert_eq!(p.state()["limits"], Value::Null);
 }

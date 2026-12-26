@@ -2527,8 +2527,8 @@ function usersPart(body) {
     ["attributes", "Attributes", FAMILIES.map((f) => [f, f, title(f)])],
     ["lists", "Cue lists", state.lists.map((l) => [l.id, l.number, `${l.number} ${listName(l)}`])],
   ];
-  const limitsOf = (called) => state.limits.find((l) => l.name === called);
-  const limitText = (called) => choices().map(([part, label, all]) => {
+  const limitsOf = (called) => state.limits?.find((l) => l.name === called);
+  const limitText = (called) => !state.limits ? "Limits unknown: the users cannot be read" : choices().map(([part, label, all]) => {
     const limit = limitsOf(called)?.[part];
     if (!limit) return `${label}: all`;
     const here = all.filter(([id]) => limit.includes(id)).map(([,, text]) => text);
@@ -2557,27 +2557,33 @@ function usersPart(body) {
         return input;
       };
       set.append(make("legend", "", label));
+      const gone = limit?.filter((id) => !all.some(([other]) => other === id)).length;
+      const note = make("p", "users-note", `${gone} in this limit ${gone === 1 ? "is" : "are"} not in this show. Saving a change to ${label.toLowerCase()} drops ${gone === 1 ? "it" : "them"}.`);
+      if (gone) set.append(note);
       const every = tick("All", !limit);
       const boxes = all.map(([id, number, text]) => [number, tick(text, !limit || limit.includes(id))]);
       every.addEventListener("change", () => boxes.forEach(([, b]) => { b.checked = every.checked; }));
       for (const [, b] of boxes) b.addEventListener("change", () => { every.checked &&= b.checked; });
       // What was there, to send only what is changed here.
       const items = () => (every.checked ? "all" : boxes.filter(([, b]) => b.checked).map(([n]) => n).join(", "));
-      return { part, label, set, items, was: items() };
+      return { part, label, set, note, items, was: items() };
     });
-    editing = { name: called, parts, shown: JSON.stringify(shown) };
     const save = make("button", "", "Save limits");
+    const outcome = make("p", "users-note");
+    outcome.setAttribute("role", "status");
+    editing = { name: called, parts, shown: JSON.stringify(shown), save, outcome };
     const answers = make("div", "row");
     answers.append(save, button("Close", closeLimits));
-    editor.replaceChildren(make("h3", "", `Limits of ${called}`), ...parts.map((p) => p.set), answers);
+    editor.replaceChildren(make("h3", "", `Limits of ${called}`), ...parts.map((p) => p.set), outcome, answers);
     keep();
     editor.hidden = false;
     scroll.hidden = heldBox.hidden = true;
   };
   editor.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!editing) return;
-    const { name, parts, shown } = editing;
+    if (!editing || editing.save.disabled) return;
+    const opened = editing;
+    const { name, parts, shown, save, outcome } = opened;
     if (JSON.stringify(choices()) !== shown) {
       openLimits(name);
       return say("The groups or cue lists have changed. Choose again.", true);
@@ -2589,17 +2595,37 @@ function usersPart(body) {
     // another user is called just that.
     const quoted = `"${name}"`;
     const said = all?.some((u) => u.name.toLowerCase() === quoted.toLowerCase()) ? name : quoted;
-    const lines = changed.map((p) => `user ${said} ${p.part} ${p.items()}`);
-    closeLimits();
-    try {
-      for (const line of lines) {
-        const result = await order(line);
-        if (result.error) return say(result.error, true);
-        tell(result.reply);
+    // One command for each, so some can be saved and others not. The choices
+    // stay until all are.
+    save.disabled = true;
+    setText(outcome, "");
+    const saved = [];
+    let failed = "";
+    for (const p of changed) {
+      const items = p.items();
+      try {
+        const result = await order(`user ${said} ${p.part} ${items}`);
+        if (result.error) failed = result.error;
+        else {
+          tell(result.reply);
+          saved.push(p.label);
+          p.was = items;
+          p.note.remove();
+        }
+      } catch {
+        failed = "Lumora is not answering.";
       }
-    } catch {
-      notSent();
+      if (failed) break;
     }
+    save.disabled = false;
+    if (!failed) {
+      if (editing === opened) closeLimits();
+      return;
+    }
+    const rest = changed.slice(saved.length).map((p) => p.label);
+    const text = `${saved.length ? `Saved: ${saved.join(", ")}.` : "Nothing was saved."} Not saved: ${rest.join(", ")}. ${failed}`;
+    setText(outcome, text);
+    say(text, true);
   });
 
   // Like the rows of users, those of what is held do not move under the pointer.
@@ -2829,7 +2855,8 @@ function usersPart(body) {
       entry.give.classList.toggle("users-own", own);
       entry.give.disabled = false;
       entry.remove.hidden = entry.limit.hidden = !manage;
-      entry.remove.disabled = entry.limit.disabled = false;
+      entry.remove.disabled = false;
+      entry.limit.disabled = !state.limits;
       // A user is told only their own limits.
       setText(entry.limits, manage || own ? `${own ? "You may use. " : ""}${limitText(called)}` : "");
     }
@@ -2844,7 +2871,7 @@ function usersPart(body) {
         made.delete(called);
       }
     }
-    if (editing && !listed.some((u) => u.name === editing.name)) closeLimits();
+    if (editing && (!state.limits || !listed.some((u) => u.name === editing.name))) closeLimits();
     drawHeld();
     if (removing && !listed.some((u) => u.name === removing.name && u.role === removing.role)) keep();
     setText(none, problem || (made.size ? "" : manage ? (all ? "No users yet." : "") : "Nobody is there on the network."));
