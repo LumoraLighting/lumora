@@ -5,7 +5,10 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use lumora_desk::gdtf::{description, modes, Imported};
+use lumora_desk::colour;
+use lumora_desk::colour_library::{store_lamp, Library};
+use lumora_desk::gdtf::{colour_data, description, modes, Colour, Imported};
+use lumora_desk::spectra::{Quality, MAX_POINTS};
 use lumora_engine::profile::{Profile, Transition};
 use serde_json::Value;
 
@@ -371,6 +374,22 @@ fn import_patch_and_open_again() {
     // The same name with other channels is another type.
     let second = import(&two);
     assert_eq!(second, format!("{first}-2"));
+    // Emitter data goes beside the show, and what is there stays.
+    let lit = zipped("description.xml", &lit(&emitter("R", FULL, 620)));
+    let notes = |file: &[u8]| post("/gdtf?mode=0", file).1["notes"].to_string();
+    assert!(notes(&lit).contains("is stored in"));
+    let stored = dir.join("colour/lamps/lys-spot-wash-mode-1-3.json");
+    let written = std::fs::read(&stored).unwrap();
+    assert!(notes(&lit).contains("stored already"));
+    let other = zipped("description.xml", &self::lit(&emitter("R", FULL, 640)));
+    assert!(notes(&other).contains("which is kept"));
+    assert_eq!(std::fs::read(&stored).unwrap(), written);
+    assert_eq!(
+        std::fs::read_dir(stored.parent().unwrap()).unwrap().count(),
+        1
+    );
+    assert_eq!(Library::read(&dir.join("colour")).lamps().count(), 1);
+
     let body = format!(r#"{{"lines":["patch 30 {second} 9.1","save"]}}"#);
     let (_, reply) = post("/command", body.as_bytes());
     assert!(reply["error"].is_null(), "{reply}");
@@ -422,4 +441,140 @@ fn real_units_come_along() {
     );
     let two = made(&file(BODY, &[channel("1,2", "", "Zoom", &sets)])).profile;
     assert_eq!(two.physical("zoom"), None);
+}
+
+/// What a measurement at full has in the made-up files.
+const FULL: &str = r#"Physical="100" LuminousIntensity="50""#;
+
+/// An emitter with a made-up triangle around `peak` nm.
+fn emitter(name: &str, measurement: &str, peak: u32) -> String {
+    let points: String = [(peak - 20, 0.0), (peak, 2.0), (peak + 20, 0.0)]
+        .iter()
+        .map(|(w, e)| format!(r#"<MeasurementPoint WaveLength="{w}" Energy="{e}"/>"#))
+        .collect();
+    format!(r#"<Emitter Name="{name}"><Measurement {measurement}>{points}</Measurement></Emitter>"#)
+}
+
+/// Red, green and blue, each with the emitter of its letter.
+fn lit(emitters: &str) -> String {
+    let channels: Vec<String> = ["R", "G", "B"]
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let a = format!("ColorAdd_{c}");
+            let f = format!(r#"<ChannelFunction Attribute="{a}" Emitter="{c}"/>"#);
+            channel(&(i + 1).to_string(), "", &a, &f)
+        })
+        .collect();
+    let physical = format!(
+        r#"<PhysicalDescriptions><Emitters>{emitters}</Emitters></PhysicalDescriptions>
+        <Revisions><Revision Date="2020-03-04T05:06:07"/></Revisions><Geometries>"#
+    );
+    file(BODY, &channels).replace("<Geometries>", &physical)
+}
+
+fn coloured(text: &str) -> Colour {
+    colour_data(text, &made(text))
+}
+
+/// The candela of a curve in W/sr/nm.
+fn candela(spectrum: &[(f64, f64)]) -> f64 {
+    683.0 * colour::xyz(&colour::resample(spectrum)).y
+}
+
+#[test]
+fn a_file_with_full_emitter_data() {
+    // The energies of the file are all up to 2, the candela differ.
+    let weak = r#"Physical="100" LuminousIntensity="10""#;
+    // A measurement at half is not the one that counts.
+    let red = emitter("R", FULL, 620).replace(
+        "<Measurement ",
+        r#"<Measurement Physical="50" LuminousIntensity="1"/><Measurement "#,
+    );
+    let all = red + &emitter("G", FULL, 530) + &emitter("B", weak, 460);
+    let found = coloured(&lit(&all));
+    assert_eq!(found.notes, Vec::<String>::new());
+    let data = found.data.unwrap();
+    assert_eq!(
+        (data.manufacturer(), data.model()),
+        ("Æ Lys", "Spot & Wash")
+    );
+    let names: Vec<&str> = data.emitters().iter().map(|e| &*e.attribute).collect();
+    // The names of the channels, which are the inks.
+    assert_eq!(names, ["cyan", "magenta", "yellow"]);
+    for (e, wanted) in data.emitters().iter().zip([50.0, 50.0, 10.0]) {
+        assert_eq!(e.quality, Quality::Manufacturer);
+        assert_eq!(e.source, "GDTF file of Æ Lys Spot & Wash");
+        assert_eq!(e.date, "2020-03-04");
+        assert!((candela(&e.spectrum) - wanted).abs() < 1e-9);
+    }
+    // Curves are not each scaled to their own peak.
+    let peak = |i: usize| data.emitters()[i].spectrum[1].1;
+    assert!(peak(0) != peak(1) && peak(1) != peak(2));
+
+    // It is read by the library, and a file of a person is not touched.
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("gdtf colour");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(folder.join("lamps")).unwrap();
+    let own = folder.join("lamps/lamp.json");
+    std::fs::write(&own, "not finished").unwrap();
+    let file = store_lamp(&folder, "lamp", &data).unwrap().unwrap();
+    assert_eq!(file, folder.join("lamps/lamp-2.json"));
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "not finished");
+    let library = Library::read(&folder);
+    assert_eq!(library.lamp_for(&made(&lit(&all)).profile), Some(&data));
+}
+
+#[test]
+fn a_file_with_partial_emitter_data() {
+    let no_output = emitter("G", r#"Physical="100""#, 530);
+    let no_curve = format!(r#"<Emitter Name="B"><Measurement {FULL}/></Emitter>"#);
+    let found = coloured(&lit(&(emitter("R", FULL, 620) + &no_output + &no_curve)));
+    let data = found.data.unwrap();
+    assert_eq!(data.emitters().len(), 1);
+    assert_eq!(data.emitters()[0].attribute, "cyan");
+    assert_eq!(
+        found.notes,
+        [
+            "No emitter data is stored for yellow: the curve (MeasurementPoint) is missing",
+            "No emitter data is stored for magenta: the relative output (LuminousIntensity) is missing",
+        ]
+    );
+    // What cannot be used is told, and nothing is stored of it.
+    let problem = |red: &str| {
+        let found = coloured(&lit(red));
+        assert_eq!(found.data, None);
+        found.notes.join("\n")
+    };
+    let half = r#"Physical="50" LuminousIntensity="5""#;
+    assert!(problem(&emitter("R", half, 620)).contains("no measurement at 100 %"));
+    assert!(problem(&emitter("R", FULL, 900)).contains("outside"));
+    // Ultraviolet has next to no candela.
+    assert!(problem(&emitter("R", FULL, 385)).contains("visible"));
+    let many: String = (0..=MAX_POINTS)
+        .map(|i| {
+            let w = 400.0 + i as f64 * 0.1;
+            format!(r#"<MeasurementPoint WaveLength="{w}" Energy="1"/>"#)
+        })
+        .collect();
+    let many = format!(r#"<Emitter Name="R"><Measurement {FULL}>{many}</Measurement></Emitter>"#);
+    assert!(problem(&many).contains("more than 1000 points"));
+}
+
+#[test]
+fn a_file_without_emitter_data() {
+    let text = lit("");
+    let found = coloured(&text);
+    assert_eq!(found.data, None);
+    assert_eq!(
+        found.notes,
+        ["No emitter data is stored for cyan, magenta, yellow: the file has no emitter measurements"]
+    );
+    // The type is the same as with them.
+    let with = made(&lit(&emitter("R", FULL, 620)));
+    assert_eq!(with.profile, made(&text).profile);
+    assert_eq!(with.notes, made(&text).notes);
+    // Nothing gives light here, so there is nothing to tell.
+    let found = coloured(&file(BODY, &[channel("1", "", "Dimmer", "")]));
+    assert_eq!((found.data, found.notes.len()), (None, 0));
 }
