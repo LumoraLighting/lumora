@@ -2941,6 +2941,11 @@ impl Editor {
         &self.mixes
     }
 
+    /// The emitter data and gel books that were read.
+    pub fn colour_library(&self) -> &colour_library::Library {
+        &self.colours
+    }
+
     /// Read the colour library beside `show`, if it is in another folder than
     /// the one that was read last. What was left out and why, if it was read.
     pub fn follow_colours(&mut self, show: Option<&Path>) -> &[String] {
