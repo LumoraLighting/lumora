@@ -46,7 +46,7 @@ impl Person {
         }
     }
 
-    fn is(&self, other: &Person) -> bool {
+    pub(crate) fn is(&self, other: &Person) -> bool {
         match (self, other) {
             (Person::Desk, Person::Desk) => true,
             (Person::User(a), Person::User(b)) => same_name(a, b),

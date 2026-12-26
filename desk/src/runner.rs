@@ -51,7 +51,7 @@ use crate::families::Families;
 use crate::hands::{Hands, Values};
 use crate::history::{History, Made, Refused, Snapshot};
 use crate::keys::{Line, Piece};
-use crate::locks::Person;
+use crate::locks::{Held, Person, Thing};
 use crate::macros;
 use crate::masters::Scope;
 use crate::midi;
@@ -4408,12 +4408,71 @@ impl Runner {
             "saved": self.is_saved(),
             // Those on the network who are here, which [`crate::web`] knows.
             "users": [],
+            // Not for programs, see [`crate::apps`], as these name users.
+            "limits": self.limits_view(),
+            "locks": self.locks_view(),
             "sending": look.sending,
             "plugins": look.plugins,
             "problem": look.problem,
             "buttons": self.buttons(),
             "pages": { "count": self.pages_count, "pages": self.pages },
         }))
+    }
+
+    /// The limits of those who have some: of all users for the person at the
+    /// computer, and for a user only their own. Null if they are not known, as
+    /// the file of the users cannot be used.
+    fn limits_view(&self) -> Value {
+        let Some(users) = &self.users else {
+            return json!([]);
+        };
+        let limited = match &self.user {
+            Some(name) => users
+                .names()
+                .map(|_| users.limits(name).map(|l| (name.clone(), l)))
+                .map(|own| own.into_iter().collect()),
+            None => users.all_limits(),
+        };
+        let row = |(name, l): (String, users::Limits)| json!({ "name": name, "units": l.units, "attributes": l.attributes, "lists": l.lists });
+        limited.map_or(Value::Null, |all| all.into_iter().map(row).collect())
+    }
+
+    /// What others have than the one who is shown the state: what it is called,
+    /// who has it, and the command that opens it.
+    fn locks_view(&self) -> Vec<Value> {
+        let who = match &self.user {
+            Some(name) => Person::User(name.clone()),
+            None => Person::Desk,
+        };
+        // Without what has run out, which stays until something is asked for.
+        let mut locks = self.editor.locks.clone();
+        locks.expire();
+        let show = self.editor.show();
+        let row = |(thing, held): (&Thing, &Held)| {
+            if held.by.is(&who) {
+                return None;
+            }
+            let object = |kind: &str, about: &About| format!("{kind} {}", about.number);
+            // What was deleted has no number, and is not listed.
+            let words = match thing {
+                Thing::Cue(list, id) => {
+                    let list = show.lists.get(list)?;
+                    format!("cue {} {}", list.cues.number(id).ok()?, list.number)
+                }
+                Thing::List(id) => format!("list {}", show.lists.get(id)?.number),
+                Thing::Group(id) => object("group", &show.groups.get(id)?.about),
+                Thing::Preset(id) => object("preset", &show.presets.get(id)?.about),
+                Thing::Effect(id) => object("effect", &show.effects.get(id)?.about),
+                Thing::Macro(id) => object("macro", &show.macros.get(id)?.about),
+                Thing::Snapshot(id) => object("snapshot", &show.snapshots.get(id)?.about),
+            };
+            Some(json!({
+                "called": thing.call(&[show]),
+                "by": held.by.name(),
+                "open": format!("unlock {words}"),
+            }))
+        };
+        locks.held.iter().filter_map(row).collect()
     }
 
     /// What a control page draws of a unit or a cell, by `now`, at the default

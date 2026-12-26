@@ -334,6 +334,22 @@ impl Users {
         Ok(self.read()?.into_iter().map(|u| u.name).collect())
     }
 
+    /// The names of those who have limits, with them. If the file cannot
+    /// be used, it says why.
+    pub(crate) fn all_limits(&self) -> Result<Vec<(String, Limits)>, String> {
+        let all = self.read()?.into_iter();
+        let limited = all.filter_map(|u| {
+            let none = u.units.is_none() && u.attributes.is_none() && u.lists.is_none();
+            let limits = Limits {
+                units: u.units,
+                attributes: u.attributes,
+                lists: u.lists,
+            };
+            (!none).then_some((u.name, limits))
+        });
+        Ok(limited.collect())
+    }
+
     /// Do what the user wants. Returns the reply, and the key of a new user.
     pub fn order(&self, order: Order) -> Result<(String, Option<String>), String> {
         let mut all = self.read()?;
