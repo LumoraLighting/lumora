@@ -99,7 +99,8 @@ impl std::fmt::Debug for Offer {
 /// The first line of a backup. The main computer answers with a
 /// [`MainChallenge`], the backup with a [`BackupProof`], and only if that is
 /// right the main computer with a [`MainProof`]. From then on it sends lines of
-/// [`Offered`] and reads nothing.
+/// [`Offered`]. It reads nothing more, except that a backup that sends says now
+/// and then that it is there.
 ///
 /// A proof is the HMAC-SHA256 in hex, with the key as it is written, of
 /// `lumora SIDE BACKUPNONCE MAINNONCE`, where SIDE is `backup` or `main`.
@@ -110,7 +111,9 @@ pub struct BackupHello {
     /// 32 characters that are used only once.
     pub nonce: String,
     /// Set by a backup that sends, to what stays the same for it. Only one
-    /// such is let in at a time, as two would send at the same priority.
+    /// such is let in at a time, as two would send at the same priority. It
+    /// then sends an empty line every second, and one that has been silent for
+    /// five loses its place to another.
     #[serde(default)]
     pub sends: Option<String>,
 }

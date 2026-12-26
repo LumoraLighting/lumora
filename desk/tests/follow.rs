@@ -419,6 +419,10 @@ fn one_computer_and_one_sending_backup() {
     desk.say("c 2\n");
     spare.wait_for(CYAN, 255);
     assert!(backup.child.try_wait().unwrap().is_none());
+    // Another start does not tell how to end the light of the one that runs.
+    let why = Backup::open(&spare, at, &key).fails();
+    assert!(why.contains("already running"), "{why}");
+    assert!(!why.contains("--stop"), "{why}");
     drop(backup);
     frames(&spare);
 
@@ -458,4 +462,49 @@ fn a_state_that_is_not_taken_over_is_not_followed() {
     assert!(!out.contains("Following the main"), "{out}");
     backup.say("q\n");
     backup.until("The backup has stopped");
+}
+
+/// A sending backup that hangs does not keep its place, and one whose engine is
+/// ended says that nothing is sent and gives the place up.
+#[test]
+fn the_place_of_a_silent_or_ended_backup_is_free() {
+    let main = Stage::new("main of two");
+    let first = Stage::new("hung backup");
+    let second = Stage::new("replacing backup");
+    let _cleanup = (Cleanup(first.home.clone()), Cleanup(second.home.clone()));
+    let (mut desk, at, key) = main_computer(&main, "100");
+    desk.say(SHOW);
+    desk.say("c 1\n");
+    main.wait_for(DIMMER, 255);
+
+    let line = Line::to(at);
+    let mut hung = Backup::open(&first, line.at, &key);
+    hung.until("FOLLOWING");
+    line.freeze(true);
+    let silent = Instant::now();
+    hung.until("GONE");
+    let why = Backup::open(&second, at, &key).fails();
+    assert!(why.contains("another backup that sends"), "{why}");
+    std::thread::sleep(Duration::from_millis(5500).saturating_sub(silent.elapsed()));
+    let mut new = Backup::open(&second, at, &key);
+    new.until("FOLLOWING");
+
+    // Back again, it finds its place taken and stops sending.
+    // Room for what ends the stream.
+    first.drain();
+    line.freeze(false);
+    hung.until("NOTHING IS SENT by this backup");
+    while !first.packet().1 {}
+    frames(&second);
+
+    // Its engine is ended while it runs.
+    assert!(stop(&second.home, "--stop-backup").contains("has stopped"));
+    new.until("NOTHING IS SENT");
+    let why = new.fails();
+    assert!(why.contains("NOTHING IS SENT"), "{why}");
+    hung.until("FOLLOWING");
+    same_light(&main, &first);
+    hung.say("q\n");
+    hung.until("The backup has stopped");
+    desk.say("q\n");
 }

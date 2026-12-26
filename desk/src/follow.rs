@@ -35,6 +35,8 @@ const RETRY: Duration = Duration::from_millis(500);
 const LOOK: Duration = Duration::from_millis(100);
 /// How often it is said again that the main computer is gone.
 const REMIND: Duration = Duration::from_secs(10);
+/// An engine that is not back within this time does not come back.
+const ENGINE_BACK: Duration = Duration::from_secs(5);
 /// The clock difference is the least of this many of the latest.
 const SAMPLES: usize = 10;
 
@@ -224,6 +226,8 @@ struct Follower {
     engine: Option<Client>,
     /// Whether the engine has a state, and so sends if it may.
     holds: bool,
+    /// Since when the engine does not answer.
+    down: Option<Instant>,
     /// Whether the engine has the latest show.
     has_show: bool,
     /// The latest of each from the connection that there is now.
@@ -288,6 +292,12 @@ impl Follower {
             }
             self.refused = why.clone();
         }
+        // The main computer is there and another backup has the place, so two
+        // would send. This one stops.
+        if why.contains("another backup that sends") && self.holds {
+            self.stop();
+            say("!!! NOTHING IS SENT by this backup any more: another one has its place. It takes over again if that one goes");
+        }
         self.lost(why);
         Ok(())
     }
@@ -335,6 +345,9 @@ impl Follower {
     }
 
     fn status(&self) {
+        if self.down.is_some() {
+            return say("!!! NOTHING IS SENT: the engine of this backup does not answer");
+        }
         if let Some((why, _)) = &self.failed {
             return self.tell_failed(why);
         }
@@ -345,6 +358,9 @@ impl Follower {
             }
             (false, false) => "Waiting for the main computer. Nothing is sent",
         });
+        if !self.following && !self.refused.is_empty() {
+            say(&self.refused);
+        }
     }
 
     fn tell_failed(&self, why: &str) {
@@ -467,8 +483,10 @@ impl Follower {
         }
     }
 
-    /// See to the engine, and remind of a main computer that is gone.
-    fn look(&mut self) {
+    /// See to the engine, and remind of a main computer that is gone. Fails if
+    /// the engine is gone for good, so that this program ends and another backup
+    /// can have its place at the main computer.
+    fn look(&mut self) -> Result<(), String> {
         if let Some((why, at)) = &mut self.gone {
             if at.elapsed() >= REMIND {
                 *at = Instant::now();
@@ -483,22 +501,34 @@ impl Follower {
                 self.tell_failed(&why);
             }
         }
-        let Some(engine) = &self.engine else { return };
+        let Some(engine) = &self.engine else {
+            return Ok(());
+        };
         let problem = match engine.request(&Request::Ask(Ask::Look)) {
             Ok(Answer::Look(look)) => look.problem,
             Ok(_) => None,
-            Err(e) => {
+            Err(_) => {
                 if let Some(again) = engine.again() {
                     say("The engine had stopped and was started again");
-                    self.engine = Some(again);
+                    (self.engine, self.down) = (Some(again), None);
                     // It may not have the last things that it was told.
                     self.has_show = false;
                     self.news = self.following;
-                    return;
+                    return Ok(());
                 }
-                Some(e)
+                if self.down.is_none() {
+                    say("!!! NOTHING IS SENT: the engine of this backup does not answer");
+                }
+                let since = *self.down.get_or_insert_with(Instant::now);
+                // Its file goes when it is ended, or given up.
+                let ended = engine.welcome.send.is_some() && !self.options.engine_file.exists();
+                return match ended || since.elapsed() > ENGINE_BACK {
+                    true => Err("THE ENGINE OF THIS BACKUP IS GONE, AND NOTHING IS SENT. Start the backup again".into()),
+                    false => Ok(()),
+                };
             }
         };
+        self.down = None;
         if problem != self.problem {
             match &problem {
                 Some(e) => say(&format!("error: {e}")),
@@ -506,6 +536,7 @@ impl Follower {
             }
             self.problem = problem;
         }
+        Ok(())
     }
 
     /// End what is sent.
@@ -543,7 +574,13 @@ pub fn run(options: Options) -> Result<(), String> {
     }
     // Also without --send, so that nothing is said to be silent that is not.
     let found = Client::find(&options.engine_file);
-    let engine = found.map_err(|e| e.replace("--stop-engine", "--stop-backup"))?;
+    // One that is in use is not to be ended from here, which would end the light
+    // of the backup that runs.
+    let engine = found.map_err(|e| match e.contains("already open") {
+        true => "a backup is already running with this home folder. Use that one; q there ends it"
+            .into(),
+        false => e.replace("--stop-engine", "--stop-backup"),
+    })?;
     if let Some(old) = &engine {
         let send = old.welcome.send.as_ref();
         if old.welcome.show != id || send.map(|s| (s.interface, s.to)) != options.send {
@@ -585,6 +622,7 @@ pub fn run(options: Options) -> Result<(), String> {
         start,
         engine,
         holds,
+        down: None,
         has_show: false,
         show: None,
         live: None,
@@ -611,7 +649,7 @@ pub fn run(options: Options) -> Result<(), String> {
         }
         follower.take_over()?;
         if Instant::now() >= next {
-            follower.look();
+            follower.look()?;
             next = Instant::now() + LOOK;
         }
     }

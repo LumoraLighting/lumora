@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -22,6 +22,9 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 pub const LOST: &str =
     "the engine has stopped or does not answer. It normally starts again by itself within seconds. If the lights stay out, save, quit and start Lumora again";
+
+/// How often a backup that sends says that it is there.
+const BEAT: Duration = Duration::from_secs(1);
 
 /// An engine that crashed is back within this time.
 const BACK: Duration = Duration::from_millis(1500);
@@ -294,6 +297,13 @@ impl From<String> for Refused {
     }
 }
 
+impl Drop for Backup {
+    fn drop(&mut self) {
+        // Also for the thread that says that it is there.
+        let _ = self.lines.from.get_ref().shutdown(Shutdown::Both);
+    }
+}
+
 impl Backup {
     /// Connect to the engine at `address` with the key that it printed. It is
     /// not sent. Fails also if the other side does not have it.
@@ -348,6 +358,15 @@ impl Backup {
         }
         if let Some(why) = proof.refused {
             return Err(for_good(format!("{address} refused this backup: {why}")));
+        }
+        if sends.is_some() {
+            let mut beat = stream.try_clone().map_err(failed)?;
+            // It ends with the connection.
+            std::thread::spawn(move || {
+                while beat.write_all(b"\n").is_ok() {
+                    std::thread::sleep(BEAT);
+                }
+            });
         }
         Ok(Backup {
             lines: Lines {

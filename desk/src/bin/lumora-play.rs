@@ -64,7 +64,7 @@ OSC is not listened for until you say so, for example osc on 9000.
 MIDI inputs are used once you choose them, see midi, midi NAME on and midi clock NAME. The show keeps the choice.
 --backup follows a main computer that was started with --offer at that address, with the key that it printed. It sends the same as that one, only as sACN and with a priority one lower,
 so universes that the show sends only as Art-Net are not backed up. It takes no commands, and goes on by itself when the main computer is gone. A copy of the show is kept in the folder backup next to the engine's files.
-Values that plugins hold on the main computer are not backed up. Only one backup that sends is let in. Only q ends what a backup sends: without input it goes on until killed, and --stop-backup ends its engine.
+Values that plugins hold on the main computer are not backed up. The main computer lets in one connected backup that sends at a time; the engine of one that has lost its connection or its program can still send. Only q ends what a backup sends: without input it goes on until killed, and --stop-backup ends its engine.
 An engine that crashes is started again. The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
 show to take over, or use --stop-engine to end it. q ends both.";
 
@@ -553,9 +553,7 @@ fn begin(
     let file = engine_file();
     let offer = offer.map(new_offer).transpose()?;
     if backup_engine_file().is_ok_and(|f| f.exists()) {
-        println!(
-            "Note: the engine of a backup may be sending on this computer. --stop-backup ends it"
-        );
+        println!("Note: a backup may be sending on this computer, under what this sends");
     }
     let Some(send) = send else {
         // Looking must not disturb it.

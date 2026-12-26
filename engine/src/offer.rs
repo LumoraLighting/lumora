@@ -2,7 +2,7 @@
 //!
 //! A backup connects and shows that it has the key, see [`BackupHello`]. From
 //! then on it only gets lines, each an [`Offered`], and nothing that it sends is
-//! read. The key itself never crosses the network: each side answers a number
+//! read, except as a sign that one that sends is still there. The key itself never crosses the network: each side answers a number
 //! of the other one with an HMAC-SHA256 that only one with the key can make.
 //! Nothing is encrypted.
 //!
@@ -35,6 +35,9 @@ const MAX_PENDING_FROM: usize = 2;
 /// The wait after one is put out or refused. A flood gets no more of this
 /// computer than this, and a new one has some time before it is the oldest.
 const AFTER_FULL: Duration = Duration::from_millis(5);
+/// A backup that sends and has been silent for this long may be hung or
+/// switched off, and loses its place to another.
+const SILENT: Duration = Duration::from_secs(5);
 /// One more backup puts out the one that has been there longest.
 pub const MAX_BACKUPS: usize = 4;
 /// How often the clock is sent, so that there is at least one line a second.
@@ -100,6 +103,8 @@ struct Follows {
     stream: TcpStream,
     /// [`BackupHello::sends`]
     sends: Option<String>,
+    /// When it was last heard.
+    heard: Arc<Mutex<Instant>>,
 }
 
 const ONE_SENDS: &str = "another backup that sends is following it, and two would send at the same priority. Quit that one first, or follow without --send";
@@ -366,7 +371,15 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
         return;
     }
     let Ok(copy) = stream.try_clone() else { return };
-    let refused = let_in(shared, id, copy, hello.sends).err();
+    let sends = hello.sends.is_some();
+    let heard = Arc::new(Mutex::new(Instant::now()));
+    let follows = Follows {
+        id,
+        stream: copy,
+        sends: hello.sends,
+        heard: heard.clone(),
+    };
+    let refused = let_in(shared, follows).err();
     let proof = MainProof {
         proof: proof_of(&shared.key, "main", &hello.nonce, &main),
         priority: shared.priority,
@@ -375,28 +388,38 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
     let told = refused.is_none();
     let said = encode(&proof).map(|line| (&stream).write_all((line + "\n").as_bytes()));
     if told && matches!(said, Ok(Ok(()))) {
+        if let Some(from) = stream.try_clone().ok().filter(|_| sends) {
+            // It ends with the connection.
+            let _ = std::thread::Builder::new().spawn(move || hear(&from, &heard));
+        }
         let _ = shared.serve(&stream);
     }
     let _ = stream.shutdown(Shutdown::Both);
     lock(&shared.backups).retain(|other| other.id != id);
 }
 
+/// Note when something comes from a backup that sends.
+fn hear(mut from: &TcpStream, heard: &Mutex<Instant>) {
+    if from.set_read_timeout(None).is_err() {
+        return;
+    }
+    let mut buffer = [0; 64];
+    while let Ok(1..) = from.read(&mut buffer) {
+        *lock(heard) = Instant::now();
+    }
+}
+
 /// Add it to the backups, unless it sends and another one does.
-fn let_in(
-    shared: &Shared,
-    id: u64,
-    stream: TcpStream,
-    sends: Option<String>,
-) -> Result<(), &'static str> {
+fn let_in(shared: &Shared, new: Follows) -> Result<(), &'static str> {
     let mut backups = lock(&shared.backups);
-    if let Some(who) = &sends {
-        if backups
-            .iter()
-            .any(|b| b.sends.as_ref().is_some_and(|other| other != who))
-        {
+    if let Some(who) = &new.sends {
+        let there = |b: &Follows| {
+            b.sends.as_ref().is_some_and(|other| other != who) && lock(&b.heard).elapsed() < SILENT
+        };
+        if backups.iter().any(there) {
             return Err(ONE_SENDS);
         }
-        // The same one again, which may have lost the network.
+        // The same one again, or one that has fallen silent.
         backups.retain(|b| {
             let old = b.sends.is_some();
             if old {
@@ -413,7 +436,7 @@ fn let_in(
             let _ = old.stream.shutdown(Shutdown::Both);
         }
     }
-    backups.push_back(Follows { id, stream, sends });
+    backups.push_back(new);
     Ok(())
 }
 
