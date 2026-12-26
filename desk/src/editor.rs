@@ -1793,6 +1793,16 @@ struct Applied {
     patch: Units,
     book: String,
     filter: Filter,
+    /// The [`InMacro::run`] in which `gel` applied it.
+    run: Option<u64>,
+}
+
+/// The run of a macro that is being done.
+#[derive(Clone, Copy)]
+pub(crate) struct InMacro {
+    pub run: u64,
+    /// Whether it has waited, so that others may have done things meanwhile.
+    pub waited: bool,
 }
 
 /// Tells apart the editors of the shows that were opened.
@@ -2362,6 +2372,7 @@ pub struct Editor {
     colours: colour_library::Library,
     /// See [`Applied`].
     applied: Option<Arc<Applied>>,
+    in_macro: Option<InMacro>,
     /// Which of the [`EDITORS`] this is.
     id: u64,
     stored: Option<Stored>,
@@ -2954,6 +2965,7 @@ impl Editor {
             mixes: Vec::new(),
             colours: colour_library::Library::default(),
             applied: None,
+            in_macro: None,
             id: EDITORS.fetch_add(1, Ordering::Relaxed),
             revision: 0,
             stored: None,
@@ -2995,7 +3007,7 @@ impl Editor {
     /// do. Also `gel blend PERCENT`.
     fn gel(&mut self, rest: &str) -> Result<String, String> {
         let text = rest.trim();
-        if let ["blend", percent] = text.split_whitespace().collect::<Vec<_>>()[..] {
+        if let Some(percent) = self.blend_of(text) {
             return self.blend(percent);
         }
         let (check, text) = match text.split_once(char::is_whitespace) {
@@ -3028,7 +3040,32 @@ impl Editor {
         if check {
             return Ok(self.matched(&book, &filter, mix::HYBRID)?.1);
         }
-        self.apply(book, filter, mix::HYBRID)
+        let run = self.in_macro.map(|m| m.run);
+        self.apply(book, filter, mix::HYBRID, run)
+    }
+
+    /// The percent of `gel blend PERCENT`, from the words after `gel`. As with
+    /// `check`, a book can be named blend: what is one of its filters is that.
+    fn blend_of<'a>(&self, rest: &'a str) -> Option<&'a str> {
+        let ["blend", last] = rest.split_whitespace().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let filter = self.colours.book("blend").is_some_and(|book| {
+            let mut numbers = book.filters().iter().map(|f| f.number().to_lowercase());
+            numbers.any(|n| n == last.to_lowercase())
+        });
+        (!filter).then_some(last)
+    }
+
+    /// What `gel blend` would set again, if `rest` says that and a filter is
+    /// applied.
+    pub(crate) fn blend_keys(&self, rest: &str) -> impl Iterator<Item = &Key> {
+        let applied = self.blend_of(rest).and(self.applied.as_deref());
+        applied.into_iter().flat_map(|a| a.values.keys())
+    }
+
+    pub(crate) fn set_in_macro(&mut self, now: Option<InMacro>) -> Option<InMacro> {
+        std::mem::replace(&mut self.in_macro, now)
     }
 
     /// `gel blend PERCENT`: the filter that `gel` applied, with the fader
@@ -3040,6 +3077,15 @@ impl Editor {
             .ok_or_else(|| format!("{percent} is not a number from 0 to 100"))?;
         let applied = self.applied.clone().filter(|a| a.editor == self.id);
         let applied = applied.ok_or("use gel on this selection first, then gel blend")?;
+        if self
+            .in_macro
+            .is_some_and(|m| m.waited && applied.run != Some(m.run))
+        {
+            return Err(
+                "the macro has waited, so its gel blend moves only a filter that it applied itself"
+                    .into(),
+            );
+        }
         let own = self.state.own();
         let same = |(key, value): (&Key, &u16)| {
             own.get(key)
@@ -3052,7 +3098,7 @@ impl Editor {
             return Err("what gel set has changed since, so use gel again".into());
         }
         let (book, filter) = (applied.book.clone(), applied.filter.clone());
-        self.apply(book, filter, fader / 100.0)
+        self.apply(book, filter, fader / 100.0, applied.run)
     }
 
     /// What `filter` does to the selection with the fader there, and the reply.
@@ -3089,7 +3135,13 @@ impl Editor {
     }
 
     /// Set what `filter` does, as one step, and keep it for `gel blend`.
-    fn apply(&mut self, book: String, filter: Filter, fader: f64) -> Result<String, String> {
+    fn apply(
+        &mut self,
+        book: String,
+        filter: Filter,
+        fader: f64,
+        run: Option<u64>,
+    ) -> Result<String, String> {
         let (found, reply) = self.matched(&book, &filter, fader)?;
         let values = found.values;
         let reply = self.edit(|s, _, _| {
@@ -3105,6 +3157,7 @@ impl Editor {
             patch: self.patch().clone(),
             book,
             filter,
+            run,
         }));
         Ok(reply)
     }

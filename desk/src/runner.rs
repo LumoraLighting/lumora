@@ -47,7 +47,7 @@ use crate::beat::{scaled, Estimate, Frames, Tracker};
 use crate::canvas::{self, Page};
 use crate::clock::Reading;
 use crate::controls::{check_input, Control, Fader, Moved};
-use crate::editor::{self, Editor, Place, Seat, Target};
+use crate::editor::{self, Editor, InMacro, Place, Seat, Target};
 use crate::families::Families;
 use crate::hands::{Hands, Values};
 use crate::history::{History, Made, Refused, Snapshot};
@@ -434,6 +434,8 @@ struct Waiting {
     /// Each was started by the one before.
     frames: Vec<Begun>,
     gesture: Option<u64>,
+    /// See [`InMacro::run`].
+    run: u64,
     made: Made,
     place: Place,
     /// The user on the network who started it, see [`Runner::as_user`].
@@ -489,6 +491,8 @@ pub struct Runner {
     /// Goes up with every change of the pages, also over a restart.
     pages_count: u64,
     macros_run: u64,
+    /// Tells the runs of macros apart, see [`InMacro::run`].
+    runs: u64,
     /// The place of the current song, and the setlist as it was then. It is not
     /// saved.
     song: Option<(usize, Vec<Song>)>,
@@ -843,6 +847,7 @@ impl Runner {
             variables: show.variables.iter().map(|(n, _)| n).collect(),
             pages,
             macros_run: 0,
+            runs: 0,
             song: None,
             waiting: Vec::new(),
             wrong: (0, String::new()),
@@ -2442,7 +2447,13 @@ impl Runner {
         let (name, steps) = (frame.name.clone(), frame.lines.len());
         let mut frames = vec![frame];
         let told = self.skipped.len();
+        self.runs += 1;
+        let run = self.runs;
+        let before = self
+            .editor
+            .set_in_macro(Some(InMacro { run, waited: false }));
         let result = self.steps(&mut frames, now_us);
+        self.editor.set_in_macro(before);
         let skipped = self.skipped.split_off(told);
         let skipped: String = skipped.iter().map(|s| format!(". {s}")).collect();
         let own = self.editor.gesture();
@@ -2454,6 +2465,7 @@ impl Runner {
                 self.waiting.push(Waiting {
                     frames,
                     gesture: own,
+                    run,
                     made: self.editor.made().clone(),
                     place: self.editor.place(),
                     user: self.user.clone(),
@@ -3037,7 +3049,12 @@ impl Runner {
         self.editor.set_made(job.made.clone());
         self.editor.set_gesture(job.gesture);
         self.from_input = job.from_input;
+        let run = job.run;
+        let before = self
+            .editor
+            .set_in_macro(Some(InMacro { run, waited: true }));
         let result = self.steps(&mut job.frames, now_us);
+        self.editor.set_in_macro(before);
         self.from_input = false;
         self.editor.set_gesture(None);
         self.editor.set_made(made);
@@ -3627,6 +3644,15 @@ impl Runner {
         if word == "update" {
             let current = self.current_cue(now_us)?;
             self.editor.set_current(current);
+        }
+        // It would go over a cue that has taken the lamps since `gel`. A trial
+        // that has not told the engine cannot know.
+        if word == "gel" && !(self.dry && self.unsent) {
+            let look = self.look(now_us)?;
+            let passed = self.passed(&look);
+            if self.editor.blend_keys(rest).any(|k| passed.contains(k)) {
+                return Err("a cue has taken what gel set, so use gel again to go over it".into());
+            }
         }
         let words: Vec<&str> = rest.split_whitespace().collect();
         let set = self.editor.programmer().len();
