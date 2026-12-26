@@ -12,6 +12,7 @@ pub mod autosave;
 pub mod beat;
 pub mod canvas;
 pub mod clock;
+pub mod colour;
 pub mod controls;
 pub mod earlier;
 pub mod editor;
