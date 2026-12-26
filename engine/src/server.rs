@@ -15,7 +15,7 @@ use std::fs::OpenOptions;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
@@ -24,14 +24,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::guard::{Start, PARTS};
+use crate::guard::{Start, CONFIG, PARTS};
 use crate::news::{Board, Snapshot};
 use crate::offer::{self, Offering};
 use crate::output;
 use crate::stage::{Live, Loaded, Stage, Transfer};
 use crate::wire::{
-    decode, encode, Address, Answer, Ask, Config, Do, Edit, Follow, Hello, Line, Offer, Plugin,
-    Plugins, Request, Rights, Settings, Welcome, PLUGINS_FROM, VERSION,
+    decode, encode, Address, Answer, Ask, Check, Config, Do, Edit, Follow, Hello, Line, Offer,
+    Plugin, Plugins, Request, Rights, Settings, Welcome, PLUGINS_FROM, VERSION,
 };
 
 /// Longer than any [`Hello`].
@@ -55,6 +55,8 @@ const CLEAR: Duration = Duration::from_millis(3);
 const ALIVE: Duration = Duration::from_millis(250);
 /// Changes go to the guard at most this often.
 const KEEP_US: i64 = 100_000;
+/// How often backups get what is sent, to compare with.
+const CHECK_US: i64 = 1_000_000;
 /// Effects drift from where they were kept while their speed fades.
 const EFFECTS_US: i64 = 5_000_000;
 
@@ -190,6 +192,9 @@ struct Engine {
     held: Option<output::Output>,
     /// The show of the main computer, for a backup.
     main_show: Option<Edit>,
+    /// The clock of this engine less that of the main computer, as of the last
+    /// state that was taken over.
+    main_offset_us: Option<i64>,
 }
 
 impl Engine {
@@ -254,6 +259,7 @@ impl Engine {
             show_file: None,
             held,
             main_show: None,
+            main_offset_us: None,
         })
     }
 
@@ -303,15 +309,62 @@ impl Engine {
     ) -> Result_<Answer> {
         let new = show.map(|s| *s);
         let show = new.as_ref().or(self.main_show.as_ref());
+        let offset_us = now_us.checked_sub(main_us).ok_or("the clock is wrong")?;
         let transfer = Transfer {
             show: show.ok_or("there is no show yet")?.clone(),
             live: decode(live)?,
-            offset_us: now_us.checked_sub(main_us).ok_or("the clock is wrong")?,
+            offset_us,
         };
         self.stage.take_over(transfer, now_us)?;
+        self.main_offset_us = Some(offset_us);
         self.main_show = new.or(self.main_show.take());
         self.send_held(now_us)?;
         Ok(Answer::Done)
+    }
+
+    /// See [`Request::Check`]. The moment is moved by the same difference of
+    /// the clocks as the state was, so how well that is known does not matter.
+    fn check(&self, main: &Check) -> Result_<Answer> {
+        let offset = self.main_offset_us.ok_or("there is no state yet")?;
+        let at = main.at_us.checked_add(offset).ok_or("the clock is wrong")?;
+        let (compared, differ) = main.compare(&self.stage.levels_at(at)?);
+        Ok(Answer::Checked { compared, differ })
+    }
+
+    /// See [`Request::Take`]. One that fails changes nothing.
+    fn take(&mut self, file: Option<PathBuf>, door: &Door) -> Result_<Answer> {
+        if !door.loaded.load(Ordering::SeqCst) || self.held.is_some() {
+            return Err("there is no state to take over yet".into());
+        }
+        let mut config = self.config.clone();
+        config.backup = false;
+        config.file = None;
+        if let Some(send) = &mut config.send {
+            // It is one under that of the main computer.
+            send.priority = send.priority.saturating_add(1);
+            let file = file.ok_or("an engine that sends needs a file")?;
+            write_address(&file, &self.address).map_err(|e| {
+                format!("an engine may already be sending on this computer, --stop-engine ends it: {}: {e}", file.display())
+            })?;
+            if let Err(e) = self.stage.lead(send.priority) {
+                let _ = std::fs::remove_file(&file);
+                return Err(e);
+            }
+            config.file = Some(file);
+        }
+        // Before the old file goes, so that a crash now leaves it findable.
+        tell(CONFIG, &config);
+        self.forget();
+        door.backup.store(false, Ordering::SeqCst);
+        *door.send() = config.send.clone();
+        self.config = config;
+        Ok(Answer::Done)
+    }
+
+    /// Whether what goes only as Art-Net is sent as that, which a backup does
+    /// not do.
+    fn artnet_alone(&self) -> bool {
+        self.config.send.as_ref().is_some_and(|s| s.to.is_none())
     }
 
     /// Nobody can find it any more.
@@ -348,8 +401,8 @@ impl Engine {
         let door = Arc::new(Door {
             address: self.address.clone(),
             show: Mutex::new(self.config.show.clone()),
-            send: self.config.send.clone(),
-            backup: self.config.backup,
+            send: Mutex::new(self.config.send.clone()),
+            backup: AtomicBool::new(self.config.backup),
             board: Arc::default(),
             offered: offering
                 .as_ref()
@@ -404,6 +457,7 @@ impl Engine {
 
         let mut kept = (0, 0);
         let mut kept_us = from_us;
+        let mut checked_us = from_us;
         // The last that was put on the board, and the count of changes then.
         let mut shown: Option<(u64, Snapshot)> = None;
         let period = Duration::from_secs(1) / self.config.rate;
@@ -439,7 +493,9 @@ impl Engine {
                                 | Request::ShowFile(_)
                                 | Request::Show(_)
                                 | Request::Follow(_)
-                                | Request::TakeOver { .. } => Err("not here".into()),
+                                | Request::Take { .. }
+                                | Request::TakeOver { .. }
+                                | Request::Check(_) => Err("not here".into()),
                             };
                             let _ = reply.send(answer);
                             used += begin.elapsed();
@@ -484,6 +540,8 @@ impl Engine {
                             }
                             answer
                         }
+                        Request::Take { file } => self.take(file, &door),
+                        Request::Check(main) => self.check(&main),
                         // The door has taken care of these.
                         Request::Set { .. }
                         | Request::Plugins(_)
@@ -527,6 +585,18 @@ impl Engine {
                         }
                         guard.keep(show, live);
                         (kept, kept_us) = (changes, now);
+                    }
+                    // Only of a frame of the state that backups have got: after
+                    // a change, not before that is on its way to them.
+                    if let Some(offering) = &door.offering {
+                        let loaded = door.loaded.load(Ordering::SeqCst);
+                        if loaded && changes == kept && now - checked_us >= CHECK_US {
+                            // A frame that could not be rendered is an old one.
+                            if let Some(units) = self.stage.levels(self.artnet_alone(), now) {
+                                offering.check(Check { at_us: now, units });
+                                checked_us = now;
+                            }
+                        }
                     }
                     if alone && start.elapsed() > ALONE {
                         let _ = self.stage.stop();
@@ -626,9 +696,9 @@ struct Door {
     address: Address,
     /// Which one it is now.
     show: Mutex<String>,
-    send: Option<crate::wire::Send>,
+    send: Mutex<Option<crate::wire::Send>>,
     /// See [`Config::backup`].
-    backup: bool,
+    backup: AtomicBool,
     board: Arc<Board>,
     offering: Option<Offering>,
     /// What the desk is told about it.
@@ -647,6 +717,10 @@ impl Door {
 
     fn name(&self) -> MutexGuard<'_, String> {
         self.show.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn send(&self) -> MutexGuard<'_, Option<crate::wire::Send>> {
+        self.send.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn who(&self, key: &str) -> Option<Who> {
@@ -721,7 +795,7 @@ impl Door {
         Ok(Welcome {
             offer: self.offered.clone().filter(|_| plugin.is_none()),
             show,
-            send: self.send.clone(),
+            send: self.send().clone(),
             loaded: self.loaded.load(Ordering::SeqCst),
             plugin,
         })
@@ -740,13 +814,21 @@ impl Door {
                 }
                 continue;
             }
-            let request = request.and_then(|r| desk_may(self.backup, &r).map(|()| r));
+            let backup = self.backup.load(Ordering::SeqCst);
+            let request = request.and_then(|r| desk_may(backup, &r).map(|()| r));
             let answer = request.and_then(|request| match request {
                 Request::Plugins(what) => self.manage(what),
                 Request::ShowFile(text) => self.show_file(&text),
                 Request::Set { .. } | Request::Show(_) | Request::Ask(Ask::Settings) => {
                     Err("only plugins do that".into())
                 }
+                Request::Ask(Ask::Backups) => match &self.offering {
+                    Some(offering) => Ok(Answer::Backups {
+                        follow: offering.backups(),
+                        ready: offering.readiness(),
+                    }),
+                    None => Err("it offers nothing to backups".into()),
+                },
                 request => ask(events, None, request),
             });
             if voice.answer(answer).is_err() {
@@ -965,7 +1047,7 @@ fn say_in_turn(stream: &Mutex<TcpStream>, line: &Line, is_on: impl Fn() -> bool)
 /// [`Request::TakeOver`], and only that one has it.
 fn desk_may(backup: bool, request: &Request) -> Result_<()> {
     let may = match request {
-        Request::TakeOver { .. } => backup,
+        Request::TakeOver { .. } | Request::Check(_) | Request::Take { .. } => backup,
         Request::Ask(_) | Request::Follow(_) | Request::Do(Do::Stop) => true,
         _ => !backup,
     };
@@ -979,13 +1061,16 @@ fn desk_may(backup: bool, request: &Request) -> Result_<()> {
 /// Whether a plugin with these rights may ask for this.
 pub fn allow(may: Rights, request: &Request) -> Result_<()> {
     let (allowed, right) = match request {
+        Request::Ask(Ask::Show | Ask::Backups) => return Err("only the desk may do that".into()),
         Request::Ask(_) | Request::Follow(_) | Request::Show(_) => return Ok(()),
         Request::Set { .. } => (may.values, "values"),
         Request::Do(Do::Blackout(_) | Do::Master(_) | Do::Submaster(..)) => (may.master, "master"),
         Request::Do(Do::Edit(_) | Do::Stop)
         | Request::Plugins(_)
         | Request::ShowFile(_)
-        | Request::TakeOver { .. } => return Err("only the desk may do that".into()),
+        | Request::Take { .. }
+        | Request::TakeOver { .. }
+        | Request::Check(_) => return Err("only the desk may do that".into()),
         Request::Do(_) => (may.play, "play"),
     };
     let missing = || format!("this plugin may not do that, it needs the right {right}");
@@ -1064,6 +1149,12 @@ mod tests {
             assert!(desk_may(true, &request).is_err(), "{request:?}");
             assert!(desk_may(false, &request).is_ok(), "{request:?}");
         }
+        let check = Request::Check(Check {
+            at_us: 0,
+            units: Vec::new(),
+        });
+        assert!(desk_may(true, &check).is_ok());
+        assert!(desk_may(false, &check).is_err());
         assert!(desk_may(true, &take).is_ok());
         assert!(desk_may(false, &take).is_err());
         let all = Rights {

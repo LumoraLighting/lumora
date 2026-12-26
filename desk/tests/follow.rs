@@ -20,6 +20,8 @@ use common::{Desk, Stage, DIMMER, PLAY};
 
 const SHOW: &str = "f all\ndimmer 100\nstore 1\ncyan 100\ndimmer 40\nstore 2\nclear\nsave\n";
 const CYAN: usize = 126 + 13;
+/// Where unit 1 is in a packet for universe 1.
+const UNIT_1: std::ops::Range<usize> = 126..126 + 54;
 
 /// The line between the two, on this computer.
 struct Line {
@@ -170,12 +172,26 @@ impl Drop for Backup {
 
 /// A main computer that offers its state, and the key for it.
 fn main_computer(stage: &Stage, priority: &str) -> (Desk, SocketAddr, String) {
+    main_with(stage, priority, &[])
+}
+
+fn main_with(stage: &Stage, priority: &str, more: &[&str]) -> (Desk, SocketAddr, String) {
     // Free a moment ago.
     let free = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = free.local_addr().unwrap();
     drop(free);
+    main_at(stage, at, priority, more)
+}
+
+fn main_at(
+    stage: &Stage,
+    at: SocketAddr,
+    priority: &str,
+    more: &[&str],
+) -> (Desk, SocketAddr, String) {
     let mut c = stage.send("a.json");
-    c.args(["--offer", &at.to_string(), "--priority", priority]);
+    c.args(["--offer", &at.to_string(), "--priority", priority])
+        .args(more);
     let mut desk = Desk::open(c);
     let out = desk.until("It is not encrypted");
     let key = out.split("with the key ").nth(1).unwrap();
@@ -506,5 +522,566 @@ fn the_place_of_a_silent_or_ended_backup_is_free() {
     same_light(&main, &first);
     hung.say("q\n");
     hung.until("The backup has stopped");
+    desk.say("q\n");
+}
+
+/// Wait until the copy of the show has `marker`, which was done last.
+#[track_caller]
+fn copied(backup: &Stage, marker: &str) -> PathBuf {
+    let copy = backup.home.join("backup/show-1.json");
+    let start = Instant::now();
+    while !std::fs::read_to_string(&copy).is_ok_and(|t| t.contains(marker)) {
+        assert!(start.elapsed() < Duration::from_secs(10), "no copy");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    copy
+}
+
+/// All packets that come, from now until it is ended.
+struct Recorder {
+    packets: Arc<Mutex<Vec<Vec<u8>>>>,
+    done: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Recorder {
+    fn start(stage: &Stage) -> Recorder {
+        stage.drain();
+        let rx = stage.rx.try_clone().unwrap();
+        let packets: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let done: Arc<AtomicBool> = Arc::default();
+        let (all, end) = (packets.clone(), done.clone());
+        let thread = std::thread::spawn(move || {
+            let mut buffer = [0; 1024];
+            while !end.load(Ordering::SeqCst) {
+                // The socket has a timeout, so this ends.
+                let Ok(n) = rx.recv(&mut buffer) else { break };
+                all.lock().unwrap().push(buffer[..n].to_vec());
+            }
+        });
+        Recorder {
+            packets,
+            done,
+            thread,
+        }
+    }
+
+    /// Wait for this many more with this priority.
+    #[track_caller]
+    fn wait(&self, priority: u8, count: usize) {
+        let start = Instant::now();
+        let from = self.packets.lock().unwrap().len();
+        let found = || {
+            let packets = self.packets.lock().unwrap();
+            packets[from..]
+                .iter()
+                .filter(|p| p[108] == priority)
+                .count()
+        };
+        while found() < count {
+            assert!(start.elapsed() < Duration::from_secs(10), "no {priority}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn end(self) -> Vec<Vec<u8>> {
+        self.done.store(true, Ordering::SeqCst);
+        self.thread.join().unwrap();
+        std::mem::take(&mut self.packets.lock().unwrap())
+    }
+}
+
+/// What a receiver saw across a take: one source that never stopped, first
+/// under the main computer and then with its priority, and nothing moved but
+/// what was on its way.
+fn went_on(packets: &[Vec<u8>]) {
+    let mut universes = std::collections::BTreeMap::<u8, Vec<&Vec<u8>>>::new();
+    for p in packets {
+        universes.entry(p[114]).or_default().push(p);
+    }
+    for (universe, all) in universes {
+        for two in all.windows(2) {
+            let (a, b) = (two[0], two[1]);
+            assert_eq!(b[112] & 0x40, 0, "a stream ended");
+            assert_eq!(a[22..38], b[22..38], "another source");
+            assert_eq!(a[111].wrapping_add(1), b[111], "not in step");
+            assert!(a[108] <= b[108], "the priority went back");
+        }
+        assert_eq!((all[0][108], all[all.len() - 1][108]), (99, 100));
+        // Only unit 1 fades. All else stands still.
+        let moves = |at: usize| universe == 1 && UNIT_1.contains(&at);
+        for p in &all {
+            for at in (126..p.len()).filter(|&at| !moves(at)) {
+                assert_eq!(p[at], all[0][at], "universe {universe} slot {at}");
+            }
+        }
+        if universe == 1 {
+            let last = all[all.len() - 1];
+            assert!(all[0][DIMMER] > last[DIMMER] && all[0][CYAN] < last[CYAN]);
+            // The fade goes on where it was.
+            for two in all.windows(2) {
+                let step = |at: usize| i16::from(two[1][at]) - i16::from(two[0][at]);
+                assert!((-3..=0).contains(&step(DIMMER)), "{}", step(DIMMER));
+                assert!((0..=3).contains(&step(CYAN)), "{}", step(CYAN));
+            }
+        }
+    }
+}
+
+#[test]
+fn backup_take_goes_on_from_what_is_on_stage() {
+    let main = Stage::new("taken main");
+    let spare = Stage::new("taking backup");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_computer(&main, "100");
+    let line = Line::to(at);
+    line.freeze(true);
+    let mut backup = Backup::open(&spare, line.at, &key);
+    backup.until("Nothing is sent before");
+    // Without a state there is nothing to take over.
+    backup.say("backup take\n");
+    backup.until("NOT TAKEN OVER: no state");
+    line.freeze(false);
+    backup.until("FOLLOWING");
+
+    // Cue 2 moves only unit 1, slowly, so all else must stand still.
+    desk.say("f all\ndimmer 100\nstore 1\nf 1\ncyan 100\ndimmer 40\nstore 2\nclear\n");
+    desk.say("time 2 60 60\nf all\ngroup 7 odd\nsubmaster band\n");
+    desk.say("effect 2 new absolute dimmer\nc 1\nf 2\nmagenta 50\nmaster 90\n");
+    // And more of what a show has, none of which is to be taken for a change.
+    desk.say("speedmaster 2 90\nf 3\ndimmer 30\npreset low\nstore 3\nclear\n");
+    desk.say("list 2 second\nf 4\ndimmer 70\neffect 2\nstore 1\npriority 7\nmix highest\n");
+    desk.say("fader linear 2\nc 1 2\nclear\nlist 1\nf 2\nmagenta 50\n");
+    desk.say("name cue 2 final\nsave\n");
+    copied(&spare, "final");
+    desk.say("r 2\nc 1\n");
+    main.wait_until(CYAN, |v| v == 0);
+    desk.say("c 2\n");
+    main.wait_until(CYAN, |v| v > 0);
+    spare.wait_until(CYAN, |v| v > 0);
+
+    let seen = Recorder::start(&spare);
+    seen.wait(99, 10);
+    desk.say("q\n");
+    backup.until("THE MAIN COMPUTER IS GONE");
+    backup.say("s\nbackup take\n");
+    backup.until("The main computer is NOT there");
+    let out = backup.until("TAKEN OVER. This is an ordinary desk");
+    assert!(out.contains("must be stopped"), "{out}");
+    assert!(!out.contains("WARNING"), "{out}");
+    let out = backup.until("Enter or g");
+    assert!(out.contains("sACN priority 100"), "{out}");
+    seen.wait(100, 40);
+    went_on(&seen.end());
+    assert!(spare.home.join("engine.json").exists());
+    assert!(!spare.home.join(BACKUP_ENGINE).exists());
+
+    // It is an ordinary desk now.
+    backup.say("backup take\n");
+    backup.until("this is not a backup");
+    backup.say("master 100\nc 1\n");
+    spare.wait_for(DIMMER, 255);
+    spare.wait_for(CYAN, 0);
+    let now = values(&frames(&spare));
+
+    // An engine that crashes does not come back as a backup.
+    let killed = Command::new("kill")
+        .args(["-9", &worker(&spare, "engine.json").to_string()])
+        .status();
+    assert!(killed.unwrap().success());
+    backup.until("was started again");
+    assert_eq!(values(&frames(&spare)), now);
+    assert_eq!(spare.packet().0[108], 100);
+    backup.say("c 2\n");
+    spare.wait_until(CYAN, |v| v > 0);
+    backup.say("q!\n");
+    while !spare.packet().1 {}
+    assert!(backup.child.wait().unwrap().success());
+    assert!(!spare.home.join("engine.json").exists());
+}
+
+/// What the control page of this computer is told about backups.
+fn page_backups(port: u16) -> serde_json::Value {
+    page(port)["backups"].clone()
+}
+
+fn page(port: u16) -> serde_json::Value {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let ask = format!("GET /state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    s.write_all(ask.as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let body = out.split_once("\r\n\r\n").unwrap().1;
+    serde_json::from_str(body).unwrap()
+}
+
+#[test]
+fn a_take_warns_if_the_main_is_heard_and_each_sees_the_other() {
+    use serde_json::json;
+    let main = Stage::new("heard main");
+    let spare = Stage::new("warned backup");
+    let dry = Stage::new("dry backup");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_with(&main, "100", &["--ui", "0"]);
+    let out = desk.until("Control page: http://127.0.0.1:");
+    let port = out.rsplit("127.0.0.1:").next().unwrap();
+    let port: u16 = port.trim().trim_end_matches('/').parse().unwrap();
+    assert_eq!(page_backups(port), json!({ "follow": 0, "lost": false }));
+    desk.say(SHOW);
+    desk.say("c 1\nname cue 2 final\nsave\n");
+
+    let mut backup = Backup::open(&spare, at, &key);
+    backup.until("FOLLOWING");
+    desk.until("Backups that follow: 1");
+    copied(&spare, "final");
+    // A dry run takes over as one.
+    let mut c = Command::new(PLAY);
+    c.env("LUMORA_HOME", &dry.home)
+        .args(["--backup", &at.to_string(), "--key", &key]);
+    let mut looking = Backup::start(c);
+    looking.until("FOLLOWING");
+    desk.until("Backups that follow: 2");
+    assert_eq!(page_backups(port), json!({ "follow": 2, "lost": false }));
+    copied(&dry, "final");
+    looking.say("backup take\n");
+    let out = looking.until("Dry run: nothing is sent");
+    assert!(out.contains("TAKEN OVER"), "{out}");
+    desk.until("A BACKUP IS LOST. Backups that follow: 1");
+    assert_eq!(page_backups(port), json!({ "follow": 1, "lost": true }));
+    looking.say("q!\n");
+
+    backup.say("s\nbackup take\n");
+    backup.until("The main computer is there");
+    let out = backup.until("TAKEN OVER");
+    assert!(
+        out.contains("WARNING: THE MAIN COMPUTER IS STILL HEARD"),
+        "{out}"
+    );
+    desk.until("A BACKUP IS LOST. Backups that follow: 0");
+    assert_eq!(page_backups(port), json!({ "follow": 0, "lost": true }));
+    spare.drain();
+    let start = Instant::now();
+    while spare.packet().0[108] != 100 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    // Only the computer of a backup can.
+    desk.say("backup take\n");
+    desk.until("this is not a backup");
+    backup.say("q!\n");
+    while !spare.packet().1 {}
+    desk.say("q\n");
+}
+
+#[test]
+fn a_take_that_fails_leaves_the_backup_following() {
+    let main = Stage::new("main beside");
+    let _cleanup = Cleanup(main.home.clone());
+    let spare = Stage {
+        home: main.home.clone(),
+        rx: std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+    };
+    spare
+        .rx
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    // It has no home of its own to stop an engine in.
+    let spare = std::mem::ManuallyDrop::new(spare);
+    let (mut desk, at, key) = main_computer(&main, "100");
+    desk.say(SHOW);
+    desk.say("c 1\nname cue 2 final\nsave\n");
+    let mut backup = Backup::open(&spare, at, &key);
+    backup.until("FOLLOWING");
+    copied(&spare, "final");
+
+    backup.say("backup take\n");
+    let out = backup.until("This stays a backup");
+    assert!(out.contains("still sends on this computer"), "{out}");
+    assert_eq!(spare.packet().0[108], 99);
+    desk.say("c 2\n");
+    spare.wait_for(CYAN, 255);
+    same_light(&main, &spare);
+    backup.say("s\nq\n");
+    backup.until("Following the main computer");
+    backup.until("The backup has stopped");
+    desk.say("q\n");
+}
+
+/// Also after the backup program was started again without the main computer.
+#[test]
+fn a_copy_that_is_not_what_is_on_stage_is_taken_only_anyway() {
+    let main = Stage::new("main with a change");
+    let spare = Stage::new("backup with another copy");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_computer(&main, "100");
+    desk.say(SHOW);
+    desk.say("c 1\nname cue 2 final\nsave\n");
+    main.wait_for(DIMMER, 255);
+    let mut backup = Backup::open(&spare, at, &key);
+    backup.until("FOLLOWING");
+    let copy = copied(&spare, "final");
+    spare.wait_for(DIMMER, 255);
+    desk.say("q\n");
+    backup.until("THE MAIN COMPUTER IS GONE");
+    drop(backup);
+    let text = std::fs::read_to_string(&copy).unwrap();
+    std::fs::write(&copy, text.replace("final", "older")).unwrap();
+    let now = values(&frames(&spare));
+
+    let mut backup = Backup::open(&spare, at, &key);
+    backup.until("goes on sending the last state");
+    backup.say("backup take\n");
+    let out = backup.until("This stays a backup");
+    assert!(out.contains("the cue lists differ"), "{out}");
+    assert_eq!(values(&frames(&spare)), now);
+    assert_eq!(spare.packet().0[108], 99);
+    backup.say("backup take anyway\n");
+    backup.until("Enter or g");
+    spare.drain();
+    let start = Instant::now();
+    while spare.packet().0[108] != 100 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    assert_eq!(values(&frames(&spare)), now);
+
+    // As on a backup, only q ends what is sent, not the end of the input.
+    drop(backup.child.stdin.take());
+    backup.until("No more input. The desk goes on");
+    for _ in 0..10 {
+        assert_eq!(values(&frames(&spare)), now);
+    }
+    assert!(backup.child.try_wait().unwrap().is_none());
+    drop(backup);
+    assert_eq!(values(&frames(&spare)), now);
+    assert!(spare.stop_engine().contains("has stopped"));
+    while !spare.packet().1 {}
+}
+
+#[test]
+fn art_net_is_sent_once_the_backup_has_taken_over() {
+    let main = Stage::new("main with art-net");
+    let spare = Stage::new("backup with art-net");
+    let _cleanup = Cleanup(spare.home.clone());
+    let node = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (mut desk, at, key) = main_computer(&main, "100");
+    desk.say(SHOW);
+    let sacn = spare.rx.local_addr().unwrap();
+    let artnet = node.local_addr().unwrap();
+    desk.say(&format!(
+        "output all sacn {sacn}\noutput 1 add artnet {artnet}\nname cue 2 final\nsave\n"
+    ));
+    let mut c = Command::new(PLAY);
+    c.env("LUMORA_HOME", &spare.home)
+        .args(["--backup", &at.to_string(), "--key", &key])
+        .args(["--send", "--interface", "127.0.0.1"]);
+    let mut backup = Backup::start(c);
+    backup.until("FOLLOWING");
+    copied(&spare, "final");
+    spare.wait_until(DIMMER, |_| true);
+    desk.say("q\n");
+    backup.until("THE MAIN COMPUTER IS GONE");
+    node.set_nonblocking(true).unwrap();
+    assert!(node.recv(&mut [0; 1024]).is_err());
+
+    backup.say("backup take\n");
+    backup.until("Enter or g");
+    node.set_nonblocking(false).unwrap();
+    node.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut packet = [0; 1024];
+    node.recv(&mut packet).unwrap();
+    assert_eq!(&packet[..8], b"Art-Net\0");
+    backup.say("q!\n");
+    while !spare.packet().1 {}
+}
+
+#[test]
+fn a_main_that_refuses_the_backup_is_said_to_be_there() {
+    let main = Stage::new("main with a new key");
+    let spare = Stage::new("backup with the old key");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_computer(&main, "100");
+    desk.say(SHOW);
+    let mut backup = Backup::open(&spare, at, &key);
+    backup.until("FOLLOWING");
+    desk.say("q\n");
+    backup.until("THE MAIN COMPUTER IS GONE");
+    assert!(desk.child.wait().unwrap().success());
+    let (mut desk, _, _) = main_at(&main, at, "100", &[]);
+    backup.until("did not accept the key");
+    backup.say("s\n");
+    let out = backup.until("goes on by itself from the last state");
+    assert!(out.contains("IS THERE, BUT REFUSES"), "{out}");
+    assert!(!out.contains("GONE") && !out.contains("NOT there"), "{out}");
+    backup.say("q\n");
+    backup.until("The backup has stopped");
+    desk.say("q\n");
+}
+
+#[test]
+fn an_old_main_that_comes_back_after_a_take_is_told_of() {
+    let main = Stage::new("main that comes back");
+    let spare = Stage::new("backup that took over");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_computer(&main, "100");
+    desk.say(SHOW);
+    desk.say("c 1\nname cue 2 final\nsave\n");
+    let line = Line::to(at);
+    let mut backup = Backup::open(&spare, line.at, &key);
+    backup.until("FOLLOWING");
+    copied(&spare, "final");
+    line.freeze(true);
+    backup.until("THE MAIN COMPUTER IS GONE");
+    backup.say("backup take\n");
+    let out = backup.until("Enter or g");
+    assert!(!out.contains("STILL HEARD"), "{out}");
+    line.freeze(false);
+    backup.until("THE OLD MAIN COMPUTER IS HEARD");
+    // Nothing is taken from it, and the desk goes on.
+    backup.say("s\nq!\n");
+    while !spare.packet().1 {}
+    desk.say("q\n");
+}
+
+/// Passes on what the main computer says, and while `on` with a master that is
+/// nearly down, so that the backup gets another state than the main has.
+fn dimming(main: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let on: Arc<AtomicBool> = Arc::default();
+    let dim = on.clone();
+    // These threads end with the test.
+    std::thread::spawn(move || {
+        for from in listener.incoming().flatten() {
+            let Ok(to) = TcpStream::connect(main) else {
+                continue;
+            };
+            let (mut up, mut said) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut up, &mut said);
+                let _ = said.shutdown(Shutdown::Both);
+            });
+            let (dim, mut down) = (dim.clone(), from);
+            std::thread::spawn(move || {
+                for line in BufReader::new(to).lines().map_while(Result::ok) {
+                    let line = match dim.load(Ordering::SeqCst) {
+                        true => line.replace("\"master\":65535", "\"master\":1000"),
+                        false => line,
+                    };
+                    if writeln!(down, "{line}").is_err() {
+                        break;
+                    }
+                }
+                let _ = down.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (at, on)
+}
+
+/// Wait for the control page of the main computer to say this of its backup.
+#[track_caller]
+fn page_says(port: u16, wanted: &str) {
+    let start = Instant::now();
+    loop {
+        let said = page(port)["backup_ready"].clone();
+        if said == wanted {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "still {said}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn both_say_whether_the_backup_is_in_step() {
+    const READY: &str = "BACKUP READY";
+    const DIFFERS: &str = "BACKUP NOT READY: what the backup sends differs from the main computer";
+    const OLD: &str = "BACKUP NOT READY: the state of the backup is more than three seconds old";
+    let main = Stage::new("main in step");
+    let spare = Stage::new("backup in step");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_with(&main, "100", &["--ui", "0"]);
+    let out = desk.until("Control page: http://127.0.0.1:");
+    let port = out.rsplit("127.0.0.1:").next().unwrap();
+    let port: u16 = port.trim().trim_end_matches('/').parse().unwrap();
+    desk.say(SHOW);
+    desk.say("c 1\n");
+    main.wait_for(DIMMER, 255);
+    assert_eq!(page(port)["backup_ready"], serde_json::Value::Null);
+
+    let line = Line::to(at);
+    let (through, dim) = dimming(line.at);
+    let mut backup = Backup::open(&spare, through, &key);
+    backup.until(READY);
+    page_says(port, READY);
+    desk.until(READY);
+
+    // The backup gets another state.
+    dim.store(true, Ordering::SeqCst);
+    desk.say("c 2\n");
+    backup.until(DIFFERS);
+    page_says(port, DIFFERS);
+    desk.until(DIFFERS);
+    // The main computer sends as before.
+    main.wait_for(CYAN, 255);
+    assert_eq!(main.packet().0[DIMMER], 102);
+    backup.say("s\n");
+    backup.until(DIFFERS);
+
+    dim.store(false, Ordering::SeqCst);
+    desk.say("c 1\n");
+    backup.until(READY);
+    page_says(port, READY);
+    desk.until(READY);
+    same_light(&main, &spare);
+
+    // Nothing comes through, in either direction.
+    line.freeze(true);
+    page_says(port, OLD);
+    desk.until(OLD);
+    backup.until("BACKUP NOT READY");
+    line.freeze(false);
+    backup.until(READY);
+    page_says(port, READY);
+
+    // After a new connection it is not ready before something has matched.
+    dim.store(true, Ordering::SeqCst);
+    line.freeze(true);
+    backup.until("THE MAIN COMPUTER IS GONE");
+    line.freeze(false);
+    let out = backup.until(DIFFERS);
+    assert!(!out.contains(READY), "{out}");
+    backup.say("q\n");
+    backup.until("The backup has stopped");
+    desk.say("q\n");
+}
+
+/// Its packets go to the broadcast address of loopback, which the system
+/// refuses, so nothing is sent at all.
+#[test]
+fn a_backup_that_cannot_send_is_not_ready() {
+    const CANNOT: &str = "BACKUP NOT READY: the backup cannot send";
+    let main = Stage::new("main of a mute backup");
+    let spare = Stage::new("mute backup");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_with(&main, "100", &["--ui", "0"]);
+    let out = desk.until("Control page: http://127.0.0.1:");
+    let port = out.rsplit("127.0.0.1:").next().unwrap();
+    let port: u16 = port.trim().trim_end_matches('/').parse().unwrap();
+    desk.say(SHOW);
+    desk.say("c 1\n");
+    let mut c = Command::new(PLAY);
+    c.env("LUMORA_HOME", &spare.home)
+        .args(["--backup", &at.to_string(), "--key", &key])
+        .args(["--send", "--interface", "127.0.0.1"])
+        .args(["--unicast", "127.255.255.255:9"]);
+    let mut backup = Backup::start(c);
+    backup.until(CANNOT);
+    page_says(port, CANNOT);
+    desk.until(CANNOT);
+    backup.say("s\n");
+    backup.until(CANNOT);
+    backup.say("q\n");
+    backup.until("The backup has stopped");
     desk.say("q\n");
 }

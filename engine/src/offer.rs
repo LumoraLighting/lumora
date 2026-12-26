@@ -2,7 +2,8 @@
 //!
 //! A backup connects and shows that it has the key, see [`BackupHello`]. From
 //! then on it only gets lines, each an [`Offered`], and nothing that it sends is
-//! read, except as a sign that one that sends is still there. The key itself never crosses the network: each side answers a number
+//! read, except as a sign that one that sends is still there and whether it is
+//! ready, which is shown and has no other effect. The key itself never crosses the network: each side answers a number
 //! of the other one with an HMAC-SHA256 that only one with the key can make.
 //! Nothing is encrypted.
 //!
@@ -20,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use crate::stage::{Live, Loaded};
 use crate::wire::{
-    decode, encode, BackupHello, BackupProof, MainChallenge, MainProof, Offer, VERSION,
+    decode, encode, BackupHello, BackupProof, Check, MainChallenge, MainProof, Offer, Readiness,
+    OLD, VERSION,
 };
 
 /// The longest line before a backup has shown that it has the key.
@@ -73,6 +75,8 @@ struct Latest {
     show: (u64, Arc<str>),
     live: (u64, Arc<str>),
     file: (u64, Arc<str>),
+    /// Of the latest live state, and empty when there is a newer one.
+    check: (u64, Arc<str>),
 }
 
 /// The counts in [`Latest`] of what one backup has got.
@@ -81,6 +85,13 @@ struct Got {
     show: u64,
     live: u64,
     file: u64,
+    check: u64,
+}
+
+/// What goes to the thread that makes text.
+enum Publish {
+    State(Option<Loaded>, Box<Live>),
+    Check(Check),
 }
 
 struct Shared {
@@ -103,8 +114,13 @@ struct Follows {
     stream: TcpStream,
     /// [`BackupHello::sends`]
     sends: Option<String>,
-    /// When it was last heard.
-    heard: Arc<Mutex<Instant>>,
+    heard: Arc<Mutex<Heard>>,
+}
+
+/// When a backup was last heard, and what it said of itself.
+struct Heard {
+    at: Instant,
+    ready: Option<Readiness>,
 }
 
 const ONE_SENDS: &str = "another backup that sends is following it, and two would send at the same priority. Quit that one first, or follow without --send";
@@ -123,7 +139,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What an engine offers. It ends when this is dropped.
 pub struct Offering {
     shared: Arc<Shared>,
-    states: Sender<(Option<Loaded>, Live)>,
+    states: Sender<Publish>,
     address: SocketAddr,
 }
 
@@ -161,17 +177,28 @@ impl Offering {
             backups: Mutex::default(),
             closed: AtomicBool::new(false),
         });
-        let (states, rx) = mpsc::channel::<(Option<Loaded>, Live)>();
+        let (states, rx) = mpsc::channel::<Publish>();
         std::thread::spawn({
             let shared = shared.clone();
             move || {
-                while let Ok((mut show, mut live)) = rx.recv() {
-                    // Only the latest matters.
-                    for (newer, now) in rx.try_iter() {
-                        show = newer.or(show);
-                        live = now;
+                while let Ok(first) = rx.recv() {
+                    // Only the latest matters, and a check only after its state.
+                    let (mut state, mut check) = (None, None);
+                    for next in std::iter::once(first).chain(rx.try_iter()) {
+                        match next {
+                            Publish::State(show, live) => {
+                                let old = state.and_then(|(show, _)| show);
+                                (state, check) = (Some((show.or(old), live)), None);
+                            }
+                            Publish::Check(new) => check = Some(new),
+                        }
                     }
-                    shared.put(show, &live);
+                    if let Some((show, live)) = state {
+                        shared.put(show, &live);
+                    }
+                    if let Some(check) = check {
+                        shared.put_check(&check);
+                    }
                 }
             }
         });
@@ -190,15 +217,33 @@ impl Offering {
         self.address
     }
 
-    /// How many backups there are.
+    /// How many backups there are. One that sends and has been silent for some
+    /// seconds is taken to be lost, also while its connection is there.
     pub fn backups(&self) -> usize {
-        lock(&self.shared.backups).len()
+        let there = |b: &&Follows| b.sends.is_none() || lock(&b.heard).at.elapsed() < SILENT;
+        lock(&self.shared.backups).iter().filter(there).count()
+    }
+
+    /// How the backup that sends is, if there is one: what it last said, or
+    /// that this is old.
+    pub fn readiness(&self) -> Option<Readiness> {
+        let backups = lock(&self.shared.backups);
+        let heard = lock(&backups.iter().find(|b| b.sends.is_some())?.heard);
+        Some(match heard.at.elapsed() < OLD {
+            true => heard.ready.unwrap_or(Readiness::Waiting),
+            false => Readiness::Old,
+        })
+    }
+
+    /// What is sent at a moment of the state that was published last.
+    pub fn check(&self, check: Check) {
+        let _ = self.states.send(Publish::Check(check));
     }
 
     /// The state of one moment, with the show if that has changed. It only
     /// hands it over, so it is quick.
     pub fn publish(&self, show: Option<Loaded>, live: Live) {
-        let _ = self.states.send((show, live));
+        let _ = self.states.send(Publish::State(show, Box::new(live)));
     }
 
     /// The show file of the desk, as a JSON string.
@@ -236,6 +281,15 @@ impl Shared {
             latest.show = (latest.show.0 + 1, show.into());
         }
         latest.live = (latest.live.0 + 1, live.into());
+        latest.check.1 = "".into();
+        drop(latest);
+        self.new.notify_all();
+    }
+
+    fn put_check(&self, check: &Check) {
+        let Ok(check) = encode(check) else { return };
+        let mut latest = lock(&self.latest);
+        latest.check = (latest.check.0 + 1, check.into());
         drop(latest);
         self.new.notify_all();
     }
@@ -254,13 +308,19 @@ impl Shared {
             let latest = lock(&self.latest);
             let waited = self.new.wait_timeout_while(latest, wait, |l| {
                 // Nothing before the first state, also not the show file.
-                let new = l.show.0 > got.show || l.live.0 > got.live || l.file.0 > got.file;
+                let new = l.show.0 > got.show
+                    || l.live.0 > got.live
+                    || l.file.0 > got.file
+                    || l.check.0 > got.check;
                 !(l.show.0 > 0 && new) && !self.closed.load(Ordering::SeqCst)
             });
             let latest = waited.unwrap_or_else(PoisonError::into_inner).0;
             let show = (latest.show.0 > got.show).then(|| latest.show.1.clone());
             let live = (latest.show.0 > 0 && latest.live.0 > got.live).then(|| latest.live.clone());
             let file = (latest.show.0 > 0 && latest.file.0 > got.file).then(|| latest.file.clone());
+            // With the state that it is of, or after it.
+            let check =
+                (latest.show.0 > 0 && latest.check.0 > got.check).then(|| latest.check.clone());
             got.show = latest.show.0;
             drop(latest);
             match (show, live) {
@@ -274,6 +334,12 @@ impl Shared {
                     send(stream, &["{\"Live\":", &live, "}\n"])?;
                 }
                 _ => {}
+            }
+            if let Some((count, check)) = check {
+                got.check = count;
+                if !check.is_empty() {
+                    send(stream, &["{\"Check\":", &check, "}\n"])?;
+                }
             }
             if let Some((count, file)) = file {
                 got.file = count;
@@ -372,7 +438,10 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
     }
     let Ok(copy) = stream.try_clone() else { return };
     let sends = hello.sends.is_some();
-    let heard = Arc::new(Mutex::new(Instant::now()));
+    let heard = Arc::new(Mutex::new(Heard {
+        at: Instant::now(),
+        ready: None,
+    }));
     let follows = Follows {
         id,
         stream: copy,
@@ -398,14 +467,21 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
     lock(&shared.backups).retain(|other| other.id != id);
 }
 
-/// Note when something comes from a backup that sends.
-fn hear(mut from: &TcpStream, heard: &Mutex<Instant>) {
+/// Note when something comes from a backup that sends, and the last of what it
+/// says of itself. All else in it is nothing but a sign that it is there.
+fn hear(mut from: &TcpStream, heard: &Mutex<Heard>) {
     if from.set_read_timeout(None).is_err() {
         return;
     }
     let mut buffer = [0; 64];
-    while let Ok(1..) = from.read(&mut buffer) {
-        *lock(heard) = Instant::now();
+    while let Ok(n @ 1..) = from.read(&mut buffer) {
+        let ready = buffer[..n]
+            .iter()
+            .rev()
+            .find_map(|&b| Readiness::from_code(b));
+        let mut heard = lock(heard);
+        heard.at = Instant::now();
+        heard.ready = ready.or(heard.ready);
     }
 }
 
@@ -414,7 +490,8 @@ fn let_in(shared: &Shared, new: Follows) -> Result<(), &'static str> {
     let mut backups = lock(&shared.backups);
     if let Some(who) = &new.sends {
         let there = |b: &Follows| {
-            b.sends.as_ref().is_some_and(|other| other != who) && lock(&b.heard).elapsed() < SILENT
+            b.sends.as_ref().is_some_and(|other| other != who)
+                && lock(&b.heard).at.elapsed() < SILENT
         };
         if backups.iter().any(there) {
             return Err(ONE_SENDS);

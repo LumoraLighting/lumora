@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -48,7 +49,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 34;
+pub const VERSION: u32 = 35;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -100,7 +101,8 @@ impl std::fmt::Debug for Offer {
 /// [`MainChallenge`], the backup with a [`BackupProof`], and only if that is
 /// right the main computer with a [`MainProof`]. From then on it sends lines of
 /// [`Offered`]. It reads nothing more, except that a backup that sends says now
-/// and then that it is there.
+/// and then that it is there: an empty line, or one with the
+/// [`Readiness::code`] of how it is.
 ///
 /// A proof is the HMAC-SHA256 in hex, with the key as it is written, of
 /// `lumora SIDE BACKUPNONCE MAINNONCE`, where SIDE is `backup` or `main`.
@@ -154,6 +156,105 @@ pub enum Offered {
     Live(Box<Live>),
     /// The show file of the desk, as it was last saved or autosaved.
     File(String),
+    /// What the main computer sends at a moment, to compare with. It is of the
+    /// latest state before it.
+    Check(Check),
+}
+
+/// A comparison that is older than this says nothing about now.
+pub const OLD: Duration = Duration::from_secs(3);
+/// How far apart two coarse channels of the same moment may be. Both are worked
+/// out on the same difference of the clocks, so fades, effects and chasers give
+/// the same, and this is only room for rounding. 2 steps of 256 are not.
+const TOLERANCE: u8 = 1;
+
+/// What an engine sends at one moment, without the fine channels. See
+/// [`crate::stage::Stage::levels`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    /// The moment, on the clock of the main computer.
+    pub at_us: i64,
+    /// The coarse channels of each unit of the patch, in order. None for one
+    /// that is not compared: a plugin holds a value of it, or it goes only as
+    /// Art-Net.
+    pub units: Vec<Option<Vec<u8>>>,
+}
+
+impl Check {
+    /// How many units are compared with `own`, and how many of them differ.
+    pub fn compare(&self, own: &[Option<Vec<u8>>]) -> (usize, usize) {
+        // With another patch they cannot be matched, and none is the same.
+        if self.units.len() != own.len() {
+            let all = self.units.len().max(own.len());
+            return (all, all);
+        }
+        let both = self.units.iter().zip(own);
+        let both = both.filter_map(|(a, b)| a.as_ref().zip(b.as_ref()));
+        both.fold((0, 0), |(all, differ), (a, b)| {
+            let apart =
+                a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > TOLERANCE);
+            (all + 1, differ + usize::from(apart))
+        })
+    }
+}
+
+/// Whether a backup is ready to take over, and if not, why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Readiness {
+    Ready,
+    /// Nothing has been compared yet.
+    Waiting,
+    /// What it sends differed several times in a row.
+    Differs,
+    /// Its state has not been confirmed for too long.
+    Old,
+    /// It does not take over the state of the main computer.
+    NotFollowing,
+    /// Its engine does not answer.
+    NoEngine,
+    /// Nothing that the main computer sends can be compared.
+    Unchecked,
+    /// Its output fails, so it could not take over.
+    CannotSend,
+}
+
+impl Readiness {
+    const ALL: [Readiness; 8] = [
+        Readiness::Ready,
+        Readiness::Waiting,
+        Readiness::Differs,
+        Readiness::Old,
+        Readiness::NotFollowing,
+        Readiness::NoEngine,
+        Readiness::Unchecked,
+        Readiness::CannotSend,
+    ];
+
+    /// One byte for the line that a backup sends.
+    pub fn code(self) -> u8 {
+        b'0' + self as u8
+    }
+
+    pub fn from_code(code: u8) -> Option<Readiness> {
+        Self::ALL.into_iter().find(|r| r.code() == code)
+    }
+}
+
+/// What both computers say. The words are never those of the other computer.
+impl std::fmt::Display for Readiness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let why = match self {
+            Readiness::Ready => return f.write_str("BACKUP READY"),
+            Readiness::Waiting => "nothing has been compared yet",
+            Readiness::Differs => "what the backup sends differs from the main computer",
+            Readiness::Old => "the state of the backup is more than three seconds old",
+            Readiness::NotFollowing => "the backup does not follow the main computer",
+            Readiness::NoEngine => "the engine of the backup does not answer",
+            Readiness::Unchecked => "nothing that the main computer sends can be compared",
+            Readiness::CannotSend => "the backup cannot send",
+        };
+        write!(f, "BACKUP NOT READY: {why}")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -276,6 +377,15 @@ pub enum Request {
     Show(Value),
     /// Tell what changes from now on, starting with how it is.
     Follow(Follow),
+    /// Stop being a backup: be an engine like any other from now on, which
+    /// sends with a priority one higher, so with that of the main computer, and
+    /// also as Art-Net. The light goes on. Only the desk of a backup may say
+    /// it, to an engine that has a state.
+    Take {
+        /// Where an engine that sends says how to reach it from now on. It must
+        /// not be there.
+        file: Option<PathBuf>,
+    },
     /// Be as the main computer is, see [`crate::stage::Stage::take_over`]. Only
     /// the desk of a backup may say it, to an engine with [`Config::backup`].
     TakeOver {
@@ -287,6 +397,10 @@ pub enum Request {
         /// own, so the desk need not.
         main_us: i64,
     },
+    /// Compare with what the main computer sends at a moment,
+    /// [`Offered::Check`], with [`Answer::Checked`]. Only the desk of a backup
+    /// may say it, to an engine that has taken over the state before it.
+    Check(Check),
 }
 
 /// This takes the place of what was followed before. Without topics it ends.
@@ -355,6 +469,11 @@ pub enum Ask {
     Programmer,
     /// [`Answer::Settings`], for the plugin that asks.
     Settings,
+    /// [`Answer::Show`], only for the desk.
+    Show,
+    /// [`Answer::Backups`], only for the desk of an engine that offers its
+    /// state.
+    Backups,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -546,6 +665,19 @@ pub struct Patched {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Answer {
     Done,
+    /// The show that the engine has, whole.
+    Show(Box<Edit>),
+    /// How many backups follow. One that sends and has fallen silent is not
+    /// counted. `ready` is how the one that sends is, if there is one.
+    Backups {
+        follow: usize,
+        ready: Option<Readiness>,
+    },
+    /// Of the units that were compared, how many differ.
+    Checked {
+        compared: usize,
+        differ: usize,
+    },
     /// What now holds the light down, after [`Do::Blackout`] and [`Do::Master`].
     Dark {
         blackout: bool,

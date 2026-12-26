@@ -4,9 +4,18 @@
 //! They are in `users.json` next to `apps.json`, not in the show. The file is
 //! read each time, so one who was removed is gone at once, also if another
 //! Lumora took them away.
+//!
+//! A user can be limited to some groups of units, families of attributes and
+//! cue lists. Without a limit they have all, and with an empty one nothing.
+//! They have the ids of groups and lists, and nothing is put in the show. One
+//! that the open show does not have gives nothing. Shows give the same ids, so
+//! in another show, or after Undo, an id can be that of another group or list,
+//! which is then the limit. Nothing goes by the limits yet.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use lumora_engine::cues::GROUPS;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -23,6 +32,113 @@ pub enum Order {
     List,
     Add(String, Right),
     Remove(String),
+    /// [`Order::List`], with what the open show calls what is in the limits.
+    ListIn(Names),
+    /// Limit a user. `said` is what to tell about it.
+    Limit {
+        user: String,
+        limit: Limit,
+        said: String,
+    },
+}
+
+/// A new limit of one kind. `None` takes it away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Limit {
+    Units(Option<Vec<String>>),
+    Attributes(Option<Vec<String>>),
+    Lists(Option<Vec<u64>>),
+}
+
+/// What the groups and cue lists of a show are called, by id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Names {
+    pub groups: BTreeMap<String, String>,
+    pub lists: BTreeMap<u64, String>,
+}
+
+/// What a limit is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    Units,
+    Attributes,
+    Lists,
+}
+
+impl Part {
+    fn from_word(word: &str) -> Option<Part> {
+        match word {
+            "units" => Some(Part::Units),
+            "attributes" => Some(Part::Attributes),
+            "lists" => Some(Part::Lists),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Part::Units => "units",
+            Part::Attributes => "attributes",
+            Part::Lists => "lists",
+        }
+    }
+}
+
+/// What the words after `user` mean.
+pub(crate) enum Reading {
+    /// As [`order`] reads them.
+    Plain(Option<Result<Order, String>>),
+    /// `NAME units|attributes|lists ITEMS`.
+    Limit {
+        user: String,
+        part: Part,
+        items: String,
+    },
+}
+
+/// Read the words after `user`, with the names of the users there are. A limit is
+/// for a user that there is, whose name is before the word, as it is or in
+/// double quotes. If the words can mean more than one thing, it is an error.
+pub(crate) fn reading(words: &str, users: &[String]) -> Result<Reading, String> {
+    let words = words.trim();
+    let mut limits = Vec::new();
+    let mut unknown = None;
+    let mut start = 0;
+    for piece in words.split_inclusive(char::is_whitespace) {
+        let at = start;
+        start += piece.len();
+        let Some(part) = Part::from_word(piece.trim_end()) else {
+            continue;
+        };
+        let (name, items) = (words[..at].trim_end(), words[start..].trim());
+        if name.is_empty() || items.is_empty() {
+            continue;
+        }
+        let quoted = name.strip_prefix('"').and_then(|n| n.strip_suffix('"'));
+        let is_it =
+            |user: &&String| same_name(user, name) || quoted.is_some_and(|q| same_name(user, q));
+        let mut found = users.iter().filter(is_it).peekable();
+        if found.peek().is_none() {
+            unknown.get_or_insert(quoted.unwrap_or(name));
+        }
+        limits.extend(found.map(|user| (user.clone(), part, items.to_string())));
+    }
+    let plain = order(words);
+    let also = match &plain {
+        Some(Ok(Order::Add(..))) => true,
+        Some(Ok(Order::Remove(name))) => users.iter().any(|u| same_name(u, name)),
+        _ => false,
+    };
+    if !limits.is_empty() && limits.len() + usize::from(also) > 1 {
+        return Err("this can mean more than one thing. Put the name of the user in double quotes, as in user \"Kim\" lists 2".into());
+    }
+    match (limits.pop(), unknown) {
+        (Some((user, part, items)), _) => Ok(Reading::Limit { user, part, items }),
+        (None, Some(name)) if plain.is_none() => {
+            Err(format!("there is no user {name}. users lists them"))
+        }
+        (None, _) => Ok(Reading::Plain(plain)),
+    }
 }
 
 /// `add NAME look|play|change` or `remove NAME`. A name can have spaces.
@@ -77,6 +193,49 @@ struct User {
     name: String,
     role: Right,
     key: String,
+    // Without a limit they are left out, so that older versions can read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    units: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attributes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lists: Option<Vec<u64>>,
+}
+
+/// The line of a user in `users`.
+fn line(user: &User, names: &Names) -> String {
+    let mut line = format!("{}: may {}", user.name, user.role.word());
+    let units = user.units.as_ref().map(|all| held(all, &names.groups));
+    let attributes = user.attributes.as_ref().map(|all| match all.is_empty() {
+        true => "nothing".to_string(),
+        false => all.join(", "),
+    });
+    let lists = user.lists.as_ref().map(|all| held(all, &names.lists));
+    for (part, text) in [
+        ("units", units),
+        ("attributes", attributes),
+        ("lists", lists),
+    ] {
+        if let Some(text) = text {
+            line += &format!("; {part}: {text}");
+        }
+    }
+    line
+}
+
+/// What a limit to these ids gives in the show with these names.
+fn held<I: Ord>(all: &[I], names: &BTreeMap<I, String>) -> String {
+    let here: Vec<&str> = all
+        .iter()
+        .filter_map(|id| names.get(id).map(String::as_str))
+        .collect();
+    let gone = all.len() - here.len();
+    match (here.is_empty(), gone) {
+        (true, 0) => "nothing".to_string(),
+        (true, _) => format!("nothing ({gone} not in this show)"),
+        (false, 0) => here.join(", "),
+        (false, _) => format!("{} ({gone} not in this show)", here.join(", ")),
+    }
 }
 
 /// An error if it is not what Lumora writes. It names entries by number only, as
@@ -90,6 +249,10 @@ fn check(all: &[User]) -> Result<(), String> {
         let hex = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
         if user.key.len() != 2 * KEY_BYTES || !user.key.bytes().all(hex) {
             return Err(format!("the key of user {n} is not one"));
+        }
+        let mut families = user.attributes.iter().flatten();
+        if families.any(|f| !GROUPS.contains(&f.as_str())) {
+            return Err(format!("user {n} has a limit that cannot be"));
         }
         for (j, other) in all[..i].iter().enumerate() {
             let what = if same_name(&other.name, &user.name) {
@@ -150,14 +313,26 @@ impl Users {
     pub fn order(&self, order: Order) -> Result<(String, Option<String>), String> {
         let mut all = self.read()?;
         match order {
-            Order::List => {
-                let line = |u: &User| format!("{}: may {}", u.name, u.role.word());
-                let lines: Vec<String> = all.iter().map(line).collect();
+            Order::List => self.order(Order::ListIn(Names::default())),
+            Order::ListIn(names) => {
+                let lines: Vec<String> = all.iter().map(|u| line(u, &names)).collect();
                 let text = match lines.is_empty() {
                     true => "no users. user add NAME look adds one".to_string(),
                     false => lines.join("\n"),
                 };
                 Ok((text, None))
+            }
+            Order::Limit { user, limit, said } => {
+                let found = all.iter_mut().find(|u| same_name(&u.name, &user));
+                let found =
+                    found.ok_or_else(|| format!("there is no user {user}. users lists them"))?;
+                match limit {
+                    Limit::Units(to) => found.units = to,
+                    Limit::Attributes(to) => found.attributes = to,
+                    Limit::Lists(to) => found.lists = to,
+                }
+                self.keep(&all)?;
+                Ok((said, None))
             }
             Order::Add(name, role) => {
                 if let Some(u) = all.iter().find(|u| same_name(&u.name, &name)) {
@@ -169,6 +344,9 @@ impl Users {
                     name,
                     role,
                     key: key.clone(),
+                    units: None,
+                    attributes: None,
+                    lists: None,
                 });
                 self.keep(&all)?;
                 Ok((text, Some(key)))

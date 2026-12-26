@@ -3751,6 +3751,24 @@ const parts = {
     make: usersPart,
   },
 
+  backups: {
+    name: "Backups", about: "How many backups follow, and when one is lost", group: WAY, size: [320, 60], bare: true,
+    make(body) {
+      const text = make("p", "text");
+      body.append(text);
+      return {
+        draw() {
+          const at = state.backups;
+          const count = at && `${at.follow} backup${at.follow === 1 ? "" : "s"} follow${at.follow === 1 ? "s" : ""}`;
+          const ready = state.backup_ready ? ` ${state.backup_ready}.` : "";
+          setText(text, !at ? "No backups can follow. Start Lumora with --offer." : at.lost ? `A backup is lost. ${count}.${ready}` : `${count}.${ready}`);
+          const warn = Boolean(at?.lost) || Boolean(state.backup_ready?.includes("NOT"));
+          for (const name of ["controls-note", "controls-warn"]) text.classList.toggle(name, warn);
+        },
+      };
+    },
+  },
+
   command: {
     name: "Command line", about: "For those who like to type", group: WAY, size: [420, 40], bare: true,
     make(body) {

@@ -141,8 +141,18 @@ fn a_damaged_file_is_left_as_it_is() {
 
 #[test]
 fn only_the_user_at_the_computer_can() {
-    let lines = ["users", "user add Eve change", "user remove Kim"];
+    let lines = [
+        "users",
+        "user add Eve change",
+        "user remove Kim",
+        "user Kim units all",
+        "user Kim attributes colour",
+        "user Kim lists 1",
+    ];
     let mut r = runner();
+    let (users, _) = Users::open(&home("apps-users"));
+    tell(&users, "add Kim play").unwrap();
+    r.set_users(users);
     let (mut apps, _) = Apps::open(&home("apps"));
     let key = apps
         .order(apps::order("eve change").unwrap().unwrap())
@@ -1427,4 +1437,204 @@ fn a_long_interrupted_drag_pushes_no_earlier_step_out() {
     }
     r.command("undo", 0).unwrap();
     assert_eq!(numbers(&r), ["2", "3"]);
+}
+
+/// A runner with the users Kim and Bo, and where their file is.
+fn limited(name: &str) -> (Runner, PathBuf) {
+    let home = home(name);
+    let (users, _) = Users::open(&home);
+    tell(&users, "add Kim play").unwrap();
+    tell(&users, "add Bo change").unwrap();
+    let mut r = runner();
+    r.set_users(Users::open(&home).0);
+    (r, home)
+}
+
+/// Do a command as the program does, with what it asks of the users.
+fn typed(r: &mut Runner, home: &Path, line: &str) -> Result<String, String> {
+    match r.command(line, 0)? {
+        Reply::Users(order) => Users::open(home).0.order(order).map(|done| done.0),
+        Reply::Text(text) => Ok(text),
+        _ => panic!("{line}"),
+    }
+}
+
+fn typed_all(r: &mut Runner, home: &Path, lines: &[&str]) {
+    for line in lines {
+        typed(r, home, line).unwrap_or_else(|e| panic!("{line}: {e}"));
+    }
+}
+
+fn kim(r: &mut Runner, home: &Path) -> String {
+    let users = typed(r, home, "users").unwrap();
+    users.lines().next().unwrap().to_string()
+}
+
+const SHOW: [&str; 4] = ["f 1", "group Front", "group Back wash", "list 2 Song"];
+
+#[test]
+fn a_user_is_limited_and_all_takes_it_away() {
+    let (mut r, home) = limited("limits");
+    typed_all(&mut r, &home, &SHOW);
+    let said = typed(&mut r, &home, "user kim units front, 2").unwrap();
+    assert_eq!(
+        said,
+        "Kim is limited to units: group 1 Front, group 2 Back wash"
+    );
+    typed_all(&mut r, &home, &["user Kim attributes colour, dimmer"]);
+    typed_all(&mut r, &home, &["user Kim lists Song, 1"]);
+    assert_eq!(
+        kim(&mut r, &home),
+        "Kim: may play; units: group 1 Front, group 2 Back wash; \
+         attributes: dimmer, colour; lists: list 2 Song, list 1"
+    );
+    for (line, left) in [
+        ("user Kim units all", "; attributes: dimmer, colour; lists:"),
+        ("user Kim attributes all", "Kim: may play; lists:"),
+        ("user Kim lists all", "Kim: may play"),
+    ] {
+        typed_all(&mut r, &home, &[line]);
+        assert!(kim(&mut r, &home).contains(left), "{line}");
+    }
+    assert_eq!(kim(&mut r, &home), "Kim: may play");
+    for line in [
+        "user Kim units",
+        "user Kim units Nothing",
+        "user Kim units Front Back wash",
+        "user Kim units Front,",
+        "user Kim units all, Front",
+        "user Kim attributes gobo",
+        "user Kim attributes dimmer all",
+        "user Kim lists 7",
+        "user Eve lists 1",
+    ] {
+        assert!(typed(&mut r, &home, line).is_err(), "{line}");
+    }
+    assert_eq!(kim(&mut r, &home), "Kim: may play");
+}
+
+#[test]
+fn a_limit_follows_its_group_and_leaves_the_show_alone() {
+    let (mut r, home) = limited("follows");
+    typed_all(&mut r, &home, &SHOW);
+    r.saved();
+    let show = r.show();
+    typed_all(
+        &mut r,
+        &home,
+        &["user Kim units Front", "user Kim lists 2", "users"],
+    );
+    assert!(r.is_saved());
+    assert_eq!(r.show(), show);
+    // The last step is still the one from before.
+    typed_all(&mut r, &home, &["undo"]);
+    assert!(!r.show().contains("Song"));
+    typed_all(&mut r, &home, &["redo"]);
+
+    typed_all(&mut r, &home, &["name group 1 Stage", "name list 2 Encore"]);
+    let renamed = "Kim: may play; units: group 1 Stage; lists: list 2 Encore";
+    assert_eq!(kim(&mut r, &home), renamed);
+
+    // The same show, saved and opened again.
+    let mut again = reopened(&r.show());
+    again.set_users(Users::open(&home).0);
+    assert_eq!(kim(&mut again, &home), renamed);
+
+    let gone = "Kim: may play; units: nothing (1 not in this show); \
+                lists: nothing (1 not in this show)";
+    typed_all(&mut r, &home, &["delete group 1", "delete list 2"]);
+    assert_eq!(kim(&mut r, &home), gone);
+    typed_all(&mut r, &home, &["group New", "list 3 Other"]);
+    assert_eq!(kim(&mut r, &home), gone);
+}
+
+#[test]
+fn another_show_gives_what_has_the_id_there_or_nothing() {
+    let (mut r, home) = limited("another");
+    typed_all(&mut r, &home, &SHOW);
+    typed_all(&mut r, &home, &["user Kim units Front", "user Kim lists 2"]);
+
+    // Without those ids there is nothing, not everything.
+    let mut empty = runner();
+    empty.set_users(Users::open(&home).0);
+    assert_eq!(
+        kim(&mut empty, &home),
+        "Kim: may play; units: nothing (1 not in this show); \
+         lists: nothing (1 not in this show)"
+    );
+    // With them, it is what has them there, and no more.
+    let mut other = runner();
+    other.set_users(Users::open(&home).0);
+    typed_all(
+        &mut other,
+        &home,
+        &["f 2", "group Rear", "group Side", "list 2 Dance"],
+    );
+    assert_eq!(
+        kim(&mut other, &home),
+        "Kim: may play; units: group 1 Rear; lists: list 2 Dance"
+    );
+}
+
+#[test]
+fn a_limit_is_never_guessed() {
+    let (mut r, home) = limited("unclear");
+    typed_all(&mut r, &home, &SHOW);
+    for name in ["Kim units", "add Bo", "remove Kim"] {
+        typed_all(&mut r, &home, &[&format!("user add {name} look")]);
+    }
+    for line in ["user Kim units units Front", "user add Bo units change"] {
+        let e = typed(&mut r, &home, line).unwrap_err();
+        assert!(e.contains("double quotes"), "{line}: {e}");
+    }
+    // Only one meaning, as there is no user "Kim lists 2" to take away.
+    let done = typed(&mut r, &home, "user remove Kim lists 2").unwrap();
+    assert_eq!(done, "remove Kim is limited to lists: list 2 Song");
+    typed_all(&mut r, &home, &["user \"add Bo\" units Front"]);
+    assert!(typed(&mut r, &home, "users")
+        .unwrap()
+        .contains("add Bo: may look; units: group 1 Front"));
+    // Two lists with one name, and a name with a comma in it.
+    typed_all(&mut r, &home, &["list 3 song", "group Front, Back wash"]);
+    for line in ["user Kim lists Song", "user Kim units Front, Back wash"] {
+        assert!(typed(&mut r, &home, line).is_err(), "{line}");
+    }
+    typed_all(&mut r, &home, &["user Kim units 3", "user Kim lists 3"]);
+    // A list that is called all.
+    typed_all(&mut r, &home, &["name list 3 all"]);
+    let e = typed(&mut r, &home, "user Kim lists all").unwrap_err();
+    assert!(e.starts_with("list 3 is called all"), "{e}");
+}
+
+#[test]
+fn older_files_of_users_open() {
+    let home = home("older");
+    std::fs::create_dir_all(&home).unwrap();
+    let file = home.join("users.json");
+    let key = "a".repeat(64);
+    let old = format!(r#"[{{"name":"Kim","role":"play","key":"{key}"}}]"#);
+    std::fs::write(&file, &old).unwrap();
+    let (users, wrong) = Users::open(&home);
+    assert_eq!(wrong, None);
+    assert_eq!(users.order(Order::List).unwrap().0, "Kim: may play");
+    // Without limits, nothing more is written.
+    tell(&users, "add Bo look").unwrap();
+    let new = std::fs::read_to_string(&file).unwrap();
+    assert!(!new.contains("units") && !new.contains("lists"), "{new}");
+
+    // An empty limit is nothing, and one that cannot be is refused.
+    let with = |limit: &str| old.replace("}]", &format!(",{limit}}}]"));
+    std::fs::write(&file, with(r#""units":[],"attributes":[]"#)).unwrap();
+    assert_eq!(
+        users.order(Order::List).unwrap().0,
+        "Kim: may play; units: nothing; attributes: nothing"
+    );
+    for limit in [
+        format!(r#""attributes":["{key}"]"#),
+        format!(r#""lists":["{key}"]"#),
+    ] {
+        std::fs::write(&file, with(&limit)).unwrap();
+        let e = users.order(Order::List).unwrap_err();
+        assert!(e.contains("users.json") && !e.contains(&key), "{e}");
+    }
 }
