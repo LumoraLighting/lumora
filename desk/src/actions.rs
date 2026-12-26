@@ -172,6 +172,12 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(Values, "offset [ATTRIBUTE] off", "Take offsets away"),
     a(Values, "clear", "Clear the values set by hand"),
+    a(Values, "gel BOOK NUMBER", "Set the colour of a gel filter"),
+    a(
+        Tell,
+        "gel check BOOK NUMBER",
+        "Say how well the selected units can show a gel filter",
+    ),
     a(
         Values,
         "capture",
@@ -1120,6 +1126,7 @@ const MORE: &[(&str, &str)] = &[
     ("mib", "lamps that are dark before the cue move to their place in it"),
     ("patch", "for example patch 25 thru 30 TYPE 4.1 for universe 4, address 1. A type with two start addresses needs both, such as 4.1 5.1"),
     ("place", "X, Y and Z are metres, from -1000 to 1000, and each can be FIRST thru LAST, spread over the units in their order, for example place 1 thru 4 -3 thru 3 0 6. The angles stay. off takes away both"),
+    ("gel", "for example gel Examples EX1. BOOK is a gel book in colour/books beside the show, such as a copy of gels/examples.json, and NUMBER that of a filter with a curve. The books and data are read at the start, when a show in another folder is opened and after a GDTF import that stored data. Each type of the selected units gets its own mix of its emitters, from its data in colour/lamps or else an estimate, and the reply then says estimate. Only its emitters are set, and others that give light are set dark, also in all cells. Cells with other emitters get a mix of their own, and one that cannot mix colours is set dark. Units that cannot mix colours, also those with cyan, magenta and yellow inks, are skipped. check says the same and changes nothing"),
     ("capture", "every attribute of the selected units and cells goes into the programmer as it is now, without effects, offsets, the grand master and other masters, though the level of a cue list is part of what is caught: the value set by hand unless a cue has taken it, else what is on now, else the default of the type. Nothing is stopped or released"),
     ("aim", "X, Y and Z are metres, from -1000 to 1000, as for place. Pan and tilt go into the programmer, the nearest to what each lamp is doing: its value set by hand unless a cue has taken it, else what is on now, else the default of the type. A unit without a place or without pan and tilt in degrees, or one that cannot reach, is left unchanged and named. NAME is the name or number of a target. The values stay when the target is moved or deleted"),
     ("target", "a point to aim at. The last three words are X, Y and Z, as for aim. Before them NAME is a name, a number, or a number and a name. A target that is there is moved, and a number with another name gives it that name"),

@@ -8,10 +8,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::net::SocketAddrV4;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::actions;
 use crate::aim::{aim, direction, floor, Angles, Lamp, Travel};
+use crate::colour_library;
 use crate::controls::{check_input, check_midi, Control, Fader};
 use crate::earlier;
 use crate::families::{self, Families};
@@ -21,6 +23,7 @@ use crate::keys::{self, Line, Piece};
 use crate::locks::{self, Held, Locks, Person, Thing};
 use crate::macros::{wait, Recording};
 use crate::masters::{Hold, Scope};
+use crate::match_selection::match_selection;
 use crate::mvr;
 use crate::objects::{self, About, Marks};
 use crate::runner::check_show;
@@ -2326,6 +2329,8 @@ pub struct Editor {
     recording: Option<Recording>,
     /// Ways to mix from the plugins that are on.
     mixes: Vec<Arc<Formula>>,
+    /// Emitter data and gel books from beside the show.
+    colours: colour_library::Library,
     stored: Option<Stored>,
     /// How long the last change of programmers takes, in microseconds.
     hands_us: Option<i64>,
@@ -2914,6 +2919,7 @@ impl Editor {
             denied: false,
             blocked: false,
             mixes: Vec::new(),
+            colours: colour_library::Library::default(),
             revision: 0,
             stored: None,
             hands_us: None,
@@ -2933,6 +2939,85 @@ impl Editor {
 
     pub fn mixes(&self) -> &[Arc<Formula>] {
         &self.mixes
+    }
+
+    /// Read the colour library beside `show`, if it is in another folder than
+    /// the one that was read last. What was left out and why, if it was read.
+    pub fn follow_colours(&mut self, show: Option<&Path>) -> &[String] {
+        match self.colours.follow(show) {
+            true => self.colours.problems(),
+            false => &[],
+        }
+    }
+
+    /// Read the colour library again. What was left out and why.
+    pub fn reread_colours(&mut self) -> &[String] {
+        self.colours.reread();
+        self.colours.problems()
+    }
+
+    /// `gel BOOK NUMBER`, and with `check` before it, to only say what it would
+    /// do.
+    fn gel(&mut self, rest: &str) -> Result<String, String> {
+        let text = rest.trim();
+        let (check, text) = match text.split_once(char::is_whitespace) {
+            // A book can be named check: then nothing is left before the number.
+            Some(("check", more)) if more.trim().contains(char::is_whitespace) => {
+                (true, more.trim())
+            }
+            _ => (false, text),
+        };
+        let (name, number) = text
+            .rsplit_once(char::is_whitespace)
+            .ok_or_else(|| actions::wrong_use("gel"))?;
+        let book = self.colours.book(name).ok_or_else(|| {
+            let books: Vec<&str> = self.colours.books().map(|b| b.name()).collect();
+            let there = match books.is_empty() {
+                true => "there is none in colour/books beside the show".to_string(),
+                false => format!("there is {}", books.join(", ")),
+            };
+            format!("there is no gel book {}: {there}", name.trim())
+        })?;
+        let filter = book
+            .filters()
+            .iter()
+            .find(|f| f.number().to_lowercase() == number.to_lowercase())
+            .ok_or_else(|| format!("there is no filter {number} in {}", book.name()))?;
+        if self.selection.is_empty() {
+            return Err("select units first, for example f 1 thru 12".into());
+        }
+        let targets = self.selected();
+        let selected = targets.iter().map(|t| (t.unit.as_str(), t.cell));
+        let kinds = &self.kinds;
+        let found = match_selection(&self.colours, filter, selected, |u| kinds.profile(u))?;
+        let estimate = match found.estimated {
+            0 => "",
+            _ => " (estimate)",
+        };
+        let dark = match found.dark {
+            0 => String::new(),
+            1 => ". 1 part is set dark, as it cannot mix colours".into(),
+            n => format!(". {n} parts are set dark, as they cannot mix colours"),
+        };
+        let reply = format!(
+            "{} {} from {}: lowest score {:.0}{estimate}. {} selected, {} estimated, {} skipped{dark}",
+            filter.number(),
+            filter.name(),
+            book.name(),
+            found.score,
+            found.selected,
+            found.estimated,
+            found.skipped
+        );
+        if check {
+            return Ok(reply);
+        }
+        self.edit(|s, _, _| {
+            for (key, value) in found.values {
+                s.enter(key, value);
+            }
+            Ok(reply)
+        })
     }
 
     fn find_mix(&self, word: &str) -> Result<Mix, String> {
@@ -3863,6 +3948,8 @@ impl Editor {
         let args: Vec<&str> = rest.split_whitespace().collect();
         let result = match (word, args.as_slice()) {
             ("f", _) => self.select(rest),
+            ("gel", [_, _, ..]) => self.gel(rest),
+            ("gel", _) => Err(actions::wrong_use(word)),
             ("lock", words) => self.lock(words, true),
             ("unlock", words) => self.lock(words, false),
             ("attributes", []) => Ok(self.attributes.join(" ")),

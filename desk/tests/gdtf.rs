@@ -314,6 +314,10 @@ fn import_patch_and_open_again() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let ltx = dir.join("robe-iforte-ltx-mode-1.json");
     std::fs::copy(root.join("profiles/robe-iforte-ltx-mode-1.json"), &ltx).unwrap();
+    // Read at the start, before there is any lamp data.
+    std::fs::create_dir_all(dir.join("colour/books")).unwrap();
+    let book = include_str!("../../gels/examples.json");
+    std::fs::write(dir.join("colour/books/examples.json"), book).unwrap();
     let start = || {
         Command::new(env!("CARGO_BIN_EXE_lumora-play"))
             .env(
@@ -375,7 +379,10 @@ fn import_patch_and_open_again() {
     let second = import(&two);
     assert_eq!(second, format!("{first}-2"));
     // Emitter data goes beside the show, and what is there stays.
-    let lit = zipped("description.xml", &lit(&emitter("R", FULL, 620)));
+    let all: String = [("R", 620), ("G", 530), ("B", 460)]
+        .map(|(name, peak)| emitter(name, FULL, peak))
+        .concat();
+    let lit = zipped("description.xml", &lit(&all));
     let notes = |file: &[u8]| post("/gdtf?mode=0", file).1["notes"].to_string();
     assert!(notes(&lit).contains("is stored in"));
     let stored = dir.join("colour/lamps/lys-spot-wash-mode-1-3.json");
@@ -389,6 +396,16 @@ fn import_patch_and_open_again() {
         1
     );
     assert_eq!(Library::read(&dir.join("colour")).lamps().count(), 1);
+
+    // gel goes by what the import has stored, without a restart.
+    let body =
+        format!(r#"{{"lines":["patch 31 {first}-3 10.1","f 31","gel check Examples EX1"]}}"#);
+    let (_, reply) = post("/command", body.as_bytes());
+    let said = reply.to_string();
+    assert!(
+        said.contains("1 selected, 0 estimated, 0 skipped"),
+        "{said}"
+    );
 
     let body = format!(r#"{{"lines":["patch 30 {second} 9.1","save"]}}"#);
     let (_, reply) = post("/command", body.as_bytes());

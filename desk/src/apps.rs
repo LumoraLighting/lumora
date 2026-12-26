@@ -151,6 +151,10 @@ pub fn needs(line: &str) -> Result<Right, String> {
             .filter(|a| a.word() == *word && !is_blank(a.word()))
     };
     let only = |kinds: &[Kind]| all().next().is_some() && all().all(|a| kinds.contains(&a.kind));
+    // It changes nothing, unlike `gel` of a book with the name check.
+    if matches!(words[..], ["gel", "check", _, _, ..]) {
+        return Ok(Right::Look);
+    }
     let line = words.join(" ");
     let asks = all().any(|a| a.kind == Kind::Tell && a.form == line);
     if asks || only(&[Kind::Tell]) {

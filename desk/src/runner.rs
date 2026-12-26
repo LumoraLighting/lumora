@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddrV4;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1515,6 +1516,16 @@ impl Runner {
             Link::Here(stage) => stage.attach(output),
             Link::There(_) => Err("the engine has its own output".into()),
         }
+    }
+
+    /// See [`Editor::reread_colours`]. Called after a file was added.
+    pub fn reread_colours(&mut self) -> &[String] {
+        self.editor.reread_colours()
+    }
+
+    /// See [`Editor::follow_colours`]. Called with the show that is open.
+    pub fn follow_colours(&mut self, show: Option<&Path>) -> &[String] {
+        self.editor.follow_colours(show)
     }
 
     /// Add a type that units can be patched as.
@@ -3650,7 +3661,10 @@ impl Runner {
                 && now.values.len() >= set
                 // A user is also told when they set what it has.
                 && (old.values != now.values
-                    || self.user.is_some() && (self.editor.sets(word) || word == "preset"))
+                    || self.user.is_some()
+                        && (self.editor.sets(word)
+                            || word == "preset"
+                            || word == "gel" && words.first() != Some(&"check")))
             {
                 let what = editor::call_hand(self.editor.hand(), now);
                 reply += &format!(". {what} is paused, so no lamp shows it");

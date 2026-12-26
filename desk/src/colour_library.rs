@@ -116,6 +116,14 @@ impl Library {
         true
     }
 
+    /// Read the folder that was read last once more, as after a file was added
+    /// to it.
+    pub fn reread(&mut self) {
+        if let Some(folder) = &self.folder {
+            *self = Library::read(folder);
+        }
+    }
+
     /// The folder that was read, whether it is there or not.
     pub fn folder(&self) -> Option<&Path> {
         self.folder.as_deref()

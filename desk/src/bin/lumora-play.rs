@@ -103,6 +103,8 @@ enum Event {
     EndOfInput,
     Web(Call, mpsc::Sender<Result<Value, String>>),
     NewType(String, Profile, mpsc::Sender<Result<Value, String>>),
+    /// Emitter data is in the colour library, which is to be read again.
+    StoredColour(mpsc::Sender<Result<Value, String>>),
     /// Whether a plugin with this name can be installed.
     Offer(String, mpsc::Sender<Result<Value, String>>),
     /// The plugin that is unpacked in this folder.
@@ -1065,7 +1067,13 @@ fn import(
     let added = ask(events, new)?;
     let library = added["colour"].as_str().map(Path::new);
     let mut notes = made.notes.clone();
-    notes.extend(store_colour(&description, &made, &name, library));
+    let (more, stored) = store_colour(&description, &made, &name, library);
+    notes.extend(more);
+    if stored {
+        // Before the answer, so that it is used from then on. The type is
+        // imported also if this is not heard.
+        let _ = ask(events, Event::StoredColour);
+    }
     Ok(json!({
         "type": name,
         "label": made.profile.label(),
@@ -1075,29 +1083,31 @@ fn import(
 }
 
 /// Store the emitter data of an imported type in the colour library of the show.
-/// Returns what to tell about it. The type is imported whatever happens here.
+/// Returns what to tell about it, and whether the data is in the library now.
+/// The type is imported whatever happens here.
 fn store_colour(
     description: &str,
     made: &Imported,
     name: &str,
     library: Option<&Path>,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let colour = gdtf::colour_data(description, made);
     let mut notes = colour.notes;
     let Some(data) = colour.data else {
-        return notes;
+        return (notes, false);
     };
     let stored = library
         .ok_or_else(|| "the show has no file".to_string())
         .and_then(|folder| colour_library::store_lamp(folder, name, &data));
     let names: Vec<&str> = data.emitters().iter().map(|e| &*e.attribute).collect();
     let names = names.join(", ");
+    let there = stored.is_ok();
     notes.push(match stored {
         Ok(Some(file)) => format!("Emitter data for {names} is stored in {}", file.display()),
         Ok(None) => format!("Emitter data for {names} was stored already"),
         Err(e) => format!("Emitter data for {names} is not stored: {e}"),
     });
-    notes
+    (notes, there)
 }
 
 const NOT_A_BACKUP: &str =
@@ -1548,14 +1558,10 @@ fn desk(
     // For the control page when the engine does not answer.
     let mut last = json!(null);
     let mut backups = Backups::default();
-    // Emitter data and gel books from beside the show.
-    let mut library = Library::default();
     loop {
         // Read at the start, and when a show in another folder is chosen.
-        if library.follow(show.as_deref()) {
-            for wrong in library.problems() {
-                println!("Colour library: {wrong}");
-            }
+        for wrong in runner.follow_colours(show.as_deref()) {
+            println!("Colour library: {wrong}");
         }
         // The engine keeps the time. It only looks here what it does.
         for wrong in runner.go_on(Instant::now(), 0) {
@@ -1845,6 +1851,12 @@ fn desk(
                 // Where emitter data of the type goes.
                 let colour = show.as_deref().map(Library::beside);
                 let _ = reply.send(added.map(|_| json!({ "colour": colour })));
+            }
+            Ok(Event::StoredColour(reply)) => {
+                for wrong in runner.reread_colours() {
+                    println!("Colour library: {wrong}");
+                }
+                let _ = reply.send(Ok(json!({})));
             }
             Ok(Event::Places(fixtures, reply)) => {
                 runner.set_from("page");

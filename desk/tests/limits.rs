@@ -1,6 +1,7 @@
 //! What a user with limits may change. Nothing is sent.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use serde_json::{json, Map, Value};
 /// A small head with all that the commands here name, so that the many runs of
 /// them are quick.
 const PROFILE: &str = r#"{"manufacturer": "Test", "model": "head", "mode": "test", "channels": 7,
+  "inverted": ["cyan", "magenta", "yellow"],
   "attributes": [
     {"name": "pan", "coarse": 1, "fine": null, "default": 32768,
      "physical": {"from": -270, "to": 270, "unit": "deg"}},
@@ -40,7 +42,21 @@ fn load_show(show: &str) -> Runner {
         .collect();
     let fixtures: Map<String, Value> = (1..=UNITS).map(|n| (id(n), json!(n))).collect();
     let (patch, fixtures) = (json!(patch).to_string(), json!(fixtures).to_string());
-    Runner::load(&patch, &fixtures, PROFILE, show, 0).unwrap()
+    let mut r = Runner::load(&patch, &fixtures, PROFILE, show, 0).unwrap();
+    assert!(r.follow_colours(Some(&book().join("show.json"))).is_empty());
+    r
+}
+
+/// A folder with the example gel book, written once for all tests.
+fn book() -> &'static Path {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    FOLDER.get_or_init(|| {
+        let dir = home("gels");
+        std::fs::create_dir_all(dir.join("colour/books")).unwrap();
+        let book = include_str!("../../gels/examples.json");
+        std::fs::write(dir.join("colour/books/examples.json"), book).unwrap();
+        dir
+    })
 }
 
 /// In each of the three tests of every command.
@@ -164,6 +180,8 @@ const LINES: &[(&str, &[&str])] = &[
     ("offset ATTRIBUTE AMOUNT", &["offset dimmer 10"]),
     ("offset [ATTRIBUTE] off", &["offset off"]),
     ("clear", &["clear"]),
+    ("gel BOOK NUMBER", &["gel Examples EX1", "gel Examples EX3"]),
+    ("gel check BOOK NUMBER", &["gel check Examples EX1"]),
     ("capture", &["capture"]),
     ("aim UNITS at X Y Z", &["aim 1 at 0 0 0", "aim 5 at 0 0 0"]),
     ("aim UNITS at target NAME", &["aim 5 at target mid"]),
@@ -1118,6 +1136,7 @@ fn what_is_within_the_limits_is_done() {
         &["list 3", "f 1", "cyan 100", "store 3", "g", "level 50", "r"],
         &["f 1", "dimmer 3", "preset 2 Own as selective"],
         &["f 1", "use 2"],
+        &["f 1 thru 4", "gel Examples EX1"],
         &["undo"],
         &["redo"],
         &["run Small"],
@@ -1127,7 +1146,11 @@ fn what_is_within_the_limits_is_done() {
         desk.work("Kim", lines)
             .unwrap_or_else(|e| panic!("{lines:?}: {e}"));
     }
-    for lines in [&["f 1 thru 8", "cyan 80", "wave cyan 90"][..], &["clear"]] {
+    for lines in [
+        &["f 1 thru 8", "cyan 80", "wave cyan 90"][..],
+        &["f 1 thru 8", "gel Examples EX2"],
+        &["clear"],
+    ] {
         desk.work("Lee", lines)
             .unwrap_or_else(|e| panic!("{lines:?}: {e}"));
     }

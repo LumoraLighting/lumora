@@ -1,0 +1,385 @@
+//! `gel BOOK NUMBER` on a desk, down to what is sent.
+
+use std::path::PathBuf;
+
+use lumora_desk::apps::{needs, Right};
+use lumora_desk::runner::{Reply, Runner};
+use lumora_desk::spectra::{Emitter, LampData, Quality};
+use lumora_desk::users::{order, Users};
+use lumora_engine::profile::Profile;
+use lumora_engine::rig::{Rig, Types, Units};
+use serde_json::json;
+
+/// Made up: a head with a wheel, a light that no estimate knows, and `cto`.
+fn head() -> String {
+    let names = [
+        "dimmer",
+        "pan",
+        "colour_wheel_1",
+        "cyan",
+        "magenta",
+        "yellow",
+        "yellow_led",
+        "cto",
+    ];
+    let attributes: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| json!({"name": name, "coarse": i + 1, "default": 0}))
+        .collect();
+    json!({
+        "manufacturer": "Test", "model": "Head", "mode": "m", "channels": 8,
+        "inverted": ["cyan", "magenta", "yellow"], "attributes": attributes,
+    })
+    .to_string()
+}
+
+/// Made up: two RGB cells, one of white alone, and a white beside them all,
+/// with zoom and focus.
+fn parts() -> String {
+    let names = [
+        "cyan.1",
+        "magenta.1",
+        "yellow.1",
+        "cyan.2",
+        "magenta.2",
+        "yellow.2",
+        "white.3",
+        "white",
+        "zoom",
+        "focus",
+    ];
+    let attributes: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| json!({"name": name, "coarse": i + 1, "default": 0}))
+        .collect();
+    let inverted = &names[..6];
+    json!({
+        "manufacturer": "Test", "model": "Parts", "mode": "m", "channels": 10,
+        "inverted": inverted, "attributes": attributes,
+    })
+    .to_string()
+}
+
+/// Made up data that also names zoom and focus, which are no emitters.
+fn parts_data() -> String {
+    let emitter = |attribute: &str, at: f64| Emitter {
+        attribute: attribute.into(),
+        source: "made up for a test".into(),
+        date: "2026-01-01".into(),
+        quality: Quality::Measured,
+        spectrum: vec![(at - 30.0, 0.0), (at, 1.0), (at + 30.0, 0.0)],
+    };
+    let emitters = vec![
+        emitter("cyan", 630.0),
+        emitter("magenta", 525.0),
+        emitter("yellow", 460.0),
+        emitter("white", 560.0),
+        emitter("zoom", 630.0),
+        emitter("focus", 460.0),
+    ];
+    let data = LampData::new("Test".into(), "Parts".into(), "m".into(), emitters);
+    data.unwrap().write()
+}
+
+/// Made up spectra for the whole of the generic RGBW, only for this test.
+fn measured() -> String {
+    let emitter = |attribute: &str, at: f64, width: f64| Emitter {
+        attribute: attribute.into(),
+        source: "made up for a test".into(),
+        date: "2026-01-01".into(),
+        quality: Quality::Measured,
+        spectrum: (0..81)
+            .map(|i| {
+                let nm = 380.0 + 5.0 * f64::from(i);
+                (nm, (-((nm - at) / width).powi(2)).exp())
+            })
+            .collect(),
+    };
+    let emitters = vec![
+        emitter("cyan", 630.0, 15.0),
+        emitter("magenta", 525.0, 25.0),
+        emitter("yellow", 460.0, 15.0),
+        emitter("white", 560.0, 90.0),
+    ];
+    let data = LampData::new(
+        "Generic".into(),
+        "RGBW".into(),
+        "red, green, blue, white".into(),
+        emitters,
+    );
+    data.unwrap().write()
+}
+
+/// A folder with the example book and the data above.
+fn folder(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("gels-desk-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("colour/books")).unwrap();
+    std::fs::create_dir_all(dir.join("colour/lamps")).unwrap();
+    let book = include_str!("../../gels/examples.json");
+    std::fs::write(dir.join("colour/books/examples.json"), book).unwrap();
+    std::fs::write(dir.join("colour/lamps/rgbw.json"), measured()).unwrap();
+    std::fs::write(dir.join("colour/lamps/parts.json"), parts_data()).unwrap();
+    dir
+}
+
+/// 1 head at channel 1, 2 RGBW at 11, 3 dimmer at 21, 4 RGB at 31, 5 bar at
+/// 41, 6 with inks at 101 and 7 with parts at 201.
+fn desk(name: &str) -> Runner {
+    let load = |text: &str| Profile::loads(text).unwrap();
+    let types: Types = [
+        ("head", head()),
+        (
+            "rgbw",
+            include_str!("../../profiles/generic-rgbw.json").into(),
+        ),
+        (
+            "dim",
+            include_str!("../../profiles/generic-dimmer.json").into(),
+        ),
+        (
+            "rgb",
+            include_str!("../../profiles/generic-rgb.json").into(),
+        ),
+        (
+            "bar",
+            include_str!("../../profiles/generic-bar-8-rgb.json").into(),
+        ),
+        (
+            "inks",
+            include_str!("../../profiles/robe-iforte-ltx-mode-1.json").into(),
+        ),
+        ("parts", parts()),
+    ]
+    .into_iter()
+    .map(|(name, text)| (name.to_string(), load(&text)))
+    .collect();
+    let rig = Rig {
+        units: Units::new(),
+        types,
+    };
+    let mut r = Runner::open(rig, "[]", 0).unwrap();
+    let show = folder(name).join("show.json");
+    assert!(r.follow_colours(Some(&show)).is_empty());
+    for line in [
+        "patch 1 head 1.1",
+        "patch 2 rgbw 1.11",
+        "patch 3 dim 1.21",
+        "patch 4 rgb 1.31",
+        "patch 5 bar 1.41",
+        "patch 6 inks 1.101",
+        "patch 7 parts 1.201",
+    ] {
+        say(&mut r, line);
+    }
+    r
+}
+
+fn say(r: &mut Runner, line: &str) -> String {
+    match r.command(line, 0) {
+        Ok(Reply::Text(t)) => t,
+        other => panic!("{line}: {other:?}"),
+    }
+}
+
+fn fail(r: &mut Runner, line: &str) -> String {
+    r.command(line, 0).unwrap_err()
+}
+
+fn dmx(r: &mut Runner) -> Vec<u8> {
+    r.tick(1_000_000).unwrap();
+    r.frames()[0].to_vec()
+}
+
+#[test]
+fn each_type_gets_its_mix_and_nothing_else_changes() {
+    let mut r = desk("mix");
+    for line in [
+        "f 1",
+        "pan 30",
+        "colour_wheel_1 40",
+        "cto 20",
+        "yellow_led 80",
+        "f 1 thru 3 6",
+        "dimmer 70",
+    ] {
+        say(&mut r, line);
+    }
+    let before = dmx(&mut r);
+
+    let check = say(&mut r, "gel check Examples EX1");
+    assert_eq!(dmx(&mut r), before);
+    let reply = say(&mut r, "gel examples ex1");
+    assert_eq!(reply, check);
+    assert!(reply.contains("lowest score "), "{reply}");
+    assert!(
+        reply.ends_with(" (estimate). 4 selected, 1 estimated, 2 skipped"),
+        "{reply}"
+    );
+
+    let after = dmx(&mut r);
+    // Dimmer, pan, wheel and cto of the head.
+    for channel in [0, 1, 2, 7] {
+        assert_eq!(after[channel], before[channel], "channel {channel}");
+    }
+    // Red light is high on both, which the profiles call inverted cyan.
+    for [red, green, blue] in [[3, 4, 5], [10, 11, 12]] {
+        // The RGBW has a virtual dimmer, at 70.
+        assert!(after[red] > 150, "{after:?}");
+        assert!(after[green] < 60 && after[blue] < 60, "{after:?}");
+    }
+    // What no data covers does not stay on.
+    assert!(before[6] > 200);
+    assert_eq!(after[6], 0);
+    // The dimmer and the lamp with inks.
+    assert_eq!(after[20], before[20]);
+    assert_eq!(after[100..], before[100..]);
+
+    say(&mut r, "undo");
+    assert_eq!(dmx(&mut r), before);
+}
+
+#[test]
+fn only_an_estimate_is_called_one() {
+    let mut r = desk("estimate");
+    say(&mut r, "f 2");
+    let reply = say(&mut r, "gel Examples EX2");
+    assert!(!reply.contains("(estimate)"), "{reply}");
+    assert!(
+        reply.ends_with("1 selected, 0 estimated, 0 skipped"),
+        "{reply}"
+    );
+    say(&mut r, "f 4");
+    let reply = say(&mut r, "gel Examples EX1");
+    assert!(reply.contains("(estimate)"), "{reply}");
+    // The virtual dimmer is not touched, so it is still down.
+    assert_eq!(dmx(&mut r)[30..33], [0, 0, 0]);
+    say(&mut r, "dimmer 100");
+    let sent = dmx(&mut r);
+    assert!(sent[30] > 200 && sent[31] < 60 && sent[32] < 60, "{sent:?}");
+}
+
+#[test]
+fn every_cell_or_the_selected_ones() {
+    let mut r = desk("cells");
+    say(&mut r, "f 5");
+    say(&mut r, "dimmer 100");
+    say(&mut r, "gel Examples EX1");
+    let sent = dmx(&mut r);
+    for cell in sent[40..64].chunks(3) {
+        assert!(cell[0] > 200 && cell[2] < 60, "{sent:?}");
+    }
+    say(&mut r, "f 5.2");
+    say(&mut r, "gel Examples EX3");
+    let now = dmx(&mut r);
+    assert!(now[45] > now[43], "{now:?}");
+    assert_eq!(now[40..43], sent[40..43]);
+    assert_eq!(now[46..64], sent[46..64]);
+    // A whole unit and one of its cells are one lamp.
+    say(&mut r, "f 5 5.2");
+    let reply = say(&mut r, "gel Examples EX1");
+    assert!(
+        reply.ends_with("1 selected, 1 estimated, 0 skipped"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn nothing_happens_when_it_cannot() {
+    let mut r = desk("cannot");
+    assert!(fail(&mut r, "gel Examples EX1").contains("select units first"));
+    say(&mut r, "f 3 6");
+    let before = (dmx(&mut r), r.show());
+    for line in ["gel Examples EX1", "gel check Examples EX1"] {
+        assert!(fail(&mut r, line).contains("can mix colours"), "{line}");
+    }
+    say(&mut r, "f 4");
+    for (line, why) in [
+        ("gel Examples EX5", "has no curve"),
+        ("gel Examples 99", "no filter 99"),
+        ("gel Other one EX1", "no gel book Other one"),
+        ("gel Examples", "wrong use of gel"),
+        ("gel", "wrong use of gel"),
+    ] {
+        let error = fail(&mut r, line);
+        assert!(error.contains(why), "{line}: {error}");
+    }
+    assert_eq!((dmx(&mut r), r.show()), before);
+}
+
+#[test]
+fn a_limit_holds_for_it() {
+    let mut r = desk("limits");
+    for line in ["f 4", "group 1 Theirs", "f none"] {
+        say(&mut r, line);
+    }
+    let home = folder("limits-users");
+    let users = Users::open(&home).0;
+    users
+        .order(order("add Kim change").unwrap().unwrap())
+        .unwrap();
+    r.set_users(Users::open(&home).0);
+    match r.command("user Kim units Theirs", 0) {
+        Ok(Reply::Users(o)) => Users::open(&home).0.order(o).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let work = |r: &mut Runner, lines: &[&str]| {
+        let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        r.work_as("Kim", "127.0.0.1", Right::Change, None, &lines)
+    };
+    let before = dmx(&mut r);
+    let error = work(&mut r, &["f 2 4", "gel Examples EX1"]).unwrap_err();
+    assert!(error.contains("your limits"), "{error}");
+    assert_eq!(dmx(&mut r), before);
+    work(&mut r, &["f 2 4", "gel check Examples EX1"]).unwrap();
+    assert_eq!(dmx(&mut r), before);
+    work(&mut r, &["f 4", "dimmer 100", "gel Examples EX1"]).unwrap();
+    assert!(dmx(&mut r)[30] > 200);
+}
+
+#[test]
+fn parts_with_other_emitters_are_mixed_apart() {
+    let mut r = desk("parts");
+    for line in ["f 7", "white 100", "zoom 40", "focus 60"] {
+        say(&mut r, line);
+    }
+    let before = dmx(&mut r);
+    let reply = say(&mut r, "gel Examples EX3");
+    let white = "2 parts are set dark, as they cannot mix colours";
+    assert!(reply.ends_with(white), "{reply}");
+    assert!(
+        reply.contains("1 selected, 0 estimated, 0 skipped"),
+        "{reply}"
+    );
+    let sent = dmx(&mut r);
+    // Both RGB cells are blue, and the whites do not shine with them.
+    for cell in sent[200..206].chunks(3) {
+        assert!(cell[2] > 200 && cell[2] > cell[0], "{sent:?}");
+    }
+    assert_eq!(sent[206..208], [0, 0]);
+    // Data names them, but they are no emitters.
+    assert_eq!(sent[208..210], before[208..210]);
+    // A white cell alone cannot mix, so nothing happens to it.
+    say(&mut r, "undo");
+    say(&mut r, "f 7.3");
+    assert!(fail(&mut r, "gel Examples EX3").contains("can mix colours"));
+    assert_eq!(dmx(&mut r), before);
+}
+
+#[test]
+fn check_needs_only_look() {
+    let right = |line: &str| needs(line).unwrap();
+    assert_eq!(right("gel check Examples EX1"), Right::Look);
+    assert_eq!(right("gel check Other book EX1"), Right::Look);
+    assert_eq!(right("gel Examples EX1"), Right::Change);
+    // A book with the name check.
+    assert_eq!(right("gel check EX1"), Right::Change);
+
+    let mut r = desk("look");
+    let lines = ["gel check Examples EX1".to_string()];
+    // It is let through, and a program that only looks has nothing selected.
+    let error = r.work_as("Ann", "127.0.0.1", Right::Look, None, &lines);
+    assert!(error.unwrap_err().contains("select units first"));
+}

@@ -27,6 +27,7 @@ pub mod keys;
 pub mod locks;
 pub mod macros;
 pub mod masters;
+pub mod match_selection;
 pub mod mcp;
 pub mod midi;
 pub mod mix;

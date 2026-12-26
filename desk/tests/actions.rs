@@ -124,6 +124,8 @@ fn show() -> Runner {
 /// Something that fits a word in capitals.
 fn fill(form: &str, blank: &str) -> &'static str {
     match blank {
+        "BOOK" => "Examples",
+        "NUMBER" if form.starts_with("gel ") => "EX1",
         "LIST" | "CUE" | "PRESET" | "NUMBER" | "OLD" | "MACRO" | "SNAPSHOT" | "UNIT" => "2",
         "MASTER" if form.contains(" list LIST") => "3",
         "MASTER" | "WHICH" => "2",
@@ -218,6 +220,17 @@ fn every_action_can_be_done_as_it_says() {
                 for line in ["patch 31 bar-12-rgb 9.1", "f 31"] {
                     r.command(line, 0).unwrap();
                 }
+            }
+            // A gel is for lamps that mix colours, and needs a book.
+            if action.word() == "gel" {
+                for line in ["patch 31 bar-12-rgb 9.1", "f 31"] {
+                    r.command(line, 0).unwrap();
+                }
+                let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("actions-gel");
+                std::fs::create_dir_all(home.join("colour/books")).unwrap();
+                let book = include_str!("../../gels/examples.json");
+                std::fs::write(home.join("colour/books/examples.json"), book).unwrap();
+                r.follow_colours(Some(&home.join("show.json")));
             }
             // A unit is turned where it hangs, and a spread by place needs it too.
             let by_place = action.form.contains(" along ") || action.form.contains(" from X");
