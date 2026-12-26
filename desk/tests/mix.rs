@@ -199,3 +199,88 @@ fn no_light_is_an_error_and_never_nan() {
         sound(&mix(&huge, &target, HYBRID).unwrap());
     }
 }
+
+fn every_position(lamp: &LampData, target: &Grid) -> Vec<Mix> {
+    (0..=8)
+        .map(|i| mix(lamp, target, f64::from(i) / 8.0).unwrap())
+        .collect()
+}
+
+#[test]
+fn two_of_the_same_emitter_are_both_full() {
+    for middle in [450.0, 530.0, 580.0, 640.0] {
+        let lamp = lamp(vec![bell(middle, 20.0, 1.0); 2]);
+        let target = made(&lamp, &[1.0, 0.0]);
+        for found in every_position(&lamp, &target) {
+            assert!(found.reached);
+            assert!(found.levels.iter().all(|&l| l > 1.0 - 1e-9), "{found:?}");
+        }
+    }
+}
+
+#[test]
+fn a_target_of_one_emitter_among_near_duplicates() {
+    // From about 1e-10 to 3e-9 apart in u′v′, and some further.
+    for apart in [1e-13, 1e-7, 3e-7, 1e-6, 3e-6] {
+        let lamp = lamp(
+            (0..6)
+                .map(|i| bell(580.0 + apart * f64::from(i), 30.0, 1.0))
+                .collect(),
+        );
+        let target = made(&lamp, &[0.0, 0.0, 1.0]);
+        for found in every_position(&lamp, &target) {
+            sound(&found);
+            assert!(found.reached);
+            assert!(
+                found.levels.iter().all(|&l| l > 0.999),
+                "{apart}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn light_never_rises_along_the_fader() {
+    // A fixed scatter of numbers from 0 to 1, the same on every run.
+    let mut at = 0.0_f64;
+    let mut next = move || {
+        at = (at + 0.618_033_988_749_895).fract();
+        (at * 97.0).fract()
+    };
+    for round in 0..150 {
+        let mut spectra = Vec::new();
+        for _ in 0..2 + round % 5 {
+            let (middle, width) = (430.0 + 220.0 * next(), 12.0 + 60.0 * next());
+            let power = 0.2 + next();
+            spectra.push(bell(middle, width, power));
+            // The same again, the same but weaker, or very nearly the same.
+            match round % 4 {
+                0 => spectra.push(bell(middle, width, power)),
+                1 => spectra.push(bell(middle, width, power / 3.0)),
+                2 => spectra.push(bell(middle + 1e-6 * next(), width, power)),
+                _ => (),
+            }
+        }
+        let lamp = lamp(spectra);
+        let count = lamp.emitters().len();
+        let mut levels = vec![0.0; count];
+        levels[round % count] = 1.0;
+        if round % 3 > 0 {
+            levels.iter_mut().for_each(|l| *l += next());
+        }
+        let target = if round % 7 == 0 {
+            colour::reference()
+        } else {
+            made(&lamp, &levels)
+        };
+        let light: Vec<f64> = every_position(&lamp, &target)
+            .iter()
+            .map(|found| colour::xyz(&made(&lamp, &found.levels)).y)
+            .collect();
+        assert!(light[0] >= light[8] * (1.0 - 1e-5), "{round}: {light:?}");
+        assert!(
+            light.windows(2).all(|w| w[1] <= w[0] * (1.0 + 1e-5)),
+            "{round}: {light:?}"
+        );
+    }
+}

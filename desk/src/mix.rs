@@ -1,9 +1,10 @@
 //! Find the mix: the emitter levels of one lamp type for one target spectrum.
 //!
 //! First the colour point. It is the colour of the target, or, when the
-//! emitters cannot make that, the nearest colour in u′v′ that they can. All
-//! mixes of one colour can be added and dimmed and keep that colour, so the
-//! fader goes on a straight line between two of them:
+//! emitters cannot make that, the nearest colour in u′v′ that they can. A mix
+//! has that colour when it is within a millionth of it in u′ and in v′. Such
+//! mixes can be added and dimmed and keep the colour, so the fader goes on a
+//! straight line between two of them:
 //!
 //! - Brightest gives the most light (CIE Y): a linear program, solved by the
 //!   simplex method for variables with bounds.
@@ -35,6 +36,10 @@ const NO_POINTS: f64 = 0.02;
 const UNSEEN: f64 = 1e-6;
 /// The weight of the colour rows in the least squares.
 const WEIGHT: f64 = 1e3;
+/// How far in u′ and in v′ a mix may be from the colour point, far below what
+/// can be seen. Exact equality would turn on rounding noise, and on emitters
+/// that differ by next to nothing.
+const SAME: f64 = 1e-6;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mix {
@@ -76,11 +81,12 @@ pub fn mix(lamp: &LampData, target: &Grid, fader: f64) -> Result<Mix, String> {
 
     let sources = sources(lamp)?;
     let mut point = wanted;
-    let mut brightest = most_light(&sources, point);
+    let dark = vec![0.0; sources.len()];
+    let mut brightest = most_light(&sources, point).unwrap_or_else(|| dark.clone());
     if light(&sources, &brightest) <= 0.0 {
         let (near, pair) = nearest(&sources, wanted);
         point = near;
-        brightest = most_light(&sources, point);
+        brightest = most_light(&sources, point).unwrap_or(dark);
         // On the edge of what can be made, rounding can leave nothing.
         if light(&sources, &brightest) < light(&sources, &pair)
             || distance(&sources, &brightest, point) > REACHED
@@ -92,10 +98,11 @@ pub fn mix(lamp: &LampData, target: &Grid, fader: f64) -> Result<Mix, String> {
 
     let mut spectral = most_alike(&sources, &target, point);
     full(&mut spectral);
-    // Each end is the best at its own aim, also after rounding.
+    // Each end is the best at its own aim, also after rounding. Where both are
+    // as alike, the brighter one is Spectral too.
     if light(&sources, &spectral) <= 0.0
-        || distance(&sources, &spectral, point) > REACHED
-        || likeness(&sources, &spectral, &target) < likeness(&sources, &brightest, &target)
+        || !within(&sources, &spectral, point)
+        || likeness(&sources, &spectral, &target) <= likeness(&sources, &brightest, &target) + 1e-12
     {
         spectral.clone_from(&brightest);
     }
@@ -163,21 +170,18 @@ fn weight(light: Xyz) -> f64 {
     light.x + 15.0 * light.y + 3.0 * light.z
 }
 
-/// Two sums that are both zero for a mix with the colour `(u, v)`.
-fn off_colour(light: Xyz, (u, v): (f64, f64)) -> [f64; 2] {
-    [
-        4.0 * light.x - u * weight(light),
-        9.0 * light.y - v * weight(light),
-    ]
+fn chromaticity(light: Xyz) -> (f64, f64) {
+    let d = weight(light);
+    (4.0 * light.x / d, 9.0 * light.y / d)
 }
 
-/// CIE Y of a mix.
-fn light(sources: &[Source], levels: &[f64]) -> f64 {
-    sources.iter().zip(levels).map(|(s, l)| s.light.y * l).sum()
+/// Whether the colour of a mix counts as `point`, with room for rounding.
+fn within(sources: &[Source], levels: &[f64], point: (f64, f64)) -> bool {
+    let (u, v) = chromaticity(sum(sources, levels));
+    (u - point.0).abs().max((v - point.1).abs()) <= 1.01 * SAME
 }
 
-/// How far the colour of a mix is from a point. Infinite for no light.
-fn distance(sources: &[Source], levels: &[f64], (u, v): (f64, f64)) -> f64 {
+fn sum(sources: &[Source], levels: &[f64]) -> Xyz {
     let mut sum = Xyz {
         x: 0.0,
         y: 0.0,
@@ -188,7 +192,18 @@ fn distance(sources: &[Source], levels: &[f64], (u, v): (f64, f64)) -> f64 {
         sum.y += s.light.y * l;
         sum.z += s.light.z * l;
     }
-    sum.uv()
+    sum
+}
+
+/// CIE Y of a mix.
+fn light(sources: &[Source], levels: &[f64]) -> f64 {
+    sources.iter().zip(levels).map(|(s, l)| s.light.y * l).sum()
+}
+
+/// How far the colour of a mix is from a point. Infinite for no light.
+fn distance(sources: &[Source], levels: &[f64], (u, v): (f64, f64)) -> f64 {
+    sum(sources, levels)
+        .uv()
         .map_or(f64::INFINITY, |(a, b)| (a - u).hypot(b - v))
 }
 
@@ -226,13 +241,7 @@ fn full(levels: &mut [f64]) {
 /// The colour nearest to `wanted` on a line between two emitters, or at one,
 /// with the mix of the two that makes it.
 fn nearest(sources: &[Source], wanted: (f64, f64)) -> ((f64, f64), Vec<f64>) {
-    let points: Vec<(f64, f64)> = sources
-        .iter()
-        .map(|s| {
-            let d = weight(s.light);
-            (4.0 * s.light.x / d, 9.0 * s.light.y / d)
-        })
-        .collect();
+    let points: Vec<(f64, f64)> = sources.iter().map(|s| chromaticity(s.light)).collect();
     // Distance, the two emitters, how far from the first and the point.
     let mut best = (f64::INFINITY, 0, 0, 0.0, wanted);
     for (i, &(au, av)) in points.iter().enumerate() {
@@ -260,44 +269,57 @@ fn nearest(sources: &[Source], wanted: (f64, f64)) -> ((f64, f64), Vec<f64>) {
 }
 
 /// The levels, each 0 to 1, with the most light among those of the colour.
+/// `None` if the method did not come to an end.
 ///
 /// The simplex method for variables with bounds, with Bland's rule against
-/// going round. Two further variables, held at zero, are the first basis: all
-/// emitters dark is a mix of every colour.
-fn most_light(sources: &[Source], point: (f64, f64)) -> Vec<f64> {
-    const SMALL: f64 = 1e-11;
+/// going round. A variable is the level times the weight of its emitter. Four
+/// rows keep u′ and v′ each no more than [`SAME`] above and below the point;
+/// their slacks are the first basis: all emitters dark is a mix of every
+/// colour.
+fn most_light(sources: &[Source], point: (f64, f64)) -> Option<Vec<f64>> {
+    const SMALL: f64 = 1e-9;
     let count = sources.len();
-    let rows: Vec<[f64; 2]> = sources.iter().map(|s| off_colour(s.light, point)).collect();
-    let size = rows.iter().flatten().fold(0.0, |m, a| f64::max(m, a.abs()));
-    let size = if size > 0.0 { size } else { 1.0 };
-    let brightest = sources.iter().fold(0.0, |m, s| f64::max(m, s.light.y));
-    let mut column: Vec<[f64; 2]> = rows.iter().map(|r| r.map(|a| a / size)).collect();
-    column.extend([[1.0, 0.0], [0.0, 1.0]]);
-    let gain = |j: usize| {
+    let colours: Vec<(f64, f64)> = sources.iter().map(|s| chromaticity(s.light)).collect();
+    let mut column: Vec<[f64; 4]> = colours
+        .iter()
+        .map(|c| {
+            let (du, dv) = (c.0 - point.0, c.1 - point.1);
+            [du - SAME, -du - SAME, dv - SAME, -dv - SAME]
+        })
+        .collect();
+    let size = column
+        .iter()
+        .flatten()
+        .fold(0.0, |m, a| f64::max(m, a.abs()));
+    column.iter_mut().flatten().for_each(|a| *a /= size);
+    column.extend((0..4).map(|k| std::array::from_fn(|i| f64::from(u8::from(i == k)))));
+    let heaviest = sources
+        .iter()
+        .fold(0.0, |m, s| f64::max(m, weight(s.light)));
+    // Y for one unit of the weight is v′ / 9.
+    let gain = |j: usize| if j < count { colours[j].1 } else { 0.0 };
+    let top = |j: usize| {
         if j < count {
-            sources[j].light.y / brightest
+            weight(sources[j].light) / heaviest
         } else {
-            0.0
+            f64::INFINITY
         }
     };
-    let top = |j: usize| if j < count { 1.0 } else { 0.0 };
 
-    let mut basis = [count, count + 1];
-    let mut upper = vec![false; count + 2];
-    let mut value = [0.0; 2];
-    for _ in 0..100 * (count + 2) {
-        let [[a, c], [b, d]] = basis.map(|j| column[j]);
-        let det = a * d - b * c;
-        let solve = |[p, q]: [f64; 2]| [(d * p - b * q) / det, (a * q - c * p) / det];
-        let mut rest = [0.0; 2];
+    let mut basis: [usize; 4] = std::array::from_fn(|k| count + k);
+    let mut upper = vec![false; count + 4];
+    for _ in 0..100 * (count + 4) {
+        let matrix: [[f64; 4]; 4] = std::array::from_fn(|i| basis.map(|j| column[j][i]));
+        let across = basis.map(|j| column[j]);
+        let mut rest = [0.0; 4];
         for j in (0..count).filter(|&j| upper[j] && !basis.contains(&j)) {
-            rest[0] -= column[j][0];
-            rest[1] -= column[j][1];
+            for (rest, a) in rest.iter_mut().zip(column[j]) {
+                *rest -= a * top(j);
+            }
         }
-        value = solve(rest);
-        let [g, h] = basis.map(gain);
-        let price = [(g * d - h * c) / det, (h * a - g * b) / det];
-        let entering = (0..count).find(|&j| {
+        let value = solve(matrix, rest);
+        let price = solve(across, basis.map(gain));
+        let entering = (0..count + 4).find(|&j| {
             let better = gain(j) - dot(&price, &column[j]);
             !basis.contains(&j)
                 && if upper[j] {
@@ -306,13 +328,24 @@ fn most_light(sources: &[Source], point: (f64, f64)) -> Vec<f64> {
                     better > SMALL
                 }
         });
-        let Some(enter) = entering else { break };
+        let Some(enter) = entering else {
+            let mut levels: Vec<f64> = (0..count).map(|j| f64::from(u8::from(upper[j]))).collect();
+            for (j, value) in basis.into_iter().zip(value) {
+                if j < count {
+                    levels[j] = (value / top(j)).clamp(0.0, 1.0);
+                }
+            }
+            if levels.iter().all(|&l| l < 1e-9) {
+                levels.fill(0.0);
+            }
+            return Some(levels);
+        };
         let way = if upper[enter] { -1.0 } else { 1.0 };
-        let change = solve(column[enter]).map(|a| -way * a);
+        let change = solve(matrix, column[enter]).map(|a| -way * a);
         // How far it can go: to its other bound, or until a basic one stops it.
-        let mut step = 1.0;
+        let mut step = top(enter);
         let mut leaving: Option<usize> = None;
-        for k in 0..2 {
+        for k in 0..4 {
             let room = if change[k] < -SMALL {
                 value[k] / -change[k]
             } else if change[k] > SMALL {
@@ -321,7 +354,8 @@ fn most_light(sources: &[Source], point: (f64, f64)) -> Vec<f64> {
                 continue;
             };
             let room = room.max(0.0);
-            if room < step || leaving.is_some_and(|l| room == step && basis[k] < basis[l]) {
+            let tied = leaving.is_some_and(|l| room <= step + 1e-12 && basis[k] < basis[l]);
+            if room < step - 1e-12 || tied {
                 step = room;
                 leaving = Some(k);
             }
@@ -329,21 +363,39 @@ fn most_light(sources: &[Source], point: (f64, f64)) -> Vec<f64> {
         match leaving {
             Some(k) => {
                 upper[basis[k]] = change[k] > 0.0;
+                upper[enter] = false;
                 basis[k] = enter;
             }
-            None => upper[enter] = !upper[enter],
+            None if step.is_finite() => upper[enter] = !upper[enter],
+            None => return None,
         }
     }
-    let mut levels: Vec<f64> = (0..count).map(|j| f64::from(u8::from(upper[j]))).collect();
-    for (j, value) in basis.into_iter().zip(value) {
-        if j < count {
-            levels[j] = value.clamp(0.0, 1.0);
+    None
+}
+
+/// The `x` for which `matrix`, given by rows, times `x` is `right`, by Gauss
+/// with the largest pivot.
+fn solve(mut matrix: [[f64; 4]; 4], mut right: [f64; 4]) -> [f64; 4] {
+    for i in 0..4 {
+        let best = (i..4)
+            .max_by(|&a, &b| matrix[a][i].abs().total_cmp(&matrix[b][i].abs()))
+            .unwrap_or(i);
+        matrix.swap(i, best);
+        right.swap(i, best);
+        for k in i + 1..4 {
+            let part = matrix[k][i] / matrix[i][i];
+            let pivot = matrix[i];
+            for (a, p) in matrix[k].iter_mut().zip(pivot).skip(i) {
+                *a -= part * p;
+            }
+            right[k] -= part * right[i];
         }
     }
-    if levels.iter().all(|&l| l < 1e-9) {
-        levels.fill(0.0);
+    let mut x = [0.0; 4];
+    for i in (0..4).rev() {
+        x[i] = (right[i] - dot(&matrix[i][i + 1..], &x[i + 1..])) / matrix[i][i];
     }
-    levels
+    x
 }
 
 /// The levels, zero or more, of the colour whose spectrum is nearest to the
@@ -354,7 +406,12 @@ fn most_alike(sources: &[Source], target: &Grid, point: (f64, f64)) -> Vec<f64> 
     let mut lengths = Vec::new();
     for s in sources {
         let mut column = s.spectrum.to_vec();
-        column.extend(off_colour(s.light, point).map(|a| WEIGHT * a));
+        let colour = chromaticity(s.light);
+        let mut off = [colour.0 - point.0, colour.1 - point.1];
+        if off[0].hypot(off[1]) <= SAME / 2.0 {
+            off = [0.0; 2];
+        }
+        column.extend(off.map(|a| WEIGHT * weight(s.light) * a));
         let length = dot(&column, &column).sqrt();
         column.iter_mut().for_each(|a| *a /= length);
         columns.push(column);
@@ -363,8 +420,37 @@ fn most_alike(sources: &[Source], target: &Grid, point: (f64, f64)) -> Vec<f64> 
     let size = dot(target, target).sqrt();
     let mut aim: Vec<f64> = target.iter().map(|p| p / size).collect();
     aim.resize(COUNT + 2, 0.0);
-    let levels = non_negative(&columns, &aim);
-    levels.iter().zip(lengths).map(|(l, n)| l / n).collect()
+    let found = non_negative(&columns, &aim);
+    let mut levels: Vec<f64> = found.iter().zip(lengths).map(|(l, n)| l / n).collect();
+    share(sources, &mut levels);
+    levels
+}
+
+/// Emitters with the same shape of spectrum get the same level, with the same
+/// spectrum together: that is the most light they can give it with.
+fn share(sources: &[Source], levels: &mut [f64]) {
+    let power: Vec<f64> = sources.iter().map(|s| s.spectrum.iter().sum()).collect();
+    let alike = |i: usize, j: usize| {
+        let (a, b) = (&sources[i].spectrum, &sources[j].spectrum);
+        a.iter()
+            .zip(b)
+            .all(|(a_at, b_at)| (a_at / power[i] - b_at / power[j]).abs() <= SAME)
+    };
+    let mut shared = vec![false; sources.len()];
+    for i in 0..sources.len() {
+        if shared[i] {
+            continue;
+        }
+        let group: Vec<usize> = (i..sources.len())
+            .filter(|&j| !shared[j] && (j == i || alike(i, j)))
+            .collect();
+        let made: f64 = group.iter().map(|&j| levels[j] * power[j]).sum();
+        let all: f64 = group.iter().map(|&j| power[j]).sum();
+        for j in group {
+            levels[j] = made / all;
+            shared[j] = true;
+        }
+    }
 }
 
 /// Lawson and Hanson: the `x`, none below zero, for which the sum of the
