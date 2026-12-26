@@ -411,6 +411,7 @@ type Linked = (u64, BTreeMap<(u64, String), Vec<String>>);
 type LaidOver<'a> = HashMap<&'a str, HashMap<&'a str, u16>>;
 
 /// A macro that has begun, and which steps are done.
+#[derive(Clone)]
 struct Begun {
     id: String,
     name: String,
@@ -419,6 +420,7 @@ struct Begun {
     at: usize,
 }
 
+#[derive(Clone)]
 struct Waiting {
     /// Each was started by the one before.
     frames: Vec<Begun>,
@@ -427,6 +429,8 @@ struct Waiting {
     place: Place,
     /// The user on the network who started it, see [`Runner::as_user`].
     user: Option<String>,
+    /// Whether that one was among the users then.
+    listed: bool,
     due: Instant,
     /// Whether an input or a user on the network started it, see
     /// [`Runner::control`] and [`Runner::work_as`].
@@ -436,6 +440,12 @@ struct Waiting {
 pub struct Runner {
     /// The user on the network who works now, and what each keeps.
     user: Option<String>,
+    /// Whether what is done now is only tried, see [`Runner::rehearse`].
+    dry: bool,
+    /// Whether the trial has left out a change of what the cue lists play.
+    unsent: bool,
+    /// The revision that the trial began at.
+    tried: u64,
     seats: HashMap<String, Seat>,
     /// Those that `programmer give` can give to.
     users: Option<users::Users>,
@@ -755,6 +765,9 @@ impl Runner {
         let count = OPENED.fetch_add(1, Ordering::Relaxed);
         let mut runner = Runner {
             user: None,
+            dry: false,
+            unsent: false,
+            tried: 0,
             seats: HashMap::new(),
             users: None,
             // Unlike those of an earlier start too.
@@ -1083,6 +1096,7 @@ impl Runner {
     /// Set the level of a variable that there is, as a fader does, 65535 being
     /// 100 %. Unlike the command it is not recorded.
     pub fn set_variable(&mut self, number: u16, level: u16, now_us: i64) -> Result<(), String> {
+        self.unlimited("the variables")?;
         if !self
             .editor
             .show()
@@ -1139,6 +1153,7 @@ impl Runner {
     /// Say where a tempo source is, see [`Do::Sync`]. Unlike a command it is
     /// not recorded.
     pub fn sync(&mut self, at: Timing, now_us: i64) -> Result<(), String> {
+        self.unlimited("the tempo")?;
         // A page sends it too, and the two would take turns.
         if let Some(name) = self.midi_clock().filter(|_| at.source == TempoSource::Midi) {
             return Err(format!(
@@ -1220,6 +1235,8 @@ impl Runner {
             return Err(e);
         }
         // The show has come, so there is no way back.
+        // The limits of those on the network go by them.
+        next.users = self.users.take();
         let _ = next.set_tempos(tempos, now_us);
         // So that no level of the show before is left in the engine.
         let _ = next.send_levels(now_us);
@@ -2200,6 +2217,7 @@ impl Runner {
                     made: self.editor.made().clone(),
                     place: self.editor.place(),
                     user: self.user.clone(),
+                    listed: self.user.as_deref().is_some_and(|name| self.listed(name)),
                     due: Instant::now() + wait,
                     from_input: self.from_input,
                 });
@@ -2277,6 +2295,8 @@ impl Runner {
         self.editor.set_who(name);
         self.editor.set_from(from);
         self.editor.set_user(true);
+        let limits = self.users.as_ref().and_then(|u| u.limits(name));
+        self.editor.set_limits(limits);
         let seat = self.seats.remove(name);
         let keep = make || seat.is_some();
         let away = self.editor.enter(hand, seat.unwrap_or_default());
@@ -2284,12 +2304,19 @@ impl Runner {
         let result = what(self);
         self.user = None;
         let seat = self.editor.leave(away);
+        self.editor.set_limits(None);
         if keep {
             self.seats.insert(name.to_string(), seat);
         }
         // Back to the desk, also when what was done failed.
         self.editor.set_made(made);
         Ok(result)
+    }
+
+    /// Whether this is one of the users now.
+    fn listed(&self, name: &str) -> bool {
+        let names = self.users.as_ref().and_then(|u| u.names().ok());
+        names.is_some_and(|all| all.iter().any(|n| users::same_name(n, name)))
     }
 
     /// Drop what a user who was removed had here, and stop their macros that
@@ -2324,7 +2351,11 @@ impl Runner {
         });
         let (mut done, error) = self.as_user(name, from, right > Right::Look, |runner| {
             runner.from_input = true;
-            let worked = runner.work(gesture, lines, &may);
+            let refused = runner.rehearse(|r| r.work(gesture, lines, &may).1);
+            let worked = match refused {
+                Some(e) => (Vec::new(), e.map(|e| format!("{e}. Nothing was done"))),
+                None => runner.work(gesture, lines, &may),
+            };
             runner.from_input = false;
             worked
         })?;
@@ -2335,6 +2366,78 @@ impl Runner {
         Ok(last["reply"].as_str().unwrap_or_default().to_string())
     }
 
+    /// Try what a user with limits asks for and go back, with nothing sent to
+    /// the engine and no macro waiting, so that nothing of it is done if the
+    /// limits refuse a part. Returns what the trial gave if they did.
+    fn rehearse<T>(&mut self, run: impl FnOnce(&mut Runner) -> T) -> Option<T> {
+        if !self.editor.limited() {
+            return None;
+        }
+        let trial = self.editor.trial();
+        let (waiting, song) = (self.waiting.clone(), self.song.clone());
+        let macros_run = self.macros_run;
+        self.editor.take_denied();
+        (self.dry, self.unsent, self.tried) = (true, false, self.editor.revision());
+        let done = run(self);
+        self.dry = false;
+        let denied = self.editor.take_denied();
+        self.editor.end_trial(trial);
+        (self.waiting, self.song, self.macros_run) = (waiting, song, macros_run);
+        denied.then_some(done)
+    }
+
+    /// Refuse what a user with limits cannot do at all.
+    fn unlimited(&mut self, what: &str) -> Result<(), String> {
+        match self.editor.limited() {
+            true => Err(self.editor.deny(what)),
+            false => Ok(()),
+        }
+    }
+
+    /// Refuse an order for a cue list that the limits do not allow. A start or
+    /// a release ends a pause, which holds all lists.
+    fn may_order(&mut self, list: u64, what: &Play, now_us: i64) -> Result<(), String> {
+        self.editor.may_play(list)?;
+        let ends_pause = !matches!(what, Play::Level(_));
+        if ends_pause && self.editor.limited() && self.look(now_us)?.paused {
+            self.unlimited("the pause of all")?;
+        }
+        Ok(())
+    }
+
+    /// An order for a cue list, unless it is only tried.
+    fn order_list(&mut self, list: u64, what: Play, now_us: i64) -> Result<(), String> {
+        match self.dry {
+            true => self.unsent = true,
+            false => drop(self.link.act(Do::List(list, what), now_us)?),
+        }
+        Ok(())
+    }
+
+    /// A trial sends nothing to the engine, so after a change it does not know
+    /// what the engine would then tell. Refuse what goes by that: what would
+    /// be tried could differ from what is done.
+    fn can_try(&mut self, word: &str, rest: &str, now_us: i64) -> Result<(), String> {
+        if !self.dry {
+            return Ok(());
+        }
+        let set = self.editor.revision() != self.tried;
+        let by = rest.split_whitespace().next() == Some("by") && self.editor.sets(word);
+        let stale = match word {
+            // What is sent, with what is set by hand.
+            "select" => self.unsent || set,
+            "update" | "snapshot" => self.unsent,
+            // What is set by hand is known, but not what a cue has taken.
+            "capture" | "aim" => self.unsent || set && !self.look(now_us)?.passed.is_empty(),
+            _ if by => self.unsent || set && !self.look(now_us)?.passed.is_empty(),
+            _ => self.unsent && EFFECTS.contains(&word),
+        };
+        match stale {
+            true => Err(self.editor.untried(word)),
+            false => Ok(()),
+        }
+    }
+
     /// [`Runner::set_pages`] for a user on the network. A button with a command
     /// that they may not give can stay as it is, but they cannot make one.
     pub fn set_pages_as(
@@ -2343,6 +2446,10 @@ impl Runner {
         known: u64,
         pages: Vec<Page>,
     ) -> Result<Value, String> {
+        // Others press the buttons.
+        if pages != self.pages {
+            self.unlimited("the canvas")?;
+        }
         let may = |line: &Line| {
             let line = self.editor.command_of(line);
             line.is_ok_and(|line| apps::needs(&line).is_ok_and(|needs| needs <= right))
@@ -2472,7 +2579,11 @@ impl Runner {
         // As it is read when done, also with spaces around it.
         let line = line.trim();
         match line.split_once(' ') {
-            Some(("wait", words)) => return self.wait(words, now_us).map(Some),
+            // A trial goes on at once, to see all of it.
+            Some(("wait", words)) => {
+                let wait = self.wait(words, now_us)?;
+                return Ok((!self.dry).then_some(wait));
+            }
             Some(("run", which)) => {
                 let frame = self.frame(which)?;
                 if frames.iter().any(|f| f.id == frame.id) {
@@ -2523,11 +2634,21 @@ impl Runner {
             let job = self.waiting.remove(i);
             let done = match job.user.clone() {
                 None => self.go_on_with(job, now_us),
+                // Removed by another Lumora, so their limits are gone too.
+                Some(name) if job.listed && !self.listed(&name) => Err(format!(
+                    "{name} is no user any more, so their macro stopped"
+                )),
                 Some(name) => {
                     // It goes on from the address it was started from.
                     let from = job.made.from.clone();
-                    self.as_user(&name, &from, true, |r| r.go_on_with(job, now_us))
-                        .and_then(|done| done)
+                    self.as_user(&name, &from, true, |r| {
+                        // The limits or the show can have changed.
+                        match r.rehearse(|r| r.go_on_with(job.clone(), now_us)) {
+                            Some(refused) => refused,
+                            None => r.go_on_with(job, now_us),
+                        }
+                    })
+                    .and_then(|done| done)
                 }
             };
             if let Err(e) = done {
@@ -2592,6 +2713,24 @@ impl Runner {
     fn one(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         let line = line.trim();
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        // What the engine gets that is over more than a user with limits has.
+        let over_all = match (word, rest.trim()) {
+            // Only the terminal does these, but nothing before them either.
+            ("backup" | "main", _) => Some("which computer has the light"),
+            ("master", _) => Some("the masters"),
+            ("blackout", _) => Some("blackout"),
+            ("freeze", _) => Some("freeze"),
+            ("p", _) => Some("the pause of all"),
+            ("tap" | "one" | "speedmaster", _) => Some("the tempo"),
+            // With a cue number first, it is an edit.
+            ("tempo", bpm) if !bpm.contains(' ') => Some("the tempo"),
+            ("variable", _) => Some("the variables"),
+            ("sound", words) if !words.is_empty() => Some("the sound input"),
+            _ => None,
+        };
+        if let Some(what) = over_all {
+            self.unlimited(what)?;
+        }
         // First of all, so that no other problem can stand in the way.
         if let ("master", Some((which, level))) = (word, rest.trim().rsplit_once(' ')) {
             let masters = &self.editor.show().masters;
@@ -2623,16 +2762,19 @@ impl Runner {
         }
         if let Some(play) = self.play(word, rest.trim()) {
             let (list, what) = play?;
-            self.link.act(Do::List(list, what), now_us)?;
+            self.may_order(list, &what, now_us)?;
+            self.order_list(list, what, now_us)?;
             return self.status(list, now_us).map(Reply::Text);
         }
         let what = match (word, rest.trim()) {
             ("r", "all") => {
-                for list in self.look(now_us)?.lists {
-                    if list.current.is_some() {
-                        self.link
-                            .act(Do::List(list.number, Play::Release), now_us)?;
-                    }
+                let mut on = self.look(now_us)?.lists;
+                on.retain(|l| l.current.is_some());
+                for list in &on {
+                    self.may_order(list.number, &Play::Release, now_us)?;
+                }
+                for list in on {
+                    self.order_list(list.number, Play::Release, now_us)?;
                 }
                 None
             }
@@ -2691,6 +2833,7 @@ impl Runner {
             }
             ("plugins", "") => return Ok(Reply::Plugins(Order::List)),
             ("plugin", words) => return order(words).map(Reply::Plugins),
+            ("why", _) if self.dry => return Ok(Reply::Text(String::new())),
             ("why", words) => return self.why_text(words, now_us).map(Reply::Text),
             ("help", word) => return actions::help(word).map(Reply::Text),
             ("earlier", "") => return Ok(Reply::Versions),
@@ -2747,6 +2890,7 @@ impl Runner {
     /// `snapshot SNAPSHOT`. All of it is checked before the first order, so that
     /// a refusal changes nothing.
     fn recall(&mut self, which: &str, now_us: i64) -> Result<String, String> {
+        self.can_try("snapshot", which, now_us)?;
         let (called, snapshot) = self.editor.snapshot_for_use(which)?;
         let look = self.look(now_us)?;
         let mut orders = Vec::new();
@@ -2767,8 +2911,11 @@ impl Runner {
                 orders.push((wanted.list, Play::Goto(wanted.cue)));
             }
         }
+        for (list, what) in &orders {
+            self.may_order(*list, what, now_us)?;
+        }
         for (list, what) in orders {
-            self.link.act(Do::List(list, what), now_us)?;
+            self.order_list(list, what, now_us)?;
         }
         // A cue with a tempo has set it, but a snapshot leaves the speeds.
         let after = self.look(now_us)?.speed_masters;
@@ -3078,6 +3225,7 @@ impl Runner {
     }
 
     fn change(&mut self, word: &str, rest: &str, now_us: i64) -> Result<String, String> {
+        self.can_try(word, rest, now_us)?;
         // Only commands about effects ask what is running.
         let running = match EFFECTS.contains(&word) {
             true => self.running(now_us)?,
@@ -3136,10 +3284,10 @@ impl Runner {
         let played = self.left_out().to_vec();
         self.tell(now_us, false)?;
         reply += &self.newly_left_out(&played);
-        if let Some((_, cue, written)) = updated {
+        if let Some((_, cue, written)) = updated.filter(|_| !self.dry) {
             reply += &self.gone_ahead(&cue, &written, now_us)?;
         }
-        if matches!(word, "store" | "update") {
+        if matches!(word, "store" | "update") && !self.dry {
             reply += &self.not_on_top(now_us)?;
         }
         if word == "output" {
@@ -3367,6 +3515,11 @@ impl Runner {
     /// Tell the engine what has changed in the show and the programmer.
     /// `fresh` if the engine has had another one.
     fn tell(&mut self, now_us: i64, fresh: bool) -> Result<(), String> {
+        if self.dry {
+            let lists = &self.editor.show().lists;
+            self.unsent |= self.editor.stored().is_some() || *lists != self.sent.lists;
+            return Ok(());
+        }
         let revision = Some(self.editor.revision());
         let mut stored = self.editor.take_stored();
         let touched = self.editor.take_touched();
@@ -4306,6 +4459,10 @@ impl Runner {
 
     /// How it goes, with this list first.
     fn status(&self, first: u64, now_us: i64) -> Result<String, String> {
+        // The engine may not know the lists of a trial.
+        if self.dry {
+            return Ok(String::new());
+        }
         let look = self.look(now_us)?;
         let lists = &self.editor.show().lists;
         let describe = |number: u64| {
