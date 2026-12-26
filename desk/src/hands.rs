@@ -37,8 +37,9 @@ pub struct Hand {
     /// computer, also if it has the name of a user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
-    /// Paused only because its show was opened, and not by anybody.
-    #[serde(skip)]
+    /// Paused only because its show was opened, and not by anybody. It is kept,
+    /// so that this is still known when the show is opened again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asleep: bool,
     pub on: bool,
     pub priority: u8,

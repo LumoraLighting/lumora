@@ -2923,7 +2923,9 @@ impl Runner {
             if !matches!(word, "programmer" | "update")
                 && !now.on
                 && now.values.len() >= set
-                && old.values != now.values
+                // A user is also told when they set what it has.
+                && (old.values != now.values
+                    || self.user.is_some() && (self.editor.sets(word) || word == "preset"))
             {
                 let what = editor::call_hand(self.editor.hand(), now);
                 reply += &format!(". {what} is paused, so no lamp shows it");

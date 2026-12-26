@@ -565,9 +565,9 @@ fn what_a_user_sets_shows_after_the_show_is_opened() {
     // Selecting changes no light.
     run(&mut r, "Kim", &["f 2"]).unwrap();
     assert_eq!(output(&r), [0, 0, 0]);
-    let reply = run(&mut r, "Kim", &["dimmer 20"]).unwrap();
+    let reply = run(&mut r, "Kim", &["dimmer 22"]).unwrap();
     assert!(!reply.contains("paused"), "{reply}");
-    assert_eq!(output(&r), [0, 20, 0]);
+    assert_eq!(output(&r), [0, 22, 0]);
     // One that was paused on purpose stays so.
     r.command("programmer pause Bo", 0).unwrap();
     let reply = run(&mut r, "Bo", &["f 3", "dimmer 35"]).unwrap();
@@ -587,4 +587,37 @@ fn a_user_who_only_selects_leaves_the_show_saved() {
     assert!(!r.is_saved());
     run(&mut r, "Kim", &["clear"]).unwrap();
     assert!(r.is_saved());
+}
+
+#[test]
+fn a_pause_on_purpose_stays_when_the_show_is_opened_again() {
+    let mut r = runner();
+    run(&mut r, "Kim", &["f 2", "dimmer 20"]).unwrap();
+    run(&mut r, "Bo", &["f 3", "dimmer 30"]).unwrap();
+    run(&mut r, "Eve", &["f 1", "dimmer 10"]).unwrap();
+    r.command("programmer pause Kim", 0).unwrap();
+    run(&mut r, "Bo", &["programmer pause Bo"]).unwrap();
+    // Also after it was opened and saved once with nothing done.
+    let mut r = reopened(&reopened(&r.show()).show());
+    for (name, lines) in [("Kim", ["f 2", "dimmer 25"]), ("Bo", ["f 3", "dimmer 35"])] {
+        let reply = run(&mut r, name, &lines).unwrap();
+        assert!(reply.contains("paused"), "{reply}");
+    }
+    assert_eq!(output(&r), [0, 0, 0]);
+    // One that was on wakes, however often it was opened.
+    run(&mut r, "Eve", &["f 1", "dimmer 15"]).unwrap();
+    assert_eq!(output(&r), [15, 0, 0]);
+}
+
+#[test]
+fn only_a_new_value_wakes_a_users_programmer() {
+    let mut r = runner();
+    run(&mut r, "Kim", &["f 2", "dimmer 20", "preset Low"]).unwrap();
+    let mut r = reopened(&r.show());
+    let reply = run(&mut r, "Kim", &["f 2", "dimmer 20"]).unwrap();
+    assert!(reply.contains("paused"), "{reply}");
+    run(&mut r, "Kim", &["delete preset Low"]).unwrap();
+    assert_eq!(output(&r), [0, 0, 0]);
+    run(&mut r, "Kim", &["dimmer 21"]).unwrap();
+    assert_eq!(output(&r), [0, 21, 0]);
 }

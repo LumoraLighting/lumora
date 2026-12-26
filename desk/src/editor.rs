@@ -2514,9 +2514,10 @@ impl Editor {
         hands.0.retain(|_, h| h.matters());
         self.asleep = hands.clone();
         for hand in hands.0.values_mut() {
+            // It wakes when its user sets something, see [`State::wake`], but
+            // not if somebody had paused it.
+            hand.asleep = hand.user.is_some() && (hand.on || hand.asleep);
             hand.on = false;
-            // It wakes when its user sets something, see [`Editor::edit`].
-            hand.asleep = hand.user.is_some();
         }
         let new = hands.free();
         hands.0.insert(new, Hand::new(hands.next_since()));
@@ -2534,9 +2535,6 @@ impl Editor {
             same.len() == values.len() && same.iter().all(|(k, (v, _))| values.get(*k) == Some(v));
         if last.is_some() && same && !values.is_empty() {
             let mut hands = self.asleep.clone();
-            for hand in hands.0.values_mut() {
-                hand.asleep = hand.user.is_some() && !hand.on;
-            }
             // The person at the computer is never put in that of a user.
             let own = hands.active(0).into_iter().rev();
             let own = own.filter(|(_, h)| h.user.is_none()).map(|(n, _)| n);
@@ -6503,11 +6501,13 @@ impl State {
     }
 
     /// Turn on the programmer that is worked in, if it is paused only because
-    /// its show was opened and something is now set in it.
+    /// its show was opened and a command has now given it another value. Not
+    /// for one that sets what it had, or changes where a value is from.
     fn wake(&mut self, before: &State) {
-        let old = before.own();
-        let new = self.own().iter();
-        let set = !self.touched.is_empty() || new.into_iter().any(|(k, e)| old.get(k) != Some(e));
+        let (old, new) = (before.own(), self.own());
+        let value = |of: &Values, key| of.get(key).map(|e| e.value);
+        let mut set = self.touched.iter();
+        let set = set.any(|k| new.contains_key(k) && value(old, k) != value(new, k));
         let since = self.hands.next_since();
         if let Some(hand) = self.hands.0.get_mut(&self.hand) {
             if set && hand.asleep {
