@@ -1,7 +1,9 @@
 //! Every action in the list can be done as it says. Nothing is sent.
 
 use lumora_desk::actions::{help, is_blank, known, ACTIONS};
+use lumora_desk::apps::Right;
 use lumora_desk::runner::{Reply, Runner};
+use lumora_desk::users::{Order, Users};
 use lumora_engine::formula::Formula;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types};
@@ -139,6 +141,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "KELVIN" => "4000K",
         "AMOUNT" => "-10",
         "PROGRAMMER" => "2",
+        "USER" => "Kim",
         "PRIORITY" => "7",
         "ATTRIBUTE" => "dimmer",
         "CURVE" => "smooth",
@@ -270,6 +273,15 @@ fn every_action_can_be_done_as_it_says() {
             if action.form == "variable NAME new" {
                 let name = line.split(' ').nth(1).unwrap();
                 r.command(&format!("variable {name} off"), 0).unwrap();
+            }
+            // It gives to a user that there is.
+            if action.form.starts_with("programmer give") {
+                let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("actions-give");
+                std::fs::create_dir_all(&home).unwrap();
+                let (users, _) = Users::open(&home);
+                // It can be there from the last run.
+                let _ = users.order(Order::Add("Kim".into(), Right::Change));
+                r.set_users(users);
             }
             // These ask about a show that is not saved.
             if ["open", "new", "earlier", "q"].contains(&action.word()) {

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::actions::{is_blank, snapshot_change, Kind, ACTIONS};
+use crate::actions::{is_blank, is_give, snapshot_change, Kind, ACTIONS};
 use crate::autosave::write_private;
 use crate::editor::Place;
 use crate::plugins::is_name;
@@ -330,6 +330,9 @@ impl Apps {
                 let gesture = (1 << 62) | (hasher.finish() >> 2);
                 let may = app.may;
                 let allowed = |line: &str| {
+                    if is_give(line) {
+                        return Err("other programs cannot give a programmer".to_string());
+                    }
                     match needs(line)? {
                     right if right <= may => Ok(()),
                     right => Err(format!(
@@ -348,6 +351,9 @@ impl Apps {
 /// The actions that a program with this right can use.
 fn actions_for(may: Right) -> Value {
     let row = |a: &crate::actions::Action| {
+        if is_give(a.form) {
+            return None;
+        }
         let right = match is_blank(a.word()) {
             true => Right::Change,
             // Some words both tell and change.

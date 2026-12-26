@@ -389,6 +389,8 @@ pub struct Runner {
     /// The user on the network who works now, and what each keeps.
     user: Option<String>,
     seats: HashMap<String, Seat>,
+    /// Those that `programmer give` can give to.
+    users: Option<users::Users>,
     link: Link,
     /// The tempo of each speed master that was last set here, and when.
     set_tempos: [Option<(Instant, u16)>; SPEED_MASTERS],
@@ -730,6 +732,7 @@ impl Runner {
         let mut runner = Runner {
             user: None,
             seats: HashMap::new(),
+            users: None,
             // Unlike those of an earlier start too.
             opened: since.as_ref().map_or(0, |t| t.as_millis() as u64) + count,
             saved_pages: pages.clone(),
@@ -2092,6 +2095,11 @@ impl Runner {
         json!({ "done": done, "error": error })
     }
 
+    /// The users of this computer, for `programmer give`.
+    pub fn set_users(&mut self, users: users::Users) {
+        self.users = Some(users);
+    }
+
     /// Do `what` as a user on the network: with their selection, list and
     /// recording, and in their programmer. With `make`, one that has none gets
     /// one. Without it, nothing is kept for one who has not done anything.
@@ -2327,6 +2335,7 @@ impl Runner {
             // itself through a macro.
             Some(("song", _)) => return Err("a macro cannot do this".into()),
             Some(("midi" | "sound", _)) => return Err("a macro cannot do this".into()),
+            _ if actions::is_give(line) => return Err("a macro cannot do this".into()),
             _ => {}
         }
         // Also in a show file edited by hand.
@@ -2666,6 +2675,9 @@ impl Runner {
             apps::needs(command).map_err(|_| {
                 format!("{called}: a song cannot do anything with files, plugins, other programs or where the light is sent")
             })?;
+            if actions::is_give(command) {
+                return Err(format!("{called}: a song cannot give a programmer"));
+            }
             if self.from_input && !input_may(command) {
                 return Err(format!("{called}: an input cannot do this"));
             }
@@ -2927,6 +2939,10 @@ impl Runner {
         let mut reply = match words[..] {
             ["by", ref amount @ ..] if self.editor.sets(word) => {
                 self.change_by(word, amount, now_us)?
+            }
+            ["give", ref words @ ..] if word == "programmer" => {
+                let names = self.users.as_ref().map(users::Users::names).transpose()?;
+                self.editor.give_hand(words, &names.unwrap_or_default())?
             }
             _ if word == "aim" => self.aim(rest, now_us)?,
             _ if word == "capture" && words.is_empty() => self.capture(now_us)?,

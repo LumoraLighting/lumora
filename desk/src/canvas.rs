@@ -8,7 +8,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::keys::{self, Line};
+use crate::actions;
+use crate::keys::{self, Line, Piece};
 
 /// Far enough in every direction, and still exact when it is drawn.
 const FAR: i32 = 100_000;
@@ -93,6 +94,16 @@ impl Part {
     }
 }
 
+/// Whether this is `programmer give`. Its words are text, as no thing of the
+/// show is named by them.
+fn gives(line: &Line) -> bool {
+    let text = line.iter().map_while(|piece| match piece {
+        Piece::Text(text) => Some(text.as_str()),
+        _ => None,
+    });
+    actions::is_give(&text.collect::<Vec<_>>().join(" "))
+}
+
 pub fn check(pages: &[Page]) -> Result<(), String> {
     if pages.len() > MAX_PAGES {
         return Err(format!("there can be {MAX_PAGES} pages"));
@@ -128,7 +139,11 @@ pub fn check(pages: &[Page]) -> Result<(), String> {
             if text.clone().any(|t| t.len() > MAX_TEXT) || own.len() > MAX_TEXT {
                 return Err(format!("a text on page {name} is too long"));
             }
-            part.lines()?;
+            if part.lines()?.iter().any(gives) {
+                return Err(format!(
+                    "a button on page {name}: programmer give is done at once, it cannot be kept for later"
+                ));
+            }
         }
     }
     Ok(())

@@ -141,6 +141,11 @@ impl Users {
         write_private(&self.file, &json!(all).to_string()).map_err(failed)
     }
 
+    /// The names of all users.
+    pub(crate) fn names(&self) -> Result<Vec<String>, String> {
+        Ok(self.read()?.into_iter().map(|u| u.name).collect())
+    }
+
     /// Do what the user wants. Returns the reply, and the key of a new user.
     pub fn order(&self, order: Order) -> Result<(String, Option<String>), String> {
         let mut all = self.read()?;
