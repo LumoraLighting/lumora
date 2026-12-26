@@ -1036,10 +1036,11 @@ function calendarPart(body) {
     const sent = fields.map((f) => f.value);
     turn(() => {
       const opened = state.opened;
+      const before = new Set(state.calendar.entries.map((e) => e.id));
       ask(`calendar add ${text} at ${time} ${how} do ${does}`);
       // The words stay in the fields until the entry is there.
       turn(() => {
-        const made = state.opened === opened && state.calendar.entries.some((e) => e.name === text);
+        const made = state.opened === opened && state.calendar.entries.some((e) => !before.has(e.id) && e.name === text);
         if (made && !chosen && fields.every((f, i) => f.value === sent[i])) choose(null);
       });
     });
@@ -1089,7 +1090,7 @@ function calendarPart(body) {
       setText(called, `${e.number} ${e.name}`);
       setText(time, `At ${e.when}${e.catch_up ? ", catch up" : ""}`);
       setText(does, e.command[2]);
-      setText(next, !calendar.on || !e.on ? "Switched off" : e.next ? `Next ${e.next}` : "No next time");
+      setText(next, !calendar.on || !e.on ? "Switched off" : e.next ? `Next ${e.next}` : e.next_known ? "No next time" : "");
       setText(last, e.last ? `${e.last.failed ? "Failed" : "Ran"} ${e.last.at}: ${e.last.said}` : "");
       last.hidden = !e.last;
       last.classList.toggle("failed", Boolean(e.last?.failed));

@@ -441,6 +441,7 @@ fn the_page_is_told_the_entries_and_what_comes_next() {
     assert_eq!(first["command"][1], "master 40");
     // Not before the calendar has been looked at, by the clock of the program.
     assert_eq!(first["next"], serde_json::Value::Null);
+    assert_eq!(first["next_known"], false);
     assert_eq!(page["entries"][1]["on"], false);
 
     // A Monday.
@@ -451,8 +452,10 @@ fn the_page_is_told_the_entries_and_what_comes_next() {
     assert_eq!(page["entries"][0]["next"], "Mon 2027-03-01 18:00:00");
     // No place, so no sun.
     assert_eq!(page["entries"][1]["next"], serde_json::Value::Null);
+    assert_eq!(page["entries"][1]["next_known"], true);
 
     say(&mut r, "calendar place 55.68 12.57");
+    assert_eq!(told(&r)["entries"][1]["next_known"], false);
     look(&mut r, &mut m, "2027-03-01T18:00:00Z");
     let page = told(&r);
     assert_eq!(page["place"], serde_json::json!([55.68, 12.57]));
@@ -467,6 +470,7 @@ fn the_page_is_told_the_entries_and_what_comes_next() {
     // A changed time is not told with the next time of the old one.
     say(&mut r, "calendar 1 at 19:00 daily");
     assert_eq!(told(&r)["entries"][0]["next"], serde_json::Value::Null);
+    assert_eq!(told(&r)["entries"][0]["next_known"], false);
     look(&mut r, &mut m, "2027-03-01T18:00:01Z");
     assert_eq!(told(&r)["entries"][0]["next"], "Mon 2027-03-01 19:00:00");
     // A clock that is set back is followed, and another zone.
@@ -503,6 +507,7 @@ fn the_page_is_told_what_failed_and_next_times_without_the_light() {
     assert_eq!(entries[0]["last"]["failed"], true);
     assert_eq!(entries[1]["last"]["failed"], false);
     assert_eq!(entries[1]["next"], serde_json::Value::Null);
+    assert_eq!(entries[1]["next_known"], true);
 }
 
 /// What the form of the page sends for names that look like commands.

@@ -260,11 +260,19 @@ impl Told {
         }
     }
 
-    /// The next time, if it has been worked out for this rule.
-    pub fn next(&self, id: &str, when: &Timing) -> Option<&str> {
-        let (rule, next) = self.next.get(id)?;
-        let next = next.as_ref().filter(|_| rule == when)?;
-        Some(&next.1)
+    /// The next time, or `Some(None)` if there is none. `None` if it has not
+    /// been worked out for this show, rule and place.
+    pub fn next(
+        &self,
+        show: u64,
+        id: &str,
+        when: &Timing,
+        place: Option<sun::Place>,
+    ) -> Option<Option<&str>> {
+        let (seen, _, at, _) = self.seen.as_ref()?;
+        let same = *seen == show && (matches!(when, Timing::Clock(_)) || *at == place);
+        let (_, next) = self.next.get(id).filter(|(rule, _)| same && rule == when)?;
+        Some(next.as_ref().map(|next| next.1.as_str()))
     }
 
     /// An entry was run at the time of the last look.

@@ -2057,6 +2057,7 @@ impl Runner {
         entries.sort_by_key(|(_, e)| e.about.number);
         let entries = entries.into_iter().map(|(id, e)| {
             let holds = &e.holds;
+            let next = told.next(self.opened, id, &holds.when, show.calendar_place());
             let when = calendar::timing_words(&holds.when, calendar::Missed::Skip);
             json!({
                 "id": id,
@@ -2067,7 +2068,9 @@ impl Runner {
                 "when": when.strip_prefix("at ").unwrap_or(&when),
                 "catch_up": holds.missed == calendar::Missed::CatchUp,
                 "command": self.does(&holds.command),
-                "next": told.next(id, &holds.when),
+                "next": next.flatten(),
+                // Without it, `next` is not worked out yet.
+                "next_known": next.is_some(),
                 "last": told.last(self.opened, id).map(|l| json!({
                     "at": l.at,
                     "said": l.said,
