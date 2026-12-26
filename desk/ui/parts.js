@@ -3760,8 +3760,10 @@ const parts = {
         draw() {
           const at = state.backups;
           const count = at && `${at.follow} backup${at.follow === 1 ? "" : "s"} follow${at.follow === 1 ? "s" : ""}`;
-          setText(text, !at ? "No backups can follow. Start Lumora with --offer." : at.lost ? `A backup is lost. ${count}.` : `${count}.`);
-          for (const name of ["controls-note", "controls-warn"]) text.classList.toggle(name, Boolean(at?.lost));
+          const ready = state.backup_ready ? ` ${state.backup_ready}.` : "";
+          setText(text, !at ? "No backups can follow. Start Lumora with --offer." : at.lost ? `A backup is lost. ${count}.${ready}` : `${count}.${ready}`);
+          const warn = Boolean(at?.lost) || Boolean(state.backup_ready?.includes("NOT"));
+          for (const name of ["controls-note", "controls-warn"]) text.classList.toggle(name, warn);
         },
       };
     },
