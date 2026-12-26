@@ -2715,6 +2715,8 @@ impl Runner {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         // What the engine gets that is over more than a user with limits has.
         let over_all = match (word, rest.trim()) {
+            // Only the terminal does these, but nothing before them either.
+            ("backup" | "main", _) => Some("which computer has the light"),
             ("master", _) => Some("the masters"),
             ("blackout", _) => Some("blackout"),
             ("freeze", _) => Some("freeze"),

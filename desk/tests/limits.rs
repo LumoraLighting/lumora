@@ -130,6 +130,7 @@ const LINES: &[(&str, &[&str])] = &[
         "backup take [anyway]",
         &["backup take", "backup take anyway"],
     ),
+    ("main take [anyway]", &["main take", "main take anyway"]),
     ("g [LIST]", &["g", "g 1", "g 2", "g 3", ""]),
     ("b [LIST]", &["b", "b 2", "b 3"]),
     ("c CUE [LIST]", &["c 2", "c 2 2", "c 2 3"]),
@@ -1160,6 +1161,17 @@ fn a_refused_request_does_nothing_and_says_what() {
     );
     refused(&mut desk, "Kim", &["f 1", "dimmer 5", "blackout on"]);
     refused(&mut desk, "Kim", &["patch 30 unit 5.1"]);
+    // Which computer has the light, also after a line of theirs.
+    for who in ["Kim", "Lee", "Max"] {
+        for take in [
+            "main take",
+            "main take anyway",
+            "backup take",
+            "backup take anyway",
+        ] {
+            refused(&mut desk, who, &["f 1", "cyan 5", take]);
+        }
+    }
     refused(&mut desk, "Lee", &["f 1", "cyan 5", "dimmer 5"]);
     refused(&mut desk, "Max", &["g 3", "g 1"]);
     // Also what is as it was, as it would go over the cue.
