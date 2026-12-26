@@ -1427,9 +1427,14 @@ impl Runner {
         let heard = self.sound_input().map(String::from);
         let follow = self.sound_follow();
         self.editor.set_what(line);
-        if line.trim() == "undo" {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let all = words == ["undo", "all"];
+        if (words == ["undo"] || all) && self.editor.show_after(true, all).is_some() {
             // One that is taken back must not go on.
-            let last = self.editor.last_gesture();
+            let last = match all {
+                true => self.editor.last_gesture(),
+                false => self.editor.undo_gesture(),
+            };
             // A user on the network stops only their own.
             let user = &self.user;
             let other = |w: &Waiting| user.is_some() && w.user != *user;
@@ -2279,13 +2284,14 @@ impl Runner {
             // For a user on the network, Undo and Redo must not move the light
             // either. It is seen before, so that nothing reaches the engine.
             let may_run = may_run.and_then(|()| {
-                let undo = match line.trim() {
-                    "undo" => true,
-                    "redo" => false,
+                let (undo, all) = match line.split_whitespace().collect::<Vec<_>>()[..] {
+                    ["undo"] => (true, false),
+                    ["undo", "all"] => (true, true),
+                    ["redo"] => (false, false),
                     _ => return Ok(()),
                 };
-                let after = self.editor.outputs_after(undo);
-                match after.is_some_and(|after| after != self.editor.show().outputs) {
+                let after = self.editor.show_after(undo, all);
+                match after.is_some_and(|after| after.outputs != self.editor.show().outputs) {
                     true if self.from_input => {
                         Err("only the user can choose where the light is sent".to_string())
                     }
@@ -3513,6 +3519,7 @@ impl Runner {
     /// Everything a control page shows. Levels are 0 to 65535.
     pub fn view(&self, now_us: i64) -> Result<Value, String> {
         let look = self.look(now_us)?;
+        let next = self.editor.next();
         let Answer::Values { output, plain } = self.link.ask(Ask::Values, now_us)? else {
             return Err(ODD.into());
         };
@@ -3914,8 +3921,8 @@ impl Runner {
                 "name": f.name(),
                 "formula": f.text(),
             })).collect::<Vec<_>>(),
-            "undo": self.editor.next().0,
-            "redo": self.editor.next().1,
+            "undo": next.0,
+            "redo": next.1,
             "changes": self.editor.log().0.last(),
             "recording": recorded,
             "waiting": self.waiting.iter().map(|w| json!({
@@ -3927,8 +3934,13 @@ impl Runner {
             "deleted": self.editor.deleted(),
             "keys": self.editor.keys().into_iter().map(|(key, line, does, pieces)| json!({
                 "key": key,
+                // With what it would take back, or bring back.
+                "does": match (line.as_deref(), &next) {
+                    (Some("undo"), (Some(what), _)) => format!("{does} {what}"),
+                    (Some("redo"), (_, Some(what))) => format!("{does} {what}"),
+                    _ => does,
+                },
                 "line": line,
-                "does": does,
                 "for": pieces,
             })).collect::<Vec<_>>(),
             "active": chosen.current.is_some(),

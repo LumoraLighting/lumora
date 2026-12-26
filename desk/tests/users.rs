@@ -348,13 +348,19 @@ fn a_user_takes_back_only_their_own() {
     r.command("f 1", 0).unwrap();
     run(&mut r, "Kim", &["f 2", "dimmer 20"]).unwrap();
     r.command("dimmer 10", 0).unwrap();
-    let e = run(&mut r, "Kim", &["undo"]).unwrap_err();
-    assert!(e.contains("you did yourself"), "{e}");
+    // What the computer did later is not in the way of Kim.
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(output(&r), [10, 0, 0]);
+    run(&mut r, "Kim", &["redo"]).unwrap();
     assert_eq!(output(&r), [10, 20, 0]);
     r.command("undo", 0).unwrap();
-    // The one at the computer takes back what a user did, and stays where
-    // they are.
-    r.command("undo", 0).unwrap();
+    // The one at the computer has nothing more of their own.
+    let before = r.show();
+    let e = r.command("undo", 0).unwrap_err();
+    assert!(e.contains("undo all"), "{e}");
+    assert_eq!(r.show(), before);
+    // They take back what a user did with all, and stay where they are.
+    r.command("undo all", 0).unwrap();
     assert_eq!(output(&r), [0, 0, 0]);
     r.command("redo", 0).unwrap();
     assert_eq!(output(&r), [0, 20, 0]);
@@ -657,7 +663,7 @@ fn the_history_names_each_user_and_the_desk() {
     r.set_from("page");
     r.command("name 1 House", 0).unwrap();
     // A user's command that fails is named, and then the desk is as before.
-    run(&mut r, "Bo", &["undo"]).unwrap_err();
+    run(&mut r, "Bo", &["name 9 None"]).unwrap_err();
     r.command("name 2 Hall", 0).unwrap();
     // A macro of a user that goes on after its wait is still theirs.
     run(
@@ -962,4 +968,201 @@ fn a_user_who_takes_back_stays_in_their_programmer() {
         assert_eq!(programmers(&r.view(0).unwrap()).len(), 2, "{lines:?}");
         assert_eq!(of_user(&r, "Kim").as_array().unwrap().len(), 1);
     }
+}
+
+/// The number and name of each cue of the first list.
+fn cues(r: &Runner) -> Vec<(String, String)> {
+    let view = r.view(0).unwrap();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let one = |c: &Value| (text(&c["number"]), text(&c["name"]));
+    view["cues"].as_array().unwrap().iter().map(one).collect()
+}
+
+fn numbers(r: &Runner) -> Vec<String> {
+    cues(r).into_iter().map(|c| c.0).collect()
+}
+
+/// What the buttons Undo and Redo say to the computer, or to a user.
+fn buttons(r: &mut Runner, user: Option<&str>) -> (Value, Value) {
+    let view = match user {
+        Some(name) => state(r, name),
+        None => r.view(0).unwrap(),
+    };
+    (view["undo"].clone(), view["redo"].clone())
+}
+
+/// The computer, Kim and Bo each set a lamp and store a cue with it.
+fn three() -> Runner {
+    let mut r = runner();
+    for line in ["f 1", "dimmer 10", "store 1"] {
+        r.command(line, 0).unwrap();
+    }
+    run(&mut r, "Kim", &["f 2", "dimmer 20", "store 2"]).unwrap();
+    run(&mut r, "Bo", &["f 3", "dimmer 30", "store 3"]).unwrap();
+    r
+}
+
+#[test]
+fn each_takes_back_their_own_while_others_work_on_other_things() {
+    let mut r = three();
+    assert_eq!(
+        buttons(&mut r, Some("Kim")),
+        (json!("store 2"), Value::Null)
+    );
+    assert_eq!(buttons(&mut r, None).0, "store 1");
+
+    let reply = run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(reply, "undone: store 2");
+    assert_eq!(numbers(&r), ["1", "3"]);
+    assert_eq!(
+        buttons(&mut r, Some("Kim")),
+        (json!("dimmer 20"), json!("store 2"))
+    );
+    // Nothing to bring back for the others.
+    assert_eq!(buttons(&mut r, Some("Bo")), (json!("store 3"), Value::Null));
+
+    // Also what was set by hand, in their own programmer alone.
+    let (bo, desk) = (of_user(&r, "Bo"), of_number(&r, 1));
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(output(&r), [10, 0, 30]);
+    assert_eq!((of_user(&r, "Bo"), of_number(&r, 1)), (bo.clone(), desk));
+    assert!(programmers(&r.view(0).unwrap())[0].2);
+    assert_eq!(state(&mut r, "Kim")["programmer"], 0);
+    assert_eq!(state(&mut r, "Kim")["selection"], json!([2]));
+
+    r.command("undo", 0).unwrap();
+    assert_eq!(numbers(&r), ["3"]);
+    r.command("undo", 0).unwrap();
+    assert_eq!(output(&r), [0, 0, 30]);
+    assert_eq!(of_user(&r, "Bo"), bo);
+    run(&mut r, "Bo", &["undo"]).unwrap();
+    assert!(numbers(&r).is_empty());
+
+    // Each brings back theirs, in the order they took them back.
+    run(&mut r, "Kim", &["redo"]).unwrap();
+    assert_eq!(output(&r), [0, 20, 30]);
+    let reply = run(&mut r, "Kim", &["redo"]).unwrap();
+    assert_eq!(reply, "done again: store 2");
+    assert_eq!(numbers(&r), ["2"]);
+    r.command("redo", 0).unwrap();
+    r.command("redo", 0).unwrap();
+    run(&mut r, "Bo", &["redo"]).unwrap();
+    assert_eq!(numbers(&r), ["1", "2", "3"]);
+    assert_eq!(output(&r), [10, 20, 30]);
+    let e = run(&mut r, "Kim", &["redo"]).unwrap_err();
+    assert!(e.contains("redo"), "{e}");
+    // And once more.
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(numbers(&r), ["1", "3"]);
+}
+
+#[test]
+fn a_step_of_another_on_the_same_thing_is_in_the_way() {
+    let mut r = three();
+    run(&mut r, "Kim", &["name 1 Kims"]).unwrap();
+    run(&mut r, "Bo", &["name 1 Bos"]).unwrap();
+    let before = r.show();
+    let e = run(&mut r, "Kim", &["undo"]).unwrap_err();
+    assert!(e.contains("Bo did \"name 1 Bos\" later"), "{e}");
+    assert!(e.contains("cue 1"), "{e}");
+    assert_eq!(r.show(), before);
+    assert_eq!(buttons(&mut r, Some("Kim")).0, "name 1 Kims");
+    run(&mut r, "Bo", &["undo"]).unwrap();
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(cues(&r)[0].1, "");
+
+    // Redo is refused in the same way.
+    r.command("name 1 House", 0).unwrap();
+    let before = r.show();
+    let e = run(&mut r, "Kim", &["redo"]).unwrap_err();
+    assert!(e.contains("name 1 House"), "{e}");
+    assert_eq!(r.show(), before);
+}
+
+#[test]
+fn what_another_gave_is_in_the_way() {
+    let (mut r, _) = with_users("undo-give", &["Kim", "Bo"]);
+    run(&mut r, "Kim", &["f 2", "dimmer 20"]).unwrap();
+    run(&mut r, "Bo", &["f 3", "dimmer 30"]).unwrap();
+    run(&mut r, "Bo", &["programmer give Bo Kim"]).unwrap();
+    let before = r.show();
+    let e = run(&mut r, "Kim", &["undo"]).unwrap_err();
+    assert!(e.contains("Bo did \"programmer give Bo Kim\" later"), "{e}");
+    assert_eq!(r.show(), before);
+    // The one who gave takes it back.
+    run(&mut r, "Bo", &["undo"]).unwrap();
+    assert_eq!(output(&r), [0, 20, 30]);
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(output(&r), [0, 0, 30]);
+}
+
+#[test]
+fn only_the_computer_can_undo_all() {
+    let mut r = three();
+    let before = r.show();
+    for line in ["undo all", " undo  all "] {
+        let e = run(&mut r, "Kim", &[line]).unwrap_err();
+        assert!(e.contains("only the person at the computer"), "{e}");
+    }
+    let (mut apps, _) = Apps::open(&home("undo-all-apps"));
+    let order = apps::order("eve change").unwrap().unwrap();
+    let key = apps.order(order).unwrap().1.unwrap();
+    for (line, wrong) in [
+        ("undo all", "only the person at the computer"),
+        // A program takes back only its own.
+        ("undo", "you did yourself"),
+    ] {
+        let want = Want::Run {
+            lines: vec![line.into()],
+            task: None,
+        };
+        let answer = apps.answer(&key, want, &mut r, None).unwrap();
+        let e = answer["error"].as_str().unwrap();
+        assert!(e.contains(wrong), "{e}");
+    }
+    assert_eq!(r.show(), before);
+
+    let reply = say(&mut r, "undo all").unwrap();
+    assert_eq!(reply, "undone: store 3");
+    assert_eq!(numbers(&r), ["1", "2"]);
+    r.command("redo", 0).unwrap();
+    assert_eq!(numbers(&r), ["1", "2", "3"]);
+}
+
+#[test]
+fn a_movement_is_one_undo_also_when_another_works_during_it() {
+    let mut r = runner();
+    let drag = |r: &mut Runner, level: &str| {
+        let lines = [format!("dimmer {level}")];
+        r.work_as("Kim", at("Kim"), Right::Change, Some(7), &lines)
+            .unwrap();
+    };
+    run(&mut r, "Kim", &["f 2"]).unwrap();
+    drag(&mut r, "20");
+    run(&mut r, "Bo", &["f 3", "dimmer 30"]).unwrap();
+    drag(&mut r, "40");
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(output(&r), [0, 0, 30]);
+    run(&mut r, "Kim", &["redo"]).unwrap();
+    assert_eq!(output(&r), [0, 40, 30]);
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(output(&r), [0, 0, 30]);
+}
+
+#[test]
+fn a_redo_stays_when_another_makes_a_change() {
+    let mut r = runner();
+    run(&mut r, "Kim", &["f 2", "dimmer 20", "undo"]).unwrap();
+    run(&mut r, "Bo", &["f 3", "dimmer 30"]).unwrap();
+    assert_eq!(
+        buttons(&mut r, Some("Kim")),
+        (Value::Null, json!("dimmer 20"))
+    );
+    run(&mut r, "Kim", &["redo"]).unwrap();
+    assert_eq!(output(&r), [0, 20, 30]);
+    // Not after a new step of their own.
+    run(&mut r, "Kim", &["undo", "dimmer 50"]).unwrap();
+    run(&mut r, "Bo", &["dimmer 35"]).unwrap();
+    run(&mut r, "Kim", &["redo"]).unwrap_err();
+    assert_eq!(output(&r), [0, 50, 35]);
 }
