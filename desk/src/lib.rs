@@ -25,6 +25,7 @@ pub mod gdtf;
 pub mod gels;
 pub mod hands;
 pub mod history;
+pub mod ics;
 pub mod keys;
 pub mod locks;
 pub mod ltc;
