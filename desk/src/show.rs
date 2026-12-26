@@ -24,6 +24,7 @@ use crate::snapshots::{self, Snapshot};
 use crate::songs::{self, Song};
 use crate::sound::{Follow, MAX_GAIN};
 use crate::sun;
+use crate::tracks::Tracks;
 use crate::trash::{Trash, What};
 use calculation::{Step, Wrong};
 use lumora_engine::cells;
@@ -1090,6 +1091,8 @@ pub struct Show {
     pub(crate) calendar_place: Option<sun::Place>,
     /// The one switch of the calendar. It is on unless this is set.
     pub calendar_off: bool,
+    /// The timecode tracks, see [`crate::tracks`].
+    pub timecode: Tracks,
     /// The tempo to start with, in hundredths of a beat per minute. That of
     /// speed master 1.
     pub tempo: u16,
@@ -1253,6 +1256,7 @@ impl Default for Show {
             calendar: Objects::new("entry"),
             calendar_place: None,
             calendar_off: false,
+            timecode: Tracks::default(),
             tempo: DEFAULT_TEMPO,
             speeds: BTreeMap::new(),
             patch: None,
@@ -1787,6 +1791,9 @@ impl Show {
         if self.calendar_off {
             calendar += ",\"calendar_off\":true";
         }
+        if !self.timecode.is_empty() {
+            calendar += &format!(",\"timecode\":{}", json!(self.timecode));
+        }
         let features = match self.features.is_empty() {
             true => String::new(),
             false => format!(",\"features\":{}", json!(self.features)),
@@ -2060,6 +2067,13 @@ impl Show {
                 "calendar_off" => {
                     let off = value.as_bool();
                     show.calendar_off = off.ok_or("calendar_off must be true or false")?;
+                }
+                "timecode" => {
+                    let all = Tracks::deserialize(value);
+                    show.timecode = all.map_err(|e| format!("timecode: {e}"))?;
+                    show.timecode
+                        .check()
+                        .map_err(|e| format!("timecode: {e}"))?;
                 }
                 "keys" => {
                     show.keys = Keys::deserialize(value).map_err(|e| format!("keys: {e}"))?;

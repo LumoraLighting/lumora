@@ -927,6 +927,48 @@ pub const ACTIONS: &[Action] = &[
         "Move a song in the setlist",
     ),
     a(Things, "song NUMBER off", "Take a song out of the setlist"),
+    a(Tell, "timecode", "Show the timecode tracks"),
+    a(
+        Things,
+        "timecode NUMBER name [NAME]",
+        "Name a timecode track",
+    ),
+    a(
+        Things,
+        "timecode NUMBER source mtc NAME",
+        "Take MIDI timecode",
+    ),
+    a(
+        Things,
+        "timecode NUMBER source ltc NAME",
+        "Take LTC from a sound input",
+    ),
+    a(
+        Things,
+        "timecode NUMBER source artnet",
+        "Take Art-Net timecode",
+    ),
+    a(Things, "timecode NUMBER source off", "Take no timecode"),
+    a(
+        Things,
+        "timecode NUMBER rate RATE|received",
+        "Set the rate of a timecode track",
+    ),
+    a(
+        Things,
+        "timecode NUMBER offset OFFSET|off",
+        "Set the offset of a timecode track",
+    ),
+    a(
+        Things,
+        "timecode NUMBER loss stop",
+        "Stop when timecode is lost",
+    ),
+    a(
+        Things,
+        "timecode NUMBER loss run SECONDS",
+        "Run on when timecode is lost",
+    ),
     a(Tell, "calendar", "Show the calendar"),
     a(
         Things,
@@ -1182,6 +1224,7 @@ pub const ACTIONS: &[Action] = &[
 
 /// More about some of the words.
 const MORE: &[(&str, &str)] = &[
+    ("timecode", "a show has ten timecode tracks, and timecode lists them with where they are: none, locked, running on, stopped (the source stands still) or lost. timecode NUMBER name NAME names one, and without NAME takes the name away. source mtc NAME takes MIDI timecode from a MIDI input, source ltc NAME takes LTC from a sound input, source artnet takes Art-Net timecode and source off none. rate is 23.976, 24, 25, 29.97, 29.97df or 30, and a source at another rate is not followed, or received to follow any. offset is added to the position, such as timecode 2 offset -00:00:10:00. loss stop holds the track when timecode is lost, and loss run 5 first goes on for up to 5 seconds. Only you can choose a source: not a user on the network, macro, song, key, input, plugin or other program. No source is read yet"),
     ("calendar", "an entry runs a command at a time. WHEN is at TIME|sunrise|sunset [OFFSET] once DATE|daily|weekdays DAY,DAY|weekly DAY|monthly 1-31|yearly MM-DD [until DATE] [skip|catch up], for example calendar add House open at 18:00 weekdays friday,saturday until 2027-08-31 do c 5, or calendar add Dusk at sunset -30m daily catch up do run Evening. TIME is as 18:00 or 18:00:30, DATE as 2027-08-31, OFFSET as -30m or +1h30m and at most 12 hours, and a day is monday or mon. skip, which is usual, leaves out a time that passed while nothing ran, and catch up does not. NUMBER is that of the entry, which calendar lists. The things in a command can get another number or name. A command cannot start with song or calendar, and what a song cannot do an entry cannot either. LATITUDE is -90 to 90 with north positive, LONGITUDE -180 to 180 with east positive, for example calendar place 55.68 12.57. delete calendar takes a number or a name, and restore brings it back. Only you and users on the network who may change can change the calendar: not a macro, song, key, input, plugin or other program. Entries are not run yet"),
     ("network", "network 1 off stops the sending on the first network card (--interface) and network 2 off on the second (--second), to try before a show that the other one does it alone. network 1 on starts it again, and so does a restart. It is refused if the other one does not work, and it is on again by itself if the other one fails. This tries Lumora, not the cables: to try those, unplug one. Only the person at the computer can"),
     ("networks", "for each network its address, whether it sends, its last problem and whether a backup is heard on it. It also says that you have seen what failed"),
@@ -1356,6 +1399,16 @@ pub(crate) fn action_of(line: &str) -> Option<&'static Action> {
         // First, as the name of an entry can have any words in it.
         ["calendar", "add", ..] => Some("calendar add [FREE] NAME at WHEN do COMMAND"),
         ["calendar"] => Some("calendar"),
+        ["timecode"] => Some("timecode"),
+        ["timecode", _, "name", ..] => Some("timecode NUMBER name [NAME]"),
+        ["timecode", _, "source", "mtc", ..] => Some("timecode NUMBER source mtc NAME"),
+        ["timecode", _, "source", "ltc", ..] => Some("timecode NUMBER source ltc NAME"),
+        ["timecode", _, "source", "artnet"] => Some("timecode NUMBER source artnet"),
+        ["timecode", _, "source", "off"] => Some("timecode NUMBER source off"),
+        ["timecode", _, "rate", _] => Some("timecode NUMBER rate RATE|received"),
+        ["timecode", _, "offset", _] => Some("timecode NUMBER offset OFFSET|off"),
+        ["timecode", _, "loss", "stop"] => Some("timecode NUMBER loss stop"),
+        ["timecode", _, "loss", "run", _] => Some("timecode NUMBER loss run SECONDS"),
         ["calendar", "on" | "off"] => Some("calendar on|off"),
         ["calendar", "place", "off"] => Some("calendar place off"),
         ["calendar", "place", ..] => Some("calendar place LATITUDE LONGITUDE"),
@@ -1500,6 +1553,13 @@ pub fn is_switch(line: &str) -> bool {
     line.split_whitespace().next() == Some("network")
 }
 
+/// Whether this chooses the source of a timecode track, which only the person
+/// at the computer does, at once. It is never kept for later.
+pub fn is_source(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    words.next() == Some("timecode") && words.nth(1) == Some("source")
+}
+
 /// Whether this changes the calendar. It is never kept for later, and other
 /// programs cannot do it.
 pub fn changes_calendar(line: &str) -> bool {
@@ -1527,6 +1587,7 @@ pub fn is_step(line: &str) -> bool {
         || tells
         || is_give(line)
         || changes_calendar(line)
+        || is_source(line)
         || is_gel_save(line)
         || is_gel_import(line)
         || word == "emitter"

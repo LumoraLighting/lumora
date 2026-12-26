@@ -51,6 +51,7 @@ pub mod spectrum_csv;
 pub mod sun;
 pub mod timecode;
 pub mod track;
+pub mod tracks;
 pub mod trash;
 pub mod typical;
 pub mod users;
