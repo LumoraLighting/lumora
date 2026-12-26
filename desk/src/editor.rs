@@ -1793,8 +1793,19 @@ struct Applied {
     patch: Units,
     book: String,
     filter: Filter,
+    /// From [`mix::BRIGHTEST`] to [`mix::SPECTRAL`].
+    fader: f64,
     /// The [`InMacro::run`] in which `gel` applied it.
     run: Option<u64>,
+}
+
+/// Whether the words after `gel` start with `check`, and what comes after it. A
+/// book can be named check: then nothing is left before the number.
+fn after_check(text: &str) -> (bool, &str) {
+    match text.split_once(char::is_whitespace) {
+        Some(("check", more)) if more.trim().contains(char::is_whitespace) => (true, more.trim()),
+        _ => (false, text),
+    }
 }
 
 /// The run of a macro that is being done.
@@ -3015,13 +3026,7 @@ impl Editor {
         if let Some(percent) = self.blend_of(text) {
             return self.blend(percent);
         }
-        let (check, text) = match text.split_once(char::is_whitespace) {
-            // A book can be named check: then nothing is left before the number.
-            Some(("check", more)) if more.trim().contains(char::is_whitespace) => {
-                (true, more.trim())
-            }
-            _ => (false, text),
-        };
+        let (check, text) = after_check(text);
         let (name, number) = text
             .rsplit_once(char::is_whitespace)
             .ok_or_else(|| actions::wrong_use("gel"))?;
@@ -3047,6 +3052,39 @@ impl Editor {
         }
         let run = self.in_macro.map(|m| m.run);
         self.apply(book, filter, mix::HYBRID, run)
+    }
+
+    /// What `filter` does to the selection with the fader in the middle, as
+    /// `gel` would. Nothing is changed.
+    pub(crate) fn gel_outlook(&self, filter: &Filter) -> Result<Matched, String> {
+        let targets = self.selected();
+        let selected = targets.iter().map(|t| (t.unit.as_str(), t.cell));
+        let profile = |u: &str| self.kinds.profile(u);
+        match_selection(&self.colours, filter, mix::HYBRID, selected, profile)
+    }
+
+    /// The command that applies the filter `number` of `book`. None if no
+    /// command says that, as for a number with a space.
+    pub(crate) fn gel_line(&self, book: &str, number: &str) -> Option<String> {
+        if number.contains(char::is_whitespace) {
+            return None;
+        }
+        // `gel` trims what it gets, and books are found without the space
+        // around their names. A book whose name starts with `check ` is said with a capital, which
+        // is not the word, as books are also found without regard to case.
+        let short = book.trim();
+        let said = match short.strip_prefix("check") {
+            Some(rest) => format!("Check{rest}"),
+            None => short.to_string(),
+        };
+        [short.to_string(), said].into_iter().find_map(|name| {
+            let text = format!("{name} {number}");
+            let (check, after) = after_check(&text);
+            let (name, last) = after.rsplit_once(char::is_whitespace)?;
+            let same = self.colours.book(name).is_some_and(|b| b.name() == book);
+            let plain = !check && self.blend_of(&text).is_none();
+            (plain && same && last == number).then(|| format!("gel {text}"))
+        })
     }
 
     /// The percent of `gel blend PERCENT`, from the words after `gel`. As with
@@ -3091,19 +3129,57 @@ impl Editor {
                     .into(),
             );
         }
-        let own = self.state.own();
-        let same = |(key, value): (&Key, &u16)| {
-            own.get(key)
-                .is_some_and(|e| e.value == *value && e.preset.is_none())
-        };
-        if applied.hand != self.state.hand
-            || applied.patch != *self.patch()
-            || !applied.values.iter().all(same)
-        {
+        if !self.still_there(&applied) {
+            return Err("the filter has changed in the library, so use gel again".into());
+        }
+        if !self.unchanged(&applied) {
             return Err("what gel set has changed since, so use gel again".into());
         }
         let (book, filter) = (applied.book.clone(), applied.filter.clone());
         self.apply(book, filter, fader / 100.0, applied.run)
+    }
+
+    /// Whether the library still has the filter as it was applied, also after
+    /// it was read again.
+    fn still_there(&self, applied: &Applied) -> bool {
+        let book = self.colours.book(&applied.book);
+        let number = applied.filter.number();
+        let now = book.and_then(|b| b.filters().iter().find(|f| f.number() == number));
+        now == Some(&applied.filter)
+    }
+
+    /// Whether what `gel` set is still there as it was.
+    fn unchanged(&self, applied: &Applied) -> bool {
+        if applied.hand != self.state.hand || applied.patch != *self.patch() {
+            return false;
+        }
+        let own = self.state.own();
+        applied.values.iter().all(|(key, value)| {
+            own.get(key)
+                .is_some_and(|e| e.value == *value && e.preset.is_none())
+        })
+    }
+
+    /// The book and number of the filter that `gel blend` would move now, where
+    /// its fader is, from 0 to 100, and what it has set.
+    pub(crate) fn blendable(&self) -> Option<(&str, &str, f64, &BTreeMap<Key, u16>)> {
+        let applied = self.applied.as_deref().filter(|a| a.editor == self.id)?;
+        (self.still_there(applied) && self.unchanged(applied)).then(|| {
+            let number = applied.filter.number();
+            let percent = applied.fader * 100.0;
+            (applied.book.as_str(), number, percent, &applied.values)
+        })
+    }
+
+    /// Whether `gel blend PERCENT` moves the fader for every whole percent, and
+    /// is not a filter of a book named blend.
+    pub(crate) fn blend_is_free(&self) -> bool {
+        (0..=100).all(|p| self.blend_of(&format!("blend {p}")).is_some())
+    }
+
+    /// Which of the editors of the shows that were opened this is.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// What `filter` does to the selection with the fader there, and the reply.
@@ -3162,6 +3238,7 @@ impl Editor {
             patch: self.patch().clone(),
             book,
             filter,
+            fader,
             run,
         }));
         Ok(reply)
