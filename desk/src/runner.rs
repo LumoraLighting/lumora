@@ -4090,10 +4090,11 @@ impl Runner {
         }
         if let ("sound", ["input", name @ ..]) = (word, &words[..]) {
             let name = name.join(" ");
+            let device = sound::resolve(&name, &self.plugged()).0;
             let inputs = self.sound_inputs();
             if inputs
                 .iter()
-                .any(|&(n, _, missing, _)| n == name && missing)
+                .any(|&(n, _, missing, _)| n == device && missing)
             {
                 reply += ". It is not plugged in now";
             }

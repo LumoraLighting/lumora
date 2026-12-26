@@ -827,6 +827,9 @@ impl LtcReader {
             let after = (end as i64 - first as i64) as f64 / rate - length;
             found.push((position.time, (after * 1e6).round() as i64));
         });
+        // Frames that stand still have no rate if it never ran, but are LTC.
+        let good = self.from + self.decoder.good_until();
+        self.unread = self.unread.min(self.next.saturating_sub(good));
         found
     }
 

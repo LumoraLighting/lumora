@@ -84,11 +84,16 @@ fn silence() -> Wave {
 
 /// LTC at 25 frames a second from `first`, which starts at sample 0.
 fn ltc(first: &str) -> Wave {
+    paused(first, 600)
+}
+
+/// The same, but it stands still from frame `stop` on.
+fn paused(first: &str, stop: i64) -> Wave {
     let first = Timecode::parse(Rate::Fps25, first).unwrap();
     let mut levels = Vec::new();
     let mut level = 0.5_f32;
     for frame in 0..600 {
-        let [h, m, s, f] = first.offset(frame).parts();
+        let [h, m, s, f] = first.offset(frame.min(stop)).parts();
         let mut bits = [false; 80];
         for (at, value) in [(0, f), (16, s), (32, m), (48, h)] {
             for i in 0..4 {
@@ -329,6 +334,31 @@ fn an_input_goes_and_comes_back() {
     desk.hear(30);
     desk.is_at(1, "01:00:00:00");
     assert_eq!(desk.fake.system().opens, 2);
+}
+
+#[test]
+fn a_paused_generator_is_stopped_and_is_ltc() {
+    // One stands still after 2 s, and one from the start, so its rate is
+    // never known.
+    let channels = vec![paused("01:00:00:00", 50), paused("02:00:00:00", 0)];
+    let mut desk = Desk::new(vec![("Box", channels)]);
+    desk.say("timecode 1 source ltc Box");
+    desk.say("timecode 2 source ltc Box channel 2");
+    desk.hear(80);
+    let status = desk.track(1);
+    assert_eq!(status.state, State::Stopped);
+    let want = Timecode::parse(Rate::Fps25, "01:00:02:00").unwrap();
+    assert_eq!(status.position, Some(want));
+    assert_eq!(desk.said, [""; 0]);
+}
+
+#[test]
+fn an_unplugged_input_with_a_channel_is_said() {
+    let mut desk = Desk::new(vec![("Box", vec![silence()])]);
+    let reply = desk.say("sound input Foo channel 2");
+    assert!(reply.contains("It is not plugged in now"), "{reply}");
+    let reply = desk.say("sound input Box channel 1");
+    assert!(!reply.contains("plugged"), "{reply}");
 }
 
 #[test]
