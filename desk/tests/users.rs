@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use lumora_desk::apps::{self, needs, Apps, Right, Want};
@@ -21,6 +22,14 @@ use serde_json::{json, Value};
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
 const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+
+/// People who take their time: what one has changed is not theirs any more
+/// when the next asks, see `locks.rs`.
+fn unhurried(r: &mut Runner) {
+    let passed = AtomicU64::new(0);
+    let start = Instant::now();
+    r.set_clock(move || start + Duration::from_secs(60 * passed.fetch_add(1, Ordering::Relaxed)));
+}
 
 fn home(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("users-{name}"));
@@ -663,6 +672,7 @@ fn made_by(r: &Runner) -> Vec<(String, String, String)> {
 #[test]
 fn the_history_names_each_user_and_the_desk() {
     let mut r = runner();
+    unhurried(&mut r);
     r.set_who("Anna");
     r.set_from("terminal");
     r.command("f 1", 0).unwrap();
@@ -1070,6 +1080,7 @@ fn each_takes_back_their_own_while_others_work_on_other_things() {
 #[test]
 fn a_step_of_another_on_the_same_thing_is_in_the_way() {
     let mut r = three();
+    unhurried(&mut r);
     run(&mut r, "Kim", &["name 1 Kims"]).unwrap();
     run(&mut r, "Bo", &["name 1 Bos"]).unwrap();
     let before = r.show();
@@ -1110,6 +1121,7 @@ fn what_another_gave_is_in_the_way() {
 #[test]
 fn only_the_computer_can_undo_all() {
     let mut r = three();
+    unhurried(&mut r);
     let before = r.show();
     for line in ["undo all", " undo  all "] {
         let e = run(&mut r, "Kim", &[line]).unwrap_err();
@@ -1192,6 +1204,7 @@ fn drag(r: &mut Runner, name: &str, gesture: u64, line: &str) {
 #[test]
 fn two_who_drag_at_once_make_one_step_each() {
     let mut r = three();
+    unhurried(&mut r);
     for i in 0..150 {
         drag(&mut r, "Kim", 1, &format!("name 2 Kim{i}"));
         drag(&mut r, "Bo", 2, &format!("name 3 Bo{i}"));
@@ -1217,6 +1230,7 @@ fn two_who_drag_at_once_make_one_step_each() {
     // When both move the same thing, neither can take the whole of theirs
     // back, so nothing is changed.
     let mut r = three();
+    unhurried(&mut r);
     for i in 0..150 {
         drag(&mut r, "Kim", 1, &format!("name 1 Kim{i}"));
         drag(&mut r, "Bo", 2, &format!("name 1 Bo{i}"));
@@ -1234,6 +1248,7 @@ fn two_who_drag_at_once_make_one_step_each() {
 
     // And for what is set by hand.
     let mut r = three();
+    unhurried(&mut r);
     for i in 0..150 {
         drag(&mut r, "Kim", 1, &format!("dimmer {}", i % 90));
         drag(&mut r, "", 2, &format!("dimmer {}", i % 80));
@@ -1328,6 +1343,7 @@ fn a_program_that_takes_back_never_changes_where_light_is_sent() {
 #[test]
 fn a_refused_redo_says_whose_step_and_what() {
     let mut r = three();
+    unhurried(&mut r);
     // The computer takes back what Kim did: it is not for Kim to bring back.
     for _ in 0..3 {
         r.command("undo all", 0).unwrap();
@@ -1337,6 +1353,7 @@ fn a_refused_redo_says_whose_step_and_what() {
 
     // What another did since is in the way.
     let mut r = three();
+    unhurried(&mut r);
     run(&mut r, "Kim", &["name 2 Kims", "undo"]).unwrap();
     run(&mut r, "Bo", &["delete cue 2"]).unwrap();
     let before = r.show();
@@ -1409,6 +1426,7 @@ fn the_history_of_an_interrupted_drag_is_kept() {
 #[test]
 fn an_undo_of_an_interrupted_drag_never_takes_the_work_of_another() {
     let mut r = three();
+    unhurried(&mut r);
     drag(&mut r, "Kim", 7, "name 1 KimA");
     run(&mut r, "Bo", &["tempo 1 90"]).unwrap();
     drag(&mut r, "Kim", 7, "name 1 KimB");

@@ -40,7 +40,7 @@ use lumora_engine::wire::{
 };
 use serde_json::{json, Value};
 
-use crate::actions;
+use crate::actions::{self, Kind};
 use crate::apps::{self, Right};
 use crate::beat::{scaled, Estimate, Frames, Tracker};
 use crate::canvas::{self, Page};
@@ -51,6 +51,7 @@ use crate::families::Families;
 use crate::hands::{Hands, Values};
 use crate::history::{History, Made, Refused, Snapshot};
 use crate::keys::{Line, Piece};
+use crate::locks::Person;
 use crate::macros;
 use crate::masters::Scope;
 use crate::midi;
@@ -442,6 +443,13 @@ pub struct Runner {
     user: Option<String>,
     /// Whether what is done now is only tried, see [`Runner::rehearse`].
     dry: bool,
+    /// Whether a trial is to wait where a macro waits.
+    exact: bool,
+    /// Whether the trial has left out or given up something, so that an error
+    /// in it does not show where the real one stops.
+    unsure: bool,
+    /// What locks have left out of macros, until it is told.
+    skipped: Vec<String>,
     /// Whether the trial has left out a change of what the cue lists play.
     unsent: bool,
     /// The revision that the trial began at.
@@ -766,6 +774,9 @@ impl Runner {
         let mut runner = Runner {
             user: None,
             dry: false,
+            exact: false,
+            unsure: false,
+            skipped: Vec::new(),
             unsent: false,
             tried: 0,
             seats: HashMap::new(),
@@ -1520,6 +1531,10 @@ impl Runner {
 
     /// Run one command line. A failed command changes nothing.
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
+        if !self.dry {
+            let who = Person::of(self.editor.made());
+            self.editor.locks.seen(&who);
+        }
         let before = self.editor.revision();
         let heard = self.sound_input().map(String::from);
         let follow = self.sound_follow();
@@ -1544,12 +1559,14 @@ impl Runner {
             self.song_taken_out(text.strip_prefix("redone: ").unwrap_or(line));
         }
         self.follow_song();
-        // A new input is heard anew, and the beat of it is as it is.
-        if self.sound_input() != heard.as_deref() {
+        // A new input is heard anew, and the beat of it is as it is. Not for
+        // what is only tried.
+        if !self.dry && self.sound_input() != heard.as_deref() {
             self.sound_scale = 1.0;
             self.ear = None;
         }
-        if self.sound_input() != heard.as_deref() || self.sound_follow() != follow {
+        let changed = self.sound_input() != heard.as_deref() || self.sound_follow() != follow;
+        if !self.dry && changed {
             self.forget_level();
             // At once, so that what the next command sets is not taken back. If
             // the engine does not take it, `listen` tries again.
@@ -2204,10 +2221,13 @@ impl Runner {
         }
         let (name, steps) = (frame.name.clone(), frame.lines.len());
         let mut frames = vec![frame];
+        let told = self.skipped.len();
         let result = self.steps(&mut frames, now_us);
+        let skipped = self.skipped.split_off(told);
+        let skipped: String = skipped.iter().map(|s| format!(". {s}")).collect();
         let own = self.editor.gesture();
         self.editor.set_gesture(gesture);
-        Ok(Reply::Text(match result? {
+        let said = match result.map_err(|e| format!("{e}{skipped}"))? {
             None => format!("{name} is done, {steps} steps"),
             Some(wait) => {
                 let done = frames[0].at;
@@ -2223,7 +2243,8 @@ impl Runner {
                 });
                 format!("{name} waits {} s at step {done} of {steps}", short(wait))
             }
-        }))
+        };
+        Ok(Reply::Text(said + &skipped))
     }
 
     /// Do commands for another program, until one fails. It works in a `place` of
@@ -2244,7 +2265,12 @@ impl Runner {
         let there = place.take().unwrap_or_else(|| self.editor.nowhere());
         self.editor.set_place(there);
         self.editor.set_from(&format!("app {name}"));
-        let (done, error) = self.work(Some(gesture), lines, &may);
+        let who = Person::Program(name.to_string());
+        self.editor.locks.seen(&who);
+        let (done, error) = match self.locked_out(lines) {
+            Err(e) => (Vec::new(), Some(format!("{e}. Nothing was done"))),
+            Ok(()) => self.work(Some(gesture), lines, &may),
+        };
         *place = Some(self.editor.place());
         self.editor.set_place(here);
         self.editor.set_made(made);
@@ -2289,6 +2315,19 @@ impl Runner {
         make: bool,
         what: impl FnOnce(&mut Runner) -> T,
     ) -> Result<T, String> {
+        self.editor.locks.seen(&Person::User(name.to_string()));
+        self.in_seat(name, from, make, what)
+    }
+
+    /// [`Runner::as_user`] for what goes on by itself, so that they are not
+    /// taken to be here.
+    fn in_seat<T>(
+        &mut self,
+        name: &str,
+        from: &str,
+        make: bool,
+        what: impl FnOnce(&mut Runner) -> T,
+    ) -> Result<T, String> {
         let hand = self.editor.hand_of(&users::programmer_name(name), make)?;
         let made = self.editor.made().clone();
         // The history names them, and the address they came from.
@@ -2324,6 +2363,7 @@ impl Runner {
     pub fn forget_user(&mut self, name: &str) {
         let is_it = |other: &str| users::same_name(other, name);
         self.seats.retain(|user, _| !is_it(user));
+        self.editor.locks.forget(&Person::User(name.to_string()));
         self.waiting
             .retain(|w| !w.user.as_deref().is_some_and(is_it));
     }
@@ -2352,6 +2392,10 @@ impl Runner {
         let (mut done, error) = self.as_user(name, from, right > Right::Look, |runner| {
             runner.from_input = true;
             let refused = runner.rehearse(|r| r.work(gesture, lines, &may).1);
+            let refused = match refused {
+                Some(e) => Some(e),
+                None => runner.locked_out(lines).err().map(Some),
+            };
             let worked = match refused {
                 Some(e) => (Vec::new(), e.map(|e| format!("{e}. Nothing was done"))),
                 None => runner.work(gesture, lines, &may),
@@ -2366,16 +2410,24 @@ impl Runner {
         Ok(last["reply"].as_str().unwrap_or_default().to_string())
     }
 
-    /// Try what a user with limits asks for and go back, with nothing sent to
-    /// the engine and no macro waiting, so that nothing of it is done if the
-    /// limits refuse a part. Returns what the trial gave if they did.
+    /// Try what a user with limits asks for and go back, so that nothing of it
+    /// is done if the limits or a lock refuse a part. Returns what the trial
+    /// gave if they did.
     fn rehearse<T>(&mut self, run: impl FnOnce(&mut Runner) -> T) -> Option<T> {
-        if !self.editor.limited() {
+        // Not in a trial.
+        if self.dry || !self.editor.limited() {
             return None;
         }
+        let (done, denied) = self.in_trial(run);
+        denied.then_some(done)
+    }
+
+    /// Do `run` and go back, with nothing sent to the engine and no macro left
+    /// waiting. Also tells whether something was refused.
+    fn in_trial<T>(&mut self, run: impl FnOnce(&mut Runner) -> T) -> (T, bool) {
         let trial = self.editor.trial();
         let (waiting, song) = (self.waiting.clone(), self.song.clone());
-        let macros_run = self.macros_run;
+        let (macros_run, skipped) = (self.macros_run, self.skipped.len());
         self.editor.take_denied();
         (self.dry, self.unsent, self.tried) = (true, false, self.editor.revision());
         let done = run(self);
@@ -2383,7 +2435,91 @@ impl Runner {
         let denied = self.editor.take_denied();
         self.editor.end_trial(trial);
         (self.waiting, self.song, self.macros_run) = (waiting, song, macros_run);
-        denied.then_some(done)
+        self.skipped.truncate(skipped);
+        (done, denied)
+    }
+
+    /// Refuse lines that are sent together, before any is done, if a lock could
+    /// stop them part way: one is in the way of a line, or the trial cannot
+    /// tell. Lines that only play and select are never refused, and macros
+    /// and songs leave out what is locked.
+    pub fn locked_out(&mut self, lines: &[String]) -> Result<(), String> {
+        let who = Person::of(self.editor.made());
+        let could = lines.len() > 1 && lines.iter().any(|l| self.may_change(l));
+        if self.dry || !could || !self.editor.locks.others(&who) {
+            return Ok(());
+        }
+        // A macro stops at a wait, as it will.
+        (self.exact, self.unsure) = (true, false);
+        let (done, denied) = self.in_trial(|r| {
+            for (i, line) in lines.iter().enumerate() {
+                // After these, there is another show, with no locks.
+                let word = line.split_whitespace().next();
+                if matches!(word, Some("open" | "open!" | "new" | "new!")) {
+                    break;
+                }
+                let done = r.command(line, 0);
+                done.map_err(|e| format!("command {} ({line}): {e}", i + 1))?;
+            }
+            Ok(())
+        });
+        self.exact = false;
+        // Another error stops the real one at the same line, with all before it
+        // tried.
+        match denied || self.unsure {
+            true => done,
+            false => Ok(()),
+        }
+    }
+
+    /// Whether this line can change what can be locked, other than by a macro
+    /// or a song.
+    fn may_change(&self, line: &str) -> bool {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let line = words.join(" ");
+        let Some(&word) = words.first() else {
+            return false;
+        };
+        if word == "run" || word == "song" && is_song_order(&words[1..].join(" ")) {
+            return false;
+        }
+        let Some(action) = actions::action_of(&line) else {
+            return !self.editor.sets(word);
+        };
+        match action.kind {
+            Kind::Play | Kind::Select | Kind::Tell => false,
+            Kind::Values => matches!(word, "group" | "preset" | "undo" | "redo"),
+            // Only these forms change an effect of the library.
+            Kind::Effects if word == "effect" => words.len() > 2 && words[1].parse::<u64>().is_ok(),
+            Kind::Effects => word == "copy",
+            _ => true,
+        }
+    }
+
+    /// A lock has refused a change in a macro or a song, which goes on.
+    fn skip(&mut self, what: String) -> String {
+        let said = format!("!!! NOT CHANGED: {what}");
+        if !self.dry {
+            self.wrong = (self.wrong.0 + 1, said.clone());
+        }
+        said
+    }
+
+    /// The page at this computer has asked for the state, so the person there
+    /// is here.
+    pub fn desk_seen(&mut self) {
+        self.editor.locks.seen(&Person::Desk);
+    }
+
+    /// Another program has asked for something.
+    pub fn program_seen(&mut self, name: &str) {
+        let who = Person::Program(name.to_string());
+        self.editor.locks.seen(&who);
+    }
+
+    /// Another clock for the locks, to test them.
+    pub fn set_clock(&mut self, now: impl Fn() -> Instant + Send + Sync + 'static) {
+        self.editor.locks.set_clock(Arc::new(now));
     }
 
     /// Refuse what a user with limits cannot do at all.
@@ -2418,7 +2554,9 @@ impl Runner {
     /// what the engine would then tell. Refuse what goes by that: what would
     /// be tried could differ from what is done.
     fn can_try(&mut self, word: &str, rest: &str, now_us: i64) -> Result<(), String> {
-        if !self.dry {
+        // To go to a snapshot changes nothing that can be locked.
+        let recall = word == "snapshot" && actions::snapshot_change(rest).is_none();
+        if !self.dry || recall && !self.editor.limited() {
             return Ok(());
         }
         let set = self.editor.revision() != self.tried;
@@ -2432,6 +2570,7 @@ impl Runner {
             _ if by => self.unsent || set && !self.look(now_us)?.passed.is_empty(),
             _ => self.unsent && EFFECTS.contains(&word),
         };
+        self.unsure |= stale;
         match stale {
             true => Err(self.editor.untried(word)),
             false => Ok(()),
@@ -2549,12 +2688,20 @@ impl Runner {
                 continue;
             };
             frame.at += 1;
+            let (name, at) = (frame.name.clone(), frame.at);
+            let denied = self.editor.begin_step();
             let done = self.step(&line, frames, now_us);
             // A step can undo a change of the setlist.
             self.follow_song();
             match done {
                 Ok(None) => {}
                 Ok(wait) => return Ok(wait),
+                // A lock keeps nothing from being played.
+                Err(e) if self.editor.skip_blocked(denied) => {
+                    let command = self.editor.command_of(&line).unwrap_or_default();
+                    let said = self.skip(format!("{name} step {at} ({command}): {e}"));
+                    self.skipped.push(said);
+                }
                 Err(e) => {
                     let at = |e, f: &Begun| {
                         let line = self.editor.command_of(&f.lines[f.at - 1]);
@@ -2582,7 +2729,7 @@ impl Runner {
             // A trial goes on at once, to see all of it.
             Some(("wait", words)) => {
                 let wait = self.wait(words, now_us)?;
-                return Ok((!self.dry).then_some(wait));
+                return Ok((self.exact || !self.dry).then_some(wait));
             }
             Some(("run", which)) => {
                 let frame = self.frame(which)?;
@@ -2641,7 +2788,7 @@ impl Runner {
                 Some(name) => {
                     // It goes on from the address it was started from.
                     let from = job.made.from.clone();
-                    self.as_user(&name, &from, true, |r| {
+                    self.in_seat(&name, &from, true, |r| {
                         // The limits or the show can have changed.
                         match r.rehearse(|r| r.go_on_with(job.clone(), now_us)) {
                             Some(refused) => refused,
@@ -2651,6 +2798,7 @@ impl Runner {
                     .and_then(|done| done)
                 }
             };
+            wrong.append(&mut self.skipped);
             if let Err(e) = done {
                 self.wrong = (self.wrong.0 + 1, e.clone());
                 wrong.push(e);
@@ -2730,6 +2878,11 @@ impl Runner {
         };
         if let Some(what) = over_all {
             self.unlimited(what)?;
+            // These need no lock, and a trial sends nothing.
+            if self.dry {
+                self.unsure = true;
+                return Ok(Reply::Text(String::new()));
+            }
         }
         // First of all, so that no other problem can stand in the way.
         if let ("master", Some((which, level))) = (word, rest.trim().rsplit_once(' ')) {
@@ -2988,8 +3141,14 @@ impl Runner {
         let Some(command) = command else {
             return Ok(called);
         };
+        let denied = self.editor.begin_step();
         match self.command(&command, now_us) {
             Ok(Reply::Text(reply)) => Ok(format!("{called}. {reply}")),
+            // The song is the current one all the same.
+            Err(e) if self.editor.skip_blocked(denied) => {
+                let said = self.skip(format!("{called} ({command}): {e}"));
+                Ok(format!("{called}. {said}"))
+            }
             Ok(_) => {
                 self.song = before;
                 Err(format!("{called}: a song cannot do {command}"))
