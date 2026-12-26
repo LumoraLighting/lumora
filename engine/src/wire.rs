@@ -49,7 +49,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 37;
+pub const VERSION: u32 = 38;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -547,6 +547,14 @@ pub enum Request {
         /// its show is another one.
         anyway: bool,
     },
+    /// Stop sending on one of two network cards, to try the other, or start
+    /// again. It is not kept: an engine that starts, also after a crash, sends
+    /// on both, and so does one whose desk has gone. Only the desk may say it.
+    Network {
+        /// 0 or 1.
+        network: u8,
+        on: bool,
+    },
 }
 
 /// This takes the place of what was followed before. Without topics it ends.
@@ -620,6 +628,34 @@ pub enum Ask {
     /// [`Answer::Backups`], only for the desk of an engine that offers its
     /// state.
     Backups,
+    /// [`Answer::Networks`], only for the desk.
+    Networks,
+}
+
+/// One network card that sends, see [`Networks`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Network {
+    pub address: Ipv4Addr,
+    /// Turned off with [`Request::Network`].
+    pub off: bool,
+    /// Nothing is wrong with it now.
+    pub works: bool,
+    /// The last thing that was wrong, also once that is over.
+    pub problem: Option<String>,
+    /// How often it has begun to fail since the engine started.
+    pub failures: u64,
+    /// Whether a backup is heard on it. `None` if none is let in there.
+    pub heard: Option<bool>,
+}
+
+/// The network cards of the output, the first first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Networks {
+    /// Whether the engine sends at all now.
+    pub sending: bool,
+    pub list: Vec<Network>,
+    /// Set if a card that was off is on again because the other one failed.
+    pub restored: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -810,6 +846,8 @@ pub struct Patched {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Answer {
+    /// See [`Ask::Networks`].
+    Networks(Networks),
     Done,
     /// The show that the engine has, whole.
     Show(Box<Edit>),

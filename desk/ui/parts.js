@@ -3940,6 +3940,35 @@ const parts = {
     },
   },
 
+  networks: {
+    name: "Networks", about: "Each network that is sent on, and what is wrong with it", group: WAY, size: [420, 110], bare: true,
+    make(body) {
+      const rows = make("div");
+      const note = make("p", "text");
+      // Off and on are typed at the computer, so there is no button for them.
+      const seen = button("Seen", () => ask("networks"));
+      body.append(rows, note, seen);
+      const filledRows = filled(rows, ({ text, warn }) => {
+        const row = make("p", "text", text);
+        if (warn) for (const name of ["controls-note", "controls-warn"]) row.classList.add(name);
+        return row;
+      });
+      return {
+        draw() {
+          const at = state.networks;
+          filledRows((at?.list ?? []).map((n) => {
+            const sends = n.off ? "OFF, turned off here" : !n.works ? "DOES NOT WORK" : n.sends ? "sends" : "sends nothing now";
+            const problem = n.problem ? `last problem: ${n.problem}` : "no problem";
+            const heard = n.heard === null ? "" : n.heard ? ". The backup is heard on it" : ". No backup is heard on it";
+            return { text: `Network ${n.number}, ${n.address}: ${sends}, ${problem}${heard}`, warn: n.off || !n.works };
+          }));
+          setText(note, !at ? "Nothing is sent." : at.list.length < 2 ? "" : `network 1 off or network 2 off tries the other one alone. ${at.note}.`);
+          seen.hidden = !at?.unseen || Boolean(state.you);
+        },
+      };
+    },
+  },
+
   command: {
     name: "Command line", about: "For those who like to type", group: WAY, size: [420, 40], bare: true,
     make(body) {

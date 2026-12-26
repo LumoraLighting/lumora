@@ -94,14 +94,15 @@ impl Part {
     }
 }
 
-/// Whether this is `programmer give`. Its words are text, as no thing of the
+/// Whether this is `programmer give` or turns a network off or on. Its words are text, as no thing of the
 /// show is named by them.
-fn gives(line: &Line) -> bool {
+fn not_kept(line: &Line) -> bool {
     let text = line.iter().map_while(|piece| match piece {
         Piece::Text(text) => Some(text.as_str()),
         _ => None,
     });
-    actions::is_give(&text.collect::<Vec<_>>().join(" "))
+    let text = text.collect::<Vec<_>>().join(" ");
+    actions::is_give(&text) || actions::is_switch(&text)
 }
 
 pub fn check(pages: &[Page]) -> Result<(), String> {
@@ -139,7 +140,7 @@ pub fn check(pages: &[Page]) -> Result<(), String> {
             if text.clone().any(|t| t.len() > MAX_TEXT) || own.len() > MAX_TEXT {
                 return Err(format!("a text on page {name} is too long"));
             }
-            if part.lines()?.iter().any(gives) {
+            if part.lines()?.iter().any(not_kept) {
                 return Err(format!(
                     "a button on page {name}: programmer give is done at once, it cannot be kept for later"
                 ));

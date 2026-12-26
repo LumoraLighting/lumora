@@ -34,9 +34,9 @@ use lumora_engine::server::allow;
 use lumora_engine::shown::Shown;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
-    decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Origin, Patched,
-    Play, Plugin, Plugins, Readiness, Request, Rhythm, Rights, Settings, Standby, TempoSource,
-    Timing, MAIN,
+    decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Network, Networks,
+    Origin, Patched, Play, Plugin, Plugins, Readiness, Request, Rhythm, Rights, Settings, Standby,
+    TempoSource, Timing, MAIN,
 };
 use serde_json::{json, Value};
 
@@ -288,6 +288,13 @@ const CELL_COLOURS: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
+    /// Turn a network off or on, see [`Runner::switch_network`], which only the
+    /// person at the computer does.
+    Network {
+        /// 0 or 1.
+        network: u8,
+        on: bool,
+    },
     Text(String),
     /// Save [`Runner::show`], to this file if one is given, and call
     /// [`Runner::saved`] when that worked.
@@ -529,6 +536,7 @@ pub struct Runner {
     follower: Option<sound::Follower>,
     level_heard: u16,
     heard_at: Option<Instant>,
+    watch: Watch,
     /// Whether the used input is not there or cannot be used.
     input_lost: bool,
     /// The variable that was last set from the sound.
@@ -558,6 +566,48 @@ fn all_may(
         }
     }
     Ok(())
+}
+
+/// What a network that is off leaves untried.
+const NOT_CABLES: &str = "This tries Lumora, not the cables: to try those, unplug one";
+/// How often it is said again that a network is off.
+const REMIND_OFF: Duration = Duration::from_secs(10);
+
+fn off_text(network: usize) -> String {
+    format!(
+        "NETWORK {} IS OFF: nothing is sent on it until network {} on or a restart",
+        network + 1,
+        network + 1
+    )
+}
+
+/// What has been seen of the networks, and what the person at the computer has
+/// not seen yet.
+struct Watch {
+    failures: [u64; 2],
+    /// What failed on each, and which was turned on again.
+    unseen: [Option<String>; 3],
+    /// What was unseen when `networks` last listed it.
+    listed: Option<[Option<String>; 3]>,
+    /// Not yet told in the terminal.
+    news: Vec<String>,
+    restored: Option<String>,
+    off: Option<usize>,
+    reminded: Instant,
+}
+
+impl Watch {
+    fn new() -> Watch {
+        Watch {
+            failures: [0; 2],
+            unseen: Default::default(),
+            listed: None,
+            news: Vec::new(),
+            restored: None,
+            off: None,
+            reminded: Instant::now(),
+        }
+    }
 }
 
 /// Whether a user on the network with this right may give this command.
@@ -819,6 +869,7 @@ impl Runner {
             follower: None,
             level_heard: 0,
             heard_at: None,
+            watch: Watch::new(),
             input_lost: false,
             followed: None,
             rested: None,
@@ -893,6 +944,163 @@ impl Runner {
         Ok(text)
     }
 
+    /// The networks of the engine that sends, if it answers.
+    fn networks(&self) -> Option<Networks> {
+        let Link::There(client) = &self.link else {
+            return None;
+        };
+        if client.welcome.send.is_none() || client.is_lost() {
+            return None;
+        }
+        match self.link.ask(Ask::Networks, 0) {
+            Ok(Answer::Networks(networks)) => Some(networks),
+            _ => None,
+        }
+    }
+
+    /// Turn a network off or on, see [`Request::Network`]. Only call this for
+    /// the person at the computer.
+    pub fn switch_network(&mut self, network: u8, on: bool) -> Result<String, String> {
+        let Link::There(client) = &self.link else {
+            return Err("nothing is sent, so there is no network to try".into());
+        };
+        client.request(&Request::Network { network, on })?;
+        let number = network + 1;
+        self.watch.restored = None;
+        self.watch.off = (!on).then_some(network.into());
+        self.watch.reminded = Instant::now();
+        Ok(match on {
+            true => format!("Network {number} is on"),
+            false => format!("{}. {NOT_CABLES}", off_text(network.into())),
+        })
+    }
+
+    /// Look at the networks. Returns what to tell the person at the computer.
+    /// Call this now and then.
+    pub fn watch_networks(&mut self) -> Vec<String> {
+        if let Some(now) = self.networks() {
+            self.note_networks(&now);
+        }
+        std::mem::take(&mut self.watch.news)
+    }
+
+    /// The person at the computer has been shown what `networks` last said.
+    /// Call this only once it has been.
+    pub fn networks_seen(&mut self) {
+        let Some(listed) = self.watch.listed.take() else {
+            return;
+        };
+        for (unseen, listed) in self.watch.unseen.iter_mut().zip(listed) {
+            if *unseen == listed {
+                *unseen = None;
+            }
+        }
+    }
+
+    /// Keep what is new of the networks, also what there is to tell.
+    fn note_networks(&mut self, now: &Networks) {
+        let watch = &mut self.watch;
+        let news = &mut watch.news;
+        for (n, network) in now.list.iter().enumerate().take(2) {
+            if network.failures != watch.failures[n] && network.failures > 0 {
+                let why = network.problem.as_deref().unwrap_or("it failed");
+                let text = format!("NETWORK {} HAS FAILED: {why}", n + 1);
+                if watch.unseen[n].is_none() {
+                    news.push(format!("!!! {text}"));
+                }
+                watch.unseen[n] = Some(text);
+            }
+            watch.failures[n] = network.failures;
+        }
+        if now.restored != watch.restored {
+            if let Some(text) = &now.restored {
+                news.push(format!("!!! {text}"));
+                watch.unseen[2] = Some(text.clone());
+            }
+            watch.restored = now.restored.clone();
+        }
+        let off = now.list.iter().position(|n| n.off);
+        if let Some(n) = off {
+            if watch.off != off || watch.reminded.elapsed() >= REMIND_OFF {
+                news.push(format!("!!! {}", off_text(n)));
+                watch.reminded = Instant::now();
+            }
+        } else if let Some(n) = watch.off {
+            news.push(format!("Network {} is on again", n + 1));
+        }
+        watch.off = off;
+    }
+
+    /// `networks`
+    fn networks_text(&mut self) -> String {
+        let Some(now) = self.networks() else {
+            return "nothing is sent, so there is no network. Start Lumora with --send".into();
+        };
+        self.note_networks(&now);
+        let lines = now.list.iter().enumerate().map(|(n, network)| {
+            let option = ["--interface", "--second"][n.min(1)];
+            let sends = match () {
+                () if network.off => "OFF, turned off here",
+                () if !network.works => "DOES NOT WORK",
+                () if !now.sending => "sends nothing now",
+                () => "sends",
+            };
+            let problem = network.problem.as_deref();
+            let problem = problem.map_or("no problem".into(), |p| format!("last problem: {p}"));
+            let heard = match network.heard {
+                Some(true) => ". The backup is heard on it",
+                Some(false) => ". No backup is heard on it",
+                None => "",
+            };
+            let address = network.address;
+            format!(
+                "network {} ({option}) {address}: {sends}, {problem}{heard}",
+                n + 1
+            )
+        });
+        let mut lines: Vec<String> = lines.collect();
+        lines.extend(now.restored.clone());
+        let unseen = self.watch.unseen.iter().flatten();
+        lines.extend(unseen.map(|u| format!("not seen before: {u}")));
+        self.watch.listed = Some(self.watch.unseen.clone());
+        if now.list.len() > 1 {
+            lines.push(format!(
+                "network 1 off or network 2 off tries the other one alone. {NOT_CABLES}"
+            ));
+        }
+        lines.join("\n")
+    }
+
+    /// The networks for the page, and what is loud on all of it.
+    fn networks_view(&self) -> Value {
+        let Some(now) = self.networks() else {
+            return Value::Null;
+        };
+        let off = now.list.iter().position(|n| n.off).map(off_text);
+        let unseen = self.watch.unseen.iter().flatten().cloned();
+        let unseen: Vec<String> = unseen.collect();
+        let seen = (!unseen.is_empty())
+            .then(|| format!("{}. Type networks to say it is seen", unseen.join(". ")));
+        let alarm: Vec<String> = off.into_iter().chain(seen).collect();
+        let row = |(n, network): (usize, &Network)| {
+            json!({
+                "number": n + 1,
+                "address": network.address.to_string(),
+                "off": network.off,
+                "sends": now.sending && !network.off && network.works,
+                "works": network.works,
+                "problem": network.problem,
+                "heard": network.heard,
+            })
+        };
+        json!({
+            "list": now.list.iter().enumerate().map(row).collect::<Vec<_>>(),
+            "unseen": !unseen.is_empty(),
+            "alarm": (!alarm.is_empty()).then(|| alarm.join(". ")),
+            "note": NOT_CABLES,
+        })
+    }
+
     /// How many backups follow, whether the one that sends is ready, and
     /// whether the engine holds back, if it offers its state and answers.
     pub fn backups(&self) -> Option<(usize, Option<Readiness>, Standby)> {
@@ -959,6 +1167,7 @@ impl Runner {
             return false;
         };
         self.link = Link::There(Box::new(client));
+        self.watch.failures = [0; 2];
         self.sent = Sent::default();
         self.tell_settings();
         let look = self.look(0).ok();
@@ -2865,6 +3074,7 @@ impl Runner {
         let over_all = match (word, rest.trim()) {
             // Only the terminal does these, but nothing before them either.
             ("backup" | "main", _) => Some("which computer has the light"),
+            ("network", _) => Some("which networks are sent on"),
             ("master", _) => Some("the masters"),
             ("blackout", _) => Some("blackout"),
             ("freeze", _) => Some("freeze"),
@@ -2968,6 +3178,17 @@ impl Runner {
             ("backup", "take anyway") => return Ok(Reply::Take { anyway: true }),
             ("main", "take") => return Ok(Reply::MainTake { anyway: false }),
             ("main", "take anyway") => return Ok(Reply::MainTake { anyway: true }),
+            ("network", words) => {
+                let (network, on) = match words.split_whitespace().collect::<Vec<_>>()[..] {
+                    ["1", "on"] => (0, true),
+                    ["1", "off"] => (0, false),
+                    ["2", "on"] => (1, true),
+                    ["2", "off"] => (1, false),
+                    _ => return Err(actions::wrong_use("network")),
+                };
+                return Ok(Reply::Network { network, on });
+            }
+            ("networks", "") => return Ok(Reply::Text(self.networks_text())),
             ("apps", "") => return Ok(Reply::Apps(apps::Order::List)),
             ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
             ("users", "") => {
@@ -4414,6 +4635,7 @@ impl Runner {
             "sending": look.sending,
             "plugins": look.plugins,
             "problem": look.problem,
+            "networks": self.networks_view(),
             "buttons": self.buttons(),
             "pages": { "count": self.pages_count, "pages": self.pages },
         }))

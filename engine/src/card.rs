@@ -183,7 +183,13 @@ struct Trouble {
     missing: Option<String>,
     slow: bool,
     send: Option<String>,
+    /// Since when nothing has got out, while packets could not be sent.
+    failing: Option<Moment>,
 }
+
+/// After so long without a packet that got out, a card that cannot send does
+/// not work. One that only fails to reach some receiver gets others out.
+const DEAD: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 struct Shared {
@@ -249,6 +255,7 @@ impl Card {
             socket,
             shared: shared.clone(),
             failed: false,
+            failing: false,
         };
         std::thread::spawn(move || worker.run(rx));
         let card = Card {
@@ -293,6 +300,20 @@ impl Card {
         self.shared.pulled.store(gone, Ordering::SeqCst);
     }
 
+    /// [`Card::trouble`], if the card itself does not work: it is missing, too
+    /// slow or gets nothing out. Not if only some receiver cannot be reached.
+    pub fn broken(&self, option: &str) -> Option<String> {
+        let broken = {
+            let trouble = self.shared.trouble();
+            let dead = trouble
+                .failing
+                .as_ref()
+                .is_some_and(|at| at.elapsed() >= DEAD);
+            trouble.missing.is_some() || trouble.slow || dead
+        };
+        broken.then(|| self.trouble(option)).flatten()
+    }
+
     /// What is wrong, in words that stay the same for as long as it is.
     pub fn trouble(&self, option: &str) -> Option<String> {
         let trouble = self.shared.trouble();
@@ -316,6 +337,8 @@ struct Worker {
     shared: Arc<Shared>,
     /// Whether a packet could not be sent since the last look.
     failed: bool,
+    /// Whether the last packet could not be sent.
+    failing: bool,
 }
 
 impl Worker {
@@ -355,6 +378,7 @@ impl Worker {
             trouble.slow = dropped;
             if !failed {
                 trouble.send = None;
+                trouble.failing = None;
             }
         }
         if self.shared.pulled.load(Ordering::SeqCst) {
@@ -403,13 +427,20 @@ impl Worker {
             Err(e) => Err(e),
         };
         match sent {
-            Ok(_) => {}
+            Ok(_) => {
+                if std::mem::take(&mut self.failing) {
+                    self.shared.trouble().failing = None;
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.shared.drop_one(),
             Err(e) => {
                 self.failed = true;
                 // The first one stays, so that the words do not jump.
                 let why = format!("cannot send to {to}: {e}");
-                self.shared.trouble().send.get_or_insert(why);
+                self.failing = true;
+                let mut trouble = self.shared.trouble();
+                trouble.failing.get_or_insert_with(Moment::now);
+                trouble.send.get_or_insert(why);
             }
         }
     }

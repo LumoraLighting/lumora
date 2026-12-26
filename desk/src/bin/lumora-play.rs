@@ -55,7 +55,7 @@ Unsaved changes to it are kept in FILE.autosave and come back after a crash. Wha
 --interface is the IPv4 address of the network card to send from.
 Without --unicast, the show says where each universe goes, see output. In a new show that is sACN multicast.
 --unicast sends everything to one receiver only, as sACN, whatever the show says.
---second is the IPv4 address of a second network card, which everything is sent from too, with the same sACN source and sequence numbers. A card that fails or is missing is named, does not stop the other and is tried again every second.
+--second is the IPv4 address of a second network card, which everything is sent from too, with the same sACN source and sequence numbers. A card that fails or is missing is named, does not stop the other and is tried again every second. networks shows both, and network 1 off or network 2 off tries the other one alone before a show.
 A receiver can have another address on the second network: --unicast FIRST,SECOND, or in the show output 1 sacn FIRST,SECOND. Without one, the same address is used on both.
 --priority is the sACN priority of everything that is sent, 0 to 200, default 100.
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
@@ -1177,15 +1177,25 @@ fn page_state(
     let waiting = standby_text(backups.main).filter(|_| waits(backups.main));
     view["main_waits"] = json!(waiting);
     // Loud on every page.
-    if waiting.is_some() {
-        view["problem"] = json!(waiting);
-    }
+    let problem = loud(
+        waiting,
+        view["networks"]["alarm"].as_str(),
+        view["problem"].as_str(),
+    );
+    view["problem"] = json!(problem);
     view["file"] = json!(show.map(|p| p.display().to_string()));
     view["installed"] = host.view();
     view["apps"] = apps.view();
     view["osc"] = osc.view();
     view["parts"] = host.view_parts(runner);
     Ok(view)
+}
+
+/// What is loud on every page: what is wrong with the networks, and then that
+/// nothing is sent or else what is wrong otherwise.
+fn loud(waiting: Option<&str>, alarm: Option<&str>, problem: Option<&str>) -> Option<String> {
+    let all: Vec<&str> = alarm.into_iter().chain(waiting.or(problem)).collect();
+    (!all.is_empty()).then(|| all.join(". "))
 }
 
 /// Serve the control page, also to the users on a `network` if there is an
@@ -1694,6 +1704,7 @@ fn desk(
                             Reply::Quit => Err("quit in the terminal".to_string()),
                             Reply::Take { .. } => Err(NOT_A_BACKUP.to_string()),
                             Reply::MainTake { .. } => Err(NOT_HERE.to_string()),
+                            Reply::Network { network, on } => runner.switch_network(network, on),
                             Reply::Text(t) => Ok(t),
                             Reply::Save(file) => {
                                 save_show(&mut runner, &mut show, &mut changes, file)
@@ -1733,6 +1744,10 @@ fn desk(
                         };
                         let replies: Result<Vec<String>, String> =
                             locked.and_then(|()| lines.iter().map(&mut run).collect());
+                        // Only the last reply is shown.
+                        if replies.is_ok() && lines.last().is_some_and(|l| l.trim() == "networks") {
+                            runner.networks_seen();
+                        }
                         replies.map(|r| json!({ "reply": r.last(), "key": key }))
                     }
                     Call::Shows => Ok(list_shows(show.as_ref())),
@@ -1812,6 +1827,9 @@ fn desk(
                     }
                     Ok(Reply::Text(t)) => {
                         println!("{t}");
+                        if line.trim() == "networks" {
+                            runner.networks_seen();
+                        }
                         if line.trim() == "s" && runner.offers() {
                             if let Some(main) =
                                 standby_text(backups.main).filter(|_| waits(backups.main))
@@ -1829,6 +1847,12 @@ fn desk(
                         Ok(reply) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
                     },
+                    Ok(Reply::Network { network, on }) => {
+                        match runner.switch_network(network, on) {
+                            Ok(reply) => println!("{reply}"),
+                            Err(e) => println!("error: {e}"),
+                        }
+                    }
                     Ok(Reply::Plugins(order)) => match host.order(&runner, order) {
                         Ok(reply) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
@@ -1933,6 +1957,9 @@ fn desk(
             if let Some(news) = runner.backups().and_then(|now| backups.see(now)) {
                 println!("{news}");
             }
+            for news in runner.watch_networks() {
+                println!("{news}");
+            }
             for news in host.tick(&runner) {
                 println!("{news}");
             }
@@ -2023,6 +2050,13 @@ fn report(done: Result<(), String>) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn waiting_does_not_hide_the_network_alarm() {
+        let both = super::loud(Some("waits"), Some("off"), Some("other"));
+        assert_eq!(both.as_deref(), Some("off. waits"));
+        assert_eq!(super::loud(None, None, None), None);
+    }
+
     use super::*;
 
     #[test]

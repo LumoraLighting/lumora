@@ -167,8 +167,43 @@ enum Net {
     Two(Box<[Card; 2]>),
 }
 
+/// What has been seen of one network card.
+#[derive(Debug, Default)]
+struct Seen {
+    down: bool,
+    failures: u64,
+    last: Option<String>,
+}
+
+impl Seen {
+    /// `wrong` is what is wrong now, and `down` whether the card does not work,
+    /// which a receiver that cannot be reached does not mean.
+    fn note(&mut self, wrong: Option<String>, down: bool) {
+        self.failures += u64::from(down && !self.down);
+        self.down = down;
+        self.last = wrong.or(self.last.take());
+    }
+}
+
+/// How one network card is, see [`Output::networks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct State {
+    pub off: bool,
+    pub works: bool,
+    pub problem: Option<String>,
+    pub failures: u64,
+}
+
+/// What the cards are called by.
+const OPTIONS: [&str; 2] = ["--interface", "--second"];
+
 pub struct Output {
     config: Config,
+    /// The card of two that nothing is sent by, see [`Output::switch`].
+    off: Option<usize>,
+    seen: [Seen; 2],
+    /// See [`Output::restored`].
+    restored: Option<String>,
     net: Net,
     streams: BTreeMap<i64, Stream>,
     enabled: bool,
@@ -214,6 +249,9 @@ impl Output {
         let universes = config.universes.clone();
         let mut output = Output {
             config,
+            off: None,
+            seen: Default::default(),
+            restored: None,
             net,
             streams: BTreeMap::new(),
             enabled: false,
@@ -252,10 +290,12 @@ impl Output {
                 all.map(|t| place(t, network)).collect()
             };
             let stay: Vec<BTreeSet<Place>> = (0..networks).map(places).collect();
+            let by = self.by();
             for stream in self.streams.values_mut() {
                 for target in &stream.to {
                     let goes = |n: usize| stay[n].contains(&place(target, n));
                     let ends = [!goes(0), networks == 2 && !goes(1)];
+                    let ends = [ends[0] && by[0], ends[1] && by[1]];
                     if ends.contains(&true) {
                         // Receivers that do not get it time out by themselves.
                         let number = &mut stream.sequence;
@@ -395,9 +435,10 @@ impl Output {
         let stream = self.streams.get_mut(&universe);
         let stream = stream.ok_or(Error::Universe(universe))?;
         let mut result = Ok(());
+        let by = [self.off != Some(0), self.off != Some(1)];
         for target in &stream.to {
             let n = stream.sequence;
-            let sent = send(&self.net, &self.config, target, data, n, 0, [true; 2]);
+            let sent = send(&self.net, &self.config, target, data, n, 0, by);
             result = result.and(sent);
         }
         // It advances per attempt.
@@ -408,10 +449,116 @@ impl Output {
     /// Send frames for several universes. A failure on one universe does not
     /// stop the others; the failed universes are returned with their errors.
     pub fn send_all(&mut self, frames: &[(i64, &[u8])]) -> Vec<(i64, Error)> {
-        frames
+        let failed: Vec<_> = frames
             .iter()
             .filter_map(|(u, data)| self.send(*u, data).err().map(|e| (*u, e)))
-            .collect()
+            .collect();
+        // Two cards say for themselves what is wrong, see `watch`.
+        // Of one card only what failed last is kept: a send that fails says
+        // nothing about the card.
+        if matches!(self.net, Net::One(_)) {
+            if let Some((_, e)) = failed.first() {
+                self.seen[0].last = Some(e.to_string());
+            }
+        }
+        failed
+    }
+
+    /// Look at what is wrong with two network cards. A card that is off is on
+    /// again as soon as the other one has trouble, so that both are never
+    /// without light for longer than it takes to notice. Call this before the
+    /// frames are sent.
+    pub fn watch(&mut self) {
+        let Net::Two(cards) = &self.net else { return };
+        for (n, card) in cards.iter().enumerate() {
+            let down = card.broken(OPTIONS[n]).is_some();
+            self.seen[n].note(card.trouble(OPTIONS[n]), down);
+        }
+        if let Some(off) = self.off.filter(|&off| self.seen[1 - off].down) {
+            self.off = None;
+            self.restored = Some(format!(
+                "NETWORK {} IS ON AGAIN, as network {} failed while it was off",
+                off + 1,
+                2 - off
+            ));
+        }
+    }
+
+    /// Stop sending by the first network card, 0, or the second, 1, or start
+    /// again. Nothing says that the streams end: a receiver that hears both
+    /// networks takes them for one source and would drop it. It times out on
+    /// the network that is off.
+    pub fn switch(&mut self, network: usize, on: bool) -> Result<(), String> {
+        let number = network + 1;
+        let Net::Two(cards) = &self.net else {
+            return match (network, on) {
+                (0, true) => Ok(()),
+                (0, false) => {
+                    Err("there is only one network, so it stays on. --second gives another".into())
+                }
+                _ => Err(format!("there is no network {number}. --second gives one")),
+            };
+        };
+        if network > 1 {
+            return Err(format!("there is no network {number}"));
+        }
+        if on {
+            if self.off == Some(network) {
+                self.off = None;
+            }
+        } else {
+            let other = 1 - network;
+            if !self.enabled {
+                return Err("nothing is sent now, so there is nothing to try".into());
+            }
+            if self.off == Some(other) {
+                return Err(format!(
+                    "network {number} stays on, as network {} is off. Turn that on first",
+                    other + 1
+                ));
+            }
+            if let Some(why) = cards[other].broken(OPTIONS[other]) {
+                return Err(format!(
+                    "network {number} stays on, as network {} does not work: {why}",
+                    other + 1
+                ));
+            }
+            self.off = Some(network);
+            cards[network].discard();
+        }
+        self.restored = None;
+        Ok(())
+    }
+
+    /// Send by all cards again.
+    pub fn all_on(&mut self) {
+        self.off = None;
+    }
+
+    /// Whether packets go by each card.
+    fn by(&self) -> [bool; 2] {
+        [self.off != Some(0), self.off != Some(1)]
+    }
+
+    /// What is said of a card that was turned on again, see [`Output::watch`].
+    pub fn restored(&self) -> Option<&str> {
+        self.restored.as_deref()
+    }
+
+    /// How each network card is, the first first.
+    pub fn networks(&self) -> Vec<State> {
+        let state = |n: usize, works| State {
+            off: self.off == Some(n),
+            works,
+            problem: self.seen[n].last.clone(),
+            failures: self.seen[n].failures,
+        };
+        match &self.net {
+            Net::One(_) => vec![state(0, true)],
+            Net::Two(cards) => (0..2)
+                .map(|n| state(n, cards[n].broken(OPTIONS[n]).is_none()))
+                .collect(),
+        }
     }
 
     /// Terminate all sACN streams (three packets per universe) and disable.
@@ -422,11 +569,12 @@ impl Output {
             return Vec::new();
         }
         self.enabled = false;
+        let by = self.by();
         let mut failed = Vec::new();
         for (&universe, stream) in &mut self.streams {
             for target in &stream.to {
                 let number = &mut stream.sequence;
-                let done = terminate(&self.net, &self.config, target, number, [true; 2]);
+                let done = terminate(&self.net, &self.config, target, number, by);
                 failed.extend(done.err().map(|e| (universe, e)));
             }
         }
