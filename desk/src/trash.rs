@@ -27,6 +27,8 @@ pub enum What {
     Macro(String),
     Master(String),
     Target(String),
+    /// An entry of the calendar.
+    Calendar(String),
     List(u64),
     /// The list that it was in, its id, and the cue after it as that was before
     /// it took over what this one set.
@@ -88,6 +90,7 @@ impl Thrown {
             What::Macro(id) => ("macro", json!(id), None, vec![]),
             What::Master(id) => ("master", json!(id), None, vec![]),
             What::Target(id) => ("target", json!(id), None, vec![]),
+            What::Calendar(id) => ("calendar", json!(id), None, vec![]),
             What::List(id) => ("list", json!(id), None, vec![]),
             What::Cue(list, id, _) => ("cue", json!(id), Some(*list), vec![]),
         };
@@ -124,6 +127,7 @@ impl Thrown {
             ("macro", Some(id), ..) if alone.macros.get(&id).is_some() => What::Macro(id),
             ("master", Some(id), ..) if alone.masters.get(&id).is_some() => What::Master(id),
             ("target", Some(id), ..) if alone.targets.get(&id).is_some() => What::Target(id),
+            ("calendar", Some(id), ..) if alone.calendar.get(&id).is_some() => What::Calendar(id),
             ("list", _, Some(id), _) if alone.lists.contains_key(&id) => What::List(id),
             ("cue", Some(id), _, Some(list))
                 if alone
