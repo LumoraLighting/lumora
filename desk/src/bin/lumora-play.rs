@@ -69,7 +69,7 @@ A backup gets the show and what is live, and can change nothing while this compu
 With --offer and --send, nothing is sent for up to five seconds after the start, or after this computer has not run for more than two seconds, for example after sleep. If a backup says that it has the light,
 nothing is sent until you type main take here, which gets the show and what is live from it. main take anyway takes over also if the show here differs, or sends what is here if the backup is not heard.
 OSC is not listened for until you say so, for example osc on 9000.
-MIDI inputs are used once you choose them, see midi, midi NAME on and midi clock NAME. The show keeps the choice.
+MIDI inputs are used once you choose them, see midi, midi NAME on, midi clock NAME and timecode NUMBER source mtc NAME. The show keeps the choice.
 --backup follows a main computer that was started with --offer at that address, with the key that it printed. It sends the same as that one, only as sACN and with a priority one lower,
 so universes that the show sends only as Art-Net are not backed up. It takes no commands that change the light, and goes on by itself when the main computer is gone. A copy of the show is kept in the folder backup next to the engine's files.
 backup take in its terminal, with the main computer stopped, makes it an ordinary desk with that copy, which sends with the priority of the main computer, and as Art-Net what the show sends so, unless --unicast was given.
@@ -1617,6 +1617,12 @@ fn desk(
             let read = feed.waiting().take_clock();
             if let Some(read) = read {
                 failed.extend(runner.clock_sync(read, 0).err());
+            }
+            let times = feed.waiting().take_times();
+            for event in times {
+                if let midi::What::Timecode(heard) = event.what {
+                    runner.mtc_in(&event.input, heard, event.at);
+                }
             }
             let moved = feed.waiting().take();
             if let Some(moved) = moved {
