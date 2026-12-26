@@ -40,7 +40,7 @@ use lumora_engine::wire::{Config, Send};
 use serde_json::{json, Value};
 
 const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT [--network ADDRESS]]
-                   [--send --interface ADDRESS [--unicast ADDRESS[:PORT]]]
+                   [--send --interface ADDRESS [--unicast ADDRESS[:PORT]] [--priority N]]
        lumora-play --stop-engine
 
 Nothing is sent without --send.
@@ -52,6 +52,7 @@ Unsaved changes to it are kept in FILE.autosave and come back after a crash. Wha
 --interface is the IPv4 address of the network card to send from.
 Without --unicast, the show says where each universe goes, see output. In a new show that is sACN multicast.
 --unicast sends everything to one receiver only, as sACN, whatever the show says.
+--priority is the sACN priority of everything that is sent, 0 to 200, default 100.
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
 --network also serves it on this address of this computer, for users on the network, each with their key, see user. Nothing of it is encrypted.
@@ -69,6 +70,7 @@ struct Args {
     send: bool,
     interface: Option<Ipv4Addr>,
     unicast: Option<SocketAddrV4>,
+    priority: u8,
     ui: Option<u16>,
     network: Option<IpAddr>,
 }
@@ -95,6 +97,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut rig, mut profile, mut cues) = (None, None, None);
     let (mut interface, mut unicast, mut ui) = (None, None, None);
     let mut network = None;
+    let mut priority = 100;
     let (mut fade_us, mut rate, mut send) = (3_000_000, 40, false);
     while let Some(name) = args.next() {
         if name == "--send" {
@@ -109,6 +112,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--rate",
             "--interface",
             "--unicast",
+            "--priority",
             "--ui",
             "--network",
         ]
@@ -141,6 +145,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 network = Some(address.ok_or_else(bad)?);
             }
             "--interface" => interface = Some(value.parse().map_err(|_| bad())?),
+            "--priority" => {
+                priority = value.parse().ok().filter(|p| *p <= 200).ok_or_else(bad)?;
+            }
             _ => {
                 let with_port = value.parse::<SocketAddrV4>();
                 let plain = value.parse().map(|ip| SocketAddrV4::new(ip, SACN_PORT));
@@ -169,6 +176,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         send,
         interface,
         unicast,
+        priority,
         ui,
         network,
     })
@@ -938,6 +946,7 @@ fn run(args: Args) -> Result<(), String> {
     let send = send.map(|interface| Send {
         interface,
         to: args.unicast,
+        priority: args.priority,
     });
     let resumed = begin(&mut runner, id, args.rate, send)?;
     println!("{START}");

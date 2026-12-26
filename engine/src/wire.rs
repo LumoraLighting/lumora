@@ -43,7 +43,7 @@ use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 
-pub const VERSION: u32 = 31;
+pub const VERSION: u32 = 32;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -71,6 +71,8 @@ pub struct Send {
     pub interface: Ipv4Addr,
     /// One receiver for all as sACN, instead of where the show says.
     pub to: Option<SocketAddrV4>,
+    /// The sACN priority of everything that is sent, 0 to 200.
+    pub priority: u8,
 }
 
 impl std::fmt::Display for Send {
@@ -79,7 +81,8 @@ impl std::fmt::Display for Send {
         match self.to {
             Some(to) => write!(f, "{to} only, as sACN"),
             None => f.write_str("where the show says"),
-        }
+        }?;
+        write!(f, ", sACN priority {}", self.priority)
     }
 }
 

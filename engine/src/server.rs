@@ -194,6 +194,7 @@ impl Engine {
             if let Some(unicast) = send.to {
                 to.destination = output::Destination::Unicast(unicast);
             }
+            to.priority = send.priority.into();
             to.sequence = start.resume.as_ref().map_or(0, |r| r.sequence);
             let output = output::Output::new(to).map_err(|e| e.to_string())?;
             stage.attach(output)?;
