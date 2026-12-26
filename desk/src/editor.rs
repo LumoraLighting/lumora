@@ -32,7 +32,7 @@ use crate::snapshots::{self, Playing};
 use crate::songs::{self, Song};
 use crate::sound::{Band, Follow, GAIN, MAX_GAIN};
 use crate::trash::{Thrown, What};
-use crate::users::{self, Limit, Names, Part};
+use crate::users::{self, Limit, Limits, Names, Part};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS, MAX_TIME_US};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT};
@@ -1774,6 +1774,256 @@ pub struct Seat {
     recording: Option<Recording>,
 }
 
+/// The first part that differs of those that nobody with a limit can change.
+/// Every part of a show is named here, so that a new one gets a place too.
+fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
+    let Show {
+        // These are looked at by what is in them, see [`Editor::check_limits`].
+        lists: _,
+        lists_gone: _,
+        presets: _,
+        preset_types: _,
+        preset_shared: _,
+        deleted: _,
+        // All numbers that were given are the same.
+        engine_numbers: _,
+        patch,
+        outputs,
+        groups,
+        effects,
+        masters,
+        exempt,
+        macros,
+        songs,
+        snapshots,
+        variables,
+        keys,
+        controls,
+        places,
+        targets,
+        features,
+        families,
+        curves,
+        tempo,
+        speeds,
+        pages,
+        plugins,
+        hands,
+        midi,
+        midi_clock,
+        sound_input,
+        sound_follow,
+    } = old;
+    let other = "this part of the show";
+    let parts = [
+        (*patch == new.patch, "the patch"),
+        (*outputs == new.outputs, "the outputs"),
+        (*groups == new.groups, "the groups"),
+        (*effects == new.effects, "the effects of the library"),
+        (*masters == new.masters, "the masters"),
+        (*exempt == new.exempt, "the masters"),
+        (*macros == new.macros, "the macros"),
+        (*songs == new.songs, "the setlist"),
+        (*snapshots == new.snapshots, "the snapshots"),
+        (*variables == new.variables, "the variables"),
+        (*keys == new.keys, "the keys"),
+        (*controls == new.controls, "the inputs"),
+        (*places == new.places, "where units hang"),
+        (*targets == new.targets, "the targets"),
+        (*features == new.features, other),
+        (*families == new.families, other),
+        (*curves == new.curves, other),
+        (*tempo == new.tempo && *speeds == new.speeds, "the tempo"),
+        (*pages == new.pages && *plugins == new.plugins, other),
+        (*hands == new.hands, other),
+        (*midi == new.midi && *midi_clock == new.midi_clock, other),
+        (*sound_input == new.sound_input, other),
+        (*sound_follow == new.sound_follow, other),
+    ];
+    let differs = parts.iter().find(|(same, _)| !same);
+    differs.map(|(_, what)| *what)
+}
+
+/// [`Limits`] with the units in place of the groups.
+struct Bound {
+    units: Option<BTreeSet<String>>,
+    families: Option<Vec<String>>,
+    lists: Option<Vec<u64>>,
+}
+
+impl Bound {
+    fn family(&self, attribute: &str) -> bool {
+        let (name, _) = cells::plain(attribute);
+        let name = effects::split(&name).map_or(name.as_str(), |(a, _)| a);
+        let group = cues::group_of(name);
+        let families = self.families.as_ref();
+        families.is_none_or(|all| all.iter().any(|f| f == group))
+    }
+
+    /// Whether the user may use this lamp and attribute. A cell is theirs with
+    /// its unit, but a unit is not with only one of its cells.
+    fn allows(&self, (unit, attribute): &Key) -> bool {
+        let lamp = self.units.as_ref().is_none_or(|all| {
+            let (_, cell) = cells::plain(attribute);
+            all.contains(unit) || cell.is_some_and(|c| all.contains(&cells::id(unit, Some(c))))
+        });
+        lamp && self.family(attribute)
+    }
+
+    /// Whether all that the cues set is theirs.
+    fn all_of(&self, cues: &CueList) -> bool {
+        cues.order().iter().all(|id| {
+            let changes = cues.changes(id);
+            changes.is_ok_and(|c| c.keys().all(|k| self.allows(k)))
+        })
+    }
+
+    fn all_of_preset(&self, preset: &Preset, shared: Option<&Layers>) -> bool {
+        // A selective preset has layers with nothing in them.
+        let shared_fits = shared.is_none_or(|l| {
+            *l == Layers::default()
+                || self.units.is_none() && l.all_names().all(|name| self.family(name))
+        });
+        shared_fits
+            && preset.iter().all(|(attribute, level)| match level {
+                Level::All(_) => self.units.is_none() && self.family(attribute),
+                Level::Each(each) => {
+                    let mut units = each.keys();
+                    units.all(|unit| self.allows(&(unit.clone(), attribute.clone())))
+                }
+            })
+    }
+
+    /// Whether they may change the list with this id from `was` to `is`, where
+    /// nothing is a list that is not there.
+    fn list(&self, id: u64, was: Option<&List>, is: Option<&List>) -> bool {
+        let order = |list: Option<&List>| list.map_or_else(Vec::new, |l| l.cues.order());
+        let ids: BTreeSet<String> = order(was).into_iter().chain(order(is)).collect();
+        let tempo = |list: Option<&List>, cue: &str| list.and_then(|l| l.cues.tempo(cue).ok()?);
+        // It is the tempo of everything.
+        if ids.iter().any(|cue| tempo(was, cue) != tempo(is, cue)) {
+            return false;
+        }
+        let mine = [was, is].into_iter().flatten();
+        let mine = mine.into_iter().all(|l| self.all_of(&l.cues));
+        // A new list could get the id that a limit names.
+        let (Some(was), Some(is)) = (was, is) else {
+            return self.lists.is_none() && mine;
+        };
+        if self.lists.as_ref().is_some_and(|all| !all.contains(&id)) {
+            return false;
+        }
+        if mine {
+            return true;
+        }
+        // It has what is not theirs, so only their values can differ.
+        let how = |l: &List| {
+            (
+                (l.number, l.priority, l.priorities.clone(), l.mix.clone()),
+                (l.cue_only, l.fade_us, l.faders.clone(), l.release_us),
+                l.marks.clone(),
+            )
+        };
+        // Without a limit on lists, nothing says that this one is theirs.
+        let shared = self.lists.is_none();
+        let named = |l: &List| (l.name.clone(), l.cue_marks.clone());
+        if how(was) != how(is) || shared && named(was) != named(is) {
+            return false;
+        }
+        let (old, new) = (&was.cues, &is.cues);
+        // Move in black moves what another family of the same unit has.
+        let mib = |c: &CueList| c.order().iter().any(|cue| c.mib(cue) == Ok(true));
+        if self.families.is_some() && (mib(old) || mib(new)) {
+            return false;
+        }
+        let outside = |state: &cues::State| {
+            let found = state.iter().filter(|(k, _)| !self.allows(k));
+            let found = found.map(|(k, (v, _))| (k.clone(), *v));
+            found.collect::<Vec<_>>()
+        };
+        // What is not theirs before each cue, and at it.
+        let walk = |c: &CueList| {
+            let mut state = cues::State::new();
+            let mut found = BTreeMap::new();
+            for cue in c.order() {
+                let before = outside(&state);
+                state = c.step(&state, &cue).unwrap_or_default();
+                found.insert(cue, (before, outside(&state)));
+            }
+            found
+        };
+        let (at_old, at_new) = (walk(old), walk(new));
+        // A cue that comes or goes right after one that goes on by itself
+        // changes how far that runs.
+        let after_one_that_goes_on = |c: &CueList, cue: &str| {
+            let order = c.order();
+            let at = order.iter().position(|id| id == cue);
+            at.and_then(|at| at.checked_sub(1)).is_some_and(|before| {
+                let before = &order[before];
+                c.follow_us(before) != Ok(None) || c.hang_us(before) != Ok(None)
+            })
+        };
+        ids.iter().all(|cue| {
+            let changes = |c: &CueList| {
+                let all = c.changes(cue).ok().into_iter().flatten();
+                let found = all.filter(|(k, _)| !self.allows(k));
+                let found = found.map(|(k, v)| (k.clone(), *v, c.link_in(cue, k)));
+                found.collect::<Vec<_>>()
+            };
+            if changes(old) != changes(new) {
+                return false;
+            }
+            // What goes on by itself, or takes over what others have.
+            let acts = |c: &CueList| {
+                (
+                    c.is_block(cue) == Ok(true),
+                    c.follow_us(cue).ok().flatten(),
+                    c.hang_us(cue).ok().flatten(),
+                    c.asserts(cue) == Ok(true),
+                    c.mib(cue) == Ok(true),
+                )
+            };
+            let times = |c: &CueList| {
+                (
+                    c.number(cue).ok().map(str::to_string),
+                    c.timing(cue).ok(),
+                    c.own_times(cue).ok().cloned(),
+                    c.shifts(cue).ok().cloned(),
+                    c.parts(cue).ok().cloned(),
+                    c.name(cue)
+                        .ok()
+                        .flatten()
+                        .filter(|_| shared)
+                        .map(str::to_string),
+                )
+            };
+            let idle = (false, None, None, false, false);
+            match (at_old.get(cue), at_new.get(cue)) {
+                (Some((_, a)), Some((_, b))) => {
+                    a == b && acts(old) == acts(new) && times(old) == times(new)
+                }
+                (Some((before, at)), None) => {
+                    before == at && acts(old) == idle && !after_one_that_goes_on(old, cue)
+                }
+                (None, Some((before, at))) => {
+                    before == at && acts(new) == idle && !after_one_that_goes_on(new, cue)
+                }
+                (None, None) => true,
+            }
+        })
+    }
+}
+
+/// What [`Editor::trial`] keeps.
+pub(crate) struct Trial {
+    backup: Backup,
+    recording: Option<Recording>,
+    stored: Option<Stored>,
+    touched: BTreeSet<Key>,
+    hands_us: Option<i64>,
+    current: Option<String>,
+}
+
 /// What the person at the computer has, while a user on the network works.
 pub struct Away {
     place: Place,
@@ -2052,6 +2302,10 @@ pub struct Editor {
     keep_empty: bool,
     /// Refuse an Undo or Redo that would change where the light is sent.
     keep_outputs: bool,
+    /// Those of the user on the network who works now.
+    limits: Option<Limits>,
+    /// Whether the limits have refused something since it was last asked.
+    denied: bool,
     /// The counts of the steps that the last Undo or Redo was about.
     moved: Vec<u64>,
     /// Counts changes, also undo and redo.
@@ -2641,6 +2895,8 @@ impl Editor {
             steps: 1 << 32,
             recording: None,
             desk_hand: None,
+            limits: None,
+            denied: false,
             mixes: Vec::new(),
             revision: 0,
             stored: None,
@@ -2920,6 +3176,226 @@ impl Editor {
     /// is sent, for those who cannot choose that.
     pub fn keep_outputs(&mut self, keep: bool) {
         self.keep_outputs = keep;
+    }
+
+    /// The limits of the user on the network who works from now on. While there
+    /// are some, a change that goes past them is refused.
+    pub(crate) fn set_limits(&mut self, limits: Option<Limits>) {
+        self.limits = limits;
+    }
+
+    pub(crate) fn limited(&self) -> bool {
+        self.limits.is_some()
+    }
+
+    /// What to say when the limits do not allow to change `what`.
+    pub(crate) fn deny(&mut self, what: &str) -> String {
+        self.denied = true;
+        format!("your limits do not let you change {what}")
+    }
+
+    /// What to say when `word` cannot be tried after the lines before it.
+    pub(crate) fn untried(&mut self, word: &str) -> String {
+        self.denied = true;
+        format!("{word} goes by what the lines before it make the light do, which cannot be tried within your limits: send it in a request of its own")
+    }
+
+    /// Whether [`Editor::deny`] was called since the last time this was asked.
+    pub(crate) fn take_denied(&mut self) -> bool {
+        std::mem::take(&mut self.denied)
+    }
+
+    /// Keep all as it is now, to try something and go back with
+    /// [`Editor::end_trial`].
+    pub(crate) fn trial(&self) -> Trial {
+        Trial {
+            backup: self.backup(),
+            recording: self.recording.clone(),
+            stored: self.stored.clone(),
+            touched: self.touched.clone(),
+            hands_us: self.hands_us,
+            current: self.current.clone(),
+        }
+    }
+
+    pub(crate) fn end_trial(&mut self, trial: Trial) {
+        self.restore_backup(trial.backup);
+        self.recording = trial.recording;
+        self.stored = trial.stored;
+        self.touched = trial.touched;
+        self.hands_us = trial.hands_us;
+        self.current = trial.current;
+    }
+
+    /// Whether the user may start, stop and set the level of this list. With a
+    /// limit on lists it is one of theirs. Without one, all that is in it must
+    /// be theirs, and it sets no tempo.
+    pub(crate) fn may_play(&mut self, list: u64) -> Result<(), String> {
+        let Some(bound) = self.bound(&self.state.show) else {
+            return Ok(());
+        };
+        let found = self.state.show.lists.get(&list);
+        let may = match &bound.lists {
+            Some(lists) => lists.contains(&list),
+            None => found.is_some_and(|l| {
+                let order = l.cues.order();
+                let mut tempos = order.iter().map(|id| l.cues.tempo(id));
+                bound.all_of(&l.cues) && tempos.all(|t| t == Ok(None))
+            }),
+        };
+        if may {
+            return Ok(());
+        }
+        let called = found.map_or("that cue list".to_string(), call_list);
+        Err(self.deny(&format!("what plays in {called}")))
+    }
+
+    /// What of a store is for the engine: it then takes these from all
+    /// programmers, also where the cue had them already.
+    fn within(&self, stored: Option<Stored>) -> Option<Stored> {
+        let Some(bound) = self.bound(&self.state.show) else {
+            return stored;
+        };
+        let theirs = |list| bound.lists.as_ref().is_none_or(|all| all.contains(&list));
+        let (list, cue, mut keys) = stored.filter(|(list, ..)| theirs(*list))?;
+        keys.retain(|key| bound.allows(key));
+        Some((list, cue, keys))
+    }
+
+    /// The limits, with the units that the groups of `show` have.
+    fn bound(&self, show: &Show) -> Option<Bound> {
+        let limits = self.limits.as_ref()?;
+        let units = limits.units.as_ref().map(|groups| {
+            let held = groups.iter().filter_map(|id| show.groups.get(id));
+            held.flat_map(|g| g.holds.iter().cloned()).collect()
+        });
+        Some(Bound {
+            units,
+            families: limits.attributes.clone(),
+            lists: limits.lists.clone(),
+        })
+    }
+
+    /// Whether all that differs between these is within the limits. If not,
+    /// what is not.
+    fn check_limits(&self, before: &State, after: &State) -> Result<(), String> {
+        let Some(bound) = self.bound(&before.show) else {
+            return Ok(());
+        };
+        let may = |key: &Key| match bound.allows(key) {
+            true => Ok(()),
+            false => {
+                let unit = self.number(&key.0);
+                let unit = unit.map_or("a unit".to_string(), |n| format!("unit {n}"));
+                Err(format!("{} of {unit}", key.1))
+            }
+        };
+
+        // What is set is sent again, also if it is as it was.
+        after.touched.iter().try_for_each(may)?;
+
+        // What the programmers set together.
+        let was = before.hands.together(self.desk_hand.unwrap_or(before.hand));
+        let is = after.hands.together(self.desk_hand.unwrap_or(after.hand));
+        for key in was.keys().chain(is.keys()) {
+            if was.get(key).map(|v| v.0) != is.get(key).map(|v| v.0) {
+                may(key)?;
+            }
+        }
+        // What each of them has.
+        let numbers = before.hands.0.keys().chain(after.hands.0.keys());
+        for number in numbers.collect::<BTreeSet<_>>() {
+            let (was, is) = (before.hands.0.get(number), after.hands.0.get(number));
+            if was == is {
+                continue;
+            }
+            let values = |h: Option<&Hand>| h.map(|h| h.values.clone()).unwrap_or_default();
+            let (old, new) = (values(was), values(is));
+            for key in old.keys().chain(new.keys()) {
+                if old.get(key) != new.get(key) {
+                    may(key)?;
+                }
+            }
+            // Nor how a programmer acts, if it has what is not theirs.
+            let (Some(was), Some(is)) = (was, is) else {
+                continue;
+            };
+            let how = |h: &Hand| (h.name.clone(), h.user.clone(), h.priority, h.on);
+            if how(was) != how(is) {
+                old.keys().chain(new.keys()).try_for_each(may)?;
+            }
+        }
+
+        let (old, new) = (&before.show, &after.show);
+        if let Some(what) = changed_outside(old, new) {
+            return Err(what.into());
+        }
+
+        let lists = old.lists.keys().chain(new.lists.keys());
+        for id in lists.collect::<BTreeSet<_>>() {
+            let (was, is) = (old.lists.get(id), new.lists.get(id));
+            if was != is && !bound.list(*id, was, is) {
+                let list = was.or(is).map_or_else(String::new, call_list);
+                return Err(format!("this in {list}"));
+            }
+        }
+        self.check_presets(&bound, old, new)
+    }
+
+    /// The part of [`Editor::check_limits`] about presets.
+    fn check_presets(&self, bound: &Bound, old: &Show, new: &Show) -> Result<(), String> {
+        let mut ids = old.presets.ids();
+        ids.extend(new.presets.ids());
+        let mut changed = false;
+        for id in &ids {
+            let (was, is) = (old.presets.get(id), new.presets.get(id));
+            let shared = (old.preset_shared.get(id), new.preset_shared.get(id));
+            let kind = (old.preset_types.get(id), new.preset_types.get(id));
+            if was == is && shared.0 == shared.1 && kind.0 == kind.1 {
+                continue;
+            }
+            changed = true;
+            let number = was.or(is).map_or(0, |p| p.about.number);
+            let refused = || format!("preset {number}");
+            let whole = |show: &Show| {
+                let preset = show.presets.get(id);
+                preset.is_none_or(|p| bound.all_of_preset(&p.holds, show.preset_shared.get(id)))
+            };
+            let about = was.zip(is).is_some_and(|(a, b)| a.about != b.about);
+            // Another kind or shared value gives values to other units. One
+            // that comes or goes must hold only what is theirs.
+            let both = was.is_some() && is.is_some();
+            let wider = both && (kind.0 != kind.1 || shared.0 != shared.1);
+            if wider && bound.units.is_some()
+                || (about || wider || !both) && !(whole(old) && whole(new))
+            {
+                return Err(refused());
+            }
+            let empty = Preset::new();
+            let was = was.map_or(&empty, |p| &p.holds);
+            let is = is.map_or(&empty, |p| &p.holds);
+            for attribute in was.keys().chain(is.keys()) {
+                let mut units: BTreeSet<&String> = self.units.values().collect();
+                for preset in [was, is] {
+                    if let Some(Level::Each(each)) = preset.get(attribute) {
+                        units.extend(each.keys());
+                    }
+                }
+                for unit in units {
+                    let level = |p: &Preset| p.get(attribute).and_then(|l| l.get(unit));
+                    if level(was) != level(is) && !bound.allows(&(unit.clone(), attribute.clone()))
+                    {
+                        return Err(refused());
+                    }
+                }
+            }
+        }
+        // Effects take levels from presets, also for other units.
+        let kinds = &self.kinds;
+        if changed && !old.effects.is_empty() && expand(old, kinds) != expand(new, kinds) {
+            return Err("the effects that use this preset".into());
+        }
+        Ok(())
     }
 
     pub fn place(&self) -> Place {
@@ -3324,7 +3800,8 @@ impl Editor {
         });
         if reply.is_ok() {
             // As after `store`, so that the light stays at `clear`.
-            self.stored = current.map(|cue| (self.state.list, cue, written));
+            let stored = current.map(|cue| (self.state.list, cue, written));
+            self.stored = self.within(stored);
         }
         reply
     }
@@ -3742,7 +4219,8 @@ impl Editor {
                 if reply.is_ok() {
                     let cue = self.state.cue(number);
                     let what = self.state.own().keys().cloned().collect();
-                    self.stored = cue.ok().map(|cue| (self.state.list, cue, what));
+                    let stored = cue.ok().map(|cue| (self.state.list, cue, what));
+                    self.stored = self.within(stored);
                 }
                 reply
             }
@@ -5469,6 +5947,11 @@ impl Editor {
         if self.desk_hand.is_some() {
             new.wake(&self.state);
         }
+        if new != self.state {
+            if let Err(what) = self.check_limits(&self.state, &new) {
+                return Err(self.deny(&what));
+            }
+        }
         self.touched.append(&mut new.touched);
         if new != self.state || self.keep_empty {
             self.settle_others();
@@ -6371,14 +6854,21 @@ impl Editor {
     /// did last, which only the person at the computer can ask for. While only
     /// one has made changes, that is the same.
     fn back(&mut self, back: bool, all: bool) -> Result<String, String> {
-        if !self.keep_outputs {
+        if !self.keep_outputs && self.limits.is_none() {
             return self.back_to(back, all);
         }
         let backup = self.backup();
         let done = self.back_to(back, all);
-        if done.is_ok() && self.state.show.outputs != backup.state.show.outputs {
-            self.restore_backup(backup);
-            return Err("only the user can choose where the light is sent".into());
+        if done.is_ok() {
+            // Not all of it goes by [`Editor::edit`].
+            if let Err(what) = self.check_limits(&backup.state, &self.state) {
+                self.restore_backup(backup);
+                return Err(self.deny(&what));
+            }
+            if self.keep_outputs && self.state.show.outputs != backup.state.show.outputs {
+                self.restore_backup(backup);
+                return Err("only the user can choose where the light is sent".into());
+            }
         }
         done
     }
