@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use crate::actions;
 use crate::aim::{aim, direction, floor, Angles, Lamp, Travel};
+use crate::calendar;
 use crate::colour_library;
 use crate::controls::{check_input, check_midi, Control, Fader};
 use crate::earlier;
@@ -1878,6 +1879,9 @@ fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
         macros,
         songs,
         snapshots,
+        calendar,
+        calendar_place,
+        calendar_off,
         variables,
         keys,
         controls,
@@ -1907,6 +1911,9 @@ fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
         (*macros == new.macros, "the macros"),
         (*songs == new.songs, "the setlist"),
         (*snapshots == new.snapshots, "the snapshots"),
+        (*calendar == new.calendar, "the calendar"),
+        (*calendar_place == new.calendar_place, "the calendar"),
+        (*calendar_off == new.calendar_off, "the calendar"),
         (*variables == new.variables, "the variables"),
         (*keys == new.keys, "the keys"),
         (*controls == new.controls, "the inputs"),
@@ -11228,6 +11235,9 @@ impl State {
                 What::Master(id) => of("master", t.alone.masters.get(id).map(|o| &o.about)),
                 What::Macro(id) => of("macro", t.alone.macros.get(id).map(|o| &o.about)),
                 What::Target(id) => of("target", t.alone.targets.get(id).map(|o| &o.about)),
+                What::Calendar(id) => {
+                    of("calendar entry", t.alone.calendar.get(id).map(|o| &o.about))
+                }
                 What::Effect(id) => of("effect", t.alone.effects.get(id).map(|o| &o.about)),
                 What::List(id) => t.alone.lists.get(id).map_or(String::new(), call_list),
                 What::Cue(list, id, _) => {
@@ -11370,6 +11380,15 @@ impl State {
                 self.show.targets.put(id, kept)?;
                 let about = &self.show.targets.get(id).ok_or(lost)?.about;
                 format!("target {} {}", about.number, about.name)
+            }
+            What::Calendar(id) => {
+                let kept = alone.calendar.get(id).ok_or(lost)?.clone();
+                if self.show.calendar.len() >= calendar::MAX_ENTRIES {
+                    return Err(calendar::too_many());
+                }
+                self.show.calendar.put(id, kept)?;
+                let about = &self.show.calendar.get(id).ok_or(lost)?.about;
+                format!("calendar entry {} {}", about.number, about.name)
             }
             What::List(id) => {
                 let mut list = alone.lists.get(id).ok_or(lost)?.clone();

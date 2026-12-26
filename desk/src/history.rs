@@ -441,7 +441,7 @@ struct Later<'a> {
 }
 
 /// The kinds of things that have a name and a number next to what they hold.
-const KINDS: [&str; 7] = [
+const KINDS: [&str; 8] = [
     "groups",
     "presets",
     "effects",
@@ -449,6 +449,7 @@ const KINDS: [&str; 7] = [
     "snapshots",
     "masters",
     "targets",
+    "calendar",
 ];
 
 /// How far down the parts of a section are.
@@ -878,7 +879,11 @@ fn called(part: &[String], split: [&Value; 2]) -> String {
     };
     let thing = |kind: &str, id: &str| {
         let name = look(&["about", kind, id, "name"]).and_then(Value::as_str);
-        format!("{} {}", kind.trim_end_matches('s'), name.unwrap_or(id))
+        let one = match kind {
+            "calendar" => "calendar entry",
+            kind => kind.trim_end_matches('s'),
+        };
+        format!("{one} {}", name.unwrap_or(id))
     };
     let words: Vec<&str> = part.iter().map(String::as_str).collect();
     match words[..] {
@@ -890,6 +895,8 @@ fn called(part: &[String], split: [&Value; 2]) -> String {
         ["about", kind, id] => thing(kind, id),
         [kind, id] if KINDS.contains(&kind) => thing(kind, id),
         ["preset_types" | "preset_shared", id] => thing("presets", id),
+        ["calendar_place"] => "the place of the calendar".into(),
+        ["calendar_off"] => "the switch of the calendar".into(),
         ["patch", unit] => format!("the patch of unit {unit}"),
         ["variable" | "calculation", number] => format!("variable {number}"),
         ["deleted", ..] => "what was deleted".into(),
@@ -925,7 +932,8 @@ fn differing(a: &Show, b: &Show) -> (Show, Show) {
     );
     whole!(exempt, songs, speeds, patch, places, variables, outputs, keys, controls);
     whole!(midi, midi_clock, sound_input, sound_follow);
-    each!(groups, presets, effects, masters, macros, snapshots, targets, deleted);
+    whole!(calendar_place, calendar_off);
+    each!(groups, presets, effects, masters, macros, snapshots, targets, calendar, deleted);
     for (into, one, other) in [(&mut x, a, b), (&mut y, b, a)] {
         for (&id, list) in &one.lists {
             let old = other.lists.get(&id);
