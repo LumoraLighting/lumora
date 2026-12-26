@@ -356,6 +356,54 @@ fn a_show_says_where_its_universes_go() {
 }
 
 #[test]
+fn the_priority_is_on_every_frame_of_the_engine() {
+    let stage = Stage::new("priority");
+    let to = stage.rx.local_addr().unwrap();
+    let start = |more: &[&str]| {
+        let mut args = vec!["--send", "--interface", "127.0.0.1"];
+        args.extend(more);
+        stage.play("a.json", &args)
+    };
+    for wrong in ["201", "-1", "high"] {
+        let out = start(&["--priority", wrong]).output().unwrap();
+        assert!(!out.status.success(), "{wrong}");
+        let why = String::from_utf8(out.stderr).unwrap();
+        assert!(why.contains("invalid value for --priority"), "{why}");
+    }
+    // Nothing is sent before the show says where, so nothing is ever multicast.
+    let off = r#"{"cues":[],"groups":{},"presets":{},"outputs":{"all":[]}}"#;
+    std::fs::write(stage.home.join("a.json"), off).unwrap();
+    let mut desk = Desk::open(start(&["--priority", "150"]));
+    desk.until("sACN priority 150");
+    desk.say(&format!("output 1 sacn {to}\n"));
+    assert_eq!(stage.packet().0[108], 150);
+
+    // The next engine has it too.
+    signal(worker(&stage), "-9");
+    desk.until("was started again");
+    stage.drain();
+    assert_eq!(stage.packet().0[108], 150);
+    drop(desk);
+
+    // A desk that asks for another one is told that the engine keeps its own.
+    let mut desk = Desk::open(start(&[]));
+    let out = desk.until("Then start again");
+    assert!(out.contains("sACN priority 150"), "{out}");
+    assert!(out.contains("sACN priority 100"), "{out}");
+    stage.drain();
+    assert_eq!(stage.packet().0[108], 150);
+    desk.say("q!\n");
+    loop {
+        let (packet, ended) = stage.packet();
+        assert_eq!(packet[108], 150);
+        if ended {
+            break;
+        }
+    }
+    assert!(desk.child.wait().unwrap().success());
+}
+
+#[test]
 fn another_show_goes_on_with_the_same_engine() {
     let stage = Stage::new("another show");
     let mut desk = Desk::open(stage.send("a.json"));
