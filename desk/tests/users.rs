@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lumora_desk::apps::{self, needs, Apps, Right, Want};
+use lumora_desk::canvas::Page;
 use lumora_desk::editor::Editor;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Show;
@@ -901,4 +902,64 @@ fn a_programmer_is_given_only_by_the_desk_and_who_may_change() {
         assert!(e.contains("cannot"), "{line}: {e}");
     }
     assert_eq!(of_user(&again, "Kim"), of_user(&r, "Kim"));
+}
+
+#[test]
+fn a_button_cannot_give_a_programmer() {
+    let (mut r, _) = with_users("give-button", &["Kim", "Bo"]);
+    let pages = |line: Value| -> Vec<Page> {
+        serde_json::from_value(json!([{ "id": "p", "name": "Show", "parts": [
+            { "type": "button", "x": 0, "y": 0, "w": 200, "h": 90, "own": { "press": [line] } },
+        ] }]))
+        .unwrap()
+    };
+    let whole = json!([{ "text": "programmer give 1 Kim" }]);
+    let parted = json!([{ "text": "programmer" }, { "text": "give 1 Kim" }]);
+    let count = r.view(0).unwrap()["pages"]["count"].as_u64().unwrap();
+    for line in [&whole, &parted] {
+        let e = r.set_pages(count, pages(line.clone())).unwrap_err();
+        assert!(e.contains("cannot be kept"), "{e}");
+        let e = r
+            .as_user("Bo", at("Bo"), true, |r| {
+                r.set_pages_as(Right::Change, count, pages(line.clone()))
+            })
+            .unwrap()
+            .unwrap_err();
+        assert!(e.contains("cannot be kept"), "{e}");
+    }
+    assert!(r.action("programmer give 1 Kim").is_err());
+
+    // Also not from a show file edited by hand.
+    r.set_pages(count, pages(json!([{ "text": "g" }]))).unwrap();
+    let mut show: Value = serde_json::from_str(&r.snapshot().dumps()).unwrap();
+    show["pages"][0]["parts"][0]["own"]["press"] = json!([whole]);
+    let e = Runner::load(PATCH, FIXTURES, PROFILE, &show.to_string(), 0)
+        .err()
+        .unwrap();
+    assert!(e.contains("cannot be kept"), "{e}");
+}
+
+#[test]
+fn a_number_is_a_programmer_also_for_a_user_of_that_name() {
+    let (mut r, _) = with_users("give-seven", &["7", "Kim"]);
+    for line in ["programmer 7", "f 1", "dimmer 60"] {
+        r.command(line, 0).unwrap();
+    }
+    run(&mut r, "7", &["f 2", "dimmer 20", "programmer give 7 Kim"]).unwrap();
+    assert_eq!(of_user(&r, "Kim"), of_number(&r, 7));
+}
+
+#[test]
+fn a_user_who_takes_back_stays_in_their_programmer() {
+    let mut r = runner();
+    run(&mut r, "Kim", &["f 2", "dimmer 20"]).unwrap();
+    for lines in [
+        ["dimmer 30", "undo", "dimmer 50"].as_slice(),
+        &["undo", "redo", "dimmer 50"],
+    ] {
+        run(&mut r, "Kim", lines).unwrap();
+        assert_eq!(output(&r), [0, 50, 0], "{lines:?}");
+        assert_eq!(programmers(&r.view(0).unwrap()).len(), 2, "{lines:?}");
+        assert_eq!(of_user(&r, "Kim").as_array().unwrap().len(), 1);
+    }
 }

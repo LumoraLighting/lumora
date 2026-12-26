@@ -5980,7 +5980,11 @@ impl Editor {
             if self.state.show.lists.contains_key(&here.1) {
                 self.state.list = here.1;
             }
-            self.state.desk_in(here.0);
+            // A user who takes back their own stays in theirs.
+            match self.desk_hand {
+                Some(_) => self.state.hand = here.0,
+                None => self.state.desk_in(here.0),
+            }
         }
         let what = past.made.what.clone();
         if past.show {
@@ -6492,9 +6496,11 @@ fn giving(
     let mut unknown = None;
     for at in 1..=last {
         let which = words[..at].join(" ");
+        // A number is the programmer with it, also for a user of that name.
         let own = own.filter(|n| {
             let name = hands.0.get(n).and_then(|h| h.name.as_deref());
-            name.map(objects::plain) == Some(objects::plain(&which))
+            which.parse::<u64>().is_err()
+                && name.map(objects::plain) == Some(objects::plain(&which))
         });
         let Some(from) = own.or_else(|| find_hand(hands, &which).ok()) else {
             continue;
