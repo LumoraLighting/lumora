@@ -183,27 +183,27 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
 
 ### D. Extensions
 
-9. **Colour, time and pixels** (71–75, 281–320): Spectra, timecode, timeline, sound, video, pixel mapping.
-10. **Community** (46–49, 236–250, 381–397): libraries, association, releases, test shows.
+9. **Colour** (71–75): Spectra.
+   - LUM-207 Emitter data for a lamp type
+   - LUM-208 Colour sums
+   - LUM-209 Gel books
+   - LUM-210 Bring in curves as CSV
+   - LUM-211 Find the mix
+   - LUM-212 The library of data and books
+   - LUM-213 Emitter curves from GDTF
+   - LUM-214 The command gel
+   - LUM-215 The fader after Apply
+   - LUM-216 The Gels part, find a filter
+   - LUM-217 The Gels part, score, Apply and fader
+   - LUM-218 Raw
+   - LUM-219 A colour of your own in a book
+   - LUM-220 document Spectra
+   - LUM-221 Bring in your own files from the desk
+   - LUM-222 Typical emitters
+   - LUM-223 A guess for CMY lamps
+10. **Time, video and pixels** (281–320): timecode, timeline, sound playback, video, pixel mapping.
 
-## Until steps 1 to 3 are done
-
-No new canvas parts, plugins, fixture types or effect forms, except where a step needs them. Faults are still put right at once.
-
-## Later decisions that go before the answers
-
-- The UI is a free canvas, not docked windows (78).
-- iPad and phone are for much later (80, 357).
-- Node editor (31) and 3D in the engine (61) were wanted from the start. They come in steps 6 and 5, on top of the foundation.
-
-## To be asked before step 8
-
-The answers were spoken and can be read in more than one way.
-
-- 162: whether a backup calculates all the light all the time. Taking over in the middle of a fade (166) speaks for it.
-- 197–200: one "no" was given after four questions. Whether it was for all of them, also the separate administration page.
-
-## Later steps agreed on 2026-12-26
+### E. Later steps agreed on 2026-12-26
 
 Keep the existing order of work. These steps refine the operator workflow after the current roadmap; reuse the actions, programmers, tracking, user roles and plugins already built rather than making a second engine. Where the data model needs preparation earlier, record the dependency. These decisions refine earlier requirements about presets, groups and programmers. Allocate issue numbers when tasks are opened.
 
@@ -231,3 +231,24 @@ Keep the existing order of work. These steps refine the operator workflow after 
    - Acceptance test: from programmer 1 delegate Group 201 Color, switch to programmer 2 and edit position. Designer finishes; colour returns only to programmer 1, programmer 2 remains unchanged, and output does not jump. Store just the returned colour in a palette or preset before storing a cue. Show pending, returned and unsaved states. Repeat with several operators and delegations.
 
 For these steps add small engine and UI tests, including show-file round trips, tracking filters, mixed fixed/reference cues after a rig change, and delegated-control permissions and handover. No real DMX transmission during automated tests.
+
+### F. Community
+
+15. **Community** (46–49, 236–250, 381–397): libraries, association, releases, test shows.
+
+## Until steps 1 to 3 are done
+
+No new canvas parts, plugins, fixture types or effect forms, except where a step needs them. Faults are still put right at once.
+
+## Later decisions that go before the answers
+
+- The UI is a free canvas, not docked windows (78).
+- iPad and phone are for much later (80, 357).
+- Node editor (31) and 3D in the engine (61) were wanted from the start. They come in steps 6 and 5, on top of the foundation.
+
+## To be asked before step 8
+
+The answers were spoken and can be read in more than one way.
+
+- 162: whether a backup calculates all the light all the time. Taking over in the middle of a fade (166) speaks for it.
+- 197–200: one "no" was given after four questions. Whether it was for all of them, also the separate administration page.
