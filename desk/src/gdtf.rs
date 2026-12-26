@@ -3,13 +3,24 @@
 //! Only `description.xml` is read: channels, defaults and how attributes change.
 //! Attributes get the names that the other profiles use, so colours, presets and
 //! effects work on them. What a profile cannot hold is told in `notes`.
+//!
+//! Emitter measurements (`PhysicalDescriptions`, `Emitters`) become colour data
+//! with [`colour_data`]. A channel function names its emitter. The curve is the
+//! `MeasurementPoint`s of the measurement at 100 %, and `LuminousIntensity`, in
+//! candela, says how strong it is. Each curve is scaled so that it gives that
+//! many candela, so all are in W/sr/nm, however the energies in the file are
+//! scaled. An emitter without both is not stored, and nothing is made up. The
+//! cells of an attribute share one entry, named without the cell.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
 use crate::actions;
+use crate::colour;
+use crate::spectra::{self, Emitter, LampData, Quality};
 use lumora_engine::cells;
 use lumora_engine::patch::UNIVERSE_SIZE;
 use lumora_engine::profile::{Attribute, Physical, Profile, Transition, Unit, DIMMER};
@@ -19,6 +30,12 @@ const MAX_XML: u64 = 64 * 1024 * 1024;
 const MAX_NODES: u32 = 4_000_000;
 const MAX_INSTANCES: usize = 4096;
 const MAX_DEPTH: usize = 32;
+/// The part of the energy of a curve that the eye must see, as weighed by ȳ.
+/// With less, its candela says next to nothing about its strength.
+const LEAST_SEEN: f64 = 1e-3;
+/// How far the energy of a curve on the grid of the colour sums may be from
+/// that of the curve, as a part of it.
+const MOST_WRONG: f64 = 0.05;
 
 /// Not commands now, but they were kept free from the start.
 const RESERVED: [&str; 3] = ["back", "go", "x"];
@@ -29,6 +46,18 @@ pub struct Imported {
     pub name: String,
     pub profile: Profile,
     /// What the user should know about it.
+    pub notes: Vec<String>,
+    /// The attributes that give light of their own, each with the emitters that
+    /// the file names for it.
+    pub emitters: Vec<(String, BTreeSet<String>)>,
+}
+
+/// What a file says about the light of one mode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Colour {
+    /// The emitters that the file has all the data for.
+    pub data: Option<LampData>,
+    /// What is missing.
     pub notes: Vec<String>,
 }
 
@@ -69,14 +98,18 @@ fn children<'a, 'i: 'a, 'n>(
     node.children().filter(move |n| n.tag_name().name() == name)
 }
 
-/// Every mode of the fixture.
-pub fn modes(description: &str) -> Result<Vec<Mode>, String> {
+fn parse(description: &str) -> Result<Document<'_>, String> {
     let options = ParsingOptions {
         nodes_limit: MAX_NODES,
         ..ParsingOptions::default()
     };
-    let document = Document::parse_with_options(description, options)
-        .map_err(|e| format!("the description cannot be read: {e}"))?;
+    Document::parse_with_options(description, options)
+        .map_err(|e| format!("the description cannot be read: {e}"))
+}
+
+/// Every mode of the fixture.
+pub fn modes(description: &str) -> Result<Vec<Mode>, String> {
+    let document = parse(description)?;
     let fixture = child(document.root_element(), "FixtureType");
     let fixture = fixture.ok_or("the file has no fixture type")?;
     let word = |names: &[&str], other: &str| {
@@ -422,6 +455,27 @@ struct Channel<'a> {
     default: u64,
     transition: Transition,
     physical: Option<Physical>,
+    emitters: [Option<&'a str>; 2],
+}
+
+/// The emitters that the functions of a channel name: none, one, or the first
+/// two of several, which is all that matters. A file can name very many, and a
+/// channel can have very many copies.
+fn emitters_of<'a>(channel: Node<'a, '_>) -> [Option<&'a str>; 2] {
+    let functions = channel
+        .descendants()
+        .filter(|n| n.tag_name().name() == "ChannelFunction");
+    let named = functions.filter_map(|f| f.attribute("Emitter"));
+    let named = named.map(|e| e.rsplit('.').next().unwrap_or(e).trim());
+    let mut named = named.filter(|e| !e.is_empty());
+    let first = named.next();
+    [first, named.find(|&e| Some(e) != first)]
+}
+
+/// A copy of a name that is short enough to keep for every mode. A longer one
+/// is cut, and is then of no emitter in the file.
+fn kept(name: &str) -> String {
+    name.chars().take(spectra::MAX_TEXT + 1).collect()
 }
 
 /// The number of the cell that each channel belongs to, in DMX order. `None` is
@@ -558,6 +612,7 @@ fn import(
         if plain == "Dimmer" || emits(gdtf) {
             default = 0;
         }
+        let named = emitters_of(*node);
         let geometry = node.attribute("Geometry").unwrap_or("");
         let number = node.attribute("DMXBreak").unwrap_or("1").trim();
         let mut found = false;
@@ -580,6 +635,7 @@ fn import(
                 default,
                 transition,
                 physical: physical_of(*node, &plain),
+                emitters: named,
             };
             // Cells may share their channels.
             let same = |c: &Channel| {
@@ -716,11 +772,250 @@ fn import(
             "It has {count} start addresses, with {size}. Give all of them when you patch it"
         ));
     }
+    // A lamp of one colour may have its emitter on the dimmer.
+    let mixes = channels.iter().any(|c| emits(c.gdtf));
+    let emitters = channels
+        .iter()
+        .zip(&names)
+        .filter(|(c, _)| emits(c.gdtf) || (!mixes && c.base == DIMMER && c.emitters[0].is_some()))
+        .map(|(c, name)| {
+            let named = c.emitters.iter().flatten().map(|e| kept(e)).collect();
+            (name.clone(), named)
+        })
+        .collect();
     Ok(Imported {
         name: type_name(&[manufacturer, model, mode_name]),
         profile,
         notes,
+        emitters,
     })
+}
+
+/// A number that is written in a file.
+fn decimal(node: Node, name: &str) -> Option<f64> {
+    let number = node.attribute(name)?.trim().parse::<f64>().ok()?;
+    number.is_finite().then_some(number)
+}
+
+/// The curve of an emitter in W/sr/nm, or what is missing for it.
+fn spectrum_of(emitter: Node) -> Result<Vec<(f64, f64)>, String> {
+    let all: Vec<Node> = children(emitter, "Measurement").collect();
+    let full = match all[..] {
+        [] => return Err("it has no measurement, so no curve and no relative output".into()),
+        [only] if !only.has_attribute("Physical") => only,
+        _ => *all
+            .iter()
+            .find(|m| decimal(**m, "Physical").is_some_and(|p| (p - 100.0).abs() < 1e-6))
+            .ok_or("it has no measurement at 100 %")?,
+    };
+    let intensity = decimal(full, "LuminousIntensity").filter(|i| *i > 0.0);
+    let mut nodes = children(full, "MeasurementPoint").peekable();
+    let curve = nodes.peek().is_some();
+    let intensity = match (curve, intensity) {
+        (true, Some(intensity)) => intensity,
+        (true, None) => return Err("the relative output (LuminousIntensity) is missing".into()),
+        (false, Some(_)) => return Err("the curve (MeasurementPoint) is missing".into()),
+        (false, None) => return Err("the curve and the relative output are missing".into()),
+    };
+    let mut points = Vec::new();
+    for node in nodes {
+        if points.len() == spectra::MAX_POINTS {
+            return Err(format!(
+                "its curve has more than {} points",
+                spectra::MAX_POINTS
+            ));
+        }
+        let point = decimal(node, "WaveLength").zip(decimal(node, "Energy"));
+        points.push(point.ok_or("its curve has a point that cannot be read")?);
+    }
+    // The rules of the lamp data, with stand-ins for all but the spectrum.
+    let mut checked = Emitter {
+        attribute: "curve".into(),
+        source: "GDTF".into(),
+        date: "2000-01-01".into(),
+        quality: Quality::Manufacturer,
+        spectrum: points,
+    };
+    let unusable = |e| format!("its curve cannot be used, {e}");
+    checked.check().map_err(unusable)?;
+    let grid = colour::resample(&checked.spectrum);
+    let seen = colour::xyz(&grid).y;
+    let energy: f64 = grid.iter().sum::<f64>() * colour::STEP;
+    let lines = energy_between(&checked.spectrum);
+    // A curve that goes on past the range has half a step at its ends.
+    let ends = (grid[0] + grid[colour::COUNT - 1]) * colour::STEP / 2.0;
+    if (energy - ends - lines).abs() > lines * MOST_WRONG
+        && (energy - lines).abs() > lines * MOST_WRONG
+    {
+        return Err("its curve is too narrow for the colour sums, which look every 5 nm".into());
+    }
+    if !(seen > 0.0 && seen >= energy * LEAST_SEEN) {
+        return Err(
+            "too little of its light is visible for candela to give its relative output".into(),
+        );
+    }
+    let scale = intensity / (683.0 * seen);
+    checked.spectrum.iter_mut().for_each(|p| p.1 *= scale);
+    checked.check().map_err(unusable)?;
+    Ok(checked.spectrum)
+}
+
+/// The energy under the straight lines of a curve, in the range of the colour
+/// sums.
+fn energy_between(points: &[(f64, f64)]) -> f64 {
+    let (first, last) = (colour::FIRST, colour::wavelength(colour::COUNT - 1));
+    let part = |pair: &[(f64, f64)]| {
+        let ((from, low), (to, high)) = (pair[0], pair[1]);
+        let at = |w: f64| low + (high - low) * (w - from) / (to - from);
+        let (a, b) = (from.max(first), to.min(last));
+        match a < b {
+            true => (at(a) + at(b)) / 2.0 * (b - a),
+            false => 0.0,
+        }
+    };
+    points.windows(2).map(part).sum()
+}
+
+/// The day of the newest revision of the file, or else of today.
+fn date_of(fixture: Node) -> String {
+    let revisions = child(fixture, "Revisions").into_iter();
+    let dates = revisions.flat_map(|r| children(r, "Revision"));
+    let days = dates.filter_map(|r| r.attribute("Date")?.get(..10));
+    let newest = days.filter(|d| spectra::is_date(d)).max();
+    newest.map_or_else(today, str::to_string)
+}
+
+/// Today in UTC as YYYY-MM-DD.
+fn today() -> String {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let mut days = since.map_or(0, |d| d.as_secs() / 86_400);
+    let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let mut year = 1970;
+    while days >= 365 + u64::from(leap(year)) {
+        days -= 365 + u64::from(leap(year));
+        year += 1;
+    }
+    let february = 28 + u64::from(leap(year));
+    let mut month = 1;
+    for length in [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30] {
+        if days < length {
+            break;
+        }
+        days -= length;
+        month += 1;
+    }
+    format!("{year:04}-{month:02}-{:02}", days + 1)
+}
+
+/// The colour data that the file has for an imported mode of it.
+pub fn colour_data(description: &str, made: &Imported) -> Colour {
+    let mut out = Colour {
+        data: None,
+        notes: Vec::new(),
+    };
+    if made.emitters.is_empty() {
+        return out;
+    }
+    if let Err(e) = fill(description, made, &mut out) {
+        out.notes.push(format!("No emitter data is stored: {e}"));
+    }
+    out
+}
+
+fn fill(description: &str, made: &Imported, out: &mut Colour) -> Result<(), String> {
+    let document = parse(description)?;
+    let fixture = child(document.root_element(), "FixtureType");
+    let fixture = fixture.ok_or("the file has no fixture type")?;
+    let list = child(fixture, "PhysicalDescriptions").and_then(|p| child(p, "Emitters"));
+    let mut known = BTreeMap::new();
+    for node in list.into_iter().flat_map(|l| children(l, "Emitter")) {
+        known
+            .entry(node.attribute("Name").unwrap_or(""))
+            .or_insert(node);
+    }
+    // The form of the profile has the names that the library looks for.
+    let form: serde_json::Value =
+        serde_json::from_str(&made.profile.dumps()).map_err(|e| e.to_string())?;
+    let field = |name: &str| form[name].as_str().unwrap_or("").to_string();
+    let (manufacturer, model, mode) = (field("manufacturer"), field("model"), field("mode"));
+    let id = fixture.attribute("FixtureTypeID").unwrap_or("").trim();
+    let id = match id {
+        "" => String::new(),
+        id => format!(", FixtureTypeID {id}"),
+    };
+    let source: String = format!("GDTF file of {manufacturer} {model}{id}")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(spectra::MAX_TEXT)
+        .collect();
+    let date = date_of(fixture);
+
+    // Each emitter of the file is worked out once.
+    let mut curves = BTreeMap::new();
+    let mut missing: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut found = Vec::new();
+    // The cells of an attribute are one emitter, under the name without a cell.
+    let mut attributes: Vec<(&str, Option<&BTreeSet<String>>)> = Vec::new();
+    let mut at = BTreeMap::new();
+    for (name, named) in &made.emitters {
+        let attribute = cells::split(name).map_or(&**name, |(a, _)| a);
+        let i = *at.entry(attribute).or_insert_with(|| {
+            attributes.push((attribute, Some(named)));
+            attributes.len() - 1
+        });
+        if attributes[i].1 != Some(named) {
+            attributes[i].1 = None;
+        }
+    }
+    for (attribute, names) in attributes {
+        let Some(names) = names else {
+            let why = "its cells do not use the same emitter".to_string();
+            missing.entry(why).or_default().push(attribute);
+            continue;
+        };
+        let mut names = names.iter();
+        let curve = match (names.next(), names.next()) {
+            _ if known.is_empty() => Err("the file has no emitter measurements".to_string()),
+            (None, _) => Err("the file does not say which emitter it drives".into()),
+            (Some(_), Some(_)) => Err("the file names more than one emitter for it".into()),
+            (Some(name), None) => curves
+                .entry(name)
+                .or_insert_with(|| match known.get(name.as_str()) {
+                    Some(node) => spectrum_of(*node),
+                    None => Err("the file does not have the emitter that it names".into()),
+                })
+                .clone(),
+        };
+        match curve {
+            Ok(spectrum) => found.push((attribute, spectrum)),
+            Err(why) => missing.entry(why).or_default().push(attribute),
+        }
+    }
+    for (why, attributes) in missing {
+        let attributes = attributes.join(", ");
+        out.notes
+            .push(format!("No emitter data is stored for {attributes}: {why}"));
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    if found.len() > spectra::MAX_EMITTERS {
+        let most = spectra::MAX_EMITTERS;
+        return Err(format!("there are more than {most} emitters in this mode"));
+    }
+    let emitters = found.into_iter().map(|(attribute, spectrum)| Emitter {
+        attribute: attribute.to_string(),
+        source: source.clone(),
+        date: date.clone(),
+        quality: Quality::Manufacturer,
+        spectrum,
+    });
+    let data = LampData::new(manufacturer, model, mode, emitters.collect())?;
+    if data.write().len() > spectra::MAX_BYTES {
+        return Err("it is too large".into());
+    }
+    out.data = Some(data);
+    Ok(())
 }
 
 /// Usable in a file name and as one word in a command.

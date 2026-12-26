@@ -151,7 +151,7 @@ impl LampData {
 }
 
 impl Emitter {
-    fn check(&self) -> Result<(), String> {
+    pub(crate) fn check(&self) -> Result<(), String> {
         text("the source", &self.source, MAX_TEXT)?;
         if !is_date(&self.date) {
             return Err("the date is not a day written as YYYY-MM-DD".into());
@@ -200,7 +200,7 @@ fn text(what: &str, value: &str, most: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn is_date(date: &str) -> bool {
+pub(crate) fn is_date(date: &str) -> bool {
     let shaped = date.len() == 10
         && date.bytes().enumerate().all(|(i, b)| match i {
             4 | 7 => b == b'-',
