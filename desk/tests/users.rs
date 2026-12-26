@@ -1188,8 +1188,6 @@ fn two_who_drag_at_once_make_one_step_each() {
     }
     let names = |r: &Runner| cues(r).into_iter().map(|c| c.1).collect::<Vec<_>>();
     assert_eq!(names(&r), ["", "Kim149", "Bo149"]);
-    // The earlier steps are still there: three of show, and both movements.
-    assert_eq!(r.done_steps().len(), 5);
     // The steps follow each other, so that they are there after a restart.
     let mut next = reopened(&r.show());
     let file = Packer::default().pack(r.history());
@@ -1206,18 +1204,23 @@ fn two_who_drag_at_once_make_one_step_each() {
     assert_eq!(numbers(&r), ["1"]);
     assert_eq!(output(&r), [10, 0, 0]);
 
-    // Also when both move the same thing: each takes back their own, and what
-    // the other set then shows.
+    // When both move the same thing, neither can take the whole of theirs
+    // back, so nothing is changed.
     let mut r = three();
     for i in 0..150 {
         drag(&mut r, "Kim", 1, &format!("name 1 Kim{i}"));
         drag(&mut r, "Bo", 2, &format!("name 1 Bo{i}"));
     }
-    assert_eq!(r.done_steps().len(), 5);
-    run(&mut r, "Bo", &["undo"]).unwrap();
+    let before = r.show();
+    for (name, other) in [("Kim", "Bo"), ("Bo", "Kim")] {
+        let e = run(&mut r, name, &["undo"]).unwrap_err();
+        assert!(e.contains(&format!("{other} did \"name 1 {other}")), "{e}");
+        assert!(e.contains("cue 1"), "{e}");
+        assert_eq!(r.show(), before);
+    }
+    // The computer takes it back piece by piece.
+    r.command("undo all", 0).unwrap();
     assert_eq!(cues(&r)[0].1, "Kim149");
-    run(&mut r, "Kim", &["undo"]).unwrap();
-    assert_eq!(cues(&r)[0].1, "");
 
     // And for what is set by hand.
     let mut r = three();
@@ -1330,4 +1333,98 @@ fn a_refused_redo_says_whose_step_and_what() {
     let e = run(&mut r, "Kim", &["redo"]).unwrap_err();
     assert!(e.contains("Bo did \"delete cue 2\" later"), "{e}");
     assert_eq!(r.show(), before);
+}
+
+/// Kim drags while Bo works, and both make steps of show and of values.
+fn drag_with_group() -> Runner {
+    let mut r = runner();
+    run(&mut r, "Bo", &["f 2", "dimmer 20", "store 1"]).unwrap();
+    for line in ["f 1", "dimmer 30", "group 1 G"] {
+        drag(&mut r, "Kim", 1, line);
+    }
+    run(&mut r, "Bo", &["dimmer 40"]).unwrap();
+    drag(&mut r, "Kim", 1, "dimmer 50");
+    r
+}
+
+/// The same show and history, after a restart.
+fn restarted(r: &Runner) -> Runner {
+    let mut next = reopened(&r.show());
+    let file = Packer::default().pack(r.history());
+    assert_eq!(next.remember(&file), Ok(true));
+    next.set_users(Users::open(&home("restarted")).0);
+    next
+}
+
+#[test]
+fn the_history_of_an_interrupted_drag_is_kept() {
+    let mut r = drag_with_group();
+    let groups = |r: &Runner| r.view(0).unwrap()["groups"].as_array().unwrap().len();
+    assert_eq!(groups(&r), 1);
+    let mut next = restarted(&r);
+    assert_eq!(next.done_steps(), r.done_steps());
+    run(&mut next, "Kim", &["undo"]).unwrap();
+    assert_eq!(groups(&next), 0);
+    assert_eq!(numbers(&next), ["1"]);
+
+    // All of the drag is one step, also what was set by hand.
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(groups(&r), 0);
+    assert_eq!(output(&r), [0, 40, 0]);
+    let next = restarted(&r);
+    assert_eq!(next.done_steps(), r.done_steps());
+    run(&mut r, "Kim", &["redo"]).unwrap();
+    assert_eq!((groups(&r), output(&r)), (1, [50, 40, 0]));
+    restarted(&r);
+
+    // Also with the steps that a program makes for one task.
+    let mut r = runner();
+    let (mut apps, _) = Apps::open(&home("task-apps"));
+    let order = apps::order("eve change").unwrap().unwrap();
+    let key = apps.order(order).unwrap().1.unwrap();
+    let mut ask = |r: &mut Runner, lines: &[&str]| {
+        let want = Want::Run {
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+            task: Some("front".into()),
+        };
+        let answer = apps.answer(&key, want, r, None).unwrap();
+        assert!(answer["error"].is_null(), "{answer}");
+    };
+    ask(&mut r, &["f 1", "dimmer 30", "group 1 G"]);
+    run(&mut r, "Bo", &["f 2", "dimmer 40", "store 1"]).unwrap();
+    ask(&mut r, &["group 2 H"]);
+    assert_eq!(restarted(&r).done_steps(), r.done_steps());
+}
+
+#[test]
+fn an_undo_of_an_interrupted_drag_never_takes_the_work_of_another() {
+    let mut r = three();
+    drag(&mut r, "Kim", 7, "name 1 KimA");
+    run(&mut r, "Bo", &["tempo 1 90"]).unwrap();
+    drag(&mut r, "Kim", 7, "name 1 KimB");
+    let before = r.show();
+    let e = run(&mut r, "Kim", &["undo"]).unwrap_err();
+    assert!(e.contains("Bo did \"tempo 1 90\" later"), "{e}");
+    assert!(e.contains("cue 1"), "{e}");
+    assert_eq!(r.show(), before);
+    // Nor does Bo take the later name of Kim.
+    let e = run(&mut r, "Bo", &["undo"]).unwrap_err();
+    assert!(e.contains("Kim did \"name 1 KimB\" later"), "{e}");
+    assert_eq!(r.show(), before);
+    // Step by step, the computer can.
+    r.command("undo all", 0).unwrap();
+    run(&mut r, "Bo", &["undo"]).unwrap();
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(cues(&r)[0].1, "");
+}
+
+#[test]
+fn a_long_interrupted_drag_pushes_no_earlier_step_out() {
+    let mut r = three();
+    for i in 0..300 {
+        drag(&mut r, "Kim", 1, &format!("name 2 Kim{i}"));
+        drag(&mut r, "Bo", 2, &format!("name 3 Bo{i}"));
+    }
+    r.command("undo", 0).unwrap();
+    assert_eq!(numbers(&r), ["2", "3"]);
 }
