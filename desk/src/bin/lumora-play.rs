@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use lumora_desk::apps::{Apps, Right};
 use lumora_desk::autosave::{self, write_file, Found, Writer};
+use lumora_desk::colour_library::Library;
 use lumora_desk::controls::Feed;
 use lumora_desk::earlier;
 use lumora_desk::follow;
@@ -1517,7 +1518,15 @@ fn desk(
     // For the control page when the engine does not answer.
     let mut last = json!(null);
     let mut backups = Backups::default();
+    // Emitter data and gel books from beside the show.
+    let mut library = Library::default();
     loop {
+        // Read at the start, and when a show in another folder is chosen.
+        if library.follow(show.as_deref()) {
+            for wrong in library.problems() {
+                println!("Colour library: {wrong}");
+            }
+        }
         // The engine keeps the time. It only looks here what it does.
         for wrong in runner.go_on(Instant::now(), 0) {
             println!("error: {wrong}");
