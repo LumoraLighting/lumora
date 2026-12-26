@@ -383,7 +383,8 @@ fn each_role_does_no_more_than_it_may() {
     assert_eq!(p.run(&change, &["f 1", "dimmer 3", "undo"]), None);
     // And what was said in the history says who.
     let changes = answer(p.local, "", "/changes", None).to_string();
-    assert!(changes.contains("user change"), "{changes}");
+    assert!(changes.contains(r#""who":"change""#), "{changes}");
+    assert!(changes.contains(r#""from":"127.0.0.1""#), "{changes}");
 
     // No key was said.
     drop(p.child.stdin.take());
@@ -446,7 +447,7 @@ fn what_waits_in_a_macro_is_no_more_than_for_an_input() {
         assert_ne!(steps, show["macros"].to_string(), "{}", show["macros"]);
         show["macros"] = serde_json::from_str(&steps).unwrap();
         let mut edited = Runner::load(PATCH, FIXTURES, PROFILE, &show.to_string(), 0).unwrap();
-        let done = edited.work_as("Kim", Right::Play, None, &["run 1".into()]);
+        let done = edited.work_as("Kim", "192.168.1.20", Right::Play, None, &["run 1".into()]);
         let wrong = match wait {
             false => vec![done.unwrap_err()],
             true => {

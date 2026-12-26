@@ -1125,28 +1125,31 @@ fn run(args: Args) -> Result<(), String> {
                 if let Call::User {
                     name,
                     right,
+                    from,
                     call: asked,
                     turn,
                 } = call
                 {
-                    (user, _turn, call) = (Some((name, right)), Some(turn), *asked);
+                    (user, _turn, call) = (Some((name, right, from)), Some(turn), *asked);
                 }
                 let result = match call {
                     Call::Command { lines, gesture } if user.is_some() => {
-                        let (name, right) = user.unwrap_or((String::new(), Right::Look));
-                        let done = runner.work_as(&name, right, gesture, &lines);
+                        let (name, right, from) =
+                            user.unwrap_or((String::new(), Right::Look, String::new()));
+                        let done = runner.work_as(&name, &from, right, gesture, &lines);
                         done.map(|reply| json!({ "reply": reply, "key": null }))
                     }
                     Call::Pages { known, pages } if user.is_some() => {
-                        let right = user.map_or(Right::Look, |(_, right)| right);
+                        let right = user.map_or(Right::Look, |(_, right, _)| right);
                         runner.set_pages_as(right, known, pages)
                     }
                     Call::User { .. } => Err("not here".into()),
                     // Their own selection and programmer. Never the last state
                     // of another, also if theirs cannot be had.
                     Call::State if user.is_some() => {
-                        let name = user.map_or(String::new(), |(name, _)| name);
-                        let view = runner.as_user(&name, false, |runner| {
+                        let (name, from) =
+                            user.map_or((String::new(), String::new()), |(n, _, f)| (n, f));
+                        let view = runner.as_user(&name, &from, false, |runner| {
                             page_state(runner, show.as_deref(), &host, &apps, &osc)
                         });
                         view.and_then(|view| view)
@@ -1165,8 +1168,8 @@ fn run(args: Args) -> Result<(), String> {
                     Call::Changes => Ok(runner.changes()),
                     Call::ExportMvr => runner.mvr_scene().map(|s| json!(s)),
                     Call::Why(unit) => match user {
-                        Some((name, _)) => runner
-                            .as_user(&name, false, |runner| runner.why(&unit, 0))
+                        Some((name, _, from)) => runner
+                            .as_user(&name, &from, false, |runner| runner.why(&unit, 0))
                             .and_then(|why| why),
                         None => runner.why(&unit, 0),
                     },
@@ -1240,8 +1243,8 @@ fn run(args: Args) -> Result<(), String> {
                     }
                     Call::Pages { known, pages } => runner.set_pages(known, pages),
                     Call::Action(line) => match user {
-                        Some((name, _)) => runner
-                            .as_user(&name, false, |runner| runner.action(&line))
+                        Some((name, _, from)) => runner
+                            .as_user(&name, &from, false, |runner| runner.action(&line))
                             .and_then(|kept| kept),
                         None => runner.action(&line),
                     },

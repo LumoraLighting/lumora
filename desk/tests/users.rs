@@ -230,13 +230,23 @@ fn the_key_is_only_in_the_reply_and_the_file() {
     }
 }
 
+/// The address that a user of the tests comes from: Kim and Bo do not share one.
+fn at(name: &str) -> &'static str {
+    match name.eq_ignore_ascii_case("kim") {
+        true => "192.168.1.20",
+        false => "192.168.1.21",
+    }
+}
+
 fn run(r: &mut Runner, name: &str, lines: &[&str]) -> Result<String, String> {
     let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    r.work_as(name, Right::Change, None, &lines)
+    r.work_as(name, at(name), Right::Change, None, &lines)
 }
 
 fn state(r: &mut Runner, name: &str) -> Value {
-    r.as_user(name, false, |r| r.view(0)).unwrap().unwrap()
+    r.as_user(name, at(name), false, |r| r.view(0))
+        .unwrap()
+        .unwrap()
 }
 
 /// The dimmer of units 1 to 3 as it is sent, in percent.
@@ -264,7 +274,7 @@ fn each_user_has_a_selection_and_a_programmer() {
     // To look makes no programmer, and leaves the show as saved.
     r.saved();
     assert_eq!(state(&mut r, "Kim")["selection"], json!([]));
-    r.work_as("Eve", Right::Look, None, &["why 1".into()])
+    r.work_as("Eve", at("Eve"), Right::Look, None, &["why 1".into()])
         .unwrap();
     assert!(r.is_saved());
     assert_eq!(programmers(&r.view(0).unwrap()).len(), 1);
@@ -620,4 +630,64 @@ fn only_a_new_value_wakes_a_users_programmer() {
     assert_eq!(output(&r), [0, 0, 0]);
     run(&mut r, "Kim", &["dimmer 21"]).unwrap();
     assert_eq!(output(&r), [0, 21, 0]);
+}
+
+/// Who and where each change of the history says it was made, oldest first.
+fn made_by(r: &Runner) -> Vec<(String, String, String)> {
+    let all = r.changes();
+    let one = |v: &Value| {
+        let get = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        (get("who"), get("from"), get("what"))
+    };
+    all.as_array().unwrap().iter().rev().map(one).collect()
+}
+
+#[test]
+fn the_history_names_each_user_and_the_desk() {
+    let mut r = runner();
+    r.set_who("Anna");
+    r.set_from("terminal");
+    r.command("f 1", 0).unwrap();
+    r.command("dimmer 10", 0).unwrap();
+    r.command("store 1", 0).unwrap();
+    run(&mut r, "Kim", &["f 2", "dimmer 20", "store 2"]).unwrap();
+    run(&mut r, "Bo", &["f 3", "dimmer 30", "store 3"]).unwrap();
+    // The desk is named again after the users.
+    r.set_from("page");
+    r.command("name 1 House", 0).unwrap();
+    // A user's command that fails is named, and then the desk is as before.
+    run(&mut r, "Bo", &["undo"]).unwrap_err();
+    r.command("name 2 Hall", 0).unwrap();
+    // A macro of a user that goes on after its wait is still theirs.
+    run(
+        &mut r,
+        "Kim",
+        &[
+            "record",
+            "f 4",
+            "dimmer 60",
+            "wait 0.01",
+            "store 4",
+            "macro Kims",
+        ],
+    )
+    .unwrap();
+    run(&mut r, "Kim", &["clear", "run Kims"]).unwrap();
+    assert_eq!(
+        r.go_on(Instant::now() + Duration::from_secs(1), 0),
+        Vec::<String>::new()
+    );
+    r.command("name 3 Yard", 0).unwrap();
+    let wanted = [
+        ("Anna", "terminal", "store 1"),
+        ("Kim", "192.168.1.20", "store 2"),
+        ("Bo", "192.168.1.21", "store 3"),
+        ("Anna", "page", "name 1 House"),
+        ("Anna", "page", "name 2 Hall"),
+        ("Kim", "192.168.1.20", "store 4"),
+        ("Kim", "192.168.1.20", "macro Kims"),
+        ("Anna", "page", "name 3 Yard"),
+    ];
+    let wanted = wanted.map(|(who, from, what)| (who.into(), from.into(), what.into()));
+    assert_eq!(made_by(&r), wanted);
 }

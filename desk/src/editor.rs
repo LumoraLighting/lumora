@@ -1779,9 +1779,6 @@ pub struct Away {
     recording: Option<Recording>,
 }
 
-/// How the changes of a user on the network say where they were made.
-pub(crate) const FROM_USER: &str = "user ";
-
 /// The state on the other side of a step.
 struct Past {
     state: Arc<State>,
@@ -5936,7 +5933,7 @@ impl Editor {
             };
             let made = from.last().map(|p| &p.made);
             let made = made.or(old.last().map(|s| &s.made));
-            if made.is_some_and(|m| m.from != self.made.from) {
+            if made.is_some_and(|m| m.user != self.made.user || m.who != self.made.who) {
                 let what = if back { "undo" } else { "redo" };
                 return Err(format!("you can only {what} what you did yourself"));
             }
@@ -5982,7 +5979,7 @@ impl Editor {
         self.state.show.keep_speed_tempos(&state.show);
         // What a user on the network did moves nobody else to their programmer
         // or their list.
-        if past.made.from.starts_with(FROM_USER) {
+        if past.made.user {
             if self.state.show.lists.contains_key(&here.1) {
                 self.state.list = here.1;
             }
@@ -6030,6 +6027,11 @@ impl Editor {
     /// Where they do it.
     pub fn set_from(&mut self, from: &str) {
         self.made.from = from.to_string();
+    }
+
+    /// Whether a user on the network makes the changes from now on.
+    pub fn set_user(&mut self, user: bool) {
+        self.made.user = user;
     }
 
     /// The command that is done now.
