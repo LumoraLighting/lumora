@@ -190,9 +190,11 @@ impl Offering {
         self.address
     }
 
-    /// How many backups there are.
+    /// How many backups there are. One that sends and has been silent for some
+    /// seconds is taken to be lost, also while its connection is there.
     pub fn backups(&self) -> usize {
-        lock(&self.shared.backups).len()
+        let there = |b: &&Follows| b.sends.is_none() || lock(&b.heard).elapsed() < SILENT;
+        lock(&self.shared.backups).iter().filter(there).count()
     }
 
     /// The state of one moment, with the show if that has changed. It only

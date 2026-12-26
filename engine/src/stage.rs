@@ -245,6 +245,14 @@ impl Stage {
         Ok(())
     }
 
+    /// See [`Output::lead`]. Does nothing in a dry run.
+    pub fn lead(&mut self, priority: u8) -> Result<(), String> {
+        match &mut self.output {
+            Some(output) => output.lead(priority.into(), &self.routes).map_err(text),
+            None => Ok(()),
+        }
+    }
+
     /// Two counts that go up: when the show changes, and when anything does that
     /// [`Stage::keep`] gives.
     pub fn changes(&self) -> (u64, u64) {
@@ -384,8 +392,9 @@ impl Stage {
             Ask::Rig => Answer::Rig(self.rig.clone()),
             Ask::Cues => Answer::Cues(cues_of(self.cues(MAIN)?)?),
             Ask::Lists => Answer::Lists(self.lists()?),
-            // The door has taken care of it.
-            Ask::Settings => return Err("not here".into()),
+            Ask::Show => Answer::Show(Box::new(self.loaded().edit())),
+            // The door has taken care of these.
+            Ask::Settings | Ask::Backups => return Err("not here".into()),
         })
     }
 

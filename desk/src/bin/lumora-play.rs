@@ -38,7 +38,7 @@ use lumora_engine::offer::can_offer_at;
 use lumora_engine::output::SACN_PORT;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
-use lumora_engine::wire::{Config, Offer, Send};
+use lumora_engine::wire::{Config, Offer, Patched, Send};
 use serde_json::{json, Value};
 
 const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT [--network ADDRESS]]
@@ -63,7 +63,9 @@ Without --unicast, the show says where each universe goes, see output. In a new 
 OSC is not listened for until you say so, for example osc on 9000.
 MIDI inputs are used once you choose them, see midi, midi NAME on and midi clock NAME. The show keeps the choice.
 --backup follows a main computer that was started with --offer at that address, with the key that it printed. It sends the same as that one, only as sACN and with a priority one lower,
-so universes that the show sends only as Art-Net are not backed up. It takes no commands, and goes on by itself when the main computer is gone. A copy of the show is kept in the folder backup next to the engine's files.
+so universes that the show sends only as Art-Net are not backed up. It takes no commands that change the light, and goes on by itself when the main computer is gone. A copy of the show is kept in the folder backup next to the engine's files.
+backup take in its terminal, with the main computer stopped, makes it an ordinary desk with that copy, which sends with the priority of the main computer, and as Art-Net what the show sends so, unless --unicast was given.
+Its engine is then ended with --stop-engine. It has no control page and offers nothing to backups.
 Values that plugins hold on the main computer are not backed up. The main computer lets in one connected backup that sends at a time; the engine of one that has lost its connection or its program can still send. Only q ends what a backup sends: without input it goes on until killed, and --stop-backup ends its engine.
 An engine that crashes is started again. The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
 show to take over, or use --stop-engine to end it. q ends both.";
@@ -234,6 +236,7 @@ fn parse_backup(mut args: impl Iterator<Item = String>) -> Result<follow::Option
         rate,
         home: home()?,
         engine_file: backup_engine_file()?,
+        taken_file: engine_file()?,
     })
 }
 
@@ -909,6 +912,36 @@ fn import(
     }))
 }
 
+const NOT_A_BACKUP: &str =
+    "this is not a backup. backup take is typed in the terminal of the computer that runs one";
+
+/// The backups of a main computer, as last seen.
+#[derive(Default)]
+struct Backups {
+    now: usize,
+    /// One has gone, and none has come since.
+    lost: bool,
+}
+
+impl Backups {
+    /// Returns what to tell the user, if it is news.
+    fn see(&mut self, now: usize) -> Option<String> {
+        if now == self.now {
+            return None;
+        }
+        self.lost = now < self.now;
+        self.now = now;
+        Some(self.say())
+    }
+
+    fn say(&self) -> String {
+        match self.lost {
+            true => format!("!!! A BACKUP IS LOST. Backups that follow: {}", self.now),
+            false => format!("Backups that follow: {}", self.now),
+        }
+    }
+}
+
 /// All that the control page shows.
 fn page_state(
     runner: &Runner,
@@ -917,8 +950,11 @@ fn page_state(
     apps: &Apps,
     osc: &osc::Listener,
     network: Option<SocketAddr>,
+    backups: &Backups,
 ) -> Result<Value, String> {
     let mut view = runner.view(0)?;
+    let offers = runner.offers();
+    view["backups"] = json!(offers.then(|| json!({ "follow": backups.now, "lost": backups.lost })));
     // For the links of users.
     view["network"] = json!(network.map(|a| a.to_string()));
     view["file"] = json!(show.map(|p| p.display().to_string()));
@@ -1047,9 +1083,45 @@ fn load_types(chosen: Option<&PathBuf>) -> Result<Types, String> {
     Ok(types)
 }
 
+/// A desk of what is on stage, for a backup that takes over.
+fn open_taken(show: &str, patched: &Patched, fade_us: i64) -> Result<Runner, String> {
+    // Those on stage win, and are enough if there is no folder with types.
+    let mut types = load_types(None).unwrap_or_default();
+    types.extend(patched.types.clone());
+    let rig = Rig {
+        units: patched.units.clone(),
+        types,
+    };
+    let mut runner = Runner::open(rig, show, fade_us)?;
+    runner.set_who(&who());
+    Ok(runner)
+}
+
+/// Go on as an ordinary desk after `backup take`.
+fn taken(taken: follow::Taken) -> Result<(), String> {
+    let follow::Taken {
+        mut runner,
+        show,
+        patched,
+        fade_us,
+    } = taken;
+    runner.set_id(&id_of(&show));
+    println!("{START}");
+    if let Ok(Reply::Text(t)) = runner.command("s", 0) {
+        println!("{t}");
+    }
+    let base = Base {
+        units: patched.units,
+        profile: None,
+        fade_us,
+        who: who(),
+    };
+    desk(base, runner, Some(show), false, None, None)
+}
+
 fn run(args: Args) -> Result<(), String> {
     // The rig's own cues are an example, so `save` does not go there.
-    let mut show = args.cues;
+    let show = args.cues;
     let cues = match &show {
         Some(file) if !file.exists() => {
             println!("New show: {}", file.display());
@@ -1102,7 +1174,18 @@ fn run(args: Args) -> Result<(), String> {
             println!("{t}");
         }
     }
+    desk(base, runner, show, kept, args.ui, args.network)
+}
 
+/// Run a desk that has its engine, until the user quits.
+fn desk(
+    base: Base,
+    mut runner: Runner,
+    mut show: Option<PathBuf>,
+    kept: bool,
+    ui: Option<u16>,
+    network: Option<IpAddr>,
+) -> Result<(), String> {
     // Those that come with Lumora, and the user's own.
     let folder = std::path::absolute(PLUGINS).map_err(|e| e.to_string())?;
     let home = home()?;
@@ -1136,9 +1219,9 @@ fn run(args: Args) -> Result<(), String> {
     // What they start with, before anything changes.
     changes.offer_saved(&runner);
     let mut shared = None;
-    if let Some(port) = args.ui {
+    if let Some(port) = ui {
         let types = types_folder(base.profile.as_ref()).join(IMPORTED);
-        let network = args.network.map(|ip| (ip, Users::open(&home_folder).0));
+        let network = network.map(|ip| (ip, Users::open(&home_folder).0));
         shared = serve(port, network, tx.clone(), types, own)?;
     }
     let wake = tx.clone();
@@ -1181,6 +1264,7 @@ fn run(args: Args) -> Result<(), String> {
     let mut shown = runner.cue();
     // For the control page when the engine does not answer.
     let mut last = json!(null);
+    let mut backups = Backups::default();
     loop {
         // The engine keeps the time. It only looks here what it does.
         for wrong in runner.go_on(Instant::now(), 0) {
@@ -1303,7 +1387,15 @@ fn run(args: Args) -> Result<(), String> {
                         let (name, right, from) =
                             user.unwrap_or((String::new(), Right::Look, String::new()));
                         let view = runner.as_user(&name, &from, false, |runner| {
-                            page_state(runner, show.as_deref(), &host, &apps, &osc, shared)
+                            page_state(
+                                runner,
+                                show.as_deref(),
+                                &host,
+                                &apps,
+                                &osc,
+                                shared,
+                                &backups,
+                            )
                         });
                         // Who they are, and so what their page offers.
                         view.and_then(|view| view).map(|mut view| {
@@ -1312,7 +1404,16 @@ fn run(args: Args) -> Result<(), String> {
                         })
                     }
                     Call::State => {
-                        match page_state(&runner, show.as_deref(), &host, &apps, &osc, shared) {
+                        let view = page_state(
+                            &runner,
+                            show.as_deref(),
+                            &host,
+                            &apps,
+                            &osc,
+                            shared,
+                            &backups,
+                        );
+                        match view {
                             Ok(view) => {
                                 last = view.clone();
                                 Ok(view)
@@ -1343,6 +1444,7 @@ fn run(args: Args) -> Result<(), String> {
                         let mut key = None;
                         let mut run = |line: &String| match runner.command_in(gesture, line, 0)? {
                             Reply::Quit => Err("quit in the terminal".to_string()),
+                            Reply::Take { .. } => Err(NOT_A_BACKUP.to_string()),
                             Reply::Text(t) => Ok(t),
                             Reply::Save(file) => {
                                 save_show(&mut runner, &mut show, &mut changes, file)
@@ -1446,7 +1548,13 @@ fn run(args: Args) -> Result<(), String> {
                         changes.forget(show.as_deref());
                         break;
                     }
-                    Ok(Reply::Text(t)) => println!("{t}"),
+                    Ok(Reply::Text(t)) => {
+                        println!("{t}");
+                        if line.trim() == "s" && runner.offers() {
+                            println!("{}", backups.say());
+                        }
+                    }
+                    Ok(Reply::Take { .. }) => println!("error: {NOT_A_BACKUP}"),
                     Ok(Reply::Plugins(order)) => match host.order(&runner, order) {
                         Ok(reply) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
@@ -1544,6 +1652,9 @@ fn run(args: Args) -> Result<(), String> {
                 }
                 shown = cue;
             }
+            if let Some(news) = runner.backups().and_then(|now| backups.see(now)) {
+                println!("{news}");
+            }
             for news in host.tick(&runner) {
                 println!("{news}");
             }
@@ -1581,7 +1692,11 @@ fn main() -> ExitCode {
     }
     if std::env::args().any(|a| a == "--backup") {
         return match parse_backup(std::env::args().skip(1)) {
-            Ok(options) => report(follow::run(options)),
+            Ok(options) => report(match follow::run(options, &open_taken) {
+                Ok(Some(desk)) => taken(desk),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            }),
             Err(e) => {
                 eprintln!("error: {e}\n\n{USAGE}");
                 ExitCode::from(2)

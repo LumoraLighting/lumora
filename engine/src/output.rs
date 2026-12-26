@@ -234,6 +234,21 @@ impl Output {
         Ok(())
     }
 
+    /// Send with this priority from now on, and also what the routes send as
+    /// Art-Net: what a backup does that takes over. The streams go on. If it
+    /// fails, everything stays as it was.
+    pub fn lead(&mut self, priority: i64, routes: &Routes) -> Result<(), Error> {
+        if !(0..=200).contains(&priority) {
+            return Err(Error::Routes(format!("no sACN priority {priority}")));
+        }
+        let old = (self.config.priority, self.config.sacn_only);
+        (self.config.priority, self.config.sacn_only) = (priority, false);
+        let universes = self.config.universes.clone();
+        self.set(&universes, routes).inspect_err(|_| {
+            (self.config.priority, self.config.sacn_only) = old;
+        })
+    }
+
     /// The count of the next packet.
     pub fn sequence(&self) -> u32 {
         let first = self.streams.values().next();
