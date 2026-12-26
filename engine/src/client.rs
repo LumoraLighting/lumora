@@ -14,8 +14,8 @@ use serde::de::DeserializeOwned;
 use crate::offer;
 use crate::server::{read_address, write_address};
 use crate::wire::{
-    decode, encode, Address, Answer, BackupHello, BackupProof, Config, Hello, Line, MainChallenge,
-    MainProof, News, Offered, Readiness, Request, Welcome, OLD, VERSION,
+    decode, encode, Address, Answer, BackupHello, BackupProof, Config, Given, Hello, Line,
+    MainChallenge, MainProof, News, Offered, Readiness, Request, Welcome, OLD, VERSION,
 };
 
 /// An engine that takes longer than this to answer is lost.
@@ -298,12 +298,17 @@ pub fn offers_at(address: SocketAddr, wait: Duration) -> bool {
 pub struct Backup {
     lines: Lines,
     priority: Option<u8>,
+    listens: bool,
     says: Says,
 }
 
 /// What a backup that sends says of itself to the main computer.
 #[derive(Debug, Clone, Default)]
-pub struct Says(Arc<Mutex<Said>>);
+pub struct Says {
+    said: Arc<Mutex<Said>>,
+    /// The connection, one line at a time.
+    out: Arc<Mutex<Option<TcpStream>>>,
+}
 
 /// And when the last comparison was made.
 type Said = Option<(Readiness, Option<Instant>)>;
@@ -312,12 +317,24 @@ impl Says {
     /// With when the last comparison was made. Ready is only said for as long
     /// as that is not old, also if nothing more is set.
     pub fn set(&self, ready: Readiness, compared: Option<Instant>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((ready, compared));
+        *self.said.lock().unwrap_or_else(PoisonError::into_inner) = Some((ready, compared));
+    }
+
+    /// Answer [`Offered::Give`].
+    pub fn give(&self, answer: &Result<Given, String>) -> Result<(), String> {
+        let line = format!("{}\n", encode(answer)?);
+        self.write(line.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    fn write(&self, line: &[u8]) -> io::Result<()> {
+        let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
+        let gone = || io::Error::from(io::ErrorKind::NotConnected);
+        out.as_mut().ok_or_else(gone)?.write_all(line)
     }
 
     /// The line to send, which is empty before anything is set.
     fn line(&self) -> Vec<u8> {
-        let said = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let said = *self.said.lock().unwrap_or_else(PoisonError::into_inner);
         let Some((mut ready, compared)) = said else {
             return vec![b'\n'];
         };
@@ -367,6 +384,35 @@ impl Backup {
         key: &str,
         sends: Option<&str>,
     ) -> Result<Backup, Refused> {
+        Backup::greet(address, key, sends, false, false)
+    }
+
+    /// As [`Backup::try_connect`], and says whether this backup has the light,
+    /// see [`BackupProof::light`].
+    pub fn try_connect_with(
+        address: SocketAddr,
+        key: &str,
+        sends: Option<&str>,
+        light: bool,
+    ) -> Result<Backup, Refused> {
+        Backup::greet(address, key, sends, light, false)
+    }
+
+    /// Tell a main computer at `address` that this one has taken over, see
+    /// [`BackupProof::taken`]. Whether one with this key heard it.
+    pub fn say_taken(address: SocketAddr, key: &str) -> bool {
+        // It is never let in.
+        let told = Backup::greet(address, key, None, false, true);
+        matches!(told, Err(refused) if refused.why.contains("has taken over"))
+    }
+
+    fn greet(
+        address: SocketAddr,
+        key: &str,
+        sends: Option<&str>,
+        light: bool,
+        taken: bool,
+    ) -> Result<Backup, Refused> {
         let failed = |e: io::Error| format!("{address}: {e}");
         let for_good = |why: String| Refused {
             for_good: true,
@@ -396,6 +442,8 @@ impl Backup {
         }
         say(encode(&BackupProof {
             proof: offer::proof_of(&key, "backup", &mine, &main.nonce),
+            light,
+            taken,
         })?)?;
         let refused = |_| for_good(format!("{address} did not accept the key"));
         let proof: MainProof = decode(&hear().map_err(refused)?)?;
@@ -411,10 +459,11 @@ impl Backup {
         let says = Says::default();
         if sends.is_some() {
             let said = says.clone();
-            let mut beat = stream.try_clone().map_err(failed)?;
+            let out = stream.try_clone().map_err(failed)?;
+            *says.out.lock().unwrap_or_else(PoisonError::into_inner) = Some(out);
             // It ends with the connection.
             std::thread::spawn(move || {
-                while beat.write_all(&said.line()).is_ok() {
+                while said.write(&said.line()).is_ok() {
                     std::thread::sleep(BEAT);
                 }
             });
@@ -426,8 +475,14 @@ impl Backup {
                 news: VecDeque::new(),
             },
             priority: proof.priority,
+            listens: proof.listens,
             says,
         })
+    }
+
+    /// Whether the main computer held back and listened when this one came.
+    pub fn listens(&self) -> bool {
+        self.listens
     }
 
     /// Where to say how this backup is. Only one that sends is heard.

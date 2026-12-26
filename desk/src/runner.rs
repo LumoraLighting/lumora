@@ -35,7 +35,8 @@ use lumora_engine::shown::Shown;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
     decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Origin, Patched,
-    Play, Plugin, Plugins, Readiness, Request, Rhythm, Rights, Settings, TempoSource, Timing, MAIN,
+    Play, Plugin, Plugins, Readiness, Request, Rhythm, Rights, Settings, Standby, TempoSource,
+    Timing, MAIN,
 };
 use serde_json::{json, Value};
 
@@ -294,6 +295,11 @@ pub enum Reply {
     /// Take over from the main computer, which only the program of a backup
     /// can, see [`crate::follow`]. `anyway` also if the light can change.
     Take {
+        anyway: bool,
+    },
+    /// Take back the light from the backup, see [`Runner::main_take`], which
+    /// only the person at the computer of a main computer does.
+    MainTake {
         anyway: bool,
     },
     /// Go over to the show in this file, see [`Runner::change_show`].
@@ -809,6 +815,11 @@ impl Runner {
         let tempos = self.tempos(0);
         let loaded = client.welcome.loaded;
         self.link = Link::There(Box::new(client));
+        self.go_over(loaded, tempos)
+    }
+
+    /// Get what a `loaded` engine has, and tell it what differs here.
+    fn go_over(&mut self, loaded: bool, tempos: Tempos) -> Result<(), String> {
         self.sent = Sent::default();
         if loaded {
             let Answer::Programmer(values) = self.link.ask(Ask::Programmer, 0)? else {
@@ -836,14 +847,40 @@ impl Runner {
         matches!(&self.link, Link::There(client) if client.welcome.offer.is_some())
     }
 
-    /// How many backups follow, and whether the one that sends is ready, if the
-    /// engine offers its state and answers.
-    pub fn backups(&self) -> Option<(usize, Option<Readiness>)> {
+    /// Let an engine that waits take back the light from its backup, see
+    /// [`Request::MainTake`]. What is live there comes here.
+    pub fn main_take(&mut self, anyway: bool) -> Result<String, String> {
+        if !self.offers() {
+            return Err("this computer offers nothing to backups, so it does not wait".into());
+        }
+        let Link::There(client) = &self.link else {
+            return Err(ODD.into());
+        };
+        let text = match client.request(&Request::MainTake { anyway })? {
+            Answer::Done => "TAKEN BACK from the backup, which follows again".to_string(),
+            Answer::Alone(why) => format!(
+                "!!! NOTHING WAS TAKEN FROM THE BACKUP: {why}. This computer now sends what it has. CHECK THE BACKUP COMPUTER: if it still sends, it and this one send at once"
+            ),
+            _ => return Err(ODD.into()),
+        };
+        let tempos = self.tempos(0);
+        self.go_over(true, tempos)
+            .map_err(|e| format!("{text}. But the desk did not get all of the engine: {e}"))?;
+        Ok(text)
+    }
+
+    /// How many backups follow, whether the one that sends is ready, and
+    /// whether the engine holds back, if it offers its state and answers.
+    pub fn backups(&self) -> Option<(usize, Option<Readiness>, Standby)> {
         if !self.offers() {
             return None;
         }
         match self.link.ask(Ask::Backups, 0) {
-            Ok(Answer::Backups { follow, ready }) => Some((follow, ready)),
+            Ok(Answer::Backups {
+                follow,
+                ready,
+                main,
+            }) => Some((follow, ready, main)),
             _ => None,
         }
     }
@@ -2634,6 +2671,8 @@ impl Runner {
             ("save", file) => return Ok(Reply::Save(Some(file.to_string()))),
             ("backup", "take") => return Ok(Reply::Take { anyway: false }),
             ("backup", "take anyway") => return Ok(Reply::Take { anyway: true }),
+            ("main", "take") => return Ok(Reply::MainTake { anyway: false }),
+            ("main", "take anyway") => return Ok(Reply::MainTake { anyway: true }),
             ("apps", "") => return Ok(Reply::Apps(apps::Order::List)),
             ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
             ("users", "") => {

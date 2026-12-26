@@ -10,8 +10,9 @@
 //! The worker gets a [`Start`] on its standard input, and after it one line for
 //! each of the [`PARTS`]. It answers with lines that begin with one letter:
 //! `a` the port, once it can be reached, or `e` why it cannot start; `b` that it
-//! is alive, with its time and sequence number; a new state of a part; or `c` a
-//! new [`Config`], when a backup has taken over.
+//! is alive, with its time and sequence number; a new state of a part; `c` a
+//! new [`Config`], when a backup has taken over; or `h` whether it holds back
+//! what it sends, so that the next one does too.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::awake::Moment;
 use crate::server::{cid, key, read_address};
 use crate::wire::{decode, encode, Address, Config};
 
@@ -32,6 +34,20 @@ pub const WORKER: &str = "--worker";
 pub const PARTS: [u8; 4] = *b"slpf";
 /// A new [`Config`] for the workers that come.
 pub const CONFIG: u8 = b'c';
+/// Whether the worker holds back what it sends, see [`Held`], for the workers
+/// that come.
+pub const HELD: u8 = b'h';
+
+/// Why an engine that offers its state holds back what it sends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Held {
+    #[default]
+    No,
+    /// It listens for a backup that has the light.
+    Listens,
+    /// Until the person at this computer says `main take`.
+    Waits,
+}
 
 /// Receivers wait 2.5 seconds for the next frame, so this is long enough to be
 /// sure and short enough to matter.
@@ -65,6 +81,9 @@ pub struct Resume {
     pub port: u16,
     pub now_us: i64,
     pub sequence: u32,
+    /// How long the last one had not been heard.
+    pub silent_us: i64,
+    pub held: Held,
 }
 
 /// What the last worker told.
@@ -75,7 +94,8 @@ struct Kept {
     /// has taken over must not come back as a backup.
     config: Option<Config>,
     /// When it was told, and its time and sequence number.
-    alive: Option<(Instant, i64, u32)>,
+    alive: Option<(Moment, i64, u32)>,
+    held: Held,
 }
 
 impl Kept {
@@ -88,9 +108,12 @@ impl Kept {
         } else if *kind == CONFIG {
             let config = std::str::from_utf8(text).ok().and_then(|t| decode(t).ok());
             self.config = config.or(self.config.take());
+        } else if *kind == HELD {
+            let held = std::str::from_utf8(text).ok().and_then(|t| decode(t).ok());
+            self.held = held.unwrap_or(self.held);
         } else if *kind == b'b' {
             let alive = std::str::from_utf8(text).ok().and_then(|t| decode(t).ok());
-            self.alive = alive.map(|(now, n)| (Instant::now(), now, n));
+            self.alive = alive.map(|(now, n)| (Moment::now(), now, n));
         }
     }
 
@@ -99,10 +122,14 @@ impl Kept {
             let since = i64::try_from(at.elapsed().as_micros()).unwrap_or(0);
             (now.saturating_add(since), n.wrapping_add(SKIP))
         });
+        let silent = |(at, ..): (Moment, i64, u32)| at.elapsed().as_micros();
+        let silent_us = self.alive.map(silent);
         Resume {
             port,
             now_us,
             sequence,
+            silent_us: silent_us.map_or(i64::MAX, |us| i64::try_from(us).unwrap_or(i64::MAX)),
+            held: self.held,
         }
     }
 }

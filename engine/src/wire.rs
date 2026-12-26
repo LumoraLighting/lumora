@@ -49,7 +49,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 35;
+pub const VERSION: u32 = 36;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -102,7 +102,8 @@ impl std::fmt::Debug for Offer {
 /// right the main computer with a [`MainProof`]. From then on it sends lines of
 /// [`Offered`]. It reads nothing more, except that a backup that sends says now
 /// and then that it is there: an empty line, or one with the
-/// [`Readiness::code`] of how it is.
+/// [`Readiness::code`] of how it is. Only after [`Offered::Give`] it also reads
+/// one line from it, a `Result` of [`Given`].
 ///
 /// A proof is the HMAC-SHA256 in hex, with the key as it is written, of
 /// `lumora SIDE BACKUPNONCE MAINNONCE`, where SIDE is `backup` or `main`.
@@ -129,6 +130,54 @@ pub struct MainChallenge {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BackupProof {
     pub proof: String,
+    /// This backup sends a state of the main computer, so it has the light
+    /// when that one does not send.
+    #[serde(default)]
+    pub light: bool,
+    /// It is not a backup any more: it has taken over and sends with the
+    /// priority of the main computer. It says so and is not let in.
+    #[serde(default)]
+    pub taken: bool,
+}
+
+/// What a backup that has the light gives to a main computer that waits, see
+/// [`Offered::Give`]. It is as little trusted as a show that is opened.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Given {
+    pub show: Box<Edit>,
+    /// The [`Live`] of the backup, as JSON.
+    pub live: String,
+    /// What to add to the times in `live` for the clock of the main computer.
+    pub offset_us: i64,
+}
+
+/// Whether an engine that offers its state sends, and if not, why.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Standby {
+    /// It sends, or never does. Nothing was waited for.
+    #[default]
+    Sends,
+    /// It sends, as no backup was heard.
+    NoneHeard,
+    /// It sends, as the backup that answered does not have the light.
+    NotTheirs,
+    /// It sends, as the person at its computer said `main take`.
+    Taken,
+    /// It listens for a backup before it sends.
+    Listens,
+    /// It sends nothing, as a backup has the light.
+    Waits,
+    /// It waits, and the backup that had the light is not heard any more.
+    WaitsAlone,
+    /// It waits, and the backup that is there now does not have the light.
+    WaitsBeside,
+    /// It waits, as another computer has taken over and sends.
+    WaitsTaken,
+    /// It waits, as a backup that may have the light is there and does not have
+    /// the key, or is refused.
+    WaitsKey,
+    /// It waits, as a backup of another version of Lumora is there.
+    WaitsVersion,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +189,9 @@ pub struct MainProof {
     /// Why this backup is not let in, although it has the key.
     #[serde(default)]
     pub refused: Option<String>,
+    /// It sends nothing yet and listens for one that has the light.
+    #[serde(default)]
+    pub listens: bool,
 }
 
 /// A line from the main computer to a backup. The times in `live` are of the
@@ -159,6 +211,9 @@ pub enum Offered {
     /// What the main computer sends at a moment, to compare with. It is of the
     /// latest state before it.
     Check(Check),
+    /// The main computer waits, and the person at it has typed `main take`:
+    /// say what is live here, as a `Result` of [`Given`] in one line.
+    Give,
 }
 
 /// A comparison that is older than this says nothing about now.
@@ -401,6 +456,20 @@ pub enum Request {
     /// [`Offered::Check`], with [`Answer::Checked`]. Only the desk of a backup
     /// may say it, to an engine that has taken over the state before it.
     Check(Check),
+    /// What goes on here, for a main computer that waits, with
+    /// [`Answer::Given`]. Only the desk of a backup may say it.
+    Give {
+        /// What the clock of the main computer reads now.
+        main_us: i64,
+    },
+    /// An engine that waits takes over the state of the backup and sends, with
+    /// [`Answer::Done`] if it has that state, and [`Answer::Alone`] if not.
+    /// Only the desk may say it.
+    MainTake {
+        /// Also if the backup is not heard, sending then what is here, or if
+        /// its show is another one.
+        anyway: bool,
+    },
 }
 
 /// This takes the place of what was followed before. Without topics it ends.
@@ -672,7 +741,12 @@ pub enum Answer {
     Backups {
         follow: usize,
         ready: Option<Readiness>,
+        main: Standby,
     },
+    /// [`Request::Give`]
+    Given(Box<Given>),
+    /// [`Request::MainTake`] sends what was here, for this reason.
+    Alone(String),
     /// Of the units that were compared, how many differ.
     Checked {
         compared: usize,

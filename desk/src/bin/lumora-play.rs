@@ -38,7 +38,7 @@ use lumora_engine::offer::can_offer_at;
 use lumora_engine::output::SACN_PORT;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
-use lumora_engine::wire::{Config, Offer, Patched, Readiness, Send};
+use lumora_engine::wire::{Config, Offer, Patched, Readiness, Send, Standby};
 use serde_json::{json, Value};
 
 const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT [--network ADDRESS]]
@@ -59,7 +59,10 @@ Without --unicast, the show says where each universe goes, see output. In a new 
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
 --network also serves it on this address of this computer, for users on the network, each with their key, see user. Nothing of it is encrypted.
---offer listens on this address of this computer for backups, and prints the key that they need. A backup gets the show and what is live, and can change nothing. Nothing of it is encrypted.
+--offer listens on this address of this computer for backups, and prints the key that they need. The key is kept in the file offer-key next to the engine's files. Deleting it gives a new one, but a backup with the old key may hold the light: see to the backup first.
+A backup gets the show and what is live, and can change nothing while this computer sends. Nothing of it is encrypted.
+With --offer and --send, nothing is sent for up to five seconds after the start, or after this computer has not run for more than two seconds, for example after sleep. If a backup says that it has the light,
+nothing is sent until you type main take here, which gets the show and what is live from it. main take anyway takes over also if the show here differs, or sends what is here if the backup is not heard.
 OSC is not listened for until you say so, for example osc on 9000.
 MIDI inputs are used once you choose them, see midi, midi NAME on and midi clock NAME. The show keeps the choice.
 --backup follows a main computer that was started with --offer at that address, with the key that it printed. It sends the same as that one, only as sACN and with a priority one lower,
@@ -591,23 +594,40 @@ fn begin(
             ));
         }
         Some(client) => client,
-        None => launch(Config {
-            show: show.clone(),
-            rate,
-            send: Some(send.clone()),
-            file: Some(file),
-            offer: offer.clone(),
-            backup: false,
-        })?,
+        None => {
+            // Of an engine that is gone.
+            follow::forget_taken(&file);
+            launch(Config {
+                show: show.clone(),
+                rate,
+                send: Some(send.clone()),
+                file: Some(file.clone()),
+                offer: offer.clone(),
+                backup: false,
+            })?
+        }
     };
     let offered = client.welcome.offer.clone();
     let now = client.welcome.send.clone().unwrap_or(send.clone());
     runner.connect(client)?;
     runner.set_id(&show);
+    // It may be that a backup has the light.
+    let main = runner.backups().map_or(Standby::Sends, |(_, _, main)| main);
+    let holds = waits(main) || main == Standby::Listens;
     if resumed {
-        println!("The engine was still running, and the light went on");
+        follow::tell_taken_again(&file);
+        match holds {
+            true => println!("The engine was still running"),
+            false => println!("The engine was still running, and the light went on"),
+        }
     }
-    println!("SENDING universes {:?} {now}", runner.universes());
+    match holds {
+        true => println!(
+            "NOTHING IS SENT from this computer yet. Universes {:?} are to go {now}",
+            runner.universes()
+        ),
+        false => println!("SENDING universes {:?} {now}", runner.universes()),
+    }
     if now.to.is_none() {
         println!("{}", runner.outputs());
     }
@@ -622,12 +642,37 @@ fn begin(
     Ok(resumed)
 }
 
-/// With a key of its own, from the secure source of the system.
+/// With the key of this computer, which stays the same, so that a backup can
+/// reach a main computer that was started again.
 fn new_offer(address: SocketAddr) -> Result<Offer, String> {
+    let key = offer_key(&home()?.join("offer-key"))?;
+    Ok(Offer { address, key })
+}
+
+/// The key in `file`, or a new one from the secure source of the system, in a
+/// file that only this user can read.
+fn offer_key(file: &Path) -> Result<String, String> {
+    let failed = |e: std::io::Error| format!("the key for backups, {}: {e}", file.display());
+    match std::fs::read_to_string(file) {
+        Ok(key) => {
+            let key = key.trim();
+            if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let file = file.display();
+                return Err(format!("{file} is not a key. A backup may have the light: LOOK AT THE BACKUP COMPUTER first. Deleting the file gives a new key, which that backup does not have"));
+            }
+            #[cfg(unix)]
+            std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .map_err(failed)?;
+            return Ok(key.to_ascii_lowercase());
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
+        Err(_) => {}
+    }
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|e| format!("the system gives no random key: {e}"))?;
-    let key = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Offer { address, key })
+    let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    follow::write_private(file, &key).map_err(failed)?;
+    Ok(key)
 }
 
 /// The only place where the key for backups is written.
@@ -914,6 +959,38 @@ fn import(
 
 const NOT_A_BACKUP: &str =
     "this is not a backup. backup take is typed in the terminal of the computer that runs one";
+const NOT_HERE: &str = "main take is typed in the terminal of the main computer";
+
+/// How often it is said again that nothing is sent.
+const REMIND: Duration = Duration::from_secs(10);
+
+/// What to say of an engine that holds back, or that has done so.
+fn standby_text(main: Standby) -> Option<&'static str> {
+    Some(match main {
+        Standby::Sends | Standby::Taken => return None,
+        Standby::NoneHeard => "!!! NO BACKUP WAS HEARD. SENDING. If there is a backup computer, CHECK IT NOW: if it still sends, it and this one send at once",
+        Standby::NotTheirs => "A backup is there and does not have the light. SENDING",
+        Standby::Listens => "Listening for a backup before anything is sent",
+        Standby::Waits => "!!! THIS COMPUTER SENDS NOTHING: THE BACKUP HAS THE LIGHT. Type main take to get the show and what is live from it",
+        Standby::WaitsAlone => "!!! THIS COMPUTER SENDS NOTHING, AND THE BACKUP THAT HAD THE LIGHT IS NOT HEARD. The stage may be DARK. Look, and type main take anyway to send what this computer has",
+        Standby::WaitsBeside => "!!! THIS COMPUTER SENDS NOTHING, AND THE BACKUP THAT IS THERE NOW DOES NOT HAVE THE LIGHT. The stage may be DARK. Look, and type main take anyway to send what this computer has",
+        Standby::WaitsKey => "!!! THIS COMPUTER SENDS NOTHING: a backup that may have the light is there and is not let in, as it has another key or its place is taken. Look at it. main take anyway sends what this computer has",
+        Standby::WaitsVersion => "!!! THIS COMPUTER SENDS NOTHING: a backup of another version of Lumora is there and may have the light. Look at it. main take anyway sends what this computer has",
+        Standby::WaitsTaken => "!!! THIS COMPUTER SENDS NOTHING: another computer has done backup take and sends. Quit it there with q, or leave it the light. main take anyway sends what this computer has",
+    })
+}
+
+fn waits(main: Standby) -> bool {
+    matches!(
+        main,
+        Standby::Waits
+            | Standby::WaitsAlone
+            | Standby::WaitsBeside
+            | Standby::WaitsTaken
+            | Standby::WaitsKey
+            | Standby::WaitsVersion
+    )
+}
 
 /// The backups of a main computer, as last seen.
 #[derive(Default)]
@@ -923,12 +1000,22 @@ struct Backups {
     lost: bool,
     /// Whether the one that sends is ready.
     ready: Option<Readiness>,
+    /// Whether the engine holds back, and when that was last said.
+    main: Standby,
+    said: Option<Instant>,
 }
 
 impl Backups {
     /// Returns what to tell the user, if it is news.
-    fn see(&mut self, (now, ready): (usize, Option<Readiness>)) -> Option<String> {
+    fn see(&mut self, (now, ready, main): (usize, Option<Readiness>, Standby)) -> Option<String> {
         let mut news = Vec::new();
+        let again = waits(main) && self.said.is_some_and(|at| at.elapsed() >= REMIND);
+        if std::mem::replace(&mut self.main, main) != main || again {
+            if let Some(text) = standby_text(main) {
+                news.push(text.to_string());
+                self.said = Some(Instant::now());
+            }
+        }
         if now != self.now {
             self.lost = now < self.now;
             self.now = now;
@@ -975,6 +1062,12 @@ fn page_state(
     // Of the backup that sends, in words.
     view["backup_ready"] = json!(backups.ready.map(|r| r.to_string()));
     view["network"] = json!(network.map(|a| a.to_string()));
+    let waiting = standby_text(backups.main).filter(|_| waits(backups.main));
+    view["main_waits"] = json!(waiting);
+    // Loud on every page.
+    if waiting.is_some() {
+        view["problem"] = json!(waiting);
+    }
     view["file"] = json!(show.map(|p| p.display().to_string()));
     view["installed"] = host.view();
     view["apps"] = apps.view();
@@ -1468,6 +1561,7 @@ fn desk(
                         let mut run = |line: &String| match runner.command_in(gesture, line, 0)? {
                             Reply::Quit => Err("quit in the terminal".to_string()),
                             Reply::Take { .. } => Err(NOT_A_BACKUP.to_string()),
+                            Reply::MainTake { .. } => Err(NOT_HERE.to_string()),
                             Reply::Text(t) => Ok(t),
                             Reply::Save(file) => {
                                 save_show(&mut runner, &mut show, &mut changes, file)
@@ -1574,6 +1668,11 @@ fn desk(
                     Ok(Reply::Text(t)) => {
                         println!("{t}");
                         if line.trim() == "s" && runner.offers() {
+                            if let Some(main) =
+                                standby_text(backups.main).filter(|_| waits(backups.main))
+                            {
+                                println!("{main}");
+                            }
                             println!("{}", backups.say());
                             if let Some(ready) = backups.ready {
                                 println!("{ready}");
@@ -1581,6 +1680,10 @@ fn desk(
                         }
                     }
                     Ok(Reply::Take { .. }) => println!("error: {NOT_A_BACKUP}"),
+                    Ok(Reply::MainTake { anyway }) => match runner.main_take(anyway) {
+                        Ok(reply) => println!("{reply}"),
+                        Err(e) => println!("error: {e}"),
+                    },
                     Ok(Reply::Plugins(order)) => match host.order(&runner, order) {
                         Ok(reply) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
@@ -1703,6 +1806,12 @@ fn desk(
     drop(osc);
     drop(midi);
     let stopped = runner.stop();
+    if let Ok(file) = engine_file() {
+        // Not that of a sending engine that this desk did not have.
+        if !file.exists() {
+            follow::forget_taken(&file);
+        }
+    }
     host.finish();
     changes.writer.finish();
     // One that was lost has been reported, and the show is safe.
@@ -1745,7 +1854,12 @@ fn main() -> ExitCode {
 
 /// End the engine that `file` tells of.
 fn stop_engine(file: Result<PathBuf, String>, what: &str) -> ExitCode {
-    let done = file.and_then(|f| Client::stop(&f)).map(|was| match was {
+    let done = file.and_then(|f| {
+        let was = Client::stop(&f)?;
+        follow::forget_taken(&f);
+        Ok(was)
+    });
+    let done = done.map(|was| match was {
         true => println!("The {what} has stopped sending"),
         false => println!("No {what} is sending"),
     });
@@ -1759,5 +1873,33 @@ fn report(done: Result<(), String>) -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_key_is_private_stays_and_is_never_half_there() {
+        let folder = std::env::temp_dir().join(format!("lumora-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let file = folder.join("offer-key");
+        let key = offer_key(&file).unwrap();
+        assert_eq!(key.len(), 32);
+        assert_eq!(offer_key(&file).unwrap(), key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Nothing else is left, and a broken one is not replaced by itself.
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        std::fs::write(&file, "").unwrap();
+        let why = offer_key(&file).unwrap_err();
+        assert!(why.contains("LOOK AT THE BACKUP COMPUTER"), "{why}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

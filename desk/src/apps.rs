@@ -351,8 +351,8 @@ impl Apps {
 /// The actions that a program with this right can use.
 fn actions_for(may: Right) -> Value {
     let row = |a: &crate::actions::Action| {
-        // Only the person at the computer of a backup takes over.
-        if is_give(a.form) || a.word() == "backup" {
+        // Only the person at the computer takes over, or takes back.
+        if is_give(a.form) || ["backup", "main"].contains(&a.word()) {
             return None;
         }
         let right = match is_blank(a.word()) {
