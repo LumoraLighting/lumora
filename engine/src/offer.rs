@@ -82,6 +82,8 @@ struct Got {
 
 struct Shared {
     key: String,
+    /// Of what the engine sends, if it does.
+    priority: Option<u8>,
     clock: Box<dyn Fn() -> i64 + std::marker::Send + Sync>,
     latest: Mutex<Latest>,
     new: Condvar,
@@ -118,6 +120,17 @@ impl Offering {
         listener: Option<TcpListener>,
         clock: impl Fn() -> i64 + std::marker::Send + Sync + 'static,
     ) -> Result<Offering, String> {
+        Offering::start_sending(offer, listener, None, clock)
+    }
+
+    /// As [`Offering::start`], for an engine that sends with this sACN
+    /// `priority`, so that a backup can go under it.
+    pub fn start_sending(
+        offer: &Offer,
+        listener: Option<TcpListener>,
+        priority: Option<u8>,
+        clock: impl Fn() -> i64 + std::marker::Send + Sync + 'static,
+    ) -> Result<Offering, String> {
         if offer.key.len() < 32 {
             return Err("the key for backups is too short".into());
         }
@@ -125,6 +138,7 @@ impl Offering {
         let address = address.unwrap_or(offer.address);
         let shared = Arc::new(Shared {
             key: offer.key.clone(),
+            priority,
             clock: Box::new(clock),
             latest: Mutex::default(),
             new: Condvar::new(),
@@ -334,7 +348,7 @@ fn release(shared: &Shared, id: u64) -> bool {
 }
 
 fn backup(shared: &Shared, stream: TcpStream, id: u64) {
-    let proven = prove(&shared.key, &stream);
+    let proven = prove(&shared.key, shared.priority, &stream);
     // One that was put out must not put out a backup.
     let there = release(shared, id);
     if !there || proven.is_err() || stream.set_write_timeout(Some(STALL)).is_err() {
@@ -357,7 +371,7 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
 }
 
 /// Let the one that connected show that it has the key, and show it too.
-fn prove(key: &str, mut stream: &TcpStream) -> Result<(), String> {
+fn prove(key: &str, priority: Option<u8>, mut stream: &TcpStream) -> Result<(), String> {
     let failed = |e: io::Error| e.to_string();
     let until = Instant::now() + PROVE;
     stream.set_nodelay(true).map_err(failed)?;
@@ -379,6 +393,7 @@ fn prove(key: &str, mut stream: &TcpStream) -> Result<(), String> {
     }
     let proof = MainProof {
         proof: proof_of(key, "main", &hello.nonce, &main),
+        priority,
     };
     let proof = encode(&proof)? + "\n";
     stream.write_all(proof.as_bytes()).map_err(failed)
