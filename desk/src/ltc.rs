@@ -73,7 +73,7 @@ impl Digits {
 
     /// The first frame number of this second.
     fn first(self) -> u8 {
-        if self.drop && self.seconds == 0 && self.minutes % 10 != 0 {
+        if self.drop && self.seconds == 0 && !self.minutes.is_multiple_of(10) {
             2
         } else {
             0
