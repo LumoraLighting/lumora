@@ -123,6 +123,15 @@ impl Desk {
         show
     }
 
+    /// A request of several lines is refused as a whole.
+    #[track_caller]
+    fn refused_all(&mut self, who: &str, lines: &[&str]) {
+        let before = self.all_but_programmers();
+        let error = self.try_work(who, lines).expect_err(who);
+        assert!(error.contains("Nothing was done"), "{error}");
+        assert_eq!(self.all_but_programmers(), before, "{error}");
+    }
+
     fn program(&mut self, lines: &[&str]) -> Value {
         let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         self.r
@@ -288,24 +297,80 @@ fn a_request_that_is_refused_does_nothing_and_takes_nothing() {
     desk.refused("Lee", &["name group 1 Lees", "name preset 1 Lees"], "Kim");
     // Nothing was taken by what was tried: the group is free.
     desk.work("Kim", &["name group 1 Free"]);
-    desk.after(30);
-    // Both saves preset 2 before it comes to preset 1, also from a song and
-    // for the person at the computer.
-    desk.work("Lee", &["f 1", "dimmer 1"]);
-    desk.refused("Lee", &["run Both"], "Kim");
-    desk.refused("Lee", &["song go 1"], "Kim");
-    desk.desk("f 1");
-    desk.desk("dimmer 5");
-    for line in ["run Both", "song go 1"] {
-        desk.refused("desk", &[line], "Kim");
-    }
+}
+
+/// Words that cannot be tried after others must not leave a request half done.
+#[test]
+fn what_cannot_be_tried_is_refused_before_the_first_line() {
+    let mut desk = Desk::new("untried");
+    desk.desk("lock cue 1");
+    let lines = [
+        "name cue 2 Changed",
+        "select floor 0 0 1000",
+        "name cue 1 Lees",
+    ];
+    desk.refused_all("Lee", &lines);
+    let done = desk.program(&lines);
+    assert!(done["error"].as_str().unwrap().contains("cannot be tried"));
+    assert_eq!(done["done"].as_array().unwrap().len(), 0);
+    // The page and its buttons ask this first.
+    let owned: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    desk.desk("unlock cue 1");
+    desk.work("Lee", &["lock cue 1"]);
     let before = desk.show();
-    let lines = ["name group 1 Desks".to_string(), "delete preset 1".into()];
-    let error = desk.r.locked_out(&lines).unwrap_err();
-    assert!(error.contains("Kim has preset 1"), "{error}");
+    assert!(desk.r.locked_out(&owned).is_err());
     assert_eq!(desk.show(), before);
-    // Preset 2 and the group are nobody's.
-    desk.work("Lee", &["name preset 2 Lees", "name group 1 Lees"]);
+    // Lines that only play and select are never refused.
+    desk.work("Kim", &["g", "snapshot 1"]);
+    desk.work("Kim", &["g", "select floor 0 0 1000"]);
+}
+
+#[test]
+fn a_macro_and_a_song_play_on_past_a_lock() {
+    let mut desk = Desk::new("skip");
+    for line in [
+        "record",
+        "c 2",
+        "name preset 2 Macro",
+        "c 3",
+        "macro 3 Show",
+        "record",
+        "wait 1",
+        "name preset 2 Later",
+        "c 1",
+        "macro 4 Late",
+        "song add Two",
+        "song 2 do name preset 2 Song",
+        "name preset 2 Now",
+    ] {
+        desk.desk(line);
+    }
+    desk.after(30);
+    desk.work("Kim", &["lock preset 2"]);
+    let preset = desk.show()["presets"].clone();
+    for who in ["desk", "Lee"] {
+        desk.desk("c 1");
+        let reply = match who {
+            "desk" => desk.desk("run Show"),
+            _ => desk.work(who, &["run Show"]),
+        };
+        assert!(reply.contains("!!! NOT CHANGED"), "{reply}");
+        assert!(reply.contains("Kim has preset 2"), "{reply}");
+        assert_eq!(desk.r.cue().as_deref(), Some("3"), "{who}");
+    }
+    let done = desk.program(&["run Show", "c 2"]);
+    assert_eq!(done["error"], Value::Null, "{done}");
+    desk.desk("song go 1");
+    let reply = desk.desk("song go 2");
+    assert!(reply.contains("!!! NOT CHANGED"), "{reply}");
+    // The song is the current one, so there is none after it.
+    assert!(desk.r.command("song next", 0).is_err());
+    desk.desk("run Late");
+    let due = desk.r.due().unwrap();
+    let wrong = desk.r.go_on(due, 0);
+    assert!(wrong[0].contains("!!! NOT CHANGED"), "{wrong:?}");
+    assert_eq!(desk.r.cue().as_deref(), Some("1"));
+    assert_eq!(desk.show()["presets"], preset);
 }
 
 #[test]

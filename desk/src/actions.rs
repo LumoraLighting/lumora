@@ -1094,7 +1094,7 @@ pub const ACTIONS: &[Action] = &[
 
 /// More about some of the words.
 const MORE: &[(&str, &str)] = &[
-    ("lock", "what you change is yours until 30 seconds after your last change of it, and others cannot change it, also not by undo. lock keeps it until unlock, or until you have been away for a minute. A cue list covers its cues. A name can stand for NUMBER. Nothing keeps anything from being played, and no lock is in the show or lasts over a restart"),
+    ("lock", "what you change is yours until 30 seconds after your last change of it, and others cannot change it, also not by undo. lock keeps it until unlock, or until you have been away for a minute. A cue list covers its cues. A name can stand for NUMBER. A macro or song leaves out a change that a lock refuses, says so, and does the rest. The person at the computer can take back with undo what a program did, unless the program has locked it. Nothing keeps anything from being played, and no lock is in the show or lasts over a restart"),
     ("unlock", "opens what you have. The person at the computer can also open what others have"),
     ("f", "for example f 1 thru 12, f 1 5 9, f Front, f group 2, or f 25.1 thru 25.4 for cells"),
     ("sort", "from the lowest x, y or z to the highest, and with down the other way. Those at the same place keep their order, and units without a place come last. A cell hangs where its unit does. FIRST thru LAST and effects that are started after it follow the new order. A running effect takes it with spread"),
@@ -1227,7 +1227,7 @@ pub fn for_control(line: &str, sets: bool) -> bool {
 }
 
 /// The action that a command is.
-fn action_of(line: &str) -> Option<&'static Action> {
+pub(crate) fn action_of(line: &str) -> Option<&'static Action> {
     // Before the forms by their end, as an expression can end in off or new.
     let mut said = line.split(' ');
     if said.next() == Some("variable") && said.any(|w| w == "=") {

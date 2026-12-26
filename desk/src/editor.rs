@@ -2310,6 +2310,8 @@ pub struct Editor {
     pub(crate) locks: Locks,
     /// Whether the limits have refused something since it was last asked.
     denied: bool,
+    /// Whether a lock has refused something in the step that is done now.
+    blocked: bool,
     /// The counts of the steps that the last Undo or Redo was about.
     moved: Vec<u64>,
     /// Counts changes, also undo and redo.
@@ -2907,6 +2909,7 @@ impl Editor {
             limits: None,
             locks: Locks::default(),
             denied: false,
+            blocked: false,
             mixes: Vec::new(),
             revision: 0,
             stored: None,
@@ -3209,7 +3212,27 @@ impl Editor {
     pub(crate) fn untried(&mut self, word: &str) -> String {
         // Without limits, only a lock refuses what is tried.
         self.denied |= self.limits.is_some();
-        format!("{word} goes by what the lines before it make the light do, which cannot be tried within your limits: send it in a request of its own")
+        let why = match self.limits.is_some() {
+            true => "within your limits",
+            false => "while others have locks",
+        };
+        format!("{word} goes by what the lines before it make the light do, which cannot be tried {why}: send it in a request of its own")
+    }
+
+    /// A step begins, which a lock can refuse, see [`Editor::skip_blocked`].
+    pub(crate) fn begin_step(&mut self) -> bool {
+        self.blocked = false;
+        self.denied
+    }
+
+    /// Whether a lock refused the step. If so, it is left out and all goes on,
+    /// with `denied` as [`Editor::begin_step`] gave it.
+    pub(crate) fn skip_blocked(&mut self, denied: bool) -> bool {
+        let blocked = std::mem::take(&mut self.blocked);
+        if blocked {
+            self.denied = denied;
+        }
+        blocked
     }
 
     /// Whether [`Editor::deny`] was called since the last time this was asked.
@@ -6947,7 +6970,7 @@ impl Editor {
 
     /// What a lock has refused, so that a trial stops all, as for the limits.
     fn locked(&mut self, what: String) -> String {
-        self.denied = true;
+        (self.denied, self.blocked) = (true, true);
         what
     }
 
