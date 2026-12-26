@@ -45,6 +45,7 @@ pub mod songs;
 pub mod sound;
 pub mod spectra;
 pub mod spectrum_csv;
+pub mod timecode;
 pub mod track;
 pub mod trash;
 pub mod typical;
