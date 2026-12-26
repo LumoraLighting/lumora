@@ -923,6 +923,210 @@ function setlist(body) {
   return { draw };
 }
 
+// -- the calendar -----------------------------------------------------------------
+
+/** The entries of the calendar, with a form to add and change one. An entry is
+ *  followed by its id, and its number is looked up when the state tells all
+ *  that was sent before, so that nothing is sent to another one. */
+function calendarPart(body) {
+  const box = make("div", "calendar");
+  const head = make("div", "calendar-head");
+  const all = button("", () => {
+    const to = state.calendar.on ? "off" : "on";
+    turn(() => ask(`calendar ${to}`));
+  });
+  const about = make("p", "calendar-about");
+  head.append(all, about);
+  const none = make("p", "none", "No entries yet.");
+  const rows = make("ol", "calendar-entries");
+
+  const form = make("form", "calendar-form");
+  const title = make("b");
+  const name = field("Name", { ariaLabel: "Name of the entry", maxLength: 60 });
+  const when = field("When, such as 18:00 daily", { ariaLabel: "When", spellcheck: false, autocapitalize: "off" });
+  when.title = "TIME, sunrise or sunset [OFFSET], then once DATE, daily, weekdays DAY,DAY, weekly DAY, monthly 1-31 or yearly MM-DD, and until DATE if it ends";
+  const command = field("Command, such as master 40", { ariaLabel: "What the entry does", spellcheck: false, autocapitalize: "off" });
+  const missed = make("select");
+  missed.ariaLabel = "A time that was missed";
+  missed.append(new Option("A missed time is left out", "skip"), new Option("A missed time is caught up", "catch up"));
+  const save = make("button");
+  const remove = button("Remove", () => send_((e) => [`delete calendar ${e.number}`]));
+  const back = button("New entry", () => choose(null));
+  const tools = make("div", "calendar-tools");
+  tools.append(save, remove, back);
+  form.append(title, name, when, command, missed, tools);
+  box.append(head, none, rows, form);
+  body.append(box);
+
+  const fields = [name, when, command, missed];
+  const EMPTY = ["", "", "", "skip"];
+  let chosen = null; // { opened, id, name } of the entry that is in the form
+  let loaded = EMPTY; // what was put in the fields
+  const may = () => !state.you || state.you.role === "change";
+  const valuesOf = (e) => [e.name, e.when, e.command[1] ?? "", e.catch_up ? "catch up" : "skip"];
+  const find = (ref) => (state.opened === ref.opened ? state.calendar.entries.find((e) => e.id === ref.id) : undefined);
+  const turn = (job) => songTurn(job, () => say("Lumora is not answering. The calendar was not changed.", true));
+
+  /** Send what `lines` gives for the entry of `ref` as it is then. */
+  function send_(lines, after = () => {}, ref = chosen) {
+    turn(() => {
+      const e = find(ref);
+      if (!e) return say(`The calendar has changed. ${ref.name} was not changed.`, true);
+      ask(...lines(e));
+      after();
+    });
+  }
+  function choose(e) {
+    chosen = e && { opened: state.opened, id: e.id, name: e.name };
+    loaded = e ? valuesOf(e) : EMPTY;
+    fields.forEach((f, i) => { f.value = loaded[i]; });
+    draw();
+  }
+
+  // Why the words would be refused, or read as others than those meant.
+  const wrongName = (text) => {
+    if (!text) return "Give the entry a name.";
+    // A number that is first is that of the entry.
+    return /^[0-9]/.test(text) ? "A name cannot start with a number." : null;
+  };
+  const wrongTime = (time) => {
+    if (!time) return "Say when, such as 18:00 daily.";
+    return /(^| )(at|do)( |$)/.test(time) ? "When is only the time and the days, such as 18:00 daily." : null;
+  };
+  const wrongDoes = (does) => (does ? null : "Say what the entry does, such as master 40.");
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!may()) return;
+    const [text, does] = [name, command].map((f) => oneLine(f.value));
+    const time = oneLine(when.value).replace(/^at /, "");
+    const how = missed.value;
+    const now = [text, time, does, how];
+    if (chosen) {
+      const before = [...loaded];
+      const changed = now.map((v, i) => v !== before[i]);
+      if (!changed.some(Boolean)) return;
+      // Only what was changed is checked and sent.
+      const why = (changed[0] && wrongName(text)) || (changed[1] && wrongTime(time)) || (changed[2] && wrongDoes(does));
+      if (why) return say(why, true);
+      const ref = chosen;
+      send_((e) => [
+        // All the words after `name` are the name, so it can have any.
+        ...(changed[0] ? [`calendar ${e.number} name ${text}`] : []),
+        ...(changed[1] || changed[3] ? [`calendar ${e.number} at ${time} ${how}`] : []),
+        ...(changed[2] ? [`calendar ${e.number} do ${does}`] : []),
+      ], () => turn(() => {
+        const e = find(ref);
+        if (chosen !== ref || !e) return;
+        ref.name = e.name;
+        // What was taken is shown as it is kept. What was refused stays, to be put right.
+        const kept = valuesOf(e);
+        fields.forEach((f, i) => {
+          if (changed[i] && kept[i] === before[i]) return;
+          f.value = kept[i];
+          loaded = loaded.with(i, kept[i]);
+        });
+      }));
+      return;
+    }
+    // In `add`, `at WHEN do` is looked for also inside the name.
+    const inside = /(^| )at( .*)? do( |$)/.test(text) && "A new name cannot have the word \"at\" with \"do\" after it. Add it under another name, then change the name.";
+    const why = wrongName(text) || inside || wrongTime(time) || wrongDoes(does);
+    if (why) return say(why, true);
+    const sent = fields.map((f) => f.value);
+    turn(() => {
+      const opened = state.opened;
+      ask(`calendar add ${text} at ${time} ${how} do ${does}`);
+      // The words stay in the fields until the entry is there.
+      turn(() => {
+        const made = state.opened === opened && state.calendar.entries.some((e) => e.name === text);
+        if (made && !chosen && fields.every((f, i) => f.value === sent[i])) choose(null);
+      });
+    });
+  });
+
+  const shown = new Map(); // the row of each entry, by id
+  function row(id) {
+    const li = make("li");
+    const pick = button("", () => { if (may()) choose(li.entry); });
+    pick.className = "calendar-pick";
+    pick.append(make("b"), make("span"), make("span"), make("small"), make("small"));
+    const on = button("", () => {
+      // The one of this row, as it is shown now.
+      const to = li.entry.on ? "off" : "on";
+      send_((e) => [`calendar ${e.number} ${to}`], undefined, { opened: state.opened, id, name: li.entry.name });
+    });
+    li.append(pick, on);
+    return li;
+  }
+
+  function draw() {
+    const calendar = state.calendar;
+    if (!calendar) return;
+    const { entries } = calendar;
+    const mine = may();
+    setText(all, calendar.on ? "Calendar on" : "Calendar off");
+    all.setAttribute("aria-pressed", calendar.on);
+    all.disabled = !mine;
+    setText(about, [
+      calendar.runs ? "" : "This computer does not send the light now, so it runs nothing.",
+      calendar.place ? `Sun times are for ${calendar.place.join(" ")}.` : "No place for sunrise and sunset. Type calendar place LATITUDE LONGITUDE.",
+    ].filter(Boolean).join(" "));
+    none.hidden = entries.length > 0;
+    for (const [id, li] of shown) {
+      if (entries.some((e) => e.id === id)) continue;
+      li.remove();
+      shown.delete(id);
+    }
+    entries.forEach((e, i) => {
+      if (!shown.has(e.id)) shown.set(e.id, row(e.id));
+      const li = shown.get(e.id);
+      li.entry = e;
+      // Only what is out of place moves, so that the keys stay where they are.
+      if (rows.children[i] !== li) rows.insertBefore(li, rows.children[i] ?? null);
+      const [pick, on] = li.children;
+      const [called, time, does, next, last] = pick.children;
+      setText(called, `${e.number} ${e.name}`);
+      setText(time, `At ${e.when}${e.catch_up ? ", catch up" : ""}`);
+      setText(does, e.command[2]);
+      setText(next, !calendar.on || !e.on ? "Switched off" : e.next ? `Next ${e.next}` : "No next time");
+      setText(last, e.last ? `${e.last.failed ? "Failed" : "Ran"} ${e.last.at}: ${e.last.said}` : "");
+      last.hidden = !e.last;
+      last.classList.toggle("failed", Boolean(e.last?.failed));
+      pick.setAttribute("aria-disabled", !mine);
+      pick.setAttribute("aria-current", mine && chosen?.id === e.id);
+      setText(on, e.on ? "On" : "Off");
+      on.ariaLabel = `${e.name} is ${e.on ? "on" : "off"}`;
+      on.setAttribute("aria-pressed", e.on);
+      on.disabled = !mine;
+    });
+
+    form.hidden = !mine;
+    let gone = false;
+    // Only a state that has all that was sent says whether the entry is there.
+    if (chosen && settled() && !songJobs.length) {
+      const e = find(chosen);
+      if (e) {
+        const values = valuesOf(e);
+        // What is being typed stays, whatever else is changed.
+        fields.forEach((f, i) => {
+          if (f.value !== loaded[i] || document.activeElement === f) return;
+          f.value = values[i];
+          loaded = loaded.with(i, values[i]);
+        });
+        chosen.name = e.name;
+      } else if (fields.some((f, i) => f.value !== loaded[i])) gone = true;
+      else return choose(null);
+    }
+    setText(title, !chosen ? "New entry" : gone ? `${chosen.name} is no longer in the calendar` : `Change ${chosen.name}`);
+    setText(save, chosen ? "Save" : "Add");
+    save.disabled = gone;
+    remove.hidden = back.hidden = !chosen;
+    remove.disabled = gone;
+  }
+  return { draw };
+}
+
 // -- MIDI and OSC -----------------------------------------------------------------
 
 // The names of MIDI inputs and the paths of OSC come from outside. They are shown
@@ -3927,6 +4131,11 @@ const parts = {
   setlist: {
     name: "Setlist", about: "The songs in order. Press one to go to it, or go back and forth", group: CUES, size: [340, 420],
     make: setlist,
+  },
+
+  calendar: {
+    name: "Calendar", about: "What runs at a time of day or by the sun: what comes next, what ran, and a form to change it", group: CUES, size: [440, 640],
+    make: calendarPart,
   },
 
   controls: {

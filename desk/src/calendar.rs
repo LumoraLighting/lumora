@@ -148,6 +148,147 @@ impl Timing {
     }
 }
 
+impl Timing {
+    /// The first time after `after`, or none if there is no more. A time by the
+    /// sun needs the place.
+    pub fn next(
+        &self,
+        after: Timestamp,
+        zone: &TimeZone,
+        place: Option<sun::Place>,
+    ) -> Option<Timestamp> {
+        let sun = match self {
+            Timing::Clock(when) => return when.next(after, zone),
+            Timing::Sun(sun) => sun,
+        };
+        let place = place?;
+        let days = When {
+            time: Time::midnight(),
+            repeat: sun.repeat.clone(),
+            until: sun.until,
+        };
+        // As in `latest`.
+        let around = SignedDuration::from_hours(3 * 24);
+        let mut from = after.checked_sub(around).ok()?;
+        // Near a pole the sun can be up or down on every date of a rule.
+        for _ in 0..800 {
+            let midnight = days.next(from, &TimeZone::UTC)?;
+            if let Some(at) = sun.on(midnight, place) {
+                if at > after {
+                    return Some(at);
+                }
+            }
+            from = midnight;
+        }
+        None
+    }
+}
+
+impl SunTime {
+    /// The moment on the date of this midnight in UTC, if the sun has one.
+    fn on(&self, midnight: Timestamp, place: sun::Place) -> Option<Timestamp> {
+        let date = TimeZone::UTC.to_datetime(midnight).date();
+        let date = sun::Date {
+            year: date.year().into(),
+            month: date.month().unsigned_abs(),
+            day: date.day().unsigned_abs(),
+        };
+        let day = sun::sun_day(date, place).ok()?;
+        let event = match self.event {
+            SunEvent::Sunrise => day.sunrise,
+            SunEvent::Sunset => day.sunset,
+        };
+        match event.offset(self.offset).ok()? {
+            sun::Event::At(at) => Timestamp::from_second(at).ok(),
+            _ => None,
+        }
+    }
+}
+
+/// What came of the last run of an entry.
+#[derive(Debug, Clone)]
+pub(crate) struct Last {
+    pub at: String,
+    pub said: String,
+    pub failed: bool,
+}
+
+/// What a page is told of the calendar beyond what the show has. It is kept,
+/// as a page is told often: the next time of an entry is worked out again only
+/// when it has passed or something that it is worked out from has changed.
+#[derive(Debug, Default)]
+pub(crate) struct Told {
+    /// The show, the zone, the place and the time of the last look.
+    seen: Option<(u64, TimeZone, Option<sun::Place>, Timestamp)>,
+    /// By the id of the entry, its rule and its next time, also in words.
+    next: BTreeMap<String, (Timing, Option<(Timestamp, String)>)>,
+    last: BTreeMap<String, Last>,
+    /// Whether this computer had the light at the last look.
+    pub runs: bool,
+}
+
+impl Told {
+    pub fn look(
+        &mut self,
+        show: u64,
+        entries: &Objects<Entry>,
+        place: Option<sun::Place>,
+        zone: &TimeZone,
+        now: Timestamp,
+    ) {
+        match &self.seen {
+            Some((old, ..)) if *old != show => {
+                self.next.clear();
+                self.last.clear();
+            }
+            // Also when the clock is set back.
+            Some((_, z, p, then)) if z != zone || *p != place || *then > now => self.next.clear(),
+            _ => {}
+        }
+        self.seen = Some((show, zone.clone(), place, now));
+        self.next.retain(|id, _| entries.get(id).is_some());
+        for (id, object) in entries.iter() {
+            let when = &object.holds.when;
+            let kept = self.next.get(id).is_some_and(|(rule, next)| {
+                rule == when && next.as_ref().is_none_or(|(at, _)| *at > now)
+            });
+            if !kept {
+                let next = when.next(now, zone, place);
+                let next = next.map(|at| (at, in_words(at, zone)));
+                self.next.insert(id.clone(), (when.clone(), next));
+            }
+        }
+    }
+
+    /// The next time, if it has been worked out for this rule.
+    pub fn next(&self, id: &str, when: &Timing) -> Option<&str> {
+        let (rule, next) = self.next.get(id)?;
+        let next = next.as_ref().filter(|_| rule == when)?;
+        Some(&next.1)
+    }
+
+    /// An entry was run at the time of the last look.
+    pub fn ran(&mut self, id: &str, said: &str, failed: bool) {
+        if let Some((_, zone, _, now)) = &self.seen {
+            let at = in_words(*now, zone);
+            let said = said.to_string();
+            self.last.insert(id.to_string(), Last { at, said, failed });
+        }
+    }
+
+    /// What came of the last run, in the show that is `show`.
+    pub fn last(&self, show: u64, id: &str) -> Option<&Last> {
+        let same = self.seen.as_ref().is_some_and(|s| s.0 == show);
+        self.last.get(id).filter(|_| same)
+    }
+}
+
+/// A moment as the clocks of the zone show it.
+fn in_words(at: Timestamp, zone: &TimeZone) -> String {
+    let at = zone.to_datetime(at);
+    at.strftime("%a %Y-%m-%d %H:%M:%S").to_string()
+}
+
 /// Whether this computer has the light.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Light {

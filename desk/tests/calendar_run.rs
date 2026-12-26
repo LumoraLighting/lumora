@@ -417,6 +417,109 @@ fn an_entry_cannot_choose_a_timecode_source() {
     assert!(r.snapshot().calendar.is_empty());
 }
 
+fn told(r: &Runner) -> serde_json::Value {
+    r.view(0).unwrap()["calendar"].clone()
+}
+
+#[test]
+fn the_page_is_told_the_entries_and_what_comes_next() {
+    let mut r = desk(&[
+        "calendar add House at night at 18:00 weekdays monday catch up do master 40",
+        "calendar add Dusk at sunset daily do blackout on",
+        "calendar 2 off",
+    ]);
+    let page = told(&r);
+    assert_eq!(page["on"], true);
+    assert_eq!(page["place"], serde_json::Value::Null);
+    assert_eq!(page["runs"], false);
+    let first = &page["entries"][0];
+    assert_eq!(first["number"], 1);
+    assert_eq!(first["name"], "House at night");
+    assert_eq!(first["on"], true);
+    assert_eq!(first["when"], "18:00 weekdays monday");
+    assert_eq!(first["catch_up"], true);
+    assert_eq!(first["command"][1], "master 40");
+    // Not before the calendar has been looked at, by the clock of the program.
+    assert_eq!(first["next"], serde_json::Value::Null);
+    assert_eq!(page["entries"][1]["on"], false);
+
+    // A Monday.
+    let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
+    look(&mut r, &mut m, "2027-03-01T17:00:00Z");
+    let page = told(&r);
+    assert_eq!(page["runs"], true);
+    assert_eq!(page["entries"][0]["next"], "Mon 2027-03-01 18:00:00");
+    // No place, so no sun.
+    assert_eq!(page["entries"][1]["next"], serde_json::Value::Null);
+
+    say(&mut r, "calendar place 55.68 12.57");
+    look(&mut r, &mut m, "2027-03-01T18:00:00Z");
+    let page = told(&r);
+    assert_eq!(page["place"], serde_json::json!([55.68, 12.57]));
+    assert_eq!(page["entries"][0]["next"], "Mon 2027-03-08 18:00:00");
+    let dusk = page["entries"][1]["next"].as_str().unwrap();
+    assert!(dusk.starts_with("Tue 2027-03-02 1"), "{dusk}");
+    let last = &page["entries"][0]["last"];
+    assert_eq!(last["at"], "Mon 2027-03-01 18:00:00");
+    assert_eq!(last["said"], "master at 40%");
+    assert_eq!(last["failed"], false);
+
+    // A changed time is not told with the next time of the old one.
+    say(&mut r, "calendar 1 at 19:00 daily");
+    assert_eq!(told(&r)["entries"][0]["next"], serde_json::Value::Null);
+    look(&mut r, &mut m, "2027-03-01T18:00:01Z");
+    assert_eq!(told(&r)["entries"][0]["next"], "Mon 2027-03-01 19:00:00");
+    // A clock that is set back is followed, and another zone.
+    look(&mut r, &mut m, "2027-02-01T12:00:00Z");
+    assert_eq!(told(&r)["entries"][0]["next"], "Mon 2027-02-01 19:00:00");
+    let copenhagen = zone("Europe/Copenhagen");
+    look_in(&mut r, &mut m, "2027-02-01T12:00:00Z", &copenhagen);
+    assert_eq!(told(&r)["entries"][0]["next"], "Mon 2027-02-01 19:00:00");
+
+    say(&mut r, "calendar off");
+    say(&mut r, "delete calendar 2");
+    let page = told(&r);
+    assert_eq!(page["on"], false);
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn the_page_is_told_what_failed_and_next_times_without_the_light() {
+    let mut r = desk(&[
+        "record",
+        "master 50",
+        "macro Gone",
+        "calendar add Broken at 18:00 daily do run Gone",
+        "calendar add Once at 18:00 once 2027-03-01 do master 40",
+        "delete macro Gone",
+    ]);
+    let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
+    let time = at("2027-03-01T17:00:00Z");
+    r.run_calendar(&mut m, Light::Not, time, &TimeZone::UTC, |_| {});
+    assert_eq!(told(&r)["runs"], false);
+    assert_eq!(told(&r)["entries"][0]["next"], "Mon 2027-03-01 18:00:00");
+    look(&mut r, &mut m, "2027-03-01T18:00:00Z");
+    let entries = told(&r)["entries"].clone();
+    assert_eq!(entries[0]["last"]["failed"], true);
+    assert_eq!(entries[1]["last"]["failed"], false);
+    assert_eq!(entries[1]["next"], serde_json::Value::Null);
+}
+
+/// What the form of the page sends for names that look like commands.
+#[test]
+fn a_name_with_the_words_of_a_command_keeps_its_meaning() {
+    let mut r = desk(&[
+        "calendar add Meet at the door at 18:00 daily skip do master 40",
+        "calendar add What to do at noon at 12:00 daily skip do master 50",
+    ]);
+    say(&mut r, "calendar 1 name Look at 5:00 daily do it");
+    let entries = told(&r)["entries"].clone();
+    assert_eq!(entries[0]["name"], "Look at 5:00 daily do it");
+    assert_eq!(entries[0]["when"], "18:00 daily");
+    assert_eq!(entries[1]["name"], "What to do at noon");
+    assert_eq!(entries[1]["command"][1], "master 50");
+}
+
 /// The program itself, with its own clock.
 #[test]
 fn only_the_program_that_has_the_light_runs_it_and_once_over_a_restart() {

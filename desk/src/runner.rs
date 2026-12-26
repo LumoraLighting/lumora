@@ -607,6 +607,8 @@ pub struct Runner {
     opened: u64,
     /// The macros that go on later.
     waiting: Vec<Waiting>,
+    /// What a page is told of the calendar, see [`Runner::calendar_view`].
+    calendar_told: calendar::Told,
     /// What went wrong last in one that had waited, and how many times.
     wrong: (u64, String),
     /// Of the plugins, by name. The show in the editor has none.
@@ -966,6 +968,7 @@ impl Runner {
             song: None,
             waiting: Vec::new(),
             wrong: (0, String::new()),
+            calendar_told: calendar::Told::default(),
             pages_count: since.map_or(1, |t| t.as_millis() as u64),
             link: Link::Here(Box::new(Stage::new()?)),
             set_tempos: [None; SPEED_MASTERS],
@@ -1986,6 +1989,12 @@ impl Runner {
         zone: &TimeZone,
         save: impl FnOnce(&calendar::Memory),
     ) -> Vec<Ran> {
+        // For the page, also without the light.
+        self.calendar_told.runs = light == Light::Has;
+        let show = self.editor.show();
+        let place = show.calendar_place();
+        self.calendar_told
+            .look(self.opened, &show.calendar, place, zone, now);
         if light != Light::Has {
             if light == Light::Elsewhere {
                 memory.given_away();
@@ -2031,11 +2040,47 @@ impl Runner {
         for more in self.skipped.split_off(skipped) {
             said = format!("{said}. {more}");
         }
+        self.calendar_told.ran(id, &said, failed);
         let text = format!("{called}: {said}");
         if failed {
             self.wrong = (self.wrong.0 + 1, text.clone());
         }
         Some(Ran { text, failed })
+    }
+
+    /// What the Calendar part of a page shows. Next times and last runs are
+    /// those of [`Runner::run_calendar`].
+    fn calendar_view(&self) -> Value {
+        let show = self.editor.show();
+        let told = &self.calendar_told;
+        let mut entries: Vec<_> = show.calendar.iter().collect();
+        entries.sort_by_key(|(_, e)| e.about.number);
+        let entries = entries.into_iter().map(|(id, e)| {
+            let holds = &e.holds;
+            let when = calendar::timing_words(&holds.when, calendar::Missed::Skip);
+            json!({
+                "id": id,
+                "number": e.about.number,
+                "name": e.about.name,
+                "on": holds.on,
+                // Without the `at` before it.
+                "when": when.strip_prefix("at ").unwrap_or(&when),
+                "catch_up": holds.missed == calendar::Missed::CatchUp,
+                "command": self.does(&holds.command),
+                "next": told.next(id, &holds.when),
+                "last": told.last(self.opened, id).map(|l| json!({
+                    "at": l.at,
+                    "said": l.said,
+                    "failed": l.failed,
+                })),
+            })
+        });
+        json!({
+            "on": !show.calendar_off,
+            "place": show.calendar_place().map(|p| [p.latitude, p.longitude]),
+            "runs": told.runs,
+            "entries": entries.collect::<Vec<_>>(),
+        })
     }
 
     /// What an entry works on, for [`calendar::Memory::due`].
@@ -5388,6 +5433,7 @@ impl Runner {
                 "command": s.command.as_ref().map(|line| self.does(line)),
             })).collect::<Vec<_>>(),
             "song": self.song.as_ref().map(|(at, _)| at + 1),
+            "calendar": self.calendar_view(),
             "snapshots": snapshots,
             "features": show.features,
             "curves": curves,
