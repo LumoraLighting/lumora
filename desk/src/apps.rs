@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::actions::{
-    changes_calendar, is_blank, is_emitter_import, is_gel_import, is_gel_save, is_give,
+    changes_calendar, is_blank, is_emitter_import, is_gel_import, is_gel_save, is_give, is_source,
     snapshot_change, Kind, ACTIONS,
 };
 use crate::autosave::write_private;
@@ -138,6 +138,9 @@ pub fn needs(line: &str) -> Result<Right, String> {
     // It opens a microphone.
     if *word == "sound" && words.len() > 1 {
         return Err("only the user can choose the sound input".into());
+    }
+    if is_source(line) {
+        return Err("only the person at the computer can choose a timecode source".into());
     }
     // These run what is there. What the song does needs its own right, which is
     // checked when it is known which song it is.
@@ -377,6 +380,7 @@ fn actions_for(may: Right) -> Value {
     let row = |a: &crate::actions::Action| {
         // Only the person at the computer takes over, or takes back.
         if is_give(a.form)
+            || is_source(a.form)
             || changes_calendar(a.form)
             || ["backup", "main", "network"].contains(&a.word())
         {
