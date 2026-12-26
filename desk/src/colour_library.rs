@@ -21,6 +21,9 @@
 //!
 //! [`store_lamp`] adds a file with lamp data. It never changes one that is
 //! there.
+//!
+//! For a lamp type without data, or with data for only some of its emitters,
+//! [`crate::typical::colour_data`] gives an estimate.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -143,8 +146,7 @@ impl Library {
 
     /// The data for the lamp type of a profile.
     pub fn lamp_for(&self, profile: &Profile) -> Option<&LampData> {
-        // The profile gives these three only in its JSON form.
-        let form: serde_json::Value = serde_json::from_str(&profile.dumps()).ok()?;
+        let form = form(profile)?;
         let field = |name: &str| form.get(name)?.as_str();
         self.lamp(field("manufacturer")?, field("model")?, field("mode")?)
     }
@@ -310,6 +312,11 @@ fn give_name(new: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> 
         }
     }
     Err(ErrorKind::AlreadyExists.into())
+}
+
+/// The JSON form of a profile, the only way to some of what is in it.
+pub(crate) fn form(profile: &Profile) -> Option<serde_json::Value> {
+    serde_json::from_str(&profile.dumps()).ok()
 }
 
 fn compared(text: &str) -> String {

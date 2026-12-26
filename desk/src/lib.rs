@@ -45,6 +45,7 @@ pub mod spectra;
 pub mod spectrum_csv;
 pub mod track;
 pub mod trash;
+pub mod typical;
 pub mod users;
 pub mod web;
 pub mod why;
