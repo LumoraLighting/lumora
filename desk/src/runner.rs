@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
+use std::hash::{Hash, Hasher};
 use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -44,7 +45,7 @@ use crate::beat::{scaled, Estimate, Frames, Tracker};
 use crate::canvas::{self, Page};
 use crate::clock::Reading;
 use crate::controls::{check_input, Control, Fader, Moved};
-use crate::editor::{self, Editor, Place, Target};
+use crate::editor::{self, Editor, Place, Seat, Target, FROM_USER};
 use crate::families::Families;
 use crate::hands::{Hands, Values};
 use crate::history::{History, Made, Snapshot};
@@ -376,6 +377,8 @@ struct Waiting {
     gesture: Option<u64>,
     made: Made,
     place: Place,
+    /// The user on the network who started it, see [`Runner::as_user`].
+    user: Option<String>,
     due: Instant,
     /// Whether an input or a user on the network started it, see
     /// [`Runner::control`] and [`Runner::work_as`].
@@ -383,6 +386,9 @@ struct Waiting {
 }
 
 pub struct Runner {
+    /// The user on the network who works now, and what each keeps.
+    user: Option<String>,
+    seats: HashMap<String, Seat>,
     link: Link,
     /// The tempo of each speed master that was last set here, and when.
     set_tempos: [Option<(Instant, u16)>; SPEED_MASTERS],
@@ -722,6 +728,8 @@ impl Runner {
         static OPENED: AtomicU64 = AtomicU64::new(0);
         let count = OPENED.fetch_add(1, Ordering::Relaxed);
         let mut runner = Runner {
+            user: None,
+            seats: HashMap::new(),
             // Unlike those of an earlier start too.
             opened: since.as_ref().map_or(0, |t| t.as_millis() as u64) + count,
             saved_pages: pages.clone(),
@@ -1364,7 +1372,11 @@ impl Runner {
         if line.trim() == "undo" {
             // One that is taken back must not go on.
             let last = self.editor.last_gesture();
-            self.waiting.retain(|w| last.is_none() || w.gesture != last);
+            // A user on the network stops only their own.
+            let user = &self.user;
+            let other = |w: &Waiting| user.is_some() && w.user != *user;
+            self.waiting
+                .retain(|w| last.is_none() || w.gesture != last || other(w));
         }
         let reply = self.one(line, now_us);
         if let Ok(Reply::Text(text)) = &reply {
@@ -2004,8 +2016,10 @@ impl Runner {
     /// Do the steps of a macro, up to a wait. They are one undo step.
     fn run_macro(&mut self, which: &str, now_us: i64) -> Result<Reply, String> {
         let frame = self.frame(which)?;
-        // It starts over.
-        self.waiting.retain(|w| w.frames[0].id != frame.id);
+        // It starts over. Each user on the network has their own.
+        let user = &self.user;
+        self.waiting
+            .retain(|w| w.frames[0].id != frame.id || w.user != *user);
         let gesture = self.editor.gesture();
         if gesture.is_none() {
             // Unlike those of a page, which are smaller.
@@ -2026,6 +2040,7 @@ impl Runner {
                     gesture: own,
                     made: self.editor.made().clone(),
                     place: self.editor.place(),
+                    user: self.user.clone(),
                     due: Instant::now() + wait,
                     from_input: self.from_input,
                 });
@@ -2059,8 +2074,43 @@ impl Runner {
         json!({ "done": done, "error": error })
     }
 
-    /// Do the commands of a user on the network, until one fails. Their page
-    /// works where the page at this computer does. They can do what a program
+    /// Do `what` as a user on the network: with their selection, list and
+    /// recording, and in their programmer. With `make`, one that has none gets
+    /// one. Without it, nothing is kept for one who has not done anything.
+    pub fn as_user<T>(
+        &mut self,
+        name: &str,
+        make: bool,
+        what: impl FnOnce(&mut Runner) -> T,
+    ) -> Result<T, String> {
+        let hand = self.editor.hand_of(&users::programmer_name(name), make)?;
+        let made = self.editor.made().clone();
+        self.editor.set_from(&format!("{FROM_USER}{name}"));
+        let seat = self.seats.remove(name);
+        let keep = make || seat.is_some();
+        let away = self.editor.enter(hand, seat.unwrap_or_default());
+        self.user = Some(name.to_string());
+        let result = what(self);
+        self.user = None;
+        let seat = self.editor.leave(away);
+        if keep {
+            self.seats.insert(name.to_string(), seat);
+        }
+        self.editor.set_made(made);
+        Ok(result)
+    }
+
+    /// Drop what a user who was removed had here, and stop their macros that
+    /// wait. What they set stays in their programmer.
+    pub fn forget_user(&mut self, name: &str) {
+        let is_it = |other: &str| users::same_name(other, name);
+        self.seats.retain(|user, _| !is_it(user));
+        self.waiting
+            .retain(|w| !w.user.as_deref().is_some_and(is_it));
+    }
+
+    /// Do the commands of a user on the network, until one fails. They have a
+    /// selection and a programmer of their own, see [`Runner::as_user`]. They can do what a program
     /// with their right can, and what a macro or a song does for them is as
     /// little as what it may do for an input. Returns the last reply.
     pub fn work_as(
@@ -2072,10 +2122,19 @@ impl Runner {
     ) -> Result<String, String> {
         let may = |line: &str| may_do(name, right, line);
         all_may(lines, &may).map_err(|(_, e)| e)?;
-        self.editor.set_from(&format!("user {name}"));
-        self.from_input = true;
-        let (mut done, error) = self.work(gesture, lines, &may);
-        self.from_input = false;
+        // Other than those of other users, of the page, programs and macros, so
+        // that no undo step holds what two of them did.
+        let gesture = gesture.map(|g| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            (name, g).hash(&mut hasher);
+            (1 << 61) | (hasher.finish() >> 3)
+        });
+        let (mut done, error) = self.as_user(name, right > Right::Look, |runner| {
+            runner.from_input = true;
+            let worked = runner.work(gesture, lines, &may);
+            runner.from_input = false;
+            worked
+        })?;
         if let Some(e) = error {
             return Err(e);
         }
@@ -2278,35 +2337,43 @@ impl Runner {
             let Some((i, _)) = ready.min_by_key(|(_, w)| w.due) else {
                 return wrong;
             };
-            let mut job = self.waiting.remove(i);
-            // It works where it was, and so does the user.
-            let (here, made) = (self.editor.place(), self.editor.made().clone());
-            let moved = here != job.place;
-            self.editor.set_place(job.place);
-            self.editor.set_made(job.made.clone());
-            self.editor.set_gesture(job.gesture);
-            self.from_input = job.from_input;
-            let result = self.steps(&mut job.frames, now_us);
-            self.from_input = false;
-            self.editor.set_gesture(None);
-            self.editor.set_made(made);
-            job.place = self.editor.place();
-            if moved {
-                self.editor.set_place(here);
-            }
-            match result {
-                Ok(None) => {}
-                Ok(Some(wait)) => {
-                    // From when it should have been, so that it keeps the time.
-                    job.due += wait;
-                    self.waiting.push(job);
-                }
-                Err(e) => {
-                    self.wrong = (self.wrong.0 + 1, e.clone());
-                    wrong.push(e);
-                }
+            let job = self.waiting.remove(i);
+            let done = match job.user.clone() {
+                None => self.go_on_with(job, now_us),
+                Some(name) => self
+                    .as_user(&name, true, |r| r.go_on_with(job, now_us))
+                    .and_then(|done| done),
+            };
+            if let Err(e) = done {
+                self.wrong = (self.wrong.0 + 1, e.clone());
+                wrong.push(e);
             }
         }
+    }
+
+    /// Go on with a macro that has waited.
+    fn go_on_with(&mut self, mut job: Waiting, now_us: i64) -> Result<(), String> {
+        // It works where it was, and so does the user.
+        let (here, made) = (self.editor.place(), self.editor.made().clone());
+        let moved = here != job.place;
+        self.editor.set_place(job.place);
+        self.editor.set_made(job.made.clone());
+        self.editor.set_gesture(job.gesture);
+        self.from_input = job.from_input;
+        let result = self.steps(&mut job.frames, now_us);
+        self.from_input = false;
+        self.editor.set_gesture(None);
+        self.editor.set_made(made);
+        job.place = self.editor.place();
+        if moved {
+            self.editor.set_place(here);
+        }
+        if let Some(wait) = result? {
+            // From when it should have been, so that it keeps the time.
+            job.due += wait;
+            self.waiting.push(job);
+        }
+        Ok(())
     }
 
     /// Stop the macros that wait, or one of them.
@@ -2315,9 +2382,14 @@ impl Runner {
             "" => None,
             which => Some(self.editor.macro_id(which)?),
         };
+        // A user on the network stops only their own.
+        let user = &self.user;
         let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting)
             .into_iter()
-            .partition(|w| id.as_ref().is_none_or(|id| w.frames[0].id == *id));
+            .partition(|w| {
+                (user.is_none() || w.user == *user)
+                    && id.as_ref().is_none_or(|id| w.frames[0].id == *id)
+            });
         self.waiting = stay;
         let tell = |w: &Waiting| {
             let f = &w.frames[0];
@@ -2851,7 +2923,9 @@ impl Runner {
             if !matches!(word, "programmer" | "update")
                 && !now.on
                 && now.values.len() >= set
-                && old.values != now.values
+                // A user is also told when they set what it has.
+                && (old.values != now.values
+                    || self.user.is_some() && (self.editor.sets(word) || word == "preset"))
             {
                 let what = editor::call_hand(self.editor.hand(), now);
                 reply += &format!(". {what} is paused, so no lamp shows it");
@@ -3923,7 +3997,7 @@ impl Runner {
         let Answer::Targets(cues) = self.link.ask(Ask::Targets, now_us)? else {
             return Err(ODD.into());
         };
-        let by_hand = self.editor.hands().together(self.editor.hand());
+        let by_hand = self.editor.hands().together(self.editor.chosen());
         let passed: HashSet<&Key> = look.passed.iter().collect();
         // What the light has now, by hand or from the cues.
         let current = |key: &Key| {

@@ -486,7 +486,16 @@ fn a_flood_of_commands_leaves_the_page_at_this_computer_answering() {
 
     let stop = AtomicBool::new(false);
     let replies = AtomicUsize::new(0);
+    /// Stops the others also when an assertion fails, as the scope waits for
+    /// them.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
     std::thread::scope(|scope| {
+        let _stop = Stop(&stop);
         for _ in 0..40 {
             scope.spawn(|| {
                 let mut lines = vec!["why 1"; 99];
@@ -507,7 +516,6 @@ fn a_flood_of_commands_leaves_the_page_at_this_computer_answering() {
             assert!(p.state()["units"].is_array());
             assert!(asked.elapsed() < Duration::from_secs(3));
         }
-        stop.store(true, Ordering::SeqCst);
     });
     assert!(replies.load(Ordering::SeqCst) > 0);
     // All have their answer, so nothing comes after this.

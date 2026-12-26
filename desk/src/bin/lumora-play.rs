@@ -29,7 +29,7 @@ use lumora_desk::package::Package;
 use lumora_desk::plugins::Host;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::sound;
-use lumora_desk::users::Users;
+use lumora_desk::users::{self, Users};
 use lumora_desk::web::{self, Call};
 use lumora_engine::client::{Client, LOST};
 use lumora_engine::guard;
@@ -198,6 +198,22 @@ fn order_osc(
 }
 
 /// Where `save` or `save FILE` goes. Another show is never overwritten.
+fn order_users(
+    users: &Users,
+    runner: &mut Runner,
+    order: users::Order,
+) -> Result<(String, Option<String>), String> {
+    let removed = match &order {
+        users::Order::Remove(name) => Some(name.clone()),
+        _ => None,
+    };
+    let done = users.order(order)?;
+    if let Some(name) = removed {
+        runner.forget_user(&name);
+    }
+    Ok(done)
+}
+
 fn save_path(current: Option<&PathBuf>, file: Option<String>) -> Result<PathBuf, String> {
     match (file.map(PathBuf::from), current) {
         (None, Some(current)) => Ok(current.clone()),
@@ -749,6 +765,23 @@ fn import(
     }))
 }
 
+/// All that the control page shows.
+fn page_state(
+    runner: &Runner,
+    show: Option<&Path>,
+    host: &Host,
+    apps: &Apps,
+    osc: &osc::Listener,
+) -> Result<Value, String> {
+    let mut view = runner.view(0)?;
+    view["file"] = json!(show.map(|p| p.display().to_string()));
+    view["installed"] = host.view();
+    view["apps"] = apps.view();
+    view["osc"] = osc.view();
+    view["parts"] = host.view_parts(runner);
+    Ok(view)
+}
+
 /// Serve the control page, also to the users on a `network` if there is an
 /// address of it. Its calls are answered by the main loop.
 fn serve(
@@ -1109,13 +1142,17 @@ fn run(args: Args) -> Result<(), String> {
                         runner.set_pages_as(right, known, pages)
                     }
                     Call::User { .. } => Err("not here".into()),
-                    Call::State => match runner.view(0) {
-                        Ok(mut view) => {
-                            view["file"] = json!(show.as_ref().map(|p| p.display().to_string()));
-                            view["installed"] = host.view();
-                            view["apps"] = apps.view();
-                            view["osc"] = osc.view();
-                            view["parts"] = host.view_parts(&runner);
+                    // Their own selection and programmer. Never the last state
+                    // of another, also if theirs cannot be had.
+                    Call::State if user.is_some() => {
+                        let name = user.map_or(String::new(), |(name, _)| name);
+                        let view = runner.as_user(&name, false, |runner| {
+                            page_state(runner, show.as_deref(), &host, &apps, &osc)
+                        });
+                        view.and_then(|view| view)
+                    }
+                    Call::State => match page_state(&runner, show.as_deref(), &host, &apps, &osc) {
+                        Ok(view) => {
                             last = view.clone();
                             Ok(view)
                         }
@@ -1127,7 +1164,12 @@ fn run(args: Args) -> Result<(), String> {
                     },
                     Call::Changes => Ok(runner.changes()),
                     Call::ExportMvr => runner.mvr_scene().map(|s| json!(s)),
-                    Call::Why(unit) => runner.why(&unit, 0),
+                    Call::Why(unit) => match user {
+                        Some((name, _)) => runner
+                            .as_user(&name, false, |runner| runner.why(&unit, 0))
+                            .and_then(|why| why),
+                        None => runner.why(&unit, 0),
+                    },
                     Call::Track(list, name) => runner.track(list, &name),
                     Call::Picture(number) => runner.picture(number, 0),
                     Call::App { key, want } => {
@@ -1170,7 +1212,7 @@ fn run(args: Args) -> Result<(), String> {
                                 Ok(text)
                             }
                             Reply::Users(order) => {
-                                let (text, new) = users.order(order)?;
+                                let (text, new) = order_users(&users, &mut runner, order)?;
                                 key = new;
                                 Ok(text)
                             }
@@ -1197,7 +1239,12 @@ fn run(args: Args) -> Result<(), String> {
                         sent.map(|()| json!({}))
                     }
                     Call::Pages { known, pages } => runner.set_pages(known, pages),
-                    Call::Action(line) => runner.action(&line),
+                    Call::Action(line) => match user {
+                        Some((name, _)) => runner
+                            .as_user(&name, false, |runner| runner.action(&line))
+                            .and_then(|kept| kept),
+                        None => runner.action(&line),
+                    },
                     Call::PartPage { plugin, part } => {
                         host.page(&plugin, &part).map(|page| json!(page))
                     }
@@ -1246,7 +1293,7 @@ fn run(args: Args) -> Result<(), String> {
                         Ok((reply, _)) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
                     },
-                    Ok(Reply::Users(order)) => match users.order(order) {
+                    Ok(Reply::Users(order)) => match order_users(&users, &mut runner, order) {
                         Ok((reply, _)) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
                     },
