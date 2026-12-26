@@ -1780,3 +1780,39 @@ fn a_network_address_that_cannot_be_had_does_not_stop_the_desk() {
     desk.say("c 1\n");
     quit(desk);
 }
+
+#[test]
+fn another_computer_with_the_key_does_not_take_the_place_of_the_main() {
+    let main = Stage::new("main that is followed");
+    let other = Stage::new("old main that comes back");
+    let spare = Stage::new("backup of one of two");
+    let _cleanup = Cleanup(spare.home.clone());
+    let at = [free(), free()];
+    let (mut desk, key) = start_main(&main, at[0], &[("LUMORA_LISTEN_MS", "200")]);
+    desk.say(SHOW);
+    desk.say("c 1\n");
+    let mut c = Backup::command(&spare, at[0], &key);
+    c.args(["--backup", &at[1].to_string()]);
+    let mut backup = Backup::start(c);
+    backup.until("FOLLOWING");
+    spare.wait_for(DIMMER, 255);
+
+    std::fs::create_dir_all(&other.home).unwrap();
+    std::fs::copy(main.home.join("offer-key"), other.home.join("offer-key")).unwrap();
+    let (old, same) = start_main(&other, at[1], &[("LUMORA_LISTEN_MS", "200")]);
+    assert_eq!(same, key);
+    let out = backup.until("is NOT the main computer");
+    // It comes again every half second, and the main computer stays.
+    std::thread::sleep(Duration::from_millis(1500));
+    desk.say("c 2\n");
+    spare.wait_for(CYAN, 255);
+    backup.say("s\n");
+    let out = out + &backup.until("Following the main computer");
+    assert!(!out.contains("IS GONE"), "{out}");
+    assert!(!out.contains("REFUSES"), "{out}");
+    assert_eq!(spare.packet().0[CYAN], 255);
+    backup.say("q\n");
+    backup.until("The backup has stopped");
+    quit(old);
+    quit(desk);
+}

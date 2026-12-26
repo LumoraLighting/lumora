@@ -453,9 +453,7 @@ struct Way {
     /// Whether the main computer listened or waited when it was connected.
     listens: bool,
     socket: Option<TcpStream>,
-    /// The run that it was of when it was ended as old.
-    old_run: Option<String>,
-    /// Whether it has been said that another computer is there.
+    /// Whether it has been said that another run answers there.
     told_other: bool,
 }
 
@@ -471,7 +469,6 @@ impl Way {
             down: None,
             listens: false,
             socket: None,
-            old_run: None,
             told_other: false,
         }
     }
@@ -595,27 +592,26 @@ impl Follower {
         let path = &mut self.paths[p];
         path.socket = socket;
         path.tried = true;
-        // A run that was left for a newer one is still there: two computers.
-        if new_run && others && run.is_some() && path.old_run == run {
+        // Another run while the one that is followed is still heard is not
+        // taken: it may be another computer. A main computer that has started
+        // again is taken once the old connection is gone.
+        if new_run && others {
             path.close();
             if !std::mem::replace(&mut path.told_other, true) {
                 say(&format!(
-                    "!!! ANOTHER COMPUTER answers at {}, not the one at the other address. It is not followed",
+                    "!!! What answers at {} is NOT the main computer that is heard on the other network. It is not followed while that one is heard",
                     path.address
                 ));
             }
             return None;
         }
+        path.told_other = false;
         // It holds back now, so what was connected before it did is old.
         let stops =
             listens && (self.following || self.paths.iter().any(|x| x.connected && !x.listens));
         for (n, path) in self.paths.iter_mut().enumerate() {
-            let old = new_run || stops && !path.listens;
-            if n != p && path.connected && old {
+            if n != p && path.connected && stops && !path.listens {
                 (path.connected, path.down) = (false, Some(Instant::now()));
-                if new_run {
-                    path.old_run = self.run.clone();
-                }
                 path.close();
             }
         }
