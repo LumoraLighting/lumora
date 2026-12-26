@@ -338,7 +338,7 @@ impl Says {
         let Some((mut ready, compared)) = said else {
             return vec![b'\n'];
         };
-        if ready == Readiness::Ready && compared.is_none_or(|at| at.elapsed() > OLD) {
+        if ready.is_ready() && compared.is_none_or(|at| at.elapsed() > OLD) {
             ready = Readiness::Old;
         }
         vec![ready.code(), b'\n']

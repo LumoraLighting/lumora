@@ -16,4 +16,4 @@ socket2 = { version = "0.6.7", features = ["all"] }
 
 # For a clock that counts sleep, see `awake.rs`.
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))'.dependencies]
-nix = { version = "0.32", default-features = false, features = ["time"] }
+nix = { version = "0.32", default-features = false, features = ["net", "time"] }

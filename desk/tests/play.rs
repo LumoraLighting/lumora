@@ -210,6 +210,59 @@ fn program_sends_until_quit() {
     assert!(child.wait().unwrap().success());
 }
 
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs: sudo ifconfig lo0 alias 127.0.0.2"
+)]
+fn program_sends_on_two_networks_until_quit() {
+    let (a, to_a) = receiver();
+    let b = UdpSocket::bind("127.0.0.2:0").unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let to = format!("{to_a},{}", b.local_addr().unwrap());
+    let mut args = vec!["--send", "--interface", "127.0.0.1", "--unicast", &to];
+    let refused: [&[&str]; 3] = [&[], &["--second", "127.0.0.1"], &["--second", "0.0.0.0"]];
+    for more in refused {
+        let done = finish(play(&[&args[..], more].concat()), "q\n");
+        assert!(!done.status.success(), "{more:?}");
+    }
+    args.extend(["--second", "127.0.0.2"]);
+    let mut child = play(&args).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let first = receive(&a);
+    assert_eq!(first, receive(&b));
+    stdin.write_all(b"q\n").unwrap();
+    for rx in [a, b] {
+        let mut ended = 0;
+        while ended < 9 {
+            if receive(&rx)[112] == 0x40 {
+                ended += 1;
+            }
+        }
+    }
+    let done = child.wait_with_output().unwrap();
+    assert!(done.status.success());
+    let text = String::from_utf8(done.stdout).unwrap();
+    assert!(text.contains("from 127.0.0.1 and from 127.0.0.2"), "{text}");
+}
+
+#[test]
+fn an_output_can_have_a_second_address() {
+    let mut r = runner();
+    let Ok(Reply::Text(told)) = r.command("output all artnet 10.0.0.5,10.1.0.5", 0) else {
+        panic!()
+    };
+    assert!(
+        told.contains("Art-Net to 10.0.0.5 (second network 10.1.0.5)"),
+        "{told}"
+    );
+    assert!(r.show().contains("\"second\":\"10.1.0.5:6454\""));
+    for wrong in ["10.0.0.5,", "10.0.0.5,239.255.0.1"] {
+        let command = format!("output all sacn {wrong}");
+        assert!(r.command(&command, 0).is_err(), "{wrong}");
+    }
+}
+
 /// Dimmer cues on unit 1. Cue 1 rises in 1 s after a delay of 1 s and is
 /// followed after 4 s; cue 2 falls in 2 s and is followed after 3 s.
 const TIMED: &str = r#"[

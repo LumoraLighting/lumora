@@ -49,7 +49,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 36;
+pub const VERSION: u32 = 37;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -271,10 +271,15 @@ pub enum Readiness {
     Unchecked,
     /// Its output fails, so it could not take over.
     CannotSend,
+    /// Ready, but its first network card has trouble, so it may only be able to
+    /// take over on the second network.
+    ReadyNotFirst,
+    /// The same the other way around.
+    ReadyNotSecond,
 }
 
 impl Readiness {
-    const ALL: [Readiness; 8] = [
+    const ALL: [Readiness; 10] = [
         Readiness::Ready,
         Readiness::Waiting,
         Readiness::Differs,
@@ -283,7 +288,17 @@ impl Readiness {
         Readiness::NoEngine,
         Readiness::Unchecked,
         Readiness::CannotSend,
+        Readiness::ReadyNotFirst,
+        Readiness::ReadyNotSecond,
     ];
+
+    /// Whether it can take over, at least on one network.
+    pub fn is_ready(self) -> bool {
+        matches!(
+            self,
+            Readiness::Ready | Readiness::ReadyNotFirst | Readiness::ReadyNotSecond
+        )
+    }
 
     /// One byte for the line that a backup sends.
     pub fn code(self) -> u8 {
@@ -300,6 +315,15 @@ impl std::fmt::Display for Readiness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let why = match self {
             Readiness::Ready => return f.write_str("BACKUP READY"),
+            Readiness::ReadyNotFirst => {
+                return f.write_str(
+                    "BACKUP READY, but its first network card (--interface) has trouble",
+                )
+            }
+            Readiness::ReadyNotSecond => {
+                return f
+                    .write_str("BACKUP READY, but its second network card (--second) has trouble")
+            }
             Readiness::Waiting => "nothing has been compared yet",
             Readiness::Differs => "what the backup sends differs from the main computer",
             Readiness::Old => "the state of the backup is more than three seconds old",
@@ -319,14 +343,33 @@ pub struct Send {
     pub to: Option<SocketAddrV4>,
     /// The sACN priority of everything that is sent, 0 to 200.
     pub priority: u8,
+    /// Send all of it from a second network card too.
+    #[serde(default)]
+    pub second: Option<Second>,
+}
+
+/// The second network card of an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Second {
+    pub interface: Ipv4Addr,
+    /// The address on the second network of the one receiver in [`Send::to`].
+    /// Without it, that one is used on both.
+    pub to: Option<SocketAddrV4>,
 }
 
 impl std::fmt::Display for Send {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "from {} to ", self.interface)?;
-        match self.to {
-            Some(to) => write!(f, "{to} only, as sACN"),
-            None => f.write_str("where the show says"),
+        write!(f, "from {}", self.interface)?;
+        if let Some(second) = self.second {
+            write!(f, " and from {}", second.interface)?;
+        }
+        f.write_str(" to ")?;
+        match (self.to, self.second.and_then(|s| s.to)) {
+            (Some(to), Some(second)) => {
+                write!(f, "{to} only ({second} on the second network), as sACN")
+            }
+            (Some(to), None) => write!(f, "{to} only, as sACN"),
+            (None, _) => f.write_str("where the show says"),
         }?;
         write!(f, ", sACN priority {}", self.priority)
     }
@@ -926,6 +969,10 @@ pub struct Look {
     pub plugins: Vec<(String, usize)>,
     /// What went wrong with the last frame.
     pub problem: Option<String>,
+    /// Set if all that `problem` tells of is one of two network cards, the
+    /// first, 0, or the second, 1, so that the other one still sends.
+    #[serde(default)]
+    pub one_card: Option<u8>,
 }
 
 pub fn encode(message: &impl Serialize) -> Result<String, String> {
