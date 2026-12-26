@@ -469,10 +469,10 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         padded.push(0);
     }
     padded.extend((data.len() as u64 * 8).to_be_bytes());
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
-            *word = bytes.iter().fold(0, |all, &b| all << 8 | u32::from(b));
+        for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
         }
         for i in 16..64 {
             let (a, b) = (w[i - 15], w[i - 2]);
@@ -503,8 +503,8 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         }
     }
     let mut out = [0; 32];
-    for (bytes, word) in out.chunks_exact_mut(4).zip(state) {
-        bytes.copy_from_slice(&word.to_be_bytes());
+    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *bytes = word.to_be_bytes();
     }
     out
 }
