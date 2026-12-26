@@ -1,6 +1,8 @@
 //! Undo after a restart, and who did what. Nothing is sent.
 
-use lumora_desk::history::Packer;
+use std::time::Instant;
+
+use lumora_desk::history::{Packer, Refused};
 use lumora_desk::runner::{Reply, Runner};
 use serde_json::Value;
 
@@ -439,4 +441,90 @@ fn taking_back_loses_nothing_that_another_step_did() {
         assert_eq!(parts(&r.show()), before, "{id}");
     }
     assert!(done > 5, "{done}");
+    // The same in the run that did the steps, as from the file of them.
+    for (id, _) in changed.iter().rev() {
+        let mut kept = open(&r.show());
+        assert_eq!(kept.remember(&file(&r)), Ok(true));
+        let (here, there) = (r.take_back(*id, 0), kept.take_back(*id, 0));
+        let by = |e: &Refused| e.by.as_ref().map(|m| m.what.clone());
+        assert_eq!(
+            here.as_ref().map_err(by),
+            there.as_ref().map_err(by),
+            "{id}"
+        );
+        assert_eq!(parts(&r.show()), parts(&kept.show()), "{id}");
+        if here.is_ok() {
+            say(&mut r, "undo");
+        }
+    }
+}
+
+#[test]
+fn the_show_keeps_its_own_patch() {
+    let mut r = two_cues();
+    // A patch of its own, which in the end is that of the rig again.
+    run(
+        &mut r,
+        &["name 1 House", "patch 1 unit 9.100", "patch 1 unit 1.1"],
+    );
+    for mut r in [again(&r), r] {
+        let patch = content(&r.show())["patch"].clone();
+        assert!(patch.is_array());
+        r.take_back(step(&r, "name 1 House"), 0).unwrap();
+        assert_eq!(content(&r.show())["patch"], patch);
+    }
+}
+
+#[test]
+fn a_tag_that_a_later_master_is_over_stays() {
+    let mut r = two_cues();
+    run(
+        &mut r,
+        &["f 1 thru 2", "group Front", "list 2 Chase", "list 1"],
+    );
+    run(&mut r, &["submaster Big", "submaster Slow"]);
+    for (tag, line) in [
+        ("tag group Front big", "scope Big add tag big"),
+        ("tag list Chase slow", "scope Slow add tag SLOW"),
+        ("tag group Front out", "exempt blackout add tag out"),
+        ("tag group Front late", "key F6 scope Big add tag late"),
+    ] {
+        r.set_who("Kim");
+        run(&mut r, &[tag]);
+        let tagged = step(&r, tag);
+        r.set_who("Robin");
+        run(&mut r, &[line]);
+        let mut next = again(&r);
+        for r in [&mut next, &mut r] {
+            refused(r, tagged, "Robin", line);
+        }
+    }
+    // A tag that nothing is over can go.
+    run(&mut r, &["tag group Front other"]);
+    r.take_back(step(&r, "tag group Front other"), 0).unwrap();
+}
+
+#[test]
+fn taking_back_does_not_write_the_show_for_each_step() {
+    let mut r = open("[]");
+    run(&mut r, &["f 1 thru 24", "dimmer 50", "cyan 20"]);
+    for n in 1..=40 {
+        run(&mut r, &[&format!("store {n}")]);
+    }
+    run(&mut r, &["name 1 House"]);
+    let first = step(&r, "name 1 House");
+    for n in 0..60 {
+        run(&mut r, &[&format!("name 2 Storm {n}")]);
+    }
+    let show = r.show();
+    let start = Instant::now();
+    open(&show);
+    let opening = start.elapsed();
+    for mut r in [again(&r), r] {
+        let start = Instant::now();
+        r.take_back(first, 0).unwrap();
+        let took = start.elapsed();
+        // Much less than once for each of the 60 later steps.
+        assert!(took < opening * 15, "{took:?}, opening {opening:?}");
+    }
 }

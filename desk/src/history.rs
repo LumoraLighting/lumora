@@ -10,7 +10,7 @@
 //! A part gets the value from before the step, if no later step has changed it
 //! and nothing that was made later needs what would go.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +21,9 @@ use serde_json::{json, Map, Value};
 
 use crate::autosave::with_ending;
 use crate::editor::State;
-use crate::show::Show;
+use crate::objects::same_tag;
+use crate::show::{List, Show};
+use lumora_engine::cues::CueList;
 use lumora_engine::wire::MAIN;
 
 /// In the list of what was changed.
@@ -411,10 +413,13 @@ pub(crate) enum Source<'a> {
 /// A part of the show: the way to it in what [`split`] gives.
 type Part = Vec<String>;
 
-/// What a later step gave the parts that it changed.
+/// A part with what it was before a step and after it.
+type Edit = (Part, Option<Value>, Option<Value>);
+
+/// A step after the one that is to be taken back.
 struct Later<'a> {
     made: &'a Made,
-    parts: Vec<(Part, Option<Value>)>,
+    parts: BTreeSet<Part>,
 }
 
 /// The kinds of things that have a name and a number next to what they hold.
@@ -689,6 +694,8 @@ enum Token {
     Variable(u64),
     /// The engine number of an effect.
     Effect(u64),
+    /// A tag of a group or cue list, which a master can be over.
+    Tag(String),
 }
 
 impl Token {
@@ -726,6 +733,9 @@ impl Token {
             Value::String(text) => self.id(text),
             Value::Array(all) => all.iter().any(|v| self.in_value(v)),
             Value::Object(map) => {
+                if self.tagged(map) {
+                    return true;
+                }
                 // A value of a cue.
                 let attribute = map.get("attribute").and_then(Value::as_str);
                 if let (Some(attribute), Some(value)) = (attribute, map.get("value")) {
@@ -742,6 +752,25 @@ impl Token {
             }
             _ => false,
         }
+    }
+
+    /// Whether `map` is a scope over this tag, or a command that makes one.
+    fn tagged(&self, map: &Map<String, Value>) -> bool {
+        let Token::Tag(tag) = self else {
+            return false;
+        };
+        let word = |key: &str| map.get(key).and_then(Value::as_str);
+        if word("tag").is_some_and(|t| same_tag(t, tag)) {
+            return true;
+        }
+        // `scope 1 add tag NAME` or `exempt`, kept as it is written.
+        word("text").is_some_and(|text| {
+            let text = text.to_lowercase();
+            let words: Vec<&str> = text.split_whitespace().collect();
+            let named = format!(" tag {}", tag.to_lowercase());
+            words.iter().any(|w| *w == "scope" || *w == "exempt")
+                && format!(" {} ", words.join(" ")).contains(&(named + " "))
+        })
     }
 
     /// Whether `key` of `map`, which holds `v`, names a list, cue or variable.
@@ -780,14 +809,32 @@ impl Token {
 
 /// What goes when `part` no longer holds `was`, but `now`.
 fn goes(part: &[String], was: &Value, now: Option<&Value>) -> Vec<Token> {
+    let mut out = Vec::new();
+    // Masters are over tags of groups and cue lists.
+    let tagged = match part {
+        [section, kind, _] => section == "about" && kind == "groups",
+        [section, _] => section == "list",
+        _ => false,
+    };
+    if tagged {
+        let tags = |v: Option<&Value>| array(v.and_then(|v| v.get("tags")).cloned());
+        let kept = tags(now);
+        for tag in tags(Some(was)).iter().filter_map(Value::as_str) {
+            let is = |k: &Value| k.as_str().is_some_and(|k| same_tag(k, tag));
+            if !kept.iter().any(is) {
+                out.push(Token::Tag(tag.to_string()));
+            }
+        }
+    }
     // A unit that gets another type loses what only the old one had.
     let retyped = || part[0] == "patch" && now.is_some_and(|now| now["type"] != was["type"]);
     if now.is_some() && !retyped() {
-        return Vec::new();
+        return out;
     }
     let effect = (part[0] == "effects").then(|| was["engine_number"].as_u64());
-    let effect = effect.flatten().map(Token::Effect);
-    Token::of(part, was).into_iter().chain(effect).collect()
+    out.extend(effect.flatten().map(Token::Effect));
+    out.extend(Token::of(part, was));
+    out
 }
 
 /// What to call a part.
@@ -818,58 +865,420 @@ fn called(part: &[String], split: [&Value; 2]) -> String {
     }
 }
 
-/// One step that is to be taken back.
-struct Back<'a> {
-    rig: &'a Value,
-    /// Each part that it changed, before and after it.
-    parts: Vec<(Part, Option<Value>, Option<Value>)>,
-    /// The show just after it.
-    after: Value,
+/// The two shows with only what differs in them, so that the parts that
+/// differ are found without writing all of both.
+fn differing(a: &Show, b: &Show) -> (Show, Show) {
+    let (mut x, mut y) = (Show::default(), Show::default());
+    macro_rules! whole {
+        ($($field:ident),+) => {$(
+            if a.$field != b.$field {
+                x.$field.clone_from(&a.$field);
+                y.$field.clone_from(&b.$field);
+            }
+        )+};
+    }
+    macro_rules! each {
+        ($($field:ident),+) => {$(
+            x.$field = a.$field.differing(&b.$field);
+            y.$field = b.$field.differing(&a.$field);
+        )+};
+    }
+    whole!(
+        lists_gone,
+        preset_types,
+        preset_shared,
+        features,
+        families,
+        curves
+    );
+    whole!(exempt, songs, speeds, patch, places, variables, outputs, keys, controls);
+    whole!(midi, midi_clock, sound_input, sound_follow);
+    each!(groups, presets, effects, masters, macros, snapshots, targets, deleted);
+    for (into, one, other) in [(&mut x, a, b), (&mut y, b, a)] {
+        for (&id, list) in &one.lists {
+            let old = other.lists.get(&id);
+            if old == Some(list) {
+                continue;
+            }
+            let none = CueList::default();
+            let cues = list.cues.since(old.map_or(&none, |l| &l.cues)).0;
+            let list = List {
+                number: list.number,
+                marks: list.marks.clone(),
+                name: list.name.clone(),
+                priority: list.priority,
+                priorities: list.priorities.clone(),
+                mix: list.mix.clone(),
+                cue_only: list.cue_only,
+                fade_us: list.fade_us,
+                faders: list.faders.clone(),
+                release_us: list.release_us,
+                cues,
+                cue_marks: list.cue_marks.clone(),
+                gone: list.gone.clone(),
+            };
+            into.lists.insert(id, list);
+        }
+    }
+    (x, y)
+}
+
+/// The parts that differ between what [`split`] gives of two shows.
+fn edits(before: &Value, after: &Value) -> Vec<Edit> {
+    let one = |p: Part| {
+        let (was, is) = (get(before, &p).cloned(), get(after, &p).cloned());
+        (p, was, is)
+    };
+    changed(before, after).into_iter().map(one).collect()
+}
+
+/// The keys of the things with a name that a step of an earlier run is about.
+fn things(changes: &[Change]) -> BTreeSet<(&'static str, String)> {
+    let mut out = BTreeSet::new();
+    for c in changes {
+        for value in c.was.iter().chain(&c.is) {
+            // As if all of the show but this was not there.
+            let mut alone = value.clone();
+            for seg in c.at.iter().rev() {
+                alone = match seg {
+                    Seg::Key(key) => json!({ key: alone }),
+                    Seg::Index(_) => alone,
+                };
+            }
+            for kind in KINDS {
+                let holds = alone.get(kind);
+                let about = find(&alone, &["objects", kind, "about"]);
+                let ids = [holds, about].into_iter().flatten();
+                let ids = ids.filter_map(Value::as_object).flat_map(Map::keys);
+                out.extend(ids.map(|id| (kind, id.clone())));
+            }
+        }
+        // Also one that is changed somewhere inside, or taken away.
+        let way: Vec<&str> =
+            c.at.iter()
+                .map_while(|seg| match seg {
+                    Seg::Key(key) => Some(key.as_str()),
+                    Seg::Index(_) => None,
+                })
+                .collect();
+        for kind in KINDS {
+            match way[..] {
+                [first, id, ..] if first == kind => out.insert((kind, id.to_string())),
+                ["objects", of, "about", id, ..] if of == kind => {
+                    out.insert((kind, id.to_string()))
+                }
+                _ => false,
+            };
+        }
+    }
+    out
+}
+
+/// Put `value` at this way of keys, or with `None` only the maps that lead there.
+fn put(into: &mut Value, way: &[&str], value: Option<Value>) {
+    let Some((last, way)) = way.split_last() else {
+        return;
+    };
+    let mut place = into;
+    for key in way {
+        let Some(map) = place.as_object_mut() else {
+            return;
+        };
+        place = map.entry(*key).or_insert_with(|| json!({}));
+    }
+    if let (Some(map), Some(value)) = (place.as_object_mut(), value) {
+        map.insert((*last).to_string(), value);
+    }
+}
+
+/// As much of a show file as a step of an earlier run is about, from the show
+/// on one side of it. `after` says which side. `things` are from [`things`].
+fn fragment(
+    show: &Value,
+    changes: &[Change],
+    after: bool,
+    things: &BTreeSet<(&str, String)>,
+) -> Value {
+    let mut out = json!({});
+    // The rows of the lists in which each has an id of its own.
+    let mut rows: BTreeMap<Vec<&str>, (BTreeSet<usize>, Vec<Value>)> = BTreeMap::new();
+    for c in changes {
+        let own = if after { &c.is } else { &c.was };
+        let way: Vec<&str> =
+            c.at.iter()
+                .map_while(|seg| match seg {
+                    Seg::Key(key) => Some(key.as_str()),
+                    Seg::Index(_) => None,
+                })
+                .collect();
+        let listed = match way[..] {
+            ["cues" | "patch" | "deleted", ..] => Some(1),
+            ["lists", _, "cues", ..] => Some(3),
+            _ => None,
+        };
+        if let Some(n) = listed.filter(|n| c.at.len() > *n) {
+            let list = way[..n].to_vec();
+            let (seen, all) = rows.entry(list).or_default();
+            match c.at[n] {
+                // Rows that came or went.
+                _ if c.at.len() == n + 1 => all.extend(own.iter().cloned()),
+                Seg::Index(i) if seen.insert(i) => {
+                    let list = find(show, &way[..n]);
+                    all.extend(list.and_then(|list| list.get(i)).cloned());
+                }
+                _ => {}
+            }
+            continue;
+        }
+        // How far down what is taken whole is.
+        let deep = match way[..] {
+            ["objects", "lists_gone", ..] => 2,
+            ["objects", _, "about", ..] => 4,
+            ["objects", ..] | ["variables", ..] | ["lists", ..] => 3,
+            ["places" | "features" | "families" | "curves" | "keys" | "controls" | "speeds"
+            | "preset_types" | "preset_shared", ..] => 2,
+            [kind, ..] if KINDS.contains(&kind) => 2,
+            _ => 1,
+        };
+        if c.at.len() < deep {
+            put(&mut out, &way, own.first().cloned());
+        } else if let ["lists", id, ..] = way[..] {
+            // All but the cues.
+            let list = find(show, &["lists", id]).and_then(Value::as_object);
+            for (key, value) in list.into_iter().flatten().filter(|(k, _)| *k != "cues") {
+                put(&mut out, &["lists", id, key], Some(value.clone()));
+            }
+            put(&mut out, &["lists", id, ""], None);
+        } else {
+            let root = &way[..deep.min(way.len())];
+            put(&mut out, root, find(show, root).cloned());
+        }
+    }
+    for (way, (_, all)) in rows {
+        put(&mut out, &way, Some(Value::Array(all)));
+    }
+    // Their names and numbers, which the file can leave out.
+    for (kind, id) in things {
+        let said = find(show, &["objects", kind, "about"]);
+        let about = match said {
+            Some(said) => said.get(id).cloned(),
+            None => {
+                let holds = show.get(kind).and_then(Value::as_object);
+                let place = holds.and_then(|h| h.keys().position(|k| k == id));
+                place.map(|n| json!({ "number": n + 1, "name": id }))
+            }
+        };
+        put(&mut out, &["objects", kind, "about", id], about);
+    }
+    out
+}
+
+/// What [`walk_back`] found.
+struct Found<'a> {
+    /// What the step that is to be taken back changed.
+    parts: Vec<Edit>,
+    /// Those after it, the latest first.
+    later: Vec<Later<'a>>,
+    /// What the parts that those changed were just after it.
+    then: BTreeMap<Part, Option<Value>>,
     /// Whether the show had its own patch before it.
     own_patch: bool,
 }
 
+/// Look at the steps that lead to the show now, back to the one with this id.
+/// `steps` are those that were done, the latest first.
+fn walk_back<'a>(
+    now: &'a Show,
+    rig: &Value,
+    id: u64,
+    steps: impl Iterator<Item = Source<'a>>,
+) -> Result<Found<'a>, Refused> {
+    let lost = || Refused::new("the history does not fit the show");
+    // The show after the step that is looked at, as long as they are of this
+    // run, and then as a file.
+    let mut newer = now;
+    let mut file: Option<Value> = None;
+    let mut later = Vec::new();
+    let mut then = BTreeMap::new();
+    for source in steps {
+        let made = match source {
+            Source::State(_, made) => made,
+            Source::Kept(step) => &step.made,
+        };
+        let found = made.id == id;
+        let (parts, own_patch) = match source {
+            Source::State(show, _) => {
+                let (a, b) = differing(show, newer);
+                newer = show;
+                let parts = edits(&split(plain(&a), rig), &split(plain(&b), rig));
+                (parts, show.patch.is_some())
+            }
+            Source::Kept(step) => {
+                let value = file.get_or_insert_with(|| plain(newer));
+                let things = things(&step.changes);
+                let after = fragment(value, &step.changes, true, &things);
+                for c in &step.changes {
+                    change(value, &c.at, &c.is, &c.was).ok_or_else(lost)?;
+                }
+                if found && print(value) != step.before {
+                    return Err(lost());
+                }
+                let before = fragment(value, &step.changes, false, &things);
+                let parts = edits(&split(before, rig), &split(after, rig));
+                (parts, value.get("patch").is_some())
+            }
+        };
+        if found {
+            return Ok(Found {
+                parts,
+                later,
+                then,
+                own_patch,
+            });
+        }
+        let parts = parts.into_iter().map(|(part, was, _)| {
+            then.insert(part.clone(), was);
+            part
+        });
+        later.push(Later {
+            made,
+            parts: parts.collect(),
+        });
+    }
+    Err(Refused::new("there is no such step"))
+}
+
+/// Whether a change of one of these parts can be in the way of the other.
+fn related(a: &[String], b: &[String]) -> bool {
+    let of = |p: &[String]| match p[0].as_str() {
+        "calculation" => "variable".to_string(),
+        "about" | "cue" | "cuemark" | "gone" => p[..2].join(" "),
+        section => section.to_string(),
+    };
+    of(a) == of(b)
+}
+
+/// One step that is to be taken back, in the show that there is.
+struct Back<'a> {
+    found: Found<'a>,
+    /// What [`split`] gives of the show now.
+    now: Value,
+    /// Of what has changed or gone since, as it was just after the step.
+    then: Value,
+}
+
 impl Back<'_> {
     fn is_mine(&self, part: &[String]) -> bool {
-        self.parts.iter().any(|(p, ..)| p == part)
+        self.found.parts.iter().any(|(p, ..)| p == part)
     }
 
-    /// The show `now` without the step, if nothing is in the way. `later` are the
-    /// steps that lead from the show after it to `now`.
+    fn name(&self, part: &[String]) -> String {
+        called(part, [&self.now, &self.then])
+    }
+
+    /// The latest later step that changed this part.
+    fn by(&self, part: &[String]) -> Option<&Made> {
+        let found = self.found.later.iter().find(|l| l.parts.contains(part));
+        found.map(|l| l.made)
+    }
+
+    /// Refused because of the latest later step that changed something like
+    /// one of these, or else the latest of all.
+    fn blame<'p>(&self, parts: impl Iterator<Item = &'p Part>, why: String) -> Refused {
+        let parts: Vec<&Part> = parts.collect();
+        let near = |l: &&Later| {
+            let mut all = l.parts.iter();
+            all.any(|p| parts.iter().any(|q| related(p, q)))
+        };
+        let later = &self.found.later;
+        let by = later.iter().find(near).or_else(|| later.first());
+        Refused {
+            by: by.map(|l| Box::new(l.made.clone())),
+            why: format!("which is in the way: {why}"),
+        }
+    }
+
+    /// That no later step changed what this one did. Cheap, so it comes first.
+    fn not_changed_since(&self) -> Result<(), Refused> {
+        // A later step and the one that took it back leave things as they were.
+        let later = &self.found.later;
+        let ids: BTreeSet<u64> = later.iter().map(|l| l.made.id).collect();
+        let mut cancelled = BTreeSet::new();
+        for step in later {
+            let taken = step.made.takes.filter(|t| ids.contains(t));
+            if let Some(taken) = taken.filter(|_| !cancelled.contains(&step.made.id)) {
+                cancelled.extend([step.made.id, taken]);
+            }
+        }
+        for step in later.iter().filter(|l| !cancelled.contains(&l.made.id)) {
+            if let Some(part) = step.parts.iter().find(|p| self.is_mine(p)) {
+                return Err(Refused {
+                    by: Some(Box::new(step.made.clone())),
+                    why: format!("which changed {} too", self.name(part)),
+                });
+            }
+        }
+        for (part, _, is) in &self.found.parts {
+            if get(&self.now, part) != is.as_ref() {
+                let name = self.name(part);
+                return Err(Refused::new(format!("{name} has changed since")));
+            }
+        }
+        Ok(())
+    }
+
+    /// The show without the step, if nothing is in the way.
     fn without(
         &self,
-        now: &Value,
-        later: &[Later],
-        load: &impl Fn(&str) -> Result<Show, String>,
-    ) -> Result<Show, String> {
-        let mut new = now.clone();
-        for (part, was, _) in &self.parts {
+        rig: &Value,
+        own_patch: bool,
+        load: impl Fn(&str) -> Result<Show, String>,
+    ) -> Result<Show, Refused> {
+        let mut new = self.now.clone();
+        for (part, was, _) in &self.found.parts {
             set(&mut new, part, was.clone());
         }
         self.holds_together(&new)?;
-        self.nothing_needed(now, &new, later)?;
-        let show = load(&join(&new, self.rig, self.own_patch).to_string())?;
+        self.nothing_needed(&new)?;
+        let mine = || self.found.parts.iter().map(|(p, ..)| p);
+        let show = load(&join(&new, rig, own_patch).to_string());
+        let show = show.map_err(|why| self.blame(mine(), why))?;
         // Loading puts some things right, which would change what others did.
-        let loaded = split(plain(&show), self.rig);
+        let loaded = split(plain(&show), rig);
         match changed(&new, &loaded).first() {
             None => Ok(show),
-            Some(part) => Err(format!(
-                "{} would not stay as it is",
-                called(part, [&loaded, &new])
-            )),
+            Some(part) => {
+                let why = format!("{} would not stay as it is", self.name(part));
+                Err(match self.by(part) {
+                    Some(by) => Refused {
+                        by: Some(Box::new(by.clone())),
+                        why: format!("which is in the way: {why}"),
+                    },
+                    None => self.blame(mine(), why),
+                })
+            }
         }
     }
 
     /// That nothing made later needs what would go, and nothing that would come
     /// back needs what has gone later.
-    fn nothing_needed(&self, now: &Value, new: &Value, later: &[Later]) -> Result<(), String> {
-        let touched: BTreeSet<&Part> = later
+    fn nothing_needed(&self, new: &Value) -> Result<(), Refused> {
+        let touched: BTreeSet<&Part> = self
+            .found
+            .later
             .iter()
-            .flat_map(|l| l.parts.iter().map(|(p, _)| p))
+            .flat_map(|l| &l.parts)
             .filter(|p| !self.is_mine(p))
             .collect();
-        let name = |part: &[String]| called(part, [&self.after, now]);
-        for (part, was, is) in &self.parts {
+        let needs = |by: &[String], user: &[String], used: &[String]| Refused {
+            by: self.by(by).map(|m| Box::new(m.clone())),
+            why: format!(
+                "which is in the way: {} needs {}",
+                self.name(user),
+                self.name(used)
+            ),
+        };
+        for (part, was, is) in &self.found.parts {
             let Some(is) = is else { continue };
             for token in goes(part, is, was.as_ref()) {
                 for other in &touched {
@@ -877,19 +1286,19 @@ impl Back<'_> {
                         continue;
                     };
                     if other.last().is_some_and(|k| token.id(k)) || token.in_value(value) {
-                        return Err(format!("{} needs {}", name(other), name(part)));
+                        return Err(needs(other, other, part));
                     }
                 }
             }
         }
         for other in &touched {
-            let Some(was) = get(&self.after, other) else {
+            let Some(Some(was)) = self.found.then.get(*other) else {
                 continue;
             };
             for token in goes(other, was, get(new, other)) {
-                for (part, back, _) in &self.parts {
+                for (part, back, _) in &self.found.parts {
                     if back.as_ref().is_some_and(|v| token.in_value(v)) {
-                        return Err(format!("{} needs {}", name(part), name(other)));
+                        return Err(needs(other, part, other));
                     }
                 }
             }
@@ -898,13 +1307,13 @@ impl Back<'_> {
     }
 
     /// What loading a show does not look at, or would only make up.
-    fn holds_together(&self, new: &Value) -> Result<(), String> {
+    fn holds_together(&self, new: &Value) -> Result<(), Refused> {
         let has = |way: &[&str]| find(new, way).is_some();
         let filled = |section: &str, list: &str| {
             let all = find(new, &[section, list]).and_then(Value::as_object);
             all.is_some_and(|all| !all.is_empty())
         };
-        for (part, ..) in &self.parts {
+        for (part, ..) in &self.found.parts {
             let words: Vec<&str> = part.iter().map(String::as_str).collect();
             let wrong = match words[..] {
                 ["about", kind, id] => has(&[kind, id]) != has(&words),
@@ -920,132 +1329,47 @@ impl Back<'_> {
                 _ => false,
             };
             if wrong {
-                let name = called(part, [new, &self.after]);
-                return Err(format!("{name} would be left with only a part of it"));
+                let why = format!("{} would be left with only a part of it", self.name(part));
+                // What it goes with: the same id, or the list and what is in it.
+                let id = part.last();
+                let goes_with = |p: &&Part| p.iter().skip(1).any(|k| Some(k) == id);
+                let mut all = self.found.later.iter().flat_map(|l| &l.parts);
+                let near = all.find(goes_with).unwrap_or(part);
+                return Err(self.blame([near].into_iter(), why));
             }
         }
         Ok(())
     }
 }
 
-/// Go from the show now back to just after the step with this id. Gives that
-/// step and those after it, the latest first. `steps` are those that were done,
-/// the latest first.
-fn walk_back<'a>(
-    now: Value,
-    rig: &'a Value,
-    id: u64,
-    steps: impl Iterator<Item = Source<'a>>,
-) -> Result<(Back<'a>, Vec<Later<'a>>), Refused> {
-    let lost = || Refused::new("the history does not fit the show");
-    let mut value = now;
-    let mut here = split(value.clone(), rig);
-    let mut later = Vec::new();
-    for source in steps {
-        let made = match source {
-            Source::State(_, made) => made,
-            Source::Kept(step) => &step.made,
-        };
-        let found = made.id == id;
-        match source {
-            Source::State(show, _) => value = plain(show),
-            Source::Kept(step) => {
-                for c in &step.changes {
-                    change(&mut value, &c.at, &c.is, &c.was).ok_or_else(lost)?;
-                }
-                if found && print(&value) != step.before {
-                    return Err(lost());
-                }
-            }
-        }
-        let own_patch = match source {
-            Source::State(show, _) => show.patch.is_some(),
-            Source::Kept(_) => value.get("patch").is_some(),
-        };
-        let before = split(value.clone(), rig);
-        let parts = changed(&before, &here).into_iter();
-        if found {
-            let parts = parts.map(|p| {
-                let (was, is) = (get(&before, &p).cloned(), get(&here, &p).cloned());
-                (p, was, is)
-            });
-            let back = Back {
-                rig,
-                parts: parts.collect(),
-                after: here,
-                own_patch,
-            };
-            return Ok((back, later));
-        }
-        let parts = parts.map(|p| {
-            let is = get(&here, &p).cloned();
-            (p, is)
-        });
-        later.push(Later {
-            made,
-            parts: parts.collect(),
-        });
-        here = before;
-    }
-    Err(Refused::new("there is no such step"))
-}
-
 /// The show `now` with the step with this id taken back. `steps` are those that
 /// were done, the latest first. `load` checks a show as one that is opened.
 pub(crate) fn take_back<'a>(
-    now: &Show,
-    rig: &'a Value,
+    now: &'a Show,
+    rig: &Value,
     id: u64,
     steps: impl Iterator<Item = Source<'a>>,
     load: impl Fn(&str) -> Result<Show, String>,
 ) -> Result<Show, Refused> {
-    let value = plain(now);
-    let now = split(value.clone(), rig);
-    let (back, later) = walk_back(value, rig, id, steps)?;
-    if back.parts.is_empty() {
+    let found = walk_back(now, rig, id, steps)?;
+    if found.parts.is_empty() {
         return Err(Refused::new("that step changed nothing in the show"));
     }
-    // A later step and the one that took it back leave things as they were.
-    let ids: BTreeSet<u64> = later.iter().map(|l| l.made.id).collect();
-    let mut cancelled = BTreeSet::new();
-    for step in &later {
-        let taken = step.made.takes.filter(|t| ids.contains(t));
-        if let Some(taken) = taken.filter(|_| !cancelled.contains(&step.made.id)) {
-            cancelled.extend([step.made.id, taken]);
-        }
+    // Its own patch stays, or the show would follow the rig that it is opened
+    // with.
+    let own_patch = now.patch.is_some() || found.own_patch;
+    let mut then = json!({});
+    let mine = found.parts.iter().map(|(p, _, is)| (p, is));
+    for (part, value) in found.then.iter().chain(mine) {
+        set(&mut then, part, value.clone());
     }
-    for step in later.iter().filter(|l| !cancelled.contains(&l.made.id)) {
-        if let Some((part, _)) = step.parts.iter().find(|(p, _)| back.is_mine(p)) {
-            return Err(Refused {
-                by: Some(Box::new(step.made.clone())),
-                why: format!("which changed {} too", called(part, [&now, &back.after])),
-            });
-        }
-    }
-    for (part, _, is) in &back.parts {
-        if get(&now, part) != is.as_ref() {
-            let name = called(part, [&now, &back.after]);
-            return Err(Refused::new(format!("{name} has changed since")));
-        }
-    }
-    let why = match back.without(&now, &later, &load) {
-        Ok(show) => return Ok(show),
-        Err(why) => why,
+    let back = Back {
+        found,
+        now: split(plain(now), rig),
+        then,
     };
-    // Find the first later step with which it cannot be done.
-    let mut then = back.after.clone();
-    for (i, step) in later.iter().enumerate().rev() {
-        for (part, is) in &step.parts {
-            set(&mut then, part, is.clone());
-        }
-        if let Err(why) = back.without(&then, &later[i..], &load) {
-            return Err(Refused {
-                by: Some(Box::new(step.made.clone())),
-                why: format!("which is in the way: {why}"),
-            });
-        }
-    }
-    Err(Refused::new(why))
+    back.not_changed_since()?;
+    back.without(rig, own_patch, load)
 }
 
 /// The steps of now, to turn into text somewhere else.
