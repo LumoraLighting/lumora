@@ -419,7 +419,8 @@ type Edit = (Part, Option<Value>, Option<Value>);
 /// A step after the one that is to be taken back.
 struct Later<'a> {
     made: &'a Made,
-    parts: BTreeSet<Part>,
+    /// The parts that it changed, as they were before it.
+    parts: BTreeMap<Part, Option<Value>>,
 }
 
 /// The kinds of things that have a name and a number next to what they hold.
@@ -837,6 +838,20 @@ fn goes(part: &[String], was: &Value, now: Option<&Value>) -> Vec<Token> {
     out
 }
 
+/// Whether some group or cue list has the tag, so that a master over it still
+/// has something.
+fn carried(split: &Value, tag: &str) -> bool {
+    let has = |thing: &Value| {
+        let tags = thing.get("tags").and_then(Value::as_array);
+        let mut tags = tags.into_iter().flatten().filter_map(Value::as_str);
+        tags.any(|t| same_tag(t, tag))
+    };
+    [&["about", "groups"][..], &["list"]].iter().any(|way| {
+        let all = find(split, way).and_then(Value::as_object);
+        all.is_some_and(|all| all.values().any(has))
+    })
+}
+
 /// What to call a part.
 fn called(part: &[String], split: [&Value; 2]) -> String {
     let look = |way: &[&str]| split.iter().find_map(|s| find(s, way));
@@ -1137,8 +1152,8 @@ fn walk_back<'a>(
             });
         }
         let parts = parts.into_iter().map(|(part, was, _)| {
-            then.insert(part.clone(), was);
-            part
+            then.insert(part.clone(), was.clone());
+            (part, was)
         });
         later.push(Later {
             made,
@@ -1148,15 +1163,9 @@ fn walk_back<'a>(
     Err(Refused::new("there is no such step"))
 }
 
-/// Whether a change of one of these parts can be in the way of the other.
-fn related(a: &[String], b: &[String]) -> bool {
-    let of = |p: &[String]| match p[0].as_str() {
-        "calculation" => "variable".to_string(),
-        "about" | "cue" | "cuemark" | "gone" => p[..2].join(" "),
-        section => section.to_string(),
-    };
-    of(a) == of(b)
-}
+/// The most later steps that are tried one by one to find which makes the show
+/// not load. Before those of earlier ones the rest is halved.
+const TRIED: usize = 24;
 
 /// One step that is to be taken back, in the show that there is.
 struct Back<'a> {
@@ -1176,28 +1185,6 @@ impl Back<'_> {
         called(part, [&self.now, &self.then])
     }
 
-    /// The latest later step that changed this part.
-    fn by(&self, part: &[String]) -> Option<&Made> {
-        let found = self.found.later.iter().find(|l| l.parts.contains(part));
-        found.map(|l| l.made)
-    }
-
-    /// Refused because of the latest later step that changed something like
-    /// one of these, or else the latest of all.
-    fn blame<'p>(&self, parts: impl Iterator<Item = &'p Part>, why: String) -> Refused {
-        let parts: Vec<&Part> = parts.collect();
-        let near = |l: &&Later| {
-            let mut all = l.parts.iter();
-            all.any(|p| parts.iter().any(|q| related(p, q)))
-        };
-        let later = &self.found.later;
-        let by = later.iter().find(near).or_else(|| later.first());
-        Refused {
-            by: by.map(|l| Box::new(l.made.clone())),
-            why: format!("which is in the way: {why}"),
-        }
-    }
-
     /// That no later step changed what this one did. Cheap, so it comes first.
     fn not_changed_since(&self) -> Result<(), Refused> {
         // A later step and the one that took it back leave things as they were.
@@ -1211,7 +1198,7 @@ impl Back<'_> {
             }
         }
         for step in later.iter().filter(|l| !cancelled.contains(&l.made.id)) {
-            if let Some(part) = step.parts.iter().find(|p| self.is_mine(p)) {
+            if let Some(part) = step.parts.keys().find(|p| self.is_mine(p)) {
                 return Err(Refused {
                     by: Some(Box::new(step.made.clone())),
                     why: format!("which changed {} too", self.name(part)),
@@ -1227,66 +1214,125 @@ impl Back<'_> {
         Ok(())
     }
 
-    /// The show without the step, if nothing is in the way.
-    fn without(
-        &self,
-        rig: &Value,
-        own_patch: bool,
-        load: impl Fn(&str) -> Result<Show, String>,
-    ) -> Result<Show, Refused> {
-        let mut new = self.now.clone();
+    /// The show `at` without the step.
+    fn reverted(&self, at: &Value) -> Value {
+        let mut new = at.clone();
         for (part, was, _) in &self.found.parts {
             set(&mut new, part, was.clone());
         }
+        new
+    }
+
+    /// Whether the step can be taken out of the show `at`, as far as that can be
+    /// seen without loading it. `later` are the steps that led there.
+    fn fits(&self, at: &Value, later: &[Later]) -> Result<Value, String> {
+        let new = self.reverted(at);
         self.holds_together(&new)?;
-        self.nothing_needed(&new)?;
-        let mine = || self.found.parts.iter().map(|(p, ..)| p);
-        let show = load(&join(&new, rig, own_patch).to_string());
-        let show = show.map_err(|why| self.blame(mine(), why))?;
+        self.nothing_needed(&new, later)?;
+        Ok(new)
+    }
+
+    /// The show `at` without the step, if nothing is in the way.
+    fn without(
+        &self,
+        at: &Value,
+        later: &[Later],
+        rig: &Value,
+        own_patch: bool,
+        load: &impl Fn(&str) -> Result<Show, String>,
+    ) -> Result<Show, String> {
+        let new = self.fits(at, later)?;
+        let show = load(&join(&new, rig, own_patch).to_string())?;
         // Loading puts some things right, which would change what others did.
         let loaded = split(plain(&show), rig);
         match changed(&new, &loaded).first() {
             None => Ok(show),
-            Some(part) => {
-                let why = format!("{} would not stay as it is", self.name(part));
-                Err(match self.by(part) {
-                    Some(by) => Refused {
-                        by: Some(Box::new(by.clone())),
-                        why: format!("which is in the way: {why}"),
-                    },
-                    None => self.blame(mine(), why),
-                })
+            Some(part) => Err(format!("{} would not stay as it is", self.name(part))),
+        }
+    }
+
+    /// Refused for `why`, naming the later step without which it could be done.
+    /// The later steps are taken out one by one, the latest first. `check` says
+    /// whether it can be done in the show that there then is.
+    fn blame(
+        &self,
+        why: String,
+        most: usize,
+        check: impl Fn(&Value, &[Later]) -> Result<(), String>,
+    ) -> Refused {
+        let later = &self.found.later;
+        // The show with the latest `n` steps taken out.
+        let out = |at: &mut Value, from: usize, n: usize| {
+            for step in &later[from..n] {
+                for (part, was) in &step.parts {
+                    set(at, part, was.clone());
+                }
             }
+        };
+        let found = |n: usize, why: &str| Refused {
+            by: Some(Box::new(later[n - 1].made.clone())),
+            why: format!("which is in the way: {why}"),
+        };
+        let mut at = self.now.clone();
+        let mut last = why.clone();
+        let tried = later.len().min(most);
+        for n in 1..=tried {
+            out(&mut at, n - 1, n);
+            match check(&at, &later[n..]) {
+                Ok(()) => return found(n, &last),
+                Err(e) => last = e,
+            }
+        }
+        // It cannot be done with `low` taken out, and can with `high`.
+        let (mut low, mut high) = (tried, later.len());
+        let mut all = at.clone();
+        out(&mut all, low, high);
+        if low < high && check(&all, &[]).is_ok() {
+            while high - low > 1 {
+                let middle = low + (high - low) / 2;
+                let mut some = at.clone();
+                out(&mut some, tried, middle);
+                match check(&some, &later[middle..]) {
+                    Ok(()) => high = middle,
+                    Err(e) => (low, last) = (middle, e),
+                }
+            }
+            return found(high, &last);
+        }
+        match later.is_empty() {
+            true => Refused::new(why),
+            false => Refused::new(format!(
+                "{why}. Which later step is in the way cannot be told"
+            )),
         }
     }
 
     /// That nothing made later needs what would go, and nothing that would come
     /// back needs what has gone later.
-    fn nothing_needed(&self, new: &Value) -> Result<(), Refused> {
-        let touched: BTreeSet<&Part> = self
-            .found
-            .later
+    fn nothing_needed(&self, new: &Value, later: &[Later]) -> Result<(), String> {
+        let touched: BTreeSet<&Part> = later
             .iter()
-            .flat_map(|l| &l.parts)
+            .flat_map(|l| l.parts.keys())
             .filter(|p| !self.is_mine(p))
             .collect();
-        let needs = |by: &[String], user: &[String], used: &[String]| Refused {
-            by: self.by(by).map(|m| Box::new(m.clone())),
-            why: format!(
-                "which is in the way: {} needs {}",
-                self.name(user),
-                self.name(used)
-            ),
+        let needs = |user: &[String], used: &[String]| {
+            format!("{} needs {}", self.name(user), self.name(used))
+        };
+        // A tag is only gone when nothing has it.
+        let gone = |part: &[String], was: &Value, now: Option<&Value>| {
+            let mut all = goes(part, was, now);
+            all.retain(|t| !matches!(t, Token::Tag(tag) if carried(new, tag)));
+            all
         };
         for (part, was, is) in &self.found.parts {
             let Some(is) = is else { continue };
-            for token in goes(part, is, was.as_ref()) {
+            for token in gone(part, is, was.as_ref()) {
                 for other in &touched {
                     let Some(value) = get(new, other) else {
                         continue;
                     };
                     if other.last().is_some_and(|k| token.id(k)) || token.in_value(value) {
-                        return Err(needs(other, other, part));
+                        return Err(needs(other, part));
                     }
                 }
             }
@@ -1295,10 +1341,10 @@ impl Back<'_> {
             let Some(Some(was)) = self.found.then.get(*other) else {
                 continue;
             };
-            for token in goes(other, was, get(new, other)) {
+            for token in gone(other, was, get(new, other)) {
                 for (part, back, _) in &self.found.parts {
                     if back.as_ref().is_some_and(|v| token.in_value(v)) {
-                        return Err(needs(other, part, other));
+                        return Err(needs(part, other));
                     }
                 }
             }
@@ -1307,7 +1353,7 @@ impl Back<'_> {
     }
 
     /// What loading a show does not look at, or would only make up.
-    fn holds_together(&self, new: &Value) -> Result<(), Refused> {
+    fn holds_together(&self, new: &Value) -> Result<(), String> {
         let has = |way: &[&str]| find(new, way).is_some();
         let filled = |section: &str, list: &str| {
             let all = find(new, &[section, list]).and_then(Value::as_object);
@@ -1329,13 +1375,8 @@ impl Back<'_> {
                 _ => false,
             };
             if wrong {
-                let why = format!("{} would be left with only a part of it", self.name(part));
-                // What it goes with: the same id, or the list and what is in it.
-                let id = part.last();
-                let goes_with = |p: &&Part| p.iter().skip(1).any(|k| Some(k) == id);
-                let mut all = self.found.later.iter().flat_map(|l| &l.parts);
-                let near = all.find(goes_with).unwrap_or(part);
-                return Err(self.blame([near].into_iter(), why));
+                let name = self.name(part);
+                return Err(format!("{name} would be left with only a part of it"));
             }
         }
         Ok(())
@@ -1369,7 +1410,15 @@ pub(crate) fn take_back<'a>(
         then,
     };
     back.not_changed_since()?;
-    back.without(rig, own_patch, load)
+    let later = &back.found.later;
+    // What can be seen without loading is cheap, so every step can be tried.
+    if let Err(why) = back.fits(&back.now, later) {
+        let check = |at: &Value, later: &[Later]| back.fits(at, later).map(drop);
+        return Err(back.blame(why, later.len(), check));
+    }
+    let load = |at: &Value, later: &[Later]| back.without(at, later, rig, own_patch, &load);
+    load(&back.now, later)
+        .map_err(|why| back.blame(why, TRIED, |at, later| load(at, later).map(drop)))
 }
 
 /// The steps of now, to turn into text somewhere else.

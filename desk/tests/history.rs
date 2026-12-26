@@ -528,3 +528,71 @@ fn taking_back_does_not_write_the_show_for_each_step() {
         assert!(took < opening * 15, "{took:?}, opening {opening:?}");
     }
 }
+
+/// Each of these is done by another user, and the step before them is refused,
+/// naming the one of `culprit`.
+fn blamed(set_up: &[&str], target: &str, later: &[(&str, &str)], culprit: &str) {
+    let mut r = open("[]");
+    run(&mut r, set_up);
+    run(&mut r, &[target]);
+    let id = step(&r, target);
+    let mut who = "";
+    for (user, line) in later {
+        r.set_who(user);
+        run(&mut r, &[line]);
+        if *line == culprit {
+            who = user;
+        }
+    }
+    for mut r in [again(&r), r] {
+        refused(&mut r, id, who, culprit);
+    }
+}
+
+#[test]
+fn the_step_that_is_in_the_way_is_named() {
+    // What is used, not what was done with the user of it afterwards.
+    blamed(
+        &["f 1", "cyan 20"],
+        "preset Warm",
+        &[("Robin", "store 1"), ("Alex", "name 1 House")],
+        "store 1",
+    );
+    // What took the number, not what came after.
+    blamed(
+        &["f 1", "dimmer 10", "store 1", "dimmer 20", "store 2"],
+        "renumber 2 2.5",
+        &[("Robin", "store 2"), ("Alex", "store 7")],
+        "store 2",
+    );
+    blamed(
+        &["f 1", "dimmer 10", "store 1", "list 2 Chase", "list 1"],
+        "curve Soft 0 0 50 20 100 100",
+        &[("Robin", "fader Soft 1"), ("Alex", "release 2 1")],
+        "fader Soft 1",
+    );
+    // Also far back, behind many steps.
+    let many: Vec<String> = (0..40).map(|n| format!("name 1 Storm {n}")).collect();
+    let mut later = vec![("Robin", "store 2")];
+    later.extend(many.iter().map(|line| ("Alex", line.as_str())));
+    blamed(
+        &["f 1", "dimmer 10", "store 1", "dimmer 20", "store 2"],
+        "renumber 2 2.5",
+        &later,
+        "store 2",
+    );
+}
+
+#[test]
+fn a_tag_that_something_else_has_can_be_taken_back() {
+    let mut r = open("[]");
+    run(&mut r, &["f 1", "group Front", "f 2", "group Back"]);
+    run(&mut r, &["tag group Front big"]);
+    let front = step(&r, "tag group Front big");
+    run(&mut r, &["tag group Back big", "submaster Big"]);
+    run(&mut r, &["scope Big add tag big"]);
+    let back = step(&r, "tag group Back big");
+    r.take_back(front, 0).unwrap();
+    // Now the other is the only one, since the first was taken back.
+    refused(&mut r, back, "Kim", "take back: tag group Front big");
+}
