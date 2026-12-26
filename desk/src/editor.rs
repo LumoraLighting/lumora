@@ -32,7 +32,7 @@ use crate::snapshots::{self, Playing};
 use crate::songs::{self, Song};
 use crate::sound::{Band, Follow, GAIN, MAX_GAIN};
 use crate::trash::{Thrown, What};
-use crate::users::{self, Held, Limit, Names, Part};
+use crate::users::{self, Limit, Names, Part};
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS, MAX_TIME_US};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT};
@@ -2691,10 +2691,9 @@ impl Editor {
     }
 
     /// The limit that `items` says, for the user with this name, and what to
-    /// tell about it. Groups and lists get a mark in the show, see
-    /// [`users`], which is one undo step.
+    /// tell about it. The show stays as it is.
     pub(crate) fn limit(
-        &mut self,
+        &self,
         user: &str,
         part: Part,
         items: &str,
@@ -2707,22 +2706,20 @@ impl Editor {
             }
             Part::Units => {
                 let groups = self.state.show.groups.iter();
-                let all: Vec<Limited> = groups
+                let all: Vec<Limited<String>> = groups
                     .map(|(id, o)| Limited {
                         id: id.clone(),
                         number: o.about.number,
                         name: Some(o.about.name.clone()),
                         called: format!("group {} {}", o.about.number, o.about.name),
-                        mark: mark_of(&o.about.marks),
                     })
                     .collect();
-                let (held, called) = self.hold_all("group", &all, items)?;
-                (Limit::Units(held), called)
+                let (ids, called) = held("group", &all, items)?;
+                (Limit::Units(ids), called)
             }
             Part::Lists => {
-                let all = self.limited_lists();
-                let (held, called) = self.hold_all("list", &all, items)?;
-                (Limit::Lists(held), called)
+                let (ids, called) = held("list", &self.limited_lists(), items)?;
+                (Limit::Lists(ids), called)
             }
         };
         let what = part.word();
@@ -2733,72 +2730,30 @@ impl Editor {
         Ok((limit, said))
     }
 
-    /// What the groups and lists that can be in a limit are called.
+    /// What the groups and lists are called.
     pub(crate) fn limit_names(&self) -> Names {
-        let mut names = Names::default();
-        for (id, o) in self.state.show.groups.iter() {
-            if let Some(mark) = mark_of(&o.about.marks) {
-                let called = format!("group {} {}", o.about.number, o.about.name);
-                let id = id.clone();
-                names.groups.insert(Held { id, mark }, called);
-            }
+        let groups = self.state.show.groups.iter();
+        let group = |(id, o): (&String, &objects::Object<_>)| {
+            let called = format!("group {} {}", o.about.number, o.about.name);
+            (id.clone(), called)
+        };
+        let lists = self.limited_lists().into_iter();
+        Names {
+            groups: groups.map(group).collect(),
+            lists: lists.map(|l| (l.id, l.called)).collect(),
         }
-        for list in self.limited_lists() {
-            if let Some(mark) = list.mark {
-                let id = list.id;
-                names.lists.insert(Held { id, mark }, list.called);
-            }
-        }
-        names
     }
 
-    fn limited_lists(&self) -> Vec<Limited> {
+    fn limited_lists(&self) -> Vec<Limited<u64>> {
         let lists = self.state.show.ordered().into_iter();
         lists
             .map(|(id, list)| Limited {
-                id: id.to_string(),
+                id: *id,
                 number: list.number,
                 name: list.name.clone(),
                 called: call_list(list),
-                mark: mark_of(&list.marks),
             })
             .collect()
-    }
-
-    /// Find the groups or lists that `items` says, and mark those without one.
-    fn hold_all(
-        &mut self,
-        kind: &str,
-        all: &[Limited],
-        items: &str,
-    ) -> Result<(Option<Vec<Held>>, Option<String>), String> {
-        let Some(found) = find_limited(kind, all, items)? else {
-            return Ok((None, None));
-        };
-        let mut held = Vec::new();
-        let mut new = Vec::new();
-        for one in &found {
-            let mark = match &one.mark {
-                Some(mark) => mark.clone(),
-                None => {
-                    let mark = users::new_mark()?;
-                    new.push((one.number.to_string(), mark.clone()));
-                    mark
-                }
-            };
-            let id = one.id.clone();
-            held.push(Held { id, mark });
-        }
-        if !new.is_empty() {
-            self.edit(|s, _, _| {
-                for (number, mark) in &new {
-                    s.mark(kind, number, |marks| marks.tag(mark))?;
-                }
-                Ok(String::new())
-            })?;
-        }
-        let called: Vec<&str> = found.iter().map(|f| f.called.as_str()).collect();
-        Ok((Some(held), Some(called.join(", "))))
     }
 
     /// A user on the network works from now on, in the programmer `hand`, see
@@ -6661,31 +6616,42 @@ fn find_hand(hands: &Hands, word: &str) -> Result<u64, String> {
 }
 
 /// A group or cue list, as far as a limit of a user needs it.
-struct Limited {
-    id: String,
+struct Limited<I> {
+    id: I,
     number: u64,
     name: Option<String>,
     called: String,
-    mark: Option<String>,
 }
 
-fn mark_of(marks: &Marks) -> Option<String> {
-    marks.tags.iter().find(|t| users::is_mark(t)).cloned()
+/// The ids of a limit, and what they are called. `None` is no limit.
+type HeldIds<I> = (Option<Vec<I>>, Option<String>);
+
+fn held<I: Clone + PartialEq>(
+    kind: &str,
+    all: &[Limited<I>],
+    items: &str,
+) -> Result<HeldIds<I>, String> {
+    let Some(found) = find_limited(kind, all, items)? else {
+        return Ok((None, None));
+    };
+    let ids = found.iter().map(|f| f.id.clone()).collect();
+    let called: Vec<&str> = found.iter().map(|f| f.called.as_str()).collect();
+    Ok((Some(ids), Some(called.join(", "))))
 }
 
 /// The groups or lists that `items` says, by number or name, with commas
 /// between them. Numbers can also have only spaces between them. `None` is
 /// `all`. Nothing is guessed: what can mean two things is refused.
-fn find_limited<'a>(
+fn find_limited<'a, I: PartialEq>(
     kind: &str,
-    all: &'a [Limited],
+    all: &'a [Limited<I>],
     items: &str,
-) -> Result<Option<Vec<&'a Limited>>, String> {
+) -> Result<Option<Vec<&'a Limited<I>>>, String> {
     let items: Vec<&str> = items.split(',').map(str::trim).collect();
     if items.iter().any(|i| objects::plain(i).is_empty()) {
         return Err(format!("put one {kind} before and after each comma"));
     }
-    let called = |l: &Limited, text: &str| {
+    let called = |l: &Limited<I>, text: &str| {
         let name = l.name.as_deref().map(objects::plain);
         name.is_some_and(|n| n == objects::plain(text))
     };
@@ -6702,7 +6668,7 @@ fn find_limited<'a>(
         };
     }
     // A name with a comma in it would be read as more than one.
-    let comma = |l: &&Limited| l.name.as_ref().is_some_and(|n| n.contains([',', '+']));
+    let comma = |l: &&Limited<I>| l.name.as_ref().is_some_and(|n| n.contains([',', '+']));
     for one in all.iter().filter(comma) {
         for from in 0..items.len() {
             if (from + 2..=items.len()).any(|to| called(one, &items[from..to].join(" "))) {
@@ -6713,7 +6679,7 @@ fn find_limited<'a>(
             }
         }
     }
-    let mut found: Vec<&Limited> = Vec::new();
+    let mut found: Vec<&Limited<I>> = Vec::new();
     for item in items {
         let digits = |w: &str| w.bytes().all(|b| b.is_ascii_digit());
         // Unless something is called all of it.
@@ -6724,7 +6690,7 @@ fn find_limited<'a>(
         };
         for word in words {
             let number = word.parse::<u64>().ok();
-            let fits = |l: &&Limited| Some(l.number) == number || called(l, word);
+            let fits = |l: &&Limited<I>| Some(l.number) == number || called(l, word);
             let mut fitting = all.iter().filter(fits);
             let one = fitting.next().ok_or_else(|| format!("no {kind} {word}"))?;
             if let Some(other) = fitting.next() {

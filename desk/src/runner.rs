@@ -2166,7 +2166,7 @@ impl Runner {
         match users::reading(words, &names)? {
             users::Reading::Plain(order) => order.ok_or_else(|| actions::wrong_use("user"))?,
             users::Reading::Limit { user, part, items } => {
-                // It marks the show, so not for anyone else.
+                // Also not by way of a macro or an input.
                 if self.user.is_some() || self.from_input {
                     return Err("only the person at the computer can do this".into());
                 }

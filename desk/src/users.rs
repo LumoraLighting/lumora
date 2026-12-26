@@ -7,10 +7,10 @@
 //!
 //! A user can be limited to some groups of units, families of attributes and
 //! cue lists. Without a limit they have all, and with an empty one nothing.
-//! Ids of groups and lists are small numbers that each show gives again, so the
-//! show also has a tag with a random mark on each that is in a limit. One is
-//! only meant if both the id and the mark are its own. Nothing goes by the
-//! limits yet.
+//! They have the ids of groups and lists, and nothing is put in the show. One
+//! that the open show does not have gives nothing. Shows give the same ids, so
+//! in another show, or after Undo, an id can be that of another group or list,
+//! which is then the limit. Nothing goes by the limits yet.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -42,27 +42,19 @@ pub enum Order {
     },
 }
 
-/// A group or cue list in a limit: its id, and the mark that the show has on it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Held {
-    pub id: String,
-    pub mark: String,
-}
-
 /// A new limit of one kind. `None` takes it away.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Limit {
-    Units(Option<Vec<Held>>),
+    Units(Option<Vec<String>>),
     Attributes(Option<Vec<String>>),
-    Lists(Option<Vec<Held>>),
+    Lists(Option<Vec<u64>>),
 }
 
-/// The groups and cue lists of a show that can be in a limit, as they are called.
+/// What the groups and cue lists of a show are called, by id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Names {
-    pub groups: BTreeMap<Held, String>,
-    pub lists: BTreeMap<Held, String>,
+    pub groups: BTreeMap<String, String>,
+    pub lists: BTreeMap<u64, String>,
 }
 
 /// What a limit is on.
@@ -149,21 +141,6 @@ pub(crate) fn reading(words: &str, users: &[String]) -> Result<Reading, String> 
     }
 }
 
-/// How the tag begins that marks a group or list that is in a limit.
-const MARK: &str = "limit-";
-
-/// A new mark, from the secure random source.
-pub(crate) fn new_mark() -> Result<String, String> {
-    Ok(format!("{MARK}{}", &new_key()?[..16]))
-}
-
-/// Whether this tag is one that [`new_mark`] makes.
-pub(crate) fn is_mark(tag: &str) -> bool {
-    let hex = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
-    let rest = tag.strip_prefix(MARK);
-    rest.is_some_and(|r| r.len() == 16 && r.bytes().all(hex))
-}
-
 /// `add NAME look|play|change` or `remove NAME`. A name can have spaces.
 pub fn order(words: &str) -> Option<Result<Order, String>> {
     let (what, rest) = words.trim().split_once(char::is_whitespace)?;
@@ -218,41 +195,47 @@ struct User {
     key: String,
     // Without a limit they are left out, so that older versions can read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    units: Option<Vec<Held>>,
+    units: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     attributes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    lists: Option<Vec<Held>>,
+    lists: Option<Vec<u64>>,
 }
 
 /// The line of a user in `users`.
 fn line(user: &User, names: &Names) -> String {
     let mut line = format!("{}: may {}", user.name, user.role.word());
-    let held = |part: &str, all: &Option<Vec<Held>>, names: &BTreeMap<Held, String>| {
-        let all = all.as_ref()?;
-        let here: Vec<&str> = all
-            .iter()
-            .filter_map(|h| names.get(h).map(String::as_str))
-            .collect();
-        let gone = all.len() - here.len();
-        let text = match (here.is_empty(), gone) {
-            (true, 0) => "nothing".to_string(),
-            (true, _) => format!("nothing ({gone} not in this show)"),
-            (false, 0) => here.join(", "),
-            (false, _) => format!("{} ({gone} not in this show)", here.join(", ")),
-        };
-        Some(format!("; {part}: {text}"))
-    };
-    line.extend(held("units", &user.units, &names.groups));
-    if let Some(all) = &user.attributes {
-        let text = match all.is_empty() {
-            true => "nothing".to_string(),
-            false => all.join(", "),
-        };
-        line += &format!("; attributes: {text}");
+    let units = user.units.as_ref().map(|all| held(all, &names.groups));
+    let attributes = user.attributes.as_ref().map(|all| match all.is_empty() {
+        true => "nothing".to_string(),
+        false => all.join(", "),
+    });
+    let lists = user.lists.as_ref().map(|all| held(all, &names.lists));
+    for (part, text) in [
+        ("units", units),
+        ("attributes", attributes),
+        ("lists", lists),
+    ] {
+        if let Some(text) = text {
+            line += &format!("; {part}: {text}");
+        }
     }
-    line.extend(held("lists", &user.lists, &names.lists));
     line
+}
+
+/// What a limit to these ids gives in the show with these names.
+fn held<I: Ord>(all: &[I], names: &BTreeMap<I, String>) -> String {
+    let here: Vec<&str> = all
+        .iter()
+        .filter_map(|id| names.get(id).map(String::as_str))
+        .collect();
+    let gone = all.len() - here.len();
+    match (here.is_empty(), gone) {
+        (true, 0) => "nothing".to_string(),
+        (true, _) => format!("nothing ({gone} not in this show)"),
+        (false, 0) => here.join(", "),
+        (false, _) => format!("{} ({gone} not in this show)", here.join(", ")),
+    }
 }
 
 /// An error if it is not what Lumora writes. It names entries by number only, as
@@ -267,11 +250,8 @@ fn check(all: &[User]) -> Result<(), String> {
         if user.key.len() != 2 * KEY_BYTES || !user.key.bytes().all(hex) {
             return Err(format!("the key of user {n} is not one"));
         }
-        let mut held = user.units.iter().chain(&user.lists).flatten();
         let mut families = user.attributes.iter().flatten();
-        if held.any(|h| h.id.is_empty() || !is_mark(&h.mark))
-            || families.any(|f| !GROUPS.contains(&f.as_str()))
-        {
+        if families.any(|f| !GROUPS.contains(&f.as_str())) {
             return Err(format!("user {n} has a limit that cannot be"));
         }
         for (j, other) in all[..i].iter().enumerate() {
