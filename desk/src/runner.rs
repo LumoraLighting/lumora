@@ -436,6 +436,10 @@ pub struct Runner {
     user: Option<String>,
     /// Whether what is done now is only tried, see [`Runner::rehearse`].
     dry: bool,
+    /// Whether the trial has left out a change of what the cue lists play.
+    unsent: bool,
+    /// The revision that the trial began at.
+    tried: u64,
     seats: HashMap<String, Seat>,
     /// Those that `programmer give` can give to.
     users: Option<users::Users>,
@@ -756,6 +760,8 @@ impl Runner {
         let mut runner = Runner {
             user: None,
             dry: false,
+            unsent: false,
+            tried: 0,
             seats: HashMap::new(),
             users: None,
             // Unlike those of an earlier start too.
@@ -2334,7 +2340,7 @@ impl Runner {
         let (waiting, song) = (self.waiting.clone(), self.song.clone());
         let macros_run = self.macros_run;
         self.editor.take_denied();
-        self.dry = true;
+        (self.dry, self.unsent, self.tried) = (true, false, self.editor.revision());
         let done = run(self);
         self.dry = false;
         let denied = self.editor.take_denied();
@@ -2364,10 +2370,35 @@ impl Runner {
 
     /// An order for a cue list, unless it is only tried.
     fn order_list(&mut self, list: u64, what: Play, now_us: i64) -> Result<(), String> {
-        if !self.dry {
-            self.link.act(Do::List(list, what), now_us)?;
+        match self.dry {
+            true => self.unsent = true,
+            false => drop(self.link.act(Do::List(list, what), now_us)?),
         }
         Ok(())
+    }
+
+    /// A trial sends nothing to the engine, so after a change it does not know
+    /// what the engine would then tell. Refuse what goes by that: what would
+    /// be tried could differ from what is done.
+    fn can_try(&mut self, word: &str, rest: &str, now_us: i64) -> Result<(), String> {
+        if !self.dry {
+            return Ok(());
+        }
+        let set = self.editor.revision() != self.tried;
+        let by = rest.split_whitespace().next() == Some("by") && self.editor.sets(word);
+        let stale = match word {
+            // What is sent, with what is set by hand.
+            "select" => self.unsent || set,
+            "update" | "snapshot" => self.unsent,
+            // What is set by hand is known, but not what a cue has taken.
+            "capture" | "aim" => self.unsent || set && !self.look(now_us)?.passed.is_empty(),
+            _ if by => self.unsent || set && !self.look(now_us)?.passed.is_empty(),
+            _ => self.unsent && EFFECTS.contains(&word),
+        };
+        match stale {
+            true => Err(self.editor.untried(word)),
+            false => Ok(()),
+        }
     }
 
     /// [`Runner::set_pages`] for a user on the network. A button with a command
@@ -2761,6 +2792,7 @@ impl Runner {
             }
             ("plugins", "") => return Ok(Reply::Plugins(Order::List)),
             ("plugin", words) => return order(words).map(Reply::Plugins),
+            ("why", _) if self.dry => return Ok(Reply::Text(String::new())),
             ("why", words) => return self.why_text(words, now_us).map(Reply::Text),
             ("help", word) => return actions::help(word).map(Reply::Text),
             ("earlier", "") => return Ok(Reply::Versions),
@@ -2817,6 +2849,7 @@ impl Runner {
     /// `snapshot SNAPSHOT`. All of it is checked before the first order, so that
     /// a refusal changes nothing.
     fn recall(&mut self, which: &str, now_us: i64) -> Result<String, String> {
+        self.can_try("snapshot", which, now_us)?;
         let (called, snapshot) = self.editor.snapshot_for_use(which)?;
         let look = self.look(now_us)?;
         let mut orders = Vec::new();
@@ -3151,6 +3184,7 @@ impl Runner {
     }
 
     fn change(&mut self, word: &str, rest: &str, now_us: i64) -> Result<String, String> {
+        self.can_try(word, rest, now_us)?;
         // Only commands about effects ask what is running.
         let running = match EFFECTS.contains(&word) {
             true => self.running(now_us)?,
@@ -3209,10 +3243,10 @@ impl Runner {
         let played = self.left_out().to_vec();
         self.tell(now_us, false)?;
         reply += &self.newly_left_out(&played);
-        if let Some((_, cue, written)) = updated {
+        if let Some((_, cue, written)) = updated.filter(|_| !self.dry) {
             reply += &self.gone_ahead(&cue, &written, now_us)?;
         }
-        if matches!(word, "store" | "update") {
+        if matches!(word, "store" | "update") && !self.dry {
             reply += &self.not_on_top(now_us)?;
         }
         if word == "output" {
@@ -3441,6 +3475,8 @@ impl Runner {
     /// `fresh` if the engine has had another one.
     fn tell(&mut self, now_us: i64, fresh: bool) -> Result<(), String> {
         if self.dry {
+            let lists = &self.editor.show().lists;
+            self.unsent |= self.editor.stored().is_some() || *lists != self.sent.lists;
             return Ok(());
         }
         let revision = Some(self.editor.revision());
@@ -4382,6 +4418,10 @@ impl Runner {
 
     /// How it goes, with this list first.
     fn status(&self, first: u64, now_us: i64) -> Result<String, String> {
+        // The engine may not know the lists of a trial.
+        if self.dry {
+            return Ok(String::new());
+        }
         let look = self.look(now_us)?;
         let lists = &self.editor.show().lists;
         let describe = |number: u64| {

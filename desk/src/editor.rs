@@ -1774,6 +1774,76 @@ pub struct Seat {
     recording: Option<Recording>,
 }
 
+/// The first part that differs of those that nobody with a limit can change.
+/// Every part of a show is named here, so that a new one gets a place too.
+fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
+    let Show {
+        // These are looked at by what is in them, see [`Editor::check_limits`].
+        lists: _,
+        lists_gone: _,
+        presets: _,
+        preset_types: _,
+        preset_shared: _,
+        deleted: _,
+        // All numbers that were given are the same.
+        engine_numbers: _,
+        patch,
+        outputs,
+        groups,
+        effects,
+        masters,
+        exempt,
+        macros,
+        songs,
+        snapshots,
+        variables,
+        keys,
+        controls,
+        places,
+        targets,
+        features,
+        families,
+        curves,
+        tempo,
+        speeds,
+        pages,
+        plugins,
+        hands,
+        midi,
+        midi_clock,
+        sound_input,
+        sound_follow,
+    } = old;
+    let other = "this part of the show";
+    let parts = [
+        (*patch == new.patch, "the patch"),
+        (*outputs == new.outputs, "the outputs"),
+        (*groups == new.groups, "the groups"),
+        (*effects == new.effects, "the effects of the library"),
+        (*masters == new.masters, "the masters"),
+        (*exempt == new.exempt, "the masters"),
+        (*macros == new.macros, "the macros"),
+        (*songs == new.songs, "the setlist"),
+        (*snapshots == new.snapshots, "the snapshots"),
+        (*variables == new.variables, "the variables"),
+        (*keys == new.keys, "the keys"),
+        (*controls == new.controls, "the inputs"),
+        (*places == new.places, "where units hang"),
+        (*targets == new.targets, "the targets"),
+        (*features == new.features, other),
+        (*families == new.families, other),
+        (*curves == new.curves, other),
+        (*tempo == new.tempo && *speeds == new.speeds, "the tempo"),
+        (*pages == new.pages && *plugins == new.plugins, other),
+        (*hands == new.hands, other),
+        (*midi == new.midi && *midi_clock == new.midi_clock, other),
+        (*sound_input == new.sound_input, other),
+        (*sound_follow == new.sound_follow, other),
+    ];
+    let differs = parts.iter().find(|(same, _)| !same);
+    differs.map(|(_, what)| *what)
+}
+
 /// [`Limits`] with the units in place of the groups.
 struct Bound {
     units: Option<BTreeSet<String>>,
@@ -1809,8 +1879,11 @@ impl Bound {
     }
 
     fn all_of_preset(&self, preset: &Preset, shared: Option<&Layers>) -> bool {
-        let shared_fits = shared
-            .is_none_or(|l| self.units.is_none() && l.all_names().all(|name| self.family(name)));
+        // A selective preset has layers with nothing in them.
+        let shared_fits = shared.is_none_or(|l| {
+            *l == Layers::default()
+                || self.units.is_none() && l.all_names().all(|name| self.family(name))
+        });
         shared_fits
             && preset.iter().all(|(attribute, level)| match level {
                 Level::All(_) => self.units.is_none() && self.family(attribute),
@@ -3113,6 +3186,12 @@ impl Editor {
         format!("your limits do not let you change {what}")
     }
 
+    /// What to say when `word` cannot be tried after the lines before it.
+    pub(crate) fn untried(&mut self, word: &str) -> String {
+        self.denied = true;
+        format!("{word} goes by what the lines before it make the light do, which cannot be tried within your limits: send it in a request of its own")
+    }
+
     /// Whether [`Editor::deny`] was called since the last time this was asked.
     pub(crate) fn take_denied(&mut self) -> bool {
         std::mem::take(&mut self.denied)
@@ -3240,35 +3319,8 @@ impl Editor {
         }
 
         let (old, new) = (&before.show, &after.show);
-        let same = [
-            (old.patch == new.patch, "the patch"),
-            (old.outputs == new.outputs, "the outputs"),
-            (old.groups == new.groups, "the groups"),
-            (old.effects == new.effects, "the effects of the library"),
-            (old.masters == new.masters, "the masters"),
-            (old.exempt == new.exempt, "the masters"),
-            (old.macros == new.macros, "the macros"),
-            (old.songs == new.songs, "the setlist"),
-            (old.snapshots == new.snapshots, "the snapshots"),
-            (old.variables == new.variables, "the variables"),
-            (old.keys == new.keys, "the keys"),
-            (old.controls == new.controls, "the inputs"),
-            (old.places == new.places, "where units hang"),
-            (old.targets == new.targets, "the targets"),
-        ];
-        if let Some((_, what)) = same.iter().find(|(same, _)| !same) {
-            return Err(what.to_string());
-        }
-        // All else but what is looked at below, also what is added later.
-        let mut rest = old.clone();
-        rest.lists.clone_from(&new.lists);
-        rest.lists_gone.clone_from(&new.lists_gone);
-        rest.presets.clone_from(&new.presets);
-        rest.preset_types.clone_from(&new.preset_types);
-        rest.preset_shared.clone_from(&new.preset_shared);
-        rest.deleted.clone_from(&new.deleted);
-        if rest != *new {
-            return Err("this part of the show".into());
+        if let Some(what) = changed_outside(old, new) {
+            return Err(what.into());
         }
 
         let lists = old.lists.keys().chain(new.lists.keys());
@@ -3302,9 +3354,13 @@ impl Editor {
                 preset.is_none_or(|p| bound.all_of_preset(&p.holds, show.preset_shared.get(id)))
             };
             let about = was.zip(is).is_some_and(|(a, b)| a.about != b.about);
-            // A new kind or a shared value gives values to other units.
-            let wider = kind.0 != kind.1 || shared.0 != shared.1;
-            if wider && bound.units.is_some() || (about || wider) && !(whole(old) && whole(new)) {
+            // Another kind or shared value gives values to other units. One
+            // that comes or goes must hold only what is theirs.
+            let both = was.is_some() && is.is_some();
+            let wider = both && (kind.0 != kind.1 || shared.0 != shared.1);
+            if wider && bound.units.is_some()
+                || (about || wider || !both) && !(whole(old) && whole(new))
+            {
                 return Err(refused());
             }
             let empty = Preset::new();

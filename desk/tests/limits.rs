@@ -1,6 +1,7 @@
 //! What a user with limits may change. Nothing is sent.
 
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use lumora_desk::actions::{Kind, ACTIONS};
@@ -10,9 +11,40 @@ use lumora_desk::users::{order, Users};
 use lumora_engine::wire::{TempoSource, Timing};
 use serde_json::{json, Map, Value};
 
-const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
-const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
-const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+/// A small head with all that the commands here name, so that the many runs of
+/// them are quick.
+const PROFILE: &str = r#"{"manufacturer": "Test", "model": "head", "mode": "test", "channels": 7,
+  "attributes": [
+    {"name": "pan", "coarse": 1, "fine": null, "default": 32768,
+     "physical": {"from": -270, "to": 270, "unit": "deg"}},
+    {"name": "tilt", "coarse": 2, "fine": null, "default": 32768,
+     "physical": {"from": -135, "to": 135, "unit": "deg"}},
+    {"name": "dimmer", "coarse": 3, "fine": null, "default": 0},
+    {"name": "cyan", "coarse": 4, "fine": null, "default": 0},
+    {"name": "magenta", "coarse": 5, "fine": null, "default": 0},
+    {"name": "yellow", "coarse": 6, "fine": null, "default": 0},
+    {"name": "cto", "coarse": 7, "fine": null, "default": 0,
+     "physical": {"from": 6700, "to": 3000, "unit": "K"}}
+  ]}"#;
+/// Units 1 to 9: theirs, others and one that nothing has set.
+const UNITS: u64 = 9;
+
+fn load() -> Runner {
+    load_show("[]")
+}
+
+fn load_show(show: &str) -> Runner {
+    let id = |n| format!("iforte-ltx-{n:02}");
+    let patch: Vec<Value> = (1..=UNITS)
+        .map(|n| json!({"fixture": id(n), "universe": 1, "address": 7 * n - 6, "channels": 7}))
+        .collect();
+    let fixtures: Map<String, Value> = (1..=UNITS).map(|n| (id(n), json!(n))).collect();
+    let (patch, fixtures) = (json!(patch).to_string(), json!(fixtures).to_string());
+    Runner::load(&patch, &fixtures, PROFILE, show, 0).unwrap()
+}
+
+/// In each of the three tests of every command.
+const THREADS: usize = 4;
 
 /// When the output is looked at, so that effects are somewhere in a cycle.
 const LATER: i64 = 50_300_000;
@@ -700,8 +732,25 @@ impl Desk {
             let words = format!("add {who} change");
             users.order(order(&words).unwrap().unwrap()).unwrap();
         }
-        let mut r = Runner::load(PATCH, FIXTURES, PROFILE, "[]", 0).unwrap();
-        r.set_users(users);
+        Desk::set_up(home)
+    }
+
+    /// The same show again, without running all of [`SETUP`], with the same
+    /// users and their limits. Its lists play as they did, and the programmer
+    /// of the computer is on.
+    fn again(&mut self, show: &str) {
+        let mut r = load_show(show);
+        r.set_users(Users::open(&self.home).0);
+        for line in ["g 1", "g 2", "g 3", "programmer on 1"] {
+            run(&mut r, line);
+        }
+        self.r = r;
+    }
+
+    /// What the computer has made, with the users that are in `home`.
+    fn set_up(home: PathBuf) -> Desk {
+        let mut r = load();
+        r.set_users(Users::open(&home).0);
         for line in SETUP {
             run(&mut r, line);
         }
@@ -954,56 +1003,72 @@ fn every_command_that_changes_something_is_tried() {
 }
 
 /// Each line, with what comes before it in the same call: lamps of others
-/// selected, their own, and after they have set something.
+/// selected, their own after they have set something, and then in their list.
+/// The lines are shared out, as there are many.
 fn every_command(who: Who, part: &str) {
+    let done: usize = thread::scope(|scope| {
+        let all: Vec<_> = (0..THREADS)
+            .map(|first| scope.spawn(move || some_commands(who, part, first)))
+            .collect();
+        all.into_iter().map(|t| t.join().unwrap()).sum()
+    });
+    // Much of it is within the limits, and was done.
+    assert!(done > 60, "{done}");
+}
+
+/// Every `THREADS`th of the lines, from `first`. How many of them were done.
+fn some_commands(who: Who, part: &str, first: usize) -> usize {
     let starts: [&[&str]; 3] = [
         &["f 1 thru 8"],
         &["f 1 thru 4", "cyan 90"],
         &["f 1 thru 4", "cyan 90", "list 3"],
     ];
-    let mut base = Desk::limited(part);
+    let mut base = Desk::limited(&format!("{part}-{first}"));
+    // All runs start from it, loaded anew.
+    let show = base.r.show();
+    base.again(&show);
     let outside = base.outside(who);
     let before = whole(&base);
     let output = base.output(|_, _| true);
     let mut done = 0;
-    for (form, lines) in LINES {
+    let lines = LINES
+        .iter()
+        .flat_map(|(form, lines)| lines.iter().map(move |line| (*form, *line)));
+    for (form, line) in lines.skip(first).step_by(THREADS) {
         let plays = ACTIONS
             .iter()
-            .any(|a| a.form == *form && a.kind == Kind::Play);
-        for &line in *lines {
-            for start in starts {
-                let mut all = start.to_vec();
-                all.push(line);
-                let result = base.work(who.name, &all);
-                // The whole view takes long, and only what plays and what was
-                // done can have moved something that is not in the show.
-                if result.is_err() && !plays && whole(&base) == before {
-                    assert_eq!(base.output(|_, _| true), output, "{all:?}");
-                    continue;
-                }
-                let now = base.outside(who);
-                for (key, was) in outside.as_object().unwrap() {
-                    let who = who.name;
-                    if key == "show" {
-                        for (part, was) in was.as_object().unwrap() {
-                            assert_eq!(&now[key][part], was, "{part}: {who} {all:?}: {result:?}");
-                        }
-                    }
-                    assert_eq!(&now[key], was, "{key}: {who} {all:?}: {result:?}");
-                }
-                if result.is_ok() {
-                    done += 1;
-                } else if whole(&base) == before {
-                    assert_eq!(base.output(|_, _| true), output, "{all:?}");
-                    continue;
-                }
-                // A new one only when something was done.
-                base = Desk::limited(part);
+            .any(|a| a.form == form && a.kind == Kind::Play);
+        for start in starts {
+            let mut all = start.to_vec();
+            all.push(line);
+            let result = base.work(who.name, &all);
+            // The whole view takes long, and only what plays and what was
+            // done can have moved something that is not in the show.
+            if result.is_err() && !plays && whole(&base) == before {
+                assert_eq!(base.output(|_, _| true), output, "{all:?}");
+                continue;
             }
+            let now = base.outside(who);
+            for (key, was) in outside.as_object().unwrap() {
+                let who = who.name;
+                if key == "show" {
+                    for (part, was) in was.as_object().unwrap() {
+                        assert_eq!(&now[key][part], was, "{part}: {who} {all:?}: {result:?}");
+                    }
+                }
+                assert_eq!(&now[key], was, "{key}: {who} {all:?}: {result:?}");
+            }
+            if result.is_ok() {
+                done += 1;
+            } else if whole(&base) == before {
+                assert_eq!(base.output(|_, _| true), output, "{all:?}");
+                continue;
+            }
+            // A new one only when something was done.
+            base.again(&show);
         }
     }
-    // Much of it is within the limits, and was done.
-    assert!(done > 60, "{done}");
+    done
 }
 
 #[test]
@@ -1192,7 +1257,7 @@ fn undo_and_redo_go_by_the_limits() {
     // Also when only they have made steps.
     let mut desk = Desk::new("alone");
     let users = Users::open(&desk.home).0;
-    let mut r = Runner::load(PATCH, FIXTURES, PROFILE, "[]", 0).unwrap();
+    let mut r = load();
     r.set_users(users);
     desk.r = r;
     desk.work("Kim", &["f 5", "dimmer 3"]).unwrap();
@@ -1263,6 +1328,77 @@ fn a_cue_of_theirs_does_not_break_a_chain_of_others() {
 }
 
 #[test]
+fn what_cannot_be_tried_is_refused_before_the_first_line() {
+    let mut desk = Desk::limited("untried");
+    let playing = |desk: &Desk| desk.r.view(0).unwrap()["lists"].clone();
+    let before = playing(&desk);
+    for lines in [
+        &["list 3", "c 2", "f 1", "pan 70", "update preset"][..],
+        &["list 3", "c 2", "f 1", "pan 70", "update"],
+        &["g 3", "f 1", "capture"],
+        &["g 3", "f 1", "pan by 10"],
+        &["g 3", "f 1", "aim 1 at 0 0 0"],
+        &["g 3", "f 1", "wave dimmer 50"],
+        &["g 3", "f 1", "stop"],
+        &["list 3", "g", "snapshot 1 Now save"],
+        &["g 3", "snapshot 1"],
+        &["f 1", "dimmer 3", "select floor 0 0 100"],
+        &["list 3", "f 1", "dimmer 3", "store 2", "capture"],
+    ] {
+        let error = refused(&mut desk, "Kim", lines);
+        assert!(error.contains("request of its own"), "{error}");
+        assert_eq!(playing(&desk), before, "{lines:?}");
+    }
+    // Each in a request of its own.
+    for lines in [&["list 3", "c 2"][..], &["f 1", "cyan 70"], &["update"]] {
+        desk.work("Kim", lines)
+            .unwrap_or_else(|e| panic!("{lines:?}: {e}"));
+    }
+}
+
+#[test]
+fn a_new_list_does_not_hide_a_later_refusal() {
+    let mut desk = Desk::limited("new-list");
+    for lines in [
+        &[
+            "list 9 New",
+            "f 1",
+            "dimmer 3",
+            "store 1",
+            "f 5",
+            "dimmer 3",
+        ][..],
+        &["list 9 New", "g", "why 1", "f 5", "dimmer 3"],
+    ] {
+        refused(&mut desk, "Kim", lines);
+    }
+    desk.work("Kim", &["list 9 New", "f 1", "dimmer 3", "store 1", "g"])
+        .unwrap();
+}
+
+#[test]
+fn a_preset_of_only_their_lamps_is_theirs_to_make_and_delete() {
+    let mut desk = Desk::limited("presets");
+    let presets = |desk: &Desk| desk.r.view(0).unwrap()["presets"].as_array().unwrap().len();
+    let had = presets(&desk);
+    let make = ["f 1 2", "dimmer 3", "pan 10", "preset 9 Mine as selective"];
+    desk.work("Kim", &make).unwrap();
+    assert_eq!(presets(&desk), had + 1);
+    desk.work("Kim", &["delete preset 9"]).unwrap();
+    assert_eq!(presets(&desk), had);
+    // Also one that the computer made of their lamps.
+    desk.work("Kim", &["delete preset 2"]).unwrap();
+    // Not with lamps of others in it, nor values for every unit.
+    refused(&mut desk, "Kim", &["delete preset 1"]);
+    run(&mut desk.r, "clear");
+    for line in ["f 5", "pan 10", "preset 8 Theirs as selective"] {
+        run(&mut desk.r, line);
+    }
+    refused(&mut desk, "Kim", &["delete preset 8"]);
+    refused(&mut desk, "Kim", &["f 1", "cyan 3", "preset 7 Broad"]);
+}
+
+#[test]
 fn a_start_or_release_would_end_the_pause_of_all() {
     let mut desk = Desk::limited("pause");
     run(&mut desk.r, "p");
@@ -1278,7 +1414,7 @@ fn a_start_or_release_would_end_the_pause_of_all() {
 #[test]
 fn the_limits_hold_in_another_show() {
     let mut desk = Desk::limited("another");
-    let next = Runner::load(PATCH, FIXTURES, PROFILE, "[]", 0).unwrap();
+    let next = load();
     desk.r.change_show(next, "next", 0).unwrap();
     refused(&mut desk, "Kim", &["f 1", "dimmer 3"]);
 }
