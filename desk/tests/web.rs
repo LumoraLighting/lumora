@@ -710,3 +710,46 @@ fn the_state_says_who_is_here_and_in_which_programmer() {
     p.here(&["user remove change"]);
     assert_eq!(p.state()["users"], json!([]));
 }
+
+#[test]
+fn the_page_learns_the_network_address_and_who_asks_but_no_keys() {
+    let p = program("page");
+    let address = format!("127.0.0.1:{}", p.network);
+    let state = p.state();
+    assert_eq!(state["network"], json!(address));
+    assert_eq!(state["you"], Value::Null);
+    for (role, key) in [("look", &p.look), ("play", &p.play), ("change", &p.change)] {
+        let state = answer(p.network, key, "/state", None);
+        assert_eq!(state["you"], json!({ "name": role, "role": role }));
+        assert_eq!(state["network"], json!(address));
+    }
+
+    // What the part for users sends from the page at this computer.
+    let ask = |line: &str| {
+        let body = json!({ "lines": [line] }).to_string();
+        answer(p.local, "", "/command", Some(&body))
+    };
+    let added = ask("user add Anna Maria change");
+    let key = added["key"].as_str().unwrap().to_string();
+    assert_eq!(
+        answer(p.network, &key, "/state", None)["you"]["name"],
+        "Anna Maria"
+    );
+    let listed = ask("users");
+    assert_eq!(listed["key"], Value::Null);
+    let lines = listed["reply"].as_str().unwrap();
+    assert!(
+        lines.lines().any(|l| l == "Anna Maria: may change"),
+        "{lines}"
+    );
+    p.here(&["f 1", "dimmer 10"]);
+    assert_eq!(ask("programmer give 1 Anna Maria")["error"], Value::Null);
+    let said = [
+        lines.to_string(),
+        p.state().to_string(),
+        answer(p.local, "", "/changes", None).to_string(),
+    ];
+    for text in said {
+        assert!(!text.contains(&key), "{text}");
+    }
+}
