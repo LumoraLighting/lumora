@@ -194,7 +194,50 @@ impl Saved {
     pub fn last_us(&self) -> i64 {
         self.last_us.unwrap_or(0)
     }
+
+    /// Move it to a clock that is `by` ahead of the one it was saved with, and
+    /// reads `now_us`.
+    ///
+    /// Fades, effects, beats and the times of cues are all in virtual time,
+    /// which is the clock less `offset_us`. So they move with the offset and
+    /// stay as they are, and with them what effects work out from when they
+    /// began. The other times are on the clock itself: `last_us`, `paused_at`
+    /// and the programmer fades.
+    pub(crate) fn move_clock(&mut self, by: i64, now_us: i64) -> Result<(), Error> {
+        let moved = |t: i64| t.checked_add(by).ok_or(Error::TimeOverflow);
+        self.offset_us = moved(self.offset_us)?;
+        // The difference of two clocks is not exact, and a last command that
+        // seems to be ahead would stop all that comes now.
+        self.last_us = self.last_us.map(moved).transpose()?.map(|t| t.min(now_us));
+        self.paused_at = self.paused_at.map(moved).transpose()?;
+        for (_, glide) in &mut self.glides {
+            glide.start_us = moved(glide.start_us)?;
+        }
+        Ok(())
+    }
+
+    /// The masters of the show before, for [`Playback::set_leaving`].
+    pub(crate) fn take_leaving(&mut self) -> Option<Leaving> {
+        self.leaving.take()
+    }
+
+    /// The programmer fades, for [`Playback::set_glides`].
+    pub(crate) fn take_glides(&mut self) -> Glides {
+        Glides(std::mem::take(&mut self.glides))
+    }
 }
+
+/// The masters that the show before still has, and their levels, until a
+/// virtual time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Leaving {
+    masters: Masters,
+    levels: Levels,
+    until: i128,
+}
+
+/// Programmer values that are on their way.
+pub(crate) struct Glides(Vec<(Key, Glide)>);
 
 /// Playback state at a given time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -504,6 +547,16 @@ impl Place {
     }
 }
 
+/// Nowhere, until there is a rig to look it up in.
+impl Default for Place {
+    fn default() -> Place {
+        Place {
+            at: NONE,
+            param: None,
+        }
+    }
+}
+
 /// An attribute that lists hold.
 #[derive(Debug, Clone)]
 struct Held {
@@ -618,6 +671,12 @@ pub struct Saved {
     /// See [`Playback::pass`]. The rest of the programmer is not in here.
     pub passed: Vec<Key>,
     lost: BTreeSet<Key>,
+    /// [`Playback::restore`] leaves these out, see [`Playback::set_glides`].
+    #[serde(default)]
+    glides: Vec<(Key, Glide)>,
+    /// Left out too, see [`Playback::set_leaving`].
+    #[serde(default)]
+    leaving: Option<Leaving>,
 }
 
 fn write_tracks<S: Serializer>(tracks: &Arc<Tracks>, s: S) -> Result<S::Ok, S::Error> {
@@ -629,10 +688,7 @@ fn read_tracks<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Tracks>, D::Error>
     let held = |(key, layers): (Key, _)| Held {
         key: Arc::new(key),
         // Known once there is a rig, see [`Playback::fit`].
-        place: Place {
-            at: NONE,
-            param: None,
-        },
+        place: Place::default(),
         layers: Arc::new(layers),
     };
     Ok(Arc::new(Tracks(all.into_iter().map(held).collect())))
@@ -822,8 +878,9 @@ fn position(order: &[String], cue_id: &str) -> Result<usize, Error> {
 
 /// A programmer value that fades. It takes real time, so a pause of the cues does
 /// not hold it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Glide {
+    #[serde(skip)]
     place: Place,
     /// Whether it is of the programmer. If not, it only takes a jump away.
     own: bool,
@@ -962,7 +1019,38 @@ impl Playback {
             freeze: self.freeze,
             passed: self.passed_keys(),
             lost: self.lost.clone(),
+            glides: self.glides.iter().map(|(k, g)| (k.clone(), *g)).collect(),
+            leaving: self.leaving.as_ref().map(|(holding, until)| Leaving {
+                masters: holding.masters().clone(),
+                levels: holding.levels().clone(),
+                until: *until,
+            }),
         }
+    }
+
+    /// Hold the light that is fading out as the masters of the show before did.
+    pub(crate) fn set_leaving(&mut self, leaving: Option<Leaving>) {
+        self.leaving = leaving.map(|old| {
+            let mut holding = Holding::default();
+            holding.set(old.masters);
+            for (id, level) in old.levels {
+                holding.set_level(&id, level);
+            }
+            (holding, old.until)
+        });
+        self.reach();
+    }
+
+    /// Go on with these programmer fades, on a playback that has the programmer
+    /// they belong to. What the patch has no place for is left out.
+    pub(crate) fn set_glides(&mut self, glides: Glides) {
+        for (key, mut glide) in glides.0 {
+            if let Some(place) = Place::find(self.renderer.places(), &key.0, &key.1) {
+                glide.place = place;
+                self.glides.insert(key, glide);
+            }
+        }
+        self.course = None;
     }
 
     /// Carry on from there, except for the programmer. Nothing may ask for an

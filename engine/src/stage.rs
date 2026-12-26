@@ -13,7 +13,9 @@
 //! nothing follows until the next go, so going back stays there.
 //!
 //! [`Stage::keep`] gives all that another stage needs to go on with
-//! [`Stage::resume`], except for what plugins have set.
+//! [`Stage::resume`], except for what plugins have set. A stage that already
+//! runs, with a clock of its own, gets the same with [`Stage::take_over`], as
+//! often as it is wanted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
@@ -132,6 +134,19 @@ impl Live {
     pub fn last_us(&self) -> i64 {
         self.playback.last_us()
     }
+}
+
+/// The state of one stage, for another that takes it over with
+/// [`Stage::take_over`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Transfer {
+    /// [`Loaded::edit`], so `whole`.
+    pub show: Edit,
+    /// [`Stage::keep`], of the same moment.
+    pub live: Live,
+    /// What the clock of the one that takes over reads, less what the clock of
+    /// the other one reads at the same moment.
+    pub offset_us: i64,
 }
 
 pub struct Stage {
@@ -299,6 +314,48 @@ impl Stage {
         self.values = values.map(|(u, a, v)| ((u, a), v)).collect();
         self.override_cues(None)?;
         self.playback.pass(&passed);
+        Ok(())
+    }
+
+    /// Be as another stage is, whatever went on here before: from `now_us` on
+    /// both send the same frames. All that was here is replaced, including what
+    /// plugins have set, taps and who sends the sources of speed masters. The
+    /// output stays, and its sequence goes on. One that fails changes nothing.
+    pub fn take_over(&mut self, from: Transfer, now_us: i64) -> Result<(), String> {
+        let Transfer {
+            show,
+            mut live,
+            offset_us,
+        } = from;
+        if !show.whole {
+            return Err("the show must be whole".into());
+        }
+        let moved = live.playback.move_clock(offset_us, now_us);
+        moved.map_err(text)?;
+        let glides = live.playback.take_glides();
+        let leaving = live.playback.take_leaving();
+        // All that can fail happens in a new stage, or changes nothing.
+        let mut next = Stage::new()?;
+        next.edit(show, now_us)?;
+        next.resume(live)?;
+        next.playback.set_glides(glides);
+        next.playback.set_leaving(leaving);
+        next.playback.status(now_us).map_err(text)?;
+        let universes = next.universes();
+        if let Some(output) = &mut self.output {
+            output.set(&universes, &next.routes).map_err(text)?;
+        }
+        // Until the next frame has been rendered, the last one stands.
+        let last = self.universes();
+        for (universe, frame) in universes.iter().zip(&mut next.frames) {
+            let at = last.iter().position(|u| u == universe);
+            if let Some(last) = at.and_then(|at| self.frames.get(at)) {
+                *frame = *last;
+            }
+        }
+        next.output = self.output.take();
+        next.changes = (self.changes.0 + 1, self.changes.1 + 1);
+        *self = next;
         Ok(())
     }
 
