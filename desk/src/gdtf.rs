@@ -889,7 +889,7 @@ fn date_of(fixture: Node) -> String {
 fn today() -> String {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     let mut days = since.map_or(0, |d| d.as_secs() / 86_400);
-    let leap = |y: u64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
     let mut year = 1970;
     while days >= 365 + u64::from(leap(year)) {
         days -= 365 + u64::from(leap(year));
