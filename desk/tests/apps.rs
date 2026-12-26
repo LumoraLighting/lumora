@@ -212,6 +212,8 @@ fn a_program_works_beside_the_user() {
     );
     let look = |path: &str| desk.ask(&format!("GET /api/look{path}"), &key, "", "").1;
     assert_eq!(look("/selection"), json!([5]));
+    // Who is on the page is for the page alone.
+    assert!(look("/users")["error"].is_string());
     assert_eq!(look("/cues/0/name"), "Front");
     assert_eq!(look("/show/cues/0/number"), "3");
     assert!(look("/nothing")["error"]
