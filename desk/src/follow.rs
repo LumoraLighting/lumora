@@ -34,7 +34,7 @@ use lumora_engine::output::{self, Output};
 use lumora_engine::route::{Protocol, Routes};
 use lumora_engine::wire::{
     encode, Answer, Ask, Check, Config, Do, Edit, Given, Offered, Patched, Readiness, Request,
-    Send, OLD,
+    Second, Send, OLD,
 };
 
 use crate::autosave::{self, write_file};
@@ -73,6 +73,8 @@ pub struct Options {
     /// The interface to send from, and one receiver for all if not where the
     /// show says. Without it, nothing is sent.
     pub send: Option<(Ipv4Addr, Option<SocketAddrV4>)>,
+    /// The second network card to send from too.
+    pub second: Option<Second>,
     pub rate: u32,
     /// Where the copies of the show go, in a folder of their own.
     pub home: PathBuf,
@@ -739,6 +741,7 @@ impl Follower {
                 interface,
                 to,
                 priority: main - 1,
+                second: self.options.second,
             }))),
             None => {
                 let why = "it sends nothing itself, so there is no priority to go under. Start it with --send";
@@ -1056,7 +1059,11 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
         if let Some(to) = to {
             config.destination = output::Destination::Unicast(to);
         }
-        Output::new(config).map_err(|e| e.to_string())?;
+        config.second = options.second;
+        let output = Output::new(config).map_err(|e| e.to_string())?;
+        if let Some(wrong) = output.trouble() {
+            say(&format!("!!! {wrong}"));
+        }
         sends = Some(identity(&options.home.join("backup"))?);
     }
     // Also without --send, so that nothing is said to be silent that is not.
@@ -1070,7 +1077,10 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
     })?;
     if let Some(old) = &engine {
         let send = old.welcome.send.as_ref();
-        if old.welcome.show != id || send.map(|s| (s.interface, s.to)) != options.send {
+        let sends = send.map(|s| (s.interface, s.to));
+        let second = send.and_then(|s| s.second);
+        let other = sends != options.send || send.is_some() && second != options.second;
+        if old.welcome.show != id || other {
             let sent = send.map(Send::to_string).unwrap_or_default();
             return Err(format!(
                 "the engine of an earlier backup is still sending, as {}, {sent}. It goes on like that. Start the backup with the same settings to take it over, or end it and its light with --stop-backup",
@@ -1260,6 +1270,7 @@ mod tests {
                         interface: Ipv4Addr::LOCALHOST,
                         to: None,
                         priority,
+                        second: None,
                     }),
                     loaded: true,
                     plugin: None,

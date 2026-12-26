@@ -252,6 +252,7 @@ impl Engine {
             if let Some(unicast) = send.to {
                 to.destination = output::Destination::Unicast(unicast);
             }
+            to.second = send.second;
             to.priority = send.priority.into();
             to.sequence = start.resume.as_ref().map_or(0, |r| r.sequence);
             to.sacn_only = config.backup;

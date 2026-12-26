@@ -3,20 +3,30 @@
 //! Nothing is sent until [`Output::enable`] is called. There is no default
 //! interface, no broadcast fallback, and no thread or timer: the caller
 //! decides when to call [`Output::send`].
+//!
+//! With a [`Config::second`] network card every packet goes out by both, with
+//! the same sequence number. Only then are there threads, one for each card, see
+//! `card.rs`: a card that fails, is slow or is missing does not hold up the
+//! other one. What is wrong with it is in [`Output::trouble`].
 
 use crate::artnet;
+use crate::card::{self, Card, Setup};
 use crate::route::{is_receiver, Protocol, Route, Routes, Target};
 pub use crate::route::{ARTNET_PORT, SACN_PORT};
 use crate::sacn;
-use socket2::{Domain, SockAddr, Socket, Type};
+pub use crate::wire::Second;
+use socket2::{SockAddr, Socket};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::time::{Duration, Instant};
 
 /// Option bit: stream terminated.
 pub const OPTION_TERMINATED: i64 = 0x40;
 /// Packets sent per universe when an sACN stream ends. Art-Net has no end.
 pub const TERMINATION_PACKETS: usize = 3;
+/// For the ends of the streams to get out of two cards.
+const FLUSH: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub enum Error {
@@ -24,6 +34,10 @@ pub enum Error {
     UnspecifiedInterface,
     /// The unicast destination is 0.0.0.0, multicast, broadcast or port 0.
     InvalidDestination,
+    /// The second interface is the first one, or not one address.
+    Second,
+    /// Neither of two network cards can be used.
+    Cards(String),
     /// The universe list is empty.
     NoUniverses,
     /// The universe is invalid or not configured for this output.
@@ -49,6 +63,10 @@ impl fmt::Display for Error {
             Error::InvalidDestination => {
                 f.write_str("unicast destination must be a single host and port")
             }
+            Error::Second => f.write_str(
+                "the second interface must be the address of another network card than the first",
+            ),
+            Error::Cards(why) => write!(f, "neither network card can be used: {why}"),
             Error::NoUniverses => f.write_str("universe list must not be empty"),
             Error::Universe(u) => write!(f, "universe {u} is invalid or not configured"),
             Error::Interface(e) => write!(f, "interface cannot be used: {e}"),
@@ -104,6 +122,8 @@ pub struct Config {
     /// Leave out what the routes send as Art-Net, which has no priority. For a
     /// backup, which must not be heard while the main computer is there.
     pub sacn_only: bool,
+    /// Send everything from this network card too.
+    pub second: Option<Second>,
 }
 
 impl Config {
@@ -120,6 +140,7 @@ impl Config {
             priority: 100,
             sequence: 0,
             sacn_only: false,
+            second: None,
         }
     }
 }
@@ -130,9 +151,16 @@ struct Stream {
     to: Vec<Target>,
 }
 
+enum Net {
+    /// Sent from here, at once.
+    One(Socket),
+    /// The first and the second card.
+    Two(Box<[Card; 2]>),
+}
+
 pub struct Output {
     config: Config,
-    socket: Socket,
+    net: Net,
     streams: BTreeMap<i64, Stream>,
     enabled: bool,
 }
@@ -167,26 +195,17 @@ impl Output {
             0,
         )
         .map_err(Error::Encode)?;
-        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(socket2::Protocol::UDP))
-            .map_err(Error::Interface)?;
-        // Port 0: the OS picks a free source port. Binding to the interface
-        // address fails if the address does not belong to this host.
-        socket
-            .bind(&SockAddr::from(SocketAddrV4::new(config.interface, 0)))
-            .map_err(Error::Interface)?;
-        socket
-            .set_multicast_if_v4(&config.interface)
-            .map_err(Error::Interface)?;
-        socket
-            .set_multicast_ttl_v4(config.ttl)
-            .map_err(Error::Socket)?;
-        socket
-            .set_multicast_loop_v4(config.multicast_loop)
-            .map_err(Error::Socket)?;
+        let net = match config.second {
+            None => Net::One(
+                card::socket(config.interface, config.ttl, config.multicast_loop)
+                    .map_err(Error::Interface)?,
+            ),
+            Some(second) => Net::Two(two_cards(&config, second)?),
+        };
         let universes = config.universes.clone();
         let mut output = Output {
             config,
-            socket,
+            net,
             streams: BTreeMap::new(),
             enabled: false,
         };
@@ -201,7 +220,9 @@ impl Output {
         let targets = match self.config.destination {
             Destination::Routes => routes.targets(universes),
             Destination::Unicast(to) => {
-                let all = vec![Route::sacn(Some(to))];
+                let mut route = Route::sacn(Some(to));
+                route.second = self.config.second.and_then(|s| s.to);
+                let all = vec![route];
                 let own = BTreeMap::new();
                 Routes { all, own }.targets(universes)
             }
@@ -216,11 +237,21 @@ impl Output {
         let sequence = self.sequence();
         if self.enabled {
             // Another universe may go there now.
-            let stay: BTreeSet<&Target> = targets.values().flatten().collect();
+            let networks = if self.config.second.is_some() { 2 } else { 1 };
+            let places = |network: usize| -> BTreeSet<Place> {
+                let all = targets.values().flatten();
+                all.map(|t| place(t, network)).collect()
+            };
+            let stay: Vec<BTreeSet<Place>> = (0..networks).map(places).collect();
             for stream in self.streams.values_mut() {
-                for target in stream.to.iter().filter(|t| !stay.contains(t)) {
-                    // Receivers that do not get it time out by themselves.
-                    let _ = terminate(&self.socket, &self.config, target, &mut stream.sequence);
+                for target in &stream.to {
+                    let goes = |n: usize| stay[n].contains(&place(target, n));
+                    let ends = [!goes(0), networks == 2 && !goes(1)];
+                    if ends.contains(&true) {
+                        // Receivers that do not get it time out by themselves.
+                        let number = &mut stream.sequence;
+                        let _ = terminate(&self.net, &self.config, target, number, ends);
+                    }
                 }
             }
         }
@@ -263,9 +294,18 @@ impl Output {
         self.enabled
     }
 
-    /// Interface address the socket is bound to (for inspection).
+    /// The socket, if there is only one network card.
+    fn socket(&self) -> std::io::Result<&Socket> {
+        match &self.net {
+            Net::One(socket) => Ok(socket),
+            Net::Two(_) => Err(std::io::Error::other("there are two sockets")),
+        }
+    }
+
+    /// Interface address the socket is bound to (for inspection). This and what
+    /// follows is only for an output with one network card.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.socket
+        self.socket()?
             .local_addr()?
             .as_socket()
             .ok_or_else(|| std::io::Error::other("not an IP socket"))
@@ -273,17 +313,44 @@ impl Output {
 
     /// Multicast interface set on the socket.
     pub fn multicast_interface(&self) -> std::io::Result<Ipv4Addr> {
-        self.socket.multicast_if_v4()
+        self.socket()?.multicast_if_v4()
     }
 
     /// Multicast TTL set on the socket.
     pub fn multicast_ttl(&self) -> std::io::Result<u32> {
-        self.socket.multicast_ttl_v4()
+        self.socket()?.multicast_ttl_v4()
     }
 
     /// Whether receivers on this computer get the multicast packets.
     pub fn multicast_loop(&self) -> std::io::Result<bool> {
-        self.socket.multicast_loop_v4()
+        self.socket()?.multicast_loop_v4()
+    }
+
+    /// What is wrong with one of two network cards, or both. It stays the same
+    /// for as long as that is wrong.
+    pub fn trouble(&self) -> Option<String> {
+        let Net::Two(cards) = &self.net else {
+            return None;
+        };
+        let wrong = cards.iter().zip(["--interface", "--second"]);
+        let wrong: Vec<String> = wrong.filter_map(|(c, option)| c.trouble(option)).collect();
+        (!wrong.is_empty()).then(|| wrong.join(". "))
+    }
+
+    /// Do not send frames that still wait for a card: nothing is to be sent.
+    pub fn discard(&mut self) {
+        if let Net::Two(cards) = &self.net {
+            cards.iter().for_each(Card::discard);
+        }
+    }
+
+    /// For tests: be as if the first network card, 0, or the second, 1, were
+    /// taken away, or put back.
+    #[doc(hidden)]
+    pub fn pull(&self, card: usize, gone: bool) {
+        if let Net::Two(cards) = &self.net {
+            cards[card].pull(gone);
+        }
     }
 
     /// Where a universe goes.
@@ -306,7 +373,8 @@ impl Output {
         let stream = stream.ok_or(Error::Universe(universe))?;
         let mut result = Ok(());
         for target in &stream.to {
-            let sent = send(&self.socket, &self.config, target, data, stream.sequence, 0);
+            let n = stream.sequence;
+            let sent = send(&self.net, &self.config, target, data, n, 0, [true; 2]);
             result = result.and(sent);
         }
         // It advances per attempt.
@@ -334,19 +402,69 @@ impl Output {
         let mut failed = Vec::new();
         for (&universe, stream) in &mut self.streams {
             for target in &stream.to {
-                let done = terminate(&self.socket, &self.config, target, &mut stream.sequence);
+                let number = &mut stream.sequence;
+                let done = terminate(&self.net, &self.config, target, number, [true; 2]);
                 failed.extend(done.err().map(|e| (universe, e)));
+            }
+        }
+        if let Net::Two(cards) = &self.net {
+            // Both at once, so that a stuck one takes no time from the other.
+            let flushed: Vec<_> = cards.iter().map(Card::flush).collect();
+            let until = Instant::now() + FLUSH;
+            for done in flushed {
+                let _ = done.recv_timeout(until.saturating_duration_since(Instant::now()));
             }
         }
         failed
     }
 }
 
+fn two_cards(config: &Config, second: Second) -> Result<Box<[Card; 2]>, Error> {
+    let other = second.interface;
+    if other.is_unspecified()
+        || other.is_multicast()
+        || other.is_broadcast()
+        || other == config.interface
+    {
+        return Err(Error::Second);
+    }
+    if second.to.is_some_and(|to| !is_receiver(to))
+        || second.to.is_some() && config.destination == Destination::Routes
+    {
+        return Err(Error::InvalidDestination);
+    }
+    let start = |interface| {
+        Card::start(Setup {
+            interface,
+            ttl: config.ttl,
+            multicast_loop: config.multicast_loop,
+        })
+    };
+    let (first, one) = start(config.interface);
+    let (second, two) = start(other);
+    match (one, two) {
+        (Err(one), Err(two)) => Err(Error::Cards(format!(
+            "{}: {one}; {other}: {two}",
+            config.interface
+        ))),
+        _ => Ok(Box::new([first, second])),
+    }
+}
+
+/// Where a stream is on one of the networks.
+type Place = (Protocol, SocketAddrV4, i64);
+
+fn place(target: &Target, network: usize) -> Place {
+    (target.protocol, target.on(network), target.universe)
+}
+
+/// `cards` says on which of two cards the stream ends.
 fn terminate(
-    socket: &Socket,
+    net: &Net,
     config: &Config,
     target: &Target,
     sequence: &mut u32,
+    cards: [bool; 2],
 ) -> Result<(), Error> {
     if target.protocol == Protocol::Artnet {
         return Ok(());
@@ -355,27 +473,26 @@ fn terminate(
         let n = *sequence;
         *sequence = n.wrapping_add(1);
         let nothing = [0; sacn::UNIVERSE_SIZE];
-        send(socket, config, target, &nothing, n, OPTION_TERMINATED)?;
+        send(net, config, target, &nothing, n, OPTION_TERMINATED, cards)?;
     }
     Ok(())
 }
 
 /// Send one packet. `options` are for sACN.
 fn send(
-    socket: &Socket,
+    net: &Net,
     config: &Config,
     target: &Target,
     data: &[u8],
     sequence: u32,
     options: i64,
+    cards: [bool; 2],
 ) -> Result<(), Error> {
     let to = target.address;
     let failed = |e| Error::Send(to, e);
-    // The system may take it and lose it, which nobody would find.
-    if config.interface.is_loopback() && !to.ip().is_loopback() && !to.ip().is_multicast() {
-        return Err(failed(std::io::Error::other(
-            "with --interface 127.0.0.1, only programs on this computer can be reached",
-        )));
+    // Each of two cards looks for itself.
+    if matches!(net, Net::One(_)) {
+        card::reachable(config.interface, to).map_err(failed)?;
     }
     let mut buf = [0; sacn::PACKET_SIZE];
     let packet = match target.protocol {
@@ -402,8 +519,20 @@ fn send(
             buf
         }
     };
-    let sent = socket.send_to(packet, &SockAddr::from(to));
-    sent.map_err(failed).map(|_| ())
+    match net {
+        Net::One(socket) => {
+            let sent = socket.send_to(packet, &SockAddr::from(to));
+            sent.map_err(failed).map(|_| ())
+        }
+        Net::Two(both) => {
+            for (network, card) in both.iter().enumerate() {
+                if cards[network] {
+                    card.send(packet, target.on(network), options == OPTION_TERMINATED);
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 impl Drop for Output {

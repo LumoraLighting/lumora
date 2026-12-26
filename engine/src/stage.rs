@@ -354,7 +354,11 @@ impl Stage {
 
     /// Take the output back, so that nothing is sent until it is attached again.
     pub fn detach(&mut self) -> Option<Output> {
-        self.output.take()
+        let mut output = self.output.take();
+        if let Some(output) = &mut output {
+            output.discard();
+        }
+        output
     }
 
     /// Be as another stage is, whatever went on here before: from `now_us` on
@@ -1332,6 +1336,10 @@ impl Stage {
         };
         advanced?;
         rendered.map_err(text)?;
+        // Of one of two network cards, which is more than of one universe.
+        if let Some(wrong) = self.output.as_ref().and_then(Output::trouble) {
+            return Err(wrong);
+        }
         report(failed)
     }
 

@@ -38,12 +38,12 @@ use lumora_engine::offer::can_offer_at;
 use lumora_engine::output::SACN_PORT;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types, Units};
-use lumora_engine::wire::{Config, Offer, Patched, Readiness, Send, Standby};
+use lumora_engine::wire::{Config, Offer, Patched, Readiness, Second, Send, Standby};
 use serde_json::{json, Value};
 
 const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT [--network ADDRESS]]
-                   [--send --interface ADDRESS [--unicast ADDRESS[:PORT]] [--priority N]] [--offer ADDRESS:PORT]
-       lumora-play --backup ADDRESS:PORT --key KEY [--rate HZ] [--send --interface ADDRESS [--unicast ADDRESS[:PORT]]]
+                   [--send --interface ADDRESS [--second ADDRESS] [--unicast ADDRESS[:PORT][,ADDRESS[:PORT]]] [--priority N]] [--offer ADDRESS:PORT]
+       lumora-play --backup ADDRESS:PORT --key KEY [--rate HZ] [--send --interface ADDRESS [--second ADDRESS] [--unicast ADDRESS[:PORT][,ADDRESS[:PORT]]]]
        lumora-play --stop-engine | --stop-backup
 
 Nothing is sent without --send.
@@ -55,6 +55,8 @@ Unsaved changes to it are kept in FILE.autosave and come back after a crash. Wha
 --interface is the IPv4 address of the network card to send from.
 Without --unicast, the show says where each universe goes, see output. In a new show that is sACN multicast.
 --unicast sends everything to one receiver only, as sACN, whatever the show says.
+--second is the IPv4 address of a second network card, which everything is sent from too, with the same sACN source and sequence numbers. A card that fails or is missing is named, does not stop the other and is tried again every second.
+A receiver can have another address on the second network: --unicast FIRST,SECOND, or in the show output 1 sacn FIRST,SECOND. Without one, the same address is used on both.
 --priority is the sACN priority of everything that is sent, 0 to 200, default 100.
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
@@ -81,7 +83,9 @@ struct Args {
     rate: u32,
     send: bool,
     interface: Option<Ipv4Addr>,
-    unicast: Option<SocketAddrV4>,
+    second: Option<Ipv4Addr>,
+    /// And its address on the second network.
+    unicast: Option<(SocketAddrV4, Option<SocketAddrV4>)>,
     priority: u8,
     ui: Option<u16>,
     network: Option<IpAddr>,
@@ -109,7 +113,7 @@ enum Event {
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut rig, mut profile, mut cues) = (None, None, None);
     let (mut interface, mut unicast, mut ui) = (None, None, None);
-    let (mut network, mut offer) = (None, None);
+    let (mut network, mut offer, mut second) = (None, None, None);
     let mut priority = 100;
     let (mut fade_us, mut rate, mut send) = (3_000_000, 40, false);
     while let Some(name) = args.next() {
@@ -124,6 +128,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--fade",
             "--rate",
             "--interface",
+            "--second",
             "--unicast",
             "--priority",
             "--ui",
@@ -164,12 +169,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 offer = Some(address.filter(fits).ok_or_else(bad)?);
             }
             "--interface" => interface = Some(value.parse().map_err(|_| bad())?),
+            "--second" => second = Some(value.parse().map_err(|_| bad())?),
             "--priority" => {
                 priority = value.parse().ok().filter(|p| *p <= 200).ok_or_else(bad)?;
             }
-            _ => unicast = Some(receiver(&value).ok_or_else(bad)?),
+            _ => unicast = Some(receivers(&value).ok_or_else(bad)?),
         }
     }
+    check_second(interface, second, unicast)?;
     if network.is_some() && ui.is_none() {
         return Err("--network needs --ui".into());
     }
@@ -190,6 +197,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         rate,
         send,
         interface,
+        second,
         unicast,
         priority,
         ui,
@@ -202,13 +210,21 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
 /// nothing that could change the light gets in.
 fn parse_backup(mut args: impl Iterator<Item = String>) -> Result<follow::Options, String> {
     let (mut address, mut key, mut interface, mut unicast) = (None, None, None, None);
-    let (mut rate, mut send) = (40, false);
+    let (mut rate, mut send, mut second) = (40, false, None);
     while let Some(name) = args.next() {
         if name == "--send" {
             send = true;
             continue;
         }
-        if !["--backup", "--key", "--rate", "--interface", "--unicast"].contains(&name.as_str()) {
+        let known = [
+            "--backup",
+            "--key",
+            "--rate",
+            "--interface",
+            "--second",
+            "--unicast",
+        ];
+        if !known.contains(&name.as_str()) {
             return Err(format!("{name} cannot be used with --backup"));
         }
         let value = args.next().ok_or(format!("{name} needs a value"))?;
@@ -225,9 +241,11 @@ fn parse_backup(mut args: impl Iterator<Item = String>) -> Result<follow::Option
                 rate = hz.ok_or_else(bad)?;
             }
             "--interface" => interface = Some(value.parse().map_err(|_| bad())?),
-            _ => unicast = Some(receiver(&value).ok_or_else(bad)?),
+            "--second" => second = Some(value.parse().map_err(|_| bad())?),
+            _ => unicast = Some(receivers(&value).ok_or_else(bad)?),
         }
     }
+    check_second(interface, second, unicast)?;
     if send && interface.is_none() {
         return Err("--send needs --interface".into());
     }
@@ -235,12 +253,51 @@ fn parse_backup(mut args: impl Iterator<Item = String>) -> Result<follow::Option
     Ok(follow::Options {
         address: address.ok_or("--backup needs a value")?,
         key: key.ok_or("--backup needs --key with the key that the main computer printed")?,
-        send: send.map(|interface| (interface, unicast)),
+        send: send.map(|interface| (interface, unicast.map(|u| u.0))),
+        second: send.and(two_cards(second, unicast)),
         rate,
         home: home()?,
         engine_file: backup_engine_file()?,
         taken_file: engine_file()?,
     })
+}
+
+/// What `--second` needs, and what needs it.
+fn check_second(
+    interface: Option<Ipv4Addr>,
+    second: Option<Ipv4Addr>,
+    unicast: Option<(SocketAddrV4, Option<SocketAddrV4>)>,
+) -> Result<(), String> {
+    match second {
+        None if unicast.is_some_and(|u| u.1.is_some()) => {
+            Err("a second address in --unicast needs --second".into())
+        }
+        None => Ok(()),
+        Some(_) if interface.is_none() => Err("--second needs --interface".into()),
+        Some(second) if interface == Some(second) => {
+            Err("--second must be another network card than --interface".into())
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+fn two_cards(
+    second: Option<Ipv4Addr>,
+    unicast: Option<(SocketAddrV4, Option<SocketAddrV4>)>,
+) -> Option<Second> {
+    second.map(|interface| Second {
+        interface,
+        to: unicast.and_then(|u| u.1),
+    })
+}
+
+/// The receiver for `--unicast`, and after a comma its address on the second
+/// network.
+fn receivers(value: &str) -> Option<(SocketAddrV4, Option<SocketAddrV4>)> {
+    match value.split_once(',') {
+        None => Some((receiver(value)?, None)),
+        Some((first, second)) => Some((receiver(first)?, Some(receiver(second)?))),
+    }
 }
 
 /// A receiver for `--unicast`, with the usual port if none is given.
@@ -1275,8 +1332,9 @@ fn run(args: Args) -> Result<(), String> {
     let send = args.interface.filter(|_| args.send);
     let send = send.map(|interface| Send {
         interface,
-        to: args.unicast,
+        to: args.unicast.map(|u| u.0),
         priority: args.priority,
+        second: two_cards(args.second, args.unicast),
     });
     let resumed = begin(&mut runner, id, args.rate, send, args.offer)?;
     println!("{START}");
@@ -1879,6 +1937,28 @@ fn report(done: Result<(), String>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_network_card_is_passed_on() {
+        let parsed = |line: &str| parse(line.split(' ').map(String::from));
+        let args = parsed(
+            "--cues a --send --interface 10.0.0.2 --second 10.1.0.2 --unicast 10.0.0.5,10.1.0.5:9",
+        )
+        .unwrap();
+        let second = two_cards(args.second, args.unicast).unwrap();
+        assert_eq!(second.interface.to_string(), "10.1.0.2");
+        assert_eq!(second.to.unwrap().to_string(), "10.1.0.5:9");
+        let line = "--backup 10.0.0.1:9 --key k --send --interface 10.0.0.2 --second 10.1.0.2";
+        let backup = parse_backup(line.split(' ').map(String::from)).unwrap();
+        assert_eq!(backup.second.unwrap().interface.to_string(), "10.1.0.2");
+        for wrong in [
+            "--cues a --second 10.1.0.2",
+            "--cues a --interface 10.0.0.2 --unicast 10.0.0.5,10.1.0.5",
+            "--cues a --interface 10.0.0.2 --second 10.0.0.2",
+        ] {
+            assert!(parsed(wrong).is_err(), "{wrong}");
+        }
+    }
 
     #[test]
     fn the_key_is_private_stays_and_is_never_half_there() {

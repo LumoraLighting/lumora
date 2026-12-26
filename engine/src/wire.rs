@@ -49,7 +49,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 36;
+pub const VERSION: u32 = 37;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -319,14 +319,33 @@ pub struct Send {
     pub to: Option<SocketAddrV4>,
     /// The sACN priority of everything that is sent, 0 to 200.
     pub priority: u8,
+    /// Send all of it from a second network card too.
+    #[serde(default)]
+    pub second: Option<Second>,
+}
+
+/// The second network card of an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Second {
+    pub interface: Ipv4Addr,
+    /// The address on the second network of the one receiver in [`Send::to`].
+    /// Without it, that one is used on both.
+    pub to: Option<SocketAddrV4>,
 }
 
 impl std::fmt::Display for Send {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "from {} to ", self.interface)?;
-        match self.to {
-            Some(to) => write!(f, "{to} only, as sACN"),
-            None => f.write_str("where the show says"),
+        write!(f, "from {}", self.interface)?;
+        if let Some(second) = self.second {
+            write!(f, " and from {}", second.interface)?;
+        }
+        f.write_str(" to ")?;
+        match (self.to, self.second.and_then(|s| s.to)) {
+            (Some(to), Some(second)) => {
+                write!(f, "{to} only ({second} on the second network), as sACN")
+            }
+            (Some(to), None) => write!(f, "{to} only, as sACN"),
+            (None, _) => f.write_str("where the show says"),
         }?;
         write!(f, ", sACN priority {}", self.priority)
     }

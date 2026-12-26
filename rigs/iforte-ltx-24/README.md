@@ -370,6 +370,9 @@ Each universe is sent as sACN multicast until you say something else. Open **Net
 - Art-Net always needs the address of a receiver. Lumora never broadcasts it and does not search for receivers.
 - For a program on the same computer, use the address from `--interface`.
 - Lumora still sends only with `--send`, and from the one network card you give with `--interface`. The receiver must be on that network.
+- `--second ADDRESS` sends everything from a second network card too, with the same sACN source and sequence numbers. A card that fails or is missing is named, does not stop the other and is tried again every second.
+- A receiver with another address on the second network is written `output 5 sacn 10.0.0.6,10.1.0.6`, and for `--unicast` in the same way. Without a second address the same one is used on both. A show with a second address cannot be opened by an older Lumora.
+- A backup sends on two networks only if it is started with `--second` itself.
 - `--unicast` sends everything to one receiver as sACN and ignores the outputs in the show.
 - When Lumora stops, it ends the sACN streams. Art-Net has no such message, so many receivers keep the last light. Fade out or use `blackout` before `q`.
 - Older versions of Lumora cannot open a show with outputs of its own.

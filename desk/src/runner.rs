@@ -3143,8 +3143,10 @@ impl Runner {
             reply += &self.not_on_top(now_us)?;
         }
         if word == "output" {
-            if let Some(to) = self.only_to() {
-                reply += &format!(". For now everything goes to {to} only, because Lumora was started with --unicast");
+            if let Some((to, second)) = self.only_to() {
+                let second = second.map(|to| format!(" ({to} on the second network)"));
+                let second = second.unwrap_or_default();
+                reply += &format!(". For now everything goes to {to}{second} only, because Lumora was started with --unicast");
             }
         }
         let added = match (word, &words[..]) {
@@ -3203,11 +3205,12 @@ impl Runner {
     }
 
     /// The one receiver that gets everything, whatever the show says.
-    fn only_to(&self) -> Option<SocketAddrV4> {
-        match &self.link {
-            Link::Here(_) => None,
-            Link::There(client) => client.welcome.send.as_ref()?.to,
-        }
+    fn only_to(&self) -> Option<(SocketAddrV4, Option<SocketAddrV4>)> {
+        let Link::There(client) = &self.link else {
+            return None;
+        };
+        let send = client.welcome.send.as_ref()?;
+        Some((send.to?, send.second.and_then(|s| s.to)))
     }
 
     /// Where the universes go, one line for those that go together.
