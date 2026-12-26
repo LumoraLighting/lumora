@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use jiff::civil::{Date, Time};
+use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{AmbiguousOffset, TimeZone};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -129,14 +129,7 @@ impl When {
 
     /// The moment of the time of day on a date.
     fn at(&self, date: Date, zone: &TimeZone) -> Option<Timestamp> {
-        let local = date.to_datetime(self.time);
-        let found = zone.to_ambiguous_timestamp(local);
-        if let AmbiguousOffset::Gap { after, .. } = found.offset() {
-            // With the offset from after the gap this is a moment before it.
-            let before = after.to_timestamp(local).ok()?;
-            return Some(zone.following(before).next()?.timestamp());
-        }
-        found.compatible().ok()
+        moment(date.to_datetime(self.time), zone)
     }
 
     /// The first day of the rule that is `from` or later, `until` not counted.
@@ -183,6 +176,18 @@ impl When {
                 .find(ok),
         }
     }
+}
+
+/// The moment of a time on the clock, by the rules above for the nights when
+/// the clocks are changed.
+pub(crate) fn moment(local: DateTime, zone: &TimeZone) -> Option<Timestamp> {
+    let found = zone.to_ambiguous_timestamp(local);
+    if let AmbiguousOffset::Gap { after, .. } = found.offset() {
+        // With the offset from after the gap this is a moment before it.
+        let before = after.to_timestamp(local).ok()?;
+        return Some(zone.following(before).next()?.timestamp());
+    }
+    found.compatible().ok()
 }
 
 /// The date, if there is such a date.
