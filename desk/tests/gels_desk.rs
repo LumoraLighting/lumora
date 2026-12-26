@@ -1422,3 +1422,57 @@ fn a_book_is_not_written_through_a_link() {
     assert!(fail(&mut r, "gel save Mine 1").contains("is a link"));
     assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 1);
 }
+
+#[test]
+fn saving_some_cells_keeps_the_others() {
+    let mut r = desk("merge");
+    for line in ["f 5", "cyan 60", "magenta 0", "yellow 0", "gel save Mine 1"] {
+        say(&mut r, line);
+    }
+    for line in ["f 5.2", "yellow 90"] {
+        say(&mut r, line);
+    }
+    let reply = say(&mut r, "gel save Mine 1");
+    assert!(!reply.contains("are kept"), "{reply}");
+    say(&mut r, "f 5");
+    say(&mut r, "dimmer 100");
+    let want = dmx(&mut r);
+    for line in ["cyan 0", "yellow 0", "gel Mine 1"] {
+        say(&mut r, line);
+    }
+    assert_eq!(dmx(&mut r), want);
+
+    // At another position, which the kept cells then go with.
+    for line in ["f 5.2", "gel Examples EX1", "gel blend 80"] {
+        say(&mut r, line);
+    }
+    let reply = say(&mut r, "gel save Mine 1");
+    let said = "saved before at fader 50 are kept and now go with fader 80";
+    assert!(reply.contains(said), "{reply}");
+}
+
+#[test]
+fn blend_says_what_a_filter_without_a_curve_leaves() {
+    let mut r = desk("left");
+    for line in ["f 2", "cyan 10", "gel save Mine 1"] {
+        say(&mut r, line);
+    }
+    // Another type, saved with the fader elsewhere.
+    for line in [
+        "f 5",
+        "gel Examples EX1",
+        "gel blend 80",
+        "gel save Mine 1",
+        "f 2 5",
+        "gel Mine 1",
+    ] {
+        say(&mut r, line);
+    }
+    say(&mut r, "dimmer 100");
+    let before = dmx(&mut r);
+    let reply = say(&mut r, "gel blend 80");
+    assert!(reply.contains("1 left as they are"), "{reply}");
+    assert!(!reply.contains("with the calculated mix"), "{reply}");
+    assert!(!reply.contains("only saved types"), "{reply}");
+    assert_eq!(dmx(&mut r), before);
+}

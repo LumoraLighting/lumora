@@ -290,8 +290,11 @@ impl Book {
     }
 
     /// A book of your own, `old` or a new one called `name`, with `mixes` kept
-    /// in the filter `number`, in place of those for the same lamp types. A
-    /// filter that is not there is added, without a curve. `called` renames it.
+    /// in the filter `number`. In a mix for the same lamp type that is there,
+    /// their channels take the place of those of the same name, the others are
+    /// kept, as of cells that were not selected, and all go with the new fader.
+    /// A filter that is not there is added, without a curve. `called` renames
+    /// it.
     pub fn saving(
         old: Option<&Book>,
         name: &str,
@@ -312,11 +315,20 @@ impl Book {
             .position(|f| f.number.to_lowercase() == lower);
         let there = at.map(|i| &filters[i]);
         let mut saved = there.map_or_else(Vec::new, |f| f.saved.clone());
-        saved.retain(|old| {
-            let same = |new: &Saved| old.is(&new.manufacturer, &new.model, &new.mode);
-            !mixes.iter().any(same)
-        });
-        saved.extend_from_slice(mixes);
+        for new in mixes {
+            let same = |old: &Saved| old.is(&new.manufacturer, &new.model, &new.mode);
+            match saved.iter().position(same) {
+                Some(i) => {
+                    let mut levels = std::mem::take(&mut saved[i].levels);
+                    levels.extend(new.levels.clone());
+                    saved[i] = Saved {
+                        levels,
+                        ..new.clone()
+                    };
+                }
+                None => saved.push(new.clone()),
+            }
+        }
         let filter = Filter::new(
             there.map_or(number, |f| &f.number).to_string(),
             called

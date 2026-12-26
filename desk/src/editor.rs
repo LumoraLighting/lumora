@@ -1827,6 +1827,8 @@ struct Outlook {
     /// Lamps with a saved mix that get the calculated one, as the fader is
     /// elsewhere.
     moved: usize,
+    /// Such lamps that get nothing, as there is no calculated mix for them.
+    left: usize,
     /// Channels of saved lamps without a saved value, which are set dark.
     uncovered: usize,
     /// Whether any lamp is calculated, so that there is a score.
@@ -3103,8 +3105,18 @@ impl Editor {
         let folder = folder.ok_or("there is no show, so there is no folder for the book")?;
         let (mixes, lamps, skipped) = self.mixes_now(values)?;
         let mut old_name = None;
+        // Where the fader was for channels that are kept and now move with it.
+        let mut moved_from = None;
         let mut change = |old: Option<&Book>| {
             old_name = old.map(|b| b.name().to_string());
+            let mut filters = old.into_iter().flat_map(|b| b.filters());
+            let filter = filters.find(|f| f.number().to_lowercase() == number.to_lowercase());
+            moved_from = mixes.iter().find_map(|new| {
+                let mut saved = filter?.saved().iter();
+                let old = saved.find(|m| m.is(&new.manufacturer, &new.model, &new.mode))?;
+                let kept = old.levels.keys().any(|k| !new.levels.contains_key(k));
+                (kept && (old.fader - new.fader).abs() > 1e-6).then_some(old.fader)
+            });
             Book::saving(old, &book, &number, called.as_deref(), &mixes)
         };
         let file = match dry {
@@ -3124,6 +3136,12 @@ impl Editor {
             },
             mixes[0].fader,
         );
+        if let Some(from) = moved_from {
+            reply += &format!(
+                ". Channels saved before at fader {from:.0} are kept and now go with fader {:.0}",
+                mixes[0].fader
+            );
+        }
         if let Some(file) = file {
             self.colours.reread();
             if self.colours.book(&book).is_none() {
@@ -3231,7 +3249,9 @@ impl Editor {
     fn outlook(&self, filter: &Filter, blend: Option<f64>) -> Result<Outlook, String> {
         let mut values = BTreeMap::new();
         let mut rest = Vec::new();
-        let (mut saved, mut moved, mut uncovered, mut others) = (0, 0, 0, 0);
+        let (mut saved, mut uncovered, mut others) = (0, 0, 0);
+        // Those with a saved mix that the fader is away from.
+        let mut away = Vec::new();
         let mut positions = Vec::new();
         for (unit, cells_of) in self.selected_cells() {
             let found = self.kinds.profile(&unit).and_then(|profile| {
@@ -3263,7 +3283,9 @@ impl Editor {
                     }
                 }
                 found => {
-                    moved += usize::from(found.is_some());
+                    if found.is_some() {
+                        away.push(unit.clone());
+                    }
                     others += 1;
                     let cells = cells_of.into_iter().map(|c| (unit.clone(), c));
                     rest.extend(cells);
@@ -3304,11 +3326,15 @@ impl Editor {
             }
         };
         found.selected += saved;
+        let got = |unit: &&String| found.values.keys().any(|(u, _)| u == *unit);
+        let moved = away.iter().filter(got).count();
+        let left = away.len() - moved;
         found.values.extend(values);
         Ok(Outlook {
             found,
             saved,
             moved,
+            left,
             uncovered,
             scored,
             fader,
@@ -3483,10 +3509,16 @@ impl Editor {
                 outlook.moved
             );
         }
+        if outlook.left > 0 {
+            reply += &format!(
+                ". The fader is not where it was saved and there is no calculated mix: {} left as they are",
+                outlook.left
+            );
+        }
         if outlook.uncovered > 0 {
             reply += &format!(". {} channels have no saved value", outlook.uncovered);
         }
-        if filter.curve().is_none() && found.skipped > 0 {
+        if filter.curve().is_none() && found.skipped > outlook.left {
             reply += ". Without a curve, only saved types can be set";
         }
         Ok((outlook, reply))
