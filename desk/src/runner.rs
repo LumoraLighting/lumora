@@ -4482,6 +4482,15 @@ impl Runner {
             }
         }
         told["match"] = chosen.map_or(Value::Null, |chosen| Value::clone(&self.gel_score(chosen)));
+        let count = |field: &str| told["match"][field].as_u64().unwrap_or(0);
+        let (saved, fixed) = (count("saved"), count("fixed"));
+        if count("guessed") + fixed > 0 {
+            // With no score, and no saved mix on emitters, nothing else moves.
+            if told["match"]["score"].is_null() && saved == fixed {
+                fader = Value::Null;
+            }
+            fader_why = json!("the fader does nothing for lamps with flags");
+        }
         told["fader"] = fader;
         told["fader_why"] = fader_why;
         told
@@ -4521,7 +4530,7 @@ impl Runner {
             None => Err("the filter is not there".to_string()),
         };
         let score = match outlook {
-            Ok((found, saved, scored)) => {
+            Ok((found, saved, fixed)) => {
                 // The types that would gain from data.
                 let estimated = |u: &&rig::Unit| found.estimates.contains(&u.fixture);
                 let gain = patch.values().filter(estimated);
@@ -4532,14 +4541,20 @@ impl Runner {
                 );
                 json!({
                     // As the reply of `gel` rounds it.
-                    "score": format!("{:.0}", found.score).parse::<u64>().ok().filter(|_| scored),
+                    "score": found.score.and_then(|s| format!("{s:.0}").parse::<u64>().ok()),
                     "saved": saved,
+                    "fixed": fixed,
                     "estimate": found.estimated > 0,
                     "selected": found.selected,
                     "estimated": found.estimated,
+                    "guessed": found.guessed,
                     "skipped": found.skipped,
                     "gain": gain,
-                    "reached": scored.then_some(found.reached),
+                    // Nothing is known of what flags reach.
+                    "reached": found
+                        .score
+                        .map(|_| found.reached)
+                        .filter(|&reached| !reached || found.guessed == 0),
                     "apply": line,
                     "why": why,
                 })
@@ -4550,6 +4565,8 @@ impl Runner {
                 "estimate": false,
                 "selected": lamps.len(),
                 "estimated": 0,
+                "guessed": 0,
+                "fixed": 0,
                 "skipped": lamps.len(),
                 "gain": [],
                 "reached": null,

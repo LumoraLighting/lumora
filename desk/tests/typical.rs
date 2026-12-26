@@ -154,11 +154,13 @@ fn cells_twins_unknown_names_and_inks() {
     let library = Library::default();
     for none in [
         profile(&["dimmer", "cyan", "magenta", "yellow"], &[]),
-        profile(&["cyan", "magenta", "yellow", "red", "white"], &[]),
         profile(&["dimmer", "sparkle", "colour_wheel_1"], &[]),
     ] {
         assert_eq!(colour_data(&library, &none), None);
     }
+    // Inks are no emitters, the others are.
+    let both = profile(&["cyan", "magenta", "yellow", "red", "white"], &[]);
+    assert_eq!(names(&estimate(&both)), ["red", "white"]);
 }
 
 /// Made up, only for this test.

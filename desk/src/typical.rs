@@ -7,13 +7,15 @@
 //!
 //! In a profile `cyan`, `magenta` and `yellow` listed as `inverted` are red,
 //! green and blue light (see [`lumora_engine::profile`]). Not inverted they are
-//! inks: such a lamp mixes by taking light away and gets nothing here.
+//! inks: such a lamp mixes by taking light away, and they are no emitters here.
+//! What `gel` guesses for them is from [`flags`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use lumora_engine::cells;
 use lumora_engine::profile::Profile;
 
+use crate::colour::{self, Grid};
 use crate::colour_library::{self, Library};
 use crate::spectra::{Emitter, LampData, Quality};
 
@@ -106,8 +108,8 @@ impl ColourData<'_> {
 }
 
 /// The colour data to use for the lamp type of `profile`: the data of the
-/// library if it is complete, else an estimate, else nothing. Nothing for a
-/// lamp with inks, and for one without data and without a known name.
+/// library if it is complete, else an estimate, else nothing. Inks are left
+/// out. Nothing for a lamp without data and without a known name.
 pub fn colour_data<'a>(library: &'a Library, profile: &Profile) -> Option<ColourData<'a>> {
     let form = colour_library::form(profile)?;
     let inverted: BTreeSet<&str> = form["inverted"]
@@ -124,7 +126,7 @@ pub fn colour_data<'a>(library: &'a Library, profile: &Profile) -> Option<Colour
             ("cyan", true) => "red",
             ("magenta", true) => "green",
             ("yellow", true) => "blue",
-            ("cyan" | "magenta" | "yellow", false) => return None,
+            ("cyan" | "magenta" | "yellow", false) => continue,
             (other, _) => other,
         };
         if let Some(typical) = TABLE.iter().find(|t| t.name == light) {
@@ -182,6 +184,22 @@ pub fn colour_data<'a>(library: &'a Library, profile: &Profile) -> Option<Colour
         all.into_values().collect(),
     );
     data.ok().map(ColourData::Estimate)
+}
+
+/// What the cyan, magenta and yellow flag each take away of the light when it
+/// is all in, 0 to 1. Made up and round: the visible light is cut at 500 and
+/// 590 nm, with soft edges. Yellow takes what is below the first, magenta what
+/// is between them and cyan what is above the second, so that together they
+/// take everything once.
+pub(crate) fn flags() -> [Grid; 3] {
+    // From 0 to 1 around `at`.
+    let edge = |nm: f64, at: f64| 1.0 / (1.0 + ((at - nm) / 5.0).exp());
+    let each = |index: usize| {
+        let nm = colour::wavelength(index);
+        let (low, high) = (edge(nm, 500.0), edge(nm, 590.0));
+        [high, low - high, 1.0 - low]
+    };
+    std::array::from_fn(|flag| std::array::from_fn(|index| each(index)[flag]))
 }
 
 /// The name without its cell: all cells have the same emitter.

@@ -10,7 +10,14 @@
 //! those with the same ones together. What cannot mix colours, fewer than two
 //! coloured emitters, is set dark, and so is an attribute that gives light and
 //! is not in the data: nothing from before shines with the filter. A lamp of
-//! which nothing can mix, also one with inks, gets nothing at all.
+//! which nothing can mix gets nothing at all.
+//!
+//! A lamp with cyan, magenta and yellow flags (inks, so not inverted) and no
+//! emitters that can mix is guessed: see [`guess`]. It is an estimate without a
+//! score, as its spectrum is not known, and the fader does not move it. Its
+//! whites are what shines through the flags and stay as they are. A lamp whose
+//! emitters can mix uses them, and its flags stay as they are. Wheels and CTO
+//! are never moved.
 //!
 //! Data sets only what has the name of an emitter.
 
@@ -21,7 +28,7 @@ use lumora_engine::playback::Key;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig;
 
-use crate::colour::{self, Grid};
+use crate::colour::{self, Grid, Xyz};
 use crate::colour_library::{self, Library};
 use crate::gels::Filter;
 use crate::mix;
@@ -33,15 +40,19 @@ use crate::typical::{self, colour_data, ColourData};
 pub struct Matched {
     /// For the programmer.
     pub values: BTreeMap<Key, u16>,
-    /// The lowest score of the mixes, 0 to 100.
-    pub score: f64,
+    /// The lowest score of the mixes, 0 to 100. None if there is none with a
+    /// score.
+    pub score: Option<f64>,
     /// Lamps that are selected, also with only some of their cells.
     pub selected: usize,
     /// Of those that get values, the ones that go by an estimate.
     pub estimated: usize,
-    /// The ids of the units that are estimated.
+    /// The ids of the units whose emitters are estimated, so that data of
+    /// their type would make them better. Not those guessed from flags.
     pub estimates: Vec<String>,
-    /// Whether every mix has the colour of the filter.
+    /// Of the estimated ones, those guessed from flags, which have no score.
+    pub guessed: usize,
+    /// Whether every mix with a score has the colour of the filter.
     pub reached: bool,
     /// Lamps that get nothing.
     pub skipped: usize,
@@ -84,16 +95,21 @@ pub fn match_selection<'a>(
     }
     let mut matched = Matched {
         values: BTreeMap::new(),
-        score: 100.0,
+        score: None,
         selected: units.len(),
         estimated: 0,
         estimates: Vec::new(),
+        guessed: 0,
         reached: true,
         skipped: 0,
         dark: 0,
     };
     // Each type is mixed once for each set of emitters.
     let mut mixed: BTreeMap<(*const Profile, BTreeSet<String>), Option<Levels>> = BTreeMap::new();
+    // The same for every lamp with flags, so found once.
+    let mut guessed: Option<[f64; 3]> = None;
+    // Which types are guessed, each asked once.
+    let mut flagged: BTreeMap<*const Profile, bool> = BTreeMap::new();
     for (unit, cells_of) in units {
         let Some(profile) = profile(unit) else {
             matched.skipped += 1;
@@ -104,10 +120,21 @@ pub fn match_selection<'a>(
             cells_of.contains(&None) || cell.is_some() && cells_of.contains(&cell)
         };
         let inverted = inverted(profile);
+        let flags = *flagged
+            .entry(std::ptr::from_ref(profile))
+            .or_insert_with(|| by_flags(library, profile));
         // The lights of each cell, and those of the whole unit as `None`.
         let mut places: BTreeMap<Option<u64>, Vec<&str>> = BTreeMap::new();
         for name in profile.names() {
-            let light = gives_light(plain(name), inverted.contains(name));
+            let turned = inverted.contains(name);
+            let light = match flags {
+                // Whites are the source behind the flags.
+                true => {
+                    is_ink(name, turned)
+                        || gives_light(plain(name), turned) && !is_white(plain(name))
+                }
+                false => gives_light(plain(name), turned),
+            };
             if light && selected(name) && rig::takes(profile, name) {
                 let cell = cells::split(name).map(|(_, cell)| cell);
                 places.entry(cell).or_default().push(name);
@@ -117,7 +144,25 @@ pub fn match_selection<'a>(
         let mut dark = 0;
         let mut mixes = false;
         let mut estimate = false;
+        let mut data_helps = false;
+        let mut by_guess = false;
         for names in places.into_values() {
+            let ink = |name: &str| ink_of(name, inverted.contains(name));
+            if flags && (0..3).all(|flag| names.iter().any(|n| ink(n) == Some(flag))) {
+                let levels = *guessed.get_or_insert_with(|| guess(&target));
+                mixes = true;
+                estimate = true;
+                by_guess = true;
+                for name in names {
+                    let value = match ink(name) {
+                        Some(flag) => (levels[flag] * f64::from(u16::MAX)).round() as u16,
+                        None if inverted.contains(name) => u16::MAX,
+                        None => 0,
+                    };
+                    values.push(((unit.to_string(), name.to_string()), value));
+                }
+                continue;
+            }
             let emitters = names
                 .iter()
                 .filter(|name| is_emitter(plain(name), inverted.contains(**name)))
@@ -132,7 +177,9 @@ pub fn match_selection<'a>(
                 Some(found) => {
                     mixes = true;
                     estimate |= found.estimate;
-                    matched.score = matched.score.min(found.score);
+                    data_helps |= found.estimate;
+                    let lowest = matched.score.map_or(found.score, |s| s.min(found.score));
+                    matched.score = Some(lowest);
                     matched.reached &= found.reached;
                 }
                 None => dark += 1,
@@ -155,7 +202,8 @@ pub fn match_selection<'a>(
         matched.values.extend(values);
         matched.dark += dark;
         matched.estimated += usize::from(estimate);
-        if estimate {
+        matched.guessed += usize::from(by_guess);
+        if data_helps {
             matched.estimates.push(unit.to_string());
         }
     }
@@ -174,6 +222,24 @@ fn levels(
     target: &Grid,
     fader: f64,
 ) -> Option<Levels> {
+    let (lamp, estimate) = mixable(library, profile, names)?;
+    let found = mix::mix(&lamp, target, fader).ok()?;
+    let attributes = lamp.emitters().iter().map(|e| e.attribute.clone());
+    Some(Levels {
+        levels: attributes.zip(found.levels).collect(),
+        score: found.score,
+        estimate,
+        reached: found.reached,
+    })
+}
+
+/// The data of those emitters of a type that are in `names`, and whether it is
+/// an estimate. `None` if they cannot mix colours.
+fn mixable(
+    library: &Library,
+    profile: &Profile,
+    names: &BTreeSet<String>,
+) -> Option<(LampData, bool)> {
     let data = colour_data(library, profile)?;
     let estimate = matches!(data, ColourData::Estimate(_));
     let data = data.data();
@@ -202,14 +268,115 @@ fn levels(
         emitters.into_values().collect(),
     )
     .ok()?;
-    let found = mix::mix(&lamp, target, fader).ok()?;
-    let attributes = lamp.emitters().iter().map(|e| e.attribute.clone());
-    Some(Levels {
-        levels: attributes.zip(found.levels).collect(),
-        score: found.score,
-        estimate,
-        reached: found.reached,
-    })
+    Some((lamp, estimate))
+}
+
+/// Whether a type is guessed from its flags: it has all three, and its
+/// emitters, if any, cannot mix colours.
+pub(crate) fn by_flags(library: &Library, profile: &Profile) -> bool {
+    let inverted = inverted(profile);
+    let mut inks = [false; 3];
+    let mut emitters = BTreeSet::new();
+    for name in profile.names().filter(|name| rig::takes(profile, name)) {
+        let turned = inverted.contains(name);
+        if let Some(flag) = ink_of(name, turned) {
+            inks[flag] = true;
+        } else if is_emitter(plain(name), turned) {
+            emitters.insert(plain(name).to_string());
+        }
+    }
+    inks == [true; 3] && mixable(library, profile, &emitters).is_none()
+}
+
+/// The colour temperature taken for the source of a lamp with flags, in kelvin.
+const FLAG_SOURCE_KELVIN: f64 = 6500.0;
+
+/// The cyan, magenta and yellow flags, 0 open to 1 all in, for `target`, the
+/// filter in the 3200 K reference.
+///
+/// The light is a 6500 K source, and each flag takes away its part of it (see
+/// [`typical::flags`]). The two have another white, so each colour is taken
+/// relative to the white of its own source: X, Y and Z of the target are
+/// divided by those of the reference and multiplied by those of the source.
+/// A clear filter is then the source with the flags open. The colour is the
+/// nearest in u′v′, with one flag open as that leaves the most light. All are
+/// open if that is already as near as counts.
+fn guess(target: &Grid) -> [f64; 3] {
+    let flags = typical::flags();
+    let source = colour::black_body(FLAG_SOURCE_KELVIN);
+    // The light with each flag all in or out. It is linear in each level.
+    let corners: [Xyz; 8] = std::array::from_fn(|corner| {
+        colour::xyz(&std::array::from_fn(|i| {
+            let through = (0..3).filter(|flag| corner & (1 << flag) != 0);
+            through.fold(source[i], |light, flag| light * (1.0 - flags[flag][i]))
+        }))
+    });
+    let (white, reference) = (corners[0], colour::xyz(&colour::reference()));
+    let wanted = colour::xyz(target);
+    let aim = Xyz {
+        x: wanted.x / reference.x * white.x,
+        y: wanted.y / reference.y * white.y,
+        z: wanted.z / reference.z * white.z,
+    };
+    let Some((u, v)) = aim.uv() else {
+        return [0.0; 3];
+    };
+    let distance = |levels: [f64; 3]| {
+        let mut light = Xyz {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        for (corner, xyz) in corners.iter().enumerate() {
+            let weight: f64 = (0..3)
+                .map(|flag| match corner & (1 << flag) != 0 {
+                    true => levels[flag],
+                    false => 1.0 - levels[flag],
+                })
+                .product();
+            light.x += weight * xyz.x;
+            light.y += weight * xyz.y;
+            light.z += weight * xyz.z;
+        }
+        light
+            .uv()
+            .map_or(f64::INFINITY, |at| (at.0 - u).hypot(at.1 - v))
+    };
+    let open = [0.0; 3];
+    if distance(open) <= mix::REACHED {
+        return open;
+    }
+    let mut best = (distance(open), open, [0, 1]);
+    for pair in [[0, 1], [0, 2], [1, 2]] {
+        for a in 0..=100 {
+            for b in 0..=100 {
+                let mut levels = open;
+                levels[pair[0]] = f64::from(a) / 100.0;
+                levels[pair[1]] = f64::from(b) / 100.0;
+                let off = distance(levels);
+                if off < best.0 {
+                    best = (off, levels, pair);
+                }
+            }
+        }
+    }
+    let mut step = 0.01;
+    for _ in 0..10 {
+        step /= 2.0;
+        let (_, from, pair) = best;
+        for a in -2..=2 {
+            for b in -2..=2 {
+                let mut levels = from;
+                levels[pair[0]] = (from[pair[0]] + f64::from(a) * step).clamp(0.0, 1.0);
+                levels[pair[1]] = (from[pair[1]] + f64::from(b) * step).clamp(0.0, 1.0);
+                let off = distance(levels);
+                if off < best.0 {
+                    best = (off, levels, pair);
+                }
+            }
+        }
+    }
+    best.1
 }
 
 /// The attributes that a profile lists as inverted, with their cells.
@@ -231,7 +398,19 @@ pub(crate) fn type_of(profile: &Profile) -> Option<[String; 3]> {
 
 /// Cyan, magenta or yellow that is ink, not light.
 pub(crate) fn is_ink(name: &str, inverted: bool) -> bool {
-    !inverted && matches!(kind(plain(name)), "cyan" | "magenta" | "yellow")
+    ink_of(name, inverted).is_some()
+}
+
+/// Which flag an ink is, as in [`typical::flags`].
+fn ink_of(name: &str, inverted: bool) -> Option<usize> {
+    let flag = ["cyan", "magenta", "yellow"]
+        .iter()
+        .position(|ink| *ink == kind(plain(name)));
+    flag.filter(|_| !inverted)
+}
+
+fn is_white(name: &str) -> bool {
+    matches!(kind(name), "white" | "warm_white" | "cool_white")
 }
 
 /// What gives a lamp its colour in the selected cells: emitters, other lights,

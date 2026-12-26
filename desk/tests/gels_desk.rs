@@ -155,6 +155,43 @@ fn many_data() -> String {
     data.unwrap().write()
 }
 
+/// Made up: a lamp with flags, a wheel and `cto`.
+fn cmy() -> String {
+    let names = [
+        "dimmer",
+        "cyan",
+        "magenta",
+        "yellow",
+        "colour_wheel_1",
+        "cto",
+    ];
+    let attributes: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| json!({"name": name, "coarse": i + 1, "default": 0}))
+        .collect();
+    json!({
+        "manufacturer": "Test", "model": "Flags", "mode": "m", "channels": 6,
+        "attributes": attributes,
+    })
+    .to_string()
+}
+
+/// Made up: flags and three emitters.
+fn both() -> String {
+    let names = ["cyan", "magenta", "yellow", "red", "green", "blue"];
+    let attributes: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| json!({"name": name, "coarse": i + 1, "default": 0}))
+        .collect();
+    json!({
+        "manufacturer": "Test", "model": "Both", "mode": "m", "channels": 6,
+        "attributes": attributes,
+    })
+    .to_string()
+}
+
 /// A folder with the example book and the data above.
 /// Made up: red that jumps, stored as cyan the other way round.
 fn snapping() -> String {
@@ -208,6 +245,8 @@ fn desk(name: &str) -> Runner {
         ("parts", parts()),
         ("many", many()),
         ("snap", snapping()),
+        ("cmy", cmy()),
+        ("both", both()),
     ]
     .into_iter()
     .map(|(name, text)| (name.to_string(), load(&text)))
@@ -271,7 +310,9 @@ fn each_type_gets_its_mix_and_nothing_else_changes() {
     assert_eq!(reply, check);
     assert!(reply.contains("lowest score "), "{reply}");
     assert!(
-        reply.ends_with(" (estimate). 4 selected, 1 estimated, 2 skipped"),
+        reply.ends_with(
+            " (estimate). 4 selected, 2 estimated, 1 skipped. 1 guessed from flags, score N/A"
+        ),
         "{reply}"
     );
 
@@ -289,9 +330,10 @@ fn each_type_gets_its_mix_and_nothing_else_changes() {
     // What no data covers does not stay on.
     assert!(before[6] > 200);
     assert_eq!(after[6], 0);
-    // The dimmer and the lamp with inks.
+    // The dimmer, and all of the lamp with inks but its flags.
     assert_eq!(after[20], before[20]);
-    assert_eq!(after[100..], before[100..]);
+    let moved: Vec<usize> = (100..200).filter(|&i| after[i] != before[i]).collect();
+    assert_eq!(moved, [114, 115], "magenta and yellow");
 
     say(&mut r, "undo");
     assert_eq!(dmx(&mut r), before);
@@ -346,7 +388,7 @@ fn every_cell_or_the_selected_ones() {
 fn nothing_happens_when_it_cannot() {
     let mut r = desk("cannot");
     assert!(fail(&mut r, "gel Examples EX1").contains("select units first"));
-    say(&mut r, "f 3 6");
+    say(&mut r, "f 3");
     let before = (dmx(&mut r), r.show());
     for line in ["gel Examples EX1", "gel check Examples EX1"] {
         assert!(fail(&mut r, line).contains("can mix colours"), "{line}");
@@ -935,7 +977,7 @@ fn the_page_is_told_what_the_chosen_filter_does() {
     assert_eq!(found["score"], scored(&check));
     assert_eq!(found["estimate"], true);
     let counts = (&found["selected"], &found["estimated"], &found["skipped"]);
-    assert_eq!(counts, (&json!(4), &json!(1), &json!(2)));
+    assert_eq!(counts, (&json!(4), &json!(2), &json!(1)));
     assert_eq!(found["gain"], json!(["head"]));
     assert!(found["reached"].is_boolean(), "{found}");
     assert_eq!(found["apply"], "gel Examples EX1");
@@ -968,7 +1010,7 @@ fn the_page_is_told_what_the_chosen_filter_does() {
     );
 
     // None can be judged.
-    say(&mut r, "f 3 6");
+    say(&mut r, "f 3");
     let none = match_and_fader(&r).0;
     assert_eq!(
         (&none["score"], &none["apply"]),
@@ -976,7 +1018,7 @@ fn the_page_is_told_what_the_chosen_filter_does() {
     );
     assert_eq!(
         (&none["selected"], &none["skipped"]),
-        (&json!(2), &json!(2))
+        (&json!(1), &json!(1))
     );
     assert!(none["why"].as_str().unwrap().contains("can mix colours"));
     say(&mut r, "f none");
@@ -1475,4 +1517,174 @@ fn blend_says_what_a_filter_without_a_curve_leaves() {
     assert!(!reply.contains("with the calculated mix"), "{reply}");
     assert!(!reply.contains("only saved types"), "{reply}");
     assert_eq!(dmx(&mut r), before);
+}
+
+/// Cyan, magenta and yellow of the lamp with flags at channel 301, after `gel`.
+fn flags_for(r: &mut Runner, filter: &str) -> [u8; 3] {
+    say(r, &format!("gel {filter}"));
+    let sent = dmx(r);
+    [sent[301], sent[302], sent[303]]
+}
+
+/// Lamp 8 with flags, and a made up book with more filters.
+fn desk_with_flags(name: &str) -> Runner {
+    let mut r = desk(name);
+    let filter = |number: &str, curve: serde_json::Value| {
+        json!({"number": number, "name": number, "source": "made up for a test",
+            "curve": curve})
+    };
+    let book = json!({"revision": 1, "name": "Flags", "filters": [
+        filter("amber", json!([[380, 0.0], [500, 0.05], [560, 0.7], [600, 0.9], [780, 0.9]])),
+        filter("pale", json!([[380, 0.9], [560, 0.9], [620, 0.7], [780, 0.7]])),
+        filter("clear", json!([[380, 1.0], [780, 1.0]])),
+        filter("nearly", json!([[400, 0.9], [700, 0.9]])),
+    ]});
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("gels-desk-{name}"));
+    std::fs::write(dir.join("colour/books/flags.json"), book.to_string()).unwrap();
+    r.reread_colours();
+    say(&mut r, "patch 8 cmy 1.301");
+    say(&mut r, "f 8");
+    r
+}
+
+#[test]
+fn flags_are_guessed_for_each_filter() {
+    let mut r = desk_with_flags("flags");
+    for line in ["dimmer 100", "colour_wheel_1 40", "cto 20"] {
+        say(&mut r, line);
+    }
+    let before = dmx(&mut r);
+
+    let [cyan, magenta, yellow] = flags_for(&mut r, "Examples EX1");
+    assert!(cyan < 20 && magenta > 200 && yellow > 200, "red");
+    let [cyan, magenta, yellow] = flags_for(&mut r, "Examples EX3");
+    assert!(cyan > 150 && yellow < 20 && magenta < cyan, "blue");
+    let [cyan, magenta, yellow] = flags_for(&mut r, "Flags amber");
+    assert!(cyan < 20 && yellow > 150, "amber");
+    assert!(magenta > 20 && magenta < yellow, "amber: {magenta}");
+    let pale = flags_for(&mut r, "Flags pale");
+    assert!(
+        pale[0] > 0 && pale.iter().all(|&flag| flag < 128),
+        "{pale:?}"
+    );
+    for clear in ["Flags clear", "Flags nearly"] {
+        assert_eq!(flags_for(&mut r, clear), [0, 0, 0], "{clear}");
+    }
+    // The same again, and the wheel and the CTO have not moved.
+    let red = flags_for(&mut r, "Examples EX1");
+    assert_eq!(flags_for(&mut r, "Examples EX1"), red);
+    let sent = dmx(&mut r);
+    assert_eq!(sent[300], before[300]);
+    assert_eq!(sent[304..306], before[304..306]);
+}
+
+#[test]
+fn a_guess_is_marked_and_has_no_score_or_fader() {
+    let mut r = desk_with_flags("flags-mark");
+    let reply = say(&mut r, "gel Examples EX1");
+    assert_eq!(
+        reply,
+        "EX1 Example red from Examples: score N/A (estimate). 1 selected, 1 estimated, 0 skipped"
+    );
+    say(&mut r, "gels choose EX1");
+    let (found, fader) = match_and_fader(&r);
+    assert_eq!(
+        (&found["score"], &found["estimate"], &found["guessed"]),
+        (&json!(null), &json!(true), &json!(1))
+    );
+    // No data would help, and nothing is claimed of what can be reached.
+    assert_eq!(
+        (&found["gain"], &found["reached"]),
+        (&json!([]), &json!(null))
+    );
+    assert_eq!(fader, json!(null));
+    assert!(told(&r)["fader_why"].as_str().unwrap().contains("flags"));
+    let before = dmx(&mut r);
+    let reply = say(&mut r, "gel blend 90");
+    assert!(reply.contains("fader does nothing"), "{reply}");
+    assert_eq!(dmx(&mut r), before);
+
+    // With a lamp of emitters the score is its own, and the fader moves it.
+    say(&mut r, "f 2");
+    let alone = scored(&say(&mut r, "gel Examples EX1"));
+    say(&mut r, "f 2 8");
+    let reply = say(&mut r, "gel Examples EX1");
+    assert_eq!(scored(&reply), alone);
+    assert!(
+        reply.ends_with("2 selected, 1 estimated, 0 skipped. 1 guessed from flags, score N/A"),
+        "{reply}"
+    );
+    let (found, fader) = match_and_fader(&r);
+    assert_eq!(
+        (&found["score"], &found["guessed"], fader),
+        (&json!(alone), &json!(1), json!(50.0))
+    );
+    assert!(told(&r)["fader_why"].as_str().unwrap().contains("flags"));
+}
+
+#[test]
+fn emitters_go_before_flags_and_a_saved_colour_before_the_guess() {
+    let mut r = desk_with_flags("flags-before");
+    say(&mut r, "patch 9 both 1.401");
+    say(&mut r, "f 9");
+    say(&mut r, "cyan 30");
+    let flags = dmx(&mut r)[400..403].to_vec();
+    let reply = say(&mut r, "gel Examples EX1");
+    assert!(reply.contains("lowest score "), "{reply}");
+    let sent = dmx(&mut r);
+    assert_eq!(sent[400..403], flags);
+    assert!(sent[403] > 200 && sent[405] < 60, "{sent:?}");
+
+    for line in [
+        "f 8",
+        "cyan 10",
+        "magenta 20",
+        "yellow 30",
+        "gel save Mine 1",
+    ] {
+        say(&mut r, line);
+    }
+    let want = dmx(&mut r)[301..304].to_vec();
+    say(&mut r, "cyan 80");
+    say(&mut r, "gel Mine 1");
+    assert_eq!(dmx(&mut r)[301..304], want);
+    // The fader does not move it from the saved colour.
+    say(&mut r, "gel blend 90");
+    assert_eq!(dmx(&mut r)[301..304], want);
+}
+
+#[test]
+fn the_fader_is_said_to_do_nothing_for_a_saved_colour_on_flags() {
+    let mut r = desk_with_flags("flags-fixed");
+    for line in ["cyan 10", "magenta 20", "yellow 30", "gel save Mine 1"] {
+        say(&mut r, line);
+    }
+    // The saved filter gets a curve, so that other lamps can be calculated.
+    let dir = books_of("flags-fixed");
+    let file = dir.join("own-mine.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut book: serde_json::Value = serde_json::from_str(&text).unwrap();
+    book["filters"][0]["curve"] = json!([[380, 0.1], [600, 0.9], [780, 0.9]]);
+    std::fs::write(&file, book.to_string()).unwrap();
+    r.reread_colours();
+    for line in ["gels book Mine", "gels choose 1", "gel Mine 1"] {
+        say(&mut r, line);
+    }
+    let (found, fader) = match_and_fader(&r);
+    assert_eq!(
+        (&found["saved"], &found["fixed"], &found["guessed"], fader),
+        (&json!(1), &json!(1), &json!(0), json!(null))
+    );
+    assert!(told(&r)["fader_why"].as_str().unwrap().contains("flags"));
+    let reply = say(&mut r, "gel blend 90");
+    assert!(reply.contains("fader does nothing"), "{reply}");
+
+    // With a lamp that the fader moves, it is on and still says so.
+    say(&mut r, "f 2 8");
+    say(&mut r, "gel Mine 1");
+    let (found, fader) = match_and_fader(&r);
+    assert_eq!((&found["fixed"], fader), (&json!(1), json!(50.0)));
+    assert!(told(&r)["fader_why"].as_str().unwrap().contains("flags"));
+    let reply = say(&mut r, "gel blend 90");
+    assert!(reply.contains("fader does nothing"), "{reply}");
 }

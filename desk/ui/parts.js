@@ -2097,7 +2097,7 @@ function gelsPart(body) {
     line = null;
     if (!m) return;
     const reach = m.reached === null ? "" : m.reached ? ". The colour can be reached" : ". The colour cannot be reached by all: they go as near as they can";
-    setText(score, `Lowest score ${m.score ?? "N/A"}${m.estimate ? " (estimate)" : ""}. ${m.selected} selected, ${m.estimated} estimated, ${m.skipped} skipped${m.saved ? `, ${m.saved} with the saved mix` : ""}${reach}`);
+    setText(score, `Lowest score ${m.score ?? "N/A"}${m.estimate ? " (estimate)" : ""}. ${m.selected} selected, ${m.estimated} estimated, ${m.skipped} skipped${m.guessed && m.score !== null ? `, ${m.guessed} with flags: score N/A` : ""}${m.saved ? `, ${m.saved} with the saved mix` : ""}${reach}`);
     gain.hidden = !m.gain.length;
     setText(gain, `Would gain from data: ${m.gain.join(", ")}`);
     // A user who may only look, or only play, sees the values.
