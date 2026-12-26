@@ -1,0 +1,308 @@
+//! The colour library: emitter data for lamp types and gel books, in files that
+//! the user puts in a folder `colour` beside the show file.
+//!
+//! ```text
+//! SHOW.json
+//! colour/
+//!   books/NAME.json   a gel book, see [`crate::gels`]
+//!   lamps/NAME.json   the data of one lamp type in one mode, see [`crate::spectra`]
+//! ```
+//!
+//! The names of the files are free: a book is known by the name in it, and lamp
+//! data by manufacturer, model and mode, both without regard to case or to
+//! space around them. Only files that end in `.json` and do not start with a
+//! dot are read, and no folders further down. All of this may be missing.
+//!
+//! A file that cannot be used is left out and named in [`Library::problems`].
+//! Files are read in the order of their names, books first, so of two with the
+//! same book or lamp type the first is kept and the other named. Links are not
+//! followed, and only regular files are opened. The show file does not know
+//! about the library.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+
+use lumora_engine::profile::Profile;
+
+use crate::gels::{self, Book};
+use crate::spectra::{self, LampData};
+
+/// The name of the folder beside the show.
+pub const FOLDER: &str = "colour";
+pub const BOOKS: &str = "books";
+pub const LAMPS: &str = "lamps";
+/// Files in `books` that are read, also those that turn out to be broken.
+pub const MAX_BOOKS: usize = 64;
+/// Files in `lamps` that are read, also those that turn out to be broken.
+pub const MAX_LAMPS: usize = 256;
+/// Of all files that are read, together. Each has the limit of its kind too.
+pub const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// A folder with more in it than this, of any kind, is left out as a whole.
+pub const MAX_ENTRIES: usize = 4096;
+/// Characters in a problem, which may quote a name or what is in a file.
+const MAX_PROBLEM: usize = 400;
+
+/// Manufacturer, model and mode, as they are compared.
+type Kind = (String, String, String);
+
+#[derive(Debug, Default)]
+pub struct Library {
+    folder: Option<PathBuf>,
+    /// By the name as it is compared.
+    books: BTreeMap<String, Book>,
+    lamps: BTreeMap<Kind, LampData>,
+    problems: Vec<String>,
+}
+
+impl Library {
+    /// The folder of the library of the show in the file `show`.
+    pub fn beside(show: &Path) -> PathBuf {
+        show.parent().unwrap_or(Path::new("")).join(FOLDER)
+    }
+
+    /// Read the library in `folder`. This never fails: what cannot be used is
+    /// in [`Library::problems`], and a missing folder is an empty library.
+    pub fn read(folder: &Path) -> Self {
+        let mut library = Library {
+            folder: Some(folder.to_path_buf()),
+            ..Library::default()
+        };
+        let mut left = MAX_TOTAL_BYTES;
+        // Only to check the folder itself, and to name what is in a wrong place.
+        let Some(here) = library.list(folder) else {
+            return library;
+        };
+        for name in here.iter().filter(|name| is_json(name)) {
+            library.problem(
+                &folder.join(name),
+                &format!("is not read: it belongs in {BOOKS} or {LAMPS}"),
+            );
+        }
+        library.load(
+            &folder.join(BOOKS),
+            MAX_BOOKS,
+            gels::MAX_BYTES,
+            &mut left,
+            Library::add_book,
+        );
+        library.load(
+            &folder.join(LAMPS),
+            MAX_LAMPS,
+            spectra::MAX_BYTES,
+            &mut left,
+            Library::add_lamp,
+        );
+        library
+    }
+
+    /// Read the library of `show`, if it is in another folder than the one that
+    /// was read last. Without a show the library is empty. Tells whether this
+    /// changed which folder the library is of.
+    pub fn follow(&mut self, show: Option<&Path>) -> bool {
+        let folder = show.map(Library::beside);
+        if folder == self.folder {
+            return false;
+        }
+        *self = folder.map(|f| Library::read(&f)).unwrap_or_default();
+        true
+    }
+
+    /// The folder that was read, whether it is there or not.
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    /// What was left out and why, each with the path.
+    pub fn problems(&self) -> &[String] {
+        &self.problems
+    }
+
+    /// By name.
+    pub fn books(&self) -> impl Iterator<Item = &Book> {
+        self.books.values()
+    }
+
+    pub fn book(&self, name: &str) -> Option<&Book> {
+        self.books.get(&compared(name))
+    }
+
+    /// By manufacturer, model and mode.
+    pub fn lamps(&self) -> impl Iterator<Item = &LampData> {
+        self.lamps.values()
+    }
+
+    pub fn lamp(&self, manufacturer: &str, model: &str, mode: &str) -> Option<&LampData> {
+        self.lamps.get(&kind(manufacturer, model, mode))
+    }
+
+    /// The data for the lamp type of a profile.
+    pub fn lamp_for(&self, profile: &Profile) -> Option<&LampData> {
+        // The profile gives these three only in its JSON form.
+        let form: serde_json::Value = serde_json::from_str(&profile.dumps()).ok()?;
+        let field = |name: &str| form.get(name)?.as_str();
+        self.lamp(field("manufacturer")?, field("model")?, field("mode")?)
+    }
+
+    fn problem(&mut self, path: &Path, what: &str) {
+        let text = format!("{}: {what}", path.display());
+        // Nothing from a file or its name may control the terminal.
+        let safe = text.chars().map(|c| if c.is_control() { '?' } else { c });
+        self.problems.push(safe.take(MAX_PROBLEM).collect());
+    }
+
+    /// The names in `folder` that do not start with a dot, sorted. `None` if
+    /// there is no such folder, or it cannot be used, which is then noted.
+    fn list(&mut self, folder: &Path) -> Option<Vec<OsString>> {
+        let wrong = match fs::symlink_metadata(folder) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return None,
+            Err(e) => e.to_string(),
+            Ok(found) if found.is_symlink() => "is a link, which is not followed".into(),
+            Ok(found) if !found.is_dir() => "is not a folder".into(),
+            Ok(_) => match names(folder) {
+                Ok(Some(names)) => return Some(names),
+                Ok(None) => format!("has more than {MAX_ENTRIES} entries and is left out"),
+                Err(e) => e.to_string(),
+            },
+        };
+        self.problem(folder, &wrong);
+        None
+    }
+
+    fn load(
+        &mut self,
+        folder: &Path,
+        most: usize,
+        largest: usize,
+        left: &mut usize,
+        add: fn(&mut Library, &[u8]) -> Result<(), String>,
+    ) {
+        let Some(mut names) = self.list(folder) else {
+            return;
+        };
+        names.retain(is_json);
+        if names.len() > most {
+            let what = format!(
+                "this and all after it are left out: only {most} files are read, {} are not",
+                names.len() - most
+            );
+            self.problem(&folder.join(&names[most]), &what);
+            names.truncate(most);
+        }
+        for name in &names {
+            let path = folder.join(name);
+            let done = read_file(&path, largest.min(*left)).and_then(|bytes| {
+                let Some(bytes) = bytes else {
+                    return Err(if *left < largest {
+                        format!("is left out: the library is limited to {MAX_TOTAL_BYTES} bytes")
+                    } else {
+                        format!("the file is larger than {largest} bytes")
+                    });
+                };
+                *left -= bytes.len();
+                add(self, &bytes)
+            });
+            if let Err(what) = done {
+                self.problem(&path, &what);
+            }
+        }
+    }
+
+    fn add_book(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let book = Book::read(bytes)?;
+        let key = compared(book.name());
+        if let Some(first) = self.books.get(&key) {
+            return Err(format!(
+                "is left out: there is a gel book {} already, from a file before this one",
+                first.name()
+            ));
+        }
+        self.books.insert(key, book);
+        Ok(())
+    }
+
+    fn add_lamp(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let lamp = LampData::read(bytes)?;
+        let key = kind(lamp.manufacturer(), lamp.model(), lamp.mode());
+        if self.lamps.contains_key(&key) {
+            return Err(format!(
+                "is left out: there is data for {} {}, {} already, from a file before this one",
+                lamp.manufacturer(),
+                lamp.model(),
+                lamp.mode()
+            ));
+        }
+        self.lamps.insert(key, lamp);
+        Ok(())
+    }
+}
+
+fn compared(text: &str) -> String {
+    text.trim().to_lowercase()
+}
+
+fn kind(manufacturer: &str, model: &str, mode: &str) -> Kind {
+    (compared(manufacturer), compared(model), compared(mode))
+}
+
+fn is_json(name: &OsString) -> bool {
+    let extension = Path::new(name).extension();
+    extension.is_some_and(|e| e.eq_ignore_ascii_case("json"))
+}
+
+/// `None` if there are more than [`MAX_ENTRIES`].
+fn names(folder: &Path) -> std::io::Result<Option<Vec<OsString>>> {
+    let mut names = Vec::new();
+    for (i, entry) in fs::read_dir(folder)?.enumerate() {
+        if i == MAX_ENTRIES {
+            return Ok(None);
+        }
+        let name = entry?.file_name();
+        if !name.as_encoded_bytes().starts_with(b".") {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(Some(names))
+}
+
+/// The bytes of a regular file, or `None` if it has more than `most`. A link,
+/// a pipe or a device is refused before it is opened.
+fn read_file(path: &Path, most: usize) -> Result<Option<Vec<u8>>, String> {
+    let failed = |e: std::io::Error| e.to_string();
+    let found = fs::symlink_metadata(path).map_err(failed)?;
+    if found.is_symlink() {
+        return Err("is a link, which is not followed".into());
+    }
+    if !found.is_file() {
+        return Err("is not a regular file".into());
+    }
+    if found.len() > most as u64 {
+        return Ok(None);
+    }
+    let file = fs::File::open(path).map_err(failed)?;
+    let opened = file.metadata().map_err(failed)?;
+    if !same_file(&found, &opened) {
+        return Err("was changed while it was read".into());
+    }
+    let mut bytes = Vec::new();
+    // It may grow while it is read.
+    let mut limited = file.take(most as u64 + 1);
+    limited.read_to_end(&mut bytes).map_err(failed)?;
+    Ok((bytes.len() <= most).then_some(bytes))
+}
+
+/// Whether what was opened is what was looked at, and not for example the
+/// target of a link that took its place.
+#[cfg(unix)]
+fn same_file(found: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    opened.is_file() && (found.dev(), found.ino()) == (opened.dev(), opened.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    opened.is_file()
+}
