@@ -664,17 +664,22 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .fresh > button { justify-self: start; }
 
 /* Who is there. The rows stay at the top, and what comes and goes is under them. */
-.users-part { display: grid; grid-template-rows: auto minmax(48px, 1fr) auto; grid-template-columns: minmax(0, 1fr); gap: var(--gap); height: 100%; overflow: auto; }
+.users-part { display: grid; grid-template-rows: auto minmax(48px, 1fr) auto auto; grid-template-columns: minmax(0, 1fr); gap: var(--gap); height: 100%; overflow: auto; }
 .users-part [hidden] { display: none; }
 .users-give { grid-row: 1; flex-wrap: wrap; }
 .users-scroll { grid-row: 2; position: relative; overflow: auto; min-height: 0; }
 .users-list { list-style: none; padding: 0; display: grid; gap: 8px; }
-.users-row { display: flex; align-items: center; gap: 8px; }
-.users-who { flex: 1; min-width: 0; display: grid; overflow-wrap: anywhere; }
+.users-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.users-who { flex: 1 1 150px; min-width: 0; display: grid; overflow-wrap: anywhere; }
 .users-who b { font-weight: var(--weight); white-space: pre-wrap; }
 .users-who small { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .users-row .users-own { visibility: hidden; }
-.users-foot { grid-row: 3; display: grid; gap: var(--gap); }
+.users-may { color: var(--muted); font-size: .85em; }
+.users-held { grid-row: 3; height: 110px; overflow: auto; }
+.users-limits { grid-row: 2 / 4; display: grid; align-content: start; gap: 8px; overflow: auto; min-height: 0; overflow-wrap: anywhere; }
+.users-limits fieldset { display: grid; gap: 4px; min-width: 0; border: 1px solid var(--line); border-radius: var(--round); }
+.users-limits label { display: flex; align-items: center; gap: 8px; }
+.users-foot { grid-row: 4; display: grid; gap: var(--gap); }
 .users-confirm, .users-fresh { display: grid; gap: 8px; border: 1px solid var(--line); border-radius: var(--round); padding: 12px; overflow-wrap: anywhere; }
 .users-form { display: flex; flex-wrap: wrap; gap: var(--gap); }
 .users-form input { flex: 1; }

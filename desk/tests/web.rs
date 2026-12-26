@@ -830,3 +830,102 @@ fn the_page_learns_the_network_address_and_who_asks_but_no_keys() {
         assert!(!text.contains(&key), "{text}");
     }
 }
+
+/// The limits and the locks in a state.
+fn limits_and_locks(state: &Value) -> (Value, Value) {
+    (state["limits"].clone(), state["locks"].clone())
+}
+
+#[test]
+fn the_state_has_the_limits_and_what_others_have() {
+    let p = program("limits");
+    let users = |key: &str| answer(p.network, key, "/state", None);
+    p.here(&["f 1", "group 1 Front, left", "dimmer 50", "store 1"]);
+    assert_eq!(limits_and_locks(&p.state()).0, json!([]));
+    p.here(&[r#"user "change" units 1"#]);
+    p.here(&[r#"user "change" attributes dimmer"#]);
+    p.here(&[r#"user "play" lists 1"#]);
+
+    // At this computer the limits of all, and for a user only their own.
+    let state = p.state();
+    let group = state["groups"][0]["id"].clone();
+    let list = state["lists"][0]["id"].clone();
+    let change =
+        json!({ "name": "change", "units": [group], "attributes": ["dimmer"], "lists": null });
+    let play = json!({ "name": "play", "units": null, "attributes": null, "lists": [list] });
+    assert_eq!(state["limits"], json!([play, change]));
+    assert_eq!(users(&p.change)["limits"], json!([change]));
+    assert_eq!(users(&p.play)["limits"], json!([play]));
+    assert_eq!(users(&p.look)["limits"], json!([]));
+
+    // What was just stored is the desk's, which only others are told.
+    p.here(&["lock list 1"]);
+    assert_eq!(p.state()["locks"], json!([]));
+    let held = users(&p.change)["locks"].clone();
+    let by = "the person at the computer";
+    let has = |all: &Value| {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["by"] == by && h["open"] == "unlock list 1")
+    };
+    assert!(has(&held), "{held}");
+
+    // Refused commands from the network change nothing.
+    let before = (p.state(), users(&p.change));
+    for line in [
+        "user change units all",
+        r#"user "play" lists all"#,
+        "unlock list 1",
+    ] {
+        assert!(p.run(&p.change, &[line]).is_some(), "{line}");
+    }
+    // Of a request with a part that is not allowed, nothing is done.
+    assert!(p
+        .run(&p.change, &["f 1", "dimmer 80", "record 2 1"])
+        .is_some());
+    let after = (p.state(), users(&p.change));
+    for part in ["limits", "locks", "lists", "groups"] {
+        assert_eq!(after.0[part], before.0[part], "{part}");
+        assert_eq!(after.1[part], before.1[part], "{part}");
+    }
+
+    // What a user has is marked with their name, and is opened here.
+    p.here(&["unlock list 1", "unlock group 1", "user change units all"]);
+    p.here(&["user change attributes all"]);
+    assert_eq!(p.run(&p.change, &["lock group 1"]).as_deref(), None);
+    let held = p.state()["locks"].clone();
+    let theirs = held
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["by"] == "change")
+        .unwrap()
+        .clone();
+    assert_eq!(theirs["open"], "unlock group 1");
+    let own = users(&p.change)["locks"].clone();
+    assert!(
+        own.as_array().unwrap().iter().all(|h| h["by"] != "change"),
+        "{own}"
+    );
+    p.here(&[theirs["open"].as_str().unwrap()]);
+    let held = p.state()["locks"].clone();
+    assert!(
+        held.as_array().unwrap().iter().all(|h| h["by"] != "change"),
+        "{held}"
+    );
+
+    // Other programs get neither.
+    let added = answer(
+        p.local,
+        "",
+        "/command",
+        Some(r#"{"lines":["app tool look"]}"#),
+    );
+    let key = added["key"].as_str().unwrap();
+    let look = answer(p.local, key, "/api/look", None).to_string();
+    assert!(
+        !look.contains("\"limits\"") && !look.contains("\"locks\""),
+        "{look}"
+    );
+}

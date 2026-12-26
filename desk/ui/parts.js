@@ -2488,6 +2488,7 @@ function oneFader(body, o) {
 // -- users ----------------------------------------------------------------------
 
 const USERS_EVERY = 3000; // ms between asking for all users, at the computer
+const FAMILIES = ["dimmer", "position", "colour", "beam"]; // of attributes
 // The user who is being added, and then their key, until Done. Only here in
 // memory, so that the link is not lost when the canvas is built anew.
 let newUser = null; // { name, key }, the key null until it has come
@@ -2509,8 +2510,141 @@ function usersPart(body) {
   const none = make("p", "users-note");
   scroll.append(rows, none);
   const foot = make("div", "users-foot");
-  box.append(top, scroll, foot);
+  // What somebody else has, in a place of its own, so that it moves no user.
+  const heldBox = make("div", "users-held");
+  const heldRows = make("ul", "users-list");
+  heldBox.append(make("h3", "", "Others have"), heldRows);
+  heldBox.hidden = true;
+  // The limits of one user are chosen here, in place of the lists.
+  const editor = make("form", "users-limits");
+  editor.hidden = true;
+  box.append(top, scroll, heldBox, editor, foot);
   body.append(box);
+
+  // What can be in a limit, as the show has it now.
+  const choices = () => [
+    ["units", "Groups", state.groups.map((g) => [g.id, g.number, `${g.number} ${g.name}`])],
+    ["attributes", "Attributes", FAMILIES.map((f) => [f, f, title(f)])],
+    ["lists", "Cue lists", state.lists.map((l) => [l.id, l.number, `${l.number} ${listName(l)}`])],
+  ];
+  const limitsOf = (called) => state.limits.find((l) => l.name === called);
+  const limitText = (called) => choices().map(([part, label, all]) => {
+    const limit = limitsOf(called)?.[part];
+    if (!limit) return `${label}: all`;
+    const here = all.filter(([id]) => limit.includes(id)).map(([,, text]) => text);
+    const gone = limit.length - here.length;
+    return `${label}: ${here.join(", ") || "nothing"}${gone ? ` (${gone} not in this show)` : ""}`;
+  }).join(". ");
+
+  let editing = null; // the user and what was shown when Limit was pressed
+  const closeLimits = () => {
+    editing = null;
+    editor.hidden = true;
+    editor.replaceChildren();
+    scroll.hidden = false;
+    heldBox.hidden = !heldRows.children.length;
+  };
+  const openLimits = (called) => {
+    const shown = choices();
+    const parts = shown.map(([part, label, all]) => {
+      const limit = limitsOf(called)?.[part] ?? null;
+      const set = make("fieldset");
+      const tick = (text, on) => {
+        const line = make("label");
+        const input = Object.assign(make("input"), { type: "checkbox", checked: on });
+        line.append(input, make("span", "", text));
+        set.append(line);
+        return input;
+      };
+      set.append(make("legend", "", label));
+      const every = tick("All", !limit);
+      const boxes = all.map(([id, number, text]) => [number, tick(text, !limit || limit.includes(id))]);
+      every.addEventListener("change", () => boxes.forEach(([, b]) => { b.checked = every.checked; }));
+      for (const [, b] of boxes) b.addEventListener("change", () => { every.checked &&= b.checked; });
+      // What was there, to send only what is changed here.
+      const items = () => (every.checked ? "all" : boxes.filter(([, b]) => b.checked).map(([n]) => n).join(", "));
+      return { part, label, set, items, was: items() };
+    });
+    editing = { name: called, parts, shown: JSON.stringify(shown) };
+    const save = make("button", "", "Save limits");
+    const answers = make("div", "row");
+    answers.append(save, button("Close", closeLimits));
+    editor.replaceChildren(make("h3", "", `Limits of ${called}`), ...parts.map((p) => p.set), answers);
+    keep();
+    editor.hidden = false;
+    scroll.hidden = heldBox.hidden = true;
+  };
+  editor.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!editing) return;
+    const { name, parts, shown } = editing;
+    if (JSON.stringify(choices()) !== shown) {
+      openLimits(name);
+      return say("The groups or cue lists have changed. Choose again.", true);
+    }
+    const changed = parts.filter((p) => p.items() !== p.was);
+    const none = changed.find((p) => !p.items());
+    if (none) return say(`A limit cannot be to nothing. Tick at least one of ${none.label.toLowerCase()}, or All.`, true);
+    // In quotes, as a name can have the words of a command in it, unless
+    // another user is called just that.
+    const quoted = `"${name}"`;
+    const said = all?.some((u) => u.name.toLowerCase() === quoted.toLowerCase()) ? name : quoted;
+    const lines = changed.map((p) => `user ${said} ${p.part} ${p.items()}`);
+    closeLimits();
+    try {
+      for (const line of lines) {
+        const result = await order(line);
+        if (result.error) return say(result.error, true);
+        tell(result.reply);
+      }
+    } catch {
+      notSent();
+    }
+  });
+
+  // Like the rows of users, those of what is held do not move under the pointer.
+  const heldMade = new Map();
+  const drawHeld = () => {
+    const keys = new Set();
+    for (const { called, by, open } of state.locks) {
+      const key = JSON.stringify([called, by, open]);
+      keys.add(key);
+      let entry = heldMade.get(key);
+      if (!entry) {
+        const e = make("li", "users-row");
+        const who = make("div", "users-who");
+        who.append(make("b", "", called), make("small", "", `${by} has it`));
+        e.append(who);
+        entry = { e };
+        if (manage) {
+          entry.open = button("Open", async (event) => {
+            if (event.detail > 1) return;
+            try {
+              const result = await order(open);
+              if (result.error) say(result.error, true);
+              else tell(result.reply);
+            } catch {
+              notSent();
+            }
+          });
+          entry.open.ariaLabel = `Open ${called}, which ${by} has`;
+          e.append(entry.open);
+        }
+        heldRows.append(e);
+        heldMade.set(key, entry);
+      }
+      if (entry.open) entry.open.disabled = false;
+    }
+    const still = heldRows.matches(":hover") || heldRows.contains(document.activeElement);
+    for (const [key, entry] of heldMade) {
+      if (keys.has(key)) continue;
+      if (!still) {
+        entry.e.remove();
+        heldMade.delete(key);
+      } else if (entry.open) entry.open.disabled = true;
+    }
+    heldBox.hidden = Boolean(editing) || !heldRows.children.length;
+  };
 
   let all = null; // at the computer, all users, from the reply to `users`
   let problem = "";
@@ -2530,7 +2664,8 @@ function usersPart(body) {
       problem = result.error ?? "";
       if (!result.error) {
         all = result.reply.split("\n").flatMap((line) => {
-          const found = /^(.*): may (look|play|change)$/.exec(line);
+          // The limits can follow.
+          const found = /^(.*?): may (look|play|change)(?=$|; (?:units|attributes|lists): )/.exec(line);
           return found ? [{ name: found[1], role: found[2] }] : [];
         });
       }
@@ -2645,8 +2780,9 @@ function usersPart(body) {
     const e = make("li", "users-row");
     const who = make("div", "users-who");
     const about = make("small");
-    who.append(make("b", "", called), about);
-    const entry = { e, about, role: null };
+    const limits = make("span", "users-may");
+    who.append(make("b", "", called), about, limits);
+    const entry = { e, about, limits, role: null };
     entry.give = button("Give", () => {
       if (!which.value) return say("Choose the programmer to give first.", true);
       ask(`programmer give ${which.value} ${called}`);
@@ -2660,7 +2796,9 @@ function usersPart(body) {
       confirm.scrollIntoView({ block: "nearest" });
     });
     entry.remove.ariaLabel = `Remove ${called}`;
-    e.append(who, entry.give, entry.remove);
+    entry.limit = button("Limit", () => openLimits(called));
+    entry.limit.ariaLabel = `Limit what ${called} may use`;
+    e.append(who, entry.give, entry.limit, entry.remove);
     rows.append(e);
     made.set(called, entry);
     return entry;
@@ -2690,20 +2828,24 @@ function usersPart(body) {
       entry.give.hidden = !gives;
       entry.give.classList.toggle("users-own", own);
       entry.give.disabled = false;
-      entry.remove.hidden = !manage;
-      entry.remove.disabled = false;
+      entry.remove.hidden = entry.limit.hidden = !manage;
+      entry.remove.disabled = entry.limit.disabled = false;
+      // A user is told only their own limits.
+      setText(entry.limits, manage || own ? `${own ? "You may use. " : ""}${limitText(called)}` : "");
     }
     const held = rows.matches(":hover") || rows.contains(document.activeElement);
     for (const [called, entry] of made) {
       if (names.has(called)) continue;
       if (held) {
         setText(entry.about, manage ? "removed" : "not here");
-        entry.give.disabled = entry.remove.disabled = true;
+        entry.give.disabled = entry.limit.disabled = entry.remove.disabled = true;
       } else {
         entry.e.remove();
         made.delete(called);
       }
     }
+    if (editing && !listed.some((u) => u.name === editing.name)) closeLimits();
+    drawHeld();
     if (removing && !listed.some((u) => u.name === removing.name && u.role === removing.role)) keep();
     setText(none, problem || (made.size ? "" : manage ? (all ? "No users yet." : "") : "Nobody is there on the network."));
     none.hidden = !none.textContent;
