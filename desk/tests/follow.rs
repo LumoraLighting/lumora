@@ -1950,6 +1950,19 @@ fn a_network_is_turned_off_and_on_to_try_the_other() {
     quit(main);
 }
 
+/// Give commands as the page at the computer does.
+fn send_lines(port: u16, lines: &[&str]) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let body = serde_json::json!({ "lines": lines }).to_string();
+    let length = body.len();
+    let ask = format!("POST /command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {length}\r\n\r\n{body}");
+    s.write_all(ask.as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert!(out.contains("\"reply\""), "{out}");
+}
+
 #[test]
 fn a_network_stays_on_while_the_other_is_gone() {
     let stage = Stage::new("the other network gone");
@@ -1964,6 +1977,11 @@ fn a_network_stays_on_while_the_other_is_gone() {
     main.say("network 1 off\n");
     main.until("network 1 stays on, as network 2 does not work");
     goes_on(&stage.rx);
+    // Listed in a reply that is not the one shown, it is not seen.
+    send_lines(port, &["networks", "s"]);
+    assert!(failed(page(port)));
+    send_lines(port, &["networks"]);
+    assert!(page(port)["networks"]["alarm"].is_null());
     let two = network_line(&mut main, 2);
     assert!(two.contains("DOES NOT WORK, last problem: "), "{two}");
     // Seen, and still wrong.

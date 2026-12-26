@@ -176,12 +176,12 @@ struct Seen {
 }
 
 impl Seen {
-    fn note(&mut self, wrong: Option<String>) {
-        if let Some(why) = &wrong {
-            self.failures += u64::from(!self.down);
-            self.last = Some(why.clone());
-        }
-        self.down = wrong.is_some();
+    /// `wrong` is what is wrong now, and `down` whether the card does not work,
+    /// which a receiver that cannot be reached does not mean.
+    fn note(&mut self, wrong: Option<String>, down: bool) {
+        self.failures += u64::from(down && !self.down);
+        self.down = down;
+        self.last = wrong.or(self.last.take());
     }
 }
 
@@ -454,9 +454,12 @@ impl Output {
             .filter_map(|(u, data)| self.send(*u, data).err().map(|e| (*u, e)))
             .collect();
         // Two cards say for themselves what is wrong, see `watch`.
-        if matches!(self.net, Net::One(_)) && self.enabled {
-            let why = failed.first().map(|(_, e)| e.to_string());
-            self.seen[0].note(why);
+        // Of one card only what failed last is kept: a send that fails says
+        // nothing about the card.
+        if matches!(self.net, Net::One(_)) {
+            if let Some((_, e)) = failed.first() {
+                self.seen[0].last = Some(e.to_string());
+            }
         }
         failed
     }
@@ -468,7 +471,8 @@ impl Output {
     pub fn watch(&mut self) {
         let Net::Two(cards) = &self.net else { return };
         for (n, card) in cards.iter().enumerate() {
-            self.seen[n].note(card.trouble(OPTIONS[n]));
+            let down = card.broken(OPTIONS[n]).is_some();
+            self.seen[n].note(card.trouble(OPTIONS[n]), down);
         }
         if let Some(off) = self.off.filter(|&off| self.seen[1 - off].down) {
             self.off = None;
@@ -513,7 +517,7 @@ impl Output {
                     other + 1
                 ));
             }
-            if let Some(why) = cards[other].trouble(OPTIONS[other]) {
+            if let Some(why) = cards[other].broken(OPTIONS[other]) {
                 return Err(format!(
                     "network {number} stays on, as network {} does not work: {why}",
                     other + 1
@@ -550,9 +554,9 @@ impl Output {
             failures: self.seen[n].failures,
         };
         match &self.net {
-            Net::One(_) => vec![state(0, !self.seen[0].down)],
+            Net::One(_) => vec![state(0, true)],
             Net::Two(cards) => (0..2)
-                .map(|n| state(n, cards[n].trouble(OPTIONS[n]).is_none()))
+                .map(|n| state(n, cards[n].broken(OPTIONS[n]).is_none()))
                 .collect(),
         }
     }

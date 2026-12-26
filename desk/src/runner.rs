@@ -587,6 +587,10 @@ struct Watch {
     failures: [u64; 2],
     /// What failed on each, and which was turned on again.
     unseen: [Option<String>; 3],
+    /// What was unseen when `networks` last listed it.
+    listed: Option<[Option<String>; 3]>,
+    /// Not yet told in the terminal.
+    news: Vec<String>,
     restored: Option<String>,
     off: Option<usize>,
     reminded: Instant,
@@ -597,6 +601,8 @@ impl Watch {
         Watch {
             failures: [0; 2],
             unseen: Default::default(),
+            listed: None,
+            news: Vec::new(),
             restored: None,
             off: None,
             reminded: Instant::now(),
@@ -972,11 +978,29 @@ impl Runner {
     /// Look at the networks. Returns what to tell the person at the computer.
     /// Call this now and then.
     pub fn watch_networks(&mut self) -> Vec<String> {
-        let Some(now) = self.networks() else {
-            return Vec::new();
+        if let Some(now) = self.networks() {
+            self.note_networks(&now);
+        }
+        std::mem::take(&mut self.watch.news)
+    }
+
+    /// The person at the computer has been shown what `networks` last said.
+    /// Call this only once it has been.
+    pub fn networks_seen(&mut self) {
+        let Some(listed) = self.watch.listed.take() else {
+            return;
         };
+        for (unseen, listed) in self.watch.unseen.iter_mut().zip(listed) {
+            if *unseen == listed {
+                *unseen = None;
+            }
+        }
+    }
+
+    /// Keep what is new of the networks, also what there is to tell.
+    fn note_networks(&mut self, now: &Networks) {
         let watch = &mut self.watch;
-        let mut news = Vec::new();
+        let news = &mut watch.news;
         for (n, network) in now.list.iter().enumerate().take(2) {
             if network.failures != watch.failures[n] && network.failures > 0 {
                 let why = network.problem.as_deref().unwrap_or("it failed");
@@ -1005,24 +1029,14 @@ impl Runner {
             news.push(format!("Network {} is on again", n + 1));
         }
         watch.off = off;
-        news
     }
 
     /// `networks`
     fn networks_text(&mut self) -> String {
-        // It also says that the person has seen what failed, which a user or
-        // a program cannot say for them.
-        let person = !self.dry
-            && self.user.is_none()
-            && !self.from_input
-            && !self.editor.made().from.starts_with("app ");
-        self.watch_networks();
-        if person {
-            self.watch.unseen = Default::default();
-        }
         let Some(now) = self.networks() else {
             return "nothing is sent, so there is no network. Start Lumora with --send".into();
         };
+        self.note_networks(&now);
         let lines = now.list.iter().enumerate().map(|(n, network)| {
             let option = ["--interface", "--second"][n.min(1)];
             let sends = match () {
@@ -1046,6 +1060,9 @@ impl Runner {
         });
         let mut lines: Vec<String> = lines.collect();
         lines.extend(now.restored.clone());
+        let unseen = self.watch.unseen.iter().flatten();
+        lines.extend(unseen.map(|u| format!("not seen before: {u}")));
+        self.watch.listed = Some(self.watch.unseen.clone());
         if now.list.len() > 1 {
             lines.push(format!(
                 "network 1 off or network 2 off tries the other one alone. {NOT_CABLES}"

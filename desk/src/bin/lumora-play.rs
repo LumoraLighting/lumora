@@ -1177,21 +1177,25 @@ fn page_state(
     let waiting = standby_text(backups.main).filter(|_| waits(backups.main));
     view["main_waits"] = json!(waiting);
     // Loud on every page.
-    if let Some(alarm) = view["networks"]["alarm"].as_str() {
-        view["problem"] = match view["problem"].as_str() {
-            Some(problem) => json!(format!("{alarm}. {problem}")),
-            None => json!(alarm),
-        };
-    }
-    if waiting.is_some() {
-        view["problem"] = json!(waiting);
-    }
+    let problem = loud(
+        waiting,
+        view["networks"]["alarm"].as_str(),
+        view["problem"].as_str(),
+    );
+    view["problem"] = json!(problem);
     view["file"] = json!(show.map(|p| p.display().to_string()));
     view["installed"] = host.view();
     view["apps"] = apps.view();
     view["osc"] = osc.view();
     view["parts"] = host.view_parts(runner);
     Ok(view)
+}
+
+/// What is loud on every page: what is wrong with the networks, and then that
+/// nothing is sent or else what is wrong otherwise.
+fn loud(waiting: Option<&str>, alarm: Option<&str>, problem: Option<&str>) -> Option<String> {
+    let all: Vec<&str> = alarm.into_iter().chain(waiting.or(problem)).collect();
+    (!all.is_empty()).then(|| all.join(". "))
 }
 
 /// Serve the control page, also to the users on a `network` if there is an
@@ -1740,6 +1744,10 @@ fn desk(
                         };
                         let replies: Result<Vec<String>, String> =
                             locked.and_then(|()| lines.iter().map(&mut run).collect());
+                        // Only the last reply is shown.
+                        if replies.is_ok() && lines.last().is_some_and(|l| l.trim() == "networks") {
+                            runner.networks_seen();
+                        }
                         replies.map(|r| json!({ "reply": r.last(), "key": key }))
                     }
                     Call::Shows => Ok(list_shows(show.as_ref())),
@@ -1819,6 +1827,9 @@ fn desk(
                     }
                     Ok(Reply::Text(t)) => {
                         println!("{t}");
+                        if line.trim() == "networks" {
+                            runner.networks_seen();
+                        }
                         if line.trim() == "s" && runner.offers() {
                             if let Some(main) =
                                 standby_text(backups.main).filter(|_| waits(backups.main))
@@ -2039,6 +2050,13 @@ fn report(done: Result<(), String>) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn waiting_does_not_hide_the_network_alarm() {
+        let both = super::loud(Some("waits"), Some("off"), Some("other"));
+        assert_eq!(both.as_deref(), Some("off. waits"));
+        assert_eq!(super::loud(None, None, None), None);
+    }
+
     use super::*;
 
     #[test]

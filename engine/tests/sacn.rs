@@ -535,3 +535,44 @@ fn a_card_that_is_off_is_on_again_when_the_other_one_fails() {
     // Nor can it be turned off again while the other is gone.
     assert!(output.switch(0, false).is_err());
 }
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs: sudo ifconfig lo0 alias 127.0.0.2"
+)]
+fn a_receiver_that_cannot_be_reached_is_not_a_card_that_fails() {
+    // Nothing gets from the loopback to there.
+    let away = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 1), 5568);
+    let (a, b) = pair();
+    let mut routes = both_ways(&a, &b);
+    let mut lost = Route::sacn(Some(away));
+    lost.second = Some(away);
+    routes.all.push(lost);
+    let mut output = sending(two_cards(FIRST, SECOND), &[1], &routes);
+    let send = |output: &mut Output| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            let _ = output.send(1, &[0; 512]);
+            output.watch();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    send(&mut output);
+    for card in output.networks() {
+        assert!(card.works && card.failures == 0, "{card:?}");
+        assert!(card.problem.unwrap().contains("cannot send"));
+    }
+    output.switch(0, false).unwrap();
+    output.switch(0, true).unwrap();
+
+    // A card that gets nothing out does fail.
+    let mut only = Route::sacn(Some(a.at));
+    only.second = Some(away);
+    routes.all = vec![only];
+    output.set(&[1], &routes).unwrap();
+    send(&mut output);
+    let cards = output.networks();
+    assert!(cards[0].works && !cards[1].works, "{cards:?}");
+    assert!(output.switch(0, false).is_err());
+}
