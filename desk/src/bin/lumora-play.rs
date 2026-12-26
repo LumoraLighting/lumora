@@ -55,7 +55,7 @@ Unsaved changes to it are kept in FILE.autosave and come back after a crash. Wha
 --interface is the IPv4 address of the network card to send from.
 Without --unicast, the show says where each universe goes, see output. In a new show that is sACN multicast.
 --unicast sends everything to one receiver only, as sACN, whatever the show says.
---second is the IPv4 address of a second network card, which everything is sent from too, with the same sACN source and sequence numbers. A card that fails or is missing is named, does not stop the other and is tried again every second.
+--second is the IPv4 address of a second network card, which everything is sent from too, with the same sACN source and sequence numbers. A card that fails or is missing is named, does not stop the other and is tried again every second. networks shows both, and network 1 off or network 2 off tries the other one alone before a show.
 A receiver can have another address on the second network: --unicast FIRST,SECOND, or in the show output 1 sacn FIRST,SECOND. Without one, the same address is used on both.
 --priority is the sACN priority of everything that is sent, 0 to 200, default 100.
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
@@ -1177,6 +1177,12 @@ fn page_state(
     let waiting = standby_text(backups.main).filter(|_| waits(backups.main));
     view["main_waits"] = json!(waiting);
     // Loud on every page.
+    if let Some(alarm) = view["networks"]["alarm"].as_str() {
+        view["problem"] = match view["problem"].as_str() {
+            Some(problem) => json!(format!("{alarm}. {problem}")),
+            None => json!(alarm),
+        };
+    }
     if waiting.is_some() {
         view["problem"] = json!(waiting);
     }
@@ -1694,6 +1700,7 @@ fn desk(
                             Reply::Quit => Err("quit in the terminal".to_string()),
                             Reply::Take { .. } => Err(NOT_A_BACKUP.to_string()),
                             Reply::MainTake { .. } => Err(NOT_HERE.to_string()),
+                            Reply::Network { network, on } => runner.switch_network(network, on),
                             Reply::Text(t) => Ok(t),
                             Reply::Save(file) => {
                                 save_show(&mut runner, &mut show, &mut changes, file)
@@ -1829,6 +1836,12 @@ fn desk(
                         Ok(reply) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
                     },
+                    Ok(Reply::Network { network, on }) => {
+                        match runner.switch_network(network, on) {
+                            Ok(reply) => println!("{reply}"),
+                            Err(e) => println!("error: {e}"),
+                        }
+                    }
                     Ok(Reply::Plugins(order)) => match host.order(&runner, order) {
                         Ok(reply) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
@@ -1931,6 +1944,9 @@ fn desk(
                 shown = cue;
             }
             if let Some(news) = runner.backups().and_then(|now| backups.see(now)) {
+                println!("{news}");
+            }
+            for news in runner.watch_networks() {
                 println!("{news}");
             }
             for news in host.tick(&runner) {

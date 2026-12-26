@@ -2271,6 +2271,9 @@ struct Backup {
     moved: Vec<u64>,
 }
 
+const SWITCH_LATER: &str =
+    "a network is turned off or on at once, at the computer, and never kept for later";
+
 pub struct Editor {
     /// The current cue of the chosen list, as the runner last gave it.
     current: Option<String>,
@@ -3105,6 +3108,9 @@ impl Editor {
         let word = line.split_whitespace().next().unwrap_or_default();
         if word == "wait" {
             return Err("only a macro can wait. Make a macro with it, and use run here".into());
+        }
+        if actions::is_switch(line) {
+            return Err(SWITCH_LATER.into());
         }
         if actions::is_give(line) {
             return Err("programmer give is done at once, it cannot be kept for later".into());
@@ -10017,6 +10023,15 @@ impl State {
 
     /// The command with the numbers of today.
     fn command_of(&self, line: &Line) -> Result<String, String> {
+        let command = self.command_kept(line)?;
+        // Also in a show file edited by hand.
+        match actions::is_switch(&command) {
+            true => Err(SWITCH_LATER.into()),
+            false => Ok(command),
+        }
+    }
+
+    fn command_kept(&self, line: &Line) -> Result<String, String> {
         let show = &self.show;
         let word = |piece: &Piece| {
             Some(match piece {

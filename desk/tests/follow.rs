@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -1822,4 +1822,192 @@ fn another_computer_with_the_key_does_not_take_the_place_of_the_main() {
     backup.until("The backup has stopped");
     quit(old);
     quit(desk);
+}
+
+/// A main computer that sends on two networks, each to a receiver of its own.
+fn main_on_two_cards(stage: &Stage, other: &UdpSocket, more: &[&str]) -> Backup {
+    let to = stage.rx.local_addr().unwrap();
+    let to = format!("{to},{}", other.local_addr().unwrap());
+    let mut args = vec!["--send", "--interface", "127.0.0.1"];
+    args.extend(["--second", "127.0.0.2", "--unicast", &to]);
+    args.extend(more);
+    let mut main = Backup::start(stage.play("a.json", &args));
+    main.until("q: quit");
+    main
+}
+
+/// The next packets, none of which ends a stream.
+#[track_caller]
+fn goes_on(rx: &UdpSocket) {
+    let mut buffer = [0; 1024];
+    for _ in 0..10 {
+        rx.recv(&mut buffer).expect("nothing comes on this network");
+        assert_eq!(buffer[112] & 0x40, 0, "a stream ended");
+    }
+}
+
+/// Nothing comes on `quiet`, for as long as some frames take on `busy`.
+#[track_caller]
+fn only(busy: &UdpSocket, quiet: &UdpSocket) {
+    let drain = |rx: &UdpSocket| {
+        rx.set_nonblocking(true).unwrap();
+        let mut buffer = [0; 1024];
+        let mut count = 0;
+        while rx.recv(&mut buffer).is_ok() {
+            assert_eq!(buffer[112] & 0x40, 0, "a stream ended");
+            count += 1;
+        }
+        rx.set_nonblocking(false).unwrap();
+        count
+    };
+    // What was on its way has come by then.
+    drain(busy);
+    goes_on(busy);
+    drain(quiet);
+    goes_on(busy);
+    goes_on(busy);
+    assert_eq!(drain(quiet), 0, "it still sends");
+}
+
+/// What `networks` says of network `number`.
+#[track_caller]
+fn network_line(main: &mut Backup, number: u8) -> String {
+    main.say("networks\n");
+    let start = format!("network {number} (--");
+    // All of it, so that nothing is left for the next wait.
+    let out = main.until("tries the other one alone");
+    out.lines()
+        .find(|l| l.contains(&start))
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_network_is_turned_off_and_on_to_try_the_other() {
+    let stage = Stage::new("two networks off and on");
+    let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+    other
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let port = free().port();
+    let mut main = main_on_two_cards(&stage, &other, &["--ui", &port.to_string()]);
+    goes_on(&stage.rx);
+    goes_on(&other);
+    let one = network_line(&mut main, 1);
+    assert!(one.contains("127.0.0.1: sends, no problem"), "{one}");
+    let two = network_line(&mut main, 2);
+    assert!(two.contains("127.0.0.2: sends, no problem"), "{two}");
+
+    for (off, busy, quiet) in [(1, &other, &stage.rx), (2, &stage.rx, &other)] {
+        main.say(&format!("network {off} off\n"));
+        let out = main.until("unplug one");
+        assert!(out.contains(&format!("NETWORK {off} IS OFF")), "{out}");
+        assert!(out.contains("This tries Lumora, not the cables"), "{out}");
+        only(busy, quiet);
+        let line = network_line(&mut main, off);
+        assert!(line.contains("OFF, turned off here"), "{line}");
+        // Loud on the page.
+        let said = page(port)["problem"].to_string();
+        assert!(said.contains(&format!("NETWORK {off} IS OFF")), "{said}");
+        // Never both.
+        let second = 3 - off;
+        main.say(&format!("network {second} off\n"));
+        main.until(&format!(
+            "network {second} stays on, as network {off} is off"
+        ));
+        goes_on(busy);
+        main.say(&format!("network {off} on\n"));
+        main.until(&format!("Network {off} is on"));
+        goes_on(quiet);
+        assert!(page(port)["networks"]["alarm"].is_null());
+    }
+
+    // On again after the engine has crashed.
+    main.say("network 1 off\n");
+    main.until("NETWORK 1 IS OFF");
+    only(&other, &stage.rx);
+    let engine = worker(&stage, "engine.json").to_string();
+    assert!(Command::new("kill")
+        .args(["-9", &engine])
+        .status()
+        .unwrap()
+        .success());
+    main.until("was started again");
+    goes_on(&stage.rx);
+    let one = network_line(&mut main, 1);
+    assert!(one.contains(": sends"), "{one}");
+
+    // And after Lumora, also if its engine went on.
+    main.say("network 1 off\n");
+    main.until("NETWORK 1 IS OFF");
+    only(&other, &stage.rx);
+    drop(main);
+    stage.drain();
+    goes_on(&stage.rx);
+    let mut main = main_on_two_cards(&stage, &other, &[]);
+    let one = network_line(&mut main, 1);
+    assert!(one.contains(": sends"), "{one}");
+    quit(main);
+}
+
+#[test]
+fn a_network_stays_on_while_the_other_is_gone() {
+    let stage = Stage::new("the other network gone");
+    let port = free().port().to_string();
+    let mut c = stage.send("a.json");
+    c.args(["--second", NO_CARD, "--ui", &port]);
+    let mut main = Backup::start(c);
+    let port = port.parse().unwrap();
+    main.until("NETWORK 2 HAS FAILED");
+    let failed = |page: serde_json::Value| page["problem"].to_string().contains("HAS FAILED");
+    assert!(failed(page(port)));
+    main.say("network 1 off\n");
+    main.until("network 1 stays on, as network 2 does not work");
+    goes_on(&stage.rx);
+    let two = network_line(&mut main, 2);
+    assert!(two.contains("DOES NOT WORK, last problem: "), "{two}");
+    // Seen, and still wrong.
+    let now = page(port);
+    assert!(now["networks"]["alarm"].is_null(), "{now}");
+    assert!(now["problem"].to_string().contains("IS MISSING"), "{now}");
+    quit(main);
+
+    let stage = Stage::new("only one network");
+    let mut main = Backup::start(stage.send("a.json"));
+    main.say("network 1 off\n");
+    main.until("there is only one network, so it stays on");
+    goes_on(&stage.rx);
+    quit(main);
+}
+
+#[test]
+fn a_user_and_a_program_cannot_turn_a_network_off() {
+    use lumora_desk::apps::{needs, Right};
+    use lumora_desk::runner::Runner;
+    use lumora_engine::profile::Profile;
+    use lumora_engine::rig::{Rig, Types};
+
+    let profile = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
+    let types = Types::from([("unit".to_string(), Profile::loads(profile).unwrap())]);
+    let patch = include_str!("../../rigs/iforte-ltx-24/patch.json");
+    let fixtures = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
+    let rig = Rig::of_one_type(patch, fixtures, "unit", types).unwrap();
+    let mut r = Runner::open(rig, "[]", 0).unwrap();
+    for line in ["network 1 off", "network 2 off", "network 1 on"] {
+        let lines = [line.to_string()];
+        let user = r.work_as("Kim", "a phone", Right::Change, None, &lines);
+        let may = |line: &str| needs(line).map(drop);
+        let program = r.work_for("mine", &mut None, 1, &lines, may);
+        for refused in [format!("{user:?}"), format!("{program:?}")] {
+            assert!(
+                refused.contains("only the person at the computer"),
+                "{refused}"
+            );
+        }
+        // Nor can it be kept for later, for a key or a macro.
+        for later in [format!("key T {line}"), format!("map cc:1:1 do {line}")] {
+            let e = r.command(&later, 0).unwrap_err();
+            assert!(e.contains("never kept for later"), "{e}");
+        }
+    }
 }

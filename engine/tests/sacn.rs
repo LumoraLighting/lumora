@@ -495,3 +495,43 @@ fn routes_without_a_second_address_are_written_as_before() {
     };
     assert!(multicast.target(1).is_err());
 }
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "needs: sudo ifconfig lo0 alias 127.0.0.2"
+)]
+fn a_card_that_is_off_is_on_again_when_the_other_one_fails() {
+    let (a, b) = (Receiver::new(FIRST), Receiver::new(SECOND));
+    let mut config = two_cards(FIRST, SECOND);
+    config.destination = Destination::Unicast(a.at);
+    config.second = config.second.map(|s| Second {
+        to: Some(b.at),
+        ..s
+    });
+    let mut output = Output::new(config).unwrap();
+    output.enable();
+    output.switch(0, false).unwrap();
+    assert!(output.switch(1, false).is_err());
+    output.send(1, &[1; 512]).unwrap();
+    assert_eq!(told(&b.receive()), (1, 0, false));
+    a.silent();
+
+    output.pull(1, true);
+    let start = Instant::now();
+    while output.networks()[0].off {
+        assert!(start.elapsed() < Duration::from_secs(30), "still off");
+        output.send(1, &[2; 512]).unwrap();
+        output.watch();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(output
+        .restored()
+        .unwrap()
+        .starts_with("NETWORK 1 IS ON AGAIN"));
+    assert_eq!(output.networks()[1].failures, 1);
+    output.send(1, &[3; 512]).unwrap();
+    assert!(!told(&a.receive()).2);
+    // Nor can it be turned off again while the other is gone.
+    assert!(output.switch(0, false).is_err());
+}

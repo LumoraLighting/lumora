@@ -244,7 +244,7 @@ impl Stage {
             return Err((Box::new(output), text(e)));
         }
         output.enable();
-        self.note_cards(&output);
+        self.note_cards(&mut output);
         self.output = Some(output);
         Ok(())
     }
@@ -361,6 +361,7 @@ impl Stage {
         let mut output = self.output.take();
         if let Some(output) = &mut output {
             output.discard();
+            output.all_on();
         }
         output
     }
@@ -429,7 +430,7 @@ impl Stage {
             Ask::Lists => Answer::Lists(self.lists()?),
             Ask::Show => Answer::Show(Box::new(self.loaded().edit())),
             // The door has taken care of these.
-            Ask::Settings | Ask::Backups => return Err("not here".into()),
+            Ask::Settings | Ask::Backups | Ask::Networks => return Err("not here".into()),
         })
     }
 
@@ -1332,7 +1333,8 @@ impl Stage {
 
     /// Say what is wrong with the network cards of `output` if nothing else is,
     /// also for one that is held back and not [attached](Stage::attach).
-    pub fn note_cards(&mut self, output: &Output) {
+    pub fn note_cards(&mut self, output: &mut Output) {
+        output.watch();
         if self.problem.is_none() {
             self.problem = output.trouble();
             self.one_card = output.lone_trouble().map(|(card, _)| card);
@@ -1344,6 +1346,9 @@ impl Stage {
         let rendered = self.playback.render_into(now_us, &mut self.frames);
         let rendered = rendered.map(|out| self.drawn = Some((now_us, out)));
         let universes = self.universes();
+        if let Some(out) = &mut self.output {
+            out.watch();
+        }
         let failed = match &mut self.output {
             None => Vec::new(),
             Some(out) => {
@@ -1361,6 +1366,27 @@ impl Stage {
             return Err(wrong);
         }
         report(failed)
+    }
+
+    /// See [`Output::switch`].
+    pub fn switch_network(&mut self, network: usize, on: bool) -> Result<(), String> {
+        match &mut self.output {
+            Some(output) => output.switch(network, on),
+            None if on => Ok(()),
+            None => Err("nothing is sent now, so there is nothing to try".into()),
+        }
+    }
+
+    /// Send on all networks again.
+    pub fn networks_on(&mut self) {
+        if let Some(output) = &mut self.output {
+            output.all_on();
+        }
+    }
+
+    /// The output that sends, if there is one.
+    pub fn output(&self) -> Option<&Output> {
+        self.output.as_ref()
     }
 
     /// End what is sent. Does nothing in a dry run.

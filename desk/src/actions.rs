@@ -109,6 +109,13 @@ pub const ACTIONS: &[Action] = &[
         "main take [anyway]",
         "On a main computer that waits: take back the light from the backup",
     ),
+    // Only the person at the computer turns one off or on.
+    a(Tell, "networks", "Show the networks that are sent on"),
+    a(
+        Rig,
+        "network 1|2 on|off",
+        "Stop sending on one of two networks, to try the other",
+    ),
     a(Play, "g [LIST]", "Go: start the next cue"),
     a(Play, "b [LIST]", "Back: the cue before"),
     a(Play, "c CUE [LIST]", "Start a cue"),
@@ -1094,6 +1101,8 @@ pub const ACTIONS: &[Action] = &[
 
 /// More about some of the words.
 const MORE: &[(&str, &str)] = &[
+    ("network", "network 1 off stops the sending on the first network card (--interface) and network 2 off on the second (--second), to try before a show that the other one does it alone. network 1 on starts it again, and so does a restart. It is refused if the other one does not work, and it is on again by itself if the other one fails. This tries Lumora, not the cables: to try those, unplug one. Only the person at the computer can"),
+    ("networks", "for each network its address, whether it sends, its last problem and whether a backup is heard on it. It also says that you have seen what failed"),
     ("lock", "what you change is yours until 30 seconds after your last change of it, and others cannot change it, also not by undo. lock keeps it until unlock, or until you have been away for a minute. A cue list covers its cues. A name can stand for NUMBER. A macro or song leaves out a change that a lock refuses, says so, and does the rest. The person at the computer can take back with undo what a program did, unless the program has locked it. Nothing keeps anything from being played, and no lock is in the show or lasts over a restart"),
     ("unlock", "opens what you have. The person at the computer can also open what others have"),
     ("f", "for example f 1 thru 12, f 1 5 9, f Front, f group 2, or f 25.1 thru 25.4 for cells"),
@@ -1385,6 +1394,12 @@ pub fn is_give(line: &str) -> bool {
     words.next() == Some("programmer") && words.next() == Some("give")
 }
 
+/// Whether this turns a network off or on, which only the person at the
+/// computer does, at once. It is never kept for later.
+pub fn is_switch(line: &str) -> bool {
+    line.split_whitespace().next() == Some("network")
+}
+
 /// Whether a macro can do this: all but what is about files or only tells
 /// something, and what changes a macro, a key, an input or the setlist, chooses
 /// inputs, or goes back.
@@ -1393,7 +1408,7 @@ pub fn is_step(line: &str) -> bool {
     let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
     let not = [
         "undo", "redo", "record", "macro", "add", "insert", "cut", "key", "map", "song", "midi",
-        "sound", "backup", "main", "lock", "unlock",
+        "sound", "backup", "main", "lock", "unlock", "network",
     ]
     .contains(&word);
     let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);

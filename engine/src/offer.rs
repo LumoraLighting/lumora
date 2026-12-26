@@ -149,6 +149,8 @@ struct Follows {
     sends: Option<String>,
     /// [`BackupProof::light`]
     light: bool,
+    /// Whether it came to the first address that is offered, 0, or the second.
+    network: usize,
     /// [`BackupHello::twin`]
     twin: Option<Twin>,
     heard: Arc<Mutex<Heard>>,
@@ -268,7 +270,7 @@ impl Offering {
         let bound = Arc::new(AtomicBool::new(listener.is_some()));
         std::thread::spawn({
             let (shared, bound) = (shared.clone(), bound.clone());
-            move || accept(&shared, listener, address, &bound)
+            move || accept(&shared, listener, address, &bound, 0)
         });
         Ok(Offering {
             shared,
@@ -293,7 +295,7 @@ impl Offering {
         let bound = Arc::new(AtomicBool::new(listener.is_some()));
         self.bound.push((address, bound.clone()));
         let shared = self.shared.clone();
-        std::thread::spawn(move || accept(&shared, listener, address, &bound));
+        std::thread::spawn(move || accept(&shared, listener, address, &bound, 1));
     }
 
     pub fn second_address(&self) -> Option<SocketAddr> {
@@ -316,6 +318,13 @@ impl Offering {
             b.who().is_some() && there[..*n].iter().any(|a| a.who() == b.who())
         };
         there.iter().enumerate().filter(|b| !again(b)).count()
+    }
+
+    /// Whether a backup is there on the first address, and on the second.
+    pub fn heard(&self) -> [bool; 2] {
+        let backups = lock(&self.shared.backups);
+        let on = |n| backups.iter().any(|b| b.network == n && b.there());
+        [on(0), on(1)]
     }
 
     /// How the backup that sends is, if there is one: what it last said, or
@@ -580,6 +589,7 @@ fn accept(
     mut listener: Option<TcpListener>,
     address: SocketAddr,
     bound: &AtomicBool,
+    network: usize,
 ) {
     let mut id = 0;
     while !shared.closed.load(Ordering::SeqCst) {
@@ -624,7 +634,8 @@ fn accept(
             });
         }
         let worker = shared.clone();
-        let spawned = std::thread::Builder::new().spawn(move || backup(&worker, stream, id));
+        let spawned =
+            std::thread::Builder::new().spawn(move || backup(&worker, stream, id, network));
         if spawned.is_err() {
             release(shared, id);
         }
@@ -641,7 +652,7 @@ fn release(shared: &Shared, id: u64) -> bool {
     at.map(|at| pending.remove(at)).is_some()
 }
 
-fn backup(shared: &Shared, stream: TcpStream, id: u64) {
+fn backup(shared: &Shared, stream: TcpStream, id: u64, network: usize) {
     let proven = prove(shared, &stream);
     // One that was put out must not put out a backup.
     let there = release(shared, id);
@@ -671,6 +682,7 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
                 stream: copy,
                 sends: hello.sends,
                 light: sends && said.light,
+                network,
                 twin: hello.twin,
                 heard: heard.clone(),
             };

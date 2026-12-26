@@ -131,6 +131,10 @@ const LINES: &[(&str, &[&str])] = &[
         &["backup take", "backup take anyway"],
     ),
     ("main take [anyway]", &["main take", "main take anyway"]),
+    (
+        "network 1|2 on|off",
+        &["network 1 off", "network 2 off", "network 1 on"],
+    ),
     ("g [LIST]", &["g", "g 1", "g 2", "g 3", ""]),
     ("b [LIST]", &["b", "b 2", "b 3"]),
     ("c CUE [LIST]", &["c 2", "c 2 2", "c 2 3"]),

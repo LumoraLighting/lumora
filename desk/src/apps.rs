@@ -125,6 +125,9 @@ pub fn needs(line: &str) -> Result<Right, String> {
     if inner < words.len() {
         needs(&words[inner..].join(" "))?;
     }
+    if *word == "network" {
+        return Err("only the person at the computer can turn a network off or on".into());
+    }
     // Inputs can work all that is mapped.
     if *word == "midi" && words.len() > 1 {
         return Err("only the user can choose MIDI inputs".into());
@@ -353,7 +356,7 @@ impl Apps {
 fn actions_for(may: Right) -> Value {
     let row = |a: &crate::actions::Action| {
         // Only the person at the computer takes over, or takes back.
-        if is_give(a.form) || ["backup", "main"].contains(&a.word()) {
+        if is_give(a.form) || ["backup", "main", "network"].contains(&a.word()) {
             return None;
         }
         let right = match is_blank(a.word()) {

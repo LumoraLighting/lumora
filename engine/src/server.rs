@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -32,7 +32,8 @@ use crate::output;
 use crate::stage::{Live, Loaded, Stage, Transfer};
 use crate::wire::{
     decode, encode, Address, Answer, Ask, Check, Config, Do, Edit, Follow, Given, Hello, Line,
-    Offer, Plugin, Plugins, Request, Rights, Settings, Standby, Welcome, PLUGINS_FROM, VERSION,
+    Network, Networks, Offer, Plugin, Plugins, Request, Rights, Settings, Standby, Welcome,
+    PLUGINS_FROM, VERSION,
 };
 
 /// Longer than any [`Hello`].
@@ -535,6 +536,47 @@ impl Engine {
         Ok(Answer::Done)
     }
 
+    /// See [`Ask::Networks`].
+    fn networks(&self, offering: Option<&Offering>) -> Networks {
+        let Some(send) = &self.config.send else {
+            return Networks::default();
+        };
+        let output = self.stage.output().or(self.held.as_ref());
+        let states = output.map(output::Output::networks).unwrap_or_default();
+        let cards: Vec<Ipv4Addr> = std::iter::once(send.interface)
+            .chain(send.second.map(|s| s.interface))
+            .collect();
+        // Which card an address that is offered belongs to: the first is for
+        // the first card and the second for the second, unless their addresses
+        // say otherwise.
+        let mut heard = vec![None; cards.len()];
+        if let Some(offering) = offering {
+            let offered = [Some(offering.address()), offering.second_address()];
+            let there = offering.heard();
+            for (k, at) in offered.into_iter().enumerate() {
+                let Some(at) = at else { continue };
+                let is = |n: usize| cards.get(n).is_some_and(|&c| at.ip() == IpAddr::V4(c));
+                let n = if is(1 - k) && !is(k) { 1 - k } else { k };
+                let n = n.min(cards.len() - 1);
+                heard[n] = Some(heard[n] == Some(true) || there[k]);
+            }
+        }
+        let list = cards.iter().zip(states).zip(heard);
+        let list = list.map(|((&address, state), heard)| Network {
+            address,
+            off: state.off,
+            works: state.works,
+            problem: state.problem,
+            failures: state.failures,
+            heard,
+        });
+        Networks {
+            sending: self.stage.output().is_some_and(output::Output::is_enabled),
+            list: list.collect(),
+            restored: output.and_then(|o| o.restored()).map(String::from),
+        }
+    }
+
     /// Whether what goes only as Art-Net is sent as that, which a backup does
     /// not do.
     fn artnet_alone(&self) -> bool {
@@ -689,7 +731,8 @@ impl Engine {
                                 | Request::TakeOver { .. }
                                 | Request::Check(_)
                                 | Request::Give { .. }
-                                | Request::MainTake { .. } => Err("not here".into()),
+                                | Request::MainTake { .. }
+                                | Request::Network { .. } => Err("not here".into()),
                             };
                             let _ = reply.send(answer);
                             used += begin.elapsed();
@@ -721,6 +764,13 @@ impl Engine {
                     alone = false;
                     let last = request == Request::Do(Do::Stop);
                     let answer = match request {
+                        Request::Ask(Ask::Networks) => {
+                            Ok(Answer::Networks(self.networks(door.offering.as_ref())))
+                        }
+                        Request::Network { network, on } => {
+                            let done = self.stage.switch_network(network.into(), on);
+                            done.map(|()| Answer::Done)
+                        }
                         Request::Ask(ask) => self.stage.ask(&ask, now_us()),
                         Request::Do(what) => {
                             let load = matches!(&what, Do::Edit(e) if e.whole);
@@ -780,7 +830,8 @@ impl Engine {
                 }
                 // Nobody could find it again, and it has nothing to keep up.
                 Ok(Event::Gone) if self.config.file.is_none() => return,
-                Ok(Event::Gone) => {}
+                // Who turned a network off is not there to turn it on.
+                Ok(Event::Gone) => self.stage.networks_on(),
                 Err(RecvTimeoutError::Timeout) => {
                     // Clients see what is wrong.
                     let now = now_us();
@@ -799,7 +850,7 @@ impl Engine {
                     }
                     let _ = self.stage.tick(now);
                     // A card that is missing is said also while nothing is sent.
-                    if let Some(held) = &self.held {
+                    if let Some(held) = &mut self.held {
                         self.stage.note_cards(held);
                     }
                     guard.alive(now, self.stage.sequence());
@@ -1338,7 +1389,9 @@ fn desk_may(backup: bool, request: &Request) -> Result_<()> {
 /// Whether a plugin with these rights may ask for this.
 pub fn allow(may: Rights, request: &Request) -> Result_<()> {
     let (allowed, right) = match request {
-        Request::Ask(Ask::Show | Ask::Backups) => return Err("only the desk may do that".into()),
+        Request::Ask(Ask::Show | Ask::Backups | Ask::Networks) => {
+            return Err("only the desk may do that".into())
+        }
         Request::Ask(_) | Request::Follow(_) | Request::Show(_) => return Ok(()),
         Request::Set { .. } => (may.values, "values"),
         Request::Do(Do::Blackout(_) | Do::Master(_) | Do::Submaster(..)) => (may.master, "master"),
@@ -1349,7 +1402,8 @@ pub fn allow(may: Rights, request: &Request) -> Result_<()> {
         | Request::TakeOver { .. }
         | Request::Check(_)
         | Request::Give { .. }
-        | Request::MainTake { .. } => return Err("only the desk may do that".into()),
+        | Request::MainTake { .. }
+        | Request::Network { .. } => return Err("only the desk may do that".into()),
         Request::Do(_) => (may.play, "play"),
     };
     let missing = || format!("this plugin may not do that, it needs the right {right}");
