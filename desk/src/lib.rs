@@ -13,6 +13,7 @@ pub mod beat;
 pub mod canvas;
 pub mod clock;
 pub mod colour;
+pub mod colour_import;
 pub mod colour_library;
 pub mod controls;
 pub mod earlier;

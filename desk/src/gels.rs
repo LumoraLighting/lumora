@@ -345,6 +345,47 @@ impl Book {
         Self::build(name, true, filters)
     }
 
+    /// The book of your own that is there, or a new one, with the curve of
+    /// this filter. Its saved mixes are kept, and its name if `called` is
+    /// `None`; a new filter is then called `or`.
+    pub fn importing(
+        old: Option<&Book>,
+        name: &str,
+        number: &str,
+        called: Option<&str>,
+        or: &str,
+        source: &str,
+        curve: Vec<(f64, f64)>,
+    ) -> Result<Self, String> {
+        if old.is_some_and(|book| !book.own) {
+            return Err(format!(
+                "{name} is not one of your own books, so it is not written"
+            ));
+        }
+        let name = old.map_or(name, |book| &book.name).to_string();
+        let mut filters = old.map_or_else(Vec::new, |book| book.filters.clone());
+        let lower = number.to_lowercase();
+        let at = filters
+            .iter()
+            .position(|f| f.number.to_lowercase() == lower);
+        let there = at.map(|i| &filters[i]);
+        let filter = Filter::new(
+            there.map_or(number, |f| &f.number).to_string(),
+            called
+                .or(there.map(|f| f.name.as_str()))
+                .unwrap_or(or)
+                .to_string(),
+            source.to_string(),
+            Some(curve),
+        )?
+        .with_saved(there.map_or_else(Vec::new, |f| f.saved.clone()))?;
+        match at {
+            Some(i) => filters[i] = filter,
+            None => filters.push(filter),
+        }
+        Self::build(name, true, filters)
+    }
+
     pub fn write(&self) -> String {
         serde_json::to_string(self).expect("text and finite numbers can be written")
     }

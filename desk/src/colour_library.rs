@@ -21,7 +21,8 @@
 //!
 //! [`store_lamp`] adds a file with lamp data. It never changes one that is
 //! there. [`store_gel`] adds or changes a gel book of your own, and no other
-//! file.
+//! file. [`store_emitters`] adds or changes the data of one lamp type, as the
+//! user imports it.
 //!
 //! For a lamp type without data, or with data for only some of its emitters,
 //! [`crate::typical::colour_data`] gives an estimate.
@@ -64,6 +65,8 @@ pub struct Library {
     /// The file of each book, by the same.
     files: BTreeMap<String, PathBuf>,
     lamps: BTreeMap<Kind, LampData>,
+    /// The file of the data of each lamp type.
+    lamp_files: BTreeMap<Kind, PathBuf>,
     problems: Vec<String>,
     generation: u64,
 }
@@ -250,7 +253,7 @@ impl Library {
         Ok(())
     }
 
-    fn add_lamp(&mut self, _: &Path, bytes: &[u8]) -> Result<(), String> {
+    fn add_lamp(&mut self, path: &Path, bytes: &[u8]) -> Result<(), String> {
         let lamp = LampData::read(bytes)?;
         let key = kind(lamp.manufacturer(), lamp.model(), lamp.mode());
         if self.lamps.contains_key(&key) {
@@ -261,6 +264,7 @@ impl Library {
                 lamp.mode()
             ));
         }
+        self.lamp_files.insert(key.clone(), path.to_path_buf());
         self.lamps.insert(key, lamp);
         Ok(())
     }
@@ -324,8 +328,41 @@ pub fn store_gel(
     name: &str,
     change: impl FnOnce(Option<&Book>) -> Result<Book, String>,
 ) -> Result<PathBuf, String> {
-    let books = folder.join(BOOKS);
-    for part in [folder, &books] {
+    let books = plain_folder(folder, BOOKS)?;
+    let library = Library::read(folder);
+    let old = library.book(name);
+    let file = library.files.get(&compared(name));
+    let new = change(old)?;
+    let same = |bytes: &[u8]| Book::read(bytes).ok().as_ref() == old;
+    let kind = (MAX_BOOKS, gels::MAX_BYTES);
+    let stem = file_stem(new.name());
+    write_whole(&books, file, &stem, &new.write(), kind, same)
+}
+
+/// Write the data of a lamp type, as `change` makes it from what is there,
+/// which is read now. As [`store_gel`], into its file or a new one.
+pub fn store_emitters(
+    folder: &Path,
+    manufacturer: &str,
+    model: &str,
+    mode: &str,
+    change: impl FnOnce(Option<&LampData>) -> Result<LampData, String>,
+) -> Result<PathBuf, String> {
+    let lamps = plain_folder(folder, LAMPS)?;
+    let library = Library::read(folder);
+    let old = library.lamp(manufacturer, model, mode);
+    let file = library.lamp_files.get(&kind(manufacturer, model, mode));
+    let new = change(old)?;
+    let same = |bytes: &[u8]| LampData::read(bytes).ok().as_ref() == old;
+    let limits = (MAX_LAMPS, spectra::MAX_BYTES);
+    let stem = file_stem(&format!("{manufacturer} {model} {mode}"));
+    write_whole(&lamps, file, &stem, &new.write(), limits, same)
+}
+
+/// `folder/name`, if neither is a link.
+fn plain_folder(folder: &Path, name: &str) -> Result<PathBuf, String> {
+    let inner = folder.join(name);
+    for part in [folder, &inner] {
         if fs::symlink_metadata(part).is_ok_and(|found| found.is_symlink()) {
             return Err(format!(
                 "{} is a link, which is not followed",
@@ -333,35 +370,43 @@ pub fn store_gel(
             ));
         }
     }
-    let library = Library::read(folder);
-    let old = library.book(name);
-    let file = library.files.get(&compared(name));
-    let new = change(old)?;
-    let data = new.write();
-    let failed = |e: std::io::Error| format!("{}: {e}", books.display());
-    fs::create_dir_all(&books).map_err(failed)?;
-    let there = names(&books).map_err(failed)?;
+    Ok(inner)
+}
+
+/// Put `data` into `file`, if `unchanged` still says so of what is in it, or
+/// else into a new file in `folder` called after `stem`.
+fn write_whole(
+    folder: &Path,
+    file: Option<&PathBuf>,
+    stem: &str,
+    data: &str,
+    (most, largest): (usize, usize),
+    unchanged: impl Fn(&[u8]) -> bool,
+) -> Result<PathBuf, String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", folder.display());
+    fs::create_dir_all(folder).map_err(failed)?;
+    let there = names(folder).map_err(failed)?;
     let there: Vec<_> = there
-        .ok_or_else(|| format!("{} is full", books.display()))?
+        .ok_or_else(|| format!("{} is full", folder.display()))?
         .into_iter()
         .filter(is_json)
         .collect();
     // So that it is read again, within the limits of the library.
     let others: u64 = there
         .iter()
-        .map(|n| books.join(n))
+        .map(|n| folder.join(n))
         .filter(|path| Some(path) != file)
         .filter_map(|path| fs::symlink_metadata(path).ok())
         .map(|found| found.len())
         .sum();
-    if file.is_none() && there.len() >= MAX_BOOKS
+    if file.is_none() && there.len() >= most
+        || data.len() > largest
         || others + data.len() as u64 > MAX_TOTAL_BYTES as u64
     {
-        return Err(format!("{} is full", books.display()));
+        return Err(format!("{} is full", folder.display()));
     }
-    let stem = file_stem(new.name());
     // With a dot, so that it is not read before all of it is there.
-    let part = books.join(format!(".{stem}.{}.new", std::process::id()));
+    let part = folder.join(format!(".{stem}.{}.new", std::process::id()));
     // Of an earlier one that was cut short.
     let _ = fs::remove_file(&part);
     let done = fs::File::create_new(&part)
@@ -371,12 +416,10 @@ pub fn store_gel(
         })
         .map_err(failed)
         .and_then(|()| match file {
-            None => give_name(&part, &books, &stem).map_err(failed),
+            None => give_name(&part, folder, stem).map_err(failed),
             Some(path) => {
-                // Still the book that was read, and not a link or another.
-                let now = read_file(path, gels::MAX_BYTES)?;
-                let now = now.and_then(|bytes| Book::read(&bytes).ok());
-                if now.as_ref() != old {
+                // Still what was read, and not a link or another.
+                if !read_file(path, largest)?.is_some_and(|bytes| unchanged(&bytes)) {
                     return Err(format!("{} was changed, so save again", path.display()));
                 }
                 fs::rename(&part, path).map_err(failed)?;

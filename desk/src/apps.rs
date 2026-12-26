@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::actions::{is_blank, is_gel_save, is_give, snapshot_change, Kind, ACTIONS};
+use crate::actions::{
+    is_blank, is_emitter_import, is_gel_import, is_gel_save, is_give, snapshot_change, Kind,
+    ACTIONS,
+};
 use crate::autosave::write_private;
 use crate::editor::Place;
 use crate::plugins::is_name;
@@ -148,6 +151,14 @@ pub fn needs(line: &str) -> Result<Right, String> {
     if is_gel_save(&words.join(" ")) {
         return Err("only the person at the computer can save a gel".into());
     }
+    let line = words.join(" ");
+    if is_gel_import(&line) || is_emitter_import(&line) {
+        return Err("only the person at the computer can import".into());
+    }
+    // Without an import it only tells something.
+    if *word == "emitter" {
+        return Ok(Right::Look);
+    }
     let all = || {
         ACTIONS
             .iter()
@@ -158,7 +169,6 @@ pub fn needs(line: &str) -> Result<Right, String> {
     if matches!(words[..], ["gel", "check", _, _, ..]) {
         return Ok(Right::Look);
     }
-    let line = words.join(" ");
     let asks = all().any(|a| a.kind == Kind::Tell && a.form == line);
     if asks || only(&[Kind::Tell]) {
         return Ok(Right::Look);

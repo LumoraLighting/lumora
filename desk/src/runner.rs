@@ -47,6 +47,7 @@ use crate::beat::{scaled, Estimate, Frames, Tracker};
 use crate::canvas::{self, Page};
 use crate::clock::Reading;
 use crate::colour;
+use crate::colour_import::{self, Imported};
 use crate::controls::{check_input, Control, Fader, Moved};
 use crate::editor::{self, Editor, InMacro, Place, Seat, Target};
 use crate::families::Families;
@@ -3331,6 +3332,13 @@ impl Runner {
             ("plugins", "") => return Ok(Reply::Plugins(Order::List)),
             ("plugin", words) => return order(words).map(Reply::Plugins),
             ("gels", words) => return self.gels(words).map(Reply::Text),
+            ("gel", _) if actions::is_gel_import(line) => {
+                return self.typed_import(line).map(Reply::Text)
+            }
+            ("emitter", _) if actions::is_emitter_import(line) => {
+                return self.typed_import(line).map(Reply::Text);
+            }
+            ("emitter", words) => return self.emitters(words).map(Reply::Text),
             ("why", _) if self.dry => return Ok(Reply::Text(String::new())),
             ("why", words) => return self.why_text(words, now_us).map(Reply::Text),
             ("help", word) => return actions::help(word).map(Reply::Text),
@@ -3726,6 +3734,79 @@ impl Runner {
         };
         self.editor
             .select_floor(rest, |unit, name| output.get(unit, name))
+    }
+
+    /// Only the person at the computer brings in files.
+    fn may_import(&self) -> Result<(), String> {
+        let from = &self.editor.made().from;
+        let other = ["app ", "plugin ", "input "];
+        if self.user.is_some()
+            || self.from_input
+            || self.editor.in_macro()
+            || other.iter().any(|o| from.starts_with(o))
+        {
+            return Err("only the person at the computer can import".into());
+        }
+        Ok(())
+    }
+
+    /// `gel import` or `emitter import` with the path of a file on this
+    /// computer, which no browser may name.
+    fn typed_import(&mut self, line: &str) -> Result<String, String> {
+        self.may_import()?;
+        // A trial reads and writes nothing.
+        if self.dry {
+            return Ok(String::new());
+        }
+        if !matches!(&*self.editor.made().from, "" | "terminal") {
+            return Err("a path is typed in the terminal. Here, use the button to choose a file, in the Gels or the Raw part".into());
+        }
+        let (target, path, replace) = colour_import::typed(line)?;
+        let (name, bytes) = colour_import::read(&path)?;
+        match self.import(&target, &name, &bytes, replace)? {
+            Imported::Done(reply) => Ok(reply),
+            Imported::Ask(question) => {
+                let word = line.split_whitespace().next().unwrap_or_default();
+                Err(format!(
+                    "{question} Nothing was changed. To replace it, say {word} import! instead"
+                ))
+            }
+        }
+    }
+
+    /// A file that was chosen in the page on this computer.
+    pub fn import_upload(&mut self, upload: &colour_import::Upload) -> Result<Imported, String> {
+        self.may_import()?;
+        let colour_import::Upload {
+            target,
+            file,
+            text,
+            replace,
+        } = upload;
+        self.import(target, file, text.as_bytes(), *replace)
+    }
+
+    fn import(
+        &mut self,
+        target: &colour_import::Target,
+        file: &str,
+        bytes: &[u8],
+        replace: bool,
+    ) -> Result<Imported, String> {
+        let library = self.editor.colour_library();
+        let done =
+            colour_import::import(library, self.editor.types(), target, file, bytes, replace)?;
+        if matches!(done, Imported::Done(_)) {
+            for wrong in self.editor.reread_colours() {
+                println!("Colour library: {wrong}");
+            }
+        }
+        Ok(done)
+    }
+
+    /// `emitter TYPE`.
+    fn emitters(&self, words: &str) -> Result<String, String> {
+        colour_import::tell(self.editor.colour_library(), self.editor.types(), words)
     }
 
     /// `gel save`: from what is set by hand, and else what is on now.
