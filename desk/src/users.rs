@@ -10,7 +10,10 @@
 //! They have the ids of groups and lists, and nothing is put in the show. One
 //! that the open show does not have gives nothing. Shows give the same ids, so
 //! in another show, or after Undo, an id can be that of another group or list,
-//! which is then the limit. Nothing goes by the limits yet.
+//! which is then the limit.
+//!
+//! What a user with limits changes is checked where the show is changed, in
+//! [`crate::editor`], and what they ask of the engine in [`crate::runner`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -80,6 +83,28 @@ impl Part {
             Part::Units => "units",
             Part::Attributes => "attributes",
             Part::Lists => "lists",
+        }
+    }
+}
+
+/// The limits of one user, at least one of which is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// Ids of groups.
+    pub units: Option<Vec<String>>,
+    /// Families of attributes.
+    pub attributes: Option<Vec<String>>,
+    /// Ids of cue lists.
+    pub lists: Option<Vec<u64>>,
+}
+
+impl Limits {
+    /// Nothing at all.
+    fn nothing() -> Limits {
+        Limits {
+            units: Some(Vec::new()),
+            attributes: Some(Vec::new()),
+            lists: Some(Vec::new()),
         }
     }
 }
@@ -359,6 +384,28 @@ impl Users {
                 Ok((format!("{} is no user any more", gone.name), None))
             }
         }
+    }
+
+    /// The limits of the user with this name, or nothing if they have none. One
+    /// who is not among the users, or whose file cannot be used, may use
+    /// nothing. Where there are no users at all, there are no limits.
+    pub(crate) fn limits(&self, name: &str) -> Option<Limits> {
+        let Ok(all) = self.read() else {
+            return Some(Limits::nothing());
+        };
+        if all.is_empty() {
+            return None;
+        }
+        let Some(user) = all.into_iter().find(|u| same_name(&u.name, name)) else {
+            return Some(Limits::nothing());
+        };
+        let limits = Limits {
+            units: user.units,
+            attributes: user.attributes,
+            lists: user.lists,
+        };
+        let none = limits.units.is_none() && limits.attributes.is_none() && limits.lists.is_none();
+        (!none).then_some(limits)
     }
 
     /// The name and role of the user with this key. Nobody if the file cannot be

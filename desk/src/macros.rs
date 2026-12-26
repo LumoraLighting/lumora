@@ -25,6 +25,7 @@ pub fn wait(words: &str, bpm: f64) -> Result<Duration, String> {
     Ok(Duration::from_secs_f64(seconds))
 }
 
+#[derive(Clone)]
 struct Step {
     line: Line,
     /// What stays the same while a value is changed, such as `level 2`.
@@ -34,7 +35,7 @@ struct Step {
     undo: Option<u64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Recording {
     steps: Vec<Step>,
     /// Those that Undo took back.

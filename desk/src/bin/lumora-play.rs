@@ -1400,8 +1400,11 @@ fn desk(
                         done.map(|reply| json!({ "reply": reply, "key": null }))
                     }
                     Call::Pages { known, pages } if user.is_some() => {
-                        let right = user.map_or(Right::Look, |(_, right, _)| right);
-                        runner.set_pages_as(right, known, pages)
+                        let (name, right, from) =
+                            user.unwrap_or((String::new(), Right::Look, String::new()));
+                        let set = |r: &mut Runner| r.set_pages_as(right, known, pages);
+                        let done = runner.as_user(&name, &from, false, set);
+                        done.and_then(|done| done)
                     }
                     Call::User { .. } => Err("not here".into()),
                     // Their own selection and programmer. Never the last state
@@ -1516,13 +1519,26 @@ fn desk(
                         name,
                         opened,
                     } => {
-                        let set = runner
-                            .is_variable(number, name.as_deref(), opened)
-                            .and_then(|()| runner.set_variable(number, level, 0));
+                        let set = |r: &mut Runner| {
+                            r.is_variable(number, name.as_deref(), opened)
+                                .and_then(|()| r.set_variable(number, level, 0))
+                        };
+                        let set = match user {
+                            Some((who, _, from)) => runner
+                                .as_user(&who, &from, false, set)
+                                .and_then(|done| done),
+                            None => set(&mut runner),
+                        };
                         set.map(|()| json!({}))
                     }
                     Call::Sync { at, opened } => {
-                        let sent = runner.is_show(opened).and_then(|()| runner.sync(at, 0));
+                        let send = |r: &mut Runner| r.is_show(opened).and_then(|()| r.sync(at, 0));
+                        let sent = match user {
+                            Some((name, _, from)) => runner
+                                .as_user(&name, &from, false, send)
+                                .and_then(|done| done),
+                            None => send(&mut runner),
+                        };
                         sent.map(|()| json!({}))
                     }
                     Call::Pages { known, pages } => runner.set_pages(known, pages),
