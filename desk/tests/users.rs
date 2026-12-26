@@ -230,13 +230,23 @@ fn the_key_is_only_in_the_reply_and_the_file() {
     }
 }
 
+/// The address that a user of the tests comes from: Kim and Bo do not share one.
+fn at(name: &str) -> &'static str {
+    match name.eq_ignore_ascii_case("kim") {
+        true => "192.168.1.20",
+        false => "192.168.1.21",
+    }
+}
+
 fn run(r: &mut Runner, name: &str, lines: &[&str]) -> Result<String, String> {
     let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    r.work_as(name, Right::Change, None, &lines)
+    r.work_as(name, at(name), Right::Change, None, &lines)
 }
 
 fn state(r: &mut Runner, name: &str) -> Value {
-    r.as_user(name, false, |r| r.view(0)).unwrap().unwrap()
+    r.as_user(name, at(name), false, |r| r.view(0))
+        .unwrap()
+        .unwrap()
 }
 
 /// The dimmer of units 1 to 3 as it is sent, in percent.
@@ -264,7 +274,7 @@ fn each_user_has_a_selection_and_a_programmer() {
     // To look makes no programmer, and leaves the show as saved.
     r.saved();
     assert_eq!(state(&mut r, "Kim")["selection"], json!([]));
-    r.work_as("Eve", Right::Look, None, &["why 1".into()])
+    r.work_as("Eve", at("Eve"), Right::Look, None, &["why 1".into()])
         .unwrap();
     assert!(r.is_saved());
     assert_eq!(programmers(&r.view(0).unwrap()).len(), 1);
@@ -670,12 +680,12 @@ fn the_history_names_each_user_and_the_desk() {
     r.command("name 3 Yard", 0).unwrap();
     let wanted = [
         ("Anna", "terminal", "store 1"),
-        ("Kim", "user Kim", "store 2"),
-        ("Bo", "user Bo", "store 3"),
+        ("Kim", "192.168.1.20", "store 2"),
+        ("Bo", "192.168.1.21", "store 3"),
         ("Anna", "page", "name 1 House"),
         ("Anna", "page", "name 2 Hall"),
-        ("Kim", "user Kim", "store 4"),
-        ("Kim", "user Kim", "macro Kims"),
+        ("Kim", "192.168.1.20", "store 4"),
+        ("Kim", "192.168.1.20", "macro Kims"),
         ("Anna", "page", "name 3 Yard"),
     ];
     let wanted = wanted.map(|(who, from, what)| (who.into(), from.into(), what.into()));

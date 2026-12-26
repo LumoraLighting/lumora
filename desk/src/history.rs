@@ -33,10 +33,17 @@ pub struct Made {
     /// In milliseconds since 1970.
     pub at: u64,
     pub who: String,
-    /// Where they did it, such as in the terminal.
+    /// Where they did it, such as in the terminal, or the address of a user.
     pub from: String,
     /// The command.
     pub what: String,
+    /// Whether a user on the network did it, see `Runner::as_user`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub user: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 pub fn now() -> u64 {

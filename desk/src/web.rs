@@ -157,6 +157,8 @@ pub enum Call {
     User {
         name: String,
         right: Right,
+        /// The address the request came from, as the history says it.
+        from: String,
         call: Box<Call>,
         turn: Turn,
     },
@@ -234,6 +236,7 @@ fn take_turn(turns: &Arc<Turns>) -> Option<Turn> {
 struct User {
     name: String,
     right: Right,
+    from: String,
     turn: Turn,
 }
 
@@ -242,6 +245,7 @@ impl User {
         Call::User {
             name: self.name,
             right: self.right,
+            from: self.from,
             call: Box::new(call),
             turn: self.turn,
         }
@@ -685,6 +689,11 @@ fn respond(
     let result = |r: Result<Value, String>| json(r.unwrap_or_else(|e| json!({ "error": e })));
     // The user on the network who asks, and their role.
     let mut user = None;
+    // The address of the one who asks, which the history names.
+    let from = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
     if let Some((users, _)) = users {
         // No page from elsewhere, also one that knows a key.
         if header("origin").is_some_and(|o| o != format!("http://{host}")) {
@@ -704,7 +713,7 @@ fn respond(
                 return Ok(refuse("401 Unauthorized"));
             };
             match needed(method, path) {
-                Some(Some(needed)) if needed <= right => user = Some((name, right)),
+                Some(Some(needed)) if needed <= right => user = Some((name, right, from.clone())),
                 Some(needed) => {
                     let why = match needed {
                         Some(needed) => format!(
@@ -723,12 +732,13 @@ fn respond(
     // A request from the network waits its turn before it goes on.
     let direct = handle;
     let handle = |ask: Ask| {
-        let (Some((name, right)), Some((_, turns))) = (&user, users) else {
+        let (Some((name, right, from)), Some((_, turns))) = (&user, users) else {
             return direct(ask);
         };
         let user = User {
             name: name.clone(),
             right: *right,
+            from: from.clone(),
             turn: take_turn(turns).ok_or("Lumora is busy. Try again")?,
         };
         direct(match ask {
