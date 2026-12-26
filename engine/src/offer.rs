@@ -3,7 +3,10 @@
 //! A backup connects and shows that it has the key, see [`BackupHello`]. From
 //! then on it only gets lines, each an [`Offered`], and nothing that it sends is
 //! read, except as a sign that one that sends is still there and whether it is
-//! ready, which is shown and has no other effect. The key itself never crosses the network: each side answers a number
+//! ready, which is shown and has no other effect. The one exception is what it
+//! says of the light: at the start whether it has it, which can make an engine
+//! that has not sent for a while wait, and its state when such an engine asks
+//! for it, see [`Offered::Give`]. The key itself never crosses the network: each side answers a number
 //! of the other one with an HMAC-SHA256 that only one with the key can make.
 //! Nothing is encrypted.
 //!
@@ -21,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use crate::stage::{Live, Loaded};
 use crate::wire::{
-    decode, encode, BackupHello, BackupProof, Check, MainChallenge, MainProof, Offer, Readiness,
-    OLD, VERSION,
+    decode, encode, BackupHello, BackupProof, Check, Given, MainChallenge, MainProof, Offer,
+    Readiness, OLD, VERSION,
 };
 
 /// The longest line before a backup has shown that it has the key.
@@ -48,6 +51,10 @@ const CLOCK: Duration = Duration::from_millis(400);
 const STALL: Duration = Duration::from_secs(2);
 /// And one that takes longer than this for one line.
 const LINE_TIME: Duration = Duration::from_secs(20);
+/// The longest state that is read from a backup.
+const MAX_GIVEN: usize = 32 * 1024 * 1024;
+/// How long a computer that says that it has taken over counts as there.
+const TAKEN_HEARD: Duration = Duration::from_secs(3);
 
 /// Whether backups can be let in at this address: one of this computer, and not
 /// all of them or a group.
@@ -77,6 +84,8 @@ struct Latest {
     file: (u64, Arc<str>),
     /// Of the latest live state, and empty when there is a newer one.
     check: (u64, Arc<str>),
+    /// How often a backup was asked for its state, and which one the last time.
+    give: (u64, u64),
 }
 
 /// The counts in [`Latest`] of what one backup has got.
@@ -86,6 +95,7 @@ struct Got {
     live: u64,
     file: u64,
     check: u64,
+    give: u64,
 }
 
 /// What goes to the thread that makes text.
@@ -106,6 +116,10 @@ struct Shared {
     /// The backups, the one that came first in front.
     backups: Mutex<VecDeque<Follows>>,
     closed: AtomicBool,
+    /// Whether this engine holds back and listens.
+    listens: AtomicBool,
+    /// When a computer that has taken over was last heard.
+    taken: Mutex<Option<Instant>>,
 }
 
 /// A backup that has been let in.
@@ -114,6 +128,8 @@ struct Follows {
     stream: TcpStream,
     /// [`BackupHello::sends`]
     sends: Option<String>,
+    /// [`BackupProof::light`]
+    light: bool,
     heard: Arc<Mutex<Heard>>,
 }
 
@@ -121,6 +137,8 @@ struct Follows {
 struct Heard {
     at: Instant,
     ready: Option<Readiness>,
+    /// Where its state goes, once it has been asked for.
+    wanted: Option<Sender<String>>,
 }
 
 const ONE_SENDS: &str = "another backup that sends is following it, and two would send at the same priority. Quit that one first, or follow without --send";
@@ -176,6 +194,8 @@ impl Offering {
             pending: Mutex::default(),
             backups: Mutex::default(),
             closed: AtomicBool::new(false),
+            listens: AtomicBool::new(false),
+            taken: Mutex::default(),
         });
         let (states, rx) = mpsc::channel::<Publish>();
         std::thread::spawn({
@@ -232,6 +252,64 @@ impl Offering {
         Some(match heard.at.elapsed() < OLD {
             true => heard.ready.unwrap_or(Readiness::Waiting),
             false => Readiness::Old,
+        })
+    }
+
+    /// Whether backups are told that this engine holds back and listens.
+    pub(crate) fn listens(&self, on: bool) {
+        self.shared.listens.store(on, Ordering::SeqCst);
+    }
+
+    /// Put out all backups and forget what was published, so that they come
+    /// again and say anew whether they have the light. Nothing goes to them
+    /// before the next [`Offering::publish`] with a show.
+    pub(crate) fn start_over(&self) {
+        let mut latest = lock(&self.shared.latest);
+        (latest.show, latest.live, latest.check) = Default::default();
+        drop(latest);
+        let mut backups = lock(&self.shared.backups);
+        for backup in backups.drain(..) {
+            let _ = backup.stream.shutdown(Shutdown::Both);
+        }
+        *lock(&self.shared.taken) = None;
+    }
+
+    /// Whether the backup that sends and is there has the light. `None` without
+    /// one.
+    pub(crate) fn light(&self) -> Option<bool> {
+        let backups = lock(&self.shared.backups);
+        let there = |b: &&Follows| b.sends.is_some() && lock(&b.heard).at.elapsed() < SILENT;
+        backups.iter().find(there).map(|b| b.light)
+    }
+
+    /// Whether a computer that has taken over was heard lately.
+    pub(crate) fn taken(&self) -> bool {
+        lock(&self.shared.taken).is_some_and(|at| at.elapsed() < TAKEN_HEARD)
+    }
+
+    /// Ask the backup that has the light for its state. It is not checked here.
+    pub(crate) fn fetch(&self, wait: Duration) -> Result<Given, String> {
+        let (tx, rx) = mpsc::channel();
+        let id = {
+            let backups = lock(&self.shared.backups);
+            let has =
+                |b: &&Follows| b.sends.is_some() && b.light && lock(&b.heard).at.elapsed() < SILENT;
+            let backup = backups.iter().find(has);
+            let backup = backup.ok_or("no backup that has the light is heard")?;
+            lock(&backup.heard).wanted = Some(tx);
+            backup.id
+        };
+        let mut latest = lock(&self.shared.latest);
+        latest.give = (latest.give.0 + 1, id);
+        drop(latest);
+        self.shared.new.notify_all();
+        let line = rx.recv_timeout(wait);
+        let line = line.map_err(|_| "the backup did not give its state")?;
+        let answer: Result<Given, String> = decode(&line)?;
+        answer.map_err(|why| {
+            // Words of another computer, on a terminal.
+            let why: String = why.chars().filter(|c| !c.is_control()).take(200).collect();
+            format!("the backup cannot give its state: {why}")
         })
     }
 
@@ -295,8 +373,12 @@ impl Shared {
     }
 
     /// Send all that is new to one backup until that fails.
-    fn serve(&self, stream: &TcpStream) -> io::Result<()> {
-        let mut got = Got::default();
+    fn serve(&self, stream: &TcpStream, id: u64) -> io::Result<()> {
+        // Not what was asked of an earlier one.
+        let mut got = Got {
+            give: lock(&self.latest).give.0,
+            ..Got::default()
+        };
         let mut clock: Option<Instant> = None;
         while !self.closed.load(Ordering::SeqCst) {
             if clock.is_none_or(|at| at.elapsed() >= CLOCK) {
@@ -312,7 +394,8 @@ impl Shared {
                     || l.live.0 > got.live
                     || l.file.0 > got.file
                     || l.check.0 > got.check;
-                !(l.show.0 > 0 && new) && !self.closed.load(Ordering::SeqCst)
+                let asked = l.give.0 > got.give && l.give.1 == id;
+                !(l.show.0 > 0 && new || asked) && !self.closed.load(Ordering::SeqCst)
             });
             let latest = waited.unwrap_or_else(PoisonError::into_inner).0;
             let show = (latest.show.0 > got.show).then(|| latest.show.1.clone());
@@ -322,7 +405,12 @@ impl Shared {
             let check =
                 (latest.show.0 > 0 && latest.check.0 > got.check).then(|| latest.check.clone());
             got.show = latest.show.0;
+            let asked = latest.give.0 > got.give && latest.give.1 == id;
+            got.give = latest.give.0;
             drop(latest);
+            if asked {
+                send(stream, &["\"Give\"\n"])?;
+            }
             match (show, live) {
                 (Some(show), Some((count, live))) => {
                     got.live = count;
@@ -432,7 +520,9 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
     let proven = prove(&shared.key, &stream);
     // One that was put out must not put out a backup.
     let there = release(shared, id);
-    let Ok((hello, main)) = proven else { return };
+    let Ok((hello, main, said)) = proven else {
+        return;
+    };
     if !there || stream.set_write_timeout(Some(STALL)).is_err() {
         return;
     }
@@ -441,47 +531,83 @@ fn backup(shared: &Shared, stream: TcpStream, id: u64) {
     let heard = Arc::new(Mutex::new(Heard {
         at: Instant::now(),
         ready: None,
+        wanted: None,
     }));
-    let follows = Follows {
-        id,
-        stream: copy,
-        sends: hello.sends,
-        heard: heard.clone(),
+    let refused = match said.taken {
+        true => {
+            *lock(&shared.taken) = Some(Instant::now());
+            Some("this computer has taken over")
+        }
+        false => {
+            let follows = Follows {
+                id,
+                stream: copy,
+                sends: hello.sends,
+                light: sends && said.light,
+                heard: heard.clone(),
+            };
+            let_in(shared, follows).err()
+        }
     };
-    let refused = let_in(shared, follows).err();
     let proof = MainProof {
         proof: proof_of(&shared.key, "main", &hello.nonce, &main),
         priority: shared.priority,
         refused: refused.map(String::from),
+        listens: shared.listens.load(Ordering::SeqCst),
     };
     let told = refused.is_none();
-    let said = encode(&proof).map(|line| (&stream).write_all((line + "\n").as_bytes()));
-    if told && matches!(said, Ok(Ok(()))) {
+    let written = encode(&proof).map(|line| (&stream).write_all((line + "\n").as_bytes()));
+    if told && matches!(written, Ok(Ok(()))) {
         if let Some(from) = stream.try_clone().ok().filter(|_| sends) {
             // It ends with the connection.
             let _ = std::thread::Builder::new().spawn(move || hear(&from, &heard));
         }
-        let _ = shared.serve(&stream);
+        let _ = shared.serve(&stream, id);
     }
     let _ = stream.shutdown(Shutdown::Both);
     lock(&shared.backups).retain(|other| other.id != id);
 }
 
 /// Note when something comes from a backup that sends, and the last of what it
-/// says of itself. All else in it is nothing but a sign that it is there.
+/// says of itself. All else in it is nothing but a sign that it is there, but
+/// for a line with its state once that has been asked for.
 fn hear(mut from: &TcpStream, heard: &Mutex<Heard>) {
     if from.set_read_timeout(None).is_err() {
         return;
     }
-    let mut buffer = [0; 64];
+    let mut buffer = [0; 4096];
+    let mut line = Vec::new();
     while let Ok(n @ 1..) = from.read(&mut buffer) {
-        let ready = buffer[..n]
-            .iter()
-            .rev()
-            .find_map(|&b| Readiness::from_code(b));
         let mut heard = lock(heard);
         heard.at = Instant::now();
-        heard.ready = ready.or(heard.ready);
+        if heard.wanted.is_none() {
+            line.clear();
+            let ready = buffer[..n]
+                .iter()
+                .rev()
+                .find_map(|&b| Readiness::from_code(b));
+            heard.ready = ready.or(heard.ready);
+            continue;
+        }
+        for &byte in &buffer[..n] {
+            if byte != b'\n' {
+                if line.len() >= MAX_GIVEN {
+                    let _ = from.shutdown(Shutdown::Both);
+                    return;
+                }
+                line.push(byte);
+                continue;
+            }
+            let whole = std::mem::take(&mut line);
+            if whole.first() == Some(&b'{') {
+                if let (Some(to), Ok(text)) = (heard.wanted.take(), String::from_utf8(whole)) {
+                    let _ = to.send(text);
+                }
+            } else {
+                let ready = whole.first().and_then(|&b| Readiness::from_code(b));
+                heard.ready = ready.or(heard.ready);
+            }
+        }
     }
 }
 
@@ -518,8 +644,8 @@ fn let_in(shared: &Shared, new: Follows) -> Result<(), &'static str> {
 }
 
 /// Let the one that connected show that it has the key. Returns what it said
-/// and the number that it has answered, for the proof of this side.
-fn prove(key: &str, mut stream: &TcpStream) -> Result<(BackupHello, String), String> {
+/// the number that it has answered, for the proof of this side, and its proof.
+fn prove(key: &str, mut stream: &TcpStream) -> Result<(BackupHello, String, BackupProof), String> {
     let failed = |e: io::Error| e.to_string();
     let until = Instant::now() + PROVE;
     stream.set_nodelay(true).map_err(failed)?;
@@ -540,7 +666,7 @@ fn prove(key: &str, mut stream: &TcpStream) -> Result<(BackupHello, String), Str
     if !same(&proof.proof, &proof_of(key, "backup", &hello.nonce, &main)) {
         return Err("wrong key".into());
     }
-    Ok((hello, main))
+    Ok((hello, main, proof))
 }
 
 /// A line of at most [`MAX_PROOF_LINE`] bytes that is there before `until`.

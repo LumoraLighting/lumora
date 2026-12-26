@@ -20,18 +20,18 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use crate::guard::{Start, CONFIG, PARTS};
+use crate::guard::{Held, Start, CONFIG, HELD, PARTS};
 use crate::news::{Board, Snapshot};
 use crate::offer::{self, Offering};
 use crate::output;
 use crate::stage::{Live, Loaded, Stage, Transfer};
 use crate::wire::{
-    decode, encode, Address, Answer, Ask, Check, Config, Do, Edit, Follow, Hello, Line, Offer,
-    Plugin, Plugins, Request, Rights, Settings, Welcome, PLUGINS_FROM, VERSION,
+    decode, encode, Address, Answer, Ask, Check, Config, Do, Edit, Follow, Given, Hello, Line,
+    Offer, Plugin, Plugins, Request, Rights, Settings, Standby, Welcome, PLUGINS_FROM, VERSION,
 };
 
 /// Longer than any [`Hello`].
@@ -51,6 +51,21 @@ const SHARE: u32 = 4;
 /// Nothing for a plugin is begun this close to a frame.
 const CLEAR: Duration = Duration::from_millis(3);
 
+/// How long an engine that offers its state listens for a backup before it
+/// sends.
+const LISTEN: Duration = Duration::from_secs(5);
+/// One that has not run for longer than this listens again.
+const STALL: Duration = Duration::from_secs(2);
+/// For a backup to give its state. Less than a client waits for an answer.
+const GIVE: Duration = Duration::from_secs(3);
+
+/// A wait, which tests can make another one in builds with debug assertions.
+fn wait_of(name: &str, usual: Duration) -> Duration {
+    let set = std::env::var(name).ok().filter(|_| cfg!(debug_assertions));
+    set.and_then(|ms| ms.parse().ok())
+        .map_or(usual, Duration::from_millis)
+}
+
 /// How often the guard hears that all is well.
 const ALIVE: Duration = Duration::from_millis(250);
 /// Changes go to the guard at most this often.
@@ -66,6 +81,8 @@ type Reply = Sender<Result_<Answer>>;
 enum Event {
     /// From the desk, or the plugin with this number and name.
     Request(Option<(u64, String)>, Request, Reply),
+    /// [`Request::MainTake`], with what the backup gave.
+    MainTake(bool, Result_<Given>, Reply),
     /// The desk has gone.
     Gone,
     /// The plugin with this number has gone.
@@ -106,6 +123,23 @@ fn tell_text(kind: u8, text: &str) {
 }
 
 type Begin = (Start, Option<Edit>, Option<Live>, Vec<Kept>, Option<String>);
+
+/// Whether an engine that starts so holds back what it would send: one that
+/// offers its state does at its start, after it has not run for a while, and
+/// for as long as the one before it did.
+fn gate_of(start: &Start) -> Held {
+    let config = &start.config;
+    if config.backup || config.offer.is_none() || config.send.is_none() {
+        return Held::No;
+    }
+    let stall = wait_of("LUMORA_STALL_MS", STALL).as_micros();
+    match &start.resume {
+        None => Held::Listens,
+        Some(r) if r.held != Held::No => r.held,
+        Some(r) if u128::try_from(r.silent_us).unwrap_or(0) > stall => Held::Listens,
+        Some(_) => Held::No,
+    }
+}
 
 /// What [`crate::guard`] gives on standard input. A part that cannot be read is
 /// left out: the light goes before it.
@@ -195,10 +229,16 @@ struct Engine {
     /// The clock of this engine less that of the main computer, as of the last
     /// state that was taken over.
     main_offset_us: Option<i64>,
+    /// Whether it holds back what it sends, and why.
+    gate: Held,
+    /// When it has listened for long enough.
+    until: Instant,
+    standby: Standby,
 }
 
 impl Engine {
     fn open(start: Start) -> Result_<Engine> {
+        let gate = gate_of(&start);
         let config = start.config;
         if !(1..=44).contains(&config.rate) {
             return Err("the rate goes from 1 to 44".into());
@@ -215,7 +255,7 @@ impl Engine {
             to.sequence = start.resume.as_ref().map_or(0, |r| r.sequence);
             to.sacn_only = config.backup;
             let output = output::Output::new(to).map_err(|e| e.to_string())?;
-            match config.backup {
+            match config.backup || gate != Held::No {
                 true => held = Some(output),
                 false => stage.attach(output)?,
             }
@@ -260,6 +300,13 @@ impl Engine {
             held,
             main_show: None,
             main_offset_us: None,
+            gate,
+            until: Instant::now(),
+            standby: match gate {
+                Held::No => Standby::Sends,
+                Held::Listens => Standby::Listens,
+                Held::Waits => Standby::WaitsAlone,
+            },
         })
     }
 
@@ -276,7 +323,7 @@ impl Engine {
         if let Some(live) = live.filter(|_| self.loaded) {
             self.from_us = self.from_us.max(live.last_us());
             // Without it, a backup waits for the desk and sends nothing.
-            if self.stage.resume(live).is_ok() {
+            if self.stage.resume(live).is_ok() && self.gate == Held::No {
                 let _ = self.send_held(self.from_us);
             }
         }
@@ -320,6 +367,119 @@ impl Engine {
         self.main_show = new.or(self.main_show.take());
         self.send_held(now_us)?;
         Ok(Answer::Done)
+    }
+
+    /// Whether this is an engine that listens before it sends.
+    fn gated(&self) -> bool {
+        !self.config.backup && self.config.offer.is_some() && self.config.send.is_some()
+    }
+
+    fn set_gate(&mut self, gate: Held) {
+        self.gate = gate;
+        tell(HELD, &gate);
+    }
+
+    /// Hold back and listen, as it may be that a backup has the light now.
+    fn hold(&mut self, offering: &Offering) {
+        if self.held.is_none() {
+            self.held = self.stage.detach();
+        }
+        offering.listens(true);
+        offering.start_over();
+        if self.gate != Held::Waits {
+            self.standby = Standby::Listens;
+            self.until = Instant::now() + wait_of("LUMORA_LISTEN_MS", LISTEN);
+            self.set_gate(Held::Listens);
+        }
+    }
+
+    fn open_gate(&mut self, how: Standby, offering: &Offering) {
+        self.standby = how;
+        offering.listens(false);
+        self.set_gate(Held::No);
+    }
+
+    /// Between frames: decide what the backup that is there means.
+    fn listen(&mut self, offering: &Offering) {
+        let (taken, light) = match self.gate {
+            Held::No => return,
+            _ => (offering.taken(), offering.light()),
+        };
+        let waits = match (taken, light) {
+            (true, _) => Standby::WaitsTaken,
+            (_, Some(true)) => Standby::Waits,
+            (_, Some(false)) => Standby::WaitsBeside,
+            (_, None) => Standby::WaitsAlone,
+        };
+        match (self.gate, waits) {
+            (Held::Waits, _) => self.standby = waits,
+            (_, Standby::Waits | Standby::WaitsTaken) => {
+                self.standby = waits;
+                self.set_gate(Held::Waits);
+            }
+            (_, Standby::WaitsBeside) => self.open_gate(Standby::NotTheirs, offering),
+            _ if Instant::now() >= self.until => self.open_gate(Standby::NoneHeard, offering),
+            _ => {}
+        }
+    }
+
+    /// See [`Request::MainTake`]. One that fails leaves it waiting.
+    fn main_take(
+        &mut self,
+        anyway: bool,
+        given: Result_<Given>,
+        offering: &Offering,
+        now_us: i64,
+    ) -> Result_<Answer> {
+        match self.gate {
+            Held::No => {
+                return Err("this computer does not wait, so there is nothing to take".into())
+            }
+            Held::Listens => return Err("still listening for a backup, try again".into()),
+            Held::Waits => {}
+        }
+        let taken = given.and_then(|given| {
+            let live: Live = decode(&given.live)?;
+            let differs = self.stage.differs(&given.show, &live);
+            if !differs.is_empty() && !anyway {
+                let differs = differs.join(", ");
+                return Err(format!(
+                    "the show here is not that of the backup: {differs} differ, so the light can change"
+                ));
+            }
+            let transfer = Transfer {
+                show: *given.show,
+                live,
+                offset_us: given.offset_us,
+            };
+            self.stage.take_over(transfer, now_us)
+        });
+        let answer = match taken {
+            Ok(()) => Answer::Done,
+            Err(why) if anyway => Answer::Alone(why),
+            Err(why) => {
+                return Err(format!(
+                    "{why}. main take anyway takes over all the same, and sends what is here if the backup gives nothing"
+                ))
+            }
+        };
+        self.send_held(now_us)?;
+        self.open_gate(Standby::Taken, offering);
+        Ok(answer)
+    }
+
+    /// See [`Request::Give`].
+    fn give(&self, main_us: i64, now_us: i64) -> Result_<Answer> {
+        // An engine that was started again has its state from the guard.
+        let state = self.main_show.is_some() || self.old && self.loaded;
+        if self.held.is_some() || self.config.send.is_none() || !state {
+            return Err("this backup does not send a state".into());
+        }
+        Ok(Answer::Given(Box::new(Given {
+            show: Box::new(self.stage.loaded().edit()),
+            live: encode(&self.stage.keep())?,
+            offset_us: main_us.checked_sub(now_us).ok_or("the clock is wrong")?,
+        })))
     }
 
     /// See [`Request::Check`]. The moment is moved by the same difference of
@@ -388,9 +548,19 @@ impl Engine {
             let priority = self.config.send.as_ref().map(|s| s.priority);
             Offering::start_sending(&offer, listener, priority, now_us).ok()
         });
+        match &offering {
+            Some(offering) if self.gate != Held::No => {
+                offering.listens(true);
+                self.until = Instant::now() + wait_of("LUMORA_LISTEN_MS", LISTEN);
+                tell(HELD, &self.gate);
+            }
+            // Nobody could be heard.
+            None => self.gate = Held::No,
+            _ => {}
+        }
         if let Some(offering) = &offering {
             // Without a show there is nothing that a backup could take over.
-            if self.loaded {
+            if self.loaded && self.gate == Held::No {
                 offering.publish(Some(self.stage.loaded()), self.stage.keep());
             }
             if let Some(file) = self.show_file.take().and_then(|f| encode(&f).ok()) {
@@ -412,6 +582,7 @@ impl Engine {
                     ..offer
                 }),
             offering,
+            standby: Mutex::new(self.standby),
             taken: AtomicBool::new(false),
             loaded: AtomicBool::new(self.loaded),
             ids: AtomicU64::new(self.plugins.iter().map(|p| p.id + 1).max().unwrap_or(0)),
@@ -469,6 +640,10 @@ impl Engine {
         let share = period / SHARE;
         // Whoever takes too long pays with the time of the next frames.
         let mut used = Duration::ZERO;
+        // The clock of the computer goes on while it sleeps, the other one may
+        // not.
+        let stall = wait_of("LUMORA_STALL_MS", STALL);
+        let mut ran = (Instant::now(), SystemTime::now());
         loop {
             // A frame that is due goes first, however many events are waiting.
             let left = next.saturating_duration_since(Instant::now());
@@ -495,7 +670,9 @@ impl Engine {
                                 | Request::Follow(_)
                                 | Request::Take { .. }
                                 | Request::TakeOver { .. }
-                                | Request::Check(_) => Err("not here".into()),
+                                | Request::Check(_)
+                                | Request::Give { .. }
+                                | Request::MainTake { .. } => Err("not here".into()),
                             };
                             let _ = reply.send(answer);
                             used += begin.elapsed();
@@ -504,6 +681,18 @@ impl Engine {
                     }
                 }
             };
+            // Here, after the wait and before a frame, so that not one old frame
+            // goes out after a sleep.
+            let slept = ran.1.elapsed().unwrap_or_default();
+            let gap = ran.0.elapsed().max(slept);
+            ran = (Instant::now(), SystemTime::now());
+            let offering = door.offering.as_ref();
+            if let Some(offering) = offering.filter(|_| gap > stall && self.gated()) {
+                self.hold(offering);
+                *door.standby() = self.standby;
+                // All of it goes to the backups again.
+                kept = (0, 0);
+            }
             match event {
                 Ok(Event::Request(Some(plugin), request, reply)) => {
                     waiting.push_back((plugin, request, reply));
@@ -542,8 +731,10 @@ impl Engine {
                         }
                         Request::Take { file } => self.take(file, &door),
                         Request::Check(main) => self.check(&main),
+                        Request::Give { main_us } => self.give(main_us, now_us()),
                         // The door has taken care of these.
-                        Request::Set { .. }
+                        Request::MainTake { .. }
+                        | Request::Set { .. }
                         | Request::Plugins(_)
                         | Request::ShowFile(_)
                         | Request::Show(_)
@@ -559,12 +750,37 @@ impl Engine {
                         break;
                     }
                 }
+                Ok(Event::MainTake(anyway, given, reply)) => {
+                    let answer = match &door.offering {
+                        Some(offering) => self.main_take(anyway, given, offering, now_us()),
+                        None => Err("it offers nothing to backups".into()),
+                    };
+                    if answer.is_ok() {
+                        *door.standby() = self.standby;
+                        door.loaded.store(true, Ordering::SeqCst);
+                        kept = (0, 0);
+                    }
+                    let _ = reply.send(answer);
+                }
                 // Nobody could find it again, and it has nothing to keep up.
                 Ok(Event::Gone) if self.config.file.is_none() => return,
                 Ok(Event::Gone) => {}
                 Err(RecvTimeoutError::Timeout) => {
                     // Clients see what is wrong.
                     let now = now_us();
+                    if let Some(offering) = &door.offering {
+                        let held = self.gate;
+                        self.listen(offering);
+                        // All of it, now that they may have it.
+                        if held != Held::No && self.gate == Held::No {
+                            kept = (0, 0);
+                        }
+                        *door.standby() = self.standby;
+                    }
+                    // Again, if it could not begin when it was let.
+                    if self.gate == Held::No && !self.config.backup && self.held.is_some() {
+                        let _ = self.send_held(now);
+                    }
                     let _ = self.stage.tick(now);
                     guard.alive(now, self.stage.sequence());
                     let changes = self.stage.changes();
@@ -580,7 +796,8 @@ impl Engine {
                     {
                         let show = (changes.0 != kept.0).then(|| self.stage.loaded());
                         let live = self.stage.keep();
-                        if let Some(offering) = &door.offering {
+                        let open = self.gate == Held::No;
+                        if let Some(offering) = door.offering.as_ref().filter(|_| open) {
                             offering.publish(show.clone(), live.clone());
                         }
                         guard.keep(show, live);
@@ -588,7 +805,8 @@ impl Engine {
                     }
                     // Only of a frame of the state that backups have got: after
                     // a change, not before that is on its way to them.
-                    if let Some(offering) = &door.offering {
+                    let open = self.gate == Held::No;
+                    if let Some(offering) = door.offering.as_ref().filter(|_| open) {
                         let loaded = door.loaded.load(Ordering::SeqCst);
                         if loaded && changes == kept && now - checked_us >= CHECK_US {
                             // A frame that could not be rendered is an old one.
@@ -703,6 +921,7 @@ struct Door {
     offering: Option<Offering>,
     /// What the desk is told about it.
     offered: Option<Offer>,
+    standby: Mutex<Standby>,
     taken: AtomicBool,
     loaded: AtomicBool,
     plugins: Mutex<BTreeMap<String, Admitted>>,
@@ -721,6 +940,10 @@ impl Door {
 
     fn send(&self) -> MutexGuard<'_, Option<crate::wire::Send>> {
         self.send.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn standby(&self) -> MutexGuard<'_, Standby> {
+        self.standby.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn who(&self, key: &str) -> Option<Who> {
@@ -826,9 +1049,12 @@ impl Door {
                     Some(offering) => Ok(Answer::Backups {
                         follow: offering.backups(),
                         ready: offering.readiness(),
+                        main: *self.standby(),
                     }),
                     None => Err("it offers nothing to backups".into()),
                 },
+                // The backup is asked here, so that the light is not held up.
+                Request::MainTake { anyway } => self.main_take(anyway, events),
                 request => ask(events, None, request),
             });
             if voice.answer(answer).is_err() {
@@ -884,6 +1110,24 @@ impl Door {
                 return;
             }
         }
+    }
+
+    fn main_take(&self, anyway: bool, events: &Sender<Event>) -> Result_<Answer> {
+        let offering = self
+            .offering
+            .as_ref()
+            .ok_or("it offers nothing to backups")?;
+        let standby = *self.standby();
+        let given = match standby {
+            Standby::Waits => offering.fetch(GIVE),
+            Standby::WaitsTaken => Err("another computer has taken over".into()),
+            _ => Err("no backup that has the light is heard".into()),
+        };
+        let (reply, answer) = mpsc::channel();
+        let gone = "the engine has stopped";
+        let event = Event::MainTake(anyway, given, reply);
+        events.send(event).map_err(|_| gone)?;
+        answer.recv().map_err(|_| gone)?
     }
 
     // The light has nothing to do with these, so the main loop is not asked.
@@ -1047,7 +1291,10 @@ fn say_in_turn(stream: &Mutex<TcpStream>, line: &Line, is_on: impl Fn() -> bool)
 /// [`Request::TakeOver`], and only that one has it.
 fn desk_may(backup: bool, request: &Request) -> Result_<()> {
     let may = match request {
-        Request::TakeOver { .. } | Request::Check(_) | Request::Take { .. } => backup,
+        Request::TakeOver { .. }
+        | Request::Check(_)
+        | Request::Take { .. }
+        | Request::Give { .. } => backup,
         Request::Ask(_) | Request::Follow(_) | Request::Do(Do::Stop) => true,
         _ => !backup,
     };
@@ -1070,7 +1317,9 @@ pub fn allow(may: Rights, request: &Request) -> Result_<()> {
         | Request::ShowFile(_)
         | Request::Take { .. }
         | Request::TakeOver { .. }
-        | Request::Check(_) => return Err("only the desk may do that".into()),
+        | Request::Check(_)
+        | Request::Give { .. }
+        | Request::MainTake { .. } => return Err("only the desk may do that".into()),
         Request::Do(_) => (may.play, "play"),
     };
     let missing = || format!("this plugin may not do that, it needs the right {right}");

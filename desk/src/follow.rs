@@ -9,6 +9,10 @@
 //! The engine has a file of its own, so that a backup can run on the computer of
 //! the main one.
 //!
+//! A main computer that is started again, or that has not run for a while,
+//! listens before it sends. A backup that holds a state says that it has the
+//! light, and gives it back when the person there types `main take`.
+//!
 //! Nothing here plays: there is no show, page, plugin, MIDI, OSC or sound, and
 //! the terminal can only look, quit and take over. With `backup take` the engine
 //! becomes an ordinary one that goes on with the same light and the same sACN
@@ -20,6 +24,7 @@ use std::io::{self, BufRead, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -28,7 +33,8 @@ use lumora_engine::client::{offers_at, Backup, Client, Refused, Says, LOST};
 use lumora_engine::output::{self, Output};
 use lumora_engine::route::{Protocol, Routes};
 use lumora_engine::wire::{
-    encode, Answer, Ask, Check, Config, Do, Edit, Offered, Patched, Readiness, Request, Send, OLD,
+    encode, Answer, Ask, Check, Config, Do, Edit, Given, Offered, Patched, Readiness, Request,
+    Send, OLD,
 };
 
 use crate::autosave::{self, write_file};
@@ -96,9 +102,9 @@ pub struct Taken {
 enum Event {
     Line(String),
     EndOfInput,
-    /// With the priority of the main computer, if it sends, and where to say
-    /// how this backup is.
-    Connected(Option<u8>, Says),
+    /// With the priority of the main computer, if it sends, where to say how
+    /// this backup is, and whether it listens before it sends.
+    Connected(Option<u8>, Says, bool),
     /// And when it arrived, on the clock of this program.
     Offered(Box<Offered>, i64),
     Lost(String),
@@ -111,14 +117,16 @@ fn listen(
     address: SocketAddr,
     key: String,
     sends: Option<String>,
+    light: Arc<AtomicBool>,
     start: Instant,
     events: Sender<Event>,
 ) {
     loop {
-        let done = match Backup::try_connect(address, &key, sends.as_deref()) {
+        let has = light.load(Ordering::SeqCst);
+        let done = match Backup::try_connect_with(address, &key, sends.as_deref(), has) {
             Err(refused) => events.send(Event::Failed(refused)),
             Ok(mut main) => {
-                let connected = Event::Connected(main.priority(), main.says());
+                let connected = Event::Connected(main.priority(), main.says(), main.listens());
                 if events.send(connected).is_err() {
                     return;
                 }
@@ -194,12 +202,15 @@ fn ask_take(engine: &Client, file: Option<PathBuf>, before: Option<u8>, wait: Du
 }
 
 /// After a take: say when the old main computer is heard, as both may then
-/// send. Nothing is taken from it.
-fn watch(address: SocketAddr) {
+/// send. It is told that this one has taken over, so that one that was started
+/// again waits. Nothing is taken from it.
+fn watch(address: SocketAddr, key: String) {
     std::thread::spawn(move || {
         let mut said: Option<Instant> = None;
         loop {
-            if offers_at(address, SILENCE) && said.is_none_or(|at| at.elapsed() >= REMIND) {
+            // One with another key is heard too.
+            let heard = Backup::say_taken(address, &key) || offers_at(address, SILENCE);
+            if heard && said.is_none_or(|at| at.elapsed() >= REMIND) {
                 said = Some(Instant::now());
                 say(&format!(
                     "\n!!! THE OLD MAIN COMPUTER IS HEARD at {address}. If it sends, both send with the same priority and the light can be wrong. STOP IT\n"
@@ -382,6 +393,11 @@ struct Follower {
     artnet: Option<String>,
     /// Where the main computer is told whether this backup is ready.
     says: Says,
+    /// Whether this backup has the light when the main computer does not send,
+    /// for the next connection.
+    light: Arc<AtomicBool>,
+    /// Whether the main computer that is there listens or waits.
+    waiting: bool,
     /// How many comparisons in a row have differed, and when the last one was.
     differences: u32,
     compared: Option<Instant>,
@@ -397,6 +413,7 @@ impl Follower {
     /// Take note of a connection that is not there.
     fn lost(&mut self, why: String) {
         let was = std::mem::take(&mut self.following);
+        self.waiting = false;
         self.forget_checks();
         (self.show, self.live, self.news) = (None, None, false);
         self.failed = None;
@@ -442,7 +459,7 @@ impl Follower {
         if for_good && why != self.refused {
             match why.contains("did not accept the key") {
                 true => say(&format!(
-                    "error: {why}. A main computer that was started again has a new key: quit with q and start the backup again with it"
+                    "error: {why}. The main computer there has another key: quit with q and start the backup again with it"
                 )),
                 false => say(&format!("error: {why}")),
             }
@@ -474,8 +491,13 @@ impl Follower {
             Event::EndOfInput => say(
                 "No more input. The backup goes on until it is killed, and --stop-backup then ends what it sends",
             ),
-            Event::Connected(priority, says) => {
+            Event::Connected(priority, says, listens) => {
                 self.says = says;
+                self.waiting = listens;
+                if listens && self.has_light() {
+                    self.gone = None;
+                    say("\n!!! THE MAIN COMPUTER IS BACK AND SENDS NOTHING. This backup has the light and goes on sending it. main take, typed there, gives it back\n");
+                }
                 self.forget_checks();
                 (self.there, self.refuses) = (true, false);
                 say("The main computer is there");
@@ -495,6 +517,7 @@ impl Follower {
                     (self.live, self.news) = (encode(&live).ok(), true);
                 }
                 Offered::Live(live) => (self.live, self.news) = (encode(&live).ok(), true),
+                Offered::Give => self.give(),
                 Offered::File(text) => {
                     self.file = Some(text.clone());
                     let _ = self.copies.send(text);
@@ -516,6 +539,39 @@ impl Follower {
             }
         }
         Ok(true)
+    }
+
+    /// Whether this backup sends a state of the main computer.
+    fn has_light(&self) -> bool {
+        let sends = self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.welcome.send.is_some());
+        self.holds && sends && self.down.is_none()
+    }
+
+    /// Give the main computer, which waits, what is live here.
+    fn give(&mut self) {
+        let given = self.given();
+        match (self.says.give(&given), &given) {
+            (Err(e), _) => say(&format!(
+                "error: the main computer did not get the state: {e}"
+            )),
+            (Ok(()), Err(why)) => say(&format!("error: the state was not given: {why}")),
+            (Ok(()), Ok(_)) => say("The main computer takes the show and what is live from here"),
+        }
+    }
+
+    fn given(&self) -> Result<Given, String> {
+        let engine = self.engine.as_ref().filter(|_| self.has_light());
+        let engine = engine.ok_or("this backup does not send a state")?;
+        let offset = self.offsets.iter().min();
+        let offset = offset.ok_or("the clock of the main computer is not known yet")?;
+        let main_us = micros(self.start).saturating_sub(*offset);
+        match engine.request(&Request::Give { main_us })? {
+            Answer::Given(given) => Ok(*given),
+            _ => Err("the engine gave an answer that does not fit".into()),
+        }
     }
 
     fn forget_checks(&mut self) {
@@ -596,6 +652,9 @@ impl Follower {
         }
         say(match (self.following, self.holds) {
             (true, _) => "Following the main computer",
+            (false, true) if self.waiting => {
+                "THE MAIN COMPUTER SENDS NOTHING. This backup has the light until main take is typed there"
+            }
             (false, true) => {
                 "THE MAIN COMPUTER IS GONE. This backup goes on by itself from the last state"
             }
@@ -695,6 +754,7 @@ impl Follower {
         }
         let new_show = !std::mem::replace(&mut self.has_show, true);
         (self.news, self.holds) = (false, true);
+        self.waiting = false;
         if !std::mem::replace(&mut self.following, true) {
             (self.gone, self.failed) = (None, None);
             match self.engine.as_ref().and_then(|e| e.welcome.send.as_ref()) {
@@ -893,7 +953,7 @@ impl Follower {
             Some(send) => {
                 say(&format!("SENDING {send}"));
                 say("Only q ends what is sent, also when input ends. If the old main computer comes back, stop it: both would send with the same priority");
-                watch(self.options.address);
+                watch(self.options.address, self.options.key.clone());
             }
             None => say("Dry run: nothing is sent"),
         }
@@ -972,9 +1032,13 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
     }
     let (events, rx) = mpsc::channel();
     let start = Instant::now();
+    // Before the first connection, which says it.
+    let sending = engine.as_ref().is_some_and(|e| e.welcome.send.is_some());
+    let light = Arc::new(AtomicBool::new(holds && sending));
     std::thread::spawn({
         let (address, key, events) = (options.address, options.key.clone(), events.clone());
-        move || listen(address, key, sends, start, events)
+        let light = light.clone();
+        move || listen(address, key, sends, light, start, events)
     });
     // Whether the last `backup take` worked, so that the desk that comes then
     // gets the lines after it.
@@ -1024,6 +1088,8 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
         problem: None,
         artnet: None,
         says: Says::default(),
+        light,
+        waiting: false,
         differences: 0,
         compared: None,
         matched: false,
@@ -1042,6 +1108,8 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
             }
         }
         follower.take_over()?;
+        let has = follower.has_light();
+        follower.light.store(has, Ordering::SeqCst);
         if let Some(anyway) = follower.asked.take() {
             match follower.take(anyway, open) {
                 Ok(desk) => {

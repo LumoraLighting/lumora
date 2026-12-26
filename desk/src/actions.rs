@@ -103,6 +103,12 @@ pub const ACTIONS: &[Action] = &[
         "backup take [anyway]",
         "On a backup: take over from the main computer",
     ),
+    // Only for the terminal of a main computer that waits for its backup.
+    a(
+        Rig,
+        "main take [anyway]",
+        "On a main computer that waits: take back the light from the backup",
+    ),
     a(Play, "g [LIST]", "Go: start the next cue"),
     a(Play, "b [LIST]", "Back: the cue before"),
     a(Play, "c CUE [LIST]", "Start a cue"),
@@ -1362,7 +1368,7 @@ pub fn is_step(line: &str) -> bool {
     let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
     let not = [
         "undo", "redo", "record", "macro", "add", "insert", "cut", "key", "map", "song", "midi",
-        "sound", "backup",
+        "sound", "backup", "main",
     ]
     .contains(&word);
     let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);
@@ -1377,7 +1383,7 @@ pub fn json() -> Value {
     // Quitting and taking over are for the terminal.
     let here = ACTIONS
         .iter()
-        .filter(|a| !a.word().starts_with('q') && a.word() != "backup");
+        .filter(|a| !a.word().starts_with('q') && !["backup", "main"].contains(&a.word()));
     let all = here.map(|a| {
         json!({
             "kind": a.kind.name(),

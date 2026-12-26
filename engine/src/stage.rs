@@ -332,6 +332,31 @@ impl Stage {
         Ok(())
     }
 
+    /// What of the show and the sources of speed masters of another stage is
+    /// not as here.
+    pub fn differs(&self, show: &Edit, live: &Live) -> Vec<&'static str> {
+        let own = self.loaded().edit();
+        let theirs = live.sources.iter().copied();
+        let theirs = theirs.chain(std::iter::repeat(TempoSource::default()));
+        let speeds = self.sources.iter().zip(theirs).any(|(a, b)| *a != b);
+        [
+            (own.patch != show.patch, "the patch"),
+            (own.lists != show.lists, "the cue lists"),
+            (own.routes != show.routes, "where the universes go"),
+            (own.masters != show.masters, "the masters"),
+            (own.library != show.library, "effects and presets"),
+            (speeds, "what speed masters follow"),
+        ]
+        .into_iter()
+        .filter_map(|(differs, what)| differs.then_some(what))
+        .collect()
+    }
+
+    /// Take the output back, so that nothing is sent until it is attached again.
+    pub fn detach(&mut self) -> Option<Output> {
+        self.output.take()
+    }
+
     /// Be as another stage is, whatever went on here before: from `now_us` on
     /// both send the same frames. All that was here is replaced, including what
     /// plugins have set, taps and who sends the sources of speed masters. The
