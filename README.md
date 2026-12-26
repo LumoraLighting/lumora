@@ -27,3 +27,4 @@ The Python modules in `lumora/` remain the reference for the engine. Needs Rust 
 ## Licences of libraries
 Lumora is GPL-3.0-only, so a library must have a licence that goes with that.
 - `jiff` (dates, times and time zones, `desk/src/when.rs`), with its parts `jiff-core`, `jiff-static` and `jiff-tzdb*` (the time zone data for Windows), is under the Unlicense or MIT. Both go with GPLv3.
+- `portable-atomic` and `portable-atomic-util`, which `jiff` takes in on some processors, are under Apache-2.0 or MIT. Both go with GPLv3.
