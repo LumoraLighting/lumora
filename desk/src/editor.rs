@@ -18,6 +18,7 @@ use crate::families::{self, Families};
 use crate::hands::{Entry, Hand, Hands, Values, MAX_NUMBER};
 use crate::history::{self, History, Log, Made, Refused, Snapshot, Source, Step};
 use crate::keys::{self, Line, Piece};
+use crate::locks::{self, Held, Locks, Person, Thing};
 use crate::macros::{wait, Recording};
 use crate::masters::{Hold, Scope};
 use crate::mvr;
@@ -2022,6 +2023,7 @@ pub(crate) struct Trial {
     touched: BTreeSet<Key>,
     hands_us: Option<i64>,
     current: Option<String>,
+    held: BTreeMap<Thing, Held>,
 }
 
 /// What the person at the computer has, while a user on the network works.
@@ -2304,8 +2306,12 @@ pub struct Editor {
     keep_outputs: bool,
     /// Those of the user on the network who works now.
     limits: Option<Limits>,
+    /// Who has what, see [`crate::locks`].
+    pub(crate) locks: Locks,
     /// Whether the limits have refused something since it was last asked.
     denied: bool,
+    /// Whether a lock has refused something in the step that is done now.
+    blocked: bool,
     /// The counts of the steps that the last Undo or Redo was about.
     moved: Vec<u64>,
     /// Counts changes, also undo and redo.
@@ -2335,6 +2341,11 @@ const MAX_PIECES: usize = 20 * MAX_UNDO;
 
 /// As [`history::take_back`] ends what it says of such a step.
 const NOT_IN_SHOW: &str = "changed nothing in the show";
+
+/// What to say when another has a thing.
+fn has(by: &Person, what: &str) -> String {
+    format!("{} has {what}, so it is not changed", by.name())
+}
 
 /// What to say when a step could not be taken back.
 fn refusal(asker: &Asker, word: &str, e: Refused) -> String {
@@ -2896,7 +2907,9 @@ impl Editor {
             recording: None,
             desk_hand: None,
             limits: None,
+            locks: Locks::default(),
             denied: false,
+            blocked: false,
             mixes: Vec::new(),
             revision: 0,
             stored: None,
@@ -3096,7 +3109,8 @@ impl Editor {
         if actions::is_give(line) {
             return Err("programmer give is done at once, it cannot be kept for later".into());
         }
-        match !["key", "map", "help"].contains(&word) && (actions::known(word) || self.sets(word)) {
+        let never = ["key", "map", "help", "lock", "unlock"];
+        match !never.contains(&word) && (actions::known(word) || self.sets(word)) {
             true => Ok(()),
             false => Err(format!("there is no action {line}. {}", actions::HOW)),
         }
@@ -3196,8 +3210,29 @@ impl Editor {
 
     /// What to say when `word` cannot be tried after the lines before it.
     pub(crate) fn untried(&mut self, word: &str) -> String {
-        self.denied = true;
-        format!("{word} goes by what the lines before it make the light do, which cannot be tried within your limits: send it in a request of its own")
+        // Without limits, only a lock refuses what is tried.
+        self.denied |= self.limits.is_some();
+        let why = match self.limits.is_some() {
+            true => "within your limits",
+            false => "while others have locks",
+        };
+        format!("{word} goes by what the lines before it make the light do, which cannot be tried {why}: send it in a request of its own")
+    }
+
+    /// A step begins, which a lock can refuse, see [`Editor::skip_blocked`].
+    pub(crate) fn begin_step(&mut self) -> bool {
+        self.blocked = false;
+        self.denied
+    }
+
+    /// Whether a lock refused the step. If so, it is left out and all goes on,
+    /// with `denied` as [`Editor::begin_step`] gave it.
+    pub(crate) fn skip_blocked(&mut self, denied: bool) -> bool {
+        let blocked = std::mem::take(&mut self.blocked);
+        if blocked {
+            self.denied = denied;
+        }
+        blocked
     }
 
     /// Whether [`Editor::deny`] was called since the last time this was asked.
@@ -3215,6 +3250,7 @@ impl Editor {
             touched: self.touched.clone(),
             hands_us: self.hands_us,
             current: self.current.clone(),
+            held: self.locks.held.clone(),
         }
     }
 
@@ -3225,6 +3261,7 @@ impl Editor {
         self.touched = trial.touched;
         self.hands_us = trial.hands_us;
         self.current = trial.current;
+        self.locks.held = trial.held;
     }
 
     /// Whether the user may start, stop and set the level of this list. With a
@@ -3643,6 +3680,8 @@ impl Editor {
     /// Take another version of the show, as one undo step.
     pub fn replace(&mut self, show: Show) {
         self.recording = None;
+        // It is nobody's change, and ids can mean other things in it.
+        self.locks.held.clear();
         // It can be a place in the history. Then Undo goes on from there.
         let history = History::from_parts(&self.older, &self.newer);
         let known = self.undo.is_empty() && self.redo.is_empty();
@@ -3669,6 +3708,7 @@ impl Editor {
             }
             Ok(String::new())
         });
+        self.locks.held.clear();
     }
 
     /// The cues of the list that is worked with.
@@ -3817,6 +3857,8 @@ impl Editor {
         let args: Vec<&str> = rest.split_whitespace().collect();
         let result = match (word, args.as_slice()) {
             ("f", _) => self.select(rest),
+            ("lock", words) => self.lock(words, true),
+            ("unlock", words) => self.lock(words, false),
             ("attributes", []) => Ok(self.attributes.join(" ")),
             ("wave" | "ramp" | "step" | "chase", [attribute, to]) => {
                 self.effect(running, word, &[attribute], to)
@@ -5947,9 +5989,15 @@ impl Editor {
         if self.desk_hand.is_some() {
             new.wake(&self.state);
         }
+        let mut things = Vec::new();
         if new != self.state {
             if let Err(what) = self.check_limits(&self.state, &new) {
                 return Err(self.deny(&what));
+            }
+            // Programmers are moved often, and have no locks.
+            if new.show != self.state.show {
+                things = locks::changed(&self.state.show, &new.show);
+                self.free(&things, &new.show)?;
             }
         }
         self.touched.append(&mut new.touched);
@@ -5961,6 +6009,8 @@ impl Editor {
                 self.patched();
             }
             let changed = old.show != self.state.show;
+            let who = Person::of(&self.made);
+            self.locks.take(&who, things, &self.state.show);
             let what = self.made.what.clone();
             let mut made = self.made.clone();
             made.at = history::now();
@@ -6854,23 +6904,174 @@ impl Editor {
     /// did last, which only the person at the computer can ask for. While only
     /// one has made changes, that is the same.
     fn back(&mut self, back: bool, all: bool) -> Result<String, String> {
-        if !self.keep_outputs && self.limits.is_none() {
-            return self.back_to(back, all);
+        let who = Person::of(&self.made);
+        self.locks.answering = matches!(who, Person::Desk);
+        let done = self.back_locked(&who, back, all);
+        self.locks.answering = false;
+        done
+    }
+
+    fn back_locked(&mut self, who: &Person, back: bool, all: bool) -> Result<String, String> {
+        let locked = self.locks.others(who);
+        if !locked && !self.keep_outputs && self.limits.is_none() {
+            let before = self.state.show.clone();
+            let done = self.back_to(back, all);
+            if done.is_ok() && self.state.show != before {
+                let things = locks::changed(&before, &self.state.show);
+                self.locks.take(who, things, &self.state.show);
+            }
+            return done;
         }
         let backup = self.backup();
+        // What the steps inside take is given back if all of it is refused.
+        let held = self.locks.held.clone();
         let done = self.back_to(back, all);
         if done.is_ok() {
             // Not all of it goes by [`Editor::edit`].
             if let Err(what) = self.check_limits(&backup.state, &self.state) {
                 self.restore_backup(backup);
+                self.locks.held = held;
                 return Err(self.deny(&what));
             }
             if self.keep_outputs && self.state.show.outputs != backup.state.show.outputs {
                 self.restore_backup(backup);
+                self.locks.held = held;
                 return Err("only the user can choose where the light is sent".into());
             }
+            let things = locks::changed(&backup.state.show, &self.state.show);
+            // Those of the one who asks are theirs already.
+            let locks = &self.locks;
+            let mut blocked = things.iter().filter_map(|t| locks.in_the_way(who, t));
+            if let Some((thing, by)) = blocked.next() {
+                let e = has(&by, &thing.call(&[&backup.state.show, &self.state.show]));
+                self.restore_backup(backup);
+                self.locks.held = held;
+                return Err(self.locked(e));
+            }
+            self.locks.take(who, things, &self.state.show);
         }
         done
+    }
+
+    /// Refuse a change of what another has.
+    fn free(&mut self, things: &[Thing], after: &Show) -> Result<(), String> {
+        let who = Person::of(&self.made);
+        self.locks.expire();
+        let locks = &self.locks;
+        let found = things.iter().find_map(|t| locks.in_the_way(&who, t));
+        match found {
+            Some((thing, by)) => {
+                let e = has(&by, &thing.call(&[&self.state.show, after]));
+                Err(self.locked(e))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// What a lock has refused, so that a trial stops all, as for the limits.
+    fn locked(&mut self, what: String) -> String {
+        (self.denied, self.blocked) = (true, true);
+        what
+    }
+
+    /// The thing that these words are about.
+    fn thing(&self, words: &[&str]) -> Result<Option<Thing>, String> {
+        let show = &self.state.show;
+        let cue = |number: &str, list: u64| {
+            let found = show.lists.get(&list).ok_or("the list is gone")?;
+            let id = found.cues.find_number(number).map_err(text)?;
+            let id = id.ok_or_else(|| format!("there is no cue {number}"))?;
+            Ok::<_, String>(Thing::Cue(list, id))
+        };
+        let name = |rest: &[&str]| rest.join(" ");
+        Ok(Some(match words {
+            ["cue", number] => cue(number, self.state.list)?,
+            ["cue", number, list] => cue(number, self.state.find_list(list)?)?,
+            ["list", list] => Thing::List(self.state.find_list(list)?),
+            ["group", rest @ ..] if !rest.is_empty() => {
+                Thing::Group(show.groups.find(&name(rest))?)
+            }
+            ["preset", rest @ ..] if !rest.is_empty() => {
+                Thing::Preset(show.presets.find(&name(rest))?)
+            }
+            ["effect", rest @ ..] if !rest.is_empty() => {
+                Thing::Effect(show.effects.find(&name(rest))?)
+            }
+            ["macro", rest @ ..] if !rest.is_empty() => {
+                Thing::Macro(show.macros.find(&name(rest))?)
+            }
+            ["snapshot", rest @ ..] if !rest.is_empty() => {
+                Thing::Snapshot(show.snapshots.find(&name(rest))?)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// Whether all of it is within the limits, if there are some. They can
+    /// keep from others only what they may change all of.
+    fn may_keep(&self, thing: &Thing) -> bool {
+        let show = &self.state.show;
+        let Some(bound) = self.bound(show) else {
+            return true;
+        };
+        let listed = |id| bound.lists.as_ref().is_none_or(|all| all.contains(id));
+        match thing {
+            Thing::Cue(list, id) => show.lists.get(list).is_some_and(|l| {
+                let changes = l.cues.changes(id);
+                listed(list) && changes.is_ok_and(|c| c.keys().all(|k| bound.allows(k)))
+            }),
+            Thing::List(list) => show
+                .lists
+                .get(list)
+                .is_some_and(|l| listed(list) && bound.all_of(&l.cues)),
+            Thing::Preset(id) => show
+                .presets
+                .get(id)
+                .is_some_and(|p| bound.all_of_preset(&p.holds, show.preset_shared.get(id))),
+            Thing::Group(_) | Thing::Effect(_) | Thing::Macro(_) | Thing::Snapshot(_) => false,
+        }
+    }
+
+    /// `lock THING` and `unlock THING`
+    fn lock(&mut self, words: &[&str], on: bool) -> Result<String, String> {
+        let word = if on { "lock" } else { "unlock" };
+        let thing = self.thing(words)?;
+        let thing = thing.ok_or_else(|| actions::wrong_use(word))?;
+        let call = thing.call(&[&self.state.show]);
+        let who = Person::of(&self.made);
+        self.locks.expire();
+        if on {
+            if !self.may_keep(&thing) {
+                return Err(self.deny(&call));
+            }
+            let mut blocked = self.locks.in_the_way(&who, &thing);
+            if let Thing::List(list) = thing {
+                blocked = blocked.or_else(|| self.locks.cue_of_another(&who, list));
+            }
+            if let Some((thing, by)) = blocked {
+                let e = has(&by, &thing.call(&[&self.state.show]));
+                return Err(self.locked(e));
+            }
+            self.locks.keep(&who, thing);
+            return Ok(format!("{call} is locked"));
+        }
+        let holder = self.locks.held.get(&thing).map(|h| h.by.clone());
+        // Also a cue in a list that another has.
+        let blocked = self.locks.in_the_way(&who, &thing);
+        match blocked {
+            // The person at the computer can open what others have.
+            Some((at, by)) if at != thing || !matches!(who, Person::Desk) => {
+                let e = has(&by, &at.call(&[&self.state.show]));
+                Err(self.locked(e))
+            }
+            _ => {
+                self.locks.held.remove(&thing);
+                Ok(match holder {
+                    Some(_) => format!("{call} is unlocked"),
+                    None => format!("nobody has {call}"),
+                })
+            }
+        }
     }
 
     fn back_to(&mut self, back: bool, all: bool) -> Result<String, String> {

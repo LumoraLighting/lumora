@@ -1649,6 +1649,7 @@ fn desk(
                         })
                     }
                     Call::State => {
+                        runner.desk_seen();
                         let view = page_state(
                             &runner,
                             show.as_deref(),
@@ -1685,6 +1686,8 @@ fn desk(
                     }
                     Call::Command { lines, gesture } => {
                         runner.set_from("page");
+                        // All or nothing, also when others have locks.
+                        let locked = runner.locked_out(&lines);
                         // Of a program that was let in now.
                         let mut key = None;
                         let mut run = |line: &String| match runner.command_in(gesture, line, 0)? {
@@ -1729,7 +1732,7 @@ fn desk(
                             Reply::Osc(order) => order_osc(&mut osc, &mut runner, order),
                         };
                         let replies: Result<Vec<String>, String> =
-                            lines.iter().map(&mut run).collect();
+                            locked.and_then(|()| lines.iter().map(&mut run).collect());
                         replies.map(|r| json!({ "reply": r.last(), "key": key }))
                     }
                     Call::Shows => Ok(list_shows(show.as_ref())),
