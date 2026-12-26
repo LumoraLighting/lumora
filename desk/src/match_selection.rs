@@ -1,7 +1,7 @@
 //! `gel BOOK NUMBER`: the values that bring the selected lamps to a gel filter.
 //!
-//! Each lamp type gets its own mix, halfway between the brightest and the most
-//! like the filter (see [`crate::mix`]), from the data of the library or else
+//! Each lamp type gets its own mix, between the brightest and the most like the
+//! filter as the fader says (see [`crate::mix`]), from the data of the library or else
 //! an estimate (see [`crate::typical`]). The levels of the data are light: for
 //! an attribute that the profile lists as inverted, such as the cyan that is
 //! red light, the value is the complement.
@@ -53,11 +53,13 @@ struct Levels {
     estimate: bool,
 }
 
-/// Match `filter` on the selected units and cells. `profile` is that of a
+/// Match `filter` on the selected units and cells at `fader`, from
+/// [`mix::BRIGHTEST`] to [`mix::SPECTRAL`]. `profile` is that of a
 /// unit. An error if the filter cannot be applied or no lamp can mix colours.
 pub fn match_selection<'a>(
     library: &Library,
     filter: &Filter,
+    fader: f64,
     selected: impl IntoIterator<Item = (&'a str, Option<u64>)>,
     profile: impl Fn(&str) -> Option<&'a Profile>,
 ) -> Result<Matched, String> {
@@ -116,7 +118,9 @@ pub fn match_selection<'a>(
                 .collect();
             let found = mixed
                 .entry((std::ptr::from_ref(profile), emitters))
-                .or_insert_with_key(|(_, emitters)| levels(library, profile, emitters, &target));
+                .or_insert_with_key(|(_, emitters)| {
+                    levels(library, profile, emitters, &target, fader)
+                });
             match found {
                 Some(found) => {
                     mixes = true;
@@ -157,6 +161,7 @@ fn levels(
     profile: &Profile,
     names: &BTreeSet<String>,
     target: &Grid,
+    fader: f64,
 ) -> Option<Levels> {
     let data = colour_data(library, profile)?;
     let estimate = matches!(data, ColourData::Estimate(_));
@@ -186,7 +191,7 @@ fn levels(
         emitters.into_values().collect(),
     )
     .ok()?;
-    let found = mix::mix(&lamp, target, mix::HYBRID).ok()?;
+    let found = mix::mix(&lamp, target, fader).ok()?;
     let attributes = lamp.emitters().iter().map(|e| e.attribute.clone());
     Some(Levels {
         levels: attributes.zip(found.levels).collect(),

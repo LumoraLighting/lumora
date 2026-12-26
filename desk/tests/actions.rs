@@ -125,6 +125,7 @@ fn show() -> Runner {
 fn fill(form: &str, blank: &str) -> &'static str {
     match blank {
         "BOOK" => "Examples",
+        "PERCENT" if form.starts_with("gel ") => "30",
         "NUMBER" if form.starts_with("gel ") => "EX1",
         "LIST" | "CUE" | "PRESET" | "NUMBER" | "OLD" | "MACRO" | "SNAPSHOT" | "UNIT" => "2",
         "MASTER" if form.contains(" list LIST") => "3",
@@ -231,6 +232,10 @@ fn every_action_can_be_done_as_it_says() {
                 let book = include_str!("../../gels/examples.json");
                 std::fs::write(home.join("colour/books/examples.json"), book).unwrap();
                 r.follow_colours(Some(&home.join("show.json")));
+                // The fader is for a filter that is applied.
+                if action.form.contains(" blend ") {
+                    r.command("gel Examples EX1", 0).unwrap();
+                }
             }
             // The Gels part needs a book with what is named.
             if action.word() == "gels" {
