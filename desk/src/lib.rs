@@ -10,6 +10,7 @@ pub mod aim;
 pub mod apps;
 pub mod autosave;
 pub mod beat;
+pub mod calendar;
 pub mod canvas;
 pub mod clock;
 pub mod colour;

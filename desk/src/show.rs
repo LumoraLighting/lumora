@@ -11,6 +11,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::calendar;
 use crate::canvas::{self, Page};
 use crate::controls::{check_midi, Controls};
 use crate::families::{self, Families};
@@ -22,6 +23,7 @@ use crate::selection::NamedGroups;
 use crate::snapshots::{self, Snapshot};
 use crate::songs::{self, Song};
 use crate::sound::{Follow, MAX_GAIN};
+use crate::sun;
 use crate::trash::{Trash, What};
 use calculation::{Step, Wrong};
 use lumora_engine::cells;
@@ -1080,6 +1082,14 @@ pub struct Show {
     pub snapshots: Objects<Snapshot>,
     /// The setlist, in order.
     pub songs: Vec<Song>,
+    /// The entries of the calendar. Put in and changed with
+    /// [`Show::set_calendar_entry`].
+    pub calendar: Objects<calendar::Entry>,
+    /// Where on earth the show is, for the times of the sun. Changed with
+    /// [`Show::set_calendar_place`].
+    pub(crate) calendar_place: Option<sun::Place>,
+    /// The one switch of the calendar. It is on unless this is set.
+    pub calendar_off: bool,
     /// The tempo to start with, in hundredths of a beat per minute. That of
     /// speed master 1.
     pub tempo: u16,
@@ -1240,6 +1250,9 @@ impl Default for Show {
             macros: Objects::new("macro"),
             snapshots: Objects::new("snapshot"),
             songs: Vec::new(),
+            calendar: Objects::new("entry"),
+            calendar_place: None,
+            calendar_off: false,
             tempo: DEFAULT_TEMPO,
             speeds: BTreeMap::new(),
             patch: None,
@@ -1464,6 +1477,64 @@ impl Show {
         Ok(gone.about.name)
     }
 
+    /// Save the calendar entry for `NAME`, `NUMBER` or `NUMBER NAME`, or
+    /// change the one that is there, and give its id. As [`Objects::make`]
+    /// does, a number with another name gives the entry that name.
+    pub fn set_calendar_entry(
+        &mut self,
+        text: &str,
+        to: calendar::Entry,
+    ) -> Result<String, String> {
+        // First, so that nothing is made or renamed for what is refused.
+        calendar::check(&to)?;
+        // A copy, so that nothing is changed if there is no room.
+        let mut entries = self.calendar.clone();
+        let id = entries.make_with(text, || to.clone())?;
+        if entries.len() > calendar::MAX_ENTRIES {
+            return Err(calendar::too_many());
+        }
+        entries.get_mut(&id).ok_or("the entry is gone")?.holds = to;
+        self.calendar = entries;
+        Ok(id)
+    }
+
+    /// Delete the calendar entry with this id, so that it can be brought back,
+    /// and give its name.
+    pub fn delete_calendar_entry(&mut self, id: &str) -> Result<String, String> {
+        let alone = Show {
+            calendar: self.calendar.only(id),
+            ..Show::default()
+        };
+        let gone = self.calendar.remove(id);
+        let gone = gone.ok_or_else(|| format!("no entry {id}"))?;
+        self.deleted.put(What::Calendar(id.to_string()), alone)?;
+        Ok(gone.about.name)
+    }
+
+    /// Where on earth the show is, if that has been said.
+    pub fn calendar_place(&self) -> Option<sun::Place> {
+        self.calendar_place
+    }
+
+    /// Say where on earth the show is, or with `None` that nothing is known.
+    pub fn set_calendar_place(&mut self, to: Option<sun::Place>) -> Result<(), String> {
+        let checked = |mut place: sun::Place| {
+            // Also refuses what is not a number.
+            if !(-90.0..=90.0).contains(&place.latitude) {
+                return Err(sun::SunError::Latitude.to_string());
+            }
+            if !(-180.0..=180.0).contains(&place.longitude) {
+                return Err(sun::SunError::Longitude.to_string());
+            }
+            // -0 is the same place, and would read as another one in the file.
+            place.latitude += 0.0;
+            place.longitude += 0.0;
+            Ok(place)
+        };
+        self.calendar_place = to.map(checked).transpose()?;
+        Ok(())
+    }
+
     /// Ids and lists, by number.
     pub fn ordered(&self) -> Vec<(&u64, &List)> {
         let mut lists: Vec<_> = self.lists.iter().collect();
@@ -1584,6 +1655,7 @@ impl Show {
             ("presets", self.presets.register()),
             ("macros", self.macros.register()),
             ("snapshots", self.snapshots.register()),
+            ("calendar", self.calendar.register()),
             ("masters", self.masters.register()),
             ("targets", self.targets.register()),
             ("effects", self.effects.register()),
@@ -1696,6 +1768,25 @@ impl Show {
             true => String::new(),
             false => format!(",\"songs\":{}", json!(self.songs)),
         };
+        let entries = self.calendar.iter();
+        let entries: Map<String, Value> = entries
+            .map(|(id, e)| (id.clone(), json!(e.holds)))
+            .collect();
+        let mut calendar = match entries.is_empty() {
+            true => String::new(),
+            false => format!(",\"calendar\":{}", Value::Object(entries)),
+        };
+        if let Some(sun::Place {
+            latitude,
+            longitude,
+        }) = self.calendar_place
+        {
+            let place = json!({ "latitude": latitude, "longitude": longitude });
+            calendar += &format!(",\"calendar_place\":{place}");
+        }
+        if self.calendar_off {
+            calendar += ",\"calendar_off\":true";
+        }
         let features = match self.features.is_empty() {
             true => String::new(),
             false => format!(",\"features\":{}", json!(self.features)),
@@ -1795,7 +1886,7 @@ impl Show {
             effects += &format!(",\"engine_numbers\":{}", self.engine_numbers.0);
         }
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{midi}{midi_clock}{sound_input}{sound_follow}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{calendar}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{midi}{midi_clock}{sound_input}{sound_follow}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -1884,6 +1975,7 @@ impl Show {
         let mut macros: BTreeMap<String, Vec<Line>> = BTreeMap::new();
         let mut masters: BTreeMap<String, Hold> = BTreeMap::new();
         let mut snapshots: BTreeMap<String, Snapshot> = BTreeMap::new();
+        let mut entries: BTreeMap<String, calendar::Entry> = BTreeMap::new();
         let mut shared: BTreeMap<String, Layers> = BTreeMap::new();
         let mut targets: BTreeMap<String, Point> = BTreeMap::new();
         let mut effects: BTreeMap<String, Stored> = BTreeMap::new();
@@ -1944,6 +2036,30 @@ impl Show {
                     let all = Vec::deserialize(value);
                     show.songs = all.map_err(|e| format!("songs: {e}"))?;
                     songs::check(&show.songs).map_err(|e| format!("songs: {e}"))?;
+                }
+                "calendar" => {
+                    let all = BTreeMap::deserialize(value);
+                    entries = all.map_err(|e| format!("calendar: {e}"))?;
+                    if entries.len() > calendar::MAX_ENTRIES {
+                        return Err(format!("calendar: {}", calendar::too_many()));
+                    }
+                    for (id, entry) in &entries {
+                        let check = calendar::check(entry);
+                        check.map_err(|e| format!("calendar: {id}: {e}"))?;
+                    }
+                }
+                "calendar_place" => {
+                    let place = PlaceOnEarth::deserialize(value);
+                    let place = place.map_err(|e| format!("calendar_place: {e}"))?;
+                    let set = show.set_calendar_place(Some(sun::Place {
+                        latitude: place.latitude,
+                        longitude: place.longitude,
+                    }));
+                    set.map_err(|e| format!("calendar_place: {e}"))?;
+                }
+                "calendar_off" => {
+                    let off = value.as_bool();
+                    show.calendar_off = off.ok_or("calendar_off must be true or false")?;
                 }
                 "keys" => {
                     show.keys = Keys::deserialize(value).map_err(|e| format!("keys: {e}"))?;
@@ -2066,6 +2182,7 @@ impl Show {
         show.masters = Objects::load("master", masters, objects.masters)?;
         show.snapshots = Objects::load("snapshot", snapshots, objects.snapshots)?;
         show.targets = Objects::load("target", targets, objects.targets)?;
+        show.calendar = Objects::load("entry", entries, objects.calendar)?;
         show.effects = Objects::load("effect", effects, objects.effects)?;
         show.check_effects().map_err(|e| format!("effects: {e}"))?;
         // Also without the count, as after Undo, none is given again.
@@ -2093,10 +2210,19 @@ struct Registers {
     presets: Register,
     macros: Register,
     snapshots: Register,
+    calendar: Register,
     masters: Register,
     targets: Register,
     effects: Register,
     lists_gone: BTreeSet<u64>,
+}
+
+/// [`sun::Place`] as the file has it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaceOnEarth {
+    latitude: f64,
+    longitude: f64,
 }
 
 /// The cues of the main list are in the part `cues`, where they always were.
