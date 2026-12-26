@@ -20,12 +20,16 @@
 //! which the program asks for with [`Ask::Settings`], and the program says with
 //! [`Request::Show`] what the part is to show.
 //!
+//! Backups on other computers can follow an engine that offers its state, see
+//! [`Offer`] and [`crate::offer`]. That is another listener, with lines of its
+//! own.
+//!
 //! The engine keeps the time, so nothing here says when something is to happen:
 //! it happens on arrival. Change [`VERSION`] when a client or an engine from
 //! before the change would misunderstand something.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -42,8 +46,9 @@ use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
+use crate::stage::Live;
 
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = 33;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -64,6 +69,73 @@ pub struct Config {
     /// Where to say how to reach this engine. With it, the engine goes on
     /// without its client until someone stops it. Otherwise it ends with it.
     pub file: Option<PathBuf>,
+    /// Let backups follow it.
+    #[serde(default)]
+    pub offer: Option<Offer>,
+}
+
+/// Where backups are let in, and with which key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offer {
+    pub address: SocketAddr,
+    /// At least 32 characters, from the secure source of the system.
+    pub key: String,
+}
+
+/// Without the key, so that it cannot get into a log by chance.
+impl std::fmt::Debug for Offer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Offer")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The first line of a backup. The main computer answers with a
+/// [`MainChallenge`], the backup with a [`BackupProof`], and only if that is
+/// right the main computer with a [`MainProof`]. From then on it sends lines of
+/// [`Offered`] and reads nothing.
+///
+/// A proof is the HMAC-SHA256 in hex, with the key as it is written, of
+/// `lumora SIDE BACKUPNONCE MAINNONCE`, where SIDE is `backup` or `main`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackupHello {
+    /// [`VERSION`]
+    pub lumora: u32,
+    /// 32 characters that are used only once.
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MainChallenge {
+    pub lumora: u32,
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackupProof {
+    pub proof: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MainProof {
+    pub proof: String,
+}
+
+/// A line from the main computer to a backup. The times in `live` are of the
+/// clock of the main computer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Offered {
+    /// What that clock reads now, in microseconds. There is at least one of
+    /// these a second, and one before the first state.
+    Clock(i64),
+    /// The show and what goes on in it, of the same moment. The first state,
+    /// and each one where the show has changed.
+    State { show: Box<Edit>, live: Box<Live> },
+    /// What goes on, with the show of the latest `State`.
+    Live(Box<Live>),
+    /// The show file of the desk, as it was last saved or autosaved.
+    File(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114,6 +186,9 @@ pub struct Welcome {
     pub loaded: bool,
     /// Who the client is, if it is a plugin. It is not told `show`.
     pub plugin: Option<Plugin>,
+    /// What it offers to backups. Only the desk is told.
+    #[serde(default)]
+    pub offer: Option<Offer>,
 }
 
 /// What a plugin may do besides asking.
@@ -176,6 +251,8 @@ pub enum Request {
         gone: Vec<(String, String)>,
     },
     Plugins(Plugins),
+    /// The show file of the desk, for backups. Only the desk may say it.
+    ShowFile(String),
     /// What the parts of a plugin are to show, in place of what was there. Any
     /// value of at most 64 KiB, which means what the plugin wants it to.
     Show(Value),

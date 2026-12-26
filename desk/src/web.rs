@@ -10,10 +10,12 @@
 //! and their role decides what they may, see [`crate::users`]. Nothing is
 //! encrypted.
 //!
+//! The state says which users have pages that asked for it just now.
+//!
 //! Other programs come in at `/api/` and `/mcp`, with a key, see [`crate::apps`].
 //! Only on this computer.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,7 +35,7 @@ use crate::canvas::Page;
 use crate::mcp;
 use crate::mvr;
 use crate::show::tempo_source;
-use crate::users::Users;
+use crate::users::{programmer_name, same_name, Users};
 
 const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
@@ -237,6 +239,8 @@ struct User {
     name: String,
     right: Right,
     from: String,
+    /// Which they sent, to see later that they are still a user.
+    key: String,
     turn: Turn,
 }
 
@@ -277,6 +281,62 @@ const USER_STATES: usize = 4;
 /// The states of a user who has not asked for so long are forgotten, as of one
 /// who is no user any more.
 const IDLE: Duration = Duration::from_secs(60);
+/// A user is here for so long after a page of theirs asked for the state.
+const HERE: Duration = Duration::from_secs(10);
+
+/// What time it is, to say who is here.
+type Clock = Box<dyn Fn() -> Instant + Send>;
+
+/// The users on the network whose pages have asked for the state.
+struct Here {
+    now: Clock,
+    users: Option<Arc<Users>>,
+    /// By name, the key that each sent last, and when.
+    asked: BTreeMap<String, (String, Instant)>,
+}
+
+impl Here {
+    /// A page of this user got the state.
+    fn asks(&mut self, user: &User) {
+        let asked = (user.key.clone(), (self.now)());
+        self.asked.insert(user.name.clone(), asked);
+    }
+
+    /// Those who are here, with their role and the number of their programmer
+    /// in this state. One who was removed is not. Nothing without a network,
+    /// where the state is left as it is.
+    fn list(&mut self, state: &Value) -> Option<Value> {
+        let users = self.users.as_ref()?;
+        let now = (self.now)();
+        self.asked
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < HERE);
+        if self.asked.is_empty() {
+            return Some(json!([]));
+        }
+        let keys: Vec<&str> = self.asked.values().map(|(key, _)| key.as_str()).collect();
+        let found = users.by_keys(&keys);
+        let programmers = state["programmers"].as_array();
+        let list = self.asked.keys().zip(found).filter_map(|(name, found)| {
+            let (_, right) = found.filter(|(found, _)| found == name)?;
+            let owner = programmer_name(name);
+            let theirs = |p: &&Value| p["user"].as_str().is_some_and(|u| same_name(u, &owner));
+            let programmer = programmers.and_then(|all| all.iter().find(theirs));
+            Some(json!({
+                "name": name,
+                "role": right.word(),
+                "programmer": programmer.map(|p| &p["number"]),
+            }))
+        });
+        Some(Value::Array(list.collect()))
+    }
+
+    /// Put the list in this state.
+    fn add_to(&mut self, state: &mut Value) {
+        if let (Some(list), Some(state)) = (self.list(state), state.as_object_mut()) {
+            state.insert("users".into(), list);
+        }
+    }
+}
 
 /// The states that pages may have, so that each gets only what has changed.
 /// However many pages a user has, the show is looked at once for them.
@@ -287,6 +347,7 @@ struct States {
     /// Of the page at this computer, without a name, and of each user on the
     /// network, who all see something else.
     seen: HashMap<Option<String>, Seen>,
+    here: Here,
 }
 
 #[derive(Default)]
@@ -298,11 +359,16 @@ struct Seen {
 }
 
 impl States {
-    fn new() -> States {
+    fn new(users: Option<Arc<Users>>, now: Clock) -> States {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         States {
             count: since.map_or(1, |t| t.as_millis() as u64),
             seen: HashMap::new(),
+            here: Here {
+                now,
+                users,
+                asked: BTreeMap::new(),
+            },
         }
     }
 
@@ -313,25 +379,48 @@ impl States {
 
     fn since(
         &mut self,
-        who: Option<&str>,
+        user: Option<&User>,
         known: u64,
         state: impl Fn() -> Result<Value, String>,
     ) -> Result<Value, String> {
+        let who = user.map(|u| u.name.as_str());
         self.seen
             .retain(|who, seen| who.is_none() || seen.asked.is_some_and(|at| at.elapsed() < IDLE));
         let most = if who.is_some() { USER_STATES } else { STATES };
         let seen = self.seen.entry(who.map(String::from)).or_default();
         seen.asked = Some(Instant::now());
+        let mut fresh = None;
         if seen.at.is_none_or(|at| at.elapsed() >= FRESH) {
-            let new = state()?;
+            fresh = Some(state()?);
             seen.at = Some(Instant::now());
-            if seen.latest.back().is_none_or(|(_, last)| *last != new) {
-                self.count += 1;
-                seen.latest.push_back((self.count, new));
+        }
+        // Also when the state is one from before.
+        if let Some(user) = user {
+            self.here.asks(user);
+        }
+        // Who is here can change while the rest stays as it was.
+        let last = seen.latest.back().map(|(_, last)| last);
+        let new = match (fresh, last) {
+            (Some(mut new), _) => {
+                self.here.add_to(&mut new);
+                Some(new)
             }
-            if seen.latest.len() > most {
-                seen.latest.pop_front();
+            (None, Some(last)) => {
+                let list = self.here.list(last).filter(|list| last["users"] != *list);
+                list.map(|list| {
+                    let mut new = last.clone();
+                    new["users"] = list;
+                    new
+                })
             }
+            (None, None) => None,
+        };
+        if let Some(new) = new.filter(|new| last != Some(new)) {
+            self.count += 1;
+            seen.latest.push_back((self.count, new));
+        }
+        if seen.latest.len() > most {
+            seen.latest.pop_front();
         }
         let (count, now) = seen.latest.back().ok_or("nothing to show")?;
         let old = seen.latest.iter().find(|(n, _)| *n == known);
@@ -393,6 +482,17 @@ pub fn serve_all(
     network: Option<(TcpListener, Users)>,
     handle: impl Fn(Call) -> Result<Value, String> + Send + Sync + 'static,
 ) -> io::Result<()> {
+    serve_all_at(listener, network, Instant::now, handle)
+}
+
+/// Like [`serve_all`], with `now` as the clock that says who of the users is
+/// still here, so that a test need not wait.
+pub fn serve_all_at(
+    listener: TcpListener,
+    network: Option<(TcpListener, Users)>,
+    now: impl Fn() -> Instant + Send + 'static,
+    handle: impl Fn(Call) -> Result<Value, String> + Send + Sync + 'static,
+) -> io::Result<()> {
     let address = listener.local_addr()?;
     if !address.ip().is_loopback() {
         return Err(io::Error::other("the page is for this computer only"));
@@ -405,21 +505,29 @@ pub fn serve_all(
                     "the page needs one address of the network",
                 ));
             }
-            Some((listener, address, users))
+            Some((listener, address, Arc::new(users)))
         }
         None => None,
     };
-    let states = Mutex::new(States::new());
+    let users = network.as_ref().map(|(.., users)| users.clone());
+    let states = Mutex::new(States::new(users, Box::new(now)));
     let handle = Arc::new(move |ask: Ask| {
         let states = || states.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = |user: &Option<User>| match user {
+            Some(user) => handle(user.clone().asks(Call::State)),
+            None => handle(Call::State),
+        };
         match ask {
-            Ask::Since(known, user) => {
-                let who = user.as_ref().map(|u| u.name.as_str());
-                states().since(who, known, || match &user {
-                    Some(user) => handle(user.clone().asks(Call::State)),
-                    None => handle(Call::State),
-                })
+            Ask::State(user) => {
+                let mut view = state(&user)?;
+                let here = &mut states().here;
+                if let Some(user) = &user {
+                    here.asks(user);
+                }
+                here.add_to(&mut view);
+                Ok(view)
             }
+            Ask::Since(known, user) => states().since(user.as_ref(), known, || state(&user)),
             Ask::Call(call) if only_reads(&call) => handle(call),
             Ask::Call(call) => {
                 let result = handle(call);
@@ -440,7 +548,7 @@ pub fn serve_all(
 fn listen(
     listener: TcpListener,
     address: SocketAddr,
-    users: Option<Users>,
+    users: Option<Arc<Users>>,
     handle: Arc<impl Fn(Ask) -> Result<Value, String> + Send + Sync + 'static>,
 ) {
     let users = users.map(|users| Arc::new((users, Arc::new(Turns::default()))));
@@ -487,6 +595,8 @@ fn listen(
 
 enum Ask {
     Call(Call),
+    /// The whole state, for the user on the network if it is one.
+    State(Option<User>),
     /// What has changed in the state since the one with this number, for the
     /// user on the network if it is one.
     Since(u64, Option<User>),
@@ -599,7 +709,7 @@ fn mvr_file(scene: Result<Value, String>) -> Response {
 fn answer(
     mut stream: TcpStream,
     address: SocketAddr,
-    users: Option<&(Users, Arc<Turns>)>,
+    users: Option<&(Arc<Users>, Arc<Turns>)>,
     handle: &dyn Fn(Ask) -> Result<Value, String>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
@@ -635,7 +745,7 @@ fn answer(
 fn respond(
     stream: &mut TcpStream,
     address: SocketAddr,
-    users: Option<&(Users, Arc<Turns>)>,
+    users: Option<&(Arc<Users>, Arc<Turns>)>,
     handle: &dyn Fn(Ask) -> Result<Value, String>,
 ) -> io::Result<Response> {
     let mut data = Vec::new();
@@ -709,11 +819,14 @@ fn respond(
                 let text = "<p>Parts of plugins are not shown over the network.</p>";
                 return Ok(part_page(host, text));
             }
-            let Some((name, right)) = users.by_key(bearer(header("authorization"))) else {
+            let key = bearer(header("authorization"));
+            let Some((name, right)) = users.by_key(key) else {
                 return Ok(refuse("401 Unauthorized"));
             };
             match needed(method, path) {
-                Some(Some(needed)) if needed <= right => user = Some((name, right, from.clone())),
+                Some(Some(needed)) if needed <= right => {
+                    user = Some((name, right, from.clone(), key.to_string()))
+                }
                 Some(needed) => {
                     let why = match needed {
                         Some(needed) => format!(
@@ -732,17 +845,19 @@ fn respond(
     // A request from the network waits its turn before it goes on.
     let direct = handle;
     let handle = |ask: Ask| {
-        let (Some((name, right, from)), Some((_, turns))) = (&user, users) else {
+        let (Some((name, right, from, key)), Some((_, turns))) = (&user, users) else {
             return direct(ask);
         };
         let user = User {
             name: name.clone(),
             right: *right,
             from: from.clone(),
+            key: key.clone(),
             turn: take_turn(turns).ok_or("Lumora is busy. Try again")?,
         };
         direct(match ask {
             Ask::Call(call) => Ask::Call(user.asks(call)),
+            Ask::State(_) => Ask::State(Some(user)),
             Ask::Since(known, _) => Ask::Since(known, Some(user)),
         })
     };
@@ -777,7 +892,7 @@ fn respond(
         }
     }
     Ok(match request[..] {
-        ["GET", "/state", _] => result(handle(Ask::Call(Call::State))),
+        ["GET", "/state", _] => result(handle(Ask::State(None))),
         ["GET", path, _] if path.starts_with("/state?since=") => {
             match path["/state?since=".len()..].parse() {
                 Ok(known) => result(handle(Ask::Since(known, None))),
@@ -1094,11 +1209,20 @@ mod tests {
 
     #[test]
     fn the_states_of_users_are_bounded() {
-        let mut states = States::new();
+        let mut states = States::new(None, Box::new(Instant::now));
+        let user = |name: &str| User {
+            name: name.into(),
+            right: Right::Look,
+            from: String::new(),
+            key: String::new(),
+            turn: take_turn(&Arc::default()).unwrap(),
+        };
         for n in 0..10 {
             for who in [None, Some("Kim"), Some("Bo")] {
                 states.changed();
-                states.since(who, 0, || Ok(json!({ "n": n }))).unwrap();
+                let who = who.map(user);
+                let state = || Ok(json!({ "n": n }));
+                states.since(who.as_ref(), 0, state).unwrap();
             }
         }
         let kept = |states: &States, who: Option<&str>| {
@@ -1112,7 +1236,8 @@ mod tests {
         for seen in states.seen.values_mut() {
             seen.asked = long_ago;
         }
-        states.since(Some("Bo"), 0, || Ok(json!({}))).unwrap();
+        let bo = user("Bo");
+        states.since(Some(&bo), 0, || Ok(json!({}))).unwrap();
         assert_eq!(kept(&states, Some("Kim")), None);
         assert!(kept(&states, None).is_some());
     }

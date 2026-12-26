@@ -26,11 +26,12 @@ use serde_json::Value;
 
 use crate::guard::{Start, PARTS};
 use crate::news::{Board, Snapshot};
+use crate::offer::{self, Offering};
 use crate::output;
 use crate::stage::{Live, Loaded, Stage};
 use crate::wire::{
-    decode, encode, Address, Answer, Ask, Config, Do, Edit, Follow, Hello, Line, Plugin, Plugins,
-    Request, Rights, Settings, Welcome, PLUGINS_FROM, VERSION,
+    decode, encode, Address, Answer, Ask, Config, Do, Edit, Follow, Hello, Line, Offer, Plugin,
+    Plugins, Request, Rights, Settings, Welcome, PLUGINS_FROM, VERSION,
 };
 
 /// Longer than any [`Hello`].
@@ -102,7 +103,7 @@ fn tell_text(kind: u8, text: &str) {
     let _ = out.write_all(&line).and_then(|_| out.flush());
 }
 
-type Begin = (Start, Option<Edit>, Option<Live>, Vec<Kept>);
+type Begin = (Start, Option<Edit>, Option<Live>, Vec<Kept>, Option<String>);
 
 /// What [`crate::guard`] gives on standard input. A part that cannot be read is
 /// left out: the light goes before it.
@@ -114,22 +115,24 @@ fn begin() -> Result_<Begin> {
         Ok::<String, String>(line)
     };
     let start = decode(&line()?)?;
-    let parts = [line()?, line()?, line()?];
+    let parts = [line()?, line()?, line()?, line()?];
     Ok((
         start,
         decode(&parts[0]).ok(),
         decode(&parts[1]).ok(),
         decode(&parts[2]).unwrap_or_default(),
+        decode(&parts[3]).ok(),
     ))
 }
 
 /// Be the worker of a [`crate::guard`].
 pub fn main() -> ExitCode {
-    let started = begin().and_then(|(start, show, live, plugins)| {
+    let started = begin().and_then(|(start, show, live, plugins, show_file)| {
         let file = start.config.file.clone();
         let old = start.resume.is_some();
         let mut engine = Engine::open(start)?;
         engine.plugins = plugins;
+        engine.show_file = show_file;
         engine.resume(show, live);
         // Last, so that whoever finds it can use it.
         if let Some(file) = file {
@@ -179,6 +182,10 @@ struct Engine {
     /// Whether it has a show.
     loaded: bool,
     plugins: Vec<Kept>,
+    /// Where backups are let in, if they are, and the listener for them.
+    offer: Option<(Offer, Option<TcpListener>)>,
+    /// The show file of the desk, for backups.
+    show_file: Option<String>,
 }
 
 impl Engine {
@@ -210,6 +217,16 @@ impl Engine {
         });
         let listener = listener.map_or_else(|| bind(0), Ok);
         let listener = listener.map_err(|e| e.to_string())?;
+        // One that goes on for another does so without backups rather than
+        // not at all, and tries again later.
+        let offer = match config.offer.clone() {
+            None => None,
+            Some(offer) => match offer::listen(offer.address) {
+                Ok(backups) => Some((offer, Some(backups))),
+                Err(_) if start.resume.is_some() => Some((offer, None)),
+                Err(e) => return Err(e),
+            },
+        };
         let address = Address {
             port: listener.local_addr().map_err(|e| e.to_string())?.port(),
             key: start.key,
@@ -224,6 +241,8 @@ impl Engine {
             old: start.resume.is_some(),
             loaded: false,
             plugins: Vec::new(),
+            offer,
+            show_file: None,
         })
     }
 
@@ -252,12 +271,36 @@ impl Engine {
     }
 
     fn run(mut self) {
+        let start = Instant::now();
+        let from_us = self.from_us;
+        let now_us = move || {
+            let since = i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
+            from_us.saturating_add(since)
+        };
+        let offering = self.offer.take().and_then(|(offer, listener)| {
+            // Only a key that is too short, which the desk does not make.
+            Offering::start(&offer, listener, now_us).ok()
+        });
+        if let Some(offering) = &offering {
+            offering.publish(Some(self.stage.loaded()), self.stage.keep());
+            if let Some(file) = self.show_file.take().and_then(|f| encode(&f).ok()) {
+                offering.file(&file);
+            }
+        }
         let (tx, rx) = mpsc::channel();
         let door = Arc::new(Door {
             address: self.address.clone(),
             show: Mutex::new(self.config.show.clone()),
             send: self.config.send.clone(),
             board: Arc::default(),
+            offered: offering
+                .as_ref()
+                .and(self.config.offer.clone())
+                .map(|offer| Offer {
+                    address: offering.as_ref().map_or(offer.address, Offering::address),
+                    ..offer
+                }),
+            offering,
             taken: AtomicBool::new(false),
             loaded: AtomicBool::new(self.loaded),
             ids: AtomicU64::new(self.plugins.iter().map(|p| p.id + 1).max().unwrap_or(0)),
@@ -301,12 +344,6 @@ impl Engine {
             }
         });
 
-        let start = Instant::now();
-        let from_us = self.from_us;
-        let now_us = || {
-            let since = i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
-            from_us.saturating_add(since)
-        };
         let mut kept = (0, 0);
         let mut kept_us = from_us;
         // The last that was put on the board, and the count of changes then.
@@ -340,9 +377,10 @@ impl Engine {
                                 Request::Set { values, gone } => {
                                     self.stage.set(id, &name, values, gone)
                                 }
-                                Request::Plugins(_) | Request::Show(_) | Request::Follow(_) => {
-                                    Err("not here".into())
-                                }
+                                Request::Plugins(_)
+                                | Request::ShowFile(_)
+                                | Request::Show(_)
+                                | Request::Follow(_) => Err("not here".into()),
                             };
                             let _ = reply.send(answer);
                             used += begin.elapsed();
@@ -379,6 +417,7 @@ impl Engine {
                         // The door has taken care of these.
                         Request::Set { .. }
                         | Request::Plugins(_)
+                        | Request::ShowFile(_)
                         | Request::Show(_)
                         | Request::Follow(_) => Err("not here".into()),
                     };
@@ -412,7 +451,11 @@ impl Engine {
                         || since >= EFFECTS_US && self.stage.has_effects()
                     {
                         let show = (changes.0 != kept.0).then(|| self.stage.loaded());
-                        guard.keep(show, self.stage.keep());
+                        let live = self.stage.keep();
+                        if let Some(offering) = &door.offering {
+                            offering.publish(show.clone(), live.clone());
+                        }
+                        guard.keep(show, live);
                         (kept, kept_us) = (changes, now);
                     }
                     if alone && start.elapsed() > ALONE {
@@ -515,6 +558,9 @@ struct Door {
     show: Mutex<String>,
     send: Option<crate::wire::Send>,
     board: Arc<Board>,
+    offering: Option<Offering>,
+    /// What the desk is told about it.
+    offered: Option<Offer>,
     taken: AtomicBool,
     loaded: AtomicBool,
     plugins: Mutex<BTreeMap<String, Admitted>>,
@@ -601,6 +647,7 @@ impl Door {
             Some(_) => String::new(),
         };
         Ok(Welcome {
+            offer: self.offered.clone().filter(|_| plugin.is_none()),
             show,
             send: self.send.clone(),
             loaded: self.loaded.load(Ordering::SeqCst),
@@ -623,6 +670,7 @@ impl Door {
             }
             let answer = request.and_then(|request| match request {
                 Request::Plugins(what) => self.manage(what),
+                Request::ShowFile(text) => self.show_file(&text),
                 Request::Set { .. } | Request::Show(_) | Request::Ask(Ask::Settings) => {
                     Err("only plugins do that".into())
                 }
@@ -684,6 +732,18 @@ impl Door {
     }
 
     // The light has nothing to do with these, so the main loop is not asked.
+
+    fn show_file(&self, text: &str) -> Result_<Answer> {
+        let offering = self
+            .offering
+            .as_ref()
+            .ok_or("it offers nothing to backups")?;
+        let json = encode(&text)?;
+        // For the next worker.
+        tell_text(PARTS[3], &json);
+        offering.file(&json);
+        Ok(Answer::Done)
+    }
 
     fn settings(&self, id: u64, name: &str) -> Result_<Answer> {
         let plugins = self.plugins();
@@ -834,7 +894,7 @@ pub fn allow(may: Rights, request: &Request) -> Result_<()> {
         Request::Ask(_) | Request::Follow(_) | Request::Show(_) => return Ok(()),
         Request::Set { .. } => (may.values, "values"),
         Request::Do(Do::Blackout(_) | Do::Master(_) | Do::Submaster(..)) => (may.master, "master"),
-        Request::Do(Do::Edit(_) | Do::Stop) | Request::Plugins(_) => {
+        Request::Do(Do::Edit(_) | Do::Stop) | Request::Plugins(_) | Request::ShowFile(_) => {
             return Err("only the desk may do that".into())
         }
         Request::Do(_) => (may.play, "play"),

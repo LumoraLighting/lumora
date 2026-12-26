@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumora_engine::cells;
-use lumora_engine::client::Client;
+use lumora_engine::client::{Client, LOST};
 use lumora_engine::cues::{group_of, CueList, Shift, MAX_TEMPO, MIN_TEMPO};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT, VARIABLES};
 use lumora_engine::fade::{Curve, FadeSettings};
@@ -426,6 +426,8 @@ pub struct Runner {
     /// The user on the network who works now, and what each keeps.
     user: Option<String>,
     seats: HashMap<String, Seat>,
+    /// Those that `programmer give` can give to.
+    users: Option<users::Users>,
     link: Link,
     /// The tempo of each speed master that was last set here, and when.
     set_tempos: [Option<(Instant, u16)>; SPEED_MASTERS],
@@ -743,6 +745,7 @@ impl Runner {
         let mut runner = Runner {
             user: None,
             seats: HashMap::new(),
+            users: None,
             // Unlike those of an earlier start too.
             opened: since.as_ref().map_or(0, |t| t.as_millis() as u64) + count,
             saved_pages: pages.clone(),
@@ -821,6 +824,24 @@ impl Runner {
         }
         self.tell_settings();
         Ok(())
+    }
+
+    /// Whether the engine offers its state to backups.
+    pub fn offers(&self) -> bool {
+        matches!(&self.link, Link::There(client) if client.welcome.offer.is_some())
+    }
+
+    /// Give the engine the show file, for its backups.
+    pub fn offer_file(&self, text: &str) -> Result<(), String> {
+        match &self.link {
+            Link::Here(_) => Ok(()),
+            // Before a large text is copied for nothing.
+            Link::There(client) if client.is_lost() => Err(LOST.into()),
+            Link::There(client) => {
+                let request = Request::ShowFile(text.to_string());
+                client.request(&request).map(|_| ())
+            }
+        }
     }
 
     /// Go over to the engine that has started again after a crash, if that is
@@ -2111,6 +2132,11 @@ impl Runner {
         json!({ "done": done, "error": error })
     }
 
+    /// The users of this computer, for `programmer give`.
+    pub fn set_users(&mut self, users: users::Users) {
+        self.users = Some(users);
+    }
+
     /// Do `what` as a user on the network: with their selection, list and
     /// recording, and in their programmer. With `make`, one that has none gets
     /// one. Without it, nothing is kept for one who has not done anything.
@@ -2346,6 +2372,7 @@ impl Runner {
             // itself through a macro.
             Some(("song", _)) => return Err("a macro cannot do this".into()),
             Some(("midi" | "sound", _)) => return Err("a macro cannot do this".into()),
+            _ if actions::is_give(line) => return Err("a macro cannot do this".into()),
             _ => {}
         }
         // Also in a show file edited by hand.
@@ -2685,6 +2712,9 @@ impl Runner {
             apps::needs(command).map_err(|_| {
                 format!("{called}: a song cannot do anything with files, plugins, other programs or where the light is sent")
             })?;
+            if actions::is_give(command) {
+                return Err(format!("{called}: a song cannot give a programmer"));
+            }
             if self.from_input && !input_may(command) {
                 return Err(format!("{called}: an input cannot do this"));
             }
@@ -2946,6 +2976,10 @@ impl Runner {
         let mut reply = match words[..] {
             ["by", ref amount @ ..] if self.editor.sets(word) => {
                 self.change_by(word, amount, now_us)?
+            }
+            ["give", ref words @ ..] if word == "programmer" => {
+                let names = self.users.as_ref().map(users::Users::names).transpose()?;
+                self.editor.give_hand(words, &names.unwrap_or_default())?
             }
             _ if word == "aim" => self.aim(rest, now_us)?,
             _ if word == "capture" && words.is_empty() => self.capture(now_us)?,
@@ -3926,12 +3960,16 @@ impl Runner {
             "programmers": self.editor.hands().0.iter().map(|(n, h)| json!({
                 "number": n,
                 "name": h.name,
+                // Whose it is, if it is that of a user on the network.
+                "user": h.user,
                 "on": h.on,
                 "chosen": *n == self.editor.hand(),
                 "priority": h.priority,
                 "values": h.values.len(),
             })).collect::<Vec<_>>(),
             "saved": self.is_saved(),
+            // Those on the network who are here, which [`crate::web`] knows.
+            "users": [],
             "sending": look.sending,
             "plugins": look.plugins,
             "problem": look.problem,

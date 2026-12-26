@@ -2577,6 +2577,9 @@ impl Editor {
         if word == "wait" {
             return Err("only a macro can wait. Make a macro with it, and use run here".into());
         }
+        if actions::is_give(line) {
+            return Err("programmer give is done at once, it cannot be kept for later".into());
+        }
         match !["key", "map", "help"].contains(&word) && (actions::known(word) || self.sets(word)) {
             true => Ok(()),
             false => Err(format!("there is no action {line}. {}", actions::HOW)),
@@ -2668,29 +2671,23 @@ impl Editor {
     /// the computer made is never theirs, whatever its name. With `make`, one
     /// is made if they have none, and else that is 0.
     pub fn hand_of(&mut self, user: &str, make: bool) -> Result<u64, String> {
-        let hands = &mut self.state.hands;
-        let theirs = |h: &Hand| {
-            let owner = h.user.as_ref();
-            owner.is_some_and(|n| users::same_name(n, user))
-        };
-        if let Some((number, _)) = hands.0.iter().find(|(_, h)| theirs(h)) {
-            return Ok(*number);
+        let (number, made) = self.state.hand_of(user, make)?;
+        if made {
+            self.revision += 1;
         }
-        if !make {
-            return Ok(0);
-        }
-        let number = hands.free();
-        if number > MAX_NUMBER {
-            return Err(format!(
-                "there are {MAX_NUMBER} programmers, so there is none for you"
-            ));
-        }
-        let mut hand = Hand::new(hands.next_since());
-        hand.name = Some(users::programmer_name(user));
-        hand.user = Some(user.to_string());
-        hands.0.insert(number, hand);
-        self.revision += 1;
         Ok(number)
+    }
+
+    /// `programmer give PROGRAMMER USER`, with the words after give, and the
+    /// names of the users there are. One undo step.
+    pub fn give_hand(&mut self, words: &[&str], users: &[String]) -> Result<String, String> {
+        if words.len() < 2 {
+            return Err(actions::wrong_use("programmer"));
+        }
+        // To a user on the network, the name of their own programmer means that.
+        let own = self.desk_hand.map(|_| self.state.hand);
+        let (from, user) = giving(&self.state.hands, own, words, users)?;
+        self.edit(|s, _, _| s.give_hand(from, &user))
     }
 
     /// A user on the network works from now on, in the programmer `hand`, see
@@ -5990,7 +5987,11 @@ impl Editor {
             if self.state.show.lists.contains_key(&here.1) {
                 self.state.list = here.1;
             }
-            self.state.desk_in(here.0);
+            // A user who takes back their own stays in theirs.
+            match self.desk_hand {
+                Some(_) => self.state.hand = here.0,
+                None => self.state.desk_in(here.0),
+            }
         }
         let what = past.made.what.clone();
         if past.show {
@@ -6548,6 +6549,58 @@ fn find_hand(hands: &Hands, word: &str) -> Result<u64, String> {
     found.ok_or_else(|| format!("no programmer {word}. programmer new makes one"))
 }
 
+/// Which programmer and which user the words after `programmer give` mean. Both
+/// can have spaces. A number first is the programmer, and all after it the
+/// user. Else they must be clear: where more than one place to part them fits,
+/// none is taken.
+fn giving(
+    hands: &Hands,
+    own: Option<u64>,
+    words: &[&str],
+    users: &[String],
+) -> Result<(u64, String), String> {
+    let number = words[0].parse::<u64>().is_ok();
+    let last = if number { 1 } else { words.len() - 1 };
+    let mut found = Vec::new();
+    let mut unknown = None;
+    for at in 1..=last {
+        let which = words[..at].join(" ");
+        // A number is the programmer with it, also for a user of that name.
+        let own = own.filter(|n| {
+            let name = hands.0.get(n).and_then(|h| h.name.as_deref());
+            which.parse::<u64>().is_err()
+                && name.map(objects::plain) == Some(objects::plain(&which))
+        });
+        let Some(from) = own.or_else(|| find_hand(hands, &which).ok()) else {
+            continue;
+        };
+        let rest = words[at..].join(" ");
+        let same = |name: &&String| {
+            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            users::same_name(&name, &rest)
+        };
+        let before = found.len();
+        found.extend(users.iter().filter(same).map(|u| (from, u.clone())));
+        if found.len() == before {
+            unknown = Some(rest);
+        }
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(match unknown {
+            Some(user) => format!("there is no user {user}. users lists them"),
+            None => format!(
+                "no programmer {}. programmers lists them",
+                words[..last].join(" ")
+            ),
+        }),
+        _ => Err(format!(
+            "{} can be read in more than one way. Use the number of the programmer",
+            words.join(" ")
+        )),
+    }
+}
+
 pub fn call_hand(number: u64, hand: &Hand) -> String {
     let name = hand.name.as_ref().map(|n| format!(" {n}"));
     format!("programmer {number}{}", name.unwrap_or_default())
@@ -6686,6 +6739,50 @@ impl State {
             "only" => format!("only {what} is on"),
             _ => format!("{what} is on"),
         }
+    }
+
+    /// The programmer of this user, and whether it was made now. See
+    /// [`Editor::hand_of`].
+    fn hand_of(&mut self, user: &str, make: bool) -> Result<(u64, bool), String> {
+        let theirs = |h: &Hand| {
+            let owner = h.user.as_ref();
+            owner.is_some_and(|n| users::same_name(n, user))
+        };
+        if let Some((number, _)) = self.hands.0.iter().find(|(_, h)| theirs(h)) {
+            return Ok((*number, false));
+        }
+        if !make {
+            return Ok((0, false));
+        }
+        let number = self.hands.free();
+        if number > MAX_NUMBER {
+            return Err(format!(
+                "there are {MAX_NUMBER} programmers, so there is none for {user}"
+            ));
+        }
+        let mut hand = Hand::new(self.hands.next_since());
+        hand.name = Some(users::programmer_name(user));
+        hand.user = Some(user.to_string());
+        self.hands.0.insert(number, hand);
+        Ok((number, true))
+    }
+
+    /// Put the values of `from` in the programmer of this user, in place of
+    /// what it had. Whether it is on stays as it is.
+    fn give_hand(&mut self, from: u64, user: &str) -> Result<String, String> {
+        let gone = "it is gone";
+        let source = self.hands.0.get(&from).ok_or(gone)?;
+        let (source, values) = (call_hand(from, source), source.values.clone());
+        // As [`Runner::as_user`] names it.
+        let (to, _) = self.hand_of(&users::programmer_name(user), true)?;
+        let hand = self.hands.0.get_mut(&to).ok_or(gone)?;
+        hand.values = values;
+        let what = call_hand(to, hand);
+        let mut reply = format!("{what} of {user} has a copy of the values of {source}");
+        if !hand.on {
+            reply += &format!(". {what} is paused, so no lamp shows it");
+        }
+        Ok(reply)
     }
 
     fn delete_hand(&mut self, number: u64) -> String {

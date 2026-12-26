@@ -141,6 +141,11 @@ impl Users {
         write_private(&self.file, &json!(all).to_string()).map_err(failed)
     }
 
+    /// The names of all users.
+    pub(crate) fn names(&self) -> Result<Vec<String>, String> {
+        Ok(self.read()?.into_iter().map(|u| u.name).collect())
+    }
+
     /// Do what the user wants. Returns the reply, and the key of a new user.
     pub fn order(&self, order: Order) -> Result<(String, Option<String>), String> {
         let mut all = self.read()?;
@@ -181,12 +186,21 @@ impl Users {
     /// The name and role of the user with this key. Nobody if the file cannot be
     /// used. It takes the same time whoever it is, and if it is nobody.
     pub fn by_key(&self, key: &str) -> Option<(String, Right)> {
-        let mut found = None;
-        for user in self.read().ok()? {
-            if same(&user.key, key) {
-                found = Some((user.name, user.role));
+        self.by_keys(&[key]).pop().flatten()
+    }
+
+    /// [`Users::by_key`] for each of these, with their file read once.
+    pub(crate) fn by_keys(&self, keys: &[&str]) -> Vec<Option<(String, Right)>> {
+        let all = self.read().unwrap_or_default();
+        let find = |key: &&str| {
+            let mut found = None;
+            for user in &all {
+                if same(&user.key, key) {
+                    found = Some((user.name.clone(), user.role));
+                }
             }
-        }
-        found
+            found
+        };
+        keys.iter().map(find).collect()
     }
 }
