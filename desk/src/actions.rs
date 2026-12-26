@@ -927,6 +927,48 @@ pub const ACTIONS: &[Action] = &[
         "Move a song in the setlist",
     ),
     a(Things, "song NUMBER off", "Take a song out of the setlist"),
+    a(Tell, "calendar", "Show the calendar"),
+    a(
+        Things,
+        "calendar add [FREE] NAME at WHEN do COMMAND",
+        "Add a calendar entry",
+    ),
+    a(
+        Things,
+        "calendar NUMBER at WHEN",
+        "Change when an entry is for",
+    ),
+    a(
+        Things,
+        "calendar NUMBER do COMMAND",
+        "Change what an entry does",
+    ),
+    a(
+        Things,
+        "calendar NUMBER name NAME",
+        "Give an entry another name",
+    ),
+    a(
+        Things,
+        "calendar NUMBER on|off",
+        "Switch an entry on or off",
+    ),
+    a(
+        Things,
+        "calendar on|off",
+        "Switch the whole calendar on or off",
+    ),
+    a(
+        Things,
+        "calendar place LATITUDE LONGITUDE",
+        "Say where the sun rises and sets for the calendar",
+    ),
+    a(
+        Things,
+        "calendar place off",
+        "Forget the place of the calendar",
+    ),
+    a(Things, "delete calendar OLD", "Remove a calendar entry"),
     a(Things, "record", "Record a macro"),
     a(Things, "record off", "Stop recording and keep nothing"),
     a(
@@ -1140,6 +1182,7 @@ pub const ACTIONS: &[Action] = &[
 
 /// More about some of the words.
 const MORE: &[(&str, &str)] = &[
+    ("calendar", "an entry runs a command at a time. WHEN is at TIME|sunrise|sunset [OFFSET] once DATE|daily|weekdays DAY,DAY|weekly DAY|monthly 1-31|yearly MM-DD [until DATE] [skip|catch up], for example calendar add House open at 18:00 weekdays friday,saturday until 2027-08-31 do c 5, or calendar add Dusk at sunset -30m daily catch up do run Evening. TIME is as 18:00 or 18:00:30, DATE as 2027-08-31, OFFSET as -30m or +1h30m and at most 12 hours, and a day is monday or mon. skip, which is usual, leaves out a time that passed while nothing ran, and catch up does not. NUMBER is that of the entry, which calendar lists. The things in a command can get another number or name. A command cannot start with song or calendar, and what a song cannot do an entry cannot either. LATITUDE is -90 to 90 with north positive, LONGITUDE -180 to 180 with east positive, for example calendar place 55.68 12.57. delete calendar takes a number or a name, and restore brings it back. Only you and users on the network who may change can change the calendar: not a macro, song, key, input, plugin or other program. Entries are not run yet"),
     ("network", "network 1 off stops the sending on the first network card (--interface) and network 2 off on the second (--second), to try before a show that the other one does it alone. network 1 on starts it again, and so does a restart. It is refused if the other one does not work, and it is on again by itself if the other one fails. This tries Lumora, not the cables: to try those, unplug one. Only the person at the computer can"),
     ("networks", "for each network its address, whether it sends, its last problem and whether a backup is heard on it. It also says that you have seen what failed"),
     ("lock", "what you change is yours until 30 seconds after your last change of it, and others cannot change it, also not by undo. lock keeps it until unlock, or until you have been away for a minute. A cue list covers its cues. A name can stand for NUMBER. A macro or song leaves out a change that a lock refuses, says so, and does the rest. The person at the computer can take back with undo what a program did, unless the program has locked it. Nothing keeps anything from being played, and no lock is in the show or lasts over a restart"),
@@ -1310,6 +1353,16 @@ pub(crate) fn action_of(line: &str) -> Option<&'static Action> {
         ["song", _, "do", ..] => Some("song NUMBER do COMMAND"),
         ["song", _, "move", _] => Some("song NUMBER move NUMBER"),
         ["song", _, "off"] => Some("song NUMBER off"),
+        // First, as the name of an entry can have any words in it.
+        ["calendar", "add", ..] => Some("calendar add [FREE] NAME at WHEN do COMMAND"),
+        ["calendar"] => Some("calendar"),
+        ["calendar", "on" | "off"] => Some("calendar on|off"),
+        ["calendar", "place", "off"] => Some("calendar place off"),
+        ["calendar", "place", ..] => Some("calendar place LATITUDE LONGITUDE"),
+        ["calendar", _, "at", ..] => Some("calendar NUMBER at WHEN"),
+        ["calendar", _, "do", ..] => Some("calendar NUMBER do COMMAND"),
+        ["calendar", _, "name", ..] => Some("calendar NUMBER name NAME"),
+        ["calendar", _, "on" | "off"] => Some("calendar NUMBER on|off"),
         ["speedmaster", _, "tap"] => Some("speedmaster NUMBER tap"),
         ["speedmaster", _, "one"] => Some("speedmaster NUMBER one"),
         ["speedmaster", _, "name", ..] => Some("speedmaster NUMBER name [NAME]"),
@@ -1447,21 +1500,33 @@ pub fn is_switch(line: &str) -> bool {
     line.split_whitespace().next() == Some("network")
 }
 
+/// Whether this changes the calendar. It is never kept for later, and other
+/// programs cannot do it.
+pub fn changes_calendar(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    match words.next() {
+        Some("calendar") => words.next().is_some(),
+        Some("delete") => words.next() == Some("calendar"),
+        _ => false,
+    }
+}
+
 /// Whether a macro can do this: all but what is about files or only tells
-/// something, and what changes a macro, a key, an input or the setlist, chooses
-/// inputs, or goes back.
+/// something, and what changes a macro, a key, an input, the setlist or the
+/// calendar, chooses inputs, or goes back.
 pub fn is_step(line: &str) -> bool {
     let word = line.split(' ').next().unwrap_or_default();
     let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
     let not = [
         "undo", "redo", "record", "macro", "add", "insert", "cut", "key", "map", "song", "midi",
-        "sound", "backup", "main", "lock", "unlock", "network",
+        "sound", "backup", "main", "lock", "unlock", "network", "calendar",
     ]
     .contains(&word);
     let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);
     !(not
         || tells
         || is_give(line)
+        || changes_calendar(line)
         || is_gel_save(line)
         || is_gel_import(line)
         || word == "emitter"

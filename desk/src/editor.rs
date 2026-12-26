@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use crate::actions;
 use crate::aim::{aim, direction, floor, Angles, Lamp, Travel};
+use crate::apps;
 use crate::calendar;
 use crate::colour_library;
 use crate::controls::{check_input, check_midi, Control, Fader};
@@ -31,7 +32,7 @@ use crate::match_selection::{
 };
 use crate::mix;
 use crate::mvr;
-use crate::objects::{self, About, Marks};
+use crate::objects::{self, About, Marks, Object};
 use crate::runner::check_show;
 use crate::show::{
     self, check_sound_input, common_value, is_curve, own_value, preset_value, speed_number,
@@ -41,6 +42,7 @@ use crate::show::{
 use crate::snapshots::{self, Playing};
 use crate::songs::{self, Song};
 use crate::sound::{Band, Follow, GAIN, MAX_GAIN};
+use crate::sun;
 use crate::trash::{Thrown, What};
 use crate::users::{self, Limit, Limits, Names, Part};
 use lumora_engine::cells;
@@ -2396,6 +2398,8 @@ pub struct Editor {
     keep_empty: bool,
     /// Refuse an Undo or Redo that would change where the light is sent.
     keep_outputs: bool,
+    /// A song is run, which cannot change the calendar.
+    in_song: bool,
     /// Those of the user on the network who works now.
     limits: Option<Limits>,
     /// Who has what, see [`crate::locks`].
@@ -2790,6 +2794,38 @@ fn no_part(cue: &str, part: u8) -> String {
 }
 
 /// Of something that is called by a name in commands.
+/// The name, the time and the command in `[FREE] NAME at WHEN do COMMAND`.
+/// A name can have `at` and `do` in it: WHEN is from the last `at` before the
+/// first `do` that has a whole WHEN before it.
+#[allow(clippy::type_complexity)]
+fn add_words<'a, 'b>(
+    words: &'b [&'a str],
+) -> Result<
+    (
+        &'b [&'a str],
+        calendar::Timing,
+        Option<calendar::Missed>,
+        &'b [&'a str],
+    ),
+    String,
+> {
+    let mut why = None;
+    for (i, _) in words.iter().enumerate().filter(|(_, w)| **w == "do") {
+        let head = &words[..i];
+        let Some(at) = head.iter().rposition(|w| *w == "at") else {
+            continue;
+        };
+        match calendar::read_timing(&head[at..]) {
+            Ok((timing, missed)) if at > 0 && i + 1 < words.len() => {
+                return Ok((&head[..at], timing, missed, &words[i + 1..]))
+            }
+            Ok(_) => {}
+            Err(e) => why = why.or(Some(e)),
+        }
+    }
+    Err(why.unwrap_or_else(|| actions::wrong_use("calendar")))
+}
+
 fn check_word(name: &str) -> Result<(), String> {
     let fits = |c: char| c.is_alphanumeric() || c == '_';
     let starts = name.starts_with(char::is_alphabetic);
@@ -2999,6 +3035,7 @@ impl Editor {
             gesture: None,
             keep_empty: false,
             keep_outputs: false,
+            in_song: false,
             moved: Vec::new(),
             last_id: 0,
             // Undo can go back further than this run.
@@ -3762,6 +3799,9 @@ impl Editor {
         if actions::is_gel_import(line) || actions::is_emitter_import(line) {
             return Err("an import is done at once, it cannot be kept for later".into());
         }
+        if actions::changes_calendar(line) {
+            return Err("the calendar is changed at once, it cannot be kept for later".into());
+        }
         if actions::is_give(line) {
             return Err("programmer give is done at once, it cannot be kept for later".into());
         }
@@ -3769,6 +3809,26 @@ impl Editor {
         match !never.contains(&word) && (actions::known(word) || self.sets(word)) {
             true => Ok(()),
             false => Err(format!("there is no action {line}. {}", actions::HOW)),
+        }
+    }
+
+    /// What a calendar entry is to run, as it is kept. What a song cannot do,
+    /// an entry cannot either.
+    fn calendar_command(&self, words: &[&str]) -> Result<Line, String> {
+        let line = words.join(" ");
+        if let Some(word @ ("song" | "calendar")) = words.first().copied() {
+            return Err(format!(
+                "what a calendar entry does cannot start with {word}"
+            ));
+        }
+        self.can_wait(&line)?;
+        if apps::needs(&line).is_err() {
+            return Err("a calendar entry cannot do anything with files, plugins, other programs or where the light is sent".into());
+        }
+        let kept = self.state.keep_ids(&line)?;
+        match keys::fits(&kept) {
+            true => Ok(kept),
+            false => Err("the command is too long".into()),
         }
     }
 
@@ -3846,6 +3906,38 @@ impl Editor {
     /// is sent, for those who cannot choose that.
     pub fn keep_outputs(&mut self, keep: bool) {
         self.keep_outputs = keep;
+    }
+
+    /// From now on a song is run, or with `false` it no longer is. Gives what
+    /// it was.
+    pub(crate) fn set_in_song(&mut self, now: bool) -> bool {
+        std::mem::replace(&mut self.in_song, now)
+    }
+
+    /// Who does what is done now, if they cannot change the calendar.
+    fn calendar_kept_from(&self) -> Option<&'static str> {
+        let from = &self.made.from;
+        let by = |start: &str| !self.made.user && from.starts_with(start);
+        match () {
+            _ if self.in_macro() => Some("a macro"),
+            _ if self.in_song => Some("a song"),
+            _ if by("input ") => Some("an input"),
+            _ if by("app ") => Some("another program"),
+            _ if by("plugin ") => Some("a plugin"),
+            _ => None,
+        }
+    }
+
+    /// The refusal if this change of the show is to a calendar that is kept
+    /// from who makes it, also by way of `restore` or Undo.
+    fn check_calendar(&self, old: &Show, new: &Show) -> Result<(), String> {
+        let same = old.calendar == new.calendar
+            && old.calendar_place == new.calendar_place
+            && old.calendar_off == new.calendar_off;
+        match self.calendar_kept_from() {
+            Some(who) if !same => Err(format!("{who} cannot change the calendar")),
+            _ => Ok(()),
+        }
     }
 
     /// The limits of the user on the network who works from now on. While there
@@ -4839,6 +4931,81 @@ impl Editor {
             }
             ("song", [number, "move", to]) => self.edit(|s, _, _| s.move_song(number, to)),
             ("song", [number, "off"]) => self.edit(|s, _, _| s.remove_song(number)),
+            ("calendar", []) => Ok(self.state.calendar_lines()),
+            ("calendar", ["add", words @ ..]) => match add_words(words) {
+                Ok((name, timing, missed, command)) => {
+                    self.calendar_command(command).and_then(|line| {
+                        let entry = calendar::Entry {
+                            when: timing,
+                            command: line,
+                            missed: missed.unwrap_or_default(),
+                            on: true,
+                        };
+                        self.edit(|s, _, _| s.add_entry(&name.join(" "), entry))
+                    })
+                }
+                Err(e) => Err(e),
+            },
+            ("calendar", [switch @ ("on" | "off")]) => {
+                let off = *switch == "off";
+                self.edit(|s, _, _| {
+                    s.show.calendar_off = off;
+                    Ok(format!("the calendar is {switch}"))
+                })
+            }
+            ("calendar", ["place", "off"]) => self.edit(|s, _, _| s.place_calendar(None)),
+            ("calendar", ["place", latitude, longitude]) => number(latitude)
+                .and_then(|latitude| {
+                    Ok(sun::Place {
+                        latitude,
+                        longitude: number(longitude)?,
+                    })
+                })
+                .and_then(|place| self.edit(|s, _, _| s.place_calendar(Some(place)))),
+            ("calendar", [which, switch @ ("on" | "off")]) if is_number(which) => {
+                let on = *switch == "on";
+                self.edit(|s, _, _| {
+                    let entry = s.entry(which)?;
+                    entry.holds.on = on;
+                    let about = &entry.about;
+                    Ok(format!(
+                        "calendar entry {} {} is {switch}",
+                        about.number, about.name
+                    ))
+                })
+            }
+            ("calendar", [which, words @ ..])
+                if is_number(which) && words.first() == Some(&"at") =>
+            {
+                calendar::read_timing(words).and_then(|(timing, missed)| {
+                    self.edit(|s, _, _| s.time_entry(which, timing, missed))
+                })
+            }
+            ("calendar", [which, "do", command @ ..])
+                if is_number(which) && !command.is_empty() =>
+            {
+                self.calendar_command(command).and_then(|line| {
+                    self.edit(|s, _, _| {
+                        let does = s.key_does(&line);
+                        let entry = s.entry(which)?;
+                        entry.holds.command = line;
+                        calendar::check(&entry.holds)?;
+                        let about = &entry.about;
+                        Ok(format!(
+                            "calendar entry {} {} does: {does}",
+                            about.number, about.name
+                        ))
+                    })
+                })
+            }
+            ("calendar", [which, "name", name @ ..]) if is_number(which) && !name.is_empty() => {
+                let name = name.join(" ");
+                self.edit(|s, _, _| {
+                    let id = s.show.calendar.find(which)?;
+                    s.show.calendar.rename(&id, &name)?;
+                    Ok(format!("calendar entry {which} is now called {name}"))
+                })
+            }
             ("history", []) => Ok(self.log_lines()),
             ("deleted", []) => Ok(self.state.deleted()),
             ("restore", [] | [_]) => {
@@ -5128,7 +5295,8 @@ impl Editor {
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
                 | "target" | "variable" | "speedmaster" | "effects" | "effect" | "copy" | "random"
-                | "snapshot" | "capture" | "song" | "map" | "midi" | "sound" | "user" | "users",
+                | "snapshot" | "capture" | "song" | "calendar" | "map" | "midi" | "sound" | "user"
+                | "users",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -6653,6 +6821,7 @@ impl Editor {
         }
         let mut things = Vec::new();
         if new != self.state {
+            self.check_calendar(&self.state.show, &new.show)?;
             if let Err(what) = self.check_limits(&self.state, &new) {
                 return Err(self.deny(&what));
             }
@@ -7579,7 +7748,8 @@ impl Editor {
 
     fn back_locked(&mut self, who: &Person, back: bool, all: bool) -> Result<String, String> {
         let locked = self.locks.others(who);
-        if !locked && !self.keep_outputs && self.limits.is_none() {
+        let kept = self.calendar_kept_from().is_some();
+        if !locked && !kept && !self.keep_outputs && self.limits.is_none() {
             let before = self.state.show.clone();
             let done = self.back_to(back, all);
             if done.is_ok() && self.state.show != before {
@@ -7598,6 +7768,11 @@ impl Editor {
                 self.restore_backup(backup);
                 self.locks.held = held;
                 return Err(self.deny(&what));
+            }
+            if let Err(e) = self.check_calendar(&backup.state.show, &self.state.show) {
+                self.restore_backup(backup);
+                self.locks.held = held;
+                return Err(e);
             }
             if self.keep_outputs && self.state.show.outputs != backup.state.show.outputs {
                 self.restore_backup(backup);
@@ -10434,6 +10609,11 @@ impl State {
                 self.show.deleted.put(What::Group(id), alone)?;
                 Ok(format!("group {} deleted", gone.about.name))
             }
+            "calendar" => {
+                let id = self.show.calendar.find(word)?;
+                let name = self.show.delete_calendar_entry(&id)?;
+                Ok(format!("calendar entry {name} deleted"))
+            }
             "target" => {
                 let id = self.show.targets.find(word)?;
                 let name = self.show.delete_target(&id)?;
@@ -11126,6 +11306,103 @@ impl State {
                 }
             }
         }
+    }
+
+    /// The calendar entry with this number.
+    fn entry(&mut self, which: &str) -> Result<&mut Object<calendar::Entry>, String> {
+        let id = self.show.calendar.find(which)?;
+        let entry = self.show.calendar.get_mut(&id);
+        entry.ok_or_else(|| "the entry is gone".into())
+    }
+
+    /// A new entry for `NAME` or `NUMBER NAME`. It never changes one that is
+    /// there.
+    fn add_entry(&mut self, text: &str, entry: calendar::Entry) -> Result<String, String> {
+        let (first, rest) = text.split_once(' ').unwrap_or((text, ""));
+        let (number, name) = match first.parse::<u64>() {
+            Ok(_) => (Some(first), rest),
+            Err(_) => (None, text),
+        };
+        if name.is_empty() {
+            return Err("the entry needs a name".into());
+        }
+        for taken in number.into_iter().chain([name]) {
+            if let Ok(id) = self.show.calendar.find(taken) {
+                let about = &self
+                    .show
+                    .calendar
+                    .get(&id)
+                    .ok_or("the entry is gone")?
+                    .about;
+                return Err(format!(
+                    "calendar entry {} is called {} already",
+                    about.number, about.name
+                ));
+            }
+        }
+        let id = self.show.set_calendar_entry(text, entry)?;
+        let entry = self.show.calendar.get(&id).ok_or("the entry is gone")?;
+        let number = entry.about.number;
+        Ok(format!("calendar entry {}", self.calendar_line(number)))
+    }
+
+    /// Without a word about a missed time, that of before is kept.
+    fn time_entry(
+        &mut self,
+        which: &str,
+        timing: calendar::Timing,
+        missed: Option<calendar::Missed>,
+    ) -> Result<String, String> {
+        let entry = self.entry(which)?;
+        entry.holds.when = timing;
+        entry.holds.missed = missed.unwrap_or(entry.holds.missed);
+        let number = entry.about.number;
+        Ok(format!("calendar entry {}", self.calendar_line(number)))
+    }
+
+    fn place_calendar(&mut self, to: Option<sun::Place>) -> Result<String, String> {
+        self.show.set_calendar_place(to)?;
+        Ok(match self.show.calendar_place() {
+            Some(at) => format!(
+                "the place of the calendar is {} {}",
+                at.latitude, at.longitude
+            ),
+            None => "the calendar has no place".into(),
+        })
+    }
+
+    /// The entry with this number, as `calendar` lists it.
+    fn calendar_line(&self, number: u64) -> String {
+        let mut entries = self.show.calendar.iter();
+        let found = entries.find(|(_, e)| e.about.number == number);
+        found.map_or_else(String::new, |(_, entry)| {
+            let holds = &entry.holds;
+            let does = self.command_of(&holds.command);
+            format!(
+                "{number} {}{}: {} do {}",
+                entry.about.name,
+                if holds.on { "" } else { " (off)" },
+                calendar::timing_words(&holds.when, holds.missed),
+                does.unwrap_or_else(|e| format!("({e})"))
+            )
+        })
+    }
+
+    fn calendar_lines(&self) -> String {
+        let switch = if self.show.calendar_off { "off" } else { "on" };
+        let mut lines = vec![match self.show.calendar_place() {
+            Some(at) => format!(
+                "the calendar is {switch}. Its place is {} {}",
+                at.latitude, at.longitude
+            ),
+            None => format!("the calendar is {switch}. It has no place for sunrise and sunset"),
+        }];
+        let entries = self.show.calendar.iter();
+        lines.extend(entries.map(|(_, e)| self.calendar_line(e.about.number)));
+        if self.show.calendar.is_empty() {
+            lines.push("no entries".into());
+        }
+        lines.join("\n")
     }
 
     /// Where the song with this number is. The first is 1.

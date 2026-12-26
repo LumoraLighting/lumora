@@ -3495,7 +3495,10 @@ impl Runner {
             return Ok(called);
         };
         let denied = self.editor.begin_step();
-        match self.command(&command, now_us) {
+        let was = self.editor.set_in_song(true);
+        let done = self.command(&command, now_us);
+        self.editor.set_in_song(was);
+        match done {
             Ok(Reply::Text(reply)) => Ok(format!("{called}. {reply}")),
             // The song is the current one all the same.
             Err(e) if self.editor.skip_blocked(denied) => {
