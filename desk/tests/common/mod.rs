@@ -128,9 +128,26 @@ impl Desk {
         let mut out = String::new();
         while !out.contains(wanted) {
             let line = self.lines.next();
-            let line = line.unwrap_or_else(|| panic!("no {wanted} in {out}"));
+            let line = line.unwrap_or_else(|| {
+                let why = self.errors();
+                panic!("no {wanted} in {out}it ended and said: {why}")
+            });
             out += &(line.unwrap() + "\n");
         }
         out
+    }
+    /// What it said was wrong, once it has ended.
+    fn errors(&mut self) -> String {
+        let Some(mut errors) = self.child.stderr.take() else {
+            return String::new();
+        };
+        // An engine that goes on can hold it open, so do not wait for ever.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(&mut errors).lines().map_while(Result::ok) {
+                let _ = tx.send(line + "\n");
+            }
+        });
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(1)).ok()).collect()
     }
 }

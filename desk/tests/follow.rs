@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -208,11 +208,7 @@ fn main_computer(stage: &Stage, priority: &str) -> (Desk, SocketAddr, String) {
 }
 
 fn main_with(stage: &Stage, priority: &str, more: &[&str]) -> (Desk, SocketAddr, String) {
-    // Free a moment ago.
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let at = free.local_addr().unwrap();
-    drop(free);
-    main_at(stage, at, priority, more)
+    main_at(stage, free(), priority, more)
 }
 
 fn main_at(
@@ -1125,9 +1121,20 @@ fn a_backup_that_cannot_send_is_not_ready() {
 /// Longer than any test waits, so that only what a backup says ends it.
 const EVER: &str = "600000";
 
+/// An address for a program to offer on, which is bound only later. Its port is
+/// below those that the system hands out by itself (from 32768 on Linux), or
+/// another test could be given it first, and the program would not start.
 fn free() -> SocketAddr {
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    free.local_addr().unwrap()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        // Each gets another, and another run of the tests starts elsewhere.
+        let n = std::process::id().wrapping_mul(101);
+        let n = n.wrapping_add(NEXT.fetch_add(1, Ordering::SeqCst));
+        let at = SocketAddr::from(([127, 0, 0, 1], 20000 + (n % 12000) as u16));
+        if TcpListener::bind(at).is_ok() {
+            return at;
+        }
+    }
 }
 
 /// A main computer that offers its state, run as [`Backup`] is, so that no
