@@ -180,6 +180,15 @@ fn main_with(stage: &Stage, priority: &str, more: &[&str]) -> (Desk, SocketAddr,
     let free = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = free.local_addr().unwrap();
     drop(free);
+    main_at(stage, at, priority, more)
+}
+
+fn main_at(
+    stage: &Stage,
+    at: SocketAddr,
+    priority: &str,
+    more: &[&str],
+) -> (Desk, SocketAddr, String) {
     let mut c = stage.send("a.json");
     c.args(["--offer", &at.to_string(), "--priority", priority])
         .args(more);
@@ -831,7 +840,17 @@ fn a_copy_that_is_not_what_is_on_stage_is_taken_only_anyway() {
         assert!(start.elapsed() < Duration::from_secs(5));
     }
     assert_eq!(values(&frames(&spare)), now);
-    backup.say("q!\n");
+
+    // As on a backup, only q ends what is sent, not the end of the input.
+    drop(backup.child.stdin.take());
+    backup.until("No more input. The desk goes on");
+    for _ in 0..10 {
+        assert_eq!(values(&frames(&spare)), now);
+    }
+    assert!(backup.child.try_wait().unwrap().is_none());
+    drop(backup);
+    assert_eq!(values(&frames(&spare)), now);
+    assert!(spare.stop_engine().contains("has stopped"));
     while !spare.packet().1 {}
 }
 
@@ -870,4 +889,52 @@ fn art_net_is_sent_once_the_backup_has_taken_over() {
     assert_eq!(&packet[..8], b"Art-Net\0");
     backup.say("q!\n");
     while !spare.packet().1 {}
+}
+
+#[test]
+fn a_main_that_refuses_the_backup_is_said_to_be_there() {
+    let main = Stage::new("main with a new key");
+    let spare = Stage::new("backup with the old key");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_computer(&main, "100");
+    desk.say(SHOW);
+    let mut backup = Backup::open(&spare, at, &key);
+    backup.until("FOLLOWING");
+    desk.say("q\n");
+    backup.until("THE MAIN COMPUTER IS GONE");
+    assert!(desk.child.wait().unwrap().success());
+    let (mut desk, _, _) = main_at(&main, at, "100", &[]);
+    backup.until("did not accept the key");
+    backup.say("s\n");
+    let out = backup.until("goes on by itself from the last state");
+    assert!(out.contains("IS THERE, BUT REFUSES"), "{out}");
+    assert!(!out.contains("GONE") && !out.contains("NOT there"), "{out}");
+    backup.say("q\n");
+    backup.until("The backup has stopped");
+    desk.say("q\n");
+}
+
+#[test]
+fn an_old_main_that_comes_back_after_a_take_is_told_of() {
+    let main = Stage::new("main that comes back");
+    let spare = Stage::new("backup that took over");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_computer(&main, "100");
+    desk.say(SHOW);
+    desk.say("c 1\nname cue 2 final\nsave\n");
+    let line = Line::to(at);
+    let mut backup = Backup::open(&spare, line.at, &key);
+    backup.until("FOLLOWING");
+    copied(&spare, "final");
+    line.freeze(true);
+    backup.until("THE MAIN COMPUTER IS GONE");
+    backup.say("backup take\n");
+    let out = backup.until("Enter or g");
+    assert!(!out.contains("STILL HEARD"), "{out}");
+    line.freeze(false);
+    backup.until("THE OLD MAIN COMPUTER IS HEARD");
+    // Nothing is taken from it, and the desk goes on.
+    backup.say("s\nq!\n");
+    while !spare.packet().1 {}
+    desk.say("q\n");
 }

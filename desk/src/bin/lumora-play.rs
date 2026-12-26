@@ -8,7 +8,7 @@
 //! A dry run unless both `--send` and `--interface` are given.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, Read};
+use std::io::{BufRead, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -65,7 +65,7 @@ MIDI inputs are used once you choose them, see midi, midi NAME on and midi clock
 --backup follows a main computer that was started with --offer at that address, with the key that it printed. It sends the same as that one, only as sACN and with a priority one lower,
 so universes that the show sends only as Art-Net are not backed up. It takes no commands that change the light, and goes on by itself when the main computer is gone. A copy of the show is kept in the folder backup next to the engine's files.
 backup take in its terminal, with the main computer stopped, makes it an ordinary desk with that copy, which sends with the priority of the main computer, and as Art-Net what the show sends so, unless --unicast was given.
-Its engine is then ended with --stop-engine. It has no control page and offers nothing to backups.
+As a backup, it is ended only by q: when input ends it goes on until killed, and --stop-engine then ends its engine. It has no control page and offers nothing to backups.
 Values that plugins hold on the main computer are not backed up. The main computer lets in one connected backup that sends at a time; the engine of one that has lost its connection or its program can still send. Only q ends what a backup sends: without input it goes on until killed, and --stop-backup ends its engine.
 An engine that crashes is started again. The engine that sends goes on if this program crashes or is stopped with Ctrl-C. Start it again with the same
 show to take over, or use --stop-engine to end it. q ends both.";
@@ -1116,7 +1116,7 @@ fn taken(taken: follow::Taken) -> Result<(), String> {
         fade_us,
         who: who(),
     };
-    desk(base, runner, Some(show), false, None, None)
+    desk(base, runner, Some(show), false, None, None, true)
 }
 
 fn run(args: Args) -> Result<(), String> {
@@ -1174,10 +1174,12 @@ fn run(args: Args) -> Result<(), String> {
             println!("{t}");
         }
     }
-    desk(base, runner, show, kept, args.ui, args.network)
+    desk(base, runner, show, kept, args.ui, args.network, false)
 }
 
-/// Run a desk that has its engine, until the user quits.
+/// Run a desk that has its engine, until the user quits, or also until input
+/// ends unless it `goes_on`, as one that has taken over does: there only `q`
+/// ends what is sent.
 fn desk(
     base: Base,
     mut runner: Runner,
@@ -1185,6 +1187,7 @@ fn desk(
     kept: bool,
     ui: Option<u16>,
     network: Option<IpAddr>,
+    goes_on: bool,
 ) -> Result<(), String> {
     // Those that come with Lumora, and the user's own.
     let folder = std::path::absolute(PLUGINS).map_err(|e| e.to_string())?;
@@ -1249,6 +1252,8 @@ fn desk(
     let mut opened = runner.opened();
     // What an input last could not do, and when that was said.
     let mut refused: Option<(Instant, String)> = None;
+    // So that the loop goes on also when nothing else can send to it.
+    let _open = tx.clone();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
@@ -1612,6 +1617,10 @@ fn desk(
                 shown = runner.cue();
             }
             Err(RecvTimeoutError::Timeout) => {}
+            Ok(Event::EndOfInput) if goes_on => {
+                // The terminal may be gone, and the light matters more.
+                let _ = writeln!(std::io::stdout(), "No more input. The desk goes on until it is killed, and --stop-engine then ends what it sends");
+            }
             Ok(Event::EndOfInput) | Err(RecvTimeoutError::Disconnected) => {
                 changes.remember(&runner, show.as_deref());
                 if !runner.is_saved() {

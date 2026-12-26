@@ -24,7 +24,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use lumora_engine::client::{Backup, Client, Refused, LOST};
+use lumora_engine::client::{offers_at, Backup, Client, Refused, LOST};
 use lumora_engine::output::{self, Output};
 use lumora_engine::route::{Protocol, Routes};
 use lumora_engine::wire::{encode, Answer, Ask, Config, Do, Edit, Offered, Patched, Request, Send};
@@ -40,6 +40,9 @@ const SILENCE: Duration = Duration::from_secs(3);
 const RETRY: Duration = Duration::from_millis(500);
 /// How often the engine is looked at.
 const LOOK: Duration = Duration::from_millis(100);
+/// An engine that was asked to take over and did not answer is asked again for
+/// this long which of the two it is.
+const ASK_AGAIN: Duration = Duration::from_secs(10);
 /// How often it is said again that the main computer is gone.
 const REMIND: Duration = Duration::from_secs(10);
 /// An engine that is not back within this time does not come back.
@@ -146,6 +149,59 @@ fn take_asked(line: &str) -> Option<bool> {
         ["backup", "take", "anyway"] => Some(true),
         _ => None,
     }
+}
+
+/// What became of [`Request::Take`].
+enum Took {
+    /// It has taken over. With the new connection, if the first one was lost.
+    Yes(Option<Client>),
+    /// It is a backup as before, for this reason.
+    No(String, Option<Client>),
+    /// The engine does not answer.
+    Unknown,
+}
+
+/// Ask the engine of a backup, which sends with priority `before`, to take
+/// over. An answer that is lost says nothing, so then the engine is asked which
+/// of the two it is.
+fn ask_take(engine: &Client, file: Option<PathBuf>, before: Option<u8>, wait: Duration) -> Took {
+    match engine.request(&Request::Take { file }) {
+        Ok(_) => return Took::Yes(None),
+        Err(e) if e != LOST => return Took::No(e, None),
+        Err(_) => {}
+    }
+    let start = Instant::now();
+    while start.elapsed() < wait {
+        // It lets the desk in again only when it is done with what was asked.
+        if let Some(again) = engine.again() {
+            let now = again.welcome.send.as_ref().map(|s| s.priority);
+            return match (before, now) {
+                (Some(before), Some(now)) if now != before => Took::Yes(Some(again)),
+                (Some(_), Some(_)) => Took::No(LOST.into(), Some(again)),
+                // A dry run does not tell.
+                _ => Took::Unknown,
+            };
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Took::Unknown
+}
+
+/// After a take: say when the old main computer is heard, as both may then
+/// send. Nothing is taken from it.
+fn watch(address: SocketAddr) {
+    std::thread::spawn(move || {
+        let mut said: Option<Instant> = None;
+        loop {
+            if offers_at(address, SILENCE) && said.is_none_or(|at| at.elapsed() >= REMIND) {
+                said = Some(Instant::now());
+                say(&format!(
+                    "\n!!! THE OLD MAIN COMPUTER IS HEARD at {address}. If it sends, both send with the same priority and the light can be wrong. STOP IT\n"
+                ));
+            }
+            std::thread::sleep(RETRY);
+        }
+    });
 }
 
 /// The copy of the show file of the main computer. It is a file of its own, and
@@ -308,6 +364,10 @@ struct Follower {
     file: Option<String>,
     /// Whether the main computer is heard.
     there: bool,
+    /// Whether it is there and does not let this backup in.
+    refuses: bool,
+    /// The priority before a take of which it is not known whether it worked.
+    unsure: Option<u8>,
     /// `backup take`, and whether `anyway`, once it has been said.
     asked: Option<bool>,
     /// What was last said about these, so that each is said once.
@@ -331,6 +391,9 @@ impl Follower {
     }
 
     fn tell_gone(&self, why: &str) {
+        if self.refuses {
+            return self.tell_refuses();
+        }
         match self.holds {
             true => say(&format!(
                 "\n!!! THE MAIN COMPUTER IS GONE: {why}\n!!! This backup goes on by itself from the last state. It connects again when it can\n"
@@ -339,6 +402,17 @@ impl Follower {
                 "THE MAIN COMPUTER IS NOT THERE: {why}. Nothing is sent. Trying again"
             )),
         }
+    }
+
+    fn tell_refuses(&self) {
+        let goes_on = match self.holds {
+            true => "This backup goes on by itself from the last state",
+            false => "Nothing is sent",
+        };
+        say(&format!(
+            "!!! THE MAIN COMPUTER IS THERE, BUT REFUSES THIS BACKUP: {}\n!!! {goes_on}",
+            self.refused
+        ));
     }
 
     fn refused(&mut self, refused: Refused) -> Result<(), String> {
@@ -383,7 +457,7 @@ impl Follower {
                 "No more input. The backup goes on until it is killed, and --stop-backup then ends what it sends",
             ),
             Event::Connected(priority) => {
-                self.there = true;
+                (self.there, self.refuses) = (true, false);
                 say("The main computer is there");
                 self.priority = priority;
                 self.has_show = false;
@@ -407,12 +481,12 @@ impl Follower {
                 }
             },
             Event::Lost(why) => {
-                self.there = false;
+                (self.there, self.refuses) = (false, false);
                 self.lost(why);
             }
             Event::Failed(refused) => {
                 // One that refuses is there.
-                self.there = refused.for_good;
+                (self.there, self.refuses) = (refused.for_good, refused.for_good);
                 self.refused(refused)?;
             }
         }
@@ -420,6 +494,9 @@ impl Follower {
     }
 
     fn status(&self) {
+        if self.refuses && self.down.is_none() {
+            return self.tell_refuses();
+        }
         say(match self.there {
             true => "The main computer is there",
             false => "The main computer is NOT there",
@@ -601,7 +678,8 @@ impl Follower {
                 let since = *self.down.get_or_insert_with(Instant::now);
                 // Its file goes when it is ended, or given up.
                 let ended = engine.welcome.send.is_some() && !self.options.engine_file.exists();
-                return match ended || since.elapsed() > ENGINE_BACK {
+                // One that may have taken over has another file, and sends.
+                return match self.unsure.is_none() && (ended || since.elapsed() > ENGINE_BACK) {
                     true => Err("THE ENGINE OF THIS BACKUP IS GONE, AND NOTHING IS SENT. Start the backup again".into()),
                     false => Ok(()),
                 };
@@ -626,6 +704,15 @@ impl Follower {
         }
         if self.down.is_some() {
             return Err("the engine of this backup does not answer".into());
+        }
+        // One that did not answer may be there again.
+        if let Some(again) = self
+            .engine
+            .as_ref()
+            .filter(|e| e.is_lost())
+            .and_then(Client::again)
+        {
+            self.engine = Some(again);
         }
         let engine = self.engine.as_ref().filter(|_| self.holds);
         let engine = engine.ok_or("no state of the main computer has been taken over yet")?;
@@ -656,9 +743,12 @@ impl Follower {
                 "the copy of the show is not what is on stage: {differs} differ, so the light can change there. backup take anyway takes over all the same"
             ));
         }
-        let sends = engine.welcome.send.is_some();
-        let file = sends.then(|| self.options.taken_file.clone());
-        if let Some(file) = &file {
+        let now = engine.welcome.send.as_ref().map(|s| s.priority);
+        // An earlier take that was not answered may have worked.
+        let done = self.unsure.is_some() && now != self.unsure;
+        let before = if done { self.unsure } else { now };
+        let file = before.map(|_| self.options.taken_file.clone());
+        if let Some(file) = file.as_ref().filter(|_| !done) {
             // One that was left behind by a killed engine is removed.
             if !matches!(Client::find(file), Ok(None)) {
                 return Err("a main computer still sends on this computer. Quit it with q; only if its program is gone, --stop-engine ends it".into());
@@ -675,13 +765,30 @@ impl Follower {
         let _ = autosave::set_aside(&autosave::path_for(&path));
         let _ = autosave::set_aside(&history::path_for(&path));
         let engine = self.engine.as_ref().ok_or("the engine is gone")?;
-        engine.request(&Request::Take { file })?;
+        let took = match done {
+            true => Took::Yes(None),
+            false => ask_take(engine, file, before, ASK_AGAIN),
+        };
+        let again = match took {
+            Took::Yes(again) => again,
+            Took::No(why, again) => {
+                self.engine = again.or(self.engine.take());
+                self.unsure = None;
+                return Err(why);
+            }
+            Took::Unknown => {
+                self.unsure = before;
+                return Err("THE ENGINE DOES NOT ANSWER, so it is NOT KNOWN whether it has taken over. Type backup take again when it answers".into());
+            }
+        };
         // From here on there is no way back, and the engine plays on.
         lock(&self.copy).taken = true;
-        let mut engine = self.engine.take().ok_or("the engine is gone")?;
+        let mut engine = again
+            .or_else(|| self.engine.take())
+            .ok_or("the engine is gone")?;
         engine.welcome.loaded = true;
         if let Some(send) = &mut engine.welcome.send {
-            send.priority = send.priority.saturating_add(1);
+            send.priority = before.unwrap_or(0).saturating_add(1);
         }
         let now = engine.welcome.send.clone();
         if let Err(e) = runner.connect(engine) {
@@ -694,7 +801,11 @@ impl Follower {
             path.display()
         ));
         match &now {
-            Some(send) => say(&format!("SENDING {send}")),
+            Some(send) => {
+                say(&format!("SENDING {send}"));
+                say("Only q ends what is sent, also when input ends. If the old main computer comes back, stop it: both would send with the same priority");
+                watch(self.options.address);
+            }
             None => say("Dry run: nothing is sent"),
         }
         if now.is_some_and(|s| s.to.is_none()) {
@@ -802,6 +913,8 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
         copy,
         file: None,
         there: false,
+        refuses: false,
+        unsure: None,
         asked: None,
         options,
         id,
@@ -899,5 +1012,58 @@ mod tests {
         let note = artnet_note(&[1, 2, 3], &routes).unwrap();
         assert!(note.contains("universes 1 only as Art-Net"), "{note}");
         assert!(note.contains("Universes 2 also go"), "{note}");
+    }
+
+    /// An engine that sends with `before`, reads what it is asked, hangs up
+    /// without an answer, and lets the desk in again with `after`, if at all.
+    fn lost_answer(before: u8, after: Option<u8>) -> Took {
+        use lumora_engine::wire::{Address, Welcome};
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = Address {
+            port: listener.local_addr().unwrap().port(),
+            key: "key".into(),
+            pid: std::process::id(),
+        };
+        let folder = std::env::temp_dir();
+        let file = folder.join(format!("lumora-take-{}.json", address.port));
+        std::fs::write(&file, encode(&address).unwrap()).unwrap();
+        let engine = std::thread::spawn(move || {
+            let greet = |priority| {
+                let (stream, _) = listener.accept().unwrap();
+                let mut lines = io::BufReader::new(stream);
+                lines.read_line(&mut String::new()).unwrap();
+                let welcome: Result<Welcome, String> = Ok(Welcome {
+                    show: "backup".into(),
+                    send: Some(Send {
+                        interface: Ipv4Addr::LOCALHOST,
+                        to: None,
+                        priority,
+                    }),
+                    loaded: true,
+                    plugin: None,
+                    offer: None,
+                });
+                let welcome = encode(&welcome).unwrap() + "\n";
+                lines.get_mut().write_all(welcome.as_bytes()).unwrap();
+                lines
+            };
+            greet(before).read_line(&mut String::new()).unwrap();
+            if let Some(after) = after {
+                greet(after);
+            }
+        });
+        let client = Client::find(&file).unwrap().unwrap();
+        let took = ask_take(&client, None, Some(before), Duration::from_millis(500));
+        engine.join().unwrap();
+        std::fs::remove_file(file).unwrap();
+        took
+    }
+
+    #[test]
+    fn a_lost_answer_to_take_is_settled_by_what_the_engine_is() {
+        assert!(matches!(lost_answer(99, Some(100)), Took::Yes(Some(_))));
+        assert!(matches!(lost_answer(99, Some(99)), Took::No(_, Some(_))));
+        assert!(matches!(lost_answer(99, None), Took::Unknown));
     }
 }
