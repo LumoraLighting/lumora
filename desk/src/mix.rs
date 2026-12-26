@@ -12,12 +12,16 @@
 //!   mixes that is nearest to the target, found by the non-negative least
 //!   squares of Lawson and Hanson, with the colour as heavily weighted rows.
 //!
+//! UV emitters, by their names, stay dark: see [`crate::typical`].
+//!
 //! Then the strongest emitter is brought to 1. From Brightest to Spectral the
 //! light never rises and the likeness never falls.
 //!
 //! The score, 0 to 100, is a first proposal: 50 × (1 − Δu′v′ / 0.02), not
 //! below 0, plus 50 × the cosine of the angle between the two spectra, each
 //! taken as a list of values on the grid.
+
+use lumora_engine::cells;
 
 use crate::colour::{self, Grid, Xyz, COUNT};
 use crate::spectra::LampData;
@@ -142,6 +146,7 @@ fn sources(lamp: &LampData) -> Result<Vec<Source>, String> {
         .emitters()
         .iter()
         .enumerate()
+        .filter(|(_, emitter)| !is_uv(&emitter.attribute))
         .map(|(place, emitter)| {
             let points: Vec<_> = emitter
                 .spectrum
@@ -163,6 +168,18 @@ fn sources(lamp: &LampData) -> Result<Vec<Source>, String> {
         return Err("no emitter gives visible light".into());
     }
     Ok(sources)
+}
+
+/// Whether an attribute is `uv`, or `uv_2` and so on. Also one that reaches
+/// into what is seen is never used to reach a colour.
+fn is_uv(attribute: &str) -> bool {
+    let name = cells::split(attribute).map_or(attribute, |(name, _)| name);
+    name.strip_prefix("uv").is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix('_')
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+    })
 }
 
 /// The denominator of u′ and v′.
