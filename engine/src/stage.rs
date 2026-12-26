@@ -1198,29 +1198,28 @@ impl Stage {
         Ok(next.zip(after.and_then(|after| after.checked_sub(elapsed))))
     }
 
-    /// A sum of what each unit gets in the frame that was rendered at
-    /// `now_us`, or `None` if there is no such frame. See [`Stage::sum`].
-    /// Units that a plugin holds a value of are left out, and with
-    /// `artnet_alone` those that go only as Art-Net.
-    pub fn sums(&self, artnet_alone: bool, now_us: i64) -> Option<Vec<Option<u32>>> {
+    /// The coarse channels of each unit in the frame that was rendered at
+    /// `now_us`, or `None` if there is no such frame. Units that a plugin holds
+    /// a value of are left out, and with `artnet_alone` those that go only as
+    /// Art-Net.
+    pub fn levels(&self, artnet_alone: bool, now_us: i64) -> Option<Vec<Option<Vec<u8>>>> {
         let rendered = self.drawn.as_ref().is_some_and(|(at, _)| *at == now_us);
-        rendered.then(|| self.sum(&self.frames, artnet_alone))
+        rendered.then(|| self.coarse_of(&self.frames, artnet_alone))
     }
 
     /// The same of what a frame at `now_us` would be. Changes nothing.
-    pub fn sums_at(&self, now_us: i64) -> Result<Vec<Option<u32>>, String> {
+    pub fn levels_at(&self, now_us: i64) -> Result<Vec<Option<Vec<u8>>>, String> {
         let drawn = self.playback.drawn_at(now_us).map_err(text)?;
         let mut frames = vec![[0; FRAME_SIZE]; self.frames.len()];
         let renderer = self.playback.renderer();
         let done = renderer.draw(drawn.output.values(), &mut frames);
         done.map_err(text)?;
-        Ok(self.sum(&frames, false))
+        Ok(self.coarse_of(&frames, false))
     }
 
-    /// For each unit, in order of id: its coarse channels, each times a small
-    /// number of its own, so that two that change places show. Fine channels
-    /// are left out, as the least difference in time turns them over.
-    fn sum(&self, frames: &[Frame], artnet_alone: bool) -> Vec<Option<u32>> {
+    /// For each unit, in order of id. Fine channels are left out, as the least
+    /// difference in time turns them over.
+    fn coarse_of(&self, frames: &[Frame], artnet_alone: bool) -> Vec<Option<Vec<u8>>> {
         let renderer = self.playback.renderer();
         let places = renderer.places();
         let universes = self.universes();
@@ -1232,28 +1231,25 @@ impl Stage {
         };
         let skipped: Vec<bool> = universes.iter().map(skip).collect();
         let mut unit_of = vec![0; renderer.defaults().len()];
-        let mut sums = Vec::new();
+        let mut units = Vec::new();
         let held = self.plugin_values.iter();
         let held = held.filter(|(_, all)| !all.is_empty());
         let held: BTreeSet<&str> = held.map(|((unit, _), _)| unit.as_str()).collect();
         for (n, unit) in renderer.fixtures().enumerate() {
-            sums.push((!held.contains(unit.as_str())).then_some((0u32, 0u32)));
+            units.push((!held.contains(unit.as_str())).then(Vec::new));
             for place in places.of_unit(unit).into_iter().flatten() {
                 unit_of[place] = n;
             }
         }
         for (place, universe, channel) in renderer.coarse() {
-            let unit = &mut sums[unit_of[place]];
+            let unit = &mut units[unit_of[place]];
             match unit {
                 _ if skipped[universe] => *unit = None,
-                Some((sum, ways)) => {
-                    *sum += (*ways % 7 + 1) * u32::from(frames[universe][channel]);
-                    *ways += 1;
-                }
+                Some(levels) => levels.push(frames[universe][channel]),
                 None => {}
             }
         }
-        sums.into_iter().map(|u| u.map(|(sum, _)| sum)).collect()
+        units
     }
 
     /// Start the cues that were due by `now_us`, each at its exact time.

@@ -768,18 +768,20 @@ fn only_one_backup_that_sends_is_let_in() {
     assert_eq!(main.backups(), MAX_BACKUPS);
 }
 
-/// The most that the sum of a unit differs.
-fn apart(a: &[Option<u32>], b: &[Option<u32>]) -> u32 {
-    assert_eq!(a.len(), b.len());
-    let both = a.iter().zip(b).filter_map(|(a, b)| a.zip(*b));
-    both.map(|(a, b)| a.abs_diff(b)).max().unwrap_or(0)
+/// How many units differ.
+fn differ(main: &[Option<Vec<u8>>], own: &[Option<Vec<u8>>]) -> usize {
+    let check = Check {
+        at_us: 0,
+        units: main.to_vec(),
+    };
+    check.compare(own).1
 }
 
 /// What a backup compares is of the moment that the main computer names, on the
 /// same difference of the clocks. So neither a difference that is not exact nor
 /// frames at other times make them differ.
 #[test]
-fn the_sums_of_a_moment_are_the_same_in_fades_effects_and_chasers() {
+fn the_levels_of_a_moment_are_the_same_in_fades_effects_and_chasers() {
     // Not what the clocks really are apart, and frames at other times.
     let offset = 17 * S + 345_678;
     let mut first = stage(show());
@@ -793,47 +795,47 @@ fn the_sums_of_a_moment_are_the_same_in_fades_effects_and_chasers() {
     second
         .take_over(taken(&first, offset), now + offset)
         .unwrap();
-    let mut sums = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
     let mut later = now + offset + 11_000;
     for _ in 0..6 * S / STEP {
         now += STEP;
         first.tick(now).unwrap();
-        let main = first.sums(false, now).unwrap();
+        let main = first.levels(false, now).unwrap();
         // The backup is asked some time after the moment.
         while later < now + offset {
             later += 31_000;
             second.tick(later).unwrap();
         }
-        let own = second.sums_at(now + offset).unwrap();
-        assert_eq!(apart(&main, &own), 0, "at {now}");
-        sums.insert(main);
+        let own = second.levels_at(now + offset).unwrap();
+        assert_eq!(main, own, "at {now}");
+        seen.insert(main);
     }
-    assert!(sums.len() > 100);
+    assert!(seen.len() > 100);
     // Without a frame of that moment there is nothing to say.
-    assert_eq!(first.sums(false, now + 1), None);
+    assert_eq!(first.levels(false, now + 1), None);
 }
 
 #[test]
-fn a_backup_that_differs_has_other_sums() {
+fn a_backup_that_differs_has_other_levels() {
     let mut first = stage(show());
     first.act(Do::Go, S).unwrap();
     let mut second = Stage::new().unwrap();
     second.take_over(taken(&first, 0), S).unwrap();
     first.act(Do::Master(30_000), 9 * S).unwrap();
     first.tick(9 * S).unwrap();
-    let main = first.sums(false, 9 * S).unwrap();
-    assert!(apart(&main, &second.sums_at(9 * S).unwrap()) > 100);
+    let main = first.levels(false, 9 * S).unwrap();
+    assert!(differ(&main, &second.levels_at(9 * S).unwrap()) > 0);
     second.take_over(taken(&first, 0), 9 * S).unwrap();
-    assert_eq!(apart(&main, &second.sums_at(9 * S).unwrap()), 0);
+    assert_eq!(differ(&main, &second.levels_at(9 * S).unwrap()), 0);
 }
 
 #[test]
-fn what_a_backup_cannot_have_is_left_out_of_the_sums() {
+fn what_a_backup_cannot_have_is_left_out_of_the_levels() {
     let mut first = stage(show());
     let held = vec![("one".into(), "focus".into(), 500)];
     first.set(1, "plugin", held, Vec::new()).unwrap();
     first.tick(S).unwrap();
-    let sums = first.sums(true, S).unwrap();
+    let sums = first.levels(true, S).unwrap();
     assert!(sums[0].is_none() && sums[1].is_some(), "{sums:?}");
     first.leave(1).unwrap();
 
@@ -847,9 +849,9 @@ fn what_a_backup_cannot_have_is_left_out_of_the_sums() {
     };
     first.act(Do::Edit(Box::new(change)), S).unwrap();
     first.tick(2 * S).unwrap();
-    let sums = first.sums(true, 2 * S).unwrap();
+    let sums = first.levels(true, 2 * S).unwrap();
     assert!(sums[0].is_some() && sums[1].is_none(), "{sums:?}");
-    let all = first.sums(false, 2 * S).unwrap();
+    let all = first.levels(false, 2 * S).unwrap();
     assert!(all.iter().all(Option::is_some), "{all:?}");
 }
 
@@ -866,13 +868,20 @@ fn what_a_backup_says_of_itself_is_bounded() {
     assert_eq!(main.readiness(), Some(Readiness::Waiting));
     let says = backup.says();
     for ready in [Readiness::Differs, Readiness::Ready] {
-        says.set(ready);
+        says.set(ready, Some(Instant::now()));
         let start = Instant::now();
         while main.readiness() != Some(ready) {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+    // It goes on saying that it is there, but no new comparison is made.
+    let start = Instant::now();
+    while main.readiness() != Some(Readiness::Old) {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(main.backups(), 1);
     for code in 0..=u8::MAX {
         let known = Readiness::from_code(code);
         assert!(known.is_none_or(|r| r.code() == code && code != b'\n'));
@@ -888,7 +897,7 @@ fn a_check_follows_its_state() {
     main.publish(Some(source.loaded()), source.keep());
     let check = Check {
         at_us: S,
-        units: source.sums(false, S).unwrap(),
+        units: source.levels(false, S).unwrap(),
     };
     main.check(check.clone());
     let mut backup = Backup::connect(main.address(), KEY).unwrap();
@@ -902,4 +911,31 @@ fn a_check_follows_its_state() {
         let line = backup.next(Duration::from_secs(2)).unwrap();
         assert!(matches!(line, Some(Offered::Clock(_))), "{line:?}");
     }
+}
+
+/// Also a small error of one channel, and errors that make up for each other.
+#[test]
+fn channels_that_are_off_are_not_taken_for_rounding() {
+    let check = Check {
+        at_us: 0,
+        units: vec![Some(vec![100, 100, 0]), None],
+    };
+    let own = |levels: [u8; 3]| [Some(levels.to_vec()), Some(vec![9])];
+    for rounding in [[100, 100, 0], [101, 99, 1]] {
+        assert_eq!(check.compare(&own(rounding)), (1, 0), "{rounding:?}");
+    }
+    // The last is a pan that is some degrees off.
+    for wrong in [[102, 100, 0], [116, 84, 0], [100, 100, 16]] {
+        assert_eq!(check.compare(&own(wrong)), (1, 1), "{wrong:?}");
+    }
+    assert_eq!(check.compare(&own([0; 3])[..1]), (2, 2));
+
+    // And of what a stage sends: pan moves by 4 steps of 256.
+    let mut first = stage(show());
+    first.act(hand("pan", 20_000, None), S).unwrap();
+    let mut second = Stage::new().unwrap();
+    second.take_over(taken(&first, 0), S).unwrap();
+    second.act(hand("pan", 21_024, None), S).unwrap();
+    let main = first.levels_at(S).unwrap();
+    assert_eq!(differ(&main, &second.levels_at(S).unwrap()), 1);
 }

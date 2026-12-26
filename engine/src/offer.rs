@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use crate::stage::{Live, Loaded};
 use crate::wire::{
     decode, encode, BackupHello, BackupProof, Check, MainChallenge, MainProof, Offer, Readiness,
-    VERSION,
+    OLD, VERSION,
 };
 
 /// The longest line before a backup has shown that it has the key.
@@ -40,8 +40,6 @@ const AFTER_FULL: Duration = Duration::from_millis(5);
 /// A backup that sends and has been silent for this long may be hung or
 /// switched off, and loses its place to another.
 const SILENT: Duration = Duration::from_secs(5);
-/// What a backup says of itself is out of date after this long.
-const OLD: Duration = Duration::from_secs(3);
 /// One more backup puts out the one that has been there longest.
 pub const MAX_BACKUPS: usize = 4;
 /// How often the clock is sent, so that there is at least one line a second.

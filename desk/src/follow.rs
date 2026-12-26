@@ -28,7 +28,7 @@ use lumora_engine::client::{offers_at, Backup, Client, Refused, Says, LOST};
 use lumora_engine::output::{self, Output};
 use lumora_engine::route::{Protocol, Routes};
 use lumora_engine::wire::{
-    encode, Answer, Ask, Check, Config, Do, Edit, Offered, Patched, Readiness, Request, Send,
+    encode, Answer, Ask, Check, Config, Do, Edit, Offered, Patched, Readiness, Request, Send, OLD,
 };
 
 use crate::autosave::{self, write_file};
@@ -53,8 +53,6 @@ const ENGINE_BACK: Duration = Duration::from_secs(5);
 const SAMPLES: usize = 10;
 /// This many differences in a row, and it is not ready.
 const DIFFERENCES: u32 = 3;
-/// Without a comparison for this long, its state is too old.
-const OLD: Duration = Duration::from_secs(3);
 
 const HELP: &str = "s: how it is | backup take: take over from the main computer | q: quit, which ends what this backup sends";
 /// What is not part of the state that a main computer offers.
@@ -387,6 +385,8 @@ struct Follower {
     /// How many comparisons in a row have differed, and when the last one was.
     differences: u32,
     compared: Option<Instant>,
+    /// Whether one has matched since the checks were last forgotten.
+    matched: bool,
     /// Whether the last one had nothing to compare.
     unchecked: bool,
     /// What was last said about being ready.
@@ -519,7 +519,8 @@ impl Follower {
     }
 
     fn forget_checks(&mut self) {
-        (self.differences, self.compared, self.unchecked) = (0, None, false);
+        (self.differences, self.compared) = (0, None);
+        (self.matched, self.unchecked) = (false, false);
     }
 
     /// Compare what the engine sends with what the main computer sends.
@@ -537,6 +538,7 @@ impl Follower {
             0 => 0,
             _ => self.differences.saturating_add(1),
         };
+        self.matched |= compared > 0 && differ == 0;
         self.compared = Some(Instant::now());
     }
 
@@ -545,13 +547,15 @@ impl Follower {
             Readiness::NoEngine
         } else if !self.following || self.failed.is_some() {
             Readiness::NotFollowing
+        } else if self.problem.is_some() {
+            Readiness::CannotSend
         } else if self.differences >= DIFFERENCES {
             Readiness::Differs
         } else if self.compared.is_some_and(|at| at.elapsed() > OLD) {
             Readiness::Old
         } else if self.unchecked {
             Readiness::Unchecked
-        } else if self.compared.is_none() || (self.differences > 0 && self.ready.is_none()) {
+        } else if !self.matched {
             Readiness::Waiting
         } else {
             Readiness::Ready
@@ -562,7 +566,7 @@ impl Follower {
     /// that changes.
     fn judge(&mut self) {
         let ready = self.readiness();
-        self.says.set(ready);
+        self.says.set(ready, self.compared);
         // Before it has been ready or not, the other messages say enough.
         let quiet = matches!(ready, Readiness::Waiting | Readiness::NotFollowing);
         if self.ready == Some(ready) || (self.ready.is_none() && quiet) {
@@ -681,6 +685,7 @@ impl Follower {
             Err(e) if e == LOST => return Ok(()),
             Err(e) => {
                 (self.following, self.news) = (false, false);
+                self.forget_checks();
                 if self.failed.as_ref().is_none_or(|(old, _)| *old != e) {
                     self.tell_failed(&e);
                     self.failed = Some((e, Instant::now()));
@@ -750,6 +755,7 @@ impl Follower {
                 if let Some(again) = engine.again() {
                     say("The engine had stopped and was started again");
                     (self.engine, self.down) = (Some(again), None);
+                    self.forget_checks();
                     // It may not have the last things that it was told.
                     self.has_show = false;
                     self.news = self.following;
@@ -1020,6 +1026,7 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
         says: Says::default(),
         differences: 0,
         compared: None,
+        matched: false,
         unchecked: false,
         ready: None,
     };

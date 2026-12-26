@@ -1043,6 +1043,44 @@ fn both_say_whether_the_backup_is_in_step() {
     line.freeze(false);
     backup.until(READY);
     page_says(port, READY);
+
+    // After a new connection it is not ready before something has matched.
+    dim.store(true, Ordering::SeqCst);
+    line.freeze(true);
+    backup.until("THE MAIN COMPUTER IS GONE");
+    line.freeze(false);
+    let out = backup.until(DIFFERS);
+    assert!(!out.contains(READY), "{out}");
+    backup.say("q\n");
+    backup.until("The backup has stopped");
+    desk.say("q\n");
+}
+
+/// Its packets go to the broadcast address of loopback, which the system
+/// refuses, so nothing is sent at all.
+#[test]
+fn a_backup_that_cannot_send_is_not_ready() {
+    const CANNOT: &str = "BACKUP NOT READY: the backup cannot send";
+    let main = Stage::new("main of a mute backup");
+    let spare = Stage::new("mute backup");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_with(&main, "100", &["--ui", "0"]);
+    let out = desk.until("Control page: http://127.0.0.1:");
+    let port = out.rsplit("127.0.0.1:").next().unwrap();
+    let port: u16 = port.trim().trim_end_matches('/').parse().unwrap();
+    desk.say(SHOW);
+    desk.say("c 1\n");
+    let mut c = Command::new(PLAY);
+    c.env("LUMORA_HOME", &spare.home)
+        .args(["--backup", &at.to_string(), "--key", &key])
+        .args(["--send", "--interface", "127.0.0.1"])
+        .args(["--unicast", "127.255.255.255:9"]);
+    let mut backup = Backup::start(c);
+    backup.until(CANNOT);
+    page_says(port, CANNOT);
+    desk.until(CANNOT);
+    backup.say("s\n");
+    backup.until(CANNOT);
     backup.say("q\n");
     backup.until("The backup has stopped");
     desk.say("q\n");

@@ -6,8 +6,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -16,7 +15,7 @@ use crate::offer;
 use crate::server::{read_address, write_address};
 use crate::wire::{
     decode, encode, Address, Answer, BackupHello, BackupProof, Config, Hello, Line, MainChallenge,
-    MainProof, News, Offered, Readiness, Request, Welcome, VERSION,
+    MainProof, News, Offered, Readiness, Request, Welcome, OLD, VERSION,
 };
 
 /// An engine that takes longer than this to answer is lost.
@@ -304,19 +303,28 @@ pub struct Backup {
 
 /// What a backup that sends says of itself to the main computer.
 #[derive(Debug, Clone, Default)]
-pub struct Says(Arc<AtomicU8>);
+pub struct Says(Arc<Mutex<Said>>);
+
+/// And when the last comparison was made.
+type Said = Option<(Readiness, Option<Instant>)>;
 
 impl Says {
-    pub fn set(&self, ready: Readiness) {
-        self.0.store(ready.code(), Ordering::SeqCst);
+    /// With when the last comparison was made. Ready is only said for as long
+    /// as that is not old, also if nothing more is set.
+    pub fn set(&self, ready: Readiness, compared: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((ready, compared));
     }
 
     /// The line to send, which is empty before anything is set.
     fn line(&self) -> Vec<u8> {
-        match self.0.load(Ordering::SeqCst) {
-            0 => vec![b'\n'],
-            code => vec![code, b'\n'],
+        let said = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((mut ready, compared)) = said else {
+            return vec![b'\n'];
+        };
+        if ready == Readiness::Ready && compared.is_none_or(|at| at.elapsed() > OLD) {
+            ready = Readiness::Old;
         }
+        vec![ready.code(), b'\n']
     }
 }
 

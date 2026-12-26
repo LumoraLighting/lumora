@@ -55,11 +55,8 @@ const CLEAR: Duration = Duration::from_millis(3);
 const ALIVE: Duration = Duration::from_millis(250);
 /// Changes go to the guard at most this often.
 const KEEP_US: i64 = 100_000;
-/// How often what is sent is summed up for backups.
+/// How often backups get what is sent, to compare with.
 const CHECK_US: i64 = 1_000_000;
-/// What rounding in time can make of the sum of a unit: with a running effect
-/// whose speed fades, a few steps.
-const TOLERANCE: u32 = 16;
 /// Effects drift from where they were kept while their speed fades.
 const EFFECTS_US: i64 = 5_000_000;
 
@@ -330,7 +327,7 @@ impl Engine {
     fn check(&self, main: &Check) -> Result_<Answer> {
         let offset = self.main_offset_us.ok_or("there is no state yet")?;
         let at = main.at_us.checked_add(offset).ok_or("the clock is wrong")?;
-        let (compared, differ) = compare(&main.units, &self.stage.sums_at(at)?);
+        let (compared, differ) = main.compare(&self.stage.levels_at(at)?);
         Ok(Answer::Checked { compared, differ })
     }
 
@@ -595,7 +592,7 @@ impl Engine {
                         let loaded = door.loaded.load(Ordering::SeqCst);
                         if loaded && changes == kept && now - checked_us >= CHECK_US {
                             // A frame that could not be rendered is an old one.
-                            if let Some(units) = self.stage.sums(self.artnet_alone(), now) {
+                            if let Some(units) = self.stage.levels(self.artnet_alone(), now) {
                                 offering.check(Check { at_us: now, units });
                                 checked_us = now;
                             }
@@ -1044,20 +1041,6 @@ fn say_in_turn(stream: &Mutex<TcpStream>, line: &Line, is_on: impl Fn() -> bool)
         true => stream.write_all(line.as_bytes()),
         false => Ok(()),
     }
-}
-
-/// How many units of `main` are compared with `own`, and how many of them
-/// differ by more than rounding in time gives.
-fn compare(main: &[Option<u32>], own: &[Option<u32>]) -> (usize, usize) {
-    // With another patch they cannot be matched, and none is the same.
-    if main.len() != own.len() {
-        let all = main.len().max(own.len());
-        return (all, all);
-    }
-    let both = main.iter().zip(own).filter_map(|(a, b)| a.zip(*b));
-    both.fold((0, 0), |(all, differ), (a, b)| {
-        (all + 1, differ + usize::from(a.abs_diff(b) > TOLERANCE))
-    })
 }
 
 /// What the desk may ask for. That of a backup changes the light only by

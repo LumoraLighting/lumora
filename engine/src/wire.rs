@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -160,15 +161,41 @@ pub enum Offered {
     Check(Check),
 }
 
-/// What an engine sends at one moment, in short. See
-/// [`crate::stage::Stage::sums`].
+/// A comparison that is older than this says nothing about now.
+pub const OLD: Duration = Duration::from_secs(3);
+/// How far apart two coarse channels of the same moment may be. Both are worked
+/// out on the same difference of the clocks, so fades, effects and chasers give
+/// the same, and this is only room for rounding. 2 steps of 256 are not.
+const TOLERANCE: u8 = 1;
+
+/// What an engine sends at one moment, without the fine channels. See
+/// [`crate::stage::Stage::levels`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     /// The moment, on the clock of the main computer.
     pub at_us: i64,
-    /// A sum for each unit of the patch, in order. None for one that is not
-    /// compared: a plugin holds a value of it, or it goes only as Art-Net.
-    pub units: Vec<Option<u32>>,
+    /// The coarse channels of each unit of the patch, in order. None for one
+    /// that is not compared: a plugin holds a value of it, or it goes only as
+    /// Art-Net.
+    pub units: Vec<Option<Vec<u8>>>,
+}
+
+impl Check {
+    /// How many units are compared with `own`, and how many of them differ.
+    pub fn compare(&self, own: &[Option<Vec<u8>>]) -> (usize, usize) {
+        // With another patch they cannot be matched, and none is the same.
+        if self.units.len() != own.len() {
+            let all = self.units.len().max(own.len());
+            return (all, all);
+        }
+        let both = self.units.iter().zip(own);
+        let both = both.filter_map(|(a, b)| a.as_ref().zip(b.as_ref()));
+        both.fold((0, 0), |(all, differ), (a, b)| {
+            let apart =
+                a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > TOLERANCE);
+            (all + 1, differ + usize::from(apart))
+        })
+    }
 }
 
 /// Whether a backup is ready to take over, and if not, why.
@@ -187,10 +214,12 @@ pub enum Readiness {
     NoEngine,
     /// Nothing that the main computer sends can be compared.
     Unchecked,
+    /// Its output fails, so it could not take over.
+    CannotSend,
 }
 
 impl Readiness {
-    const ALL: [Readiness; 7] = [
+    const ALL: [Readiness; 8] = [
         Readiness::Ready,
         Readiness::Waiting,
         Readiness::Differs,
@@ -198,6 +227,7 @@ impl Readiness {
         Readiness::NotFollowing,
         Readiness::NoEngine,
         Readiness::Unchecked,
+        Readiness::CannotSend,
     ];
 
     /// One byte for the line that a backup sends.
@@ -221,6 +251,7 @@ impl std::fmt::Display for Readiness {
             Readiness::NotFollowing => "the backup does not follow the main computer",
             Readiness::NoEngine => "the engine of the backup does not answer",
             Readiness::Unchecked => "nothing that the main computer sends can be compared",
+            Readiness::CannotSend => "the backup cannot send",
         };
         write!(f, "BACKUP NOT READY: {why}")
     }
