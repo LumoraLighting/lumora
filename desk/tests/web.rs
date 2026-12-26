@@ -366,21 +366,25 @@ fn each_role_does_no_more_than_it_may() {
     assert_eq!(p.run(&play, &["run 1"]), None);
     assert!(p.run(&look, &["run 1"]).is_some());
 
-    // Undo does not move where the light is sent.
-    for (step, refused) in [(None, "undo"), (Some("undo"), "redo")] {
-        p.here(&["output all artnet 127.0.0.2"]);
-        if let Some(step) = step {
-            p.here(&[step]);
-        }
-        let before = p.state();
-        let history = answer(p.local, "", "/changes", None);
-        let error = p.run(&change, &[refused]).unwrap();
-        assert!(error.contains("where the light is sent"), "{error}");
-        assert_eq!(p.state()["outputs"], before["outputs"]);
-        // Nothing was done and then taken back.
-        assert_eq!(p.state()["edits"], before["edits"]);
-        assert_eq!(answer(p.local, "", "/changes", None), history);
+    // Undo does not move where the light is sent: a user takes back only their
+    // own, not what the computer chose after it.
+    p.here(&["output all artnet 127.0.0.2"]);
+    let sent = p.state()["outputs"].clone();
+    for line in ["undo", "redo"] {
+        assert_eq!(p.run(&change, &[line]), None, "{line}");
+        assert_eq!(p.state()["outputs"], sent);
     }
+    // Nor do they bring back what the computer took back.
+    p.here(&["undo all", "undo all"]);
+    let before = p.state();
+    assert_ne!(before["outputs"], sent);
+    let history = answer(p.local, "", "/changes", None);
+    let error = p.run(&change, &["redo"]).unwrap();
+    assert!(error.contains("you did yourself"), "{error}");
+    assert_eq!(p.state()["outputs"], before["outputs"]);
+    // Nothing was done and then taken back.
+    assert_eq!(p.state()["edits"], before["edits"]);
+    assert_eq!(answer(p.local, "", "/changes", None), history);
     assert_eq!(p.run(&change, &["f 1", "dimmer 3", "undo"]), None);
     // And what was said in the history says who.
     let changes = answer(p.local, "", "/changes", None).to_string();

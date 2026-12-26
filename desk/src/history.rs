@@ -57,10 +57,22 @@ pub struct Made {
     /// The id of the step that this one took back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takes: Option<u64>,
+    /// The others that it took back with that one, all of one movement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes_too: Vec<u64>,
+    /// The movement of a page that it is a piece of. All pieces of one are
+    /// taken back together.
+    #[serde(default, skip_serializing_if = "not_of_a_page")]
+    pub movement: Option<u64>,
 }
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+/// Such as a macro, which are counted anew at each start.
+fn not_of_a_page(movement: &Option<u64>) -> bool {
+    movement.is_none_or(|m| m >> 62 != 0)
 }
 
 fn is_false(b: &bool) -> bool {
@@ -73,6 +85,11 @@ pub fn now() -> u64 {
 }
 
 impl Made {
+    /// The ids of the steps that this one took back.
+    pub fn taken(&self) -> impl Iterator<Item = u64> + '_ {
+        self.takes.iter().chain(&self.takes_too).copied()
+    }
+
     /// One movement or press can do more than one thing.
     pub fn also(&mut self, what: &str) {
         let first = |text: &str| text.split(' ').next().map(str::to_string);
@@ -1088,6 +1105,21 @@ fn fragment(
     out
 }
 
+/// The steps that leave things as they were: each that took others back, and
+/// those, if all of them are here. `steps` are the latest first.
+fn cancelled<'a>(steps: impl Iterator<Item = &'a Made> + Clone) -> BTreeSet<u64> {
+    let ids: BTreeSet<u64> = steps.clone().map(|m| m.id).collect();
+    let mut cancelled = BTreeSet::new();
+    for made in steps {
+        let all = made.takes.is_some() && made.taken().all(|t| ids.contains(&t));
+        if all && !cancelled.contains(&made.id) {
+            cancelled.insert(made.id);
+            cancelled.extend(made.taken());
+        }
+    }
+    cancelled
+}
+
 /// What [`walk_back`] found.
 struct Found<'a> {
     /// What the step that is to be taken back changed.
@@ -1100,28 +1132,47 @@ struct Found<'a> {
     own_patch: bool,
 }
 
-/// Look at the steps that lead to the show now, back to the one with this id.
-/// `steps` are those that were done, the latest first.
+/// Look at the steps that lead to the show now, back to the oldest of those
+/// with these ids. `steps` are those that were done, the latest first.
+///
+/// What those changed is taken together. Another step between them may have
+/// changed a part before all of them did, but not between two that did.
 fn walk_back<'a>(
     now: &'a Show,
     rig: &Value,
-    id: u64,
+    ids: &BTreeSet<u64>,
     steps: impl Iterator<Item = Source<'a>>,
 ) -> Result<Found<'a>, Refused> {
     let lost = || Refused::new("the history does not fit the show");
+    let made_of = |source: &Source<'a>| match *source {
+        Source::State(_, made) => made,
+        Source::Kept(step) => &step.made,
+    };
+    let steps: Vec<Source> = steps.collect();
+    let found = steps.iter().filter(|s| ids.contains(&made_of(s).id));
+    if found.count() != ids.len() {
+        return Err(Refused::new("there is no such step"));
+    }
+    let oldest = steps.iter().rposition(|s| ids.contains(&made_of(s).id));
+    let steps = steps.into_iter().take(oldest.map_or(0, |i| i + 1));
+    let steps: Vec<Source> = steps.collect();
+    let others = steps.iter().map(made_of).filter(|m| !ids.contains(&m.id));
+    let cancelled = cancelled(others);
+
     // The show after the step that is looked at, as long as they are of this
     // run, and then as a file.
     let mut newer = now;
     let mut file: Option<Value> = None;
     let mut later = Vec::new();
     let mut then = BTreeMap::new();
+    let mut mine: BTreeMap<Part, (Option<Value>, Option<Value>)> = BTreeMap::new();
+    // What others changed before one of these that was seen already.
+    let mut between: BTreeMap<Part, &Made> = BTreeMap::new();
+    let mut own_patch = false;
     for source in steps {
-        let made = match source {
-            Source::State(_, made) => made,
-            Source::Kept(step) => &step.made,
-        };
-        let found = made.id == id;
-        let (parts, own_patch) = match source {
+        let made = made_of(&source);
+        let found = ids.contains(&made.id);
+        let (parts, had_patch) = match source {
             Source::State(show, _) => {
                 let (a, b) = differing(show, newer);
                 newer = show;
@@ -1144,23 +1195,38 @@ fn walk_back<'a>(
             }
         };
         if found {
-            return Ok(Found {
-                parts,
-                later,
-                then,
-                own_patch,
-            });
+            own_patch = had_patch;
+            for (part, was, is) in parts {
+                if let Some(other) = between.get(&part) {
+                    let split = split(plain(now), rig);
+                    let name = called(&part, [&split, &Value::Null]);
+                    return Err(Refused {
+                        by: Some(Box::new((*other).clone())),
+                        why: format!("which changed {name} too"),
+                    });
+                }
+                mine.entry(part).or_insert((None, is)).0 = was;
+            }
+            continue;
         }
-        let parts = parts.into_iter().map(|(part, was, _)| {
+        let mut kept = BTreeMap::new();
+        for (part, was, _) in parts {
             then.insert(part.clone(), was.clone());
-            (part, was)
-        });
-        later.push(Later {
-            made,
-            parts: parts.collect(),
-        });
+            if !mine.contains_key(&part) {
+                kept.insert(part, was);
+            } else if !cancelled.contains(&made.id) {
+                between.entry(part).or_insert(made);
+            }
+        }
+        later.push(Later { made, parts: kept });
     }
-    Err(Refused::new("there is no such step"))
+    let parts = mine.into_iter().map(|(part, (was, is))| (part, was, is));
+    Ok(Found {
+        parts: parts.collect(),
+        later,
+        then,
+        own_patch,
+    })
 }
 
 /// The most later steps that are tried one by one to find which makes the show
@@ -1187,16 +1253,8 @@ impl Back<'_> {
 
     /// That no later step changed what this one did. Cheap, so it comes first.
     fn not_changed_since(&self) -> Result<(), Refused> {
-        // A later step and the one that took it back leave things as they were.
         let later = &self.found.later;
-        let ids: BTreeSet<u64> = later.iter().map(|l| l.made.id).collect();
-        let mut cancelled = BTreeSet::new();
-        for step in later {
-            let taken = step.made.takes.filter(|t| ids.contains(t));
-            if let Some(taken) = taken.filter(|_| !cancelled.contains(&step.made.id)) {
-                cancelled.extend([step.made.id, taken]);
-            }
-        }
+        let cancelled = cancelled(later.iter().map(|l| l.made));
         for step in later.iter().filter(|l| !cancelled.contains(&l.made.id)) {
             if let Some(part) = step.parts.keys().find(|p| self.is_mine(p)) {
                 return Err(Refused {
@@ -1388,11 +1446,11 @@ impl Back<'_> {
 pub(crate) fn take_back<'a>(
     now: &'a Show,
     rig: &Value,
-    id: u64,
+    ids: &BTreeSet<u64>,
     steps: impl Iterator<Item = Source<'a>>,
     load: impl Fn(&str) -> Result<Show, String>,
 ) -> Result<Show, Refused> {
-    let found = walk_back(now, rig, id, steps)?;
+    let found = walk_back(now, rig, ids, steps)?;
     if found.parts.is_empty() {
         return Err(Refused::new("that step changed nothing in the show"));
     }
