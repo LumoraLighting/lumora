@@ -223,6 +223,58 @@ fn what_is_not_understood_is_named_and_left_out() {
 }
 
 #[test]
+fn a_change_is_found_by_its_moment_however_it_is_written() {
+    let series: &[&str] = &[
+        "UID:s",
+        "DTSTART;TZID=Europe/Copenhagen:20260105T190000",
+        "RRULE:FREQ=DAILY;COUNT=2",
+    ];
+    let moved: &[&str] = &[
+        "UID:s",
+        "RECURRENCE-ID;TZID=Europe/Copenhagen:20260106T190000",
+        "DTSTART:20260107T100000Z",
+    ];
+    let cancelled: &[&str] = &[
+        "UID:s",
+        "RECURRENCE-ID:20260106T180000Z",
+        "DTSTART:20260106T180000Z",
+        "STATUS:CANCELLED",
+    ];
+    for events in [[series, moved, cancelled], [series, cancelled, moved]] {
+        let found = calendar(&events);
+        assert_eq!(times(&found, "2026-01-01 00:00Z", 9), ["2026-01-05 19:00 "]);
+    }
+    let found = calendar(&[series, moved, moved]);
+    assert_eq!(times(&found, "2026-01-01 00:00Z", 9).len(), 2);
+}
+
+#[test]
+fn the_changes_of_a_series_that_is_left_out_are_left_out() {
+    let start = "DTSTART:20260101T100000Z";
+    let change: &[&str] = &["UID:s", "RECURRENCE-ID:20260102T100000Z", start];
+    let series: [&[&str]; 3] = [
+        &["UID:s", start, "RRULE:FREQ=HOURLY"],
+        &["UID:s", start, "STATUS:x", "STATUS:y"],
+        &["UID:s", start, "no colon here"],
+    ];
+    let nonsense: &[&str] = &["UID:s", "RECURRENCE-ID:nonsense", start];
+    let other: &[&str] = &["UID:s", "RECURRENCE-ID;VALUE=DATE:20260103", start];
+    let daily: &[&str] = &["UID:s", start, "RRULE:FREQ=DAILY"];
+    let mut files: Vec<Vec<&[&str]>> = series.iter().map(|s| vec![change, *s]).collect();
+    files.push(vec![change, daily, nonsense]);
+    files.push(vec![change, daily, other]);
+    for events in files {
+        let found = calendar(&events);
+        assert!(found.events.is_empty(), "{events:?}");
+        assert_eq!(found.left_out.len(), events.len(), "{events:?}");
+        // With no summary it is named by its UID.
+        assert!(found.left_out.iter().all(|l| l.what == "s"));
+    }
+    let found = calendar(&[&["RRULE:FREQ=DAILY"]]);
+    assert_eq!(found.left_out[0].what, "line 3");
+}
+
+#[test]
 fn a_broken_file() {
     let whole = file(&vevent(&["DTSTART:20260101T100000Z"]));
     for text in [

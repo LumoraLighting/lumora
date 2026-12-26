@@ -419,7 +419,10 @@ impl Rule {
                 .collect();
             dates = chosen.into_iter().collect();
         }
-        Some((dates, 1 + examined / 4))
+        // Every day is held against every item of the lists.
+        let items = (self.weekdays.len() + self.month_days.len()) as u64;
+        let work = examined * (4 + items) / 16 + self.positions.len() as u64;
+        Some((dates, 1 + work))
     }
 
     /// The dates of a month that the rule chooses.
@@ -961,10 +964,15 @@ fn event(block: &Block, head: &Read, name: &str, dates: &mut usize) -> Result<Ev
 
 impl Calendar {
     fn leave(&mut self, line: usize, what: &str, why: &str) {
+        let what = if what.is_empty() {
+            format!("line {line}")
+        } else {
+            short(what)
+        };
         if self.left_out.len() < MAX_LEFT_OUT {
             self.left_out.push(LeftOut {
                 line,
-                what: short(what),
+                what,
                 why: why.to_string(),
             });
         } else {
@@ -983,7 +991,8 @@ pub fn read(bytes: &[u8]) -> Result<Calendar, String> {
 
     // The series first, then the changed times of each.
     let mut series: BTreeMap<String, (u32, usize)> = BTreeMap::new();
-    let mut changes: BTreeMap<(String, DateTime), (u32, usize)> = BTreeMap::new();
+    // By the moment, however it is written.
+    let mut changes: BTreeMap<(String, Stamp), ((u32, bool), usize)> = BTreeMap::new();
     let mut heads = Vec::new();
     // Series of which some change cannot be placed.
     let mut unsure = BTreeSet::new();
@@ -994,28 +1003,29 @@ pub fn read(bytes: &[u8]) -> Result<Calendar, String> {
         match &head {
             Ok(head) if head.uid.is_empty() => {}
             Ok(head) => {
-                let entry = match &head.id {
-                    Some(id) => changes.entry((head.uid.clone(), id.0)),
-                    None => {
-                        let best = series.entry(head.uid.clone()).or_insert((head.sequence, i));
-                        if head.sequence > best.0 {
-                            *best = (head.sequence, i);
-                        }
-                        heads.push((name, Ok(())));
-                        continue;
+                let Some((at, zone)) = &head.id else {
+                    let best = series.entry(head.uid.clone()).or_insert((head.sequence, i));
+                    if head.sequence > best.0 {
+                        *best = (head.sequence, i);
                     }
+                    heads.push((name, Ok(())));
+                    continue;
                 };
-                let best = entry.or_insert((head.sequence, i));
-                if head.sequence >= best.0 {
-                    *best = (head.sequence, i);
+                // A time out of range has no key, and is named further down.
+                if let Ok(stamp) = key(*at, zone, zone) {
+                    // Of two that are as new, a cancellation holds.
+                    let rank = (head.sequence, head.cancelled);
+                    let best = changes
+                        .entry((head.uid.clone(), stamp))
+                        .or_insert((rank, i));
+                    if rank >= best.0 {
+                        *best = (rank, i);
+                    }
                 }
             }
             Err(why) => {
-                let uid = block.lines.iter().find(|l| l.name == "UID");
-                // Of a broken one it is not known whether it is a change.
-                let changed = block.lines.iter().any(|l| l.name == "RECURRENCE-ID");
-                if let (Some(uid), true) = (uid, changed || block.broken.is_some()) {
-                    unsure.insert(uid.value.trim().to_string());
+                for line in block.lines.iter().filter(|l| l.name == "UID") {
+                    unsure.insert(line.value.trim().to_string());
                 }
                 heads.push((name, Err(why.clone())));
                 continue;
@@ -1030,15 +1040,41 @@ pub fn read(bytes: &[u8]) -> Result<Calendar, String> {
     for (i, (block, (name, ok))) in blocks.iter().zip(&heads).enumerate() {
         match ok.clone().and_then(|()| head(block)) {
             Ok(head) => read_blocks.push((i, block, name, head)),
-            Err(why) => calendar.leave(block.line, name, &why),
+            Err(why) => {
+                let uid = block.lines.iter().find(|l| l.name == "UID");
+                let uid = uid.map_or("", |l| l.value.trim());
+                let what = if name.is_empty() { uid } else { name };
+                calendar.leave(block.line, what, &why);
+            }
         }
     }
     // Series before changes, wherever they stand in the file.
     read_blocks.sort_by_key(|(i, _, _, head)| (head.id.is_some(), *i));
     let mut cancelled = BTreeSet::new();
-    // Series that turn out to have a change that cannot be placed.
+    // Series that are left out, with all their changes.
+    let mut gone: BTreeSet<&str> = unsure.iter().map(String::as_str).collect();
+    // Those of them that were read before this was known.
     let mut dropped = BTreeSet::new();
-    for (i, block, name, head) in &read_blocks {
+    let first_change = read_blocks.partition_point(|r| r.3.id.is_none());
+    for (n, (i, block, name, head)) in read_blocks.iter().enumerate() {
+        // All series are read: see whether each change can be placed.
+        if n == first_change {
+            for (_, _, _, head) in &read_blocks[n..] {
+                let (Some((at, zone)), Some(&master)) = (&head.id, masters.get(head.uid.as_str()))
+                else {
+                    continue;
+                };
+                if let Err(why) = key(*at, zone, &calendar.events[master].zone) {
+                    if dropped.insert(master) {
+                        gone.insert(&head.uid);
+                        let line = blocks[series[&head.uid].1].line;
+                        let name = calendar.events[master].name.clone();
+                        let what = if name.is_empty() { &head.uid } else { &name };
+                        calendar.leave(line, what, &why);
+                    }
+                }
+            }
+        }
         let what = if name.is_empty() { &head.uid } else { *name };
         let known = !head.uid.is_empty();
         if head.id.is_none() {
@@ -1050,7 +1086,7 @@ pub fn read(bytes: &[u8]) -> Result<Calendar, String> {
                 cancelled.insert(head.uid.as_str());
                 continue;
             }
-            if unsure.contains(&head.uid) {
+            if gone.contains(head.uid.as_str()) {
                 calendar.leave(block.line, what, "a change to it cannot be read");
                 continue;
             }
@@ -1067,30 +1103,36 @@ pub fn read(bytes: &[u8]) -> Result<Calendar, String> {
                     }
                     calendar.events.push(event);
                 }
-                Err(why) => calendar.leave(block.line, what, &why),
+                Err(why) => {
+                    if known {
+                        gone.insert(&head.uid);
+                    }
+                    calendar.leave(block.line, what, &why);
+                }
             }
             continue;
         };
-        if known && changes.get(&(head.uid.clone(), *at)).map(|c| c.1) != Some(*i) {
+        let newest = key(*at, zone, zone)
+            .ok()
+            .and_then(|stamp| changes.get(&(head.uid.clone(), stamp)));
+        if known && newest.is_some_and(|c| c.1 != *i) {
             continue;
         }
         // The time it replaces is not to be, even if the new one is unreadable.
         let mut replaces = None;
         if let Some(&master) = masters.get(head.uid.as_str()) {
             let master = &mut calendar.events[master];
-            match key(*at, zone, &master.zone) {
-                Ok(stamp) => {
-                    master.except.insert(stamp);
-                    replaces = Some(stamp);
-                }
-                Err(why) => {
-                    dropped.insert(masters[head.uid.as_str()]);
-                    calendar.leave(block.line, what, &why);
-                    continue;
-                }
+            // One that cannot be placed has its series left out, see above.
+            if let Ok(stamp) = key(*at, zone, &master.zone) {
+                master.except.insert(stamp);
+                replaces = Some(stamp);
             }
         }
         if head.cancelled || cancels || cancelled.contains(head.uid.as_str()) {
+            continue;
+        }
+        if gone.contains(head.uid.as_str()) {
+            calendar.leave(block.line, what, "its series is left out");
             continue;
         }
         match made {
