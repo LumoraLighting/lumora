@@ -323,7 +323,7 @@ impl Apps {
         match want {
             Want::Hello => Ok(json!({ "name": name, "may": app.may })),
             Want::Actions => Ok(actions_for(app.may)),
-            Want::Look(path) => look(runner, &path, file),
+            Want::Look(path) => look(runner, name, &path, file),
             Want::Run { lines, task } => {
                 if lines.len() > MAX_LINES {
                     return Err(format!("at most {MAX_LINES} commands at a time"));
@@ -378,8 +378,8 @@ fn actions_for(may: Right) -> Value {
 }
 
 /// What is on the page, and in `show` all that the show file has.
-fn look(runner: &Runner, path: &str, file: Option<&Path>) -> Result<Value, String> {
-    let mut all = runner.view(0)?;
+fn look(runner: &mut Runner, name: &str, path: &str, file: Option<&Path>) -> Result<Value, String> {
+    let mut all = runner.view_for_program(name, 0)?;
     let parts: &mut Map<String, Value> = all.as_object_mut().ok_or("nothing to show")?;
     // The first are for the page alone, and the last is in the show.
     for part in ["buttons", "wrong", "users", "limits", "locks", "pages"] {

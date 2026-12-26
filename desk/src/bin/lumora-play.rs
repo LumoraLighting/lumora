@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lumora_desk::apps::{Apps, Right};
+use lumora_desk::apps::{self, Apps, Right};
 use lumora_desk::autosave::{self, write_file, Found, Writer};
 use lumora_desk::colour_library::{self, Library};
 use lumora_desk::controls::Feed;
@@ -359,6 +359,23 @@ fn order_osc(
 }
 
 /// Where `save` or `save FILE` goes. Another show is never overwritten.
+/// Also drops what a program that was removed had in the runner.
+fn order_apps(
+    apps: &mut Apps,
+    runner: &mut Runner,
+    order: apps::Order,
+) -> Result<(String, Option<String>), String> {
+    let removed = match &order {
+        apps::Order::Remove(name) => Some(name.clone()),
+        _ => None,
+    };
+    let done = apps.order(order)?;
+    if let Some(name) = removed {
+        runner.forget_program(&name);
+    }
+    Ok(done)
+}
+
 fn order_users(
     users: &Users,
     runner: &mut Runner,
@@ -1776,7 +1793,7 @@ fn desk(
                                 done
                             }
                             Reply::Apps(order) => {
-                                let (text, new) = apps.order(order)?;
+                                let (text, new) = order_apps(&mut apps, &mut runner, order)?;
                                 key = new;
                                 Ok(text)
                             }
@@ -1910,7 +1927,7 @@ fn desk(
                         Ok(reply) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
                     },
-                    Ok(Reply::Apps(order)) => match apps.order(order) {
+                    Ok(Reply::Apps(order)) => match order_apps(&mut apps, &mut runner, order) {
                         Ok((reply, _)) => println!("{reply}"),
                         Err(e) => println!("error: {e}"),
                     },

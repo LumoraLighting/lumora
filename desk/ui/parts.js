@@ -2037,8 +2037,11 @@ function gelsPart(body) {
   const swatches = make("div", "swatches");
   const chosen = make("p");
   chosen.role = "status";
+  const rest = make("p", "about");
   const about = make("p", "about", "Choosing changes no light. Screen colours are a guide: a clear filter in 3200 K light is shown as white.");
-  box.append(top, swatches, chosen, about);
+  const foot = make("div");
+  foot.append(rest, chosen, about);
+  box.append(top, swatches, foot);
   body.append(box);
   const words = (f) => `${f.number} ${f.name}`;
   let books;
@@ -2056,6 +2059,9 @@ function gelsPart(body) {
       if (document.activeElement !== find) find.value = gels.find;
       for (const b of sorts) b.ariaPressed = b.value === gels.sort;
     }
+    const more = gels.found > gels.filters.length;
+    rest.hidden = !more;
+    setText(rest, more ? `The first ${gels.filters.length} of ${gels.found} filters are shown. Search to find the others.` : "");
     const now = JSON.stringify([gels.book, gels.filters]);
     if (now !== listed) {
       listed = now;

@@ -447,8 +447,21 @@ impl GelSort {
     ];
 }
 
-/// A book as it was, and the screen colour of each of its filters, by number.
-type Swatches = (Book, HashMap<String, Option<String>>);
+/// The filters that the Gels part is told at most.
+pub const GELS_SHOWN: usize = 200;
+/// The lists of filters that are kept, for as many who look at others.
+const GELS_KEPT: usize = 64;
+
+/// All that the Gels part of one is built from.
+#[derive(PartialEq, Eq, Hash)]
+struct GelsOf {
+    /// See [`colour_library::Library::generation`].
+    library: u64,
+    book: String,
+    find: String,
+    sort: &'static str,
+    chosen: Option<(String, String)>,
+}
 
 /// The colour of a filter for the screen, such as `#ff8000`. `None` without a
 /// curve. It is what the filter lets through of the 3200 K reference, scaled in
@@ -529,8 +542,8 @@ pub struct Runner {
     linked: RefCell<Option<Linked>>,
     /// Of those who have used the Gels part.
     gel_choices: Vec<(Person, GelChoice)>,
-    /// Kept, as they take long to work out. By the name of the book.
-    swatches: RefCell<BTreeMap<String, Swatches>>,
+    /// What the Gels part was told, as the colours take long to work out.
+    gels_built: RefCell<HashMap<GelsOf, Arc<Value>>>,
     /// The places and dimmers of the patch, for [`Runner::picture`], by the
     /// revision that they are for.
     places: RefCell<Option<(u64, Renderer)>>,
@@ -931,7 +944,7 @@ impl Runner {
             rested: None,
             linked: RefCell::new(None),
             gel_choices: Vec::new(),
-            swatches: RefCell::default(),
+            gels_built: RefCell::default(),
             places: RefCell::new(None),
             fade,
         };
@@ -4288,60 +4301,86 @@ impl Runner {
         Ok(reply)
     }
 
+    /// Drop what a program that was removed had here.
+    pub fn forget_program(&mut self, name: &str) {
+        let gone = Person::Program(name.to_string());
+        self.gel_choices.retain(|(who, _)| !who.is(&gone));
+    }
+
+    /// [`Runner::view`] as the program `name` sees it, with its own choice in
+    /// the Gels part.
+    pub(crate) fn view_for_program(&mut self, name: &str, now_us: i64) -> Result<Value, String> {
+        let made = self.editor.made().clone();
+        self.editor.set_from(&format!("app {name}"));
+        self.editor.set_user(false);
+        let view = self.view(now_us);
+        self.editor.set_made(made);
+        view
+    }
+
     /// What the Gels part of the one who looks shows: the names of the books,
-    /// and of one book the filters that are searched for, in their order. No
-    /// curves.
-    fn gels_view(&self) -> Value {
+    /// and of one book the filters that are searched for, in their order, at
+    /// most [`GELS_SHOWN`] of them. No curves. It is built anew only when
+    /// something that it is built from has changed.
+    fn gels_view(&self) -> Arc<Value> {
         let library = self.editor.colour_library();
         let who = Person::of(self.editor.made());
         let none = GelChoice::default();
         let mine = self.gel_choices.iter().find(|(one, _)| one.is(&who));
         let choice = mine.map_or(&none, |(_, choice)| choice);
-        let book = library.book(&choice.book);
-        let book = book.or_else(|| library.books().next());
         let (_, sort, order) = GelSort::ALL[choice.sort as usize];
-        let mut swatches = self.swatches.borrow_mut();
-        let mut colours = |book: &Book| {
-            let kept = swatches.get(book.name());
-            if kept.is_none_or(|(was, _)| was != book) {
-                let all = book.filters().iter();
-                let all = all.map(|f| (f.number().to_string(), swatch(f.curve())));
-                let made = (book.clone(), all.collect());
-                swatches.insert(book.name().to_string(), made);
-            }
-            swatches[book.name()].1.clone()
+        let of = GelsOf {
+            library: library.generation(),
+            book: choice.book.clone(),
+            find: choice.find.clone(),
+            sort,
+            chosen: choice.chosen.clone(),
         };
-        let one = |f: &gels::Filter, colours: &HashMap<String, Option<String>>| {
+        let mut built = self.gels_built.borrow_mut();
+        if let Some(view) = built.get(&of) {
+            return view.clone();
+        }
+        let one = |f: &gels::Filter| {
             json!({
                 "number": f.number(),
                 "name": f.name(),
-                "colour": colours.get(f.number()),
+                "colour": swatch(f.curve()),
             })
         };
-        let filters: Vec<Value> = book.map_or_else(Vec::new, |book| {
-            let colours = colours(book);
+        let book = library.book(&choice.book);
+        let book = book.or_else(|| library.books().next());
+        let (filters, found) = book.map_or_else(Default::default, |book| {
             let found = book.search(&choice.find);
             let found: HashSet<&str> = found.iter().map(|f| f.number()).collect();
             let all = book.sorted(order).into_iter();
             let all = all.filter(|f| found.contains(f.number()));
-            all.map(|f| one(f, &colours)).collect()
+            let shown: Vec<Value> = all.take(GELS_SHOWN).map(one).collect();
+            (shown, found.len())
         });
         // Also when it is not among those, as long as it is there.
         let chosen = choice.chosen.as_ref().and_then(|(name, number)| {
             let book = library.book(name)?;
             let filter = book.filters().iter().find(|f| f.number() == number)?;
-            let mut chosen = one(filter, &colours(book));
+            let mut chosen = one(filter);
             chosen["book"] = json!(book.name());
             Some(chosen)
         });
-        json!({
+        let view = Arc::new(json!({
             "books": library.books().map(Book::name).collect::<Vec<_>>(),
             "book": book.map(Book::name),
             "find": choice.find,
             "sort": sort,
             "filters": filters,
+            "found": found,
             "chosen": chosen,
-        })
+        }));
+        // Those of an older library are of no use any more.
+        built.retain(|kept, _| kept.library == of.library);
+        if built.len() >= GELS_KEPT {
+            built.clear();
+        }
+        built.insert(of, view.clone());
+        view
     }
 
     /// Everything a control page shows. Levels are 0 to 65535.
@@ -4726,7 +4765,7 @@ impl Runner {
             "targets": show.targets.iter().map(target).collect::<Vec<_>>(),
             "macros": macros,
             "midi": self.midi_view(),
-            "gels": self.gels_view(),
+            "gels": Value::clone(&self.gels_view()),
             "sound": self.sound_view(),
             "controls": self.controls_view(),
             "songs": show.songs.iter().map(|s| json!({

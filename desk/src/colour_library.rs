@@ -30,6 +30,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumora_engine::profile::Profile;
 
@@ -61,6 +62,7 @@ pub struct Library {
     books: BTreeMap<String, Book>,
     lamps: BTreeMap<Kind, LampData>,
     problems: Vec<String>,
+    generation: u64,
 }
 
 impl Library {
@@ -72,7 +74,9 @@ impl Library {
     /// Read the library in `folder`. This never fails: what cannot be used is
     /// in [`Library::problems`], and a missing folder is an empty library.
     pub fn read(folder: &Path) -> Self {
+        static READS: AtomicU64 = AtomicU64::new(1);
         let mut library = Library {
+            generation: READS.fetch_add(1, Ordering::Relaxed),
             folder: Some(folder.to_path_buf()),
             ..Library::default()
         };
@@ -127,6 +131,12 @@ impl Library {
     /// The folder that was read, whether it is there or not.
     pub fn folder(&self) -> Option<&Path> {
         self.folder.as_deref()
+    }
+
+    /// Another for each time that a folder is read, and 0 for the empty
+    /// library of no show. So what was made from a library can be kept.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// What was left out and why, each with the path.

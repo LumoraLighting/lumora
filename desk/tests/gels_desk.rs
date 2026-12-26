@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use lumora_desk::apps::{needs, Right};
-use lumora_desk::runner::{Reply, Runner};
+use lumora_desk::apps::{needs, order as app, Apps, Right, Want};
+use lumora_desk::runner::{Reply, Runner, GELS_SHOWN};
 use lumora_desk::spectra::{Emitter, LampData, Quality};
 use lumora_desk::users::{order, Users};
 use lumora_engine::profile::Profile;
@@ -531,4 +531,55 @@ fn each_user_has_their_own_choice() {
     assert_eq!(told(&r)["sort"], "number");
     r.forget_user("Kim");
     assert_eq!(theirs(&mut r, "Kim")["chosen"], json!(null));
+}
+
+#[test]
+fn a_program_sees_its_own_choice() {
+    let mut r = books("program");
+    say(&mut r, "gels choose EX1");
+    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gels-desk-program-apps");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let mut apps = Apps::open(&home).0;
+    let (_, key) = apps.order(app("Ai look").unwrap().unwrap()).unwrap();
+    let key = key.unwrap();
+    let ask = |apps: &mut Apps, r: &mut Runner, want| apps.answer(&key, want, r, None).unwrap();
+    let look = || Want::Look("/gels".into());
+    assert_eq!(ask(&mut apps, &mut r, look())["chosen"], json!(null));
+    let lines = vec!["gels choose EX3".to_string()];
+    ask(&mut apps, &mut r, Want::Run { lines, task: None });
+    assert_eq!(ask(&mut apps, &mut r, look())["chosen"]["number"], "EX3");
+    assert_eq!(told(&r)["chosen"]["number"], "EX1");
+    // Removed, and let in again under the name, it starts anew.
+    r.forget_program("ai");
+    assert_eq!(ask(&mut apps, &mut r, look())["chosen"], json!(null));
+}
+
+#[test]
+fn a_large_book_is_told_in_part_and_anew_when_read_again() {
+    let mut r = books("large");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gels-desk-large");
+    let write = |name: &str| {
+        let filters: Vec<_> = (1..=GELS_SHOWN + 50)
+            .map(|i| json!({"number": i.to_string(), "name": name, "source": "made up"}))
+            .collect();
+        let book = json!({"revision": 1, "name": "Aa", "filters": filters});
+        std::fs::write(dir.join("colour/books/large.json"), book.to_string()).unwrap();
+    };
+    write("made up");
+    r.reread_colours();
+    let gels = told(&r);
+    assert_eq!(numbers(&gels).len(), GELS_SHOWN);
+    assert_eq!(gels["found"], GELS_SHOWN + 50);
+    // The others are found by search, and can be chosen.
+    say(&mut r, "gels find 25");
+    assert!(numbers(&told(&r)).contains(&"250"));
+    say(&mut r, "gels find");
+    say(&mut r, "gels choose 250");
+    assert_eq!(told(&r)["chosen"]["number"], "250");
+
+    write("other");
+    assert_eq!(told(&r)["filters"][0]["name"], "made up");
+    r.reread_colours();
+    assert_eq!(told(&r)["filters"][0]["name"], "other");
 }
