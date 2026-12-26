@@ -140,6 +140,12 @@ fn a_file_that_is_wrong_is_refused() {
         refused(|f| f["filters"][4]["number"] = json!("a2")),
         "twice",
     );
+    for spaced in [" 10", "10 ", "\u{a0}10"] {
+        says(
+            refused(|f| f["filters"][1]["number"] = json!(spaced)),
+            "space around",
+        );
+    }
     let curve = |points: Value| refused(|f| f["filters"][0]["curve"] = points);
     says(curve(json!([[400, 0.5]])), "fewer than two");
     says(curve(json!([[359, 0], [400, 1]])), "outside 360 to 830");

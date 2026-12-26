@@ -88,6 +88,10 @@ impl Filter {
         curve: Option<Vec<(f64, f64)>>,
     ) -> Result<Self, String> {
         text("the number", &number, MAX_NUMBER)?;
+        // Else " 10" could stand beside "10".
+        if number.trim() != number {
+            return Err("the number has space around it".into());
+        }
         text("the name", &name, MAX_TEXT)?;
         text("the source", &source, MAX_TEXT)?;
         if let Some(points) = &curve {
