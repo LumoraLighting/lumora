@@ -16,8 +16,9 @@
 //! apart by the last frame number before a new second, so nothing is given
 //! until one second has turned over. It is remembered over a break of less than
 //! a second if the frames are still as long, to within 3 %. The length of a
-//! frame then tells 29.97 from 30, and 23.976 from 24. Away from normal speed
-//! it cannot, and 30 or 24 is given; the numbers are the same either way.
+//! frame, measured over six or more, then tells 29.97 from 30, and 23.976 from
+//! 24. Away from normal speed it cannot, and 30 or 24 is given; the numbers are
+//! the same either way.
 
 use crate::timecode::{Rate, Timecode};
 
@@ -147,6 +148,8 @@ pub struct Decoder {
     count: Option<u8>,
     /// Where the run of following frames began, and how many came after.
     run: (f64, u32),
+    /// Whether the frames are 1001/1000 long, as 29.97 and 23.976 are.
+    slow: Option<bool>,
 }
 
 impl Decoder {
@@ -170,6 +173,7 @@ impl Decoder {
             last: None,
             count: None,
             run: (0.0, 0),
+            slow: None,
         }
     }
 
@@ -284,6 +288,7 @@ impl Decoder {
             // A break. What was known holds only if little else has changed.
             if since > self.sample_rate + length || (length / last.length - 1.0).abs() > 0.03 {
                 self.count = None;
+                self.slow = None;
             }
             self.run = (end, 0);
             return None;
@@ -292,14 +297,19 @@ impl Decoder {
         // Start measuring afresh when the speed moves, and now and then.
         let (start, frames) = self.run;
         let mean = (last.end - start) / f64::from(frames.max(1));
-        let steady = (since - mean).abs() < 2.0 + 0.002 * mean;
+        let steady = (since - mean).abs() < 2.0 + 0.001 * mean;
         self.run = match frames {
             0 => (last.end, 1),
             1..=127 if steady => (start, frames + 1),
-            _ => (last.end, 1),
+            _ if steady => (last.end, 1),
+            // Not measured: a sample may have been lost or doubled in it.
+            _ => (end, 0),
         };
 
         if turned.is_some() {
+            if self.count != turned {
+                self.slow = None;
+            }
             self.count = turned;
         }
         if digits.drop {
@@ -307,9 +317,11 @@ impl Decoder {
         }
         if self.count.is_some_and(|count| digits.frames >= count) {
             self.count = None;
+            self.slow = None;
         }
+        self.measure();
 
-        let rate = self.rate(digits.drop, end)?;
+        let rate = self.rate(digits.drop)?;
         // `Digits::read` has refused all that `new` would, so this does not
         // fail, and so does not allocate its message.
         let time = Timecode::new(
@@ -327,22 +339,32 @@ impl Decoder {
         })
     }
 
-    fn rate(&self, drop: bool, end: f64) -> Option<Rate> {
+    /// Tells the whole rates from those 1000/1001 of them, once the run is
+    /// long enough that a sample or two cannot. Until then the last answer
+    /// holds.
+    fn measure(&mut self) {
+        let (start, frames) = self.run;
+        let (Some(count), Some(last)) = (self.count, self.last) else {
+            return;
+        };
+        if frames >= 6 {
+            let a_second = self.sample_rate * f64::from(frames) / (last.end - start);
+            // 1000/1001 of the whole rate is 0.999.
+            let part = a_second / f64::from(count);
+            self.slow = Some(part > 0.9975 && part < 0.9995);
+        }
+    }
+
+    fn rate(&self, drop: bool) -> Option<Rate> {
         if drop {
             return Some(Rate::Fps29_97Drop);
         }
-        let count = self.count?;
-        let (start, frames) = self.run;
-        let a_second = self.sample_rate * f64::from(frames) / (end - start);
-        // 1000/1001 of the whole rate is 0.999.
-        let part = a_second / f64::from(count);
-        let slow = part > 0.9975 && part < 0.9995;
-        match count {
-            24 if slow => Some(Rate::Fps23_976),
-            24 => Some(Rate::Fps24),
-            25 => Some(Rate::Fps25),
-            30 if slow => Some(Rate::Fps29_97),
-            30 => Some(Rate::Fps30),
+        match (self.count?, self.slow) {
+            (25, _) => Some(Rate::Fps25),
+            (24, Some(true)) => Some(Rate::Fps23_976),
+            (24, Some(false)) => Some(Rate::Fps24),
+            (30, Some(true)) => Some(Rate::Fps29_97),
+            (30, Some(false)) => Some(Rate::Fps30),
             _ => None,
         }
     }

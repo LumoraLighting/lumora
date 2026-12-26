@@ -327,3 +327,42 @@ fn blocks_of_any_size_bad_samples_and_no_allocation() {
     decoder.push(&made.samples, |_| again += 1);
     assert!(again >= 37, "{again}");
 }
+
+#[test]
+fn dropped_and_inserted_samples_do_not_change_the_rate() {
+    for rate in RATES {
+        for sample_rate in [44_100, 48_000, 192_000] {
+            let made = signal(start(rate), 300, sample_rate, 1.0, 0.5);
+            let frame = (made.frames[1].1 - made.frames[0].1) as usize;
+            for slip in [-40_isize, -5, -1, 1, 5, 40] {
+                // Early, around the new second, and about each new run.
+                for at in [1, 5, 7, 20, 128, 129, 131, 257] {
+                    let mut samples = made.samples.clone();
+                    let here = made.frames[at].1 as usize + frame / 2;
+                    let count = slip.unsigned_abs();
+                    if slip < 0 {
+                        samples.drain(here..here + count);
+                    } else {
+                        let copy = vec![samples[here]; count];
+                        samples.splice(here..here, copy);
+                    }
+                    let what = format!(
+                        "{} at {sample_rate}, {slip} in frame {}",
+                        rate.name(),
+                        at + 1
+                    );
+                    let found = read(&samples, sample_rate);
+                    for p in &found {
+                        assert_eq!(p.time.rate(), rate, "{what}: {}", p.time);
+                        assert!(
+                            made.frames.iter().any(|f| f.0 == p.time),
+                            "{what}: {}",
+                            p.time
+                        );
+                    }
+                    assert!(found.len() > 260, "{what}: {}", found.len());
+                }
+            }
+        }
+    }
+}
