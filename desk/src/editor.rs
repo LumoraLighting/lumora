@@ -2994,8 +2994,13 @@ impl Editor {
             0 => "",
             _ => " (estimate)",
         };
+        let dark = match found.dark {
+            0 => String::new(),
+            1 => ". 1 part is set dark, as it cannot mix colours".into(),
+            n => format!(". {n} parts are set dark, as they cannot mix colours"),
+        };
         let reply = format!(
-            "{} {} from {}: lowest score {:.0}{estimate}. {} selected, {} estimated, {} skipped",
+            "{} {} from {}: lowest score {:.0}{estimate}. {} selected, {} estimated, {} skipped{dark}",
             filter.number(),
             filter.name(),
             book.name(),

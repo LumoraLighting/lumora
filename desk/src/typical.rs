@@ -81,6 +81,11 @@ const TABLE: [Typical; 15] = [
     typical("uv", 0.6, &[peak(365.0, 10.0, 1.0)]),
 ];
 
+/// Whether this is the name of an emitter in the table, without cell and number.
+pub(crate) fn knows(name: &str) -> bool {
+    TABLE.iter().any(|typical| typical.name == name)
+}
+
 /// The colour data of a lamp type and which it is.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColourData<'a> {

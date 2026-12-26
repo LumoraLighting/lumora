@@ -6,14 +6,17 @@
 //! an attribute that the profile lists as inverted, such as the cyan that is
 //! red light, the value is the complement.
 //!
-//! An attribute that gives light and is not in the data is set dark, so that
-//! nothing from before shines with the filter. A lamp that cannot mix colours,
-//! also one with inks, gets nothing at all.
+//! Cells, and what is on the whole unit, are mixed by the emitters they have:
+//! those with the same ones together. What cannot mix colours, fewer than two
+//! coloured emitters, is set dark, and so is an attribute that gives light and
+//! is not in the data: nothing from before shines with the filter. A lamp of
+//! which nothing can mix, also one with inks, gets nothing at all.
+//!
+//! Data sets only what has the name of an emitter.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use lumora_engine::cells;
-use lumora_engine::cues;
 use lumora_engine::playback::Key;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig;
@@ -23,28 +26,7 @@ use crate::colour_library::{self, Library};
 use crate::gels::Filter;
 use crate::mix;
 use crate::spectra::{Emitter, LampData};
-use crate::typical::{colour_data, ColourData};
-
-/// Attributes that are light of their own, by their names without cell and
-/// number. Cyan, magenta and yellow are too when they are inverted.
-const LIGHTS: [&str; 16] = [
-    "red",
-    "green",
-    "blue",
-    "white",
-    "warm_white",
-    "cool_white",
-    "amber",
-    "lime",
-    "light_blue",
-    "cyan_led",
-    "blue_green",
-    "purple",
-    "pink",
-    "magenta_led",
-    "yellow_led",
-    "uv",
-];
+use crate::typical::{self, colour_data, ColourData};
 
 /// What a filter does to the selected lamps.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +41,9 @@ pub struct Matched {
     pub estimated: usize,
     /// Lamps that get nothing.
     pub skipped: usize,
+    /// Cells, or whole units beside their cells, that are set dark in the
+    /// lamps that get values, as they cannot mix colours.
+    pub dark: usize,
 }
 
 /// The mix of one type, by attribute without its cell.
@@ -96,8 +81,9 @@ pub fn match_selection<'a>(
         selected: units.len(),
         estimated: 0,
         skipped: 0,
+        dark: 0,
     };
-    // Each type is mixed once for the emitters that are selected.
+    // Each type is mixed once for each set of emitters.
     let mut mixed: BTreeMap<(*const Profile, BTreeSet<String>), Option<Levels>> = BTreeMap::new();
     for (unit, cells_of) in units {
         let Some(profile) = profile(unit) else {
@@ -108,37 +94,55 @@ pub fn match_selection<'a>(
             let cell = cells::split(name).map(|(_, cell)| cell);
             cells_of.contains(&None) || cell.is_some() && cells_of.contains(&cell)
         };
-        let names = profile.names();
-        let there: Vec<&str> = names
-            .filter(|name| selected(name) && rig::takes(profile, name))
-            .collect();
-        let plain_names = there.iter().map(|name| plain(name).to_string()).collect();
-        let levels = mixed
-            .entry((std::ptr::from_ref(profile), plain_names))
-            .or_insert_with_key(|(_, names)| levels(library, profile, names, &target));
-        let Some(levels) = levels else {
+        let inverted = inverted(profile);
+        // The lights of each cell, and those of the whole unit as `None`.
+        let mut places: BTreeMap<Option<u64>, Vec<&str>> = BTreeMap::new();
+        for name in profile.names() {
+            let light = gives_light(plain(name), inverted.contains(name));
+            if light && selected(name) && rig::takes(profile, name) {
+                let cell = cells::split(name).map(|(_, cell)| cell);
+                places.entry(cell).or_default().push(name);
+            }
+        }
+        let mut values = Vec::new();
+        let mut dark = 0;
+        let mut mixes = false;
+        let mut estimate = false;
+        for names in places.into_values() {
+            let emitters = names
+                .iter()
+                .filter(|name| is_emitter(plain(name), inverted.contains(**name)))
+                .map(|name| plain(name).to_string())
+                .collect();
+            let found = mixed
+                .entry((std::ptr::from_ref(profile), emitters))
+                .or_insert_with_key(|(_, emitters)| levels(library, profile, emitters, &target));
+            match found {
+                Some(found) => {
+                    mixes = true;
+                    estimate |= found.estimate;
+                    matched.score = matched.score.min(found.score);
+                }
+                None => dark += 1,
+            }
+            for name in names {
+                let level = found.as_ref().and_then(|f| f.levels.get(plain(name)));
+                let light = level.copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let value = (light * f64::from(u16::MAX)).round() as u16;
+                let value = match inverted.contains(name) {
+                    true => u16::MAX - value,
+                    false => value,
+                };
+                values.push(((unit.to_string(), name.to_string()), value));
+            }
+        }
+        if !mixes {
             matched.skipped += 1;
             continue;
-        };
-        let inverted = inverted(profile);
-        for name in there {
-            let plain = plain(name);
-            let light = match levels.levels.get(plain) {
-                Some(&level) => level,
-                None if gives_light(plain, inverted.contains(name)) => 0.0,
-                None => continue,
-            };
-            let value = (light.clamp(0.0, 1.0) * f64::from(u16::MAX)).round() as u16;
-            let value = match inverted.contains(name) {
-                true => u16::MAX - value,
-                false => value,
-            };
-            matched
-                .values
-                .insert((unit.to_string(), name.to_string()), value);
         }
-        matched.score = matched.score.min(levels.score);
-        matched.estimated += usize::from(levels.estimate);
+        matched.values.extend(values);
+        matched.dark += dark;
+        matched.estimated += usize::from(estimate);
     }
     if matched.skipped == matched.selected {
         return Err("none of the selected units can mix colours".into());
@@ -157,11 +161,11 @@ fn levels(
     let data = colour_data(library, profile)?;
     let estimate = matches!(data, ColourData::Estimate(_));
     let data = data.data();
-    // The data of a library can name more than the lamp has, or has selected.
+    // The data of a library can name more than is here.
     let mut emitters: BTreeMap<&str, Emitter> = BTreeMap::new();
     for emitter in data.emitters() {
         let name = plain(&emitter.attribute);
-        if names.contains(name) && can_be_emitter(name) {
+        if names.contains(name) {
             emitters.entry(name).or_insert_with(|| Emitter {
                 attribute: name.to_string(),
                 ..emitter.clone()
@@ -201,23 +205,19 @@ fn inverted(profile: &Profile) -> BTreeSet<String> {
         .collect()
 }
 
-/// Never a dimmer, pan, tilt, a wheel or a correction, whatever data says.
-fn can_be_emitter(name: &str) -> bool {
-    cues::group_of(name) != "dimmer"
-        && cues::group_of(name) != "position"
-        && !name.contains("wheel")
-        && !matches!(
-            kind(name),
-            "cto" | "ctb" | "ctc" | "tint" | "green_correction"
-        )
+/// The allow list: the names of emitters that [`typical`] knows, also cyan,
+/// magenta and yellow when they are inverted, and `yellow_led`.
+fn is_emitter(name: &str, inverted: bool) -> bool {
+    let kind = kind(name);
+    typical::knows(kind)
+        || kind == "yellow_led"
+        || inverted && matches!(kind, "cyan" | "magenta" | "yellow")
 }
 
+/// An emitter, or a colour of a GDTF file that has no name here, which data
+/// does not set and which is made dark.
 fn gives_light(name: &str, inverted: bool) -> bool {
-    let kind = kind(name);
-    LIGHTS.contains(&kind)
-        || kind.starts_with("colour_add_")
-        || kind.starts_with("colour_rgb_")
-        || inverted && matches!(kind, "cyan" | "magenta" | "yellow")
+    is_emitter(name, inverted) || name.starts_with("colour_add_") || name.starts_with("colour_rgb_")
 }
 
 /// The name without its cell.
