@@ -5,7 +5,8 @@ use std::io::{BufRead, BufReader, Lines, Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -13,7 +14,7 @@ use serde_json::{json, Value};
 use lumora_desk::apps::Right;
 use lumora_desk::runner::Runner;
 use lumora_desk::users::{order, Users};
-use lumora_desk::web::can_serve_at;
+use lumora_desk::web::{can_serve_at, serve_all_at, Call};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -585,4 +586,127 @@ fn only_one_address_can_be_served() {
             .unwrap();
         assert!(!done.status.success(), "{args:?}");
     }
+}
+
+/// The users that a state lists.
+fn who(port: u16, key: &str) -> Value {
+    answer(port, key, "/state", None)["users"].clone()
+}
+
+#[test]
+fn a_user_appears_and_goes_by_the_clock() {
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("web-here");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let kim = tell(&home, "add Kim play").unwrap();
+    let bo = tell(&home, "add Bo look").unwrap();
+
+    let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (local, network) = (listen(), listen());
+    let port = local.local_addr().unwrap().port();
+    let net = network.local_addr().unwrap().port();
+    // The clock that the test sets, in milliseconds.
+    let passed = Arc::new(AtomicU64::new(0));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let broken = Arc::new(AtomicBool::new(false));
+    let start = Instant::now();
+    let now = {
+        let passed = passed.clone();
+        move || start + Duration::from_millis(passed.load(Ordering::SeqCst))
+    };
+    let handle = {
+        let (asked, broken) = (asked.clone(), broken.clone());
+        move |_: Call| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            match broken.load(Ordering::SeqCst) {
+                true => Err("broken".to_string()),
+                false => Ok(json!({ "programmers": [
+                    { "number": 1, "name": "Kim", "user": null },
+                    { "number": 2, "name": "Kim 2", "user": "Kim" },
+                ] })),
+            }
+        }
+    };
+    let users = Users::open(&home).0;
+    serve_all_at(local, Some((network, users)), now, handle).unwrap();
+    let pass = |ms| passed.fetch_add(ms, Ordering::SeqCst);
+    let since =
+        |port, key: &str, known: &Value| answer(port, key, &format!("/state?since={known}"), None);
+
+    let desk = since(port, "", &json!(0));
+    assert_eq!(desk["whole"]["users"], json!([]));
+    // Neither a wrong key, nor what is refused, nor a state that cannot be had.
+    assert_eq!(request(net, &"0".repeat(64), "/state", None).0, 401);
+    assert!(answer(net, &kim, "/shows", None)["error"].is_string());
+    broken.store(true, Ordering::SeqCst);
+    assert_eq!(answer(net, &kim, "/state", None)["error"], "broken");
+    assert_eq!(answer(net, &kim, "/state?since=0", None)["error"], "broken");
+    broken.store(false, Ordering::SeqCst);
+    assert_eq!(who(port, ""), json!([]));
+
+    let first = since(net, &kim, &json!(0));
+    let kim_here = json!({ "name": "Kim", "role": "play", "programmer": 2 });
+    assert_eq!(first["whole"]["users"], json!([kim_here]));
+    let desk = since(port, "", &desk["count"]);
+    assert_eq!(desk["set"]["users"], json!([kim_here]));
+
+    // Bo has no programmer. Kim's page sees that he came.
+    let bo_here = json!({ "name": "Bo", "role": "look", "programmer": null });
+    assert_eq!(who(net, &bo), json!([bo_here, kim_here]));
+    let second = since(net, &kim, &first["count"]);
+    assert_eq!(second["set"]["users"], json!([bo_here, kim_here]));
+
+    // An answer from a state that was kept counts as asking too.
+    let mut count = second["count"].clone();
+    let cached = (0..100).any(|_| {
+        pass(6_000);
+        let before = asked.load(Ordering::SeqCst);
+        count = since(net, &kim, &count)["count"].clone();
+        count = since(net, &kim, &count)["count"].clone();
+        asked.load(Ordering::SeqCst) < before + 2
+    });
+    assert!(cached);
+    // Bo has not asked for ten seconds or more by now.
+    pass(4_000);
+    assert_eq!(who(port, ""), json!([kim_here]));
+    pass(5_999);
+    assert_eq!(who(port, ""), json!([kim_here]));
+    let desk = since(port, "", &json!(0));
+    assert_eq!(desk["whole"]["users"], json!([kim_here]));
+    pass(1);
+    let desk = since(port, "", &desk["count"]);
+    assert_eq!(desk["set"]["users"], json!([]));
+
+    // One who is removed goes at once, also from a state that was kept.
+    assert_eq!(who(net, &bo), json!([bo_here]));
+    let desk = since(port, "", &desk["count"]);
+    assert_eq!(desk["set"]["users"], json!([bo_here]));
+    tell(&home, "remove Bo");
+    let desk = since(port, "", &desk["count"]);
+    assert_eq!(desk["set"]["users"], json!([]));
+}
+
+#[test]
+fn the_state_says_who_is_here_and_in_which_programmer() {
+    let p = program("who");
+    assert_eq!(p.state()["users"], json!([]));
+    let here = |name: &str, programmer: Value| json!({ "name": name, "role": name, "programmer": programmer });
+    let joined = json!([here("change", Value::Null)]);
+    assert_eq!(who(p.network, &p.change), joined);
+    assert_eq!(p.run(&p.change, &["f 1"]), None);
+    let state = p.state();
+    let programmers = state["programmers"].as_array().unwrap();
+    let theirs = programmers.iter().find(|h| h["user"] == "change").unwrap();
+    let number = theirs["number"].clone();
+    assert_eq!(state["users"], json!([here("change", number)]));
+    let text = state["users"].to_string();
+    assert!(
+        !text.contains(&p.change) && !text.contains("127.0.0.1"),
+        "{text}"
+    );
+    // Commands alone are not a page that asks.
+    assert_eq!(p.run(&p.play, &["why 1"]), None);
+    assert_eq!(p.state()["users"].as_array().unwrap().len(), 1);
+    p.here(&["user remove change"]);
+    assert_eq!(p.state()["users"], json!([]));
 }

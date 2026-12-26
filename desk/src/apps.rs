@@ -367,7 +367,7 @@ fn look(runner: &Runner, path: &str, file: Option<&Path>) -> Result<Value, Strin
     let mut all = runner.view(0)?;
     let parts: &mut Map<String, Value> = all.as_object_mut().ok_or("nothing to show")?;
     // The first are for the page alone, and the last is in the show.
-    for part in ["buttons", "wrong", "pages"] {
+    for part in ["buttons", "wrong", "users", "pages"] {
         parts.remove(part);
     }
     parts.insert("file".into(), json!(file.map(|f| f.display().to_string())));

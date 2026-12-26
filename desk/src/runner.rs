@@ -3907,12 +3907,16 @@ impl Runner {
             "programmers": self.editor.hands().0.iter().map(|(n, h)| json!({
                 "number": n,
                 "name": h.name,
+                // Whose it is, if it is that of a user on the network.
+                "user": h.user,
                 "on": h.on,
                 "chosen": *n == self.editor.hand(),
                 "priority": h.priority,
                 "values": h.values.len(),
             })).collect::<Vec<_>>(),
             "saved": self.is_saved(),
+            // Those on the network who are here, which [`crate::web`] knows.
+            "users": [],
             "sending": look.sending,
             "plugins": look.plugins,
             "problem": look.problem,
