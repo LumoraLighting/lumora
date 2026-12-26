@@ -39,6 +39,10 @@ pub struct Matched {
     pub selected: usize,
     /// Of those that get values, the ones that go by an estimate.
     pub estimated: usize,
+    /// The ids of the units that are estimated.
+    pub estimates: Vec<String>,
+    /// Whether every mix has the colour of the filter.
+    pub reached: bool,
     /// Lamps that get nothing.
     pub skipped: usize,
     /// Cells, or whole units beside their cells, that are set dark in the
@@ -51,6 +55,7 @@ struct Levels {
     levels: BTreeMap<String, f64>,
     score: f64,
     estimate: bool,
+    reached: bool,
 }
 
 /// Match `filter` on the selected units and cells at `fader`, from
@@ -82,6 +87,8 @@ pub fn match_selection<'a>(
         score: 100.0,
         selected: units.len(),
         estimated: 0,
+        estimates: Vec::new(),
+        reached: true,
         skipped: 0,
         dark: 0,
     };
@@ -126,6 +133,7 @@ pub fn match_selection<'a>(
                     mixes = true;
                     estimate |= found.estimate;
                     matched.score = matched.score.min(found.score);
+                    matched.reached &= found.reached;
                 }
                 None => dark += 1,
             }
@@ -147,6 +155,9 @@ pub fn match_selection<'a>(
         matched.values.extend(values);
         matched.dark += dark;
         matched.estimated += usize::from(estimate);
+        if estimate {
+            matched.estimates.push(unit.to_string());
+        }
     }
     if matched.skipped == matched.selected {
         return Err("none of the selected units can mix colours".into());
@@ -197,6 +208,7 @@ fn levels(
         levels: attributes.zip(found.levels).collect(),
         score: found.score,
         estimate,
+        reached: found.reached,
     })
 }
 

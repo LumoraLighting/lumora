@@ -894,3 +894,160 @@ fn the_gels_part_leaves_the_applied_filter_to_blend() {
     say(&mut r, "gel blend 100");
     assert_ne!(dmx(&mut r), applied);
 }
+
+/// What the page gets for the chosen filter, and where its fader is.
+fn match_and_fader(r: &Runner) -> (serde_json::Value, serde_json::Value) {
+    let gels = told(r);
+    (gels["match"].clone(), gels["fader"].clone())
+}
+
+/// The lowest score that the reply of `gel` says.
+fn scored(reply: &str) -> u64 {
+    let after = reply.split("lowest score ").nth(1).unwrap();
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().unwrap()
+}
+
+#[test]
+fn the_page_is_told_what_the_chosen_filter_does() {
+    let mut r = desk_with_many("part-match");
+    say(&mut r, "f 1 thru 3 6");
+    say(&mut r, "dimmer 70");
+    let before = (dmx(&mut r), r.show());
+
+    assert_eq!(match_and_fader(&r), (json!(null), json!(null)));
+    say(&mut r, "gels choose EX1");
+    let (found, fader) = match_and_fader(&r);
+    assert_eq!(fader, json!(null));
+    let check = say(&mut r, "gel check Examples EX1");
+    assert_eq!(found["score"], scored(&check));
+    assert_eq!(found["estimate"], true);
+    let counts = (&found["selected"], &found["estimated"], &found["skipped"]);
+    assert_eq!(counts, (&json!(4), &json!(1), &json!(2)));
+    assert_eq!(found["gain"], json!(["head"]));
+    assert!(found["reached"].is_boolean(), "{found}");
+    assert_eq!(found["apply"], "gel Examples EX1");
+    assert_eq!(found["why"], json!(null));
+    // Looking changes nothing.
+    assert_eq!((dmx(&mut r), r.show()), before);
+    assert!(fail(&mut r, "gel blend 30").contains("use gel"));
+
+    say(&mut r, found["apply"].as_str().unwrap());
+    assert_eq!(match_and_fader(&r), (found.clone(), json!(50.0)));
+    say(&mut r, "gel blend 80");
+    assert_eq!(match_and_fader(&r), (found.clone(), json!(80.0)));
+    // The fader is only for the filter that was applied.
+    say(&mut r, "gels choose EX2");
+    assert_eq!(match_and_fader(&r).1, json!(null));
+    say(&mut r, "gels choose EX1");
+    assert_eq!(match_and_fader(&r).1, json!(80.0));
+
+    // A new selection, also of the same units.
+    say(&mut r, "f 1 thru 3 6");
+    assert_eq!(match_and_fader(&r), (found.clone(), json!(null)));
+    say(&mut r, "f 2");
+    let (other, fader) = match_and_fader(&r);
+    assert_eq!(fader, json!(null));
+    let counts = (&other["selected"], &other["estimated"], &other["skipped"]);
+    assert_eq!(counts, (&json!(1), &json!(0), &json!(0)));
+    assert_eq!(
+        (&other["estimate"], &other["gain"]),
+        (&json!(false), &json!([]))
+    );
+
+    // None can be judged.
+    say(&mut r, "f 3 6");
+    let none = match_and_fader(&r).0;
+    assert_eq!(
+        (&none["score"], &none["apply"]),
+        (&json!(null), &json!(null))
+    );
+    assert_eq!(
+        (&none["selected"], &none["skipped"]),
+        (&json!(2), &json!(2))
+    );
+    assert!(none["why"].as_str().unwrap().contains("can mix colours"));
+    say(&mut r, "f none");
+    let none = match_and_fader(&r).0;
+    assert_eq!(
+        (&none["score"], &none["selected"]),
+        (&json!(null), &json!(0))
+    );
+    assert_eq!(none["why"], "select units first");
+    say(&mut r, "f 2");
+    say(&mut r, "gels choose EX5");
+    let none = match_and_fader(&r).0;
+    assert_eq!(none["score"], json!(null));
+    assert!(none["why"].as_str().unwrap().contains("no curve"));
+
+    // The patch and the library count too.
+    say(&mut r, "gels choose EX1");
+    assert_eq!(match_and_fader(&r).0["estimated"], 0);
+    say(&mut r, "unpatch 2");
+    say(&mut r, "patch 2 rgb 1.11");
+    say(&mut r, "f 2");
+    assert_eq!(match_and_fader(&r).0["gain"], json!(["rgb"]));
+}
+
+#[test]
+fn each_sees_the_match_of_their_own_selection() {
+    let mut r = desk("part-own");
+    say(&mut r, "f 2 4");
+    say(&mut r, "gels choose EX1");
+    let lines = ["gels choose EX1".to_string()];
+    r.work_as("Kim", "127.0.0.1", Right::Look, None, &lines)
+        .unwrap();
+    let theirs = r.as_user("Kim", "127.0.0.1", false, |r| match_and_fader(r));
+    let (theirs, fader) = theirs.unwrap();
+    assert_eq!(
+        (&theirs["selected"], &theirs["score"]),
+        (&json!(0), &json!(null))
+    );
+    assert_eq!(fader, json!(null));
+    assert_eq!(match_and_fader(&r).0["selected"], 2);
+}
+
+#[test]
+fn apply_never_says_another_command() {
+    let mut r = desk_with_many("part-names");
+    let home = folder("part-names-books");
+    let book = include_str!("../../gels/examples.json");
+    for (file, name) in [("check", "check these"), ("blend", "blend")] {
+        let named = book.replacen("\"Examples\"", &format!("\"{name}\""), 1);
+        std::fs::write(home.join(format!("colour/books/{file}.json")), named).unwrap();
+    }
+    let spaced = book
+        .replacen("\"Examples\"", "\"Spaced\"", 1)
+        .replacen("\"EX1\"", "\"EX 1\"", 1);
+    std::fs::write(home.join("colour/books/spaced.json"), spaced).unwrap();
+    assert!(r.follow_colours(Some(&home.join("show.json"))).is_empty());
+    say(&mut r, "f 8");
+
+    for (name, line) in [
+        ("check these", "gel Check these EX2"),
+        ("blend", "gel blend EX2"),
+    ] {
+        say(&mut r, &format!("gels book {name}"));
+        say(&mut r, "gels choose EX2");
+        assert_eq!(match_and_fader(&r).0["apply"], line);
+        assert!(say(&mut r, line).contains(&format!("from {name}")));
+        assert_eq!(match_and_fader(&r).1, json!(50.0), "{name}");
+    }
+    say(&mut r, "gels book Spaced");
+    say(&mut r, "gels choose EX 1");
+    let found = match_and_fader(&r).0;
+    assert_eq!(found["apply"], json!(null));
+    assert!(found["why"].as_str().unwrap().contains("space"), "{found}");
+
+    // `gel blend 40` would be a filter here, so the fader stays off.
+    let numbered = book
+        .replacen("\"Examples\"", "\"blend\"", 1)
+        .replacen("\"EX3\"", "\"40\"", 1);
+    std::fs::write(home.join("colour/books/blend.json"), numbered).unwrap();
+    r.reread_colours();
+    say(&mut r, "gels book Spaced");
+    say(&mut r, "gels choose EX2");
+    say(&mut r, "gel Spaced EX2");
+    assert_eq!(match_and_fader(&r).1, json!(null));
+    assert!(told(&r)["fader_why"].as_str().unwrap().contains("blend"));
+}

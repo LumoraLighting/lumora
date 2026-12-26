@@ -719,7 +719,7 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 }
 
 /* Gel books. The swatches scroll, and what is chosen stays in sight. */
-.gels { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: var(--gap); height: 100%; }
+.gels { display: grid; grid-template-rows: auto minmax(70px, 1fr) auto; gap: var(--gap); height: 100%; overflow: auto; }
 .gels .row { flex-wrap: wrap; }
 .gels .row > select { flex: 1; min-width: 130px; }
 .gels .row > input { flex: 2; min-width: 120px; }
@@ -734,3 +734,6 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .gels p { margin: 0; }
 .gels [hidden] { display: none; }
 .gels .about { color: var(--muted); font-size: 0.85em; }
+.gels .why { color: var(--muted); }
+.gels .act { display: flex; align-items: center; gap: var(--gap); }
+.gels .act > .fader { flex: 1; min-width: 0; }

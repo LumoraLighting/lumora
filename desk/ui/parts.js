@@ -2016,7 +2016,8 @@ function placesPart(body) {
   return { draw, fit: plan.draw };
 }
 
-/** The gel books: search, sort and swatches. Lumora keeps what each user looks
+/** The gel books: search, sort and swatches, and for the chosen filter what it
+ *  does to the selection, Apply and the fader. Lumora keeps what each user looks
  *  at and chooses, so all of it is shown from the state. Choosing changes no
  *  light. All that comes from the books is set as text. */
 function gelsPart(body) {
@@ -2039,8 +2040,19 @@ function gelsPart(body) {
   chosen.role = "status";
   const rest = make("p", "about");
   const about = make("p", "about", "Choosing changes no light. Screen colours are a guide: a clear filter in 3200 K light is shown as white.");
+  const score = make("p");
+  const gain = make("p");
+  const why = make("p", "why");
+  let line = null; // the command that applies the chosen filter
+  const apply = button("Apply", () => { if (line) run(line); });
+  const blend = slider("Brightest–Spectral", "gel blend", { min: 0, max: 100, step: 1 }, (n) => [`gel blend ${n}`],
+    (n) => (n === 0 ? "Brightest" : n === 100 ? "Spectral" : `${n}%`));
+  const act = make("div", "act");
+  act.append(apply, blend.e);
+  const match = make("div");
+  match.append(score, gain, why, act);
   const foot = make("div");
-  foot.append(rest, chosen, about);
+  foot.append(rest, chosen, match, about);
   box.append(top, swatches, foot);
   body.append(box);
   const words = (f) => `${f.number} ${f.name}`;
@@ -2080,6 +2092,26 @@ function gelsPart(body) {
     const { chosen: is } = gels;
     for (const b of swatches.querySelectorAll("button")) b.ariaPressed = is?.book === gels.book && is.number === b.value;
     setText(chosen, is ? `Chosen: ${words(is)}, from ${is.book}` : "No filter is chosen.");
+    const m = gels.match;
+    match.hidden = !m;
+    line = null;
+    if (!m) return;
+    const reach = m.reached === null ? "" : m.reached ? ". The colour can be reached" : ". The colour cannot be reached by all: they go as near as they can";
+    setText(score, `Lowest score ${m.score ?? "N/A"}${m.estimate ? " (estimate)" : ""}. ${m.selected} selected, ${m.estimated} estimated, ${m.skipped} skipped${reach}`);
+    gain.hidden = !m.gain.length;
+    setText(gain, `Would gain from data: ${m.gain.join(", ")}`);
+    // A user who may only look, or only play, sees the values.
+    const may = !state.you || state.you.role === "change";
+    const reason = !may ? "You may not change values, so you cannot apply." : m.why ?? gels.fader_why;
+    why.hidden = !reason;
+    setText(why, reason ?? "");
+    if (may) line = m.apply;
+    apply.disabled = !line;
+    const off = !may || gels.fader === null;
+    blend.input.disabled = off;
+    blend.e.classList.toggle("off", off);
+    // Not older than what was sent.
+    if (settled()) blend.set(gels.fader ?? 50, off ? "" : undefined);
   };
   return { draw };
 }
@@ -3264,7 +3296,7 @@ const parts = {
   },
 
   gels: {
-    name: "Gels", about: "Find a filter in the gel books", group: LIGHT, size: [420, 360],
+    name: "Gels", about: "Find a filter in the gel books", group: LIGHT, size: [420, 500],
     make: gelsPart,
   },
 

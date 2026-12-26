@@ -418,6 +418,17 @@ struct LibraryOf {
 /// The presets in each cue, by list and cue id, and the revision that it is for.
 type Linked = (u64, BTreeMap<(u64, String), Vec<String>>);
 
+/// All that the score in the Gels part comes from, beside the patch.
+#[derive(PartialEq, Eq, Hash)]
+struct ScoreOf {
+    /// See [`colour_library::Library::generation`].
+    library: u64,
+    /// See [`Editor::id`].
+    editor: u64,
+    chosen: (String, String),
+    selection: Vec<String>,
+}
+
 /// What one has chosen in the Gels part. It is not in the show, and nothing of
 /// it changes a light.
 #[derive(Default)]
@@ -546,6 +557,8 @@ pub struct Runner {
     gel_choices: Vec<(Person, GelChoice)>,
     /// What the Gels part was told, as the colours take long to work out.
     gels_built: RefCell<HashMap<GelsOf, Arc<Value>>>,
+    /// Also the scores, each with the patch that it was worked out for.
+    gels_scored: RefCell<HashMap<ScoreOf, (Units, Arc<Value>)>>,
     /// The places and dimmers of the patch, for [`Runner::picture`], by the
     /// revision that they are for.
     places: RefCell<Option<(u64, Renderer)>>,
@@ -950,6 +963,7 @@ impl Runner {
             linked: RefCell::new(None),
             gel_choices: Vec::new(),
             gels_built: RefCell::default(),
+            gels_scored: RefCell::default(),
             places: RefCell::new(None),
             fade,
         };
@@ -4411,6 +4425,112 @@ impl Runner {
         view
     }
 
+    /// [`Runner::gels_view`] with what the chosen filter does: `match`, which
+    /// is null until one is chosen, and `fader`, where `gel blend` is for it,
+    /// or null where it cannot move it. `passed` is what cues have taken.
+    fn gels_told(&self, passed: &HashSet<&Key>) -> Value {
+        let mut told = Value::clone(&self.gels_view());
+        let text = |field: &str| told["chosen"][field].as_str().map(str::to_string);
+        let chosen = text("book").zip(text("number"));
+        let (mut fader, mut fader_why) = (Value::Null, Value::Null);
+        if let Some((book, number, percent, values)) = self.editor.blendable() {
+            let it = chosen.as_ref();
+            let it = it.is_some_and(|(b, n)| b == book && n == number);
+            if it && !values.keys().any(|k| passed.contains(k)) {
+                match self.editor.blend_is_free() {
+                    true => fader = json!(percent.round()),
+                    false => {
+                        fader_why =
+                            json!("a book named blend has numbers that the fader would send")
+                    }
+                }
+            }
+        }
+        told["match"] = chosen.map_or(Value::Null, |chosen| Value::clone(&self.gel_score(chosen)));
+        told["fader"] = fader;
+        told["fader_why"] = fader_why;
+        told
+    }
+
+    /// What the filter with this book and number would do to the selection.
+    /// Worked out anew only when the choice, the selection, the patch or the
+    /// library has changed, and nothing is changed by it.
+    fn gel_score(&self, chosen: (String, String)) -> Arc<Value> {
+        let library = self.editor.colour_library();
+        let of = ScoreOf {
+            library: library.generation(),
+            editor: self.editor.id(),
+            chosen,
+            selection: self.editor.selection().to_vec(),
+        };
+        let patch = self.editor.patch();
+        let mut scored = self.gels_scored.borrow_mut();
+        if let Some((for_patch, score)) = scored.get(&of) {
+            if for_patch == patch {
+                return score.clone();
+            }
+        }
+        let (book, number) = &of.chosen;
+        let filter = library.book(book);
+        let filter = filter.and_then(|b| b.filters().iter().find(|f| f.number() == number));
+        // A whole unit and its cells are one lamp.
+        let lamps: BTreeSet<String> = of
+            .selection
+            .iter()
+            .filter_map(|id| self.editor.target(id))
+            .map(|t| t.unit)
+            .collect();
+        let outlook = match filter {
+            _ if lamps.is_empty() => Err("select units first".to_string()),
+            Some(filter) => self.editor.gel_outlook(filter),
+            None => Err("the filter is not there".to_string()),
+        };
+        let score = match outlook {
+            Ok(found) => {
+                // The types that would gain from data.
+                let estimated = |u: &&rig::Unit| found.estimates.contains(&u.fixture);
+                let gain = patch.values().filter(estimated);
+                let gain: BTreeSet<&str> = gain.map(|u| u.kind.as_str()).collect();
+                let line = self.editor.gel_line(book, number);
+                let why = line.is_none().then_some(
+                    "no command can say this filter, as its number has a space or its book's name reads as something else",
+                );
+                json!({
+                    // As the reply of `gel` rounds it.
+                    "score": format!("{:.0}", found.score).parse::<u64>().ok(),
+                    "estimate": found.estimated > 0,
+                    "selected": found.selected,
+                    "estimated": found.estimated,
+                    "skipped": found.skipped,
+                    "gain": gain,
+                    "reached": found.reached,
+                    "apply": line,
+                    "why": why,
+                })
+            }
+            // None can be judged.
+            Err(why) => json!({
+                "score": null,
+                "estimate": false,
+                "selected": lamps.len(),
+                "estimated": 0,
+                "skipped": lamps.len(),
+                "gain": [],
+                "reached": null,
+                "apply": null,
+                "why": why,
+            }),
+        };
+        let score = Arc::new(score);
+        // Those of an older library are of no use any more.
+        scored.retain(|kept, _| kept.library == of.library);
+        if scored.len() >= GELS_KEPT {
+            scored.clear();
+        }
+        scored.insert(of, (patch.clone(), score.clone()));
+        score
+    }
+
     /// Everything a control page shows. Levels are 0 to 65535.
     pub fn view(&self, now_us: i64) -> Result<Value, String> {
         let look = self.look(now_us)?;
@@ -4793,7 +4913,7 @@ impl Runner {
             "targets": show.targets.iter().map(target).collect::<Vec<_>>(),
             "macros": macros,
             "midi": self.midi_view(),
-            "gels": Value::clone(&self.gels_view()),
+            "gels": self.gels_told(&passed),
             "sound": self.sound_view(),
             "controls": self.controls_view(),
             "songs": show.songs.iter().map(|s| json!({
