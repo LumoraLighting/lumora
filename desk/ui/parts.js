@@ -2143,7 +2143,8 @@ function rawPart(body) {
     const turned = way === "light";
     const label = title(turned ? name.replace(/^(cyan|magenta|yellow)/, (ink) => PRIMARY[ink]) : name);
     const full = way === "ink" ? `${label} ink` : way === "both" ? `${label} ink (LED: ${PRIMARY[name.split("_")[0]]} is 100% less this)` : label;
-    const line = (v) => (percentages ? `${name} ${Number((turned ? 100 - v : v).toFixed(2))}` : `${name} dmx ${Math.round(v)}`);
+    const stored = (v) => (turned ? most - v : v);
+    const line = (v) => (percentages ? `${name} ${Number(stored(v).toFixed(2))}` : `${name} dmx ${Math.round(stored(v))}`);
     const e = make("div", "raw-row");
     const chip = make("i", light ? "" : "unknown");
     if (light) chip.style.background = EMITTERS[light] ?? "";
@@ -2151,7 +2152,17 @@ function rawPart(body) {
       (v) => (percentages ? percent(v) : `dmx ${Math.round(v)}`));
     const number = make("input");
     Object.assign(number, { type: "number", min: 0, max: most, step: "any", ariaLabel: `${full}, ${percentages ? "percent" : "DMX"}` });
+    const row = { e, f, number, turned, shown: "" };
+    let typed = null; // the selection that was there when typing began
+    number.addEventListener("input", () => { typed ??= String(state.selection); });
     number.addEventListener("change", () => {
+      const of = typed ?? String(state.selection);
+      typed = null;
+      // Typed for other units, or in a row that has gone.
+      if (!number.isConnected || rows.get(name) !== row || of !== String(state.selection)) {
+        number.value = row.shown;
+        return;
+      }
       const v = Number(number.value);
       if (number.value === "" || !(v >= 0 && v <= most)) return say(`Give a number from 0 to ${most}.`, true);
       send([line(v)]);
@@ -2159,7 +2170,7 @@ function rawPart(body) {
     number.addEventListener("keydown", (event) => { if (event.key === "Enter") number.blur(); });
     const lack = make("small");
     e.append(chip, f.e, number, lack);
-    return { e, f, number, lack, turned };
+    return Object.assign(row, { lack });
   };
   const draw = () => {
     const { raw } = state;
@@ -2186,8 +2197,9 @@ function rawPart(body) {
       // Not older than what was sent.
       if (!settled()) continue;
       row.f.set(value, a.mixed ? "mixed" : undefined);
+      row.shown = a.mixed ? "" : String(Number(value.toFixed(a.snap ? 0 : 1)));
       if (document.activeElement === row.number) continue;
-      row.number.value = a.mixed ? "" : Number(value.toFixed(a.snap ? 0 : 1));
+      row.number.value = row.shown;
       row.number.placeholder = a.mixed ? "mixed" : "";
     }
   };

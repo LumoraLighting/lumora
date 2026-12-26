@@ -155,6 +155,16 @@ fn many_data() -> String {
 }
 
 /// A folder with the example book and the data above.
+/// Made up: red that jumps, stored as cyan the other way round.
+fn snapping() -> String {
+    json!({
+        "manufacturer": "Test", "model": "Snap", "mode": "m", "channels": 1,
+        "inverted": ["cyan"],
+        "attributes": [{"name": "cyan", "coarse": 1, "default": 0, "transition": "snap"}],
+    })
+    .to_string()
+}
+
 fn folder(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("gels-desk-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -196,6 +206,7 @@ fn desk(name: &str) -> Runner {
         ),
         ("parts", parts()),
         ("many", many()),
+        ("snap", snapping()),
     ]
     .into_iter()
     .map(|(name, text)| (name.to_string(), load(&text)))
@@ -1208,4 +1219,19 @@ fn each_sees_the_raw_values_of_their_own_selection() {
     let theirs = r.as_user("Kim", "127.0.0.1", false, |r| r.view(0).unwrap());
     assert_eq!(theirs.unwrap()["raw"], json!([]));
     assert_eq!(r.view(0).unwrap()["raw"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn raw_tells_that_a_snapping_colour_is_light() {
+    let mut r = desk("raw-snap");
+    say(&mut r, "patch 8 snap 1.401");
+    say(&mut r, "f 8");
+    let view = r.view(0).unwrap();
+    assert_eq!(view["raw"][0]["way"], "light");
+    let all = view["attributes"].as_array().unwrap();
+    let cyan = all.iter().find(|a| a["name"] == "cyan").unwrap();
+    assert_eq!(cyan["snap"], true);
+    // What the page sends for DMX 200 of red light.
+    say(&mut r, "cyan dmx 55");
+    assert_eq!(dmx(&mut r)[400], 200);
 }
