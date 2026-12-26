@@ -6,7 +6,7 @@
 //! filter without a curve can be listed, but there is nothing to match it by.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,10 @@ pub const MAX_POINTS: usize = 1000;
 pub const MAX_TEXT: usize = 200;
 /// Characters in the number of a filter.
 pub const MAX_NUMBER: usize = 20;
+/// Saved mixes of one filter, one for each lamp type.
+pub const MAX_SAVED: usize = 64;
+/// Colour channels in one saved mix.
+pub const MAX_CHANNELS: usize = 1024;
 /// Of a book as a file, both read and written.
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -33,6 +37,46 @@ pub struct Filter {
     source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     curve: Option<Vec<(f64, f64)>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    saved: Vec<Saved>,
+}
+
+/// The colour channels of one lamp type in one mode, as `gel save` kept them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Saved {
+    pub manufacturer: String,
+    pub model: String,
+    pub mode: String,
+    /// Where the fader of `gel blend` was, from 0 to 100.
+    pub fader: f64,
+    /// By attribute, also of a cell. For an attribute that the profile lists as
+    /// inverted this is the complement of the value, so it is light.
+    pub levels: BTreeMap<String, u16>,
+}
+
+impl Saved {
+    /// Whether this is for that lamp type and mode, without regard to case or
+    /// to space around them.
+    pub fn is(&self, manufacturer: &str, model: &str, mode: &str) -> bool {
+        let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+        same(&self.manufacturer, manufacturer) && same(&self.model, model) && same(&self.mode, mode)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        text("the manufacturer", &self.manufacturer, MAX_TEXT)?;
+        text("the model", &self.model, MAX_TEXT)?;
+        text("the mode", &self.mode, MAX_TEXT)?;
+        if !(0.0..=100.0).contains(&self.fader) {
+            return Err("the fader is outside 0 to 100".into());
+        }
+        if self.levels.is_empty() || self.levels.len() > MAX_CHANNELS {
+            return Err(format!("a saved mix has 1 to {MAX_CHANNELS} channels"));
+        }
+        self.levels
+            .keys()
+            .try_for_each(|name| text("the name of a channel", name, MAX_TEXT))
+    }
 }
 
 /// Not `Deserialize`: [`Book::read`] is the way in, with its checks.
@@ -40,6 +84,9 @@ pub struct Filter {
 pub struct Book {
     revision: u32,
     name: String,
+    /// One of your own, which `gel save` writes. No other is ever written.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    own: bool,
     filters: Vec<Filter>,
 }
 
@@ -60,6 +107,8 @@ pub enum Order {
 struct File {
     revision: u32,
     name: String,
+    #[serde(default)]
+    own: bool,
     filters: Vec<FileFilter>,
 }
 
@@ -70,6 +119,8 @@ struct FileFilter {
     name: String,
     source: String,
     curve: Option<Vec<(f64, f64)>>,
+    #[serde(default)]
+    saved: Vec<Saved>,
 }
 
 /// Read first, so that a newer file is not refused for what is new in it.
@@ -102,7 +153,30 @@ impl Filter {
             name,
             source,
             curve,
+            saved: Vec::new(),
         })
+    }
+
+    /// With these saved mixes, at most one for each lamp type.
+    fn with_saved(mut self, saved: Vec<Saved>) -> Result<Self, String> {
+        if saved.len() > MAX_SAVED {
+            return Err(format!("there are more than {MAX_SAVED} saved mixes"));
+        }
+        for (i, mix) in saved.iter().enumerate() {
+            mix.check()?;
+            if saved[..i]
+                .iter()
+                .any(|m| m.is(&mix.manufacturer, &mix.model, &mix.mode))
+            {
+                return Err("a lamp type has two saved mixes".into());
+            }
+        }
+        self.saved = saved;
+        Ok(self)
+    }
+
+    pub fn saved(&self) -> &[Saved] {
+        &self.saved
     }
 
     pub fn number(&self) -> &str {
@@ -151,6 +225,10 @@ impl Filter {
 impl Book {
     /// Refuses a book that is incomplete or too large, with the reason.
     pub fn new(name: String, filters: Vec<Filter>) -> Result<Self, String> {
+        Self::build(name, false, filters)
+    }
+
+    fn build(name: String, own: bool, filters: Vec<Filter>) -> Result<Self, String> {
         text("the name of the book", &name, MAX_TEXT)?;
         if filters.is_empty() {
             return Err("there are no filters".into());
@@ -164,9 +242,13 @@ impl Book {
                 return Err(format!("the number {} is there twice", filter.number));
             }
         }
+        if !own && filters.iter().any(|f| !f.saved.is_empty()) {
+            return Err("only a book of your own has saved mixes".into());
+        }
         let book = Book {
             revision: REVISION,
             name,
+            own,
             filters,
         };
         // So that what is written can be read again.
@@ -195,10 +277,72 @@ impl Book {
             .enumerate()
             .map(|(i, f)| {
                 Filter::new(f.number, f.name, f.source, f.curve)
+                    .and_then(|filter| filter.with_saved(f.saved))
                     .map_err(|e| format!("filter {}: {e}", i + 1))
             })
             .collect::<Result<_, _>>()?;
-        Self::new(read.name, filters)
+        Self::build(read.name, read.own, filters)
+    }
+
+    /// Whether this is one of your own.
+    pub fn own(&self) -> bool {
+        self.own
+    }
+
+    /// A book of your own, `old` or a new one called `name`, with `mixes` kept
+    /// in the filter `number`. In a mix for the same lamp type that is there,
+    /// their channels take the place of those of the same name, the others are
+    /// kept, as of cells that were not selected, and all go with the new fader.
+    /// A filter that is not there is added, without a curve. `called` renames
+    /// it.
+    pub fn saving(
+        old: Option<&Book>,
+        name: &str,
+        number: &str,
+        called: Option<&str>,
+        mixes: &[Saved],
+    ) -> Result<Self, String> {
+        if old.is_some_and(|book| !book.own) {
+            return Err(format!(
+                "{name} is not one of your own books, so it is not written"
+            ));
+        }
+        let name = old.map_or(name, |book| &book.name).to_string();
+        let mut filters = old.map_or_else(Vec::new, |book| book.filters.clone());
+        let lower = number.to_lowercase();
+        let at = filters
+            .iter()
+            .position(|f| f.number.to_lowercase() == lower);
+        let there = at.map(|i| &filters[i]);
+        let mut saved = there.map_or_else(Vec::new, |f| f.saved.clone());
+        for new in mixes {
+            let same = |old: &Saved| old.is(&new.manufacturer, &new.model, &new.mode);
+            match saved.iter().position(same) {
+                Some(i) => {
+                    let mut levels = std::mem::take(&mut saved[i].levels);
+                    levels.extend(new.levels.clone());
+                    saved[i] = Saved {
+                        levels,
+                        ..new.clone()
+                    };
+                }
+                None => saved.push(new.clone()),
+            }
+        }
+        let filter = Filter::new(
+            there.map_or(number, |f| &f.number).to_string(),
+            called
+                .or(there.map(|f| f.name.as_str()))
+                .map_or_else(|| format!("saved {number}"), str::to_string),
+            there.map_or("saved at the desk", |f| &f.source).to_string(),
+            there.and_then(|f| f.curve.clone()),
+        )?
+        .with_saved(saved)?;
+        match at {
+            Some(i) => filters[i] = filter,
+            None => filters.push(filter),
+        }
+        Self::build(name, true, filters)
     }
 
     pub fn write(&self) -> String {

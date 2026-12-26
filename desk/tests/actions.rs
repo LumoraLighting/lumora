@@ -124,6 +124,8 @@ fn show() -> Runner {
 /// Something that fits a word in capitals.
 fn fill(form: &str, blank: &str) -> &'static str {
     match blank {
+        "BOOK" if form.starts_with("gel save ") => "Mine",
+        "NUMBER" if form.starts_with("gel save ") => "1",
         "BOOK" => "Examples",
         "PERCENT" if form.starts_with("gel ") => "30",
         "NUMBER" if form.starts_with("gel ") => "EX1",

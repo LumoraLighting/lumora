@@ -222,6 +222,35 @@ pub(crate) fn inverted(profile: &Profile) -> BTreeSet<String> {
         .collect()
 }
 
+/// Manufacturer, model and mode of a profile.
+pub(crate) fn type_of(profile: &Profile) -> Option<[String; 3]> {
+    let form = colour_library::form(profile)?;
+    let field = |name: &str| Some(form.get(name)?.as_str()?.to_string());
+    Some([field("manufacturer")?, field("model")?, field("mode")?])
+}
+
+/// Cyan, magenta or yellow that is ink, not light.
+pub(crate) fn is_ink(name: &str, inverted: bool) -> bool {
+    !inverted && matches!(kind(plain(name)), "cyan" | "magenta" | "yellow")
+}
+
+/// What gives a lamp its colour in the selected cells: emitters, other lights,
+/// and inks. No wheels and no colour temperature.
+pub(crate) fn colour_channels<'a>(
+    profile: &'a Profile,
+    cells_of: &BTreeSet<Option<u64>>,
+    inverted: &BTreeSet<String>,
+) -> Vec<&'a str> {
+    let names = profile.names().filter(|name| {
+        let turned = inverted.contains(*name);
+        let cell = cells::split(name).map(|(_, cell)| cell);
+        let selected = cells_of.contains(&None) || cell.is_some() && cells_of.contains(&cell);
+        let colour = gives_light(plain(name), turned) || is_ink(name, turned);
+        colour && selected && rig::takes(profile, name)
+    });
+    names.collect()
+}
+
 /// The allow list: the names of emitters that [`typical`] knows, also cyan,
 /// magenta and yellow when they are inverted, and `yellow_led`.
 fn is_emitter(name: &str, inverted: bool) -> bool {
