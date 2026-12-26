@@ -2,7 +2,7 @@
 //! also stands for the address on the network. Nothing is sent.
 
 use std::io::{BufRead, BufReader, Lines, Read, Write};
-use std::net::{IpAddr, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -500,7 +500,9 @@ fn a_flood_of_commands_leaves_the_page_at_this_computer_answering() {
         let _stop = Stop(&stop);
         for _ in 0..40 {
             scope.spawn(|| {
-                let mut lines = vec!["why 1"; 99];
+                // Short, so that each is soon done also on a busy machine.
+                // How long the page here can wait is in the test below.
+                let mut lines = vec!["why 1"; 9];
                 lines.push("master 10");
                 while !stop.load(Ordering::SeqCst) {
                     if let Some(reply) = try_run(p.network, &p.play, &lines) {
@@ -512,18 +514,89 @@ fn a_flood_of_commands_leaves_the_page_at_this_computer_answering() {
             });
         }
         let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(2) {
-            let asked = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) || replies.load(Ordering::SeqCst) == 0 {
+            assert!(started.elapsed() < Duration::from_secs(60), "no reply");
             p.here(&["master 77"]);
             assert!(p.state()["units"].is_array());
-            assert!(asked.elapsed() < Duration::from_secs(3));
         }
     });
-    assert!(replies.load(Ordering::SeqCst) > 0);
     // All have their answer, so nothing comes after this.
     p.here(&["master 77"]);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(p.state()["master"], 77.0);
+}
+
+/// The page at this computer waits for no more than what of the network is in
+/// the main loop, so this counts that. The test is the main loop here, and holds
+/// the first request: how fast the machine is makes no difference.
+#[test]
+fn the_network_has_one_request_at_a_time_in_the_main_loop() {
+    const OTHERS: usize = 8;
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("web-turn");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let key = tell(&home, "add Kim play").unwrap();
+    let users = Users::open(&home).0;
+    let local = TcpListener::bind("127.0.0.1:0").unwrap();
+    let network = TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = local.local_addr().unwrap().port();
+    let port = network.local_addr().unwrap().port();
+
+    /// How many requests of the network have come, and whether they may go on.
+    type Gate = Arc<(AtomicUsize, AtomicBool)>;
+    let gate = Gate::default();
+    let inner = gate.clone();
+    let handle = move |call| {
+        if let Call::User { .. } = call {
+            inner.0.fetch_add(1, Ordering::SeqCst);
+            while !inner.1.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(json!({ "reply": "done" }))
+    };
+    serve_all_at(local, Some((network, users)), Instant::now, handle).unwrap();
+
+    /// Lets them go on, also when an assertion fails.
+    struct Open(Gate);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            self.0 .1.store(true, Ordering::SeqCst);
+        }
+    }
+    let wait_for = |done: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let (arrived, refused) = (&gate.0, AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        let open = Open(gate.clone());
+        let first = scope.spawn(|| try_run(port, &key, &["g"]));
+        wait_for(&|| arrived.load(Ordering::SeqCst) == 1);
+        for _ in 0..OTHERS {
+            scope.spawn(|| {
+                let reply = try_run(port, &key, &["g"]).unwrap_or_default();
+                if reply.contains("Lumora is busy") {
+                    refused.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+        // Each of the others is refused, or has come to the main loop too.
+        wait_for(&|| refused.load(Ordering::SeqCst) + arrived.load(Ordering::SeqCst) > OTHERS);
+        assert_eq!(arrived.load(Ordering::SeqCst), 1);
+        // The page here needs no turn.
+        let body = r#"{"lines":["g"]}"#;
+        assert_eq!(answer(here, "", "/command", Some(body))["reply"], "done");
+        assert_eq!(answer(here, "", "/state", None)["reply"], "done");
+        drop(open);
+        assert!(first.join().unwrap().unwrap().contains("done"));
+    });
+    // Those that were refused do not come later, and the next one has its turn.
+    assert!(try_run(port, &key, &["g"]).unwrap().contains("done"));
+    assert_eq!(arrived.load(Ordering::SeqCst), 2);
 }
 
 #[test]

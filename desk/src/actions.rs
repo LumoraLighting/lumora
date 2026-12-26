@@ -1012,6 +1012,17 @@ pub const ACTIONS: &[Action] = &[
     a(File, "users", "The users"),
     a(File, "user add NAME look|play|change", "Add a user"),
     a(File, "user remove NAME", "Take a user away"),
+    a(File, "user NAME units GROUP|all", "Limit a user to groups"),
+    a(
+        File,
+        "user NAME attributes FAMILY|all",
+        "Limit a user to families of attributes",
+    ),
+    a(
+        File,
+        "user NAME lists LIST|all",
+        "Limit a user to cue lists",
+    ),
     a(File, "osc", "Whether OSC is listened for"),
     a(File, "osc on PORT [network]", "Listen for OSC"),
     a(File, "osc off", "Listen for OSC no more"),
@@ -1111,7 +1122,7 @@ const MORE: &[(&str, &str)] = &[
     ("wait", "while a macro is recorded it is a step. The desk can be used while a macro waits"),
     ("delete", "a name works as well as a number"),
     ("app", "APP is a name that you choose, for example app claude change. look sees everything, play runs what is there, and change programs the show"),
-    ("user", "for example user add Kim play. The reply has the key of the new user, which is not shown again. look, play and change are as for app"),
+    ("user", "for example user add Kim play. The reply has the key of the new user, which is not shown again. look, play and change are as for app. units, attributes and lists limit a user that there is, and all takes that limit away. Groups and lists are said by number or name, with commas between them, such as user Kim units Front, Back wash. The families are dimmer, position, colour and beam. If the words can mean two things, put the name of the user in double quotes. A limit is kept with the user, by the ids of the groups and lists, and the show is not changed. One that the open show does not have gives nothing, never everything. In another show, or after Undo, the same id can be another group or list, which is then the limit. users shows what the limits are in the open show. Nothing goes by them yet"),
     ("osc", "it is off each time Lumora starts, and no show keeps it. osc on PORT, such as osc on 9000, listens for this computer only, and with network on all addresses, so that anyone on the network can work what is mapped. A message does what map says for osc: and its address, and one without a value presses and lets go. At most 200 a second are done, and of a flood the last value. osc off, and osc on with something else, let go of the buttons that are held. Lumora sends nothing back"),
     ("plugin", "what a plugin of your own may do can be more than one of them"),
 ];
