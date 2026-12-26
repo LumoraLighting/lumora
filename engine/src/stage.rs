@@ -230,9 +230,16 @@ impl Stage {
     }
 
     /// Send frames through `output` from now on, and enable it.
-    pub fn attach(&mut self, mut output: Output) -> Result<(), String> {
+    pub fn attach(&mut self, output: Output) -> Result<(), String> {
+        self.try_attach(output).map_err(|(_, why)| why)
+    }
+
+    /// As [`Stage::attach`], and gives the output back if that fails.
+    pub fn try_attach(&mut self, mut output: Output) -> Result<(), (Box<Output>, String)> {
         // Before it is enabled, or streams that never began are ended.
-        output.set(&self.universes(), &self.routes).map_err(text)?;
+        if let Err(e) = output.set(&self.universes(), &self.routes) {
+            return Err((Box::new(output), text(e)));
+        }
         output.enable();
         self.output = Some(output);
         Ok(())

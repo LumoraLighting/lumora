@@ -28,7 +28,7 @@ use crate::guard::{Start, PARTS};
 use crate::news::{Board, Snapshot};
 use crate::offer::{self, Offering};
 use crate::output;
-use crate::stage::{Live, Loaded, Stage};
+use crate::stage::{Live, Loaded, Stage, Transfer};
 use crate::wire::{
     decode, encode, Address, Answer, Ask, Config, Do, Edit, Follow, Hello, Line, Offer, Plugin,
     Plugins, Request, Rights, Settings, Welcome, PLUGINS_FROM, VERSION,
@@ -186,6 +186,10 @@ struct Engine {
     offer: Option<(Offer, Option<TcpListener>)>,
     /// The show file of the desk, for backups.
     show_file: Option<String>,
+    /// The output of a backup until it has a state to send.
+    held: Option<output::Output>,
+    /// The show of the main computer, for a backup.
+    main_show: Option<Edit>,
 }
 
 impl Engine {
@@ -195,6 +199,7 @@ impl Engine {
             return Err("the rate goes from 1 to 44".into());
         }
         let mut stage = Stage::new()?;
+        let mut held = None;
         if let Some(send) = &config.send {
             // There are no units yet, but it must have a universe to begin with.
             let mut to = output::Config::new(send.interface, vec![1], start.cid);
@@ -203,8 +208,12 @@ impl Engine {
             }
             to.priority = send.priority.into();
             to.sequence = start.resume.as_ref().map_or(0, |r| r.sequence);
+            to.sacn_only = config.backup;
             let output = output::Output::new(to).map_err(|e| e.to_string())?;
-            stage.attach(output)?;
+            match config.backup {
+                true => held = Some(output),
+                false => stage.attach(output)?,
+            }
         }
         let bind = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port));
         // The same port again, so that everybody finds it.
@@ -243,6 +252,8 @@ impl Engine {
             plugins: Vec::new(),
             offer,
             show_file: None,
+            held,
+            main_show: None,
         })
     }
 
@@ -252,13 +263,55 @@ impl Engine {
         let Some(show) = show else { return };
         let done = self.stage.act(Do::Edit(Box::new(show)), 0);
         self.loaded = done.is_ok();
-        if let Some(show) = self.stage.show() {
+        // A backup keeps the name of what it follows.
+        if let Some(show) = self.stage.show().filter(|_| !self.config.backup) {
             self.config.show = show.to_string();
         }
         if let Some(live) = live.filter(|_| self.loaded) {
             self.from_us = self.from_us.max(live.last_us());
-            let _ = self.stage.resume(live);
+            // Without it, a backup waits for the desk and sends nothing.
+            if self.stage.resume(live).is_ok() {
+                let _ = self.send_held(self.from_us);
+            }
         }
+    }
+
+    /// Begin to send, if that has waited for a state. Not before a frame of it
+    /// could be made, so that a backup never takes over with a black one.
+    fn send_held(&mut self, now_us: i64) -> Result_<()> {
+        if self.held.is_none() {
+            return Ok(());
+        }
+        self.stage.tick(now_us)?;
+        let Some(output) = self.held.take() else {
+            return Ok(());
+        };
+        self.stage.try_attach(output).map_err(|(output, why)| {
+            // For the next time.
+            self.held = Some(*output);
+            why
+        })
+    }
+
+    /// See [`Request::TakeOver`].
+    fn take_over(
+        &mut self,
+        show: Option<Box<Edit>>,
+        live: &str,
+        main_us: i64,
+        now_us: i64,
+    ) -> Result_<Answer> {
+        let new = show.map(|s| *s);
+        let show = new.as_ref().or(self.main_show.as_ref());
+        let transfer = Transfer {
+            show: show.ok_or("there is no show yet")?.clone(),
+            live: decode(live)?,
+            offset_us: now_us.checked_sub(main_us).ok_or("the clock is wrong")?,
+        };
+        self.stage.take_over(transfer, now_us)?;
+        self.main_show = new.or(self.main_show.take());
+        self.send_held(now_us)?;
+        Ok(Answer::Done)
     }
 
     /// Nobody can find it any more.
@@ -279,10 +332,14 @@ impl Engine {
         };
         let offering = self.offer.take().and_then(|(offer, listener)| {
             // Only a key that is too short, which the desk does not make.
-            Offering::start(&offer, listener, now_us).ok()
+            let priority = self.config.send.as_ref().map(|s| s.priority);
+            Offering::start_sending(&offer, listener, priority, now_us).ok()
         });
         if let Some(offering) = &offering {
-            offering.publish(Some(self.stage.loaded()), self.stage.keep());
+            // Without a show there is nothing that a backup could take over.
+            if self.loaded {
+                offering.publish(Some(self.stage.loaded()), self.stage.keep());
+            }
             if let Some(file) = self.show_file.take().and_then(|f| encode(&f).ok()) {
                 offering.file(&file);
             }
@@ -292,6 +349,7 @@ impl Engine {
             address: self.address.clone(),
             show: Mutex::new(self.config.show.clone()),
             send: self.config.send.clone(),
+            backup: self.config.backup,
             board: Arc::default(),
             offered: offering
                 .as_ref()
@@ -380,7 +438,8 @@ impl Engine {
                                 Request::Plugins(_)
                                 | Request::ShowFile(_)
                                 | Request::Show(_)
-                                | Request::Follow(_) => Err("not here".into()),
+                                | Request::Follow(_)
+                                | Request::TakeOver { .. } => Err("not here".into()),
                             };
                             let _ = reply.send(answer);
                             used += begin.elapsed();
@@ -410,6 +469,17 @@ impl Engine {
                                 *door.name() = show.to_string();
                             }
                             if load && answer.is_ok() {
+                                door.loaded.store(true, Ordering::SeqCst);
+                            }
+                            answer
+                        }
+                        Request::TakeOver {
+                            show,
+                            live,
+                            main_us,
+                        } => {
+                            let answer = self.take_over(show, &live, main_us, now_us());
+                            if answer.is_ok() {
                                 door.loaded.store(true, Ordering::SeqCst);
                             }
                             answer
@@ -557,6 +627,8 @@ struct Door {
     /// Which one it is now.
     show: Mutex<String>,
     send: Option<crate::wire::Send>,
+    /// See [`Config::backup`].
+    backup: bool,
     board: Arc<Board>,
     offering: Option<Offering>,
     /// What the desk is told about it.
@@ -668,6 +740,7 @@ impl Door {
                 }
                 continue;
             }
+            let request = request.and_then(|r| desk_may(self.backup, &r).map(|()| r));
             let answer = request.and_then(|request| match request {
                 Request::Plugins(what) => self.manage(what),
                 Request::ShowFile(text) => self.show_file(&text),
@@ -888,15 +961,31 @@ fn say_in_turn(stream: &Mutex<TcpStream>, line: &Line, is_on: impl Fn() -> bool)
     }
 }
 
+/// What the desk may ask for. That of a backup changes the light only by
+/// [`Request::TakeOver`], and only that one has it.
+fn desk_may(backup: bool, request: &Request) -> Result_<()> {
+    let may = match request {
+        Request::TakeOver { .. } => backup,
+        Request::Ask(_) | Request::Follow(_) | Request::Do(Do::Stop) => true,
+        _ => !backup,
+    };
+    let why = match backup {
+        true => "a backup takes no commands that change the light",
+        false => "only a backup takes over",
+    };
+    may.then_some(()).ok_or_else(|| why.into())
+}
+
 /// Whether a plugin with these rights may ask for this.
 pub fn allow(may: Rights, request: &Request) -> Result_<()> {
     let (allowed, right) = match request {
         Request::Ask(_) | Request::Follow(_) | Request::Show(_) => return Ok(()),
         Request::Set { .. } => (may.values, "values"),
         Request::Do(Do::Blackout(_) | Do::Master(_) | Do::Submaster(..)) => (may.master, "master"),
-        Request::Do(Do::Edit(_) | Do::Stop) | Request::Plugins(_) | Request::ShowFile(_) => {
-            return Err("only the desk may do that".into())
-        }
+        Request::Do(Do::Edit(_) | Do::Stop)
+        | Request::Plugins(_)
+        | Request::ShowFile(_)
+        | Request::TakeOver { .. } => return Err("only the desk may do that".into()),
         Request::Do(_) => (may.play, "play"),
     };
     let missing = || format!("this plugin may not do that, it needs the right {right}");
@@ -943,4 +1032,45 @@ pub(crate) fn write_address(file: &Path, address: &Address) -> io::Result<()> {
 
 pub(crate) fn read_address(file: &Path) -> Option<Address> {
     decode(&std::fs::read_to_string(file).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_backup_takes_no_command_that_changes_the_light() {
+        let take = Request::TakeOver {
+            show: None,
+            live: String::new(),
+            main_us: 0,
+        };
+        for request in [Request::Ask(Ask::Look), Request::Do(Do::Stop)] {
+            assert!(desk_may(true, &request).is_ok(), "{request:?}");
+        }
+        for request in [
+            Request::Do(Do::Go),
+            Request::Do(Do::Blackout(Some(true))),
+            Request::Do(Do::Master(0)),
+            Request::Do(Do::Edit(Box::default())),
+            Request::Set {
+                values: Vec::new(),
+                gone: Vec::new(),
+            },
+            Request::Plugins(Plugins::List),
+            Request::ShowFile(String::new()),
+            Request::Show(Value::Null),
+        ] {
+            assert!(desk_may(true, &request).is_err(), "{request:?}");
+            assert!(desk_may(false, &request).is_ok(), "{request:?}");
+        }
+        assert!(desk_may(true, &take).is_ok());
+        assert!(desk_may(false, &take).is_err());
+        let all = Rights {
+            play: true,
+            values: true,
+            master: true,
+        };
+        assert!(allow(all, &take).is_err());
+    }
 }

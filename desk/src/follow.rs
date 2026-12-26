@@ -1,0 +1,702 @@
+//! The backup of a main computer that offers its state, see
+//! [`lumora_engine::offer`].
+//!
+//! Its engine takes over each state that comes, see
+//! [`lumora_engine::wire::Request::TakeOver`], and sends it all the time, under
+//! the main computer: with a priority that is one lower, only as sACN. When the
+//! main computer is gone, the engine just goes on from the last state.
+//!
+//! The engine has a file of its own, so that a backup can run on the computer of
+//! the main one.
+//!
+//! Nothing here plays: there is no show, page, plugin, MIDI, OSC or sound, and
+//! the terminal can only look and quit.
+
+use std::collections::VecDeque;
+use std::io::{self, BufRead, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{self, Sender};
+use std::time::{Duration, Instant};
+
+use lumora_engine::client::{Backup, Client, Refused, LOST};
+use lumora_engine::output::{self, Output};
+use lumora_engine::route::{Protocol, Routes};
+use lumora_engine::wire::{encode, Answer, Ask, Config, Do, Edit, Offered, Request, Send};
+
+use crate::autosave::write_file;
+
+/// Nothing for this long, and the main computer is lost.
+const SILENCE: Duration = Duration::from_secs(3);
+/// Between two tries to connect.
+const RETRY: Duration = Duration::from_millis(500);
+/// How often the engine is looked at.
+const LOOK: Duration = Duration::from_millis(100);
+/// How often it is said again that the main computer is gone.
+const REMIND: Duration = Duration::from_secs(10);
+/// An engine that is not back within this time does not come back.
+const ENGINE_BACK: Duration = Duration::from_secs(5);
+/// The clock difference is the least of this many of the latest.
+const SAMPLES: usize = 10;
+
+const HELP: &str = "s: how it is | q: quit, which ends what this backup sends";
+/// What is not part of the state that a main computer offers.
+const NOT_BACKED_UP: &str =
+    "Values that plugins hold on the main computer are NOT backed up, so there the light can differ";
+
+/// How a backup is started.
+pub struct Options {
+    /// Where the main computer offers its state.
+    pub address: SocketAddr,
+    pub key: String,
+    /// The interface to send from, and one receiver for all if not where the
+    /// show says. Without it, nothing is sent.
+    pub send: Option<(Ipv4Addr, Option<SocketAddrV4>)>,
+    pub rate: u32,
+    /// Where the copies of the show go, in a folder of their own.
+    pub home: PathBuf,
+    /// Where the engine of the backup says how to reach it, if it sends. Not the
+    /// file of the engine of a main computer.
+    pub engine_file: PathBuf,
+}
+
+enum Event {
+    Line(String),
+    EndOfInput,
+    /// With the priority of the main computer, if it sends.
+    Connected(Option<u8>),
+    /// And when it arrived, on the clock of this program.
+    Offered(Box<Offered>, i64),
+    Lost(String),
+    Failed(Refused),
+}
+
+/// Connect, pass on all that comes, and connect again, for as long as somebody
+/// wants to hear it.
+fn listen(
+    address: SocketAddr,
+    key: String,
+    sends: Option<String>,
+    start: Instant,
+    events: Sender<Event>,
+) {
+    loop {
+        let done = match Backup::try_connect(address, &key, sends.as_deref()) {
+            Err(refused) => events.send(Event::Failed(refused)),
+            Ok(mut main) => {
+                if events.send(Event::Connected(main.priority())).is_err() {
+                    return;
+                }
+                let why = loop {
+                    match main.next(SILENCE) {
+                        Ok(Some(line)) => {
+                            let at = micros(start);
+                            if events.send(Event::Offered(Box::new(line), at)).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => break "nothing has come for three seconds".to_string(),
+                        Err(e) => break e,
+                    }
+                };
+                events.send(Event::Lost(why))
+            }
+        };
+        if done.is_err() {
+            return;
+        }
+        std::thread::sleep(RETRY);
+    }
+}
+
+fn micros(start: Instant) -> i64 {
+    i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX)
+}
+
+/// The copy of the show file of the main computer. It is a file of its own, and
+/// never takes the place of one that somebody else has written.
+struct Copy {
+    folder: PathBuf,
+    /// The file and what was written there.
+    mine: Option<(PathBuf, String)>,
+}
+
+impl Copy {
+    /// Returns the file if it is a new one.
+    fn keep(&mut self, text: String) -> io::Result<Option<PathBuf>> {
+        let untouched = self.mine.as_ref().filter(|(path, written)| {
+            std::fs::read_to_string(path).is_ok_and(|there| there == *written)
+        });
+        let path = match untouched {
+            Some((path, _)) => path.clone(),
+            None => new_file(&self.folder)?,
+        };
+        write_file(&path, &text)?;
+        let new = self.mine.as_ref().is_none_or(|(old, _)| *old != path);
+        self.mine = Some((path.clone(), text));
+        Ok(new.then_some(path))
+    }
+}
+
+/// An empty file that was not there.
+fn new_file(folder: &Path) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(folder)?;
+    for n in 1.. {
+        let path = folder.join(format!("show-{n}.json"));
+        match std::fs::File::create_new(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("some number is free")
+}
+
+/// What stays the same for the backup in this home, so that the main computer
+/// knows it when it comes again.
+fn identity(folder: &Path) -> Result<String, String> {
+    let path = folder.join("id");
+    let failed = |e: io::Error| format!("{}: {e}", path.display());
+    match std::fs::read_to_string(&path) {
+        Ok(id) if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) => return Ok(id),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(failed(e)),
+        _ => {}
+    }
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|e| format!("the system gives no random number: {e}"))?;
+    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    write_file(&path, &id).map_err(failed)?;
+    Ok(id)
+}
+
+/// Write the copies in a thread of their own, so that a slow disk cannot hold
+/// up what goes to the engine.
+fn copier(folder: PathBuf) -> Sender<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut copy = Copy { folder, mine: None };
+        while let Ok(mut text) = rx.recv() {
+            // Only the latest matters.
+            text = rx.try_iter().last().unwrap_or(text);
+            match copy.keep(text) {
+                Ok(Some(path)) => say(&format!("A copy of the show is kept in {}", path.display())),
+                Ok(None) => {}
+                Err(e) => say(&format!("error: the copy of the show was not written: {e}")),
+            }
+        }
+    });
+    tx
+}
+
+/// The terminal may be gone, and the light matters more.
+fn say(text: &str) {
+    let _ = writeln!(io::stdout(), "{text}");
+}
+
+/// Which universes the show sends as Art-Net, which the backup does not.
+fn artnet_note(universes: &[i64], routes: &Routes) -> Option<String> {
+    let is = |u: i64, protocol| routes.of(u).iter().any(|r| r.protocol == protocol);
+    let some = |only: bool| {
+        let found = universes
+            .iter()
+            .filter(|&&u| is(u, Protocol::Artnet) && is(u, Protocol::Sacn) != only);
+        found.map(i64::to_string).collect::<Vec<_>>().join(", ")
+    };
+    let (only, also) = (some(true), some(false));
+    let mut notes = Vec::new();
+    if !only.is_empty() {
+        notes.push(format!(
+            "WARNING: NOT BACKED UP: the show sends universes {only} only as Art-Net, which a backup does not send"
+        ));
+    }
+    if !also.is_empty() {
+        notes.push(format!(
+            "Universes {also} also go as Art-Net, which a backup does not send. Only their sACN is backed up"
+        ));
+    }
+    (!notes.is_empty()).then(|| notes.join("\n"))
+}
+
+struct Follower {
+    options: Options,
+    /// What the engine knows this as.
+    id: String,
+    start: Instant,
+    engine: Option<Client>,
+    /// Whether the engine has a state, and so sends if it may.
+    holds: bool,
+    /// Since when the engine does not answer.
+    down: Option<Instant>,
+    /// Whether the engine has the latest show.
+    has_show: bool,
+    /// The latest of each from the connection that there is now.
+    show: Option<Box<Edit>>,
+    live: Option<String>,
+    /// Whether the engine does not have the latest live state.
+    news: bool,
+    priority: Option<u8>,
+    /// Own clock at arrival less that of the main computer.
+    offsets: VecDeque<i64>,
+    /// Whether the engine does what the main computer does.
+    following: bool,
+    /// Why it does not, and when that was last said.
+    gone: Option<(String, Instant)>,
+    /// Why the engine did not take over the latest state, while the main
+    /// computer is there.
+    failed: Option<(String, Instant)>,
+    copies: Sender<String>,
+    /// What was last said about these, so that each is said once.
+    refused: String,
+    problem: Option<String>,
+    artnet: Option<String>,
+}
+
+impl Follower {
+    /// Take note of a connection that is not there.
+    fn lost(&mut self, why: String) {
+        let was = std::mem::take(&mut self.following);
+        (self.show, self.live, self.news) = (None, None, false);
+        self.failed = None;
+        self.offsets.clear();
+        // Once, until it is back or the reason is another one that matters.
+        if was || self.gone.is_none() {
+            self.tell_gone(&why);
+            self.gone = Some((why, Instant::now()));
+        }
+    }
+
+    fn tell_gone(&self, why: &str) {
+        match self.holds {
+            true => say(&format!(
+                "\n!!! THE MAIN COMPUTER IS GONE: {why}\n!!! This backup goes on by itself from the last state. It connects again when it can\n"
+            )),
+            false => say(&format!(
+                "THE MAIN COMPUTER IS NOT THERE: {why}. Nothing is sent. Trying again"
+            )),
+        }
+    }
+
+    fn refused(&mut self, refused: Refused) -> Result<(), String> {
+        let Refused { for_good, why } = refused;
+        // At the start the one who started it is there to put it right.
+        if for_good && !self.holds && self.gone.is_none() {
+            return Err(why);
+        }
+        if for_good && why != self.refused {
+            match why.contains("did not accept the key") {
+                true => say(&format!(
+                    "error: {why}. A main computer that was started again has a new key: quit with q and start the backup again with it"
+                )),
+                false => say(&format!("error: {why}")),
+            }
+            self.refused = why.clone();
+        }
+        // The main computer is there and another backup has the place, so two
+        // would send. This one stops.
+        if why.contains("another backup that sends") && self.holds {
+            self.stop();
+            say("!!! NOTHING IS SENT by this backup any more: another one has its place. It takes over again if that one goes");
+        }
+        self.lost(why);
+        Ok(())
+    }
+
+    /// Returns whether all goes on.
+    fn event(&mut self, event: Event) -> Result<bool, String> {
+        match event {
+            Event::Line(line) => match line.trim() {
+                "q" => return Ok(false),
+                "s" => self.status(),
+                "help" => say(HELP),
+                _ => say(&format!(
+                    "error: a backup takes no commands that change the light. {HELP}"
+                )),
+            },
+            // Only q ends what is sent, also where there is no terminal.
+            Event::EndOfInput => say(
+                "No more input. The backup goes on until it is killed, and --stop-backup then ends what it sends",
+            ),
+            Event::Connected(priority) => {
+                self.priority = priority;
+                self.has_show = false;
+                self.refused.clear();
+            }
+            Event::Offered(line, at) => match *line {
+                Offered::Clock(main) => {
+                    if self.offsets.len() >= SAMPLES {
+                        self.offsets.pop_front();
+                    }
+                    self.offsets.push_back(at.saturating_sub(main));
+                }
+                Offered::State { show, live } => {
+                    (self.show, self.has_show) = (Some(show), false);
+                    (self.live, self.news) = (encode(&live).ok(), true);
+                }
+                Offered::Live(live) => (self.live, self.news) = (encode(&live).ok(), true),
+                Offered::File(text) => {
+                    let _ = self.copies.send(text);
+                }
+            },
+            Event::Lost(why) => self.lost(why),
+            Event::Failed(refused) => self.refused(refused)?,
+        }
+        Ok(true)
+    }
+
+    fn status(&self) {
+        if self.down.is_some() {
+            return say("!!! NOTHING IS SENT: the engine of this backup does not answer");
+        }
+        if let Some((why, _)) = &self.failed {
+            return self.tell_failed(why);
+        }
+        say(match (self.following, self.holds) {
+            (true, _) => "Following the main computer",
+            (false, true) => {
+                "THE MAIN COMPUTER IS GONE. This backup goes on by itself from the last state"
+            }
+            (false, false) => "Waiting for the main computer. Nothing is sent",
+        });
+        if !self.following && !self.refused.is_empty() {
+            say(&self.refused);
+        }
+    }
+
+    fn tell_failed(&self, why: &str) {
+        let sends = match self.holds {
+            true => "This backup sends an earlier state",
+            false => "Nothing is sent",
+        };
+        say(&format!(
+            "!!! NOT FOLLOWING: the state was not taken over: {why}. {sends}"
+        ));
+    }
+
+    /// What it sends with, or `None` if it must not take over from this one.
+    fn send(&mut self) -> Result<Option<Option<Send>>, String> {
+        let Some((interface, to)) = self.options.send else {
+            return Ok(Some(None));
+        };
+        match self.priority {
+            Some(0) => {
+                self.stop();
+                Err("the main computer sends with sACN priority 0, and a backup must be below it, which nothing is. Start the main computer with a priority of at least 1".into())
+            }
+            Some(main) => Ok(Some(Some(Send {
+                interface,
+                to,
+                priority: main - 1,
+            }))),
+            None => {
+                let why = "it sends nothing itself, so there is no priority to go under. Start it with --send";
+                if self.refused != why {
+                    say(&format!("error: not following the main computer: {why}"));
+                    self.refused = why.into();
+                }
+                self.news = false;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Give the engine the latest state, if it does not have it.
+    fn take_over(&mut self) -> Result<(), String> {
+        if !self.news || self.show.is_none() || self.offsets.is_empty() {
+            return Ok(());
+        }
+        let Some(send) = self.send()? else {
+            return Ok(());
+        };
+        // Its priority cannot be changed. The main computer is there, so it can
+        // end and start again.
+        let sends = self.engine.as_ref().map(|e| e.welcome.send.as_ref());
+        let priority = |s: Option<&Send>| s.map(|s| s.priority);
+        if sends.is_some_and(|old| priority(old) != priority(send.as_ref())) {
+            self.stop();
+        }
+        if self.engine.is_none() {
+            self.engine = Some(launch(Config {
+                show: self.id.clone(),
+                rate: self.options.rate,
+                file: send.as_ref().map(|_| self.options.engine_file.clone()),
+                send: send.clone(),
+                offer: None,
+                backup: true,
+            })?);
+            self.has_show = false;
+        }
+        let (Some(engine), Some(live), Some(offset)) =
+            (&self.engine, &self.live, self.offsets.iter().min())
+        else {
+            return Ok(());
+        };
+        let request = Request::TakeOver {
+            show: self.show.clone().filter(|_| !self.has_show),
+            live: live.clone(),
+            main_us: micros(self.start).saturating_sub(*offset),
+        };
+        match engine.request(&request) {
+            Ok(_) => {}
+            // It is looked after in `look`, and then gets it again.
+            Err(e) if e == LOST => return Ok(()),
+            Err(e) => {
+                (self.following, self.news) = (false, false);
+                if self.failed.as_ref().is_none_or(|(old, _)| *old != e) {
+                    self.tell_failed(&e);
+                    self.failed = Some((e, Instant::now()));
+                }
+                return Ok(());
+            }
+        }
+        let new_show = !std::mem::replace(&mut self.has_show, true);
+        (self.news, self.holds) = (false, true);
+        if !std::mem::replace(&mut self.following, true) {
+            (self.gone, self.failed) = (None, None);
+            match self.engine.as_ref().and_then(|e| e.welcome.send.as_ref()) {
+                Some(send) => say(&format!("FOLLOWING the main computer. SENDING {send}")),
+                None => say("FOLLOWING the main computer. Dry run: nothing is sent"),
+            }
+            say(NOT_BACKED_UP);
+        }
+        if new_show && send.is_some_and(|s| s.to.is_none()) {
+            self.tell_artnet();
+        }
+        Ok(())
+    }
+
+    fn tell_artnet(&mut self) {
+        let Some(Ok(Answer::Look(look))) = self
+            .engine
+            .as_ref()
+            .map(|e| e.request(&Request::Ask(Ask::Look)))
+        else {
+            return;
+        };
+        let routes = self.show.as_ref().and_then(|s| s.routes.as_ref());
+        let note = routes.and_then(|r| artnet_note(&look.universes, r));
+        if note != self.artnet {
+            if let Some(note) = &note {
+                say(note);
+            }
+            self.artnet = note;
+        }
+    }
+
+    /// See to the engine, and remind of a main computer that is gone. Fails if
+    /// the engine is gone for good, so that this program ends and another backup
+    /// can have its place at the main computer.
+    fn look(&mut self) -> Result<(), String> {
+        if let Some((why, at)) = &mut self.gone {
+            if at.elapsed() >= REMIND {
+                *at = Instant::now();
+                let why = why.clone();
+                self.tell_gone(&why);
+            }
+        }
+        if let Some((why, at)) = &mut self.failed {
+            if at.elapsed() >= REMIND {
+                *at = Instant::now();
+                let why = why.clone();
+                self.tell_failed(&why);
+            }
+        }
+        let Some(engine) = &self.engine else {
+            return Ok(());
+        };
+        let problem = match engine.request(&Request::Ask(Ask::Look)) {
+            Ok(Answer::Look(look)) => look.problem,
+            Ok(_) => None,
+            Err(_) => {
+                if let Some(again) = engine.again() {
+                    say("The engine had stopped and was started again");
+                    (self.engine, self.down) = (Some(again), None);
+                    // It may not have the last things that it was told.
+                    self.has_show = false;
+                    self.news = self.following;
+                    return Ok(());
+                }
+                if self.down.is_none() {
+                    say("!!! NOTHING IS SENT: the engine of this backup does not answer");
+                }
+                let since = *self.down.get_or_insert_with(Instant::now);
+                // Its file goes when it is ended, or given up.
+                let ended = engine.welcome.send.is_some() && !self.options.engine_file.exists();
+                return match ended || since.elapsed() > ENGINE_BACK {
+                    true => Err("THE ENGINE OF THIS BACKUP IS GONE, AND NOTHING IS SENT. Start the backup again".into()),
+                    false => Ok(()),
+                };
+            }
+        };
+        self.down = None;
+        if problem != self.problem {
+            match &problem {
+                Some(e) => say(&format!("error: {e}")),
+                None => say("output works again"),
+            }
+            self.problem = problem;
+        }
+        Ok(())
+    }
+
+    /// End what is sent.
+    fn stop(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            if let Err(e) = engine.request(&Request::Do(Do::Stop)) {
+                say(&format!("error: {e}"));
+            }
+        }
+        self.holds = false;
+    }
+}
+
+fn launch(config: Config) -> Result<Client, String> {
+    let program = std::env::current_exe().map_err(|e| format!("the engine did not start: {e}"))?;
+    let mut program = Command::new(program);
+    program.arg("--engine");
+    Client::launch(program, &config)
+}
+
+/// Follow the main computer until the user quits. This program must be one that
+/// is an engine when started with `--engine`, as `lumora-play` is.
+pub fn run(options: Options) -> Result<(), String> {
+    // The rate is in it, as the engine tells nothing else of it.
+    let id = format!("backup of {} at {} Hz", options.address, options.rate);
+    let mut sends = None;
+    if let Some((interface, to)) = options.send {
+        // Find out now whether it can send, not when it has to. Sends nothing.
+        let mut config = output::Config::new(interface, vec![1], [0; 16]);
+        if let Some(to) = to {
+            config.destination = output::Destination::Unicast(to);
+        }
+        Output::new(config).map_err(|e| e.to_string())?;
+        sends = Some(identity(&options.home.join("backup"))?);
+    }
+    // Also without --send, so that nothing is said to be silent that is not.
+    let found = Client::find(&options.engine_file);
+    // One that is in use is not to be ended from here, which would end the light
+    // of the backup that runs.
+    let engine = found.map_err(|e| match e.contains("already open") {
+        true => "a backup is already running with this home folder. Use that one; q there ends it"
+            .into(),
+        false => e.replace("--stop-engine", "--stop-backup"),
+    })?;
+    if let Some(old) = &engine {
+        let send = old.welcome.send.as_ref();
+        if old.welcome.show != id || send.map(|s| (s.interface, s.to)) != options.send {
+            let sent = send.map(Send::to_string).unwrap_or_default();
+            return Err(format!(
+                "the engine of an earlier backup is still sending, as {}, {sent}. It goes on like that. Start the backup with the same settings to take it over, or end it and its light with --stop-backup",
+                old.welcome.show
+            ));
+        }
+    }
+    say(&format!("BACKUP of {}. {HELP}", options.address));
+    say(NOT_BACKED_UP);
+    let holds = engine.as_ref().is_some_and(|e| e.welcome.loaded);
+    match engine.as_ref().and_then(|e| e.welcome.send.as_ref()) {
+        Some(send) if holds => say(&format!(
+            "The engine was still running, and goes on sending the last state {send}"
+        )),
+        _ => say("Nothing is sent before the first state is here"),
+    }
+    let (events, rx) = mpsc::channel();
+    let start = Instant::now();
+    std::thread::spawn({
+        let (address, key, events) = (options.address, options.key.clone(), events.clone());
+        move || listen(address, key, sends, start, events)
+    });
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if events.send(Event::Line(line)).is_err() {
+                return;
+            }
+        }
+        let _ = events.send(Event::EndOfInput);
+    });
+    let mut follower = Follower {
+        copies: copier(options.home.join("backup")),
+        options,
+        id,
+        start,
+        engine,
+        holds,
+        down: None,
+        has_show: false,
+        show: None,
+        live: None,
+        news: false,
+        priority: None,
+        offsets: VecDeque::new(),
+        following: false,
+        gone: None,
+        failed: None,
+        refused: String::new(),
+        problem: None,
+        artnet: None,
+    };
+    let mut next = Instant::now();
+    'all: loop {
+        let first = rx.recv_timeout(next.saturating_duration_since(Instant::now()));
+        // All that waits, so that only the latest state goes to the engine.
+        let mut waiting: Vec<Event> = first.into_iter().collect();
+        waiting.extend(rx.try_iter());
+        for event in waiting {
+            if !follower.event(event)? {
+                break 'all;
+            }
+        }
+        follower.take_over()?;
+        if Instant::now() >= next {
+            follower.look()?;
+            next = Instant::now() + LOOK;
+        }
+    }
+    follower.stop();
+    say("The backup has stopped");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumora_engine::route::Route;
+
+    #[test]
+    fn a_copy_never_takes_the_place_of_what_others_wrote() {
+        let folder = std::env::temp_dir().join(format!("lumora-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("show-1.json"), "theirs").unwrap();
+        let mut copy = Copy {
+            folder: folder.clone(),
+            mine: None,
+        };
+        let second = copy.keep("one".into()).unwrap().unwrap();
+        assert_eq!(second, folder.join("show-2.json"));
+        assert_eq!(copy.keep("two".into()).unwrap(), None);
+        std::fs::write(&second, "changed by the user").unwrap();
+        let third = copy.keep("three".into()).unwrap().unwrap();
+        assert_eq!(third, folder.join("show-3.json"));
+        let read = |path| std::fs::read_to_string(path).unwrap();
+        assert_eq!(read(folder.join("show-1.json")), "theirs");
+        assert_eq!(read(second), "changed by the user");
+        assert_eq!(read(third), "three");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn universes_that_go_as_artnet_are_named() {
+        let node = "127.0.0.1:6454".parse().unwrap();
+        let mut routes = Routes::default();
+        assert_eq!(artnet_note(&[1, 2], &routes), None);
+        routes.own.insert(1, vec![Route::artnet(node)]);
+        routes
+            .own
+            .insert(2, vec![Route::artnet(node), Route::sacn(None)]);
+        let note = artnet_note(&[1, 2, 3], &routes).unwrap();
+        assert!(note.contains("universes 1 only as Art-Net"), "{note}");
+        assert!(note.contains("Universes 2 also go"), "{note}");
+    }
+}

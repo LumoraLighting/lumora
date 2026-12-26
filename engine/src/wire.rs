@@ -48,7 +48,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 33;
+pub const VERSION: u32 = 34;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -72,6 +72,11 @@ pub struct Config {
     /// Let backups follow it.
     #[serde(default)]
     pub offer: Option<Offer>,
+    /// It is the engine of a backup: it does what [`Request::TakeOver`] says
+    /// and no other command, sends nothing before the first of these and
+    /// nothing as Art-Net.
+    #[serde(default)]
+    pub backup: bool,
 }
 
 /// Where backups are let in, and with which key.
@@ -94,7 +99,8 @@ impl std::fmt::Debug for Offer {
 /// The first line of a backup. The main computer answers with a
 /// [`MainChallenge`], the backup with a [`BackupProof`], and only if that is
 /// right the main computer with a [`MainProof`]. From then on it sends lines of
-/// [`Offered`] and reads nothing.
+/// [`Offered`]. It reads nothing more, except that a backup that sends says now
+/// and then that it is there.
 ///
 /// A proof is the HMAC-SHA256 in hex, with the key as it is written, of
 /// `lumora SIDE BACKUPNONCE MAINNONCE`, where SIDE is `backup` or `main`.
@@ -104,6 +110,12 @@ pub struct BackupHello {
     pub lumora: u32,
     /// 32 characters that are used only once.
     pub nonce: String,
+    /// Set by a backup that sends, to what stays the same for it. Only one
+    /// such is let in at a time, as two would send at the same priority. It
+    /// then sends an empty line every second, and one that has been silent for
+    /// five loses its place to another.
+    #[serde(default)]
+    pub sends: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,6 +132,12 @@ pub struct BackupProof {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MainProof {
     pub proof: String,
+    /// The sACN priority that the main computer sends with, if it sends.
+    #[serde(default)]
+    pub priority: Option<u8>,
+    /// Why this backup is not let in, although it has the key.
+    #[serde(default)]
+    pub refused: Option<String>,
 }
 
 /// A line from the main computer to a backup. The times in `live` are of the
@@ -258,6 +276,17 @@ pub enum Request {
     Show(Value),
     /// Tell what changes from now on, starting with how it is.
     Follow(Follow),
+    /// Be as the main computer is, see [`crate::stage::Stage::take_over`]. Only
+    /// the desk of a backup may say it, to an engine with [`Config::backup`].
+    TakeOver {
+        /// [`Offered::State`]. `None` is the one of the last time.
+        show: Option<Box<Edit>>,
+        /// The [`Live`] of the main computer, as JSON.
+        live: String,
+        /// What the clock of the main computer reads now. The engine knows its
+        /// own, so the desk need not.
+        main_us: i64,
+    },
 }
 
 /// This takes the place of what was followed before. Without topics it ends.

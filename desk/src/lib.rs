@@ -16,6 +16,7 @@ pub mod controls;
 pub mod earlier;
 pub mod editor;
 pub mod families;
+pub mod follow;
 pub mod gdtf;
 pub mod hands;
 pub mod history;
