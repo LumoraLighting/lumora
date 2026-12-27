@@ -428,3 +428,116 @@ fn twice_the_speed_is_not_followed() {
     let t = run(&mut r, &artnet(), start.offset(27), 2, 50, t + 40_000);
     assert_eq!(at(&mut r, 1, t).0, State::Lost);
 }
+
+#[test]
+fn the_page_is_told_the_ten_tracks() {
+    let mut r = desk(
+        "[]",
+        &[
+            "timecode 1 name Band",
+            "timecode 1 source artnet 127.0.0.1 stream 2 from 127.0.0.3",
+            "timecode 1 loss run 5",
+            "timecode 2 source mtc <b>MTC</b> in",
+            "timecode 2 offset -00:00:10:00",
+            "timecode 3 source ltc Stage box channel 2",
+            "timecode 3 rate 29.97df",
+            "timeline add Song",
+            "timeline 1 source 1",
+        ],
+    );
+    let told = |r: &Runner, now| r.view(now).unwrap()["timecode"]["tracks"].clone();
+    let tracks = told(&r, 0);
+    assert_eq!(tracks.as_array().unwrap().len(), usize::from(MAX_TRACKS));
+    assert_eq!(
+        tracks[0]["source"],
+        json!({ "kind": "artnet", "card": "127.0.0.1", "stream": 2, "from": "127.0.0.3" })
+    );
+    assert_eq!(
+        (&tracks[0]["name"], &tracks[0]["run_on"]),
+        (&json!("Band"), &json!(5))
+    );
+    // A name of a device is told as it is, for the page to show as text.
+    assert_eq!(
+        tracks[1]["source"],
+        json!({ "kind": "mtc", "input": "<b>MTC</b> in" })
+    );
+    assert_eq!(tracks[1]["offset"], "-00:00:10:00");
+    assert_eq!(
+        tracks[2]["source"],
+        json!({ "kind": "ltc", "input": "Stage box", "channel": 2 })
+    );
+    assert_eq!(tracks[2]["rate"], "29.97df");
+    assert_eq!(tracks[3]["source"], Value::Null);
+    for n in 0..4 {
+        assert_eq!(tracks[n]["state"], "none", "{n}");
+        assert_eq!(tracks[n]["position"], Value::Null, "{n}");
+    }
+    // The page finds which timelines follow a track here.
+    assert_eq!(r.view(0).unwrap()["timelines"][0]["source"], "track 1");
+
+    let source = Source::ArtnetIn(lumora_desk::tracks::ArtnetIn {
+        card: "127.0.0.1".parse().unwrap(),
+        stream: 2,
+        from: Some("127.0.0.3".parse().unwrap()),
+    });
+    let t = run(&mut r, &source, tc(Rate::Fps25, "00:01:00:00"), 1, 26, 0);
+    let one = |now| told(&r, now)[0].clone();
+    let locked = one(t);
+    assert_eq!(
+        (&locked["state"], &locked["speed"]),
+        (&json!("locked"), &json!(1))
+    );
+    assert_eq!(
+        locked["position"],
+        json!({ "frame": 1525, "per_second": [25, 1], "numbers": 25, "drop": false, "rate": "25" })
+    );
+    assert_eq!(one(t + 1_000_000)["state"], "running on");
+    assert_eq!(one(t + 1_000_000)["speed"], 1);
+    let lost = one(t + 9_000_000);
+    assert_eq!(
+        (&lost["state"], &lost["speed"]),
+        (&json!("lost"), &json!(0))
+    );
+    // To be told does not move a track.
+    assert_eq!(one(t)["state"], "locked");
+
+    let cards = vec![("lo".to_string(), "127.0.0.1".parse().unwrap())];
+    r.set_choices([("Stage box".to_string(), 8)].into(), cards);
+    let view = r.view(0).unwrap();
+    assert_eq!(view["timecode"]["channels"], json!({ "Stage box": 8 }));
+    assert_eq!(
+        view["timecode"]["cards"],
+        json!([{ "name": "lo", "address": "127.0.0.1" }])
+    );
+}
+
+#[test]
+fn a_user_on_the_network_cannot_choose_a_source() {
+    let mut r = desk("[]", &["timecode 1 source artnet 127.0.0.1"]);
+    for words in [
+        "off",
+        "mtc Desk MIDI",
+        "ltc Stage box channel 2",
+        "artnet 10.0.0.2 stream 1",
+    ] {
+        let line = format!("timecode 1 source {words}");
+        let before = r.show();
+        // Whatever the page offers, also after another command in one request
+        // and kept for later.
+        for lines in [
+            vec![line.clone()],
+            vec!["timecode 2 name x".into(), line.clone()],
+            vec![format!("  timecode\t1  source {words}")],
+        ] {
+            let why = r
+                .work_as("Kim", "10.0.0.2", Right::Change, None, &lines)
+                .unwrap_err();
+            assert!(why.contains("person at the computer"), "{why}");
+        }
+        let kept = r
+            .as_user("Kim", "10.0.0.2", false, |r| r.action(&line))
+            .unwrap();
+        assert!(kept.is_err(), "{line}");
+        assert_eq!(r.show(), before, "{line}");
+    }
+}

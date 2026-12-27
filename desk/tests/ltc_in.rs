@@ -341,6 +341,21 @@ fn mtc_and_ltc_have_one_clock() {
 }
 
 #[test]
+fn channels_are_told_without_opening_and_the_level_of_a_source_is() {
+    let mut desk = Desk::new(vec![("Box", vec![silence(), ltc("10:00:00:00")])]);
+    assert_eq!(desk.hub.channels(), [("Box".to_string(), 2)].into());
+    assert!(desk.fake.open().is_empty());
+    desk.say("timecode 1 source ltc Box channel 2");
+    assert_eq!(desk.hub.channels(), [("Box".to_string(), 2)].into());
+    let level =
+        |desk: &Desk| desk.runner.view(0).unwrap()["timecode"]["tracks"][0]["level"].clone();
+    assert!(level(&desk).is_null());
+    desk.hear(20);
+    let heard = level(&desk).as_i64().unwrap();
+    assert!((-59..=0).contains(&heard), "{heard}");
+}
+
+#[test]
 fn an_input_goes_and_comes_back() {
     let mut desk = Desk::new(vec![("Box", vec![ltc("01:00:00:00")])]);
     desk.say("timecode 1 source ltc Box");

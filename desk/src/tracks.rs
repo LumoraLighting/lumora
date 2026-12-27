@@ -362,6 +362,8 @@ pub struct Status {
     pub position: Option<Timecode>,
     /// The rate of a source that is not followed, as the track has another.
     pub wrong_rate: Option<Rate>,
+    /// Which way the position moves by itself now: 1, -1, or 0 if it stands.
+    pub speed: i8,
 }
 
 /// The length of a day of timecode at this rate.
@@ -581,6 +583,7 @@ impl Follower {
             state: State::None,
             position: None,
             wrong_rate: wrong.map(|(rate, _)| rate),
+            speed: 0,
         };
         let (Some(run), Some(rate), true) = (&self.run, self.rate, self.locked) else {
             return status;
@@ -605,6 +608,9 @@ impl Follower {
         // A millisecond more, so that rounding does not show the frame before.
         let at = run.pos + run.speed() * gone + offset as i64 + 1000;
         status.state = state;
+        if matches!(state, State::Locked | State::RunningOn) {
+            status.speed = run.speed() as i8;
+        }
         status.position = Some(Timecode::from_micros(rate, at.rem_euclid(day_us(rate))));
         status
     }

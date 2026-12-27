@@ -38,6 +38,26 @@ pub(crate) fn socket(interface: Ipv4Addr, ttl: u32, multicast_loop: bool) -> io:
     Ok(socket)
 }
 
+/// The IPv4 addresses of the network cards that are up, by the name of the
+/// card, for a person to choose one for [`listen`]. Empty where they cannot be
+/// listed, which is on other systems than Linux and macOS.
+pub fn addresses() -> Vec<(String, Ipv4Addr)> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use nix::net::if_::InterfaceFlags;
+
+        let up = InterfaceFlags::IFF_UP | InterfaceFlags::IFF_RUNNING;
+        let all = nix::ifaddrs::getifaddrs().into_iter().flatten();
+        let found = all.filter(|i| i.flags.contains(up)).filter_map(|i| {
+            let address = i.address.as_ref()?.as_sockaddr_in()?.ip();
+            Some((i.interface_name, address))
+        });
+        found.collect()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    Vec::new()
+}
+
 /// Which socket of [`listen`] hears the card with this address: addresses
 /// with the same number are heard by one. On Linux and macOS it is the number
 /// of the device, as a socket tied to it takes all that comes to the card, and

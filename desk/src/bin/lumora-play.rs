@@ -1715,6 +1715,8 @@ fn desk(
     let mut artnet = artnet_time::Listener::new(artnet_time::PORT, move || {
         let _ = wake.send(Event::Artnet);
     });
+    // Those that the page offers for Art-Net timecode.
+    let cards = artnet_time::Cards::start(Duration::from_secs(2));
     let wake = tx.clone();
     let midi = Watcher::start(midi::LOOK, midi::Computer::default).and_then(|(watcher, events)| {
         let wake = move || {
@@ -1817,6 +1819,8 @@ fn desk(
                 failed.extend(runner.midi(&moved, 0).err());
             }
         }
+        let channels = sound.as_ref().map(|(watcher, _)| watcher.channels());
+        runner.set_choices(channels.unwrap_or_default(), cards.list());
         for news in runner.follow_artnet(&mut artnet) {
             println!("{news}");
         }
