@@ -7,7 +7,7 @@
 //!
 //! A dry run unless both `--send` and `--interface` are given.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
@@ -16,8 +16,11 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use lumora_desk::apps::{self, Apps, Right};
 use lumora_desk::autosave::{self, write_file, Found, Writer};
+use lumora_desk::calendar::{Light, Memory};
 use lumora_desk::colour_import::Imported as Brought;
 use lumora_desk::colour_library::{self, Library};
 use lumora_desk::controls::Feed;
@@ -69,7 +72,7 @@ A backup gets the show and what is live, and can change nothing while this compu
 With --offer and --send, nothing is sent for up to five seconds after the start, or after this computer has not run for more than two seconds, for example after sleep. If a backup says that it has the light,
 nothing is sent until you type main take here, which gets the show and what is live from it. main take anyway takes over also if the show here differs, or sends what is here if the backup is not heard.
 OSC is not listened for until you say so, for example osc on 9000.
-MIDI inputs are used once you choose them, see midi, midi NAME on and midi clock NAME. The show keeps the choice.
+MIDI inputs are used once you choose them, see midi, midi NAME on, midi clock NAME and timecode NUMBER source mtc NAME. The show keeps the choice.
 --backup follows a main computer that was started with --offer at that address, with the key that it printed. It sends the same as that one, only as sACN and with a priority one lower,
 so universes that the show sends only as Art-Net are not backed up. It takes no commands that change the light, and goes on by itself when the main computer is gone. A copy of the show is kept in the folder backup next to the engine's files.
 backup take in its terminal, with the main computer stopped, makes it an ordinary desk with that copy, which sends with the priority of the main computer, and as Art-Net what the show sends so, unless --unicast was given.
@@ -1403,6 +1406,7 @@ fn taken(taken: follow::Taken) -> Result<(), String> {
         show,
         patched,
         fade_us,
+        heard,
     } = taken;
     runner.set_id(&id_of(&show));
     println!("{START}");
@@ -1415,7 +1419,17 @@ fn taken(taken: follow::Taken) -> Result<(), String> {
         fade_us,
         who: who(),
     };
-    desk(base, runner, Some(show), false, None, Vec::new(), true)
+    // What was due since the main computer was last heard has run nowhere.
+    let from = heard.unwrap_or_else(Timestamp::now);
+    desk(
+        base,
+        runner,
+        Some(show),
+        false,
+        None,
+        Vec::new(),
+        Some(from),
+    )
 }
 
 fn run(args: Args) -> Result<(), String> {
@@ -1480,12 +1494,161 @@ fn run(args: Args) -> Result<(), String> {
         .into_iter()
         .chain(args.second_network)
         .collect();
-    desk(base, runner, show, kept, args.ui, networks, false)
+    desk(base, runner, show, kept, args.ui, networks, None)
+}
+
+/// The calendar of the show that is open, and what is remembered of it in
+/// calendar.json next to the engine's files, by show.
+struct Calendar {
+    shows: BTreeMap<String, Memory>,
+    /// The show that was last looked at: which opening of it, and its id.
+    open: Option<(u64, String)>,
+    /// Where a backup that has taken over starts from.
+    taken: Option<Timestamp>,
+    zone: TimeZone,
+    next: Instant,
+    written: Instant,
+    writer: CalendarWriter,
+    /// Whether something is not written.
+    dirty: bool,
+}
+
+/// How often the calendar is looked at.
+const CALENDAR: Duration = Duration::from_millis(500);
+/// How often what is remembered is written when nothing has run.
+const CALENDAR_KEPT: Duration = Duration::from_secs(10);
+/// The longest that an entry waits for it to be written before it runs.
+const CALENDAR_WAIT: Duration = Duration::from_millis(200);
+
+/// Writes calendar.json in a thread of its own, as a slow disk must not hold up
+/// the desk.
+struct CalendarWriter {
+    jobs: mpsc::Sender<(String, mpsc::Sender<()>)>,
+}
+
+impl CalendarWriter {
+    fn new(file: PathBuf) -> CalendarWriter {
+        let (jobs, rx) = mpsc::channel::<(String, mpsc::Sender<()>)>();
+        std::thread::spawn(move || {
+            let mut failed = false;
+            for (text, done) in rx {
+                let written = write_file(&file, &text);
+                if let (Err(e), false) = (&written, failed) {
+                    println!(
+                        "error: what the calendar has run is not remembered: {}: {e}",
+                        file.display()
+                    );
+                }
+                failed = written.is_err();
+                let _ = done.send(());
+            }
+        });
+        CalendarWriter { jobs }
+    }
+
+    /// Write `text`, and wait for at most `wait`. Returns whether it is done.
+    fn write(&self, text: String, wait: Duration) -> bool {
+        let (done, written) = mpsc::channel();
+        let _ = self.jobs.send((text, done));
+        wait.is_zero() || written.recv_timeout(wait).is_ok()
+    }
+}
+
+impl Calendar {
+    fn open(home: &Path, taken: Option<Timestamp>) -> Calendar {
+        let file = home.join("calendar.json");
+        let shows = match std::fs::read(&file) {
+            Ok(text) => serde_json::from_slice(&text).unwrap_or_else(|e| {
+                println!(
+                    "error: what the calendar had run is not known: {}: {e}",
+                    file.display()
+                );
+                BTreeMap::new()
+            }),
+            Err(_) => BTreeMap::new(),
+        };
+        Calendar {
+            shows,
+            open: None,
+            taken,
+            zone: TimeZone::system(),
+            next: Instant::now(),
+            written: Instant::now(),
+            writer: CalendarWriter::new(file),
+            dirty: false,
+        }
+    }
+
+    fn run(&mut self, runner: &mut Runner) {
+        if Instant::now() < self.next {
+            return;
+        }
+        self.next = Instant::now() + CALENDAR;
+        let id = runner.id().unwrap_or_default().to_string();
+        // Saved under another name, it is the same calendar.
+        if let Some((opened, old)) = &self.open {
+            if *opened == runner.opened() && *old != id {
+                if let Some(memory) = self.shows.get(old) {
+                    self.shows.insert(id.clone(), memory.clone());
+                }
+            }
+        }
+        self.open = Some((runner.opened(), id.clone()));
+        let light = runner.light();
+        let new = !self.shows.contains_key(&id);
+        let mut memory = match self.taken.filter(|_| light == Light::Has) {
+            Some(from) => {
+                self.taken = None;
+                Memory::starting(from)
+            }
+            None => self.shows.get(&id).cloned().unwrap_or_default(),
+        };
+        let before = memory.ran().clone();
+        let empty = runner.no_calendar();
+        let due = self.written.elapsed() >= CALENDAR_KEPT;
+        let zone = self.zone.clone();
+        let ran = runner.run_calendar(&mut memory, light, Timestamp::now(), &zone, |memory| {
+            let changed = *memory.ran() != before;
+            let other = self.shows.insert(id, memory.clone()).as_ref() != Some(memory);
+            // A show without entries needs no file.
+            self.dirty |= other && !empty;
+            if empty || !(changed || new || due && self.dirty) {
+                return;
+            }
+            self.dirty = false;
+            self.written = Instant::now();
+            let wait = match changed {
+                true => CALENDAR_WAIT,
+                false => Duration::ZERO,
+            };
+            let text = json!(self.shows).to_string();
+            if !self.writer.write(text, wait) {
+                println!("error: the calendar runs before it is written that it has: a restart now could run it again");
+            }
+        });
+        for ran in ran {
+            match ran.failed {
+                true => println!("error: {}", ran.text),
+                false => println!("{}", ran.text),
+            }
+        }
+    }
+}
+
+impl Drop for Calendar {
+    /// So that the last of it is not lost when the program ends.
+    fn drop(&mut self) {
+        // Only what this program has changed: a dry run writes nothing.
+        if self.dirty {
+            let text = json!(self.shows).to_string();
+            self.writer.write(text, Duration::from_secs(1));
+        }
+    }
 }
 
 /// Run a desk that has its engine, until the user quits, or also until input
-/// ends unless it `goes_on`, as one that has taken over does: there only `q`
-/// ends what is sent.
+/// ends unless it has `taken` over: there only `q` ends what is sent. `taken`
+/// is from when the calendar is to be looked at.
 fn desk(
     base: Base,
     mut runner: Runner,
@@ -1493,8 +1656,9 @@ fn desk(
     kept: bool,
     ui: Option<u16>,
     networks: Vec<IpAddr>,
-    goes_on: bool,
+    taken: Option<Timestamp>,
 ) -> Result<(), String> {
+    let goes_on = taken.is_some();
     // Those that come with Lumora, and the user's own.
     let folder = std::path::absolute(PLUGINS).map_err(|e| e.to_string())?;
     let home = home()?;
@@ -1578,11 +1742,14 @@ fn desk(
     // For the control page when the engine does not answer.
     let mut last = json!(null);
     let mut backups = Backups::default();
+    let mut calendar = Calendar::open(&home_folder, taken);
     loop {
         // Read at the start, and when a show in another folder is chosen.
         for wrong in runner.follow_colours(show.as_deref()) {
             println!("Colour library: {wrong}");
         }
+        // Before the macros, as it stops its own without the light.
+        calendar.run(&mut runner);
         // The engine keeps the time. It only looks here what it does.
         for wrong in runner.go_on(Instant::now(), 0) {
             println!("error: {wrong}");
@@ -1619,6 +1786,12 @@ fn desk(
             let read = feed.waiting().take_clock();
             if let Some(read) = read {
                 failed.extend(runner.clock_sync(read, 0).err());
+            }
+            let times = feed.waiting().take_times();
+            for event in times {
+                if let midi::What::Timecode(heard) = event.what {
+                    runner.mtc_in(&event.input, heard, event.at);
+                }
             }
             let moved = feed.waiting().take();
             if let Some(moved) = moved {

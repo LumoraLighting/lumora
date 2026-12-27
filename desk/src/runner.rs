@@ -41,9 +41,13 @@ use lumora_engine::wire::{
 };
 use serde_json::{json, Value};
 
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
+
 use crate::actions::{self, Kind};
 use crate::apps::{self, Right};
 use crate::beat::{scaled, Estimate, Frames, Tracker};
+use crate::calendar::{self, Light};
 use crate::canvas::{self, Page};
 use crate::clock::Reading;
 use crate::colour;
@@ -60,6 +64,7 @@ use crate::macros;
 use crate::masters::Scope;
 use crate::match_selection;
 use crate::midi;
+use crate::mtc;
 use crate::mvr::{self, Fixture};
 use crate::objects::{About, Marks, Object, Objects};
 use crate::osc;
@@ -529,15 +534,25 @@ struct Waiting {
     /// Whether an input or a user on the network started it, see
     /// [`Runner::control`] and [`Runner::work_as`].
     from_input: bool,
+    /// Whether the calendar started it.
+    calendar: bool,
+}
+
+/// What came of running an entry of the calendar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ran {
+    /// Which entry, and what it did or why not.
+    pub text: String,
+    pub failed: bool,
 }
 
 pub struct Runner {
     /// Where the timecode tracks are.
     timecode: tracks::Running,
-    /// When this began: the clock of the tracks when the engine is not in here.
-    born: Instant,
     /// What reads the LTC of each sound input source, by its name.
     ltc: BTreeMap<String, sound::LtcReader>,
+    /// Where the times of the tracks count from, once MIDI or LTC gave one.
+    timecode_since: Option<Instant>,
     /// The user on the network who works now, and what each keeps.
     user: Option<String>,
     /// Whether what is done now is only tried, see [`Runner::rehearse`].
@@ -721,6 +736,15 @@ fn may_do(name: &str, right: Right, line: &str) -> Result<(), String> {
             right.word()
         )),
     }
+}
+
+fn no_light(frame: &Begun) -> String {
+    format!(
+        "{} of the calendar stopped at step {} of {}: this computer does not have the light",
+        frame.name,
+        frame.at,
+        frame.lines.len()
+    )
 }
 
 /// Whether an input may have this done for it by a macro or a song: what a
@@ -959,8 +983,8 @@ impl Runner {
             down: BTreeMap::new(),
             from_input: false,
             timecode: tracks::Running::default(),
-            born: Instant::now(),
             ltc: BTreeMap::new(),
+            timecode_since: None,
             holds: BTreeMap::new(),
             midi: midi::View::default(),
             moved: None,
@@ -1857,7 +1881,8 @@ impl Runner {
 
     /// Run one command line. A failed command changes nothing.
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
-        if !self.dry {
+        // The calendar is nobody who is here.
+        if !self.dry && !self.editor.in_calendar() {
             let who = Person::of(self.editor.made());
             self.editor.locks.seen(&who);
         }
@@ -1903,6 +1928,169 @@ impl Runner {
             self.editor.record(line, before);
         }
         Ok(reply)
+    }
+
+    /// Whether this computer has the light: not one that only looks, nor one
+    /// that waits for a backup or listens for it. One with its engine in here
+    /// has it.
+    pub fn light(&self) -> Light {
+        let Link::There(client) = &self.link else {
+            return Light::Has;
+        };
+        if client.welcome.send.is_none() || client.is_lost() {
+            return Light::Not;
+        }
+        if !self.offers() {
+            return Light::Has;
+        }
+        match self.backups() {
+            Some((
+                _,
+                _,
+                Standby::Sends | Standby::NoneHeard | Standby::NotTheirs | Standby::Taken,
+            )) => Light::Has,
+            Some((_, _, Standby::Listens)) | None => Light::Not,
+            Some(_) => Light::Elsewhere,
+        }
+    }
+
+    /// Stop the macros that wait which the calendar started.
+    fn halt_calendar(&mut self) -> Vec<Ran> {
+        let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|w| w.calendar);
+        self.waiting = stay;
+        let stopped = |w: Waiting| {
+            let text = no_light(&w.frames[0]);
+            self.wrong = (self.wrong.0 + 1, text.clone());
+            Ran { text, failed: true }
+        };
+        gone.into_iter().map(stopped).collect()
+    }
+
+    /// How the engine knows the show.
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    /// Whether the show has no calendar entries.
+    pub fn no_calendar(&self) -> bool {
+        self.editor.show().calendar.is_empty()
+    }
+
+    /// Run what is due in the calendar at `now`, and say what came of each.
+    /// Call this about once a second. Nothing is done, and nothing is taken as
+    /// done, without the `light`, and macros of the calendar that wait are
+    /// stopped. What passed while another computer had it is left. `save` gets what to remember, before anything
+    /// runs, so that a restart does not run it again.
+    pub fn run_calendar(
+        &mut self,
+        memory: &mut calendar::Memory,
+        light: Light,
+        now: Timestamp,
+        zone: &TimeZone,
+        save: impl FnOnce(&calendar::Memory),
+    ) -> Vec<Ran> {
+        if light != Light::Has {
+            if light == Light::Elsewhere {
+                memory.given_away();
+                save(memory);
+            }
+            return self.halt_calendar();
+        }
+        memory.come_back(now);
+        let show = self.editor.show();
+        let (off, place) = (show.calendar_off, show.calendar_place());
+        let due = memory.due(&show.calendar, off, place, zone, now, |entry| {
+            self.calendar_thing(entry)
+        });
+        save(memory);
+        let mut ran = Vec::new();
+        for id in due.unplaced {
+            let why = "no place is set for the sun, see calendar place";
+            ran.extend(self.calendar_entry(&id, |_, _| Err(why.into())));
+        }
+        for id in due.run {
+            ran.extend(self.calendar_entry(&id, |runner, line| runner.run_entry(line)));
+        }
+        ran
+    }
+
+    /// Do something for the entry with this id, if it is still there.
+    fn calendar_entry(
+        &mut self,
+        id: &str,
+        what: impl FnOnce(&mut Runner, &Line) -> Result<String, String>,
+    ) -> Option<Ran> {
+        let found = self.editor.show().calendar.get(id)?;
+        let called = format!("calendar entry {} {}", found.about.number, found.about.name);
+        let command = found.holds.command.clone();
+        let skipped = self.skipped.len();
+        let (mut said, failed) = match what(self, &command) {
+            Ok(said) => {
+                let locked = said.contains("!!! NOT CHANGED");
+                (said, locked)
+            }
+            Err(e) => (e, true),
+        };
+        for more in self.skipped.split_off(skipped) {
+            said = format!("{said}. {more}");
+        }
+        let text = format!("{called}: {said}");
+        if failed {
+            self.wrong = (self.wrong.0 + 1, text.clone());
+        }
+        Some(Ran { text, failed })
+    }
+
+    /// What an entry works on, for [`calendar::Memory::due`].
+    fn calendar_thing(&self, entry: &calendar::Entry) -> String {
+        let line = self.editor.command_of(&entry.command).unwrap_or_default();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let list = |which: &str| self.editor.list_of(which).ok();
+        let thing = match words[..] {
+            ["g" | "b" | "r"] => list("").map(|l| format!("cues {l}")),
+            ["g" | "b" | "r", which] | ["c", _, which] => list(which).map(|l| format!("cues {l}")),
+            ["c", _] => list("").map(|l| format!("cues {l}")),
+            ["level", _] => list("").map(|l| format!("level {l}")),
+            ["level", _, which] => list(which).map(|l| format!("level {l}")),
+            ["master", ref which @ .., _] => Some(format!("master {}", which.join(" "))),
+            ["blackout", ..] => Some("blackout".into()),
+            ["variable", number, ..] => Some(format!("variable {number}")),
+            _ => None,
+        };
+        thing.unwrap_or_else(|| words.join(" "))
+    }
+
+    /// Run the command of an entry as a song runs its, but from the calendar
+    /// and with a selection of its own, so that the one of the desk stays.
+    fn run_entry(&mut self, command: &Line) -> Result<String, String> {
+        let line = self.editor.command_of(command)?;
+        // A show file edited by hand can have what `calendar` refuses.
+        if matches!(line.split_whitespace().next(), Some("song" | "calendar"))
+            || actions::is_give(&line)
+            || apps::needs(&line).is_err()
+        {
+            return Err(format!("the calendar cannot do {line}"));
+        }
+        let (here, made) = (self.editor.place(), self.editor.made().clone());
+        let gesture = self.editor.gesture();
+        self.editor.set_place(self.editor.nowhere());
+        self.editor.set_who("the calendar");
+        self.editor.set_from("calendar");
+        self.editor.set_user(false);
+        self.editor.set_gesture(None);
+        self.editor.set_in_calendar(true);
+        // The engine keeps the time, as for a waiting macro.
+        let done = self.command(&line, 0);
+        self.editor.set_in_calendar(false);
+        self.editor.set_gesture(gesture);
+        self.editor.set_made(made);
+        self.editor.set_place(here);
+        match done? {
+            Reply::Text(text) => Ok(text),
+            _ => Err(format!("the calendar cannot do {line}")),
+        }
     }
 
     /// Which show is open: another number for each that is opened.
@@ -2002,10 +2190,21 @@ impl Runner {
         })
     }
 
-    /// The MIDI inputs to open: for controls, and for the clock.
+    /// The MIDI inputs that are the source of a timecode track.
+    fn midi_timecode(&self) -> BTreeSet<String> {
+        let sources = self.editor.show().timecode.sources().into_iter();
+        let mtc = sources.filter_map(|source| match source {
+            Source::Mtc(name) => Some(name),
+            _ => None,
+        });
+        mtc.collect()
+    }
+
+    /// The MIDI inputs to open: for controls, the clock and timecode.
     pub fn midi_wanted(&self) -> BTreeSet<String> {
         let mut wanted = self.midi_chosen().clone();
         wanted.extend(self.midi_clock().map(String::from));
+        wanted.extend(self.midi_timecode());
         wanted
     }
 
@@ -2065,15 +2264,6 @@ impl Runner {
         there.map(|i| i.label.as_str()).collect()
     }
 
-    /// The time of the timecode tracks at `now`, which is `now_us` for an
-    /// engine in here.
-    fn track_clock(&self, now_us: i64, now: Instant) -> i64 {
-        match self.link {
-            Link::Here(_) => now_us,
-            Link::There(_) => now.saturating_duration_since(self.born).as_micros() as i64,
-        }
-    }
-
     /// Give the tracks the positions in a block of the LTC source `name`.
     fn hear_ltc(&mut self, name: String, block: &sound::Block, now_us: i64, now: Instant) {
         let source = Source::Ltc(name.clone());
@@ -2081,12 +2271,19 @@ impl Runner {
             self.ltc.remove(&name);
             return;
         }
-        // When the block was heard, on the clock of the tracks.
-        let ago = match now.checked_duration_since(block.at) {
-            Some(ago) => ago.as_micros() as i64,
-            None => -(block.at.duration_since(now).as_micros() as i64),
+        // When the block was heard, on the clock of the tracks, which is that of
+        // an engine in here if nothing came before. Else it starts a little
+        // before now, as another input's can be earlier.
+        let back = match self.link {
+            Link::Here(_) => Duration::from_micros(now_us.max(0) as u64),
+            Link::There(_) => Duration::from_secs(1),
         };
-        let heard = self.track_clock(now_us, now) - ago;
+        let first = now.checked_sub(back).unwrap_or(now);
+        let since = *self.timecode_since.get_or_insert(first);
+        let heard = match block.at.checked_duration_since(since) {
+            Some(after) => after.as_micros() as i64,
+            None => -(since.duration_since(block.at).as_micros() as i64),
+        };
         let reader = self.ltc.entry(name);
         let reader = reader.or_insert_with(|| sound::LtcReader::new(block));
         // A gap is not read across.
@@ -2522,6 +2719,7 @@ impl Runner {
         if let Some(name) = clock {
             all.entry(name).or_insert((false, true, None));
         }
+        let wanted_names = self.midi_wanted();
         for input in &self.midi.inputs {
             let used = chosen.contains(&input.label);
             let (missing, why) = match &input.state {
@@ -2529,7 +2727,7 @@ impl Runner {
                 midi::State::Failed(e) => (false, Some(e.as_str())),
                 _ => (false, None),
             };
-            let wanted = used || clock == Some(input.label.as_str());
+            let wanted = wanted_names.contains(&input.label);
             if wanted || !missing {
                 all.insert(&input.label, (used, missing, why.filter(|_| wanted)));
             }
@@ -2541,10 +2739,14 @@ impl Runner {
     /// `midi`
     fn midi_text(&self) -> String {
         let mut lines: Vec<String> = self.midi.problem.iter().cloned().collect();
+        let timecode = self.midi_timecode();
         for (name, used, missing, why) in self.midi_inputs() {
             let mut used = if used { "used" } else { "not used" }.to_string();
             if self.midi_clock() == Some(name) {
                 used += ", clock";
+            }
+            if timecode.contains(name) {
+                used += ", timecode";
             }
             let state = match (missing, why) {
                 (true, _) => ", missing".to_string(),
@@ -2655,9 +2857,9 @@ impl Runner {
     fn run_macro(&mut self, which: &str, now_us: i64) -> Result<Reply, String> {
         let frame = self.frame(which)?;
         // It starts over. Each user on the network has their own.
-        let user = &self.user;
+        let (user, calendar) = (&self.user, self.editor.in_calendar());
         self.waiting
-            .retain(|w| w.frames[0].id != frame.id || w.user != *user);
+            .retain(|w| w.frames[0].id != frame.id || w.user != *user || w.calendar != calendar);
         let gesture = self.editor.gesture();
         if gesture.is_none() {
             // Unlike those of a page, which are smaller.
@@ -2692,6 +2894,7 @@ impl Runner {
                     listed: self.user.as_deref().is_some_and(|name| self.listed(name)),
                     due: Instant::now() + wait,
                     from_input: self.from_input,
+                    calendar: self.editor.in_calendar(),
                 });
                 format!("{name} waits {} s at step {done} of {steps}", short(wait))
             }
@@ -3202,6 +3405,10 @@ impl Runner {
             }
             _ => {}
         }
+        // A macro can do more than an entry of the calendar.
+        if self.editor.in_calendar() && apps::needs(line).is_err() {
+            return Err("the calendar cannot do this".into());
+        }
         // Also in a show file edited by hand.
         if self.from_input && !input_may(line) {
             return Err("an input cannot do this".into());
@@ -3235,6 +3442,12 @@ impl Runner {
                 return wrong;
             };
             let job = self.waiting.remove(i);
+            if job.calendar && self.light() != Light::Has {
+                let text = no_light(&job.frames[0]);
+                self.wrong = (self.wrong.0 + 1, text.clone());
+                wrong.push(text);
+                continue;
+            }
             let done = match job.user.clone() {
                 None => self.go_on_with(job, now_us),
                 // Removed by another Lumora, so their limits are gone too.
@@ -3266,13 +3479,15 @@ impl Runner {
     fn go_on_with(&mut self, mut job: Waiting, now_us: i64) -> Result<(), String> {
         // It works where it was, and so does the user.
         let (here, made) = (self.editor.place(), self.editor.made().clone());
-        let moved = here != job.place;
+        // What the calendar does never stays on the desk.
+        let moved = job.calendar || here != job.place;
         // Where they are the same, what `gel` applied last holds.
         let there = if moved { job.place } else { here.clone() };
         self.editor.set_place(there);
         self.editor.set_made(job.made.clone());
         self.editor.set_gesture(job.gesture);
         self.from_input = job.from_input;
+        self.editor.set_in_calendar(job.calendar);
         let run = job.run;
         let before = self
             .editor
@@ -3280,6 +3495,7 @@ impl Runner {
         let result = self.steps(&mut job.frames, now_us);
         self.editor.set_in_macro(before);
         self.from_input = false;
+        self.editor.set_in_calendar(false);
         self.editor.set_gesture(None);
         self.editor.set_made(made);
         job.place = self.editor.place();
@@ -3326,13 +3542,33 @@ impl Runner {
         self.timecode.feed(tracks, source, position, now_us);
     }
 
+    /// What the MIDI input `input` said at `at` about where it is.
+    pub fn mtc_in(&mut self, input: &str, heard: mtc::Heard, at: Instant) {
+        // A little before the first, as another input's can be earlier.
+        let second = Duration::from_secs(1);
+        let first = at.checked_sub(second).unwrap_or(at);
+        let since = *self.timecode_since.get_or_insert(first);
+        let now_us = at.saturating_duration_since(since).as_micros() as i64;
+        let source = Source::Mtc(input.into());
+        match heard.locate {
+            true => {
+                let tracks = &self.editor.show().timecode;
+                self.timecode
+                    .locate(tracks, &source, heard.position, now_us);
+            }
+            false => self.timecode_in(&source, heard.position, now_us),
+        }
+    }
+
     /// Where the timecode tracks are at `now_us`.
     pub fn timecode_tracks(&mut self, now_us: i64) -> Vec<tracks::Status> {
-        let now_us = self.track_clock(now_us, Instant::now());
         self.timecode.status(&self.editor.show().timecode, now_us)
     }
 
     fn timecode_text(&mut self, now_us: i64) -> String {
+        // By the clock of what came in, if anything did.
+        let since = self.timecode_since;
+        let now_us = since.map_or(now_us, |since| since.elapsed().as_micros() as i64);
         let status = self.timecode_tracks(now_us);
         self.editor.show().timecode.lines(&status)
     }
@@ -3341,6 +3577,12 @@ impl Runner {
     fn one(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         let line = line.trim();
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        // They go by what the operator did last, or by their holds.
+        if self.editor.in_calendar()
+            && matches!(word, "undo" | "redo" | "restore" | "lock" | "unlock")
+        {
+            return Err(format!("the calendar cannot {word}"));
+        }
         // What the engine gets that is over more than a user with limits has.
         let over_all = match (word, rest.trim()) {
             // Only the terminal does these, but nothing before them either.

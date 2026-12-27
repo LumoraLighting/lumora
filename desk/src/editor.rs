@@ -2402,6 +2402,9 @@ pub struct Editor {
     keep_outputs: bool,
     /// A song is run, which cannot change the calendar.
     in_song: bool,
+    /// The calendar runs an entry, which cannot change the calendar, is not
+    /// recorded and takes no locks.
+    in_calendar: bool,
     /// Those of the user on the network who works now.
     limits: Option<Limits>,
     /// Who has what, see [`crate::locks`].
@@ -3038,6 +3041,7 @@ impl Editor {
             keep_empty: false,
             keep_outputs: false,
             in_song: false,
+            in_calendar: false,
             moved: Vec::new(),
             last_id: 0,
             // Undo can go back further than this run.
@@ -3919,11 +3923,22 @@ impl Editor {
         std::mem::replace(&mut self.in_song, now)
     }
 
+    /// From now on the calendar runs an entry, or with `false` it no longer
+    /// does.
+    pub(crate) fn set_in_calendar(&mut self, now: bool) {
+        self.in_calendar = now;
+    }
+
+    pub(crate) fn in_calendar(&self) -> bool {
+        self.in_calendar
+    }
+
     /// Who does what is done now, if they cannot change the calendar.
     fn calendar_kept_from(&self) -> Option<&'static str> {
         let from = &self.made.from;
         let by = |start: &str| !self.made.user && from.starts_with(start);
         match () {
+            _ if self.in_calendar => Some("the calendar"),
             _ if self.in_macro() => Some("a macro"),
             _ if self.in_song => Some("a song"),
             _ if by("input ") => Some("an input"),
@@ -4364,6 +4379,9 @@ impl Editor {
     /// Keep a command that was done just now, if a macro is recorded. `before`
     /// is the revision before it.
     pub fn record(&mut self, line: &str, before: u64) {
+        if self.in_calendar {
+            return;
+        }
         let Some(recording) = &mut self.recording else {
             return;
         };
@@ -6868,7 +6886,9 @@ impl Editor {
             }
             let changed = old.show != self.state.show;
             let who = Person::of(&self.made);
-            self.locks.take(&who, things, &self.state.show);
+            if !self.in_calendar {
+                self.locks.take(&who, things, &self.state.show);
+            }
             let what = self.made.what.clone();
             let mut made = self.made.clone();
             made.at = history::now();
@@ -7781,7 +7801,9 @@ impl Editor {
             let done = self.back_to(back, all);
             if done.is_ok() && self.state.show != before {
                 let things = locks::changed(&before, &self.state.show);
-                self.locks.take(who, things, &self.state.show);
+                if !self.in_calendar {
+                    self.locks.take(who, things, &self.state.show);
+                }
             }
             return done;
         }
@@ -7821,7 +7843,9 @@ impl Editor {
                 self.locks.held = held;
                 return Err(self.locked(e));
             }
-            self.locks.take(who, things, &self.state.show);
+            if !self.in_calendar {
+                self.locks.take(who, things, &self.state.show);
+            }
         }
         done
     }

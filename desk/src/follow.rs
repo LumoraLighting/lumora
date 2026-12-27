@@ -38,6 +38,8 @@ use lumora_engine::wire::{
     Second, Send, OLD,
 };
 
+use jiff::Timestamp;
+
 use crate::autosave::{self, write_file};
 use crate::history;
 use crate::runner::Runner;
@@ -102,6 +104,8 @@ pub struct Taken {
     /// What was on stage, for shows that are opened later.
     pub patched: Patched,
     pub fade_us: i64,
+    /// When the main computer was last heard to send, if it was.
+    pub heard: Option<Timestamp>,
 }
 
 enum Event {
@@ -493,6 +497,8 @@ struct Follower {
     checked_us: i64,
     /// When it was last said that the main computer takes the state from here.
     gave: Option<Instant>,
+    /// See [`Taken::heard`].
+    heard: Option<Timestamp>,
     /// What the engine knows this as.
     id: String,
     start: Instant,
@@ -781,6 +787,13 @@ impl Follower {
     /// A line of the main computer. What is not newer than what came on the
     /// other network is dropped.
     fn offered(&mut self, p: usize, line: Offered, at: i64) -> Result<(), String> {
+        let sent = matches!(
+            line,
+            Offered::State { .. } | Offered::Live(_) | Offered::Check(_)
+        );
+        if sent && !self.waiting {
+            self.heard = Some(Timestamp::now());
+        }
         match line {
             Offered::Seq(n) => self.paths[p].seq = Some(n),
             Offered::Clock(main) => {
@@ -1329,6 +1342,7 @@ impl Follower {
             show: path,
             patched,
             fade_us,
+            heard: self.heard,
         })
     }
 
@@ -1460,6 +1474,7 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
         file_seq: 0,
         checked_us: i64::MIN,
         gave: None,
+        heard: None,
         copies: copier(copy.clone()),
         copy,
         file: None,

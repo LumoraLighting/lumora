@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use lumora_desk::mtc::Heard;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::sound::{Backend, Came, Data, Failed, Format, Hub, Samples, View};
 use lumora_desk::timecode::{Rate, Timecode};
@@ -316,6 +317,27 @@ fn a_gap_is_not_read_across() {
     assert_eq!(desk.track(1).state, State::Lost);
     desk.hear(30);
     desk.is_at(1, "01:00:00:00");
+}
+
+#[test]
+fn mtc_and_ltc_have_one_clock() {
+    let mut desk = Desk::new(vec![("Box", vec![ltc("01:00:00:00")])]);
+    desk.say("timecode 1 source ltc Box");
+    desk.say("timecode 2 source mtc Keys");
+    desk.hear(30);
+    let position = Timecode::parse(Rate::Fps25, "02:00:00:00").unwrap();
+    let heard = Heard {
+        position,
+        locate: true,
+    };
+    let at = desk.start + Duration::from_micros(desk.now_us() as u64);
+    desk.runner.mtc_in("Keys", heard, at);
+    desk.is_at(1, "01:00:00:00");
+    let status = desk.track(2);
+    assert_eq!(
+        (status.state, status.position),
+        (State::Stopped, Some(position))
+    );
 }
 
 #[test]
