@@ -262,6 +262,7 @@ fn every_action_can_be_done_as_it_says() {
                     "f 1 2",
                     "cyan 80",
                     "Store Palette Color 2",
+                    "palette-tag Color 2 slow, blue",
                     "clear",
                     "f 1 2",
                     "cyan 50",

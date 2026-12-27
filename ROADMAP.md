@@ -255,8 +255,15 @@ Keep the existing order of work. These steps refine the operator workflow after 
    - Store only a chosen selection and attribute family from a programmer into a palette or preset, leaving the other data untouched. When storing a reference-mode palette, replace the stored subset with its reference without changing the output.
    - LUM-259 exact decimal preset and palette identifiers, canonical comparison and stable IDs (draft #507).
    - LUM-260 four independent palette registers and value families (draft #507).
+   - LUM-261 direct and indirect stable palette value references (draft #507).
    - LUM-262 Reference and Absolute apply modes (draft #507).
-   - LUM-264–266 authored group rules, mixed fixture/group presets and cues, remap, normal and bounded tracking, effect redistribution and fixed-to-group preview/convert (partial; see API.md and #507 for the remaining acceptance work).
+   - LUM-263 selected-family store, propagation, palette marks and trash/restore (draft #507; dynamic cue/list lifecycle remains restricted).
+   - LUM-264–266 authored group rules, mixed fixture/group presets and cues, remap, normal and bounded tracking, and fixed-to-group preview/convert (partial; see API.md and #507 for the remaining acceptance work).
+   - LUM-267 effect redistribution and four-to-six fixture remap (partial).
+   - LUM-268 operator commands, saved action migration and shared actions (partial).
+   - LUM-269 canvas palettes, keyboard and Companion 0.5; API view test, browser acceptance remains (partial).
+   - LUM-270 integrated two-group touring, live-cue remap, format, scope and recovery dry tests (partial).
+   - LUM-271 API/handover documentation (draft until acceptance).
 13. **Sheets.** Done when a programmer can find and change the relevant data in a 500-cue show without reading hundreds of identical cells.
    - Fixture Sheet with fixtures down and attributes across; Group Sheet for dynamic group data; MA2-inspired Tracking Sheet with cues down and fixtures/groups across. All keyboard accessible, also usable with mouse and touch.
    - Show actual values, palette/preset names and the source of each value, including effects and tracked data.

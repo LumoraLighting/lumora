@@ -5231,6 +5231,37 @@ impl Editor {
                     Ok(format!("{} palette renamed", f.word()))
                 })
             }
+            ("palette-colour", [family, number, colour]) => self.edit(|s, _, _| {
+                let f = crate::palettes::Family::parse(family)?;
+                let pool = s.show.palettes.pool_mut(f);
+                let id = pool.find(number)?;
+                pool.marks(&id)?.colour = objects::colour(colour)?;
+                Ok(format!("{} palette marked", f.word()))
+            }),
+            ("palette-note" | "palette-tag" | "palette-untag", [family, number, rest @ ..])
+                if !rest.is_empty() =>
+            {
+                self.edit(|s, _, _| {
+                    let f = crate::palettes::Family::parse(family)?;
+                    let pool = s.show.palettes.pool_mut(f);
+                    let id = pool.find(number)?;
+                    let marks = pool.marks(&id)?;
+                    let text = rest.join(" ");
+                    if word == "palette-note" {
+                        marks.set_note(if text == "off" { "" } else { &text })?;
+                    } else {
+                        for tag in text.split(',') {
+                            let name = objects::tag_name(tag)?;
+                            if word == "palette-tag" {
+                                marks.tag(&name)?;
+                            } else if !marks.untag(&name) {
+                                return Err(format!("palette has no tag {name}"));
+                            }
+                        }
+                    }
+                    Ok(format!("{} palette marked", f.word()))
+                })
+            }
             ("palette-move", [family, number, to]) => self.edit(|s, _, _| {
                 let f = crate::palettes::Family::parse(family)?;
                 let pool = s.show.palettes.pool_mut(f);
@@ -5298,8 +5329,14 @@ impl Editor {
                 if !uses.is_empty() {
                     return Err(format!("palette is in use: {}", uses.join(", ")));
                 }
+                let mut alone = Show::default();
+                *alone.palettes.pool_mut(f) = pool.only(&id);
                 s.show.palettes.pool_mut(f).remove(&id);
-                Ok(format!("{} palette deleted (Undo restores it)", f.word()))
+                s.show.deleted.put(What::Palette(id), alone)?;
+                Ok(format!(
+                    "{} palette deleted (restore or Undo brings it back)",
+                    f.word()
+                ))
             }),
             ("palette-uses", [family, number]) => {
                 match crate::palettes::Family::parse(family).and_then(|f| {
@@ -13647,6 +13684,14 @@ impl State {
             };
             match &t.what {
                 What::Group(id) => of("group", t.alone.groups.get(id).map(|o| &o.about)),
+                What::Palette(id) => t
+                    .alone
+                    .palettes
+                    .iter()
+                    .find(|(_, key, _)| *key == id)
+                    .map_or_else(String::new, |(f, _, o)| {
+                        of(&format!("{} palette", f.word()), Some(&o.about))
+                    }),
                 What::Preset(id, ..) => of("preset", t.alone.presets.get(id).map(|o| &o.about)),
                 What::Master(id) => of("master", t.alone.masters.get(id).map(|o| &o.about)),
                 What::Macro(id) => of("macro", t.alone.macros.get(id).map(|o| &o.about)),
@@ -13726,6 +13771,27 @@ impl State {
                 self.show.groups.put(id, group)?;
                 let about = &self.show.groups.get(id).ok_or(lost)?.about;
                 format!("group {} {}", about.exact(), about.name)
+            }
+            What::Palette(id) => {
+                let (family, _, object) = alone
+                    .palettes
+                    .iter()
+                    .find(|(_, key, _)| *key == id)
+                    .ok_or(lost)?;
+                let mut palette = object.clone();
+                for (attribute, level) in &mut palette.holds.values {
+                    if let Level::Each(each) = level {
+                        each.retain(|unit, _| kinds.takes(&(unit.clone(), attribute.clone())));
+                    }
+                }
+                palette
+                    .holds
+                    .values
+                    .retain(|_, v| !matches!(v, Level::Each(each) if each.is_empty()));
+                let pool = self.show.palettes.pool_mut(family);
+                pool.put(id, palette)?;
+                let about = &pool.get(id).ok_or(lost)?.about;
+                format!("{} palette {} {}", family.word(), about.exact(), about.name)
             }
             What::Preset(id, used, left) => {
                 let mut preset = alone.presets.get(id).ok_or(lost)?.clone();
@@ -14155,6 +14221,12 @@ impl State {
         }
         for (_, o) in self.show.presets.iter() {
             all.push((call("preset", &o.about), &o.about.marks));
+        }
+        for (f, _, o) in self.show.palettes.iter() {
+            all.push((
+                call(&format!("{} palette", f.word()), &o.about),
+                &o.about.marks,
+            ));
         }
         for (_, o) in self.show.effects.iter() {
             all.push((call("effect", &o.about), &o.about.marks));

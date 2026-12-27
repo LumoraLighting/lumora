@@ -157,7 +157,11 @@ impl Pools {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.values().all(Objects::is_empty)
+        // Preserve the register counter even after deleting the last palette.
+        // Old saved bindings must never begin to address a new object.
+        self.0
+            .values()
+            .all(|pool| pool.is_empty() && pool.register().is_none())
     }
 }
 

@@ -596,6 +596,8 @@ function palettePool(family, title) {
           else run(`Palette ${family} ${p.number}`);
         });
         if (p.id === selected) b.setAttribute("aria-pressed", "true");
+        b.title = marksOn(p);
+        marked(b, p.colour);
         return b;
       });
       function pool() { return (state?.palettes || []).filter(p => p.family === family); }

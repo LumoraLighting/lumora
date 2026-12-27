@@ -422,7 +422,8 @@ Cues and other object numbers are unchanged.
 | `Preset 200.1`, `Preset 200.1 Color` | Recall a preset, or one family from it |
 | `preset-copy 200.1 200.2` | Copy to a new stable object |
 | `palette-name color 12 Green`, `palette-move color 12 12.1`, `palette-copy color 12.1 13` | Change identity's label or number; copy creates a new ID |
-| `palette-uses color 12.1`, `palette-delete color 13` | Inspect use; delete only when unused (Undo restores it) |
+| `palette-uses color 12.1`, `palette-delete color 13` | Inspect use; delete only when unused; `restore` or Undo brings it back |
+| `palette-colour color 12 3`, `palette-note color 12 Show green`, `palette-tag color 12 Tour`, `palette-untag color 12 Tour` | Change object marks (not light values) |
 | `Group 201` | Fixed selection of the members today |
 | `Group 201 Reference At 80` | Store a constant for the group, not today's fixture IDs |
 | `Group 201 Reference At 0 Thru 100` | Linear fan in group order |
@@ -454,7 +455,9 @@ engine cue cache on edits; no other output path. See
 The integrated touring test `touring_two_groups_mixed_palette_preset_and_new_fixture_type`
 changes two groups, including a different type and a four-to-six fixture effect,
 and verifies linked colour, absolute zoom, fixed fixture values, tracking,
-Undo, save/reopen and dry playback. Run it with
+Undo, save/reopen and dry playback. A separate live-cue test verifies that
+a group remap releases former members and applies new members through the
+same engine edit, while fixed units retain their values. Run it with
 `cargo test --locked -p lumora-desk --test group_references touring_two_groups`.
 
 Step 11's saved compound key/macro actions with bound preset IDs are read as
@@ -480,6 +483,6 @@ unpatching the last member preserves the referenced empty group for reassignment
 deleting a cue/list containing recipes, deleting a preset containing recipes
 or palette links, and storing a palette from dynamic recipe values are
 refused rather than silently flattened. Full effect distribution and
-overlapping-group tracking, end-to-end backup/live reload acceptance, mixed
+overlapping-group tracking, end-to-end networked backup acceptance and live changes with fading/effects, mixed
 partially bound legacy command lines and object lifecycle operations still need
 additional acceptance work. No real DMX or physical hardware was tested.

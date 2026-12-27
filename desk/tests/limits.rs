@@ -230,6 +230,22 @@ const LINES: &[(&str, &[&str])] = &[
         &["palette-name color 9 Green"],
     ),
     (
+        "palette-colour FAMILY NUMBER COLOUR",
+        &["palette-colour color 9 3"],
+    ),
+    (
+        "palette-note FAMILY NUMBER TEXT",
+        &["palette-note color 9 tour"],
+    ),
+    (
+        "palette-tag FAMILY NUMBER TAGS",
+        &["palette-tag color 9 tour"],
+    ),
+    (
+        "palette-untag FAMILY NUMBER TAGS",
+        &["palette-untag color 9 tour"],
+    ),
+    (
         "palette-move FAMILY NUMBER TO",
         &["palette-move color 9 10.1"],
     ),
@@ -1822,7 +1838,13 @@ fn palettes_and_group_recipes_respect_authored_scope() {
             &["clear", "f 1 thru 4", "cyan 30", "Store Palette Color 12"]
         )
         .is_ok());
-    desk.work("Kim", &["clear"]).unwrap();
+    desk.work("Kim", &["palette-note color 12 Own colour", "clear"])
+        .unwrap();
+    run(&mut desk.r, "clear");
+    run(&mut desk.r, "f 5 thru 8");
+    run(&mut desk.r, "cyan 30");
+    run(&mut desk.r, "Store Palette Color 14");
+    refused(&mut desk, "Kim", &["palette-note color 14 Not mine"]);
     let before = desk.r.show();
     assert!(desk
         .work("Kim", &["f 5 thru 8", "Color 12", "Store Palette Color 13"])

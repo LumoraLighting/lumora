@@ -20,6 +20,7 @@ const MOST: usize = 50;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
     Group(String),
+    Palette(String),
     /// Also the list, cue and values that it was used for, and the levels of
     /// effects that it was.
     Preset(String, Vec<(u64, String, Vec<Key>)>, Vec<Left>),
@@ -86,6 +87,7 @@ impl Thrown {
         };
         let (kind, id, list, used) = match &what {
             What::Group(id) => ("group", json!(id), None, vec![]),
+            What::Palette(id) => ("palette", json!(id), None, vec![]),
             What::Preset(id, used, _) => ("preset", json!(id), None, used.clone()),
             What::Effect(id) => ("effect", json!(id), None, vec![]),
             What::Macro(id) => ("macro", json!(id), None, vec![]),
@@ -122,6 +124,7 @@ impl Thrown {
         let name = e.id.as_str().map(str::to_string);
         let what = match (e.kind.as_str(), name, e.id.as_u64(), e.list) {
             ("group", Some(id), ..) if alone.groups.get(&id).is_some() => What::Group(id),
+            ("palette", Some(id), ..) if alone.palettes.get(&id).is_some() => What::Palette(id),
             ("preset", Some(id), ..) if alone.presets.get(&id).is_some() => {
                 What::Preset(id, e.used, e.levels)
             }

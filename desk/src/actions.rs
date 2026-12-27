@@ -272,6 +272,22 @@ pub const ACTIONS: &[Action] = &[
         "palette-name FAMILY NUMBER NAME",
         "Rename a palette",
     ),
+    a(
+        Things,
+        "palette-colour FAMILY NUMBER COLOUR",
+        "Mark a palette with a colour",
+    ),
+    a(
+        Things,
+        "palette-note FAMILY NUMBER TEXT",
+        "Set a palette note",
+    ),
+    a(Things, "palette-tag FAMILY NUMBER TAGS", "Tag a palette"),
+    a(
+        Things,
+        "palette-untag FAMILY NUMBER TAGS",
+        "Remove palette tags",
+    ),
     a(Things, "palette-move FAMILY NUMBER TO", "Move a palette"),
     a(Things, "palette-copy FAMILY NUMBER TO", "Copy a palette"),
     a(

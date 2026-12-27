@@ -124,3 +124,51 @@ fn four_pools_share_numbers_no_family_leak_and_direct_cue_links() {
     let after: Value = serde_json::from_str(&r.show()).unwrap();
     assert_ne!(data["cues"], after["cues"]);
 }
+
+#[test]
+fn palette_delete_restore_marks_and_ids_survive_an_empty_pool() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1",
+        "cyan 25",
+        "Store Palette Color 12",
+        "palette-name Color 12 Green",
+        "palette-colour Color 12 3",
+        "palette-note Color 12 Festival green",
+        "palette-tag Color 12 tour, green",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    let old = Show::loads(&r.show()).unwrap();
+    let f = lumora_desk::palettes::Family::Color;
+    let id = old.palettes.pool(f).unwrap().find("12").unwrap();
+    let original = old.palettes.get(&id).unwrap().clone();
+    run(&mut r, "palette-delete Color 12");
+    let empty = r.show();
+    r = runner(&empty);
+    for line in [
+        "f 1",
+        "cyan 50",
+        "Store Palette Color 13",
+        "clear",
+        "restore",
+    ] {
+        run(&mut r, line);
+    }
+    let restored = Show::loads(&r.show()).unwrap();
+    assert_eq!(restored.palettes.get(&id), Some(&original));
+    assert_ne!(restored.palettes.pool(f).unwrap().find("13").unwrap(), id);
+    run(&mut r, "palette-untag Color 12 tour");
+    assert_eq!(
+        Show::loads(&r.show())
+            .unwrap()
+            .palettes
+            .get(&id)
+            .unwrap()
+            .about
+            .marks
+            .tags,
+        ["green"]
+    );
+}

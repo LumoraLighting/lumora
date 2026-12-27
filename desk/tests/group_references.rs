@@ -421,3 +421,41 @@ fn touring_two_groups_mixed_palette_preset_and_new_fixture_type() {
     assert_eq!(Some(actual as u16), level(&loaded, "1", 7, "cyan"));
     assert_eq!(loaded.show(), saved);
 }
+
+#[test]
+fn live_group_remap_updates_the_active_cue_through_the_engine_edit() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference At 80",
+        "Fixture 20 At 45",
+        "Store Cue 1 Fade 0",
+        "clear",
+        "g",
+    ] {
+        run(&mut r, line);
+    }
+    let output = |r: &Runner, fixture: &str, now| {
+        r.why(fixture, now).unwrap()["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["attribute"] == "dimmer")
+            .unwrap()["output"]
+            .as_u64()
+            .unwrap()
+    };
+    r.tick(1_000_000).unwrap();
+    let group = output(&r, "1", 1_000_000);
+    let fixed = output(&r, "20", 1_000_000);
+    assert!(group > fixed && fixed > 0);
+    for line in ["f 2 thru 4", "Store Group 201"] {
+        r.command(line, 1_000_000).unwrap();
+    }
+    r.tick(2_000_000).unwrap();
+    assert_eq!(output(&r, "1", 2_000_000), 0);
+    assert_eq!(output(&r, "2", 2_000_000), group);
+    assert_eq!(output(&r, "4", 2_000_000), group);
+    assert_eq!(output(&r, "20", 2_000_000), fixed);
+}

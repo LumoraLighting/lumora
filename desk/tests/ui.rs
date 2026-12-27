@@ -624,3 +624,51 @@ fn operator_keyboard_is_served_and_registered() {
     assert!(include_str!("../ui/parts.js").contains("make: programKeyboard"));
     assert!(include_str!("../src/web.rs").contains("/keyboard.js"));
 }
+
+#[test]
+fn palette_pools_and_reference_selection_are_exposed_to_the_desk_ui() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "Fixture 1 Thru 2",
+            "Store Group 201",
+            "At 40",
+            "cyan 25",
+            "pan 30",
+            "zoom 80",
+            "Store Palette Intensity 200.1",
+            "Store Palette Color 200.1",
+            "Store Palette Position 200.1",
+            "Store Palette Beam 200.1",
+            "Palette Beam 200.1 Mode Absolute",
+            "clear",
+            "Group 201 Reference",
+            "Intensity Palette 200.1",
+            "Color 200.1",
+            "Position 200.1",
+            "Beam 200.1",
+            "Store Preset 200.1",
+        ],
+    );
+    let v = r.view(0).unwrap();
+    let palettes = v["palettes"].as_array().unwrap();
+    assert_eq!(palettes.len(), 4);
+    for p in palettes {
+        assert_eq!(p["number"], "200.1");
+        assert_eq!(
+            p["apply_mode"],
+            if p["family"] == "beam" {
+                "absolute"
+            } else {
+                "reference"
+            }
+        );
+    }
+    assert_eq!(v["presets"][0]["number"], "200.1");
+    assert_eq!(v["selection"], json!([1, 2]));
+    assert_eq!(v["reference_group"], v["groups"][0]["id"]);
+    run(&mut r, 0, &["Fixture 1"]);
+    assert!(r.view(0).unwrap()["reference_group"].is_null());
+}
