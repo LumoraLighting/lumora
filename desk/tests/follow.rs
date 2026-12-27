@@ -693,6 +693,34 @@ fn backup_take_starts_the_timelines_that_the_main_computer_played() {
 }
 
 #[test]
+fn what_an_earlier_run_of_the_main_computer_played_is_forgotten() {
+    let main = Stage::new("timelines rerun main");
+    let spare = Stage::new("timelines rerun backup");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_computer(&main, "100");
+    let mut backup = Backup::open(&spare, at, &key);
+    backup.until("FOLLOWING");
+    desk.say("timeline add Played\ntimeline 1 source 1\ntimeline 1 start\nsave\n");
+    copied(&spare, "Played");
+    std::thread::sleep(Duration::from_millis(500));
+    desk.say("q\n");
+    backup.until("THE MAIN COMPUTER IS GONE");
+    drop(desk);
+    // Started again, it waits, so what it plays does not count.
+    let mut c = main.send("a.json");
+    c.args(["--offer", &at.to_string()])
+        .env("LUMORA_LISTEN_MS", EVER);
+    let mut desk = Backup::start(c);
+    desk.until("THE BACKUP HAS THE LIGHT");
+    backup.until("THE MAIN COMPUTER IS BACK AND SENDS NOTHING");
+    desk.say("q\n");
+    backup.until("THE MAIN COMPUTER IS GONE");
+    backup.say("backup take\n");
+    let out = backup.until("NONE IS STARTED");
+    assert!(!out.contains("goes on from"), "{out}");
+}
+
+#[test]
 fn backup_take_goes_on_from_what_is_on_stage() {
     let main = Stage::new("taken main");
     let spare = Stage::new("taking backup");

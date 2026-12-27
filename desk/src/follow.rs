@@ -639,6 +639,12 @@ impl Follower {
             self.start_counts();
             self.run = run;
         }
+        // What was played before says nothing of this main computer. One on one
+        // network does not say which run it is, so this goes for each new
+        // connection, unless it is heard on the other one. It is said again.
+        if new_run || !others {
+            (self.playing_seq, self.said, self.playing) = (0, None, None);
+        }
         let beside = !new_run && !stops && others;
         let path = &mut self.paths[p];
         (path.connected, path.says, path.listens) = (true, says, listens);

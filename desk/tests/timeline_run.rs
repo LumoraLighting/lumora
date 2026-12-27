@@ -482,6 +482,11 @@ fn a_jump_back_restores_a_level_that_the_timeline_set() {
     say(&mut r, "timeline 1 go 00:00:00:00");
     pass(&mut r, 30 * S);
     assert_eq!(level(&r), 100.0);
+    // Once restored, what the operator pulls down stays.
+    say(&mut r, "level 20");
+    say(&mut r, "timeline 1 go 00:00:01:00");
+    pass(&mut r, 40 * S);
+    assert_eq!(level(&r), 20.0);
 }
 
 #[test]

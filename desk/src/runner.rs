@@ -2684,6 +2684,8 @@ impl Runner {
             }
         }
         // A level that it has set is full again, if no event before here sets it.
+        // Once only, so that a level set by hand stays after that.
+        let mut restored = levelled.clone();
         for &list in &levelled {
             if self.editor.show().lists.contains_key(&list) {
                 lists.entry(list).or_default().1 = Some(u16::MAX);
@@ -2727,7 +2729,10 @@ impl Runner {
                 Play::Back => *cue = Some(step(-1)),
                 Play::Goto(to) => *cue = Some(Some(to)),
                 Play::Release => *cue = Some(None),
-                Play::Level(to) => *level = Some(to),
+                Play::Level(to) => {
+                    *level = Some(to);
+                    restored.remove(&list);
+                }
             }
         }
         let look = self.look(0)?;
@@ -2763,6 +2768,9 @@ impl Runner {
                     player.ordered(list, &order);
                 }
             }
+        }
+        if let Some(player) = self.players.get_mut(id) {
+            player.levelled.retain(|list| !restored.contains(list));
         }
         if !left.is_empty() {
             let count = left.len();
