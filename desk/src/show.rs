@@ -25,6 +25,7 @@ use crate::snapshots::{self, Snapshot};
 use crate::songs::{self, Song};
 use crate::sound::{Follow, MAX_GAIN};
 use crate::sun;
+use crate::timeline::{self, Timeline};
 use crate::tracks::Tracks;
 use crate::trash::{Trash, What};
 use calculation::{Step, Wrong};
@@ -1094,6 +1095,8 @@ pub struct Show {
     pub calendar_off: bool,
     /// The outside calendar, see [`crate::outside`].
     pub outside: Outside,
+    /// Put in and changed with [`Show::set_timeline`].
+    pub timelines: Objects<Timeline>,
     /// The timecode tracks, see [`crate::tracks`].
     pub timecode: Tracks,
     /// The tempo to start with, in hundredths of a beat per minute. That of
@@ -1260,6 +1263,7 @@ impl Default for Show {
             calendar_place: None,
             calendar_off: false,
             outside: Outside::default(),
+            timelines: Objects::new("timeline"),
             timecode: Tracks::default(),
             tempo: DEFAULT_TEMPO,
             speeds: BTreeMap::new(),
@@ -1519,6 +1523,35 @@ impl Show {
         Ok(gone.about.name)
     }
 
+    /// Save the timeline for `NAME`, `NUMBER` or `NUMBER NAME`, or change the
+    /// one that is there, and give its id, as [`Show::set_calendar_entry`]
+    /// does. Its events and markers are put in order.
+    pub fn set_timeline(&mut self, text: &str, mut to: Timeline) -> Result<String, String> {
+        to.sort();
+        to.check()?;
+        let mut timelines = self.timelines.clone();
+        let id = timelines.make_with(text, || to.clone())?;
+        if timelines.len() > timeline::MAX_TIMELINES {
+            return Err(timeline::too_many());
+        }
+        timelines.get_mut(&id).ok_or("the timeline is gone")?.holds = to;
+        self.timelines = timelines;
+        Ok(id)
+    }
+
+    /// Delete the timeline with this id, so that it can be brought back, and
+    /// give its name.
+    pub fn delete_timeline(&mut self, id: &str) -> Result<String, String> {
+        let alone = Show {
+            timelines: self.timelines.only(id),
+            ..Show::default()
+        };
+        let gone = self.timelines.remove(id);
+        let gone = gone.ok_or_else(|| format!("no timeline {id}"))?;
+        self.deleted.put(What::Timeline(id.to_string()), alone)?;
+        Ok(gone.about.name)
+    }
+
     /// Where on earth the show is, if that has been said.
     pub fn calendar_place(&self) -> Option<sun::Place> {
         self.calendar_place
@@ -1664,6 +1697,7 @@ impl Show {
             ("macros", self.macros.register()),
             ("snapshots", self.snapshots.register()),
             ("calendar", self.calendar.register()),
+            ("timelines", self.timelines.register()),
             ("masters", self.masters.register()),
             ("targets", self.targets.register()),
             ("effects", self.effects.register()),
@@ -1801,6 +1835,14 @@ impl Show {
         if !self.timecode.is_empty() {
             calendar += &format!(",\"timecode\":{}", json!(self.timecode));
         }
+        let timelines = self.timelines.iter();
+        let timelines: Map<String, Value> = timelines
+            .map(|(id, t)| (id.clone(), json!(t.holds)))
+            .collect();
+        let timelines = match timelines.is_empty() {
+            true => String::new(),
+            false => format!(",\"timelines\":{}", Value::Object(timelines)),
+        };
         let features = match self.features.is_empty() {
             true => String::new(),
             false => format!(",\"features\":{}", json!(self.features)),
@@ -1900,7 +1942,7 @@ impl Show {
             effects += &format!(",\"engine_numbers\":{}", self.engine_numbers.0);
         }
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{calendar}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{midi}{midi_clock}{sound_input}{sound_follow}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{calendar}{timelines}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{midi}{midi_clock}{sound_input}{sound_follow}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -1990,6 +2032,7 @@ impl Show {
         let mut masters: BTreeMap<String, Hold> = BTreeMap::new();
         let mut snapshots: BTreeMap<String, Snapshot> = BTreeMap::new();
         let mut entries: BTreeMap<String, calendar::Entry> = BTreeMap::new();
+        let mut timelines: BTreeMap<String, Timeline> = BTreeMap::new();
         let mut shared: BTreeMap<String, Layers> = BTreeMap::new();
         let mut targets: BTreeMap<String, Point> = BTreeMap::new();
         let mut effects: BTreeMap<String, Stored> = BTreeMap::new();
@@ -2060,6 +2103,17 @@ impl Show {
                     for (id, entry) in &entries {
                         let check = calendar::check(entry);
                         check.map_err(|e| format!("calendar: {id}: {e}"))?;
+                    }
+                }
+                "timelines" => {
+                    let all = BTreeMap::deserialize(value);
+                    timelines = all.map_err(|e| format!("timelines: {e}"))?;
+                    if timelines.len() > timeline::MAX_TIMELINES {
+                        return Err(format!("timelines: {}", timeline::too_many()));
+                    }
+                    for (id, timeline) in &timelines {
+                        let check = timeline.check();
+                        check.map_err(|e| format!("timelines: {id}: {e}"))?;
                     }
                 }
                 "calendar_place" => {
@@ -2209,6 +2263,7 @@ impl Show {
         show.snapshots = Objects::load("snapshot", snapshots, objects.snapshots)?;
         show.targets = Objects::load("target", targets, objects.targets)?;
         show.calendar = Objects::load("entry", entries, objects.calendar)?;
+        show.timelines = Objects::load("timeline", timelines, objects.timelines)?;
         show.effects = Objects::load("effect", effects, objects.effects)?;
         show.check_effects().map_err(|e| format!("effects: {e}"))?;
         // Also without the count, as after Undo, none is given again.
@@ -2237,6 +2292,7 @@ struct Registers {
     macros: Register,
     snapshots: Register,
     calendar: Register,
+    timelines: Register,
     masters: Register,
     targets: Register,
     effects: Register,
