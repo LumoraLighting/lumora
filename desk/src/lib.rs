@@ -52,6 +52,7 @@ pub mod spectra;
 pub mod spectrum_csv;
 pub mod sun;
 pub mod timecode;
+pub mod timeline;
 pub mod track;
 pub mod tracks;
 pub mod trash;

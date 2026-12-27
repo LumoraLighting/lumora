@@ -43,6 +43,7 @@ use crate::snapshots::{self, Playing};
 use crate::songs::{self, Song};
 use crate::sound::{Band, Follow, GAIN, MAX_GAIN};
 use crate::sun;
+use crate::timeline;
 use crate::trash::{Thrown, What};
 use crate::users::{self, Limit, Limits, Names, Part};
 use lumora_engine::cells;
@@ -1884,6 +1885,7 @@ fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
         calendar,
         calendar_place,
         calendar_off,
+        timelines,
         timecode,
         variables,
         keys,
@@ -1917,6 +1919,7 @@ fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
         (*calendar == new.calendar, "the calendar"),
         (*calendar_place == new.calendar_place, "the calendar"),
         (*calendar_off == new.calendar_off, "the calendar"),
+        (*timelines == new.timelines, "the timelines"),
         (*timecode == new.timecode, "the timecode tracks"),
         (*variables == new.variables, "the variables"),
         (*keys == new.keys, "the keys"),
@@ -11520,7 +11523,7 @@ impl State {
         ))
     }
 
-    /// Which keys, macros, songs, calendar entries and inputs are for this, to put after an answer.
+    /// Which keys, macros, songs, calendar entries, timelines and inputs are for this, to put after an answer.
     fn on_keys(&self, is: impl Fn(&Piece) -> bool) -> String {
         let keys = self.show.keys.0.iter();
         let keys = keys.filter(|(_, line)| line.iter().any(&is));
@@ -11546,6 +11549,15 @@ impl State {
         let entries: Vec<&str> = entries.map(|(_, e)| e.about.name.as_str()).collect();
         if !entries.is_empty() {
             found += &format!(". In the calendar entry {}", entries.join(", "));
+        }
+        let timelines = self.show.timelines.iter();
+        let timelines = timelines.filter(|(_, t)| {
+            let mut pieces = t.holds.events.iter().flat_map(|e| &e.command);
+            pieces.any(&is)
+        });
+        let timelines: Vec<&str> = timelines.map(|(_, t)| t.about.name.as_str()).collect();
+        if !timelines.is_empty() {
+            found += &format!(". In the timeline {}", timelines.join(", "));
         }
         let controls = self.show.controls.0.iter();
         let controls = controls.filter(|(_, control)| match control {
@@ -11577,6 +11589,7 @@ impl State {
                 What::Calendar(id) => {
                     of("calendar entry", t.alone.calendar.get(id).map(|o| &o.about))
                 }
+                What::Timeline(id) => of("timeline", t.alone.timelines.get(id).map(|o| &o.about)),
                 What::Effect(id) => of("effect", t.alone.effects.get(id).map(|o| &o.about)),
                 What::List(id) => t.alone.lists.get(id).map_or(String::new(), call_list),
                 What::Cue(list, id, _) => {
@@ -11728,6 +11741,15 @@ impl State {
                 self.show.calendar.put(id, kept)?;
                 let about = &self.show.calendar.get(id).ok_or(lost)?.about;
                 format!("calendar entry {} {}", about.number, about.name)
+            }
+            What::Timeline(id) => {
+                let kept = alone.timelines.get(id).ok_or(lost)?.clone();
+                if self.show.timelines.len() >= timeline::MAX_TIMELINES {
+                    return Err(timeline::too_many());
+                }
+                self.show.timelines.put(id, kept)?;
+                let about = &self.show.timelines.get(id).ok_or(lost)?.about;
+                format!("timeline {} {}", about.number, about.name)
             }
             What::List(id) => {
                 let mut list = alone.lists.get(id).ok_or(lost)?.clone();
