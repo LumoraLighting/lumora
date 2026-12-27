@@ -1,6 +1,7 @@
-//! An outside calendar: an `.ics` file beside the show, see [`crate::ics`].
+//! An outside calendar: an `.ics` file beside the show, see [`crate::ics`], or
+//! one from a link, see [`crate::outside_link`].
 //!
-//! The show keeps the name of the file, and by the name of an event the command
+//! The show keeps the name of the file or that there is a link, and by the name of an event the command
 //! that it runs at the start of the event. The events are not kept. The text of
 //! the file is never run: the name of an event is only compared with the names
 //! that have a command. [`crate::runner::Runner::run_calendar`] runs them as
@@ -11,7 +12,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::calendar::Missed;
 use crate::ics::{self, Calendar};
 use crate::keys::{self, Line};
+use crate::outside_link::{self, News};
 
 /// The most names with a command in a show.
 pub const MAX_NAMES: usize = 200;
@@ -40,6 +42,9 @@ pub struct Outside {
     /// The name of a file in the folder of the show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// Instead of a file, a link is read. The link itself is not in the show.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link: bool,
     /// By the name of an event, as [`plain`] writes it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub names: BTreeMap<String, Mapping>,
@@ -61,13 +66,21 @@ fn skips(missed: &Missed) -> bool {
 
 impl Outside {
     pub fn is_empty(&self) -> bool {
-        self.file.is_none() && self.names.is_empty()
+        !self.has_source() && self.names.is_empty()
+    }
+
+    /// Whether there is a file or a link.
+    pub fn has_source(&self) -> bool {
+        self.file.is_some() || self.link
     }
 
     /// Whether it can be kept.
     pub fn check(&self) -> Result<(), String> {
         if let Some(file) = &self.file {
             check_file(file)?;
+        }
+        if self.file.is_some() && self.link {
+            return Err("the outside calendar has a file or a link, not both".into());
         }
         if self.names.len() > MAX_NAMES {
             return Err(format!("at most {MAX_NAMES} event names have a command"));
@@ -131,18 +144,39 @@ fn bytes(folder: &Path, name: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-type Read = Result<Arc<Calendar>, String>;
+/// Where the outside calendar comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Source {
+    File(PathBuf, String),
+    /// The folder where links are kept, and the id of the show.
+    Link(Option<PathBuf>, String),
+}
 
-/// Reads the file in a thread of its own, so that a slow disk does not hold up
-/// the desk, and keeps the last copy that could be read.
+impl Source {
+    /// Whether it is where the calendar of `kept` comes from.
+    fn of(&self, kept: &Outside) -> bool {
+        match self {
+            Source::File(_, file) => kept.file.as_ref() == Some(file),
+            Source::Link(..) => kept.link,
+        }
+    }
+}
+
+/// Reads the file or link in a thread of its own, so that a slow disk or server
+/// does not hold up the desk, and keeps the last copy that could be read.
 #[derive(Default)]
 pub(crate) struct Watch {
-    of: Option<(PathBuf, String)>,
+    of: Option<Source>,
     /// What was read, and the way to stop the thread, which is to drop this.
-    thread: Option<(Receiver<Read>, Sender<()>)>,
+    thread: Option<(Receiver<News>, Sender<()>)>,
     good: Option<Arc<Calendar>>,
-    /// Why the file as it is now cannot be read.
+    /// When a link gave the copy.
+    from: Option<SystemTime>,
+    /// Whether the copy is one that was kept, and nothing is read yet.
+    old: bool,
+    /// Why it cannot be read now.
     wrong: Option<String>,
+    missing: bool,
     /// Since when the calendar has waited for the first read.
     waits: Option<Timestamp>,
     /// No event of the copy starts after the first time and before the second,
@@ -150,14 +184,42 @@ pub(crate) struct Watch {
     quiet: Option<(TimeZone, Timestamp, Option<Timestamp>)>,
 }
 
+/// How long ago.
+fn age(since: SystemTime) -> String {
+    let seconds = since.elapsed().unwrap_or_default().as_secs();
+    match seconds {
+        0..60 => "less than a minute".into(),
+        60..3600 => format!("{} min", seconds / 60),
+        3600..172_800 => format!("{} h", seconds / 3600),
+        _ => format!("{} days", seconds / 86_400),
+    }
+}
+
+/// What is said, loudly, without the link.
+const MISSING: &str = "the link is MISSING on this computer. Type outside link URL in its terminal";
+
 impl Watch {
-    /// Follow this file, and give what there is to say about it.
-    pub fn follow(&mut self, folder: Option<&Path>, file: Option<&str>) -> Vec<String> {
-        let of = folder.zip(file);
-        let of = of.map(|(folder, file)| (folder.to_path_buf(), file.to_string()));
+    /// What is followed.
+    pub fn source(&self) -> Option<&Source> {
+        self.of.as_ref()
+    }
+
+    /// Follow this, and give what there is to say about it.
+    pub fn follow(
+        &mut self,
+        of: Option<Source>,
+        fetch: &outside_link::Fetch,
+        limits: outside_link::Limits,
+    ) -> Vec<String> {
         if of != self.of {
+            let thread = of.clone().map(|of| match of {
+                Source::File(folder, file) => start(folder, file),
+                Source::Link(home, show) => {
+                    outside_link::start(home.as_deref(), show, fetch.clone(), limits)
+                }
+            });
             *self = Watch {
-                thread: of.clone().map(|(folder, file)| start(folder, file)),
+                thread,
                 of,
                 ..Watch::default()
             };
@@ -166,42 +228,84 @@ impl Watch {
         let Some((rx, _)) = &self.thread else {
             return said;
         };
-        for read in rx.try_iter() {
-            match read {
-                Ok(calendar) => {
-                    let left = calendar.left_out.len() + calendar.more_left_out;
+        let news: Vec<News> = rx.try_iter().collect();
+        for news in news {
+            match news {
+                News::Copy(calendar, at) => {
                     said.push(format!(
-                        "outside calendar: read {} events, {left} things left out",
-                        calendar.events.len()
+                        "outside calendar: a copy from {} ago is used until the link is read",
+                        age(at)
                     ));
-                    self.good = Some(calendar);
-                    self.quiet = None;
-                    self.wrong = None;
+                    self.took(calendar, Some(at));
+                    self.old = true;
                 }
-                Err(e) => {
-                    let kept = match self.good {
-                        Some(_) => ". The last good copy is used",
-                        None => "",
-                    };
-                    said.push(format!("error: outside calendar: {e}{kept}"));
-                    self.wrong = Some(e);
+                News::Read(calendar, at, changed) => {
+                    let new = self.old || self.wrong.is_some() || self.missing;
+                    if new || changed {
+                        said.push(read_text(&calendar));
+                        self.took(calendar, Some(at));
+                    }
+                    self.from = Some(at);
+                    (self.old, self.missing, self.wrong) = (false, false, None);
+                }
+                News::Wrong(e) => {
+                    if self.wrong.as_ref() != Some(&e) {
+                        said.push(format!("error: outside calendar: {e}{}", self.kept()));
+                        self.wrong = Some(e);
+                    }
+                }
+                News::Missing => {
+                    if !self.missing {
+                        said.push(format!("error: outside calendar: {MISSING}{}", self.kept()));
+                        self.wrong = Some(MISSING.into());
+                        self.missing = true;
+                    }
                 }
             }
         }
         said
     }
 
-    /// The last good copy of the file with this name.
-    pub fn copy(&self, file: &str) -> Option<&Calendar> {
-        self.of.as_ref().filter(|of| of.1 == file)?;
+    /// Whether the link is not on this computer.
+    pub fn missing(&self) -> bool {
+        self.missing
+    }
+
+    fn took(&mut self, calendar: Arc<Calendar>, from: Option<SystemTime>) {
+        self.good = Some(calendar);
+        self.from = from;
+        self.quiet = None;
+    }
+
+    /// The age of the copy, which only counts for one from a link.
+    fn age(&self) -> Option<String> {
+        let link = matches!(self.of, Some(Source::Link(..)));
+        self.from.filter(|_| link).map(age)
+    }
+
+    /// What is said of the copy that is used when it cannot be read.
+    fn kept(&self) -> String {
+        match (&self.good, self.age()) {
+            (Some(_), Some(age)) => format!(". The last good copy, {age} old, is used"),
+            (Some(_), None) => ". The last good copy is used".into(),
+            (None, _) if matches!(self.of, Some(Source::Link(..))) => {
+                ". There is no copy, so its events do not run".into()
+            }
+            (None, _) => String::new(),
+        }
+    }
+
+    /// The last good copy of where `kept` says.
+    pub fn copy(&self, kept: &Outside) -> Option<&Calendar> {
+        self.of.as_ref().filter(|of| of.of(kept))?;
         self.good.as_deref()
     }
 
-    /// Whether the calendar is to wait at `now` for the file with this name,
-    /// which has not yet been read or found wrong.
-    pub fn wait(&mut self, file: &str, now: Timestamp) -> bool {
-        let same = self.of.as_ref().is_some_and(|of| of.1 == file);
-        if same && (self.good.is_some() || self.wrong.is_some()) {
+    /// Whether the calendar is to wait at `now` for what `kept` names, which
+    /// has not yet been read or found wrong.
+    pub fn wait(&mut self, kept: &Outside, now: Timestamp) -> bool {
+        let same = self.of.as_ref().is_some_and(|of| of.of(kept));
+        if same && (self.good.is_some() && !self.old || self.wrong.is_some()) {
             return false;
         }
         let since = *self.waits.get_or_insert(now);
@@ -225,13 +329,18 @@ impl Watch {
         }
     }
 
-    /// What `outside` says of the file.
-    pub fn told(&self, file: &str) -> String {
-        let good = self.copy(file);
+    /// What `outside` says of where `kept` says.
+    pub fn told(&self, kept: &Outside) -> String {
+        let good = self.copy(kept);
         let mut told = match (&self.wrong, good) {
-            (Some(e), Some(_)) => format!("{e}. The last good copy is used"),
-            (Some(e), None) => e.clone(),
-            (None, Some(calendar)) => format!("{} events", calendar.events.len()),
+            (Some(e), _) => format!("{e}{}", self.kept()),
+            (None, Some(calendar)) => {
+                let events = format!("{} events", calendar.events.len());
+                match self.age() {
+                    Some(age) => format!("{events}, read {age} ago"),
+                    None => events,
+                }
+            }
             (None, None) => "not read yet".into(),
         };
         if let Some(calendar) = good {
@@ -250,7 +359,15 @@ impl Watch {
     }
 }
 
-fn start(folder: PathBuf, file: String) -> (Receiver<Read>, Sender<()>) {
+fn read_text(calendar: &Calendar) -> String {
+    let left = calendar.left_out.len() + calendar.more_left_out;
+    format!(
+        "outside calendar: read {} events, {left} things left out",
+        calendar.events.len()
+    )
+}
+
+fn start(folder: PathBuf, file: String) -> (Receiver<News>, Sender<()>) {
     let (tx, rx) = mpsc::channel();
     let (stop, stopped) = mpsc::channel::<()>();
     std::thread::spawn(move || {
@@ -260,7 +377,11 @@ fn start(folder: PathBuf, file: String) -> (Receiver<Read>, Sender<()>) {
             if last.as_ref() != Some(&now) {
                 let read = now.as_ref().map_err(String::clone);
                 let read = read.and_then(|b| ics::read(b).map(Arc::new));
-                if tx.send(read).is_err() {
+                let news = match read {
+                    Ok(calendar) => News::Read(calendar, SystemTime::now(), true),
+                    Err(e) => News::Wrong(e),
+                };
+                if tx.send(news).is_err() {
                     return;
                 }
                 last = Some(now);

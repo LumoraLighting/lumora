@@ -70,6 +70,7 @@ use crate::mvr::{self, Fixture};
 use crate::objects::{About, Marks, Object, Objects};
 use crate::osc;
 use crate::outside;
+use crate::outside_link;
 use crate::plugins::{self, Order};
 use crate::show;
 use crate::show::{Layers, Level, List, Point, Preset, Show, Stored, CURVES};
@@ -620,6 +621,8 @@ pub struct Runner {
     calendar_told: calendar::Told,
     /// The file of the outside calendar, see [`Runner::follow_outside`].
     outside: outside::Watch,
+    /// How a link is read, and within what.
+    fetch: (outside_link::Fetch, outside_link::Limits),
     /// What went wrong last in one that had waited, and how many times.
     wrong: (u64, String),
     /// Of the plugins, by name. The show in the editor has none.
@@ -685,6 +688,7 @@ fn all_may(
 ) -> Result<(), (usize, String)> {
     for (i, line) in lines.iter().enumerate() {
         if let Err(e) = may(line) {
+            let line = outside_link::shown(line);
             let e = format!("command {} ({line}): {e}. Nothing was done", i + 1);
             return Err((i, e));
         }
@@ -979,6 +983,7 @@ impl Runner {
             wrong: (0, String::new()),
             calendar_told: calendar::Told::default(),
             outside: outside::Watch::default(),
+            fetch: (outside_link::over_https(), Default::default()),
             pages_count: since.map_or(1, |t| t.as_millis() as u64),
             link: Link::Here(Box::new(Stage::new()?)),
             set_tempos: [None; SPEED_MASTERS],
@@ -1599,6 +1604,7 @@ impl Runner {
         // The show has come, so there is no way back.
         // The limits of those on the network go by them.
         next.users = self.users.take();
+        next.fetch = self.fetch.clone();
         let _ = next.set_tempos(tempos, now_us);
         // So that no level of the show before is left in the engine.
         let _ = next.send_levels(now_us);
@@ -1811,6 +1817,20 @@ impl Runner {
             );
         }
         canvas::check(&pages)?;
+        // A button is kept in the show, so it cannot hold a link.
+        let parts = pages.iter().flat_map(|p| &p.parts);
+        for line in parts.flat_map(|p| p.lines().unwrap_or_default()) {
+            let text: Vec<&str> = line
+                .iter()
+                .filter_map(|piece| match piece {
+                    crate::keys::Piece::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if outside_link::holds(&text.join(" ")) {
+                return Err(outside_link::ONLY_TYPED.into());
+            }
+        }
         self.pages = pages;
         self.pages_count += 1;
         Ok(json!({ "count": self.pages_count }))
@@ -1892,6 +1912,16 @@ impl Runner {
 
     /// Run one command line. A failed command changes nothing.
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
+        // Before anything keeps the line, as a link is a secret.
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if let ["outside", link, rest @ ..] = &words[..] {
+            if link.eq_ignore_ascii_case("link") {
+                return self.link_order(rest, now_us).map(Reply::Text);
+            }
+        }
+        if outside_link::holds(line) {
+            return Err(outside_link::ONLY_TYPED.into());
+        }
         // The calendar is nobody who is here.
         if !self.dry && !self.editor.in_calendar() {
             let who = Person::of(self.editor.made());
@@ -1991,9 +2021,63 @@ impl Runner {
         show.calendar.is_empty() && show.outside.names.is_empty()
     }
 
-    /// Follow the file of the outside calendar beside the show in `show`, and
-    /// give what there is to say about it. Call this often: the file is read in
-    /// another thread.
+    /// Another way to read a link, to test it.
+    pub fn set_fetch(&mut self, fetch: outside_link::Fetch, limits: outside_link::Limits) {
+        self.fetch = (fetch, limits);
+        self.outside = outside::Watch::default();
+    }
+
+    /// Where the links are kept: where the users are.
+    fn links(&self) -> Option<outside_link::Store> {
+        self.users.as_ref().map(|u| outside_link::Store(u.folder()))
+    }
+
+    /// `outside link URL` and `outside link off`. No error says the link.
+    fn link_order(&mut self, words: &[&str], now_us: i64) -> Result<String, String> {
+        // Also not by way of a macro, an input or the page.
+        if self.dry
+            || self.user.is_some()
+            || self.from_input
+            || self.editor.in_macro()
+            || self.editor.in_calendar()
+            || !matches!(&*self.editor.made().from, "" | "terminal")
+        {
+            return Err(outside_link::ONLY_TYPED.into());
+        }
+        let link = match words {
+            [off] if off.eq_ignore_ascii_case("off") => None,
+            [link] => {
+                outside_link::check_link(link)?;
+                Some(*link)
+            }
+            _ => return Err(actions::wrong_use("outside")),
+        };
+        let store = self.links().ok_or("there is no place to keep a link")?;
+        let show = self.id.clone().ok_or("save the show first")?;
+        let old = store.link(&show)?;
+        store.set(&show, link)?;
+        self.editor.set_what("outside link");
+        if let Err(e) = self.editor.set_outside_link(link.is_some()) {
+            store.set(&show, old.as_deref())?;
+            return Err(e);
+        }
+        if old.as_deref() != link {
+            // What was read is of the other one.
+            self.outside = outside::Watch::default();
+        }
+        self.tell(now_us, false)?;
+        Ok(match link {
+            Some(_) => {
+                "the link is kept on this computer only, not in the show. It is read now and then"
+            }
+            None => "the link and its copy are forgotten",
+        }
+        .into())
+    }
+
+    /// Follow the outside calendar: a file beside the show in `show`, or the
+    /// link of the show. Gives what there is to say about it. Call this often:
+    /// it is read in another thread.
     pub fn follow_outside(&mut self, show: Option<&Path>) -> Vec<String> {
         let folder =
             show.and_then(Path::parent)
@@ -2001,8 +2085,36 @@ impl Runner {
                     true => Path::new("."),
                     false => folder,
                 });
-        let file = self.editor.show().outside.file.as_deref();
-        self.outside.follow(folder, file)
+        let kept = &self.editor.show().outside;
+        let of = match (&kept.file, folder, &self.id) {
+            (Some(file), Some(folder), _) => {
+                Some(outside::Source::File(folder.to_path_buf(), file.clone()))
+            }
+            (None, _, Some(id)) if kept.link => {
+                let home = self.links().map(|links| links.0);
+                Some(outside::Source::Link(home, id.clone()))
+            }
+            _ => None,
+        };
+        let mut said = Vec::new();
+        // Saved under another name, it has the same link.
+        if let (Some(outside::Source::Link(_, old)), Some(outside::Source::Link(_, new))) =
+            (self.outside.source(), &of)
+        {
+            if let Some(links) = self.links().filter(|_| old != new) {
+                if let Err(e) = links.carry(old, new) {
+                    said.push(format!("error: outside calendar: {e}"));
+                }
+            }
+        }
+        let missing = self.outside.missing();
+        said.extend(self.outside.follow(of, &self.fetch.0, self.fetch.1));
+        if !missing && self.outside.missing() {
+            // Also on the page.
+            let text = said.last().cloned().unwrap_or_default();
+            self.wrong = (self.wrong.0 + 1, text);
+        }
+        said
     }
 
     /// The outside calendar for [`calendar::Memory::due_with`]. With `quiet`
@@ -2012,10 +2124,10 @@ impl Runner {
         if kept.is_empty() {
             return calendar::Outer::Nothing;
         }
-        let Some(file) = &kept.file else {
+        if !kept.has_source() {
             return calendar::Outer::NoFile;
-        };
-        let Some(copy) = self.outside.copy(file) else {
+        }
+        let Some(copy) = self.outside.copy(kept) else {
             return calendar::Outer::Unread;
         };
         let names = kept.names.iter().filter(|_| !quiet);
@@ -2030,12 +2142,11 @@ impl Runner {
     /// `outside`.
     fn outside_text(&self) -> String {
         let show = self.editor.show();
+        let told = || self.outside.told(&show.outside);
         let mut lines = vec![match &show.outside.file {
-            Some(file) => format!(
-                "the outside calendar is {file}: {}",
-                self.outside.told(file)
-            ),
-            None => "the outside calendar has no file".into(),
+            Some(file) => format!("the outside calendar is {file}: {}", told()),
+            None if show.outside.link => format!("the outside calendar is from a link: {}", told()),
+            None => "the outside calendar has no file or link".into(),
         }];
         if show.calendar_off {
             lines.push("the calendar is off, so nothing runs".into());
@@ -2082,8 +2193,8 @@ impl Runner {
         }
         memory.come_back(now);
         let kept = &self.editor.show().outside;
-        let named = kept.file.as_ref().filter(|_| !kept.names.is_empty());
-        if named.is_some_and(|file| self.outside.wait(file, now)) {
+        let named = kept.has_source() && !kept.names.is_empty();
+        if named && self.outside.wait(kept, now) {
             save(memory);
             return Vec::new();
         }
@@ -3273,6 +3384,7 @@ impl Runner {
                     break;
                 }
                 let done = r.command(line, 0);
+                let line = outside_link::shown(line);
                 done.map_err(|e| format!("command {} ({line}): {e}", i + 1))?;
             }
             Ok(())
@@ -3476,6 +3588,7 @@ impl Runner {
             match reply {
                 Ok(reply) => done.push(json!({ "command": line, "reply": reply })),
                 Err(e) => {
+                    let line = outside_link::shown(line);
                     error = Some(format!("command {} ({line}): {e}", i + 1));
                     break;
                 }
