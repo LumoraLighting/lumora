@@ -653,6 +653,16 @@ const LINES: &[(&str, &[&str])] = &[
     ("calendar place LATITUDE LONGITUDE", &["calendar place 1 1"]),
     ("calendar place off", &["calendar place off"]),
     ("delete calendar OLD", &["delete calendar 1"]),
+    (
+        "outside file FILE|off",
+        &["outside file events.ics", "outside file off"],
+    ),
+    ("outside NAME [skip] do COMMAND", &["outside Doors do g"]),
+    (
+        "outside NAME catch up do COMMAND",
+        &["outside Doors catch up do g"],
+    ),
+    ("outside NAME off", &["outside Doors off"]),
     ("timecode NUMBER name [NAME]", &["timecode 1 name X"]),
     (
         "timecode NUMBER source mtc NAME",

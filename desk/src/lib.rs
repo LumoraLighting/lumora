@@ -40,6 +40,7 @@ pub mod mtc;
 pub mod mvr;
 pub mod objects;
 pub mod osc;
+pub mod outside;
 pub mod package;
 pub mod plugins;
 pub mod runner;

@@ -1757,6 +1757,9 @@ fn desk(
         for wrong in runner.follow_colours(show.as_deref()) {
             println!("Colour library: {wrong}");
         }
+        for news in runner.follow_outside(show.as_deref()) {
+            println!("{news}");
+        }
         // Before the macros, as it stops its own without the light.
         calendar.run(&mut runner);
         // The engine keeps the time. It only looks here what it does.

@@ -1011,6 +1011,27 @@ pub const ACTIONS: &[Action] = &[
         "Forget the place of the calendar",
     ),
     a(Things, "delete calendar OLD", "Remove a calendar entry"),
+    a(Tell, "outside", "Show the outside calendar"),
+    a(
+        Things,
+        "outside file FILE|off",
+        "Choose the .ics file of the outside calendar",
+    ),
+    a(
+        Things,
+        "outside NAME [skip] do COMMAND",
+        "Say what events with a name do",
+    ),
+    a(
+        Things,
+        "outside NAME catch up do COMMAND",
+        "Say what events with a name do, also when missed",
+    ),
+    a(
+        Things,
+        "outside NAME off",
+        "Let events with a name do nothing",
+    ),
     a(Things, "record", "Record a macro"),
     a(Things, "record off", "Stop recording and keep nothing"),
     a(
@@ -1225,6 +1246,7 @@ pub const ACTIONS: &[Action] = &[
 /// More about some of the words.
 const MORE: &[(&str, &str)] = &[
     ("timecode", "a show has ten timecode tracks, and timecode lists them with where they are: none, locked, running on, stopped (the source stands still) or lost. timecode NUMBER name NAME names one, and without NAME takes the name away. source mtc NAME takes MIDI timecode from a MIDI input, source ltc NAME takes LTC from a sound input, from its channel 1, or another with source ltc NAME channel 2, source artnet CARD takes Art-Net timecode on the network card with that IPv4 address, stream 0 from any sender, or with stream NUMBER and then from ADDRESS, such as source artnet 10.0.0.2 stream 1 from 10.0.0.5, and source off none. While two send the same stream, the first is followed until it is quiet for a second. On macOS only one card at a time may be heard. rate is 23.976, 24, 25, 29.97, 29.97df or 30, and a source at another rate is not followed, or received to follow any. offset is added to the position, such as timecode 2 offset -00:00:10:00. loss stop holds the track when timecode is lost, and loss run 5 first goes on for up to 5 seconds. Only you can choose a source: not a user on the network, macro, song, key, input, plugin or other program. MIDI timecode is read, on each input of its own, quarter frames forwards and backwards and full frames, which put the track there at once. It has no 23.976 and no 29.97 without drop frame: a sender at those says 24 or 30. LTC is read too, and sound tells what is wrong with an LTC input. Art-Net timecode is read on UDP port 6454, at 24, 25, 29.97df or 30, and timecode says what is wrong with it, such as a port that another program has. Nothing is sent, so a sender has to send to this computer or broadcast"),
+    ("outside", "an .ics file in the folder of the show, such as one from another calendar. FILE is only its name, such as events.ics, and only the person at the computer can choose it, not a user on the network or another program. outside lists the names of the events in it. At the start of an event with a NAME that has a command, the command is run, for example outside Doors open do run Evening or outside Curtain catch up do c 5. Names without a command do nothing, and the text of the file is never run. A name can be put in double quotes, which is needed if it has do, off, skip or catch as a word, or is file. The show keeps the names and commands, not the events. The file is read again when it changes, and the last good copy is used while it cannot be read, until the program ends. Events run as calendar entries, also with skip, which is usual, and catch up, and calendar off stops them too"),
     ("calendar", "an entry runs a command at a time. WHEN is at TIME|sunrise|sunset [OFFSET] once DATE|daily|weekdays DAY,DAY|weekly DAY|monthly 1-31|yearly MM-DD [until DATE] [skip|catch up], for example calendar add House open at 18:00 weekdays friday,saturday until 2027-08-31 do c 5, or calendar add Dusk at sunset -30m daily catch up do run Evening. TIME is as 18:00 or 18:00:30, DATE as 2027-08-31, OFFSET as -30m or +1h30m and at most 12 hours, and a day is monday or mon. skip, which is usual, leaves out a time that passed while nothing ran, and catch up does not. NUMBER is that of the entry, which calendar lists. The things in a command can get another number or name. A command cannot start with song or calendar, and what a song cannot do an entry cannot either. LATITUDE is -90 to 90 with north positive, LONGITUDE -180 to 180 with east positive, for example calendar place 55.68 12.57. delete calendar takes a number or a name, and restore brings it back. Only you and users on the network who may change can change the calendar: not a macro, song, key, input, plugin or other program. Entries run on the computer that has the light, each once for each time, as the command of a song but with nothing selected, and a macro that one runs cannot do more than an entry. The calendar cannot undo, redo, restore, lock or unlock, is kept from what the computer's own person holds, and stops its waiting macros without the light. A time noticed more than a minute late was missed, and of missed times for the same thing only the latest can be caught up"),
     ("network", "network 1 off stops the sending on the first network card (--interface) and network 2 off on the second (--second), to try before a show that the other one does it alone. network 1 on starts it again, and so does a restart. It is refused if the other one does not work, and it is on again by itself if the other one fails. This tries Lumora, not the cables: to try those, unplug one. Only the person at the computer can"),
     ("networks", "for each network its address, whether it sends, its last problem and whether a backup is heard on it. It also says that you have seen what failed"),
@@ -1399,6 +1421,11 @@ pub(crate) fn action_of(line: &str) -> Option<&'static Action> {
         // First, as the name of an entry can have any words in it.
         ["calendar", "add", ..] => Some("calendar add [FREE] NAME at WHEN do COMMAND"),
         ["calendar"] => Some("calendar"),
+        ["outside"] => Some("outside"),
+        ["outside", "file", ..] => Some("outside file FILE|off"),
+        ["outside", .., "off"] => Some("outside NAME off"),
+        ["outside", .., "catch", "up", "do", _] => Some("outside NAME catch up do COMMAND"),
+        ["outside", ..] => Some("outside NAME [skip] do COMMAND"),
         ["timecode"] => Some("timecode"),
         ["timecode", _, "name", ..] => Some("timecode NUMBER name [NAME]"),
         ["timecode", _, "source", "mtc", ..] => Some("timecode NUMBER source mtc NAME"),
@@ -1560,12 +1587,12 @@ pub fn is_source(line: &str) -> bool {
     words.next() == Some("timecode") && words.nth(1) == Some("source")
 }
 
-/// Whether this changes the calendar. It is never kept for later, and other
+/// Whether this changes the calendar, also the outside one. It is never kept for later, and other
 /// programs cannot do it.
 pub fn changes_calendar(line: &str) -> bool {
     let mut words = line.split_whitespace();
     match words.next() {
-        Some("calendar") => words.next().is_some(),
+        Some("calendar" | "outside") => words.next().is_some(),
         Some("delete") => words.next() == Some("calendar"),
         _ => false,
     }
@@ -1579,7 +1606,7 @@ pub fn is_step(line: &str) -> bool {
     let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
     let not = [
         "undo", "redo", "record", "macro", "add", "insert", "cut", "key", "map", "song", "midi",
-        "sound", "backup", "main", "lock", "unlock", "network", "calendar",
+        "sound", "backup", "main", "lock", "unlock", "network", "calendar", "outside",
     ]
     .contains(&word);
     let tells = same.peek().is_some() && same.clone().all(|a| a.kind == Tell);

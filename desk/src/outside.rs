@@ -1,0 +1,297 @@
+//! An outside calendar: an `.ics` file beside the show, see [`crate::ics`].
+//!
+//! The show keeps the name of the file, and by the name of an event the command
+//! that it runs at the start of the event. The events are not kept. The text of
+//! the file is never run: the name of an event is only compared with the names
+//! that have a command. [`crate::runner::Runner::run_calendar`] runs them as
+//! the entries of the calendar, see [`crate::calendar::Memory::due_with`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::calendar::Missed;
+use crate::ics::{self, Calendar};
+use crate::keys::{self, Line};
+
+/// The most names with a command in a show.
+pub const MAX_NAMES: usize = 200;
+/// The most characters of the name of an event, or of the file.
+pub const MAX_NAME: usize = 200;
+/// How often the file is read again.
+const READ: Duration = Duration::from_secs(1);
+/// The longest that the calendar waits for the first read of the file, so that
+/// what was missed in the two is caught up in the same look.
+const FIRST: SignedDuration = SignedDuration::from_secs(5);
+/// The most names of the file that `outside` shows.
+const SHOWN: usize = 30;
+
+/// What the show keeps of the outside calendar.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outside {
+    /// The name of a file in the folder of the show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// By the name of an event, as [`plain`] writes it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub names: BTreeMap<String, Mapping>,
+}
+
+/// What the events with one name do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mapping {
+    /// The things in it are kept by id, as for a calendar entry.
+    pub command: Line,
+    #[serde(default, skip_serializing_if = "skips")]
+    pub missed: Missed,
+}
+
+fn skips(missed: &Missed) -> bool {
+    *missed == Missed::Skip
+}
+
+impl Outside {
+    pub fn is_empty(&self) -> bool {
+        self.file.is_none() && self.names.is_empty()
+    }
+
+    /// Whether it can be kept.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(file) = &self.file {
+            check_file(file)?;
+        }
+        if self.names.len() > MAX_NAMES {
+            return Err(format!("at most {MAX_NAMES} event names have a command"));
+        }
+        for (name, to) in &self.names {
+            let long = name.chars().count() > MAX_NAME;
+            if name.is_empty() || long || *name != plain(name) {
+                return Err(format!("{name:?} is not the name of an event"));
+            }
+            if !keys::fits(&to.command) {
+                return Err(format!("{name}: the command is empty or too long"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The name of an event with single spaces, as names are compared.
+pub fn plain(name: &str) -> String {
+    let words = name.split(|c: char| c.is_whitespace() || c.is_control());
+    let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
+    words.join(" ")
+}
+
+/// A plain name of an `.ics` file: no folder, and so no way out of that of the
+/// show.
+pub fn check_file(name: &str) -> Result<(), String> {
+    let bad = |c: char| matches!(c, '/' | '\\' | ':') || c.is_control();
+    let ends = name.to_ascii_lowercase().ends_with(".ics");
+    match ends && !name.starts_with('.') && !name.contains(bad) && name.chars().count() <= MAX_NAME {
+        true => Ok(()),
+        false => Err(format!(
+            "{name:?} is not the name of an .ics file beside the show: give only the name, such as events.ics"
+        )),
+    }
+}
+
+/// The bytes of the file. A link is not followed, and nothing but a plain file
+/// is opened.
+fn bytes(folder: &Path, name: &str) -> Result<Vec<u8>, String> {
+    check_file(name)?;
+    let path = folder.join(name);
+    let failed = |e: std::io::Error| format!("{name}: {e}");
+    let before = std::fs::symlink_metadata(&path).map_err(failed)?;
+    if !before.is_file() {
+        return Err(format!("{name} is a link or not a file"));
+    }
+    let file = std::fs::File::open(&path).map_err(failed)?;
+    // It can have been changed to a link since.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let now = file.metadata().map_err(failed)?;
+        if (now.dev(), now.ino()) != (before.dev(), before.ino()) {
+            return Err(format!("{name} was changed while it was opened"));
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut limited = file.take(ics::MAX_BYTES as u64 + 1);
+    limited.read_to_end(&mut bytes).map_err(failed)?;
+    Ok(bytes)
+}
+
+type Read = Result<Arc<Calendar>, String>;
+
+/// Reads the file in a thread of its own, so that a slow disk does not hold up
+/// the desk, and keeps the last copy that could be read.
+#[derive(Default)]
+pub(crate) struct Watch {
+    of: Option<(PathBuf, String)>,
+    /// What was read, and the way to stop the thread, which is to drop this.
+    thread: Option<(Receiver<Read>, Sender<()>)>,
+    good: Option<Arc<Calendar>>,
+    /// Why the file as it is now cannot be read.
+    wrong: Option<String>,
+    /// Since when the calendar has waited for the first read.
+    waits: Option<Timestamp>,
+    /// No event of the copy starts after the first time and before the second,
+    /// on the clock of this zone, so that it is not looked through again.
+    quiet: Option<(TimeZone, Timestamp, Option<Timestamp>)>,
+}
+
+impl Watch {
+    /// Follow this file, and give what there is to say about it.
+    pub fn follow(&mut self, folder: Option<&Path>, file: Option<&str>) -> Vec<String> {
+        let of = folder.zip(file);
+        let of = of.map(|(folder, file)| (folder.to_path_buf(), file.to_string()));
+        if of != self.of {
+            *self = Watch {
+                thread: of.clone().map(|(folder, file)| start(folder, file)),
+                of,
+                ..Watch::default()
+            };
+        }
+        let mut said = Vec::new();
+        let Some((rx, _)) = &self.thread else {
+            return said;
+        };
+        for read in rx.try_iter() {
+            match read {
+                Ok(calendar) => {
+                    let left = calendar.left_out.len() + calendar.more_left_out;
+                    said.push(format!(
+                        "outside calendar: read {} events, {left} things left out",
+                        calendar.events.len()
+                    ));
+                    self.good = Some(calendar);
+                    self.quiet = None;
+                    self.wrong = None;
+                }
+                Err(e) => {
+                    let kept = match self.good {
+                        Some(_) => ". The last good copy is used",
+                        None => "",
+                    };
+                    said.push(format!("error: outside calendar: {e}{kept}"));
+                    self.wrong = Some(e);
+                }
+            }
+        }
+        said
+    }
+
+    /// The last good copy of the file with this name.
+    pub fn copy(&self, file: &str) -> Option<&Calendar> {
+        self.of.as_ref().filter(|of| of.1 == file)?;
+        self.good.as_deref()
+    }
+
+    /// Whether the calendar is to wait at `now` for the file with this name,
+    /// which has not yet been read or found wrong.
+    pub fn wait(&mut self, file: &str, now: Timestamp) -> bool {
+        let same = self.of.as_ref().is_some_and(|of| of.1 == file);
+        if same && (self.good.is_some() || self.wrong.is_some()) {
+            return false;
+        }
+        let since = *self.waits.get_or_insert(now);
+        now.duration_since(since).abs() < FIRST
+    }
+
+    /// Whether no event starts after `upto` and not after `now`, as far as is
+    /// known.
+    pub fn quiet(&self, upto: Option<Timestamp>, now: Timestamp, zone: &TimeZone) -> bool {
+        let Some(((of, from, next), upto)) = self.quiet.as_ref().zip(upto) else {
+            return false;
+        };
+        of == zone && upto.min(now) >= *from && next.is_none_or(|next| now < next)
+    }
+
+    /// The copy was looked through at `now`.
+    pub fn looked(&mut self, now: Timestamp, zone: &TimeZone) {
+        if let Some(calendar) = &self.good {
+            let next = calendar.next(now, zone).map(|event| event.at);
+            self.quiet = Some((zone.clone(), now, next));
+        }
+    }
+
+    /// What `outside` says of the file.
+    pub fn told(&self, file: &str) -> String {
+        let good = self.copy(file);
+        let mut told = match (&self.wrong, good) {
+            (Some(e), Some(_)) => format!("{e}. The last good copy is used"),
+            (Some(e), None) => e.clone(),
+            (None, Some(calendar)) => format!("{} events", calendar.events.len()),
+            (None, None) => "not read yet".into(),
+        };
+        if let Some(calendar) = good {
+            let names = calendar.events.iter().map(|e| plain(&e.name));
+            let names: BTreeSet<String> = names.filter(|n| !n.is_empty()).collect();
+            let more = names.len().saturating_sub(SHOWN);
+            let names: Vec<String> = names.into_iter().take(SHOWN).collect();
+            if !names.is_empty() {
+                told += &format!(". Names in it: {}", names.join(", "));
+            }
+            if more > 0 {
+                told += &format!(" and {more} more");
+            }
+        }
+        told
+    }
+}
+
+fn start(folder: PathBuf, file: String) -> (Receiver<Read>, Sender<()>) {
+    let (tx, rx) = mpsc::channel();
+    let (stop, stopped) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut last = None;
+        loop {
+            let now = bytes(&folder, &file);
+            if last.as_ref() != Some(&now) {
+                let read = now.as_ref().map_err(String::clone);
+                let read = read.and_then(|b| ics::read(b).map(Arc::new));
+                if tx.send(read).is_err() {
+                    return;
+                }
+                last = Some(now);
+            }
+            if stopped.recv_timeout(READ) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+        }
+    });
+    (rx, stop)
+}
+
+/// The words of `outside NAME ...`: the name, perhaps in double quotes, and
+/// what is after it.
+pub(crate) fn name_words<'a>(words: &'a [&'a str]) -> Option<(String, &'a [&'a str])> {
+    let quoted = words.first()?.starts_with('"');
+    let end = match quoted {
+        true => {
+            let ends = |(i, w): (usize, &&str)| w.ends_with('"') && (i > 0 || w.len() > 1);
+            words.iter().enumerate().position(ends)? + 1
+        }
+        false => {
+            let after = |w: &&str| matches!(*w, "do" | "skip" | "catch" | "off");
+            words.iter().position(after)?
+        }
+    };
+    let name = words[..end].join(" ");
+    let name = match quoted {
+        true => name.get(1..name.len() - 1)?,
+        false => &name,
+    };
+    let name = plain(name);
+    (!name.is_empty()).then_some((name, &words[end..]))
+}

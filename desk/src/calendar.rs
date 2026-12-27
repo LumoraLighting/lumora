@@ -18,8 +18,10 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::ics;
 use crate::keys::{self, Line};
 use crate::objects::Objects;
+use crate::outside;
 use crate::sun::{self, MAX_OFFSET};
 use crate::when::{Day, Repeat, When};
 
@@ -330,10 +332,41 @@ pub struct Memory {
     /// left out as it was missed or switched off.
     #[serde(default)]
     ran: BTreeMap<String, Timestamp>,
+    /// When the outside calendar was last looked at, see [`crate::outside`].
+    /// Only for a show that has had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outside: Option<Timestamp>,
     /// The entries that are said to have no place.
     #[serde(skip)]
     unplaced: BTreeSet<String>,
 }
+
+/// What the outside calendar is at a look.
+#[derive(Default)]
+pub(crate) enum Outer<'a> {
+    /// The show has nothing of one.
+    #[default]
+    Nothing,
+    /// No file is chosen.
+    NoFile,
+    /// The file has not been read: nothing is taken as done.
+    Unread,
+    Read(&'a ics::Calendar, Vec<Named<'a>>),
+}
+
+/// An event name with a command.
+pub(crate) struct Named<'a> {
+    pub name: &'a str,
+    pub missed: Missed,
+    /// What its command works on.
+    pub thing: String,
+}
+
+/// Before the key of an event name in [`Due::run`] and [`Memory::ran`]. The
+/// ids of entries are numbers.
+pub(crate) const OUTSIDE: &str = "outside ";
+/// The furthest back that the file is looked through.
+const BACK: SignedDuration = SignedDuration::from_hours(31 * 24);
 
 /// What a look at the calendar gave.
 #[derive(Debug, Default)]
@@ -350,6 +383,7 @@ impl Memory {
     pub fn starting(now: Timestamp) -> Memory {
         Memory {
             upto: Some(now),
+            outside: Some(now),
             ..Memory::default()
         }
     }
@@ -369,7 +403,14 @@ impl Memory {
     pub fn come_back(&mut self, now: Timestamp) {
         if std::mem::take(&mut self.elsewhere) {
             self.upto = Some(now);
+            // Also if there was none: nothing before now is missed.
+            self.outside = Some(now);
         }
+    }
+
+    /// When the outside calendar was last looked at.
+    pub(crate) fn outside_upto(&self) -> Option<Timestamp> {
+        self.outside
     }
 
     /// What is due at `now`, which is taken as done. `thing` says what an entry
@@ -383,6 +424,22 @@ impl Memory {
         zone: &TimeZone,
         now: Timestamp,
         thing: impl Fn(&Entry) -> String,
+    ) -> Due {
+        self.due_with(entries, off, place, zone, now, thing, Outer::Nothing)
+    }
+
+    /// [`Memory::due`] together with the outside calendar. An event name in
+    /// [`Due::run`] has [`OUTSIDE`] before it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn due_with(
+        &mut self,
+        entries: &Objects<Entry>,
+        off: bool,
+        place: Option<sun::Place>,
+        zone: &TimeZone,
+        now: Timestamp,
+        thing: impl Fn(&Entry) -> String,
+        outside: Outer,
     ) -> Due {
         let mut due = Due::default();
         let ahead = now.checked_add(AHEAD).unwrap_or(Timestamp::MAX);
@@ -411,20 +468,86 @@ impl Memory {
             };
             self.ran.insert(id.clone(), at);
             if on {
-                found.push((at, object.about.number, id, entry));
+                let number = object.about.number;
+                found.push((at, number, id.clone(), entry.missed, thing(entry)));
             }
         }
-        found.sort_by_key(|(at, number, ..)| (*at, *number));
-        let things: Vec<String> = found.iter().map(|f| thing(f.3)).collect();
-        let last: BTreeMap<&String, usize> = things.iter().zip(0..).collect();
-        for (i, (at, _, id, entry)) in found.into_iter().enumerate() {
-            let missed = now.duration_since(at) > LATE;
-            let caught = entry.missed == Missed::CatchUp && last.get(&things[i]) == Some(&i);
+        match outside {
+            Outer::Nothing => self.outside = self.outside.map(|_| now),
+            Outer::NoFile => self.outside = Some(now),
+            Outer::Unread => {}
+            Outer::Read(calendar, names) => {
+                let upto = self.outside.map_or_else(unknown, |upto| upto.min(now));
+                self.outside = Some(now);
+                for (at, named) in self.starts(calendar, &names, upto, zone, now) {
+                    if !off {
+                        let key = format!("{OUTSIDE}{}", named.name);
+                        // After the entries of the same moment.
+                        found.push((at, u64::MAX, key, named.missed, named.thing.clone()));
+                    }
+                }
+            }
+        }
+        found.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+        let last: BTreeMap<&String, usize> = found.iter().map(|f| &f.4).zip(0..).collect();
+        for (i, (at, _, id, policy, thing)) in found.iter().enumerate() {
+            let missed = now.duration_since(*at) > LATE;
+            let caught = *policy == Missed::CatchUp && last.get(thing) == Some(&i);
             if !missed || caught {
                 due.run.push(id.clone());
             }
         }
         due
+    }
+
+    /// The latest start of each name after `upto` and not after `now`, which is
+    /// taken as done.
+    fn starts<'a, 'n>(
+        &mut self,
+        calendar: &ics::Calendar,
+        names: &'a [Named<'n>],
+        upto: Timestamp,
+        zone: &TimeZone,
+        now: Timestamp,
+    ) -> Vec<(Timestamp, &'a Named<'n>)> {
+        let by_name: BTreeMap<&str, (Timestamp, &Named)> = names
+            .iter()
+            .map(|named| {
+                let ran = self.ran.get(&format!("{OUTSIDE}{}", named.name));
+                let from = ran.map_or(upto, |ran| upto.max(*ran));
+                (named.name, (from, named))
+            })
+            .collect();
+        let Some(low) = by_name.values().map(|n| n.0).min() else {
+            return Vec::new();
+        };
+        let mut low = low.max(now.checked_sub(BACK).unwrap_or(low));
+        let to = now.checked_add(SignedDuration::from_secs(1)).unwrap_or(now);
+        let mut latest: BTreeMap<&str, Timestamp> = BTreeMap::new();
+        loop {
+            let found = calendar.between(low, to, zone);
+            for event in &found.occurrences {
+                let name = outside::plain(event.name);
+                if let Some((&name, (from, _))) = by_name.get_key_value(name.as_str()) {
+                    if event.at > *from && event.at <= now {
+                        latest.insert(name, event.at);
+                    }
+                }
+            }
+            // More than are given at once: go on after the last.
+            let on = found.occurrences.last().map(|e| e.at);
+            match on.filter(|at| found.cut && *at > low) {
+                Some(at) => low = at,
+                None => break,
+            }
+        }
+        latest
+            .into_iter()
+            .map(|(name, at)| {
+                self.ran.insert(format!("{OUTSIDE}{name}"), at);
+                (at, by_name[name].1)
+            })
+            .collect()
     }
 }
 

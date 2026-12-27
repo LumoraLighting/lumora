@@ -19,6 +19,7 @@ use crate::hands::{Entry, Hand, Hands};
 use crate::keys::{self, Keys, Line};
 use crate::masters::{Exempt, Hold};
 use crate::objects::{self, Marks, Objects, Register};
+use crate::outside::Outside;
 use crate::selection::NamedGroups;
 use crate::snapshots::{self, Snapshot};
 use crate::songs::{self, Song};
@@ -1092,6 +1093,8 @@ pub struct Show {
     pub(crate) calendar_place: Option<sun::Place>,
     /// The one switch of the calendar. It is on unless this is set.
     pub calendar_off: bool,
+    /// The outside calendar, see [`crate::outside`].
+    pub outside: Outside,
     /// Put in and changed with [`Show::set_timeline`].
     pub timelines: Objects<Timeline>,
     /// The timecode tracks, see [`crate::tracks`].
@@ -1259,6 +1262,7 @@ impl Default for Show {
             calendar: Objects::new("entry"),
             calendar_place: None,
             calendar_off: false,
+            outside: Outside::default(),
             timelines: Objects::new("timeline"),
             timecode: Tracks::default(),
             tempo: DEFAULT_TEMPO,
@@ -1825,6 +1829,9 @@ impl Show {
         if self.calendar_off {
             calendar += ",\"calendar_off\":true";
         }
+        if !self.outside.is_empty() {
+            calendar += &format!(",\"outside\":{}", json!(self.outside));
+        }
         if !self.timecode.is_empty() {
             calendar += &format!(",\"timecode\":{}", json!(self.timecode));
         }
@@ -2121,6 +2128,11 @@ impl Show {
                 "calendar_off" => {
                     let off = value.as_bool();
                     show.calendar_off = off.ok_or("calendar_off must be true or false")?;
+                }
+                "outside" => {
+                    let all = Outside::deserialize(value);
+                    show.outside = all.map_err(|e| format!("outside: {e}"))?;
+                    show.outside.check().map_err(|e| format!("outside: {e}"))?;
                 }
                 "timecode" => {
                     let all = Tracks::deserialize(value);
