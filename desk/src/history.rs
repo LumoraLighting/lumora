@@ -896,6 +896,7 @@ fn called(part: &[String], split: [&Value; 2]) -> String {
         [kind, id] if KINDS.contains(&kind) => thing(kind, id),
         ["preset_types" | "preset_shared", id] => thing("presets", id),
         ["calendar_place"] => "the place of the calendar".into(),
+        ["outside", ..] => "the outside calendar".into(),
         ["calendar_off"] => "the switch of the calendar".into(),
         ["timecode", number] => format!("timecode track {number}"),
         ["patch", unit] => format!("the patch of unit {unit}"),
@@ -933,7 +934,7 @@ fn differing(a: &Show, b: &Show) -> (Show, Show) {
     );
     whole!(exempt, songs, speeds, patch, places, variables, outputs, keys, controls);
     whole!(midi, midi_clock, sound_input, sound_follow);
-    whole!(calendar_place, calendar_off, timecode);
+    whole!(calendar_place, calendar_off, outside, timecode);
     each!(groups, presets, effects, masters, macros, snapshots, targets, calendar, deleted);
     for (into, one, other) in [(&mut x, a, b), (&mut y, b, a)] {
         for (&id, list) in &one.lists {

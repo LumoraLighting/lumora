@@ -33,6 +33,7 @@ use crate::match_selection::{
 use crate::mix;
 use crate::mvr;
 use crate::objects::{self, About, Marks, Object};
+use crate::outside;
 use crate::runner::check_show;
 use crate::show::{
     self, check_sound_input, common_value, is_curve, own_value, preset_value, speed_number,
@@ -1884,6 +1885,7 @@ fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
         calendar,
         calendar_place,
         calendar_off,
+        outside,
         timecode,
         variables,
         keys,
@@ -1917,6 +1919,7 @@ fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
         (*calendar == new.calendar, "the calendar"),
         (*calendar_place == new.calendar_place, "the calendar"),
         (*calendar_off == new.calendar_off, "the calendar"),
+        (*outside == new.outside, "the calendar"),
         (*timecode == new.timecode, "the timecode tracks"),
         (*variables == new.variables, "the variables"),
         (*keys == new.keys, "the keys"),
@@ -3821,11 +3824,36 @@ impl Editor {
         }
     }
 
+    /// `outside NAME [skip|catch up] do COMMAND` or `outside NAME off`.
+    fn outside_name(&mut self, words: &[&str]) -> Result<String, String> {
+        let wrong = || actions::wrong_use("outside");
+        let (name, rest) = outside::name_words(words).ok_or_else(wrong)?;
+        if let ["off"] = rest {
+            return self.edit(|s, _, _| match s.show.outside.names.remove(&name) {
+                Some(_) => Ok(format!("events named {name} do nothing")),
+                None => Err(format!("{name} has no command")),
+            });
+        }
+        let (missed, command) = match rest {
+            ["do", command @ ..] => (calendar::Missed::Skip, command),
+            ["skip", "do", command @ ..] => (calendar::Missed::Skip, command),
+            ["catch", "up", "do", command @ ..] => (calendar::Missed::CatchUp, command),
+            _ => return Err(wrong()),
+        };
+        let command = self.calendar_command(command)?;
+        let to = outside::Mapping { command, missed };
+        self.edit(|s, _, _| {
+            s.show.outside.names.insert(name.clone(), to.clone());
+            s.show.outside.check()?;
+            Ok(format!("events named {name} have a command"))
+        })
+    }
+
     /// What a calendar entry is to run, as it is kept. What a song cannot do,
     /// an entry cannot either.
     fn calendar_command(&self, words: &[&str]) -> Result<Line, String> {
         let line = words.join(" ");
-        if let Some(word @ ("song" | "calendar")) = words.first().copied() {
+        if let Some(word @ ("song" | "calendar" | "outside")) = words.first().copied() {
             return Err(format!(
                 "what a calendar entry does cannot start with {word}"
             ));
@@ -3953,7 +3981,16 @@ impl Editor {
     fn check_calendar(&self, old: &Show, new: &Show) -> Result<(), String> {
         let same = old.calendar == new.calendar
             && old.calendar_place == new.calendar_place
-            && old.calendar_off == new.calendar_off;
+            && old.calendar_off == new.calendar_off
+            && old.outside == new.outside;
+        // The file is chosen only at this computer.
+        if let Some(who) = self.sources_kept_from() {
+            if old.outside.file != new.outside.file {
+                return Err(format!(
+                    "{who} cannot choose the file of the outside calendar"
+                ));
+            }
+        }
         match self.calendar_kept_from() {
             Some(who) if !same => Err(format!("{who} cannot change the calendar")),
             _ => Ok(()),
@@ -4975,6 +5012,22 @@ impl Editor {
             ("timecode", [which, words @ ..]) if !words.is_empty() => {
                 self.edit(|s, _, _| s.show.timecode.change(which, words))
             }
+            ("outside", ["file", "off"]) => self.edit(|s, _, _| {
+                s.show.outside.file = None;
+                Ok("the outside calendar has no file".into())
+            }),
+            ("outside", ["file", name @ ..]) if !name.is_empty() => {
+                let name = name.join(" ");
+                outside::check_file(&name).and_then(|()| {
+                    self.edit(|s, _, _| {
+                        s.show.outside.file = Some(name.clone());
+                        Ok(format!(
+                            "the outside calendar is {name}, in the folder of the show"
+                        ))
+                    })
+                })
+            }
+            ("outside", words) if !words.is_empty() => self.outside_name(words),
             ("calendar", []) => Ok(self.state.calendar_lines()),
             ("calendar", ["add", words @ ..]) => match add_words(words) {
                 Ok((name, timing, missed, command)) => {
@@ -5339,8 +5392,8 @@ impl Editor {
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
                 | "target" | "variable" | "speedmaster" | "effects" | "effect" | "copy" | "random"
-                | "snapshot" | "capture" | "song" | "calendar" | "timecode" | "map" | "midi"
-                | "sound" | "user" | "users",
+                | "snapshot" | "capture" | "song" | "calendar" | "outside" | "timecode" | "map"
+                | "midi" | "sound" | "user" | "users",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.

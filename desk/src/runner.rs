@@ -68,6 +68,7 @@ use crate::mtc;
 use crate::mvr::{self, Fixture};
 use crate::objects::{About, Marks, Object, Objects};
 use crate::osc;
+use crate::outside;
 use crate::plugins::{self, Order};
 use crate::show;
 use crate::show::{Layers, Level, List, Point, Preset, Show, Stored, CURVES};
@@ -614,6 +615,8 @@ pub struct Runner {
     waiting: Vec<Waiting>,
     /// What a page is told of the calendar, see [`Runner::calendar_view`].
     calendar_told: calendar::Told,
+    /// The file of the outside calendar, see [`Runner::follow_outside`].
+    outside: outside::Watch,
     /// What went wrong last in one that had waited, and how many times.
     wrong: (u64, String),
     /// Of the plugins, by name. The show in the editor has none.
@@ -972,6 +975,7 @@ impl Runner {
             waiting: Vec::new(),
             wrong: (0, String::new()),
             calendar_told: calendar::Told::default(),
+            outside: outside::Watch::default(),
             pages_count: since.map_or(1, |t| t.as_millis() as u64),
             link: Link::Here(Box::new(Stage::new()?)),
             set_tempos: [None; SPEED_MASTERS],
@@ -1976,9 +1980,72 @@ impl Runner {
         self.id.as_deref()
     }
 
-    /// Whether the show has no calendar entries.
+    /// Whether the show has no calendar entries and no event names with a
+    /// command.
     pub fn no_calendar(&self) -> bool {
-        self.editor.show().calendar.is_empty()
+        let show = self.editor.show();
+        show.calendar.is_empty() && show.outside.names.is_empty()
+    }
+
+    /// Follow the file of the outside calendar beside the show in `show`, and
+    /// give what there is to say about it. Call this often: the file is read in
+    /// another thread.
+    pub fn follow_outside(&mut self, show: Option<&Path>) -> Vec<String> {
+        let folder =
+            show.and_then(Path::parent)
+                .map(|folder| match folder.as_os_str().is_empty() {
+                    true => Path::new("."),
+                    false => folder,
+                });
+        let file = self.editor.show().outside.file.as_deref();
+        self.outside.follow(folder, file)
+    }
+
+    /// The outside calendar for [`calendar::Memory::due_with`].
+    fn outer(&self) -> calendar::Outer<'_> {
+        let kept = &self.editor.show().outside;
+        if kept.is_empty() {
+            return calendar::Outer::Nothing;
+        }
+        let Some(file) = &kept.file else {
+            return calendar::Outer::NoFile;
+        };
+        let Some(copy) = self.outside.copy(file) else {
+            return calendar::Outer::Unread;
+        };
+        let names = kept.names.iter().map(|(name, to)| calendar::Named {
+            name,
+            missed: to.missed,
+            thing: self.calendar_thing(&to.command),
+        });
+        calendar::Outer::Read(copy, names.collect())
+    }
+
+    /// `outside`.
+    fn outside_text(&self) -> String {
+        let show = self.editor.show();
+        let mut lines = vec![match &show.outside.file {
+            Some(file) => format!(
+                "the outside calendar is {file}: {}",
+                self.outside.told(file)
+            ),
+            None => "the outside calendar has no file".into(),
+        }];
+        if show.calendar_off {
+            lines.push("the calendar is off, so nothing runs".into());
+        }
+        for (name, to) in &show.outside.names {
+            let does = self.editor.command_of(&to.command);
+            let missed = match to.missed {
+                calendar::Missed::Skip => "",
+                calendar::Missed::CatchUp => " catch up",
+            };
+            lines.push(format!(
+                "\"{name}\"{missed} do {}",
+                does.unwrap_or_else(|e| format!("({e})"))
+            ));
+        }
+        lines.join("\n")
     }
 
     /// Run what is due in the calendar at `now`, and say what came of each.
@@ -2010,9 +2077,9 @@ impl Runner {
         memory.come_back(now);
         let show = self.editor.show();
         let (off, place) = (show.calendar_off, show.calendar_place());
-        let due = memory.due(&show.calendar, off, place, zone, now, |entry| {
-            self.calendar_thing(entry)
-        });
+        let thing = |entry: &calendar::Entry| self.calendar_thing(&entry.command);
+        let outer = self.outer();
+        let due = memory.due_with(&show.calendar, off, place, zone, now, thing, outer);
         save(memory);
         let mut ran = Vec::new();
         for id in due.unplaced {
@@ -2020,7 +2087,10 @@ impl Runner {
             ran.extend(self.calendar_entry(&id, |_, _| Err(why.into())));
         }
         for id in due.run {
-            ran.extend(self.calendar_entry(&id, |runner, line| runner.run_entry(line)));
+            ran.extend(match id.strip_prefix(calendar::OUTSIDE) {
+                Some(name) => self.outside_event(name),
+                None => self.calendar_entry(&id, |runner, line| runner.run_entry(line)),
+            });
         }
         ran
     }
@@ -2034,8 +2104,26 @@ impl Runner {
         let found = self.editor.show().calendar.get(id)?;
         let called = format!("calendar entry {} {}", found.about.number, found.about.name);
         let command = found.holds.command.clone();
+        let (said, failed) = self.calendar_said(|runner| what(runner, &command));
+        self.calendar_told.ran(id, &said, failed);
+        Some(self.calendar_ran(called, said, failed))
+    }
+
+    /// Run the command of an event name of the outside calendar.
+    fn outside_event(&mut self, name: &str) -> Option<Ran> {
+        let found = self.editor.show().outside.names.get(name)?;
+        let command = found.command.clone();
+        let (said, failed) = self.calendar_said(|runner| runner.run_entry(&command));
+        Some(self.calendar_ran(format!("outside calendar {name}"), said, failed))
+    }
+
+    /// What was said by `what`, and whether it failed.
+    fn calendar_said(
+        &mut self,
+        what: impl FnOnce(&mut Runner) -> Result<String, String>,
+    ) -> (String, bool) {
         let skipped = self.skipped.len();
-        let (mut said, failed) = match what(self, &command) {
+        let (mut said, failed) = match what(self) {
             Ok(said) => {
                 let locked = said.contains("!!! NOT CHANGED");
                 (said, locked)
@@ -2045,12 +2133,15 @@ impl Runner {
         for more in self.skipped.split_off(skipped) {
             said = format!("{said}. {more}");
         }
-        self.calendar_told.ran(id, &said, failed);
+        (said, failed)
+    }
+
+    fn calendar_ran(&mut self, called: String, said: String, failed: bool) -> Ran {
         let text = format!("{called}: {said}");
         if failed {
             self.wrong = (self.wrong.0 + 1, text.clone());
         }
-        Some(Ran { text, failed })
+        Ran { text, failed }
     }
 
     /// What the Calendar part of a page shows. Next times and last runs are
@@ -2092,8 +2183,8 @@ impl Runner {
     }
 
     /// What an entry works on, for [`calendar::Memory::due`].
-    fn calendar_thing(&self, entry: &calendar::Entry) -> String {
-        let line = self.editor.command_of(&entry.command).unwrap_or_default();
+    fn calendar_thing(&self, command: &Line) -> String {
+        let line = self.editor.command_of(command).unwrap_or_default();
         let words: Vec<&str> = line.split_whitespace().collect();
         let list = |which: &str| self.editor.list_of(which).ok();
         let thing = match words[..] {
@@ -2115,8 +2206,10 @@ impl Runner {
     fn run_entry(&mut self, command: &Line) -> Result<String, String> {
         let line = self.editor.command_of(command)?;
         // A show file edited by hand can have what `calendar` refuses.
-        if matches!(line.split_whitespace().next(), Some("song" | "calendar"))
-            || actions::is_give(&line)
+        if matches!(
+            line.split_whitespace().next(),
+            Some("song" | "calendar" | "outside")
+        ) || actions::is_give(&line)
             || apps::needs(&line).is_err()
         {
             return Err(format!("the calendar cannot do {line}"));
@@ -3758,6 +3851,7 @@ impl Runner {
             }
             ("user", words) => return self.user_order(words).map(Reply::Users),
             ("midi", "") => return Ok(Reply::Text(self.midi_text())),
+            ("outside", "") => return Ok(Reply::Text(self.outside_text())),
             ("timecode", "") => return Ok(Reply::Text(self.timecode_text(now_us))),
             ("sound", "") => return Ok(Reply::Text(self.sound_text())),
             ("sound", "beat half") => return Ok(self.sound_beat(0.5, "half")),
