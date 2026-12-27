@@ -6,7 +6,7 @@
 
 pub mod artnet;
 mod awake;
-mod card;
+pub mod card;
 pub mod cells;
 pub mod client;
 mod crew;

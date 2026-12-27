@@ -12,7 +12,7 @@ use crate::awake::Moment;
 use crate::sacn;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -36,6 +36,62 @@ pub(crate) fn socket(interface: Ipv4Addr, ttl: u32, multicast_loop: bool) -> io:
     socket.set_multicast_ttl_v4(ttl)?;
     socket.set_multicast_loop_v4(multicast_loop)?;
     Ok(socket)
+}
+
+/// Which socket of [`listen`] hears the card with this address: addresses
+/// with the same number are heard by one. On Linux and macOS it is the number
+/// of the device, as a socket tied to it takes all that comes to the card, and
+/// a second one cannot have the port. Elsewhere each address has its own.
+pub fn device_number(interface: Ipv4Addr) -> io::Result<u32> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    return Ok(device(interface)?.1);
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    return Ok(u32::from(interface));
+}
+
+/// A socket that takes what comes to `port` by the card with the address
+/// `interface`, also what is broadcast there, and nothing from other cards.
+///
+/// On Linux and macOS it is bound to all addresses and tied to the device of
+/// the card, as one bound to the address of the card would get no broadcast.
+/// Elsewhere it is bound to the address, and Windows then gives it the
+/// broadcasts of that card too. The port is not shared, so this fails if
+/// another program has it.
+///
+/// `alone` says that the caller has no other socket on this port. Windows lets
+/// an address be bound beside a program that has the port on all addresses, so
+/// there it is then first tried whether all of the port is free.
+pub fn listen(interface: Ipv4Addr, port: u16, alone: bool) -> io::Result<UdpSocket> {
+    let found = device(interface)?;
+    let new = || -> io::Result<Socket> {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        #[cfg(windows)]
+        socket.set_exclusive_address(true)?;
+        Ok(socket)
+    };
+    #[cfg(windows)]
+    if alone {
+        let all = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+        new()?.bind(&SockAddr::from(all))?;
+    }
+    #[cfg(not(windows))]
+    let _ = alone;
+    let socket = new()?;
+    // Before it is bound, so that nothing from another card gets in between.
+    tie(&socket, &found).map_err(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied => io::Error::other("the system does not let Lumora tie a socket to a network card. It needs Linux 5.7 or newer, or the right CAP_NET_RAW for lumora-play"),
+        _ => e,
+    })?;
+    let at = match cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos"
+    )) {
+        true => Ipv4Addr::UNSPECIFIED,
+        false => interface,
+    };
+    socket.bind(&SockAddr::from(SocketAddrV4::new(at, port)))?;
+    Ok(socket.into())
 }
 
 /// The name and number of the device that has this address.
@@ -469,6 +525,17 @@ mod tests {
             ttl: 1,
             multicast_loop: true,
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_listener_is_tied_to_the_device_of_its_card() {
+        let socket = listen(Ipv4Addr::LOCALHOST, 0, true).unwrap();
+        let socket = Socket::from(socket);
+        assert_eq!(socket.device().unwrap(), Some(b"lo".to_vec()));
+        let number = |last| device_number(Ipv4Addr::new(127, 0, 0, last)).unwrap();
+        assert_eq!(number(1), number(2));
+        assert!(listen(Ipv4Addr::new(192, 0, 2, 1), 0, true).is_err());
     }
 
     #[test]
