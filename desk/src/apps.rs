@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::actions::{
-    changes_calendar, is_blank, is_emitter_import, is_gel_import, is_gel_save, is_give, is_source,
-    snapshot_change, Kind, ACTIONS,
+    changes_calendar, changes_timeline, is_blank, is_emitter_import, is_gel_import, is_gel_save,
+    is_give, is_source, snapshot_change, Kind, ACTIONS,
 };
 use crate::autosave::write_private;
 use crate::editor::Place;
@@ -360,6 +360,9 @@ impl Apps {
                     if changes_calendar(line) {
                         return Err("other programs cannot change the calendar".to_string());
                     }
+                    if changes_timeline(line) {
+                        return Err("other programs cannot change timelines".to_string());
+                    }
                     match needs(line)? {
                     right if right <= may => Ok(()),
                     right => Err(format!(
@@ -382,6 +385,7 @@ fn actions_for(may: Right) -> Value {
         if is_give(a.form)
             || is_source(a.form)
             || changes_calendar(a.form)
+            || changes_timeline(a.form)
             || ["backup", "main", "network"].contains(&a.word())
         {
             return None;

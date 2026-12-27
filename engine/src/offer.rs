@@ -82,6 +82,7 @@ struct Latest {
     show: (u64, Arc<str>),
     live: (u64, Arc<str>),
     file: (u64, Arc<str>),
+    playing: (u64, Arc<str>),
     /// Of the latest live state, and empty when there is a newer one.
     check: (u64, Arc<str>),
     /// How often a backup was asked for its state, and on which connections the
@@ -98,6 +99,7 @@ struct Got {
     show: u64,
     live: u64,
     file: u64,
+    playing: u64,
     check: u64,
     give: u64,
 }
@@ -439,6 +441,14 @@ impl Offering {
         drop(latest);
         self.shared.new.notify_all();
     }
+
+    /// Which timelines the desk plays, as a JSON string.
+    pub fn playing(&self, json: &str) {
+        let mut latest = lock(&self.shared.latest);
+        latest.playing = (latest.playing.0 + 1, json.into());
+        drop(latest);
+        self.shared.new.notify_all();
+    }
 }
 
 impl Drop for Offering {
@@ -508,6 +518,7 @@ impl Shared {
                 let new = l.show.0 > got.show
                     || l.live.0 > got.live
                     || l.file.0 > got.file
+                    || l.playing.0 > got.playing
                     || l.check.0 > got.check;
                 let asked = l.give.0 > got.give && l.give.1.contains(&id);
                 !(l.show.0 > 0 && new || asked) && !self.closed.load(Ordering::SeqCst)
@@ -516,6 +527,8 @@ impl Shared {
             let show = (latest.show.0 > got.show).then(|| latest.show.1.clone());
             let live = (latest.show.0 > 0 && latest.live.0 > got.live).then(|| latest.live.clone());
             let file = (latest.show.0 > 0 && latest.file.0 > got.file).then(|| latest.file.clone());
+            let playing = (latest.show.0 > 0 && latest.playing.0 > got.playing)
+                .then(|| latest.playing.clone());
             // With the state that it is of, or after it.
             let check =
                 (latest.show.0 > 0 && latest.check.0 > got.check).then(|| latest.check.clone());
@@ -560,6 +573,11 @@ impl Shared {
                 got.file = n;
                 count(n)?;
                 send(stream, &["{\"File\":", &file, "}\n"])?;
+            }
+            if let Some((n, playing)) = playing {
+                got.playing = n;
+                count(n)?;
+                send(stream, &["{\"Playing\":", &playing, "}\n"])?;
             }
         }
         Ok(())

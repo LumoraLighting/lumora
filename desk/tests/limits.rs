@@ -137,6 +137,8 @@ const SETUP: &[&str] = &[
     "song 1 do c 2 2",
     "song 2 do run Whole",
     "calendar add Doors at 18:00 daily do g",
+    "timeline add Set",
+    "timeline 1 at 00:00:01:00 do g",
     "f 5 thru 8",
     "dimmer 22",
 ];
@@ -653,6 +655,32 @@ const LINES: &[(&str, &[&str])] = &[
     ("calendar place LATITUDE LONGITUDE", &["calendar place 1 1"]),
     ("calendar place off", &["calendar place off"]),
     ("delete calendar OLD", &["delete calendar 1"]),
+    (
+        "timeline add [FREE] NAME [rate RATE]",
+        &["timeline add New rate 25"],
+    ),
+    (
+        "timeline NUMBER at TIME do COMMAND",
+        &["timeline 1 at 00:00:02:00 do r all"],
+    ),
+    (
+        "timeline NUMBER event EVENT off",
+        &["timeline 1 event 1 off"],
+    ),
+    (
+        "timeline NUMBER source clock|TRACK",
+        &["timeline 1 source 2"],
+    ),
+    (
+        "timeline NUMBER offset OFFSET|off",
+        &["timeline 1 offset 00:00:01:00"],
+    ),
+    ("timeline NUMBER name NAME", &["timeline 1 name X"]),
+    ("delete timeline OLD", &["delete timeline 1"]),
+    ("timeline NUMBER start", &["timeline 1 start"]),
+    ("timeline NUMBER pause", &["timeline 1 pause"]),
+    ("timeline NUMBER stop", &["timeline 1 stop"]),
+    ("timeline NUMBER go TIME", &["timeline 1 go 00:00:05:00"]),
     (
         "outside file FILE|off",
         &["outside file events.ics", "outside file off"],

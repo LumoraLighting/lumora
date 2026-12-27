@@ -659,6 +659,68 @@ fn went_on(packets: &[Vec<u8>]) {
 }
 
 #[test]
+fn backup_take_starts_the_timelines_that_the_main_computer_played() {
+    let main = Stage::new("timelines main");
+    let spare = Stage::new("timelines backup");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_computer(&main, "100");
+    let mut backup = Backup::open(&spare, at, &key);
+    backup.until("FOLLOWING");
+    for name in ["Played", "Stood", "Wall"] {
+        desk.say(&format!("timeline add {name}\n"));
+    }
+    desk.say("timeline 1 source 1\ntimeline 2 source 1\n");
+    desk.say("timeline 2 start\ntimeline 1 start\ntimeline 3 start\ntimeline 2 stop\n");
+    desk.until("timeline 2 Stood is stopped");
+    desk.say("save\n");
+    copied(&spare, "Wall");
+    // Time for the last of it to reach the backup.
+    std::thread::sleep(Duration::from_millis(500));
+    desk.say("q\n");
+    backup.until("THE MAIN COMPUTER IS GONE");
+    backup.say("backup take\n");
+    let out = backup.until("Enter or g");
+    let out = out + &backup.until("PLAYED ON LUMORA'S CLOCK");
+    assert!(out.contains("timeline 1 Played goes on"), "{out}");
+    assert!(out.contains("timeline 3 Wall PLAYED"), "{out}");
+    assert!(!out.contains("Stood"), "{out}");
+    backup.say("timeline\n");
+    let out = backup.until("3 Wall: rate");
+    assert!(
+        out.contains("track 1, offset 00:00:00:00, playing"),
+        "{out}"
+    );
+}
+
+#[test]
+fn what_an_earlier_run_of_the_main_computer_played_is_forgotten() {
+    let main = Stage::new("timelines rerun main");
+    let spare = Stage::new("timelines rerun backup");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_computer(&main, "100");
+    let mut backup = Backup::open(&spare, at, &key);
+    backup.until("FOLLOWING");
+    desk.say("timeline add Played\ntimeline 1 source 1\ntimeline 1 start\nsave\n");
+    copied(&spare, "Played");
+    std::thread::sleep(Duration::from_millis(500));
+    desk.say("q\n");
+    backup.until("THE MAIN COMPUTER IS GONE");
+    drop(desk);
+    // Started again, it waits, so what it plays does not count.
+    let mut c = main.send("a.json");
+    c.args(["--offer", &at.to_string()])
+        .env("LUMORA_LISTEN_MS", EVER);
+    let mut desk = Backup::start(c);
+    desk.until("THE BACKUP HAS THE LIGHT");
+    backup.until("THE MAIN COMPUTER IS BACK AND SENDS NOTHING");
+    desk.say("q\n");
+    backup.until("THE MAIN COMPUTER IS GONE");
+    backup.say("backup take\n");
+    let out = backup.until("NONE IS STARTED");
+    assert!(!out.contains("goes on from"), "{out}");
+}
+
+#[test]
 fn backup_take_goes_on_from_what_is_on_stage() {
     let main = Stage::new("taken main");
     let spare = Stage::new("taking backup");

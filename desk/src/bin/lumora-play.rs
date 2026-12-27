@@ -1412,11 +1412,15 @@ fn taken(taken: follow::Taken) -> Result<(), String> {
         patched,
         fade_us,
         heard,
+        playing,
     } = taken;
     runner.set_id(&id_of(&show));
     println!("{START}");
     if let Ok(Reply::Text(t)) = runner.command("s", 0) {
         println!("{t}");
+    }
+    for line in runner.join_timelines(playing.as_deref()) {
+        println!("{line}");
     }
     let base = Base {
         units: patched.units,
@@ -1753,6 +1757,8 @@ fn desk(
     let mut last = json!(null);
     let mut backups = Backups::default();
     let mut calendar = Calendar::open(&home_folder, taken);
+    // The clock of the timelines.
+    let started = Instant::now();
     loop {
         // Read at the start, and when a show in another folder is chosen.
         for wrong in runner.follow_colours(show.as_deref()) {
@@ -1849,7 +1855,22 @@ fn desk(
                 refused = Some((Instant::now(), e));
             }
         }
+        // After the inputs, so that they go by the latest timecode.
+        if runner.timelines_run() {
+            let light = runner.light();
+            let now_us = started.elapsed().as_micros() as i64;
+            for ran in runner.run_timelines(light, now_us) {
+                match ran.failed {
+                    true => println!("error: {}", ran.text),
+                    false => println!("{}", ran.text),
+                }
+            }
+        }
+        runner.offer_timelines();
         let until = runner.due().map_or(next, |due| due.min(next));
+        let until = runner
+            .timelines_due()
+            .map_or(until, |wait| until.min(Instant::now() + wait));
         let until = osc.due().map_or(until, |due| due.min(until));
         // More from MIDI or of the sound is done at once.
         let more = more_sound
