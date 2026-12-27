@@ -33,7 +33,13 @@ const READ: Duration = Duration::from_secs(1);
 /// what was missed in the two is caught up in the same look.
 const FIRST: SignedDuration = SignedDuration::from_secs(5);
 /// The most names of the file that `outside` shows.
-const SHOWN: usize = 30;
+pub(crate) const SHOWN: usize = 30;
+/// The most times that a page shows as coming next.
+pub(crate) const NEXT: usize = 20;
+/// How far ahead a page is told of events.
+const AHEAD: SignedDuration = SignedDuration::from_hours(92 * 24);
+/// The most files beside the show that a page offers.
+const FILES: usize = 100;
 
 /// What the show keeps of the outside calendar.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +124,101 @@ pub fn check_file(name: &str) -> Result<(), String> {
     }
 }
 
+/// The `.ics` files beside the show that `outside file` can name.
+pub(crate) fn files(folder: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        // A command has single spaces, and no link.
+        .filter(|name| check_file(name).is_ok() && *name == plain(name))
+        .filter(|name| !outside_link::holds(&format!("outside file {name}")))
+        .collect();
+    files.sort();
+    files.truncate(FILES);
+    files
+}
+
+/// The name of an event as a page shows it. A calendar can hold its own link,
+/// so what looks like one is not shown.
+pub(crate) fn shown_name(name: &str) -> &str {
+    match name.contains("://") {
+        true => outside_link::HIDDEN,
+        false => name,
+    }
+}
+
+/// The name as it is written in `outside NAME ...`, if it can be.
+pub(crate) fn word(name: &str) -> Option<String> {
+    let quoted = format!("\"{name}\"");
+    let line = format!("outside {quoted} off");
+    let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+    let same = name_words(&words).is_some_and(|(n, rest)| n == name && rest == ["off"]);
+    let link = name.contains("://") || outside_link::holds(&format!("outside {quoted} do x"));
+    (same && !link && name.chars().count() <= MAX_NAME).then_some(quoted)
+}
+
+/// The events that come, as a page is told them.
+pub(crate) struct Coming {
+    zone: TimeZone,
+    /// When it was looked for.
+    made: Timestamp,
+    /// The first times, each with the name of the event.
+    pub times: Vec<(Timestamp, String)>,
+    /// By the name, its first time.
+    pub names: BTreeMap<String, Timestamp>,
+}
+
+impl Coming {
+    fn of(calendar: &Calendar, now: Timestamp, zone: &TimeZone) -> Coming {
+        let to = now.checked_add(AHEAD).unwrap_or(Timestamp::MAX);
+        let mut coming = Coming {
+            zone: zone.clone(),
+            made: now,
+            times: Vec::new(),
+            names: BTreeMap::new(),
+        };
+        for event in calendar.between(now, to, zone).occurrences {
+            let name = plain(event.name);
+            if name.is_empty() {
+                continue;
+            }
+            if coming.times.len() < NEXT {
+                coming.times.push((event.at, name.clone()));
+            }
+            if coming.names.len() < MAX_NAMES {
+                coming.names.entry(name).or_insert(event.at);
+            }
+        }
+        coming
+    }
+
+    /// Whether it can still be told at `now`: looking again walks all events,
+    /// so it is not done each time.
+    fn holds(&self, now: Timestamp, zone: &TimeZone) -> bool {
+        let age = now.duration_since(self.made);
+        let passed = self.times.first().is_some_and(|(at, _)| *at < now);
+        self.zone == *zone
+            && !age.is_negative()
+            && age < SignedDuration::from_hours(1)
+            && !(passed && age >= SignedDuration::from_secs(10))
+    }
+}
+
+/// What a page is told of the reading.
+#[derive(Default)]
+pub(crate) struct Page {
+    /// When the copy was read.
+    pub read: Option<Timestamp>,
+    /// How old the copy is.
+    pub age: Option<String>,
+    /// Why it cannot be read now.
+    pub problem: Option<String>,
+}
+
 /// The bytes of the file. A link is not followed, and nothing but a plain file
 /// is opened.
 fn bytes(folder: &Path, name: &str) -> Result<Vec<u8>, String> {
@@ -182,6 +283,7 @@ pub(crate) struct Watch {
     /// No event of the copy starts after the first time and before the second,
     /// on the clock of this zone, so that it is not looked through again.
     quiet: Option<(TimeZone, Timestamp, Option<Timestamp>)>,
+    coming: Option<Coming>,
 }
 
 /// How long ago.
@@ -196,7 +298,7 @@ fn age(since: SystemTime) -> String {
 }
 
 /// What is said, loudly, without the link.
-const MISSING: &str = "the link is MISSING on this computer. Type outside link URL in its terminal";
+const MISSING: &str = "the link is MISSING on this computer. Set it again there, in the Calendar part or as outside link URL in its terminal";
 
 impl Watch {
     /// Follow this, and give what there is to say about it.
@@ -270,6 +372,34 @@ impl Watch {
         self.good = Some(calendar);
         self.from = from;
         self.quiet = None;
+        self.coming = None;
+    }
+
+    /// Keep what comes after `now` for a page.
+    pub fn come_up(&mut self, kept: &Outside, now: Timestamp, zone: &TimeZone) {
+        if self.coming.as_ref().is_some_and(|c| c.holds(now, zone)) {
+            return;
+        }
+        let calendar = self.copy(kept);
+        self.coming = calendar.map(|calendar| Coming::of(calendar, now, zone));
+    }
+
+    /// What [`Watch::come_up`] found in where `kept` says.
+    pub fn coming(&self, kept: &Outside) -> Option<&Coming> {
+        self.copy(kept).and(self.coming.as_ref())
+    }
+
+    /// The reading of where `kept` says.
+    pub fn page(&self, kept: &Outside) -> Page {
+        if !self.of.as_ref().is_some_and(|of| of.of(kept)) {
+            return Page::default();
+        }
+        let from = self.good.as_ref().and(self.from);
+        Page {
+            read: from.and_then(|from| Timestamp::try_from(from).ok()),
+            age: from.map(age),
+            problem: self.wrong.as_ref().map(|e| format!("{e}{}", self.kept())),
+        }
     }
 
     /// The age of the copy, which only counts for one from a link.

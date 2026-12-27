@@ -1972,6 +1972,10 @@ fn desk(
                             Brought::Ask(question) => json!({ "ask": question }),
                         })
                     }
+                    Call::Outside(_) if user.is_some() => {
+                        Err("only the person at the computer can do this".into())
+                    }
+                    Call::Outside(asked) => runner.page_outside(show.as_deref(), &asked, 0),
                     Call::Changes => Ok(runner.changes()),
                     Call::ExportMvr => runner.mvr_scene().map(|s| json!(s)),
                     Call::Why(unit) => match user {

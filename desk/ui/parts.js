@@ -955,7 +955,8 @@ function calendarPart(body) {
   const tools = make("div", "calendar-tools");
   tools.append(save, remove, back);
   form.append(title, name, when, command, missed, tools);
-  box.append(head, none, rows, form);
+  const outside = outsideCalendar();
+  box.append(head, none, rows, form, ...outside.elements);
   body.append(box);
 
   const fields = [name, when, command, missed];
@@ -1125,7 +1126,161 @@ function calendarPart(body) {
     remove.hidden = back.hidden = !chosen;
     remove.disabled = gone;
   }
-  return { draw };
+  return { draw: () => { draw(); if (state.calendar) outside.draw(); } };
+}
+
+/** What comes next, and the outside calendar: its file or link, and the names
+ *  of its events with their commands. All text of it comes from outside, and is
+ *  set as text only. Only the page at the computer has a file and a link to
+ *  choose. The link is in a password field, which is emptied as it is sent, and
+ *  it goes in a request of its own, never in a command. */
+function outsideCalendar() {
+  const next = make("ol", "calendar-next");
+  const noNext = make("p", "none");
+  const source = make("p");
+  const reading = make("p", "calendar-about");
+  const problem = make("p", "calendar-problem");
+
+  const post = async (asked) => {
+    const response = await fetch("outside", { method: "POST", body: JSON.stringify(asked) });
+    if (!response.ok) throw new Error(response.status);
+    const result = await response.json();
+    if (result.error) say(result.error, true);
+    else if (result.reply) say(result.reply);
+    return result;
+  };
+  const lost = () => say("Lumora is not answering. The outside calendar may not have changed.", true);
+
+  const files = make("div", "calendar-files");
+  const choose = button("Choose an .ics file", async () => {
+    try {
+      const found = await post({ files: null });
+      if (found.error) return;
+      const offered = found.files.map((file) => button(file, () => {
+        ask(`outside file ${file}`);
+        files.replaceChildren();
+      }));
+      const where = found.folder ? `Put one in ${found.folder}, the folder of the show.` : "Save the show first.";
+      files.replaceChildren(...(offered.length ? offered : [make("p", "none", `No .ics file beside the show. ${where}`)]));
+    } catch {
+      lost();
+    }
+  });
+  const link = field("Link that starts with https://", { type: "password", ariaLabel: "Link to a calendar", autocomplete: "off", spellcheck: false });
+  const use = make("button", "", "Use link");
+  const linked = make("form", "calendar-link");
+  linked.append(link, use);
+  linked.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const given = link.value.trim();
+    link.value = "";
+    if (!given) return say("Give the link first.", true);
+    try {
+      await post({ link: given });
+    } catch {
+      lost();
+    }
+  });
+  const takeAway = button("Take it away", () => {
+    if (state.calendar.outside.link) post({ link: null }).catch(lost);
+    else ask("outside file off");
+  });
+  const here = make("div", "calendar-source");
+  here.append(choose, files, linked, takeAway);
+
+  const names = make("ol", "calendar-names");
+  const more = make("p", "calendar-about");
+  const form = make("form", "calendar-form");
+  const title = make("b");
+  const command = field("Command, such as master 40", { ariaLabel: "What events with this name do", spellcheck: false, autocapitalize: "off" });
+  const missed = make("select");
+  missed.ariaLabel = "An event that was missed";
+  missed.append(new Option("A missed event is left out", "skip"), new Option("A missed event is caught up", "catch up"));
+  const save = make("button", "", "Save");
+  const nothing = button("Do nothing", () => {
+    ask(`outside ${chosen.word} off`);
+    pick(null);
+  });
+  const cancel = button("Cancel", () => pick(null));
+  const tools = make("div", "calendar-tools");
+  tools.append(save, nothing, cancel);
+  form.append(title, command, missed, tools);
+  let chosen = null; // { opened, word, name } of the name that is in the form
+
+  function pick(n) {
+    chosen = n && { opened: state.opened, word: n.word, name: n.name };
+    command.value = n?.command?.[1] ?? "";
+    missed.value = n?.catch_up ? "catch up" : "skip";
+    form.hidden = !n;
+    if (n) {
+      setText(title, `Events named ${n.name}`);
+      nothing.hidden = !n.command;
+      command.focus();
+    }
+  }
+  form.hidden = true;
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const does = oneLine(command.value);
+    if (!does) return say("Say what the events do, such as master 40.", true);
+    ask(`outside ${chosen.word} ${missed.value} do ${does}`);
+    pick(null);
+  });
+
+  const nextRow = (n) => {
+    const li = make("li");
+    li.append(
+      make("small", "", `${n.when}, ${n.from === "Lumora" ? "from Lumora" : "from the outside calendar"}`),
+      make("b", "", n.name),
+      make("span", "", n.command ?? "Does nothing"),
+    );
+    return li;
+  };
+  const nameRow = (n) => {
+    const li = make("li");
+    const what = make("div");
+    what.append(
+      make("b", "", n.name),
+      make("span", "", n.command ? `${n.command[2]}${n.catch_up ? ", catch up" : ""}` : "Does nothing"),
+      make("small", "", n.next ? `Next ${n.next}` : "Not coming in the next 3 months"),
+    );
+    li.append(what);
+    if (n.may && n.word) {
+      const set = button(n.command ? "Change" : "Choose a command", () => pick(n));
+      set.ariaLabel = `${n.command ? "Change the command of" : "Choose a command for"} ${n.name}`;
+      li.append(set);
+    } else if (n.may) li.append(make("small", "", "This name cannot be written in a command."));
+    return li;
+  };
+  const fillNext = filled(next, nextRow);
+  const fillNames = filled(names, nameRow);
+
+  function draw() {
+    const { on, outside, coming } = state.calendar;
+    const may = !state.you || state.you.role === "change";
+    fillNext(coming);
+    noNext.hidden = coming.length > 0;
+    setText(noNext, on ? "Nothing is coming." : "The calendar is off.");
+    const has = Boolean(outside.file) || outside.link;
+    setText(source, outside.file ? `File ${outside.file}` : outside.link ? "A link is set." : "No file or link.");
+    setText(reading, !has ? "" : outside.read ? `Read ${outside.read}. The copy is ${outside.age} old.` : "Not read yet.");
+    reading.hidden = !has;
+    setText(problem, outside.problem ?? "");
+    problem.hidden = !outside.problem;
+    // Only at the computer itself.
+    here.hidden = Boolean(state.you);
+    takeAway.hidden = !has;
+    fillNames(outside.names.map((n) => ({ ...n, may })));
+    setText(more, outside.more ? `And ${outside.more} more names.` : "");
+    more.hidden = !outside.more;
+    if (chosen && (chosen.opened !== state.opened || !may)) pick(null);
+  }
+
+  const elements = [
+    make("b", "", "What comes next"), noNext, next,
+    make("b", "", "Outside calendar"), source, reading, problem, here, names, more, form,
+  ];
+  return { elements, draw };
 }
 
 // -- MIDI and OSC -----------------------------------------------------------------

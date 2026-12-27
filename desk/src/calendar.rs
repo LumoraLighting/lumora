@@ -277,6 +277,24 @@ impl Told {
         Some(next.as_ref().map(|next| next.1.as_str()))
     }
 
+    /// The time of [`Told::next`], if there is one.
+    pub fn next_at(
+        &self,
+        show: u64,
+        id: &str,
+        when: &Timing,
+        place: Option<sun::Place>,
+    ) -> Option<Timestamp> {
+        self.next(show, id, when, place)??;
+        let (_, next) = self.next.get(id)?;
+        next.as_ref().map(|next| next.0)
+    }
+
+    /// A moment as the clocks of the last look show it.
+    pub fn in_words(&self, at: Timestamp) -> Option<String> {
+        self.seen.as_ref().map(|(_, zone, ..)| in_words(at, zone))
+    }
+
     /// An entry was run at the time of the last look.
     pub fn ran(&mut self, id: &str, said: &str, failed: bool) {
         if let Some((_, zone, _, now)) = &self.seen {
