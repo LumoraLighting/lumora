@@ -44,7 +44,8 @@ use crate::snapshots::{self, Playing};
 use crate::songs::{self, Song};
 use crate::sound::{Band, Follow, GAIN, MAX_GAIN};
 use crate::sun;
-use crate::timeline;
+use crate::timecode::{self, Rate, Timecode};
+use crate::timeline::{self, TimeSource, Timeline};
 use crate::trash::{Thrown, What};
 use crate::users::{self, Limit, Limits, Names, Part};
 use lumora_engine::cells;
@@ -2411,6 +2412,9 @@ pub struct Editor {
     /// The calendar runs an entry, which cannot change the calendar, is not
     /// recorded and takes no locks.
     in_calendar: bool,
+    /// Whether it is a timeline that does, and not the calendar. Also then
+    /// `in_calendar` is on.
+    in_timeline: bool,
     /// Those of the user on the network who works now.
     limits: Option<Limits>,
     /// Who has what, see [`crate::locks`].
@@ -3048,6 +3052,7 @@ impl Editor {
             keep_outputs: false,
             in_song: false,
             in_calendar: false,
+            in_timeline: false,
             moved: Vec::new(),
             last_id: 0,
             // Undo can go back further than this run.
@@ -3814,6 +3819,9 @@ impl Editor {
         if actions::changes_calendar(line) {
             return Err("the calendar is changed at once, it cannot be kept for later".into());
         }
+        if actions::changes_timeline(line) {
+            return Err("a timeline is changed at once, it cannot be kept for later".into());
+        }
         if actions::is_source(line) {
             return Err("a timecode source is chosen at once, it cannot be kept for later".into());
         }
@@ -3843,7 +3851,7 @@ impl Editor {
             ["catch", "up", "do", command @ ..] => (calendar::Missed::CatchUp, command),
             _ => return Err(wrong()),
         };
-        let command = self.calendar_command(command)?;
+        let command = self.calendar_command(command, "a calendar entry")?;
         let to = outside::Mapping { command, missed };
         self.edit(|s, _, _| {
             s.show.outside.names.insert(name.clone(), to.clone());
@@ -3854,16 +3862,15 @@ impl Editor {
 
     /// What a calendar entry is to run, as it is kept. What a song cannot do,
     /// an entry cannot either.
-    fn calendar_command(&self, words: &[&str]) -> Result<Line, String> {
+    fn calendar_command(&self, words: &[&str], who: &str) -> Result<Line, String> {
         let line = words.join(" ");
-        if let Some(word @ ("song" | "calendar" | "outside")) = words.first().copied() {
-            return Err(format!(
-                "what a calendar entry does cannot start with {word}"
-            ));
+        if let Some(word @ ("song" | "calendar" | "outside" | "timeline")) = words.first().copied()
+        {
+            return Err(format!("what {who} does cannot start with {word}"));
         }
         self.can_wait(&line)?;
         if apps::needs(&line).is_err() {
-            return Err("a calendar entry cannot do anything with files, plugins, other programs or where the light is sent".into());
+            return Err(format!("{who} cannot do anything with files, plugins, other programs or where the light is sent"));
         }
         let kept = self.state.keep_ids(&line)?;
         match keys::fits(&kept) {
@@ -3964,12 +3971,25 @@ impl Editor {
         self.in_calendar
     }
 
+    /// Whether what is done as the calendar now is done by a timeline.
+    pub(crate) fn set_in_timeline(&mut self, now: bool) {
+        self.in_timeline = now;
+    }
+
+    /// What to call the calendar or the timeline that does things now.
+    pub(crate) fn scheduled(&self) -> &'static str {
+        match self.in_timeline {
+            true => "a timeline",
+            false => "the calendar",
+        }
+    }
+
     /// Who does what is done now, if they cannot change the calendar.
     fn calendar_kept_from(&self) -> Option<&'static str> {
         let from = &self.made.from;
         let by = |start: &str| !self.made.user && from.starts_with(start);
         match () {
-            _ if self.in_calendar => Some("the calendar"),
+            _ if self.in_calendar => Some(self.scheduled()),
             _ if self.in_macro() => Some("a macro"),
             _ if self.in_song => Some("a song"),
             _ if by("input ") => Some("an input"),
@@ -3995,6 +4015,9 @@ impl Editor {
             }
         }
         match self.calendar_kept_from() {
+            Some(who) if old.timelines != new.timelines => {
+                Err(format!("{who} cannot change timelines"))
+            }
             Some(who) if !same => Err(format!("{who} cannot change the calendar")),
             _ => Ok(()),
         }
@@ -5031,10 +5054,62 @@ impl Editor {
                 })
             }
             ("outside", words) if !words.is_empty() => self.outside_name(words),
+            ("timeline", ["add", words @ ..]) if !words.is_empty() => {
+                self.edit(|s, _, _| s.add_timeline(words))
+            }
+            ("timeline", [which, "at", time, "do", command @ ..])
+                if is_number(which) && !command.is_empty() =>
+            {
+                self.calendar_command(command, "an event")
+                    .and_then(|line| self.edit(|s, _, _| s.add_event(which, time, line)))
+            }
+            ("timeline", [which, "event", event, "off"]) if is_number(which) => {
+                self.edit(|s, _, _| {
+                    s.change_timeline(which, |t| {
+                        let at = event.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                        let at = at.filter(|at| *at < t.events.len());
+                        t.events
+                            .remove(at.ok_or_else(|| format!("there is no event {event}"))?);
+                        Ok(format!("event {event} removed"))
+                    })
+                })
+            }
+            ("timeline", [which, "source", source]) if is_number(which) => self.edit(|s, _, _| {
+                s.change_timeline(which, |t| {
+                    t.source = match *source {
+                        "clock" => TimeSource::Clock,
+                        track => TimeSource::Track(
+                            track.parse().map_err(|_| "say clock or a timecode track")?,
+                        ),
+                    };
+                    Ok(match t.source {
+                        TimeSource::Clock => "it goes by Lumora's clock".into(),
+                        TimeSource::Track(n) => format!("it follows timecode track {n}"),
+                    })
+                })
+            }),
+            ("timeline", [which, "offset", offset]) if is_number(which) => self.edit(|s, _, _| {
+                s.change_timeline(which, |t| {
+                    t.offset = match *offset {
+                        "off" => 0,
+                        text => timecode::parse_offset(t.rate, text)?,
+                    };
+                    Ok(format!("the offset is {offset}"))
+                })
+            }),
+            ("timeline", [which, "name", name @ ..]) if is_number(which) && !name.is_empty() => {
+                let name = name.join(" ");
+                self.edit(|s, _, _| {
+                    let id = s.show.timelines.find(which)?;
+                    s.show.timelines.rename(&id, &name)?;
+                    Ok(format!("timeline {which} is now called {name}"))
+                })
+            }
             ("calendar", []) => Ok(self.state.calendar_lines()),
             ("calendar", ["add", words @ ..]) => match add_words(words) {
-                Ok((name, timing, missed, command)) => {
-                    self.calendar_command(command).and_then(|line| {
+                Ok((name, timing, missed, command)) => self
+                    .calendar_command(command, "a calendar entry")
+                    .and_then(|line| {
                         let entry = calendar::Entry {
                             when: timing,
                             command: line,
@@ -5042,8 +5117,7 @@ impl Editor {
                             on: true,
                         };
                         self.edit(|s, _, _| s.add_entry(&name.join(" "), entry))
-                    })
-                }
+                    }),
                 Err(e) => Err(e),
             },
             ("calendar", [switch @ ("on" | "off")]) => {
@@ -5084,19 +5158,20 @@ impl Editor {
             ("calendar", [which, "do", command @ ..])
                 if is_number(which) && !command.is_empty() =>
             {
-                self.calendar_command(command).and_then(|line| {
-                    self.edit(|s, _, _| {
-                        let does = s.key_does(&line);
-                        let entry = s.entry(which)?;
-                        entry.holds.command = line;
-                        calendar::check(&entry.holds)?;
-                        let about = &entry.about;
-                        Ok(format!(
-                            "calendar entry {} {} does: {does}",
-                            about.number, about.name
-                        ))
+                self.calendar_command(command, "a calendar entry")
+                    .and_then(|line| {
+                        self.edit(|s, _, _| {
+                            let does = s.key_does(&line);
+                            let entry = s.entry(which)?;
+                            entry.holds.command = line;
+                            calendar::check(&entry.holds)?;
+                            let about = &entry.about;
+                            Ok(format!(
+                                "calendar entry {} {} does: {does}",
+                                about.number, about.name
+                            ))
+                        })
                     })
-                })
             }
             ("calendar", [which, "name", name @ ..]) if is_number(which) && !name.is_empty() => {
                 let name = name.join(" ");
@@ -5395,8 +5470,8 @@ impl Editor {
                 | "masters" | "add" | "cut" | "run" | "key" | "keys" | "untag" | "uses" | "deleted"
                 | "restore" | "update" | "family" | "families" | "cuepart" | "place" | "turn"
                 | "target" | "variable" | "speedmaster" | "effects" | "effect" | "copy" | "random"
-                | "snapshot" | "capture" | "song" | "calendar" | "outside" | "timecode" | "map"
-                | "midi" | "sound" | "user" | "users",
+                | "snapshot" | "capture" | "song" | "calendar" | "outside" | "timecode"
+                | "timeline" | "map" | "midi" | "sound" | "user" | "users",
                 _,
             ) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -10721,6 +10796,11 @@ impl State {
                 self.show.deleted.put(What::Group(id), alone)?;
                 Ok(format!("group {} deleted", gone.about.name))
             }
+            "timeline" => {
+                let id = self.show.timelines.find(word)?;
+                let name = self.show.delete_timeline(&id)?;
+                Ok(format!("timeline {name} deleted"))
+            }
             "calendar" => {
                 let id = self.show.calendar.find(word)?;
                 let name = self.show.delete_calendar_entry(&id)?;
@@ -11429,6 +11509,78 @@ impl State {
 
     /// A new entry for `NAME` or `NUMBER NAME`. It never changes one that is
     /// there.
+    /// `timeline add [FREE] NAME [rate RATE]`
+    fn add_timeline(&mut self, words: &[&str]) -> Result<String, String> {
+        let (words, rate) = match words {
+            [name @ .., "rate", rate] => {
+                let rate = Rate::named(rate).ok_or_else(|| format!("{rate} is not a rate"))?;
+                (name, rate)
+            }
+            name => (name, Rate::Fps30),
+        };
+        let text = words.join(" ");
+        let (number, name) = match words {
+            [first, rest @ ..] if is_number(first) => (Some(*first), rest.join(" ")),
+            _ => (None, text.clone()),
+        };
+        if name.is_empty() {
+            return Err("the timeline needs a name".into());
+        }
+        for taken in number.into_iter().chain([name.as_str()]) {
+            if let Ok(id) = self.show.timelines.find(taken) {
+                let about = &self
+                    .show
+                    .timelines
+                    .get(&id)
+                    .ok_or("the timeline is gone")?
+                    .about;
+                return Err(format!(
+                    "timeline {} is called {} already",
+                    about.number, about.name
+                ));
+            }
+        }
+        let id = self.show.set_timeline(&text, Timeline::new(rate))?;
+        let about = &self
+            .show
+            .timelines
+            .get(&id)
+            .ok_or("the timeline is gone")?
+            .about;
+        Ok(format!(
+            "timeline {} {} added, at rate {}",
+            about.number,
+            about.name,
+            rate.name()
+        ))
+    }
+
+    /// Change the timeline with this number or name, and check it.
+    fn change_timeline(
+        &mut self,
+        which: &str,
+        change: impl FnOnce(&mut Timeline) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let id = self.show.timelines.find(which)?;
+        let found = self.show.timelines.get_mut(&id);
+        let found = found.ok_or("the timeline is gone")?;
+        let said = change(&mut found.holds)?;
+        found.holds.sort();
+        found.holds.check()?;
+        let about = &found.about;
+        Ok(format!("timeline {} {}: {said}", about.number, about.name))
+    }
+
+    /// `timeline NUMBER at TIME do COMMAND`
+    fn add_event(&mut self, which: &str, time: &str, command: Line) -> Result<String, String> {
+        let does = self.key_does(&command);
+        self.change_timeline(which, |t| {
+            let at = Timecode::parse(t.rate, time)?.frame();
+            t.events.push(timeline::Event { at, command });
+            Ok(format!("at {time}: {does}"))
+        })
+    }
+
     fn add_entry(&mut self, text: &str, entry: calendar::Entry) -> Result<String, String> {
         let (first, rest) = text.split_once(' ').unwrap_or((text, ""));
         let (number, name) = match first.parse::<u64>() {

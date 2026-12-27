@@ -77,6 +77,7 @@ use crate::snapshots::Playing;
 use crate::songs::Song;
 use crate::sound;
 use crate::timecode::Timecode;
+use crate::timeline::{self, Player, State as Running, TimeSource};
 use crate::track;
 use crate::tracks::{self, Source};
 use crate::typical;
@@ -536,11 +537,13 @@ struct Waiting {
     /// Whether an input or a user on the network started it, see
     /// [`Runner::control`] and [`Runner::work_as`].
     from_input: bool,
-    /// Whether the calendar started it.
+    /// Whether the calendar or a timeline started it.
     calendar: bool,
+    /// The id of the timeline that did.
+    timeline: Option<String>,
 }
 
-/// What came of running an entry of the calendar.
+/// What came of running an entry of the calendar or an event of a timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ran {
     /// Which entry, and what it did or why not.
@@ -616,6 +619,11 @@ pub struct Runner {
     opened: u64,
     /// The macros that go on later.
     waiting: Vec<Waiting>,
+    /// The timelines that have been played, by id, see
+    /// [`Runner::run_timelines`].
+    players: BTreeMap<String, Player>,
+    /// The id of the timeline whose event or macro is run now.
+    running_timeline: Option<String>,
     /// What a page is told of the calendar, see [`Runner::calendar_view`].
     calendar_told: calendar::Told,
     /// The file of the outside calendar, see [`Runner::follow_outside`].
@@ -746,9 +754,14 @@ fn may_do(name: &str, right: Right, line: &str) -> Result<(), String> {
     }
 }
 
-fn no_light(frame: &Begun) -> String {
+fn no_light(job: &Waiting) -> String {
+    let frame = &job.frames[0];
+    let by = match job.timeline {
+        Some(_) => "a timeline",
+        None => "the calendar",
+    };
     format!(
-        "{} of the calendar stopped at step {} of {}: this computer does not have the light",
+        "{} of {by} stopped at step {} of {}: this computer does not have the light",
         frame.name,
         frame.at,
         frame.lines.len()
@@ -768,6 +781,8 @@ fn input_may(line: &str) -> bool {
 const HEARD_BLOCKS: usize = 64;
 const HEARD_SAMPLES: usize = 1 << 15;
 /// After so long without sound, the level that is followed is 0.
+/// How often timelines that play are looked at.
+const TIMELINES: Duration = Duration::from_millis(10);
 const STALE: Duration = Duration::from_millis(500);
 /// Sound is heard for this long after it last came, which is longer than the
 /// program waits before it takes in more.
@@ -978,6 +993,8 @@ impl Runner {
             waiting: Vec::new(),
             wrong: (0, String::new()),
             calendar_told: calendar::Told::default(),
+            players: BTreeMap::new(),
+            running_timeline: None,
             outside: outside::Watch::default(),
             pages_count: since.map_or(1, |t| t.as_millis() as u64),
             link: Link::Here(Box::new(Stage::new()?)),
@@ -1972,7 +1989,7 @@ impl Runner {
             .partition(|w| w.calendar);
         self.waiting = stay;
         let stopped = |w: Waiting| {
-            let text = no_light(&w.frames[0]);
+            let text = no_light(&w);
             self.wrong = (self.wrong.0 + 1, text.clone());
             Ran { text, failed: true }
         };
@@ -2220,34 +2237,462 @@ impl Runner {
     /// Run the command of an entry as a song runs its, but from the calendar
     /// and with a selection of its own, so that the one of the desk stays.
     fn run_entry(&mut self, command: &Line) -> Result<String, String> {
-        let line = self.editor.command_of(command)?;
-        // A show file edited by hand can have what `calendar` refuses.
-        if matches!(
-            line.split_whitespace().next(),
-            Some("song" | "calendar" | "outside")
-        ) || actions::is_give(&line)
-            || apps::needs(&line).is_err()
-        {
-            return Err(format!("the calendar cannot do {line}"));
-        }
+        self.scheduled(None, |runner| runner.run_line(command))
+    }
+
+    /// Do `what` as the calendar, or as the timeline with this id.
+    fn scheduled<T>(&mut self, timeline: Option<&str>, what: impl FnOnce(&mut Runner) -> T) -> T {
         let (here, made) = (self.editor.place(), self.editor.made().clone());
         let gesture = self.editor.gesture();
         self.editor.set_place(self.editor.nowhere());
-        self.editor.set_who("the calendar");
+        self.editor.set_who(match timeline {
+            Some(_) => "a timeline",
+            None => "the calendar",
+        });
         self.editor.set_from("calendar");
         self.editor.set_user(false);
         self.editor.set_gesture(None);
-        self.editor.set_in_calendar(true);
-        // The engine keeps the time, as for a waiting macro.
-        let done = self.command(&line, 0);
-        self.editor.set_in_calendar(false);
+        self.set_scheduled(true, timeline.map(String::from));
+        let done = what(self);
+        self.set_scheduled(false, None);
         self.editor.set_gesture(gesture);
         self.editor.set_made(made);
         self.editor.set_place(here);
-        match done? {
-            Reply::Text(text) => Ok(text),
-            _ => Err(format!("the calendar cannot do {line}")),
+        done
+    }
+
+    fn set_scheduled(&mut self, now: bool, timeline: Option<String>) {
+        self.editor.set_in_calendar(now);
+        self.editor.set_in_timeline(timeline.is_some());
+        self.running_timeline = timeline;
+    }
+
+    fn run_line(&mut self, command: &Line) -> Result<String, String> {
+        let line = self.editor.command_of(command)?;
+        let by = self.editor.scheduled();
+        // A show file edited by hand can have what `calendar` refuses.
+        if matches!(
+            line.split_whitespace().next(),
+            Some("song" | "calendar" | "outside" | "timeline")
+        ) || actions::is_give(&line)
+            || apps::needs(&line).is_err()
+        {
+            return Err(format!("{by} cannot do {line}"));
         }
+        // The engine keeps the time, as for a waiting macro.
+        match self.command(&line, 0)? {
+            Reply::Text(text) => Ok(text),
+            _ => Err(format!("{by} cannot do {line}")),
+        }
+    }
+
+    /// `timeline`, but what changes one.
+    fn timeline_command(&mut self, words: &str) -> Result<String, String> {
+        let timelines = &self.editor.show().timelines;
+        let words: Vec<&str> = words.split_whitespace().collect();
+        let Some((&which, words)) = words.split_first() else {
+            let mut all: Vec<_> = timelines.iter().collect();
+            all.sort_by_key(|(_, t)| t.about.number);
+            let lines: Vec<String> = all.iter().map(|(id, _)| self.timeline_line(id)).collect();
+            return Ok(match lines.is_empty() {
+                true => "there are no timelines. timeline add NAME makes one".into(),
+                false => lines.join("\n"),
+            });
+        };
+        let id = timelines.find(which)?;
+        let found = timelines.get(&id).ok_or("the timeline is gone")?;
+        let called = format!("timeline {} {}", found.about.number, found.about.name);
+        let (rate, source) = (found.holds.rate, found.holds.source);
+        if words.is_empty() {
+            let mut lines = vec![self.timeline_line(&id)];
+            for (number, event) in (1..).zip(&found.holds.events) {
+                let at = Timecode::from_frame(rate, event.at.into());
+                let command = self.editor.command_of(&event.command);
+                let command = command.unwrap_or_else(|e| e);
+                lines.push(format!("{number}: at {at} do {command}"));
+            }
+            return Ok(lines.join("\n"));
+        }
+        let to = match words {
+            ["start" | "pause" | "stop"] => None,
+            ["go", time] => {
+                if let TimeSource::Track(number) = source {
+                    return Err(format!("{called} follows timecode track {number}"));
+                }
+                Some(Timecode::parse(rate, time)?.frame())
+            }
+            _ => return Err(actions::wrong_use("timeline")),
+        };
+        if self.dry {
+            return Ok(String::new());
+        }
+        let mut player = self
+            .players
+            .remove(&id)
+            .filter(|p| p.source == source)
+            .unwrap_or_else(|| Player::new(Running::Stopped, source));
+        let said = match words[0] {
+            "start" => {
+                match player.state {
+                    Running::Playing => {}
+                    Running::Stopped => {
+                        player = Player::new(Running::Playing, source);
+                        // On the clock it plays from the start.
+                        player.mark = (source == TimeSource::Clock).then_some(0);
+                    }
+                    Running::Paused => {
+                        // The track has gone on by itself.
+                        if source != TimeSource::Clock {
+                            player.leave();
+                        }
+                        player.state = Running::Playing;
+                    }
+                }
+                format!("{called} is started")
+            }
+            "pause" => {
+                if player.state == Running::Playing {
+                    player.state = Running::Paused;
+                    player.anchor = None;
+                }
+                let at = Timecode::from_frame(rate, player.at.into());
+                format!("{called} is paused at {at}")
+            }
+            "stop" => {
+                player = Player::new(Running::Stopped, source);
+                self.halt_timeline(&id);
+                format!("{called} is stopped")
+            }
+            _ => {
+                let at = to.unwrap_or_default();
+                if player.state == Running::Stopped {
+                    player.state = Running::Paused;
+                }
+                player.leave();
+                (player.at, player.anchor) = (at, None);
+                self.halt_timeline(&id);
+                format!("{called} goes to {}", Timecode::from_frame(rate, at.into()))
+            }
+        };
+        self.players.insert(id, player);
+        Ok(said)
+    }
+
+    fn timeline_line(&self, id: &str) -> String {
+        let Some(found) = self.editor.show().timelines.get(id) else {
+            return String::new();
+        };
+        let holds = &found.holds;
+        let source = match holds.source {
+            TimeSource::Clock => "clock".to_string(),
+            TimeSource::Track(number) => format!("track {number}"),
+        };
+        let player = self.players.get(id).filter(|p| p.source == holds.source);
+        let state = match player.map(|p| (p.state, p.at)) {
+            None | Some((Running::Stopped, _)) => "stopped".to_string(),
+            Some((state, at)) => {
+                let at = Timecode::from_frame(holds.rate, at.into());
+                match state {
+                    Running::Paused => format!("paused at {at}"),
+                    _ => format!("playing at {at}"),
+                }
+            }
+        };
+        format!(
+            "{} {}: rate {}, {source}, offset {}, {state}, {} events",
+            found.about.number,
+            found.about.name,
+            holds.rate.name(),
+            crate::timecode::offset_text(holds.rate, holds.offset),
+            holds.events.len()
+        )
+    }
+
+    /// Stop the macros that wait which this timeline started.
+    fn halt_timeline(&mut self, id: &str) {
+        self.waiting.retain(|w| w.timeline.as_deref() != Some(id));
+    }
+
+    /// Whether [`Runner::run_timelines`] has something to do.
+    pub fn timelines_run(&self) -> bool {
+        self.players.values().any(Player::active)
+    }
+
+    /// How long until the timelines are to be looked at again, if they are.
+    pub fn timelines_due(&self) -> Option<Duration> {
+        let more = |p: &Player| p.state == Running::Playing && !p.queue.is_empty();
+        match self.players.values().any(more) {
+            true => Some(Duration::ZERO),
+            false => self.timelines_run().then_some(TIMELINES),
+        }
+    }
+
+    /// For a backup that has taken over: start the timelines that follow a
+    /// track. They go on from where the track is, and leave the cue lists, as
+    /// the light is as the main computer had it.
+    pub fn join_timelines(&mut self) {
+        for (id, timeline) in self.editor.show().timelines.iter() {
+            let source = timeline.holds.source;
+            if source != TimeSource::Clock {
+                let mut player = Player::new(Running::Playing, source);
+                player.quiet = true;
+                self.players.insert(id.clone(), player);
+            }
+        }
+    }
+
+    /// Run what the timelines are at, at `now_us` on the clock of the caller,
+    /// which only goes forwards. Call this as [`Runner::timelines_due`] says.
+    /// Without the `light` nothing is run, and they keep their time: what
+    /// passes then is left. At most 32 events are run at a time.
+    pub fn run_timelines(&mut self, light: Light, now_us: i64) -> Vec<Ran> {
+        let show = &self.editor.show().timelines;
+        let mut gone = Vec::new();
+        self.players.retain(|id, player| {
+            let found = show.get(id);
+            let stays = found.is_some_and(|t| t.holds.source == player.source);
+            if !stays {
+                gone.push(id.clone());
+            }
+            stays
+        });
+        for id in gone {
+            self.halt_timeline(&id);
+        }
+        let mut ran = Vec::new();
+        if light != Light::Has {
+            let (stop, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting)
+                .into_iter()
+                .partition(|w| w.timeline.is_some());
+            self.waiting = stay;
+            for job in stop {
+                let text = no_light(&job);
+                self.wrong = (self.wrong.0 + 1, text.clone());
+                ran.push(Ran { text, failed: true });
+            }
+        }
+        if !self.timelines_run() {
+            return ran;
+        }
+        // By the clock of what came in, if anything did.
+        let since = self.timecode_since;
+        let track_us = since.map_or(now_us, |since| since.elapsed().as_micros() as i64);
+        let status = self.timecode_tracks(track_us);
+        let mut order: Vec<(u64, String)> = Vec::new();
+        let mut jumps = Vec::new();
+        for (id, player) in &mut self.players {
+            let Some(found) = self.editor.show().timelines.get(id) else {
+                continue;
+            };
+            if !player.active() {
+                continue;
+            }
+            order.push((found.about.number, id.clone()));
+            let holds = &found.holds;
+            let position = match holds.source {
+                TimeSource::Clock => Some((player.clock(holds.rate, now_us), true)),
+                TimeSource::Track(number) => {
+                    let track = status.iter().find(|s| s.number == number);
+                    track.and_then(|track| {
+                        let at = Timecode::from_micros(holds.rate, track.position?.micros());
+                        // One that is lost is held, and is no jump.
+                        let live = track.state != tracks::State::Lost;
+                        Some((at.offset(holds.offset).frame(), live))
+                    })
+                }
+            };
+            if light != Light::Has {
+                // Go on from there, when the light is back.
+                (player.mark, player.quiet) = (None, true);
+                player.queue.clear();
+                player.at = position.map_or(player.at, |p| p.0);
+                continue;
+            }
+            if let Some((at, live)) = position {
+                if let Some((from, to)) = player.advance(holds, at, live) {
+                    jumps.push((found.about.number, id.clone(), from, to));
+                }
+            }
+        }
+        if light != Light::Has {
+            return ran;
+        }
+        jumps.sort();
+        for (_, id, from, to) in jumps {
+            self.halt_timeline(&id);
+            ran.extend(self.seek(&id, from, to));
+        }
+        order.sort();
+        // One of each in turn, so that none waits for all of another.
+        let mut left = timeline::EVENTS_PER_PASS;
+        let mut more = true;
+        while more && left > 0 {
+            more = false;
+            for (_, id) in &order {
+                let player = self.players.get_mut(id);
+                let player = player.filter(|p| p.state == Running::Playing && left > 0);
+                if let Some((at, command)) = player.and_then(|p| p.queue.pop_front()) {
+                    ran.extend(self.event(id, at, &command));
+                    left -= 1;
+                    more = true;
+                }
+            }
+        }
+        ran
+    }
+
+    fn event(&mut self, id: &str, at: u32, command: &Line) -> Option<Ran> {
+        let found = self.editor.show().timelines.get(id)?;
+        let at = Timecode::from_frame(found.holds.rate, at.into());
+        let called = format!(
+            "timeline {} {} at {at}",
+            found.about.number, found.about.name
+        );
+        let mut moved = None;
+        let (said, failed) = self.calendar_said(|runner| {
+            runner.scheduled(Some(id), |runner| {
+                moved = runner.cue_order(command);
+                runner.run_line(command)
+            })
+        });
+        if let (false, Some(player)) = (failed, self.players.get_mut(id)) {
+            player.moved.extend(moved.into_iter().map(|(list, _)| list));
+        }
+        Some(self.calendar_ran(called, said, failed))
+    }
+
+    /// The cue lists that a command orders, if that is all that it does.
+    /// `None` for `r all`, which has no one list.
+    fn cue_order(&self, command: &Line) -> Option<(u64, Play)> {
+        let line = self.editor.command_of(command).ok()?;
+        let (word, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        self.play(word, rest.trim())?.ok()
+    }
+
+    /// Set the cue lists as they would be had the timeline with this id played
+    /// to frame `to`, and say what of what is from `from` was left out.
+    fn seek(&mut self, id: &str, from: u32, to: u32) -> Option<Ran> {
+        let found = self.editor.show().timelines.get(id)?;
+        let called = format!("timeline {} {}", found.about.number, found.about.name);
+        let at = Timecode::from_frame(found.holds.rate, to.into());
+        let events: Vec<(u32, Line)> = found
+            .holds
+            .events
+            .iter()
+            .take_while(|e| e.at < to)
+            .map(|e| (e.at, e.command.clone()))
+            .collect();
+        let moved = self.players.get(id)?.moved.clone();
+        let (said, failed) = self.calendar_said(|runner| {
+            runner.scheduled(Some(id), |runner| {
+                runner.set_lists(id, &events, moved, from)
+            })
+        });
+        let said = format!("gone to {at}{said}");
+        Some(self.calendar_ran(called, said, failed))
+    }
+
+    fn set_lists(
+        &mut self,
+        id: &str,
+        events: &[(u32, Line)],
+        moved: BTreeSet<u64>,
+        from: u32,
+    ) -> Result<String, String> {
+        // For each list, the cue if it is known, and the level.
+        let mut lists: BTreeMap<u64, (Option<Option<String>>, Option<u16>)> = BTreeMap::new();
+        // Those that it has moved and has nothing for by now are released.
+        for list in moved {
+            if self.editor.show().lists.contains_key(&list) {
+                lists.insert(list, (Some(None), None));
+            }
+        }
+        let mut left = Vec::new();
+        // The order of the cues of each list, worked out once.
+        let mut orders_of: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        for (at, command) in events {
+            let line = self.editor.command_of(command);
+            if line.as_deref() == Ok("r all") {
+                for &list in self.editor.show().lists.keys() {
+                    lists.entry(list).or_default().0 = Some(None);
+                }
+                continue;
+            }
+            let Some((list, order)) = self.cue_order(command) else {
+                if *at >= from {
+                    left.push(line.unwrap_or_else(|e| e));
+                }
+                continue;
+            };
+            let Some(cues) = self.editor.show().lists.get(&list).map(|l| &l.cues) else {
+                continue;
+            };
+            let (cue, level) = lists.entry(list).or_default();
+            let now = cue.clone().flatten();
+            let mut step = |by: isize| {
+                let order = orders_of.entry(list).or_insert_with(|| cues.order());
+                let here = now.as_ref().and_then(|c| order.iter().position(|o| o == c));
+                let to = match here {
+                    Some(here) => here.checked_add_signed(by),
+                    None => (by > 0).then_some(0),
+                };
+                let to = to.and_then(|to| order.get(to).cloned());
+                // At an end it stays.
+                to.or_else(|| now.clone())
+            };
+            match order {
+                Play::Go => *cue = Some(step(1)),
+                Play::Back => *cue = Some(step(-1)),
+                Play::Goto(to) => *cue = Some(Some(to)),
+                Play::Release => *cue = Some(None),
+                Play::Level(to) => *level = Some(to),
+            }
+        }
+        let look = self.look(0)?;
+        let mut said = String::new();
+        for (list, (cue, level)) in lists {
+            let now = playing(&look, list)?;
+            let mut orders = Vec::new();
+            // Before it starts, so that it does not come up at another level.
+            if let Some(level) = level.filter(|level| *level != now.level) {
+                orders.push(Play::Level(level));
+            }
+            match cue {
+                Some(None) if now.current.is_some() => orders.push(Play::Release),
+                Some(Some(cue)) if now.current.as_ref() != Some(&cue) => {
+                    orders.push(Play::Goto(cue))
+                }
+                _ => {}
+            }
+            for order in orders {
+                let found = &self.editor.show().lists[&list];
+                let name = editor::list_name(found);
+                said += &match &order {
+                    Play::Goto(cue) => {
+                        format!(". {name}: cue {}", found.cues.number(cue).map_err(text)?)
+                    }
+                    Play::Release => format!(". {name}: released"),
+                    Play::Level(level) => format!(". {name}: level {}%", master(*level)),
+                    _ => String::new(),
+                };
+                self.may_order(list, &order, 0)?;
+                self.order_list(list, order, 0)?;
+                if let Some(player) = self.players.get_mut(id) {
+                    player.moved.insert(list);
+                }
+            }
+        }
+        if !left.is_empty() {
+            let count = left.len();
+            let mut named: Vec<String> = Vec::new();
+            for line in left {
+                if named.len() < 8 && !named.contains(&line) {
+                    named.push(line);
+                }
+            }
+            said += &format!(". Left out, {count} events: {}", named.join(", "));
+        }
+        Ok(said)
     }
 
     /// Which show is open: another number for each that is opened.
@@ -3015,8 +3460,13 @@ impl Runner {
         let frame = self.frame(which)?;
         // It starts over. Each user on the network has their own.
         let (user, calendar) = (&self.user, self.editor.in_calendar());
-        self.waiting
-            .retain(|w| w.frames[0].id != frame.id || w.user != *user || w.calendar != calendar);
+        let timeline = &self.running_timeline;
+        self.waiting.retain(|w| {
+            w.frames[0].id != frame.id
+                || w.user != *user
+                || w.calendar != calendar
+                || w.timeline != *timeline
+        });
         let gesture = self.editor.gesture();
         if gesture.is_none() {
             // Unlike those of a page, which are smaller.
@@ -3052,6 +3502,7 @@ impl Runner {
                     due: Instant::now() + wait,
                     from_input: self.from_input,
                     calendar: self.editor.in_calendar(),
+                    timeline: self.running_timeline.clone(),
                 });
                 format!("{name} waits {} s at step {done} of {steps}", short(wait))
             }
@@ -3564,7 +4015,7 @@ impl Runner {
         }
         // A macro can do more than an entry of the calendar.
         if self.editor.in_calendar() && apps::needs(line).is_err() {
-            return Err("the calendar cannot do this".into());
+            return Err(format!("{} cannot do this", self.editor.scheduled()));
         }
         // Also in a show file edited by hand.
         if self.from_input && !input_may(line) {
@@ -3600,7 +4051,7 @@ impl Runner {
             };
             let job = self.waiting.remove(i);
             if job.calendar && self.light() != Light::Has {
-                let text = no_light(&job.frames[0]);
+                let text = no_light(&job);
                 self.wrong = (self.wrong.0 + 1, text.clone());
                 wrong.push(text);
                 continue;
@@ -3644,7 +4095,7 @@ impl Runner {
         self.editor.set_made(job.made.clone());
         self.editor.set_gesture(job.gesture);
         self.from_input = job.from_input;
-        self.editor.set_in_calendar(job.calendar);
+        self.set_scheduled(job.calendar, job.timeline.clone());
         let run = job.run;
         let before = self
             .editor
@@ -3652,7 +4103,7 @@ impl Runner {
         let result = self.steps(&mut job.frames, now_us);
         self.editor.set_in_macro(before);
         self.from_input = false;
-        self.editor.set_in_calendar(false);
+        self.set_scheduled(false, None);
         self.editor.set_gesture(None);
         self.editor.set_made(made);
         job.place = self.editor.place();
@@ -3769,11 +4220,15 @@ impl Runner {
     fn one(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         let line = line.trim();
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
-        // They go by what the operator did last, or by their holds.
+        // They go by what the operator did last, or by their holds. And what
+        // a timeline runs does not play timelines.
         if self.editor.in_calendar()
-            && matches!(word, "undo" | "redo" | "restore" | "lock" | "unlock")
+            && matches!(
+                word,
+                "undo" | "redo" | "restore" | "lock" | "unlock" | "timeline"
+            )
         {
-            return Err(format!("the calendar cannot {word}"));
+            return Err(format!("{} cannot {word}", self.editor.scheduled()));
         }
         // What the engine gets that is over more than a user with limits has.
         let over_all = match (word, rest.trim()) {
@@ -3788,6 +4243,10 @@ impl Runner {
             // With a cue number first, it is an edit.
             ("tempo", bpm) if !bpm.contains(' ') => Some("the tempo"),
             ("variable", _) => Some("the variables"),
+            // Its events are over more than any user has.
+            ("timeline", words) if !actions::changes_timeline(line) && words.contains(' ') => {
+                Some("the timelines")
+            }
             ("sound", words) if !words.is_empty() => Some("the sound input"),
             _ => None,
         };
@@ -3903,6 +4362,9 @@ impl Runner {
             ("user", words) => return self.user_order(words).map(Reply::Users),
             ("midi", "") => return Ok(Reply::Text(self.midi_text())),
             ("outside", "") => return Ok(Reply::Text(self.outside_text())),
+            ("timeline", _) if !actions::changes_timeline(line) => {
+                return self.timeline_command(rest).map(Reply::Text)
+            }
             ("timecode", "") => return Ok(Reply::Text(self.timecode_text(now_us))),
             ("sound", "") => return Ok(Reply::Text(self.sound_text())),
             ("sound", "beat half") => return Ok(self.sound_beat(0.5, "half")),

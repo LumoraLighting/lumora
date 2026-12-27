@@ -3,7 +3,10 @@
 //!
 //! Every time in a timeline is a frame at its own rate, counted as
 //! [`Timecode::frame`](crate::timecode::Timecode::frame) counts. Nothing here
-//! runs or reads a clock.
+//! runs or reads a clock: a [`Player`] is told where its time is, and
+//! [`crate::runner::Runner::run_timelines`] runs what it gives.
+
+use std::collections::{BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -151,6 +154,135 @@ impl Timeline {
             ));
         }
         Ok(())
+    }
+}
+
+/// The most events that are run in one pass, of all timelines together. The
+/// rest run in the next, so that all else gets its turn.
+pub(crate) const EVENTS_PER_PASS: usize = 32;
+
+/// Whether a timeline plays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum State {
+    #[default]
+    Stopped,
+    Playing,
+    Paused,
+}
+
+/// How a timeline is playing. It is not saved.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Player {
+    pub state: State,
+    /// The source that it was started on.
+    pub source: TimeSource,
+    /// Where it is.
+    pub at: u32,
+    /// The events before this frame are done. Without it, the next position is
+    /// a seek, or with `quiet` it is just gone on from.
+    pub mark: Option<u32>,
+    /// What a seek has done already: it tells what was left out from here.
+    pub from: u32,
+    /// Go on from where the time is, and leave the cue lists: another computer
+    /// has had the light.
+    pub quiet: bool,
+    /// On Lumora's clock, the time in microseconds at which it was at a frame.
+    pub anchor: Option<(i64, u32)>,
+    /// The commands of the events that are due.
+    pub queue: VecDeque<(u32, Line)>,
+    /// The cue lists that it has moved.
+    pub moved: BTreeSet<u64>,
+}
+
+impl Player {
+    pub fn new(state: State, source: TimeSource) -> Player {
+        Player {
+            state,
+            source,
+            ..Player::default()
+        }
+    }
+
+    /// Whether it has something to do as time goes.
+    pub fn active(&self) -> bool {
+        match self.state {
+            State::Playing => true,
+            // A seek is also made while it is paused.
+            State::Paused => self.mark.is_none() && self.source == TimeSource::Clock,
+            State::Stopped => false,
+        }
+    }
+
+    /// Forget where it was, so that the next position is a seek from there.
+    pub fn leave(&mut self) {
+        self.from = self.mark.take().unwrap_or(self.from);
+        self.queue.clear();
+        self.quiet = false;
+    }
+
+    /// Where it is on Lumora's clock at `now_us`. It stops at the end of a day.
+    pub fn clock(&mut self, rate: Rate, now_us: i64) -> u32 {
+        if self.state == State::Playing {
+            let (t0, frame) = *self.anchor.get_or_insert((now_us, self.at));
+            let (num, den) = rate.per_second();
+            let gone = i128::from(now_us.saturating_sub(t0).max(0)) * i128::from(num)
+                / (i128::from(den) * 1_000_000);
+            let last = i128::from(rate.day() - 1);
+            self.at = (i128::from(frame) + gone).min(last) as u32;
+        }
+        self.at
+    }
+
+    /// The time is at frame `to`. Events that it has passed are put in the
+    /// queue. Gives from where and to where it has jumped, if it has and
+    /// `may_jump`: the cue lists are then to be set.
+    ///
+    /// A jump is more than two seconds forwards, or more than a quarter of a
+    /// second back. A smaller step back is waited out.
+    pub fn advance(&mut self, timeline: &Timeline, to: u32, may_jump: bool) -> Option<(u32, u32)> {
+        let day = timeline.rate.day();
+        let second = timeline.rate.numbers();
+        let way = |from: u32, to: u32| (to + day - from % day) % day;
+        self.at = to;
+        let mut jumped = None;
+        let mark = match self.mark {
+            Some(mark) => mark,
+            None if self.quiet => to,
+            None if may_jump => {
+                let from = if self.from <= to { self.from } else { 0 };
+                jumped = Some((from, to));
+                to
+            }
+            None => return None,
+        };
+        (self.mark, self.quiet) = (Some(mark), false);
+        if self.state != State::Playing {
+            return jumped;
+        }
+        let next = (to + 1) % day;
+        let mut mark = mark;
+        if way(mark, next) > 2 * second {
+            if way(next, mark) <= second / 4 || !may_jump {
+                return jumped;
+            }
+            self.queue.clear();
+            jumped = Some((if mark <= to { mark } else { 0 }, to));
+            mark = to;
+        }
+        let span = way(mark, next);
+        let mut due: Vec<(u32, &Event)> = timeline
+            .events
+            .iter()
+            .map(|e| (way(mark, e.at), e))
+            .filter(|(into, _)| *into < span)
+            .collect();
+        due.sort_by_key(|(into, _)| *into);
+        let room = MAX_EVENTS.saturating_sub(self.queue.len());
+        let due = due.into_iter().take(room);
+        self.queue
+            .extend(due.map(|(_, e)| (e.at, e.command.clone())));
+        self.mark = Some(next);
+        jumped
     }
 }
 
