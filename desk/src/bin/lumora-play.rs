@@ -1985,6 +1985,7 @@ fn desk(
                         None => runner.why(&unit, 0),
                     },
                     Call::Track(list, name) => runner.track(list, &name),
+                    Call::Timeline(id) => runner.timeline_view(&id),
                     Call::Picture(number) => runner.picture(number, 0),
                     Call::App { key, want } => {
                         apps.answer(&key, want, &mut runner, show.as_deref())

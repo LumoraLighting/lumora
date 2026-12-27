@@ -2007,6 +2007,12 @@ impl Runner {
                 .recording
                 .as_ref()
                 .is_some_and(|p| !(undo && p.events.is_empty()));
+        // The number of an event is that of the list as it was before what was
+        // recorded is in it.
+        let renumbered = match ends {
+            true => self.renumbered(line)?,
+            false => None,
+        };
         // All of it as it was, if the command is refused.
         let was = ends.then(|| {
             (
@@ -2032,7 +2038,7 @@ impl Runner {
             ["undo", "all"] => self.editor.undo_gesture(true),
             _ => None,
         };
-        let reply = self.one(line, now_us);
+        let reply = self.one(renumbered.as_deref().unwrap_or(line), now_us);
         if let (true, Some((trial, pass, wrong))) = (reply.is_err(), was) {
             self.editor.end_trial(trial);
             (self.recording, self.wrong) = (pass, wrong);
@@ -2615,6 +2621,10 @@ impl Runner {
                 let command = command.unwrap_or_else(|e| e);
                 lines.push(format!("{number}: at {at} do {command}"));
             }
+            for (number, marker) in (1..).zip(&found.holds.markers) {
+                let at = Timecode::from_frame(rate, marker.at.into());
+                lines.push(format!("marker {number}: at {at} {}", marker.name));
+            }
             return Ok(lines.join("\n"));
         }
         let to = match words {
@@ -2724,6 +2734,77 @@ impl Runner {
             true => format!("{said}. {}", self.end_recording().unwrap_or_default()),
             false => said,
         })
+    }
+
+    /// What the Timeline part of a page shows of all timelines. It changes only
+    /// by edits; what a timeline holds is asked for with
+    /// [`Runner::timeline_view`], and where it is, is in `transport`.
+    fn timelines_view(&self) -> Vec<Value> {
+        let mut all: Vec<_> = self.editor.show().timelines.iter().collect();
+        all.sort_by_key(|(_, t)| t.about.number);
+        let all = all.into_iter().map(|(id, t)| {
+            let holds = &t.holds;
+            json!({
+                "id": id,
+                "number": t.about.number,
+                "name": t.about.name,
+                "rate": holds.rate.name(),
+                "source": match holds.source {
+                    TimeSource::Clock => "clock".to_string(),
+                    TimeSource::Track(number) => format!("track {number}"),
+                },
+                "offset": crate::timecode::offset_text(holds.rate, holds.offset),
+                "events": holds.events.len(),
+                "markers": holds.markers.len(),
+            })
+        });
+        all.collect()
+    }
+
+    /// By id, where those timelines are that play, are paused or record.
+    fn transport_view(&self) -> Value {
+        let show = &self.editor.show().timelines;
+        let all = self.players.iter().filter_map(|(id, player)| {
+            let holds = &show.get(id)?.holds;
+            if holds.source != player.source {
+                return None;
+            }
+            let state = match player.state {
+                Running::Stopped => return None,
+                Running::Paused => "paused",
+                Running::Playing => "playing",
+            };
+            let recording = self.recording.as_ref().filter(|p| p.id == *id);
+            let one = json!({
+                "state": state,
+                "at": Timecode::from_frame(holds.rate, player.at.into()).to_string(),
+                // It waits for its timecode track.
+                "waits": player.source != TimeSource::Clock && !player.heard,
+                "recording": recording.map(|p| p.events.len()),
+            });
+            Some((id.clone(), one))
+        });
+        Value::Object(all.collect())
+    }
+
+    /// The events and markers of the timeline with this id, in their order,
+    /// for the page that shows it. All text is for a page to show as text.
+    pub fn timeline_view(&self, id: &str) -> Result<Value, String> {
+        let found = self.editor.show().timelines.get(id);
+        let holds = &found.ok_or("there is no such timeline")?.holds;
+        let time = |at: u32| Timecode::from_frame(holds.rate, at.into()).to_string();
+        let events = holds
+            .events
+            .iter()
+            .map(|e| json!({ "frame": e.at, "at": time(e.at), "command": self.does(&e.command) }));
+        let markers = holds
+            .markers
+            .iter()
+            .map(|m| json!({ "frame": m.at, "at": time(m.at), "name": m.name }));
+        Ok(json!({
+            "events": events.collect::<Vec<_>>(),
+            "markers": markers.collect::<Vec<_>>(),
+        }))
     }
 
     fn timeline_line(&self, id: &str) -> String {
@@ -5008,6 +5089,33 @@ impl Runner {
         }))
     }
 
+    /// `line` with the number that its event has once what is recorded is in
+    /// the timeline, if it is about an event of the timeline that records.
+    fn renumbered(&self, line: &str) -> Result<Option<String>, String> {
+        let mut words: Vec<&str> = line.split_whitespace().collect();
+        let (Some(pass), ["timeline", which, "event", event, ..]) = (&self.recording, &words[..])
+        else {
+            return Ok(None);
+        };
+        let timelines = &self.editor.show().timelines;
+        let found = timelines.find(which).ok().filter(|id| *id == pass.id);
+        let Some(found) = found.and_then(|id| timelines.get(&id)) else {
+            return Ok(None);
+        };
+        let Ok(number) = event.parse::<usize>() else {
+            return Ok(None);
+        };
+        // One that is not there must not come to be a recorded one.
+        let old = number.checked_sub(1);
+        let old = old.and_then(|i| found.holds.events.get(i));
+        let at = old.ok_or_else(|| format!("there is no event {event}"))?.at;
+        // Those of one time stay in their order, the recorded ones last.
+        let before = pass.events.iter().filter(|e| e.at < at).count();
+        let number = (number + before).to_string();
+        words[3] = &number;
+        Ok(Some(words.join(" ")))
+    }
+
     /// `timeline NUMBER record`, for the timeline with this id.
     fn start_recording(&mut self, id: &str, called: &str) -> Result<(), String> {
         if let Some(who) = self.editor.calendar_kept_from() {
@@ -6823,6 +6931,8 @@ impl Runner {
             })).collect::<Vec<_>>(),
             "song": self.song.as_ref().map(|(at, _)| at + 1),
             "calendar": self.calendar_view(),
+            "timelines": self.timelines_view(),
+            "transport": self.transport_view(),
             "snapshots": snapshots,
             "features": show.features,
             "curves": curves,

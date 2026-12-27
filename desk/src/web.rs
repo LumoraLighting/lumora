@@ -107,6 +107,8 @@ pub enum Call {
     Why(String),
     /// The track sheet of a list, by its id, for an attribute.
     Track(u64, String),
+    /// What the timeline with this id holds.
+    Timeline(String),
     /// The light now with the values of the programmer with this number on top.
     Picture(u64),
     /// Commands to run in order until one fails. Those with the same gesture
@@ -294,6 +296,7 @@ fn only_reads(call: &Call) -> bool {
                 | Call::Shows
                 | Call::Why(_)
                 | Call::Track(..)
+                | Call::Timeline(_)
                 | Call::Picture(_)
                 | Call::ExportMvr
         ),
@@ -678,7 +681,7 @@ fn needed(method: &str, path: &str) -> Option<Option<Right>> {
         ("GET", "/state" | "/actions" | "/changes" | "/mvr") => look,
         ("GET", _) if path.starts_with("/state?since=") => look,
         ("GET", _)
-            if ["/why/", "/track/", "/programmer/"]
+            if ["/why/", "/track/", "/programmer/", "/timeline/"]
                 .iter()
                 .any(|p| path.starts_with(p)) =>
         {
@@ -979,6 +982,10 @@ fn respond(
                 Some((list, name)) => result(handle(Ask::Call(Call::Track(list, name.into())))),
                 None => refuse("404 Not Found"),
             }
+        }
+        ["GET", path, _] if path.starts_with("/timeline/") => {
+            let id = &path["/timeline/".len()..];
+            result(handle(Ask::Call(Call::Timeline(id.into()))))
         }
         ["GET", path, _] if path.starts_with("/part/") => {
             let Some((plugin, name)) = path["/part/".len()..].split_once('/') else {

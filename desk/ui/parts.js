@@ -1129,6 +1129,278 @@ function calendarPart(body) {
   return { draw: () => { draw(); if (state.calendar) outside.draw(); } };
 }
 
+// -- timelines ----------------------------------------------------------------
+
+/** One timeline: where it is, buttons that play it, and its events and markers
+ *  in one list with a form. The state says what timelines there are and where
+ *  they are. What one holds is fetched only after an edit. An event or marker is
+ *  followed by its time and what it is, and its number is looked up when what
+ *  was fetched has all that was sent before. All words that are sent are one
+ *  command: a time has no spaces, and the command or name is last in it. */
+function timelinePart(body) {
+  const box = make("div", "timeline");
+  const which = make("select");
+  which.ariaLabel = "Timeline";
+  const none = make("p", "none", "No timelines yet. Type timeline add NAME to make one.");
+  const position = make("b", "timeline-position");
+  const about = make("p", "timeline-about");
+  const transport = (word, text) => button(text, () => turn(() => command_(word)));
+  const start = transport("start", "Play");
+  const pause = transport("pause", "Pause");
+  const stop = transport("stop", "Stop");
+  const record = button("Record", () => turn(() => command_(playing()?.recording == null ? "record" : "record off")));
+  const keys = make("div", "timeline-keys");
+  keys.append(start, pause, stop, record);
+  const rows = make("ol", "timeline-rows");
+  const empty = make("p", "none", "No events or markers yet.");
+
+  const form = make("form", "timeline-form");
+  const title = make("b");
+  const kind = make("select");
+  kind.ariaLabel = "What to add";
+  kind.append(new Option("Event", "event"), new Option("Marker", "marker"));
+  const time = field("Time, such as 00:01:30:00", { ariaLabel: "Time", spellcheck: false, maxLength: 16 });
+  const here = button("Now", () => { time.value = playing()?.at ?? "00:00:00:00"; });
+  here.title = "Put in where the timeline is";
+  const when = make("div", "timeline-when");
+  when.append(time, here);
+  const text = field("", { spellcheck: false, autocapitalize: "off" });
+  const save = make("button");
+  const go = button("Go there", () => send_((item, n) => [`timeline ${n} go ${item.at}`]));
+  const remove = button("Remove", () => send_((item, n) => [`timeline ${n} ${item.kind === "event" ? "event" : "marker"} ${item.number} off`]));
+  const back = button("New", () => choose(null));
+  const tools = make("div", "timeline-tools");
+  tools.append(save, go, remove, back);
+  form.append(title, kind, when, text, tools);
+  box.append(which, none, position, about, keys, empty, rows, form);
+  body.append(box);
+
+  let id = null; // of the timeline that is shown
+  let held = null; // { key, id, items } of what was fetched
+  let fetching = false;
+  let again = 0; // not before this, after a fetch that failed
+  let chosen = null; // { opened, id, kind, at, what, number } of what is in the form
+  let loaded = ["", ""]; // what was put in the fields
+  const fields = [time, text];
+  const oneLine = (words) => words.replace(/\s+/g, " ").trim();
+  const may = () => !state.you || state.you.role === "change";
+  const mayPlay = () => !state.you || state.you.role !== "look";
+  const timeline = () => state.timelines.find((t) => t.id === id);
+  const playing = () => state.transport[id];
+  const keyNow = () => `${state.opened} ${state.edits} ${id}`;
+  const turn = (job) => songTurn(job, () => say("Lumora is not answering. The timeline was not changed.", true));
+  const command_ = (word) => {
+    const t = timeline();
+    if (t) ask(`timeline ${t.number} ${word}`);
+  };
+  const same = (a, b) => a.kind === b.kind && a.at === b.at && a.what === b.what;
+  // The one at the same place first, as there can be two that are alike.
+  const find = (ref) => (held?.id === ref.id
+    ? held.items.find((i) => same(i, ref) && i.number === ref.number) ?? held.items.find((i) => same(i, ref))
+    : undefined);
+
+  async function load() {
+    const key = keyNow();
+    const asked = id;
+    if (fetching || !asked || held?.key === key || performance.now() < again) return;
+    fetching = true;
+    try {
+      const news = await (await fetch(`timeline/${encodeURIComponent(asked)}`, { signal: AbortSignal.timeout(3000) })).json();
+      if (news.error) throw new Error(news.error);
+      const events = news.events.map((e, i) => ({
+        kind: "event", number: i + 1, frame: e.frame, at: e.at,
+        what: e.command[1] ?? "", words: e.command[2], key: JSON.stringify(e.command[0]),
+      }));
+      const markers = news.markers.map((m, i) => ({ kind: "marker", number: i + 1, frame: m.frame, at: m.at, what: m.name, words: m.name }));
+      // Stable, so that a marker is before the events of its time.
+      const items = [...markers, ...events].sort((a, b) => a.frame - b.frame);
+      if (asked === id) held = { key, id: asked, items };
+      paint();
+    } catch (e) {
+      again = performance.now() + 1000;
+      console.warn(e);
+    }
+    fetching = false;
+  }
+
+  /** Send what `lines` gives for what is chosen, as it is numbered then. */
+  function send_(lines, after = () => {}) {
+    const ref = chosen;
+    const since = performance.now();
+    const job = () => {
+      const t = state.opened === ref.opened && state.timelines.find((x) => x.id === ref.id);
+      if (t && id === ref.id && held?.key !== keyNow() && performance.now() - since < SONG_WAIT) {
+        load();
+        return turn(job);
+      }
+      const item = t && held?.key === keyNow() && find(ref);
+      if (!item) return say("The timeline has changed. Nothing was sent.", true);
+      ask(...lines(item, t.number));
+      after();
+    };
+    turn(job);
+  }
+
+  function choose(item) {
+    chosen = item && { opened: state.opened, id, kind: item.kind, at: item.at, what: item.what, number: item.number };
+    loaded = item ? [item.at, item.what] : ["", ""];
+    fields.forEach((f, i) => { f.value = loaded[i]; });
+    if (item) kind.value = item.kind;
+    paint();
+    draw();
+  }
+
+  const wrongTime = (at) => (/^[0-9:;.]+$/.test(at) ? null : "Say when, such as 00:01:30:00.");
+  const wrongText = (words, marker) => {
+    if (!words) return marker ? "Give the marker a name." : "Say what the event does, such as go 1.";
+    return marker && words.length > 60 ? "A marker's name has at most 60 characters." : null;
+  };
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!may()) return;
+    const [at, words] = fields.map((f) => oneLine(f.value));
+    const marker = (chosen?.kind ?? kind.value) === "marker";
+    if (chosen) {
+      const changed = [at !== loaded[0], words !== loaded[1]];
+      if (!changed.some(Boolean)) return;
+      const why = (changed[0] && wrongTime(at)) || (changed[1] && wrongText(words, marker));
+      if (why) return say(why, true);
+      const ref = chosen;
+      const word = marker ? "marker" : "event";
+      send_((item, n) => {
+        const one = `timeline ${n} ${word} ${item.number}`;
+        // An event in one command: the first ends a recording, after which the
+        // number can be another's.
+        if (!marker && changed[0] && changed[1]) return [`${one} at ${at} do ${words}`];
+        return [
+          // The time last, as it can give it another number.
+          ...(changed[1] ? [`${one} ${marker ? "name" : "do"} ${words}`] : []),
+          ...(changed[0] ? [`${one} at ${at}`] : []),
+        ];
+      }, () => {
+        // It is followed as what it is now. A change that was refused leaves it
+        // as it was, and what was typed stays.
+        const since = performance.now();
+        const wait = () => {
+          if (held?.key !== keyNow() && performance.now() - since < SONG_WAIT) return load(), turn(wait);
+          if (chosen !== ref || held?.key !== keyNow() || find(ref)) return;
+          const what = changed[1] ? words : ref.what;
+          choose(held.items.find((i) => i.kind === ref.kind && i.at === at && i.what === what) ?? null);
+        };
+        turn(wait);
+      });
+      return;
+    }
+    const why = wrongTime(at) || wrongText(words, marker);
+    if (why) return say(why, true);
+    const t = timeline();
+    if (!t) return;
+    const sent = fields.map((f) => f.value);
+    const count = () => timeline()?.[marker ? "markers" : "events"] ?? 0;
+    turn(() => {
+      const before = count();
+      ask(marker ? `timeline ${t.number} marker at ${at} ${words}` : `timeline ${t.number} at ${at} do ${words}`);
+      // The words stay in the fields until it is there.
+      turn(() => {
+        if (count() > before && !chosen && fields.every((f, i) => f.value === sent[i])) choose(null);
+      });
+    });
+  });
+
+  which.addEventListener("change", () => { id = which.value; held = null; choose(null); });
+  kind.addEventListener("change", () => draw());
+
+  // Rows stay, and only what differs is written, as there can be 1000 events.
+  const shown = [];
+  function row() {
+    const li = make("li");
+    const pick = button("", () => { if (may()) choose(li.item); });
+    pick.append(make("span"), make("small"), make("span"));
+    li.append(pick);
+    return li;
+  }
+  function paint() {
+    const items = held?.id === id ? held.items : [];
+    while (shown.length > items.length) shown.pop().remove();
+    while (shown.length < items.length) {
+      shown.push(row());
+      rows.append(shown.at(-1));
+    }
+    const at = chosen && find(chosen);
+    items.forEach((item, i) => {
+      const li = shown[i];
+      li.item = item;
+      li.className = item.kind;
+      const [pick] = li.children;
+      const [time_, called, words] = pick.children;
+      setText(time_, item.at);
+      setText(called, `${item.kind === "event" ? "Event" : "Marker"} ${item.number}`);
+      setText(words, item.words);
+      pick.setAttribute("aria-current", item === at);
+    });
+  }
+
+  function draw() {
+    const all = state.timelines;
+    if (!all) return;
+    if (!all.some((t) => t.id === id)) {
+      id = all[0]?.id ?? null;
+      held = null;
+      if (chosen) return choose(null);
+      paint();
+    }
+    const options = JSON.stringify(all.map((t) => [t.id, t.number, t.name]));
+    if (which.shown !== options) {
+      which.shown = options;
+      which.replaceChildren(...all.map((t) => new Option(`${t.number} ${t.name}`, t.id)));
+    }
+    if (id) which.value = id;
+    none.hidden = all.length > 0;
+    for (const e of [which, position, about, keys, rows, form]) e.hidden = !id;
+    empty.hidden = !id || held?.id !== id || held.items.length > 0;
+    if (!id) return;
+    const t = timeline();
+    const p = playing();
+    setText(position, p?.at ?? "00:00:00:00");
+    setText(about, [
+      !p ? "Stopped" : p.state === "paused" ? "Paused" : "Playing",
+      p?.recording != null ? `recording ${p.recording} events` : "",
+      p?.waits ? "waiting for timecode" : "",
+      t.source === "clock" ? "on Lumora's clock" : `from timecode ${t.source}`,
+      `rate ${t.rate}`,
+      t.source !== "clock" ? `offset ${t.offset}` : "",
+    ].filter(Boolean).join(", "));
+    start.setAttribute("aria-pressed", p?.state === "playing");
+    pause.setAttribute("aria-pressed", p?.state === "paused");
+    record.setAttribute("aria-pressed", p?.recording != null);
+    start.disabled = pause.disabled = stop.disabled = !mayPlay();
+    record.disabled = !may();
+    load();
+
+    form.hidden = !may();
+    let gone = false;
+    // Only what has all that was sent says whether it is there.
+    if (chosen && settled() && !songJobs.length && held?.key === keyNow()) {
+      const item = find(chosen);
+      if (item) chosen.number = item.number;
+      else if (fields.some((f, i) => f.value !== loaded[i])) gone = true;
+      else return choose(null);
+    }
+    const marker = (chosen?.kind ?? kind.value) === "marker";
+    const label = marker ? "Name of the marker" : "Command, such as go 1";
+    text.placeholder = text.ariaLabel = label;
+    setText(title, !chosen ? "New" : gone ? "It is no longer in the timeline" : `Change ${chosen.kind} ${chosen.number}`);
+    setText(save, chosen ? "Save" : "Add");
+    kind.hidden = Boolean(chosen);
+    save.disabled = gone;
+    go.hidden = remove.hidden = back.hidden = !chosen;
+    remove.disabled = gone;
+    go.disabled = gone || t.source !== "clock";
+  }
+  return { draw };
+}
+
 /** What comes next, and the outside calendar: its file or link, and the names
  *  of its events with their commands. All text of it comes from outside, and is
  *  set as text only. Only the page at the computer has a file and a link to
@@ -4292,6 +4564,11 @@ const parts = {
   calendar: {
     name: "Calendar", about: "What runs at a time of day or by the sun: what comes next, what ran, and a form to change it", group: CUES, size: [440, 640],
     make: calendarPart,
+  },
+
+  timeline: {
+    name: "Timeline", about: "A timeline: where it is, play, pause, stop and record, and its events and markers, with a form to change them", group: CUES, size: [460, 640],
+    make: timelinePart,
   },
 
   controls: {

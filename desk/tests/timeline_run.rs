@@ -6,7 +6,7 @@ use lumora_desk::calendar::Light;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::timecode::{Rate, Timecode};
 use lumora_desk::tracks::Source;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -714,4 +714,160 @@ fn a_timeline_on_a_track_records_only_where_there_is_a_position() {
     let all = events(&mut r);
     assert_eq!(all.len(), 1, "{all:?}");
     assert!(all[0].contains("at 00:00:05:"), "{all:?}");
+}
+
+fn told(r: &Runner) -> (Value, Value) {
+    let view = r.view(0).unwrap();
+    (view["timelines"].clone(), view["transport"].clone())
+}
+
+fn held(r: &Runner, at: usize) -> Value {
+    let id = told(r).0[at]["id"].as_str().unwrap().to_string();
+    r.timeline_view(&id).unwrap()
+}
+
+#[test]
+fn the_page_is_told_the_timelines_and_where_they_are() {
+    let mut r = desk(&[
+        "timecode 1 source artnet",
+        "timeline add 2 Song rate 25",
+        "timeline add 1 Doors",
+        "timeline 1 source 1",
+        "timeline 1 offset -00:00:10:00",
+        "timeline 2 at 00:00:02:00 do g 1",
+        "timeline 2 marker at 00:00:01:00 Verse",
+    ]);
+    let (all, transport) = told(&r);
+    let id = all[1]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        all[1],
+        json!({ "id": id, "number": 2, "name": "Song", "rate": "25", "source": "clock",
+            "offset": "00:00:00:00", "events": 1, "markers": 1 })
+    );
+    assert_eq!(all[0]["source"], "track 1");
+    assert_eq!(all[0]["offset"], "-00:00:10:00");
+    // Stopped ones are not there.
+    assert_eq!(transport, json!({}));
+
+    say(&mut r, "timeline 2 start");
+    play(&mut r, 0, 3);
+    assert_eq!(
+        told(&r).1[&id],
+        json!({ "state": "playing", "at": "00:00:03:00", "waits": false, "recording": null })
+    );
+    say(&mut r, "timeline 2 pause");
+    assert_eq!(told(&r).1[&id]["state"], "paused");
+    say(&mut r, "timeline 2 record");
+    say(&mut r, "g 1");
+    assert_eq!(told(&r).1[&id]["recording"], 1);
+    say(&mut r, "timeline 2 stop");
+    say(&mut r, "timeline 1 start");
+    let doors = all[0]["id"].as_str().unwrap();
+    assert_eq!(told(&r).1[doors]["waits"], true);
+    assert_eq!(told(&r).1[&id], Value::Null);
+    assert_eq!(told(&r).0[1]["events"], 2);
+    assert!(r.timeline_view("nothing").is_err());
+}
+
+#[test]
+fn the_page_is_told_the_events_and_markers_and_they_can_be_changed() {
+    let mut r = desk(&["timeline add Song rate 25"]);
+    let list = |r: &Runner| {
+        let held = held(r, 0);
+        let events = held["events"].as_array().unwrap().iter();
+        let events: Vec<String> = events
+            .map(|e| format!("{} {}", e["at"], e["command"][1]).replace('"', ""))
+            .collect();
+        let markers = held["markers"].as_array().unwrap().iter();
+        let markers: Vec<String> = markers
+            .map(|m| format!("{} {}", m["at"], m["name"]).replace('"', ""))
+            .collect();
+        (events, markers)
+    };
+    say(&mut r, "timeline 1 at 00:00:02:00 do g 1");
+    say(&mut r, "timeline 1 marker at 00:00:08:00 Chorus");
+    // A name is only a name, whatever words it has.
+    say(&mut r, "timeline 1 marker at 00:00:01:00 do  <b>off</b>");
+    let (events, markers) = list(&r);
+    assert_eq!(events, ["00:00:02:00 g 1"]);
+    assert_eq!(markers, ["00:00:01:00 do <b>off</b>", "00:00:08:00 Chorus"]);
+    assert_eq!(held(&r, 0)["events"][0]["frame"], 50);
+    let shown = say(&mut r, "timeline 1");
+    assert!(shown.contains("marker 2: at 00:00:08:00 Chorus"), "{shown}");
+
+    say(&mut r, "timeline 1 event 1 do c 2 2");
+    say(&mut r, "timeline 1 event 1 at 00:00:03:00");
+    say(&mut r, "timeline 1 marker 1 name Verse 2");
+    say(&mut r, "timeline 1 marker 1 at 00:00:09:00");
+    let (events, markers) = list(&r);
+    assert_eq!(events, ["00:00:03:00 c 2 2"]);
+    assert_eq!(markers, ["00:00:08:00 Chorus", "00:00:09:00 Verse 2"]);
+    say(&mut r, "timeline 1 marker 1 off");
+    say(&mut r, "timeline 1 event 1 off");
+    assert_eq!(list(&r), (vec![], vec!["00:00:09:00 Verse 2".to_string()]));
+    say(&mut r, "undo");
+    assert_eq!(list(&r).0.len(), 1);
+
+    let long = format!("timeline 1 marker 1 name {}", "x".repeat(61));
+    for line in [
+        "timeline 1 event 1 do timeline 1 start",
+        "timeline 1 event 2 do g 1",
+        "timeline 1 marker 2 off",
+        "timeline 1 marker 0 off",
+        "timeline 1 marker at soon Chorus",
+        &long,
+    ] {
+        assert!(r.command(line, 0).is_err(), "{line}");
+    }
+    assert_eq!(list(&r).1, ["00:00:09:00 Verse 2"]);
+    // Only who may change can change them.
+    for line in [
+        "timeline 1 event 1 do g 1",
+        "timeline 1 marker at 00:00:00:00 A",
+        "timeline 1 marker 1 off",
+    ] {
+        assert!(lumora_desk::actions::changes_timeline(line), "{line}");
+        assert_eq!(needs(line), Ok(Right::Change), "{line}");
+    }
+}
+
+#[test]
+fn an_event_number_is_that_of_the_list_without_what_is_being_recorded() {
+    let listed = |line: &str| {
+        let mut r = desk(&[
+            "timeline add Song rate 25",
+            "timeline 1 at 00:00:10:00 do master 10",
+            "timeline 1 at 00:00:20:00 do master 20",
+            "timeline 1 record",
+            // Recorded at the start, before both.
+            "g 1",
+        ]);
+        say(&mut r, line);
+        let shown = say(&mut r, "timeline 1");
+        let events = shown.lines().skip(1);
+        let events = events.map(|l| l.split_once(": at ").unwrap().1.to_string());
+        events.collect::<Vec<_>>()
+    };
+    let (first, ten, twenty) = (
+        "00:00:00:00 do g 1",
+        "00:00:10:00 do master 10",
+        "00:00:20:00 do master 20",
+    );
+    assert_eq!(listed("timeline 1 event 1 off"), [first, twenty]);
+    assert_eq!(
+        listed("timeline 1 event 2 do master 30"),
+        [first, ten, "00:00:20:00 do master 30"]
+    );
+    assert_eq!(
+        listed("timeline 1 event 1 at 00:00:30:00"),
+        [first, twenty, "00:00:30:00 do master 10"]
+    );
+    assert_eq!(
+        listed("timeline 1 event 1 at 00:00:30:00 do master 40"),
+        [first, twenty, "00:00:30:00 do master 40"]
+    );
+    // One that is not there does not come to be a recorded one.
+    let mut r = desk(&["timeline add Song rate 25", "timeline 1 record", "g 1"]);
+    assert!(r.command("timeline 1 event 1 off", 0).is_err());
+    assert!(say(&mut r, "timeline").contains("recording 1 events"));
 }
