@@ -195,6 +195,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "WHEN" => "sunset -30m daily",
         "TIME" => "00:00:10:00",
         "EVENT" => "1",
+        "COUNT" => "2",
         "TRACK" => "2",
         "RATE" => "25",
         "OFFSET" => "00:00:10:00",
@@ -375,6 +376,10 @@ fn every_action_can_be_done_as_it_says() {
             }
             if line == "record" {
                 r.command("record off", 0).unwrap();
+            }
+            // Only a recording that runs can end.
+            if action.form == "timeline NUMBER record off" {
+                r.command("timeline 2 record", 0).unwrap();
             }
             // A master that has the name which is filled in.
             if action.form == "map INPUT master [NAME]" {

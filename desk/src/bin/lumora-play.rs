@@ -2121,7 +2121,11 @@ fn desk(
             }
             Ok(Event::Line(line)) => {
                 runner.set_from("terminal");
-                match runner.command(&line, 0) {
+                let done = runner.command(&line, 0);
+                for news in runner.recording_news() {
+                    println!("{news}");
+                }
+                match done {
                     Ok(Reply::Quit) => {
                         changes.remember(&runner, show.as_deref());
                         // Saved, or not wanted.
@@ -2218,6 +2222,10 @@ fn desk(
                 let _ = writeln!(std::io::stdout(), "No more input. The desk goes on until it is killed, and --stop-engine then ends what it sends");
             }
             Ok(Event::EndOfInput) | Err(RecvTimeoutError::Disconnected) => {
+                // First, so that it is in what is kept.
+                if let Some(ended) = runner.end_of_input() {
+                    println!("{ended}");
+                }
                 changes.remember(&runner, show.as_deref());
                 if !runner.is_saved() {
                     println!("warning: the show was not saved");
@@ -2258,6 +2266,9 @@ fn desk(
                 shown = cue;
             }
             if let Some(news) = runner.backups().and_then(|now| backups.see(now)) {
+                println!("{news}");
+            }
+            for news in runner.recording_news() {
                 println!("{news}");
             }
             for news in runner.watch_networks() {
