@@ -7,7 +7,7 @@
 //! paused keeps its values and does nothing to the light, also while it is
 //! worked in.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use lumora_engine::playback::{Key, NORMAL};
@@ -45,6 +45,8 @@ pub struct Hand {
     pub priority: u8,
     /// Goes up each time one is turned on.
     pub since: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub recipes: BTreeSet<String>,
     #[serde(with = "rows")]
     pub values: Arc<Values>,
 }
@@ -58,13 +60,17 @@ impl Hand {
             on: true,
             priority: NORMAL,
             since,
+            recipes: BTreeSet::new(),
             values: Arc::default(),
         }
     }
 
     /// Whether anybody would miss it.
     pub fn matters(&self) -> bool {
-        self.name.is_some() || self.user.is_some() || !self.values.is_empty()
+        self.name.is_some()
+            || self.user.is_some()
+            || !self.values.is_empty()
+            || !self.recipes.is_empty()
     }
 }
 

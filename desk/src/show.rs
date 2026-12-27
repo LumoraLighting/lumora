@@ -540,7 +540,8 @@ impl Variables {
 }
 
 /// What a preset holds for one attribute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
 pub enum Level {
     /// The same value for every unit, also those it was not made with.
     All(u16),
@@ -1056,6 +1057,9 @@ pub struct Show {
     pub groups: Objects<Vec<String>>,
     /// Cues point to a preset by its id.
     pub presets: Objects<Preset>,
+    pub palettes: crate::palettes::Pools,
+    pub palette_links: crate::palettes::Links,
+    pub group_recipes: crate::recipes::Recipes,
     /// By the id of the preset, for those that are not [`PresetType::ColourFamily`].
     /// Changed with [`Show::set_preset_type`].
     pub(crate) preset_types: BTreeMap<String, PresetType>,
@@ -1249,6 +1253,9 @@ impl Default for Show {
             presets: Objects::new("preset"),
             preset_types: BTreeMap::new(),
             preset_shared: BTreeMap::new(),
+            palettes: crate::palettes::Pools::default(),
+            palette_links: BTreeMap::new(),
+            group_recipes: crate::recipes::Recipes::default(),
             effects: Objects::new("effect"),
             engine_numbers: Given::default(),
             features: BTreeMap::new(),
@@ -1941,8 +1948,23 @@ impl Show {
         if self.engine_numbers.0 > 0 {
             effects += &format!(",\"engine_numbers\":{}", self.engine_numbers.0);
         }
+        let group_recipes = if self.group_recipes.is_empty() {
+            String::new()
+        } else {
+            format!(",\"group_recipes\":{}", json!(self.group_recipes))
+        };
+        let palettes = if self.palettes.is_empty() {
+            String::new()
+        } else {
+            format!(",\"palettes\":{}", json!(self.palettes))
+        };
+        let palette_links = if self.palette_links.is_empty() {
+            String::new()
+        } else {
+            format!(",\"palette_links\":{}", json!(self.palette_links))
+        };
         format!(
-            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{calendar}{timelines}{features}{preset_types}{preset_shared}{effects}{families}{curves}{masters}{keys}{controls}{midi}{midi_clock}{sound_input}{sound_follow}{deleted}}}",
+            "{{\"cues\":{},\"groups\":{},\"presets\":{}{objects}{lists}{tempo}{speeds}{patch}{places}{targets}{variables}{outputs}{pages}{plugins}{hands}{macros}{snapshots}{songs}{calendar}{timelines}{features}{preset_types}{preset_shared}{palettes}{palette_links}{group_recipes}{effects}{families}{curves}{masters}{keys}{controls}{midi}{midi_clock}{sound_input}{sound_follow}{deleted}}}",
             self.lists[&MAIN].cues.dumps(),
             Value::Object(groups),
             Value::Object(presets)
@@ -1952,9 +1974,11 @@ impl Show {
     /// Take out of a programmer what does not fit, and links to presets that are gone.
     pub fn fit(&self, hand: &mut Hand, takes: impl Fn(&Key) -> bool) {
         let gone = |e: &Entry| {
-            e.preset
-                .as_ref()
-                .is_some_and(|p| self.presets.get(p).is_none())
+            e.preset.as_ref().is_some_and(|p| {
+                self.presets.get(p).is_none()
+                    && self.palettes.get(p).is_none()
+                    && !self.group_recipes.rules.contains_key(p)
+            })
         };
         if hand.values.iter().all(|(k, e)| takes(k) && !gone(e)) {
             return;
@@ -1978,7 +2002,10 @@ impl Show {
             }
         }
         for id in show.lists.values().flat_map(|l| l.cues.linked_presets()) {
-            if show.presets.get(&id).is_none() {
+            if show.presets.get(&id).is_none()
+                && show.palettes.get(&id).is_none()
+                && !show.group_recipes.rules.contains_key(&id)
+            {
                 return Err(format!("a cue uses preset {id}, which does not exist"));
             }
         }
@@ -1986,6 +2013,63 @@ impl Show {
             let mut presets = effect.holds.presets();
             if let Some(id) = presets.find(|id| show.presets.get(id).is_none()) {
                 return Err(format!("an effect uses preset {id}, which does not exist"));
+            }
+        }
+        for (preset, units) in &show.palette_links {
+            let object = show
+                .presets
+                .get(preset)
+                .ok_or_else(|| format!("palette link in missing preset {preset}"))?;
+            for (unit, attrs) in units {
+                for (attribute, id) in attrs {
+                    if show.palettes.get(id).is_none()
+                        || own_value(&object.holds, &(unit.clone(), attribute.clone())).is_none()
+                    {
+                        return Err(format!(
+                            "invalid palette link {preset} {unit} {attribute} to {id}"
+                        ));
+                    }
+                }
+            }
+        }
+        for (id, rule) in &show.group_recipes.rules {
+            if show.groups.get(&rule.group).is_none() {
+                return Err(format!("group recipe {id} has a missing group"));
+            }
+            if let crate::recipes::Value::Linked(source) = &rule.value {
+                if show.palettes.get(source).is_none() && show.presets.get(source).is_none() {
+                    return Err(format!("group recipe {id} has a missing value source"));
+                }
+            }
+        }
+        for (at, cues) in &show.group_recipes.cues {
+            let list = show
+                .lists
+                .get(at)
+                .ok_or("group recipes have a missing list")?;
+            for (cue, ids) in cues {
+                if list.cues.number(cue).is_err()
+                    || ids
+                        .iter()
+                        .any(|id| !show.group_recipes.rules.contains_key(id))
+                {
+                    return Err(format!("invalid group recipes in cue {cue}"));
+                }
+            }
+        }
+        for (preset, rules) in &show.group_recipes.presets {
+            let object = show
+                .presets
+                .get(preset)
+                .ok_or("group recipe preset is missing")?;
+            for (rule, keys) in rules {
+                if !show.group_recipes.rules.contains_key(rule)
+                    || keys
+                        .iter()
+                        .any(|key| own_value(&object.holds, key).is_none())
+                {
+                    return Err(format!("invalid group recipe in preset {preset}"));
+                }
             }
         }
         // The preset decides if a file was edited by hand.
@@ -2048,6 +2132,18 @@ impl Show {
                 }
                 "lists" => load_lists(value, &mut show.lists)?,
                 "presets" => presets = load_presets(value)?,
+                "palettes" => {
+                    show.palettes = crate::palettes::Pools::deserialize(value)
+                        .map_err(|e| format!("palettes: {e}"))?
+                }
+                "group_recipes" => {
+                    show.group_recipes = crate::recipes::Recipes::deserialize(value)
+                        .map_err(|e| format!("group recipes: {e}"))?
+                }
+                "palette_links" => {
+                    show.palette_links = crate::palettes::Links::deserialize(value)
+                        .map_err(|e| format!("palette links: {e}"))?
+                }
                 "objects" => {
                     objects = Registers::deserialize(value).map_err(|e| format!("objects: {e}"))?;
                 }

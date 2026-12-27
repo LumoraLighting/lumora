@@ -399,3 +399,65 @@ when another show is opened.
   on the engine between desk polls may not be observed.
 - No physical MSC device has been tested. macOS/Windows output uses midir;
   Linux has no physical MIDI backend in this project.
+
+## Step 12: palettes, presets and travelling groups (draft #507)
+
+There is one Preset pool and four separate palette pools. Each has its own
+number space, 1 to 99999 with up to three decimal places. For example, 200,
+200.01, 200.1 and 200.101 are different; 0200.100 and 200.1 are the same.
+Fractional object numbers are strings in the state and show files; existing
+integers remain numbers for compatibility. IDs do not change with renumbering.
+Cues and other object numbers are unchanged.
+
+| Operator words | Action |
+| --- | --- |
+| `Store Palette Color 12` | Store the selected colour values |
+| `Store Palette Beam 80 as universal` | Store selected beam values in a shared layer |
+| `Position 12`, `Color 12`, `Beam 80` | Recall a palette from its own pool |
+| `Intensity Palette 80` | Recall an intensity palette; `Intensity 80` still means 80% |
+| `Palette Color 12 Mode Reference` | A new recall retains the palette link |
+| `Palette Beam 80 Mode Absolute` | A new recall gives just the values |
+| `Store Preset 200.1` | Store selected programmer values, including links |
+| `Store Preset 200.1 Color` | Store only the selected colour values |
+| `Preset 200.1`, `Preset 200.1 Color` | Recall a preset, or one family from it |
+| `preset-copy 200.1 200.2` | Copy to a new stable object |
+| `palette-name color 12 Green`, `palette-move color 12 12.1`, `palette-copy color 12.1 13` | Change identity's label or number; copy creates a new ID |
+| `palette-uses color 12.1`, `palette-delete color 13` | Inspect use; delete only when unused (Undo restores it) |
+| `Group 201` | Fixed selection of the members today |
+| `Group 201 Reference At 80` | Store a constant for the group, not today's fixture IDs |
+| `Group 201 Reference At 0 Thru 100` | Linear fan in group order |
+| `Store Group 201` | Replace membership with the current selection |
+| `Store Cue 15 Fade 3` | Store mixed fixed and group values with timing |
+
+Intensity is dimmer; Position is pan, tilt and pan/tilt speed; Color follows
+the engine's colour attribute family, including colour mixing and wheels;
+Beam is other supported raw attributes (including zoom). Palettes cannot
+contain effects or other objects. The existing selective, type/global,
+family and universal layers apply when storing. Reference is the default.
+Mode changes only affect new applications. For example, an Absolute Beam
+palette recalled before Store Preset becomes independent zoom; a Reference
+Color palette in the same preset follows later edits.
+
+Group recipes retain group ID, attribute and constant, fan or palette/preset
+link. Explicit fixture values win per attribute; overlapping group rules
+resolve in recorded order. Store and recall of recipe presets require the
+full applicable group to be selected, never silently widen a partial
+selection. Fixed entries and group entries can be in one preset or cue.
+An ordinary fixture selection returns to fixed mode. The group pool and
+Keyboard show reference selection. Recipes are compiled to the existing
+engine cue cache on edits; no other output path. See
+`desk/tests/group_references.rs` and `desk/tests/palettes.rs` for dry examples.
+
+Step 11's saved compound key/macro actions with bound preset IDs are read as
+explicit preset-family recalls. New `Color 12` is a real palette call.
+Raw unbound text with the old meaning needs manual conversion to
+`Preset 12 Color`. Old named stores and `use PRESET` remain valid.
+
+**Current limitations:** cue-only/bounded tracking of a group recipe, moving
+fixture-specific cue parts during a remap, deleting a cue/list containing
+recipes, deleting a preset containing recipes or palette links, and storing a
+palette from dynamic recipe values are refused rather than silently flattened.
+The general effect configuration, distribution, patch/backup transitions,
+fixed-to-reference conversion, full scoped edits and remaining persisted
+command migration still need acceptance work. Restricted users cannot mutate
+recipe/palette metadata yet. No real DMX or physical hardware was tested.

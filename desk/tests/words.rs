@@ -23,10 +23,22 @@ fn words_translate_to_actions() {
         ("At Out", vec!["dimmer 0"]),
         ("Intensity 5.5", vec!["dimmer 5.5"]),
         ("At 40 Thru 60", vec!["dimmer 40 thru 60"]),
-        ("Color 12", vec!["use-part colour 12"]),
-        ("Position 2", vec!["use-part position 2"]),
-        ("Beam 3", vec!["use-part beam 3"]),
+        ("Color 12", vec!["palette-use color 12"]),
+        ("Position 2", vec!["palette-use position 2"]),
+        ("Beam 3", vec!["palette-use beam 3"]),
         ("Preset 2", vec!["use 2"]),
+        ("Preset 200.1", vec!["use 200.1"]),
+        ("Intensity Palette 80", vec!["palette-use intensity 80"]),
+        ("Palette Position 200.1", vec!["palette-use position 200.1"]),
+        ("Store Palette Color 12", vec!["palette-save color 12"]),
+        (
+            "Store Preset 200.1 Color",
+            vec!["preset-save-part color 200.1"],
+        ),
+        (
+            "Palette Beam 80 Mode Absolute",
+            vec!["palette-mode beam 80 absolute"],
+        ),
         ("Effect 4", vec!["effect 4"]),
         (
             "Store Cue 15 Fade 3 Delay 1 only Please",
@@ -118,7 +130,7 @@ fn operator_keys_and_macros_keep_references() {
     say(&mut r, "cyan 60");
     say(&mut r, "Store Preset 12");
     say(&mut r, "Clear");
-    say(&mut r, "key F5 Group 12 Color 12");
+    say(&mut r, "key F5 Group 12 Preset 12 Color");
     say(&mut r, "renumber group 12 13");
     say(&mut r, "renumber preset 12 14");
     let keys = r.view(0).unwrap()["keys"].as_array().unwrap().clone();

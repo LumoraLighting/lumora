@@ -218,9 +218,35 @@ const LINES: &[(&str, &[&str])] = &[
     ("redo", &["redo"]),
     ("group-save NUMBER", &["Store Group 1", "Store Group 9"]),
     ("preset-save NUMBER", &["Store Preset 2", "Store Preset 9"]),
+    ("preset-save-part FAMILY NUMBER", &["Store Preset 2 Color"]),
+    ("palette-save FAMILY NUMBER", &["Store Palette Color 9"]),
+    ("palette-use FAMILY NUMBER", &["Color 9"]),
+    (
+        "palette-mode FAMILY NUMBER MODE",
+        &["Palette Color 9 Mode Absolute"],
+    ),
+    (
+        "palette-name FAMILY NUMBER NAME",
+        &["palette-name color 9 Green"],
+    ),
+    (
+        "palette-move FAMILY NUMBER TO",
+        &["palette-move color 9 10.1"],
+    ),
+    (
+        "palette-copy FAMILY NUMBER TO",
+        &["palette-copy color 9 10.1"],
+    ),
+    ("palette-delete FAMILY NUMBER", &["palette-delete color 9"]),
+    ("preset-copy NUMBER TO", &["preset-copy 2 9.1"]),
     (
         "use-part colour PRESET",
-        &["Color 1", "Color 2", "Position 2", "Beam 2"],
+        &[
+            "Preset 1 Color",
+            "Preset 2 Color",
+            "Preset 2 Position",
+            "Preset 2 Beam",
+        ],
     ),
     ("group [NUMBER] NAME", &["group 1 Front", "group 9 New"]),
     (

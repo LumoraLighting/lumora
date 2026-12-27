@@ -40,3 +40,9 @@ the Programming or Run presets and assign the jog wheel's left/right actions
 to Master or Level dial rotations as desired. No direct Blackmagic driver,
 clutch control or hardware test is included. The Speed Editor and Replay
 Editor layouts must be verified with actual hardware.
+
+Step 12 adds the Palette, Reference, Mode and Absolute programming words.
+Try `Store Palette Color 12`, `Color 12`, `Intensity Palette 80`,
+`Palette Beam 80 Mode Absolute`, `Store Preset 200.1 Color` and
+`Group 201 Reference At 80`. Decimal identifiers are entered as text.
+See the Step 12 section of Lumora's API.md for current limitations.

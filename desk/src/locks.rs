@@ -87,7 +87,7 @@ impl Thing {
     pub(crate) fn call(&self, shows: &[&Show]) -> String {
         let found = shows.iter().find_map(|show| {
             let numbered = |kind: &str, about: &crate::objects::About| {
-                format!("{kind} {} {}", about.number, about.name)
+                format!("{kind} {} {}", about.exact(), about.name)
             };
             match self {
                 Thing::Cue(list, id) => {
@@ -100,7 +100,11 @@ impl Thing {
                 }
                 Thing::List(id) => show.lists.get(id).map(crate::editor::call_list),
                 Thing::Group(id) => show.groups.get(id).map(|o| numbered("group", &o.about)),
-                Thing::Preset(id) => show.presets.get(id).map(|o| numbered("preset", &o.about)),
+                Thing::Preset(id) => show
+                    .presets
+                    .get(id)
+                    .map(|o| numbered("preset", &o.about))
+                    .or_else(|| show.palettes.get(id).map(|o| numbered("palette", &o.about))),
                 Thing::Effect(id) => show.effects.get(id).map(|o| numbered("effect", &o.about)),
                 Thing::Macro(id) => show.macros.get(id).map(|o| numbered("macro", &o.about)),
                 Thing::Snapshot(id) => show
@@ -120,7 +124,7 @@ impl Thing {
             }
             Thing::List(id) => show.lists.contains_key(id),
             Thing::Group(id) => show.groups.get(id).is_some(),
-            Thing::Preset(id) => show.presets.get(id).is_some(),
+            Thing::Preset(id) => show.presets.get(id).is_some() || show.palettes.get(id).is_some(),
             Thing::Effect(id) => show.effects.get(id).is_some(),
             Thing::Macro(id) => show.macros.get(id).is_some(),
             Thing::Snapshot(id) => show.snapshots.get(id).is_some(),
@@ -137,6 +141,9 @@ pub(crate) fn changed(old: &Show, new: &Show) -> Vec<Thing> {
         presets,
         preset_types,
         preset_shared,
+        palettes,
+        palette_links,
+        group_recipes: _,
         effects,
         macros,
         snapshots,
@@ -195,8 +202,20 @@ pub(crate) fn changed(old: &Show, new: &Show) -> Vec<Thing> {
     objects!(effects, new.effects, Thing::Effect);
     objects!(macros, new.macros, Thing::Macro);
     objects!(snapshots, new.snapshots, Thing::Snapshot);
+    let palette_ids: BTreeSet<_> = palettes
+        .iter()
+        .chain(new.palettes.iter())
+        .map(|(_, id, _)| id)
+        .collect();
+    for id in palette_ids {
+        if palettes.get(id) != new.palettes.get(id) {
+            found.push(Thing::Preset(id.clone()));
+        }
+    }
     for id in presets.ids().union(&new.presets.ids()) {
-        if presets.get(id) != new.presets.get(id)
+        if palettes.get(id) != new.palettes.get(id)
+            || palette_links.get(id) != new.palette_links.get(id)
+            || presets.get(id) != new.presets.get(id)
             || preset_types.get(id) != new.preset_types.get(id)
             || preset_shared.get(id) != new.preset_shared.get(id)
         {

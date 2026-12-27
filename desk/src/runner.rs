@@ -7199,7 +7199,7 @@ impl Runner {
         let object = |id: &String, about: &About| {
             json!({
                 "id": id,
-                "number": about.number,
+                "number": about.number_json(),
                 "name": about.name,
                 "colour": about.marks.colour,
                 "note": about.marks.note,
@@ -7355,12 +7355,14 @@ impl Runner {
             // Another each time something was edited.
             "edits": self.editor.revision(),
             "selection": numbers(selection),
+            "reference_group": self.editor.reference_group(),
             "max_steps": effects::MAX_STEPS,
             "attributes": self.editor.attributes().iter().map(attribute).collect::<Vec<_>>(),
             "cues": cues,
             "lists": lists,
             "groups": show.groups.iter().map(group).collect::<Vec<_>>(),
             "presets": presets,
+            "palettes": show.palettes.iter().map(|(family, id, p)| { let mut o = object(id, &p.about); o["family"] = json!(family.word()); o["apply_mode"] = json!(p.holds.mode); o }).collect::<Vec<_>>(),
             "effects": effects,
             "library_on": library_on.first.map(|(size, rate)| json!({ "size": size, "rate": rate })),
             "targets": show.targets.iter().map(target).collect::<Vec<_>>(),
@@ -7517,7 +7519,7 @@ impl Runner {
             if held.by.is(&who) {
                 return None;
             }
-            let object = |kind: &str, about: &About| format!("{kind} {}", about.number);
+            let object = |kind: &str, about: &About| format!("{kind} {}", about.exact());
             // What was deleted has no number, and is not listed.
             let words = match thing {
                 Thing::Cue(list, id) => {

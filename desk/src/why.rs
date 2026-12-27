@@ -46,9 +46,27 @@ impl Teller<'_> {
 
     /// `, preset 3 Blue` if the value is from one.
     fn preset(&self, id: Option<String>) -> String {
-        let preset = id.and_then(|id| self.editor.show().presets.get(&id));
-        let about = preset.map(|p| format!(", preset {} {}", p.about.number, p.about.name));
-        about.unwrap_or_default()
+        let Some(id) = id else {
+            return String::new();
+        };
+        let show = self.editor.show();
+        if let Some(p) = show.presets.get(&id) {
+            return format!(", preset {} {}", p.about.exact(), p.about.name);
+        }
+        if let Some((family, _, p)) = show.palettes.iter().find(|(_, key, _)| *key == &id) {
+            return format!(
+                ", {} palette {} {}",
+                family.word(),
+                p.about.exact(),
+                p.about.name
+            );
+        }
+        if let Some(rule) = show.group_recipes.rules.get(&id) {
+            if let Some(g) = show.groups.get(&rule.group) {
+                return format!(", group {} {} (reference)", g.about.exact(), g.about.name);
+            }
+        }
+        String::new()
     }
 
     /// The library effect that moves this attribute, if it is one.
