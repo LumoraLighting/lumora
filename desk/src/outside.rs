@@ -199,11 +199,6 @@ fn age(since: SystemTime) -> String {
 const MISSING: &str = "the link is MISSING on this computer. Type outside link URL in its terminal";
 
 impl Watch {
-    /// What is followed.
-    pub fn source(&self) -> Option<&Source> {
-        self.of.as_ref()
-    }
-
     /// Follow this, and give what there is to say about it.
     pub fn follow(
         &mut self,

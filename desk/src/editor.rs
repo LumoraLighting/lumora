@@ -3959,6 +3959,11 @@ impl Editor {
         self.keep_outputs = keep;
     }
 
+    /// Whether this is done by a song.
+    pub(crate) fn in_song(&self) -> bool {
+        self.in_song
+    }
+
     /// From now on a song is run, or with `false` it no longer is. Gives what
     /// it was.
     pub(crate) fn set_in_song(&mut self, now: bool) -> bool {

@@ -621,6 +621,8 @@ pub struct Runner {
     calendar_told: calendar::Told,
     /// The file of the outside calendar, see [`Runner::follow_outside`].
     outside: outside::Watch,
+    /// What went wrong with the link when the show got another name.
+    link_note: Option<String>,
     /// How a link is read, and within what.
     fetch: (outside_link::Fetch, outside_link::Limits),
     /// What went wrong last in one that had waited, and how many times.
@@ -983,6 +985,7 @@ impl Runner {
             wrong: (0, String::new()),
             calendar_told: calendar::Told::default(),
             outside: outside::Watch::default(),
+            link_note: None,
             fetch: (outside_link::over_https(), Default::default()),
             pages_count: since.map_or(1, |t| t.as_millis() as u64),
             link: Link::Here(Box::new(Stage::new()?)),
@@ -1578,6 +1581,17 @@ impl Runner {
 
     /// Say which show it is, so that nobody takes over the engine with another.
     pub fn set_id(&mut self, id: &str) {
+        // Saved under another name, the link and its copy go with it, and
+        // what an earlier show had under that name goes.
+        if let (Some(old), Some(links)) = (&self.id, self.links()) {
+            if old != id {
+                if let Err(e) = links.carry(old, id) {
+                    let e = format!("error: outside calendar: {e}");
+                    self.wrong = (self.wrong.0 + 1, e.clone());
+                    self.link_note = Some(e);
+                }
+            }
+        }
         self.id = Some(id.to_string());
         let edit = Edit {
             show: self.id.clone(),
@@ -2034,11 +2048,12 @@ impl Runner {
 
     /// `outside link URL` and `outside link off`. No error says the link.
     fn link_order(&mut self, words: &[&str], now_us: i64) -> Result<String, String> {
-        // Also not by way of a macro, an input or the page.
+        // Also not by way of a macro, a song, an input or the page.
         if self.dry
             || self.user.is_some()
             || self.from_input
             || self.editor.in_macro()
+            || self.editor.in_song()
             || self.editor.in_calendar()
             || !matches!(&*self.editor.made().from, "" | "terminal")
         {
@@ -2096,17 +2111,7 @@ impl Runner {
             }
             _ => None,
         };
-        let mut said = Vec::new();
-        // Saved under another name, it has the same link.
-        if let (Some(outside::Source::Link(_, old)), Some(outside::Source::Link(_, new))) =
-            (self.outside.source(), &of)
-        {
-            if let Some(links) = self.links().filter(|_| old != new) {
-                if let Err(e) = links.carry(old, new) {
-                    said.push(format!("error: outside calendar: {e}"));
-                }
-            }
-        }
+        let mut said: Vec<String> = self.link_note.take().into_iter().collect();
         let missing = self.outside.missing();
         said.extend(self.outside.follow(of, &self.fetch.0, self.fetch.1));
         if !missing && self.outside.missing() {

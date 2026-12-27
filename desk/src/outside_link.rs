@@ -62,6 +62,14 @@ pub(crate) fn check_link(link: &str) -> Result<(), String> {
     }
 }
 
+/// Remove a file, if it is there.
+fn remove(file: &Path) -> io::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// The links and last copies in the folder where the users are.
 #[derive(Debug, Clone)]
 pub(crate) struct Store(pub PathBuf);
@@ -105,27 +113,39 @@ impl Store {
         let text = serde_json::json!(all).to_string();
         write_private(&self.file(), &text).map_err(failed)?;
         if old.as_deref() != link {
-            match std::fs::remove_file(self.copy_file(show)) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(failed(e)),
-                _ => {}
-            }
+            remove(&self.copy_file(show)).map_err(failed)?;
         }
         Ok(())
     }
 
-    /// The show was saved under another name, so its link goes with it.
+    /// The show was saved under another name. Its link and copy go with it,
+    /// and take the place of what was kept under that name, if anything.
     pub fn carry(&self, from: &str, to: &str) -> Result<(), String> {
-        let Some(link) = self.link(from)? else {
+        let link = self.link(from)?;
+        // The copy goes also if the link there was the same.
+        self.set(to, None)?;
+        let failed = |e: io::Error| format!("the copy was not kept: {e}");
+        remove(&self.copy_file(to)).map_err(failed)?;
+        if let Some(link) = link {
+            self.set(to, Some(&link))?;
+        }
+        let old = self.copy_file(from);
+        let Ok(copy) = std::fs::read_to_string(&old) else {
             return Ok(());
         };
-        if self.link(to)?.is_none() {
-            self.set(to, Some(&link))?;
-            if let Ok(copy) = std::fs::read_to_string(self.copy_file(from)) {
-                let failed = |e| format!("the copy was not kept: {e}");
-                write_private(&self.copy_file(to), &copy).map_err(failed)?;
-            }
+        // As old as it was, not as if it was read now.
+        let at = std::fs::metadata(&old).and_then(|m| m.modified());
+        let new = self.copy_file(to);
+        let kept = at.and_then(|at| {
+            write_private(&new, &copy)?;
+            let file = std::fs::File::options().write(true).open(&new)?;
+            file.set_modified(at)
+        });
+        if kept.is_err() {
+            // Rather none than one that seems fresh.
+            remove(&new).map_err(failed)?;
         }
-        Ok(())
+        kept.map_err(failed)
     }
 
     /// The last copy and when it was read.

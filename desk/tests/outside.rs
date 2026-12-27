@@ -534,3 +534,70 @@ fn the_link_is_only_in_the_file_that_only_the_owner_can_read() {
         assert_eq!(mode & 0o077, 0, "{}", path.display());
     }
 }
+
+/// The files of the copies in `home`.
+fn copies(home: &Path) -> Vec<PathBuf> {
+    let all = files(home).into_iter().map(|(path, _)| path);
+    all.filter(|p| p.extension().is_some_and(|e| e == "ics"))
+        .collect()
+}
+
+#[test]
+fn saved_under_a_used_name_nothing_of_the_old_show_is_left() {
+    let (home, folder) = (Folder::new("reuse-home"), Folder::new("reuse-show"));
+    let server: Server = Arc::new(Mutex::new(Ok(ics(&[("20270301T180000Z", "Show")]).into())));
+    let mut said = String::new();
+    let mut old = linked(&home.0, "used", &server);
+    say(&mut old, &format!("outside link {LINK}"));
+    news(&mut old, &folder.show(), "read 1", &mut said);
+    drop(old);
+
+    // A show without a link takes the name.
+    let mut r = linked(&home.0, "plain", &server);
+    r.set_id("used");
+    let links = std::fs::read_to_string(home.0.join("links.json")).unwrap();
+    assert!(!links.contains("used"), "{links}");
+    assert!(copies(&home.0).is_empty());
+
+    // One with a link and a copy from two days ago takes it.
+    say(&mut r, &format!("outside link {LINK}"));
+    news(&mut r, &folder.show(), "read 1", &mut said);
+    let show = r.show();
+    drop(r);
+    // Let its thread end, so that it does not write the copy again.
+    std::thread::sleep(Duration::from_millis(200));
+    let then = std::time::SystemTime::now() - Duration::from_secs(49 * 3600);
+    let copy = copies(&home.0).remove(0);
+    let file = std::fs::File::options().write(true).open(&copy).unwrap();
+    file.set_modified(then).unwrap();
+    *server.lock().unwrap() = Err(Failed::Unreachable);
+    let mut r = linked(&home.0, "used", &server);
+    r.recover(&show, 0).unwrap();
+    r.set_id("new name");
+    news(&mut r, &folder.show(), "2 days old", &mut said);
+}
+
+#[test]
+fn a_song_cannot_set_or_forget_the_link() {
+    let home = Folder::new("song-home");
+    let server: Server = Arc::new(Mutex::new(Err(Failed::Unreachable)));
+    let mut r = linked(&home.0, "show-a", &server);
+    say(&mut r, &format!("outside link {LINK}"));
+    say(&mut r, "song add One");
+    let set = format!("song 1 do outside link {LINK}");
+    assert!(r.command(&set, 0).is_err());
+    // Nor can it be kept in a song, but a show file can be changed by hand.
+    assert!(r.command("song 1 do outside link off", 0).is_err());
+    say(&mut r, "song 1 do master 90");
+    let show = r.show().replace("master 90", "outside link off");
+    assert!(show.contains("outside link off"), "{show}");
+    r.recover(&show, 0).unwrap();
+    let told = match r.command("song go 1", 0) {
+        Ok(Reply::Text(text)) => text,
+        Ok(other) => panic!("{other:?}"),
+        Err(e) => e,
+    };
+    assert!(told.contains("only typed by itself"), "{told}");
+    let links = std::fs::read_to_string(home.0.join("links.json")).unwrap();
+    assert!(links.contains(SECRET), "{links}");
+}
