@@ -623,6 +623,8 @@ pub struct Runner {
     /// The timelines that have been played, by id, see
     /// [`Runner::run_timelines`].
     players: BTreeMap<String, Player>,
+    /// What is recorded into a timeline now.
+    recording: Option<timeline::Pass>,
     /// What the engine was last told that plays, for its backups.
     told_playing: Option<Vec<String>>,
     /// The id of the timeline whose event or macro is run now.
@@ -759,6 +761,25 @@ fn may_do(name: &str, right: Right, line: &str) -> Result<(), String> {
             needs.word(),
             right.word()
         )),
+    }
+}
+
+/// Whether these words after `timeline` start or end a recording.
+fn is_record(words: &str) -> bool {
+    let words: Vec<&str> = words.split_whitespace().collect();
+    matches!(words[..], [_, "record"] | [_, "record", "off"])
+}
+
+/// Whether what was recorded is to be in its timeline before this line is
+/// done: it takes back, saves or leaves the show, or changes a timeline.
+fn ends_recording(line: &str) -> bool {
+    let (word, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+    match word {
+        "undo" | "redo" | "restore" | "save" | "open" | "open!" | "new" | "new!" | "q" | "q!"
+        | "earlier" | "earlier!" => true,
+        "timeline" => actions::changes_timeline(line) && !is_record(rest),
+        "delete" => actions::changes_timeline(line),
+        _ => false,
     }
 }
 
@@ -1002,6 +1023,7 @@ impl Runner {
             wrong: (0, String::new()),
             calendar_told: calendar::Told::default(),
             players: BTreeMap::new(),
+            recording: None,
             told_playing: None,
             running_timeline: None,
             outside: outside::Watch::default(),
@@ -1939,7 +1961,8 @@ impl Runner {
     }
 
     pub fn is_saved(&self) -> bool {
-        self.saved == *self.editor.show()
+        self.recording.as_ref().is_none_or(|p| p.events.is_empty())
+            && self.saved == *self.editor.show()
             && self.saved_pages == self.pages
             && self.saved_hands == self.editor.hands().worth()
             && self.saved_settings == self.settings
@@ -1957,6 +1980,9 @@ impl Runner {
         if outside_link::holds(line) {
             return Err(outside_link::ONLY_TYPED.into());
         }
+        // What these work on has what was recorded.
+        let ends = !self.dry && !self.editor.in_calendar() && ends_recording(line);
+        let ended = ends.then(|| self.end_recording()).flatten();
         // The calendar is nobody who is here.
         if !self.dry && !self.editor.in_calendar() {
             let who = Person::of(self.editor.made());
@@ -1999,9 +2025,12 @@ impl Runner {
             // the engine does not take it, `listen` tries again.
             let _ = self.set_followed(now_us);
         }
-        let reply = reply?;
-        if matches!(reply, Reply::Text(_)) {
+        let mut reply = reply?;
+        if let Reply::Text(text) = &mut reply {
             self.editor.record(line, before);
+            if let Some(ended) = ended {
+                *text = format!("{ended}. {text}");
+            }
         }
         Ok(reply)
     }
@@ -2434,6 +2463,20 @@ impl Runner {
             return Ok(lines.join("\n"));
         }
         let to = match words {
+            ["record", "off"] => {
+                self.unlimited("the timelines")?;
+                if self.recording.as_ref().is_none_or(|p| p.id != id) {
+                    return Err(format!("{called} does not record"));
+                }
+                return Ok(match self.dry {
+                    true => String::new(),
+                    false => self.end_recording().unwrap_or_default(),
+                });
+            }
+            ["record"] => {
+                self.start_recording(&id, &called)?;
+                None
+            }
             ["start" | "pause" | "stop"] => None,
             ["go", time] => {
                 if let TimeSource::Track(number) = source {
@@ -2451,8 +2494,16 @@ impl Runner {
             .remove(&id)
             .filter(|p| p.source == source)
             .unwrap_or_else(|| Player::new(Running::Stopped, source));
+        let record = words[0] == "record";
+        if record {
+            self.recording = Some(timeline::Pass {
+                id: id.clone(),
+                events: Vec::new(),
+                made: self.editor.made().clone(),
+            });
+        }
         let said = match words[0] {
-            "start" => {
+            "start" | "record" => {
                 match player.state {
                     Running::Playing => {}
                     Running::Stopped => {
@@ -2468,7 +2519,10 @@ impl Runner {
                         player.state = Running::Playing;
                     }
                 }
-                format!("{called} is started")
+                match record {
+                    true => format!("{called} records"),
+                    false => format!("{called} is started"),
+                }
             }
             "pause" => {
                 if player.state == Running::Playing {
@@ -2496,8 +2550,12 @@ impl Runner {
                 format!("{called} goes to {}", Timecode::from_frame(rate, at.into()))
             }
         };
+        let records = self.recording.as_ref().is_some_and(|p| p.id == id);
         self.players.insert(id, player);
-        Ok(said)
+        Ok(match records && matches!(words[0], "pause" | "stop") {
+            true => format!("{said}. {}", self.end_recording().unwrap_or_default()),
+            false => said,
+        })
     }
 
     fn timeline_line(&self, id: &str) -> String {
@@ -2519,6 +2577,11 @@ impl Runner {
                     _ => format!("playing at {at}"),
                 }
             }
+        };
+        let recording = self.recording.as_ref().filter(|p| p.id == id);
+        let state = match recording {
+            Some(pass) => format!("{state}, recording {} events", pass.events.len()),
+            None => state,
         };
         format!(
             "{} {}: rate {}, {source}, offset {}, {state}, {} events",
@@ -2648,6 +2711,14 @@ impl Runner {
             self.halt_timeline(&id);
         }
         let mut ran = Vec::new();
+        let records = self.recording.as_ref();
+        if records.is_some_and(|p| light != Light::Has || !self.players.contains_key(&p.id)) {
+            let ended = self.end_recording();
+            ran.extend(ended.map(|text| Ran {
+                text,
+                failed: false,
+            }));
+        }
         if light != Light::Has {
             let (stop, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting)
                 .into_iter()
@@ -4498,9 +4569,16 @@ impl Runner {
         if let Some(play) = self.play(word, rest.trim()) {
             let (list, what) = play?;
             self.may_order(list, &what, now_us)?;
+            let heard = self.event_line(word, rest, list, &what);
             self.order_list(list, what, now_us)?;
-            return self.status(list, now_us).map(Reply::Text);
+            let kept = heard.and_then(|line| self.keep_event(&line));
+            let status = self.status(list, now_us)?;
+            return Ok(Reply::Text(match kept {
+                Some(kept) => format!("{status}. {kept}"),
+                None => status,
+            }));
         }
+        let mut kept = None;
         let what = match (word, rest.trim()) {
             ("r", "all") => {
                 let mut on = self.look(now_us)?.lists;
@@ -4511,6 +4589,7 @@ impl Runner {
                 for list in on {
                     self.order_list(list.number, Play::Release, now_us)?;
                 }
+                kept = self.keep_event("r all");
                 None
             }
             ("run", which) if !which.is_empty() => return self.run_macro(which, now_us),
@@ -4518,7 +4597,12 @@ impl Runner {
             ("snapshot", which)
                 if !which.is_empty() && actions::snapshot_change(which).is_none() =>
             {
-                return self.recall(which, now_us).map(Reply::Text)
+                let said = self.recall(which, now_us)?;
+                let kept = self.keep_event(&format!("snapshot {which}"));
+                return Ok(Reply::Text(match kept {
+                    Some(kept) => format!("{said}. {kept}"),
+                    None => said,
+                }));
             }
             ("song", words) if is_song_order(words) => {
                 return self.play_song(words, now_us).map(Reply::Text)
@@ -4570,7 +4654,7 @@ impl Runner {
             ("user", words) => return self.user_order(words).map(Reply::Users),
             ("midi", "") => return Ok(Reply::Text(self.midi_text())),
             ("outside", "") => return Ok(Reply::Text(self.outside_text())),
-            ("timeline", _) if !actions::changes_timeline(line) => {
+            ("timeline", words) if !actions::changes_timeline(line) || is_record(words) => {
                 return self.timeline_command(rest).map(Reply::Text)
             }
             ("timecode", "") => return Ok(Reply::Text(self.timecode_text(now_us))),
@@ -4630,7 +4714,98 @@ impl Runner {
         if let Some(what) = what {
             self.link.act(what, now_us)?;
         }
-        self.status(self.editor.list(), now_us).map(Reply::Text)
+        let status = self.status(self.editor.list(), now_us)?;
+        Ok(Reply::Text(match kept {
+            Some(kept) => format!("{status}. {kept}"),
+            None => status,
+        }))
+    }
+
+    /// An order of a cue list as an event is to do it: with the list, as an
+    /// event has no current one. `None` for a level, which is not recorded.
+    fn event_line(&self, word: &str, rest: &str, list: u64, what: &Play) -> Option<String> {
+        self.recording.as_ref()?;
+        let number = self.editor.show().lists.get(&list)?.number;
+        Some(match what {
+            Play::Level(_) => return None,
+            Play::Release => format!("r {number}"),
+            Play::Back => format!("b {number}"),
+            _ if word == "c" => format!("c {} {number}", rest.split_whitespace().next()?),
+            _ => format!("g {number}"),
+        })
+    }
+
+    /// A person has done this: keep it, if a timeline records. Gives what
+    /// there is to say about it.
+    fn keep_event(&mut self, line: &str) -> Option<String> {
+        if self.dry || !self.editor.by_person() {
+            return None;
+        }
+        let id = self.recording.as_ref()?.id.clone();
+        if self.light() != Light::Has {
+            return self.end_recording();
+        }
+        let player = self.players.get(&id)?;
+        let at = player.at;
+        let command = self.editor.event_command(line);
+        let pass = self.recording.as_mut()?;
+        let command = match command {
+            Ok(command) => command,
+            Err(e) => return Some(format!("!!! NOT RECORDED: {e}")),
+        };
+        pass.events.push(timeline::Event { at, command });
+        let there = self.editor.show().timelines.get(&id);
+        let count = there.map_or(0, |t| t.holds.events.len()) + pass.events.len();
+        if count < timeline::MAX_EVENTS {
+            return None;
+        }
+        let ended = self.end_recording().unwrap_or_default();
+        let most = timeline::MAX_EVENTS;
+        let said = format!("!!! RECORDING ENDED, as a timeline has at most {most} events. {ended}");
+        self.wrong = (self.wrong.0 + 1, said.clone());
+        // A macro says what its steps did not.
+        if self.editor.in_macro() {
+            self.skipped.push(said);
+            return None;
+        }
+        Some(said)
+    }
+
+    /// End the recording, if there is one, and give what came of it.
+    fn end_recording(&mut self) -> Option<String> {
+        let pass = self.recording.take()?;
+        if pass.events.is_empty() {
+            return Some("recording ended, with nothing recorded".into());
+        }
+        Some(self.editor.add_recorded(pass).unwrap_or_else(|e| {
+            let said = format!("!!! WHAT WAS RECORDED IS LOST: {e}");
+            self.wrong = (self.wrong.0 + 1, said.clone());
+            said
+        }))
+    }
+
+    /// `timeline NUMBER record`, for the timeline with this id.
+    fn start_recording(&mut self, id: &str, called: &str) -> Result<(), String> {
+        if let Some(who) = self.editor.calendar_kept_from() {
+            return Err(format!("{who} cannot record a timeline"));
+        }
+        self.unlimited("the timelines")?;
+        if self.light() != Light::Has {
+            return Err("this computer does not have the light".into());
+        }
+        let show = &self.editor.show().timelines;
+        if let Some(on) = self.recording.as_ref().and_then(|p| show.get(&p.id)) {
+            let number = on.about.number;
+            return Err(format!(
+                "timeline {number} records. Say timeline {number} record off first"
+            ));
+        }
+        let full = |t: &timeline::Timeline| t.events.len() >= timeline::MAX_EVENTS;
+        if show.get(id).is_some_and(|t| full(&t.holds)) {
+            let most = timeline::MAX_EVENTS;
+            return Err(format!("{called} has {most} events, which is the most"));
+        }
+        Ok(())
     }
 
     /// The cue lists that are on, as a snapshot keeps them.
@@ -5127,6 +5302,18 @@ impl Runner {
             _ if word == "aim" => self.aim(rest, now_us)?,
             _ if word == "capture" && words.is_empty() => self.capture(now_us)?,
             _ if word == "select" => self.select_floor(rest, now_us)?,
+            [which, "quantize", ref step @ ..] if word == "timeline" => {
+                let (count, unit, speed) = match step[..] {
+                    [unit] => ("1", unit, "1"),
+                    [count, unit] => (count, unit, "1"),
+                    [count, "beats", "speedmaster", speed] => (count, "beats", speed),
+                    _ => return Err(actions::wrong_use(word)),
+                };
+                let number = show::speed_number(speed)?;
+                let tempo = self.tempos(now_us)[usize::from(number - 1)];
+                let tempo = f64::from(tempo) / SPEED_UNIT;
+                self.editor.quantize_timeline(which, count, unit, tempo)?
+            }
             _ if word == "snapshot" => match actions::snapshot_change(rest) {
                 Some((which, "save")) => {
                     let on = self.on_now(now_us)?;

@@ -521,3 +521,144 @@ fn pause_and_start_on_a_standing_track_do_nothing_again() {
     assert!(ran.is_empty(), "{ran:?}");
     assert_eq!(cues(&r), before);
 }
+
+fn events(r: &mut Runner) -> Vec<String> {
+    let text = say(r, "timeline 1");
+    text.lines().skip(1).map(String::from).collect()
+}
+
+#[test]
+fn a_recording_keeps_what_a_person_does_and_undo_takes_it_back_as_one_step() {
+    let mut r = desk(&[
+        "record",
+        "g 1",
+        "macro Step",
+        "c 1 1",
+        "snapshot Look save",
+        "r all",
+        "timeline add Song rate 25",
+        "timeline 1 at 00:00:30:00 do g 2",
+    ]);
+    assert!(say(&mut r, "timeline 1 record").contains("records"));
+    assert!(pass(&mut r, 0).is_empty());
+    say(&mut r, "g");
+    assert!(play(&mut r, 1, 2).is_empty());
+    // What a person does besides does not break up the step.
+    say(&mut r, "f 1");
+    say(&mut r, "dimmer 5");
+    say(&mut r, "store 4");
+    say(&mut r, "clear");
+    r.control("osc:/go", 1.0, 0).unwrap();
+    say(&mut r, "c 3 2");
+    // What is refused is not kept, nor a level, nor what a program does.
+    assert!(r.command("c 9", 0).is_err());
+    say(&mut r, "level 50");
+    let mut place = None;
+    r.work_for("App", &mut place, 1, &["g 2".to_string()], |_| Ok(()));
+    assert!(play(&mut r, 3, 4).is_empty());
+    say(&mut r, "b 2");
+    say(&mut r, "r 2");
+    say(&mut r, "snapshot Look");
+    say(&mut r, "run Step");
+    r.work_as("Ann", "1.2.3.4", Right::Play, None, &["r all".to_string()])
+        .unwrap();
+    assert!(say(&mut r, "timeline").contains("recording 7 events"));
+    assert!(!r.is_saved());
+    // Back in time, what was recorded does not run again in this pass.
+    say(&mut r, "timeline 1 go 00:00:00:00");
+    pass(&mut r, 10 * S);
+    say(&mut r, "timeline 1 start");
+    assert!(play(&mut r, 11, 15).is_empty());
+    let said = say(&mut r, "timeline 1 record off");
+    assert!(said.contains("kept 7 recorded events"), "{said}");
+    let all = events(&mut r);
+    let expected = [
+        "at 00:00:00:00 do g 1",
+        "at 00:00:02:00 do c 3 2",
+        "at 00:00:04:00 do b 2",
+        "at 00:00:04:00 do r 2",
+        "at 00:00:04:00 do snapshot",
+        "at 00:00:04:00 do g 1",
+        "at 00:00:04:00 do r all",
+        "at 00:00:30:00 do g 2",
+    ];
+    assert_eq!(all.len(), expected.len(), "{all:?}");
+    for (event, wanted) in all.iter().zip(expected) {
+        assert!(event.contains(wanted), "{all:?}");
+    }
+    // Nothing more is kept, and one undo takes the pass back.
+    say(&mut r, "g");
+    assert_eq!(events(&mut r).len(), 8);
+    say(&mut r, "undo");
+    assert_eq!(events(&mut r).len(), 1);
+    say(&mut r, "redo");
+    assert_eq!(events(&mut r).len(), 8);
+}
+
+#[test]
+fn a_recording_ends_on_stop_without_the_light_and_when_the_timeline_is_full() {
+    let mut r = desk(&["timeline add Song rate 25"]);
+    say(&mut r, "timeline 1 record");
+    say(&mut r, "g");
+    assert!(say(&mut r, "timeline 1 stop").contains("kept 1 recorded"));
+    assert!(r.command("timeline 1 record off", 0).is_err());
+    say(&mut r, "timeline 1 record");
+    say(&mut r, "g");
+    let ran = r.run_timelines(Light::Not, S);
+    assert!(ran[0].text.contains("kept 1 recorded"), "{ran:?}");
+    // Undo during a pass ends it and takes it back.
+    say(&mut r, "timeline 1 record");
+    say(&mut r, "g");
+    say(&mut r, "undo");
+    assert_eq!(events(&mut r).len(), 2);
+    say(&mut r, "timeline 1 record");
+    let mut last = String::new();
+    for _ in 0..998 {
+        last = say(&mut r, "c 1");
+    }
+    assert!(last.contains("RECORDING ENDED"), "{last}");
+    assert_eq!(events(&mut r).len(), 1000);
+    assert!(r.command("timeline 1 record", 0).is_err());
+    // Not a macro, and not another program.
+    say(&mut r, "timeline 1 event 1 off");
+    let mut place = None;
+    let line = ["timeline 1 record".to_string()];
+    let done = r.work_for("App", &mut place, 1, &line, |_| Ok(()));
+    assert!(done["error"].is_string(), "{done}");
+    assert!(r.command("key F1 timeline 1 record", 0).is_err());
+}
+
+#[test]
+fn events_are_moved_and_quantized_to_frames_seconds_and_beats() {
+    let mut r = desk(&[
+        "timeline add Song rate 25",
+        "timeline 1 at 00:00:00:07 do g 1",
+        "timeline 1 at 00:00:01:13 do g 2",
+        "timeline 1 at 00:00:02:02 do r all",
+    ]);
+    let times = |r: &mut Runner| -> Vec<String> {
+        let all = events(r);
+        all.iter()
+            .map(|e| e[e.find("00:").unwrap()..][..11].to_string())
+            .collect()
+    };
+    say(&mut r, "timeline 1 event 1 at 00:00:03:01");
+    assert_eq!(times(&mut r), ["00:00:01:13", "00:00:02:02", "00:00:03:01"]);
+    say(&mut r, "timeline 1 quantize 5 frames");
+    assert_eq!(times(&mut r), ["00:00:01:15", "00:00:02:00", "00:00:03:00"]);
+    say(&mut r, "timeline 1 quantize 1 seconds");
+    assert_eq!(times(&mut r), ["00:00:02:00", "00:00:02:00", "00:00:03:00"]);
+    say(&mut r, "undo");
+    assert_eq!(times(&mut r), ["00:00:01:15", "00:00:02:00", "00:00:03:00"]);
+    // At 120 BPM a beat is half a second.
+    say(&mut r, "speedmaster 2 40");
+    say(&mut r, "tempo 120");
+    say(&mut r, "timeline 1 quantize 1 beats");
+    assert_eq!(times(&mut r), ["00:00:01:13", "00:00:02:00", "00:00:03:00"]);
+    say(&mut r, "timeline 1 quantize 1 beats speedmaster 2");
+    assert_eq!(times(&mut r), ["00:00:01:13", "00:00:01:13", "00:00:03:00"]);
+    for wrong in ["0 frames", "1.5 frames", "1 minutes", "nan seconds"] {
+        let line = format!("timeline 1 quantize {wrong}");
+        assert!(r.command(&line, 0).is_err(), "{line}");
+    }
+}

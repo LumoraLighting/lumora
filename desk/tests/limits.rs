@@ -668,6 +668,16 @@ const LINES: &[(&str, &[&str])] = &[
         &["timeline 1 event 1 off"],
     ),
     (
+        "timeline NUMBER event EVENT at TIME",
+        &["timeline 1 event 1 at 00:00:03:00"],
+    ),
+    (
+        "timeline NUMBER quantize COUNT frames|seconds|beats",
+        &["timeline 1 quantize 2 seconds"],
+    ),
+    ("timeline NUMBER record", &["timeline 1 record"]),
+    ("timeline NUMBER record off", &["timeline 1 record off"]),
+    (
         "timeline NUMBER source clock|TRACK",
         &["timeline 1 source 2"],
     ),

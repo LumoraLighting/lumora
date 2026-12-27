@@ -316,6 +316,54 @@ impl Player {
     }
 }
 
+/// What a person does while a timeline records. It is put into the timeline
+/// when the recording ends, so that nothing of it runs in the same pass, and
+/// Undo takes it back as one step.
+#[derive(Debug, Clone)]
+pub(crate) struct Pass {
+    /// The id of the timeline.
+    pub id: String,
+    pub events: Vec<Event>,
+    /// Who started it, for the history and Undo.
+    pub made: crate::history::Made,
+}
+
+/// The step of a quantize, in frames at `rate`: `count` of `unit`, which is
+/// `frames`, `seconds` or `beats` at `tempo`, in beats per minute.
+pub(crate) fn grid(rate: Rate, count: &str, unit: &str, tempo: f64) -> Result<f64, String> {
+    let wrong = || format!("{count} is not a number of {unit}");
+    let count: f64 = count.parse().map_err(|_| wrong())?;
+    let (num, den) = rate.per_second();
+    let second = f64::from(num) / f64::from(den);
+    let step = match unit {
+        "frames" if count.fract() == 0.0 => count,
+        "seconds" => count * second,
+        "beats" => count * second * 60.0 / tempo,
+        _ => return Err(wrong()),
+    };
+    match step >= 1.0 && step < f64::from(rate.day()) {
+        true => Ok(step),
+        false => Err("a step is a frame or more, and less than a day".into()),
+    }
+}
+
+impl Timeline {
+    /// Move each event to the nearest step from time 0, and give how many
+    /// moved. Those that come to the same time stay in their order.
+    pub(crate) fn quantize(&mut self, step: f64) -> usize {
+        let last = f64::from(self.rate.day() - 1);
+        let mut moved = 0;
+        for event in &mut self.events {
+            let at = (f64::from(event.at) / step).round() * step;
+            let at = at.round().min(last) as u32;
+            moved += usize::from(at != event.at);
+            event.at = at;
+        }
+        self.sort();
+        moved
+    }
+}
+
 /// The error for more than [`MAX_TIMELINES`].
 pub(crate) fn too_many() -> String {
     format!("a show has at most {MAX_TIMELINES} timelines")
