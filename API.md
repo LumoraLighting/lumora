@@ -135,7 +135,7 @@ outside NAME off
 - On another computer, such as a backup, the link has to be typed again. Until then the last copy on that computer is used, if it has one, and Lumora says that the link is missing.
 
 ## Timecode
-A show has ten timecode tracks. Each takes its position from one source, and timelines can follow it. `timecode` lists the tracks with where they are: none, locked, running on, stopped (the source stands still) or lost. The Timecode part on the page shows the tracks, their sources, and which timelines follow them.
+A show has ten timecode tracks. Each takes its position from one source, and timelines can follow it. `timecode` lists the tracks with where they are: none, locked, running on, stopped (the source stands still) or lost. The Timecode part on the page shows the tracks and which timelines follow them. At the computer, it also chooses each track's source, and sets its rate, offset and what happens when timecode is lost.
 
 The commands, as `help timecode` gives them:
 
@@ -203,15 +203,15 @@ timeline NUMBER go TIME
 - The rate is 23.976, 24, 25, 29.97, 29.97df or 30, and 30 without `rate`. A show has at most 100 timelines and each has at most 1000 events.
 - An event can do what a calendar entry can, but cannot start with `timeline`. Each event runs once as its time passes.
 - A marker is a name at a time and does nothing else. A timeline has at most 200 markers, and a marker name is at most 60 characters.
-- `source clock` is Lumora's own clock, and is usual. `source 3` follows timecode track 3. `offset` is added to the time of the timeline or the track.
-- `start` starts it, `pause` holds it, `start` goes on, and `stop` puts it back at the start. `go TIME` goes to a time, also when it is paused or stopped.
+- `source clock` is Lumora's own clock, and is usual. `source 3` follows timecode track 3. `offset` is added to the position of a timecode track only, so a timeline on the clock has no offset from it.
+- `start` starts it, `pause` holds it, `start` goes on, and `stop` puts it back at the start. `go TIME` goes to a time, also when it is paused or stopped, but is refused on a timeline that follows a track.
 - A jump is more than two seconds forwards, or more than a quarter of a second back. After a jump by `go` or by the timecode, the cue lists are set as if the timeline had played from the start, by their `c`, `g`, `b`, `r` and level events. Macros, snapshots and all else on the way are not run, and Lumora says what was left out.
-- On a timecode track, a timeline goes where the track is. When timecode is lost it waits, and runs on first if the track is set to.
+- On a timecode track, a timeline goes where the track is, but runs nothing until `start`. When timecode is lost it waits, and runs on first if the track is set to.
 - Timelines run on the computer that has the light. They are stopped when Lumora starts or another show is opened. A backup that takes over starts those the main computer played that follow a track, from where its own timecode is, without setting the cue lists. It says which of those on the clock it does not start, and if it does not know what was played it starts none.
 - Only the person at the computer, and users on the network who may change, can make and change timelines. A macro, song, key, input, plugin or other program cannot.
 
 ### Recording
-`timeline 1 record` starts a recording, and `timeline 1 record off` ends it. While it records, each `go`, `back`, go to a cue, `release` and snapshot recall that a person does is kept as an event at the time it has then. That includes what is typed, done from the page, keys, MIDI, OSC, or by a user on the network. A macro or song counts when a person runs it, up to its first wait. The calendar, timelines, programs and plugins do not count, nor what is refused.
+`timeline 1 record` starts the timeline as `start` does, as well as a recording. `timeline 1 record off` ends only the recording: the timeline goes on. Events that already exist run while it records. While it records, each `go`, `back`, go to a cue, `release` and snapshot recall that a person does is kept as an event at the time it has then. That includes what is typed, done from the page, keys, MIDI, OSC, or by a user on the network. A macro or song counts when a person runs it, up to its first wait. The calendar, timelines, programs and plugins do not count, nor what is refused.
 
 - The events are put in when the recording ends, so none of them runs in that pass, and one undo takes them all back.
 - A recording ends by `timeline 1 record off`, by pause or stop, by a save, open, new, quit, undo or change of a timeline, when this computer no longer has the light, and at 1000 events.
@@ -334,7 +334,7 @@ The score is from 0 to 100 and is a first proposal. It is 50 × (1 − Δu′v�
 - `network 1 off` tries Lumora, not the cables. Linux before 5.7 needs `CAP_NET_RAW` for `--second`.
 - A main computer that is started again and hears no backup within five seconds, for example because the network is down, says so and sends. If the backup still sends, both send at once.
 - Values that plugins hold on the main computer are not backed up, so there the light can differ.
-- A calendar entry that is due while only a backup has the light runs nowhere. The main computer does not run its calendar while another has the light, and `main take` takes as done all times up to then. A backup that takes over runs nothing that was due since the main computer was last heard.
+- `main take` does not run calendar entries that fell due while a backup had the light. The main computer does not run its calendar while another has the light, and `main take` takes as done all times up to then. A backup that takes over (`backup take`) does run what fell due since the main computer was last heard, if it is at most a minute late when the backup takes over, or it has `catch up` and is the latest of its kind.
 - The main computer, the backup and the engine must all be updated together, as protocol 39 (`VERSION` in `engine/src/wire.rs`). The engine refuses a desk of another version, and a main computer and a backup of another version refuse each other.
 - MTC over SysEx may use unbounded memory on macOS (`desk/src/midi.rs`).
 - Art-Net timecode takes one network card at a time on macOS.
