@@ -64,6 +64,7 @@ use crate::macros;
 use crate::masters::Scope;
 use crate::match_selection;
 use crate::midi;
+use crate::mtc;
 use crate::mvr::{self, Fixture};
 use crate::objects::{About, Marks, Object, Objects};
 use crate::osc;
@@ -548,6 +549,8 @@ pub struct Ran {
 pub struct Runner {
     /// Where the timecode tracks are.
     timecode: tracks::Running,
+    /// Where the times of the tracks count from, once MIDI gave one.
+    timecode_since: Option<Instant>,
     /// The user on the network who works now, and what each keeps.
     user: Option<String>,
     /// Whether what is done now is only tried, see [`Runner::rehearse`].
@@ -980,6 +983,7 @@ impl Runner {
             down: BTreeMap::new(),
             from_input: false,
             timecode: tracks::Running::default(),
+            timecode_since: None,
             holds: BTreeMap::new(),
             midi: midi::View::default(),
             moved: None,
@@ -2185,10 +2189,21 @@ impl Runner {
         })
     }
 
-    /// The MIDI inputs to open: for controls, and for the clock.
+    /// The MIDI inputs that are the source of a timecode track.
+    fn midi_timecode(&self) -> BTreeSet<String> {
+        let sources = self.editor.show().timecode.sources().into_iter();
+        let mtc = sources.filter_map(|source| match source {
+            Source::Mtc(name) => Some(name),
+            _ => None,
+        });
+        mtc.collect()
+    }
+
+    /// The MIDI inputs to open: for controls, the clock and timecode.
     pub fn midi_wanted(&self) -> BTreeSet<String> {
         let mut wanted = self.midi_chosen().clone();
         wanted.extend(self.midi_clock().map(String::from));
+        wanted.extend(self.midi_timecode());
         wanted
     }
 
@@ -2586,6 +2601,7 @@ impl Runner {
         if let Some(name) = clock {
             all.entry(name).or_insert((false, true, None));
         }
+        let wanted_names = self.midi_wanted();
         for input in &self.midi.inputs {
             let used = chosen.contains(&input.label);
             let (missing, why) = match &input.state {
@@ -2593,7 +2609,7 @@ impl Runner {
                 midi::State::Failed(e) => (false, Some(e.as_str())),
                 _ => (false, None),
             };
-            let wanted = used || clock == Some(input.label.as_str());
+            let wanted = wanted_names.contains(&input.label);
             if wanted || !missing {
                 all.insert(&input.label, (used, missing, why.filter(|_| wanted)));
             }
@@ -2605,10 +2621,14 @@ impl Runner {
     /// `midi`
     fn midi_text(&self) -> String {
         let mut lines: Vec<String> = self.midi.problem.iter().cloned().collect();
+        let timecode = self.midi_timecode();
         for (name, used, missing, why) in self.midi_inputs() {
             let mut used = if used { "used" } else { "not used" }.to_string();
             if self.midi_clock() == Some(name) {
                 used += ", clock";
+            }
+            if timecode.contains(name) {
+                used += ", timecode";
             }
             let state = match (missing, why) {
                 (true, _) => ", missing".to_string(),
@@ -3404,12 +3424,33 @@ impl Runner {
         self.timecode.feed(tracks, source, position, now_us);
     }
 
+    /// What the MIDI input `input` said at `at` about where it is.
+    pub fn mtc_in(&mut self, input: &str, heard: mtc::Heard, at: Instant) {
+        // A little before the first, as another input's can be earlier.
+        let second = Duration::from_secs(1);
+        let first = at.checked_sub(second).unwrap_or(at);
+        let since = *self.timecode_since.get_or_insert(first);
+        let now_us = at.saturating_duration_since(since).as_micros() as i64;
+        let source = Source::Mtc(input.into());
+        match heard.locate {
+            true => {
+                let tracks = &self.editor.show().timecode;
+                self.timecode
+                    .locate(tracks, &source, heard.position, now_us);
+            }
+            false => self.timecode_in(&source, heard.position, now_us),
+        }
+    }
+
     /// Where the timecode tracks are at `now_us`.
     pub fn timecode_tracks(&mut self, now_us: i64) -> Vec<tracks::Status> {
         self.timecode.status(&self.editor.show().timecode, now_us)
     }
 
     fn timecode_text(&mut self, now_us: i64) -> String {
+        // By the clock of what came in, if anything did.
+        let since = self.timecode_since;
+        let now_us = since.map_or(now_us, |since| since.elapsed().as_micros() as i64);
         let status = self.timecode_tracks(now_us);
         self.editor.show().timecode.lines(&status)
     }

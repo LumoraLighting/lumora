@@ -2,6 +2,10 @@
 //! wanted, and giving what they send to a channel. Nothing is ever sent to
 //! them. macOS and Windows have it, through `midir`. Elsewhere there is none.
 //!
+//! Timecode is read here, by the [`crate::mtc::Decoder`] of each input, so
+//! that only positions are queued. They have places of their own, so that
+//! however much comes, controls lose none of theirs.
+//!
 //! What touches `midir` is behind [`Backend`], so that the rest works with a
 //! made-up one.
 //!
@@ -21,12 +25,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::mtc;
+
 /// How often it looks for inputs.
 pub const LOOK: Duration = Duration::from_secs(2);
 /// The most messages that wait, besides the releases that have a place.
 pub const MAX_QUEUE: usize = 1024;
 /// The most presses with a release that has not been read.
 pub const MAX_HELD: usize = 2048;
+/// The most positions of timecode that wait, of all inputs.
+pub const MAX_TIMES: usize = 512;
+/// The most positions of timecode of one input that wait.
+pub const MAX_TIMES_EACH: usize = 16;
 /// The most inputs that are known, those that are missing too.
 pub const MAX_INPUTS: usize = 64;
 /// The most characters of the name of a device that are used.
@@ -145,6 +155,8 @@ pub enum What {
     /// The input was closed or is gone while it held this: let go of it if it
     /// is a button. It is not a move of a fader, which stays where it is.
     LetGo(Message),
+    /// The input sent timecode.
+    Timecode(mtc::Heard),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +173,7 @@ pub struct Event {
 struct Counts {
     queued: AtomicUsize,
     held: AtomicUsize,
+    times: AtomicUsize,
     dropped: AtomicU64,
 }
 
@@ -176,10 +189,18 @@ fn take_place(count: &AtomicUsize, most: usize) -> bool {
     false
 }
 
+/// Which place in the queue one has.
+enum Place {
+    Message,
+    /// The one that was kept for a release.
+    Release,
+    /// One for timecode, and one of those of its input, counted here.
+    Time(Arc<AtomicUsize>),
+}
+
 struct Queued {
     event: Event,
-    /// Whether it has the place that was kept for a release.
-    release: bool,
+    place: Place,
 }
 
 /// The end of the queue that is read.
@@ -190,9 +211,13 @@ pub struct Events {
 
 impl Events {
     fn taken(&self, queued: Queued) -> Event {
-        let count = match queued.release {
-            true => &self.counts.held,
-            false => &self.counts.queued,
+        let count = match &queued.place {
+            Place::Message => &self.counts.queued,
+            Place::Release => &self.counts.held,
+            Place::Time(input) => {
+                input.fetch_sub(1, Ordering::SeqCst);
+                &self.counts.times
+            }
         };
         count.fetch_sub(1, Ordering::SeqCst);
         queued.event
@@ -225,6 +250,9 @@ struct Link {
     counts: Arc<Counts>,
     /// What has a place kept for its release.
     held: Bits,
+    mtc: Mutex<mtc::Decoder>,
+    /// How many of its positions of timecode wait.
+    times: Arc<AtomicUsize>,
     /// Locked while a message is taken and while all is let go, so that no
     /// press can follow. Nothing waits while it has it.
     closed: Mutex<bool>,
@@ -245,12 +273,12 @@ impl Link {
         self.held[bit / 64].fetch_and(!mask, Ordering::SeqCst) & mask != 0
     }
 
-    fn send(&self, at: Instant, what: What, release: bool) {
+    fn send(&self, at: Instant, what: What, place: Place) {
         let input = self.label.clone();
         let event = Event { input, at, what };
         // There is room, as a place was taken. It fails only when nothing
         // reads any more.
-        let _ = self.queue.try_send(Queued { event, release });
+        let _ = self.queue.try_send(Queued { event, place });
     }
 
     /// Take what came. It waits only if the input is being closed, and then
@@ -261,13 +289,16 @@ impl Link {
         if *closed {
             return;
         }
+        if matches!(bytes.first(), Some(0xf0 | 0xf1)) {
+            return self.timecode(bytes, at);
+        }
         let Some(message) = read(bytes) else {
             return;
         };
         let key = message.key();
         if let Some((bit, false)) = key {
             if self.unmark(bit) {
-                return self.send(at, What::Sent(message), true);
+                return self.send(at, What::Sent(message), Place::Release);
             }
         }
         let dropped = || {
@@ -285,7 +316,23 @@ impl Link {
                 self.mark(bit);
             }
         }
-        self.send(at, What::Sent(message), false);
+        self.send(at, What::Sent(message), Place::Message);
+    }
+
+    fn timecode(&self, bytes: &[u8], at: Instant) {
+        let Some((heard, at)) = lock(&self.mtc).hear(bytes, at) else {
+            return;
+        };
+        let full = !take_place(&self.times, MAX_TIMES_EACH);
+        if full || !take_place(&self.counts.times, MAX_TIMES) {
+            if !full {
+                self.times.fetch_sub(1, Ordering::SeqCst);
+            }
+            self.counts.dropped.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        let place = Place::Time(self.times.clone());
+        self.send(at, What::Timecode(heard), place);
     }
 
     /// Take no more, and let go of all that is held.
@@ -295,7 +342,7 @@ impl Link {
         let at = Instant::now();
         for bit in 0..self.held.len() * 64 {
             if self.unmark(bit) {
-                self.send(at, What::LetGo(Message::release(bit)), true);
+                self.send(at, What::LetGo(Message::release(bit)), Place::Release);
             }
         }
     }
@@ -483,6 +530,8 @@ impl<B: Backend> Hub<B> {
                 counts: self.counts.clone(),
                 held: std::array::from_fn(|_| AtomicU64::new(0)),
                 closed: Mutex::new(false),
+                mtc: Mutex::default(),
+                times: Arc::default(),
             });
             let callback = link.clone();
             let came = Box::new(move |bytes: &[u8]| callback.came(bytes));
@@ -602,8 +651,8 @@ impl<B: Backend> Hub<B> {
 }
 
 fn channel() -> (SyncSender<Queued>, Events) {
-    // Never full: each message in it has a place in one of the two counts.
-    let (sender, queue) = mpsc::sync_channel(MAX_QUEUE + MAX_HELD);
+    // Never full: each message in it has a place in one of the three counts.
+    let (sender, queue) = mpsc::sync_channel(MAX_QUEUE + MAX_HELD + MAX_TIMES);
     let counts = Arc::default();
     (sender, Events { queue, counts })
 }
@@ -765,8 +814,9 @@ mod system {
                 Some(midi) => midi,
                 None => client()?,
             };
-            // Not used, and they can be long or come often.
-            midi.ignore(Ignore::SysexAndActiveSense);
+            // Not used, and it comes often. SysEx is let through for the full
+            // frames of timecode; all other is dropped, see `mtc.rs`.
+            midi.ignore(Ignore::ActiveSense);
             midi.connect(port, CLIENT, move |_, bytes, ()| came(bytes), ())
                 .map_err(|e| {
                     let why = format!("it cannot be opened: {e}");
