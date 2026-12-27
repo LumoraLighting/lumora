@@ -3,7 +3,7 @@
   "id": "lumora",
   "name": "Lumora",
   "shortname": "lumora",
-  "description": "Run cues, tempo, master and blackout in Lumora",
+  "description": "Run cues, master and blackout, and program Lumora through the desk API",
   "version": "0.0.0",
   "license": "GPL-3.0-only",
   "repository": "https://github.com/LumoraLighting/lumora",

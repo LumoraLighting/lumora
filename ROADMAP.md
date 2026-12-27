@@ -234,6 +234,19 @@ Keep the existing order of work. These steps refine the operator workflow after 
    - A virtual programming keyboard, with direct keys for frequent actions and a clearly labelled Shift layer. Touch, encoders and physical keys use the same actions.
    - Build on the existing Companion, MIDI and OSC connections. Companion exposes actions, state feedback, variables and encoder controls, with example layouts for programming, playback and timecode. Try Blackmagic Speed Editor and Replay Editor through Companion, including the jog wheel; hardware support must be tested. Direct keyboard control and playback do not depend on Companion.
    - MIDI Show Control: receive first, then send (maintainer, 2026-12-26)
+   - LUM-246 selection words, ranges, ordered union/subtraction and Next/Last
+   - LUM-247 value words, fanned intensities and partial preset recall
+   - LUM-248 Store Cue, independent Fade/Delay, tracking scope and Please
+   - LUM-249 compound commands, existing rights, undo and saved commands
+   - LUM-250 virtual Keyboard part and Shift layer
+   - LUM-251 physical Program keys, F12 and ordinary text-field behaviour
+   - LUM-252 Companion operator commands via the authenticated desk API
+   - LUM-253 Companion variables, rotations and programming/playback/timecode presets
+   - LUM-254 bounded MIDI Show Control decoder/encoder
+   - LUM-255 opt-in, local and rate-limited MSC input; Load not implemented
+   - LUM-256 bounded MSC output worker and test command
+   - LUM-257 MSC cue start and observed follow feedback without input echo
+   - LUM-258 documentation and verification (real MSC and Blackmagic hardware still to test)
 12. **Palettes, presets and travelling shows.** Done when the same cue can contain fixed fixtures and a festival group that changes every day.
    - Four palette pools: Intensity, Position, Color and Beam. One common preset pool, containing absolute attribute values and/or palette references. Cues can contain absolute values, palettes and presets. Preserve the existing cross-type value layers where applicable.
    - Palette and preset numbers support integers and decimals, e.g. 200 and 200.1, with exact identifiers rather than floating point, numeric ordering, stable object IDs and normal copy, move and update actions. Decimal precision remains to be decided.

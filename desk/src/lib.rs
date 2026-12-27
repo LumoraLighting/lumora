@@ -36,6 +36,7 @@ pub mod match_selection;
 pub mod mcp;
 pub mod midi;
 pub mod mix;
+pub mod msc;
 pub mod mtc;
 pub mod mvr;
 pub mod objects;
@@ -63,3 +64,5 @@ pub mod users;
 pub mod web;
 pub mod when;
 pub mod why;
+
+pub mod words;

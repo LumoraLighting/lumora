@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::mtc;
+use crate::{msc, mtc};
 
 /// How often it looks for inputs.
 pub const LOOK: Duration = Duration::from_secs(2);
@@ -157,6 +157,8 @@ pub enum What {
     LetGo(Message),
     /// The input sent timecode.
     Timecode(mtc::Heard),
+    /// A lighting MIDI Show Control command.
+    ShowControl(msc::Heard),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +176,7 @@ struct Counts {
     queued: AtomicUsize,
     held: AtomicUsize,
     times: AtomicUsize,
+    show_control: AtomicUsize,
     dropped: AtomicU64,
 }
 
@@ -192,6 +195,7 @@ fn take_place(count: &AtomicUsize, most: usize) -> bool {
 /// Which place in the queue one has.
 enum Place {
     Message,
+    ShowControl,
     /// The one that was kept for a release.
     Release,
     /// One for timecode, and one of those of its input, counted here.
@@ -213,6 +217,7 @@ impl Events {
     fn taken(&self, queued: Queued) -> Event {
         let count = match &queued.place {
             Place::Message => &self.counts.queued,
+            Place::ShowControl => &self.counts.show_control,
             Place::Release => &self.counts.held,
             Place::Time(input) => {
                 input.fetch_sub(1, Ordering::SeqCst);
@@ -287,6 +292,14 @@ impl Link {
         let at = Instant::now();
         let closed = lock(&self.closed);
         if *closed {
+            return;
+        }
+        if let Some(heard) = msc::read(bytes) {
+            if take_place(&self.counts.show_control, 32) {
+                self.send(at, What::ShowControl(heard), Place::ShowControl);
+            } else {
+                self.counts.dropped.fetch_add(1, Ordering::SeqCst);
+            }
             return;
         }
         if matches!(bytes.first(), Some(0xf0 | 0xf1)) {
@@ -652,7 +665,7 @@ impl<B: Backend> Hub<B> {
 
 fn channel() -> (SyncSender<Queued>, Events) {
     // Never full: each message in it has a place in one of the three counts.
-    let (sender, queue) = mpsc::sync_channel(MAX_QUEUE + MAX_HELD + MAX_TIMES);
+    let (sender, queue) = mpsc::sync_channel(MAX_QUEUE + MAX_HELD + MAX_TIMES + 32);
     let counts = Arc::default();
     (sender, Events { queue, counts })
 }

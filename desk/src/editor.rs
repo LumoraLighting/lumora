@@ -3803,6 +3803,15 @@ impl Editor {
 
     /// Whether a key or a button can do this later.
     fn can_wait(&self, line: &str) -> Result<(), String> {
+        if let Some(commands) = crate::words::translate(line)? {
+            return commands
+                .iter()
+                .try_for_each(|line| self.can_wait_plain(line));
+        }
+        self.can_wait_plain(line)
+    }
+
+    fn can_wait_plain(&self, line: &str) -> Result<(), String> {
         let word = line.split_whitespace().next().unwrap_or_default();
         if word == "wait" {
             return Err("only a macro can wait. Make a macro with it, and use run here".into());
@@ -4926,7 +4935,7 @@ impl Editor {
             ("groups", []) => Ok(self.groups()),
             ("presets", []) => Ok(self.presets()),
             ("effects", []) => Ok(self.effects()),
-            ("group", [_, ..]) => {
+            ("group" | "group-save", [_, ..]) => {
                 let kinds = self.kinds.clone();
                 self.edit(|s, selection, _| s.group(rest, selection, &kinds))
             }
@@ -4962,13 +4971,17 @@ impl Editor {
             ("sort", [axis @ ("x" | "y" | "z")]) => self.sort(axis, false),
             ("sort", [axis @ ("x" | "y" | "z"), "down"]) => self.sort(axis, true),
             ("sort", _) => Err(actions::wrong_use("sort")),
-            ("preset", [_, ..]) => {
+            ("preset" | "preset-save", [_, ..]) => {
                 let kinds = self.kinds.clone();
                 self.edit(|s, _, _| s.preset(rest, &kinds))
             }
             ("use", [_, ..]) => {
                 let kinds = self.kinds.clone();
-                self.edit(|s, selection, _| s.recall(rest, selection, &kinds))
+                self.edit(|s, selection, _| s.recall(rest, selection, &kinds, None))
+            }
+            ("use-part", [part @ ("colour" | "position" | "beam"), number]) => {
+                let kinds = self.kinds.clone();
+                self.edit(|s, selection, _| s.recall(number, selection, &kinds, Some(part)))
             }
             ("patch", []) => Ok(self.patch_list()),
             ("types", []) => Ok(self.type_list()),
@@ -5504,6 +5517,10 @@ impl Editor {
             }
             ("release", [time]) => self.edit(|s, _, _| s.release(time, s.list)),
             ("release", [time, list]) => self.edit(|s, _, _| s.release(time, s.find_list(list)?)),
+            ("time", [number, "delay", time]) => {
+                let default = self.fade;
+                self.edit(|s, _, _| s.cue_delay(number, time, default))
+            }
             ("time", [number, times @ ..])
                 if (1..=3).contains(&times.len())
                     && times[0].starts_with(|c: char| !c.is_alphabetic()) =>
@@ -8935,7 +8952,61 @@ impl Editor {
     }
 
     fn select(&mut self, rest: &str) -> Result<String, String> {
-        self.selection = self.find_units(rest)?;
+        let words: Vec<_> = rest.split_whitespace().collect();
+        let selection = match words.as_slice() {
+            ["next" | "last"] => {
+                let reverse = words[0] == "last";
+                let all: Vec<_> = self.units.values().cloned().collect();
+                if all.is_empty() {
+                    return Err("no patched units".into());
+                }
+                let at = self
+                    .selection
+                    .first()
+                    .and_then(|id| all.iter().position(|u| u == id));
+                let at = at.map_or(if reverse { all.len() - 1 } else { 0 }, |i| {
+                    if reverse {
+                        (i + all.len() - 1) % all.len()
+                    } else {
+                        (i + 1) % all.len()
+                    }
+                });
+                vec![all[at].clone()]
+            }
+            _ if words.iter().any(|w| matches!(*w, "minus" | "plus")) => {
+                let mut selected = Vec::new();
+                let mut remove = false;
+                let mut from = 0;
+                for (i, word) in words
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .chain(std::iter::once((words.len(), "plus")))
+                {
+                    if !matches!(word, "minus" | "plus") {
+                        continue;
+                    }
+                    if from == i {
+                        return Err(format!("wrong use of {word}"));
+                    }
+                    let found = self.find_units(&words[from..i].join(" "))?;
+                    if remove {
+                        selected.retain(|id| !found.contains(id));
+                    } else {
+                        for id in found {
+                            if !selected.contains(&id) {
+                                selected.push(id);
+                            }
+                        }
+                    }
+                    remove = word == "minus";
+                    from = i + 1;
+                }
+                selected
+            }
+            _ => self.find_units(rest)?,
+        };
+        self.selection = selection;
         Ok(match self.selection.is_empty() {
             true => "no units selected".into(),
             false => format!("{} selected", amount(&self.selected())),
@@ -10794,7 +10865,13 @@ impl State {
     }
 
     /// Put a preset in the programmer for the selected units.
-    fn recall(&mut self, word: &str, units: &[String], kinds: &Kinds) -> Result<String, String> {
+    fn recall(
+        &mut self,
+        word: &str,
+        units: &[String],
+        kinds: &Kinds,
+        part: Option<&str>,
+    ) -> Result<String, String> {
         let id = self.show.presets.find(word)?;
         let object = self.show.presets.get(&id).ok_or("the preset is gone")?;
         let (name, preset) = (&object.about.name, &object.holds);
@@ -10823,6 +10900,11 @@ impl State {
                 std::iter::once(name.clone()).chain(more.into_iter().flatten())
             });
             for attribute in names {
+                let plain = effects::split(&attribute).map_or(attribute.as_str(), |(a, _)| a);
+                let plain = cells::plain(plain).0;
+                if part.is_some_and(|part| cues::group_of(&plain) != part) {
+                    continue;
+                }
                 let attribute = &attribute;
                 // Values for a cell go only there, the others where they fit.
                 let keys: Vec<Key> = match cells::plain(attribute) {
@@ -11035,6 +11117,43 @@ impl State {
     /// Keep the things in a command by their id. A cue without a list is of
     /// the one that is worked with now.
     fn keep_ids(&self, line: &str) -> Result<Line, String> {
+        if let Some(commands) = crate::words::translate(line)? {
+            if let [command] = commands.as_slice() {
+                return self.keep_ids_plain(command);
+            }
+            // Keep the compound operator grammar intact, but retain references
+            // to groups, presets and effects by their stable IDs.
+            let words: Vec<_> = line.split_whitespace().collect();
+            let mut pieces = Vec::new();
+            let mut at = 0;
+            while at < words.len() {
+                let keyword = words[at].to_ascii_lowercase();
+                let next = words.get(at + 1).filter(|n| n.parse::<u64>().is_ok());
+                let reference = match (keyword.as_str(), next) {
+                    ("group", Some(n)) => Some(Piece::Group(self.show.groups.find(n)?)),
+                    ("color" | "position" | "beam" | "preset", Some(n)) => {
+                        Some(Piece::Preset(self.show.presets.find(n)?))
+                    }
+                    ("effect", Some(n)) => Some(Piece::Effect(self.show.effects.find(n)?)),
+                    _ => None,
+                };
+                if let Some(reference) = reference {
+                    if keyword != "group" {
+                        pieces.push(Piece::Text(words[at].into()));
+                    }
+                    pieces.push(reference);
+                    at += 2;
+                } else {
+                    pieces.push(Piece::Text(words[at].into()));
+                    at += 1;
+                }
+            }
+            return Ok(pieces);
+        }
+        self.keep_ids_plain(line)
+    }
+
+    fn keep_ids_plain(&self, line: &str) -> Result<Line, String> {
         let words: Vec<&str> = line.split_whitespace().collect();
         let show = &self.show;
         let say = |words: &[&str]| Piece::Text(words.join(" "));
@@ -11057,6 +11176,10 @@ impl State {
             ["list", rest @ ..] if rest.len() == 1 || self.find_list(&rest.join(" ")).is_ok() => {
                 vec![say(&["list"]), list(&rest.join(" "))?]
             }
+            ["use-part", part, number] => vec![
+                say(&["use-part", part]),
+                Piece::Preset(show.presets.find(number)?),
+            ],
             ["use", rest @ ..] if !rest.is_empty() => {
                 vec![
                     say(&["use"]),
@@ -11407,7 +11530,12 @@ impl State {
     }
 
     fn set_key(&mut self, key: &str, line: &str) -> Result<String, String> {
-        let key = keys::name(key)?;
+        // Old shows may still have F12. Let their binding be removed.
+        let key = if key.eq_ignore_ascii_case("F12") && line == "off" {
+            "F12".to_string()
+        } else {
+            keys::name(key)?
+        };
         let old = self.show.keys.0.get(&key).cloned();
         let was = old.map(|old| self.key_does(&old));
         if line == "off" {
@@ -13208,6 +13336,19 @@ impl State {
         let timing = timing(times, old)?;
         self.cues().set_timing(&id, Some(timing)).map_err(text)?;
         Ok(format!("time set for cue {number}"))
+    }
+
+    fn cue_delay(
+        &mut self,
+        number: &str,
+        time: &str,
+        default: FadeSettings,
+    ) -> Result<String, String> {
+        let id = self.cue(number)?;
+        let mut timing = self.cues().timing(&id).map_err(text)?.unwrap_or(default);
+        timing.delay_us = seconds(time)?;
+        self.cues().set_timing(&id, Some(timing)).map_err(text)?;
+        Ok(format!("delay set for cue {number}"))
     }
 
     /// For `what` alone: an attribute, or one of the [`GROUPS`].

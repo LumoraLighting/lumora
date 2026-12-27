@@ -615,3 +615,12 @@ fn pages_get_only_what_has_changed() {
     assert!(looks.load(SeqCst) - before <= most);
     assert!(get(port, "/state?since=x").contains(" 400 "));
 }
+
+#[test]
+fn operator_keyboard_is_served_and_registered() {
+    let html = include_str!("../ui/canvas.html");
+    assert!(html.contains("keyboard.js"));
+    assert!(html.contains("program-keys"));
+    assert!(include_str!("../ui/parts.js").contains("make: programKeyboard"));
+    assert!(include_str!("../src/web.rs").contains("/keyboard.js"));
+}

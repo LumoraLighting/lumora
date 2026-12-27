@@ -1656,3 +1656,16 @@ fn older_files_of_users_open() {
         assert!(e.contains("users.json") && !e.contains(&key), "{e}");
     }
 }
+
+#[test]
+fn compound_operator_line_respects_unit_limits_and_rolls_back() {
+    let (mut r, home) = limited("operator_words");
+    typed_all(&mut r, &home, &SHOW);
+    typed_all(&mut r, &home, &["user Bo units Front"]);
+    run(&mut r, "Bo", &["Fixture 1 At 20"]).unwrap();
+    let before = state(&mut r, "Bo");
+    assert!(run(&mut r, "Bo", &["Fixture 1 Plus 2 At 90"]).is_err());
+    let after = state(&mut r, "Bo");
+    assert_eq!(before["selection"], after["selection"]);
+    assert_eq!(before["units"], after["units"]);
+}

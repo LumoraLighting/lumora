@@ -670,6 +670,12 @@ pub struct Runner {
     holds: BTreeMap<String, BTreeSet<Arc<str>>>,
     /// The MIDI inputs of the computer, as they were last told.
     midi: midi::View,
+    // Machine-local, never restored from a show.
+    msc_inputs: BTreeMap<String, u8>,
+    msc_last: BTreeMap<String, Instant>,
+    msc_send: Option<(String, u8)>,
+    msc_output: Option<crate::msc::Output>,
+    msc_seen: BTreeMap<u64, Option<String>>,
     /// What moved last on a used MIDI input, and on which.
     moved: Option<Moved>,
     /// What was said to be wrong with MIDI, and still is.
@@ -1081,6 +1087,11 @@ impl Runner {
             timecode_since: None,
             holds: BTreeMap::new(),
             midi: midi::View::default(),
+            msc_inputs: BTreeMap::new(),
+            msc_last: BTreeMap::new(),
+            msc_send: None,
+            msc_output: None,
+            msc_seen: BTreeMap::new(),
             moved: None,
             midi_said: BTreeSet::new(),
             sound: sound::View::default(),
@@ -2001,8 +2012,73 @@ impl Runner {
             && self.saved_settings == self.settings
     }
 
-    /// Run one command line. A failed command changes nothing.
+    /// Run one command line. Operator compounds are applied atomically.
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
+        self.command_words(line, now_us, true)
+    }
+
+    fn command_words(&mut self, line: &str, now_us: i64, record: bool) -> Result<Reply, String> {
+        let single = |this: &mut Self, line: &str| {
+            if record {
+                this.command_plain(line, now_us)
+            } else {
+                this.one(line, now_us)
+            }
+        };
+        let Some(lines) = crate::words::translate(line)? else {
+            return single(self, line);
+        };
+        if let [one] = lines.as_slice() {
+            return single(self, one);
+        }
+
+        // All operator words in one line are one edit. Use the existing trial
+        // machinery to keep all changes local until every action succeeds.
+        let was = self.editor.trial();
+        let before = self.editor.revision();
+        let gesture = self.editor.gesture();
+        let dry = self.dry;
+        let (unsent, tried) = (self.unsent, self.tried);
+        if !dry {
+            (self.dry, self.unsent, self.tried) = (true, false, before);
+            if !self.editor.in_calendar() {
+                let who = Person::of(self.editor.made());
+                self.editor.locks.seen(&who);
+            }
+        }
+        if gesture.is_none() {
+            self.macros_run += 1;
+            self.editor.set_gesture(Some((1 << 63) + self.macros_run));
+        }
+        let result: Result<String, String> = lines.iter().try_fold(String::new(), |_, command| {
+            self.editor.set_what(command);
+            match self.one(command, now_us)? {
+                Reply::Text(text) => Ok(text),
+                _ => Err("not a programming command".into()),
+            }
+        });
+        if record && result.is_ok() {
+            self.editor.record(line, before);
+        }
+        self.editor.set_gesture(gesture);
+        self.dry = dry;
+        if let Err(error) = &result {
+            self.editor.end_trial(was);
+            (self.unsent, self.tried) = (unsent, tried);
+            return Err(format!("{error}. Nothing was done"));
+        }
+        if !dry {
+            (self.unsent, self.tried) = (unsent, tried);
+            if let Err(error) = self.tell(now_us, false) {
+                self.editor.end_trial(was);
+                self.sent = Sent::default();
+                return Err(error);
+            }
+        }
+        result.map(Reply::Text)
+    }
+
+    fn command_plain(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         // Before anything keeps the line, as a link is a secret.
         let words: Vec<&str> = line.split_whitespace().collect();
         if let ["outside", link, rest @ ..] = &words[..] {
@@ -3349,7 +3425,215 @@ impl Runner {
         let mut wanted = self.midi_chosen().clone();
         wanted.extend(self.midi_clock().map(String::from));
         wanted.extend(self.midi_timecode());
+        wanted.extend(self.msc_inputs.keys().cloned());
         wanted
+    }
+
+    /// Install a MIDI output worker, e.g. a simulated device for tests.
+    pub fn set_msc_output(&mut self, output: crate::msc::Output) {
+        self.msc_output = Some(output);
+    }
+
+    fn msc_go(&self, cue: &str, list: Option<&str>) -> Result<(), String> {
+        let (name, device) = self.msc_send.as_ref().ok_or("MSC output is off")?;
+        let packet = crate::msc::go(*device, cue, list).ok_or("invalid MSC cue or list")?;
+        self.msc_output
+            .as_ref()
+            .ok_or("MSC output is off")?
+            .send(name, packet)
+    }
+
+    /// Look for newly started cues, including automatic follows.
+    pub fn follow_msc(&mut self, now_us: i64) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.msc_send.is_none() {
+            return errors;
+        }
+        if let Some(output) = &self.msc_output {
+            errors.extend(output.errors());
+        }
+        if self.light() != Light::Has {
+            if let Some(output) = self.msc_output.as_mut() {
+                output.cancel();
+            }
+            self.msc_seen.clear();
+            return errors;
+        }
+        let Ok(look) = self.look(now_us) else {
+            return errors;
+        };
+        // Establish a fresh baseline after taking the light. Do not send all
+        // cues that were already on stage.
+        let empty = self.msc_seen.is_empty();
+        for list in look.lists {
+            let old = self.msc_seen.insert(list.number, list.current.clone());
+            if empty || old.as_ref() == Some(&list.current) {
+                continue;
+            }
+            if let Some((show, cue)) = list.current.as_ref().and_then(|id| {
+                self.editor
+                    .show()
+                    .lists
+                    .get(&list.number)
+                    .and_then(|l| l.cues.number(id).ok().map(|cue| (l.number, cue)))
+            }) {
+                errors.extend(self.msc_go(cue, Some(&show.to_string())).err());
+            }
+        }
+        errors
+    }
+
+    /// Local, opt-in MIDI Show Control. Never controlled by an app or a macro.
+    fn msc_order(&mut self, rest: &str) -> Result<String, String> {
+        if self.dry
+            || self.user.is_some()
+            || self.from_input
+            || self.editor.in_macro()
+            || self.editor.in_song()
+            || self.editor.in_calendar()
+            || !matches!(&*self.editor.made().from, "" | "terminal")
+        {
+            return Err("only the local terminal can configure MSC".into());
+        }
+        if rest == "msc send off" {
+            if let Some(output) = self.msc_output.as_mut() {
+                output.cancel();
+            }
+            self.msc_send = None;
+            self.msc_seen.clear();
+            return Ok("MSC output off".into());
+        }
+        if let Some(rest) = rest.strip_prefix("msc send ") {
+            let (name, value) = rest
+                .rsplit_once(' ')
+                .ok_or("midi msc send NAME DEVICE|off")?;
+            if let Some(output) = self.msc_output.as_mut() {
+                output.cancel();
+            }
+            if value == "off" {
+                self.msc_send = None;
+                return Ok("MSC output off".into());
+            }
+            let device = value
+                .parse::<u8>()
+                .ok()
+                .filter(|n| *n <= 127)
+                .ok_or("MSC device is 0 to 127")?;
+            if name.is_empty() || name.len() > midi::MAX_NAME * 4 {
+                return Err("give a MIDI output name".into());
+            }
+            if self.msc_output.is_none() {
+                self.msc_output = Some(crate::msc::Output::with_backend(crate::msc::computer)?);
+            }
+            self.msc_seen = self
+                .look(0)?
+                .lists
+                .into_iter()
+                .map(|l| (l.number, l.current))
+                .collect();
+            self.msc_send = Some((name.to_string(), device));
+            return Ok(format!("MSC output {name}: device {device}"));
+        }
+        if let Some(cue) = rest.strip_prefix("msc test ") {
+            if self.light() != Light::Has {
+                return Err("only the computer with the light can send MSC".into());
+            }
+            self.msc_go(cue, None)?;
+            return Ok(format!("MSC test cue {cue} queued"));
+        }
+        let (name, value) = rest
+            .rsplit_once(" msc ")
+            .ok_or("midi NAME msc DEVICE|off")?;
+        if name.is_empty() || name.len() > midi::MAX_NAME * 4 {
+            return Err("give a MIDI input name".into());
+        }
+        if value == "off" {
+            self.msc_inputs.remove(name);
+            self.msc_last.remove(name);
+            return Ok(format!("MSC off for {name}"));
+        }
+        let device = value
+            .parse::<u8>()
+            .ok()
+            .filter(|n| *n <= 127)
+            .ok_or("MSC device is 0 to 127")?;
+        if self.msc_inputs.len() >= midi::MAX_INPUTS && !self.msc_inputs.contains_key(name) {
+            return Err("too many MSC inputs".into());
+        }
+        self.msc_inputs.insert(name.to_string(), device);
+        self.msc_last.remove(name);
+        Ok(format!("MSC on for {name}, device {device}"))
+    }
+
+    /// MIDI from a chosen input. Unknown devices and stale messages do nothing.
+    pub fn msc_in(
+        &mut self,
+        name: &str,
+        heard: crate::msc::Heard,
+        at: Instant,
+        now_us: i64,
+    ) -> Result<(), String> {
+        use crate::msc::{Command, ALL};
+        let Some(&device) = self.msc_inputs.get(name) else {
+            return Ok(());
+        };
+        if (heard.device != device && heard.device != ALL)
+            || self.light() != Light::Has
+            || at.elapsed() > Duration::from_secs(1)
+            || self
+                .msc_last
+                .get(name)
+                .is_some_and(|last| at.saturating_duration_since(*last) < Duration::from_millis(40))
+        {
+            return Ok(());
+        }
+        self.msc_last.insert(name.to_string(), at);
+        let list = match heard.list {
+            Some(number) => {
+                let shown = number
+                    .as_str()
+                    .parse::<u64>()
+                    .map_err(|_| "invalid MSC list")?;
+                self.editor.show().list(shown).ok_or("no such MSC list")?
+            }
+            None => self.editor.list(),
+        };
+        let cue = match heard.cue {
+            Some(number) => Some(
+                self.editor.show().lists[&list]
+                    .cues
+                    .find_number(number.as_str())
+                    .map_err(text)?
+                    .ok_or("no such MSC cue")?,
+            ),
+            None => None,
+        };
+        match heard.command {
+            Command::Go => {
+                self.link
+                    .act(Do::List(list, cue.map_or(Play::Go, Play::Goto)), now_us)?;
+                // Never echo a received MSC Go as another MSC Go.
+                let current = self
+                    .look(now_us)?
+                    .lists
+                    .into_iter()
+                    .find(|l| l.number == list);
+                if let Some(current) = current {
+                    self.msc_seen.insert(list, current.current);
+                }
+                Ok(())
+            }
+            Command::Stop | Command::Resume => {
+                // Pause is global in the present playback engine, after
+                // validating any cue/list included by the sender.
+                let paused = self.look(now_us)?.paused;
+                if paused != (heard.command == Command::Stop) {
+                    self.link.act(Do::Pause, now_us)?;
+                }
+                Ok(())
+            }
+            Command::Load => Err("MSC Load is not supported by this engine".into()),
+        }
     }
 
     /// Say where the MIDI clock is, as [`Do::Sync`]. One that came more than a
@@ -3979,6 +4263,14 @@ impl Runner {
     /// `midi`
     fn midi_text(&self) -> String {
         let mut lines: Vec<String> = self.midi.problem.iter().cloned().collect();
+        lines.extend(
+            self.msc_inputs
+                .iter()
+                .map(|(name, device)| format!("MSC {name}: device {device}")),
+        );
+        if let Some((name, device)) = &self.msc_send {
+            lines.push(format!("MSC output {name}: device {device}"));
+        }
         let timecode = self.midi_timecode();
         for (name, used, missing, why) in self.midi_inputs() {
             let mut used = if used { "used" } else { "not used" }.to_string();
@@ -4379,6 +4671,11 @@ impl Runner {
     /// Whether this line can change what can be locked, other than by a macro
     /// or a song.
     fn may_change(&self, line: &str) -> bool {
+        if let Ok(Some(lines)) = crate::words::translate(line) {
+            if lines.len() > 1 || lines.first().is_some_and(|l| l != line) {
+                return lines.iter().any(|l| self.may_change(l));
+            }
+        }
         let words: Vec<&str> = line.split_whitespace().collect();
         let line = words.join(" ");
         let Some(&word) = words.first() else {
@@ -4447,9 +4744,43 @@ impl Runner {
 
     /// An order for a cue list, unless it is only tried.
     fn order_list(&mut self, list: u64, what: Play, now_us: i64) -> Result<(), String> {
-        match self.dry {
-            true => self.unsent = true,
-            false => drop(self.link.act(Do::List(list, what), now_us)?),
+        if self.dry {
+            self.unsent = true;
+            return Ok(());
+        }
+        let observe = self.msc_send.is_some() && self.light() == Light::Has;
+        let starts = matches!(&what, Play::Go | Play::Back | Play::Goto(_));
+        let goto = matches!(&what, Play::Goto(_));
+        let before = if observe && starts {
+            self.look(now_us)
+                .ok()
+                .and_then(|look| look.lists.into_iter().find(|l| l.number == list))
+                .and_then(|l| l.current)
+        } else {
+            None
+        };
+        self.link.act(Do::List(list, what), now_us)?;
+        if observe && starts {
+            if let Ok(look) = self.look(now_us) {
+                if let Some(current) = look.lists.into_iter().find(|l| l.number == list) {
+                    self.msc_seen.insert(list, current.current.clone());
+                    if (goto || current.current != before) && current.current.is_some() {
+                        if let Some((number, cue)) = current.current.as_ref().and_then(|id| {
+                            self.editor
+                                .show()
+                                .lists
+                                .get(&list)
+                                .and_then(|l| l.cues.number(id).ok().map(|cue| (l.number, cue)))
+                        }) {
+                            // Playback has succeeded; a failed enqueue must
+                            // never tell the operator that Go itself failed.
+                            if let Err(e) = self.msc_go(cue, Some(&number.to_string())) {
+                                self.wrong = (self.wrong.0 + 1, e);
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -4661,7 +4992,7 @@ impl Runner {
         if self.from_input && !input_may(line) {
             return Err("an input cannot do this".into());
         }
-        match self.one(line, now_us)? {
+        match self.command_words(line, now_us, false)? {
             Reply::Text(_) => Ok(None),
             _ => Err("a macro cannot do this".into()),
         }
@@ -5014,6 +5345,9 @@ impl Runner {
             }
             ("user", words) => return self.user_order(words).map(Reply::Users),
             ("midi", "") => return Ok(Reply::Text(self.midi_text())),
+            ("midi", rest) if rest.contains(" msc ") || rest.starts_with("msc ") => {
+                return self.msc_order(rest).map(Reply::Text);
+            }
             ("outside", "") => return Ok(Reply::Text(self.outside_text())),
             ("timeline", words) if !actions::changes_timeline(line) || is_record(words) => {
                 return self.timeline_command(rest, now_us).map(Reply::Text)

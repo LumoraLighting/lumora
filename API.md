@@ -349,3 +349,53 @@ Calendar, outside calendars, timecode and timelines have not been tried in these
 
 ## How safe it is
 Only programs on the same computer can connect, and no web page from elsewhere can. The keys are in `apps.json` in Lumora's own folder, `.lumora` in your home folder. They tell the programs apart and hold each to what it may do. They do not protect against harmful programs that run as you on the same computer, because those can read your files and use the control page.
+
+## Operator words (step 11)
+
+The terminal, page and authenticated desk API accept case-insensitive
+programming words. One compound line is one edit; a refused subcommand rolls
+back its local edit. The same app rights and restrictions apply as for the
+underlying actions.
+
+- `Fixture 101 Thru 110 Plus 120 Minus 105 At 80`, `Group 5`,
+  `Next`, `Last` (walk the patched fixtures in number order).
+- `At Full`, `At Out`, `Intensity 80`, `At 40 Thru 60`.
+- `Color 12`, `Position 12`, `Beam 12` recall only that family from
+  preset 12. `Preset 12` recalls it all. `Effect 4` recalls effect 4.
+  Real palettes and decimal preset identifiers are step 12.
+- `Store Group 5`, `Store Preset 12` save numbered objects. Existing
+  named commands `group 5 Front` and `preset 12 Warm` still save.
+- `Store Cue 15 Fade 3 Delay 1 only`, `Cue 15 Fade 4`,
+  `Cue 15 Delay 2`, `Update`, `Clear`, `Undo`. Optional `Please`
+  at the end of a command; no extra confirmation state.
+
+The page has a **Keyboard** part and a **Program keys** switch (F12 when
+available). When switched on, letter keys enter words, digits enter numbers,
+Shift gives the second layer, Enter submits, Backspace removes a word,
+Escape cancels the typed line. Text fields keep normal typing.
+
+Companion 0.4 adds programming through POST /api/run with an app key stored
+in a private local file, plus typed-line, last-reply and timecode variables.
+Install the package in the usual way. Playback and rotary controls do not
+require the API key. Speed Editor and Replay Editor hardware is not tested.
+
+### MIDI Show Control
+
+Machine-local terminal only, not a remote API or macro; off at startup and
+when another show is opened.
+
+- `midi NAME msc DEVICE` enables an input (device 0–127);
+  `midi NAME msc off` disables it.
+- `midi msc send NAME DEVICE` chooses an output; `midi msc send off`
+  disables sending; `midi msc test CUE` queues one Go.
+- Lighting format and all-call Go, Stop, Resume, and Load are recognized.
+  Go selects a valid cue/list; Stop and Resume idempotently pause/resume
+  global playback after validating any addressed cue/list. Load is rejected
+  explicitly (the engine has no separate next-cue load).
+- Only the desk with the light acts or sends. Received Go is not echoed.
+  Local cue starts and observed follow transitions send cue and list
+  numbers. An output that fails is reported and retried at the next send;
+  missed Go messages are never replayed. Rapid transitions made directly
+  on the engine between desk polls may not be observed.
+- No physical MSC device has been tested. macOS/Windows output uses midir;
+  Linux has no physical MIDI backend in this project.

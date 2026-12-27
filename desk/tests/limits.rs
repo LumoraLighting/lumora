@@ -216,6 +216,12 @@ const LINES: &[(&str, &[&str])] = &[
     ("undo", &["undo"]),
     ("undo all", &["undo all"]),
     ("redo", &["redo"]),
+    ("group-save NUMBER", &["Store Group 1", "Store Group 9"]),
+    ("preset-save NUMBER", &["Store Preset 2", "Store Preset 9"]),
+    (
+        "use-part colour PRESET",
+        &["Color 1", "Color 2", "Position 2", "Beam 2"],
+    ),
     ("group [NUMBER] NAME", &["group 1 Front", "group 9 New"]),
     (
         "preset [NUMBER] NAME [as selective|global|family|universal]",
@@ -487,6 +493,10 @@ const LINES: &[(&str, &[&str])] = &[
     (
         "list NUMBER NAME",
         &["list 2 Theirs", "list 3 Ours", "list 9 New"],
+    ),
+    (
+        "time CUE delay SECONDS",
+        &["Cue 1 Delay 3", "Store Cue 1 Fade 2 Delay 1"],
     ),
     ("time CUE UP [DOWN [DELAY]]", &["time 1 3"]),
     ("time CUE PART UP|off", &["time 1 dimmer 3"]),

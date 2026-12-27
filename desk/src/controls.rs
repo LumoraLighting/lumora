@@ -166,7 +166,7 @@ impl Moved {
         let (message, sent) = match event.what {
             What::Sent(message) => (message, true),
             What::LetGo(message) => (message, false),
-            What::Timecode(_) => return None,
+            What::Timecode(_) | What::ShowControl(_) => return None,
         };
         let value = match message {
             Message::NoteOn { velocity, .. } => velocity,
@@ -193,6 +193,7 @@ pub struct Waiting {
     clock: Clock,
     /// Timecode that was read, at most [`MAX_TIMES_EACH`] of each input.
     times: VecDeque<Event>,
+    show_control: VecDeque<Event>,
 }
 
 impl Waiting {
@@ -220,7 +221,17 @@ impl Waiting {
         std::mem::take(&mut self.times)
     }
 
+    pub fn take_show_control(&mut self) -> Option<Event> {
+        self.show_control.pop_front()
+    }
+
     pub fn push(&mut self, event: &Event) {
+        if let What::ShowControl(_) = event.what {
+            if self.show_control.len() < 32 {
+                self.show_control.push_back(event.clone());
+            }
+            return;
+        }
         if let What::Timecode(_) = event.what {
             let of = |e: &&Event| e.input == event.input;
             if self.times.iter().filter(of).count() >= MAX_TIMES_EACH {
@@ -264,13 +275,17 @@ impl Waiting {
 
     /// Whether there is nothing to take.
     pub fn is_empty(&self) -> bool {
-        self.moves.is_empty() && self.times.is_empty() && !self.clock.is_ready()
+        self.moves.is_empty()
+            && self.times.is_empty()
+            && self.show_control.is_empty()
+            && !self.clock.is_ready()
     }
 
     /// Forget what waits, but not that something was let go, as when another
     /// show is opened.
     pub fn clear(&mut self) {
         self.times.clear();
+        self.show_control.clear();
         self.moves.retain_mut(|m| {
             let release = m.value.is_none_or(|v| v < 0.5);
             m.value = None;

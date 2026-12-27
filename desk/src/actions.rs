@@ -139,6 +139,8 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(Select, "f UNITS", "Select units, a group or cells"),
     a(Select, "f all", "Select all units"),
+    a(Select, "f next", "Select the next fixture"),
+    a(Select, "f last", "Select the previous fixture"),
     a(Select, "f none", "Select nothing"),
     a(Select, "cells", "Select all cells of the selected units"),
     a(
@@ -245,6 +247,13 @@ pub const ACTIONS: &[Action] = &[
         Values,
         "programmer delete PROGRAMMER",
         "Delete a programmer",
+    ),
+    a(Values, "group-save NUMBER", "Store a numbered group"),
+    a(Values, "preset-save NUMBER", "Store a numbered preset"),
+    a(
+        Values,
+        "use-part colour PRESET",
+        "Use the colour values of a preset",
     ),
     a(Values, "undo", "Undo"),
     a(Values, "undo all", "Undo what anybody did last"),
@@ -623,6 +632,11 @@ pub const ACTIONS: &[Action] = &[
         "What a speed master follows",
     ),
     a(Cues, "store CUE", "Store a cue"),
+    a(
+        Cues,
+        "time CUE delay SECONDS",
+        "Change only the delay of a cue",
+    ),
     a(Cues, "update", "Update the cue that the light comes from"),
     a(
         Cues,
@@ -1427,13 +1441,41 @@ pub fn known(word: &str) -> bool {
 
 /// All of them, or those with this first word.
 pub fn help(word: &str) -> Result<String, String> {
+    const WORDS: &str = "Operator words: Fixture UNITS, Group NUMBER, Thru, Plus, Minus, Next, Last; At PERCENT|Full|Out, Intensity PERCENT, Color|Position|Beam PRESET, Preset NUMBER, Effect NUMBER; Store Cue CUE [Fade SECONDS] [Delay SECONDS] [only|track], Cue CUE Fade|Delay SECONDS, Store Group NUMBER, Store Preset NUMBER, Update, Clear, Undo, Please";
+    let lower = word.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "fixture"
+            | "group"
+            | "thru"
+            | "plus"
+            | "minus"
+            | "next"
+            | "last"
+            | "at"
+            | "intensity"
+            | "color"
+            | "position"
+            | "beam"
+            | "preset"
+            | "cue"
+            | "store"
+            | "fade"
+            | "delay"
+            | "please"
+            | "full"
+            | "out"
+    ) && !known(word)
+    {
+        return Ok(WORDS.into());
+    }
     let line = |a: &Action| format!("  {}: {}", a.form, a.name);
     if word.is_empty() {
         let all = Kind::ALL.map(|kind| {
             let of = ACTIONS.iter().filter(|a| a.kind == kind).map(line);
             format!("{}\n{}", kind.name(), of.collect::<Vec<_>>().join("\n"))
         });
-        return Ok(all.join("\n") + "\nhelp WORD tells more about one of them");
+        return Ok(all.join("\n") + "\n" + WORDS + "\nhelp WORD tells more about one of them");
     }
     let mut lines: Vec<String> = ACTIONS
         .iter()
@@ -1442,6 +1484,12 @@ pub fn help(word: &str) -> Result<String, String> {
         .collect();
     if lines.is_empty() {
         return Err(unknown(word));
+    }
+    if matches!(word, "group" | "preset") {
+        lines.push(WORDS.into());
+    }
+    if word == "midi" {
+        lines.push("  MIDI Show Control: midi NAME msc DEVICE|off; midi msc send NAME DEVICE; midi msc send off; midi msc test CUE. Device 0–127, off at startup, local terminal only. Go, Stop and Resume; Load not supported. Stop/Resume pause all lists.".into());
     }
     let more = MORE.iter().filter(|(of, _)| *of == word);
     lines.extend(more.map(|(_, text)| format!("  {text}")));
@@ -1467,6 +1515,14 @@ pub fn name_of(line: &str) -> Option<&'static str> {
 /// that a unit can do. Not undo and redo: they can bring back where the light
 /// was sent before, and inputs come over the network.
 pub fn for_control(line: &str, sets: bool) -> bool {
+    match crate::words::translate(line) {
+        Ok(Some(lines)) => lines.iter().all(|l| for_control_plain(l, sets)),
+        Ok(None) => for_control_plain(line, sets),
+        Err(_) => false,
+    }
+}
+
+fn for_control_plain(line: &str, sets: bool) -> bool {
     let word = line.split(' ').next().unwrap_or_default();
     if matches!(word, "undo" | "redo") {
         return false;
@@ -1737,6 +1793,14 @@ pub fn changes_timeline(line: &str) -> bool {
 /// something, and what changes a macro, a key, an input, the setlist or the
 /// calendar, chooses inputs, or goes back.
 pub fn is_step(line: &str) -> bool {
+    match crate::words::translate(line) {
+        Ok(Some(lines)) => lines.iter().all(|l| is_step_plain(l)),
+        Ok(None) => is_step_plain(line),
+        Err(_) => false,
+    }
+}
+
+fn is_step_plain(line: &str) -> bool {
     let word = line.split(' ').next().unwrap_or_default();
     let mut same = ACTIONS.iter().filter(|a| a.word() == word).peekable();
     let not = [

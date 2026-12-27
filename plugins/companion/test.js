@@ -4,6 +4,11 @@
 // tells Companion.
 "use strict";
 
+if (process.argv[2] === "--programming") {
+  require("./programming-test.js");
+  return;
+}
+
 const path = require("node:path");
 const readline = require("node:readline");
 const { fork } = require("node:child_process");

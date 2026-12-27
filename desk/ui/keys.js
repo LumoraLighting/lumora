@@ -62,6 +62,12 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (!state) return;
+  if (programPhysical(event)) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    down = event.code;
+    return;
+  }
   const key = keyName(event);
   const does = key && state.keys.find((k) => k.key === key);
   if (!does || wanted(event.target, key)) return;

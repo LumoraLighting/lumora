@@ -1775,6 +1775,9 @@ fn desk(
         for wrong in runner.go_on(Instant::now(), 0) {
             println!("error: {wrong}");
         }
+        for wrong in runner.follow_msc(0) {
+            println!("error: {wrong}");
+        }
         // Plugins can have been turned on or off.
         runner.set_mixes(host.mixes());
         // What waited for the show before is not for this one.
@@ -1812,6 +1815,12 @@ fn desk(
             for event in times {
                 if let midi::What::Timecode(heard) = event.what {
                     runner.mtc_in(&event.input, heard, event.at);
+                }
+            }
+            let msc = feed.waiting().take_show_control();
+            if let Some(event) = msc {
+                if let midi::What::ShowControl(heard) = event.what {
+                    failed.extend(runner.msc_in(&event.input, heard, event.at, 0).err());
                 }
             }
             let moved = feed.waiting().take();
