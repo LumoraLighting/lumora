@@ -1985,7 +1985,7 @@ impl Show {
         if self.engine_numbers.0 > 0 {
             effects += &format!(",\"engine_numbers\":{}", self.engine_numbers.0);
         }
-        let group_recipes = if self.group_recipes.is_empty() {
+        let group_recipes = if !self.group_recipes.has_registry() {
             String::new()
         } else {
             format!(",\"group_recipes\":{}", json!(self.group_recipes))

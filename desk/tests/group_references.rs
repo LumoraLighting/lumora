@@ -803,3 +803,62 @@ fn update_of_group_value_changes_authored_rule_not_fixture_cache() {
     assert_eq!(level(&r, "1", 1, "dimmer"), None);
     assert_eq!(level(&r, "1", 4, "dimmer"), Some(52428));
 }
+
+#[test]
+fn library_effect_and_chase_redistribute_count_width_and_order() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 4",
+        "Store Group 201",
+        "effect 1 new step dimmer",
+        "Group 201 Reference",
+        "effect 1",
+        "Store Cue 1",
+        "clear",
+        "Group 201 Reference",
+        "chase dimmer 100",
+        "Store Cue 2",
+        "clear",
+        "f 10 thru 5",
+        "Store Group 201",
+    ] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "1", 1, "dimmer.effect"), None);
+    assert_eq!(level(&r, "1", 10, "dimmer.phase"), Some(0));
+    assert_eq!(level(&r, "1", 5, "dimmer.phase"), Some(5));
+    assert_eq!(level(&r, "1", 7, "dimmer.steps"), Some(6));
+    assert_eq!(level(&r, "2", 10, "dimmer.width"), Some(10923));
+    assert_eq!(level(&r, "2", 7, "dimmer.phase"), Some(32768));
+    r = runner(&r.show());
+    run(&mut r, "f 12");
+    run(&mut r, "Store Group 201");
+    assert_eq!(level(&r, "1", 12, "dimmer.steps"), Some(1));
+    assert_eq!(level(&r, "2", 12, "dimmer.phase"), Some(0));
+}
+
+#[test]
+fn cleared_unstored_group_recipes_do_not_pin_their_sources() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference At 80",
+        "Store Palette Intensity 12",
+        "clear",
+        "palette-delete intensity 12",
+        "delete group 201",
+        "restore",
+        "restore",
+        "Group 201 Reference",
+        "Intensity Palette 12",
+        "Store Cue 1",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    assert!(r.command("delete group 201", 0).is_err());
+    assert!(r.command("palette-delete intensity 12", 0).is_err());
+    r = runner(&r.show());
+    assert_eq!(level(&r, "1", 1, "dimmer"), Some(52428));
+}

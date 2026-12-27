@@ -4716,7 +4716,16 @@ impl Editor {
     /// Go there, as far as it still exists.
     pub fn set_place(&mut self, place: Place) {
         self.selection = place.selection;
-        self.reference = place.reference;
+        self.reference = place
+            .reference
+            .filter(|id| self.state.show.groups.get(id).is_some());
+        if let Some(group) = self
+            .reference
+            .as_ref()
+            .and_then(|id| self.state.show.groups.get(id))
+        {
+            self.selection.clone_from(&group.holds);
+        }
         self.applied = place.applied;
         let kinds = &self.kinds;
         self.selection.retain(|id| kinds.target(id).is_some());
@@ -5339,6 +5348,7 @@ impl Editor {
                 Ok(format!("{} palette copied to {to}", f.word()))
             }),
             ("palette-delete", [family, number]) => self.edit(|s, _, _| {
+                s.prune_recipe_orphans();
                 let f = crate::palettes::Family::parse(family)?;
                 let pool = s.show.palettes.pool(f).ok_or("palette pool empty")?;
                 let id = pool.find(number)?;
@@ -12180,6 +12190,35 @@ impl State {
         ))
     }
 
+    /// Keep recipes required by the current show and recoverable trash, but
+    /// don't let a discarded programmer operation pin a palette/group forever.
+    fn retained_recipe_ids(&self) -> BTreeSet<String> {
+        let mut ids = self.show.group_recipes.authored_ids();
+        for hand in self.hands.0.values() {
+            ids.extend(hand.recipes.iter().cloned());
+        }
+        for list in self.show.lists.values() {
+            ids.extend(
+                list.cues
+                    .linked_presets()
+                    .into_iter()
+                    .filter(|id| self.show.group_recipes.rules.contains_key(id)),
+            );
+        }
+        for thrown in self.show.deleted.iter() {
+            ids.extend(thrown.alone.group_recipes.authored_ids());
+        }
+        ids
+    }
+
+    fn prune_recipe_orphans(&mut self) {
+        let ids = self.retained_recipe_ids();
+        self.show
+            .group_recipes
+            .rules
+            .retain(|id, _| ids.contains(id));
+    }
+
     fn palette_users(&self, id: &str) -> Vec<String> {
         let mut used = Vec::new();
         for (number, hand) in &self.hands.0 {
@@ -12207,8 +12246,11 @@ impl State {
                 }
             }
         }
+        let retained = self.retained_recipe_ids();
         for (key, rule) in &self.show.group_recipes.rules {
-            if matches!(&rule.value, crate::recipes::Value::Linked(source) if source == id) {
+            if retained.contains(key)
+                && matches!(&rule.value, crate::recipes::Value::Linked(source) if source == id)
+            {
                 used.push(format!("group recipe {key}"));
             }
         }
@@ -12784,6 +12826,7 @@ impl State {
                 Ok(format!("list {number} deleted"))
             }
             "group" => {
+                self.prune_recipe_orphans();
                 let id = self.show.groups.find(word)?;
                 if self.show.group_recipes.rules.values().any(|r| r.group == id) { return Err("group is used by a reference recipe; keep the group and change its members".into()); }
                 let alone = Show {
@@ -12835,6 +12878,7 @@ impl State {
                 Ok(format!("effect {name} deleted"))
             }
             "preset" => {
+                self.prune_recipe_orphans();
                 let id = self.show.presets.find(word)?;
                 if self.show.group_recipes.rules.values().any(|r| matches!(&r.value, crate::recipes::Value::Linked(source) if source == &id)) { return Err("preset is used as the value source of a group recipe".into()); }
                 // Effects keep the values too, as they are now, which takes its layers.
@@ -14983,6 +15027,28 @@ impl State {
         let mut written = BTreeSet::new();
         let mut changed = 0;
         for (id, values) in new {
+            if let Some(object) = self.show.palettes.get_mut(&id) {
+                let name = object.about.name.clone();
+                let p = &mut object.holds;
+                let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
+                let from = values
+                    .iter()
+                    .map(|(key, &value)| {
+                        let at = sources.taken_from(&p.values, &p.layers, key);
+                        (key.clone(), (value, at))
+                    })
+                    .collect();
+                let from = whole_units(kinds, &from);
+                save_layered(&mut p.values, &mut p.layers, &from, false, &sources);
+                names.push(name);
+                self.link_own(values.keys(), &id);
+                changed += self.follow_palette(&id, kinds)?;
+                written.extend(values.into_keys());
+                continue;
+            }
+            if self.show.group_recipes.rules.contains_key(&id) {
+                return Err("this cue value is a group recipe; use Store Preset or Store Palette for its linked source, or Update to change the cue's group rule".into());
+            }
             if self.show.group_recipes.presets.contains_key(&id) {
                 return Err("use Store Preset to edit group recipes".into());
             }

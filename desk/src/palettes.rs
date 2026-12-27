@@ -150,6 +150,10 @@ impl Pools {
         self.0.values().find_map(|pool| pool.get(id))
     }
 
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Object<Palette>> {
+        self.0.values_mut().find_map(|pool| pool.get_mut(id))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (Family, &String, &Object<Palette>)> {
         self.0
             .iter()

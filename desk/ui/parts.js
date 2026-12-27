@@ -622,7 +622,7 @@ function palettePool(family, title) {
         drawTiles(pool());
         edit.setAttribute("aria-pressed", String(editing));
         // Preserve the text input while typing in the edit form.
-        if (!detail.contains(document.activeElement)) drawDetail();
+        if (!detail.contains(document.activeElement) || document.activeElement.tagName !== "INPUT") drawDetail();
       }
       return {draw};
     }

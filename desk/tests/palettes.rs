@@ -204,3 +204,39 @@ fn a_deleted_palette_linked_preset_is_restored_with_its_links() {
     }
     assert_ne!(r.show(), before);
 }
+
+#[test]
+fn update_preset_can_update_direct_palette_source_and_preserves_mode() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1",
+        "cyan 25",
+        "Store Palette Color 12",
+        "Store Cue 1",
+        "clear",
+        "f 1",
+        "Color 12",
+        "Store Preset 200.1",
+        "Store Cue 2",
+        "clear",
+        "Palette Color 12 Mode Absolute",
+        "c 1",
+        "f 1",
+        "cyan 75",
+        "update preset",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    let show = Show::loads(&r.show()).unwrap();
+    let cues = &show.lists.values().next().unwrap().cues;
+    for n in ["1", "2"] {
+        let cue = cues.find_number(n).unwrap().unwrap();
+        assert!(cues
+            .state_at(&cue)
+            .unwrap()
+            .iter()
+            .any(|(k, (v, _))| k.1 == "cyan" && *v == 49151));
+    }
+    assert_eq!(r.view(0).unwrap()["palettes"][0]["apply_mode"], "absolute");
+}

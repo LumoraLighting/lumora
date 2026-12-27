@@ -133,6 +133,28 @@ impl Recipes {
         self.rules.is_empty()
     }
 
+    pub(crate) fn has_registry(&self) -> bool {
+        self.made != 0 || !self.is_empty()
+    }
+
+    /// Authored IDs (including the old value kept by a tracking boundary).
+    pub(crate) fn authored_ids(&self) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        for assigned in self.cues.values().flat_map(|cs| cs.values()) {
+            ids.extend(assigned.iter().cloned());
+        }
+        for shields in self.shields.values().flat_map(|cs| cs.values()) {
+            for (id, shield) in shields {
+                ids.insert(id.clone());
+                ids.extend(shield.restore.iter().cloned());
+            }
+        }
+        for preset in self.presets.values() {
+            ids.extend(preset.keys().cloned());
+        }
+        ids
+    }
+
     pub fn same_target(&self, a: &str, b: &str) -> bool {
         self.rules
             .get(a)
@@ -207,6 +229,8 @@ impl Recipes {
         for cue in cues {
             alone.set_cue_data(at, cue, self.cue_data(at, cue));
         }
+        let ids = alone.authored_ids();
+        alone.rules.retain(|id, _| ids.contains(id));
         alone
     }
 
@@ -219,6 +243,8 @@ impl Recipes {
         if let Some(data) = self.presets.get(id) {
             alone.presets.insert(id.into(), data.clone());
         }
+        let ids = alone.authored_ids();
+        alone.rules.retain(|id, _| ids.contains(id));
         alone
     }
 

@@ -488,7 +488,14 @@ unpatching the last member preserves the referenced empty group for reassignment
 **Current limitations:** Remapping a fixture-specific cue part is refused rather
 than silently moving its timing. Partial group blocks and ambiguous fixed-to-reference
 conversions require explicit operator edits. Reference palettes can be stored from
-whole unambiguous groups; partial dynamic palette store is refused. Use explicit
-Store Preset/Store Palette to change a linked group source rather than flattening
-it with a generic preset update. Browser acceptance and networked backup verification
-must be performed against the final commit. No real DMX or physical hardware was tested.
+whole unambiguous groups; partial dynamic palette store is refused. Use explicit Store Preset/Store Palette to change a linked group source rather
+than flattening it with a generic preset update. Update changes a group assignment
+when the source cue is unambiguous and tracking is on; Update Preset can update a
+direct palette source without changing its Apply Mode. Discarded, unrecorded
+group rules do not pin their former source indefinitely.
+The loopback takeover test `backup_take_keeps_remapped_group_recipe_and_can_remap_again`
+passed. For the optional browser smoke test, build the desk and run
+`node tools/step12-browser.cjs` with Playwright and its Chromium installed
+(or set CHROME_PATH). The browser run has not yet been verified because this
+environment lacks the Chromium executable. No real DMX or physical hardware
+was tested.
