@@ -3,8 +3,10 @@
 //! listens while no track uses it.
 //!
 //! A card is named by its IPv4 address, see
-//! [`lumora_engine::card::listen`] for how only that card is heard. Each card
-//! has a thread of its own, which leaves out all that is not timecode that some
+//! [`lumora_engine::card::listen`] for how only that card is heard. On Linux
+//! and macOS two addresses of one card are heard by one socket, so tracks that
+//! name either hear all that comes to the card. macOS may let only one card be
+//! heard at a time, and it is then said. Each socket has a thread of its own, which leaves out all that is not timecode that some
 //! track wants, so that other traffic does not get to the desk. While two send
 //! what a track wants, the first is followed until it is [`QUIET`].
 //!
@@ -20,7 +22,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lumora_engine::artnet::ARTNET_ID;
-use lumora_engine::card::{self, Tie};
+use lumora_engine::card;
 
 use crate::timecode::{Rate, Timecode};
 use crate::tracks::ArtnetIn;
@@ -38,6 +40,9 @@ pub const MOST_WAITING: usize = 256;
 /// Packets of any kind that are read from a card in a second. After so many,
 /// the rest of the second is left out.
 pub const MOST_PACKETS: u32 = 20_000;
+/// Packets that are thrown away after such a pause, more than a socket holds,
+/// as what waited is old by then.
+const MOST_BACKLOG: u32 = 16_384;
 /// How often a card is looked at, and one that failed is tried again.
 const RETRY: Duration = Duration::from_secs(1);
 /// How soon a thread sees that it is to end.
@@ -87,19 +92,24 @@ struct Following {
 #[derive(Default)]
 struct Shared {
     wanted: BTreeMap<ArtnetIn, Following>,
+    /// The socket that hears each card, by its number.
+    on: BTreeMap<Ipv4Addr, u32>,
     waiting: VecDeque<Heard>,
 }
 
 impl Shared {
-    /// Take in a packet from `from` by `card`. Says whether it is the first
-    /// that waits.
-    fn take(&mut self, card: Ipv4Addr, from: Ipv4Addr, data: &[u8], at: Instant) -> bool {
+    /// Take in a packet from `from` on the socket `number`. Says whether it is
+    /// the first that waits.
+    fn take(&mut self, number: u32, from: Ipv4Addr, data: &[u8], at: Instant) -> bool {
         let Some((stream, position)) = read(data) else {
             return false;
         };
         let was_empty = self.waiting.is_empty();
         for (&of, following) in &mut self.wanted {
-            if of.card != card || of.stream != stream || of.from.is_some_and(|f| f != from) {
+            if self.on.get(&of.card) != Some(&number)
+                || of.stream != stream
+                || of.from.is_some_and(|f| f != from)
+            {
                 continue;
             }
             let quiet = |last: Instant| at.saturating_duration_since(last) > QUIET;
@@ -144,7 +154,8 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A thread that reads the socket of a card. Both are gone when this is
 /// dropped.
 struct Listening {
-    tie: Tie,
+    /// The address that it was opened for.
+    card: Ipv4Addr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -159,8 +170,24 @@ impl Drop for Listening {
     }
 }
 
+/// Throw away what waits on the socket.
+fn discard(socket: &UdpSocket, data: &mut [u8]) {
+    if socket.set_nonblocking(true).is_err() {
+        return;
+    }
+    for _ in 0..MOST_BACKLOG {
+        match socket.recv(data) {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            // Also one that could not be read is gone.
+            _ => {}
+        }
+    }
+    // The time to wait for a packet is as before.
+    let _ = socket.set_nonblocking(false);
+}
+
 fn receive(
-    card: Ipv4Addr,
+    number: u32,
     socket: &UdpSocket,
     shared: &Mutex<Shared>,
     stop: &AtomicBool,
@@ -177,7 +204,7 @@ fn receive(
         }
         match got {
             Ok((length, SocketAddr::V4(from))) => {
-                if lock(shared).take(card, *from.ip(), &data[..length], at) {
+                if lock(shared).take(number, *from.ip(), &data[..length], at) {
                     wake();
                 }
             }
@@ -192,20 +219,18 @@ fn receive(
             while Instant::now() < end && !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(10));
             }
+            discard(socket, &mut data);
         }
     }
-}
-
-enum Card {
-    Open(Listening),
-    Failed(String),
 }
 
 /// Listens for the sources that it is told. It is off when made.
 pub struct Listener {
     port: u16,
     shared: Arc<Mutex<Shared>>,
-    cards: BTreeMap<Ipv4Addr, Card>,
+    /// The number of the socket of each card, or why it is not heard.
+    cards: BTreeMap<Ipv4Addr, Result<u32, String>>,
+    sockets: BTreeMap<u32, Listening>,
     looked: Instant,
     wake: Wake,
 }
@@ -218,13 +243,14 @@ impl Listener {
             port,
             shared: Arc::default(),
             cards: BTreeMap::new(),
+            sockets: BTreeMap::new(),
             looked: Instant::now(),
             wake: Arc::new(wake),
         }
     }
 
-    /// Listen for these, and for no other. To be called now and then, as a
-    /// card that failed is tried again here.
+    /// Listen for these, and for no other. To be called now and then, as cards
+    /// are looked at here and one that failed is tried again.
     pub fn set_wanted(&mut self, wanted: &BTreeSet<ArtnetIn>) {
         {
             let mut shared = lock(&self.shared);
@@ -235,44 +261,55 @@ impl Listener {
             }
         }
         let cards: BTreeSet<Ipv4Addr> = wanted.iter().map(|of| of.card).collect();
-        self.cards.retain(|card, _| cards.contains(card));
-        let again = self.looked.elapsed() >= RETRY;
-        if again {
-            self.looked = Instant::now();
+        if self.looked.elapsed() < RETRY && cards.iter().eq(self.cards.keys()) {
+            return;
         }
-        for card in cards {
-            match self.cards.get(&card) {
-                None => {}
-                Some(Card::Failed(_)) if again => {}
-                Some(Card::Open(on)) if again => match on.tie.still_there() {
-                    Ok(()) => continue,
-                    // Closed first, so that the port is free.
-                    Err(_) => drop(self.cards.remove(&card)),
-                },
-                Some(_) => continue,
+        self.looked = Instant::now();
+        let number = |card| (card, card::device_number(card).map_err(|e| e.to_string()));
+        let mut found: BTreeMap<_, _> = cards.into_iter().map(number).collect();
+        let on: BTreeMap<Ipv4Addr, u32> = found
+            .iter()
+            .filter_map(|(&card, number)| Some((card, *number.as_ref().ok()?)))
+            .collect();
+        // Closed first, so that the port is free.
+        self.sockets
+            .retain(|number, _| on.values().any(|n| n == number));
+        lock(&self.shared).on = on;
+        for (&card, state) in &mut found {
+            let Ok(number) = *state else { continue };
+            if self.sockets.contains_key(&number) {
+                continue;
             }
-            let opened = match self.open(card) {
-                Ok(on) => Card::Open(on),
-                Err(e) => Card::Failed(e),
-            };
-            self.cards.insert(card, opened);
+            match self.open(card, number) {
+                Ok(on) => drop(self.sockets.insert(number, on)),
+                Err(e) => *state = Err(e),
+            }
         }
+        self.cards = found;
     }
 
-    fn open(&self, card: Ipv4Addr) -> Result<Listening, String> {
+    fn open(&self, card: Ipv4Addr, number: u32) -> Result<Listening, String> {
         let port = self.port;
-        let failed = |e: std::io::Error| match e.kind() {
-            ErrorKind::AddrInUse => format!("port {port} is taken by another program ({e})"),
-            _ => e.to_string(),
+        let other = self.sockets.values().next().map(|on| on.card);
+        let failed = |e: std::io::Error| {
+            let taken = e.kind() == ErrorKind::AddrInUse
+                || cfg!(windows) && e.kind() == ErrorKind::PermissionDenied;
+            match other {
+                Some(other) if taken && cfg!(target_os = "macos") => format!(
+                    "Lumora already hears the card {other}, and macOS does not let it have port {port} on a second card: use one card at a time ({e})"
+                ),
+                _ if taken => format!("port {port} is taken by another program ({e})"),
+                _ => e.to_string(),
+            }
         };
-        let (socket, tie) = card::listen(card, port).map_err(failed)?;
+        let socket = card::listen(card, port, other.is_none()).map_err(failed)?;
         socket.set_read_timeout(Some(NOTICE)).map_err(failed)?;
         let stop = Arc::new(AtomicBool::new(false));
         let (stopped, shared, wake) = (stop.clone(), self.shared.clone(), self.wake.clone());
         let thread = std::thread::Builder::new().name("artnet timecode".into());
-        let thread = thread.spawn(move || receive(card, &socket, &shared, &stopped, &wake));
+        let thread = thread.spawn(move || receive(number, &socket, &shared, &stopped, &wake));
         Ok(Listening {
-            tie,
+            card,
             stop,
             thread: Some(thread.map_err(failed)?),
         })
@@ -287,7 +324,7 @@ impl Listener {
     pub fn wrong(&self) -> BTreeSet<String> {
         let mut wrong = BTreeSet::new();
         for (card, state) in &self.cards {
-            if let Card::Failed(e) = state {
+            if let Err(e) = state {
                 wrong.insert(format!("Art-Net timecode on {card}: {e}"));
             }
         }

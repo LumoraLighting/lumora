@@ -3,7 +3,7 @@
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use lumora_desk::artnet_time::{read, Listener, MOST_POSITIONS, MOST_WAITING};
+use lumora_desk::artnet_time::{read, Listener, MOST_PACKETS, MOST_POSITIONS, MOST_WAITING};
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Show;
 use lumora_desk::timecode::{Rate, Timecode};
@@ -257,6 +257,56 @@ fn a_flood_leaves_little_to_do() {
         waiting <= MOST_WAITING.min(seconds * MOST_POSITIONS as usize),
         "{waiting}"
     );
+}
+
+#[test]
+fn what_waited_through_a_flood_pause_is_thrown_away() {
+    let (mut l, port) = listener();
+    let mut r = desk(&["timecode 1 source artnet 127.0.0.1"]);
+    r.follow_artnet(&mut l);
+    let socket = sender(1);
+    let send = |hour: u8| {
+        let data = packet(0, [hour, 0, 0, 0], 1);
+        socket.send_to(&data, to(port)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // In bursts that the socket holds, until more than are read in a second.
+    for n in 0..2 * MOST_PACKETS {
+        socket.send_to(b"x", to(port)).unwrap();
+        if n % 100 == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    l.take();
+    send(9);
+    assert!(l.take().is_empty(), "not paused");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(l.take().is_empty(), "old timecode was taken as new");
+    send(5);
+    assert_eq!(l.take().len(), 1);
+}
+
+#[test]
+fn two_addresses_of_one_card_are_both_heard() {
+    // Only Linux has all of 127.0.0.0/8 on the loopback.
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let (mut l, port) = listener();
+    let mut r = desk(&[
+        "timecode 1 source artnet 127.0.0.1",
+        "timecode 2 source artnet 127.0.0.2 stream 2",
+    ]);
+    let (a, b) = (sender(3), sender(4));
+    let wrong = play(&mut r, &mut l, &[(&a, 0, 1), (&b, 2, 2)], to(port), 1);
+    assert_eq!(wrong, Vec::<String>::new());
+    assert!(line(&mut r, 1).contains(". locked at 01:02:03"));
+    assert!(line(&mut r, 2).contains(". locked at 02:02:03"));
+    // The other goes on when one is taken away.
+    say(&mut r, "timecode 1 source off");
+    let wrong = play(&mut r, &mut l, &[(&b, 2, 5)], to(port), 1);
+    assert_eq!(wrong, Vec::<String>::new());
+    assert!(line(&mut r, 2).contains(" at 05:02:03"));
 }
 
 #[test]

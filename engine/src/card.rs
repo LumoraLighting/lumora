@@ -38,20 +38,15 @@ pub(crate) fn socket(interface: Ipv4Addr, ttl: u32, multicast_loop: bool) -> io:
     Ok(socket)
 }
 
-/// The device that a socket of [`listen`] is tied to.
-pub struct Tie {
-    address: Ipv4Addr,
-    device: Device,
-}
-
-impl Tie {
-    /// Fails if the card is gone or is another device now.
-    pub fn still_there(&self) -> io::Result<()> {
-        match device(self.address)? == self.device {
-            true => Ok(()),
-            false => Err(io::Error::other("the network card changed")),
-        }
-    }
+/// Which socket of [`listen`] hears the card with this address: addresses
+/// with the same number are heard by one. On Linux and macOS it is the number
+/// of the device, as a socket tied to it takes all that comes to the card, and
+/// a second one cannot have the port. Elsewhere each address has its own.
+pub fn device_number(interface: Ipv4Addr) -> io::Result<u32> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    return Ok(device(interface)?.1);
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    return Ok(u32::from(interface));
 }
 
 /// A socket that takes what comes to `port` by the card with the address
@@ -62,9 +57,26 @@ impl Tie {
 /// Elsewhere it is bound to the address, and Windows then gives it the
 /// broadcasts of that card too. The port is not shared, so this fails if
 /// another program has it.
-pub fn listen(interface: Ipv4Addr, port: u16) -> io::Result<(UdpSocket, Tie)> {
+///
+/// `alone` says that the caller has no other socket on this port. Windows lets
+/// an address be bound beside a program that has the port on all addresses, so
+/// there it is then first tried whether all of the port is free.
+pub fn listen(interface: Ipv4Addr, port: u16, alone: bool) -> io::Result<UdpSocket> {
     let found = device(interface)?;
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let new = || -> io::Result<Socket> {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        #[cfg(windows)]
+        socket.set_exclusive_address(true)?;
+        Ok(socket)
+    };
+    #[cfg(windows)]
+    if alone {
+        let all = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+        new()?.bind(&SockAddr::from(all))?;
+    }
+    #[cfg(not(windows))]
+    let _ = alone;
+    let socket = new()?;
     // Before it is bound, so that nothing from another card gets in between.
     tie(&socket, &found).map_err(|e| match e.kind() {
         io::ErrorKind::PermissionDenied => io::Error::other("the system does not let Lumora tie a socket to a network card. It needs Linux 5.7 or newer, or the right CAP_NET_RAW for lumora-play"),
@@ -79,11 +91,7 @@ pub fn listen(interface: Ipv4Addr, port: u16) -> io::Result<(UdpSocket, Tie)> {
         false => interface,
     };
     socket.bind(&SockAddr::from(SocketAddrV4::new(at, port)))?;
-    let tied = Tie {
-        address: interface,
-        device: found,
-    };
-    Ok((socket.into(), tied))
+    Ok(socket.into())
 }
 
 /// The name and number of the device that has this address.
@@ -522,11 +530,12 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_listener_is_tied_to_the_device_of_its_card() {
-        let (socket, tied) = listen(Ipv4Addr::LOCALHOST, 0).unwrap();
+        let socket = listen(Ipv4Addr::LOCALHOST, 0, true).unwrap();
         let socket = Socket::from(socket);
         assert_eq!(socket.device().unwrap(), Some(b"lo".to_vec()));
-        tied.still_there().unwrap();
-        assert!(listen(Ipv4Addr::new(192, 0, 2, 1), 0).is_err());
+        let number = |last| device_number(Ipv4Addr::new(127, 0, 0, last)).unwrap();
+        assert_eq!(number(1), number(2));
+        assert!(listen(Ipv4Addr::new(192, 0, 2, 1), 0, true).is_err());
     }
 
     #[test]
