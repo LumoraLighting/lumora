@@ -441,7 +441,7 @@ struct Later<'a> {
 }
 
 /// The kinds of things that have a name and a number next to what they hold.
-const KINDS: [&str; 8] = [
+const KINDS: [&str; 9] = [
     "groups",
     "presets",
     "effects",
@@ -450,6 +450,7 @@ const KINDS: [&str; 8] = [
     "masters",
     "targets",
     "calendar",
+    "timelines",
 ];
 
 /// How far down the parts of a section are.
@@ -934,7 +935,9 @@ fn differing(a: &Show, b: &Show) -> (Show, Show) {
     whole!(exempt, songs, speeds, patch, places, variables, outputs, keys, controls);
     whole!(midi, midi_clock, sound_input, sound_follow);
     whole!(calendar_place, calendar_off, timecode);
-    each!(groups, presets, effects, masters, macros, snapshots, targets, calendar, deleted);
+    each!(
+        groups, presets, effects, masters, macros, snapshots, targets, calendar, timelines, deleted
+    );
     for (into, one, other) in [(&mut x, a, b), (&mut y, b, a)] {
         for (&id, list) in &one.lists {
             let old = other.lists.get(&id);
