@@ -1226,6 +1226,8 @@ function timecodePart(body) {
       if (state.you) return;
       chosen = { opened: state.opened, number };
       loaded = "";
+      // What was picked for another track is not for this one.
+      kind.value = "";
       draw();
       form.scrollIntoView({ block: "nearest" });
     });
@@ -1245,29 +1247,37 @@ function timecodePart(body) {
   const valueOf = (source) => JSON.stringify(!source ? null : source.kind === "artnet" ? ["artnet"] : [source.kind, source.input]);
 
   function offers(source) {
-    const midi = state.midi.inputs.filter((i) => !i.missing).map((i) => i.name);
-    const sound = state.sound.inputs.filter((i) => !i.missing).map((i) => i.name);
-    // The one of the track is offered also while it is not there.
-    if (source?.kind === "mtc" && !midi.includes(source.input)) midi.push(source.input);
-    if (source?.kind === "ltc" && !sound.includes(source.input)) sound.push(source.input);
-    const channels = state.timecode.channels;
-    const cards = state.timecode.cards;
-    const all = JSON.stringify([midi, sound, sound.map((n) => channels[n]), cards]);
+    const [was, wasCard] = [kind.value, card.value];
+    const [what, input] = JSON.parse(was || "null") ?? [];
+    // What the track has and what is picked stay, also while they are not there.
+    const names = (all, of) => {
+      const there = all.filter((i) => !i.missing).map((i) => [i.name, i.name]);
+      for (const name of [source?.kind === of && source.input, what === of && input]) {
+        if (name && !there.some(([n]) => n === name)) there.push([name, `${name} (missing)`]);
+      }
+      return there;
+    };
+    const midi = names(state.midi.inputs, "mtc");
+    const sound = names(state.sound.inputs, "ltc");
+    const channels = state.timecode.channels ?? {};
+    const cards = (state.timecode.cards ?? []).map((c) => [c.address, `${c.name}: ${c.address}`]);
+    if (wasCard && !cards.some(([a]) => a === wasCard)) cards.push([wasCard, `${wasCard} (missing)`]);
+    const all = JSON.stringify([midi, sound, sound.map(([n]) => channels[n]), cards]);
     if (all === listed) return;
     listed = all;
-    const [was, wasCard] = [kind.value, card.value];
     const group = (label, options) => {
       const g = Object.assign(make("optgroup"), { label });
       g.append(...options);
       return g;
     };
+    const counted = (n) => (channels[n] ? `, ${channels[n]} channel${channels[n] > 1 ? "s" : ""}` : "");
     kind.replaceChildren(
       new Option("No timecode", "null"),
-      group("MIDI inputs", midi.map((n) => new Option(n, JSON.stringify(["mtc", n])))),
-      group("Sound inputs (LTC)", sound.map((n) => new Option(channels[n] ? `${n}, ${channels[n]} channel${channels[n] > 1 ? "s" : ""}` : n, JSON.stringify(["ltc", n])))),
+      group("MIDI inputs", midi.map(([n, text]) => new Option(text, JSON.stringify(["mtc", n])))),
+      group("Sound inputs (LTC)", sound.map(([n, text]) => new Option(`${text}${counted(n)}`, JSON.stringify(["ltc", n])))),
       group("Network", [new Option("Art-Net", JSON.stringify(["artnet"]))]),
     );
-    card.replaceChildren(...cards.map((c) => new Option(`${c.name}: ${c.address}`, c.address)), new Option("Another address", ""));
+    card.replaceChildren(...cards.map(([value, text]) => new Option(text, value)), new Option("Another address", ""));
     kind.value = was;
     card.value = wasCard;
   }
@@ -1278,7 +1288,7 @@ function timecodePart(body) {
     channelRow.hidden = what !== "ltc";
     cardRow.hidden = streamRow.hidden = fromRow.hidden = what !== "artnet";
     addressRow.hidden = what !== "artnet" || card.value !== "";
-    const channels = what === "ltc" && state.timecode.channels[input];
+    const channels = what === "ltc" && state.timecode.channels?.[input];
     channel.max = channels || 64;
     secondsRow.hidden = loss.value !== "run";
     // The level of what the track reads now.
@@ -1302,8 +1312,8 @@ function timecodePart(body) {
     offers(s);
     kind.value = valueOf(s);
     channel.value = s?.channel ?? 1;
-    const known = state.timecode.cards.some((c) => c.address === s?.card);
-    card.value = s?.card ? (known ? s.card : "") : state.timecode.cards[0]?.address ?? "";
+    const known = state.timecode.cards?.some((c) => c.address === s?.card);
+    card.value = s?.card ? (known ? s.card : "") : state.timecode.cards?.[0]?.address ?? "";
     address.value = s?.card && !known ? s.card : "";
     stream.value = s?.stream ?? 0;
     from.value = s?.from ?? "";
@@ -1321,7 +1331,18 @@ function timecodePart(body) {
     });
   };
 
+  // Enter in a field of the source sets the source, not the settings.
+  for (const e of [channel, address, stream, from]) {
+    e.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      choose.click();
+    });
+  }
+
   choose.addEventListener("click", () => {
+    // Only "No timecode" takes the source away, never a list with none picked.
+    if (!kind.value) return say("Choose where to take timecode from.", true);
     const [what, input] = picked() ?? [];
     if (!what) return send_("source off");
     if (what === "mtc") return send_(`source mtc ${input}`);

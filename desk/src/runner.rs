@@ -3523,14 +3523,16 @@ impl Runner {
                 .cloned(),
         );
         problems.extend(self.artnet_wrong.iter().cloned());
-        json!({
-            "tracks": all.collect::<Vec<_>>(),
-            "problems": problems,
-            "channels": self.sound_channels,
-            "cards": self.cards.iter().map(|(name, address)| {
-                json!({ "name": name, "address": address })
-            }).collect::<Vec<_>>(),
-        })
+        json!({ "tracks": all.collect::<Vec<_>>(), "problems": problems })
+    }
+
+    /// Add what a source is chosen from to the state: only to that of the page
+    /// at this computer, as nobody else can choose one.
+    pub fn add_timecode_choices(&self, view: &mut Value) {
+        let cards = self.cards.iter();
+        let cards = cards.map(|(name, address)| json!({ "name": name, "address": address }));
+        view["timecode"]["channels"] = json!(self.sound_channels);
+        view["timecode"]["cards"] = cards.collect();
     }
 
     /// What is wrong with the LTC sources, in words.

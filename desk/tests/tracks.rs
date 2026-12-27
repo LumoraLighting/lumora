@@ -503,7 +503,17 @@ fn the_page_is_told_the_ten_tracks() {
 
     let cards = vec![("lo".to_string(), "127.0.0.1".parse().unwrap())];
     r.set_choices([("Stage box".to_string(), 8)].into(), cards);
-    let view = r.view(0).unwrap();
+    // Not in the state of users on the network and programs, only in what the
+    // program adds for the page at this computer.
+    let mut view = r
+        .as_user("Kim", "10.0.0.2", false, |r| r.view(0))
+        .unwrap()
+        .unwrap();
+    for key in ["channels", "cards"] {
+        assert_eq!(view["timecode"].get(key), None, "{key}");
+        assert_eq!(r.view(0).unwrap()["timecode"].get(key), None, "{key}");
+    }
+    r.add_timecode_choices(&mut view);
     assert_eq!(view["timecode"]["channels"], json!({ "Stage box": 8 }));
     assert_eq!(
         view["timecode"]["cards"],

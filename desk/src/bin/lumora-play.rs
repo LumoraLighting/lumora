@@ -1955,7 +1955,8 @@ fn desk(
                             &backups,
                         );
                         match view {
-                            Ok(view) => {
+                            Ok(mut view) => {
+                                runner.add_timecode_choices(&mut view);
                                 last = view.clone();
                                 Ok(view)
                             }
