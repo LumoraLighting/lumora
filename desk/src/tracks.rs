@@ -10,6 +10,7 @@
 //! [`Runner::timecode_in`]: crate::runner::Runner::timecode_in
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
@@ -37,8 +38,54 @@ pub enum Source {
     Mtc(String),
     /// LTC from the sound input with this name.
     Ltc(String),
-    /// Art-Net timecode from the network.
+    /// Art-Net timecode with no network card named, as older shows have it.
+    /// Nothing listens for it.
     Artnet,
+    /// Art-Net timecode from a network card, see [`crate::artnet_time`].
+    #[serde(rename = "artnet_in")]
+    ArtnetIn(ArtnetIn),
+}
+
+/// Which Art-Net timecode a track takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtnetIn {
+    /// The IPv4 address of the network card to listen on.
+    pub card: Ipv4Addr,
+    pub stream: u8,
+    /// Only from this address. Without one, from any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Ipv4Addr>,
+}
+
+/// `CARD [stream NUMBER] [from ADDRESS]`
+fn artnet_in(words: &[&str]) -> Result<ArtnetIn, String> {
+    let address = |text: &str| {
+        let parsed = text.parse::<Ipv4Addr>();
+        parsed.map_err(|_| format!("{text} is not an IPv4 address"))
+    };
+    let [card, rest @ ..] = words else {
+        return Err(crate::actions::wrong_use("timecode"));
+    };
+    let mut rest = rest;
+    let mut of = ArtnetIn {
+        card: address(card)?,
+        stream: 0,
+        from: None,
+    };
+    if let ["stream", number, after @ ..] = rest {
+        let stream = number.parse();
+        of.stream = stream.map_err(|_| format!("a stream is 0 to 255, not {number}"))?;
+        rest = after;
+    }
+    if let ["from", sender, after @ ..] = rest {
+        of.from = Some(address(sender)?);
+        rest = after;
+    }
+    match rest.is_empty() {
+        true => Ok(of),
+        false => Err(crate::actions::wrong_use("timecode")),
+    }
 }
 
 impl std::fmt::Display for Source {
@@ -47,6 +94,13 @@ impl std::fmt::Display for Source {
             Source::Mtc(name) => write!(f, "mtc {name}"),
             Source::Ltc(name) => write!(f, "ltc {name}"),
             Source::Artnet => f.write_str("artnet"),
+            Source::ArtnetIn(of) => {
+                write!(f, "artnet {}", of.card)?;
+                if of.stream != 0 {
+                    write!(f, " stream {}", of.stream)?;
+                }
+                of.from.map_or(Ok(()), |from| write!(f, " from {from}"))
+            }
         }
     }
 }
@@ -102,6 +156,17 @@ impl Track {
                 crate::controls::check_midi(&BTreeSet::from([name.clone()]))?
             }
             Some(Source::Ltc(name)) => crate::show::check_sound_input(name)?,
+            Some(Source::ArtnetIn(of)) => {
+                let one =
+                    |a: Ipv4Addr| !(a.is_unspecified() || a.is_multicast() || a.is_broadcast());
+                if let Some(a) = [Some(of.card), of.from]
+                    .into_iter()
+                    .flatten()
+                    .find(|&a| !one(a))
+                {
+                    return Err(format!("{a} is not the address of one computer or card"));
+                }
+            }
             _ => {}
         }
         if let Some(rate) = &self.rate {
@@ -188,6 +253,9 @@ impl Tracks {
             }
             ["source", "off"] => track.source = None,
             ["source", "artnet"] => track.source = Some(Source::Artnet),
+            ["source", "artnet", rest @ ..] => {
+                track.source = Some(Source::ArtnetIn(artnet_in(rest)?));
+            }
             ["source", "mtc", name @ ..] if !name.is_empty() => {
                 track.source = Some(Source::Mtc(name.join(" ")));
             }

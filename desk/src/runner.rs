@@ -46,6 +46,7 @@ use jiff::Timestamp;
 
 use crate::actions::{self, Kind};
 use crate::apps::{self, Right};
+use crate::artnet_time;
 use crate::beat::{scaled, Estimate, Frames, Tracker};
 use crate::calendar::{self, Light};
 use crate::canvas::{self, Page};
@@ -551,7 +552,9 @@ pub struct Runner {
     timecode: tracks::Running,
     /// What reads the LTC of each sound input source, by its name.
     ltc: BTreeMap<String, sound::LtcReader>,
-    /// Where the times of the tracks count from, once MIDI or LTC gave one.
+    /// What is wrong with Art-Net timecode, as last said.
+    artnet_wrong: BTreeSet<String>,
+    /// Where the times of the tracks count from, once a source gave one.
     timecode_since: Option<Instant>,
     /// The user on the network who works now, and what each keeps.
     user: Option<String>,
@@ -987,6 +990,7 @@ impl Runner {
             from_input: false,
             timecode: tracks::Running::default(),
             ltc: BTreeMap::new(),
+            artnet_wrong: BTreeSet::new(),
             timecode_since: None,
             holds: BTreeMap::new(),
             midi: midi::View::default(),
@@ -3608,6 +3612,37 @@ impl Runner {
         }
     }
 
+    /// Have `listener` hear what the tracks want of Art-Net, and give them what
+    /// it heard. To be called when it wakes, and now and then. Returns what is
+    /// newly wrong, each only once for as long as it lasts.
+    pub fn follow_artnet(&mut self, listener: &mut artnet_time::Listener) -> Vec<String> {
+        let mut wanted = BTreeSet::new();
+        let mut unnamed = Vec::new();
+        for number in 1..=tracks::MAX_TRACKS {
+            match self.editor.show().timecode.get(number).source {
+                Some(Source::ArtnetIn(of)) => drop(wanted.insert(of)),
+                Some(Source::Artnet) => unnamed.push(number),
+                _ => {}
+            }
+        }
+        listener.set_wanted(&wanted);
+        for heard in listener.take() {
+            // As for MTC.
+            let second = Duration::from_secs(1);
+            let first = heard.at.checked_sub(second).unwrap_or(heard.at);
+            let since = *self.timecode_since.get_or_insert(first);
+            let now_us = heard.at.saturating_duration_since(since).as_micros() as i64;
+            self.timecode_in(&Source::ArtnetIn(heard.of), heard.position, now_us);
+        }
+        let mut wrong = listener.wrong();
+        wrong.extend(unnamed.into_iter().map(|n| {
+            format!("timecode track {n} names no network card for Art-Net, so nothing is read: say timecode {n} source artnet and the address of the card")
+        }));
+        let new = wrong.difference(&self.artnet_wrong).cloned().collect();
+        self.artnet_wrong = wrong;
+        new
+    }
+
     /// Where the timecode tracks are at `now_us`.
     pub fn timecode_tracks(&mut self, now_us: i64) -> Vec<tracks::Status> {
         self.timecode.status(&self.editor.show().timecode, now_us)
@@ -3618,7 +3653,11 @@ impl Runner {
         let since = self.timecode_since;
         let now_us = since.map_or(now_us, |since| since.elapsed().as_micros() as i64);
         let status = self.timecode_tracks(now_us);
-        self.editor.show().timecode.lines(&status)
+        let mut text = self.editor.show().timecode.lines(&status);
+        for wrong in &self.artnet_wrong {
+            text = text + "\n" + wrong;
+        }
+        text
     }
 
     /// [`Runner::command`] without recording it.
