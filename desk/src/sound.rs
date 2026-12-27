@@ -429,6 +429,8 @@ pub struct Hub<B: Backend> {
     trouble: BTreeMap<String, Trouble>,
     /// Why nothing could be listed.
     problem: Option<String>,
+    /// The channels of those that were asked, see [`Hub::channels`].
+    counted: BTreeMap<String, u16>,
     current: Current,
     streams: u64,
 }
@@ -450,6 +452,7 @@ impl<B: Backend> Hub<B> {
             open: BTreeMap::new(),
             trouble: BTreeMap::new(),
             problem: None,
+            counted: BTreeMap::new(),
             current,
             streams: 0,
         }
@@ -601,6 +604,27 @@ impl<B: Backend> Hub<B> {
         })
     }
 
+    /// How many channels each input that there is has, by label, where the
+    /// system tells. None is opened for it, and each that is not open is asked
+    /// only until it has told, so that one that runs is not disturbed. To be
+    /// called after a [`Hub::scan`].
+    pub fn channels(&mut self) -> BTreeMap<String, u16> {
+        let listed = &self.listed;
+        self.counted.retain(|label, _| listed.contains(label));
+        for (at, label) in self.listed.iter().enumerate() {
+            let channels = match self.open.get(label) {
+                Some(open) => Some(open.format.channels),
+                None if self.counted.contains_key(label) => None,
+                None => self.backend.format(at).ok().map(|f| f.channels),
+            };
+            if let Some(channels) = channels.filter(|&n| n > 0) {
+                self.counted
+                    .insert(label.clone(), channels.min(MAX_CHANNELS));
+            }
+        }
+        self.counted.clone()
+    }
+
     /// The inputs that there are, and the wanted ones that are not there, by
     /// label. None when there is a [`Hub::problem`].
     pub fn inputs(&self) -> Vec<Input> {
@@ -657,6 +681,7 @@ enum Order {
 /// A thread that scans again and again, until this is dropped.
 pub struct Watcher {
     view: Arc<Mutex<View>>,
+    channels: Arc<Mutex<BTreeMap<String, u16>>>,
     orders: Option<Sender<Order>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -677,6 +702,8 @@ impl Watcher {
         let view: Arc<Mutex<View>> = Arc::default();
         let (order, orders) = mpsc::channel();
         let told = view.clone();
+        let channels: Arc<Mutex<BTreeMap<String, u16>>> = Arc::default();
+        let counted = channels.clone();
         let watch = move || {
             let mut hub: Option<Hub<B>> = None;
             let mut wanted = None;
@@ -695,6 +722,7 @@ impl Watcher {
                         hub.set_wanted(wanted.clone());
                         hub.set_timecode(timecode.clone());
                         hub.scan();
+                        *lock(&counted) = hub.channels();
                         View {
                             inputs: hub.inputs(),
                             problem: hub.problem().map(String::from),
@@ -729,6 +757,7 @@ impl Watcher {
         let thread = thread.spawn(watch).map_err(|e| format!("sound: {e}"))?;
         let watcher = Watcher {
             view,
+            channels,
             orders: Some(order),
             thread: Some(thread),
         };
@@ -749,6 +778,11 @@ impl Watcher {
         if let Some(orders) = &self.orders {
             let _ = orders.send(order);
         }
+    }
+
+    /// See [`Hub::channels`], as at the last scan.
+    pub fn channels(&self) -> BTreeMap<String, u16> {
+        lock(&self.channels).clone()
     }
 
     /// The inputs as they were at the last scan.

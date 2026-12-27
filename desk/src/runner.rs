@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
+use std::net::Ipv4Addr;
 use std::net::SocketAddrV4;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -558,6 +559,12 @@ pub struct Runner {
     timecode: tracks::Running,
     /// What reads the LTC of each sound input source, by its name.
     ltc: BTreeMap<String, sound::LtcReader>,
+    /// The level of each LTC source in dB under full, and when it was heard.
+    ltc_level: BTreeMap<String, (i8, Instant)>,
+    /// What the page offers to choose a timecode source from, besides the MIDI
+    /// and sound inputs: the channels of those, and the network cards.
+    sound_channels: BTreeMap<String, u16>,
+    cards: Vec<(String, Ipv4Addr)>,
     /// What is wrong with Art-Net timecode, as last said.
     artnet_wrong: BTreeSet<String>,
     /// Where the times of the tracks count from, once a source gave one.
@@ -827,6 +834,11 @@ fn input_may(line: &str) -> bool {
 const HEARD_BLOCKS: usize = 64;
 const HEARD_SAMPLES: usize = 1 << 15;
 /// After so long without sound, the level that is followed is 0.
+/// The level of a sound input that gives nothing, in dB.
+const NO_LEVEL: i8 = -60;
+/// How long the peak of the level of an LTC source is shown.
+const LEVEL_HELD: Duration = Duration::from_millis(300);
+
 /// How often timelines that play are looked at.
 const TIMELINES: Duration = Duration::from_millis(10);
 const STALE: Duration = Duration::from_millis(500);
@@ -1062,6 +1074,9 @@ impl Runner {
             from_input: false,
             timecode: tracks::Running::default(),
             ltc: BTreeMap::new(),
+            ltc_level: BTreeMap::new(),
+            sound_channels: BTreeMap::new(),
+            cards: Vec::new(),
             artnet_wrong: BTreeSet::new(),
             timecode_since: None,
             holds: BTreeMap::new(),
@@ -3413,6 +3428,7 @@ impl Runner {
             Some(after) => after.as_micros() as i64,
             None => -(since.duration_since(block.at).as_micros() as i64),
         };
+        self.hear_level(&name, &block.samples);
         let reader = self.ltc.entry(name);
         let reader = reader.or_insert_with(|| sound::LtcReader::new(block));
         // A gap is not read across.
@@ -3422,6 +3438,101 @@ impl Runner {
         for (position, after) in reader.hear(block) {
             self.timecode_in(&source, position, heard + after);
         }
+    }
+
+    /// Keep the level of an LTC source: its peak, which holds for a moment, so
+    /// that it can be read.
+    fn hear_level(&mut self, name: &str, samples: &[f32]) {
+        let peak = samples.iter().fold(0f32, |most, s| most.max(s.abs()));
+        let level = (20.0 * peak.max(1e-6).log10()).round();
+        let level = level.clamp(f32::from(NO_LEVEL), 0.0) as i8;
+        match self.ltc_level.get(name) {
+            Some(&(held, at)) if held > level && at.elapsed() < LEVEL_HELD => {}
+            _ => drop(self.ltc_level.insert(name.into(), (level, Instant::now()))),
+        }
+    }
+
+    /// The channels of the sound inputs, see [`sound::Watcher::channels`], and
+    /// the network cards, see [`artnet_time::Cards`].
+    pub fn set_choices(&mut self, channels: BTreeMap<String, u16>, cards: Vec<(String, Ipv4Addr)>) {
+        (self.sound_channels, self.cards) = (channels, cards);
+    }
+
+    /// What the Timecode part of a page shows. Nothing is looked for here: it
+    /// is all from what was last told. Names of devices are for a page to show
+    /// as text.
+    fn timecode_view(&self, now_us: i64) -> Value {
+        // By the clock of what came in, if anything did.
+        let since = self.timecode_since;
+        let now_us = since.map_or(now_us, |since| since.elapsed().as_micros() as i64);
+        let tracks = &self.editor.show().timecode;
+        // Looking at a copy changes nothing.
+        let status = self.timecode.clone().status(tracks, now_us);
+        let listed = self.plugged();
+        let all = status.iter().map(|status| {
+            let track = tracks.get(status.number);
+            let mut level = None;
+            let source = track.source.as_ref().map(|source| match source {
+                Source::Mtc(name) => json!({ "kind": "mtc", "input": name }),
+                Source::Ltc(name) => {
+                    let heard = self.ltc_level.get(name);
+                    level = heard
+                        .filter(|(_, at)| at.elapsed() < STALE)
+                        .map(|&(level, _)| level);
+                    let (input, channel) = sound::resolve(name, &listed);
+                    json!({ "kind": "ltc", "input": input, "channel": channel.unwrap_or(1) })
+                }
+                Source::Artnet => json!({ "kind": "artnet" }),
+                Source::ArtnetIn(of) => json!({
+                    "kind": "artnet", "card": of.card, "stream": of.stream, "from": of.from,
+                }),
+            });
+            let position = status.position.map(|at| {
+                let rate = at.rate();
+                json!({
+                    "frame": at.frame(),
+                    "per_second": rate.per_second(),
+                    "numbers": rate.numbers(),
+                    "drop": rate.drops(),
+                    "rate": rate.name(),
+                })
+            });
+            json!({
+                "number": status.number,
+                "name": track.name,
+                "source": source,
+                "rate": track.rate,
+                "offset": track.offset,
+                "run_on": track.run_on,
+                "state": status.state.name(),
+                "position": position,
+                "speed": status.speed,
+                "wrong_rate": status.wrong_rate.map(crate::timecode::Rate::name),
+                "level": level,
+            })
+        });
+        let mut problems = self.ltc_wrong();
+        let midi = self.midi_timecode();
+        problems.extend(
+            self.midi_said
+                .iter()
+                .filter(|said| {
+                    midi.iter()
+                        .any(|name| said.starts_with(&format!("MIDI input {name}")))
+                })
+                .cloned(),
+        );
+        problems.extend(self.artnet_wrong.iter().cloned());
+        json!({ "tracks": all.collect::<Vec<_>>(), "problems": problems })
+    }
+
+    /// Add what a source is chosen from to the state: only to that of the page
+    /// at this computer, as nobody else can choose one.
+    pub fn add_timecode_choices(&self, view: &mut Value) {
+        let cards = self.cards.iter();
+        let cards = cards.map(|(name, address)| json!({ "name": name, "address": address }));
+        view["timecode"]["channels"] = json!(self.sound_channels);
+        view["timecode"]["cards"] = cards.collect();
     }
 
     /// What is wrong with the LTC sources, in words.
@@ -6931,6 +7042,7 @@ impl Runner {
             })).collect::<Vec<_>>(),
             "song": self.song.as_ref().map(|(at, _)| at + 1),
             "calendar": self.calendar_view(),
+            "timecode": self.timecode_view(now_us),
             "timelines": self.timelines_view(),
             "transport": self.transport_view(),
             "snapshots": snapshots,

@@ -48,6 +48,39 @@ const RETRY: Duration = Duration::from_secs(1);
 /// How soon a thread sees that it is to end.
 const NOTICE: Duration = Duration::from_millis(100);
 
+/// The network cards there are, for the page to offer. A thread of its own
+/// lists them again and again, so that who asks never waits for the system.
+#[derive(Default)]
+pub struct Cards(Arc<Mutex<Vec<(String, Ipv4Addr)>>>);
+
+impl Cards {
+    /// It looks every `every`, until this is dropped.
+    pub fn start(every: Duration) -> Cards {
+        let cards = Cards::default();
+        let told = Arc::downgrade(&cards.0);
+        let watch = move || loop {
+            let found = card::addresses();
+            let Some(told) = told.upgrade() else { return };
+            *told.lock().unwrap_or_else(PoisonError::into_inner) = found;
+            drop(told);
+            std::thread::sleep(every);
+        };
+        // Without the thread, the page has none to offer, and an address is typed.
+        let _ = std::thread::Builder::new()
+            .name("cards".into())
+            .spawn(watch);
+        cards
+    }
+
+    /// Those of the last look.
+    pub fn list(&self) -> Vec<(String, Ipv4Addr)> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// The stream and position of an ArtTimeCode packet. `None` for every other
 /// packet and for one that is wrong.
 pub fn read(data: &[u8]) -> Option<(u8, Timecode)> {

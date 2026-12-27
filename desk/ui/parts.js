@@ -1131,6 +1131,313 @@ function calendarPart(body) {
 
 // -- timelines ----------------------------------------------------------------
 
+// -- the timecode tracks ------------------------------------------------------
+
+/** The state of a track, with a shape of its own, so that it is told apart
+ *  without colour too. */
+const TRACK_STATES = { none: "– No timecode", locked: "● Locked", "running on": "◌ Running on", stopped: "■ Stopped", lost: "✕ Lost" };
+/** So long do the digits go on without news from Lumora, in ms. */
+const DIGITS_ON = 1000;
+
+/** The frame `frame` of a day as timecode, at the rate that `at` tells. */
+function timecodeText(at, frame) {
+  const { numbers, drop } = at;
+  const day = 24 * 3600 * numbers - (drop ? 24 * 54 * 2 : 0);
+  let n = ((frame % day) + day) % day;
+  if (drop) {
+    // Two numbers are left out each minute, but not each tenth.
+    const ten = 17982;
+    const left = n % ten;
+    n += 18 * Math.floor(n / ten) + (left > 1 ? 2 * Math.floor((left - 2) / 1798) : 0);
+  }
+  const two = (v) => String(v).padStart(2, "0");
+  const s = Math.floor(n / numbers);
+  return `${two(Math.floor(s / 3600))}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}${drop ? ";" : ":"}${two(n % numbers)}`;
+}
+
+/** The source of a track in words. A name of a device is only ever text. */
+function sourceText(source) {
+  if (!source) return "No source";
+  if (source.kind === "mtc") return `MIDI timecode from ${source.input}`;
+  if (source.kind === "ltc") return `LTC from ${source.input}, channel ${source.channel}`;
+  if (!source.card) return "Art-Net with no network card";
+  return `Art-Net on ${source.card}, stream ${source.stream}${source.from ? ` from ${source.from}` : ""}`;
+}
+
+/** The ten timecode tracks, where each is and which timelines follow it. At the
+ *  computer itself, a form under them chooses the source and the settings of the
+ *  one that is pressed. Lumora itself refuses that from anyone else. */
+function timecodePart(body) {
+  const box = make("div", "timecode");
+  const problems = make("p", "timecode-problems");
+  problems.role = "status";
+  const list = make("ol", "timecode-tracks");
+  const note = make("p", "none", "Sources are chosen at the computer that Lumora runs on.");
+
+  const form = make("form", "timecode-form");
+  const title = make("b");
+  const labelled = (words, input) => {
+    const label = make("label");
+    input.ariaLabel = words;
+    label.append(make("span", "", words), input);
+    return label;
+  };
+  const kind = make("select");
+  const channel = Object.assign(make("input"), { type: "number", min: 1, max: 64, value: 1 });
+  const card = make("select");
+  const address = field("Address of the card", { maxLength: 15, spellcheck: false });
+  const stream = Object.assign(make("input"), { type: "number", min: 0, max: 255, value: 0 });
+  const from = field("Any sender", { maxLength: 15, spellcheck: false });
+  const channelRow = labelled("Channel", channel);
+  const cardRow = labelled("Network card", card);
+  const addressRow = labelled("Card address", address);
+  const streamRow = labelled("Stream", stream);
+  const fromRow = labelled("Only from", from);
+  const heard = make("p", "timecode-heard");
+  const choose = make("button", "", "Set source");
+  choose.type = "button";
+  const rate = make("select");
+  rate.append(new Option("As received", "received"), ...["23.976", "24", "25", "29.97", "29.97df", "30"].map((r) => new Option(r, r)));
+  const offset = field("None, or such as -00:00:10:00", { maxLength: 12, spellcheck: false });
+  const loss = make("select");
+  loss.append(new Option("Stop", "stop"), new Option("Run on", "run"));
+  const seconds = Object.assign(make("input"), { type: "number", min: 1, max: 3600, value: 5 });
+  const secondsRow = labelled("Seconds to run on", seconds);
+  const save = make("button", "", "Save settings");
+  const sources = make("fieldset");
+  sources.append(make("legend", "", "Source"), labelled("Take timecode from", kind), channelRow, cardRow, addressRow, streamRow, fromRow, heard, choose);
+  const settings = make("fieldset");
+  settings.append(make("legend", "", "Settings"), labelled("Rate", rate), labelled("Offset", offset), labelled("When timecode is lost", loss), secondsRow, save);
+  form.append(title, sources, settings);
+  box.append(problems, list, note, form);
+  body.append(box);
+
+  let chosen = null; // { opened, number } of the track in the form
+  let loaded = ""; // what of that track is in the fields
+  let listed = ""; // the sources that are offered
+  const tracks = () => state.timecode.tracks;
+  const track = () => tracks()[chosen.number - 1];
+  const turn = (job) => songTurn(job, () => say("Lumora is not answering. The track was not changed.", true));
+
+  const rows = [];
+  for (let number = 1; number <= 10; number++) {
+    const li = make("li");
+    const pick = button("", () => {
+      if (state.you) return;
+      chosen = { opened: state.opened, number };
+      loaded = "";
+      // What was picked for another track is not for this one.
+      kind.value = "";
+      draw();
+      form.scrollIntoView({ block: "nearest" });
+    });
+    const name = make("b");
+    const status = make("span", "timecode-state");
+    const digits = make("span", "timecode-digits");
+    const about = make("small");
+    const follows = make("small");
+    pick.append(name, status, digits, about, follows);
+    li.append(pick);
+    list.append(li);
+    rows.push({ li, pick, name, status, digits, about, follows, key: "", since: 0, shown: null });
+  }
+
+  /** The value of the chosen option as what it stands for. */
+  const picked = () => JSON.parse(kind.value || "null");
+  const valueOf = (source) => JSON.stringify(!source ? null : source.kind === "artnet" ? ["artnet"] : [source.kind, source.input]);
+
+  function offers(source) {
+    const [was, wasCard] = [kind.value, card.value];
+    const [what, input] = JSON.parse(was || "null") ?? [];
+    // What the track has and what is picked stay, also while they are not there.
+    const names = (all, of) => {
+      const there = all.filter((i) => !i.missing).map((i) => [i.name, i.name]);
+      for (const name of [source?.kind === of && source.input, what === of && input]) {
+        if (name && !there.some(([n]) => n === name)) there.push([name, `${name} (missing)`]);
+      }
+      return there;
+    };
+    const midi = names(state.midi.inputs, "mtc");
+    const sound = names(state.sound.inputs, "ltc");
+    const channels = state.timecode.channels ?? {};
+    const cards = (state.timecode.cards ?? []).map((c) => [c.address, `${c.name}: ${c.address}`]);
+    if (wasCard && !cards.some(([a]) => a === wasCard)) cards.push([wasCard, `${wasCard} (missing)`]);
+    const all = JSON.stringify([midi, sound, sound.map(([n]) => channels[n]), cards]);
+    if (all === listed) return;
+    listed = all;
+    const group = (label, options) => {
+      const g = Object.assign(make("optgroup"), { label });
+      g.append(...options);
+      return g;
+    };
+    const counted = (n) => (channels[n] ? `, ${channels[n]} channel${channels[n] > 1 ? "s" : ""}` : "");
+    kind.replaceChildren(
+      new Option("No timecode", "null"),
+      group("MIDI inputs", midi.map(([n, text]) => new Option(text, JSON.stringify(["mtc", n])))),
+      group("Sound inputs (LTC)", sound.map(([n, text]) => new Option(`${text}${counted(n)}`, JSON.stringify(["ltc", n])))),
+      group("Network", [new Option("Art-Net", JSON.stringify(["artnet"]))]),
+    );
+    card.replaceChildren(...cards.map(([value, text]) => new Option(text, value)), new Option("Another address", ""));
+    kind.value = was;
+    card.value = wasCard;
+  }
+
+  /** Show what the chosen kind of source needs. */
+  function shape() {
+    const [what, input] = picked() ?? [];
+    channelRow.hidden = what !== "ltc";
+    cardRow.hidden = streamRow.hidden = fromRow.hidden = what !== "artnet";
+    addressRow.hidden = what !== "artnet" || card.value !== "";
+    const channels = what === "ltc" && state.timecode.channels?.[input];
+    channel.max = channels || 64;
+    secondsRow.hidden = loss.value !== "run";
+    // The level of what the track reads now.
+    const now = track();
+    const its = what === "ltc" && now.source?.kind === "ltc" && now.source.input === input && now.source.channel === Number(channel.value);
+    heard.hidden = what !== "ltc";
+    setText(heard, [
+      channels ? `${channels} channel${channels > 1 ? "s" : ""}.` : "",
+      !its ? "The level is shown once the track takes this channel." : now.level === null ? "Nothing is heard." : `Level ${now.level} dB.`,
+    ].filter(Boolean).join(" "));
+  }
+
+  function load() {
+    const t = track();
+    const key = JSON.stringify([chosen, t.source, t.rate, t.offset, t.run_on]);
+    if (key === loaded || !settled() || songJobs.length) return;
+    // What is being typed stays.
+    if (loaded && form.contains(document.activeElement) && document.activeElement !== choose && document.activeElement !== save) return;
+    loaded = key;
+    const s = t.source;
+    offers(s);
+    kind.value = valueOf(s);
+    channel.value = s?.channel ?? 1;
+    const known = state.timecode.cards?.some((c) => c.address === s?.card);
+    card.value = s?.card ? (known ? s.card : "") : state.timecode.cards?.[0]?.address ?? "";
+    address.value = s?.card && !known ? s.card : "";
+    stream.value = s?.stream ?? 0;
+    from.value = s?.from ?? "";
+    rate.value = t.rate ?? "received";
+    offset.value = t.offset ?? "";
+    loss.value = t.run_on ? "run" : "stop";
+    seconds.value = t.run_on ?? 5;
+  }
+
+  const send_ = (...words) => {
+    const { opened, number } = chosen;
+    turn(() => {
+      if (state.opened !== opened) return say("Another show was opened. Nothing was sent.", true);
+      ask(...words.map((w) => `timecode ${number} ${w}`));
+    });
+  };
+
+  // Enter in a field of the source sets the source, not the settings.
+  for (const e of [channel, address, stream, from]) {
+    e.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      choose.click();
+    });
+  }
+
+  choose.addEventListener("click", () => {
+    // Only "No timecode" takes the source away, never a list with none picked.
+    if (!kind.value) return say("Choose where to take timecode from.", true);
+    const [what, input] = picked() ?? [];
+    if (!what) return send_("source off");
+    if (what === "mtc") return send_(`source mtc ${input}`);
+    if (what === "ltc") {
+      // A name can itself end like a channel, so that of channel 1 is left as it is.
+      const n = Number(channel.value);
+      if (!Number.isInteger(n) || n < 1) return say("Say which channel, from 1.", true);
+      return send_(`source ltc ${input}${n > 1 ? ` channel ${n}` : ""}`);
+    }
+    const at = (card.value || address.value).trim();
+    const sender = from.value.trim();
+    if (!/^[0-9.]+$/.test(at) || (sender && !/^[0-9.]+$/.test(sender))) return say("Say the address as numbers, such as 10.0.0.2.", true);
+    send_(`source artnet ${at} stream ${Number(stream.value) || 0}${sender ? ` from ${sender}` : ""}`);
+  });
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const t = track();
+    const lines = [];
+    if (rate.value !== (t.rate ?? "received")) lines.push(`rate ${rate.value}`);
+    const by = offset.value.trim();
+    if (by !== (t.offset ?? "")) {
+      if (by && !/^-?[0-9:;]+$/.test(by)) return say("Say the offset as timecode, such as -00:00:10:00.", true);
+      lines.push(`offset ${by || "off"}`);
+    }
+    const on = loss.value === "run" ? Number(seconds.value) : null;
+    if (on !== t.run_on) lines.push(on === null ? "loss stop" : `loss run ${on}`);
+    if (lines.length) send_(...lines);
+  });
+  for (const e of [kind, card, loss, channel]) e.addEventListener("input", () => shape());
+
+  function paint(row, now) {
+    const t = tracks()[row.number];
+    const at = t.position;
+    let text = "--:--:--:--";
+    if (at) {
+      const [num, den] = at.per_second;
+      const gone = Math.min(DIGITS_ON, Math.max(0, now - row.since)) / 1000;
+      let frame = at.frame + t.speed * Math.floor((gone * num) / den);
+      // News can be a frame or two behind where the digits got to: they wait.
+      const ahead = row.shown === null ? 0 : (row.shown - frame) * t.speed;
+      if (ahead > 0 && ahead <= 3) frame = row.shown;
+      row.shown = frame;
+      text = timecodeText(at, frame);
+    }
+    setText(row.digits, text);
+  }
+
+  function draw() {
+    if (!state.timecode) return;
+    if (chosen && (chosen.opened !== state.opened || state.you)) chosen = null;
+    const wrong = state.timecode.problems.join(". ");
+    setText(problems, wrong);
+    problems.hidden = !wrong;
+    note.hidden = !state.you;
+    const now = performance.now();
+    tracks().forEach((t, i) => {
+      const row = rows[i];
+      row.number = i;
+      const key = JSON.stringify([t.position, t.speed]);
+      if (key !== row.key) {
+        if (!t.position || t.speed === 0) row.shown = null;
+        row.key = key;
+        row.since = now;
+      }
+      row.li.dataset.state = t.state;
+      setText(row.name, `${t.number}${t.name ? ` ${t.name}` : ""}`);
+      setText(row.status, TRACK_STATES[t.state]);
+      setText(row.about, [
+        sourceText(t.source),
+        t.rate ? `rate ${t.rate}` : t.position ? `rate ${t.position.rate} as received` : "rate as received",
+        t.wrong_rate ? `the source is at ${t.wrong_rate}, which is not followed` : "",
+        t.offset ? `offset ${t.offset}` : "",
+        t.run_on ? `runs on ${t.run_on} s` : "",
+        t.level !== null ? `level ${t.level} dB` : "",
+      ].filter(Boolean).join(", "));
+      const following = state.timelines.filter((l) => l.source === `track ${t.number}`).map((l) => `${l.number} ${l.name}`);
+      setText(row.follows, following.length ? `Followed by timeline ${following.join(", ")}` : "");
+      row.follows.hidden = !following.length;
+      row.pick.setAttribute("aria-current", chosen?.number === t.number);
+      paint(row, now);
+    });
+    form.hidden = !chosen;
+    if (!chosen) return;
+    setText(title, `Track ${chosen.number}`);
+    offers(track().source);
+    load();
+    shape();
+  }
+  const frame = (now) => {
+    if (state.timecode) for (const row of rows) if (tracks()[row.number]?.speed) paint(row, now);
+  };
+  return { draw, frame };
+}
+
 /** One timeline: where it is, buttons that play it, and its events and markers
  *  in one list with a form. The state says what timelines there are and where
  *  they are. What one holds is fetched only after an edit. An event or marker is
@@ -1149,6 +1456,14 @@ function timelinePart(body) {
   const pause = transport("pause", "Pause");
   const stop = transport("stop", "Stop");
   const record = button("Record", () => turn(() => command_(playing()?.recording == null ? "record" : "record off")));
+  const source = make("select");
+  source.ariaLabel = "Where the time comes from";
+  source.addEventListener("change", () => {
+    const value = source.value;
+    turn(() => command_(`source ${value}`));
+    source.blur();
+  });
+  let offered = "";
   const keys = make("div", "timeline-keys");
   keys.append(start, pause, stop, record);
   const rows = make("ol", "timeline-rows");
@@ -1172,7 +1487,7 @@ function timelinePart(body) {
   const tools = make("div", "timeline-tools");
   tools.append(save, go, remove, back);
   form.append(title, kind, when, text, tools);
-  box.append(which, none, position, about, keys, empty, rows, form);
+  box.append(which, none, position, about, source, keys, empty, rows, form);
   body.append(box);
 
   let id = null; // of the timeline that is shown
@@ -1357,11 +1672,19 @@ function timelinePart(body) {
     }
     if (id) which.value = id;
     none.hidden = all.length > 0;
-    for (const e of [which, position, about, keys, rows, form]) e.hidden = !id;
+    for (const e of [which, position, about, source, keys, rows, form]) e.hidden = !id;
     empty.hidden = !id || held?.id !== id || held.items.length > 0;
     if (!id) return;
     const t = timeline();
     const p = playing();
+    const tracks = state.timecode.tracks.map((x) => [String(x.number), `Timecode track ${x.number}${x.name ? ` ${x.name}` : ""}`]);
+    const all_ = JSON.stringify(tracks);
+    if (offered !== all_) {
+      offered = all_;
+      source.replaceChildren(new Option("Lumora's clock", "clock"), ...tracks.map(([value, text]) => new Option(text, value)));
+    }
+    if (document.activeElement !== source && settled()) source.value = t.source === "clock" ? "clock" : t.source.slice("track ".length);
+    source.disabled = !may();
     setText(position, p?.at ?? "00:00:00:00");
     setText(about, [
       !p ? "Stopped" : p.state === "paused" ? "Paused" : "Playing",
@@ -4564,6 +4887,11 @@ const parts = {
   calendar: {
     name: "Calendar", about: "What runs at a time of day or by the sun: what comes next, what ran, and a form to change it", group: CUES, size: [440, 640],
     make: calendarPart,
+  },
+
+  timecode: {
+    name: "Timecode", about: "The ten timecode tracks: their time, rate, source and whether it is there, and which timelines follow them. At the computer, choose the sources", group: CUES, size: [460, 720],
+    make: timecodePart,
   },
 
   timeline: {
