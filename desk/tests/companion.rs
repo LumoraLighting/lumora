@@ -245,3 +245,17 @@ fn companion_runs_the_show() {
     drop(companion.stdin.take());
     assert!(companion.child.wait().unwrap().success());
 }
+
+#[test]
+fn companion_programs_with_a_key() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: this test needs Node.js");
+        return;
+    }
+    assert!(Command::new("node")
+        .arg(format!("{PLUGIN}/test.js"))
+        .arg("--programming")
+        .status()
+        .unwrap()
+        .success());
+}
