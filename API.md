@@ -72,6 +72,155 @@ MIDI has been tried on a real Mac with a virtual CoreMIDI device. A physical con
 ## Sound inputs
 `sound` lists the sound inputs of this computer. `sound input NAME` takes the beat of one, with the name as the list has it, such as `sound input Built-in Microphone`, and `sound input off` takes none. The show keeps the name. A speed master follows it with `speedmaster 1 sync sound`. `sound beat half` and `sound beat double` take the tempo at half or twice the speed, and `sound beat normal` takes it as it is. That is not saved. `sound follow VARIABLE all|low|high [GAIN]` sets a variable from the level of the input, and `sound follow off` stops it. Only the person at the computer chooses an input.
 
+## Calendar
+The calendar runs a command at a time of day or by the sun, on the computer that has the light. Each entry runs once for each time. Only the person at the computer, and users on the network who may change, can change it. A macro, song, key, input, plugin or other program cannot, and a change is never kept for later.
+
+```
+calendar add House open at 18:00 weekdays friday,saturday until 2027-08-31 do c 5
+calendar add Dusk at sunset -30m daily catch up do run Evening
+```
+
+The commands, as `help calendar` gives them:
+
+```
+calendar
+calendar add [FREE] NAME at WHEN do COMMAND
+calendar NUMBER at WHEN
+calendar NUMBER do COMMAND
+calendar NUMBER name NAME
+calendar NUMBER on|off
+calendar on|off
+calendar place LATITUDE LONGITUDE
+calendar place off
+delete calendar OLD
+```
+
+- `calendar` shows the calendar. The Calendar part on the page shows what comes next and what ran, with a form to change the entries. A number before the name in `add` is the number of the new entry, and the command is refused if an entry has that number or name. `delete calendar` takes a number or a name, and `restore` brings it back.
+- WHEN is `at TIME|sunrise|sunset [OFFSET] once DATE|daily|weekdays DAY,DAY|weekly DAY|monthly 1-31|yearly MM-DD [until DATE] [skip|catch up]`. TIME is such as 18:00 or 18:00:30, DATE such as 2027-08-31, and OFFSET such as -30m or +1h30m, at most 12 hours. A day is monday or mon.
+- `skip` is the default: a time that passed while nothing ran is left out. `catch up` runs it instead. A time that is noticed more than a minute late is missed, and of missed times for the same thing only the latest can be caught up.
+- Sunrise and sunset need a place: `calendar place 55.68 12.57`, with LATITUDE from -90 to 90 (north positive) and LONGITUDE from -180 to 180 (east positive). Without a place such an entry does not run, and Lumora says so.
+- The calendar holds at most 500 entries. It cannot be undone, redone, locked or unlocked. `calendar on|off` switches all of it, and `calendar NUMBER on|off` one entry.
+- An entry runs its command as a song does, with nothing selected. A macro that an entry runs cannot do more than an entry can. A command cannot start with `song` or `calendar`.
+
+## Outside calendars
+An outside calendar takes its events from an `.ics` file or an https link, and runs a command for each event with a name that has one. Only the person at the computer chooses the file or the link.
+
+```
+outside file events.ics
+outside Doors open do run Evening
+outside Curtain catch up do c 5
+```
+
+The commands, as `help outside` gives them:
+
+```
+outside
+outside file FILE|off
+outside link URL|off
+outside NAME [skip] do COMMAND
+outside NAME catch up do COMMAND
+outside NAME off
+```
+
+- FILE is only the name of a file in the folder of the show, such as `events.ics`. `outside` lists the names of the events in it. An event with a name that has no command does nothing, and the text of the file is never run.
+- A name that has `do`, `off`, `skip` or `catch` as a word, or has `file` or `link` as its first word, is put in double quotes.
+- Names are matched exactly, with spaces counted as one. At most 200 names have a command, and a name is at most 200 characters.
+- A file is read again when it changes. While it cannot be read, the last good copy is used, until the program ends.
+- Events run as calendar entries, also with `skip`, which is usual, and `catch up`. `calendar off` stops them too.
+
+**The link is a secret.** Whoever has it can read the calendar. The link is typed by itself in the terminal of this computer, as `outside link URL`, or in the link field of the Calendar part on the page of this computer. Such a line is not kept. The link is kept in `links.json` beside the users of this computer, which only the owner can read, and not in the show. The show keeps only that it has a link. `outside link off` forgets it.
+
+- The link is read every 5 minutes, and again after 60 seconds when a read fails. A read takes at most 30 seconds and 8 MiB. It is https only, and a redirect is followed only to https, at most five.
+- While the link cannot be read, the last good copy is used, also after a restart. The last copy is kept beside the link, also only for the owner.
+- On another computer, such as a backup, the link has to be typed again. Until then the last copy on that computer is used, if it has one, and Lumora says that the link is missing.
+
+## Timecode
+A show has ten timecode tracks. Each takes its position from one source, and timelines can follow it. `timecode` lists the tracks with where they are: none, locked, running on, stopped (the source stands still) or lost. The Timecode part on the page shows the tracks, their sources, and which timelines follow them.
+
+The commands, as `help timecode` gives them:
+
+```
+timecode
+timecode NUMBER name [NAME]
+timecode NUMBER source mtc NAME
+timecode NUMBER source ltc NAME
+timecode NUMBER source artnet CARD
+timecode NUMBER source off
+timecode NUMBER rate RATE|received
+timecode NUMBER offset OFFSET|off
+timecode NUMBER loss stop
+timecode NUMBER loss run SECONDS
+```
+
+- Only the person at the computer chooses a source. `timecode NUMBER name` without NAME takes the name away.
+- `source mtc NAME` takes MIDI timecode from a MIDI input, named as `midi` lists it. Quarter frames are read forwards and backwards, and a full frame puts the track there at once. MTC has no 23.976, and no 29.97 without drop frame: a sender at those rates says 24 or 30.
+- `source ltc NAME` takes LTC from a sound input, from its channel 1. `source ltc NAME channel 2` takes channel 2 of the same input.
+- `source artnet CARD` takes Art-Net timecode on the network card with that IPv4 address. It is read on UDP port 6454, at 24, 25, 29.97df or 30. Stream 0 comes from any sender. `source artnet 10.0.0.2 stream 1 from 10.0.0.5` takes stream 1 from one sender only. While two send the same stream, the first is followed until it is quiet for a second. Nothing is sent, so a sender has to send to this computer or broadcast. On macOS only one card at a time may be heard.
+- `rate` is 23.976, 24, 25, 29.97, 29.97df or 30, or `received` to follow any. A source at another rate is not followed, and the track says so.
+- `offset` is added to the position, such as `timecode 2 offset -00:00:10:00`.
+- `loss stop` holds the track when timecode is lost. `loss run 5` runs on for up to 5 seconds after it is lost, at most 3600.
+- `source off` takes no timecode.
+
+## Timelines
+A timeline runs commands at times, on Lumora's clock or on a timecode track. A time is timecode at the rate of the timeline, such as `00:01:30:00`, or `00:01:30;00` at 29.97df. The Timeline part on the page shows where it is, has play, pause, stop and record, and shows its events and markers, with a form to change them.
+
+```
+timeline add Song rate 25
+timeline 1 at 00:00:10:00 do c 5
+timeline 1 marker at 00:01:00:00 Chorus
+timeline 1 source clock
+timeline 1 start
+```
+
+The commands, as `help timeline` gives them:
+
+```
+timeline
+timeline NUMBER
+timeline add [FREE] NAME [rate RATE]
+timeline NUMBER at TIME do COMMAND
+timeline NUMBER event EVENT off
+timeline NUMBER event EVENT at TIME
+timeline NUMBER event EVENT do COMMAND
+timeline NUMBER event EVENT at TIME do COMMAND
+timeline NUMBER marker at TIME NAME
+timeline NUMBER marker MARKER off
+timeline NUMBER marker MARKER at TIME
+timeline NUMBER marker MARKER name NAME
+timeline NUMBER quantize COUNT frames|seconds|beats
+timeline NUMBER record
+timeline NUMBER record off
+timeline NUMBER source clock|TRACK
+timeline NUMBER offset OFFSET|off
+timeline NUMBER name NAME
+delete timeline OLD
+timeline NUMBER start
+timeline NUMBER pause
+timeline NUMBER stop
+timeline NUMBER go TIME
+```
+
+- The rate is 23.976, 24, 25, 29.97, 29.97df or 30, and 30 without `rate`. A show has at most 100 timelines and each has at most 1000 events.
+- An event can do what a calendar entry can, but cannot start with `timeline`. Each event runs once as its time passes.
+- A marker is a name at a time and does nothing else. A timeline has at most 200 markers, and a marker name is at most 60 characters.
+- `source clock` is Lumora's own clock, and is usual. `source 3` follows timecode track 3. `offset` is added to the time of the timeline or the track.
+- `start` starts it, `pause` holds it, `start` goes on, and `stop` puts it back at the start. `go TIME` goes to a time, also when it is paused or stopped.
+- A jump is more than two seconds forwards, or more than a quarter of a second back. After a jump by `go` or by the timecode, the cue lists are set as if the timeline had played from the start, by their `c`, `g`, `b`, `r` and level events. Macros, snapshots and all else on the way are not run, and Lumora says what was left out.
+- On a timecode track, a timeline goes where the track is. When timecode is lost it waits, and runs on first if the track is set to.
+- Timelines run on the computer that has the light. They are stopped when Lumora starts or another show is opened. A backup that takes over starts those the main computer played that follow a track, from where its own timecode is, without setting the cue lists. It says which of those on the clock it does not start, and if it does not know what was played it starts none.
+- Only the person at the computer, and users on the network who may change, can make and change timelines. A macro, song, key, input, plugin or other program cannot.
+
+### Recording
+`timeline 1 record` starts a recording, and `timeline 1 record off` ends it. While it records, each `go`, `back`, go to a cue, `release` and snapshot recall that a person does is kept as an event at the time it has then. That includes what is typed, done from the page, keys, MIDI, OSC, or by a user on the network. A macro or song counts when a person runs it, up to its first wait. The calendar, timelines, programs and plugins do not count, nor what is refused.
+
+- The events are put in when the recording ends, so none of them runs in that pass, and one undo takes them all back.
+- A recording ends by `timeline 1 record off`, by pause or stop, by a save, open, new, quit, undo or change of a timeline, when this computer no longer has the light, and at 1000 events.
+- On a timecode track, a recording needs a position from the track. Nothing is kept while there is none, or while timecode is lost.
+- An unfinished recording is kept only in memory. A program that is killed loses it.
+
+### Quantize
+`timeline 1 quantize 1 beats` moves each event to the nearest beat from time 0, at the tempo of speed master 1. `timeline 1 quantize 1 beats speedmaster 2` uses speed master 2, and `0.5 beats` is half a beat. `seconds` and `frames` work the same way. The seconds are real seconds: at 23.976, 29.97 and 29.97df the times drift from whole seconds of the timecode.
+
 ## Users and the page on the network
 `users` shows the users and their limits. `user add NAME look|play|change` adds one, and the reply has its key, which is not shown again. `look` sees everything, `play` runs cues and macros, and `change` programs the show, as for `app`. `user remove NAME` takes a user away.
 
@@ -185,9 +334,18 @@ The score is from 0 to 100 and is a first proposal. It is 50 × (1 − Δu′v�
 - `network 1 off` tries Lumora, not the cables. Linux before 5.7 needs `CAP_NET_RAW` for `--second`.
 - A main computer that is started again and hears no backup within five seconds, for example because the network is down, says so and sends. If the backup still sends, both send at once.
 - Values that plugins hold on the main computer are not backed up, so there the light can differ.
+- A calendar entry that is due while only a backup has the light runs nowhere. The main computer does not run its calendar while another has the light, and `main take` takes as done all times up to then. A backup that takes over runs nothing that was due since the main computer was last heard.
+- The main computer, the backup and the engine must all be updated together, as protocol 39 (`VERSION` in `engine/src/wire.rs`). The engine refuses a desk of another version, and a main computer and a backup of another version refuse each other.
+- MTC over SysEx may use unbounded memory on macOS (`desk/src/midi.rs`).
+- Art-Net timecode takes one network card at a time on macOS.
+- The last copy of an outside calendar is kept beside the users, not in the show, and names are matched exactly.
+- A killed program loses a recording that has not ended. Its events are not in the timeline.
+- `timeline NUMBER quantize COUNT seconds` counts real seconds, so at 23.976, 29.97 and 29.97df it does not match whole seconds of the timecode.
 
 ## Not tried yet
 Sound inputs on a real Mac or Windows, including the microphone permission. Two real computers as main and backup. Real sACN receivers with two sources or on two networks. Real network cards and cables.
+
+Calendar, outside calendars, timecode and timelines have not been tried in these ways. No real LTC, MTC or Art-Net timecode source has been used, and LTC has been tried only on made-up signals. No real Google or Apple calendar has been read, and no https link has been fetched from a real server. No night when the clocks changed has been run. None of it has been run on a Mac or Windows.
 
 ## How safe it is
 Only programs on the same computer can connect, and no web page from elsewhere can. The keys are in `apps.json` in Lumora's own folder, `.lumora` in your home folder. They tell the programs apart and hold each to what it may do. They do not protect against harmful programs that run as you on the same computer, because those can read your files and use the control page.

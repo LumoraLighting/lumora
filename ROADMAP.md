@@ -201,7 +201,29 @@ Each step is made of small tasks that the maintainer can try on a Mac. Older sho
    - LUM-221 Bring in your own files from the desk
    - LUM-222 Typical emitters
    - LUM-223 A guess for CMY lamps
-10. **Time, video and pixels** (281–320): timecode, timeline, sound playback, video, pixel mapping.
+10. **Calendar, timecode and timeline** (281–290).
+   - LUM-224 Dates, times and repeats
+   - LUM-225 Sunrise and sunset
+   - LUM-226 Calendar entries in the show
+   - LUM-227 Calendar commands
+   - LUM-228 The calendar runs
+   - LUM-229 The Calendar part
+   - LUM-230 Read iCalendar
+   - LUM-231 An outside calendar from a file
+   - LUM-232 An outside calendar from a link
+   - LUM-233 Timecode and frame rates
+   - LUM-234 MTC in
+   - LUM-235 Timelines in the show
+   - LUM-236 A timeline plays
+   - LUM-237 Record into a timeline
+   - LUM-238 Timeline part
+   - LUM-239 Step 10 documentation
+   - LUM-240 Outside calendars on the page
+   - LUM-241 Ten timecode tracks
+   - LUM-242 LTC decoder
+   - LUM-243 LTC from a sound input
+   - LUM-244 Art-Net timecode in
+   - LUM-245 Timecode part
 
 ### E. Later steps agreed on 2026-12-26
 
@@ -211,6 +233,7 @@ Keep the existing order of work. These steps refine the operator workflow after 
    - A command language with the familiar selection and store workflow of MA and the keyboard coverage of Eos. Fixture, Group, Thru, Plus, Minus, At, Intensity, Position, Color, Beam, Preset, Effect, Store, Update, Clear, Undo, Fade, Delay and Please. Example: `Fixture 101 Thru 110 At 80`, `Color 12`, `Store Cue 15 Fade 3`. Final grammar to be checked against existing commands.
    - A virtual programming keyboard, with direct keys for frequent actions and a clearly labelled Shift layer. Touch, encoders and physical keys use the same actions.
    - Build on the existing Companion, MIDI and OSC connections. Companion exposes actions, state feedback, variables and encoder controls, with example layouts for programming, playback and timecode. Try Blackmagic Speed Editor and Replay Editor through Companion, including the jog wheel; hardware support must be tested. Direct keyboard control and playback do not depend on Companion.
+   - MIDI Show Control: receive first, then send (maintainer, 2026-12-26)
 12. **Palettes, presets and travelling shows.** Done when the same cue can contain fixed fixtures and a festival group that changes every day.
    - Four palette pools: Intensity, Position, Color and Beam. One common preset pool, containing absolute attribute values and/or palette references. Cues can contain absolute values, palettes and presets. Preserve the existing cross-type value layers where applicable.
    - Palette and preset numbers support integers and decimals, e.g. 200 and 200.1, with exact identifiers rather than floating point, numeric ordering, stable object IDs and normal copy, move and update actions. Decimal precision remains to be decided.
@@ -232,9 +255,13 @@ Keep the existing order of work. These steps refine the operator workflow after 
 
 For these steps add small engine and UI tests, including show-file round trips, tracking filters, mixed fixed/reference cues after a rig change, and delegated-control permissions and handover. No real DMX transmission during automated tests.
 
-### F. Community
+### F. Sound, video and pixels
 
-15. **Community** (46–49, 236–250, 381–397): libraries, association, releases, test shows.
+15. **Sound playback, video and pixel mapping** (291–320).
+
+### G. Community
+
+16. **Community** (46–49, 236–250, 381–397): libraries, association, releases, test shows.
 
 ## Until steps 1 to 3 are done
 
