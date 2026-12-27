@@ -13,6 +13,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::calendar::Missed;
@@ -25,6 +27,9 @@ pub const MAX_NAMES: usize = 200;
 pub const MAX_NAME: usize = 200;
 /// How often the file is read again.
 const READ: Duration = Duration::from_secs(1);
+/// The longest that the calendar waits for the first read of the file, so that
+/// what was missed in the two is caught up in the same look.
+const FIRST: SignedDuration = SignedDuration::from_secs(5);
 /// The most names of the file that `outside` shows.
 const SHOWN: usize = 30;
 
@@ -138,6 +143,11 @@ pub(crate) struct Watch {
     good: Option<Arc<Calendar>>,
     /// Why the file as it is now cannot be read.
     wrong: Option<String>,
+    /// Since when the calendar has waited for the first read.
+    waits: Option<Timestamp>,
+    /// No event of the copy starts after the first time and before the second,
+    /// on the clock of this zone, so that it is not looked through again.
+    quiet: Option<(TimeZone, Timestamp, Option<Timestamp>)>,
 }
 
 impl Watch {
@@ -165,6 +175,7 @@ impl Watch {
                         calendar.events.len()
                     ));
                     self.good = Some(calendar);
+                    self.quiet = None;
                     self.wrong = None;
                 }
                 Err(e) => {
@@ -184,6 +195,34 @@ impl Watch {
     pub fn copy(&self, file: &str) -> Option<&Calendar> {
         self.of.as_ref().filter(|of| of.1 == file)?;
         self.good.as_deref()
+    }
+
+    /// Whether the calendar is to wait at `now` for the file with this name,
+    /// which has not yet been read or found wrong.
+    pub fn wait(&mut self, file: &str, now: Timestamp) -> bool {
+        let same = self.of.as_ref().is_some_and(|of| of.1 == file);
+        if same && (self.good.is_some() || self.wrong.is_some()) {
+            return false;
+        }
+        let since = *self.waits.get_or_insert(now);
+        now.duration_since(since).abs() < FIRST
+    }
+
+    /// Whether no event starts after `upto` and not after `now`, as far as is
+    /// known.
+    pub fn quiet(&self, upto: Option<Timestamp>, now: Timestamp, zone: &TimeZone) -> bool {
+        let Some(((of, from, next), upto)) = self.quiet.as_ref().zip(upto) else {
+            return false;
+        };
+        of == zone && upto.min(now) >= *from && next.is_none_or(|next| now < next)
+    }
+
+    /// The copy was looked through at `now`.
+    pub fn looked(&mut self, now: Timestamp, zone: &TimeZone) {
+        if let Some(calendar) = &self.good {
+            let next = calendar.next(now, zone).map(|event| event.at);
+            self.quiet = Some((zone.clone(), now, next));
+        }
     }
 
     /// What `outside` says of the file.

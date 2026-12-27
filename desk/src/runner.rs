@@ -2001,8 +2001,9 @@ impl Runner {
         self.outside.follow(folder, file)
     }
 
-    /// The outside calendar for [`calendar::Memory::due_with`].
-    fn outer(&self) -> calendar::Outer<'_> {
+    /// The outside calendar for [`calendar::Memory::due_with`]. With `quiet`
+    /// no event of it can be due.
+    fn outer(&self, quiet: bool) -> calendar::Outer<'_> {
         let kept = &self.editor.show().outside;
         if kept.is_empty() {
             return calendar::Outer::Nothing;
@@ -2013,7 +2014,8 @@ impl Runner {
         let Some(copy) = self.outside.copy(file) else {
             return calendar::Outer::Unread;
         };
-        let names = kept.names.iter().map(|(name, to)| calendar::Named {
+        let names = kept.names.iter().filter(|_| !quiet);
+        let names = names.map(|(name, to)| calendar::Named {
             name,
             missed: to.missed,
             thing: self.calendar_thing(&to.command),
@@ -2075,12 +2077,22 @@ impl Runner {
             return self.halt_calendar();
         }
         memory.come_back(now);
+        let kept = &self.editor.show().outside;
+        let named = kept.file.as_ref().filter(|_| !kept.names.is_empty());
+        if named.is_some_and(|file| self.outside.wait(file, now)) {
+            save(memory);
+            return Vec::new();
+        }
+        let quiet = self.outside.quiet(memory.outside_upto(), now, zone);
         let show = self.editor.show();
         let (off, place) = (show.calendar_off, show.calendar_place());
         let thing = |entry: &calendar::Entry| self.calendar_thing(&entry.command);
-        let outer = self.outer();
+        let outer = self.outer(quiet);
         let due = memory.due_with(&show.calendar, off, place, zone, now, thing, outer);
         save(memory);
+        if !quiet {
+            self.outside.looked(now, zone);
+        }
         let mut ran = Vec::new();
         for id in due.unplaced {
             let why = "no place is set for the sun, see calendar place";

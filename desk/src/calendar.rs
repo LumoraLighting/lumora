@@ -403,8 +403,14 @@ impl Memory {
     pub fn come_back(&mut self, now: Timestamp) {
         if std::mem::take(&mut self.elsewhere) {
             self.upto = Some(now);
-            self.outside = self.outside.map(|_| now);
+            // Also if there was none: nothing before now is missed.
+            self.outside = Some(now);
         }
+    }
+
+    /// When the outside calendar was last looked at.
+    pub(crate) fn outside_upto(&self) -> Option<Timestamp> {
+        self.outside
     }
 
     /// What is due at `now`, which is taken as done. `thing` says what an entry

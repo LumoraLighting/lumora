@@ -222,3 +222,53 @@ fn the_show_keeps_the_names_and_not_the_events() {
     say(&mut r, "outside file off");
     assert!(!r.show().contains("outside\":{\"file"));
 }
+
+#[test]
+fn a_takeover_does_not_run_again_what_the_other_computer_ran() {
+    let folder = Folder::new("takeover");
+    folder.write(&ics(&[("20270301T180000Z", "Show")]));
+    let mut r = desk(&[
+        "outside file events.ics",
+        "outside Show catch up do master 40",
+    ]);
+    read(&mut r, &folder.show(), "read 1");
+    let mut m = Memory::default();
+    let time = at("2027-03-01T17:00:00Z");
+    r.run_calendar(&mut m, Light::Elsewhere, time, &TimeZone::UTC, |_| {});
+    assert!(look(&mut r, &mut m, "2027-03-01T19:00:00Z").is_empty());
+    assert_eq!(master(&r), 100.0);
+}
+
+#[test]
+fn after_a_restart_the_newest_of_both_calendars_is_caught_up() {
+    let folder = Folder::new("restart");
+    folder.write(&ics(&[("20270301T180000Z", "Show")]));
+    let lines = [
+        "outside file events.ics",
+        "outside Show catch up do master 40",
+        "calendar add Late at 18:30 daily catch up do master 80",
+    ];
+    let before = Memory::starting(at("2027-03-01T17:00:00Z"));
+
+    let mut r = desk(&lines);
+    let mut m = before.clone();
+    r.follow_outside(Some(&folder.show()));
+    assert!(look(&mut r, &mut m, "2027-03-01T19:00:00Z").is_empty());
+    read(&mut r, &folder.show(), "read 1");
+    let ran = look(&mut r, &mut m, "2027-03-01T19:00:01Z");
+    assert_eq!(ran, ["calendar entry 1 Late: master at 80%"]);
+    assert!(look(&mut r, &mut m, "2027-03-01T19:00:02Z").is_empty());
+
+    // A file that cannot be read is not waited for.
+    folder.write("broken");
+    let mut r = desk(&lines);
+    let mut m = before.clone();
+    read(&mut r, &folder.show(), "error");
+    assert_eq!(look(&mut r, &mut m, "2027-03-01T19:00:00Z").len(), 1);
+
+    // Nor one that is never read, for long.
+    let mut r = desk(&lines);
+    let mut m = before;
+    assert!(look(&mut r, &mut m, "2027-03-01T19:00:00Z").is_empty());
+    assert_eq!(look(&mut r, &mut m, "2027-03-01T19:00:05Z").len(), 1);
+}
