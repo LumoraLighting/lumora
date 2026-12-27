@@ -462,3 +462,14 @@ fn the_next_cue_starts_by_a_hang() {
         assert_eq!(r.cue().as_deref(), Some("2"), "{hang}");
     }
 }
+
+#[test]
+fn a_dry_run_knows_which_show_it_is_for_its_link() {
+    // Off, so that no link is read.
+    let done = finish(play(&[]), "outside link off\nq!\n");
+    let text = String::from_utf8(done.stdout).unwrap();
+    assert!(
+        text.contains("the link and its copy are forgotten"),
+        "{text}"
+    );
+}

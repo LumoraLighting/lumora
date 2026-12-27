@@ -329,6 +329,14 @@ impl Users {
         write_private(&self.file, &json!(all).to_string()).map_err(failed)
     }
 
+    /// Where their file is, and other files of this computer that are secret.
+    pub(crate) fn folder(&self) -> PathBuf {
+        self.file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    }
+
     /// The names of all users.
     pub(crate) fn names(&self) -> Result<Vec<String>, String> {
         Ok(self.read()?.into_iter().map(|u| u.name).collect())

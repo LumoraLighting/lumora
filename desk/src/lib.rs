@@ -41,6 +41,7 @@ pub mod mvr;
 pub mod objects;
 pub mod osc;
 pub mod outside;
+pub mod outside_link;
 pub mod package;
 pub mod plugins;
 pub mod runner;

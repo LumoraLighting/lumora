@@ -657,6 +657,13 @@ const LINES: &[(&str, &[&str])] = &[
         "outside file FILE|off",
         &["outside file events.ics", "outside file off"],
     ),
+    (
+        "outside link URL|off",
+        &[
+            "outside link https://calendar.invalid/x.ics",
+            "outside link off",
+        ],
+    ),
     ("outside NAME [skip] do COMMAND", &["outside Doors do g"]),
     (
         "outside NAME catch up do COMMAND",
