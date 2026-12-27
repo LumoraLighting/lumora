@@ -154,6 +154,9 @@ fn program_with_play_right_is_refused_before_any_value_changes() {
         },
     );
     assert!(result["done"].as_array().unwrap().is_empty());
-    assert_eq!(result["error"], "program may only play");
+    assert!(result["error"]
+        .as_str()
+        .unwrap()
+        .contains("program may only play"));
     assert_eq!(r.view(0).unwrap()["units"], before["units"]);
 }

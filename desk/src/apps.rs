@@ -407,14 +407,38 @@ fn actions_for(may: Right) -> Value {
             true => Right::Change,
             // Some words both tell and change.
             false if a.kind == Kind::Tell => Right::Look,
-            false => needs(a.form).ok()?,
+            // Forms contain placeholders, not actual operator commands.
+            false => needs_plain(a.form).ok()?,
         };
         let about = crate::actions::more(a.word());
         (right <= may).then(
             || json!({ "kind": a.kind.name(), "form": a.form, "name": a.name, "about": about }),
         )
     };
-    Value::Array(ACTIONS.iter().filter_map(row).collect())
+    let mut rows: Vec<_> = ACTIONS.iter().filter_map(row).collect();
+    if may >= Right::Change {
+        for (form, name) in [
+            (
+                "Fixture UNITS [At PERCENT]",
+                "Select fixtures and set intensity",
+            ),
+            ("Group NUMBER", "Select a group"),
+            ("Preset NUMBER", "Recall a preset"),
+            ("Color|Position|Beam NUMBER", "Recall a family of a preset"),
+            ("Store Group NUMBER", "Save a numbered group"),
+            ("Store Preset NUMBER", "Save a numbered preset"),
+            (
+                "Store Cue CUE [Fade SECONDS] [Delay SECONDS] [only|track]",
+                "Store a cue",
+            ),
+            ("Cue CUE Fade|Delay SECONDS", "Change an existing cue time"),
+        ] {
+            rows.push(
+                json!({ "kind": "Programming words", "form": form, "name": name, "about": "" }),
+            );
+        }
+    }
+    Value::Array(rows)
 }
 
 /// What is on the page, and in `show` all that the show file has.
