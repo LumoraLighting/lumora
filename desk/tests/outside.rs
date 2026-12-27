@@ -1,6 +1,8 @@
 //! An outside calendar from a file beside the show or from a link, by a clock
 //! and a server that are made up here.
 
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,9 +11,12 @@ use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use lumora_desk::apps::Right;
 use lumora_desk::calendar::{Light, Memory};
+use lumora_desk::history::Packer;
 use lumora_desk::outside_link::{Failed, Fetch, Limits};
 use lumora_desk::runner::{Reply, Runner};
-use lumora_desk::users::Users;
+use lumora_desk::users::{order, Users};
+use lumora_desk::web::{self, Call, OutsideAsk};
+use serde_json::{json, Value};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -257,7 +262,7 @@ fn after_a_restart_the_newest_of_both_calendars_is_caught_up() {
 
     let mut r = desk(&lines);
     let mut m = before.clone();
-    r.follow_outside(Some(&folder.show()));
+    // Not followed yet, so that it cannot have been read.
     assert!(look(&mut r, &mut m, "2027-03-01T19:00:00Z").is_empty());
     read(&mut r, &folder.show(), "read 1");
     let ran = look(&mut r, &mut m, "2027-03-01T19:00:01Z");
@@ -521,7 +526,10 @@ fn the_link_is_only_in_the_file_that_only_the_owner_can_read() {
     assert!(!said.contains(SECRET), "{said}");
     assert!(!files(&folder.0).iter().any(|(_, t)| t.contains(SECRET)));
 
-    // The link, and a copy that holds it.
+    // The link, and a copy that holds it. Its thread is let end first, so that
+    // it does not write the copy while the files are read.
+    drop(r);
+    std::thread::sleep(Duration::from_millis(200));
     let kept: Vec<PathBuf> = files(&home.0)
         .into_iter()
         .filter_map(|(path, t)| t.contains(SECRET).then_some(path))
@@ -600,4 +608,204 @@ fn a_song_cannot_set_or_forget_the_link() {
     assert!(told.contains("only typed by itself"), "{told}");
     let links = std::fs::read_to_string(home.0.join("links.json")).unwrap();
     assert!(links.contains(SECRET), "{links}");
+}
+
+fn told(r: &Runner) -> Value {
+    r.view(0).unwrap()["calendar"].clone()
+}
+
+/// Look until what comes has been found, which is done once a page asks.
+fn come(r: &mut Runner, m: &mut Memory, time: &str) {
+    let start = Instant::now();
+    loop {
+        let coming = told(r)["coming"].clone();
+        let mut coming = coming.as_array().unwrap().iter();
+        if coming.any(|next| next["from"] == "outside") {
+            return;
+        }
+        look(r, m, time);
+        assert!(start.elapsed() < Duration::from_secs(20), "{time}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn page(r: &mut Runner, show: &Path, asked: Value) -> Result<Value, String> {
+    let asked: OutsideAsk = serde_json::from_value(asked).unwrap();
+    r.page_outside(Some(show), &asked, 0)
+}
+
+#[test]
+fn the_page_is_told_the_names_and_what_comes_next() {
+    let folder = Folder::new("page");
+    folder.write(&ics(&[
+        ("20270301T180000Z", "Doors open"),
+        ("20270301T200000Z", "<b>Lunch</b>"),
+        ("20270301T210000Z", "Say \"hi\" now"),
+        ("20270301T220000Z", "see https://a.example/private"),
+    ]));
+    let mut r = desk(&[
+        "calendar add House at 19:00 daily do master 50",
+        "outside Doors open catch up do master 40",
+        "outside Gone do blackout on",
+    ]);
+    let found = page(&mut r, &folder.show(), json!({ "files": null })).unwrap();
+    assert_eq!(found["files"], json!(["events.ics"]));
+    say(&mut r, "outside file events.ics");
+    read(&mut r, &folder.show(), "read 4 events");
+    let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
+    come(&mut r, &mut m, "2027-03-01T17:00:00Z");
+
+    let outside = told(&r)["outside"].clone();
+    assert_eq!(outside["file"], "events.ics");
+    assert_eq!(outside["link"], false);
+    assert!(outside["read"].is_string() && outside["age"].is_string());
+    assert_eq!(outside["problem"], Value::Null);
+    let names = outside["names"].as_array().unwrap();
+    let name = |n: &str| names.iter().find(|v| v["name"] == n).unwrap();
+    assert_eq!(name("Doors open")["word"], "\"Doors open\"");
+    assert_eq!(name("Doors open")["catch_up"], true);
+    assert_eq!(name("Doors open")["command"][1], "master 40");
+    assert_eq!(name("Doors open")["next"], "Mon 2027-03-01 18:00:00");
+    assert_eq!(name("<b>Lunch</b>")["command"], Value::Null);
+    assert_eq!(name("Gone")["next"], Value::Null);
+    // No command can name it.
+    assert_eq!(name("Say \"hi\" now")["word"], Value::Null);
+    assert!(!outside.to_string().contains("a.example"), "{outside}");
+
+    let coming = told(&r)["coming"].clone();
+    let coming: Vec<_> = coming.as_array().unwrap().iter().take(3).collect();
+    let of = |i: usize| {
+        let c = coming[i];
+        [&c["from"], &c["name"], &c["command"]].map(Value::clone)
+    };
+    assert_eq!(
+        of(0),
+        [
+            json!("outside"),
+            json!("Doors open"),
+            json!("Master: master 40")
+        ]
+    );
+    assert_eq!(
+        of(1),
+        [
+            json!("Lumora"),
+            json!("1 House"),
+            json!("Master: master 50")
+        ]
+    );
+    assert_eq!(
+        of(2),
+        [json!("outside"), json!("<b>Lunch</b>"), Value::Null]
+    );
+
+    say(&mut r, "calendar off");
+    assert_eq!(told(&r)["coming"], json!([]));
+    say(&mut r, "outside file off");
+    assert_eq!(told(&r)["outside"]["file"], Value::Null);
+}
+
+#[test]
+fn the_page_sets_a_link_and_is_never_told_it() {
+    let (home, folder) = (Folder::new("page-home"), Folder::new("page-show"));
+    let server: Server = Arc::new(Mutex::new(Ok(ics(&[("20270301T180000Z", "Show")]).into())));
+    let mut r = linked(&home.0, "show-a", &server);
+    let show = folder.show();
+    let ask = json!({ "link": LINK });
+
+    // Not for a user from the network, and the command stays refused.
+    let by_user = r.as_user("Ann", "192.0.2.1", true, |r| page(r, &show, ask.clone()));
+    let mut said = by_user.unwrap().unwrap_err();
+    r.set_from("page");
+    said += &r.command(&format!("outside link {LINK}"), 0).unwrap_err();
+    let bad = json!({ "link": format!("http{}", &LINK[5..]) });
+    said += &page(&mut r, &show, bad).unwrap_err();
+    assert_eq!(told(&r)["outside"]["link"], false);
+
+    said += &page(&mut r, &show, ask).unwrap().to_string();
+    news(&mut r, &show, "read 1", &mut said);
+    let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
+    come(&mut r, &mut m, "2027-03-01T17:00:00Z");
+    let outside = told(&r)["outside"].clone();
+    assert_eq!(outside["link"], true);
+    assert_eq!(outside["names"][0]["name"], "Show");
+    assert!(outside["read"].is_string());
+
+    *server.lock().unwrap() = Err(Failed::Status(500));
+    news(&mut r, &show, "answered 500", &mut said);
+    let outside = told(&r)["outside"].clone();
+    let problem = outside["problem"].as_str().unwrap();
+    assert!(
+        problem.contains("answered 500. The last good copy"),
+        "{problem}"
+    );
+    said += &r.view(0).unwrap().to_string();
+    said += &r.changes().to_string();
+    said += &r.show();
+    said += &Packer::default().pack(r.history());
+
+    said += &page(&mut r, &show, json!({ "link": null }))
+        .unwrap()
+        .to_string();
+    assert_eq!(told(&r)["outside"]["link"], false);
+    assert!(!said.contains(SECRET), "{said}");
+    assert!(!files(&home.0).iter().any(|(_, t)| t.contains(SECRET)));
+}
+
+/// The status and body of the answer to a `POST /outside`.
+fn post(port: u16, key: &str, origin: bool, body: &str) -> (String, String) {
+    let host = format!("127.0.0.1:{port}");
+    let origin = match origin {
+        true => format!("Origin: http://{host}\r\n"),
+        false => String::new(),
+    };
+    let request = format!(
+        "POST /outside HTTP/1.1\r\nHost: {host}\r\n{origin}Authorization: Bearer {key}\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(&host).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    (head.lines().next().unwrap().to_string(), body.to_string())
+}
+
+#[test]
+fn only_the_page_at_the_computer_can_ask_for_a_link() {
+    let home = Folder::new("web-home");
+    let (users, _) = Users::open(&home.0);
+    let add = order("add Ann change").unwrap().unwrap();
+    let key = users.order(add).unwrap().1.unwrap();
+    let listen = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let (local, network) = (listen(), listen());
+    let [here, there] = [&local, &network].map(|l| l.local_addr().unwrap().port());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let calls = asked.clone();
+    web::serve_all(local, Some((network, users)), move |call| {
+        calls.lock().unwrap().push(call);
+        Ok(json!({ "reply": "done" }))
+    })
+    .unwrap();
+    let body = json!({ "link": LINK }).to_string();
+
+    let (_, answer) = post(there, &key, true, &body);
+    assert!(answer.contains("only the user at the computer"), "{answer}");
+    assert!(!answer.contains(SECRET), "{answer}");
+    let (status, _) = post(here, "", false, &body);
+    assert!(status.contains("403"), "{status}");
+    let (status, answer) = post(here, "", true, &format!("{{\"lnk\":\"{LINK}\"}}"));
+    assert!(
+        status.contains("400") && !answer.contains(SECRET),
+        "{answer}"
+    );
+    assert!(asked.lock().unwrap().is_empty());
+
+    let (status, _) = post(here, "", true, &body);
+    assert!(status.contains("200"), "{status}");
+    let asked = asked.lock().unwrap();
+    let link = OutsideAsk::Link(Some(LINK.into()));
+    assert_eq!(*asked, [Call::Outside(link)]);
+    assert!(!format!("{asked:?}").contains(SECRET), "{asked:?}");
 }

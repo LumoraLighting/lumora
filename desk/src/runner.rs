@@ -83,6 +83,7 @@ use crate::track;
 use crate::tracks::{self, Source};
 use crate::typical;
 use crate::users;
+use crate::web::OutsideAsk;
 use crate::why;
 
 const APP: &str = "app NAME look, play or change lets a program in. app NAME key, app NAME remove, app all on or app all off";
@@ -696,6 +697,14 @@ const FADERS: u64 = 1 << 62;
 /// The most inputs that are not buttons whose being down is kept, as any number
 /// of OSC paths can come over the network. It is more than MIDI has.
 const MAX_DOWN: usize = 10_000;
+
+/// The folder of the show in the file `show`.
+fn folder_of(show: &Path) -> &Path {
+    match show.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    }
+}
 
 /// The error of the first of these that may not be done, and its place.
 fn all_may(
@@ -2144,12 +2153,50 @@ impl Runner {
         }
         let link = match words {
             [off] if off.eq_ignore_ascii_case("off") => None,
-            [link] => {
-                outside_link::check_link(link)?;
-                Some(*link)
-            }
+            [link] => Some(*link),
             _ => return Err(actions::wrong_use("outside")),
         };
+        self.keep_link(link, now_us)
+    }
+
+    /// What the page on this computer asks, see [`OutsideAsk`]. `show` is the
+    /// file of the show. No error says the link.
+    pub fn page_outside(
+        &mut self,
+        show: Option<&Path>,
+        asked: &OutsideAsk,
+        now_us: i64,
+    ) -> Result<Value, String> {
+        if self.dry
+            || self.user.is_some()
+            || self.from_input
+            || self.editor.in_macro()
+            || self.editor.in_song()
+            || self.editor.in_calendar()
+        {
+            return Err("only the person at the computer can do this".into());
+        }
+        match asked {
+            OutsideAsk::Files(()) => {
+                let folder = show.map(folder_of);
+                Ok(json!({
+                    "files": folder.map(outside::files).unwrap_or_default(),
+                    "folder": folder.map(|f| f.display().to_string()),
+                }))
+            }
+            OutsideAsk::Link(link) => {
+                self.editor.set_from("page");
+                let reply = self.keep_link(link.as_deref(), now_us)?;
+                Ok(json!({ "reply": reply }))
+            }
+        }
+    }
+
+    /// Keep the link of the show, or forget it, for who may.
+    fn keep_link(&mut self, link: Option<&str>, now_us: i64) -> Result<String, String> {
+        if let Some(link) = link {
+            outside_link::check_link(link)?;
+        }
         let store = self.links().ok_or("there is no place to keep a link")?;
         let show = self.id.clone().ok_or("save the show first")?;
         let old = store.link(&show)?;
@@ -2177,12 +2224,7 @@ impl Runner {
     /// link of the show. Gives what there is to say about it. Call this often:
     /// it is read in another thread.
     pub fn follow_outside(&mut self, show: Option<&Path>) -> Vec<String> {
-        let folder =
-            show.and_then(Path::parent)
-                .map(|folder| match folder.as_os_str().is_empty() {
-                    true => Path::new("."),
-                    false => folder,
-                });
+        let folder = show.map(folder_of);
         let kept = &self.editor.show().outside;
         let of = match (&kept.file, folder, &self.id) {
             (Some(file), Some(folder), _) => {
@@ -2272,6 +2314,7 @@ impl Runner {
         let place = show.calendar_place();
         self.calendar_told
             .look(self.opened, &show.calendar, place, zone, now);
+        self.outside.come_up(&show.outside, now, zone);
         if light != Light::Has {
             if light == Light::Elsewhere {
                 memory.given_away();
@@ -2394,7 +2437,85 @@ impl Runner {
             "place": show.calendar_place().map(|p| [p.latitude, p.longitude]),
             "runs": told.runs,
             "entries": entries.collect::<Vec<_>>(),
+            "outside": self.outside_view(),
+            "coming": self.coming_view(),
         })
+    }
+
+    /// The outside calendar as a page is told it: never the link, only that
+    /// there is one. All text of the calendar is for a page to show as text.
+    fn outside_view(&self) -> Value {
+        let show = self.editor.show();
+        let kept = &show.outside;
+        let page = self.outside.page(kept);
+        let coming = self.outside.coming(kept);
+        let in_words = |at| self.calendar_told.in_words(at);
+        // The names with a command, and then the others that come.
+        let mut names: BTreeSet<&str> = kept.names.keys().map(String::as_str).collect();
+        let others: Vec<&str> = coming
+            .iter()
+            .flat_map(|c| c.names.keys())
+            .map(String::as_str)
+            .filter(|name| !names.contains(name))
+            .collect();
+        let more = others.len().saturating_sub(outside::SHOWN);
+        names.extend(others.into_iter().take(outside::SHOWN));
+        let names = names.into_iter().map(|name| {
+            let to = kept.names.get(name);
+            let next = coming.and_then(|c| c.names.get(name));
+            json!({
+                "name": outside::shown_name(name),
+                "word": outside::word(name),
+                "next": next.and_then(|at| in_words(*at)),
+                "command": to.map(|to| self.does(&to.command)),
+                "catch_up": to.is_some_and(|to| to.missed == calendar::Missed::CatchUp),
+            })
+        });
+        json!({
+            "file": kept.file,
+            "link": kept.link,
+            "read": page.read.and_then(in_words),
+            "age": page.age,
+            "problem": page.problem,
+            "names": names.collect::<Vec<_>>(),
+            "more": more,
+        })
+    }
+
+    /// The next times of the entries and of the outside events, together.
+    fn coming_view(&self) -> Vec<Value> {
+        let show = self.editor.show();
+        if show.calendar_off {
+            return Vec::new();
+        }
+        let told = &self.calendar_told;
+        let place = show.calendar_place();
+        let command = |line: &Line| self.editor.does(line).1;
+        let mut all = Vec::new();
+        for (id, e) in show.calendar.iter().filter(|(_, e)| e.holds.on) {
+            let Some(at) = told.next_at(self.opened, id, &e.holds.when, place) else {
+                continue;
+            };
+            let name = format!("{} {}", e.about.number, e.about.name);
+            all.push((at, "Lumora", name, Some(command(&e.holds.command))));
+        }
+        let coming = self.outside.coming(&show.outside);
+        for (at, name) in coming.iter().flat_map(|c| &c.times) {
+            let does = show.outside.names.get(name).map(|to| command(&to.command));
+            all.push((*at, "outside", outside::shown_name(name).to_string(), does));
+        }
+        // Stable, so that the entries of a moment are first, as they run.
+        all.sort_by_key(|next| next.0);
+        all.truncate(outside::NEXT);
+        let all = all.into_iter().map(|(at, from, name, command)| {
+            json!({
+                "when": told.in_words(at),
+                "from": from,
+                "name": name,
+                "command": command,
+            })
+        });
+        all.collect()
     }
 
     /// What an entry works on, for [`calendar::Memory::due`].

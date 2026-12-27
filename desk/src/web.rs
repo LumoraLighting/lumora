@@ -175,6 +175,8 @@ pub enum Call {
         file: Vec<u8>,
         mode: Option<usize>,
     },
+    /// What the page on this computer wants of the outside calendar.
+    Outside(OutsideAsk),
     /// A CSV file with a curve, chosen in the page on this computer.
     Import(Upload),
     /// The scene of an MVR file with the places of the units, as text.
@@ -190,6 +192,29 @@ pub enum Call {
         name: String,
         install: bool,
     },
+}
+
+/// What only the page on this computer asks of the outside calendar: the files
+/// there are, and to keep or forget its link. The link is a secret, so it does
+/// not come as a command, which is kept and said again, and `Debug` does not
+/// show it.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutsideAsk {
+    /// The `.ics` files beside the show.
+    Files(()),
+    /// Keep this link, or forget the one there is.
+    Link(Option<String>),
+}
+
+impl std::fmt::Debug for OutsideAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OutsideAsk::Files(()) => "Files",
+            OutsideAsk::Link(Some(_)) => "Link(hidden)",
+            OutsideAsk::Link(None) => "Link(off)",
+        })
+    }
 }
 
 /// The network has one request at a time in the main loop, so that what waits
@@ -664,7 +689,9 @@ fn needed(method: &str, path: &str) -> Option<Option<Right>> {
         ("POST", "/action" | "/pages" | "/variable" | "/sync") => change,
         // Files, shows and plugins are for the user at this computer.
         ("GET", "/shows") => Some(None),
-        ("POST", _) if ["/part", "/mvr", "/gdtf", "/plugin", "/colour"].contains(&route) => {
+        ("POST", _)
+            if ["/part", "/mvr", "/gdtf", "/plugin", "/colour", "/outside"].contains(&route) =>
+        {
             Some(None)
         }
         _ => None,
@@ -980,6 +1007,7 @@ fn respond(
                 "/sync",
                 "/mvr",
                 "/colour",
+                "/outside",
             ]
             .contains(&path)
                 || ["/gdtf", "/plugin"].contains(&path.split('?').next().unwrap_or("")) =>
@@ -992,7 +1020,7 @@ fn respond(
                 return Ok(refuse("411 Length Required"));
             };
             let most = match path {
-                "/command" | "/action" | "/part" | "/variable" | "/sync" => MAX_BODY,
+                "/command" | "/action" | "/part" | "/variable" | "/sync" | "/outside" => MAX_BODY,
                 "/pages" if user.is_some() => NETWORK_PAGES,
                 "/pages" => MAX_PAGES,
                 "/colour" => colour_import::MAX_UPLOAD,
@@ -1022,6 +1050,8 @@ fn respond(
                 "/sync" => parse_sync(&body),
                 "/mvr" => Some(Call::Mvr { file: body }),
                 "/colour" => serde_json::from_slice(&body).ok().map(Call::Import),
+                // What is wrong with it is not said, as it can quote the link.
+                "/outside" => serde_json::from_slice(&body).ok().map(Call::Outside),
                 _ => parse_file(path, body),
             };
             match call {
