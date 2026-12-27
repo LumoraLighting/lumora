@@ -459,3 +459,347 @@ fn live_group_remap_updates_the_active_cue_through_the_engine_edit() {
     assert_eq!(output(&r, "4", 2_000_000), group);
     assert_eq!(output(&r, "20", 2_000_000), fixed);
 }
+
+#[test]
+fn overlapping_cue_only_reveals_older_group_after_boundary_and_remap() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "f 2 thru 4",
+        "Store Group 202",
+        "Group 201 Reference At 30",
+        "Store Cue 1",
+        "clear",
+        "Fixture 20 At 50",
+        "Store Cue 2",
+        "clear",
+        "Fixture 21 At 40",
+        "Store Cue 3",
+        "clear",
+        "Group 202 Reference At 80",
+        "store 2 only",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    let old = level(&r, "1", 1, "dimmer");
+    let new = level(&r, "2", 4, "dimmer");
+    assert_ne!(old, new);
+    assert_eq!(level(&r, "2", 2, "dimmer"), new);
+    assert_eq!(level(&r, "3", 2, "dimmer"), old);
+    assert_eq!(level(&r, "3", 4, "dimmer"), None);
+    for line in ["f 3 thru 5", "Store Group 202"] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "2", 2, "dimmer"), old);
+    assert_eq!(level(&r, "2", 3, "dimmer"), new);
+    assert_eq!(level(&r, "3", 3, "dimmer"), old);
+    assert_eq!(level(&r, "3", 4, "dimmer"), None);
+    assert_eq!(level(&r, "3", 5, "dimmer"), None);
+    let reopened = runner(&r.show());
+    assert_eq!(reopened.show(), r.show());
+}
+
+#[test]
+fn block_snapshots_logical_groups_including_hidden_contributions() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "f 2 thru 4",
+        "Store Group 202",
+        "Group 201 Reference At 30",
+        "Store Cue 1",
+        "clear",
+        "Group 202 Reference At 80",
+        "Store Cue 2",
+        "clear",
+        "Fixture 20 At 50",
+        "Store Cue 3",
+        "clear",
+        "block 3",
+        "Group 201 Reference At 50",
+        "Store Cue 1",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    let old = level(&r, "3", 1, "dimmer");
+    assert_ne!(level(&r, "1", 1, "dimmer"), old);
+    let winner = level(&r, "3", 2, "dimmer");
+    assert_ne!(winner, old);
+    for line in ["f 4 thru 6", "Store Group 202"] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "3", 2, "dimmer"), old);
+    assert_eq!(level(&r, "3", 6, "dimmer"), winner);
+    assert!(level(&r, "3", 20, "dimmer").is_some());
+    let saved = r.show();
+    let mut r = runner(&saved);
+    run(&mut r, "unblock 3");
+    assert_eq!(level(&r, "3", 2, "dimmer"), old);
+    assert_eq!(level(&r, "3", 6, "dimmer"), winner);
+}
+
+#[test]
+fn only_store_stops_at_a_block_without_freezing_old_members() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference At 30",
+        "Store Cue 1",
+        "clear",
+        "Fixture 20 At 50",
+        "Store Cue 2",
+        "clear",
+        "Fixture 21 At 40",
+        "Store Cue 3",
+        "clear",
+        "block 3",
+        "Group 201 Reference At 80",
+        "store 2 only",
+        "clear",
+        "f 4 thru 6",
+        "Store Group 201",
+    ] {
+        run(&mut r, line);
+    }
+    assert_ne!(level(&r, "2", 4, "dimmer"), level(&r, "3", 4, "dimmer"));
+    assert_eq!(level(&r, "1", 4, "dimmer"), level(&r, "3", 4, "dimmer"));
+    assert_eq!(level(&r, "3", 1, "dimmer"), None);
+    assert!(level(&r, "3", 21, "dimmer").is_some());
+}
+
+#[test]
+fn delete_and_restore_group_cue_preserves_hidden_reference_after_remap() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "f 2 thru 4",
+        "Store Group 202",
+        "Group 201 Reference At 30",
+        "Store Cue 1",
+        "clear",
+        "Group 202 Reference At 80",
+        "Store Cue 2",
+        "clear",
+        "Fixture 20 At 50",
+        "Store Cue 3",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    let old = level(&r, "1", 1, "dimmer");
+    let winner = level(&r, "2", 2, "dimmer");
+    run(&mut r, "delete cue 1");
+    assert_eq!(level(&r, "2", 1, "dimmer"), old);
+    assert_eq!(level(&r, "2", 2, "dimmer"), winner);
+    for line in ["f 3 thru 5", "Store Group 201"] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "2", 5, "dimmer"), old);
+    assert_eq!(level(&r, "2", 3, "dimmer"), winner);
+    r = runner(&r.show());
+    run(&mut r, "restore");
+    assert_eq!(level(&r, "1", 5, "dimmer"), old);
+    assert_eq!(level(&r, "2", 3, "dimmer"), winner);
+    assert_eq!(level(&r, "3", 5, "dimmer"), old);
+    let restored = runner(&r.show());
+    assert_eq!(restored.show(), r.show());
+}
+
+#[test]
+fn delete_and_restore_dynamic_preset_without_flattening_cues() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference At 80",
+        "Store Preset 200.1",
+        "clear",
+        "delete preset 200.1",
+        "f 4 thru 6",
+        "Store Group 201",
+    ] {
+        run(&mut r, line);
+    }
+    r = runner(&r.show());
+    for line in [
+        "restore",
+        "Group 201",
+        "Preset 200.1",
+        "Store Cue 1",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "1", 1, "dimmer"), None);
+    assert!(level(&r, "1", 4, "dimmer").is_some());
+    let before = r.show();
+    assert!(r.command("delete preset 200.1", 0).is_err());
+    assert_eq!(r.show(), before);
+}
+
+#[test]
+fn store_palette_from_whole_reference_group_keeps_dynamic_intent() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference",
+        "cyan 25",
+        "Store Palette Color 12 as universal",
+        "Store Cue 1",
+        "clear",
+        "f 4 thru 6",
+        "Store Group 201",
+    ] {
+        run(&mut r, line);
+    }
+    let old = level(&r, "1", 4, "cyan");
+    assert!(old.is_some());
+    assert_eq!(level(&r, "1", 1, "cyan"), None);
+    for line in [
+        "Fixture 4",
+        "cyan 80",
+        "Store Palette Color 12 as universal",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    assert_ne!(level(&r, "1", 4, "cyan"), old);
+    assert_eq!(level(&r, "1", 5, "cyan"), level(&r, "1", 4, "cyan"));
+}
+
+#[test]
+fn spatial_group_effect_recalculates_phase_from_the_new_fixture_positions() {
+    let mut r = runner("[]");
+    for line in [
+        "place 1 0 0 0",
+        "place 2 2 0 0",
+        "place 3 4 0 0",
+        "place 4 10 0 0",
+        "place 5 0 0 0",
+        "place 6 5 0 0",
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference",
+        "wave dimmer 80",
+        "spread dimmer 100 along x",
+        "Store Cue 1",
+        "clear",
+        "f 4 thru 6",
+        "Store Group 201",
+    ] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "1", 5, "dimmer.phase"), Some(0));
+    assert_eq!(level(&r, "1", 6, "dimmer.phase"), Some(43691));
+    assert_eq!(level(&r, "1", 4, "dimmer.phase"), Some(21846));
+    run(&mut r, "place 4 0 0 0");
+    assert_eq!(level(&r, "1", 4, "dimmer.phase"), Some(0));
+    assert_eq!(level(&r, "1", 6, "dimmer.phase"), Some(32768));
+    let reopened = runner(&r.show());
+    assert_eq!(reopened.show(), r.show());
+}
+
+#[test]
+fn storing_recalled_dynamic_preset_does_not_create_self_reference() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference At 80",
+        "Store Preset 200.1",
+        "clear",
+        "Group 201",
+        "Preset 200.1",
+        "Store Preset 200.1",
+        "clear",
+        "f 4 thru 6",
+        "Store Group 201",
+        "clear",
+        "Group 201",
+        "Preset 200.1",
+        "Store Cue 1",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "1", 1, "dimmer"), None);
+    assert_eq!(level(&r, "1", 4, "dimmer"), Some(52428));
+}
+
+#[test]
+fn whole_group_cue_part_follows_membership_and_survives_reopen() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference At 80",
+        "Store Cue 1",
+        "clear",
+        "cuepart 1 2 for 1 thru 3",
+        "cuepart 1 2 time 4",
+        "f 4 thru 6",
+        "Store Group 201",
+    ] {
+        run(&mut r, line);
+    }
+    let show = Show::loads(&r.show()).unwrap();
+    let cues = &show.lists.values().next().unwrap().cues;
+    let id = cues.find_number("1").unwrap().unwrap();
+    let parts = cues.parts(&id).unwrap();
+    assert_eq!(parts[&2].time.up_us, 4_000_000);
+    assert_eq!(
+        parts[&2].keys,
+        cues.changes(&id).unwrap().keys().cloned().collect()
+    );
+    assert_eq!(parts[&2].keys.len(), 3);
+    assert_eq!(level(&r, "1", 1, "dimmer"), None);
+    assert!(level(&r, "1", 4, "dimmer").is_some());
+    r = runner(&r.show());
+    run(&mut r, "delete cue 1");
+    run(&mut r, "restore");
+    assert_eq!(
+        Show::loads(&r.show())
+            .unwrap()
+            .lists
+            .values()
+            .next()
+            .unwrap()
+            .cues
+            .parts(&id)
+            .unwrap()[&2],
+        parts[&2]
+    );
+    run(&mut r, "cuepart 1 2 off");
+    run(&mut r, "f 7 thru 9");
+    run(&mut r, "Store Group 201");
+    assert!(level(&r, "1", 7, "dimmer").is_some());
+}
+
+#[test]
+fn update_of_group_value_changes_authored_rule_not_fixture_cache() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference At 30",
+        "Store Cue 1",
+        "clear",
+        "c 1",
+        "Group 201 Reference At 80",
+        "Update",
+        "clear",
+        "f 4 thru 6",
+        "Store Group 201",
+    ] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "1", 1, "dimmer"), None);
+    assert_eq!(level(&r, "1", 4, "dimmer"), Some(52428));
+}

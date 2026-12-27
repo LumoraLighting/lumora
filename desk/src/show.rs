@@ -2165,6 +2165,38 @@ impl Show {
                 }
             }
         }
+        for (at, cues) in &show.group_recipes.order {
+            for (cue, order) in cues {
+                let ids = show
+                    .group_recipes
+                    .cues
+                    .get(at)
+                    .and_then(|cs| cs.get(cue))
+                    .ok_or("group recipe order has no cue assignments")?;
+                let unique: BTreeSet<_> = order.iter().collect();
+                if unique.len() != order.len() || !order.iter().all(|id| ids.contains(id)) {
+                    return Err(format!("invalid group recipe order in cue {cue}"));
+                }
+            }
+        }
+        for (at, cues) in &show.group_recipes.parts {
+            let list = show.lists.get(at).ok_or("group cue part list is missing")?;
+            for (cue, timing) in cues {
+                let ids = show
+                    .group_recipes
+                    .cues
+                    .get(at)
+                    .and_then(|cs| cs.get(cue))
+                    .ok_or("group part has no cue assignments")?;
+                let parts = list.cues.parts(cue).map_err(|e| e.to_string())?;
+                if !timing
+                    .iter()
+                    .all(|(id, part)| ids.contains(id) && parts.contains_key(part))
+                {
+                    return Err(format!("invalid group part in cue {cue}"));
+                }
+            }
+        }
         for (at, cues) in &show.group_recipes.shields {
             let list = show
                 .lists

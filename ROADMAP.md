@@ -257,10 +257,10 @@ Keep the existing order of work. These steps refine the operator workflow after 
    - LUM-260 four independent palette registers and value families (draft #507).
    - LUM-261 direct and indirect stable palette value references (draft #507).
    - LUM-262 Reference and Absolute apply modes (draft #507).
-   - LUM-263 selected-family store, propagation, palette marks and trash/restore (draft #507; dynamic cue/list lifecycle remains restricted).
-   - LUM-264–266 authored group rules, mixed fixture/group presets and cues, remap, normal and bounded tracking, and fixed-to-group preview/convert (partial; see API.md and #507 for the remaining acceptance work).
-   - LUM-267 effect redistribution and four-to-six fixture remap (partial).
-   - LUM-268 operator commands, saved action migration and shared actions (partial).
+   - LUM-263 selected-family store, propagation, palette marks, whole-reference-group palette store, cue/list and unused recipe preset trash/restore (draft #507).
+   - LUM-264–266 authored group rules, mixed fixture/group presets and cues, remap, normal and bounded tracking, overlapping group shields, whole blocks and cue parts, and fixed-to-group preview/convert (partial; see API.md and #507 for the remaining acceptance work).
+   - LUM-267 effect and spatial redistribution and four-to-six fixture remap (partial).
+   - LUM-268 operator commands, saved and partially bound action migration and shared actions (partial).
    - LUM-269 canvas palettes, keyboard and Companion 0.5; API view test, browser acceptance remains (partial).
    - LUM-270 integrated two-group touring, live-cue remap, format, scope and recovery dry tests (partial).
    - LUM-271 API/handover documentation (draft until acceptance).

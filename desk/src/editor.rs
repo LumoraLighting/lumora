@@ -4437,6 +4437,10 @@ impl Editor {
             .chain(b.cues.keys())
             .chain(a.shields.keys())
             .chain(b.shields.keys())
+            .chain(a.order.keys())
+            .chain(b.order.keys())
+            .chain(a.parts.keys())
+            .chain(b.parts.keys())
             .collect();
         for at in lists {
             let (ac, bc, ash, bsh) = (
@@ -4445,7 +4449,9 @@ impl Editor {
                 a.shields.get(at),
                 b.shields.get(at),
             );
-            if ac == bc && ash == bsh {
+            let (ao, bo) = (a.order.get(at), b.order.get(at));
+            let (ap, bp) = (a.parts.get(at), b.parts.get(at));
+            if ac == bc && ash == bsh && ao == bo && ap == bp {
                 continue;
             }
             if bound
@@ -4460,16 +4466,27 @@ impl Editor {
                 .chain(bc)
                 .flat_map(|c| c.keys())
                 .chain(ash.into_iter().chain(bsh).flat_map(|c| c.keys()))
+                .chain(ao.into_iter().chain(bo).flat_map(|c| c.keys()))
+                .chain(ap.into_iter().chain(bp).flat_map(|c| c.keys()))
                 .collect();
             for cue in cues {
                 let (x, y) = (ac.and_then(|c| c.get(cue)), bc.and_then(|c| c.get(cue)));
                 let (xs, ys) = (ash.and_then(|c| c.get(cue)), bsh.and_then(|c| c.get(cue)));
-                if x != y
-                    && !x
+                let (xo, yo) = (ao.and_then(|c| c.get(cue)), bo.and_then(|c| c.get(cue)));
+                let (xp, yp) = (ap.and_then(|m| m.get(cue)), bp.and_then(|m| m.get(cue)));
+                if xp != yp
+                    && !xp
                         .into_iter()
-                        .chain(y)
-                        .flat_map(|s| s.iter())
+                        .chain(yp)
+                        .flat_map(|m| m.keys())
                         .all(|id| may(id))
+                    || xo != yo && !xo.into_iter().chain(yo).flatten().all(|id| may(id))
+                    || x != y
+                        && !x
+                            .into_iter()
+                            .chain(y)
+                            .flat_map(|s| s.iter())
+                            .all(|id| may(id))
                     || xs != ys
                         && !xs
                             .into_iter()
@@ -7536,7 +7553,9 @@ impl Editor {
 
         // A fixed value written before a reference cue must take priority now,
         // not only the next time a group happens to be remapped.
-        if new.show.lists != self.state.show.lists && new.show.patch == self.state.show.patch {
+        if (new.show.lists != self.state.show.lists || new.show.places != self.state.show.places)
+            && new.show.patch == self.state.show.patch
+        {
             new.rebuild_recipes(&self.kinds)?;
         }
 
@@ -11220,10 +11239,63 @@ impl State {
             .collect())
     }
 
+    fn recipe_spatial_parts(
+        show: &Show,
+        kinds: &Kinds,
+        rule: &crate::recipes::Rule,
+    ) -> Result<Option<BTreeMap<String, f64>>, String> {
+        use crate::recipes::{Spatial, Value};
+        let Value::SpatialSpread { by, .. } = &rule.value else {
+            return Ok(None);
+        };
+        let group = show.groups.get(&rule.group).ok_or("recipe group is gone")?;
+        let from = match by {
+            Spatial::From(raw) => {
+                let mut point = [0.0; 3];
+                for (i, s) in raw.iter().enumerate() {
+                    point[i] = s
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && v.abs() <= 1000.0)
+                        .ok_or("invalid group effect centre")?;
+                }
+                Some(point)
+            }
+            _ => None,
+        };
+        let mut seen = BTreeSet::new();
+        let mut at = Vec::new();
+        for unit in group
+            .holds
+            .iter()
+            .filter_map(|id| kinds.target(id))
+            .map(|t| t.unit)
+        {
+            if !seen.insert(unit.clone()) {
+                continue;
+            }
+            let p = show
+                .place(&unit)
+                .ok_or_else(|| format!("group spatial effect needs a place for {unit}"))?;
+            let value = match by {
+                Spatial::X => p.x,
+                Spatial::Y => p.y,
+                Spatial::Z => p.z,
+                Spatial::From(_) => {
+                    let [x, y, z] = from.ok_or("effect centre is missing")?;
+                    ((p.x - x).powi(2) + (p.y - y).powi(2) + (p.z - z).powi(2)).sqrt()
+                }
+            };
+            at.push((unit, value));
+        }
+        Ok(Some(parts(at)))
+    }
+
     fn resolved_recipe(show: &Show, kinds: &Kinds, id: &str) -> Result<Values, String> {
         use crate::recipes::Value;
         let rule = show.group_recipes.rules.get(id).ok_or("recipe is gone")?;
         let keys = Self::recipe_keys(show, kinds, rule)?;
+        let spatial = Self::recipe_spatial_parts(show, kinds, rule)?;
         let sources = Sources::new(kinds, &show.families, &show.variables);
         let mut values = Values::new();
         for (index, key) in keys.iter().enumerate() {
@@ -11238,6 +11310,10 @@ impl State {
                     };
                     taking.value(key)
                 }
+                Value::SpatialSpread { spread, .. } => spatial
+                    .as_ref()
+                    .and_then(|p| p.get(&key.0))
+                    .map(|part| starts(f64::from(*spread) / 100_000.0 * part)),
                 constant => constant.level(index, keys.len()),
             }
             .ok_or_else(|| format!("group recipe {id} has no {} value for {}", key.1, key.0))?;
@@ -11313,14 +11389,34 @@ impl State {
                     .position(|w| w == "spread")
                     .and_then(|i| words.get(i + 1..))
                     .and_then(|rest| {
-                        if rest.iter().any(|w| w == "along" || w == "from") {
-                            return None;
-                        }
-                        rest.last()?
+                        use crate::recipes::Spatial;
+                        let by = rest.iter().position(|w| w == "along" || w == "from");
+                        let n = by.map_or_else(
+                            || rest.last(),
+                            |at| at.checked_sub(1).and_then(|i| rest.get(i)),
+                        )?;
+                        let percent = n
                             .parse::<f64>()
                             .ok()
-                            .filter(|n| (0.0..=1000.0).contains(n))
-                            .map(|n| (n * 1000.0).round() as u32)
+                            .filter(|n| (0.0..=1000.0).contains(n))?;
+                        let spread = (percent * 1000.0).round() as u32;
+                        if let Some(at) = by {
+                            let space = match rest.get(at..)? {
+                                [way, axis] if way == "along" => match axis.as_str() {
+                                    "x" => Spatial::X,
+                                    "y" => Spatial::Y,
+                                    "z" => Spatial::Z,
+                                    _ => return None,
+                                },
+                                [way, x, y, z] if way == "from" => {
+                                    Spatial::From([x.clone(), y.clone(), z.clone()])
+                                }
+                                _ => return None,
+                            };
+                            Some(Value::SpatialSpread { spread, by: space })
+                        } else {
+                            Some(Value::Spread(spread))
+                        }
                     });
                 match (param, form) {
                     (Param::Phase, Some(f)) if f == Form::Library.code() => {
@@ -11329,7 +11425,7 @@ impl State {
                     (Param::Steps, Some(f)) if f == Form::Library.code() => {
                         Some(Value::LibraryCount)
                     }
-                    (Param::Phase, _) if spread.is_some() => spread.map(Value::Spread),
+                    (Param::Phase, _) if spread.is_some() => spread,
                     (Param::Phase, _) if made => Some(Value::Spread(100000)),
                     (Param::Width, _) if words.iter().any(|w| w == "chase") => {
                         Some(Value::ChaseWidth)
@@ -11338,11 +11434,26 @@ impl State {
                 }
             });
             let verified = effect_rule.filter(|value| {
+                let spatial = if matches!(value, Value::SpatialSpread { .. }) {
+                    let candidate = crate::recipes::Rule {
+                        value: value.clone(),
+                        ..rule.clone()
+                    };
+                    Self::recipe_spatial_parts(&self.show, kinds, &candidate)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
                 entries.iter().enumerate().all(|(i, e)| {
-                    e.preset.is_none()
-                        && value
-                            .level(i, entries.len())
-                            .is_some_and(|v| v.abs_diff(e.value) <= 1)
+                    let resolved = match value {
+                        Value::SpatialSpread { spread, .. } => spatial
+                            .as_ref()
+                            .and_then(|p| p.get(&keys[i].0))
+                            .map(|part| starts(f64::from(*spread) / 100_000.0 * part)),
+                        _ => value.level(i, entries.len()),
+                    };
+                    e.preset.is_none() && resolved.is_some_and(|v| v.abs_diff(e.value) <= 1)
                 })
             });
             if effects::split(&rule.attribute).is_some_and(|(_, p)| p == Param::Phase)
@@ -11535,7 +11646,17 @@ impl State {
         let mut releases = Vec::new();
         for (&at, list) in &mut self.show.lists {
             let mut previous = None::<String>;
+            // Logical tracking includes the contributions that are currently
+            // hidden by another group. The fixture cache alone cannot recover
+            // those values when a group stops or is remapped.
+            let mut active = Vec::<String>::new();
+            let mut rank = BTreeMap::<String, usize>::new();
+            let mut serial = 0usize;
             for cue in list.cues.order() {
+                let block = list.cues.is_block(&cue).map_err(text)?;
+                if block {
+                    active.clear();
+                }
                 let authored = rules.cues.get(&at).and_then(|c| c.get(&cue));
                 let shields = rules.shields.get(&at).and_then(|cs| cs.get(&cue));
                 if let Some(shields) = shields {
@@ -11576,20 +11697,42 @@ impl State {
                     continue;
                 }
                 let mut ids = authored.cloned().unwrap_or_default();
-                if let Some(shields) = shields {
-                    for (id, shield) in shields {
-                        if ids.iter().any(|a| rules.same_target(a, id)) {
-                            continue;
-                        }
-                        if let Some(restore) = &shield.restore {
-                            ids.insert(restore.clone());
+                if shields.is_none() {
+                    // Older fixture operations (block/hold/restore) can carry
+                    // a group link without an explicit recipe assignment.
+                    // An already active rule is not a new group write.
+                    for id in generated.values() {
+                        if !active.contains(id) && !ids.iter().any(|a| rules.same_target(a, id)) {
+                            ids.insert(id.clone());
                         }
                     }
                 }
-                for id in generated.values() {
-                    if !ids.iter().any(|a| rules.same_target(a, id)) {
-                        ids.insert(id.clone());
+                let mut affected: BTreeSet<Key> = generated.keys().cloned().collect();
+                if let Some(shields) = shields {
+                    for (id, shield) in shields {
+                        for old in active.iter().filter(|a| rules.same_target(a, id)) {
+                            affected.extend(resolved[old].keys().cloned());
+                        }
+                        affected.extend(resolved[id].keys().cloned());
+                        active.retain(|a| !rules.same_target(a, id));
+                        if let Some(restore) = &shield.restore {
+                            active.push(restore.clone());
+                            affected.extend(resolved[restore].keys().cloned());
+                        }
                     }
+                    // Restore the old priority, rather than promoting the
+                    // restored rule above a group that was set more recently.
+                    active.sort_by_key(|id| rank.get(id).copied().unwrap_or(0));
+                }
+                for id in &rules.ordered_ids(at, &cue, &ids) {
+                    for old in active.iter().filter(|a| rules.same_target(a, id)) {
+                        affected.extend(resolved[old].keys().cloned());
+                    }
+                    active.retain(|a| !rules.same_target(a, id));
+                    serial += 1;
+                    rank.insert(id.clone(), serial);
+                    active.push(id.clone());
+                    affected.extend(resolved[id].keys().cloned());
                 }
                 let prior = previous
                     .as_deref()
@@ -11597,92 +11740,90 @@ impl State {
                     .transpose()
                     .map_err(text)?
                     .unwrap_or_default();
-                let mut desired = Values::new();
-                for id in &ids {
-                    if let Some(entries) = resolved.get(id) {
-                        for (key, entry) in entries {
-                            if changes.contains_key(key) && !generated.contains_key(key) {
-                                continue;
-                            }
-                            let overridden = prior.get(key).is_some_and(|(_, source)| {
+                let mut winners = Values::new();
+                for id in &active {
+                    for (key, entry) in &resolved[id] {
+                        if !affected.contains(key) {
+                            continue;
+                        }
+                        if changes.contains_key(key) && !generated.contains_key(key) {
+                            continue;
+                        }
+                        let overridden = !block
+                            && prior.get(key).is_some_and(|(_, source)| {
                                 list.cues
                                     .link_in(source, key)
                                     .is_none_or(|s| !rules.rules.contains_key(&s))
                             });
-                            if !overridden {
-                                desired.insert(key.clone(), entry.clone());
-                            }
+                        if !overridden {
+                            winners.insert(key.clone(), entry.clone());
                         }
                     }
                 }
+                // Cache only changes at this cue, plus its explicitly authored
+                // values and any stored block/part. A fallback to an unchanged
+                // earlier winner is tracking, not another authored write.
+                let desired: Values = winners
+                    .iter()
+                    .filter(|(key, entry)| {
+                        block
+                            || entry.preset.as_ref().is_some_and(|id| ids.contains(id))
+                            || shields.is_none() && generated.contains_key(*key)
+                            || prior.get(*key).is_none_or(|(v, source)| {
+                                *v != entry.value || list.cues.link_in(source, key) != entry.preset
+                            })
+                    })
+                    .map(|(key, entry)| (key.clone(), entry.clone()))
+                    .collect();
                 let mut release_keys = BTreeMap::<String, BTreeSet<Key>>::new();
                 if let Some(shields) = shields {
-                    for (id, shield) in shields {
+                    for id in shields.keys() {
                         let mut keys = BTreeSet::new();
-                        if shield.restore.is_none() && !ids.iter().any(|a| rules.same_target(a, id))
-                        {
-                            let entries = resolved.get(id).ok_or("group shield source is gone")?;
-                            // If another group overlaps at a release boundary, an
-                            // explicit group value is required instead of guessing
-                            // which hidden contribution should be restored.
-                            let others = rules
-                                .cues
-                                .get(&at)
-                                .into_iter()
-                                .flat_map(|cs| cs.values())
-                                .flat_map(|ids| ids.iter());
-                            for other in others {
-                                if !rules.same_target(other, id)
-                                    && resolved
-                                        .get(other)
-                                        .is_some_and(|o| o.keys().any(|k| entries.contains_key(k)))
-                                {
-                                    return Err("overlapping groups at a tracking boundary need an explicit group value instead of a release shield".into());
-                                }
+                        for key in &affected {
+                            if winners.contains_key(key)
+                                || changes.contains_key(key) && !generated.contains_key(key)
+                            {
+                                continue;
                             }
-                            for key in entries.keys() {
-                                if changes.contains_key(key) && !generated.contains_key(key)
-                                    || desired.contains_key(key)
-                                {
-                                    continue;
-                                }
-                                if prior.get(key).is_some_and(|(_, source)| {
-                                    list.cues
-                                        .link_in(source, key)
-                                        .is_some_and(|s| rules.same_target(&s, id))
-                                }) {
-                                    keys.insert(key.clone());
-                                }
+                            if prior.get(key).is_some_and(|(_, source)| {
+                                list.cues
+                                    .link_in(source, key)
+                                    .is_some_and(|s| rules.same_target(&s, id))
+                            }) {
+                                keys.insert(key.clone());
                             }
                         }
                         release_keys.insert(id.clone(), keys);
                     }
                 }
                 let parts = list.cues.parts(&cue).map_err(text)?;
-                if generated
-                    .keys()
-                    .any(|k| !desired.contains_key(k) && parts.values().any(|p| p.keys.contains(k)))
-                {
+                let timing = rules.parts.get(&at).and_then(|cs| cs.get(&cue));
+                let logical_part = |id: &str| timing.and_then(|m| m.get(id)).copied();
+                if generated.iter().any(|(key, id)| {
+                    !desired.contains_key(key)
+                        && parts
+                            .iter()
+                            .any(|(n, p)| p.keys.contains(key) && logical_part(id) != Some(*n))
+                }) {
                     return Err("group remap would move a fixture-specific cue part; move those values to ordinary cue timing first".into());
                 }
                 for key in generated.keys().filter(|k| !desired.contains_key(*k)) {
                     list.cues.unset(&cue, key).map_err(text)?;
                 }
                 for (key, entry) in desired {
+                    let source = entry
+                        .preset
+                        .as_deref()
+                        .ok_or("group recipe link is missing")?;
                     list.cues
                         .set_value(&cue, &key.0, &key.1, i64::from(entry.value), false)
                         .map_err(text)?;
-                    list.cues
-                        .link(
-                            &cue,
-                            &key.0,
-                            &key.1,
-                            entry
-                                .preset
-                                .as_deref()
-                                .ok_or("group recipe link is missing")?,
-                        )
-                        .map_err(text)?;
+                    list.cues.link(&cue, &key.0, &key.1, source).map_err(text)?;
+                    if let Some(part) = logical_part(source) {
+                        list.cues
+                            .put_in_part(&cue, i64::from(part), &[key])
+                            .map_err(text)?;
+                    }
                 }
                 for (id, keys) in release_keys {
                     for key in &keys {
@@ -11951,21 +12092,18 @@ impl State {
         selection: &[String],
         kinds: &Kinds,
     ) -> Result<String, String> {
-        let selected = self.selected_values(selection, kinds, Some(family));
-        if selected.values().any(|e| {
-            e.preset
-                .as_ref()
-                .is_some_and(|id| self.show.group_recipes.rules.contains_key(id))
-        }) {
-            return Err(
-                "store a palette from fixed values, then apply it to a reference group".into(),
-            );
-        }
-        let new: BTreeMap<Key, u16> = selected
+        let selected: Values = self
+            .selected_values(selection, kinds, Some(family))
             .into_iter()
             .filter(|(k, _)| family.allows(&k.1))
-            .map(|(k, e)| (k, e.value))
             .collect();
+        let dynamic: BTreeSet<String> = selected
+            .values()
+            .filter_map(|e| e.preset.as_ref())
+            .filter(|id| self.show.group_recipes.rules.contains_key(*id))
+            .cloned()
+            .collect();
+        let new: BTreeMap<Key, u16> = selected.iter().map(|(k, e)| (k.clone(), e.value)).collect();
         if new.is_empty() {
             return Err("select fixtures and set values in the palette family first".into());
         }
@@ -11987,9 +12125,51 @@ impl State {
         p.recorded_as = to;
         let mode = p.mode;
         let name = object.about.name.clone();
+        // A palette contains values, not group rules. When storing from a
+        // dynamic programmer in Reference mode, create a new logical link for
+        // the complete group; do not convert selected members to fixed entries.
+        // Partial/overlapping/overridden groups cannot be relinked unambiguously.
+        if mode == crate::palettes::ApplyMode::Reference {
+            for old in &dynamic {
+                let rule = self
+                    .show
+                    .group_recipes
+                    .rules
+                    .get(old)
+                    .ok_or("group recipe gone")?
+                    .clone();
+                let keys = Self::recipe_keys(&self.show, kinds, &rule)?;
+                if keys.is_empty()
+                    || keys.iter().any(|key| {
+                        selected.get(key).and_then(|e| e.preset.as_deref()) != Some(old.as_str())
+                    })
+                {
+                    return Err("select the whole dynamic group without overrides to relink a Reference palette; use an Absolute palette for a snapshot of selected values".into());
+                }
+                let candidate = crate::recipes::Rule {
+                    value: crate::recipes::Value::Linked(id.clone()),
+                    ..rule
+                };
+                let replacement = self.show.group_recipes.add(candidate);
+                let resolved = Self::resolved_recipe(&self.show, kinds, &replacement)?;
+                if keys
+                    .iter()
+                    .any(|k| resolved.get(k).map(|e| e.value) != new.get(k).copied())
+                {
+                    return Err("the palette would change the dynamic programmer; store compatible values or use Absolute mode".into());
+                }
+                let hand = self.hands.0.get_mut(&self.hand).ok_or("programmer gone")?;
+                hand.recipes.remove(old);
+                hand.recipes.insert(replacement);
+            }
+        }
         let own = self.own_mut();
         for key in new.keys() {
             if let Some(entry) = own.get_mut(key) {
+                if entry.preset.as_ref().is_some_and(|p| dynamic.contains(p)) {
+                    // The recipe compiler will replace the old group cache.
+                    continue;
+                }
                 entry.preset = (mode == crate::palettes::ApplyMode::Reference).then(|| id.clone());
             }
         }
@@ -12096,6 +12276,23 @@ impl State {
             .get(&id)
             .cloned()
             .unwrap_or_default();
+        // A recall of this preset is an alias of its original authored rule,
+        // not a new rule that depends recursively on the preset being stored.
+        let mut aliases = BTreeMap::new();
+        for recalled in assigned.clone() {
+            if matches!(&self.show.group_recipes.rules[&recalled].value,
+                crate::recipes::Value::Linked(source) if source == &id)
+            {
+                let original = generated
+                    .keys()
+                    .find(|old| self.show.group_recipes.same_target(old, &recalled))
+                    .cloned()
+                    .ok_or("recalled group rule has no original in this preset")?;
+                assigned.remove(&recalled);
+                assigned.insert(original.clone());
+                aliases.insert(recalled, original);
+            }
+        }
         // Replacing a group removes its old generated cache; explicit entries stay.
         let replaced: Vec<_> = generated
             .keys()
@@ -12148,7 +12345,10 @@ impl State {
             });
             // An attributed palette link belongs to this fixture and attribute.
             // Never promote it to a shared layer with another fixture's value.
-            let recipe = entry.preset.as_ref().filter(|r| assigned.contains(*r));
+            let recipe = entry
+                .preset
+                .as_ref()
+                .and_then(|r| aliases.get(r).or_else(|| assigned.contains(r).then_some(r)));
             if let Some(rule) = recipe {
                 generated
                     .entry(rule.clone())
@@ -12180,7 +12380,11 @@ impl State {
         }
         self.link_own(
             new.iter()
-                .filter(|(_, e)| e.preset.as_ref().is_none_or(|r| !assigned.contains(r)))
+                .filter(|(_, e)| {
+                    e.preset
+                        .as_ref()
+                        .is_none_or(|r| !assigned.contains(r) && !aliases.contains_key(r))
+                })
                 .map(|(key, _)| key),
             &id,
         );
@@ -12475,42 +12679,105 @@ impl State {
         Ok(reply)
     }
 
+    /// The cue engine's delete/restore logic works on the actual authored
+    /// fixed values. Do not let a generated fixture cache become a fixed
+    /// tracking shield when moving or bringing back a dynamic cue.
+    fn strip_recipe_cache(
+        cues: &mut CueList,
+        recipes: &crate::recipes::Recipes,
+        at: u64,
+    ) -> Result<(), String> {
+        for cue in cues.order() {
+            let data = recipes.cue_data(at, &cue);
+            let mut keys: BTreeSet<Key> = cues
+                .changes(&cue)
+                .map_err(text)?
+                .keys()
+                .filter(|key| {
+                    cues.link_in(&cue, key)
+                        .is_some_and(|id| recipes.rules.contains_key(&id))
+                })
+                .cloned()
+                .collect();
+            if !keys.is_empty() && data.ids.is_empty() && data.shields.is_empty() {
+                return Err("cue has a legacy partial group block; use a whole group block or remove that block before moving cues".into());
+            }
+            for shield in data.shields.values() {
+                keys.extend(
+                    shield
+                        .releases
+                        .iter()
+                        .filter(|key| cues.changes(&cue).is_ok_and(|c| c.get(*key) == Some(&None)))
+                        .cloned(),
+                );
+            }
+            if cues.parts(&cue).map_err(text)?.iter().any(|(part, p)| {
+                p.keys.iter().any(|key| {
+                    keys.contains(key)
+                        && cues
+                            .link_in(&cue, key)
+                            .and_then(|id| data.parts.get(&id).copied())
+                            != Some(*part)
+                })
+            }) {
+                return Err("cue has fixture-specific group timing; remove that timing or use a whole group part before moving cues".into());
+            }
+            for key in keys {
+                cues.unset(&cue, &key).map_err(text)?;
+            }
+        }
+        Ok(())
+    }
+
     fn delete(&mut self, what: &str, word: &str, kinds: &Kinds) -> Result<String, String> {
         match what {
             "cue" => {
                 let id = self.cue(word)?;
                 let at = self.list;
-                if self.show.group_recipes.cues.get(&at).is_some_and(|c| c.contains_key(&id)) || self.show.group_recipes.shields.get(&at).is_some_and(|c| c.contains_key(&id)) { return Err("cannot delete a cue with a group recipe or shield yet".into()); }
+                let next_id = self.show.lists[&at].cues.after(&id);
+                let mut selected = vec![id.clone()];
+                selected.extend(next_id.iter().cloned());
+                let dynamic = self.show.group_recipes.cues.contains_key(&at) || self.show.group_recipes.shields.contains_key(&at);
+                let mut alone = Show::default();
+                if dynamic {
+                    alone.group_recipes = self.show.group_recipes.only_cues(at, &selected);
+                    let rules = &self.show.group_recipes;
+                    Self::strip_recipe_cache(&mut self.show.lists.get_mut(&at).ok_or("list gone")?.cues, rules, at)?;
+                    if let Some(next) = &next_id {
+                        let after = self.show.lists[&at].cues.is_block(next).map_err(text)?;
+                        let combined = rules.merge_cue_data(rules.cue_data(at, &id), rules.cue_data(at, next), after);
+                        self.show.group_recipes.set_cue_data(at, next, combined);
+                    }
+                    self.show.group_recipes.set_cue_data(at, &id, crate::recipes::CueRecipes::default());
+                }
                 let list = self.the_list(at);
-                let next = list.cues.after(&id);
-                let next = next.map(|n| list.cues.only(&n)).transpose().map_err(text)?;
+                let next = next_id.map(|n| list.cues.only(&n)).transpose().map_err(text)?;
                 let mut kept = List::new(at);
                 kept.cues = list.cues.only(&id).map_err(text)?;
                 list.cues.delete_cue(&id).map_err(text)?;
-                if let Some(marks) = list.cue_marks.remove(&id) {
-                    kept.cue_marks.insert(id.clone(), marks);
-                }
+                if let Some(marks) = list.cue_marks.remove(&id) { kept.cue_marks.insert(id.clone(), marks); }
                 list.gone.insert(id.clone());
-                let mut alone = Show::default();
                 alone.lists.insert(at, kept);
                 self.show.deleted.put(What::Cue(at, id, next), alone)?;
                 Ok(format!("cue {word} deleted, the other cues look the same"))
             }
             "list" => {
                 let id = self.find_list(word)?;
-                if self.show.group_recipes.cues.contains_key(&id) || self.show.group_recipes.shields.contains_key(&id) { return Err("cannot delete a list with group recipes yet".into()); }
                 if id == MAIN {
                     let name = list_name(&self.show.lists[&id]);
                     return Err(format!("{name} is always there. Its cues can be deleted"));
                 }
-                let gone = self.show.lists.remove(&id).ok_or("the list is gone")?;
-                self.show.lists_gone.insert(id);
-                if self.list == id {
-                    self.list = MAIN;
-                }
-                let number = gone.number;
+                let mut gone = self.show.lists.remove(&id).ok_or("the list is gone")?;
                 let mut alone = Show::default();
-                // No two in a show have the same number.
+                if self.show.group_recipes.cues.contains_key(&id) || self.show.group_recipes.shields.contains_key(&id) {
+                    let order = gone.cues.order();
+                    alone.group_recipes = self.show.group_recipes.only_cues(id, &order);
+                    Self::strip_recipe_cache(&mut gone.cues, &self.show.group_recipes, id)?;
+                    for cue in order { self.show.group_recipes.set_cue_data(id, &cue, crate::recipes::CueRecipes::default()); }
+                }
+                self.show.lists_gone.insert(id);
+                if self.list == id { self.list = MAIN; }
+                let number = gone.number;
                 alone.main().number = self.show.lists[&MAIN].number;
                 alone.lists.insert(id, gone);
                 self.show.deleted.put(What::List(id), alone)?;
@@ -12569,8 +12836,7 @@ impl State {
             }
             "preset" => {
                 let id = self.show.presets.find(word)?;
-                if self.show.group_recipes.presets.contains_key(&id) || self.show.group_recipes.rules.values().any(|r| matches!(&r.value, crate::recipes::Value::Linked(source) if source == &id)) { return Err("preset is or is used by a group recipe".into()); }
-                if self.show.palette_links.contains_key(&id) { return Err("preset has palette links; remove the linked values before deleting it".into()); }
+                if self.show.group_recipes.rules.values().any(|r| matches!(&r.value, crate::recipes::Value::Linked(source) if source == &id)) { return Err("preset is used as the value source of a group recipe".into()); }
                 // Effects keep the values too, as they are now, which takes its layers.
                 // Where there is no room for them, the levels are left empty.
                 let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
@@ -12613,6 +12879,10 @@ impl State {
                 alone.set_preset_type(&id, self.show.preset_type(&id))?;
                 self.show.set_preset_type(&id, PresetType::ColourFamily)?;
                 alone.set_preset_shared(&id, self.show.preset_shared(&id).cloned())?;
+                if self.show.group_recipes.presets.contains_key(&id) {
+                    alone.group_recipes = self.show.group_recipes.only_preset(&id);
+                    self.show.group_recipes.presets.remove(&id);
+                }
                 if let Some(links) = self.show.palette_links.remove(&id) { alone.palette_links.insert(id.clone(), links); }
                 self.show.set_preset_shared(&id, None)?;
                 let gone = self.show.presets.remove(&id).ok_or("the preset is gone")?;
@@ -13738,10 +14008,27 @@ impl State {
         cues.forget_units(&away.into_iter().collect::<Vec<_>>());
         let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
         for id in cues.linked_presets() {
-            let preset = self.show.presets.get(&id);
-            let shared = self.show.preset_shared.get(&id);
-            let taking = preset.map(|p| sources.of(&p.holds, shared));
-            cues.update_links(&id, |key| taking.as_ref()?.value(key));
+            if self.show.group_recipes.rules.contains_key(&id) {
+                let values = Self::resolved_recipe(&self.show, kinds, &id)?;
+                for cue in cues.order() {
+                    for key in cues.linked(&cue, &id).map_err(text)? {
+                        if !values.contains_key(&key) {
+                            cues.unset(&cue, &key).map_err(text)?;
+                        }
+                    }
+                }
+                cues.update_links(&id, |key| values.get(key).map(|e| e.value));
+            } else {
+                let preset = self.show.presets.get(&id);
+                let shared = self.show.preset_shared.get(&id);
+                let taking = preset.map(|p| sources.of(&p.holds, shared)).or_else(|| {
+                    self.show
+                        .palettes
+                        .get(&id)
+                        .map(|p| sources.of(&p.holds.values, Some(&p.holds.layers)))
+                });
+                cues.update_links(&id, |key| taking.as_ref()?.value(key));
+            }
         }
         Ok(())
     }
@@ -13805,6 +14092,28 @@ impl State {
                 self.show.set_preset_type(id, alone.preset_type(id))?;
                 self.show
                     .set_preset_shared(id, alone.preset_shared(id).cloned())?;
+                if let Some(rules) = alone.group_recipes.presets.get(id) {
+                    let mut rules = rules.clone();
+                    for keys in rules.values_mut() {
+                        keys.retain(|key| kinds.takes(key));
+                    }
+                    self.show.group_recipes.presets.insert(id.clone(), rules);
+                }
+                if let Some(links) = alone.palette_links.get(id) {
+                    let mut links = links.clone();
+                    for (unit, attrs) in &mut links {
+                        attrs.retain(|attr, _| kinds.takes(&(unit.clone(), attr.clone())));
+                    }
+                    links.retain(|_, attrs| !attrs.is_empty());
+                    if links
+                        .values()
+                        .flat_map(|attrs| attrs.values())
+                        .any(|p| self.show.palettes.get(p).is_none())
+                    {
+                        return Err("a palette of this preset was deleted; restore it first".into());
+                    }
+                    self.show.palette_links.insert(id.clone(), links);
+                }
                 let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
                 let taking = sources.of(&holds, self.show.preset_shared.get(id));
                 // The cues that still have its values use it again.
@@ -13827,6 +14136,19 @@ impl State {
                         object.holds.take_again(id, at, was);
                     }
                 }
+                // Resolve restored palette links against today's values, not the
+                // cached colours at the moment of deletion.
+                let palettes: BTreeSet<_> = self
+                    .show
+                    .palette_links
+                    .get(id)
+                    .into_iter()
+                    .flat_map(|units| units.values().flat_map(|attrs| attrs.values().cloned()))
+                    .collect();
+                for palette in palettes {
+                    self.follow_palette(&palette, kinds)?;
+                }
+                self.rebuild_recipes(kinds)?;
                 let about = &self.show.presets.get(id).ok_or(lost)?.about;
                 format!("preset {} {}", about.exact(), about.name)
             }
@@ -13894,6 +14216,13 @@ impl State {
                 }
                 self.show.lists_gone.remove(id);
                 let name = call_list(&list);
+                for cue in list.cues.order() {
+                    self.show.group_recipes.set_cue_data(
+                        *id,
+                        &cue,
+                        alone.group_recipes.cue_data(*id, &cue),
+                    );
+                }
                 self.show.lists.insert(*id, list);
                 name
             }
@@ -13904,6 +14233,37 @@ impl State {
                 let mut next = next.clone();
                 if let Some(next) = &mut next {
                     self.refresh(next, kinds)?;
+                }
+                let dynamic = !alone.group_recipes.is_empty();
+                let next_id = next.as_ref().and_then(|n| n.order().into_iter().next());
+                if dynamic {
+                    let rules = &self.show.group_recipes;
+                    let original = alone.group_recipes.cue_data(*at, id);
+                    if let Some(next_id) = &next_id {
+                        let before = alone.group_recipes.cue_data(*at, next_id);
+                        let block = next
+                            .as_ref()
+                            .is_some_and(|n| n.is_block(next_id).unwrap_or(false));
+                        let expected =
+                            rules.merge_cue_data(original.clone(), before.clone(), block);
+                        if !expected.same_authored(&rules.cue_data(*at, next_id)) {
+                            return Err("the next cue's group recipes changed since deletion; restore or undo those changes first".into());
+                        }
+                    }
+                    let list = self
+                        .show
+                        .lists
+                        .get_mut(at)
+                        .ok_or("its cue list is deleted. Bring that back first")?;
+                    Self::strip_recipe_cache(&mut list.cues, rules, *at)?;
+                    self.show.group_recipes.set_cue_data(*at, id, original);
+                    if let Some(next_id) = &next_id {
+                        self.show.group_recipes.set_cue_data(
+                            *at,
+                            next_id,
+                            alone.group_recipes.cue_data(*at, next_id),
+                        );
+                    }
                 }
                 let list = self.show.lists.get_mut(at);
                 let list = list.ok_or("its cue list is deleted. Bring that back first")?;
@@ -13917,6 +14277,9 @@ impl State {
                     cue.renumber(id, &free).map_err(text)?;
                 }
                 list.cues.bring_back(&cue, next.as_ref()).map_err(text)?;
+                if dynamic && list.cues.after(id) != next_id {
+                    return Err("the cue order changed since deletion; restore the original adjacent cue first".into());
+                }
                 if let Some(marks) = kept.cue_marks.get(id) {
                     list.cue_marks.insert(id.clone(), marks.clone());
                 }
@@ -14420,14 +14783,15 @@ impl State {
                 .position(|c| c == boundary)
                 .ok_or("tracking boundary gone")?;
             let start = order.iter().position(|c| c == &id).ok_or("cue gone")?;
-            if !recipes.is_empty()
-                && order[start..=end]
-                    .iter()
-                    .any(|c| self.show.lists[&at].cues.is_block(c).unwrap_or(false))
-            {
-                return Err("group tracking across a block requires an ordinary tracking store or an explicit group value at the boundary".into());
-            }
+            // A whole block already stops tracking. If one occurs between
+            // the stored cue and the planned restore, that restore is not needed.
+            let stopped_by_block = order[start + 1..=end]
+                .iter()
+                .any(|c| self.show.lists[&at].cues.is_block(c).unwrap_or(false));
             for rule in &recipes {
+                if stopped_by_block {
+                    break;
+                }
                 let r = &self.show.group_recipes;
                 if r.cues
                     .get(&at)
@@ -14443,7 +14807,9 @@ impl State {
                 {
                     continue;
                 }
-                let restore = r.active_at(at, &order[..=end], rule);
+                let restore = r.active_at(at, &order[..=end], rule, |c| {
+                    self.show.lists[&at].cues.is_block(c).unwrap_or(false)
+                });
                 self.show.group_recipes.shield(at, boundary, rule, restore);
             }
         }
@@ -14712,6 +15078,27 @@ impl State {
         };
         let found = own.iter().filter_map(|(k, e)| Some((from(k)?, k, e)));
         let found: Vec<(String, &Key, &Entry)> = found.collect();
+        let recipes = &self.hands.0[&self.hand].recipes;
+        let mut assignments = BTreeMap::<String, BTreeSet<String>>::new();
+        for rule in recipes {
+            let targets: Vec<_> = own
+                .iter()
+                .filter(|(_, entry)| entry.preset.as_ref() == Some(rule))
+                .collect();
+            let destinations: BTreeSet<_> =
+                targets.iter().filter_map(|(key, _)| from(key)).collect();
+            if targets.is_empty()
+                || destinations.len() != 1
+                || targets.iter().any(|(key, _)| from(key).is_none())
+                || self.show.lists[&self.list].cue_only
+            {
+                return Err("group Update needs one unambiguous source cue with tracking on; use Store Cue to choose a cue and tracking scope explicitly".into());
+            }
+            assignments
+                .entry(destinations.into_iter().next().unwrap())
+                .or_default()
+                .insert(rule.clone());
+        }
         let keys: Vec<Key> = found.iter().map(|(_, k, _)| (*k).clone()).collect();
         let written: BTreeSet<Key> = keys.iter().cloned().collect();
         let left: Vec<Key> = own
@@ -14746,6 +15133,9 @@ impl State {
         }
         if let Some((after, held)) = stop {
             cues.hold(&after, &keys, held).map_err(text)?;
+        }
+        for (cue, rules) in assignments {
+            self.show.group_recipes.assign(self.list, &cue, &rules);
         }
         let mut reply = format!("{into} updated with {}", tally(&keys));
         if !left.is_empty() {
@@ -14822,14 +15212,58 @@ impl State {
 
     fn block_all(&mut self, on: bool, number: &str) -> Result<String, String> {
         let id = self.cue(number)?;
-        let cues = self.cues();
+        let at = self.list;
+        let cues = &self.show.lists[&at].cues;
+        let order = cues.order();
+        let pos = order.iter().position(|c| c == &id).ok_or("cue gone")?;
+        let already = cues.is_block(&id).map_err(text)?;
+        let active = |order: &[String]| {
+            self.show
+                .group_recipes
+                .active_rules(at, order, |c| cues.is_block(c).unwrap_or(false))
+        };
         if on {
-            cues.make_block(&id).map_err(text)?;
+            if !already {
+                let active = active(&order[..=pos]);
+                if !active.is_empty() {
+                    let data = crate::recipes::CueRecipes {
+                        ids: active.iter().cloned().collect(),
+                        order: active,
+                        shields: BTreeMap::new(),
+                        parts: self.show.group_recipes.cue_data(at, &id).parts,
+                    };
+                    self.show.group_recipes.set_cue_data(at, &id, data);
+                }
+            }
+            self.cues().make_block(&id).map_err(text)?;
             return Ok(format!(
                 "cue {number} is blocked, so changes before it stop there"
             ));
         }
-        cues.end_block(&id).map_err(text)?;
+        if already {
+            let previous = active(&order[..pos]);
+            let mut data = self.show.group_recipes.cue_data(at, &id);
+            let block_ids = data.ids.clone();
+            data.ids.retain(|r| !previous.contains(r));
+            data.order.retain(|r| data.ids.contains(r));
+            data.parts.retain(|r, _| data.ids.contains(r));
+            for before in previous {
+                if !block_ids
+                    .iter()
+                    .any(|r| self.show.group_recipes.same_target(r, &before))
+                {
+                    data.shields.insert(
+                        before,
+                        crate::recipes::Shield {
+                            restore: None,
+                            releases: BTreeSet::new(),
+                        },
+                    );
+                }
+            }
+            self.show.group_recipes.set_cue_data(at, &id, data);
+        }
+        self.cues().end_block(&id).map_err(text)?;
         Ok(format!("cue {number} is not blocked"))
     }
 
@@ -15012,11 +15446,24 @@ impl State {
         which: impl Fn(&Key) -> bool,
     ) -> Result<String, String> {
         let id = self.cue(number)?;
+        let at = self.list;
+        let mut data = self.show.group_recipes.cue_data(at, &id);
         let cues = self.cues();
         let changes = cues.changes(&id).map_err(text)?;
         let keys: Vec<Key> = changes.keys().filter(|k| which(k)).cloned().collect();
         if keys.is_empty() {
             return Err(format!("cue {number} sets nothing of that for those units"));
+        }
+        for rule in &data.ids {
+            let members: Vec<_> = changes
+                .keys()
+                .filter(|k| cues.link_in(&id, k).as_deref() == Some(rule))
+                .collect();
+            if !members.is_empty() && members.iter().all(|k| which(k)) {
+                data.parts.insert(rule.clone(), part);
+            } else if members.iter().any(|k| which(k)) {
+                data.parts.remove(rule);
+            }
         }
         let n = i64::from(part);
         if !cues.parts(&id).map_err(text)?.contains_key(&part) {
@@ -15024,6 +15471,7 @@ impl State {
             cues.set_part_time(&id, n, time).map_err(text)?;
         }
         cues.put_in_part(&id, n, &keys).map_err(text)?;
+        self.show.group_recipes.set_cue_data(at, &id, data);
         let many = count(keys.iter());
         Ok(format!("part {part} of cue {number} has got {many}"))
     }
@@ -15045,6 +15493,9 @@ impl State {
         if !cues.remove_part(&id, i64::from(part)).map_err(text)? {
             return Err(no_part(number, part));
         }
+        let mut data = self.show.group_recipes.cue_data(self.list, &id);
+        data.parts.retain(|_, n| *n != part);
+        self.show.group_recipes.set_cue_data(self.list, &id, data);
         Ok(format!("part {part} of cue {number} is gone"))
     }
 

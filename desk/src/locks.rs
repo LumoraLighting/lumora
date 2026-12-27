@@ -229,6 +229,10 @@ pub(crate) fn changed(old: &Show, new: &Show) -> Vec<Thing> {
         .chain(new.group_recipes.cues.keys())
         .chain(group_recipes.shields.keys())
         .chain(new.group_recipes.shields.keys())
+        .chain(group_recipes.order.keys())
+        .chain(new.group_recipes.order.keys())
+        .chain(group_recipes.parts.keys())
+        .chain(new.group_recipes.parts.keys())
         .collect::<BTreeSet<_>>()
     {
         let (a, b) = (group_recipes.cues.get(at), new.group_recipes.cues.get(at));
@@ -236,15 +240,21 @@ pub(crate) fn changed(old: &Show, new: &Show) -> Vec<Thing> {
             group_recipes.shields.get(at),
             new.group_recipes.shields.get(at),
         );
+        let (o, p) = (group_recipes.order.get(at), new.group_recipes.order.get(at));
+        let (m, n) = (group_recipes.parts.get(at), new.group_recipes.parts.get(at));
         for cue in a
             .into_iter()
             .chain(b)
             .flat_map(|c| c.keys())
             .chain(x.into_iter().chain(y).flat_map(|c| c.keys()))
+            .chain(o.into_iter().chain(p).flat_map(|c| c.keys()))
+            .chain(m.into_iter().chain(n).flat_map(|c| c.keys()))
             .collect::<BTreeSet<_>>()
         {
             if a.and_then(|c| c.get(cue)) != b.and_then(|c| c.get(cue))
                 || x.and_then(|c| c.get(cue)) != y.and_then(|c| c.get(cue))
+                || o.and_then(|c| c.get(cue)) != p.and_then(|c| c.get(cue))
+                || m.and_then(|c| c.get(cue)) != n.and_then(|c| c.get(cue))
             {
                 found.push(Thing::Cue(*at, cue.clone()));
             }

@@ -172,3 +172,35 @@ fn palette_delete_restore_marks_and_ids_survive_an_empty_pool() {
         ["green"]
     );
 }
+
+#[test]
+fn a_deleted_palette_linked_preset_is_restored_with_its_links() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1",
+        "cyan 25",
+        "Store Palette Color 12",
+        "Store Preset 200.1",
+        "Store Cue 1",
+        "clear",
+        "delete preset 200.1",
+        "f 1",
+        "cyan 75",
+        "Store Palette Color 12",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    r = runner(&r.show());
+    for line in ["restore", "f 1", "Preset 200.1", "Store Cue 2", "clear"] {
+        run(&mut r, line);
+    }
+    let show = Show::loads(&r.show()).unwrap();
+    let id = show.presets.find("200.1").unwrap();
+    assert!(show.palette_links.contains_key(&id));
+    let before = r.show();
+    for line in ["f 1", "cyan 50", "Store Palette Color 12", "clear"] {
+        run(&mut r, line);
+    }
+    assert_ne!(r.show(), before);
+}

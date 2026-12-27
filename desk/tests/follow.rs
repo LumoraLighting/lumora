@@ -2121,3 +2121,30 @@ fn backup_take_catches_up_what_was_due_since_the_main_computer_was_heard() {
     backup.say("backup take\n");
     backup.until("calendar entry 1 Gap: master at 40%");
 }
+
+#[test]
+fn backup_take_keeps_remapped_group_recipe_and_can_remap_again() {
+    // Loopback only, using the existing isolated test receivers.
+    let main = Stage::new("group recipe main");
+    let spare = Stage::new("group recipe backup");
+    let _cleanup = Cleanup(spare.home.clone());
+    let (mut desk, at, key) = main_computer(&main, "100");
+    desk.say("Fixture 1\nStore Group 201\nGroup 201 Reference At 100\nStore Cue 1\nclear\nc 1\n");
+    main.wait_for(DIMMER, 255);
+    let mut backup = Backup::open(&spare, at, &key);
+    backup.until("FOLLOWING");
+    same_light(&main, &spare);
+    desk.say("Fixture 2\nStore Group 201\nclear\nsave\n");
+    main.wait_for(DIMMER, 0);
+    spare.wait_for(DIMMER, 0);
+    same_light(&main, &spare);
+    copied(&spare, "group_recipes");
+    desk.say("q\n");
+    backup.until("THE MAIN COMPUTER IS GONE");
+    backup.say("backup take\n");
+    backup.until("Enter or g");
+    // A real reference, not a snapshot of fixture 2, is present after take.
+    backup.say("Fixture 1\nStore Group 201\nclear\n");
+    spare.wait_for(DIMMER, 255);
+    backup.say("q\n");
+}

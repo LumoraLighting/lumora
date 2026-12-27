@@ -1165,21 +1165,49 @@ fn outside_show(show: &mut Value, who: Who) {
             .as_object_mut()
             .unwrap()
             .retain(|id, _| !mine.contains(id));
-        if let Some(cues) = recipes.get_mut("cues").and_then(Value::as_object_mut) {
-            for (list, entries) in cues.iter_mut() {
+        for field in ["cues", "order"] {
+            if let Some(cues) = recipes.get_mut(field).and_then(Value::as_object_mut) {
+                for (list, entries) in cues.iter_mut() {
+                    if who.list.is_none_or(|id| id == list) {
+                        for ids in entries.as_object_mut().unwrap().values_mut() {
+                            ids.as_array_mut()
+                                .unwrap()
+                                .retain(|id| !mine.contains(id.as_str().unwrap()));
+                        }
+                        entries
+                            .as_object_mut()
+                            .unwrap()
+                            .retain(|_, ids| !ids.as_array().unwrap().is_empty());
+                    }
+                }
+                cues.retain(|_, v| !v.as_object().unwrap().is_empty());
+            }
+        }
+        if recipes
+            .get("order")
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+        {
+            recipes.remove("order");
+        }
+        if let Some(parts) = recipes.get_mut("parts").and_then(Value::as_object_mut) {
+            for (list, entries) in parts.iter_mut() {
                 if who.list.is_none_or(|id| id == list) {
                     for ids in entries.as_object_mut().unwrap().values_mut() {
-                        ids.as_array_mut()
+                        ids.as_object_mut()
                             .unwrap()
-                            .retain(|id| !mine.contains(id.as_str().unwrap()));
+                            .retain(|id, _| !mine.contains(id));
                     }
                     entries
                         .as_object_mut()
                         .unwrap()
-                        .retain(|_, ids| !ids.as_array().unwrap().is_empty());
+                        .retain(|_, ids| !ids.as_object().unwrap().is_empty());
                 }
             }
-            cues.retain(|_, v| !v.as_object().unwrap().is_empty());
+            parts.retain(|_, v| !v.as_object().unwrap().is_empty());
+            if parts.is_empty() {
+                recipes.remove("parts");
+            }
         }
         if let Some(shields) = recipes.get_mut("shields").and_then(Value::as_object_mut) {
             for (list, entries) in shields.iter_mut() {
