@@ -35,6 +35,7 @@ pub mod match_selection;
 pub mod mcp;
 pub mod midi;
 pub mod mix;
+pub mod mtc;
 pub mod mvr;
 pub mod objects;
 pub mod osc;

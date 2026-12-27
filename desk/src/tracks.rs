@@ -492,6 +492,20 @@ impl Follower {
         self.next = Some((rate, Run::new(p, t)));
     }
 
+    /// The source says that it went to `position`: stand there, without
+    /// locking to it first.
+    fn locate(&mut self, track: &Track, position: Timecode, t: i64) {
+        let rate = position.rate();
+        if track.rate().is_some_and(|set| set != rate) {
+            self.wrong = Some((rate, t));
+            return;
+        }
+        let mut run = Run::new(position.micros(), t);
+        run.dir = Some(0);
+        (self.run, self.rate, self.locked) = (Some(run), Some(rate), true);
+        (self.next, self.wrong, self.run_on) = (None, None, track.run_on);
+    }
+
     fn status(&self, number: u8, track: &Track, t: i64) -> Status {
         let wrong = self.wrong.filter(|&(_, at)| t - at <= LOSS_US);
         let mut status = Status {
@@ -541,6 +555,17 @@ impl Running {
             follower.follow(&track, now_us);
             if track.source.as_ref() == Some(source) {
                 follower.feed(&track, position, now_us);
+            }
+        }
+    }
+
+    /// `source` went to `position` at `now_us`, such as by an MTC full frame.
+    pub fn locate(&mut self, tracks: &Tracks, source: &Source, position: Timecode, now_us: i64) {
+        for (number, follower) in (1..).zip(&mut self.0) {
+            let track = tracks.get(number);
+            follower.follow(&track, now_us);
+            if track.source.as_ref() == Some(source) {
+                follower.locate(&track, position, now_us);
             }
         }
     }

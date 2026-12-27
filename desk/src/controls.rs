@@ -23,7 +23,7 @@ use lumora_engine::effects::VARIABLES;
 
 use crate::clock::{Clock, Reading};
 use crate::keys::{self, Line};
-use crate::midi::{Event, Events, Message, What, MAX_INPUTS, MAX_NAME, MAX_QUEUE};
+use crate::midi::{Event, Events, Message, What, MAX_INPUTS, MAX_NAME, MAX_QUEUE, MAX_TIMES_EACH};
 
 /// The most controls in a show.
 pub const MAX_CONTROLS: usize = 500;
@@ -166,6 +166,7 @@ impl Moved {
         let (message, sent) = match event.what {
             What::Sent(message) => (message, true),
             What::LetGo(message) => (message, false),
+            What::Timecode(_) => return None,
         };
         let value = match message {
             Message::NoteOn { velocity, .. } => velocity,
@@ -190,6 +191,8 @@ pub struct Waiting {
     /// The inputs that are buttons.
     buttons: BTreeSet<String>,
     clock: Clock,
+    /// Timecode that was read, at most [`MAX_TIMES_EACH`] of each input.
+    times: VecDeque<Event>,
 }
 
 impl Waiting {
@@ -212,7 +215,21 @@ impl Waiting {
         self.clock.take()
     }
 
+    /// The timecode that was read, in the order in which it came.
+    pub fn take_times(&mut self) -> VecDeque<Event> {
+        std::mem::take(&mut self.times)
+    }
+
     pub fn push(&mut self, event: &Event) {
+        if let What::Timecode(_) = event.what {
+            let of = |e: &&Event| e.input == event.input;
+            if self.times.iter().filter(of).count() >= MAX_TIMES_EACH {
+                let oldest = self.times.iter().position(|e| of(&e));
+                oldest.and_then(|at| self.times.remove(at));
+            }
+            self.times.push_back(event.clone());
+            return;
+        }
         if let What::Sent(message) = event.what {
             if message.input().is_none() {
                 if self.clock.input() == Some(&*event.input) {
@@ -247,12 +264,13 @@ impl Waiting {
 
     /// Whether there is nothing to take.
     pub fn is_empty(&self) -> bool {
-        self.moves.is_empty() && !self.clock.is_ready()
+        self.moves.is_empty() && self.times.is_empty() && !self.clock.is_ready()
     }
 
     /// Forget what waits, but not that something was let go, as when another
     /// show is opened.
     pub fn clear(&mut self) {
+        self.times.clear();
         self.moves.retain_mut(|m| {
             let release = m.value.is_none_or(|v| v < 0.5);
             m.value = None;
