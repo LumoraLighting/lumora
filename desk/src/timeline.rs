@@ -179,6 +179,9 @@ pub(crate) struct Player {
     pub source: TimeSource,
     /// Where it is.
     pub at: u32,
+    /// Whether its timecode track had a position that was not lost, when last
+    /// looked at.
+    pub heard: bool,
     /// The events before this frame are done. Without it, the next position is
     /// a seek, or with `quiet` it is just gone on from.
     pub mark: Option<u32>,

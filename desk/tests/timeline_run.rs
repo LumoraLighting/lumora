@@ -662,3 +662,56 @@ fn events_are_moved_and_quantized_to_frames_seconds_and_beats() {
         assert!(r.command(&line, 0).is_err(), "{line}");
     }
 }
+
+#[test]
+fn only_what_is_done_ends_a_recording_and_the_end_is_said() {
+    let mut r = desk(&["timeline add record rate 25", "f 1", "dimmer 5"]);
+    say(&mut r, "store 9");
+    say(&mut r, "undo");
+    say(&mut r, "timeline record record");
+    say(&mut r, "g");
+    // Refused: the show is as it was, and it still records.
+    for line in ["q", "open other.json", "timeline 1 at x do g"] {
+        assert!(r.command(line, 0).is_err(), "{line}");
+    }
+    assert!(say(&mut r, "timeline").contains("recording 1 events"));
+    assert!(events(&mut r).is_empty());
+    // Redo keeps what there is to redo, and a list of versions is harmless.
+    let said = say(&mut r, "redo");
+    assert_eq!(said, "done again: store 9");
+    assert!(matches!(r.command("earlier", 0), Ok(Reply::Versions)));
+    assert!(say(&mut r, "timeline").contains("recording 1 events"));
+    assert!(matches!(r.command("save", 0), Ok(Reply::Save(None))));
+    let news = r.recording_news();
+    assert!(news[0].contains("kept 1 recorded events"), "{news:?}");
+    assert_eq!(events(&mut r).len(), 1);
+    // With nothing in the pass, undo takes back what was before it.
+    say(&mut r, "timeline 1 record");
+    say(&mut r, "undo");
+    assert!(say(&mut r, "timeline").contains("recording 0 events"));
+}
+
+#[test]
+fn a_timeline_on_a_track_records_only_where_there_is_a_position() {
+    let mut r = desk(&[
+        "timecode 1 source artnet",
+        "timeline add Song rate 25",
+        "timeline 1 source 1",
+    ]);
+    let refused = r.command("timeline 1 record", 0).unwrap_err();
+    assert!(refused.contains("has no position"), "{refused}");
+    let tc = Source::Artnet;
+    let mut now = 0;
+    feed(&mut r, &[(&tc, Rate::Fps25, "00:00:05:00")], &mut now, 1000);
+    match r.command("timeline 1 record", now) {
+        Ok(Reply::Text(_)) => {}
+        other => panic!("{other:?}"),
+    }
+    say(&mut r, "g");
+    quiet(&mut r, &mut now, 5000);
+    assert!(say(&mut r, "g").contains("NOT RECORDED"));
+    say(&mut r, "timeline 1 record off");
+    let all = events(&mut r);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].contains("at 00:00:05:"), "{all:?}");
+}

@@ -625,6 +625,8 @@ pub struct Runner {
     players: BTreeMap<String, Player>,
     /// What is recorded into a timeline now.
     recording: Option<timeline::Pass>,
+    /// What is to be said about a recording where no reply says it.
+    recording_news: Vec<String>,
     /// What the engine was last told that plays, for its backups.
     told_playing: Option<Vec<String>>,
     /// The id of the timeline whose event or macro is run now.
@@ -767,7 +769,8 @@ fn may_do(name: &str, right: Right, line: &str) -> Result<(), String> {
 /// Whether these words after `timeline` start or end a recording.
 fn is_record(words: &str) -> bool {
     let words: Vec<&str> = words.split_whitespace().collect();
-    matches!(words[..], [_, "record"] | [_, "record", "off"])
+    // `timeline add record` names a new one.
+    matches!(words[..], [which, "record"] | [which, "record", "off"] if which != "add")
 }
 
 /// Whether what was recorded is to be in its timeline before this line is
@@ -775,12 +778,17 @@ fn is_record(words: &str) -> bool {
 fn ends_recording(line: &str) -> bool {
     let (word, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
     match word {
-        "undo" | "redo" | "restore" | "save" | "open" | "open!" | "new" | "new!" | "q" | "q!"
-        | "earlier" | "earlier!" => true,
+        "undo" | "save" | "open" | "open!" | "new" | "new!" | "q" | "q!" => true,
+        // Without a word it only lists.
+        "earlier" | "earlier!" => !rest.trim().is_empty(),
         "timeline" => actions::changes_timeline(line) && !is_record(rest),
         "delete" => actions::changes_timeline(line),
         _ => false,
     }
+}
+
+fn no_position(number: u8, called: &str) -> String {
+    format!("timecode track {number} has no position, so {called} has no time to record at")
 }
 
 fn no_light(job: &Waiting) -> String {
@@ -1024,6 +1032,7 @@ impl Runner {
             calendar_told: calendar::Told::default(),
             players: BTreeMap::new(),
             recording: None,
+            recording_news: Vec::new(),
             told_playing: None,
             running_timeline: None,
             outside: outside::Watch::default(),
@@ -1982,6 +1991,21 @@ impl Runner {
         }
         // What these work on has what was recorded.
         let ends = !self.dry && !self.editor.in_calendar() && ends_recording(line);
+        // Undo of a pass with nothing in it takes back something else.
+        let undo = line.split_whitespace().next() == Some("undo");
+        let ends = ends
+            && self
+                .recording
+                .as_ref()
+                .is_some_and(|p| !(undo && p.events.is_empty()));
+        // All of it as it was, if the command is refused.
+        let was = ends.then(|| {
+            (
+                self.editor.trial(),
+                self.recording.clone(),
+                self.wrong.clone(),
+            )
+        });
         let ended = ends.then(|| self.end_recording()).flatten();
         // The calendar is nobody who is here.
         if !self.dry && !self.editor.in_calendar() {
@@ -2000,6 +2024,10 @@ impl Runner {
             _ => None,
         };
         let reply = self.one(line, now_us);
+        if let (true, Some((trial, pass, wrong))) = (reply.is_err(), was) {
+            self.editor.end_trial(trial);
+            (self.recording, self.wrong) = (pass, wrong);
+        }
         if reply.is_ok() && undone.is_some() {
             // One that is taken back must not go on. A user on the network
             // stops only their own.
@@ -2026,11 +2054,16 @@ impl Runner {
             let _ = self.set_followed(now_us);
         }
         let mut reply = reply?;
-        if let Reply::Text(text) = &mut reply {
-            self.editor.record(line, before);
-            if let Some(ended) = ended {
-                *text = format!("{ended}. {text}");
+        match (&mut reply, ended) {
+            (Reply::Text(text), ended) => {
+                self.editor.record(line, before);
+                if let Some(ended) = ended {
+                    *text = format!("{ended}. {text}");
+                }
             }
+            // It has no text to say it in.
+            (_, Some(ended)) => self.tell_recording(ended),
+            (_, None) => {}
         }
         Ok(reply)
     }
@@ -2436,7 +2469,7 @@ impl Runner {
     }
 
     /// `timeline`, but what changes one.
-    fn timeline_command(&mut self, words: &str) -> Result<String, String> {
+    fn timeline_command(&mut self, words: &str, now_us: i64) -> Result<String, String> {
         let timelines = &self.editor.show().timelines;
         let words: Vec<&str> = words.split_whitespace().collect();
         let Some((&which, words)) = words.split_first() else {
@@ -2452,6 +2485,7 @@ impl Runner {
         let found = timelines.get(&id).ok_or("the timeline is gone")?;
         let called = format!("timeline {} {}", found.about.number, found.about.name);
         let (rate, source) = (found.holds.rate, found.holds.source);
+        let offset = found.holds.offset;
         if words.is_empty() {
             let mut lines = vec![self.timeline_line(&id)];
             for (number, event) in (1..).zip(&found.holds.events) {
@@ -2488,6 +2522,16 @@ impl Runner {
         };
         if self.dry {
             return Ok(String::new());
+        }
+        // Without a position, all would be put at one time.
+        let mut position = None;
+        if let (["record"], TimeSource::Track(number)) = (words, source) {
+            position = self
+                .track_frame(number, rate, offset, now_us)
+                .filter(|p| p.1);
+            if position.is_none() {
+                return Err(no_position(number, &called));
+            }
         }
         let mut player = self
             .players
@@ -2550,6 +2594,9 @@ impl Runner {
                 format!("{called} goes to {}", Timecode::from_frame(rate, at.into()))
             }
         };
+        if let Some((at, _)) = position {
+            (player.at, player.heard) = (at, true);
+        }
         let records = self.recording.as_ref().is_some_and(|p| p.id == id);
         self.players.insert(id, player);
         Ok(match records && matches!(words[0], "pause" | "stop") {
@@ -2760,6 +2807,7 @@ impl Runner {
                     })
                 }
             };
+            player.heard = position.is_some_and(|p| p.1);
             if light != Light::Has {
                 // Go on from there, when the light is back.
                 (player.mark, player.quiet, player.resumed) = (None, true, false);
@@ -4655,7 +4703,7 @@ impl Runner {
             ("midi", "") => return Ok(Reply::Text(self.midi_text())),
             ("outside", "") => return Ok(Reply::Text(self.outside_text())),
             ("timeline", words) if !actions::changes_timeline(line) || is_record(words) => {
-                return self.timeline_command(rest).map(Reply::Text)
+                return self.timeline_command(rest, now_us).map(Reply::Text)
             }
             ("timecode", "") => return Ok(Reply::Text(self.timecode_text(now_us))),
             ("sound", "") => return Ok(Reply::Text(self.sound_text())),
@@ -4743,10 +4791,20 @@ impl Runner {
         }
         let id = self.recording.as_ref()?.id.clone();
         if self.light() != Light::Has {
-            return self.end_recording();
+            let ended = self.end_recording()?;
+            return self.say_of_recording(ended);
         }
         let player = self.players.get(&id)?;
         let at = player.at;
+        let heard = player.heard;
+        let found = self.editor.show().timelines.get(&id)?;
+        if let TimeSource::Track(number) = found.holds.source {
+            if !heard {
+                let called = format!("timeline {} {}", found.about.number, found.about.name);
+                let why = no_position(number, &called);
+                return self.say_of_recording(format!("!!! NOT RECORDED: {why}"));
+            }
+        }
         let command = self.editor.event_command(line);
         let pass = self.recording.as_mut()?;
         let command = match command {
@@ -4761,7 +4819,13 @@ impl Runner {
         }
         let ended = self.end_recording().unwrap_or_default();
         let most = timeline::MAX_EVENTS;
-        let said = format!("!!! RECORDING ENDED, as a timeline has at most {most} events. {ended}");
+        self.say_of_recording(format!(
+            "!!! RECORDING ENDED, as a timeline has at most {most} events. {ended}"
+        ))
+    }
+
+    /// What to add to the reply of what was heard, also from inside a macro.
+    fn say_of_recording(&mut self, said: String) -> Option<String> {
         self.wrong = (self.wrong.0 + 1, said.clone());
         // A macro says what its steps did not.
         if self.editor.in_macro() {
@@ -4769,6 +4833,45 @@ impl Runner {
             return None;
         }
         Some(said)
+    }
+
+    /// Say this about a recording in the terminal and on the page.
+    fn tell_recording(&mut self, text: String) {
+        self.wrong = (self.wrong.0 + 1, text.clone());
+        self.recording_news.push(text);
+    }
+
+    /// What is to be said about a recording that no reply has said. Call this
+    /// after a command.
+    pub fn recording_news(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.recording_news)
+    }
+
+    /// No more commands will come: put what was recorded into its timeline,
+    /// before the show is kept, and give what to say.
+    pub fn end_of_input(&mut self) -> Option<String> {
+        self.end_recording()
+    }
+
+    /// Where the track with this number is for a timeline, at `now_us`: the
+    /// frame, and whether timecode is there. `None` before it has a position.
+    fn track_frame(
+        &mut self,
+        number: u8,
+        rate: crate::timecode::Rate,
+        offset: i64,
+        now_us: i64,
+    ) -> Option<(u32, bool)> {
+        // By the clock of what came in, if anything did.
+        let since = self.timecode_since;
+        let now_us = since.map_or(now_us, |since| since.elapsed().as_micros() as i64);
+        let status = self.timecode_tracks(now_us);
+        let track = status.iter().find(|s| s.number == number)?;
+        let at = Timecode::from_micros(rate, track.position?.micros());
+        Some((
+            at.offset(offset).frame(),
+            track.state != tracks::State::Lost,
+        ))
     }
 
     /// End the recording, if there is one, and give what came of it.
