@@ -2027,9 +2027,71 @@ impl Show {
         }
     }
 
+    /// Bind old raw family recalls before a preset can be renumbered. A raw
+    /// recall with both meanings available has to be rewritten by its author.
+    fn migrate_family_recalls(&mut self) -> Result<(), String> {
+        let migrate = |line: &mut Line| {
+            keys::migrate_family_recall(line, |family, number| {
+                let f = crate::palettes::Family::parse(family)?;
+                let error = || {
+                    format!(
+                    "ambiguous saved {family} {number}; use Preset {number} {family} or Palette {family} {number} explicitly"
+                )
+                };
+                if self
+                    .palettes
+                    .pool(f)
+                    .is_some_and(|p| p.find(number).is_ok())
+                {
+                    return Err(error());
+                }
+                self.presets.find(number).map_err(|_| error())
+            })
+        };
+        for (key, line) in &mut self.keys.0 {
+            migrate(line).map_err(|e| format!("key {key}: {e}"))?;
+        }
+        for item in self.macros.all_mut() {
+            for line in &mut item.holds {
+                migrate(line)?;
+            }
+        }
+        for item in self.timelines.all_mut() {
+            for event in &mut item.holds.events {
+                migrate(&mut event.command)?;
+            }
+        }
+        for item in self.calendar.all_mut() {
+            migrate(&mut item.holds.command)?;
+        }
+        for item in self.outside.names.values_mut() {
+            migrate(&mut item.command)?;
+        }
+        for song in &mut self.songs {
+            if let Some(line) = &mut song.command {
+                migrate(line)?;
+            }
+        }
+        for control in self.controls.0.values_mut() {
+            if let crate::controls::Control::Button { press, release } = control {
+                migrate(press)?;
+                if let Some(line) = release {
+                    migrate(line)?;
+                }
+            }
+        }
+        for page in &mut self.pages {
+            for part in &mut page.parts {
+                part.migrate_family_recalls(&migrate)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Parse `dumps` output, or a plain cue list without groups and presets.
     pub fn loads(text: &str) -> Result<Show, String> {
         let mut show = Show::loads_part(text)?;
+        show.migrate_family_recalls()?;
         if let Some(Follow { variable, .. }) = show.sound_follow {
             let there = show.variables.iter().any(|(n, _)| n == variable);
             if !there || show.variables.calculation(variable).is_some() {

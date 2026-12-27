@@ -4812,6 +4812,10 @@ impl Editor {
         self.revision
     }
 
+    pub(crate) fn check_recovery(&self, show: &Show) -> Result<(), String> {
+        check_show(show, show.patch.as_ref().unwrap_or(&self.rig), &self.types)
+    }
+
     /// Take another version of the show, as one undo step.
     pub fn replace(&mut self, show: Show) {
         self.recording = None;

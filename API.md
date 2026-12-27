@@ -451,11 +451,19 @@ An ordinary fixture selection returns to fixed mode. The group pool and
 Keyboard show reference selection. Recipes are compiled to the existing
 engine cue cache on edits; no other output path. See
 `desk/tests/group_references.rs` and `desk/tests/palettes.rs` for dry examples.
+The integrated touring test `touring_two_groups_mixed_palette_preset_and_new_fixture_type`
+changes two groups, including a different type and a four-to-six fixture effect,
+and verifies linked colour, absolute zoom, fixed fixture values, tracking,
+Undo, save/reopen and dry playback. Run it with
+`cargo test --locked -p lumora-desk --test group_references touring_two_groups`.
 
 Step 11's saved compound key/macro actions with bound preset IDs are read as
 explicit preset-family recalls. New `Color 12` is a real palette call.
-Raw unbound text with the old meaning needs manual conversion to
-`Preset 12 Color`. Old named stores and `use PRESET` remain valid.
+Raw, unbound legacy family recalls in loaded keys, macros, timelines, calendar,
+songs, controls and canvas buttons are bound to their old preset when the
+meaning is unambiguous. If the preset is missing or a palette has the same
+number, the show is refused with instructions to use `Preset 12 Color` or
+`Palette Color 12` explicitly. Old named stores and `use PRESET` remain valid.
 
 Cue Only and bounded tracking of group values use logical restore/release
 boundaries, so the shield follows the new membership. A block in the scoped
@@ -465,13 +473,13 @@ It refuses nonuniform or ambiguous values, blocks, effects and fixture-specific
 cue parts. Preview is a dry run; conversion is one undoable edit.
 Restricted programmers may store palettes/recipes only within their unit,
 attribute and list scopes; group rules must cover an entirely permitted group.
-Opening a show with a mismatched group-recipe cache is refused before playback;
+Opening or recovering a show with a mismatched group-recipe cache is refused before playback;
 unpatching the last member preserves the referenced empty group for reassignment.
 
 **Current limitations:** moving fixture-specific cue parts during a remap,
 deleting a cue/list containing recipes, deleting a preset containing recipes
 or palette links, and storing a palette from dynamic recipe values are
 refused rather than silently flattened. Full effect distribution and
-overlapping-group tracking, backup/live reload acceptance, raw legacy command
-migration and object lifecycle operations still need additional acceptance
-work. No real DMX or physical hardware was tested.
+overlapping-group tracking, end-to-end backup/live reload acceptance, mixed
+partially bound legacy command lines and object lifecycle operations still need
+additional acceptance work. No real DMX or physical hardware was tested.

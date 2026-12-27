@@ -77,6 +77,25 @@ const BUTTON: &str = "button";
 const WAYS: [&str; 5] = ["press", "let_go", "double", "hold", "shift"];
 
 impl Part {
+    pub(crate) fn migrate_family_recalls(
+        &mut self,
+        migrate: &impl Fn(&mut Line) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.kind != BUTTON {
+            return Ok(());
+        }
+        for way in WAYS {
+            if let Some(kept) = self.own.get_mut(way) {
+                let mut lines = Vec::<Line>::deserialize(&*kept).map_err(|e| e.to_string())?;
+                for line in &mut lines {
+                    migrate(line)?;
+                }
+                *kept = serde_json::to_value(lines).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     /// The commands of a button.
     pub fn lines(&self) -> Result<Vec<Line>, String> {
         let mut lines = Vec::new();

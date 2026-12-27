@@ -29,6 +29,65 @@ pub enum Piece {
 
 pub type Line = Vec<Piece>;
 
+/// Migrate the unbound operator lines that Step 11 could save as raw text.
+/// Bound lines and explicit Palette commands are not reinterpreted.
+pub(crate) fn migrate_family_recall(
+    line: &mut Line,
+    find: impl Fn(&str, &str) -> Result<String, String>,
+) -> Result<(), String> {
+    let Some(text) = line
+        .iter()
+        .map(|p| match p {
+            Piece::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join(" "))
+    else {
+        return Ok(());
+    };
+    let Ok(Some(actions)) = crate::words::translate(&text) else {
+        return Ok(());
+    };
+    if !actions.iter().any(|a| {
+        ["color", "position", "beam"]
+            .iter()
+            .any(|family| a.starts_with(&format!("palette-use {family} ")))
+    }) {
+        return Ok(());
+    }
+    let tokens: Vec<_> = text.split_whitespace().collect();
+    let mut at = 0;
+    let mut migrated = false;
+    let mut pieces = Vec::new();
+    while at < tokens.len() {
+        let family = tokens[at].to_ascii_lowercase();
+        let bare = at == 0 || !tokens[at - 1].eq_ignore_ascii_case("palette");
+        if bare && matches!(family.as_str(), "color" | "position" | "beam") {
+            if let Some(number) = tokens
+                .get(at + 1)
+                .filter(|n| crate::objects::Number::parse(n).is_ok())
+            {
+                let id = find(&family, number)?;
+                pieces.extend([
+                    Piece::Text("Preset".into()),
+                    Piece::Preset(id),
+                    Piece::Text(family),
+                ]);
+                at += 2;
+                migrated = true;
+                continue;
+            }
+        }
+        pieces.push(Piece::Text(tokens[at].into()));
+        at += 1;
+    }
+    if migrated {
+        *line = pieces;
+    }
+    Ok(())
+}
+
 /// By the name of the key, such as `Shift+F5`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]

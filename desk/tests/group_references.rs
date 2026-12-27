@@ -18,16 +18,23 @@ fn level(r: &Runner, cue: &str, unit: usize, attr: &str) -> Option<u16> {
     let cues = &show.lists.values().next().unwrap().cues;
     let id = cues.find_number(cue).unwrap().unwrap();
     let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
-    let unit = fixtures
-        .as_object()
-        .unwrap()
-        .iter()
-        .find(|(_, n)| *n == unit)
-        .unwrap()
-        .0;
+    let unit_id = show
+        .patch
+        .as_ref()
+        .and_then(|patch| patch.get(&(unit as u64)))
+        .map(|unit| unit.fixture.as_str())
+        .or_else(|| {
+            fixtures
+                .as_object()
+                .unwrap()
+                .iter()
+                .find(|(_, n)| *n == unit)
+                .map(|(id, _)| id.as_str())
+        })
+        .unwrap();
     cues.state_at(&id)
         .unwrap()
-        .get(&(unit.to_string(), attr.to_string()))
+        .get(&(unit_id.to_string(), attr.to_string()))
         .map(|(v, _)| *v)
 }
 
@@ -305,4 +312,112 @@ fn show_with_stale_group_cache_is_refused_before_playback() {
         .err()
         .unwrap();
     assert!(error.contains("group recipe cache"), "{error}");
+    let before = r.show();
+    let error = r.recover(&show.dumps(), 0).unwrap_err();
+    assert!(error.contains("group recipe cache"), "{error}");
+    assert_eq!(r.show(), before);
+}
+
+#[test]
+fn touring_two_groups_mixed_palette_preset_and_new_fixture_type() {
+    use lumora_engine::{
+        profile::Profile,
+        rig::{Rig, Types},
+    };
+    let types = Types::from([
+        ("unit".into(), Profile::loads(PROFILE).unwrap()),
+        (
+            "generic-dimmer-rgbw".into(),
+            Profile::loads(include_str!("../../profiles/generic-dimmer-rgbw.json")).unwrap(),
+        ),
+    ]);
+    let open = |show: &str| {
+        let rig = Rig::of_one_type(PATCH, FIXTURES, "unit", types.clone()).unwrap();
+        Runner::open(rig, show, 0).unwrap()
+    };
+    let mut r = open("[]");
+    for line in [
+        "f 1 thru 4",
+        "Store Group 201",
+        "f 11 thru 14",
+        "Store Group 202",
+        "f 1",
+        "cyan 25",
+        "Store Palette Color 12 as universal",
+        "zoom 80",
+        "Store Palette Beam 80 as universal",
+        "Palette Beam 80 Mode Absolute",
+        "clear",
+        "Group 201 Reference",
+        "Color 12",
+        "Beam 80",
+        "At 70",
+        "Store Preset 200.1",
+        "clear",
+        "Group 201",
+        "Preset 200.1",
+        "Fixture 20",
+        "cyan 90",
+        "pan 20",
+        "At 45",
+        "Group 202 Reference",
+        "wave dimmer 80",
+        "Store Cue 1 Fade 3 Delay 1",
+        "clear",
+        "Fixture 21 At 30",
+        "Store Cue 2",
+        "clear",
+        "patch 25 thru 30 dimmer-rgbw 10.1",
+        "f 7 thru 10",
+        "Store Group 201",
+    ] {
+        run(&mut r, line);
+    }
+    let old_phase = level(&r, "1", 12, "dimmer.phase");
+    let fixed = level(&r, "1", 20, "cyan");
+    let color = level(&r, "1", 7, "cyan");
+    let zoom = level(&r, "1", 7, "zoom");
+    assert!(old_phase.is_some() && fixed.is_some() && color.is_some() && zoom.is_some());
+    let before = r.show();
+    for line in ["f 30 thru 25", "Store Group 202"] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "1", 1, "cyan"), None);
+    assert_eq!(level(&r, "1", 12, "dimmer.phase"), None);
+    assert_eq!(level(&r, "1", 30, "dimmer.phase"), Some(0));
+    assert_eq!(level(&r, "1", 29, "dimmer.phase"), Some(54614));
+    assert_eq!(level(&r, "2", 7, "cyan"), color);
+    assert_eq!(level(&r, "2", 20, "cyan"), fixed);
+    run(&mut r, "undo");
+    assert_eq!(r.show(), before);
+    run(&mut r, "redo");
+    for line in [
+        "Fixture 7",
+        "cyan 75",
+        "Store Palette Color 12 as universal",
+        "clear",
+        "Fixture 7",
+        "zoom 20",
+        "Store Palette Beam 80 as universal",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    assert_ne!(level(&r, "1", 7, "cyan"), color);
+    assert_eq!(level(&r, "2", 7, "zoom"), zoom);
+    assert_eq!(level(&r, "2", 20, "cyan"), fixed);
+    let saved = r.show();
+    let mut loaded = open(&saved);
+    run(&mut loaded, "g");
+    loaded.tick(5_000_000).unwrap();
+    let actual = loaded.why("7", 5_000_000).unwrap()["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["attribute"] == "cyan")
+        .unwrap()["output"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(Some(actual as u16), level(&loaded, "1", 7, "cyan"));
+    assert_eq!(loaded.show(), saved);
 }

@@ -172,3 +172,32 @@ fn program_with_play_right_is_refused_before_any_value_changes() {
         .contains("program may only play"));
     assert_eq!(r.view(0).unwrap()["units"], before["units"]);
 }
+
+#[test]
+fn raw_step_eleven_family_recall_migrates_or_refuses_ambiguity() {
+    let mut r = Runner::load(PATCH, FIXTURES, PROFILE, "[]", 0).unwrap();
+    say(&mut r, "Fixture 1");
+    say(&mut r, "cyan 60");
+    say(&mut r, "Store Preset 12");
+    say(&mut r, "Clear");
+    let with_raw = |r: &Runner| {
+        let mut raw: serde_json::Value = serde_json::from_str(&r.show()).unwrap();
+        raw["keys"]["F5"] = serde_json::json!([{"text":"Fixture 1 Color 12"}]);
+        raw.to_string()
+    };
+    let mut old = Runner::load(PATCH, FIXTURES, PROFILE, &with_raw(&r), 0).unwrap();
+    say(&mut old, "renumber preset 12 14");
+    let keys = old.view(0).unwrap()["keys"].as_array().unwrap().clone();
+    let line = keys.iter().find(|k| k["key"] == "F5").unwrap()["line"]
+        .as_str()
+        .unwrap();
+    assert_eq!(line, "Fixture 1 Preset 14 color");
+    say(&mut old, line);
+    say(&mut r, "Fixture 1");
+    say(&mut r, "cyan 90");
+    say(&mut r, "Store Palette Color 12");
+    let error = Runner::load(PATCH, FIXTURES, PROFILE, &with_raw(&r), 0)
+        .err()
+        .unwrap();
+    assert!(error.contains("ambiguous saved color 12"), "{error}");
+}
