@@ -14,6 +14,9 @@ roxmltree = "0.21.3"
 serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# rustls with ring, not the default aws-lc.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 # Not on Linux, where it would need the ALSA headers, also for the checks.
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]

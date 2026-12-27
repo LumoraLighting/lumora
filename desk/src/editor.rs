@@ -3835,6 +3835,17 @@ impl Editor {
         }
     }
 
+    /// Whether the outside calendar is from a link, see [`crate::outside_link`].
+    pub(crate) fn set_outside_link(&mut self, on: bool) -> Result<String, String> {
+        self.edit(|s, _, _| {
+            s.show.outside.link = on;
+            if on {
+                s.show.outside.file = None;
+            }
+            Ok(String::new())
+        })
+    }
+
     /// `outside NAME [skip|catch up] do COMMAND` or `outside NAME off`.
     fn outside_name(&mut self, words: &[&str]) -> Result<String, String> {
         let wrong = || actions::wrong_use("outside");
@@ -3955,6 +3966,11 @@ impl Editor {
         self.keep_outputs = keep;
     }
 
+    /// Whether this is done by a song.
+    pub(crate) fn in_song(&self) -> bool {
+        self.in_song
+    }
+
     /// From now on a song is run, or with `false` it no longer is. Gives what
     /// it was.
     pub(crate) fn set_in_song(&mut self, now: bool) -> bool {
@@ -4008,7 +4024,7 @@ impl Editor {
             && old.outside == new.outside;
         // The file is chosen only at this computer.
         if let Some(who) = self.sources_kept_from() {
-            if old.outside.file != new.outside.file {
+            if old.outside.file != new.outside.file || old.outside.link != new.outside.link {
                 return Err(format!(
                     "{who} cannot choose the file of the outside calendar"
                 ));
@@ -5047,6 +5063,7 @@ impl Editor {
                 outside::check_file(&name).and_then(|()| {
                     self.edit(|s, _, _| {
                         s.show.outside.file = Some(name.clone());
+                        s.show.outside.link = false;
                         Ok(format!(
                             "the outside calendar is {name}, in the folder of the show"
                         ))

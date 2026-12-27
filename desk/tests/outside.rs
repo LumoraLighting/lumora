@@ -1,13 +1,17 @@
-//! An outside calendar from a file beside the show, by a clock that is made up
-//! here.
+//! An outside calendar from a file beside the show or from a link, by a clock
+//! and a server that are made up here.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
+use lumora_desk::apps::Right;
 use lumora_desk::calendar::{Light, Memory};
+use lumora_desk::outside_link::{Failed, Fetch, Limits};
 use lumora_desk::runner::{Reply, Runner};
+use lumora_desk::users::Users;
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -178,6 +182,7 @@ fn a_name_that_looks_like_a_command_is_not_run() {
 
 #[test]
 fn only_a_plain_file_beside_the_show_is_read() {
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let folder = Folder::new("plain");
     let mut r = desk(&[]);
     for name in [
@@ -271,4 +276,328 @@ fn after_a_restart_the_newest_of_both_calendars_is_caught_up() {
     let mut m = before;
     assert!(look(&mut r, &mut m, "2027-03-01T19:00:00Z").is_empty());
     assert_eq!(look(&mut r, &mut m, "2027-03-01T19:00:05Z").len(), 1);
+}
+
+/// Not a real one. `SECRET` must be found nowhere but in the file of the links.
+const LINK: &str = "https://calendar.invalid/private/SECRET-made-up/basic.ics";
+const SECRET: &str = "SECRET-made-up";
+
+type Server = Arc<Mutex<Result<Vec<u8>, Failed>>>;
+
+/// Gives a byte at a time, slowly.
+struct Trickle;
+
+impl std::io::Read for Trickle {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        std::thread::sleep(Duration::from_millis(20));
+        into[0] = b'x';
+        Ok(1)
+    }
+}
+
+fn limits() -> Limits {
+    Limits {
+        every: Duration::from_millis(20),
+        again: Duration::from_millis(20),
+        time: Duration::from_secs(5),
+        bytes: 4096,
+    }
+}
+
+fn made_up(server: &Server) -> Fetch {
+    let server = server.clone();
+    Arc::new(move |link, _| {
+        assert_eq!(link, LINK);
+        let now = server.lock().unwrap().clone();
+        now.map(|bytes| Box::new(std::io::Cursor::new(bytes)) as Box<dyn std::io::Read>)
+    })
+}
+
+/// A desk with a show file and users in `home`, that reads links from `server`.
+fn linked(home: &Path, show: &str, server: &Server) -> Runner {
+    let mut r = desk(&[]);
+    r.set_users(Users::open(home).0);
+    r.set_id(show);
+    r.set_fetch(made_up(server), limits());
+    r
+}
+
+/// Every file under `folder`, with what is in it.
+fn files(folder: &Path) -> Vec<(PathBuf, String)> {
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => all.extend(files(&path)),
+            false => {
+                let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+                all.push((path, text));
+            }
+        }
+    }
+    all
+}
+
+/// Wait for news with `word` in it, and keep all that was said.
+fn news(r: &mut Runner, show: &Path, word: &str, said: &mut String) {
+    let start = Instant::now();
+    loop {
+        let new = r.follow_outside(Some(show)).join("\n");
+        *said += &new;
+        if new.contains(word) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{word}: {said}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_link_is_read_and_the_last_copy_used_when_it_cannot_be() {
+    let (home, folder) = (Folder::new("link-home"), Folder::new("link-show"));
+    let server: Server = Arc::new(Mutex::new(Ok(ics(&[("20270301T180000Z", "Show")]).into())));
+    let mut r = linked(&home.0, "show-a", &server);
+    let mut said = String::new();
+    said += &say(&mut r, &format!("outside link {LINK}"));
+    said += &say(&mut r, "outside Show do master 40");
+    news(&mut r, &folder.show(), "read 1 events", &mut said);
+
+    server.lock().unwrap().clone_from(&Err(Failed::Status(500)));
+    news(
+        &mut r,
+        &folder.show(),
+        "answered 500. The last good copy",
+        &mut said,
+    );
+    *server.lock().unwrap() = Ok(vec![b'x'; 5000]);
+    news(
+        &mut r,
+        &folder.show(),
+        "over 4096 bytes. The last good copy",
+        &mut said,
+    );
+    *server.lock().unwrap() = Ok(format!("<html>{LINK}</html>").into());
+    news(&mut r, &folder.show(), "not a calendar", &mut said);
+    let told = say(&mut r, "outside");
+    assert!(
+        told.contains("from a link") && told.contains("less than a minute old"),
+        "{told}"
+    );
+    said += &told;
+
+    // Also after a restart, when the link cannot be read at all.
+    *server.lock().unwrap() = Err(Failed::Unreachable);
+    let show = r.show();
+    let mut again = linked(&home.0, "show-a", &server);
+    again.recover(&show, 0).unwrap();
+    news(
+        &mut again,
+        &folder.show(),
+        "cannot be read. The last good copy",
+        &mut said,
+    );
+    let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
+    assert_eq!(look(&mut again, &mut m, "2027-03-01T18:00:00Z").len(), 1);
+    assert_eq!(master(&again), 40.0);
+
+    // A backup has the show and no link: without a copy, and with one.
+    let other = Folder::new("link-backup");
+    let mut backup = linked(&other.0, "show-a", &server);
+    backup.recover(&show, 0).unwrap();
+    news(&mut backup, &folder.show(), "MISSING", &mut said);
+    assert!(say(&mut backup, "outside").contains("There is no copy"));
+    for (path, text) in files(&home.0) {
+        if path.extension().is_some_and(|e| e == "ics") {
+            std::fs::write(other.0.join(path.file_name().unwrap()), text).unwrap();
+        }
+    }
+    let mut backup = linked(&other.0, "show-a", &server);
+    backup.recover(&show, 0).unwrap();
+    news(&mut backup, &folder.show(), "MISSING", &mut said);
+    let told = say(&mut backup, "outside");
+    assert!(
+        told.contains("MISSING") && told.contains("copy, less than a minute old"),
+        "{told}"
+    );
+    assert!(!said.contains(SECRET), "{said}");
+
+    // Saved under another name, it keeps its link.
+    again.set_id("show-b");
+    news(&mut again, &folder.show(), "cannot be read", &mut said);
+    let links = std::fs::read_to_string(home.0.join("links.json")).unwrap();
+    assert!(
+        links.contains("show-a") && links.contains("show-b"),
+        "{links}"
+    );
+    say(&mut again, "outside link off");
+    say(&mut r, "outside link off");
+    let left = files(&home.0);
+    assert!(
+        left.iter()
+            .all(|(_, text)| !text.contains(SECRET) && !text.contains("VEVENT")),
+        "{left:?}"
+    );
+}
+
+#[test]
+fn a_slow_link_is_given_up() {
+    let (home, folder) = (Folder::new("slow-home"), Folder::new("slow-show"));
+    let server: Server = Arc::new(Mutex::new(Ok(Vec::new())));
+    let mut r = linked(&home.0, "show-a", &server);
+    let time = Duration::from_millis(100);
+    r.set_fetch(
+        Arc::new(|_, _| Ok(Box::new(Trickle))),
+        Limits { time, ..limits() },
+    );
+    say(&mut r, &format!("outside link {LINK}"));
+    let mut said = String::new();
+    news(&mut r, &folder.show(), "the link took over", &mut said);
+    assert!(!said.contains(SECRET), "{said}");
+}
+
+#[test]
+fn the_link_is_only_in_the_file_that_only_the_owner_can_read() {
+    let (home, folder) = (Folder::new("secret-home"), Folder::new("secret-show"));
+    let with = format!("URL:{LINK}\r\nEND:VEVENT");
+    let text = ics(&[("20270301T180000Z", "Show")]).replace("END:VEVENT", &with);
+    let server: Server = Arc::new(Mutex::new(Ok(text.into())));
+    let show_file = folder.show();
+    let mut r = linked(&home.0, &show_file.display().to_string(), &server);
+    let mut said = String::new();
+    say(&mut r, "record");
+    say(&mut r, "master 90");
+
+    // Refused lines, each of which holds the link.
+    let order = format!("outside link {LINK}");
+    for line in [
+        format!("outside link {LINK} more"),
+        format!("outside link http{}", &LINK[5..]),
+        format!("outside Link {LINK}/a b"),
+        format!("outside lnk {LINK} do master 1"),
+        format!("add 1 {order}"),
+        format!("key F1 {order}"),
+        format!("calendar add A at 18:00 daily do {order}"),
+        format!("song 1 do {order}"),
+        LINK.to_string(),
+    ] {
+        said += &r.command(&line, 0).unwrap_err();
+    }
+    // Only the person at the computer, in its terminal.
+    for from in ["page", "app Ann", "plugin x"] {
+        r.set_from(from);
+        said += &r.command(&order, 0).unwrap_err();
+    }
+    r.set_from("");
+    let by_user = r.as_user("Ann", "192.0.2.1", true, |r| r.command(&order, 0));
+    said += &by_user.unwrap().unwrap_err();
+    let lines = vec![order.clone()];
+    said += &r
+        .work_as("Ann", "192.0.2.1", Right::Change, None, &lines)
+        .unwrap_err();
+    said += &r
+        .work_as("Ann", "192.0.2.1", Right::Look, None, &lines)
+        .unwrap_err();
+    let mut place = None;
+    said += &r
+        .work_for("App", &mut place, 1, &lines, |_| Ok(()))
+        .to_string();
+    said += &r
+        .work_for("App", &mut place, 1, &lines, |_| Err("no".into()))
+        .to_string();
+    said += &format!("{:?}", r.action(&order));
+    assert!(!files(&home.0).iter().any(|(_, t)| t.contains(SECRET)));
+
+    said += &say(&mut r, &order);
+    news(&mut r, &show_file, "read 1", &mut said);
+    said += &say(&mut r, "macro 1 Kept");
+    said += &say(&mut r, "outside");
+    std::fs::write(&show_file, r.show()).unwrap();
+    said += &r.show();
+    said += &r.view(0).unwrap().to_string();
+    said += &r.changes().to_string();
+    said += &r.mvr_scene().unwrap();
+    said += &say(&mut r, "undo");
+    said += &say(&mut r, "redo");
+    assert!(!said.contains(SECRET), "{said}");
+    assert!(!files(&folder.0).iter().any(|(_, t)| t.contains(SECRET)));
+
+    // The link, and a copy that holds it.
+    let kept: Vec<PathBuf> = files(&home.0)
+        .into_iter()
+        .filter_map(|(path, t)| t.contains(SECRET).then_some(path))
+        .collect();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    #[cfg(unix)]
+    for path in kept {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{}", path.display());
+    }
+}
+
+/// The files of the copies in `home`.
+fn copies(home: &Path) -> Vec<PathBuf> {
+    let all = files(home).into_iter().map(|(path, _)| path);
+    all.filter(|p| p.extension().is_some_and(|e| e == "ics"))
+        .collect()
+}
+
+#[test]
+fn saved_under_a_used_name_nothing_of_the_old_show_is_left() {
+    let (home, folder) = (Folder::new("reuse-home"), Folder::new("reuse-show"));
+    let server: Server = Arc::new(Mutex::new(Ok(ics(&[("20270301T180000Z", "Show")]).into())));
+    let mut said = String::new();
+    let mut old = linked(&home.0, "used", &server);
+    say(&mut old, &format!("outside link {LINK}"));
+    news(&mut old, &folder.show(), "read 1", &mut said);
+    drop(old);
+
+    // A show without a link takes the name.
+    let mut r = linked(&home.0, "plain", &server);
+    r.set_id("used");
+    let links = std::fs::read_to_string(home.0.join("links.json")).unwrap();
+    assert!(!links.contains("used"), "{links}");
+    assert!(copies(&home.0).is_empty());
+
+    // One with a link and a copy from two days ago takes it.
+    say(&mut r, &format!("outside link {LINK}"));
+    news(&mut r, &folder.show(), "read 1", &mut said);
+    let show = r.show();
+    drop(r);
+    // Let its thread end, so that it does not write the copy again.
+    std::thread::sleep(Duration::from_millis(200));
+    let then = std::time::SystemTime::now() - Duration::from_secs(49 * 3600);
+    let copy = copies(&home.0).remove(0);
+    let file = std::fs::File::options().write(true).open(&copy).unwrap();
+    file.set_modified(then).unwrap();
+    *server.lock().unwrap() = Err(Failed::Unreachable);
+    let mut r = linked(&home.0, "used", &server);
+    r.recover(&show, 0).unwrap();
+    r.set_id("new name");
+    news(&mut r, &folder.show(), "2 days old", &mut said);
+}
+
+#[test]
+fn a_song_cannot_set_or_forget_the_link() {
+    let home = Folder::new("song-home");
+    let server: Server = Arc::new(Mutex::new(Err(Failed::Unreachable)));
+    let mut r = linked(&home.0, "show-a", &server);
+    say(&mut r, &format!("outside link {LINK}"));
+    say(&mut r, "song add One");
+    let set = format!("song 1 do outside link {LINK}");
+    assert!(r.command(&set, 0).is_err());
+    // Nor can it be kept in a song, but a show file can be changed by hand.
+    assert!(r.command("song 1 do outside link off", 0).is_err());
+    say(&mut r, "song 1 do master 90");
+    let show = r.show().replace("master 90", "outside link off");
+    assert!(show.contains("outside link off"), "{show}");
+    r.recover(&show, 0).unwrap();
+    let told = match r.command("song go 1", 0) {
+        Ok(Reply::Text(text)) => text,
+        Ok(other) => panic!("{other:?}"),
+        Err(e) => e,
+    };
+    assert!(told.contains("only typed by itself"), "{told}");
+    let links = std::fs::read_to_string(home.0.join("links.json")).unwrap();
+    assert!(links.contains(SECRET), "{links}");
 }

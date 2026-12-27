@@ -28,3 +28,8 @@ The Python modules in `lumora/` remain the reference for the engine. Needs Rust 
 Lumora is GPL-3.0-only, so a library must have a licence that goes with that.
 - `jiff` (dates, times and time zones, `desk/src/when.rs`), with its parts `jiff-core`, `jiff-static` and `jiff-tzdb*` (the time zone data for Windows), is under the Unlicense or MIT. Both go with GPLv3.
 - `portable-atomic` and `portable-atomic-util`, which `jiff` takes in on some processors, are under Apache-2.0 or MIT. Both go with GPLv3.
+- `ureq` (reads the link of the outside calendar, `desk/src/outside_link.rs`), with `ureq-proto`, `utf8-zero`, `http`, `httparse`, `base64`, `percent-encoding` and `once_cell`, is under MIT or Apache-2.0. Both go with GPLv3.
+- `rustls` (TLS), with `rustls-pki-types`, is under Apache-2.0, ISC or MIT. `rustls-webpki` and `untrusted` are under ISC, `subtle` under BSD-3-Clause. All go with GPLv3.
+- `ring` (the cryptography of `rustls`) is under Apache-2.0 and ISC, with parts from BoringSSL and OpenSSL that its licence files now put under those. They go with GPLv3.
+- `webpki-roots` (the root certificates, from Mozilla's list) is under CDLA-Permissive-2.0, a permissive licence for data which only asks that its text goes with the data. It puts no terms on the program that uses it. The Free Software Foundation has not listed it, so that it goes with GPLv3 is our reading.
+- `cc`, `find-msvc-tools` and `shlex` only build `ring`, and are under MIT or Apache-2.0.

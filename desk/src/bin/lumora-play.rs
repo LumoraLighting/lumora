@@ -686,7 +686,7 @@ fn begin(
             println!("Note: an engine may still be sending from an earlier start. This is a dry run and does not control it. --stop-engine ends it");
         }
         let client = launch(Config {
-            show,
+            show: show.clone(),
             rate,
             send: None,
             file: None,
@@ -698,6 +698,7 @@ fn begin(
         let second_offered = client.welcome.second_offer;
         let off = client.welcome.not_listening.clone();
         runner.connect(client)?;
+        runner.set_id(&show);
         println!(
             "Dry run: universes {:?}, nothing is sent",
             runner.universes()

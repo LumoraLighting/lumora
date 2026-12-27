@@ -204,6 +204,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "COMMAND" => "g 2",
         "PLUGIN" | "APP" => "mine",
         "PORT" => "9000",
+        "URL" => "https://calendar.invalid/made-up.ics",
         other => panic!("nothing for {other} in {form}"),
     }
 }
@@ -286,6 +287,12 @@ fn every_action_can_be_done_as_it_says() {
                 ]});
                 std::fs::write(home.join("colour/books/one.json"), book.to_string()).unwrap();
                 r.follow_colours(Some(&home.join("show.json")));
+            }
+            // A link is kept beside the users, by the id of the show.
+            if line.starts_with("outside link") {
+                let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("actions-link");
+                r.set_users(lumora_desk::users::Users::open(&home).0);
+                r.set_id("actions");
             }
             // A unit is turned where it hangs, and a spread by place needs it too.
             let by_place = action.form.contains(" along ") || action.form.contains(" from X");
