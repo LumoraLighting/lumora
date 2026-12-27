@@ -2615,6 +2615,10 @@ impl Runner {
                 let command = command.unwrap_or_else(|e| e);
                 lines.push(format!("{number}: at {at} do {command}"));
             }
+            for (number, marker) in (1..).zip(&found.holds.markers) {
+                let at = Timecode::from_frame(rate, marker.at.into());
+                lines.push(format!("marker {number}: at {at} {}", marker.name));
+            }
             return Ok(lines.join("\n"));
         }
         let to = match words {
@@ -2724,6 +2728,77 @@ impl Runner {
             true => format!("{said}. {}", self.end_recording().unwrap_or_default()),
             false => said,
         })
+    }
+
+    /// What the Timeline part of a page shows of all timelines. It changes only
+    /// by edits; what a timeline holds is asked for with
+    /// [`Runner::timeline_view`], and where it is, is in `transport`.
+    fn timelines_view(&self) -> Vec<Value> {
+        let mut all: Vec<_> = self.editor.show().timelines.iter().collect();
+        all.sort_by_key(|(_, t)| t.about.number);
+        let all = all.into_iter().map(|(id, t)| {
+            let holds = &t.holds;
+            json!({
+                "id": id,
+                "number": t.about.number,
+                "name": t.about.name,
+                "rate": holds.rate.name(),
+                "source": match holds.source {
+                    TimeSource::Clock => "clock".to_string(),
+                    TimeSource::Track(number) => format!("track {number}"),
+                },
+                "offset": crate::timecode::offset_text(holds.rate, holds.offset),
+                "events": holds.events.len(),
+                "markers": holds.markers.len(),
+            })
+        });
+        all.collect()
+    }
+
+    /// By id, where those timelines are that play, are paused or record.
+    fn transport_view(&self) -> Value {
+        let show = &self.editor.show().timelines;
+        let all = self.players.iter().filter_map(|(id, player)| {
+            let holds = &show.get(id)?.holds;
+            if holds.source != player.source {
+                return None;
+            }
+            let state = match player.state {
+                Running::Stopped => return None,
+                Running::Paused => "paused",
+                Running::Playing => "playing",
+            };
+            let recording = self.recording.as_ref().filter(|p| p.id == *id);
+            let one = json!({
+                "state": state,
+                "at": Timecode::from_frame(holds.rate, player.at.into()).to_string(),
+                // It waits for its timecode track.
+                "waits": player.source != TimeSource::Clock && !player.heard,
+                "recording": recording.map(|p| p.events.len()),
+            });
+            Some((id.clone(), one))
+        });
+        Value::Object(all.collect())
+    }
+
+    /// The events and markers of the timeline with this id, in their order,
+    /// for the page that shows it. All text is for a page to show as text.
+    pub fn timeline_view(&self, id: &str) -> Result<Value, String> {
+        let found = self.editor.show().timelines.get(id);
+        let holds = &found.ok_or("there is no such timeline")?.holds;
+        let time = |at: u32| Timecode::from_frame(holds.rate, at.into()).to_string();
+        let events = holds
+            .events
+            .iter()
+            .map(|e| json!({ "frame": e.at, "at": time(e.at), "command": self.does(&e.command) }));
+        let markers = holds
+            .markers
+            .iter()
+            .map(|m| json!({ "frame": m.at, "at": time(m.at), "name": m.name }));
+        Ok(json!({
+            "events": events.collect::<Vec<_>>(),
+            "markers": markers.collect::<Vec<_>>(),
+        }))
     }
 
     fn timeline_line(&self, id: &str) -> String {
@@ -6823,6 +6898,8 @@ impl Runner {
             })).collect::<Vec<_>>(),
             "song": self.song.as_ref().map(|(at, _)| at + 1),
             "calendar": self.calendar_view(),
+            "timelines": self.timelines_view(),
+            "transport": self.transport_view(),
             "snapshots": snapshots,
             "features": show.features,
             "curves": curves,

@@ -5161,6 +5161,28 @@ impl Editor {
                     })
                 })
             }
+            ("timeline", [which, "event", event, "do", command @ ..])
+                if is_number(which) && !command.is_empty() =>
+            {
+                self.calendar_command(command, "an event")
+                    .and_then(|line| self.edit(|s, _, _| s.change_event(which, event, line)))
+            }
+            ("timeline", [which, "marker", "at", time, name @ ..])
+                if is_number(which) && !name.is_empty() =>
+            {
+                let name = name.join(" ");
+                self.edit(|s, _, _| {
+                    s.change_timeline(which, |t| {
+                        let at = Timecode::parse(t.rate, time)?.frame();
+                        let said = format!("marker {name} at {time}");
+                        t.markers.push(timeline::Marker { at, name });
+                        Ok(said)
+                    })
+                })
+            }
+            ("timeline", [which, "marker", marker, words @ ..]) if is_number(which) => {
+                self.edit(|s, _, _| s.change_marker(which, marker, words))
+            }
             ("timeline", [which, "source", source]) if is_number(which) => self.edit(|s, _, _| {
                 s.change_timeline(which, |t| {
                     t.source = match *source {
@@ -11665,6 +11687,48 @@ impl State {
             let at = Timecode::parse(t.rate, time)?.frame();
             t.events.push(timeline::Event { at, command });
             Ok(format!("at {time}: {does}"))
+        })
+    }
+
+    /// `timeline NUMBER event EVENT do COMMAND`
+    fn change_event(&mut self, which: &str, event: &str, command: Line) -> Result<String, String> {
+        let does = self.key_does(&command);
+        self.change_timeline(which, |t| {
+            let at = event.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            let found = at.and_then(|at| t.events.get_mut(at));
+            found
+                .ok_or_else(|| format!("there is no event {event}"))?
+                .command = command;
+            Ok(format!("event {event} now does {does}"))
+        })
+    }
+
+    /// `timeline NUMBER marker MARKER off`, `at TIME` and `name NAME`.
+    fn change_marker(
+        &mut self,
+        which: &str,
+        marker: &str,
+        words: &[&str],
+    ) -> Result<String, String> {
+        self.change_timeline(which, |t| {
+            let at = marker.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            let at = at.filter(|at| *at < t.markers.len());
+            let at = at.ok_or_else(|| format!("there is no marker {marker}"))?;
+            match words {
+                ["off"] => {
+                    t.markers.remove(at);
+                    Ok(format!("marker {marker} removed"))
+                }
+                ["at", time] => {
+                    t.markers[at].at = Timecode::parse(t.rate, time)?.frame();
+                    Ok(format!("marker {marker} is now at {time}"))
+                }
+                ["name", name @ ..] if !name.is_empty() => {
+                    t.markers[at].name = name.join(" ");
+                    Ok(format!("marker {marker} is now called {}", name.join(" ")))
+                }
+                _ => Err(actions::wrong_use("timeline")),
+            }
         })
     }
 

@@ -139,6 +139,7 @@ const SETUP: &[&str] = &[
     "calendar add Doors at 18:00 daily do g",
     "timeline add Set",
     "timeline 1 at 00:00:01:00 do g",
+    "timeline 1 marker at 00:00:01:00 Top",
     "f 5 thru 8",
     "dimmer 22",
 ];
@@ -670,6 +671,26 @@ const LINES: &[(&str, &[&str])] = &[
     (
         "timeline NUMBER event EVENT at TIME",
         &["timeline 1 event 1 at 00:00:03:00"],
+    ),
+    (
+        "timeline NUMBER event EVENT do COMMAND",
+        &["timeline 1 event 1 do r all"],
+    ),
+    (
+        "timeline NUMBER marker at TIME NAME",
+        &["timeline 1 marker at 00:00:02:00 Two"],
+    ),
+    (
+        "timeline NUMBER marker MARKER off",
+        &["timeline 1 marker 1 off"],
+    ),
+    (
+        "timeline NUMBER marker MARKER at TIME",
+        &["timeline 1 marker 1 at 00:00:03:00"],
+    ),
+    (
+        "timeline NUMBER marker MARKER name NAME",
+        &["timeline 1 marker 1 name X"],
     ),
     (
         "timeline NUMBER quantize COUNT frames|seconds|beats",
