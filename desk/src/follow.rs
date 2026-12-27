@@ -106,6 +106,9 @@ pub struct Taken {
     pub fade_us: i64,
     /// When the main computer was last heard to send, if it was.
     pub heard: Option<Timestamp>,
+    /// The ids of the timelines that the main computer played when it last had
+    /// the light, if it has said.
+    pub playing: Option<Vec<String>>,
 }
 
 enum Event {
@@ -494,6 +497,11 @@ struct Follower {
     /// older one that comes late on the other network is not.
     applied: u64,
     file_seq: u64,
+    playing_seq: u64,
+    /// What the main computer that is connected says that it plays.
+    said: Option<String>,
+    /// The latest of that from when it did not wait, see [`Taken::playing`].
+    playing: Option<String>,
     checked_us: i64,
     /// When it was last said that the main computer takes the state from here.
     gave: Option<Instant>,
@@ -581,6 +589,7 @@ impl Follower {
     /// Nothing that was counted before is compared with what comes now.
     fn start_counts(&mut self) {
         (self.applied, self.file_seq, self.checked_us) = (0, 0, i64::MIN);
+        (self.playing_seq, self.said) = (0, None);
     }
 
     /// Returns whether all that is known of the main computer starts anew, or
@@ -822,6 +831,13 @@ impl Follower {
                     let _ = self.copies.send(text);
                 }
             }
+            Offered::Playing(text) => {
+                let seq = self.paths[p].seq.take();
+                if seq.is_none_or(|n| n > self.playing_seq) {
+                    self.playing_seq = seq.unwrap_or(0);
+                    self.said = Some(text);
+                }
+            }
             // Of the state before it, which the engine must have.
             Offered::Check(main) => {
                 // On two networks: only of the state that is here, and once.
@@ -833,6 +849,10 @@ impl Follower {
                     self.check(main);
                 }
             }
+        }
+        // What one that waits plays is not what was played with the light.
+        if let (false, Some(said)) = (self.waiting, &self.said) {
+            self.playing = Some(said.clone());
         }
         Ok(())
     }
@@ -1343,6 +1363,10 @@ impl Follower {
             patched,
             fade_us,
             heard: self.heard,
+            playing: self
+                .playing
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok()),
         })
     }
 
@@ -1472,6 +1496,9 @@ pub fn run(options: Options, open: &Open) -> Result<Option<Taken>, String> {
         run: None,
         applied: 0,
         file_seq: 0,
+        playing_seq: 0,
+        said: None,
+        playing: None,
         checked_us: i64::MIN,
         gave: None,
         heard: None,

@@ -49,7 +49,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 38;
+pub const VERSION: u32 = 39;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -229,6 +229,9 @@ pub enum Offered {
     Live(Box<Live>),
     /// The show file of the desk, as it was last saved or autosaved.
     File(String),
+    /// Which timelines the desk of the main computer plays, as that desk
+    /// writes it, so that a backup that takes over can start the same.
+    Playing(String),
     /// What the main computer sends at a moment, to compare with. It is of the
     /// latest state before it.
     Check(Check),
@@ -504,6 +507,9 @@ pub enum Request {
     Plugins(Plugins),
     /// The show file of the desk, for backups. Only the desk may say it.
     ShowFile(String),
+    /// Which timelines the desk plays, for backups, which get it as it is, see
+    /// [`Offered::Playing`]. Only the desk may say it.
+    Playing(String),
     /// What the parts of a plugin are to show, in place of what was there. Any
     /// value of at most 64 KiB, which means what the plugin wants it to.
     Show(Value),

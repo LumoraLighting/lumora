@@ -266,13 +266,23 @@ fn a_backup_runs_nothing_and_goes_on_from_its_timecode_when_it_takes_over() {
         "timeline add Clock rate 25",
         "timeline 2 at 00:00:01:00 do master 40",
         "timeline 2 at 00:00:09:00 do blackout on",
+        "timeline add Stood rate 25",
+        "timeline 3 source 1",
+        "timeline 3 at 00:00:04:00 do master 10",
     ];
     for joined in [false, true] {
         let mut r = desk(&lines);
         let tc = Source::Artnet;
         let mut now = 0;
         match joined {
-            true => r.join_timelines(),
+            true => {
+                let playing = r.snapshot().timelines.find("Song").unwrap();
+                let wall = r.snapshot().timelines.find("Clock").unwrap();
+                let said = r.join_timelines(Some(&[playing, wall])).join("\n");
+                assert!(said.contains("timeline 1 Song goes on"), "{said}");
+                assert!(said.contains("timeline 2 Clock PLAYED ON"), "{said}");
+                assert!(!said.contains("Stood"), "{said}");
+            }
             false => {
                 say(&mut r, "timeline 1 start");
                 say(&mut r, "timeline 2 start");
@@ -419,4 +429,90 @@ fn timelines_are_made_changed_and_removed() {
     say(&mut r, "restore");
     assert_eq!(r.snapshot().timelines.len(), 1);
     assert!(say(&mut r, "help timeline").contains("timeline NUMBER go TIME"));
+}
+
+#[test]
+fn a_backup_that_does_not_know_what_was_played_starts_none() {
+    let mut r = desk(&["timeline add Song", "timeline 1 source 1"]);
+    let said = r.join_timelines(None).join("\n");
+    assert!(said.contains("NONE IS STARTED"), "{said}");
+    assert!(
+        said.contains("timeline 1 start (timeline 1 Song)"),
+        "{said}"
+    );
+    assert!(!r.timelines_run());
+}
+
+#[test]
+fn a_seek_does_not_release_a_list_of_which_only_the_level_was_set() {
+    let mut r = desk(&[
+        "timeline add Song rate 25",
+        "timeline 1 at 00:00:02:00 do level 50 2",
+    ]);
+    say(&mut r, "c 2 2");
+    say(&mut r, "timeline 1 start");
+    play(&mut r, 0, 3);
+    say(&mut r, "timeline 1 go 00:00:01:00");
+    pass(&mut r, 10 * S);
+    assert_eq!(cues(&r), ["-", "2"]);
+}
+
+#[test]
+fn a_jump_back_restores_a_level_that_the_timeline_set() {
+    let mut r = desk(&[
+        "timeline add Song rate 25",
+        "timeline 1 at 00:00:00:00 do c 1 1",
+        "timeline 1 at 00:00:02:00 do level 0",
+        "timeline 1 at 00:00:05:00 do level 30",
+    ]);
+    let level = |r: &Runner| r.view(0).unwrap()["lists"][0]["level"].as_f64().unwrap();
+    say(&mut r, "timeline 1 start");
+    play(&mut r, 0, 3);
+    assert_eq!(level(&r), 0.0);
+    say(&mut r, "timeline 1 go 00:00:01:00");
+    let ran = pass(&mut r, 10 * S);
+    assert!(ran[0].contains("level 100%"), "{ran:?}");
+    assert_eq!(level(&r), 100.0);
+    // One that was set before the target is that.
+    say(&mut r, "timeline 1 go 00:00:06:00");
+    pass(&mut r, 20 * S);
+    assert_eq!(level(&r), 30.0);
+    // Also after a stop.
+    say(&mut r, "timeline 1 stop");
+    say(&mut r, "timeline 1 go 00:00:00:00");
+    pass(&mut r, 30 * S);
+    assert_eq!(level(&r), 100.0);
+}
+
+#[test]
+fn pause_and_start_on_a_standing_track_do_nothing_again() {
+    let mut r = desk(&[
+        "timecode 1 source artnet",
+        "timeline add Song rate 25",
+        "timeline 1 source 1",
+        "timeline 1 at 00:00:00:00 do master 40",
+        "timeline 1 at 00:00:10:00 do g 1",
+        "timeline 1 start",
+    ]);
+    let tc = Source::Artnet;
+    let stands = Timecode::parse(Rate::Fps25, "00:00:10:00").unwrap();
+    let mut now = 0;
+    let mut stand = |r: &mut Runner| {
+        let mut ran = Vec::new();
+        for _ in 0..25 {
+            now += 40_000;
+            r.timecode_in(&tc, stands, now);
+            ran.extend(pass(r, now));
+        }
+        ran
+    };
+    let ran = stand(&mut r);
+    assert!(ran.iter().any(|t| t.contains("at 00:00:10:00")), "{ran:?}");
+    let before = cues(&r);
+    say(&mut r, "timeline 1 pause");
+    assert!(stand(&mut r).is_empty());
+    say(&mut r, "timeline 1 start");
+    let ran = stand(&mut r);
+    assert!(ran.is_empty(), "{ran:?}");
+    assert_eq!(cues(&r), before);
 }

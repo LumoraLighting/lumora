@@ -725,6 +725,7 @@ impl Engine {
                                 }
                                 Request::Plugins(_)
                                 | Request::ShowFile(_)
+                                | Request::Playing(_)
                                 | Request::Show(_)
                                 | Request::Follow(_)
                                 | Request::Take { .. }
@@ -803,6 +804,7 @@ impl Engine {
                         | Request::Set { .. }
                         | Request::Plugins(_)
                         | Request::ShowFile(_)
+                        | Request::Playing(_)
                         | Request::Show(_)
                         | Request::Follow(_) => Err("not here".into()),
                     };
@@ -1121,6 +1123,7 @@ impl Door {
             let answer = request.and_then(|request| match request {
                 Request::Plugins(what) => self.manage(what),
                 Request::ShowFile(text) => self.show_file(&text),
+                Request::Playing(text) => self.playing(&text),
                 Request::Set { .. } | Request::Show(_) | Request::Ask(Ask::Settings) => {
                     Err("only plugins do that".into())
                 }
@@ -1222,6 +1225,16 @@ impl Door {
         // For the next worker.
         tell_text(PARTS[3], &json);
         offering.file(&json);
+        Ok(Answer::Done)
+    }
+
+    /// The desk says it again to a worker that has started anew.
+    fn playing(&self, text: &str) -> Result_<Answer> {
+        let offering = self
+            .offering
+            .as_ref()
+            .ok_or("it offers nothing to backups")?;
+        offering.playing(&encode(&text)?);
         Ok(Answer::Done)
     }
 
@@ -1398,6 +1411,7 @@ pub fn allow(may: Rights, request: &Request) -> Result_<()> {
         Request::Do(Do::Edit(_) | Do::Stop)
         | Request::Plugins(_)
         | Request::ShowFile(_)
+        | Request::Playing(_)
         | Request::Take { .. }
         | Request::TakeOver { .. }
         | Request::Check(_)

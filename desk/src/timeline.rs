@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
+use lumora_engine::wire::Play;
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{self, Line};
@@ -190,8 +191,13 @@ pub(crate) struct Player {
     pub anchor: Option<(i64, u32)>,
     /// The commands of the events that are due.
     pub queue: VecDeque<(u32, Line)>,
-    /// The cue lists that it has moved.
+    /// The cue lists that it has moved to a cue, or released.
     pub moved: BTreeSet<u64>,
+    /// The cue lists whose level it has set.
+    pub levelled: BTreeSet<u64>,
+    /// Started again after a pause, on a track: what the track has passed by
+    /// itself is a jump.
+    pub resumed: bool,
 }
 
 impl Player {
@@ -211,6 +217,14 @@ impl Player {
             State::Paused => self.mark.is_none() && self.source == TimeSource::Clock,
             State::Stopped => false,
         }
+    }
+
+    /// It has given this order to this cue list.
+    pub fn ordered(&mut self, list: u64, order: &Play) {
+        match order {
+            Play::Level(_) => self.levelled.insert(list),
+            _ => self.moved.insert(list),
+        };
     }
 
     /// Forget where it was, so that the next position is a seek from there.
@@ -261,6 +275,22 @@ impl Player {
         }
         let next = (to + 1) % day;
         let mut mark = mark;
+        if self.resumed {
+            // Where it stood, or hardly moved: nothing is done again.
+            if way(next, mark) <= second / 4 {
+                self.resumed = false;
+                return jumped;
+            }
+            if !may_jump {
+                return jumped;
+            }
+            self.resumed = false;
+            if mark != next && jumped.is_none() {
+                self.queue.clear();
+                jumped = Some((if mark <= to { mark } else { 0 }, to));
+                mark = to;
+            }
+        }
         if way(mark, next) > 2 * second {
             if way(next, mark) <= second / 4 || !may_jump {
                 return jumped;

@@ -622,6 +622,8 @@ pub struct Runner {
     /// The timelines that have been played, by id, see
     /// [`Runner::run_timelines`].
     players: BTreeMap<String, Player>,
+    /// What the engine was last told that plays, for its backups.
+    told_playing: Option<Vec<String>>,
     /// The id of the timeline whose event or macro is run now.
     running_timeline: Option<String>,
     /// What a page is told of the calendar, see [`Runner::calendar_view`].
@@ -994,6 +996,7 @@ impl Runner {
             wrong: (0, String::new()),
             calendar_told: calendar::Told::default(),
             players: BTreeMap::new(),
+            told_playing: None,
             running_timeline: None,
             outside: outside::Watch::default(),
             pages_count: since.map_or(1, |t| t.as_millis() as u64),
@@ -1328,6 +1331,7 @@ impl Runner {
         self.link = Link::There(Box::new(client));
         self.watch.failures = [0; 2];
         self.sent = Sent::default();
+        self.told_playing = None;
         self.tell_settings();
         let look = self.look(0).ok();
         self.sent.sources = look.as_ref().map(sources);
@@ -2336,15 +2340,15 @@ impl Runner {
                 match player.state {
                     Running::Playing => {}
                     Running::Stopped => {
+                        let levelled = std::mem::take(&mut player.levelled);
                         player = Player::new(Running::Playing, source);
+                        player.levelled = levelled;
                         // On the clock it plays from the start.
                         player.mark = (source == TimeSource::Clock).then_some(0);
                     }
                     Running::Paused => {
-                        // The track has gone on by itself.
-                        if source != TimeSource::Clock {
-                            player.leave();
-                        }
+                        // The track has gone on by itself, or stands.
+                        player.resumed = source != TimeSource::Clock;
                         player.state = Running::Playing;
                     }
                 }
@@ -2359,7 +2363,9 @@ impl Runner {
                 format!("{called} is paused at {at}")
             }
             "stop" => {
+                let levelled = std::mem::take(&mut player.levelled);
                 player = Player::new(Running::Stopped, source);
+                player.levelled = levelled;
                 self.halt_timeline(&id);
                 format!("{called} is stopped")
             }
@@ -2427,18 +2433,84 @@ impl Runner {
         }
     }
 
-    /// For a backup that has taken over: start the timelines that follow a
-    /// track. They go on from where the track is, and leave the cue lists, as
-    /// the light is as the main computer had it.
-    pub fn join_timelines(&mut self) {
-        for (id, timeline) in self.editor.show().timelines.iter() {
-            let source = timeline.holds.source;
-            if source != TimeSource::Clock {
-                let mut player = Player::new(Running::Playing, source);
-                player.quiet = true;
-                self.players.insert(id.clone(), player);
+    /// The ids of the timelines that play.
+    pub fn timelines_playing(&self) -> Vec<String> {
+        let show = &self.editor.show().timelines;
+        let playing = self.players.iter().filter(|(id, p)| {
+            p.state == Running::Playing && show.get(id).is_some_and(|t| t.holds.source == p.source)
+        });
+        playing.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Tell the engine which timelines play, if that has changed, so that a
+    /// backup that takes over can start the same. Call this often.
+    pub fn offer_timelines(&mut self) {
+        if !self.offers() {
+            return;
+        }
+        let playing = self.timelines_playing();
+        if self.told_playing.as_ref() == Some(&playing) {
+            return;
+        }
+        let Link::There(client) = &self.link else {
+            return;
+        };
+        let text = json!(playing).to_string();
+        // One that did not come is told again the next time.
+        if !client.is_lost() && client.request(&Request::Playing(text)).is_ok() {
+            self.told_playing = Some(playing);
+        }
+    }
+
+    /// For a backup that has taken over: start the timelines that the main
+    /// computer had playing, which are `playing`, and give what to say. Those
+    /// on a track go on from where the track is, and leave the cue lists, as
+    /// the light is as the main computer had it. Without `playing`, it is not
+    /// known, and none is started.
+    pub fn join_timelines(&mut self, playing: Option<&[String]>) -> Vec<String> {
+        let timelines = &self.editor.show().timelines;
+        let called = |id: &str| {
+            let found = timelines.get(id)?;
+            let (number, name) = (found.about.number, &found.about.name);
+            Some((
+                number,
+                format!("timeline {number} {name}"),
+                found.holds.source,
+            ))
+        };
+        let Some(playing) = playing else {
+            let mut all: Vec<_> = timelines.iter().filter_map(|(id, _)| called(id)).collect();
+            all.sort_by_key(|t| t.0);
+            let all: Vec<String> = all
+                .iter()
+                .map(|(number, name, _)| format!("timeline {number} start ({name})"))
+                .collect();
+            return match all.is_empty() {
+                true => Vec::new(),
+                false => vec![format!(
+                    "!!! IT IS NOT KNOWN WHICH TIMELINES THE MAIN COMPUTER PLAYED, SO NONE IS STARTED. Start those that are to play: {}",
+                    all.join(", ")
+                )],
+            };
+        };
+        let mut said = Vec::new();
+        for id in playing {
+            match called(id) {
+                None => said.push(format!(
+                    "!!! A TIMELINE THAT THE MAIN COMPUTER PLAYED IS NOT IN THE COPY OF THE SHOW, so it is not started ({id})"
+                )),
+                Some((number, name, TimeSource::Clock)) => said.push(format!(
+                    "!!! {name} PLAYED ON LUMORA'S CLOCK ON THE MAIN COMPUTER AND IS NOT STARTED HERE. Use timeline {number} go TIME and timeline {number} start"
+                )),
+                Some((_, name, source)) => {
+                    let mut player = Player::new(Running::Playing, source);
+                    player.quiet = true;
+                    self.players.insert(id.clone(), player);
+                    said.push(format!("{name} goes on from its timecode track"));
+                }
             }
         }
+        said
     }
 
     /// Run what the timelines are at, at `now_us` on the clock of the caller,
@@ -2503,7 +2575,7 @@ impl Runner {
             };
             if light != Light::Has {
                 // Go on from there, when the light is back.
-                (player.mark, player.quiet) = (None, true);
+                (player.mark, player.quiet, player.resumed) = (None, true, false);
                 player.queue.clear();
                 player.at = position.map_or(player.at, |p| p.0);
                 continue;
@@ -2555,8 +2627,10 @@ impl Runner {
                 runner.run_line(command)
             })
         });
-        if let (false, Some(player)) = (failed, self.players.get_mut(id)) {
-            player.moved.extend(moved.into_iter().map(|(list, _)| list));
+        if let (false, Some(player), Some((list, order))) =
+            (failed, self.players.get_mut(id), moved)
+        {
+            player.ordered(list, &order);
         }
         Some(self.calendar_ran(called, said, failed))
     }
@@ -2582,10 +2656,11 @@ impl Runner {
             .take_while(|e| e.at < to)
             .map(|e| (e.at, e.command.clone()))
             .collect();
-        let moved = self.players.get(id)?.moved.clone();
+        let player = self.players.get(id)?;
+        let (moved, levelled) = (player.moved.clone(), player.levelled.clone());
         let (said, failed) = self.calendar_said(|runner| {
             runner.scheduled(Some(id), |runner| {
-                runner.set_lists(id, &events, moved, from)
+                runner.set_lists(id, &events, moved, levelled, from)
             })
         });
         let said = format!("gone to {at}{said}");
@@ -2597,6 +2672,7 @@ impl Runner {
         id: &str,
         events: &[(u32, Line)],
         moved: BTreeSet<u64>,
+        levelled: BTreeSet<u64>,
         from: u32,
     ) -> Result<String, String> {
         // For each list, the cue if it is known, and the level.
@@ -2605,6 +2681,12 @@ impl Runner {
         for list in moved {
             if self.editor.show().lists.contains_key(&list) {
                 lists.insert(list, (Some(None), None));
+            }
+        }
+        // A level that it has set is full again, if no event before here sets it.
+        for &list in &levelled {
+            if self.editor.show().lists.contains_key(&list) {
+                lists.entry(list).or_default().1 = Some(u16::MAX);
             }
         }
         let mut left = Vec::new();
@@ -2676,9 +2758,9 @@ impl Runner {
                     _ => String::new(),
                 };
                 self.may_order(list, &order, 0)?;
-                self.order_list(list, order, 0)?;
+                self.order_list(list, order.clone(), 0)?;
                 if let Some(player) = self.players.get_mut(id) {
-                    player.moved.insert(list);
+                    player.ordered(list, &order);
                 }
             }
         }

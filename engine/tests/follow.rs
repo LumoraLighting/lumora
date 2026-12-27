@@ -580,6 +580,7 @@ fn a_backup_gets_the_state_at_once_and_each_change() {
     first.tick(2 * S).unwrap();
     main.publish(Some(first.loaded()), first.keep());
     main.file("\"the show file\"");
+    main.playing("\"what plays\"");
     let mut backup = Backup::connect(main.address(), KEY).unwrap();
 
     let line = backup.next(Duration::from_secs(5)).unwrap();
@@ -591,6 +592,7 @@ fn a_backup_gets_the_state_at_once_and_each_change() {
         panic!("no show file")
     };
     assert_eq!(file, "the show file");
+    assert!(matches!(hear(&mut backup), Offered::Playing(text) if text == "what plays"));
     let mut second = Stage::new().unwrap();
     let transfer = Transfer {
         show: *show,

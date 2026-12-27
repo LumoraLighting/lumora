@@ -1411,11 +1411,15 @@ fn taken(taken: follow::Taken) -> Result<(), String> {
         patched,
         fade_us,
         heard,
+        playing,
     } = taken;
     runner.set_id(&id_of(&show));
     println!("{START}");
     if let Ok(Reply::Text(t)) = runner.command("s", 0) {
         println!("{t}");
+    }
+    for line in runner.join_timelines(playing.as_deref()) {
+        println!("{line}");
     }
     let base = Base {
         units: patched.units,
@@ -1754,9 +1758,6 @@ fn desk(
     let mut calendar = Calendar::open(&home_folder, taken);
     // The clock of the timelines.
     let started = Instant::now();
-    if goes_on {
-        runner.join_timelines();
-    }
     loop {
         // Read at the start, and when a show in another folder is chosen.
         for wrong in runner.follow_colours(show.as_deref()) {
@@ -1864,6 +1865,7 @@ fn desk(
                 }
             }
         }
+        runner.offer_timelines();
         let until = runner.due().map_or(next, |due| due.min(next));
         let until = runner
             .timelines_due()
