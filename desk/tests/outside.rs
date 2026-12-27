@@ -262,7 +262,7 @@ fn after_a_restart_the_newest_of_both_calendars_is_caught_up() {
 
     let mut r = desk(&lines);
     let mut m = before.clone();
-    r.follow_outside(Some(&folder.show()));
+    // Not followed yet, so that it cannot have been read.
     assert!(look(&mut r, &mut m, "2027-03-01T19:00:00Z").is_empty());
     read(&mut r, &folder.show(), "read 1");
     let ran = look(&mut r, &mut m, "2027-03-01T19:00:01Z");
@@ -614,6 +614,21 @@ fn told(r: &Runner) -> Value {
     r.view(0).unwrap()["calendar"].clone()
 }
 
+/// Look until what comes has been found, which is done once a page asks.
+fn come(r: &mut Runner, m: &mut Memory, time: &str) {
+    let start = Instant::now();
+    loop {
+        let coming = told(r)["coming"].clone();
+        let mut coming = coming.as_array().unwrap().iter();
+        if coming.any(|next| next["from"] == "outside") {
+            return;
+        }
+        look(r, m, time);
+        assert!(start.elapsed() < Duration::from_secs(20), "{time}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn page(r: &mut Runner, show: &Path, asked: Value) -> Result<Value, String> {
     let asked: OutsideAsk = serde_json::from_value(asked).unwrap();
     r.page_outside(Some(show), &asked, 0)
@@ -638,7 +653,7 @@ fn the_page_is_told_the_names_and_what_comes_next() {
     say(&mut r, "outside file events.ics");
     read(&mut r, &folder.show(), "read 4 events");
     let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
-    look(&mut r, &mut m, "2027-03-01T17:00:00Z");
+    come(&mut r, &mut m, "2027-03-01T17:00:00Z");
 
     let outside = told(&r)["outside"].clone();
     assert_eq!(outside["file"], "events.ics");
@@ -710,7 +725,7 @@ fn the_page_sets_a_link_and_is_never_told_it() {
     said += &page(&mut r, &show, ask).unwrap().to_string();
     news(&mut r, &show, "read 1", &mut said);
     let mut m = Memory::starting(at("2027-03-01T17:00:00Z"));
-    look(&mut r, &mut m, "2027-03-01T17:00:00Z");
+    come(&mut r, &mut m, "2027-03-01T17:00:00Z");
     let outside = told(&r)["outside"].clone();
     assert_eq!(outside["link"], true);
     assert_eq!(outside["names"][0]["name"], "Show");

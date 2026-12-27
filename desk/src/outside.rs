@@ -7,10 +7,11 @@
 //! that have a command. [`crate::runner::Runner::run_calendar`] runs them as
 //! the entries of the calendar, see [`crate::calendar::Memory::due_with`].
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -284,6 +285,11 @@ pub(crate) struct Watch {
     /// on the clock of this zone, so that it is not looked through again.
     quiet: Option<(TimeZone, Timestamp, Option<Timestamp>)>,
     coming: Option<Coming>,
+    /// The look for what comes that goes on, in a thread of its own, and the
+    /// copy that it is of.
+    looking: Option<(Arc<Calendar>, Receiver<Coming>)>,
+    /// A page has been told of it since the last look.
+    asked: Cell<bool>,
 }
 
 /// How long ago.
@@ -375,18 +381,40 @@ impl Watch {
         self.coming = None;
     }
 
-    /// Keep what comes after `now` for a page.
+    /// Keep what comes after `now` for a page. To find it walks all events,
+    /// which can take seconds, so it is done in a thread of its own, one at a
+    /// time, and only when a page has asked. This does not wait for it.
     pub fn come_up(&mut self, kept: &Outside, now: Timestamp, zone: &TimeZone) {
-        if self.coming.as_ref().is_some_and(|c| c.holds(now, zone)) {
+        if let Some((of, found)) = &self.looking {
+            match found.try_recv() {
+                Ok(found) => {
+                    // Not if another copy was read meanwhile.
+                    if self.good.as_ref().is_some_and(|good| Arc::ptr_eq(good, of)) {
+                        self.coming = Some(found);
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {}
+            }
+            self.looking = None;
+        }
+        let held = self.coming.as_ref().is_some_and(|c| c.holds(now, zone));
+        if held || self.copy(kept).is_none() || !self.asked.replace(false) {
             return;
         }
-        let calendar = self.copy(kept);
-        self.coming = calendar.map(|calendar| Coming::of(calendar, now, zone));
+        if let Some(calendar) = self.good.clone() {
+            let (tx, rx) = mpsc::channel();
+            let (of, zone) = (calendar.clone(), zone.clone());
+            std::thread::spawn(move || tx.send(Coming::of(&of, now, &zone)));
+            self.looking = Some((calendar, rx));
+        }
     }
 
-    /// What [`Watch::come_up`] found in where `kept` says.
+    /// What [`Watch::come_up`] found in where `kept` says, for a page.
     pub fn coming(&self, kept: &Outside) -> Option<&Coming> {
-        self.copy(kept).and(self.coming.as_ref())
+        self.copy(kept)?;
+        self.asked.set(true);
+        self.coming.as_ref()
     }
 
     /// The reading of where `kept` says.

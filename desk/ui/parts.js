@@ -1146,7 +1146,7 @@ function outsideCalendar() {
     if (!response.ok) throw new Error(response.status);
     const result = await response.json();
     if (result.error) say(result.error, true);
-    else if (result.reply) say(result.reply);
+    else if (result.reply) tell(result.reply);
     return result;
   };
   const lost = () => say("Lumora is not answering. The outside calendar may not have changed.", true);
