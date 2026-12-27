@@ -2007,6 +2007,12 @@ impl Runner {
                 .recording
                 .as_ref()
                 .is_some_and(|p| !(undo && p.events.is_empty()));
+        // The number of an event is that of the list as it was before what was
+        // recorded is in it.
+        let renumbered = match ends {
+            true => self.renumbered(line)?,
+            false => None,
+        };
         // All of it as it was, if the command is refused.
         let was = ends.then(|| {
             (
@@ -2032,7 +2038,7 @@ impl Runner {
             ["undo", "all"] => self.editor.undo_gesture(true),
             _ => None,
         };
-        let reply = self.one(line, now_us);
+        let reply = self.one(renumbered.as_deref().unwrap_or(line), now_us);
         if let (true, Some((trial, pass, wrong))) = (reply.is_err(), was) {
             self.editor.end_trial(trial);
             (self.recording, self.wrong) = (pass, wrong);
@@ -5081,6 +5087,33 @@ impl Runner {
             self.wrong = (self.wrong.0 + 1, said.clone());
             said
         }))
+    }
+
+    /// `line` with the number that its event has once what is recorded is in
+    /// the timeline, if it is about an event of the timeline that records.
+    fn renumbered(&self, line: &str) -> Result<Option<String>, String> {
+        let mut words: Vec<&str> = line.split_whitespace().collect();
+        let (Some(pass), ["timeline", which, "event", event, ..]) = (&self.recording, &words[..])
+        else {
+            return Ok(None);
+        };
+        let timelines = &self.editor.show().timelines;
+        let found = timelines.find(which).ok().filter(|id| *id == pass.id);
+        let Some(found) = found.and_then(|id| timelines.get(&id)) else {
+            return Ok(None);
+        };
+        let Ok(number) = event.parse::<usize>() else {
+            return Ok(None);
+        };
+        // One that is not there must not come to be a recorded one.
+        let old = number.checked_sub(1);
+        let old = old.and_then(|i| found.holds.events.get(i));
+        let at = old.ok_or_else(|| format!("there is no event {event}"))?.at;
+        // Those of one time stay in their order, the recorded ones last.
+        let before = pass.events.iter().filter(|e| e.at < at).count();
+        let number = (number + before).to_string();
+        words[3] = &number;
+        Ok(Some(words.join(" ")))
     }
 
     /// `timeline NUMBER record`, for the timeline with this id.

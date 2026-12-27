@@ -5165,7 +5165,14 @@ impl Editor {
                 if is_number(which) && !command.is_empty() =>
             {
                 self.calendar_command(command, "an event")
-                    .and_then(|line| self.edit(|s, _, _| s.change_event(which, event, line)))
+                    .and_then(|line| self.edit(|s, _, _| s.change_event(which, event, None, line)))
+            }
+            ("timeline", [which, "event", event, "at", time, "do", command @ ..])
+                if is_number(which) && !command.is_empty() =>
+            {
+                self.calendar_command(command, "an event").and_then(|line| {
+                    self.edit(|s, _, _| s.change_event(which, event, Some(time), line))
+                })
             }
             ("timeline", [which, "marker", "at", time, name @ ..])
                 if is_number(which) && !name.is_empty() =>
@@ -11690,16 +11697,25 @@ impl State {
         })
     }
 
-    /// `timeline NUMBER event EVENT do COMMAND`
-    fn change_event(&mut self, which: &str, event: &str, command: Line) -> Result<String, String> {
+    /// `timeline NUMBER event EVENT [at TIME] do COMMAND`
+    fn change_event(
+        &mut self,
+        which: &str,
+        event: &str,
+        time: Option<&str>,
+        command: Line,
+    ) -> Result<String, String> {
         let does = self.key_does(&command);
         self.change_timeline(which, |t| {
             let at = event.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
             let found = at.and_then(|at| t.events.get_mut(at));
-            found
-                .ok_or_else(|| format!("there is no event {event}"))?
-                .command = command;
-            Ok(format!("event {event} now does {does}"))
+            let found = found.ok_or_else(|| format!("there is no event {event}"))?;
+            found.command = command;
+            let Some(time) = time else {
+                return Ok(format!("event {event} now does {does}"));
+            };
+            found.at = Timecode::parse(t.rate, time)?.frame();
+            Ok(format!("event {event} is now at {time} and does {does}"))
         })
     }
 

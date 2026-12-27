@@ -830,3 +830,44 @@ fn the_page_is_told_the_events_and_markers_and_they_can_be_changed() {
         assert_eq!(needs(line), Ok(Right::Change), "{line}");
     }
 }
+
+#[test]
+fn an_event_number_is_that_of_the_list_without_what_is_being_recorded() {
+    let listed = |line: &str| {
+        let mut r = desk(&[
+            "timeline add Song rate 25",
+            "timeline 1 at 00:00:10:00 do master 10",
+            "timeline 1 at 00:00:20:00 do master 20",
+            "timeline 1 record",
+            // Recorded at the start, before both.
+            "g 1",
+        ]);
+        say(&mut r, line);
+        let shown = say(&mut r, "timeline 1");
+        let events = shown.lines().skip(1);
+        let events = events.map(|l| l.split_once(": at ").unwrap().1.to_string());
+        events.collect::<Vec<_>>()
+    };
+    let (first, ten, twenty) = (
+        "00:00:00:00 do g 1",
+        "00:00:10:00 do master 10",
+        "00:00:20:00 do master 20",
+    );
+    assert_eq!(listed("timeline 1 event 1 off"), [first, twenty]);
+    assert_eq!(
+        listed("timeline 1 event 2 do master 30"),
+        [first, ten, "00:00:20:00 do master 30"]
+    );
+    assert_eq!(
+        listed("timeline 1 event 1 at 00:00:30:00"),
+        [first, twenty, "00:00:30:00 do master 10"]
+    );
+    assert_eq!(
+        listed("timeline 1 event 1 at 00:00:30:00 do master 40"),
+        [first, twenty, "00:00:30:00 do master 40"]
+    );
+    // One that is not there does not come to be a recorded one.
+    let mut r = desk(&["timeline add Song rate 25", "timeline 1 record", "g 1"]);
+    assert!(r.command("timeline 1 event 1 off", 0).is_err());
+    assert!(say(&mut r, "timeline").contains("recording 1 events"));
+}

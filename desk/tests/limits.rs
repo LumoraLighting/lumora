@@ -677,6 +677,10 @@ const LINES: &[(&str, &[&str])] = &[
         &["timeline 1 event 1 do r all"],
     ),
     (
+        "timeline NUMBER event EVENT at TIME do COMMAND",
+        &["timeline 1 event 1 at 00:00:03:00 do r all"],
+    ),
+    (
         "timeline NUMBER marker at TIME NAME",
         &["timeline 1 marker at 00:00:02:00 Two"],
     ),

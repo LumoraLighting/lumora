@@ -1268,11 +1268,17 @@ function timelinePart(body) {
       if (why) return say(why, true);
       const ref = chosen;
       const word = marker ? "marker" : "event";
-      send_((item, n) => [
-        // The time last, as it can give it another number.
-        ...(changed[1] ? [`timeline ${n} ${word} ${item.number} ${marker ? "name" : "do"} ${words}`] : []),
-        ...(changed[0] ? [`timeline ${n} ${word} ${item.number} at ${at}`] : []),
-      ], () => {
+      send_((item, n) => {
+        const one = `timeline ${n} ${word} ${item.number}`;
+        // An event in one command: the first ends a recording, after which the
+        // number can be another's.
+        if (!marker && changed[0] && changed[1]) return [`${one} at ${at} do ${words}`];
+        return [
+          // The time last, as it can give it another number.
+          ...(changed[1] ? [`${one} ${marker ? "name" : "do"} ${words}`] : []),
+          ...(changed[0] ? [`${one} at ${at}`] : []),
+        ];
+      }, () => {
         // It is followed as what it is now. A change that was refused leaves it
         // as it was, and what was typed stays.
         const since = performance.now();
