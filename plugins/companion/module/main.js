@@ -32,6 +32,9 @@ const sameCue = (a, b) => String(a).trim() !== "" && Number(a) === Number(b);
 const nameId = (number) => `name_${number.replace(".", "_")}`;
 /** The list that every show has. Buttons from before there were more are for it. */
 const MAIN = 1;
+const PROGRAM_WORDS = ["Fixture", "Group", "Thru", "Plus", "Minus", "Next", "Last", "At", "Intensity", "Full", "Out", "Color", "Position", "Beam", "Preset", "Effect", "Store", "Cue", "Fade", "Delay", "Only", "Track", "Update", "Clear", "Undo"];
+const DIGITS = [..."0123456789."];
+
 const listName = ({ number, shown, name }) => name || `List ${shown ?? number}`;
 
 /** One connection to the engine. Every request gets one answer, in order. */
@@ -86,6 +89,10 @@ class Lumora extends InstanceBase {
     this.look = null;
     /** Changes of the master and of levels that Lumora has not answered yet. */
     this.turning = {};
+    this.programLine = "";
+    this.programReply = "";
+    this.programQueue = Promise.resolve();
+    this.timecode = [];
     this.define();
     this.show();
     this.following = this.follow();
@@ -113,6 +120,8 @@ class Lumora extends InstanceBase {
         value: "Lumora must run on this computer, with the plugin companion turned on under Plugins.",
       },
       { type: "textinput", id: "folder", width: 6, label: "Folder of Lumora", default: FOLDER },
+      { type: "textinput", id: "desk", width: 6, label: "Desk API address (optional)", default: "http://127.0.0.1:7070" },
+      { type: "textinput", id: "deskKeyFile", width: 12, label: "Desk API key file (optional; key itself is not displayed)", default: "" },
     ];
   }
 
@@ -155,6 +164,10 @@ class Lumora extends InstanceBase {
   async watch() {
     for (let n = 0; ; n++) {
       if (n % 10 === 0) {
+        // Do not wait on the desk API from the engine playback loop.
+        if (!this.readingTimecode) {
+          this.readingTimecode = this.readTimecode().finally(() => { this.readingTimecode = null; });
+        }
         const { Lists: lists } = await this.engine.say({ Ask: "Lists" });
         if (JSON.stringify(lists) !== JSON.stringify(this.lists)) {
           this.lists = lists;
@@ -210,6 +223,69 @@ class Lumora extends InstanceBase {
     await this.turn(Number(options.list), () => this.play(options, { Level: now?.level ?? FULL }));
   }
 
+  /** A command buffer local to this Companion instance. */
+  typeProgram(token) {
+    if (!PROGRAM_WORDS.includes(token) && !DIGITS.includes(token)) return;
+    const join = DIGITS.includes(token) && /[0-9.]$/.test(this.programLine);
+    const line = this.programLine + (join || !this.programLine ? "" : " ") + token;
+    if (line.length <= 2048) this.programLine = line;
+    this.show();
+  }
+
+  deskKey() {
+    const file = this.config?.deskKeyFile;
+    return file ? fs.readFileSync(String(file).replace(/^~(?=$|[/\\])/, os.homedir()), "utf8").trim() : "";
+  }
+
+  async readTimecode() {
+    try {
+      const key = this.deskKey();
+      if (!key) { this.timecode = []; return; }
+      const url = new URL("/api/look/timecode", this.config?.desk || "http://127.0.0.1:7070");
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return;
+      const response = await fetch(url, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(PATIENCE), redirect: "error" });
+      if (!response.ok) throw new Error("Timecode unavailable");
+      this.timecode = (await response.json()).tracks ?? [];
+    } catch { this.timecode = []; }
+    if (!this.ended) this.show();
+  }
+
+  sendProgram(line) {
+    const run = async () => {
+      try {
+        const key = this.deskKey();
+        if (!key) throw new Error("Set a Desk API key in Companion");
+        const url = new URL("/api/run", this.config?.desk || "http://127.0.0.1:7070");
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
+          throw new Error("Invalid Desk API address");
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ lines: [line] }),
+          signal: AbortSignal.timeout(PATIENCE),
+          redirect: "error",
+        });
+        if (!response.ok) throw new Error(`Desk API: HTTP ${response.status}`);
+        const result = await response.json();
+        this.programReply = result.error || (result.done ?? []).map((done) => done.reply ?? "").join("\n");
+      } catch {
+        // Never log a request, headers or a credential.
+        this.programReply = !this.config?.deskKeyFile ? "Set a Desk API key file in Companion" : "Desk API request failed";
+      }
+      this.show();
+    };
+    this.programQueue = this.programQueue.then(run, run);
+    return this.programQueue;
+  }
+
+  enterProgram() {
+    const line = this.programLine;
+    if (!line) return;
+    this.programLine = "";
+    this.show();
+    return this.sendProgram(line);
+  }
+
   // ---- What Companion offers ----
 
   define() {
@@ -222,6 +298,12 @@ class Lumora extends InstanceBase {
       { variableId: "next_name", name: "Next cue: name" },
       { variableId: "bpm", name: "Tempo in beats per minute" },
       { variableId: "master", name: "Master in percent" },
+      { variableId: "program_line", name: "Programming command line" },
+      { variableId: "program_reply", name: "Last programming answer" },
+      ...Array.from({ length: 10 }, (_, i) => [
+        { variableId: `tc_${i + 1}_frame`, name: `Timecode track ${i + 1}: frame` },
+        { variableId: `tc_${i + 1}_state`, name: `Timecode track ${i + 1}: state` },
+      ]).flat(),
       ...main.map(({ number }) => ({ variableId: nameId(number), name: `Name of cue ${number}` })),
       ...this.lists.map((l) => ({ variableId: `level_${l.number}`, name: `${listName(l)}: level in percent` })),
       ...others.flatMap((l) => [
@@ -259,6 +341,20 @@ class Lumora extends InstanceBase {
     const number = (id, label, min, max, value) => ({ type: "number", id, label, min, max, default: value });
     const action = (name, callback, options = []) => ({ name, options, callback: ({ options }) => callback(options) });
     this.setActionDefinitions({
+      program_word: action("Programming word", ({ word }) => this.typeProgram(word), [
+        { type: "dropdown", id: "word", label: "Word", choices: PROGRAM_WORDS.map((word) => ({ id: word, label: word })), default: "Fixture" },
+      ]),
+      program_digit: action("Programming digit", ({ digit }) => this.typeProgram(digit), [
+        { type: "dropdown", id: "digit", label: "Digit", choices: DIGITS.map((digit) => ({ id: digit, label: digit })), default: "1" },
+      ]),
+      program_enter: action("Please / Enter", () => this.enterProgram()),
+      program_backspace: action("Backspace", () => { this.programLine = this.programLine.slice(0, -1).trimEnd(); this.show(); }),
+      program_escape: action("Cancel typed command", () => { this.programLine = ""; this.show(); }),
+      program_clear: action("Clear programmer", () => this.sendProgram("Clear")),
+      program_undo: action("Undo programming", () => this.sendProgram("Undo")),
+      program_line: action("Send programming command", ({ line }) => this.sendProgram(line), [
+        { type: "textinput", id: "line", label: "Command", default: "Fixture 1 At Full" },
+      ]),
       go: action("Go", (options) => this.play(options, "Go"), [list]),
       back: action("Back", (options) => this.play(options, "Back"), [list]),
       goto: action(
@@ -371,13 +467,22 @@ class Lumora extends InstanceBase {
         },
       ),
     };
+    for (let i = 1; i <= 10; i++)
+      all[`tc_${i}`] = preset("Timecode", `Track ${i}`, `TC ${i} $(lumora:tc_${i}_state)\nFrame $(lumora:tc_${i}_frame)`, []);
+    for (const word of PROGRAM_WORDS)
+      all[`program_word_${word}`] = preset("Programming", word, word, down("program_word", { word }));
+    for (const digit of DIGITS)
+      all[`program_digit_${digit}`] = preset("Programming", digit, digit, down("program_digit", { digit }));
+    for (const [id, label] of [["enter", "Please"], ["backspace", "Backspace"], ["escape", "Cancel"], ["clear", "Clear now"], ["undo", "Undo now"]])
+      all[`program_${id}`] = preset("Programming", label, label, down(`program_${id}`));
+    all.program_display = preset("Programming", "Command and answer", "$(lumora:program_line)\n$(lumora:program_reply)", []);
     for (const value of [100, 75, 50, 25]) {
       const at = { feedbackId: "master", options: { percent: value }, style: STANDBY };
       const press = down("master", { percent: value });
       // Full is how it should be, so that is not a thing to warn about.
       all[`master_${value}`] = preset("Master", `Master ${value}%`, `Master\n${value}%`, press, value < 100 ? [at] : []);
     }
-    const several = this.lists.length > 1;
+
     for (const l of this.lists) {
       const list = l.number;
       const first = list === MAIN;
@@ -390,7 +495,7 @@ class Lumora extends InstanceBase {
         all[`back${id}`] = preset(cuesIn, "Back", `${title}\nBack`, down("back", { list }));
         all[`release${id}`] = preset(cuesIn, "Release", `${title}\nRelease`, down("release", { list }));
       }
-      if (several) {
+      {
         all[`level_${list}`] = preset(
           first ? "Run" : cuesIn,
           "Level dial: turn to dim the list, press for full",
@@ -432,9 +537,16 @@ class Lumora extends InstanceBase {
   show() {
     const { look } = this;
     const values = {
+      program_line: this.programLine,
+      program_reply: this.programReply,
       bpm: look ? Math.round(look.tempo / 100) : "",
       master: look ? percent(look.master) : "",
     };
+    for (let i = 1; i <= 10; i++) {
+      const track = this.timecode.find((t) => t.number === i);
+      values[`tc_${i}_frame`] = track?.position?.frame ?? "";
+      values[`tc_${i}_state`] = track?.state ?? "";
+    }
     for (const l of this.lists) {
       const first = l.number === MAIN;
       const id = first ? "" : `_${l.number}`;

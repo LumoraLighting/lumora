@@ -110,6 +110,19 @@ pub enum Want {
 
 /// The right that a command needs. An error if no program may do it.
 pub fn needs(line: &str) -> Result<Right, String> {
+    if let Some(lines) = crate::words::translate(line)? {
+        // Canonical actions never contain operator-only words, except for an
+        // already valid legacy command with Please removed.
+        let mut right = Right::Look;
+        for command in lines {
+            right = right.max(needs_plain(&command)?);
+        }
+        return Ok(right);
+    }
+    needs_plain(line)
+}
+
+fn needs_plain(line: &str) -> Result<Right, String> {
     let words: Vec<&str> = line.split_whitespace().collect();
     let Some(word) = words.first() else {
         // As Enter in the terminal.

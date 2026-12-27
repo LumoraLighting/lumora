@@ -143,3 +143,10 @@ fn a_new_show_has_the_keys_that_mean_something_there() {
     assert_eq!(keys(false), ["F7", "Shift+T", "T"]);
     assert_eq!(keys(true), ["F6", "F7", "Shift+T", "T"]);
 }
+
+#[test]
+fn program_key_switch_is_reserved() {
+    assert!(lumora_desk::keys::name("F12").is_err());
+    let mut r = show();
+    assert!(error(&mut r, "key F12 tap").contains("used"));
+}

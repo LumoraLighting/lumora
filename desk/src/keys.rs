@@ -56,7 +56,7 @@ impl Keys {
             return Err(format!("there can be {MAX_KEYS} keys"));
         }
         for (key, line) in &self.0 {
-            if name(key)? != *key {
+            if key != "F12" && name(key)? != *key {
                 return Err(format!("{key} is not the name of a key"));
             }
             if !fits(line) {
@@ -122,7 +122,7 @@ pub fn name(word: &str) -> Result<String, String> {
         .ok_or_else(|| {
             format!("{word} is not a key that can be used. For example F5, Space, Shift+A or Num1")
         })?;
-    if (with[0] || with[1]) && key.len() == 1 && TAKEN.contains(&*key) {
+    if key == "F12" || (with[0] || with[1]) && key.len() == 1 && TAKEN.contains(&*key) {
         return Err(format!("{word} is used by Lumora or the browser"));
     }
     let with = WITH.iter().zip(with).filter(|(_, on)| *on);

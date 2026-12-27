@@ -261,7 +261,7 @@ fn broken_and_other_sysex_is_dropped() {
         good[..9].to_vec(),
         long,
         huge,
-        // MIDI Show Control, and an identity request.
+        // MIDI Show Control (not timecode), and an identity request.
         vec![0xf0, 0x7f, 0x7f, 2, 1, 1, 0xf7],
         vec![0xf0, 0x7e, 0x7f, 6, 1, 0xf7],
         // User bits, not realtime, another maker.

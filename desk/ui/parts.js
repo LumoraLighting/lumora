@@ -599,7 +599,8 @@ function objects(body, { word, first = [], use, again, none, types = false }) {
   const change = changer({
     word, again, pick: pickAgain,
     renew: (n) => {
-      const line = `${word} ${n}${as(pickAgain)}`;
+      const saveWord = word === "group" || word === "preset" ? `Store ${word}` : word;
+      const line = `${saveWord} ${n}${as(pickAgain)}`;
       if (pickAgain) pickAgain.value = "";
       return [line];
     },
@@ -4114,6 +4115,10 @@ function usersPart(body) {
 }
 
 const parts = {
+  keyboard: {
+    name: "Keyboard", about: "Build operator commands, with a second layer and Please", group: LIGHT, size: [720, 340],
+    make: programKeyboard,
+  },
   units: {
     name: "Units", about: "Every lamp, with its light. Select here", group: LIGHT, size: [760, 320],
     make(body, o) {

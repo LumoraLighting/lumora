@@ -817,3 +817,11 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .raw-row > small:empty { display: none; }
 .raw-row.lack > :not(small) { opacity: .5; }
 .raw-row .fader.slide { grid-template-columns: minmax(5em, 9em) minmax(40px, 1fr) 4.6em; }
+
+/* The operator keyboard is its own canvas part. */
+.program-keyboard { display: grid; gap: .45rem; padding: .5rem; }
+.program-keyboard output { display: block; min-height: 2rem; padding: .5rem; overflow-wrap: anywhere; border: 1px solid currentColor; border-radius: .3rem; font-family: monospace; }
+.program-keyboard .program-row { display: flex; flex-wrap: wrap; gap: .3rem; margin-bottom: .3rem; }
+.program-keyboard .program-row button { flex: 1 1 3.2rem; min-height: 2.4rem; }
+.program-keyboard .program-please { flex-grow: 2; font-weight: bold; }
+#program-keys[aria-pressed=true], .program-shift[aria-pressed=true] { outline: 2px solid currentColor; }

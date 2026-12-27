@@ -50,7 +50,7 @@ fn another_name_or_number_breaks_nothing() {
     assert_eq!(cyan(&mut r), 255);
     // The cue follows the one it was made with, also after the show is opened.
     let mut r = open(&r.show()).unwrap();
-    for line in ["c 1", "f 1", "cyan 20", "preset 12", "clear"] {
+    for line in ["c 1", "f 1", "cyan 20", "Store Preset 12", "clear"] {
         say(&mut r, line);
     }
     assert_eq!(cyan(&mut r), 51);
@@ -79,7 +79,7 @@ fn another_name_or_number_breaks_nothing() {
 fn names_and_numbers_are_taken_once() {
     let mut r = open("[]").unwrap();
     say(&mut r, "f 1 thru 4");
-    assert_eq!(say(&mut r, "group 7"), "group Group 7 has 4 units");
+    assert_eq!(say(&mut r, "Store Group 7"), "group Group 7 has 4 units");
     say(&mut r, "group front");
     say(&mut r, "f 1");
     say(&mut r, "group Front-left");
