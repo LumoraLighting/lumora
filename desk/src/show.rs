@@ -1138,7 +1138,7 @@ pub struct Show {
 /// Whether this can be the label of a sound input.
 pub fn check_sound_input(name: &str) -> Result<(), String> {
     // With the number of one that has the same name as others.
-    let most = crate::sound::MAX_NAME + " (64)".len();
+    let most = crate::sound::MAX_NAME + " (64) channel 64".len();
     let long = name.chars().count() > most;
     match name.is_empty() || name == "off" || long || name.chars().any(char::is_control) {
         true => Err(format!("{name:?} is not the name of a sound input")),

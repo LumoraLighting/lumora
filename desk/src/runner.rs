@@ -549,7 +549,9 @@ pub struct Ran {
 pub struct Runner {
     /// Where the timecode tracks are.
     timecode: tracks::Running,
-    /// Where the times of the tracks count from, once MIDI gave one.
+    /// What reads the LTC of each sound input source, by its name.
+    ltc: BTreeMap<String, sound::LtcReader>,
+    /// Where the times of the tracks count from, once MIDI or LTC gave one.
     timecode_since: Option<Instant>,
     /// The user on the network who works now, and what each keeps.
     user: Option<String>,
@@ -759,8 +761,6 @@ fn input_may(line: &str) -> bool {
 /// that all else gets its turn. One block can take it over the samples.
 const HEARD_BLOCKS: usize = 64;
 const HEARD_SAMPLES: usize = 1 << 15;
-/// How many seconds of nothing but zeros are said to be a problem.
-const ZEROS_S: u64 = 5;
 /// After so long without sound, the level that is followed is 0.
 const STALE: Duration = Duration::from_millis(500);
 /// Sound is heard for this long after it last came, which is longer than the
@@ -853,7 +853,7 @@ impl Ear {
     }
 
     fn silent(&self) -> bool {
-        self.zeros >= ZEROS_S * u64::from(self.rate)
+        self.zeros >= sound::ZEROS_S * u64::from(self.rate)
     }
 
     /// Whether something else than zeros came in the last second of sound, and
@@ -986,6 +986,7 @@ impl Runner {
             down: BTreeMap::new(),
             from_input: false,
             timecode: tracks::Running::default(),
+            ltc: BTreeMap::new(),
             timecode_since: None,
             holds: BTreeMap::new(),
             midi: midi::View::default(),
@@ -2293,6 +2294,84 @@ impl Runner {
         self.sound_follow().is_some() && self.sound_input().is_some()
     }
 
+    /// The names of the sound inputs that timecode tracks take LTC from. While
+    /// there are any, [`Runner::listen`] is to be called often.
+    pub fn timecode_inputs(&self) -> BTreeSet<String> {
+        let sources = self.editor.show().timecode.sources().into_iter();
+        let ltc = |source| match source {
+            Source::Ltc(name) => Some(name),
+            _ => None,
+        };
+        sources.filter_map(ltc).collect()
+    }
+
+    /// The labels of the sound inputs that are there.
+    fn plugged(&self) -> Vec<&str> {
+        let there = self.sound.inputs.iter();
+        let there = there.filter(|i| i.state != sound::State::Missing);
+        there.map(|i| i.label.as_str()).collect()
+    }
+
+    /// Give the tracks the positions in a block of the LTC source `name`.
+    fn hear_ltc(&mut self, name: String, block: &sound::Block, now_us: i64, now: Instant) {
+        let source = Source::Ltc(name.clone());
+        if !self.editor.show().timecode.sources().contains(&source) {
+            self.ltc.remove(&name);
+            return;
+        }
+        // When the block was heard, on the clock of the tracks, which is that of
+        // an engine in here if nothing came before. Else it starts a little
+        // before now, as another input's can be earlier.
+        let back = match self.link {
+            Link::Here(_) => Duration::from_micros(now_us.max(0) as u64),
+            Link::There(_) => Duration::from_secs(1),
+        };
+        let first = now.checked_sub(back).unwrap_or(now);
+        let since = *self.timecode_since.get_or_insert(first);
+        let heard = match block.at.checked_duration_since(since) {
+            Some(after) => after.as_micros() as i64,
+            None => -(since.duration_since(block.at).as_micros() as i64),
+        };
+        let reader = self.ltc.entry(name);
+        let reader = reader.or_insert_with(|| sound::LtcReader::new(block));
+        // A gap is not read across.
+        if !reader.goes_on(block) {
+            *reader = sound::LtcReader::new(block);
+        }
+        for (position, after) in reader.hear(block) {
+            self.timecode_in(&source, position, heard + after);
+        }
+    }
+
+    /// What is wrong with the LTC sources, in words.
+    fn ltc_wrong(&self) -> Vec<String> {
+        let listed = self.plugged();
+        let mut wrong = Vec::new();
+        for name in self.timecode_inputs() {
+            let (device, channel) = sound::resolve(&name, &listed);
+            let found = self.sound.inputs.iter().find(|i| i.label == device);
+            let channel = channel.unwrap_or(1);
+            let reader = self.ltc.get(&name);
+            wrong.extend(match found.map(|i| (&i.state, i.channels)) {
+                Some((sound::State::Missing, _)) => {
+                    Some(format!("sound input {device} is missing"))
+                }
+                Some((sound::State::Failed(e), _)) => Some(format!("sound input {device}: {e}")),
+                Some((sound::State::Open, channels)) if channel > channels => Some(format!(
+                    "sound input {device} has no channel {channel}: it has {channels}"
+                )),
+                _ if reader.is_some_and(sound::LtcReader::silent) => Some(format!(
+                    "timecode from {name}: it gives only silence. Is it muted, or has Lumora no permission to use the microphone?"
+                )),
+                _ if reader.is_some_and(sound::LtcReader::not_ltc) => Some(format!(
+                    "timecode from {name}: the signal is not LTC"
+                )),
+                _ => None,
+            });
+        }
+        wrong
+    }
+
     fn forget_level(&mut self) {
         self.follower = None;
         self.level_heard = 0;
@@ -2348,12 +2427,15 @@ impl Runner {
         let (mut taken, mut wrong) = (0, None);
         let mut more = true;
         for _ in 0..HEARD_BLOCKS {
-            let Some(block) = samples.try_recv() else {
+            let Some((ltc, block)) = samples.recv() else {
                 more = false;
                 break;
             };
             taken += block.samples.len();
-            wrong = self.hear(&block, now_us, now).err().or(wrong);
+            match ltc {
+                Some(name) => self.hear_ltc(name, &block, now_us, now),
+                None => wrong = self.hear(&block, now_us, now).err().or(wrong),
+            }
             if taken >= HEARD_SAMPLES {
                 break;
             }
@@ -2417,28 +2499,55 @@ impl Runner {
     /// used one, each only once for as long as it lasts.
     pub fn set_sound(&mut self, view: sound::View) -> Vec<String> {
         self.sound = view;
-        let Some(name) = self.sound_input().map(String::from) else {
+        let ltc = self.timecode_inputs();
+        self.ltc.retain(|name, _| ltc.contains(name));
+        // A reader of an input that is not open starts anew.
+        let listed = self.plugged();
+        let open = |name: &String| {
+            let (device, _) = sound::resolve(name, &listed);
+            let mut all = self.sound.inputs.iter();
+            all.any(|i| i.label == device && i.state == sound::State::Open)
+        };
+        let closed: Vec<String> = self.ltc.keys().filter(|n| !open(n)).cloned().collect();
+        for name in closed {
+            self.ltc.remove(&name);
+        }
+        let mut wrong = BTreeSet::new();
+        if !ltc.is_empty() {
+            wrong.extend(self.sound.problem.iter().cloned());
+            wrong.extend(self.ltc_wrong());
+        }
+        if let Some(name) = self.sound_input().map(String::from) {
+            wrong.extend(self.sound.problem.iter().cloned());
+            let listed = self.plugged();
+            let (device, channel) = sound::resolve(&name, &listed);
+            let found = self.sound.inputs.iter().find(|i| i.label == device);
+            let lost = match found.map(|i| (&i.state, i.channels)) {
+                Some((sound::State::Missing, _)) => {
+                    Some(format!("sound input {device} is missing"))
+                }
+                Some((sound::State::Failed(e), _)) => Some(format!("sound input {device}: {e}")),
+                Some((sound::State::Open, channels)) => {
+                    let beyond = channel.filter(|&n| n > channels);
+                    beyond.map(|n| {
+                        format!("sound input {device} has no channel {n}: it has {channels}")
+                    })
+                }
+                _ => None,
+            };
+            if lost.is_some() {
+                self.ear = None;
+            }
+            self.input_lost = lost.is_some() || self.sound.problem.is_some();
+            if self.input_lost {
+                self.forget_level();
+            }
+            wrong.extend(lost);
+            wrong.extend(self.silence());
+        } else {
             self.ear = None;
             self.input_lost = false;
-            self.sound_said.clear();
-            return Vec::new();
-        };
-        let mut wrong: BTreeSet<String> = self.sound.problem.iter().cloned().collect();
-        let found = self.sound.inputs.iter().find(|i| i.label == name);
-        let lost = match found.map(|i| &i.state) {
-            Some(sound::State::Missing) => Some(format!("sound input {name} is missing")),
-            Some(sound::State::Failed(e)) => Some(format!("sound input {name}: {e}")),
-            _ => None,
-        };
-        if lost.is_some() {
-            self.ear = None;
         }
-        self.input_lost = lost.is_some() || self.sound.problem.is_some();
-        if self.input_lost {
-            self.forget_level();
-        }
-        wrong.extend(lost);
-        wrong.extend(self.silence());
         let new = wrong.difference(&self.sound_said).cloned().collect();
         self.sound_said = wrong;
         new
@@ -2456,7 +2565,9 @@ impl Runner {
     /// The sound inputs that there are and the one that is used: the name,
     /// whether it is used, whether it is missing, and why it cannot be opened.
     fn sound_inputs(&self) -> Vec<(&str, bool, bool, Option<&str>)> {
+        let listed = self.plugged();
         let chosen = self.sound_input();
+        let chosen = chosen.map(|name| sound::resolve(name, &listed).0);
         let mut all: BTreeMap<&str, (bool, bool, Option<&str>)> = chosen
             .iter()
             .map(|&name| (name, (true, true, None)))
@@ -2511,6 +2622,13 @@ impl Runner {
             ));
         }
         lines.extend(self.silence());
+        let wrong = self.ltc_wrong();
+        lines.extend(
+            self.timecode_inputs()
+                .iter()
+                .map(|n| format!("timecode from {n}")),
+        );
+        lines.extend(wrong);
         match lines.is_empty() {
             true => "there are no sound inputs".into(),
             false => lines.join("\n"),
@@ -4262,10 +4380,11 @@ impl Runner {
         }
         if let ("sound", ["input", name @ ..]) = (word, &words[..]) {
             let name = name.join(" ");
+            let device = sound::resolve(&name, &self.plugged()).0;
             let inputs = self.sound_inputs();
             if inputs
                 .iter()
-                .any(|&(n, _, missing, _)| n == name && missing)
+                .any(|&(n, _, missing, _)| n == device && missing)
             {
                 reply += ". It is not plugged in now";
             }

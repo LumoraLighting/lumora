@@ -10,7 +10,8 @@
 //!
 //! Better nothing than a wrong position, so a frame counts only when it follows
 //! straight on from the one before it, by its numbers and by the samples. The
-//! first frame after a break is therefore never given.
+//! first frame after a break is therefore never given. A generator that stands
+//! still sends the same frame again and again, which follows too.
 //!
 //! The rate: drop frame says so in a flag. Otherwise 24, 25 and 30 are told
 //! apart by the last frame number before a new second, so nothing is given
@@ -144,6 +145,9 @@ pub struct Decoder {
 
     // The frames.
     last: Option<Last>,
+    /// Where the last frame ended that followed the one before it, or was the
+    /// same again.
+    good: f64,
     /// Frames in a second, once seen.
     count: Option<u8>,
     /// Where the run of following frames began, and how many came after.
@@ -171,10 +175,18 @@ impl Decoder {
             word: 0,
             bits: 0,
             last: None,
+            good: 0.0,
             count: None,
             run: (0.0, 0),
             slow: None,
         }
+    }
+
+    /// The sample at which the last frame ended that followed the one before
+    /// it or was the same again, or 0. Such a frame is LTC even when nothing
+    /// is given for it, as the rate is not known yet.
+    pub fn good_until(&self) -> u64 {
+        self.good.max(0.0).ceil() as u64
     }
 
     /// Takes the next samples, full scale being -1 to 1, and calls `found` for
@@ -277,7 +289,10 @@ impl Decoder {
         let since = end - last.end;
         let step = (last.backwards == backwards && (since / length - 1.0).abs() < 0.1)
             .then(|| {
-                if backwards {
+                let numbers = |d: Digits| (d.second_of_day(), d.frames, d.drop);
+                if numbers(digits) == numbers(last.digits) {
+                    Some(None)
+                } else if backwards {
                     digits.followed_by(last.digits)
                 } else {
                     last.digits.followed_by(digits)
@@ -293,6 +308,8 @@ impl Decoder {
             self.run = (end, 0);
             return None;
         };
+
+        self.good = end;
 
         // Start measuring afresh when the speed moves, and now and then.
         let (start, frames) = self.run;
