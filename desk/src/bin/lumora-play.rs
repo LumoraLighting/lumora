@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use lumora_desk::apps::{self, Apps, Right};
+use lumora_desk::artnet_time;
 use lumora_desk::autosave::{self, write_file, Found, Writer};
 use lumora_desk::calendar::{Light, Memory};
 use lumora_desk::colour_import::Imported as Brought;
@@ -73,6 +74,7 @@ With --offer and --send, nothing is sent for up to five seconds after the start,
 nothing is sent until you type main take here, which gets the show and what is live from it. main take anyway takes over also if the show here differs, or sends what is here if the backup is not heard.
 OSC is not listened for until you say so, for example osc on 9000.
 MIDI inputs are used once you choose them, see midi, midi NAME on, midi clock NAME and timecode NUMBER source mtc NAME. The show keeps the choice.
+Art-Net timecode is heard once a track uses it, see timecode NUMBER source artnet CARD, where CARD is the IPv4 address of the network card to listen on. It takes UDP port 6454.
 --backup follows a main computer that was started with --offer at that address, with the key that it printed. It sends the same as that one, only as sACN and with a priority one lower,
 so universes that the show sends only as Art-Net are not backed up. It takes no commands that change the light, and goes on by itself when the main computer is gone. A copy of the show is kept in the folder backup next to the engine's files.
 backup take in its terminal, with the main computer stopped, makes it an ordinary desk with that copy, which sends with the priority of the main computer, and as Art-Net what the show sends so, unless --unicast was given.
@@ -119,6 +121,8 @@ enum Event {
     Osc,
     /// Something from a MIDI input waits to be done.
     Midi,
+    /// Art-Net timecode waits to be taken.
+    Artnet,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -1702,6 +1706,11 @@ fn desk(
         let _ = wake.send(Event::Osc);
     });
     let wake = tx.clone();
+    // Off until a timecode track uses it.
+    let mut artnet = artnet_time::Listener::new(artnet_time::PORT, move || {
+        let _ = wake.send(Event::Artnet);
+    });
+    let wake = tx.clone();
     let midi = Watcher::start(midi::LOOK, midi::Computer::default).and_then(|(watcher, events)| {
         let wake = move || {
             let _ = wake.send(Event::Midi);
@@ -1801,6 +1810,9 @@ fn desk(
                 failed.extend(runner.midi(&moved, 0).err());
             }
         }
+        for news in runner.follow_artnet(&mut artnet) {
+            println!("{news}");
+        }
         // Nothing wakes it for sound, but it comes here at least every LOOK,
         // which is often enough for what waits to fit.
         let mut more_sound = false;
@@ -1854,7 +1866,7 @@ fn desk(
         // A command can map an input anew.
         let may_map = matches!(event, Ok(Event::Web(..) | Event::Line(_)));
         match event {
-            Ok(Event::Osc | Event::Midi) => {}
+            Ok(Event::Osc | Event::Midi | Event::Artnet) => {}
             Ok(Event::Web(mut call, reply)) => {
                 // The turn of the network is held until all of this is done.
                 let (mut user, mut _turn) = (None, None);

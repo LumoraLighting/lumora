@@ -183,7 +183,7 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "ADDRESS" => "9.1",
         "UNIVERSES" => "1",
         "UNIVERSE" => "5",
-        "IP" => "127.0.0.1",
+        "IP" | "CARD" => "127.0.0.1",
         "FILE" if form.starts_with("outside ") => "events.ics",
         "FILE" => "shows/x.json",
         "VERSION" => "1",

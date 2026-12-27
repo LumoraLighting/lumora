@@ -673,8 +673,8 @@ const LINES: &[(&str, &[&str])] = &[
         &["timecode 1 source ltc x"],
     ),
     (
-        "timecode NUMBER source artnet",
-        &["timecode 1 source artnet"],
+        "timecode NUMBER source artnet CARD",
+        &["timecode 1 source artnet 10.0.0.2"],
     ),
     ("timecode NUMBER source off", &["timecode 1 source off"]),
     (
