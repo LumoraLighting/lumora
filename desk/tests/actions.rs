@@ -249,6 +249,13 @@ fn every_action_can_be_done_as_it_says() {
             });
             let line = words.collect::<Vec<_>>().join(" ");
             let mut r = show();
+            if action.word().starts_with("group-reference-") {
+                // Both fixtures have the same direct stored value in a simple
+                // cue, without timing parts or an earlier fixed override.
+                for setup in ["list 12 Convert", "clear", "f 1 2", "cyan 50", "store 2"] {
+                    r.command(setup, 0).unwrap();
+                }
+            }
             if action.word().starts_with("palette-") {
                 for setup in [
                     "clear",

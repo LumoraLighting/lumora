@@ -1776,6 +1776,32 @@ pub(crate) struct State {
     touched: BTreeSet<Key>,
 }
 
+/// A stored cache must agree with the authored recipes before the show plays.
+pub(crate) fn check_recipe_cache(show: &Show, patch: &Units, types: &Types) -> Result<(), String> {
+    if show.group_recipes.is_empty() {
+        return Ok(());
+    }
+    let mut trial = State {
+        show: show.clone(),
+        list: MAIN,
+        hands: show.hands.clone(),
+        hand: 1,
+        touched: BTreeSet::new(),
+    };
+    trial.rebuild_recipes(&Kinds::new(patch, &Arc::new(types.clone())))?;
+    if trial.show.lists != show.lists
+        || trial.show.presets != show.presets
+        || trial.show.group_recipes != show.group_recipes
+        || trial.hands != show.hands
+    {
+        return Err(
+            "group recipe cache disagrees with the show and patch; restore a matching backup"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// What is worked with: the selected units and the cue list.
 #[derive(Clone)]
 pub struct Place {
@@ -1877,9 +1903,9 @@ fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
         presets: _,
         preset_types: _,
         preset_shared: _,
-        palettes,
-        palette_links,
-        group_recipes,
+        palettes: _,
+        palette_links: _,
+        group_recipes: _,
         deleted: _,
         // All numbers that were given are the same.
         engine_numbers: _,
@@ -1918,12 +1944,6 @@ fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
     } = old;
     let other = "this part of the show";
     let parts = [
-        (*palettes == new.palettes, "the palette pools"),
-        (*group_recipes == new.group_recipes, "the group recipes"),
-        (
-            *palette_links == new.palette_links,
-            "palette references in presets",
-        ),
         (*patch == new.patch, "the patch"),
         (*outputs == new.outputs, "the outputs"),
         (*groups == new.groups, "the groups"),
@@ -4328,7 +4348,159 @@ impl Editor {
                 return Err(format!("this in {list}"));
             }
         }
+        self.check_reference_limits(&bound, old, new)?;
         self.check_presets(&bound, old, new)
+    }
+
+    /// Authored links may change even where their resolved values are the same.
+    /// Check the logical scope as well as the actual hand and cue differences.
+    fn check_reference_limits(&self, bound: &Bound, old: &Show, new: &Show) -> Result<(), String> {
+        let palettes: BTreeSet<_> = old
+            .palettes
+            .iter()
+            .chain(new.palettes.iter())
+            .map(|(_, id, _)| id)
+            .collect();
+        for id in palettes {
+            if old.palettes.get(id) == new.palettes.get(id) {
+                continue;
+            }
+            for show in [old, new] {
+                if let Some(p) = show.palettes.get(id) {
+                    if !bound.all_of_preset(&p.holds.values, Some(&p.holds.layers)) {
+                        return Err(format!("palette {}", p.about.exact()));
+                    }
+                }
+            }
+        }
+        let presets: BTreeSet<_> = old
+            .palette_links
+            .keys()
+            .chain(new.palette_links.keys())
+            .collect();
+        for preset in presets {
+            let (before, after) = (old.palette_links.get(preset), new.palette_links.get(preset));
+            if before == after {
+                continue;
+            }
+            let units: BTreeSet<_> = before
+                .into_iter()
+                .chain(after)
+                .flat_map(|u| u.keys())
+                .collect();
+            for unit in units {
+                let (before, after) = (
+                    before.and_then(|m| m.get(unit)),
+                    after.and_then(|m| m.get(unit)),
+                );
+                let attrs: BTreeSet<_> = before
+                    .into_iter()
+                    .chain(after)
+                    .flat_map(|a| a.keys())
+                    .collect();
+                for attr in attrs {
+                    if before.and_then(|a| a.get(attr)) != after.and_then(|a| a.get(attr))
+                        && !bound.allows(&(unit.clone(), attr.clone()))
+                    {
+                        return Err("palette references outside your scope".into());
+                    }
+                }
+            }
+        }
+        let (a, b) = (&old.group_recipes, &new.group_recipes);
+        if a == b {
+            return Ok(());
+        }
+        let may = |id: &str| {
+            [old, new].iter().all(|show| {
+                show.group_recipes.rules.get(id).is_none_or(|rule| {
+                    show.groups.get(&rule.group).is_some_and(|group| {
+                        !group.holds.is_empty()
+                            && group.holds.iter().all(|unit| {
+                                self.kinds.target(unit).is_some_and(|t| {
+                                    bound.allows(&(t.unit.clone(), rule.attribute.clone()))
+                                })
+                            })
+                    })
+                })
+            })
+        };
+        let ids: BTreeSet<_> = a.rules.keys().chain(b.rules.keys()).collect();
+        for id in ids {
+            if a.rules.get(id) != b.rules.get(id) && !may(id) {
+                return Err("group recipe outside your fixture or attribute scope".into());
+            }
+        }
+        let lists: BTreeSet<_> = a
+            .cues
+            .keys()
+            .chain(b.cues.keys())
+            .chain(a.shields.keys())
+            .chain(b.shields.keys())
+            .collect();
+        for at in lists {
+            let (ac, bc, ash, bsh) = (
+                a.cues.get(at),
+                b.cues.get(at),
+                a.shields.get(at),
+                b.shields.get(at),
+            );
+            if ac == bc && ash == bsh {
+                continue;
+            }
+            if bound
+                .lists
+                .as_ref()
+                .is_some_and(|lists| !lists.contains(at))
+            {
+                return Err("group recipe outside your cue lists".into());
+            }
+            let cues: BTreeSet<_> = ac
+                .into_iter()
+                .chain(bc)
+                .flat_map(|c| c.keys())
+                .chain(ash.into_iter().chain(bsh).flat_map(|c| c.keys()))
+                .collect();
+            for cue in cues {
+                let (x, y) = (ac.and_then(|c| c.get(cue)), bc.and_then(|c| c.get(cue)));
+                let (xs, ys) = (ash.and_then(|c| c.get(cue)), bsh.and_then(|c| c.get(cue)));
+                if x != y
+                    && !x
+                        .into_iter()
+                        .chain(y)
+                        .flat_map(|s| s.iter())
+                        .all(|id| may(id))
+                    || xs != ys
+                        && !xs
+                            .into_iter()
+                            .chain(ys)
+                            .flat_map(|s| s.iter())
+                            .all(|(id, shield)| {
+                                may(id) && shield.restore.as_ref().is_none_or(|r| may(r))
+                            })
+                {
+                    return Err("group cue recipe outside your scope".into());
+                }
+            }
+        }
+        for id in a
+            .presets
+            .keys()
+            .chain(b.presets.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            let (x, y) = (a.presets.get(id), b.presets.get(id));
+            if x != y
+                && !x
+                    .into_iter()
+                    .chain(y)
+                    .flat_map(|rules| rules.keys())
+                    .all(|id| may(id))
+            {
+                return Err("group preset recipe outside your scope".into());
+            }
+        }
+        Ok(())
     }
 
     /// The part of [`Editor::check_limits`] about presets.
@@ -5062,6 +5234,27 @@ impl Editor {
                 pool.renumber(&id, to)?;
                 Ok(format!("{} palette moved to {to}", f.word()))
             }),
+            ("group-reference-preview" | "group-reference-convert", [cue, group, rest @ ..])
+                if rest.len() <= 1 =>
+            {
+                let family = match rest
+                    .first()
+                    .map(|f| crate::palettes::Family::parse(f))
+                    .transpose()
+                {
+                    Ok(f) => f,
+                    Err(e) => return Some(Err(e)),
+                };
+                let kinds = self.kinds.clone();
+                if word == "group-reference-preview" {
+                    let mut trial = self.state.clone();
+                    trial
+                        .convert_group_reference(cue, group, family, &kinds)
+                        .map(|report| format!("Preview: {report}; no changes made"))
+                } else {
+                    self.edit(|s, _, _| s.convert_group_reference(cue, group, family, &kinds))
+                }
+            }
             ("preset-copy", [number, to]) => self.edit(|s, _, _| {
                 let id = s.show.presets.find(number)?;
                 if s.show.presets.find(to).is_ok() {
@@ -7293,9 +7486,17 @@ impl Editor {
         let units: Vec<String> = self.units.values().cloned().collect();
         let reply = change(&mut new, &self.selection, &units)?;
         if let Some(group) = &self.reference {
-            if !new.touched.is_empty() && new.hand == self.state.hand {
-                new.capture_reference(group, &self.state, &self.kinds)?;
+            let same_recipes = new.hands.0.get(&new.hand).map(|h| &h.recipes)
+                == self.state.hands.0.get(&self.state.hand).map(|h| &h.recipes);
+            if !new.touched.is_empty() && new.hand == self.state.hand && same_recipes {
+                new.capture_reference(group, &self.state, &self.kinds, &self.made.what)?;
             }
+        }
+
+        // A fixed value written before a reference cue must take priority now,
+        // not only the next time a group happens to be remapped.
+        if new.show.lists != self.state.show.lists && new.show.patch == self.state.show.patch {
+            new.rebuild_recipes(&self.kinds)?;
         }
 
         // The first that a user sets after their show was opened shows.
@@ -7320,6 +7521,9 @@ impl Editor {
             self.settle_others();
             let change = HandChange::between(&self.state, &new);
             let old = std::mem::replace(&mut self.state, new);
+            if old.hand != self.state.hand {
+                self.reference = None;
+            }
             if old.show.patch != self.state.show.patch {
                 self.patched();
             }
@@ -7940,6 +8144,7 @@ impl Editor {
             s.show.remove_units(&removed);
             s.show.patch = Some(units.clone());
             s.follow_layers(&kinds);
+            s.rebuild_recipes(&kinds)?;
             Ok(match gone {
                 0 => String::new(),
                 n => format!(". {n} values are gone from the cues, undo brings them back"),
@@ -8375,10 +8580,14 @@ impl Editor {
                 .lists
                 .get(list)
                 .is_some_and(|l| listed(list) && bound.all_of(&l.cues)),
-            Thing::Preset(id) => show
-                .presets
-                .get(id)
-                .is_some_and(|p| bound.all_of_preset(&p.holds, show.preset_shared.get(id))),
+            Thing::Preset(id) => {
+                show.presets
+                    .get(id)
+                    .is_some_and(|p| bound.all_of_preset(&p.holds, show.preset_shared.get(id)))
+                    || show.palettes.get(id).is_some_and(|p| {
+                        bound.all_of_preset(&p.holds.values, Some(&p.holds.layers))
+                    })
+            }
             Thing::Group(_) | Thing::Effect(_) | Thing::Macro(_) | Thing::Snapshot(_) => false,
         }
     }
@@ -11010,6 +11219,7 @@ impl State {
         group: &str,
         before: &State,
         kinds: &Kinds,
+        command: &str,
     ) -> Result<(), String> {
         use crate::recipes::{Rule, Value};
         let attributes: BTreeSet<_> = self
@@ -11043,7 +11253,66 @@ impl State {
             let linked = first.preset.as_ref().filter(|source| {
                 self.show.presets.get(source).is_some() || self.show.palettes.get(source).is_some()
             });
-            rule.value = if let Some(source) =
+            // Effect distribution uses cycle phase and library place/count, not
+            // the endpoint of a fan that happened to be in the old selection.
+            let effect_rule = effects::split(&rule.attribute).and_then(|(attribute, param)| {
+                let form = self
+                    .own()
+                    .get(&(keys[0].0.clone(), Param::Form.of(attribute)))
+                    .map(|e| e.value);
+                let made = self
+                    .touched
+                    .contains(&(keys[0].0.clone(), Param::Form.of(attribute)));
+                let words: Vec<_> = command
+                    .split_whitespace()
+                    .map(str::to_ascii_lowercase)
+                    .collect();
+                let spread = words
+                    .iter()
+                    .position(|w| w == "spread")
+                    .and_then(|i| words.get(i + 1..))
+                    .and_then(|rest| {
+                        if rest.iter().any(|w| w == "along" || w == "from") {
+                            return None;
+                        }
+                        rest.last()?
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|n| (0.0..=1000.0).contains(n))
+                            .map(|n| (n * 1000.0).round() as u32)
+                    });
+                match (param, form) {
+                    (Param::Phase, Some(f)) if f == Form::Library.code() => {
+                        Some(Value::LibraryIndex)
+                    }
+                    (Param::Steps, Some(f)) if f == Form::Library.code() => {
+                        Some(Value::LibraryCount)
+                    }
+                    (Param::Phase, _) if spread.is_some() => spread.map(Value::Spread),
+                    (Param::Phase, _) if made => Some(Value::Spread(100000)),
+                    (Param::Width, _) if words.iter().any(|w| w == "chase") => {
+                        Some(Value::ChaseWidth)
+                    }
+                    _ => None,
+                }
+            });
+            let verified = effect_rule.filter(|value| {
+                entries.iter().enumerate().all(|(i, e)| {
+                    e.preset.is_none()
+                        && value
+                            .level(i, entries.len())
+                            .is_some_and(|v| v.abs_diff(e.value) <= 1)
+                })
+            });
+            if effects::split(&rule.attribute).is_some_and(|(_, p)| p == Param::Phase)
+                && verified.is_none()
+                && !entries.iter().all(|e| e.value == first.value)
+            {
+                return Err("unsupported effect phase distribution in a group recipe; use a fixed selection or ordinary spread".into());
+            }
+            rule.value = if let Some(value) = verified {
+                value
+            } else if let Some(source) =
                 linked.filter(|source| entries.iter().all(|e| e.preset.as_ref() == Some(*source)))
             {
                 Value::Linked(source.clone())
@@ -11174,6 +11443,14 @@ impl State {
                 used.extend(ids.iter().cloned());
             }
         }
+        for cues in rules.shields.values() {
+            for shields in cues.values() {
+                for (id, shield) in shields {
+                    used.insert(id.clone());
+                    used.extend(shield.restore.iter().cloned());
+                }
+            }
+        }
         for list in self.show.lists.values() {
             used.extend(
                 list.cues
@@ -11214,10 +11491,34 @@ impl State {
                 }
             }
         }
+        let mut releases = Vec::new();
         for (&at, list) in &mut self.show.lists {
             let mut previous = None::<String>;
             for cue in list.cues.order() {
                 let authored = rules.cues.get(&at).and_then(|c| c.get(&cue));
+                let shields = rules.shields.get(&at).and_then(|cs| cs.get(&cue));
+                if let Some(shields) = shields {
+                    // Remove the previous generated release entries, not an
+                    // operator's subsequent fixed value at the same key.
+                    for shield in shields.values() {
+                        for key in &shield.releases {
+                            if list.cues.changes(&cue).map_err(text)?.get(key) == Some(&None) {
+                                if list
+                                    .cues
+                                    .parts(&cue)
+                                    .map_err(text)?
+                                    .values()
+                                    .any(|p| p.keys.contains(key))
+                                {
+                                    return Err(
+                                        "group shield has fixture-specific cue timing".into()
+                                    );
+                                }
+                                list.cues.unset(&cue, key).map_err(text)?;
+                            }
+                        }
+                    }
+                }
                 let changes = list.cues.changes(&cue).map_err(text)?;
                 let generated: BTreeMap<Key, String> = changes
                     .keys()
@@ -11229,11 +11530,21 @@ impl State {
                             .then(|| (key.clone(), source))
                     })
                     .collect();
-                if authored.is_none() && generated.is_empty() {
+                if authored.is_none() && generated.is_empty() && shields.is_none() {
                     previous = Some(cue);
                     continue;
                 }
                 let mut ids = authored.cloned().unwrap_or_default();
+                if let Some(shields) = shields {
+                    for (id, shield) in shields {
+                        if ids.iter().any(|a| rules.same_target(a, id)) {
+                            continue;
+                        }
+                        if let Some(restore) = &shield.restore {
+                            ids.insert(restore.clone());
+                        }
+                    }
+                }
                 for id in generated.values() {
                     if !ids.iter().any(|a| rules.same_target(a, id)) {
                         ids.insert(id.clone());
@@ -11263,6 +11574,49 @@ impl State {
                         }
                     }
                 }
+                let mut release_keys = BTreeMap::<String, BTreeSet<Key>>::new();
+                if let Some(shields) = shields {
+                    for (id, shield) in shields {
+                        let mut keys = BTreeSet::new();
+                        if shield.restore.is_none() && !ids.iter().any(|a| rules.same_target(a, id))
+                        {
+                            let entries = resolved.get(id).ok_or("group shield source is gone")?;
+                            // If another group overlaps at a release boundary, an
+                            // explicit group value is required instead of guessing
+                            // which hidden contribution should be restored.
+                            let others = rules
+                                .cues
+                                .get(&at)
+                                .into_iter()
+                                .flat_map(|cs| cs.values())
+                                .flat_map(|ids| ids.iter());
+                            for other in others {
+                                if !rules.same_target(other, id)
+                                    && resolved
+                                        .get(other)
+                                        .is_some_and(|o| o.keys().any(|k| entries.contains_key(k)))
+                                {
+                                    return Err("overlapping groups at a tracking boundary need an explicit group value instead of a release shield".into());
+                                }
+                            }
+                            for key in entries.keys() {
+                                if changes.contains_key(key) && !generated.contains_key(key)
+                                    || desired.contains_key(key)
+                                {
+                                    continue;
+                                }
+                                if prior.get(key).is_some_and(|(_, source)| {
+                                    list.cues
+                                        .link_in(source, key)
+                                        .is_some_and(|s| rules.same_target(&s, id))
+                                }) {
+                                    keys.insert(key.clone());
+                                }
+                            }
+                        }
+                        release_keys.insert(id.clone(), keys);
+                    }
+                }
                 let parts = list.cues.parts(&cue).map_err(text)?;
                 if generated
                     .keys()
@@ -11289,10 +11643,177 @@ impl State {
                         )
                         .map_err(text)?;
                 }
+                for (id, keys) in release_keys {
+                    for key in &keys {
+                        list.cues.release(&cue, &key.0, &key.1).map_err(text)?;
+                    }
+                    releases.push((at, cue.clone(), id, keys));
+                }
                 previous = Some(cue);
             }
         }
+        for (at, cue, id, keys) in releases {
+            if let Some(shield) = self
+                .show
+                .group_recipes
+                .shields
+                .get_mut(&at)
+                .and_then(|cs| cs.get_mut(&cue))
+                .and_then(|s| s.get_mut(&id))
+            {
+                shield.releases = keys;
+            }
+        }
         Ok(())
+    }
+
+    /// Convert only explicitly stored, unambiguous fixture data. The current
+    /// light across the entire list must be identical after compilation.
+    fn convert_group_reference(
+        &mut self,
+        cue: &str,
+        group: &str,
+        family: Option<crate::palettes::Family>,
+        kinds: &Kinds,
+    ) -> Result<String, String> {
+        use crate::recipes::{Rule, Value};
+        let at = self.list;
+        let cue = self.cue(cue)?;
+        let group = self.show.groups.find(group)?;
+        let members = &self.show.groups.get(&group).ok_or("group gone")?.holds;
+        if members.is_empty() {
+            return Err("cannot convert an empty group".into());
+        }
+        let list = &self.show.lists[&at].cues;
+        if list.is_block(&cue).map_err(text)? {
+            return Err("convert a non-block cue first".into());
+        }
+        let values = |list: &CueList| -> Result<Vec<BTreeMap<Key, u16>>, String> {
+            list.order()
+                .iter()
+                .map(|id| {
+                    list.state_at(id)
+                        .map(|state| state.into_iter().map(|(key, (v, _))| (key, v)).collect())
+                        .map_err(text)
+                })
+                .collect()
+        };
+        let before = values(list)?;
+        let changes = list.changes(&cue).map_err(text)?;
+        let attributes: BTreeSet<_> = changes
+            .iter()
+            .filter(|((unit, attr), value)| {
+                value.is_some()
+                    && family.is_none_or(|f| f.matches(attr))
+                    && members.iter().filter_map(|m| kinds.target(m)).any(|m| {
+                        m.unit == *unit && m.cell.is_none_or(|c| cells::plain(attr).1 == Some(c))
+                    })
+            })
+            .map(|((_, attr), _)| attr.clone())
+            .collect();
+        if attributes.is_empty() {
+            return Err("the cue has no stored values for this group and family".into());
+        }
+        let mut authored = Vec::new();
+        for attr in attributes {
+            if effects::split(&attr).is_some() {
+                return Err("use a new group-reference effect rather than converting fixture-specific effect parameters".into());
+            }
+            let mut rule = Rule {
+                group: group.clone(),
+                attribute: attr,
+                value: Value::Constant(0),
+            };
+            let keys = Self::recipe_keys(&self.show, kinds, &rule)?;
+            if keys.is_empty() {
+                continue;
+            }
+            let parts = list.parts(&cue).map_err(text)?;
+            if keys
+                .iter()
+                .any(|key| parts.values().any(|part| part.keys.contains(key)))
+            {
+                return Err(
+                    "group conversion would change fixture-specific cue part timing".into(),
+                );
+            }
+            let entries: Vec<_> = keys
+                .iter()
+                .map(|key| {
+                    let value = changes.get(key).copied().flatten().ok_or(
+                        "every compatible member must have a stored value for the chosen attribute",
+                    )?;
+                    let link = list.link_in(&cue, key);
+                    if link
+                        .as_ref()
+                        .is_some_and(|id| self.show.group_recipes.rules.contains_key(id))
+                    {
+                        return Err("the cue contains an existing group reference".to_string());
+                    }
+                    Ok((value, link))
+                })
+                .collect::<Result<_, String>>()?;
+            let first = &entries[0];
+            rule.value = if let Some(id) = &first.1 {
+                if !entries.iter().all(|(_, link)| link.as_ref() == Some(id)) {
+                    return Err(
+                        "mixed value sources cannot be converted without changing intent".into(),
+                    );
+                }
+                Value::Linked(id.clone())
+            } else if entries
+                .iter()
+                .all(|(value, link)| link.is_none() && *value == first.0)
+            {
+                Value::Constant(first.0)
+            } else if entries.iter().all(|(_, link)| link.is_none()) {
+                let fan = Value::Fan {
+                    first: first.0,
+                    last: entries.last().unwrap().0,
+                };
+                if !entries
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (v, _))| fan.level(i, entries.len()) == Some(*v))
+                {
+                    return Err("values are not an exact constant or linear fan".into());
+                }
+                fan
+            } else {
+                return Err("mixed absolute and linked values cannot be converted".into());
+            };
+            authored.push((rule, keys));
+        }
+        let mut ids = BTreeSet::new();
+        let mut n = 0;
+        for (rule, keys) in authored {
+            let id = self.show.group_recipes.add(rule);
+            for (unit, attr) in keys {
+                self.show
+                    .lists
+                    .get_mut(&at)
+                    .ok_or("list gone")?
+                    .cues
+                    .link(&cue, &unit, &attr, &id)
+                    .map_err(text)?;
+                n += 1;
+            }
+            ids.insert(id);
+        }
+        if ids.is_empty() {
+            return Err("no group reference can be made from these values".into());
+        }
+        self.show.group_recipes.assign(at, &cue, &ids);
+        self.rebuild_recipes(kinds)?;
+        if values(&self.show.lists[&at].cues)? != before {
+            return Err(
+                "conversion would change cue output or tracking; left as fixed fixture data".into(),
+            );
+        }
+        Ok(format!(
+            "{n} fixed values converted to {} group rules; all cue values unchanged",
+            ids.len()
+        ))
     }
 
     fn group(&mut self, text: &str, units: &[String], kinds: &Kinds) -> Result<String, String> {
@@ -11918,7 +12439,7 @@ impl State {
             "cue" => {
                 let id = self.cue(word)?;
                 let at = self.list;
-                if self.show.group_recipes.cues.get(&at).is_some_and(|c| c.contains_key(&id)) { return Err("cannot delete a cue with a group recipe yet".into()); }
+                if self.show.group_recipes.cues.get(&at).is_some_and(|c| c.contains_key(&id)) || self.show.group_recipes.shields.get(&at).is_some_and(|c| c.contains_key(&id)) { return Err("cannot delete a cue with a group recipe or shield yet".into()); }
                 let list = self.the_list(at);
                 let next = list.cues.after(&id);
                 let next = next.map(|n| list.cues.only(&n)).transpose().map_err(text)?;
@@ -11936,7 +12457,7 @@ impl State {
             }
             "list" => {
                 let id = self.find_list(word)?;
-                if self.show.group_recipes.cues.contains_key(&id) { return Err("cannot delete a list with group recipes yet".into()); }
+                if self.show.group_recipes.cues.contains_key(&id) || self.show.group_recipes.shields.contains_key(&id) { return Err("cannot delete a list with group recipes yet".into()); }
                 if id == MAIN {
                     let name = list_name(&self.show.lists[&id]);
                     return Err(format!("{name} is always there. Its cues can be deleted"));
@@ -13790,14 +14311,6 @@ impl State {
             return Err("the programmer is empty, set some values first".into());
         }
         let recipes = self.hands.0[&self.hand].recipes.clone();
-        if !recipes.is_empty()
-            && (matches!(goes, Goes::Only | Goes::To(_))
-                || matches!(goes, Goes::Usual) && self.show.lists[&self.list].cue_only)
-        {
-            return Err(
-                "group-reference cues currently require tracking (Store Cue NUMBER track)".into(),
-            );
-        }
         let found = self.cues().find_number(number).map_err(text)?;
         let what = if found.is_some() { "updated" } else { "stored" };
         let id = match found {
@@ -13815,7 +14328,49 @@ impl State {
         };
         let own = self.hands.0[&self.hand].values.clone();
         let keys: Vec<Key> = own.keys().cloned().collect();
-        let stop = self.stops(&id, goes, &keys)?;
+        // Ordinary fixture data keeps the existing tracking shield. A dynamic
+        // group needs a second, logical shield at the very same boundary.
+        let fixed: Vec<_> = own
+            .iter()
+            .filter(|(_, e)| e.preset.as_ref().is_none_or(|id| !recipes.contains(id)))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let stop = self.stops(&id, goes, &fixed)?;
+        if let Some((boundary, _)) = &stop {
+            let at = self.list;
+            let order = self.cues().order();
+            let end = order
+                .iter()
+                .position(|c| c == boundary)
+                .ok_or("tracking boundary gone")?;
+            let start = order.iter().position(|c| c == &id).ok_or("cue gone")?;
+            if !recipes.is_empty()
+                && order[start..=end]
+                    .iter()
+                    .any(|c| self.show.lists[&at].cues.is_block(c).unwrap_or(false))
+            {
+                return Err("group tracking across a block requires an ordinary tracking store or an explicit group value at the boundary".into());
+            }
+            for rule in &recipes {
+                let r = &self.show.group_recipes;
+                if r.cues
+                    .get(&at)
+                    .and_then(|cs| cs.get(boundary))
+                    .is_some_and(|ids| ids.iter().any(|id| r.same_target(id, rule)))
+                {
+                    continue;
+                }
+                if r.shields
+                    .get(&at)
+                    .and_then(|cs| cs.get(boundary))
+                    .is_some_and(|ids| ids.keys().any(|id| r.same_target(id, rule)))
+                {
+                    continue;
+                }
+                let restore = r.active_at(at, &order[..=end], rule);
+                self.show.group_recipes.shield(at, boundary, rule, restore);
+            }
+        }
         let list = self.show.lists.get_mut(&self.list);
         let cues = &mut list.ok_or("the list is gone")?.cues;
         for ((unit, attribute), entry) in &*own {
@@ -13826,10 +14381,13 @@ impl State {
             }
         }
         self.show.group_recipes.assign(self.list, &id, &recipes);
-        let far = self.reaches(&id, &keys, stop)?;
+        if let Some((after, held)) = stop {
+            self.cues().hold(&after, &fixed, held).map_err(text)?;
+        }
         if !recipes.is_empty() {
             self.rebuild_recipes(kinds)?;
         }
+        let far = self.reaches(&id, &keys, None)?;
         Ok(format!(
             "cue {number} {what} with {}{far}. The programmer {}",
             count(own.keys()),

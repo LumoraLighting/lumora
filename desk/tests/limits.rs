@@ -238,6 +238,13 @@ const LINES: &[(&str, &[&str])] = &[
         &["palette-copy color 9 10.1"],
     ),
     ("palette-delete FAMILY NUMBER", &["palette-delete color 9"]),
+    (
+        "group-reference-convert CUE GROUP [FAMILY]",
+        &[
+            "group-reference-convert 1 1 dimmer",
+            "group-reference-convert 1 2 colour",
+        ],
+    ),
     ("preset-copy NUMBER TO", &["preset-copy 2 9.1"]),
     (
         "use-part colour PRESET",
@@ -1050,6 +1057,150 @@ impl Desk {
 fn outside_show(show: &mut Value, who: Who) {
     let all = show.as_object_mut().unwrap();
     all.remove("deleted");
+    // Palette metadata is editable only if all of its values and layers are
+    // inside the operator's scope (unlike a fixed cue with mixed ownership).
+    if let Some(pools) = all.get_mut("palettes").and_then(Value::as_object_mut) {
+        for pool in pools.values_mut() {
+            let mine: Vec<_> = pool["holds"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, p)| {
+                    let own = p["values"]
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .all(|(attr, level)| {
+                            level.as_object().map_or_else(
+                                || who.units.is_none() && who.may("x-1", attr),
+                                |levels| levels.keys().all(|u| who.may(u, attr)),
+                            )
+                        });
+                    let shared = p["layers"]
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .all(|(name, layer)| {
+                            let maps: Vec<&Value> = if name == "universal" {
+                                vec![layer]
+                            } else {
+                                layer.as_object().unwrap().values().collect()
+                            };
+                            maps.into_iter().all(|attrs| {
+                                attrs
+                                    .as_object()
+                                    .unwrap()
+                                    .keys()
+                                    .all(|a| who.units.is_none() && who.may("x-1", a))
+                            })
+                        });
+                    own && shared
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in mine {
+                pool["holds"].as_object_mut().unwrap().remove(&id);
+                pool["register"]["about"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(&id);
+            }
+            pool["register"].as_object_mut().unwrap().remove("made");
+        }
+        pools.retain(|_, p| !p["holds"].as_object().unwrap().is_empty());
+        if pools.is_empty() {
+            all.remove("palettes");
+        }
+    }
+    if let Some(links) = all.get_mut("palette_links").and_then(Value::as_object_mut) {
+        for units in links.values_mut() {
+            let units = units.as_object_mut().unwrap();
+            for (unit, attrs) in units.iter_mut() {
+                attrs
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|attr, _| !who.may(unit, attr));
+            }
+            units.retain(|_, attrs| !attrs.as_object().unwrap().is_empty());
+        }
+        links.retain(|_, units| !units.as_object().unwrap().is_empty());
+        if links.is_empty() {
+            all.remove("palette_links");
+        }
+    }
+    let groups = all.get("groups").cloned().unwrap_or_default();
+    if let Some(recipes) = all.get_mut("group_recipes").and_then(Value::as_object_mut) {
+        let mine: std::collections::BTreeSet<_> = recipes["rules"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, r)| {
+                let members = groups[r["group"].as_str().unwrap()].as_array().unwrap();
+                !members.is_empty()
+                    && members.iter().all(|unit| {
+                        who.may(unit.as_str().unwrap(), r["attribute"].as_str().unwrap())
+                    })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        recipes
+            .get_mut("rules")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .retain(|id, _| !mine.contains(id));
+        if let Some(cues) = recipes.get_mut("cues").and_then(Value::as_object_mut) {
+            for (list, entries) in cues.iter_mut() {
+                if who.list.is_none_or(|id| id == list) {
+                    for ids in entries.as_object_mut().unwrap().values_mut() {
+                        ids.as_array_mut()
+                            .unwrap()
+                            .retain(|id| !mine.contains(id.as_str().unwrap()));
+                    }
+                    entries
+                        .as_object_mut()
+                        .unwrap()
+                        .retain(|_, ids| !ids.as_array().unwrap().is_empty());
+                }
+            }
+            cues.retain(|_, v| !v.as_object().unwrap().is_empty());
+        }
+        if let Some(shields) = recipes.get_mut("shields").and_then(Value::as_object_mut) {
+            for (list, entries) in shields.iter_mut() {
+                if who.list.is_none_or(|id| id == list) {
+                    for ids in entries.as_object_mut().unwrap().values_mut() {
+                        ids.as_object_mut().unwrap().retain(|id, shield| {
+                            !mine.contains(id)
+                                || shield["restore"]
+                                    .as_str()
+                                    .is_some_and(|id| !mine.contains(id))
+                        });
+                    }
+                    entries
+                        .as_object_mut()
+                        .unwrap()
+                        .retain(|_, ids| !ids.as_object().unwrap().is_empty());
+                }
+            }
+            shields.retain(|_, v| !v.as_object().unwrap().is_empty());
+        }
+        if let Some(presets) = recipes.get_mut("presets").and_then(Value::as_object_mut) {
+            for rules in presets.values_mut() {
+                rules
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|id, _| !mine.contains(id));
+            }
+            presets.retain(|_, v| !v.as_object().unwrap().is_empty());
+        }
+        recipes.remove("made");
+        if recipes
+            .values()
+            .all(|v| v.as_object().is_some_and(Map::is_empty))
+        {
+            all.remove("group_recipes");
+        }
+    }
     let cues = |cues: &mut Value| {
         let cues = cues.as_array_mut().unwrap();
         for cue in cues.iter_mut() {
@@ -1660,4 +1811,39 @@ fn limits_hold_for_locks() {
     desk.work("Kim", &["lock preset 2"]).unwrap();
     refused(&mut desk, "Max", &["lock list 2"]);
     desk.work("Max", &["lock list 3"]).unwrap();
+}
+
+#[test]
+fn palettes_and_group_recipes_respect_authored_scope() {
+    let mut desk = Desk::limited("recipe-scope");
+    assert!(desk
+        .work(
+            "Kim",
+            &["clear", "f 1 thru 4", "cyan 30", "Store Palette Color 12"]
+        )
+        .is_ok());
+    desk.work("Kim", &["clear"]).unwrap();
+    let before = desk.r.show();
+    assert!(desk
+        .work("Kim", &["f 5 thru 8", "Color 12", "Store Palette Color 13"])
+        .is_err());
+    assert_eq!(desk.r.show(), before);
+    assert!(desk
+        .work(
+            "Kim",
+            &["clear", "Group 1 Reference At 75", "list 3", "Store Cue 7"]
+        )
+        .is_ok());
+    let before = desk.r.show();
+    assert!(desk
+        .work("Kim", &["Group 2 Reference At 60", "Store Cue 8"])
+        .is_err());
+    assert_eq!(desk.r.show(), before);
+    assert!(desk.work("Lee", &["Group 1 Reference At 40"]).is_err());
+    assert!(desk
+        .work(
+            "Max",
+            &["clear", "Group 1 Reference At 50", "list 2", "Store Cue 8"]
+        )
+        .is_err());
 }

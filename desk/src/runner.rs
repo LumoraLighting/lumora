@@ -110,6 +110,7 @@ pub(crate) fn check_show(show: &Show, patch: &Units, types: &Types) -> Result<()
             return Err(format!("preset {name}: {a} cannot be set"));
         }
     }
+    editor::check_recipe_cache(show, patch, types)?;
     check_snapping(show, patch, types)?;
     let mut trial = rig::renderer(patch, types).map(Playback::new)?;
     let fade = FadeSettings {

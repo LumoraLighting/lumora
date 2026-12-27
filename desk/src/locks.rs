@@ -143,7 +143,7 @@ pub(crate) fn changed(old: &Show, new: &Show) -> Vec<Thing> {
         preset_shared,
         palettes,
         palette_links,
-        group_recipes: _,
+        group_recipes,
         effects,
         macros,
         snapshots,
@@ -218,10 +218,40 @@ pub(crate) fn changed(old: &Show, new: &Show) -> Vec<Thing> {
             || presets.get(id) != new.presets.get(id)
             || preset_types.get(id) != new.preset_types.get(id)
             || preset_shared.get(id) != new.preset_shared.get(id)
+            || group_recipes.presets.get(id) != new.group_recipes.presets.get(id)
         {
             found.push(Thing::Preset(id.clone()));
         }
     }
+    for at in group_recipes
+        .cues
+        .keys()
+        .chain(new.group_recipes.cues.keys())
+        .chain(group_recipes.shields.keys())
+        .chain(new.group_recipes.shields.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let (a, b) = (group_recipes.cues.get(at), new.group_recipes.cues.get(at));
+        let (x, y) = (
+            group_recipes.shields.get(at),
+            new.group_recipes.shields.get(at),
+        );
+        for cue in a
+            .into_iter()
+            .chain(b)
+            .flat_map(|c| c.keys())
+            .chain(x.into_iter().chain(y).flat_map(|c| c.keys()))
+            .collect::<BTreeSet<_>>()
+        {
+            if a.and_then(|c| c.get(cue)) != b.and_then(|c| c.get(cue))
+                || x.and_then(|c| c.get(cue)) != y.and_then(|c| c.get(cue))
+            {
+                found.push(Thing::Cue(*at, cue.clone()));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
     found
 }
 

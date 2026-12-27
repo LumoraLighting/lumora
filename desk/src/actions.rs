@@ -284,6 +284,16 @@ pub const ACTIONS: &[Action] = &[
         "palette-uses FAMILY NUMBER",
         "Where a palette is used",
     ),
+    a(
+        Tell,
+        "group-reference-preview CUE GROUP [FAMILY]",
+        "Preview a fixed-to-reference cue conversion",
+    ),
+    a(
+        Values,
+        "group-reference-convert CUE GROUP [FAMILY]",
+        "Convert a fixed cue subset to a group reference",
+    ),
     a(Things, "preset-copy NUMBER TO", "Copy a preset"),
     a(Tell, "palettes", "List palette pools"),
     a(

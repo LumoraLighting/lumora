@@ -428,6 +428,9 @@ Cues and other object numbers are unchanged.
 | `Group 201 Reference At 0 Thru 100` | Linear fan in group order |
 | `Store Group 201` | Replace membership with the current selection |
 | `Store Cue 15 Fade 3` | Store mixed fixed and group values with timing |
+| `store 15 only` | Store group changes for one cue, restoring or releasing the group at the next cue |
+| `group-reference-preview 15 201 COLOR` | Check whether fixed colour data in cue 15 can become a group reference |
+| `group-reference-convert 15 201 COLOR` | Commit the conversion if all cue values across the list remain identical |
 
 Intensity is dimmer; Position is pan, tilt and pan/tilt speed; Color follows
 the engine's colour attribute family, including colour mixing and wheels;
@@ -439,7 +442,8 @@ palette recalled before Store Preset becomes independent zoom; a Reference
 Color palette in the same preset follows later edits.
 
 Group recipes retain group ID, attribute and constant, fan or palette/preset
-link. Explicit fixture values win per attribute; overlapping group rules
+link. Effect phase, library index/count and chase width are recalculated
+from the current group order and size. Explicit fixture values win per attribute; overlapping group rules
 resolve in recorded order. Store and recall of recipe presets require the
 full applicable group to be selected, never silently widen a partial
 selection. Fixed entries and group entries can be in one preset or cue.
@@ -453,11 +457,21 @@ explicit preset-family recalls. New `Color 12` is a real palette call.
 Raw unbound text with the old meaning needs manual conversion to
 `Preset 12 Color`. Old named stores and `use PRESET` remain valid.
 
-**Current limitations:** cue-only/bounded tracking of a group recipe, moving
-fixture-specific cue parts during a remap, deleting a cue/list containing
-recipes, deleting a preset containing recipes or palette links, and storing a
-palette from dynamic recipe values are refused rather than silently flattened.
-The general effect configuration, distribution, patch/backup transitions,
-fixed-to-reference conversion, full scoped edits and remaining persisted
-command migration still need acceptance work. Restricted users cannot mutate
-recipe/palette metadata yet. No real DMX or physical hardware was tested.
+Cue Only and bounded tracking of group values use logical restore/release
+boundaries, so the shield follows the new membership. A block in the scoped
+range or an ambiguous release where groups overlap is refused. Fixed-to-group
+conversion supports direct constant, linear fan and common linked values.
+It refuses nonuniform or ambiguous values, blocks, effects and fixture-specific
+cue parts. Preview is a dry run; conversion is one undoable edit.
+Restricted programmers may store palettes/recipes only within their unit,
+attribute and list scopes; group rules must cover an entirely permitted group.
+Opening a show with a mismatched group-recipe cache is refused before playback;
+unpatching the last member preserves the referenced empty group for reassignment.
+
+**Current limitations:** moving fixture-specific cue parts during a remap,
+deleting a cue/list containing recipes, deleting a preset containing recipes
+or palette links, and storing a palette from dynamic recipe values are
+refused rather than silently flattened. Full effect distribution and
+overlapping-group tracking, backup/live reload acceptance, raw legacy command
+migration and object lifecycle operations still need additional acceptance
+work. No real DMX or physical hardware was tested.

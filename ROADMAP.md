@@ -256,7 +256,7 @@ Keep the existing order of work. These steps refine the operator workflow after 
    - LUM-259 exact decimal preset and palette identifiers, canonical comparison and stable IDs (draft #507).
    - LUM-260 four independent palette registers and value families (draft #507).
    - LUM-262 Reference and Absolute apply modes (draft #507).
-   - LUM-264–266 initial authored group rules, mixed fixture/group presets and cues, remap and normal tracking (partial; see API.md and #507 for the remaining acceptance work).
+   - LUM-264–266 authored group rules, mixed fixture/group presets and cues, remap, normal and bounded tracking, effect redistribution and fixed-to-group preview/convert (partial; see API.md and #507 for the remaining acceptance work).
 13. **Sheets.** Done when a programmer can find and change the relevant data in a 500-cue show without reading hundreds of identical cells.
    - Fixture Sheet with fixtures down and attributes across; Group Sheet for dynamic group data; MA2-inspired Tracking Sheet with cues down and fixtures/groups across. All keyboard accessible, also usable with mouse and touch.
    - Show actual values, palette/preset names and the source of each value, including effects and tracked data.

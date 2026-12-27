@@ -1659,7 +1659,23 @@ impl Show {
         let had = |ids: &Vec<String>| !ids.is_empty();
         let gone = |id: &str| units.iter().any(|u| u == id);
         let stays = |id: &String| !gone(id) && !cells::from_id(id).is_some_and(|(u, _)| gone(u));
-        self.groups.retain(|ids| !had(ids) || ids.iter().any(stays));
+        let referenced: BTreeSet<_> = self
+            .group_recipes
+            .rules
+            .values()
+            .map(|r| &r.group)
+            .collect();
+        let empty: Vec<_> = self
+            .groups
+            .iter()
+            .filter(|(id, g)| {
+                !referenced.contains(id) && had(&g.holds) && !g.holds.iter().any(stays)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in empty {
+            self.groups.remove(&id);
+        }
         for group in self.groups.all_mut() {
             group.holds.retain(stays);
         }
@@ -1669,6 +1685,27 @@ impl Show {
         for level in self.presets.all_mut().flat_map(|p| p.holds.values_mut()) {
             if let Level::Each(each) = level {
                 each.retain(|id, _| !units.contains(id));
+            }
+        }
+        for units_of_preset in self.palette_links.values_mut() {
+            units_of_preset.retain(|unit, _| !gone(unit));
+        }
+        self.palette_links.retain(|_, units| !units.is_empty());
+        for rules in self.group_recipes.presets.values_mut() {
+            for keys in rules.values_mut() {
+                keys.retain(|(unit, _)| !gone(unit));
+            }
+        }
+        for family in crate::palettes::Family::ALL {
+            if self.palettes.pool(family).is_none() {
+                continue;
+            }
+            for palette in self.palettes.pool_mut(family).all_mut() {
+                for level in palette.holds.values.values_mut() {
+                    if let Level::Each(each) = level {
+                        each.retain(|unit, _| !gone(unit));
+                    }
+                }
             }
         }
         self.places.retain(|id, _| !units.contains(id));
@@ -2042,6 +2079,15 @@ impl Show {
                 }
             }
         }
+        for hand in show.hands.0.values() {
+            if hand
+                .recipes
+                .iter()
+                .any(|id| !show.group_recipes.rules.contains_key(id))
+            {
+                return Err("programmer group recipe is missing".into());
+            }
+        }
         for (at, cues) in &show.group_recipes.cues {
             let list = show
                 .lists
@@ -2054,6 +2100,25 @@ impl Show {
                         .any(|id| !show.group_recipes.rules.contains_key(id))
                 {
                     return Err(format!("invalid group recipes in cue {cue}"));
+                }
+            }
+        }
+        for (at, cues) in &show.group_recipes.shields {
+            let list = show
+                .lists
+                .get(at)
+                .ok_or("group tracking shield list is missing")?;
+            for (cue, shields) in cues {
+                if list.cues.number(cue).is_err()
+                    || shields.iter().any(|(id, shield)| {
+                        !show.group_recipes.rules.contains_key(id)
+                            || shield
+                                .restore
+                                .as_ref()
+                                .is_some_and(|r| !show.group_recipes.same_target(id, r))
+                    })
+                {
+                    return Err(format!("invalid group tracking shield in cue {cue}"));
                 }
             }
         }

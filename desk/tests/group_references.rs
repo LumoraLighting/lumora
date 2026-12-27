@@ -125,3 +125,184 @@ fn preset_recipes_keep_their_group_and_fixed_values() {
     assert_eq!(level(&r, "2", 6, "dimmer"), old);
     assert_eq!(level(&r, "2", 8, "dimmer"), fixed);
 }
+
+#[test]
+fn effect_phase_is_distributed_again_on_the_new_group() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 4",
+        "Store Group 201",
+        "Group 201 Reference",
+        "wave dimmer 80",
+        "Store Cue 1",
+        "clear",
+        "f 5 thru 10",
+        "Store Group 201",
+    ] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "1", 1, "dimmer.phase"), None);
+    assert_eq!(level(&r, "1", 5, "dimmer.phase"), Some(0));
+    // -1/6 and -1/2 of a cycle, not the old four-fixture endpoints.
+    assert_eq!(level(&r, "1", 6, "dimmer.phase"), Some(54614));
+    assert_eq!(level(&r, "1", 8, "dimmer.phase"), Some(32768));
+    assert!(level(&r, "1", 10, "dimmer.amount").is_some());
+    assert!(Show::loads(&r.show()).is_ok());
+}
+
+#[test]
+fn group_cue_only_restores_previous_group_value_after_remap() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference At 30",
+        "Store Cue 1",
+        "clear",
+        "Fixture 8 At 50",
+        "Store Cue 2",
+        "clear",
+        "Fixture 9 At 40",
+        "Store Cue 3",
+        "clear",
+        "Group 201 Reference At 80",
+        "store 2 only",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    let old = level(&r, "1", 1, "dimmer");
+    let new = level(&r, "2", 1, "dimmer");
+    assert_ne!(old, new);
+    assert_eq!(level(&r, "3", 1, "dimmer"), old);
+    for line in ["f 4 thru 6", "Store Group 201"] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "1", 4, "dimmer"), old);
+    assert_eq!(level(&r, "2", 4, "dimmer"), new);
+    assert_eq!(level(&r, "3", 4, "dimmer"), old);
+    assert_eq!(level(&r, "3", 1, "dimmer"), None);
+    assert!(Show::loads(&r.show()).is_ok());
+}
+
+#[test]
+fn group_cue_only_releases_new_members_at_next_cue() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Fixture 8 At 50",
+        "Store Cue 1",
+        "clear",
+        "Fixture 9 At 40",
+        "Store Cue 2",
+        "clear",
+        "Group 201 Reference At 80",
+        "store 1 only",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    assert!(level(&r, "1", 1, "dimmer").is_some());
+    assert_eq!(level(&r, "2", 1, "dimmer"), None);
+    for line in ["f 4 thru 6", "Store Group 201"] {
+        run(&mut r, line);
+    }
+    assert!(level(&r, "1", 4, "dimmer").is_some());
+    assert_eq!(level(&r, "2", 4, "dimmer"), None);
+    assert_eq!(level(&r, "2", 1, "dimmer"), None);
+    assert!(level(&r, "2", 8, "dimmer").is_some());
+}
+
+#[test]
+fn earlier_fixed_override_takes_priority_immediately() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Fixture 8 At 50",
+        "Store Cue 1",
+        "clear",
+        "Group 201 Reference At 80",
+        "Store Cue 2",
+        "clear",
+        "Fixture 2 At 25",
+        "Store Cue 1",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "2", 2, "dimmer"), level(&r, "1", 2, "dimmer"));
+    assert_ne!(level(&r, "2", 2, "dimmer"), level(&r, "2", 3, "dimmer"));
+}
+
+#[test]
+fn preview_then_convert_fixed_cue_without_changing_light() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 At 80",
+        "Store Cue 1",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    let before = r.show();
+    run(&mut r, "group-reference-preview 1 201 intensity");
+    assert_eq!(r.show(), before);
+    run(&mut r, "group-reference-convert 1 201 intensity");
+    assert_eq!(level(&r, "1", 1, "dimmer"), Some(52428));
+    run(&mut r, "undo");
+    assert_eq!(r.show(), before);
+    run(&mut r, "group-reference-convert 1 201 intensity");
+    for line in ["f 4 thru 6", "Store Group 201"] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "1", 1, "dimmer"), None);
+    assert_eq!(level(&r, "1", 4, "dimmer"), Some(52428));
+}
+
+#[test]
+fn empty_referenced_group_survives_unpatch_and_can_be_reassigned() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference At 80",
+        "Store Cue 1",
+        "clear",
+        "unpatch 1 thru 3",
+        "f 4 thru 6",
+        "Store Group 201",
+    ] {
+        run(&mut r, line);
+    }
+    assert!(level(&r, "1", 4, "dimmer").is_some());
+    assert_eq!(level(&r, "1", 1, "dimmer"), None);
+    assert!(Show::loads(&r.show()).is_ok());
+}
+
+#[test]
+fn show_with_stale_group_cache_is_refused_before_playback() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference At 80",
+        "Store Cue 1",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    let saved = r.show();
+    let _load = runner(&saved);
+    // Simulate an external change to the group's membership but not its cache.
+    let mut show = Show::loads(&saved).unwrap();
+    let id = show.groups.find("201").unwrap();
+    show.groups.get_mut(&id).unwrap().holds.pop();
+    let error = Runner::load(PATCH, FIXTURES, PROFILE, &show.dumps(), 0)
+        .err()
+        .unwrap();
+    assert!(error.contains("group recipe cache"), "{error}");
+}
