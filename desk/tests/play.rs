@@ -473,3 +473,35 @@ fn a_dry_run_knows_which_show_it_is_for_its_link() {
         "{text}"
     );
 }
+
+#[test]
+fn what_is_recorded_is_kept_when_the_input_ends() {
+    let show = format!(
+        "{}/recorded-{}.json",
+        env!("CARGO_TARGET_TMPDIR"),
+        std::process::id()
+    );
+    let input = "timeline add Song\ntimeline 1 record\ng\n";
+    std::fs::write(&show, plain_cues()).unwrap();
+    // Only a desk that sends has the light. To this computer only.
+    let (_rx, addr) = receiver();
+    let send = [
+        "--send",
+        "--interface",
+        "127.0.0.1",
+        "--unicast",
+        &addr,
+        "--cues",
+        &show,
+    ];
+    let done = finish(play(&send), input);
+    let text = String::from_utf8(done.stdout).unwrap();
+    assert!(
+        done.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    assert!(text.contains("kept 1 recorded events"), "{text}");
+    let kept = std::fs::read_to_string(format!("{show}.autosave")).unwrap();
+    assert!(kept.contains("\"events\""), "{kept}");
+}

@@ -3987,6 +3987,65 @@ impl Editor {
         self.in_calendar
     }
 
+    /// Whether a person does what is done now, and not the calendar, a
+    /// timeline, a macro that has waited, another program or a plugin.
+    pub(crate) fn by_person(&self) -> bool {
+        let from = &self.made.from;
+        let program = from.starts_with("app ") || from.starts_with("plugin ");
+        let waited = self.in_macro.as_ref().is_some_and(|m| m.waited);
+        !self.in_calendar && !waited && (self.made.user || !program)
+    }
+
+    /// The command as an event keeps it, or why an event cannot run it.
+    pub(crate) fn event_command(&self, line: &str) -> Result<Line, String> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        self.calendar_command(&words, "an event")
+    }
+
+    /// Put what was recorded into its timeline, as one step of who started the
+    /// recording, whatever does things now.
+    pub(crate) fn add_recorded(&mut self, pass: timeline::Pass) -> Result<String, String> {
+        let mine = std::mem::replace(&mut self.made, pass.made);
+        self.made.what = format!("record {} events into a timeline", pass.events.len());
+        let in_calendar = std::mem::replace(&mut self.in_calendar, false);
+        let in_song = std::mem::replace(&mut self.in_song, false);
+        let in_macro = self.in_macro.take();
+        let limits = self.limits.take();
+        let gesture = self.gesture.take();
+        let done = self.edit(|s, _, _| {
+            let found = s.show.timelines.get_mut(&pass.id);
+            let found = found.ok_or("the timeline is gone")?;
+            let count = pass.events.len();
+            found.holds.events.extend(pass.events);
+            found.holds.sort();
+            found.holds.check()?;
+            let (number, name) = (found.about.number, &found.about.name);
+            Ok(format!(
+                "timeline {number} {name} kept {count} recorded events"
+            ))
+        });
+        (self.in_calendar, self.in_song, self.in_macro) = (in_calendar, in_song, in_macro);
+        (self.limits, self.gesture, self.made) = (limits, gesture, mine);
+        done
+    }
+
+    /// `timeline NUMBER quantize`, to steps of `count` of `unit`.
+    pub(crate) fn quantize_timeline(
+        &mut self,
+        which: &str,
+        count: &str,
+        unit: &str,
+        tempo: f64,
+    ) -> Result<String, String> {
+        self.edit(|s, _, _| {
+            s.change_timeline(which, |t| {
+                let step = timeline::grid(t.rate, count, unit, tempo)?;
+                let moved = t.quantize(step);
+                Ok(format!("{moved} events moved to steps of {count} {unit}"))
+            })
+        })
+    }
+
     /// Whether what is done as the calendar now is done by a timeline.
     pub(crate) fn set_in_timeline(&mut self, now: bool) {
         self.in_timeline = now;
@@ -4001,7 +4060,7 @@ impl Editor {
     }
 
     /// Who does what is done now, if they cannot change the calendar.
-    fn calendar_kept_from(&self) -> Option<&'static str> {
+    pub(crate) fn calendar_kept_from(&self) -> Option<&'static str> {
         let from = &self.made.from;
         let by = |start: &str| !self.made.user && from.starts_with(start);
         match () {
@@ -5088,6 +5147,17 @@ impl Editor {
                         t.events
                             .remove(at.ok_or_else(|| format!("there is no event {event}"))?);
                         Ok(format!("event {event} removed"))
+                    })
+                })
+            }
+            ("timeline", [which, "event", event, "at", time]) if is_number(which) => {
+                self.edit(|s, _, _| {
+                    s.change_timeline(which, |t| {
+                        let at = event.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                        let found = at.and_then(|at| t.events.get_mut(at));
+                        let found = found.ok_or_else(|| format!("there is no event {event}"))?;
+                        found.at = Timecode::parse(t.rate, time)?.frame();
+                        Ok(format!("event {event} is now at {time}"))
                     })
                 })
             }
