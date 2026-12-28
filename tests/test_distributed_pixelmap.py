@@ -1,5 +1,6 @@
 """Loopback acceptance with separate TLS render-only processes; no DMX."""
 import base64
+import json
 import os
 from pathlib import Path
 import socket
@@ -115,12 +116,13 @@ class DistributionTests(unittest.TestCase):
             class FakeEngine:
                 batch_id=0
                 sent=[]
-                def say(self,record): self.sent.append(record)
+                def say_line(self,line): self.sent.append(json.loads(line))
             fake=FakeEngine();fake.sent=[]
             p.Engine.set_atomic(fake,logical)
             self.assertEqual(fake.sent,records)
             class FailingEngine(FakeEngine):
-                def say(self,record):
+                def say_line(self,line):
+                    record=json.loads(line)
                     if "Chunk" in record.get("SetBatch",{}): raise ConnectionError("synthetic transport loss")
                     self.sent.append(record)
             broken=FailingEngine();broken.sent=[]
