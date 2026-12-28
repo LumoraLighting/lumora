@@ -274,7 +274,9 @@ mod tests {
                 corrupt[offset] ^= 0x80;
                 assert!(r.prepare(&corrupt).is_err());
             }
-            drop(r.prepare(&frame).unwrap());
+            {
+                let _uncommitted = r.prepare(&frame).unwrap();
+            }
             assert_eq!(r.held(), before);
             assert_eq!(r.sequence(), sequence);
             r.prepare(&frame).unwrap().commit();
