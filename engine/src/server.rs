@@ -31,9 +31,9 @@ use crate::offer::{self, Offering, Unheard};
 use crate::output;
 use crate::stage::{Live, Loaded, Stage, Transfer};
 use crate::wire::{
-    decode, encode, Address, Answer, Ask, Check, Config, Do, Edit, Follow, Given, Hello, Line,
-    Network, Networks, Offer, Plugin, Plugins, Request, Rights, Settings, Standby, Welcome,
-    PLUGINS_FROM, VERSION,
+    decode, encode, persistent_settings, Address, Answer, Ask, Check, Config, Do, Edit, Follow,
+    Given, Hello, Line, Network, Networks, Offer, Plugin, Plugins, Request, Rights, Settings,
+    Standby, Welcome, PLUGINS_FROM, VERSION,
 };
 
 /// Longer than any [`Hello`].
@@ -650,7 +650,8 @@ impl Engine {
             plugins: Mutex::new(
                 std::mem::take(&mut self.plugins)
                     .into_iter()
-                    .map(|kept| {
+                    .map(|mut kept| {
+                        kept.settings = persistent_settings(&kept.settings);
                         let name = kept.plugin.name.clone();
                         let (stream, shows) = (None, None);
                         let admitted = Admitted {
@@ -1258,7 +1259,14 @@ impl Door {
         let keep = |plugins: &BTreeMap<String, Admitted>| {
             tell(
                 PARTS[2],
-                &plugins.values().map(|p| &p.kept).collect::<Vec<_>>(),
+                &plugins
+                    .values()
+                    .map(|p| {
+                        let mut kept = p.kept.clone();
+                        kept.settings = persistent_settings(&kept.settings);
+                        kept
+                    })
+                    .collect::<Vec<_>>(),
             );
         };
         // Its own thread sees that the connection has ended, and does the rest.
@@ -1275,11 +1283,12 @@ impl Door {
             }
             Plugins::Settings(name, settings) => {
                 let plugin = plugins.get_mut(&name);
-                plugin
-                    .ok_or_else(|| format!("no plugin {name}"))?
-                    .kept
-                    .settings = settings;
-                keep(&plugins);
+                let kept = &mut plugin.ok_or_else(|| format!("no plugin {name}"))?.kept;
+                let changed = persistent_settings(&kept.settings) != persistent_settings(&settings);
+                kept.settings = settings;
+                if changed {
+                    keep(&plugins);
+                }
                 Ok(Answer::Done)
             }
             Plugins::Shows => {

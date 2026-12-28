@@ -20,6 +20,9 @@ MAX_KEYS = 2048
 MAX_PACKET = 240 * 1024  # wire limit is 256 KiB
 MAX_LAYERS = 16
 MAX_STRIPS = 32
+STREAM_SIDE = 16
+STREAM_LEASE = 1.25
+STREAM_MAPPING_BYTES = 6000
 ROLES = ("red", "green", "blue", "white")
 
 
@@ -147,6 +150,69 @@ def targets(items, rig):
     return result
 
 
+def parse_raster(raw_image, side=32):
+    image = obj(raw_image, ("width", "height", "rgba"), ("width", "height", "rgba"))
+    w, h = integer(image["width"], 1, side), integer(image["height"], 1, side)
+    rgba = image["rgba"]
+    if not isinstance(rgba, str) or len(rgba) > 4 * ((side * side * 4 + 2) // 3):
+        raise ValueError("invalid bounded raster")
+    try:
+        raw = base64.b64decode(rgba, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise ValueError("invalid raster encoding") from error
+    if len(raw) != w * h * 4:
+        raise ValueError("raster byte count does not match dimensions")
+    return w, h, raw
+
+
+class FrameLease:
+    """One explicit, session-bound source. Re-reading a frame is not a heartbeat."""
+    def __init__(self, token):
+        self.token_factory = token
+        self.reset()
+
+    def reset(self):
+        self.token = self.token_factory()
+        self.publisher = None
+        self.sequence = -1
+        self.frame = None
+        self.seen = None
+
+    def step(self, raw, now):
+        if self.publisher is not None and (raw is None or now - self.seen >= STREAM_LEASE):
+            # A different publisher or a replay cannot revive a lost lease.
+            self.reset()
+            return True
+        if not isinstance(raw, dict) or raw.get("token") != self.token:
+            return False
+        publisher = raw.get("publisher")
+        if (not isinstance(publisher, str) or len(publisher) != 32
+                or any(c not in "0123456789abcdef" for c in publisher)):
+            return False
+        if self.publisher is not None and publisher != self.publisher:
+            return False
+        seq = raw.get("seq")
+        if type(seq) is not int or not self.sequence < seq <= 2**53 - 1:
+            return False
+        try:
+            obj(raw, ("token", "publisher", "seq", "raster"),
+                ("token", "publisher", "seq", "raster"))
+            frame = parse_raster(raw["raster"], STREAM_SIDE)
+        except (ValueError, TypeError):
+            if self.publisher is not None:
+                self.reset()
+                return True
+            return False
+        self.publisher, self.sequence, self.frame, self.seen = publisher, seq, frame, now
+        return False
+
+    def status(self, required):
+        return {"required": required, "token": self.token if required else None,
+                "ready": required and self.frame is not None,
+                "publisher": self.publisher if required else None,
+                "seq": self.sequence if required else -1}
+
+
 def make_plan(mapping, raw_rig):
     obj(mapping, ("strips", "layers", "types"), ("strips", "layers"))
     rig = {u["id"]: u for u in raw_rig}
@@ -207,24 +273,13 @@ def make_plan(mapping, raw_rig):
     for layer in array(mapping["layers"], 1, MAX_LAYERS):
         obj(layer, ("kind", "a", "b", "axis", "scale", "speed", "width",
                     "opacity", "blend", "mask", "raster"), ("kind",))
-        kind = choice(layer["kind"], ("solid", "gradient", "checker", "band", "raster"))
+        kind = choice(layer["kind"], ("solid", "gradient", "checker", "band", "raster", "stream"))
         raster = None
         if kind == "raster":
-            image = obj(layer.get("raster"), ("width", "height", "rgba"), ("width", "height", "rgba"))
-            w, h = integer(image["width"], 1, 32), integer(image["height"], 1, 32)
-            rgba = image["rgba"]
-            if not isinstance(rgba, str) or len(rgba) > 5464:
-                raise ValueError("invalid bounded raster")
-            try:
-                raw = base64.b64decode(rgba, validate=True)
-            except (ValueError, binascii.Error) as error:
-                raise ValueError("invalid raster encoding") from error
-            if len(raw) != w * h * 4:
-                raise ValueError("raster byte count does not match dimensions")
-            raster = (w, h, raw)
+            raster = parse_raster(layer.get("raster"))
         elif "raster" in layer:
             raise ValueError("raster data requires a raster layer")
-        a = vector(layer.get("a", [0, 0, 0, 0]) if kind == "raster" else layer.get("a"), 4)
+        a = vector(layer.get("a", [0, 0, 0, 0]) if kind in ("raster", "stream") else layer.get("a"), 4)
         b = vector(layer.get("b", [0, 0, 0, 0]), 4)
         axis = ("x", "y", "z").index(choice(layer.get("axis", "x"), ("x", "y", "z")))
         scale = integer(layer.get("scale", 4), 1, 128)
@@ -242,15 +297,21 @@ def make_plan(mapping, raw_rig):
         layers.append(Layer(kind, a, b, axis, scale, speed, width,
                             num(layer.get("opacity", 1), 0, 1),
                             choice(layer.get("blend", "over"), ("over", "add", "multiply", "max")), mask, raster))
+    if any(layer.kind == "stream" for layer in layers):
+        if len(json.dumps(mapping, separators=(",", ":"), ensure_ascii=False).encode()) > STREAM_MAPPING_BYTES:
+            raise ValueError(f"stream mappings must fit within {STREAM_MAPPING_BYTES} bytes")
     # Explicit bound also for a single transaction with both values and gone.
     if sum(c is not None for p in pixels for c in p.channels) > MAX_KEYS:
         raise ValueError("too many destination attributes")
     return Plan(tuple(pixels), tuple(layers))
 
 
-def sample(layer, xyz, seconds):
-    if layer.kind == "raster":
-        w, h, raw = layer.raster
+def sample(layer, xyz, seconds, source=None):
+    if layer.kind in ("raster", "stream"):
+        raster = source if layer.kind == "stream" else layer.raster
+        if raster is None:
+            return (0., 0., 0., 0.), 0.
+        w, h, raw = raster
         # The raster's first row is the top, while stage Y increases upwards.
         col = min(w - 1, math.floor(xyz[0] * w))
         row = min(h - 1, math.floor((1 - xyz[1]) * h))
@@ -269,7 +330,7 @@ def sample(layer, xyz, seconds):
     return tuple(a + (b - a) * mix for a, b in zip(layer.a, layer.b)), 1.
 
 
-def render(plan, seconds):
+def render(plan, seconds, source=None):
     """A 16-bit fixture-attribute frame and a bounded preview, for one explicit time."""
     seconds = num(seconds, -1e12, 1e12)
     values, preview = {}, []
@@ -283,7 +344,7 @@ def render(plan, seconds):
                 if any(not a <= x - d * move <= b for x, a, b, d in
                        zip(pixel.xyz, lo, hi, travel)):
                     continue
-            src, alpha = sample(layer, pixel.xyz, seconds)
+            src, alpha = sample(layer, pixel.xyz, seconds, source)
             blend = {
                 "over": lambda d, s: s, "add": lambda d, s: clamp(d + s),
                 "multiply": lambda d, s: d * s, "max": max,
@@ -355,6 +416,7 @@ class Session:
         self.held = {}
         self.was_armed = False
         self.catalogue = []
+        self.source = FrameLease(token)
 
     def step(self, settings, rig, seconds):
         mapping = settings.get("mapping")
@@ -362,6 +424,7 @@ class Session:
         if signature != self.signature:
             self.signature = signature
             self.arm = self.token()
+            self.source.reset()
             self.plan = None
             self.error = None
             self.catalogue = rig_summary(rig)
@@ -375,11 +438,17 @@ class Session:
             except (ValueError, TypeError) as error:
                 self.plan = None
                 self.error = str(error)
-        values, preview = render(self.plan, seconds) if self.plan else ({}, [])
+        requires_source = bool(self.plan and any(layer.kind == "stream" for layer in self.plan.layers))
+        if requires_source and self.source.step(settings.get("_session_frame"), seconds):
+            self.arm = self.token()
+        source_ready = not requires_source or self.source.frame is not None
+        if not source_ready and settings.get("_session_arm") == self.arm:
+            self.arm = self.token()
+        values, preview = render(self.plan, seconds, self.source.frame) if self.plan else ({}, [])
         if self.was_armed and settings.get("_session_arm") != self.arm:
             # Release invalidates the previously accepted capability as well.
             self.arm = self.token()
-        armed = bool(self.plan and settings.get("_session_arm") == self.arm)
+        armed = bool(self.plan and source_ready and settings.get("_session_arm") == self.arm)
         wanted = values if armed else {}
         try:
             change = packet(wanted, self.held)
@@ -392,7 +461,7 @@ class Session:
         self.was_armed = armed
         status = {"arm": self.arm, "armed": armed, "error": self.error,
                   "pixels": len(preview), "preview": preview[:MAX_PIXELS],
-                  "rig": self.catalogue}
+                  "rig": self.catalogue, "source": self.source.status(requires_source)}
         return change, wanted, status
 
     def accepted(self, wanted):

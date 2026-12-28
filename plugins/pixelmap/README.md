@@ -38,6 +38,12 @@ Choose an RGB fixture from the patch catalogue, use Cell 0 for its whole-fixture
 - `types` is keyed by the actual stable fixture kind shown in the fixture selector. Gamma is an exponent, max_sum is a normalized per-pixel sum limit after gamma (0–4); it is not watts or a safety interlock, and is not an individual fixture override. No power estimate is displayed.
 - Maximum 512 pixels, 32 strips, 16 layers, 2048 output keys and the existing 8 KiB setting budget. This is a bounded reference renderer, not the million-pixel target.
 
+## Local video source
+
+Open **Local video source**, add a video layer (JSON kind `stream`), Apply, choose a local video (≤512 MiB) and Start video sampling. The video is muted and decoded on that browser only. The part sends only ≤16×16 RGBA samples from newly presented frames at ≤4 Hz via live plugin settings; the source is shared by stream layers. No remote URL, camera permission, network video protocol, full video asset, audio or direct DMX. Samples are transient and may be seen by the desk's other authorized users. A streaming mapping has a lower 6000-byte budget, leaving room for its source frame in the 8 KiB setting limit.
+
+A source token is tied to the exact mapping/rig and plugin process, with one active publisher and strictly increasing sequence. It must receive a fresh valid frame before output can be explicitly armed. A cached/replayed frame, competing publisher or stale token cannot keep the lease alive. If frames stop for 1.25 seconds (plus desk/engine communication latency), the source is cleared, the arm token changes and the plugin's entire contribution releases to the underlying mix. A current owner's invalid new frame or explicit stop also releases. A new source never automatically rearms. This is a bounded low-resolution preview/reference source, not a video-server transport or hardware safety interlock.
+
 ## Preview and output
 
 Preview is always available without setting light. **Arm mapped output** explicitly enables output for the current plugin process and exact mapping/rig; Release removes only the plugin's owned keys. The token invalidates when mapping or rig identities/attributes change, on release, and on process restart. The session token uses a reserved `_session_` setting that never enters the show file or autosave. Bad/missing/duplicate mappings refuse output; disconnection removes the plugin's contribution. Actual addresses, routing, priority and the programmer remain owned by Lumora. Do not treat plugin arming as a hardware emergency stop.

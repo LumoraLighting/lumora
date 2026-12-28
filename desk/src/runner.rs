@@ -36,9 +36,9 @@ use lumora_engine::server::allow;
 use lumora_engine::shown::Shown;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
-    decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Network, Networks,
-    Origin, Patched, Play, Plugin, Plugins, Readiness, Request, Rhythm, Rights, Settings, Standby,
-    TempoSource, Timing, MAIN,
+    decode, encode, persistent_settings, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look,
+    Network, Networks, Origin, Patched, Play, Plugin, Plugins, Readiness, Request, Rhythm, Rights,
+    Settings, Standby, TempoSource, Timing, MAIN,
 };
 use serde_json::{json, Value};
 
@@ -291,11 +291,7 @@ const MAX_SETTINGS: usize = 8 * 1024;
 fn persisted_settings(all: &BTreeMap<String, Settings>) -> BTreeMap<String, Settings> {
     all.iter()
         .filter_map(|(name, settings)| {
-            let saved: Settings = settings
-                .iter()
-                .filter(|(key, _)| !key.starts_with("_session_"))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
+            let saved = persistent_settings(settings);
             (!saved.is_empty()).then_some((name.clone(), saved))
         })
         .collect()
@@ -5850,6 +5846,7 @@ impl Runner {
     /// Change settings of a plugin. Those that are null go.
     pub fn set_settings(&mut self, name: &str, changes: Settings) -> Result<(), String> {
         let mut settings = self.settings.get(name).cloned().unwrap_or_default();
+        let before = persistent_settings(&settings);
         for (key, value) in changes {
             match value {
                 Value::Null => settings.remove(&key),
@@ -5861,11 +5858,16 @@ impl Runner {
                 "the settings of {name} are longer than {MAX_SETTINGS} bytes"
             ));
         }
+        let changed = before != persistent_settings(&settings);
         match settings.is_empty() {
             true => self.settings.remove(name),
             false => self.settings.insert(name.to_string(), settings),
         };
-        self.settings_count += 1;
+        // Changing a session property (for example a sampled video frame)
+        // is not a show edit and must never schedule an autosave/backup.
+        if changed {
+            self.settings_count += 1;
+        }
         self.tell_setting(name)
     }
 

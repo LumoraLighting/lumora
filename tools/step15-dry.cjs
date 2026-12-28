@@ -22,6 +22,9 @@ function wav(){
   b.writeUInt32LE(8000,24);b.writeUInt32LE(16000,28);b.writeUInt16LE(2,32);
   b.writeUInt16LE(16,34);b.write("data",36);b.writeUInt32LE(length,40);return b;
 }
+// Authored synthetic solid-red 16x16, 5 fps, 12 seconds, silent VP8/WebM.
+// Generated with ffmpeg lavfi color, contains no third-party media.
+const syntheticVideo=()=>Buffer.from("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","base64");
 async function main(){
   const home=fs.mkdtempSync(path.join(os.tmpdir(),"lumora-step15-")),port=await freePort(),base="http://127.0.0.1:"+port;
   const rig=path.join(home,"rig"),file=path.join(home,"show.json");
@@ -64,6 +67,28 @@ async function main(){
     assert(!Object.keys(JSON.parse(fs.readFileSync(file,"utf8")).plugins.pixelmap).some(k=>k.startsWith("_session_")));
     await send({_session_arm:null});
     await eventually(async()=>{const s=await state();return !s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.magenta===before.magenta&&s.units[0].levels.yellow===before.yellow;},"release restores prior engine values");
+    // Lease-backed sample source accepts only new session frames and never
+    // resumes output on a cached frame or newly connected source.
+    const streaming={...mapping,layers:[{kind:"stream"}]};
+    await send({mapping:streaming,_session_arm:null,_session_frame:null});
+    const stream=await eventually(async()=>{const s=await status();return s?.source?.required&&!s.source.ready&&s;}, "stream requires active source");
+    const frame=(seq,rgba)=>({token:stream.source.token,publisher:"a".repeat(32),seq,raster:{width:1,height:1,rgba:Buffer.from(rgba).toString("base64")}});
+    await send({_session_frame:frame(0,[0,255,0,255])});
+    const connected=await eventually(async()=>{const s=await status();return s?.source?.ready&&!s.armed&&s;}, "stream preview without arm");
+    await send({_session_arm:connected.arm,_session_frame:frame(1,[0,255,0,255])});
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===65535&&s.units[0].levels.magenta===0;},"live sampled green dry output");
+    await send({_session_frame:frame(2,[255,0,0,255])});
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===0&&s.units[0].levels.magenta===65535;},"fresh sampled red dry output");
+    desk.stdin.write("save\n");
+    await eventually(()=>JSON.parse(fs.readFileSync(file,"utf8")).plugins?.pixelmap?.mapping?.layers?.[0]?.kind==="stream","stream mapping saved");
+    assert(!Object.keys(JSON.parse(fs.readFileSync(file,"utf8")).plugins.pixelmap).some(k=>k.startsWith("_session_")));
+    await eventually(async()=>{const s=await state();return !s.parts?.pixelmap?.shows?.armed&&!s.parts?.pixelmap?.shows?.source?.ready&&s.units[0].levels.magenta===before.magenta&&s.units[0].levels.yellow===before.yellow;},"expired video lease restores underlay");
+    await send({_session_frame:frame(3,[255,0,0,255]),_session_arm:connected.arm});
+    await wait(450);
+    assert(!(await status()).armed&&!(await status()).source.ready);
+    assert.equal((await state()).saved,true,"session changes do not dirty saved show");
+    await send({mapping,_session_arm:null,_session_frame:null});
+    await eventually(async()=>{const s=await status();return !s?.error&&s?.pixels===1&&!s.source.required&&!s.armed;}, "static mapping restored");
     const policy=(await fetch(base+"/part/reference-media/transport")).headers.get("content-security-policy");
     assert(policy.includes("media-src blob:")&&policy.includes("default-src 'none'")&&!policy.includes("connect-src"));
     if(process.argv.includes("--browser")){
@@ -86,7 +111,21 @@ async function main(){
       assert.deepEqual(geometryDraft.strips,[{targets:[{id:"pixel-one"}],points:[[.5,.5,.5]]}]);
       await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
       await eventually(async()=>{const s=await status();return !s?.error&&s?.preview?.[0]?.[0]===.5&&!s.armed;},"placed mapping validated");
-      await media.locator('input[type="file"]').setInputFiles([
+      await pixel.getByText("Local video source",{exact:true}).click();
+      await pixel.getByRole("button",{name:"Add video layer"}).click();
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await eventually(async()=>{const s=await status();return s?.source?.required&&!s.source.ready&&!s.armed;},"video layer waits for source");
+      await pixel.locator("#videoFile").setInputFiles({name:"Synthetic red.webm",mimeType:"video/webm",buffer:syntheticVideo()});
+      await pixel.getByRole("button",{name:"Start video sampling"}).click();
+      await eventually(async()=>{const s=await status();return s?.source?.ready&&s?.preview?.[0]?.[3]>200&&!s.armed;},"browser video samples red in preview");
+      await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+      await eventually(async()=>Boolean((await status())?.armed),"browser video armed explicitly");
+      await pixel.getByRole("button",{name:"Stop sampling"}).click();
+      await eventually(async()=>{const s=await status();return !s?.armed&&!s.source.ready;},"browser stop releases video output");
+      await pixel.locator("#mapping").fill(JSON.stringify(mapping));
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await eventually(async()=>{const s=await status();return !s?.error&&!s.source.required;},"static preview restored");
+      await media.locator('#files').setInputFiles([
         {name:"Silence A.wav",mimeType:"audio/wav",buffer:wav()},
         {name:"Silence B.wav",mimeType:"audio/wav",buffer:wav()}
       ]);
@@ -104,6 +143,25 @@ async function main(){
         return l?.tracks?.[0]?.trimIn===.2&&l.tracks[0].trimOut===1.5;},"trimmed arrangement persisted as metadata");
       await media.getByRole("button",{name:"Analyze audio",exact:true}).first().click();
       await eventually(async()=>{const e=media.getByRole("combobox",{name:"Detected transients"}).first();return await e.isVisible()&&(await e.textContent()).includes("Detected transients (0)");},"silent audio FFT");
+      // Same-device Web Audio mode: two silent files, second mono track on
+      // output channel 2. HTML elements stay paused; playhead uses audio clock.
+      await media.getByRole("spinbutton",{name:"Prepared output start channel"}).nth(1).fill("2");
+      await media.getByRole("spinbutton",{name:"Prepared output start channel"}).nth(1).press("Tab");
+      await media.getByRole("button",{name:"Prepare sample-aligned audio"}).click();
+      await eventually(async()=>(await media.locator("#audioMode").textContent()).includes("Sample-aligned"),"prepared single-device audio graph");
+      await media.getByRole("button",{name:"Stop",exact:true}).click();
+      await media.getByRole("button",{name:"Play",exact:true}).click();
+      await eventually(async()=>{const v=Number(await media.locator("#seek").inputValue());return v>.1&&await media.locator("audio").first().evaluate(a=>a.paused);},"audio-clock playhead progresses");
+      await media.getByRole("button",{name:"Pause",exact:true}).click();
+      const paused=await media.locator("#seek").inputValue();await wait(250);assert.equal(await media.locator("#seek").inputValue(),paused);
+      await media.getByRole("button",{name:"Leave prepared audio"}).click();
+      assert((await media.locator("#audioMode").textContent()).includes("Reference playback"));
+      await media.getByText("OTIO interchange (metadata only)",{exact:true}).click();
+      await media.getByRole("button",{name:"Create OTIO JSON"}).click();
+      const otio=JSON.parse(await media.locator("#otioText").inputValue());
+      assert.equal(otio.OTIO_SCHEMA,"Timeline.1");
+      await media.getByRole("button",{name:"Apply matching OTIO clips"}).click();
+      assert((await media.locator("#message").textContent()).includes("Applied 2 of 2"));
       const timeline=(await state()).timelines.find(t=>t.name==="Demo");
       await media.locator("#timeline").selectOption(timeline.id);
       desk.stdin.write("timeline 1 start\n");

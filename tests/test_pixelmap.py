@@ -191,6 +191,73 @@ class PixelMapTests(unittest.TestCase):
         _, _, status = Session(lambda: "new-process").step(settings, RIG, 0)
         self.assertFalse(status["armed"])
 
+    def test_video_lease_requires_fresh_source_and_explicit_rearm(self):
+        session = Session()
+        mapping = {"strips": [{"targets": [{"id": "rgb"}]}],
+                   "layers": [{"kind": "stream"}]}
+        settings = {"mapping": mapping}
+        _, _, status = session.step(settings, RIG, 0)
+        source = status["source"]["token"]
+        old_arm = status["arm"]
+        self.assertTrue(status["source"]["required"])
+        self.assertFalse(status["source"]["ready"])
+        # Premature arm is invalidated; never starts when a frame arrives.
+        settings["_session_arm"] = old_arm
+        _, _, status = session.step(settings, RIG, .01)
+        self.assertNotEqual(status["arm"], old_arm)
+        frame = {"token": source, "publisher": "a" * 32, "seq": 0,
+                 "raster": {"width": 1, "height": 1,
+                            "rgba": base64.b64encode(bytes((255, 0, 0, 255))).decode()}}
+        settings["_session_frame"] = frame
+        _, wanted, status = session.step(settings, RIG, .1)
+        self.assertTrue(status["source"]["ready"])
+        self.assertFalse(status["armed"])
+        self.assertEqual(wanted, {})
+        settings["_session_arm"] = status["arm"]
+        _, wanted, status = session.step(settings, RIG, .2)
+        session.accepted(wanted)
+        self.assertTrue(status["armed"])
+        self.assertEqual(wanted["rgb", "red"], 65535)
+        self.assertEqual(wanted["rgb", "green"], 0)
+        # Another publisher cannot replace the current one.
+        settings["_session_frame"] = {**frame, "publisher": "b" * 32, "seq": 2}
+        _, wanted, status = session.step(settings, RIG, .3)
+        self.assertEqual(status["source"]["publisher"], "a" * 32)
+        self.assertEqual(wanted["rgb", "red"], 65535)
+        settings["_session_frame"] = {**frame, "seq": 1,
+            "raster": {"width": 1, "height": 1,
+                "rgba": base64.b64encode(bytes((0, 255, 0, 255))).decode()}}
+        _, wanted, status = session.step(settings, RIG, .5)
+        session.accepted(wanted)
+        self.assertEqual(wanted["rgb", "green"], 65535)
+        # The cached frame is not a heartbeat.
+        msg, wanted, status = session.step(settings, RIG, 1.8)
+        session.accepted(wanted)
+        self.assertFalse(wanted)
+        self.assertEqual(len(msg["Set"]["gone"]), 3)
+        self.assertFalse(status["armed"])
+        self.assertFalse(status["source"]["ready"])
+        self.assertNotEqual(status["source"]["token"], source)
+        # Old source and even increasing frame sequence cannot revive output.
+        settings["_session_frame"]["seq"] = 2
+        _, wanted, status = session.step(settings, RIG, 1.9)
+        self.assertFalse(wanted)
+        settings["_session_frame"] = {**frame, "token": status["source"]["token"]}
+        _, wanted, status = session.step(settings, RIG, 2)
+        self.assertFalse(wanted)
+        self.assertTrue(status["source"]["ready"])
+        settings["_session_arm"] = status["arm"]
+        _, wanted, status = session.step(settings, RIG, 2.1)
+        session.accepted(wanted)
+        self.assertTrue(status["armed"])
+        # A malformed new frame from the owner releases the entire layer mix.
+        settings["_session_frame"] = {**settings["_session_frame"], "seq": 1,
+                                      "raster": {"width": 17, "height": 1, "rgba": ""}}
+        msg, wanted, status = session.step(settings, RIG, 2.2)
+        self.assertFalse(status["armed"])
+        self.assertFalse(wanted)
+        self.assertEqual(len(msg["Set"]["gone"]), 3)
+
     def test_release_invalidates_old_session_arm(self):
         session = Session()
         settings = {"mapping": config()}

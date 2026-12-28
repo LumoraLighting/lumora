@@ -1,5 +1,5 @@
 <style>
-  body { display: grid; grid-template-rows: auto minmax(100px, 1fr) auto auto minmax(100px, 1fr) auto; gap: var(--gap); }
+  body { display: grid; grid-template-rows: auto minmax(100px, 1fr) auto auto auto minmax(100px, 1fr) auto; gap: var(--gap); }
   .row {display:flex; align-items:center; gap:8px; flex-wrap:wrap}
   canvas {width:100%;height:100%; min-height:100px;background:#111;border-radius:4px;}
   textarea {width:100%;height:100%;font-family:monospace;font-size:12px;resize:none;}
@@ -7,6 +7,7 @@
   select {min-width:100px;max-width:220px}
   input[type=number] {width:70px}
   #status {overflow-wrap:anywhere;}
+  #sourceVideo {max-width:180px;max-height:90px;background:#111;}
   #arm[aria-pressed=true] {background:var(--go);color:var(--on-go)}
 </style>
 <div class="row"><strong>Pixel output</strong><span id="status" role="status">Waiting for pixelmap</span>
@@ -24,6 +25,11 @@
   <label>SVG strip path <input id="svgPath" type="file" accept=".svg,image/svg+xml"></label>
   <label>Draft depth <input id="depth" type="number" min="0" max="1" step=".01" value=".5"></label>
 </div>
+<details><summary>Local video source</summary>
+  <div class="row"><button id="addStream">Add video layer</button><label>Choose local video <input id="videoFile" type="file" accept="video/*,.webm,.mp4,.mov"></label>
+    <button id="startVideo" disabled>Start video sampling</button><button id="stopVideo" disabled>Stop sampling</button><span id="sourceStatus" role="status">No video layer</span></div>
+  <video id="sourceVideo" muted playsinline preload="metadata" hidden></video>
+</details>
 <textarea id="mapping" aria-label="Pixel mapping JSON" spellcheck="false"></textarea>
 <div class="row"><button id="apply">Validate &amp; apply mapping</button>
   <button id="reload">Reload saved mapping</button><input id="textLayer" aria-label="Text layer" maxlength="24" placeholder="Text layer"><button id="addText">Add text layer</button><small id="message" role="status">Cell 0 uses whole-fixture RGB. Coordinates are normalized 0–1.</small></div>
@@ -73,20 +79,102 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   const editor = $("mapping");
   function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;}
   function tell(text) {$("message").textContent=text;}
-  editor.addEventListener("input",()=>{dirty=true; $("arm").disabled=true;});
+  function budget(mapping){
+    const limit=mapping.layers?.some(l=>l.kind==="stream")?6000:7600;
+    if(new TextEncoder().encode(JSON.stringify(mapping)).length>limit)throw Error("Mapping exceeds "+limit+" byte budget");
+  }
+  const video=$("sourceVideo"),sampleCanvas=document.createElement("canvas");
+  let videoUrl=null,videoRun=null,timer=null;
+  function refreshSource(){
+    const source=shows?.source;
+    $("startVideo").disabled=!videoUrl||video.readyState<1||!source?.required||!!source.publisher||dirty||!!videoRun;
+    $("stopVideo").disabled=!videoRun;
+    $("sourceStatus").textContent=source?.required?(source.ready?(videoRun&&source.publisher===videoRun.publisher?"Sampling local video · preview/live controlled separately":"A source is active"):"Waiting for explicit video sampling"):"No applied video layer";
+  }
+  function stopVideo(clear=true){
+    const run=videoRun;videoRun=null;
+    clearInterval(timer);timer=null;if(run?.callback!==undefined&&video.cancelVideoFrameCallback)video.cancelVideoFrameCallback(run.callback);video.pause();
+    // Never clear a competing publisher's source. If this tab disappears,
+    // the engine lease expires independently.
+    if(clear&&run&&shows?.source?.token===run.token&&(!shows.source.publisher||shows.source.publisher===run.publisher)){
+      lumora.set({_session_frame:null,_session_arm:null});
+    }
+    refreshSource();
+  }
+  function sampleVideo(){
+    const run=videoRun;
+    if(!run)return;
+    const source=shows?.source;
+    if(!source?.required||source.token!==run.token||(source.publisher&&source.publisher!==run.publisher)||dirty||video.ended||video.paused){stopVideo();return;}
+    const quality=video.getVideoPlaybackQuality?.();
+    const presented=video.requestVideoFrameCallback?run.presented:(quality?quality.totalVideoFrames-quality.droppedVideoFrames:0);
+    if(video.readyState<2||!presented||presented===run.last)return;
+    try{
+      const scale=16/Math.max(video.videoWidth,video.videoHeight),w=Math.max(1,Math.round(video.videoWidth*scale)),h=Math.max(1,Math.round(video.videoHeight*scale));
+      sampleCanvas.width=w;sampleCanvas.height=h;
+      const ctx=sampleCanvas.getContext("2d");ctx.drawImage(video,0,0,w,h);
+      const rgba=btoa(String.fromCharCode(...ctx.getImageData(0,0,w,h).data));
+      lumora.set({_session_frame:{token:run.token,publisher:run.publisher,seq:run.seq++,raster:{width:w,height:h,rgba}}});
+      run.last=presented;
+    }catch(error){tell("Video sampling stopped: "+error.message);stopVideo();}
+  }
+  $("addStream").onclick=()=>{
+    try{
+      const mapping=JSON.parse(editor.value);if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
+      mapping.layers.push({kind:"stream",blend:"over"});budget(mapping);
+      editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();tell("Video layer added. Apply mapping before sampling.");
+    }catch(e){tell(e.message);}
+  };
+  $("videoFile").onchange=()=>{
+    const file=$("videoFile").files[0];$("videoFile").value="";
+    if(!file)return;
+    stopVideo();
+    if(file.size>512*1024*1024||!(file.type.startsWith("video/")||/\.(webm|mp4|mov|m4v)$/i.test(file.name))){tell("Choose a local video up to 512 MiB");return;}
+    if(videoUrl)URL.revokeObjectURL(videoUrl);
+    videoUrl=URL.createObjectURL(file);video.src=videoUrl;video.hidden=false;video.load();refreshSource();
+  };
+  video.addEventListener("loadedmetadata",refreshSource);
+  video.addEventListener("ended",()=>stopVideo());
+  video.addEventListener("error",()=>{stopVideo();tell("This browser cannot decode the selected video.");});
+  $("startVideo").onclick=async()=>{
+    const source=shows?.source;
+    if(!source?.required||source.publisher||dirty||!videoUrl||videoRun)return;
+    const publisher=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");
+    if(!video.requestVideoFrameCallback&&!video.getVideoPlaybackQuality){tell("This browser cannot monitor decoded video frames.");return;}
+    const run={token:source.token,publisher,seq:0,last:-1,presented:0};videoRun=run;refreshSource();
+    if(video.requestVideoFrameCallback){
+      const onFrame=(_now,metadata)=>{
+        if(videoRun!==run)return;
+        run.presented=metadata.presentedFrames;
+        run.callback=video.requestVideoFrameCallback(onFrame);
+      };
+      run.callback=video.requestVideoFrameCallback(onFrame);
+    }
+    try{
+      if(video.ended)video.currentTime=0;
+      await video.play();
+      if(videoRun!==run)return;
+      sampleVideo();if(videoRun===run)timer=setInterval(sampleVideo,250);
+    }catch(e){if(videoRun===run){stopVideo();tell(e.message);}}
+  };
+  $("stopVideo").onclick=()=>stopVideo();
+  addEventListener("pagehide",()=>{stopVideo(false);if(videoUrl)URL.revokeObjectURL(videoUrl);});
+
+  editor.addEventListener("input",()=>{dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();refreshSource();});
   $("reload").onclick=()=>{reset(); draw();};
   $("apply").onclick=()=>{
     if(path){tell("Finish or cancel the draft path first.");return;}
     try {
       const mapping=JSON.parse(editor.value);
       if(!mapping||typeof mapping!=="object"||Array.isArray(mapping))throw Error("Mapping must be an object");
-      if(new TextEncoder().encode(JSON.stringify(mapping)).length>7600)throw Error("Mapping exceeds the 8 KiB plugin setting budget");
+      budget(mapping);
+      stopVideo();
       dirty=false; saved=mapping;
-      lumora.set({mapping,_session_arm:null});
+      lumora.set({mapping,_session_arm:null,_session_frame:null});
       tell("Mapping sent for validation. Output released.");
     } catch (e) {tell(e.message);}
   };
-  $("arm").onclick=()=>{if(shows&&!shows.error&&!dirty&&shows.pixels>0)lumora.set({_session_arm:shows.arm});};
+  $("arm").onclick=()=>{if(shows&&!shows.error&&!dirty&&shows.pixels>0&&(!shows.source?.required||shows.source.ready))lumora.set({_session_arm:shows.arm});};
   $("disarm").onclick=()=>lumora.set({_session_arm:null});
   $("fixture").onchange=()=>{
     const f=shows?.rig.find(f=>f.id===$("fixture").value);
@@ -111,7 +199,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     const mapping=JSON.parse(editor.value);
     if(!Array.isArray(mapping.strips))throw Error("Mapping needs a strips array");
     mapping.strips.push(strip);
-    if(new TextEncoder().encode(JSON.stringify(mapping)).length>7600)throw Error("Draft exceeds the mapping setting budget");
+    budget(mapping);
     editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
   }
   $("placed").onclick=()=>{
@@ -171,7 +259,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     const rgba=btoa(String.fromCharCode(...ctx.getImageData(0,0,w,h).data));
     const mapping=JSON.parse(editor.value);if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
     mapping.layers.push({kind:"raster",raster:{width:w,height:h,rgba},blend:"over"});
-    if(new TextEncoder().encode(JSON.stringify(mapping)).length>7600)throw Error("Raster layer would exceed the mapping's setting budget");
+    budget(mapping);
     editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
     tell("Raster sampled to "+w+" × "+h+" pixels. Apply mapping to include it in the show.");
   }
@@ -201,7 +289,9 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   function draw(){
     const active=Boolean(shows?.armed);
     $("arm").ariaPressed=active;
-    $("arm").disabled=!shows||Boolean(shows.error)||!shows.pixels||dirty||active||path!==null;
+    $("arm").disabled=!shows||Boolean(shows.error)||!shows.pixels||dirty||active||path!==null||(shows.source?.required&&!shows.source.ready);
+    if(videoRun&&(dirty||shows?.source?.token!==videoRun.token||(shows.source.publisher&&shows.source.publisher!==videoRun.publisher)))stopVideo();
+    refreshSource();
     $("drawPath").disabled=path!==null;
     $("finishPath").disabled=!path||path.length<2;
     $("cancelPath").disabled=path===null;

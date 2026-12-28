@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const html = fs.readFileSync(path.join(__dirname,"../plugins/reference-media/media.html"),"utf8");
 const script = html.match(/<script id="transport-model">([\s\S]*?)<\/script>/)[1];
-const {ReferenceClock,clipAt,clipRange,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio}=vm.runInNewContext(script+";({ReferenceClock,clipAt,clipRange,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio})");
+const {ReferenceClock,clipAt,clipRange,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,clipAt,clipRange,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,scheduleClip,outputChannels,exportOtio,readOtio})");
 test("seek, pause and variable speed do not jump",()=>{
   const clock=new ReferenceClock();
   clock.seek(30,0);clock.play(5);
@@ -26,6 +26,21 @@ test("audio and video clips share one clock with exact offsets",()=>{
   check(5,10,20,false,0);check(10,10,20,true,0);check(15,10,20,true,5);
   check(30,10,20,false,20);check(100,10,20,false,20);check(5,0,NaN,false,0);
 });
+test("prepared tracks schedule exact source offsets and shared future start time",()=>{
+  const plan=scheduleClip(4,5,20,2,12,2,100);
+  assert.equal(plan.when,100.5);
+  assert.equal(plan.source,2);
+  assert.equal(plan.length,10);
+  const mid=scheduleClip(8,5,20,2,12,1,100);
+  assert.equal(mid.when,100);assert.equal(mid.source,5);assert.equal(mid.length,7);
+  assert.equal(scheduleClip(15,5,20,2,12,1,100),null);
+  const a=scheduleClip(0,0,3,0,null,1,5),b=scheduleClip(0,0,3,0,null,1,5);
+  assert.equal(a.when,b.when);
+  assert.equal(outputChannels([{route:1,channels:2},{route:3,channels:2}],8),4);
+  assert.equal(outputChannels([{route:2,channels:2}],2),null);
+  assert.equal(outputChannels([{route:1,channels:1}],2),2);
+  assert.equal(outputChannels([{route:16,channels:2}],32),null);
+});
 test("trimmed clip range and legacy arrangement defaults",()=>{
   assert.equal(clipRange(10,2,6).length,4);
   assert.equal(clipAt(5,5,10,2,6).time,2);
@@ -34,7 +49,7 @@ test("trimmed clip range and legacy arrangement defaults",()=>{
   assert.equal(clipRange(10,8,2),null);
   const t={name:"test.wav",size:5,video:false,offset:0,volume:1,muted:false};
   const layout=checkedLayout({tracks:[t],notes:[]});
-  assert.equal(layout.tracks[0].trimIn,0);assert.equal(layout.tracks[0].trimOut,null);
+  assert.equal(layout.tracks[0].trimIn,0);assert.equal(layout.tracks[0].trimOut,null);assert.equal(layout.tracks[0].route,1);
   assert.equal(checkedLayout({tracks:[{...t,trimIn:2,trimOut:1}],notes:[]}),null);
 });
 test("FFT separates a synthetic test tone and bounds silent analysis",()=>{
@@ -67,6 +82,28 @@ test("drawn and SVG paths preserve distance, aspect and depth",()=>{
   assert.deepEqual(plain(svgPoints([[0,0],[100,50]],[0,0,100,50],.25,"xz")),[[0,.25,.75],[1,.25,.25]]);
   assert.throws(()=>resamplePath([[0,0,0],[0,0,0]],4));
   assert.throws(()=>svgPoints([[0,0],[110,50]],[0,0,100,50],0));
+});
+test("OTIO metadata round trips, respects time ranges and refuses unsupported edits",()=>{
+  const t={name:"Silence.wav",size:1234,video:false,offset:2.5,trimIn:.2,trimOut:1.5,volume:.7,muted:false,route:2};
+  const layout={tracks:[t],notes:[{at:3,text:"Standby"}],timeline:"line"};
+  const doc=exportOtio(layout,[3]);
+  assert.equal(doc.OTIO_SCHEMA,"Timeline.1");
+  assert.equal(doc.tracks.children[0].children[0].OTIO_SCHEMA,"Gap.1");
+  const clip=doc.tracks.children[0].children[1];
+  assert.equal(clip.media_reference.OTIO_SCHEMA,"MissingReference.1");
+  assert(!JSON.stringify(doc).includes("target_url"));
+  const files=[{name:t.name,size:t.size,video:false,duration:3}];
+  const imported=plain(readOtio(doc,files));
+  assert.equal(imported.tracks[0].offset,2.5);assert.equal(imported.tracks[0].trimIn,.2);
+  assert(Math.abs(imported.tracks[0].trimOut-1.5)<1e-8);assert.equal(imported.tracks[0].route,2);
+  assert.deepEqual(imported.notes,layout.notes);
+  // An external reference is metadata only; even its URL is not consulted.
+  clip.media_reference={OTIO_SCHEMA:"ExternalReference.1",target_url:"https://example.invalid/no-fetch.wav"};
+  assert.equal(readOtio(doc,files).tracks[0].name,t.name);
+  assert.throws(()=>readOtio(doc,[]));
+  assert.throws(()=>readOtio(doc,[...files,...files]));
+  clip.effects=[{OTIO_SCHEMA:"LinearTimeWarp.1"}];
+  assert.throws(()=>readOtio(doc,files));
 });
 test("waveforms use both channels and stay bounded",()=>{
   const bins=Array.from(peakBins([[0,.3,.2,0],[0,.8,0,1.3]],2));
