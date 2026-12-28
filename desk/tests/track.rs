@@ -795,3 +795,89 @@ fn a_wrong_range_changes_nothing() {
         assert_eq!(r.show(), start, "{line}");
     }
 }
+
+#[test]
+fn sheets_preserve_exact_sources_and_group_intent() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "clear",
+            "Fixture 1",
+            "cyan 25",
+            "Store Palette Color 12",
+            "clear",
+            "Fixture 1",
+            "Color 12",
+            "Store Preset 200.1",
+            "Store Cue 1",
+            "clear",
+            "Group 201 Reference At 80",
+            "Store Cue 2",
+            "clear",
+            "Fixture 2",
+            "At 25",
+            "Store Cue 3",
+            "clear",
+            "Fixture None",
+        ],
+    );
+    let sheet = r.track(1, "cyan").unwrap();
+    let source = &sheet["cues"][0]["sources"][0][1];
+    assert_eq!(source["kind"], "preset", "sheet={sheet} show={}", r.show());
+    assert_eq!(source["number"], "200.1");
+    assert_eq!(source["linked"]["kind"], "palette");
+    assert_eq!(source["linked"]["number"], "12");
+    let dimmer = r.track(1, "dimmer").unwrap();
+    assert_eq!(dimmer["cues"][1]["sources"][0][1]["kind"], "group");
+    assert_eq!(dimmer["cues"][2]["sources"], json!([]));
+    let before = r.show();
+    let group = r.group_sheet(1).unwrap();
+    assert_eq!(group["rows"][0]["group"], 201);
+    assert_eq!(group["rows"][0]["cue"], "2");
+    assert_eq!(group["rows"][0]["members"], json!(["1", "2", "3"]));
+    run(&mut r, 0, &["Fixture 3 Thru 5", "Store Group 201"]);
+    let group = r.group_sheet(1).unwrap();
+    assert_eq!(group["rows"][0]["members"], json!(["3", "4", "5"]));
+    assert_ne!(before, r.show());
+}
+
+#[test]
+fn fixture_sheet_shows_output_and_current_programmer_without_writing() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &["Fixture 1 Thru 3", "At 80", "clear", "Fixture 2", "At 25"],
+    );
+    r.tick(0).unwrap();
+    let saved = r.show();
+    let sheet = r.fixture_sheet(true, true, 0).unwrap();
+    assert_eq!(sheet["rows"].as_array().unwrap().len(), 1);
+    let row = &sheet["rows"][0];
+    assert_eq!(row["number"], "2");
+    assert_eq!(row["values"]["dimmer"]["programmer"], 16384);
+    assert_eq!(row["values"]["dimmer"]["value"], 16384);
+    assert!(row["values"]["dimmer"]["sources"].is_array());
+    assert_eq!(r.show(), saved);
+    let all = r.fixture_sheet(false, false, 0).unwrap();
+    assert_eq!(all["rows"].as_array().unwrap().len(), 24);
+    let bar = Profile::loads(include_str!("../../profiles/generic-bar-12-rgb.json")).unwrap();
+    r.add_type("bar-12-rgb", bar).unwrap();
+    run(
+        &mut r,
+        0,
+        &["patch 31 bar-12-rgb 9.1", "Fixture 31.1 31.10"],
+    );
+    let cells = r.fixture_sheet(true, false, 0).unwrap();
+    let numbers: Vec<_> = cells["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["number"].as_str().unwrap())
+        .collect();
+    assert_eq!(numbers, ["31.1", "31.10"]);
+}

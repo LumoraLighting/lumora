@@ -1998,7 +1998,26 @@ fn desk(
                             .and_then(|why| why),
                         None => runner.why(&unit, 0),
                     },
-                    Call::Track(list, name) => runner.track(list, &name),
+                    Call::Track(list, attribute) => match user {
+                        Some((name, _, from)) => runner
+                            .as_user(&name, &from, false, |runner| runner.track(list, &attribute))
+                            .and_then(|track| track),
+                        None => runner.track(list, &attribute),
+                    },
+                    Call::FixtureSheet(selected, sources) => match user {
+                        Some((name, _, from)) => runner
+                            .as_user(&name, &from, false, |runner| {
+                                runner.fixture_sheet(selected, sources, 0)
+                            })
+                            .and_then(|sheet| sheet),
+                        None => runner.fixture_sheet(selected, sources, 0),
+                    },
+                    Call::GroupSheet(list) => match user {
+                        Some((name, _, from)) => runner
+                            .as_user(&name, &from, false, |runner| runner.group_sheet(list))
+                            .and_then(|sheet| sheet),
+                        None => runner.group_sheet(list),
+                    },
                     Call::Timeline(id) => runner.timeline_view(&id),
                     Call::Picture(number) => runner.picture(number, 0),
                     Call::App { key, want } => {

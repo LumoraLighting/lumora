@@ -511,6 +511,33 @@ passed. For the optional browser smoke test, build the desk and run
 replacement fixture; the remap was correctly refused. The revised browser
 test chooses explicit storage layers, refocuses the replacement fixtures and
 checks the remapped cue's dry output, including its fixed fixture. The Rust
-tests also cover both the safe refusal and the compatible remap. The revised
-browser run must pass in CI before approval. No real DMX or physical hardware
+tests also cover both the safe refusal and the compatible remap. Step 12 was approved and merged in PR #508. No real DMX or physical hardware
 was tested.
+
+
+### Sheet read models (Step 13, draft)
+
+- `GET /track/LIST/ATTRIBUTE` retains its existing set triples and adds stable
+  column IDs and per-cue `sources` pairs (column index, typed link), including
+  direct palettes, indirect palette links via presets, and group reference intent.
+- `GET /sheet/fixtures/all/values` or `selected/values`: physical-channel
+  attributes by fixture and cell, actual output value, current programmer value
+  (or null), physical range, selection and stable ID. Replace `values` with
+  `sources` for engine source explanations and programmer links.
+- `GET /sheet/groups/LIST`: authored rules in the current programmer and the
+  chosen cue list, current member numbers, group identity, attribute, recipe
+  intent and tracking shield indication. It does not convert fixture data.
+- The new endpoints are read-only and use the requesting user's seat. Fixture
+  rows are capped at 200 (64 with source details); the group view at 200 rules.
+  `more` reports omitted rows. The fixture view currently covers attributes
+  with physical channels, not a complete effect parameter editor. Source
+  explanations and output are sampled separately, not frame-atomic.
+- Tracking filters compute state across the complete cue list. Changes only
+  compares effective numeric values, and source identity when Sources is on.
+  Stored only includes explicit unchanged values and blocks. A selected edit
+  range may not span hidden cues; use All cues first. The ordinary tracking
+  scope still determines how an edit propagates after the selected cues.
+- Compact fixture rows compare displayed values, programmer values, fixture
+  type and visible source labels. Their member selection is a fixture selection,
+  not a new group reference. Only consecutive whole fixture numbers collapse
+  to a range; cells are exact strings.

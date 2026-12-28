@@ -25,8 +25,17 @@ function trackSheet(body, o) {
   which.ariaLabel = "What is shown";
   which.title = "Which values are shown";
   const whose = make("span");
+  const family = sheetSelect("Tracking attribute family", [["all", "All attributes"], ["dimmer", "Intensity"], ["position", "Position"], ["colour", "Color"], ["beam", "Beam"]]);
+  const filter = make("select");
+  filter.ariaLabel = "Tracking cue filter";
+  filter.append(new Option("All cues", "all"), new Option("Changes only", "changes"), new Option("Stored only", "stored"));
+  const sources = make("input");
+  sources.type = "checkbox";
+  sources.ariaLabel = "Show sources";
+  const sourceLabel = make("label", "row");
+  sourceLabel.append(sources, " Sources");
   const top = make("div", "row");
-  top.append(which, whose);
+  top.append(family, which, filter, sourceLabel, whose);
   const scroll = make("div", "scroll sheet");
   const head = make("div", "line head");
   const rows = make("div", "rows");
@@ -46,6 +55,7 @@ function trackSheet(body, o) {
   const release = button("Release", () => change("release"));
   release.title = "This cue lets go of it";
   const block = button("Block", () => {
+    if (!fresh()) return say("The sheet has changed; choose again after it refreshes.", true);
     if (sheet.only_shown) return say(NOT_HERE, true);
     send(inList(o, [`${block.dataset.word} ${sheet.cues[span()[0]].number} ${name} for ${chosenUnits()}`]), newGesture());
   });
@@ -61,7 +71,9 @@ function trackSheet(body, o) {
   let name = "dimmer";
   let sheet = null; // what Lumora told
   let also = []; // offsets and effect values that the list sets
-  let states = []; // for each cue and unit: [value, is it set there, preset], or null
+  let states = []; // for each cue and unit: [value, is it set there, preset, source], or null
+  let visible = []; // full cue indices, not a renumbered tracking list
+  let generation = 0;
   let picked = null; // { cue: id, last: id, from, to }: from cue to last, and columns
   let shown = "";
   let far = ""; // "" is as the list has it, or only, track, or the id of a cue
@@ -77,13 +89,19 @@ function trackSheet(body, o) {
   const isIn = (i) => { const [from, to] = columns(); return i >= from && i <= to; };
 
   const follow = () => {
-    let now = sheet.units.map(() => null);
-    states = sheet.cues.map((c) => {
-      now = now.map((v) => (v && v[0] !== null && !c.block ? [v[0], false, v[2]] : null));
-      for (const [i, v, preset] of c.set) now[i] = [v, true, preset];
-      return now;
-    });
+    states = trackedRows(sheet);
+    visible = visibleTrackRows(sheet, states, filter.value, sources.checked);
+    generation++;
   };
+  const filterChanged = () => {
+    picked = null;
+    far = "";
+    scroll.scrollTop = 0;
+    if (sheet) follow();
+    draw();
+  };
+  filter.addEventListener("change", filterChanged);
+  sources.addEventListener("change", filterChanged);
   /** The last row that has what row `from` has in column `i`. */
   const reach = (from, i) => {
     let last = from;
@@ -114,31 +132,35 @@ function trackSheet(body, o) {
     const lasts = upper < 0 || sheet.only_shown ? [] : sheet.units.map((_, i) => (isIn(i) ? Math.min(end(lower), reach(lower, i)) : -1));
     // Only what is in sight, as a show can have many cues.
     const first = Math.max(0, Math.floor(scroll.scrollTop / ROW) - 4);
-    const last = Math.min(states.length, first + Math.ceil(scroll.clientHeight / ROW) + 8);
+    const last = Math.min(visible.length, first + Math.ceil(scroll.clientHeight / ROW) + 8);
     const now = l().cue;
-    const all = JSON.stringify([first, last, picked, now, showing, far, l().cue_only, name, sheet]);
+    const all = JSON.stringify([first, last, picked, now, showing, far, l().cue_only, name, generation]);
+    scroll.classList.toggle("show-sources", sources.checked);
     if (all === shown) return;
     shown = all;
     scroll.style.setProperty("--units", sheet.units.length);
     head.replaceChildren(make("span", "cue", "Cue"), ...sheet.units.map((u) => make("span", "", u.number)));
-    rows.style.height = `${states.length * ROW}px`;
-    rows.replaceChildren(...states.slice(first, last).map((row, k) => {
-      const r = first + k;
+    rows.style.height = `${visible.length * ROW}px`;
+    rows.replaceChildren(...visible.slice(first, last).map((r, k) => {
+      const row = states[r];
       const c = sheet.cues[r];
       const e = make("div", `line${c.number === now ? " live" : ""}${c.block ? " block" : ""}`);
-      e.style.top = `${r * ROW}px`;
+      e.style.top = `${(first + k) * ROW}px`;
       const called = make("button", "cue", cueWords(c));
       called.type = "button";
       called.title = `${c.block ? "Blocked, so nothing goes on into it. " : ""}Choose all units in this cue`;
       called.dataset.at = r;
       e.append(called, ...row.map((state, i) => {
         const chosen = r >= upper && r <= lower && isIn(i);
-        const b = make("button", [state?.[1] ? "set" : "", state?.[2] ? "preset" : "", chosen ? "on" : "", r > lower && r <= lasts[i] ? "reached" : ""].join(" "), state ? words(state[0], i) : "");
+        const b = make("button", [state?.[1] ? "set" : "", (state?.[2] || state?.[3]) ? "preset" : "", chosen ? "on" : "", r > lower && r <= lasts[i] ? "reached" : ""].join(" "), state ? words(state[0], i) : "");
+        const source = sheetSourceText(state?.[3]) || (state?.[2] ? `Preset ${state[2]}` : "");
+        if (sources.checked && source) b.append(make("small", "sheet-source", source));
         b.type = "button";
         b.dataset.at = `${r} ${i}`;
         b.tabIndex = -1;
         b.ariaLabel = `Cue ${c.number}, unit ${sheet.units[i].number}, ${state ? words(state[0], i) : "nothing"}`;
-        if (state?.[2]) b.title = `From the preset ${state[2]}`;
+        if (source) b.title = source;
+        if (state) b.ariaLabel += `, ${state[1] ? "stored" : "tracked"}${source ? ", " + source : ""}`;
         return b;
       }));
       return e;
@@ -178,7 +200,7 @@ function trackSheet(body, o) {
     // What goes on into the cue can be blocked. Without any, what is the same as
     // before can go on again.
     const before = upper > 0 ? states[upper - 1].slice(from, to + 1) : [];
-    const same = (s, i) => s?.[1] && (s[0] === null ? !before[i] || before[i][0] === null : before[i] && before[i][0] === s[0] && before[i][2] === s[2]);
+    const same = (s, i) => s?.[1] && (s[0] === null ? !before[i] || before[i][0] === null : before[i] && before[i][0] === s[0] && before[i][2] === s[2] && JSON.stringify(before[i][3]) === JSON.stringify(s[3]));
     const open = chosen_.some((s) => s && !s[1]);
     block.dataset.word = open || !chosen_.some(same) ? "block" : "unblock";
     setText(block, open || !chosen_.some(same) ? "Block" : "Unblock");
@@ -210,12 +232,19 @@ function trackSheet(body, o) {
   /** Choose the cues from row `anchor` to row `r`, and show row `r`. */
   const choose = (r, from, to = from, anchor = r) => {
     if (!sheet?.cues[r] || !sheet.units[from] || !sheet.units[to]) return;
+    const at = visible.indexOf(r);
+    const anchorAt = visible.indexOf(anchor);
+    if (at < 0 || anchorAt < 0) return;
+    if (Math.abs(at - anchorAt) !== Math.abs(r - anchor)) {
+      say("This range includes hidden cues. Choose All cues before editing the whole range.", true);
+      return;
+    }
     const [cue, last] = [sheet.cues[anchor].id, sheet.cues[r].id];
     if ((cue !== last || picked?.cue !== cue || picked.last !== last) && far !== "only" && far !== "track") far = "";
     picked = { cue, last, from, to };
     form.hidden = false;
     paint();
-    scroll.scrollTop = Math.min(r * ROW, Math.max(scroll.scrollTop, (r + 2) * ROW - scroll.clientHeight));
+    scroll.scrollTop = Math.min(at * ROW, Math.max(scroll.scrollTop, (at + 2) * ROW - scroll.clientHeight));
     const wide = head.children[to + 1];
     const start = head.firstChild.offsetWidth;
     scroll.scrollLeft = Math.min(wide.offsetLeft - start, Math.max(scroll.scrollLeft, wide.offsetLeft + wide.offsetWidth - scroll.clientWidth));
@@ -226,6 +255,7 @@ function trackSheet(body, o) {
   const change = (to) => {
     const chosen = span();
     if (!chosen) return;
+    if (!fresh()) return say("The sheet has changed; choose again after it refreshes.", true);
     if (sheet.only_shown) return say(NOT_HERE, true);
     const [first, end_] = chosen.map((r) => sheet.cues[r].number);
     const cues = chosen[0] === chosen[1] ? first : `${first} thru ${end_}`;
@@ -247,7 +277,7 @@ function trackSheet(body, o) {
     if (!by || !span()) return;
     event.preventDefault();
     // As with units, a step from a range goes on from the end that was chosen last.
-    if (by[0]) choose(rowOf(picked.last) + by[0], picked.from, picked.to);
+    if (by[0]) choose(visible[visible.indexOf(rowOf(picked.last)) + by[0]], picked.from, picked.to);
     else choose(rowOf(picked.last), picked.to + by[1], picked.to + by[1], rowOf(picked.cue));
   });
 
@@ -293,28 +323,35 @@ function trackSheet(body, o) {
     rows.replaceChildren();
   };
   which.addEventListener("change", () => { look(which.value); draw(); which.blur(); });
+  family.addEventListener("change", () => { draw(); family.blur(); });
 
   let asked = ""; // what the sheet is of
+  let context = "";
   let busy = false;
   let since = 0;
+  const contextNow = () => JSON.stringify([state.opened, l().id, name, state.selection, state.programmers.find(p => p.chosen)?.number]);
+  const fresh = () => sheet && span() && asked === JSON.stringify([contextNow(), state.edits]);
   const get = async (key) => {
     busy = true;
     since = performance.now();
-    const of = name;
+    const of = name, list = l().id, opened = state.opened, requestedContext = context;
     try {
-      const answer = await (await fetch(`track/${l().id}/${name}`)).json();
+      const answer = await (await fetch(`track/${list}/${name}`)).json();
       // Another attribute may have been chosen since.
-      if (!answer.error && of === name) {
+      if (!answer.error && of === name && list === l().id && opened === state.opened && requestedContext === context && key === JSON.stringify([contextNow(), state.edits])) {
         also = answer.also;
         // The same units stay chosen when columns come and go.
-        const old = picked && [picked.from, picked.to].map((i) => sheet?.units[i]?.number);
+        const old = picked && [picked.from, picked.to].map((i) => sheet?.units[i]?.id ?? sheet?.units[i]?.number);
         sheet = answer;
         if (old) {
-          const [from, to] = old.map((n) => sheet.units.findIndex((u) => u.number === n));
+          const [from, to] = old.map((n) => sheet.units.findIndex((u) => (u.id ?? u.number) === n));
           picked = from < 0 || to < 0 ? null : { ...picked, from, to };
         }
         asked = key;
         follow();
+        // A selected row can stop matching a filter after an edit.
+        if (picked && (!span() || !visible.includes(rowOf(picked.cue)) || !visible.includes(rowOf(picked.last))
+            || Math.abs(visible.indexOf(rowOf(picked.cue)) - visible.indexOf(rowOf(picked.last))) !== Math.abs(rowOf(picked.cue) - rowOf(picked.last)))) picked = null;
       }
     } catch { /* The page says already that Lumora is not answering. */ }
     busy = false;
@@ -322,19 +359,30 @@ function trackSheet(body, o) {
   };
   const fill = filled(which, (a) => new Option(title(a), a));
   const draw = () => {
-    const all = [...state.attributes.map((a) => a.name), ...also];
+    const names = state.attributes.filter(a => family.value === "all" || a.family === family.value).map(a => a.name);
+    const all = [...names, ...also.filter(a => family.value === "all" || names.includes(a.split(".")[0]))];
     // When the list no longer sets an offset or effect value, back to what it is of.
     const [of] = name.split(".");
     if (all.length && !all.includes(name)) look(all.includes(of) ? of : all[0]);
+    which.disabled = !all.length;
+    if (!all.length) { head.hidden = rows.hidden = form.hidden = true; none.hidden = false; setText(none, "No attributes in this family."); return; }
     fill(all);
     if (which.value !== name) which.value = name;
-    const key = JSON.stringify([l().id, name, state.edits, state.selection]);
+    const nextContext = contextNow();
+    if (context !== nextContext) {
+      context = nextContext;
+      picked = sheet = null;
+      form.hidden = true;
+      head.replaceChildren(); rows.replaceChildren();
+      asked = shown = "";
+    }
+    const key = JSON.stringify([nextContext, state.edits]);
     if (key !== asked && !busy && performance.now() - since > FRESH) get(key);
     if (!sheet) return;
     const chosen = state.selection.length > 0;
-    setText(whose, `${chosen ? "What is selected" : "All that the list sets"}${sheet.more ? `, the first ${sheet.units.length}` : ""}`);
-    none.hidden = sheet.cues.length > 0 && sheet.units.length > 0;
-    setText(none, !sheet.cues.length ? "No cues yet." : chosen ? `What is selected has no ${title(name).toLowerCase()}.` : `No cue sets ${title(name).toLowerCase()}. Select units to see ${sheet.only_shown ? "it" : "and set it"}.`);
+    setText(whose, `${chosen ? "Selected fixtures" : "Fixtures in list"} · ${visible.length}/${sheet.cues.length} cues${sheet.more ? ` · first ${sheet.units.length} fixtures` : ""}`);
+    none.hidden = sheet.cues.length > 0 && sheet.units.length > 0 && visible.length > 0;
+    setText(none, !sheet.cues.length ? "No cues yet." : sheet.units.length && !visible.length ? "No cues match this filter." : chosen ? `What is selected has no ${title(name).toLowerCase()}.` : `No cue sets ${title(name).toLowerCase()}. Select units to see ${sheet.only_shown ? "it" : "and set it"}.`);
     head.hidden = rows.hidden = !none.hidden;
     if (!none.hidden) { picked = null; form.hidden = true; }
     paint();

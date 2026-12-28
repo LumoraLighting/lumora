@@ -42,7 +42,7 @@ const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 26] = [
+const FILES: [(&str, &str, &str); 27] = [
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
@@ -51,6 +51,7 @@ const FILES: [(&str, &str, &str); 26] = [
     ("/press.js", SCRIPT, include_str!("../ui/press.js")),
     ("/apps.js", SCRIPT, include_str!("../ui/apps.js")),
     ("/why.js", SCRIPT, include_str!("../ui/why.js")),
+    ("/sheets.js", SCRIPT, include_str!("../ui/sheets.js")),
     ("/track.js", SCRIPT, include_str!("../ui/track.js")),
     ("/macros.js", SCRIPT, include_str!("../ui/macros.js")),
     ("/keys.js", SCRIPT, include_str!("../ui/keys.js")),
@@ -108,6 +109,8 @@ pub enum Call {
     Why(String),
     /// The track sheet of a list, by its id, for an attribute.
     Track(u64, String),
+    FixtureSheet(bool, bool),
+    GroupSheet(u64),
     /// What the timeline with this id holds.
     Timeline(String),
     /// The light now with the values of the programmer with this number on top.
@@ -297,6 +300,8 @@ fn only_reads(call: &Call) -> bool {
                 | Call::Shows
                 | Call::Why(_)
                 | Call::Track(..)
+                | Call::FixtureSheet(..)
+                | Call::GroupSheet(_)
                 | Call::Timeline(_)
                 | Call::Picture(_)
                 | Call::ExportMvr
@@ -682,7 +687,7 @@ fn needed(method: &str, path: &str) -> Option<Option<Right>> {
         ("GET", "/state" | "/actions" | "/changes" | "/mvr") => look,
         ("GET", _) if path.starts_with("/state?since=") => look,
         ("GET", _)
-            if ["/why/", "/track/", "/programmer/", "/timeline/"]
+            if ["/why/", "/track/", "/programmer/", "/timeline/", "/sheet/"]
                 .iter()
                 .any(|p| path.starts_with(p)) =>
         {
@@ -973,6 +978,21 @@ fn respond(
         ["GET", path, _] if path.starts_with("/programmer/") => {
             match path["/programmer/".len()..].parse() {
                 Ok(number) => result(handle(Ask::Call(Call::Picture(number)))),
+                Err(_) => refuse("404 Not Found"),
+            }
+        }
+        ["GET", path, _] if path.starts_with("/sheet/fixtures/") => {
+            match &path["/sheet/fixtures/".len()..] {
+                "all/values" => result(handle(Ask::Call(Call::FixtureSheet(false, false)))),
+                "all/sources" => result(handle(Ask::Call(Call::FixtureSheet(false, true)))),
+                "selected/values" => result(handle(Ask::Call(Call::FixtureSheet(true, false)))),
+                "selected/sources" => result(handle(Ask::Call(Call::FixtureSheet(true, true)))),
+                _ => refuse("404 Not Found"),
+            }
+        }
+        ["GET", path, _] if path.starts_with("/sheet/groups/") => {
+            match path["/sheet/groups/".len()..].parse() {
+                Ok(list) => result(handle(Ask::Call(Call::GroupSheet(list)))),
                 Err(_) => refuse("404 Not Found"),
             }
         }

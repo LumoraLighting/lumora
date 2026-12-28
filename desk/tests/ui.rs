@@ -244,6 +244,8 @@ fn server_answers_its_own_page_only() {
     let port = listener.local_addr().unwrap().port();
     serve(listener, |call| match call {
         Call::State => Ok(json!({"n": 1})),
+        Call::FixtureSheet(selected, sources) => Ok(json!([selected, sources])),
+        Call::GroupSheet(list) => Ok(json!([list])),
         Call::Command { lines, gesture } if lines != ["bad"] => Ok(json!([lines, gesture])),
         Call::Pages { known, pages } => Ok(json!([known, pages[0].name])),
         Call::Mvr { file } => Ok(json!(file.len())),
@@ -281,6 +283,11 @@ fn server_answers_its_own_page_only() {
         ("/canvas", "<title>Lumora</title>"),
         ("/theme.css", "text/css"),
         ("/symbols.js", "text/javascript"),
+        ("/sheets.js", "text/javascript"),
+        ("/sheet/fixtures/selected/sources", "[true,true]"),
+        ("/sheet/fixtures/all/values", "[false,false]"),
+        ("/sheet/fixtures/invalid/values", "404"),
+        ("/sheet/groups/2", "[2]"),
         ("/state", "{\"n\":1}"),
         ("/nothing", "404"),
         ("/../Cargo.toml", "404"),

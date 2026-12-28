@@ -4696,6 +4696,16 @@ const parts = {
     },
   },
 
+  fixture_sheet: {
+    name: "Fixture sheet", about: "Live fixture values and programmer data, with compact ranges", group: LIGHT, size: [800, 420],
+    make: fixtureSheet,
+  },
+
+  group_sheet: {
+    name: "Group sheet", about: "Authored group references in the programmer and a cue list", group: CUES, size: [800, 420], list: true,
+    make: groupSheet,
+  },
+
   track: {
     name: "Track sheet", about: "What every cue of a list does to each unit. Press a value to change it in the cue", group: CUES, size: [760, 420], list: true,
     make: trackSheet,

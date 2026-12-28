@@ -6595,6 +6595,164 @@ impl Runner {
         track::view(&self.editor, list, attribute)
     }
 
+    /// A bounded, read-only snapshot of actual fixture output and the current
+    /// user's own programmer. Cell identities and fixture numbers stay strings.
+    pub fn fixture_sheet(
+        &self,
+        selected: bool,
+        sources: bool,
+        now_us: i64,
+    ) -> Result<Value, String> {
+        let Answer::Values { output, .. } = self.link.ask(Ask::Values, now_us)? else {
+            return Err(ODD.into());
+        };
+        let details = if sources {
+            Some((self.look(now_us)?, self.running(now_us)?))
+        } else {
+            None
+        };
+        let selection: BTreeSet<&str> =
+            self.editor.selection().iter().map(String::as_str).collect();
+        let hand = self.editor.hands().0.get(&self.editor.hand());
+        let mut rows = Vec::new();
+        let mut columns = BTreeMap::new();
+        let mut more = 0;
+        let limit = if sources { 64 } else { track::MOST };
+        for (number, unit) in self.editor.patch() {
+            let id = &unit.fixture;
+            let Some(profile) = self.editor.profile(id) else {
+                continue;
+            };
+            let mut cells = BTreeMap::<Option<u64>, Vec<_>>::new();
+            for a in profile.attributes() {
+                let (name, cell) = cells::plain(&a.name);
+                let row_id = cells::id(id, cell);
+                if selected
+                    && !selection.contains(id.as_str())
+                    && !selection.contains(row_id.as_str())
+                {
+                    continue;
+                }
+                cells.entry(cell).or_default().push((name, a));
+            }
+            if cells.is_empty() {
+                continue;
+            }
+            let why_rows = if let Some((look, running)) = &details {
+                if rows.len() < limit {
+                    let Answer::Why(all) = self.link.ask(Ask::Why(id.clone()), now_us)? else {
+                        return Err(ODD.into());
+                    };
+                    why::view(
+                        &self.editor,
+                        look,
+                        (id, None),
+                        &all,
+                        (running, self.left_out()),
+                    )
+                    .into_iter()
+                    .filter_map(|row| Some((row["attribute"].as_str()?.to_owned(), row)))
+                    .collect::<BTreeMap<_, _>>()
+                } else {
+                    BTreeMap::new()
+                }
+            } else {
+                BTreeMap::new()
+            };
+            for (cell, attrs) in cells {
+                if rows.len() >= limit {
+                    more += 1;
+                    continue;
+                }
+                let row_id = cells::id(id, cell);
+                let mut values = BTreeMap::new();
+                for (name, a) in attrs {
+                    columns.insert(name.clone(), group_of(&name));
+                    let entry = hand.and_then(|h| h.values.get(&(id.clone(), a.name.clone())));
+                    let mut data = json!({
+                        "value": output.get(id, &a.name).map(u64::from).unwrap_or(a.default),
+                        "physical": profile.physical(&a.name).map(why::physical),
+                        "programmer": entry.map(|e| e.value),
+                    });
+                    if let Some(w) = why_rows.get(&a.name) {
+                        data["sources"] = w["sources"].clone();
+                        data["then"] = w["then"].clone();
+                    }
+                    if sources {
+                        if let Some(link) = entry.and_then(|e| e.preset.as_deref()) {
+                            data["programmer_source"] = track::source(
+                                self.editor.show(),
+                                &(id.clone(), a.name.clone()),
+                                link,
+                            );
+                        }
+                    }
+                    values.insert(name, data);
+                }
+                let called = cell.map_or_else(|| number.to_string(), |c| format!("{number}.{c}"));
+                rows.push(json!({"id": &row_id, "number": called, "type": unit.kind,
+                    "selected": selection.contains(row_id.as_str()) || selection.contains(id.as_str()),
+                    "values": values}));
+            }
+        }
+        let attributes: Vec<_> = columns
+            .into_iter()
+            .map(|(name, family)| json!({"name": name, "family": family}))
+            .collect();
+        Ok(
+            json!({"rows": rows, "attributes": attributes, "more": more, "programmer": self.editor.hand()}),
+        )
+    }
+
+    /// Show authored group recipes instead of confusing their compiled fixture
+    /// values with the group reference. No mutation or re-resolution here.
+    pub fn group_sheet(&self, list: u64) -> Result<Value, String> {
+        let show = self.editor.show();
+        let cues = &show.lists.get(&list).ok_or("the list is gone")?.cues;
+        let recipes = &show.group_recipes;
+        let mut rows = Vec::new();
+        let mut more = 0;
+        let mut push = |cue: Option<&str>, id: &str, shield: bool| {
+            let Some(rule) = recipes.rules.get(id) else {
+                return;
+            };
+            let Some(group) = show.groups.get(&rule.group) else {
+                return;
+            };
+            if rows.len() >= track::MOST {
+                more += 1;
+                return;
+            }
+            let members: Vec<_> = group
+                .holds
+                .iter()
+                .filter_map(|id| self.editor.number(id))
+                .collect();
+            rows.push(json!({
+                "id": id, "cue": cue, "group_id": rule.group,
+                "group": group.about.number, "name": group.about.name,
+                "members": members, "attribute": rule.attribute, "intent": rule.value,
+                "source": track::source(show, &(String::new(), rule.attribute.clone()), id),
+                "shield": shield,
+            }));
+        };
+        let hand = self.editor.hands().0.get(&self.editor.hand());
+        for id in hand.into_iter().flat_map(|h| &h.recipes) {
+            push(None, id, false);
+        }
+        for cue in cues.order() {
+            let data = recipes.cue_data(list, &cue);
+            let number = cues.number(&cue).ok();
+            for id in data.ids {
+                push(number, &id, false);
+            }
+            for id in data.shields.keys() {
+                push(number, id, true);
+            }
+        }
+        Ok(json!({"rows": rows, "more": more, "programmer": self.editor.hand()}))
+    }
+
     fn why_text(&self, words: &str, now_us: i64) -> Result<String, String> {
         let words: Vec<&str> = words.split_whitespace().collect();
         let (which, only) = match words[..] {
@@ -7119,6 +7277,7 @@ impl Runner {
             });
             json!({
                 "name": name,
+                "family": group_of(name),
                 "physical": physical.map(why::physical),
                 "offset": offset.map(|(by, _)| by),
                 "offset_mixed": offset.is_some_and(|(_, mixed)| mixed),

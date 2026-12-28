@@ -11,9 +11,10 @@ jobs:
         with:
           persist-credentials: false
       - run: bash test.sh
+      - run: node --test tools/step13-sheets-test.cjs
       - name: Install browser test dependency
         run: npm install --prefix "$RUNNER_TEMP/lumora-browser" --no-audit --no-fund --save-exact playwright@1.62.1
-      - name: Step 12 browser dry run
+      - name: Step 12 and Step 13 browser dry runs
         env:
           NODE_PATH: ${{ runner.temp }}/lumora-browser/node_modules
         run: |
@@ -23,3 +24,4 @@ jobs:
             "$RUNNER_TEMP/lumora-browser/node_modules/.bin/playwright" install chromium
           fi
           node tools/step12-browser.cjs
+          node tools/step13-browser.cjs
