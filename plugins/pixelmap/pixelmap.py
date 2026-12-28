@@ -17,13 +17,16 @@ import socket
 import time
 
 if __package__:
-    from . import psn, gpu, media_ingest
+    from . import psn, gpu, media_ingest, distributed
 else:
-    import psn, gpu, media_ingest
+    import psn, gpu, media_ingest, distributed
 
 MAX_PIXELS = 1024
 MAX_PREVIEW = 512
 MAX_KEYS = 4096
+MAX_DISTRIBUTED_PIXELS = distributed.MAX_PIXELS
+MAX_DISTRIBUTED_KEYS = MAX_DISTRIBUTED_PIXELS * 4
+DISTRIBUTED_SETTINGS_RESERVE = 2200
 MAX_PACKET = 240 * 1024  # wire limit is 256 KiB
 MAX_LAYERS = 16
 MAX_STRIPS = 32
@@ -208,21 +211,21 @@ def calibrated_channels(matrix, attributes, inverted, cell, required):
     return tuple(available[name] for name, _ in matrix)
 
 
-def targets(items, rig):
+def targets(items, rig, limit=MAX_PIXELS):
     result = []
-    for item in array(items, 1, MAX_PIXELS):
+    for item in array(items, 1, limit):
         obj(item, ("id", "first", "count"), ("id",))
         unit = item["id"]
         if not isinstance(unit, str) or unit not in rig:
             raise ValueError("a mapped fixture ID is not in this rig")
         if "first" in item or "count" in item:
             first = integer(item.get("first"), 1, 1000000)
-            count = integer(item.get("count"), 1, MAX_PIXELS)
+            count = integer(item.get("count"), 1, limit)
             result.extend((unit, i) for i in range(first, first + count))
         else:
             result.append((unit, None))
-        if len(result) > MAX_PIXELS:
-            raise ValueError(f"at most {MAX_PIXELS} pixels")
+        if len(result) > limit:
+            raise ValueError(f"at most {limit} pixels")
     return result
 
 
@@ -302,8 +305,43 @@ def parse_places(raw, ids):
     return result
 
 
+def parse_layers(raw_layers):
+    layers = []
+    for layer in array(raw_layers, 1, MAX_LAYERS):
+        obj(layer, ("kind", "a", "b", "axis", "scale", "speed", "width",
+                    "opacity", "blend", "mask", "raster"), ("kind",))
+        kind = choice(layer["kind"], ("solid", "gradient", "checker", "band", "raster", "stream"))
+        raster = None
+        if kind == "raster":
+            raster = parse_raster(layer.get("raster"))
+        elif "raster" in layer:
+            raise ValueError("raster data requires a raster layer")
+        a = vector(layer.get("a", [0, 0, 0, 0]) if kind in ("raster", "stream") else layer.get("a"), 4)
+        b = vector(layer.get("b", [0, 0, 0, 0]), 4)
+        axis = ("x", "y", "z").index(choice(layer.get("axis", "x"), ("x", "y", "z")))
+        scale = integer(layer.get("scale", 4), 1, 128)
+        speed = num(layer.get("speed", .2), -8, 8)
+        width = num(layer.get("width", .2), .001, 1)
+        mask = None
+        if "mask" in layer:
+            area = obj(layer["mask"], ("min", "max", "travel", "period"), ("min", "max"))
+            lo, hi = vector(area["min"], 3), vector(area["max"], 3)
+            if any(a > b for a, b in zip(lo, hi)):
+                raise ValueError("mask min exceeds max")
+            travel = vector(area.get("travel", [0, 0, 0]), 3, -1, 1)
+            period = num(area.get("period", 1), .1, 3600)
+            mask = (lo, hi, travel, period)
+        layers.append(Layer(kind, a, b, axis, scale, speed, width,
+                            num(layer.get("opacity", 1), 0, 1),
+                            choice(layer.get("blend", "over"), ("over", "add", "multiply", "max")), mask, raster))
+    return tuple(layers)
+
+
 def make_plan(mapping, raw_rig):
     obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform", "renderer", "stream_input"), ("strips", "layers"))
+    renderer = choice(mapping.get("renderer", "cpu"), ("cpu", "gpu", "distributed"))
+    pixel_limit = MAX_DISTRIBUTED_PIXELS if renderer == "distributed" else MAX_PIXELS
+    key_limit = MAX_DISTRIBUTED_KEYS if renderer == "distributed" else MAX_KEYS
     rig = {u["id"]: u for u in raw_rig}
     types = mapping.get("types", {})
     if not isinstance(types, dict) or len(types) > 32:
@@ -320,7 +358,7 @@ def make_plan(mapping, raw_rig):
     for strip in array(mapping["strips"], 1, MAX_STRIPS):
         obj(strip, ("targets", "origin", "end", "columns", "serpentine",
                     "reverse", "rotate", "mirror_x", "mirror_y", "points", "follow"), ("targets",))
-        ordered = targets(strip["targets"], rig)
+        ordered = targets(strip["targets"], rig, pixel_limit)
         explicit, follow = None, None
         if "follow" in strip:
             if set(strip) != {"targets", "follow"} or any(cell is not None for _, cell in ordered):
@@ -372,42 +410,17 @@ def make_plan(mapping, raw_rig):
                 channels = calibrated_channels(matrix, attributes, inverted, cell, channels)
             pixels.append(Pixel(unit, cell, xyz, channels, complement, gamma, cap, follow,
                                 matrix, inverted))
-            if len(pixels) > MAX_PIXELS:
-                raise ValueError(f"at most {MAX_PIXELS} pixels")
-    layers = []
-    for layer in array(mapping["layers"], 1, MAX_LAYERS):
-        obj(layer, ("kind", "a", "b", "axis", "scale", "speed", "width",
-                    "opacity", "blend", "mask", "raster"), ("kind",))
-        kind = choice(layer["kind"], ("solid", "gradient", "checker", "band", "raster", "stream"))
-        raster = None
-        if kind == "raster":
-            raster = parse_raster(layer.get("raster"))
-        elif "raster" in layer:
-            raise ValueError("raster data requires a raster layer")
-        a = vector(layer.get("a", [0, 0, 0, 0]) if kind in ("raster", "stream") else layer.get("a"), 4)
-        b = vector(layer.get("b", [0, 0, 0, 0]), 4)
-        axis = ("x", "y", "z").index(choice(layer.get("axis", "x"), ("x", "y", "z")))
-        scale = integer(layer.get("scale", 4), 1, 128)
-        speed = num(layer.get("speed", .2), -8, 8)
-        width = num(layer.get("width", .2), .001, 1)
-        mask = None
-        if "mask" in layer:
-            area = obj(layer["mask"], ("min", "max", "travel", "period"), ("min", "max"))
-            lo, hi = vector(area["min"], 3), vector(area["max"], 3)
-            if any(a > b for a, b in zip(lo, hi)):
-                raise ValueError("mask min exceeds max")
-            travel = vector(area.get("travel", [0, 0, 0]), 3, -1, 1)
-            period = num(area.get("period", 1), .1, 3600)
-            mask = (lo, hi, travel, period)
-        layers.append(Layer(kind, a, b, axis, scale, speed, width,
-                            num(layer.get("opacity", 1), 0, 1),
-                            choice(layer.get("blend", "over"), ("over", "add", "multiply", "max")), mask, raster))
-    if follow_ids or any(layer.kind == "stream" for layer in layers):
-        limit = FOLLOW_MAPPING_BYTES if follow_ids else STREAM_MAPPING_BYTES
+            if len(pixels) > pixel_limit:
+                raise ValueError(f"at most {pixel_limit} pixels")
+    layers = parse_layers(mapping["layers"])
+    if follow_ids or any(layer.kind == "stream" for layer in layers) or renderer == "distributed":
+        limit = FOLLOW_MAPPING_BYTES if follow_ids else STREAM_MAPPING_BYTES if any(layer.kind == "stream" for layer in layers) else 7600
+        if renderer == "distributed":
+            limit = max(1000, limit-DISTRIBUTED_SETTINGS_RESERVE)
         if len(json.dumps(mapping, separators=(",", ":"), ensure_ascii=False).encode()) > limit:
-            raise ValueError(f"live source mappings must fit within {limit} bytes")
+            raise ValueError(f"live/distributed mapping must fit within {limit} bytes")
     # Explicit bound also for a single transaction with both values and gone.
-    if sum(c is not None for p in pixels for c in p.channels) > MAX_KEYS:
+    if sum(c is not None for p in pixels for c in p.channels) > key_limit:
         raise ValueError("too many destination attributes")
     bindings = mapping.get("tracking", {})
     if not isinstance(bindings, dict) or set(bindings) - follow_ids:
@@ -425,7 +438,7 @@ def make_plan(mapping, raw_rig):
     if stream_input == "tcp" and not any(layer.kind == "stream" for layer in layers):
         raise ValueError("Native TCP input requires a stream layer")
     return Plan(tuple(pixels), tuple(layers), tuple(sorted(follow_ids)), tuple(sorted(bindings.items())),
-                axes, offset, choice(mapping.get("renderer", "cpu"), ("cpu", "gpu")), stream_input)
+                axes, offset, renderer, stream_input)
 
 
 def raster_index(xyz, w, h):
@@ -436,18 +449,22 @@ def raster_index(xyz, w, h):
     return row * w + col
 
 
-def gpu_media_rows(plan, positions, source):
+def media_rows(layers, positions, linear, source):
     shapes = [(source if layer.kind == "stream" else layer.raster)
-              for layer in plan.layers if layer.kind in ("raster", "stream")]
+              for layer in layers if layer.kind in ("raster", "stream")]
     if not shapes:
         return None
     shapes = [raster[:2] if raster is not None else None for raster in shapes]
     unique = set(shapes) - {None}
     result = []
-    for pixel, (xyz, inside) in zip(plan.pixels, positions):
+    for flag, (xyz, inside) in zip(linear, positions):
         indexes = {shape: raster_index(xyz, *shape) for shape in unique} if inside else {}
-        result.append((pixel.spectra is not None, tuple(indexes.get(shape, 0xffffffff) for shape in shapes)))
+        result.append((flag, tuple(indexes.get(shape, 0xffffffff) for shape in shapes)))
     return result
+
+
+def gpu_media_rows(plan, positions, source):
+    return media_rows(plan.layers, positions, [p.spectra is not None for p in plan.pixels], source)
 
 
 def sample(layer, xyz, seconds, source=None, linear=False):
@@ -497,28 +514,28 @@ def position(pixel, places):
     return tuple(clamp(v) for v in world), all(-1e-9 <= v <= 1 + 1e-9 for v in world)
 
 
-def gpu_rows(plan, positions, seconds):
+def procedural_rows(layers, positions, seconds):
     # Decide discontinuous cases in double precision exactly as CPU rendering
     # does. GPU performs continuous gradient sampling and all layer blending.
     rows = []
-    maskless = all(layer.mask is None for layer in plan.layers)
-    binary = [(1 << i, layer) for i, layer in enumerate(plan.layers)
+    maskless = all(layer.mask is None for layer in layers)
+    binary = [(1 << i, layer) for i, layer in enumerate(layers)
               if layer.kind in ("checker", "band")]
-    all_enabled = (1 << len(plan.layers)) - 1
+    all_enabled = (1 << len(layers)) - 1
     for xyz, inside in positions:
-        enabled = (all_enabled if maskless else sum(1 << i for i, layer in enumerate(plan.layers)
+        enabled = (all_enabled if maskless else sum(1 << i for i, layer in enumerate(layers)
                                                     if visible(layer, xyz, seconds))) if inside else 0
         choices = sum(bit for bit, layer in binary if enabled & bit and sample_mix(layer, xyz, seconds))
         rows.append((xyz, enabled, choices))
     return rows
 
 
-def compose_cpu(plan, pixel, xyz, inside, seconds, source):
+def compose_cpu(layers, linear, xyz, inside, seconds, source):
     result = (0., 0., 0., 0.)
-    for layer in plan.layers if inside else ():
+    for layer in layers if inside else ():
         if not visible(layer, xyz, seconds):
             continue
-        src, alpha = sample(layer, xyz, seconds, source, pixel.spectra is not None)
+        src, alpha = sample(layer, xyz, seconds, source, linear)
         blend = {
             "over": lambda d, s: s, "add": lambda d, s: clamp(d + s),
             "multiply": lambda d, s: d * s, "max": max,
@@ -528,23 +545,36 @@ def compose_cpu(plan, pixel, xyz, inside, seconds, source):
     return result
 
 
-def render(plan, seconds, source=None, places=None, compositor=None):
+def gpu_rows(plan, positions, seconds):
+    return procedural_rows(plan.layers, positions, seconds)
+
+
+def compose_linear(layers, positions, linear, seconds, source, compositor=None):
+    """RGBW composition without fixture identities or final output encoding."""
+    if len(positions) != len(linear):
+        raise ValueError("pixel position/colour-space count mismatch")
+    if compositor is not None:
+        rows = procedural_rows(layers, positions, seconds)
+        media = media_rows(layers, positions, linear, source)
+        result = compositor.compose(rows, media, source) if media is not None else compositor.compose(rows)
+    else:
+        result = [compose_cpu(layers, flag, xyz, inside, seconds, source)
+                  for flag, (xyz, inside) in zip(linear, positions)]
+    return distributed.valid_colours(result,len(positions))
+
+
+def render(plan, seconds, source=None, places=None, compositor=None, coordinator=None):
     """A 16-bit fixture-attribute frame and a bounded preview, for one explicit time."""
     seconds = num(seconds, -1e12, 1e12)
     values, preview = {}, []
     positions = [position(pixel, places) for pixel in plan.pixels]
-    if compositor is not None:
-        if any(pixel.gamma < 1 for pixel in plan.pixels):
-            raise ValueError("GPU compositor requires gamma >= 1")
-        rows = gpu_rows(plan, positions, seconds)
-        media = gpu_media_rows(plan, positions, source)
-        composed = compositor.compose(rows, media, source) if media is not None else compositor.compose(rows)
-        if len(composed) != len(plan.pixels) or any(len(row) != 4 or any(
-                not math.isfinite(v) or not 0 <= v <= 1 for v in row) for row in composed):
-            raise ValueError("invalid GPU output")
+    linear = [pixel.spectra is not None for pixel in plan.pixels]
+    if coordinator is not None:
+        composed = distributed.valid_colours(coordinator.compose(positions,linear,seconds,source),len(positions))
     else:
-        composed = [compose_cpu(plan, pixel, xyz, inside, seconds, source)
-                    for pixel, (xyz, inside) in zip(plan.pixels, positions)]
+        if compositor is not None and any(pixel.gamma < 1 for pixel in plan.pixels):
+            raise ValueError("GPU compositor requires gamma >= 1")
+        composed = compose_linear(plan.layers, positions, linear, seconds, source, compositor)
     for pixel, (xyz, _), result in zip(plan.pixels, positions, composed):
         # Calibrated types use a linear RGB basis exported from Spectra data.
         # The white plane is achromatic input, not a bypass of calibration.
@@ -595,7 +625,7 @@ def rig_summary(rig):
             whole = False
         if whole or cells:
             result.append({"id": unit["id"], "number": unit["number"], "whole": whole, "kind": unit.get("kind", ""),
-                           "cells": sorted(set(cells))[:MAX_PIXELS]})
+                           "cells": sorted(set(cells))[:MAX_DISTRIBUTED_PIXELS]})
         if len(result) >= 96:
             break
     # Show's 64 KiB limit includes preview and metadata; trim the catalogue.
@@ -699,7 +729,7 @@ def tracking_request(raw, token):
 
 
 class Session:
-    def __init__(self, token=lambda: secrets.token_hex(16), receiver=None, gpu_factory=gpu.Worker, media_receiver=None):
+    def __init__(self, token=lambda: secrets.token_hex(16), receiver=None, gpu_factory=gpu.Worker, media_receiver=None, distributed_factory=distributed.Coordinator):
         self.token = token
         self.signature = None
         self.arm = None
@@ -723,8 +753,15 @@ class Session:
         self.use_gpu = False
         self.pending_gpu = False
         self.renderer_reason = None
+        self.distributed_factory = distributed_factory
+        self.coordinator = None
+        self.distributed_token = None
+        self.distributed_request = None
+        self.distributed_error = None
+        self.distributed_ready = False
 
     def close(self):
+        self.stop_distribution()
         if self.media_receiver is not None:
             self.media_receiver.close()
         if self.gpu_worker is not None:
@@ -751,6 +788,37 @@ class Session:
             self.use_gpu = True
         except Exception:
             self.renderer_reason = "GPU unavailable; CPU selected (reapply to retry or restart plugin)"
+
+    def stop_distribution(self, rotate=False):
+        if self.coordinator is not None:
+            self.coordinator.close()
+        self.coordinator = None
+        self.distributed_request = None
+        self.distributed_ready = False
+        self.distributed_token = self.token() if rotate else None
+
+    def update_distribution(self, settings, mapping):
+        if not self.plan or self.plan.renderer != "distributed":
+            return
+        try:
+            requested = distributed.request(settings.get("_session_workers"),self.distributed_token,len(self.plan.pixels))
+            if self.distributed_request is not None and requested != self.distributed_request:
+                self.stop_distribution(rotate=True)
+                self.arm = self.token()
+                return
+            if requested is None or self.coordinator is not None or self.held:
+                return
+            # Never run connection setup while a previous mapping owns keys.
+            self.arm = self.token()
+            self.distributed_request = requested
+            self.coordinator = self.distributed_factory()
+            self.coordinator.configure(requested,mapping["layers"],len(self.plan.pixels),
+                                       allow_gpu=all(pixel.gamma>=1 for pixel in self.plan.pixels))
+            self.distributed_error = None
+        except Exception:
+            self.stop_distribution(rotate=True)
+            self.arm = self.token()
+            self.distributed_error = "Worker pairing, setup or configuration failed; reconnect explicitly"
 
     def stop_media(self):
         if self.media_receiver is not None:
@@ -850,6 +918,8 @@ class Session:
         if signature != self.signature:
             self.signature = signature
             self.arm = self.token()
+            self.stop_distribution()
+            self.distributed_error = None
             self.stop_media()
             self.media_error = None
             self.geometry.reset()
@@ -871,12 +941,15 @@ class Session:
                 keys, _ = render(self.plan, 0)
                 packet(dict.fromkeys(keys, 65535), {})
                 self.select_renderer()
+                if self.plan.renderer == "distributed":
+                    self.distributed_token = self.token()
             except (ValueError, TypeError) as error:
                 self.plan = None
                 self.error = str(error)
         if self.pending_gpu and not self.held:
             self.arm = self.token()
             self.select_renderer()
+        self.update_distribution(settings,mapping)
         requires_source = self.update_source(settings, seconds)
         requires_geometry = bool(self.plan and self.plan.desk_ids)
         if requires_geometry and self.geometry.step(settings.get("_session_geometry"), seconds):
@@ -888,7 +961,21 @@ class Session:
         if not source_ready and settings.get("_session_arm") == self.arm:
             self.arm = self.token()
         places = {**(self.geometry.frame or {}), **(self.tracking.frame or {})}
-        if self.plan and self.use_gpu:
+        if self.plan and self.coordinator is not None and (source_ready or not self.held):
+            try:
+                values, preview = render(self.plan, seconds, self.source.frame, places, coordinator=self.coordinator)
+                self.distributed_ready = True
+            except Exception:
+                # All or nothing: no shard has any path to the engine. Release
+                # now rather than delaying release with a replacement CPU frame.
+                self.stop_distribution(rotate=True)
+                self.distributed_error = "Incomplete, invalid or late distributed frame; output released; reconnect explicitly"
+                self.arm = self.token()
+                values, preview = {}, []
+        elif self.plan and self.plan.renderer == "distributed" and self.held:
+            # A stopped worker session or lost source must release without a CPU render.
+            values, preview = {}, []
+        elif self.plan and self.use_gpu:
             try:
                 values, preview = render(self.plan, seconds, self.source.frame, places, self.gpu_worker)
             except Exception:
@@ -902,7 +989,12 @@ class Session:
         if self.was_armed and settings.get("_session_arm") != self.arm:
             # Release invalidates the previously accepted capability as well.
             self.arm = self.token()
-        armed = bool(self.plan and not self.pending_gpu and source_ready and settings.get("_session_arm") == self.arm)
+        requires_distribution = bool(self.plan and self.plan.renderer == "distributed")
+        if requires_distribution and not self.distributed_ready and settings.get("_session_arm") == self.arm:
+            self.arm = self.token()
+        armed = bool(self.plan and not self.pending_gpu and source_ready
+                     and (not requires_distribution or self.distributed_ready)
+                     and settings.get("_session_arm") == self.arm)
         wanted = values if armed else {}
         try:
             change = packet(wanted, self.held)
@@ -914,11 +1006,16 @@ class Session:
             change = packet(wanted, self.held)
         self.was_armed = armed
         status = {"arm": self.arm, "configuration": config, "armed": armed, "error": self.error,
-                  "pixels": len(preview), "preview": preview if len(preview) <= MAX_PREVIEW else
+                  "pixels": len(self.plan.pixels) if self.plan else 0, "preview": preview if len(preview) <= MAX_PREVIEW else
                       [preview[i * (len(preview) - 1) // (MAX_PREVIEW - 1)] for i in range(MAX_PREVIEW)],
                   "renderer": {"requested": self.plan.renderer if self.plan else None,
-                               "effective": ("gpu" if self.use_gpu else "cpu") if self.plan else None,
-                               "reason": self.renderer_reason, "pending": self.pending_gpu},
+                               "effective": ("distributed" if self.distributed_ready else "gpu" if self.use_gpu else "cpu") if self.plan else None,
+                               "reason": (self.distributed_error or (None if self.distributed_ready else "CPU preview only; connect all render workers")) if requires_distribution else self.renderer_reason,
+                               "pending": self.pending_gpu or (requires_distribution and not self.distributed_ready)},
+                  "distributed": {"required": requires_distribution, "ready": self.distributed_ready,
+                                  "token": self.distributed_token, "error": self.distributed_error,
+                                  "workers": self.coordinator.status() if self.coordinator else [],
+                                  "frame_ms": self.coordinator.last_ms if self.coordinator else None},
                   "rig": self.catalogue, "source": {**self.source.status(requires_source),
                             "input": self.plan.stream_input if requires_source else None,
                             "port": self.media_port, "error": self.media_error,

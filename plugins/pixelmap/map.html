@@ -1,6 +1,6 @@
 <style>
   body { display: grid; grid-template-rows: auto minmax(100px, 1fr) auto auto auto minmax(100px, 1fr) auto; gap: var(--gap); }
-  #psnOptions[hidden] {display:none!important;}
+  #distributedControls[hidden],#psnOptions[hidden] {display:none!important;}
   .row {display:flex; align-items:center; gap:8px; flex-wrap:wrap}
   canvas {width:100%;height:100%; min-height:100px;background:#111;border-radius:4px;}
   textarea {width:100%;height:100%;font-family:monospace;font-size:12px;resize:none;}
@@ -12,14 +12,20 @@
   #sourceVideo {max-width:180px;max-height:90px;background:#111;}
   #arm[aria-pressed=true] {background:var(--go);color:var(--on-go)}
 </style>
-<div class="row"><strong>Pixel output</strong><span id="status" role="status">Waiting for pixelmap</span>
-  <label>Renderer <select id="renderer"><option value="cpu">CPU</option><option value="gpu">GPU (layers + media)</option></select></label><span id="rendererStatus" role="status"></span>
+<div><div class="row"><strong>Pixel output</strong><span id="status" role="status">Waiting for pixelmap</span>
+  <label>Renderer <select id="renderer"><option value="cpu">CPU</option><option value="gpu">GPU (layers + media)</option><option value="distributed">Distributed (workers)</option></select></label><span id="rendererStatus" role="status"></span>
   <button id="arm" disabled>Arm mapped output</button><button id="disarm">Release output</button></div>
+<details id="distributedControls" hidden><summary>Distributed render workers</summary>
+  <div class="row"><label>Worker IPv4 <input id="workerAddress" placeholder="10.10.1.50"></label><label>Port <input id="workerPort" type="number" min="1024" max="65535" value="9470"></label></div>
+  <div class="row"><label>Certificate SHA256 <input id="workerFingerprint" maxlength="64" autocomplete="off"></label><label>Pairing token <input id="workerToken" type="password" maxlength="64" autocomplete="off"></label><button id="addWorker">Add worker</button><button id="clearWorkers">Clear list</button></div>
+  <div id="workerDraftStatus" role="status"></div>
+  <div class="row"><button id="startWorkers" disabled>Connect workers</button><button id="stopWorkers" disabled>Disconnect &amp; release</button><span id="distributedStatus" role="status"></span></div>
+</details></div>
 <canvas id="preview" aria-label="Mapped pixel preview"></canvas>
 <div class="row">
   <label>Fixture <select id="fixture"></select></label>
   <label>First cell <input id="first" type="number" min="0" value="0"></label>
-  <label>Count <input id="count" type="number" min="1" max="1024" value="1"></label>
+  <label>Count <input id="count" type="number" min="1" max="2048" value="1"></label>
   <label>Columns <input id="columns" type="number" min="1" value="1"></label>
   <button id="append">Add strip/grid</button><label>Add local image layer <input id="image" type="file" accept="image/png,image/jpeg,image/webp"></label>
 </div>
@@ -107,9 +113,44 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   function validated(){return !!shows&&pending===null&&(shows.configuration??null)===currentConfig&&!dirty;}
   function tell(text) {$("message").textContent=text;}
   function budget(mapping){
-    const limit=mapping.strips?.some(s=>s.follow)?3000:mapping.layers?.some(l=>l.kind==="stream")?6000:7600;
+    const base=mapping.strips?.some(s=>s.follow)?3000:mapping.layers?.some(l=>l.kind==="stream")?6000:7600;
+    const limit=mapping.renderer==="distributed"?Math.max(1000,base-2200):base;
     if(new TextEncoder().encode(JSON.stringify(mapping)).length>limit)throw Error("Mapping exceeds "+limit+" byte budget");
   }
+  let workerDraft=[],workerPending=null;
+  function refreshDistribution(){
+    const dist=shows?.distributed,active=Boolean(dist?.workers?.length);
+    if(workerPending!==null&&(dist?.token!==workerPending||active))workerPending=null;
+    const connecting=workerPending!==null;
+    $("distributedControls").hidden=$("renderer").value!=="distributed"&&!dist?.required;
+    $("count").max=$("renderer").value==="distributed"?"2048":"1024";
+    for(const id of ["workerAddress","workerPort","workerFingerprint","workerToken","addWorker","clearWorkers"])$(id).disabled=active||connecting;
+    $("workerDraftStatus").textContent=workerDraft.length?workerDraft.map(w=>w.address+":"+w.port).join(" · "):"Add 2–8 paired workers (session only).";
+    $("startWorkers").disabled=!validated()||!dist?.required||!dist.token||active||connecting||workerDraft.length<2||workerDraft.length>shows.pixels;
+    $("stopWorkers").disabled=!active&&!connecting;
+    $("distributedStatus").textContent=connecting?"Connecting…":dist?.error??(dist?.ready?
+      dist.workers.map(w=>w.address+":"+w.port+" · "+w.renderer.toUpperCase()+" · "+w.pixels+" pixels").join(" | ")+" · "+dist.frame_ms+" ms":
+      dist?.required?"Not connected · preview only":"Apply distributed mapping first");
+  }
+  $("addWorker").onclick=()=>{
+    try{
+      const address=$("workerAddress").value.trim(),port=Number($("workerPort").value),fingerprint=$("workerFingerprint").value.trim().toLowerCase(),token=$("workerToken").value.trim().toLowerCase();
+      const octets=address.split(".");
+      if(octets.length!==4||!octets.every(x=>/^(0|[1-9][0-9]{0,2})$/.test(x)&&Number(x)<=255)||address==="0.0.0.0"||Number(octets[0])>=224&&Number(octets[0])<=239||address==="255.255.255.255")throw Error("Choose an explicit unicast IPv4 address");
+      if(!Number.isInteger(port)||port<1024||port>65535||!(/^[0-9a-f]{64}$/.test(fingerprint))||!(/^[0-9a-f]{64}$/.test(token)))throw Error("Enter a valid port, SHA256 certificate pin and pairing token");
+      if(workerDraft.length>=8||workerDraft.some(w=>w.address===address&&w.port===port))throw Error("Maximum eight unique workers");
+      workerDraft.push({address,port,fingerprint,token});$("workerToken").value="";refreshDistribution();
+    }catch(error){tell(error.message);}
+  };
+  $("clearWorkers").onclick=()=>{workerDraft=[];$("workerToken").value="";refreshDistribution();};
+  $("startWorkers").onclick=()=>{
+    const dist=shows?.distributed;
+    if($("startWorkers").disabled)return;
+    workerPending=dist.token;
+    lumora.set({_session_workers:{token:dist.token,workers:workerDraft.map(w=>({...w}))},_session_arm:null});
+    refreshDistribution();
+  };
+  $("stopWorkers").onclick=()=>{workerPending=null;lumora.set({_session_workers:null,_session_arm:null});refreshDistribution();};
   function refreshTracker(){
     const tracker=shows?.tracking;
     $("startTracker").disabled=!validated()||!tracker?.required||tracker.port!==null;
@@ -307,7 +348,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       tell("Renderer changed in draft. Apply to validate and release current output.");
     }catch(error){tell(error.message);}
   };
-  editor.addEventListener("input",()=>{try{const mapping=JSON.parse(editor.value);$("renderer").value=mapping.renderer??"cpu";$("streamInput").value=mapping.stream_input??"browser";}catch{}dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();if(geometryRun)stopGeometry();refreshSource();refreshGeometry();refreshTracker();});
+  editor.addEventListener("input",()=>{try{const mapping=JSON.parse(editor.value);$("renderer").value=mapping.renderer??"cpu";$("streamInput").value=mapping.stream_input??"browser";}catch{}dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();if(geometryRun)stopGeometry();refreshSource();refreshGeometry();refreshTracker();refreshDistribution();});
   $("reload").onclick=()=>{pending=null;saved=receivedMapping;reset();draw();};
   $("apply").onclick=()=>{
     if(path){tell("Finish or cancel the draft path first.");return;}
@@ -317,8 +358,8 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       budget(mapping);
       stopVideo();stopGeometry();
       dirty=false; saved=mapping;pending=newToken();
-      lumora.set({mapping,_session_config:pending,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null,_session_media_receiver:null});
-      draw();
+      lumora.set({mapping,_session_config:pending,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null,_session_media_receiver:null,_session_workers:null});
+      workerPending=null;draw();
       tell("Mapping sent for validation. Output released.");
     } catch (e) {tell(e.message);}
   };
@@ -333,7 +374,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       const mapping=JSON.parse(editor.value), f=shows?.rig.find(f=>f.id===$("fixture").value);
       if(!f)throw Error("Choose a patched RGB fixture first");
       const first=Number($("first").value), count=Number($("count").value), columns=Number($("columns").value);
-      if(!Number.isInteger(first)||!Number.isInteger(count)||!Number.isInteger(columns)||first<0||count<1||count>1024||columns<1||columns>count)throw Error("Invalid cell range or column count");
+      if(!Number.isInteger(first)||!Number.isInteger(count)||!Number.isInteger(columns)||first<0||count<1||count>(mapping.renderer==="distributed"?2048:1024)||columns<1||columns>count)throw Error("Invalid cell range or column count");
       if(first===0&&(!f.whole||count!==1))throw Error("Whole fixture mapping needs an RGB fixture and count 1");
       if(first>0&&Array.from({length:count},(_,i)=>first+i).some(n=>!f.cells.includes(n)))throw Error("One or more cells have no supported RGB channels");
       if(!Array.isArray(mapping.strips))throw Error("Mapping needs a strips array");
@@ -460,7 +501,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("arm").disabled=!validated()||Boolean(shows.renderer?.pending)||Boolean(shows.error)||!shows.pixels||active||path!==null||(shows.source?.required&&!shows.source.ready)||(shows.geometry?.required&&!shows.geometry.ready)||(shows.tracking?.required&&!shows.tracking.ready);
     if(videoRun&&(dirty||shows?.source?.token!==videoRun.token||(shows.source.publisher&&shows.source.publisher!==videoRun.publisher)))stopVideo();
     if(geometryRun&&(dirty||shows?.geometry?.token!==geometryRun.token||(shows.geometry.publisher&&shows.geometry.publisher!==geometryRun.publisher)))stopGeometry();
-    refreshSource();refreshGeometry();refreshTracker();
+    refreshSource();refreshGeometry();refreshTracker();refreshDistribution();
     $("drawPath").disabled=path!==null;
     $("finishPath").disabled=!path||path.length<2;
     $("cancelPath").disabled=path===null;

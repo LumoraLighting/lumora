@@ -28,6 +28,7 @@ jobs:
           node tools/step13-browser.cjs
           node tools/step15-dry.cjs --browser
           node tools/step15-scale.cjs
+          node tools/step15-scale.cjs --distributed
   pixel-gpu:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -51,6 +52,7 @@ jobs:
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -f "$VK_ICD_FILENAMES"
           "$RUNNER_TEMP/pixel-gpu/bin/python" -m unittest discover -s tests -p test_pixelmap_gpu.py -v
+          "$RUNNER_TEMP/pixel-gpu/bin/python" -m unittest discover -s tests -p test_distributed_pixelmap.py -v
           "$RUNNER_TEMP/pixel-gpu/bin/python" tools/pixelmap-benchmark.py --gpu --frames 30
           "$RUNNER_TEMP/pixel-gpu/bin/python" tools/pixelmap-benchmark.py --gpu --media --pixels 1024 --frames 30
           "$RUNNER_TEMP/pixel-gpu/bin/python" tools/pixelmap-benchmark.py --gpu --media --media-side 256 --pixels 1024 --frames 30
