@@ -198,11 +198,12 @@ function fixtureSheet(body) {
     })];
     const groups = compact.input.checked ? compactFixtures(data?.rows ?? [], key) :
       (data?.rows ?? []).map(row => ({row, members: [row], label: row.number}));
-    const view = JSON.stringify([cols, groups.map(g => [g.label, g.members.map(r => [r.id, r.selected]), key(g.row)]), [...expanded], data?.more, data?.programmer, data?.error,page]);
+    const view = JSON.stringify([cols, groups.map(g => [g.label, g.members.map(r => [r.id, r.selected]), key(g.row)]), [...expanded], data?.more, data?.programmer, data?.error,page,state.edits,state.opened]);
     if (signature === view) return;
     signature = view;
     setText(info, data?.error ?? (data ? `Programmer ${data.programmer} · ${data.rows.length} of ${data.total} rows · ${groups.length} shown · page ${page+1}${data.more ? " · more rows" : ""}` : "Loading fixtures…"));
     const focused = document.activeElement?.dataset?.sheetKey;
+    const revision = state.edits, opened = state.opened;
     const head = make("thead"), hr = make("tr");
     hr.append(make("th", "", "Fixture"), make("th", "", "Type"), ...cols.map(a => make("th", "", title(a.name))));
     head.append(hr);
@@ -212,6 +213,7 @@ function fixtureSheet(body) {
       const td = make("td", "fixture-name");
       const id = JSON.stringify(members.map(r => r.id));
       const select = button(label, () => {
+        if(state.opened!==opened || state.edits!==revision) return say("The fixture sheet is refreshing. Choose again.",true);
         const numbers = members.map(r => r.number);
         if (numbers.length) run(`Fixture ${numbers.join(" ")}`);
       });
@@ -249,7 +251,7 @@ function fixtureSheet(body) {
     if (focused) [...rows.querySelectorAll("button")].find(b => b.dataset.sheetKey === focused)?.focus({preventScroll:true});
   };
   const poll = sheetPoll(() => `sheet/fixtures/${scope.value}/${sources.input.checked ? "sources" : "values"}/${page}`,
-    () => [state.opened, state.programmers.find(p => p.chosen)?.number, state.selection], render);
+    () => [state.opened, state.edits, state.programmers.find(p => p.chosen)?.number, state.selection], render);
   let context = "";
   const draw=()=>{
     const now=JSON.stringify([state.opened,state.programmers.find(p=>p.chosen)?.number,scope.value==="selected"?state.selection:null]);
@@ -288,17 +290,21 @@ function groupSheet(body, o) {
     current = data;
     prev.disabled=page===0;next.disabled=!data?.more;
     const rows = (data?.rows ?? []).filter(r => scope.value === "all" || (scope.value === "hand") === (r.cue === null));
-    const key = JSON.stringify([rows, data?.more, data?.programmer, data?.error, showing,[...expandedGroups],page]);
+    const key = JSON.stringify([rows, data?.more, data?.programmer, data?.error, showing,[...expandedGroups],page,state.edits,state.opened]);
     if (key === signature) return;
     signature = key;
     setText(info, data?.error ?? (data ? `Programmer ${data.programmer} · ${rows.length} rules on page ${page+1} · ${data.total} total${data.more ? " · more rules" : ""}` : "Loading group references…"));
     const head = make("thead"), hr = make("tr");
     hr.append(...["Where","Group","Members","Attribute","Intent","Resolved members"].map(n => make("th","",n))); head.append(hr);
     const list = make("tbody");
+    const revision=state.edits,opened=state.opened;
     for (const r of rows) {
       const tr = make("tr");
       const group = make("td");
-      group.append(button(`Group ${r.group} ${r.name}`, () => run(`Group ${r.group} Reference`)));
+      group.append(button(`Group ${r.group} ${r.name}`, () => {
+        if(state.opened!==opened || state.edits!==revision) return say("The group sheet is refreshing. Choose again.",true);
+        run(`Group ${r.group} Reference`);
+      }));
       const members = fixtureRange(r.members);
       const member = make("td");
       const expanded=expandedGroups.has(r.group_id);
@@ -322,7 +328,7 @@ function groupSheet(body, o) {
     table.replaceChildren(head, list);
   };
   scope.addEventListener("change", () => render(current));
-  const poll=sheetPoll(()=>`sheet/groups/${theList(o).id}/${page}`,()=>[state.opened,state.programmers.find(p=>p.chosen)?.number],render);
+  const poll=sheetPoll(()=>`sheet/groups/${theList(o).id}/${page}`,()=>[state.opened,state.edits,state.programmers.find(p=>p.chosen)?.number],render);
   let context="";
   const draw=()=>{
     const now=JSON.stringify([state.opened,theList(o).id,state.programmers.find(p=>p.chosen)?.number]);

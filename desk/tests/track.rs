@@ -1013,3 +1013,53 @@ fn matrix_pages_selection_and_family_are_explicit() {
         0
     );
 }
+
+#[test]
+fn matrix_reads_and_edits_real_500_cue_show_without_touching_other_fixtures() {
+    let cues: Vec<_> = (1..=500).map(|cue| {
+        let changes: Vec<_> = match cue {
+            1 => (1..=24).flat_map(|n| ["cyan","pan"].map(move |a|
+                json!({"fixture":format!("iforte-ltx-{n:02}"),"attribute":a,"value":26214}))).collect(),
+            250 => ["cyan","pan"].map(|a|json!({"fixture":"iforte-ltx-20","attribute":a,"value":52428})).to_vec(),
+            300 => vec![json!({"fixture":"iforte-ltx-01","attribute":"cyan","value":26214})],
+            500 => vec![json!({"fixture":"iforte-ltx-20","attribute":"cyan","value":null})],
+            _ => Vec::new(),
+        };
+        json!({"id":format!("cue-{cue}"),"number":cue.to_string(),"block":false,"changes":changes})
+    }).collect();
+    let mut r = open(&json!(cues).to_string());
+    let before = r.show();
+    let matrix = r
+        .track_matrix(1, "list", "family-all", "fixtures", 0)
+        .unwrap();
+    assert_eq!(matrix["cues"].as_array().unwrap().len(), 500);
+    assert_eq!(matrix["units"].as_array().unwrap().len(), 48);
+    assert_eq!(matrix["cues"][249]["set"].as_array().unwrap().len(), 2);
+    assert_eq!(matrix["cues"][299]["set"].as_array().unwrap().len(), 1);
+    assert_eq!(matrix["cues"][499]["set"][0][1], Value::Null);
+    assert_eq!(r.show(), before);
+    // Exactly the explicit members of a nonconsecutive compact selection.
+    run(&mut r, 0, &["in 250 cyan 30 only for 1 3"]);
+    let after = r.track_matrix(1, "list", "cyan", "fixtures", 0).unwrap();
+    let values = |cue: usize| {
+        after["cues"][cue]["set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    after["units"][e[0].as_u64().unwrap() as usize]["number"]
+                        .as_str()
+                        .unwrap(),
+                    e[1].clone(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(values(249).get("1"), Some(&json!(19661)));
+    assert_eq!(values(249).get("3"), Some(&json!(19661)));
+    assert_eq!(values(249).get("20"), Some(&json!(52428)));
+    assert!(!values(249).contains_key("2"));
+    assert_eq!(values(250).get("1"), Some(&json!(26214)));
+    assert_eq!(values(250).get("3"), Some(&json!(26214)));
+}
