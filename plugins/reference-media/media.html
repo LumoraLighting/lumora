@@ -129,6 +129,37 @@ function analyzeAudio(channels,sampleRate,maxFrames=600){
   do{next=job.next();}while(!next.done);
   return next.value;
 }
+// A conservative constant-tempo candidate from observed onset times only.
+// It deliberately refuses coarse/ambiguous data instead of inventing beats.
+function estimateBeatGrid(onsets,step){
+  if(!Array.isArray(onsets)||onsets.length<8||onsets.length>100||!Number.isFinite(step)||step<=0||step>.075)return null;
+  if(onsets.some((v,i)=>!Number.isFinite(v)||v<0||v>300||(i>0&&v<=onsets[i-1])))return null;
+  if(onsets.at(-1)-onsets[0]<3)return null;
+  const tolerance=Math.min(.07,Math.max(.035,step*.8)),candidates=[];
+  for(let bpm=60;bpm<=200;bpm+=.5){
+    const period=60/bpm;
+    let best=null;
+    for(const phase of onsets.slice(0,8)){
+      const matches=new Map();
+      for(const at of onsets){
+        const index=Math.round((at-phase)/period),error=Math.abs(at-phase-index*period);
+        if(error<=tolerance&&(!matches.has(index)||matches.get(index).error>error))matches.set(index,{at,error});
+      }
+      const keys=[...matches.keys()],hits=matches.size;
+      if(hits<8)continue;
+      const coverage=hits/onsets.length,occupancy=hits/(Math.max(...keys)-Math.min(...keys)+1);
+      if(coverage<.8||occupancy<.65)continue;
+      const observations=[...matches.values()],error=observations.reduce((sum,v)=>sum+v.error,0)/hits;
+      const score=coverage*occupancy*(1-.25*error/tolerance);
+      if(!best||score>best.score)best={bpm,period,score,beats:observations.map(v=>v.at).sort((a,b)=>a-b)};
+    }
+    if(best)candidates.push(best);
+  }
+  candidates.sort((a,b)=>b.score-a.score);
+  const best=candidates[0];
+  if(!best||best.score<.6||candidates.some(v=>Math.abs(v.bpm-best.bpm)>best.bpm*.05&&v.score>=best.score-.03))return null;
+  return best;
+}
 function peakBins(channels, bins=240) {
   if(!channels.length||!channels[0].length)return [];
   const length=channels[0].length;
@@ -426,7 +457,11 @@ function stamp(seconds) {
       t.analysisButton.textContent="Analyze again";
       t.transientSelect.replaceChildren(new Option("Detected transients ("+result.transients.length+")",""),...result.transients.map(at=>new Option(stamp(at),String(at))));
       t.transientSelect.hidden=false;
-      say("Approximate FFT and onset candidates ready for "+t.file.name+". Not a beat grid.");
+      const beat=estimateBeatGrid(result.transients,result.step);
+      t.beatSelect.replaceChildren(new Option(beat?"Estimated "+beat.bpm+" BPM · "+beat.beats.length+" beat candidates":"No reliable constant-tempo candidate",""),
+        ...(beat?.beats??[]).map(at=>new Option(stamp(at),String(at))));
+      t.beatSelect.hidden=false;
+      say("Approximate FFT and onset candidates ready for "+t.file.name+(beat?". Constant-tempo estimate for review only.":". No reliable constant-tempo estimate."));
     }catch{say("Audio analysis unavailable for this codec.");}
     finally{if(context)await context.close().catch(()=>{});if(tracks.includes(t)){t.analysisButton.disabled=false;if(t.analysisButton.textContent==="Analyzing…")t.analysisButton.textContent="Analyze audio";}decoding=false;decodeNext();}
   }
@@ -493,7 +528,9 @@ function stamp(seconds) {
       t.transientSelect=make("select");t.transientSelect.hidden=true;t.transientSelect.ariaLabel="Detected transients";
       t.transientSelect.onchange=()=>{if(!followId&&t.transientSelect.value!==""){const source=Number(t.transientSelect.value),r=range(t);if(r&&source>=r.start&&source<=r.end){clock.seek(t.offset+source-r.start,now());update(true);}else say("This transient is outside the clip trim.");}};
       t.spectrum=make("canvas");t.spectrum.className="spectrum";t.spectrum.width=320;t.spectrum.height=42;t.spectrum.hidden=true;t.spectrum.ariaLabel="Approximate frequency spectrum";
-      analysisRow.append(t.analysisButton,t.transientSelect);row.append(analysisRow,t.spectrum);
+      t.beatSelect=make("select");t.beatSelect.hidden=true;t.beatSelect.ariaLabel="Estimated beat candidates";
+      t.beatSelect.onchange=()=>{if(!followId&&t.beatSelect.value!==""){const source=Number(t.beatSelect.value),r=range(t);if(r&&source>=r.start&&source<=r.end){clock.seek(t.offset+source-r.start,now());update(true);}else say("This beat candidate is outside the clip trim.");}};
+      analysisRow.append(t.analysisButton,t.transientSelect,t.beatSelect);row.append(analysisRow,t.spectrum);
     }
     const caption=make("small",video?"Reference video":"Waiting for waveform");t.caption=caption;row.append(caption);
     $("tracks").append(row);tracks.push(t);

@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const html = fs.readFileSync(path.join(__dirname,"../plugins/reference-media/media.html"),"utf8");
 const script = html.match(/<script id="transport-model">([\s\S]*?)<\/script>/)[1];
-const {ReferenceClock,clipAt,clipRange,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,clipAt,clipRange,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,scheduleClip,outputChannels,exportOtio,readOtio})");
+const {ReferenceClock,clipAt,clipRange,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,clipAt,clipRange,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
 test("seek, pause and variable speed do not jump",()=>{
   const clock=new ReferenceClock();
   clock.seek(30,0);clock.play(5);
@@ -63,6 +63,15 @@ test("FFT separates a synthetic test tone and bounds silent analysis",()=>{
   assert(silence.frames.every(b=>b.length===20&&b.every(v=>v===0)));
   const pulse=new Float32Array(8000);pulse.fill(.8,4000,4250);
   assert(analyzeAudio([pulse],8000).transients.some(t=>t>.3&&t<.65));
+});
+test("constant tempo candidates are bounded, observed, and refused for ambiguous or coarse input",()=>{
+  const points=Array.from({length:24},(_,i)=>.2+i*.5+(i%3-1)*.005);
+  const result=estimateBeatGrid(points,.05);
+  assert(result&&Math.abs(result.bpm-120)<=.5);
+  assert(result.beats.every(at=>points.includes(at)));
+  assert.equal(estimateBeatGrid(points,.5),null);
+  assert.equal(estimateBeatGrid(points.slice(0,5),.05),null);
+  assert.equal(estimateBeatGrid([0,.27,.87,1.1,1.9,2.12,2.82,3.8,4.4,4.77,5.9,6.04],.05),null);
 });
 const geoHtml=fs.readFileSync(path.join(__dirname,"../plugins/pixelmap/map.html"),"utf8");
 const {placedStrip,resamplePath,svgPoints}=vm.runInNewContext(geoHtml.match(/<script id="geometry-model">([\s\S]*?)<\/script>/)[1]+";({placedStrip,resamplePath,svgPoints})",{TextEncoder});

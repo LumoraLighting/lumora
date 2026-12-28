@@ -26,6 +26,11 @@
   <label>Load Spectra calibration <input id="calibration" type="file" accept=".json,application/json"></label><label>Draft depth <input id="depth" type="number" min="0" max="1" step=".01" value=".5"></label>
 </div>
 <div class="row"><button id="startGeometry" disabled>Start placement tracking</button><button id="stopGeometry" disabled>Stop tracking</button><span id="geometryStatus" role="status">No followed fixtures</span></div>
+<details><summary>External position tracking</summary>
+  <div class="row"><label>Marker ID <input id="markerId" maxlength="48" placeholder="Tracker ID"></label><button id="bindMarker">Bind selected fixture</button><button id="unbindMarker">Remove binding</button></div>
+  <div class="row"><label>Loopback UDP port <input id="trackerPort" type="number" min="1024" max="65535" value="9462"></label><button id="startTracker" disabled>Start receiver</button><button id="stopTracker" disabled>Stop receiver</button><span id="trackerStatus" role="status">No external bindings</span></div>
+  <label>Session packet template <textarea id="trackerPacket" readonly rows="3" aria-label="Tracking packet template"></textarea></label>
+</details>
 <details><summary>Local video source</summary>
   <div class="row"><button id="addStream">Add video layer</button><label>Choose local video <input id="videoFile" type="file" accept="video/*,.webm,.mp4,.mov"></label>
     <button id="startVideo" disabled>Start video sampling</button><button id="stopVideo" disabled>Stop sampling</button><span id="sourceStatus" role="status">No video layer</span></div>
@@ -82,18 +87,49 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
 <script>
   const $ = id => document.getElementById(id);
   const initial = () => ({strips:[],layers:[{kind:"gradient",axis:"x",a:[1,0,0,0],b:[0,0,1,0]}]});
-  let shows = null, saved = null, dirty = false, started = false, catalog = "", geometry=[], path=null, pathTarget=null;
+  let shows = null, saved = null, dirty = false, started = false, catalog = "", geometry=[], path=null, pathTarget=null, pending=null, currentConfig=null, receivedMapping=null;
   const editor = $("mapping");
   function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;}
+  function newToken(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");}
+  function validated(){return !!shows&&pending===null&&(shows.configuration??null)===currentConfig&&!dirty;}
   function tell(text) {$("message").textContent=text;}
   function budget(mapping){
     const limit=mapping.strips?.some(s=>s.follow)?3000:mapping.layers?.some(l=>l.kind==="stream")?6000:7600;
     if(new TextEncoder().encode(JSON.stringify(mapping)).length>limit)throw Error("Mapping exceeds "+limit+" byte budget");
   }
+  function refreshTracker(){
+    const tracker=shows?.tracking;
+    $("startTracker").disabled=!validated()||!tracker?.required||tracker.port!==null;
+    $("stopTracker").disabled=!tracker?.required||tracker.port===null;
+    $("trackerStatus").textContent=tracker?.error??(tracker?.required?(tracker.port===null?"Receiver stopped":tracker.ready?"Receiving external positions":"Waiting for full marker snapshot"):"No external bindings");
+    const packet=tracker?.required&&tracker.port!==null?JSON.stringify({token:tracker.token,publisher:"<32 lowercase hex characters>",seq:0,places:tracker.ids.map(id=>[id,0,0,0])}):"";
+    if($("trackerPacket").value!==packet)$("trackerPacket").value=packet;
+  }
+  $("startTracker").onclick=()=>{
+    const tracker=shows?.tracking,port=Number($("trackerPort").value);
+    if(!validated()||!tracker?.required||tracker.port!==null)return;
+    if(!Number.isInteger(port)||port<1024||port>65535){tell("Choose a UDP port from 1024 to 65535.");return;}
+    lumora.set({_session_tracking:{token:tracker.token,port},_session_arm:null});
+  };
+  $("stopTracker").onclick=()=>lumora.set({_session_tracking:null,_session_arm:null});
+  function bindTracker(remove){
+    try{
+      const mapping=JSON.parse(editor.value),id=$("fixture").value,marker=$("markerId").value.trim();
+      if(!id||!mapping.strips?.some(s=>s.follow&&s.targets?.some(t=>t.id===id&&t.first===undefined&&t.count===undefined)))throw Error("Add the selected fixture to a followed strip first");
+      if(!remove&&!/^[A-Za-z0-9_.:-]{1,48}$/.test(marker))throw Error("Enter a valid external marker ID");
+      const tracking={...mapping.tracking};
+      if(remove)delete tracking[id];else tracking[id]=marker;
+      mapping.tracking=tracking;budget(mapping);
+      editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
+      tell(remove?"Desk placement restored in draft. Apply to validate.":"External marker bound in draft. Apply, then start receiver.");
+    }catch(error){tell(error.message);}
+  }
+  $("bindMarker").onclick=()=>bindTracker(false);
+  $("unbindMarker").onclick=()=>bindTracker(true);
   let geometryRun=null,geometryTimer=null;
   function refreshGeometry(){
     const source=shows?.geometry;
-    $("startGeometry").disabled=!source?.required||!!source.publisher||dirty||!!geometryRun;
+    $("startGeometry").disabled=!source?.required||!!source.publisher||!validated()||!!geometryRun;
     $("stopGeometry").disabled=!geometryRun;
     $("geometryStatus").textContent=source?.required?(source.ready?(geometryRun&&source.publisher===geometryRun.publisher?"Following current desk placement":"A placement source is active"):"Waiting for explicit placement tracking"):"No applied followed fixtures";
   }
@@ -120,7 +156,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   }
   $("startGeometry").onclick=()=>{
     const source=shows?.geometry;
-    if(!source?.required||source.publisher||dirty||geometryRun)return;
+    if(!source?.required||source.publisher||!validated()||geometryRun)return;
     const publisher=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");
     geometryRun={token:source.token,publisher,seq:0};
     refreshGeometry();sampleGeometry();if(geometryRun)geometryTimer=setInterval(sampleGeometry,250);
@@ -130,7 +166,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   let videoUrl=null,videoRun=null,timer=null;
   function refreshSource(){
     const source=shows?.source;
-    $("startVideo").disabled=!videoUrl||video.readyState<1||!source?.required||!!source.publisher||dirty||!!videoRun;
+    $("startVideo").disabled=!videoUrl||video.readyState<1||!source?.required||!!source.publisher||!validated()||!!videoRun;
     $("stopVideo").disabled=!videoRun;
     $("sourceStatus").textContent=source?.required?(source.ready?(videoRun&&source.publisher===videoRun.publisher?"Sampling local video · preview/live controlled separately":"A source is active"):"Waiting for explicit video sampling"):"No applied video layer";
   }
@@ -181,7 +217,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   video.addEventListener("error",()=>{stopVideo();tell("This browser cannot decode the selected video.");});
   $("startVideo").onclick=async()=>{
     const source=shows?.source;
-    if(!source?.required||source.publisher||dirty||!videoUrl||videoRun)return;
+    if(!source?.required||source.publisher||!validated()||!videoUrl||videoRun)return;
     const publisher=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");
     if(!video.requestVideoFrameCallback&&!video.getVideoPlaybackQuality){tell("This browser cannot monitor decoded video frames.");return;}
     const run={token:source.token,publisher,seq:0,last:-1,presented:0};videoRun=run;refreshSource();
@@ -203,8 +239,8 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("stopVideo").onclick=()=>stopVideo();
   addEventListener("pagehide",()=>{stopVideo(false);stopGeometry(false);if(videoUrl)URL.revokeObjectURL(videoUrl);});
 
-  editor.addEventListener("input",()=>{dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();if(geometryRun)stopGeometry();refreshSource();refreshGeometry();});
-  $("reload").onclick=()=>{reset(); draw();};
+  editor.addEventListener("input",()=>{dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();if(geometryRun)stopGeometry();refreshSource();refreshGeometry();refreshTracker();});
+  $("reload").onclick=()=>{pending=null;saved=receivedMapping;reset();draw();};
   $("apply").onclick=()=>{
     if(path){tell("Finish or cancel the draft path first.");return;}
     try {
@@ -212,12 +248,13 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       if(!mapping||typeof mapping!=="object"||Array.isArray(mapping))throw Error("Mapping must be an object");
       budget(mapping);
       stopVideo();stopGeometry();
-      dirty=false; saved=mapping;
-      lumora.set({mapping,_session_arm:null,_session_frame:null,_session_geometry:null});
+      dirty=false; saved=mapping;pending=newToken();
+      lumora.set({mapping,_session_config:pending,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null});
+      draw();
       tell("Mapping sent for validation. Output released.");
     } catch (e) {tell(e.message);}
   };
-  $("arm").onclick=()=>{if(shows&&!shows.error&&!dirty&&shows.pixels>0&&(!shows.source?.required||shows.source.ready)&&(!shows.geometry?.required||shows.geometry.ready))lumora.set({_session_arm:shows.arm});};
+  $("arm").onclick=()=>{if(validated()&&!shows.error&&shows.pixels>0&&(!shows.source?.required||shows.source.ready)&&(!shows.geometry?.required||shows.geometry.ready)&&(!shows.tracking?.required||shows.tracking.ready))lumora.set({_session_arm:shows.arm});};
   $("disarm").onclick=()=>lumora.set({_session_arm:null});
   $("fixture").onchange=()=>{
     const f=shows?.rig.find(f=>f.id===$("fixture").value);
@@ -352,16 +389,16 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   function draw(){
     const active=Boolean(shows?.armed);
     $("arm").ariaPressed=active;
-    $("arm").disabled=!shows||Boolean(shows.error)||!shows.pixels||dirty||active||path!==null||(shows.source?.required&&!shows.source.ready)||(shows.geometry?.required&&!shows.geometry.ready);
+    $("arm").disabled=!validated()||Boolean(shows.error)||!shows.pixels||active||path!==null||(shows.source?.required&&!shows.source.ready)||(shows.geometry?.required&&!shows.geometry.ready)||(shows.tracking?.required&&!shows.tracking.ready);
     if(videoRun&&(dirty||shows?.source?.token!==videoRun.token||(shows.source.publisher&&shows.source.publisher!==videoRun.publisher)))stopVideo();
     if(geometryRun&&(dirty||shows?.geometry?.token!==geometryRun.token||(shows.geometry.publisher&&shows.geometry.publisher!==geometryRun.publisher)))stopGeometry();
-    refreshSource();refreshGeometry();
+    refreshSource();refreshGeometry();refreshTracker();
     $("drawPath").disabled=path!==null;
     $("finishPath").disabled=!path||path.length<2;
     $("cancelPath").disabled=path===null;
     $("placed").disabled=!geometry.some(u=>u.selected&&(shows?.rig??[]).some(f=>f.id===u.id&&f.whole));
     $("follow").disabled=$("placed").disabled;
-    $("status").textContent=shows?(shows.error??(active?"Armed · "+shows.pixels+" pixels":"Preview only · "+shows.pixels+" pixels")):"Waiting for pixelmap";
+    $("status").textContent=pending!==null?"Validating mapping…":shows?(shows.error??(active?"Armed · "+shows.pixels+" pixels":"Preview only · "+shows.pixels+" pixels")):"Waiting for pixelmap";
     const canvas=$("preview"), w=Math.max(1,canvas.clientWidth),h=Math.max(1,canvas.clientHeight), ratio=Math.min(devicePixelRatio||1,2);
     if(canvas.width!==Math.round(w*ratio)||canvas.height!==Math.round(h*ratio)){canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);}
     const ctx=canvas.getContext("2d");ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);
@@ -393,7 +430,10 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   new ResizeObserver(draw).observe($("preview"));
   lumora.on(({settings,shows:next,sending,geometry:places=[]})=>{
     geometry=places;
-    if(!started||(!dirty&&JSON.stringify(saved)!==JSON.stringify(settings.mapping??null))){
+    receivedMapping=settings.mapping??null;
+    currentConfig=settings._session_config??null;
+    if(pending!==null&&next?.configuration===pending&&currentConfig===pending)pending=null;
+    if(!started||(pending===null&&!dirty&&JSON.stringify(saved)!==JSON.stringify(settings.mapping??null))){
       saved=settings.mapping??null;reset();started=true;
     }
     shows=next;

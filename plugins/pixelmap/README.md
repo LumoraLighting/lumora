@@ -44,6 +44,18 @@ Select placed whole-fixture RGB targets and press **Follow selected placed fixtu
 
 At most 24 whole fixtures with bounded stable IDs across followed strips, one source publisher, ≤4 Hz via the authorized desk part. Coordinates are session-only. The lease reuses the 1.25-second loss rule and strictly increasing sequence, independently of any video lease. Both sources must be ready if both are used. Mapping JSON for any followed strip is limited to 3000 bytes to reserve space for both live payloads in the 8 KiB settings budget. Only fixed world bounds and fixture IDs are persisted. Closing a source part stops its lease; a new publisher cannot automatically rearm.
 
+## External position tracking (local adapter)
+
+For a followed whole fixture, select the fixture in the selector, enter its external marker ID under **External position tracking**, and press **Bind selected fixture**. Apply the mapping. The optional durable `tracking` object maps stable fixture IDs to unique external marker IDs; unbound followed fixtures still follow the desk. A static strip, desk-follow strip, external-follow strip and video layer may share one mapping, within the existing limits. The tracking system must supply the same metre coordinate frame as the authored world cube; no automatic coordinate conversion or fixture aiming.
+
+Choose a local UDP port (default 9462), then explicitly **Start receiver**. Copy the session packet template into a local tracking adapter. Send only complete snapshots to IPv4 `127.0.0.1:PORT` (maximum 4096 bytes per UTF-8 JSON datagram). Example with placeholder session token:
+
+```json
+{"token":"SESSION_TOKEN","publisher":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","seq":0,"places":[["marker-201",4,2,6]]}
+```
+
+Replace the token with the current template token, choose one random 32-character lowercase hexadecimal publisher ID per sender session, and increment the safe-integer sequence for each fresh snapshot. Marker IDs and order must exactly match the template. The renderer polls at roughly 40 Hz, with bounded receive work; use 10–30 Hz fresh snapshots rather than flooding. Complete new snapshots are required at least every 1.25 seconds. A missing marker, stale owner stream, invalid current-owner snapshot, overload, stop or mapping/rig change releases output and closes the receiver. Start a new receiver and explicitly arm again. No LAN socket is opened; a real PSN, NatNet, OSC or other network tracker requires a separate compatible local adapter. No physical tracker has been tested. There is no automatic output and there is no persisted source token, port or sample.
+
 ## Spectra calibration (optional)
 
 A calibrated type uses an offline, fixed linear RGB-to-multi-emitter matrix derived from Lumora's own Spectra solver and local manufacturer/measured SPD data. For example, from the repository root:

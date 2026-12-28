@@ -273,6 +273,95 @@ class PixelMapTests(unittest.TestCase):
         self.assertTrue(status["source"]["ready"])
         self.assertFalse(status["geometry"]["ready"])
 
+    def test_apply_configuration_ack_releases_and_rotates_arm(self):
+        session = Session()
+        settings = {"mapping": config(), "_session_config": "a" * 32}
+        _, _, status = session.step(settings, RIG, 0)
+        self.assertEqual(status["configuration"], "a" * 32)
+        settings["_session_arm"] = status["arm"]
+        _, wanted, status = session.step(settings, RIG, .1)
+        self.assertTrue(status["armed"])
+        session.accepted(wanted)
+        # Reapplying even the exact same durable config invalidates the old arm.
+        settings["_session_config"] = "b" * 32
+        msg, wanted, status = session.step(settings, RIG, .2)
+        self.assertEqual(status["configuration"], "b" * 32)
+        self.assertFalse(status["armed"])
+        self.assertEqual(wanted, {})
+        self.assertTrue(msg["Set"]["gone"])
+
+    def test_external_tracking_combines_desk_and_external_leases(self):
+        class Receiver:
+            def __init__(self):
+                self.address = None
+                self.frames = []
+            def configure(self, port, token):
+                self.address = (port, token)
+            def poll(self):
+                frames, self.frames = self.frames, []
+                return frames
+            def close(self):
+                self.address = None
+                self.frames = []
+
+        receiver = Receiver()
+        session = Session(receiver=receiver)
+        rig = RIG + [{"number": 44, "id": "second", "attributes": ["red","green","blue"]}]
+        mapping = {"strips": [{"targets": [{"id": "rgb"}, {"id": "second"}],
+            "follow": {"center": [0,0,0], "span": 2}}],
+            "layers": config()["layers"], "tracking": {"second": "performer-201"}}
+        settings = {"mapping": mapping}
+        _, _, status = session.step(settings, rig, 0)
+        self.assertEqual(status["geometry"]["ids"], ["rgb"])
+        self.assertEqual(status["tracking"]["ids"], ["performer-201"])
+        self.assertIsNone(receiver.address)
+        source = status["tracking"]
+        settings["_session_tracking"] = {"token": source["token"], "port": 9462}
+        _, _, status = session.step(settings, rig, .1)
+        self.assertEqual(receiver.address, (9462, source["token"]))
+        frame = {"token": source["token"], "publisher": "a"*32, "seq": 0,
+                 "places": [["performer-201", 1, 0, 0]]}
+        receiver.frames = [frame]
+        _, _, status = session.step(settings, rig, .2)
+        self.assertTrue(status["tracking"]["ready"])
+        self.assertFalse(status["geometry"]["ready"])
+        settings["_session_arm"] = status["arm"]
+        _, _, status = session.step(settings, rig, .3)
+        self.assertFalse(status["armed"])
+        settings["_session_geometry"] = {"token": status["geometry"]["token"], "publisher": "b"*32,
+                                         "seq": 0, "places": [["rgb",-1,0,0]]}
+        _, _, status = session.step(settings, rig, .4)
+        settings["_session_arm"] = status["arm"]
+        _, wanted, status = session.step(settings, rig, .5)
+        self.assertTrue(status["armed"])
+        self.assertEqual(wanted["rgb","red"], 65535)
+        self.assertEqual(wanted["second","blue"], 65535)
+        session.accepted(wanted)
+        # Bad sender and replay cannot move or refresh the tracking source.
+        receiver.frames = [{**frame, "publisher": "c"*32, "seq": 1,
+                            "places": [["performer-201",-1,0,0]]},frame]
+        _, wanted, status = session.step(settings, rig, .6)
+        self.assertEqual(wanted["second","blue"], 65535)
+        receiver.frames = [{**frame,"seq":1,"places":[["performer-201",-1,0,0]]}]
+        _, wanted, status = session.step(settings, rig, .7)
+        self.assertEqual(wanted["second","red"], 65535)
+        session.accepted(wanted)
+        # Desk stays fresh but independent external source expires.
+        settings["_session_geometry"]["seq"] = 1
+        msg, wanted, status = session.step(settings, rig, 2.0)
+        self.assertFalse(status["armed"])
+        self.assertFalse(status["tracking"]["ready"])
+        self.assertIsNone(status["tracking"]["port"])
+        self.assertIsNone(receiver.address)
+        self.assertEqual(len(msg["Set"]["gone"]), 6)
+        self.assertEqual(wanted, {})
+        self.assertNotEqual(status["tracking"]["token"], source["token"])
+        _, _, status = session.step(settings, rig, 2.1)
+        self.assertIsNone(receiver.address)
+        for bad in ({"unknown":"one"}, {"second":"bad marker"}, {"rgb":"same","second":"same"}):
+            with self.assertRaises(ValueError):
+                make_plan({**mapping,"tracking":bad},rig)
+
     def test_spectra_multichannel_calibrated_cell_and_validation(self):
         rig = [{"id": "six", "number": 1, "kind": "six-colour",
                 "attributes": ["red.1", "green.1", "blue.1", "white.1", "amber.1", "lime.1", "dimmer.1", "pan", "uv.1"]}]

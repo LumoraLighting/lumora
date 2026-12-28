@@ -3,6 +3,7 @@
 const assert=require("node:assert/strict");
 const fs=require("node:fs"), os=require("node:os"), path=require("node:path"), net=require("node:net");
 const {spawn}=require("node:child_process");
+const dgram=require("node:dgram");
 const root=path.resolve(__dirname,"..");
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function eventually(fn,description){
@@ -13,6 +14,18 @@ async function eventually(fn,description){
 async function freePort(){
   const s=net.createServer();await new Promise(r=>s.listen(0,"127.0.0.1",r));
   const port=s.address().port;await new Promise(r=>s.close(r));return port;
+}
+async function freeUdpPort(){
+  const socket=dgram.createSocket("udp4");
+  try{
+    await new Promise((resolve,reject)=>{socket.once("error",reject);socket.bind(0,"127.0.0.1",resolve);});
+    return socket.address().port;
+  }finally{socket.close();}
+}
+async function positionPacket(port,packet){
+  const socket=dgram.createSocket("udp4");
+  try{await new Promise((resolve,reject)=>socket.send(Buffer.from(JSON.stringify(packet)),port,"127.0.0.1",e=>e?reject(e):resolve()));}
+  finally{socket.close();}
 }
 function wav(){
   // Silence, not music or a downloaded asset. 3 seconds, 1 channel, 8 kHz.
@@ -108,8 +121,28 @@ async function main(){
     const cal=await eventually(async()=>{const s=await status();return !s?.error&&!s.geometry.required&&s.arm!==positioned.arm&&s;},"calibrated mapping validated");
     await send({_session_arm:cal.arm});
     await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===32767&&s.units[0].levels.magenta===49151&&s.units[0].levels.white===13107;},"calibrated dry RGBW output");
-    await send({mapping,_session_arm:null,_session_frame:null,_session_geometry:null});
-    await eventually(async()=>{const s=await status();return !s?.error&&s?.pixels===1&&!s.source.required&&!s.geometry.required&&!s.armed&&s.arm!==cal.arm;}, "static mapping restored");
+    const external={...following,tracking:{"pixel-one":"marker-201"}};
+    await send({mapping:external,_session_arm:null,_session_tracking:null,_session_geometry:null});
+    const tx=await eventually(async()=>{const s=await status();return s?.tracking?.required&&!s.geometry.required&&!s.armed&&s;}, "external tracking mapping");
+    const udpPort=await freeUdpPort();
+    assert.equal(tx.tracking.port,null,"no automatic network listener");
+    await send({_session_tracking:{token:tx.tracking.token,port:udpPort}});
+    await eventually(async()=>{const s=await status();return s.tracking?.port===udpPort&&!s.tracking.ready;},"explicit loopback receiver");
+    const trackingPacket=(seq,x)=>({token:tx.tracking.token,publisher:"d".repeat(32),seq,places:[["marker-201",x,2,6]]});
+    await positionPacket(udpPort,trackingPacket(0,3));
+    const extReady=await eventually(async()=>{const s=await status();return s?.tracking?.ready&&!s.armed&&s;},"external marker preview");
+    await send({_session_arm:extReady.arm});
+    await positionPacket(udpPort,trackingPacket(1,3));
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===0;},"external position arms dry output");
+    await positionPacket(udpPort,trackingPacket(2,5));
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.yellow===0;},"external marker moves mapped color");
+    desk.stdin.write("save\n");
+    await eventually(()=>Boolean(JSON.parse(fs.readFileSync(file,"utf8")).plugins?.pixelmap?.mapping?.tracking),"marker binding saved");
+    assert(!Object.keys(JSON.parse(fs.readFileSync(file,"utf8")).plugins.pixelmap).some(k=>k.startsWith("_session_")));
+    await eventually(async()=>{const s=await status();return !s.armed&&!s.tracking.ready&&s.tracking.port===null;},"lost external tracking releases output and closes receiver");
+    assert.equal((await state()).saved,true,"external position packets do not dirty show");
+    await send({mapping,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null});
+    await eventually(async()=>{const s=await status();return !s?.error&&s?.pixels===1&&!s.source.required&&!s.geometry.required&&!s.tracking.required&&!s.armed&&s.arm!==cal.arm;}, "static mapping restored");
     const policy=(await fetch(base+"/part/reference-media/transport")).headers.get("content-security-policy");
     assert(policy.includes("media-src blob:")&&policy.includes("default-src 'none'")&&!policy.includes("connect-src"));
     if(process.argv.includes("--browser")){
@@ -145,6 +178,28 @@ async function main(){
       await eventually(async()=>{const p=await status();return p?.armed&&p.preview[0][0]===1;},"moving fixture updates source without refit");
       await pixel.getByRole("button",{name:"Stop tracking"}).click();
       await eventually(async()=>{const p=await status();return !p?.armed&&!p.geometry.ready;},"browser stops placement output");
+      await pixel.getByText("External position tracking",{exact:true}).click();
+      await pixel.locator("#markerId").fill("marker-201");
+      await pixel.getByRole("button",{name:"Bind selected fixture"}).click();
+      assert.equal(JSON.parse(await pixel.locator("#mapping").inputValue()).tracking["pixel-one"],"marker-201");
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      const browserPort=await freeUdpPort();
+      await pixel.locator("#trackerPort").fill(String(browserPort));
+      await pixel.getByRole("button",{name:"Start receiver"}).click();
+      const browserTracking=await eventually(async()=>{const s=await status();return s.tracking?.port===browserPort&&s;},"browser opens external tracking receiver");
+      let externalSequence=0;
+      const publishPosition=()=>positionPacket(browserPort,{token:browserTracking.tracking.token,publisher:"e".repeat(32),seq:externalSequence++,places:[["marker-201",4,2,6]]});
+      await publishPosition();
+      const positionTimer=setInterval(()=>publishPosition().catch(()=>{}),200);
+      positionTimer.unref();
+      try{
+        await eventually(async()=>Boolean((await status()).tracking?.ready),"browser external position preview");
+        await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+        await eventually(async()=>Boolean((await status()).armed),"browser external position armed");
+        await pixel.getByRole("button",{name:"Stop receiver"}).click();
+        await eventually(async()=>{const s=await status();return !s.armed&&!s.tracking.ready&&s.tracking.port===null;},"browser stops external position output");
+      }finally{clearInterval(positionTimer);}
+
 
       await pixel.locator("#mapping").fill(JSON.stringify(geometryDraft));
       await pixel.getByText("Local video source",{exact:true}).click();
@@ -165,9 +220,9 @@ async function main(){
       await eventually(async()=>Boolean(JSON.parse(await pixel.locator("#mapping").inputValue()).types),"browser imports matching calibration");
       const preCalibration=(await status()).arm;
       await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
-      await eventually(async()=>{const s=await status();return s.arm!==preCalibration&&!s.error;},"browser calibration validated");
+      await eventually(async()=>{const s=await status();return s.arm!==preCalibration&&!!s.configuration&&!s.error;},"browser calibration validated");
       await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
-      await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.white===13107;},"browser calibrated output");
+      await eventually(async()=>{const s=await state();const p=s.parts?.pixelmap?.shows;if(p?.armed&&s.units[0].levels.white===13107)return true;throw Error(JSON.stringify({armed:p?.armed,configuration:p?.configuration,white:s.units[0].levels.white,error:p?.error}));},"browser calibrated output");
       await pixel.getByRole("button",{name:"Release output"}).click();
 
       await media.locator('#files').setInputFiles([

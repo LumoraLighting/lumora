@@ -109,6 +109,13 @@ class Plan:
     pixels: tuple
     layers: tuple
     follow_ids: tuple = ()
+    external: tuple = ()
+
+    @property
+    def desk_ids(self):
+        external = {unit for unit, _ in self.external}
+        return tuple(unit for unit in self.follow_ids if unit not in external)
+
 
 
 def channels_for(attributes, inverted, cell):
@@ -286,7 +293,7 @@ def parse_places(raw, ids):
 
 
 def make_plan(mapping, raw_rig):
-    obj(mapping, ("strips", "layers", "types"), ("strips", "layers"))
+    obj(mapping, ("strips", "layers", "types", "tracking"), ("strips", "layers"))
     rig = {u["id"]: u for u in raw_rig}
     types = mapping.get("types", {})
     if not isinstance(types, dict) or len(types) > 32:
@@ -392,7 +399,14 @@ def make_plan(mapping, raw_rig):
     # Explicit bound also for a single transaction with both values and gone.
     if sum(c is not None for p in pixels for c in p.channels) > MAX_KEYS:
         raise ValueError("too many destination attributes")
-    return Plan(tuple(pixels), tuple(layers), tuple(sorted(follow_ids)))
+    bindings = mapping.get("tracking", {})
+    if not isinstance(bindings, dict) or set(bindings) - follow_ids:
+        raise ValueError("tracking bindings must name followed fixture IDs")
+    if any(not isinstance(marker, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,48}", marker) for marker in bindings.values()):
+        raise ValueError("tracking markers must be 1–48 safe ID characters")
+    if len(set(bindings.values())) != len(bindings):
+        raise ValueError("each external tracking marker must be unique")
+    return Plan(tuple(pixels), tuple(layers), tuple(sorted(follow_ids)), tuple(sorted(bindings.items())))
 
 
 def sample(layer, xyz, seconds, source=None, linear=False):
@@ -521,8 +535,69 @@ def packet(new, previous):
     return message
 
 
+class TrackingReceiver:
+    """Explicit loopback-only UDP receiver; no discovery, DMX or network bind."""
+    MAX_DATAGRAM = 4096
+    MAX_BATCH = 32
+
+    def __init__(self):
+        self.socket = None
+        self.address = None
+
+    def configure(self, port, token):
+        address = (port, token) if port is not None else None
+        if address == self.address:
+            return
+        self.close()
+        if address is None:
+            return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setblocking(False)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            sock.close()
+            raise
+        self.socket, self.address = sock, address
+
+    def poll(self):
+        if self.socket is None:
+            return []
+        rows = []
+        # Bound work per tick. An overflowing receive queue is a loss of
+        # tracking, not a way to stretch a cached position's lease.
+        for _ in range(self.MAX_BATCH):
+            try:
+                raw, _ = self.socket.recvfrom(self.MAX_DATAGRAM + 1)
+            except BlockingIOError:
+                return rows
+            if len(raw) > self.MAX_DATAGRAM:
+                continue
+            try:
+                value = json.loads(raw)
+            except (ValueError, UnicodeError, RecursionError):
+                continue
+            if isinstance(value, dict):
+                rows.append(value)
+        raise ValueError("tracking input overloaded")
+
+    def close(self):
+        if self.socket is not None:
+            self.socket.close()
+        self.socket, self.address = None, None
+
+
+def tracking_port(raw, token):
+    if not isinstance(raw, dict) or set(raw) != {"token", "port"} or raw.get("token") != token:
+        return None
+    port = raw.get("port")
+    return port if type(port) is int and 1024 <= port <= 65535 else None
+
+
+
 class Session:
-    def __init__(self, token=lambda: secrets.token_hex(16)):
+    def __init__(self, token=lambda: secrets.token_hex(16), receiver=None):
         self.token = token
         self.signature = None
         self.arm = None
@@ -532,16 +607,62 @@ class Session:
         self.was_armed = False
         self.catalogue = []
         self.source = FrameLease(token)
-        self.geometry = FrameLease(token, "places", lambda raw: parse_places(raw, self.plan.follow_ids))
+        self.geometry = FrameLease(token, "places", lambda raw: parse_places(raw, self.plan.desk_ids))
+        self.tracking = FrameLease(token, "places", self.tracked_places)
+        self.receiver = receiver
+        self.tracking_port = None
+        self.tracking_error = None
+
+    def tracked_places(self, raw):
+        binds = self.plan.external
+        by_marker = parse_places(raw, tuple(marker for _, marker in binds))
+        return {unit: by_marker[marker] for unit, marker in binds}
+
+    def stop_tracking(self):
+        if self.receiver is not None:
+            self.receiver.close()
+        self.tracking_port = None
+        self.tracking.reset()
+
+    def update_tracking(self, settings, seconds):
+        required = bool(self.plan and self.plan.external)
+        port = tracking_port(settings.get("_session_tracking"), self.tracking.token) if required else None
+        if self.tracking_port is not None and port != self.tracking_port:
+            self.stop_tracking()
+            self.arm = self.token()
+            return required
+        if not required or port is None or self.receiver is None:
+            return required
+        try:
+            self.receiver.configure(port, self.tracking.token)
+            self.tracking_port = port
+            self.tracking_error = None
+            # Repeated or competing datagrams cannot refresh a lease.
+            frames = self.receiver.poll()
+            for frame in frames or [{}]:
+                if self.tracking.step(frame, seconds):
+                    self.stop_tracking()
+                    self.arm = self.token()
+                    break
+        except (OSError, ValueError):
+            self.stop_tracking()
+            self.tracking_error = "Tracking receiver unavailable or overloaded; restart explicitly"
+            self.arm = self.token()
+        return required
 
     def step(self, settings, rig, seconds):
         mapping = settings.get("mapping")
-        signature = json.dumps([mapping, rig], sort_keys=True, separators=(",", ":"), allow_nan=False)
+        config = settings.get("_session_config")
+        if not isinstance(config, str) or len(config) != 32 or any(c not in "0123456789abcdef" for c in config):
+            config = None
+        signature = json.dumps([mapping, rig, config], sort_keys=True, separators=(",", ":"), allow_nan=False)
         if signature != self.signature:
             self.signature = signature
             self.arm = self.token()
             self.source.reset()
             self.geometry.reset()
+            self.stop_tracking()
+            self.tracking_error = None
             self.plan = None
             self.error = None
             self.catalogue = rig_summary(rig)
@@ -558,14 +679,17 @@ class Session:
         requires_source = bool(self.plan and any(layer.kind == "stream" for layer in self.plan.layers))
         if requires_source and self.source.step(settings.get("_session_frame"), seconds):
             self.arm = self.token()
-        requires_geometry = bool(self.plan and self.plan.follow_ids)
+        requires_geometry = bool(self.plan and self.plan.desk_ids)
         if requires_geometry and self.geometry.step(settings.get("_session_geometry"), seconds):
             self.arm = self.token()
+        requires_tracking = self.update_tracking(settings, seconds)
         source_ready = ((not requires_source or self.source.frame is not None)
-                        and (not requires_geometry or self.geometry.frame is not None))
+                        and (not requires_geometry or self.geometry.frame is not None)
+                        and (not requires_tracking or self.tracking.frame is not None))
         if not source_ready and settings.get("_session_arm") == self.arm:
             self.arm = self.token()
-        values, preview = render(self.plan, seconds, self.source.frame, self.geometry.frame) if self.plan else ({}, [])
+        places = {**(self.geometry.frame or {}), **(self.tracking.frame or {})}
+        values, preview = render(self.plan, seconds, self.source.frame, places) if self.plan else ({}, [])
         if self.was_armed and settings.get("_session_arm") != self.arm:
             # Release invalidates the previously accepted capability as well.
             self.arm = self.token()
@@ -580,11 +704,14 @@ class Session:
             armed = False
             change = packet(wanted, self.held)
         self.was_armed = armed
-        status = {"arm": self.arm, "armed": armed, "error": self.error,
+        status = {"arm": self.arm, "configuration": config, "armed": armed, "error": self.error,
                   "pixels": len(preview), "preview": preview[:MAX_PIXELS],
                   "rig": self.catalogue, "source": self.source.status(requires_source),
                   "geometry": {**self.geometry.status(requires_geometry),
-                               "ids": list(self.plan.follow_ids) if requires_geometry else []}}
+                               "ids": list(self.plan.desk_ids) if requires_geometry else []},
+                  "tracking": {**self.tracking.status(requires_tracking),
+                               "ids": [marker for _, marker in self.plan.external] if requires_tracking else [],
+                               "port": self.tracking_port, "error": self.tracking_error}}
         return change, wanted, status
 
     def accepted(self, wanted):
@@ -619,7 +746,8 @@ class Engine:
 
 def main():
     engine = Engine()
-    session = Session()
+    receiver = TrackingReceiver()
+    session = Session(receiver=receiver)
     start = time.monotonic()
     rig, settings = [], {}
     next_poll, next_show = 0., 0.
@@ -642,6 +770,7 @@ def main():
         pass
     finally:
         # Disconnect itself removes this plugin's values. Never send to DMX.
+        receiver.close()
         engine.close()
 
 
