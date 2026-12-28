@@ -6091,11 +6091,38 @@ impl Runner {
 
     fn delegate_order(&mut self, rest: &str) -> Result<String, String> {
         let words: Vec<_> = rest.split_whitespace().collect();
+        // The local desk must always be able to revoke a grant, even if the
+        // users file is damaged. Network accounts must still be the same account.
         if let ["cancel", id] = words.as_slice() {
-            return self.editor.delegate_finish(id, false);
+            if self.user.is_none() {
+                return self.editor.delegate_finish(id, false);
+            }
         }
         let accounts = self.users.as_ref().ok_or("configure network users first")?;
         let roles = accounts.roles()?;
+        let account = self
+            .user
+            .as_ref()
+            .and_then(|u| roles.iter().find(|(name, _, _)| users::same_name(name, u)));
+        if let ["cancel", id] = words.as_slice() {
+            let request = self
+                .editor
+                .delegations()
+                .active
+                .get(*id)
+                .ok_or("no pending assignment")?;
+            if !account.is_some_and(|(name, _, identity)| {
+                (users::same_name(name, &request.designer) && *identity == request.designer_account)
+                    || (request
+                        .owner
+                        .as_ref()
+                        .is_some_and(|o| users::same_name(o, &users::programmer_name(name)))
+                        && Some(*identity) == request.owner_account)
+            }) {
+                return Err("not your designer assignment".into());
+            }
+            return self.editor.delegate_finish(id, false);
+        }
         let limits = accounts.all_limits()?;
         let limited = |name: &str| {
             limits
@@ -6107,31 +6134,35 @@ impl Runner {
             let family = crate::palettes::Family::parse(family)?;
             let target = match rest {
                 [] => {
-                    let mut designers = roles.iter().filter(|(_, role)| *role == Right::Look);
+                    let mut designers = roles.iter().filter(|(_, role, _)| *role == Right::Look);
                     let one = designers
                         .next()
                         .ok_or("no read-only designer; specify to USER")?;
                     if designers.next().is_some() {
                         return Err("more than one designer; specify to USER".into());
                     }
-                    one.0.clone()
+                    one
                 }
                 ["to", name @ ..] if !name.is_empty() => {
                     let name = name.join(" ");
                     roles
                         .iter()
-                        .find(|(u, _)| users::same_name(u, &name))
+                        .find(|(u, _, _)| users::same_name(u, &name))
                         .ok_or("no such designer account")?
-                        .0
-                        .clone()
                 }
                 _ => return Err("use Delegate Request Color To USER".into()),
             };
-            let id = self.editor.delegate_start(family, target.clone())?;
-            if !self.editor.delegate_scope_allowed(&id, limited(&target)) {
+            let owner = account.map(|(_, _, identity)| *identity);
+            if self.user.is_some() && owner.is_none() {
+                return Err("operator account missing".into());
+            }
+            let id = self
+                .editor
+                .delegate_start(family, target.0.clone(), owner, target.2)?;
+            if !self.editor.delegate_scope_allowed(&id, limited(&target.0)) {
                 return Err("the designer's limits exclude part of this assignment".into());
             }
-            return Ok(format!("designer assignment {id} pending for {target}"));
+            return Ok(format!("designer assignment {id} pending for {}", target.0));
         }
         let id = words.get(1).ok_or("choose a pending assignment")?;
         let request = self
@@ -6141,21 +6172,22 @@ impl Runner {
             .get(*id)
             .ok_or("no pending assignment")?;
         let origin = request.owner.as_ref().and_then(|owner| {
-            roles
-                .iter()
-                .find(|(name, _)| users::same_name(&users::programmer_name(name), owner))
+            roles.iter().find(|(name, _, identity)| {
+                users::same_name(&users::programmer_name(name), owner)
+                    && Some(*identity) == request.owner_account
+            })
         });
         if request.owner.is_some() && origin.is_none()
-            || !roles
-                .iter()
-                .any(|(name, _)| users::same_name(name, &request.designer))
+            || !roles.iter().any(|(name, _, identity)| {
+                users::same_name(name, &request.designer) && *identity == request.designer_account
+            })
         {
             return Err("assignment account removed; cancel the assignment".into());
         }
         if !self
             .editor
             .delegate_scope_allowed(id, limited(&request.designer))
-            || origin.is_some_and(|(name, role)| {
+            || origin.is_some_and(|(name, role, _)| {
                 *role != Right::Change || !self.editor.delegate_scope_allowed(id, limited(name))
             })
         {

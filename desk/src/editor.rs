@@ -5140,6 +5140,8 @@ impl Editor {
         &mut self,
         family: crate::palettes::Family,
         designer: String,
+        owner_account: Option<u64>,
+        designer_account: u64,
     ) -> Result<String, String> {
         if self.delegations.active.len() >= 32 {
             return Err("too many pending assignments".into());
@@ -5215,6 +5217,8 @@ impl Editor {
             hand: number,
             owner,
             designer,
+            owner_account,
+            designer_account,
             family,
             selection: self.selection.clone(),
             keys,

@@ -1930,6 +1930,26 @@ fn designer_returns_color_to_origin_while_operator_edits_position() {
     look(&mut r, "Designer", format!("delegate cancel {color_id}")).unwrap();
     assert_eq!(of_number(&r, position), position_before);
     assert_eq!(r.view(0).unwrap()["units"], levels_before);
+
+    run(
+        &mut r,
+        "Kim",
+        &["Group 201 Color Delegate To Designer Please"],
+    )
+    .unwrap();
+    let pending = state(&mut r, "Kim")["delegations"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let id = pending.iter().find(|r| r["status"] == "pending").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    tell(&users, "remove Designer").unwrap();
+    tell(&users, "add Designer look").unwrap();
+    assert!(look(&mut r, "Designer", format!("delegate set {id} cyan 80")).is_err());
+    assert!(look(&mut r, "Designer", format!("delegate done {id}")).is_err());
+    assert!(look(&mut r, "Designer", format!("delegate cancel {id}")).is_err());
+    run(&mut r, "Kim", &[&format!("delegate cancel {id}")]).unwrap();
 }
 
 #[test]

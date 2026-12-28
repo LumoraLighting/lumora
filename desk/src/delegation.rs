@@ -11,6 +11,8 @@ pub(crate) struct Request {
     pub hand: u64,
     pub owner: Option<String>,
     pub designer: String,
+    pub owner_account: Option<u64>,
+    pub designer_account: u64,
     pub family: Family,
     pub selection: Vec<String>,
     pub keys: BTreeSet<Key>,
