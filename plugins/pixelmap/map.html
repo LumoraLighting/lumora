@@ -8,6 +8,7 @@
   select {min-width:100px;max-width:220px}
   input[type=number] {width:70px}
   #status {overflow-wrap:anywhere;}
+  #nativeMedia[hidden],#browserMedia[hidden] {display:none!important}
   #sourceVideo {max-width:180px;max-height:90px;background:#111;}
   #arm[aria-pressed=true] {background:var(--go);color:var(--on-go)}
 </style>
@@ -36,9 +37,12 @@
   <label>Receiver details <textarea id="trackerPacket" readonly rows="3" aria-label="Tracking packet template"></textarea></label>
 </details>
 <details><summary>Local video source</summary>
-  <div class="row"><button id="addStream">Add video layer</button><label>Choose local video <input id="videoFile" type="file" accept="video/*,.webm,.mp4,.mov"></label>
-    <button id="startVideo" disabled>Start video sampling</button><button id="stopVideo" disabled>Stop sampling</button><span id="sourceStatus" role="status">No video layer</span></div>
-  <video id="sourceVideo" muted playsinline preload="metadata" hidden></video>
+  <div class="row"><button id="addStream">Add video layer</button><label>Stream input <select id="streamInput"><option value="browser">Browser video (16 × 16)</option><option value="tcp">Native TCP (256 × 256)</option></select></label><span id="sourceStatus" role="status">No video layer</span></div>
+  <div id="browserMedia"><div class="row"><label>Choose local video <input id="videoFile" type="file" accept="video/*,.webm,.mp4,.mov"></label>
+    <button id="startVideo" disabled>Start video sampling</button><button id="stopVideo" disabled>Stop sampling</button></div>
+    <video id="sourceVideo" muted playsinline preload="metadata" hidden></video></div>
+  <div id="nativeMedia" hidden><div class="row"><label>Local TCP port <input id="mediaPort" type="number" min="1024" max="65535" value="9463"></label><button id="startMedia" disabled>Start native receiver</button><button id="stopMedia" disabled>Stop native receiver</button></div>
+    <label>Local bridge connection <textarea id="mediaDetails" rows="3" readonly></textarea></label></div>
 </details>
 <textarea id="mapping" aria-label="Pixel mapping JSON" spellcheck="false"></textarea>
 <div class="row"><button id="apply">Validate &amp; apply mapping</button>
@@ -95,6 +99,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   const editor = $("mapping");
   function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;
     $("renderer").value=saved?.renderer??"cpu";
+    $("streamInput").value=saved?.stream_input??"browser";
     $("trackerAxes").value=(saved?.tracking_transform?.axes??[1,2,3]).join(",");
     $("trackerOffset").value=(saved?.tracking_transform?.offset??[0,0,0]).join(",");
   }
@@ -203,11 +208,30 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   const video=$("sourceVideo"),sampleCanvas=document.createElement("canvas");
   let videoUrl=null,videoRun=null,timer=null;
   function refreshSource(){
-    const source=shows?.source;
-    $("startVideo").disabled=!videoUrl||video.readyState<1||!source?.required||!!source.publisher||!validated()||!!videoRun;
+    const source=shows?.source, native=source?.input==="tcp", draftNative=$("streamInput").value==="tcp";
+    $("nativeMedia").hidden=!draftNative;$("browserMedia").hidden=draftNative;
+    $("startVideo").disabled=!videoUrl||video.readyState<1||!source?.required||native||!!source.publisher||!validated()||!!videoRun;
     $("stopVideo").disabled=!videoRun;
-    $("sourceStatus").textContent=source?.required?(source.ready?(videoRun&&source.publisher===videoRun.publisher?"Sampling local video · preview/live controlled separately":"A source is active"):"Waiting for explicit video sampling"):"No applied video layer";
+    $("startMedia").disabled=!validated()||!source?.required||!native||source.port!==null;
+    $("stopMedia").disabled=!native||source.port===null;
+    $("mediaPort").disabled=native&&source.port!==null;
+    if(native&&source.port!==null)$("mediaPort").value=source.port;
+    $("mediaDetails").value=native&&source.port!==null?"127.0.0.1:"+source.port+"\nLMP1 token: "+source.token+"\nRGBA8, up to 256 × 256":"Start receiver to obtain the local bridge token.";
+    $("sourceStatus").textContent=source?.error??(source?.required?(source.ready?(native?"Native frame "+source.size.join(" × "):videoRun&&source.publisher===videoRun.publisher?"Sampling local video · preview/live controlled separately":"A source is active"):(native?(source.port===null?"Native receiver stopped":"Waiting for native frames"):"Waiting for explicit video sampling")):"No applied video layer");
   }
+  $("streamInput").onchange=()=>{
+    try{const mapping=JSON.parse(editor.value);mapping.stream_input=$("streamInput").value;budget(mapping);
+      editor.value=JSON.stringify(mapping,null,2);editor.dispatchEvent(new Event("input"));draw();
+      tell("Stream input changed in draft. Add a video layer if needed, then Apply.");
+    }catch(error){tell(error.message);}
+  };
+  $("startMedia").onclick=()=>{
+    const source=shows?.source,port=Number($("mediaPort").value);
+    if(!validated()||!source?.required||source.input!=="tcp"||source.port!==null)return;
+    if(!Number.isInteger(port)||port<1024||port>65535){tell("Choose a TCP port from 1024 to 65535");return;}
+    lumora.set({_session_media_receiver:{token:source.token,port},_session_arm:null});
+  };
+  $("stopMedia").onclick=()=>lumora.set({_session_media_receiver:null,_session_arm:null});
   function stopVideo(clear=true){
     const run=videoRun;videoRun=null;
     clearInterval(timer);timer=null;if(run?.callback!==undefined&&video.cancelVideoFrameCallback)video.cancelVideoFrameCallback(run.callback);video.pause();
@@ -222,7 +246,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     const run=videoRun;
     if(!run)return;
     const source=shows?.source;
-    if(!source?.required||source.token!==run.token||(source.publisher&&source.publisher!==run.publisher)||dirty||video.ended||video.paused){stopVideo();return;}
+    if(!source?.required||source.input==="tcp"||source.token!==run.token||(source.publisher&&source.publisher!==run.publisher)||dirty||video.ended||video.paused){stopVideo();return;}
     const quality=video.getVideoPlaybackQuality?.();
     const presented=video.requestVideoFrameCallback?run.presented:(quality?quality.totalVideoFrames-quality.droppedVideoFrames:0);
     if(video.readyState<2||!presented||presented===run.last)return;
@@ -255,7 +279,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   video.addEventListener("error",()=>{stopVideo();tell("This browser cannot decode the selected video.");});
   $("startVideo").onclick=async()=>{
     const source=shows?.source;
-    if(!source?.required||source.publisher||!validated()||!videoUrl||videoRun)return;
+    if(!source?.required||source.input==="tcp"||source.publisher||!validated()||!videoUrl||videoRun)return;
     const publisher=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");
     if(!video.requestVideoFrameCallback&&!video.getVideoPlaybackQuality){tell("This browser cannot monitor decoded video frames.");return;}
     const run={token:source.token,publisher,seq:0,last:-1,presented:0};videoRun=run;refreshSource();
@@ -283,7 +307,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       tell("Renderer changed in draft. Apply to validate and release current output.");
     }catch(error){tell(error.message);}
   };
-  editor.addEventListener("input",()=>{try{$("renderer").value=JSON.parse(editor.value).renderer??"cpu";}catch{}dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();if(geometryRun)stopGeometry();refreshSource();refreshGeometry();refreshTracker();});
+  editor.addEventListener("input",()=>{try{const mapping=JSON.parse(editor.value);$("renderer").value=mapping.renderer??"cpu";$("streamInput").value=mapping.stream_input??"browser";}catch{}dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();if(geometryRun)stopGeometry();refreshSource();refreshGeometry();refreshTracker();});
   $("reload").onclick=()=>{pending=null;saved=receivedMapping;reset();draw();};
   $("apply").onclick=()=>{
     if(path){tell("Finish or cancel the draft path first.");return;}
@@ -293,7 +317,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       budget(mapping);
       stopVideo();stopGeometry();
       dirty=false; saved=mapping;pending=newToken();
-      lumora.set({mapping,_session_config:pending,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null});
+      lumora.set({mapping,_session_config:pending,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null,_session_media_receiver:null});
       draw();
       tell("Mapping sent for validation. Output released.");
     } catch (e) {tell(e.message);}

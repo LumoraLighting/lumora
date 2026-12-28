@@ -41,6 +41,14 @@ function psnData(frame,timestamp,id,x,y,z,validity=1){
 async function sendPsn(socket,port,raw){
   await new Promise((resolve,reject)=>socket.send(raw,port,"127.0.0.1",e=>e?reject(e):resolve()));
 }
+function nativeFrame(token,seq,w,h,rgba){
+  const head=Buffer.alloc(48);head.write("LMP1",0,"ascii");Buffer.from(token,"hex").copy(head,4);Buffer.from("f".repeat(32),"hex").copy(head,20);
+  head.writeBigUInt64BE(BigInt(seq),36);head.writeUInt16BE(w,44);head.writeUInt16BE(h,46);
+  return Buffer.concat([head,Buffer.alloc(w*h*4,Buffer.from(rgba))]);
+}
+async function nativeConnection(port){
+  return new Promise((resolve,reject)=>{const socket=net.createConnection({host:"127.0.0.1",port},()=>resolve(socket));socket.once("error",reject);});
+}
 function wav(){
   // Silence, not music or a downloaded asset. 3 seconds, 1 channel, 8 kHz.
   const length=48000,b=Buffer.alloc(44+length);
@@ -117,6 +125,26 @@ async function main(){
     await wait(450);
     assert(!(await status()).armed&&!(await status()).source.ready);
     assert.equal((await state()).saved,true,"session changes do not dirty saved show");
+    // Native raw RGBA receiver lives on the same host, outside browser settings.
+    const nativeMapping={...streaming,stream_input:"tcp"};
+    await send({mapping:nativeMapping,_session_arm:null,_session_frame:null,_session_media_receiver:null});
+    const native=await eventually(async()=>{const s=await status();return s?.source?.input==="tcp"&&!s.source.ready&&s;},"native mapping preview");
+    const mediaPort=await freePort();await send({_session_media_receiver:{token:native.source.token,port:mediaPort}});
+    await eventually(async()=>((await status())?.source?.port===mediaPort),"native loopback receiver started");
+    const nativeSock=await nativeConnection(mediaPort);let nativeTimer;
+    try{
+      let seq=0,rgba=[0,255,0,255];const raw=nativeFrame(native.source.token,seq++,256,256,rgba);
+      nativeSock.write(raw.subarray(0,4096));await wait(300);assert(!(await status()).source.ready,"partial native frame cannot arm");
+      nativeSock.write(raw.subarray(4096));
+      nativeTimer=setInterval(()=>nativeSock.write(nativeFrame(native.source.token,seq++,256,256,rgba)),200);nativeTimer.unref();
+      const fresh=await eventually(async()=>{const s=await status();return s?.source?.ready&&s.source.size?.[0]===256&&!s.armed&&s;},"native 256-square preview");
+      await send({_session_arm:fresh.arm});
+      await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===65535&&s.units[0].levels.magenta===0;},"native green dry output");
+      rgba=[255,0,0,255];await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===0&&s.units[0].levels.magenta===65535;},"native red dry output");
+      desk.stdin.write("save\n");await eventually(()=>JSON.parse(fs.readFileSync(file,"utf8")).plugins?.pixelmap?.mapping?.stream_input==="tcp","native source mode persisted");
+      assert(!Object.keys(JSON.parse(fs.readFileSync(file,"utf8")).plugins.pixelmap).some(k=>k.startsWith("_session_")));
+    }finally{clearInterval(nativeTimer);nativeSock.destroy();}
+    await eventually(async()=>{const s=await state();const p=s.parts?.pixelmap?.shows;return !p?.armed&&!p?.source?.ready&&p?.source?.port===null&&s.units[0].levels.magenta===before.magenta&&s.units[0].levels.yellow===before.yellow;},"native disconnect releases engine keys");
     const following={strips:[{targets:[{id:"pixel-one"}],follow:{center:[4,2,6],span:2}}],
       layers:[{kind:"gradient",axis:"x",a:[1,0,0,0],b:[0,0,1,0]}]};
     await send({mapping:following,_session_arm:null,_session_frame:null,_session_geometry:null});
@@ -283,6 +311,23 @@ async function main(){
       await eventually(async()=>Boolean((await status())?.armed),"browser video armed explicitly");
       await pixel.getByRole("button",{name:"Stop sampling"}).click();
       await eventually(async()=>{const s=await status();return !s?.armed&&!s.source.ready;},"browser stop releases video output");
+      await pixel.locator("#streamInput").selectOption("tcp");
+      assert.equal(JSON.parse(await pixel.locator("#mapping").inputValue()).stream_input,"tcp");
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await eventually(async()=>{const s=await status();return s?.source?.input==="tcp"&&!s.source.ready;},"browser native input selected");
+      const nativeBrowserPort=await freePort();await pixel.locator("#mediaPort").fill(String(nativeBrowserPort));
+      await pixel.getByRole("button",{name:"Start native receiver"}).click();
+      const nativeBrowser=await eventually(async()=>{const s=await status();return s?.source?.port===nativeBrowserPort&&s;},"browser starts native receiver");
+      const nativeBrowserSock=await nativeConnection(nativeBrowserPort);let seq=0,tcpTimer;
+      try{
+        const publish=()=>nativeBrowserSock.write(nativeFrame(nativeBrowser.source.token,seq++,64,64,[0,0,255,255]));
+        publish();tcpTimer=setInterval(publish,200);tcpTimer.unref();
+        await eventually(async()=>{const s=await status();return s?.source?.ready&&s?.preview?.[0]?.[5]>200&&!s.armed;},"browser native 64-square blue preview");
+        await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+        await eventually(async()=>Boolean((await status()).armed),"browser native arm");
+        await pixel.getByRole("button",{name:"Stop native receiver"}).click();
+        await eventually(async()=>{const s=await status();return !s.armed&&!s.source.ready&&s.source.port===null;},"browser stops native receiver and releases");
+      }finally{clearInterval(tcpTimer);nativeBrowserSock.destroy();}
       await pixel.locator("#mapping").fill(JSON.stringify(mapping));
       await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
       await eventually(async()=>{const s=await status();return !s?.error&&!s.source.required;},"static preview restored");

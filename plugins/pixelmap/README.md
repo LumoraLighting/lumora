@@ -89,11 +89,29 @@ Preview is always available without setting light. **Arm mapped output** explici
 
 Tests: `python3 -m unittest discover -s tests -p test_pixelmap.py -v`, `node tools/step15-dry.cjs` after building the desk. Use a disconnected or dry engine during setup.
 
+## Native local media bridge (larger RGBA frames)
+
+The `stream` layers can instead use `"stream_input": "tcp"` at the mapping root. In **Local video source**, choose **Native TCP (256 × 256)**, add a video layer if needed, Apply, and explicitly **Start native receiver** on an available port (default 9463). A source must deliver a complete fresh frame before the operator can explicitly arm output. The browser sampler is ignored in this mode. Stop, invalid authenticated input, disconnect, 1.25 s without a new complete frame, overload, or a mapping/rig change releases the contribution and closes the receiver; a new token and explicit restart/rearm are required. The listener binds only to IPv4 `127.0.0.1`, never the show network. It does not start a media server, decode a video, fetch content or transmit DMX. Do not expose or proxy the port to other hosts.
+
+Use the dependency-free bridge sender from the repository. Copy the native media token displayed in Lumora and enter it at the prompt (or set the local `LUMORA_MEDIA_TOKEN` environment variable). No token, active port or frame is saved with the show. To test with an authored RGB pattern on a **dry** desk:
+
+```sh
+python3 tools/pixelmap-send-rgba.py --test-pattern --port 9463 --width 256 --height 144 --fps 25
+```
+
+A local producer can pipe tightly packed, top-row-first RGBA8 frames into the same sender (e.g. a user-provided local video decoded by an installed FFmpeg):
+
+```sh
+ffmpeg -re -i /path/to/your-local-video -an -vf 'fps=25,scale=256:144' -pix_fmt rgba -f rawvideo pipe:1 | python3 tools/pixelmap-send-rgba.py --port 9463 --width 256 --height 144 --fps 25
+```
+
+The bridge accepts up to 256 × 256 pixels per frame, a single authenticated client and a strictly increasing sequence. The example sender paces 1–30 fps. This is a bounded local raw-frame protocol, not native NDI, Spout, Syphon, SDI or full-resolution video decoding. A slower renderer, producer, or overloaded socket can result in skipped intermediate frames or a released source; no frame rate or hardware acceptance is guaranteed. See API.md for the binary wire format. Do not reuse tokens or publish them in logs. The 6000-byte streaming mapping budget remains (3000 with followed positions); native frame bytes bypass plugin settings entirely.
+
 ## Optional GPU compositor
 
 The default is CPU; old shows keep their existing deterministic CPU output without new dependencies. To try the GPU path, install `wgpu==0.33.0` explicitly into the Python environment that starts the pixelmap plugin, using Python 3.10+ and a supported WebGPU adapter (Metal, Vulkan or D3D12). Select **GPU (layers + media)** in the mapping editor (or set `"renderer": "gpu"` at the mapping root), then **Validate & apply mapping**. The requested backend is persisted, not the active device or arm. The UI reports the effective backend and fallback reason before you arm. No packages are installed or network services started by the plugin.
 
-A persistent WGSL compute pipeline dispatches RGBW layer composition in groups of 64 pixels. It supports solid, gradient, checker, band, static sampled raster (≤32×32), leased video (≤16×16), translated masks and all four blend modes. CPU calculates fixed/follow geometry and exact mask/checker/band/nearest-texel decisions. Packed RGBA8 raster bytes stay on the GPU; all stream layers share one bounded slot updated only on changed accepted frame bytes, with alpha blending and the linear-sRGB lookup for Spectra targets performed in WGSL. Missing or expired video is never sampled from cached data, and the slot is cleared on loss. The CPU retains gamma, cap, Spectra calibration, channel inversion and 16-bit encoding. GPU continuous arithmetic uses f32 rather than CPU f64, so small output differences are possible. Mappings with gamma below 1 explicitly use CPU because near-black rounding differences can be amplified. Raster and video decoding/sampling resolution and publisher lease limits are unchanged; this is not full-resolution GPU video decoding.
+A persistent WGSL compute pipeline dispatches RGBW layer composition in groups of 64 pixels. It supports solid, gradient, checker, band, static sampled raster (≤32×32), leased browser video (≤16×16) or native RGBA (≤256×256), translated masks and all four blend modes. CPU calculates fixed/follow geometry and exact mask/checker/band/nearest-texel decisions. Packed RGBA8 raster bytes stay on the GPU; all stream layers share one bounded slot updated only on changed accepted frame bytes, with alpha blending and the linear-sRGB lookup for Spectra targets performed in WGSL. Missing or expired video is never sampled from cached data, and the slot is cleared on loss. The CPU retains gamma, cap, Spectra calibration, channel inversion and 16-bit encoding. GPU continuous arithmetic uses f32 rather than CPU f64, so small output differences are possible. Mappings with gamma below 1 explicitly use CPU because near-black rounding differences can be amplified. Browser decoding/sampling and publisher lease limits are unchanged; the explicitly started native bridge supports larger RGBA frames. This is not full-resolution GPU video decoding.
 
 GPU initialization is deferred until the previous mapping has released its contribution. Missing adapters/dependencies or setup errors select CPU visibly before arm. A render error, nonfinite/out-of-range readback or a 150 ms worker response timeout releases mapped keys and rotates the arm token before CPU can take over. CPU fallback can be explicitly rearmed; applying the mapping retries a healthy worker, but a timed-out worker is retired until plugin restart. Device setup is bounded to a 3 s worker response timeout; a stuck driver is not forcibly killed, and this is not a hardware safety interlock. One worker/device is allocated per plugin process only after GPU is requested.
 
@@ -103,6 +121,7 @@ Measure the complete compute path (including host encoding and readback) without
 python3 tools/pixelmap-benchmark.py --frames 120
 python3 tools/pixelmap-benchmark.py --gpu --frames 120  # optional wgpu adapter required
 python3 tools/pixelmap-benchmark.py --gpu --pixels 1024 --media --frames 120
+python3 tools/pixelmap-benchmark.py --gpu --pixels 1024 --media --media-side 256 --frames 120
 LUMORA_TEST_GPU=1 python3 -m unittest discover -s tests -p test_pixelmap_gpu.py -v
 ```
 

@@ -288,8 +288,10 @@ class RealGPUComputeTests(unittest.TestCase):
         plan = make_plan(mapping, rig)
         backend = Compositor(plan.layers, len(plan.pixels))
         try:
+            large = bytes(v for y in range(256) for x in range(256) for v in (x,y,(x+y)%256,(x*3+y*5)%256))
             streams = [None, (2,2,raw), (1,1,bytes([253,150,22,255])), None,
-                       (16,16,bytes(range(256))*4), (2,1,bytes([0,0,0,0,255,255,255,255]))]
+                       (16,16,bytes(range(256))*4), (256,256,large),
+                       (2,1,bytes([0,0,0,0,255,255,255,255])), None]
             for i,source in enumerate(streams):
                 expected, expected_preview = render(plan, i*.25, source)
                 actual, actual_preview = render(plan, i*.25, source, compositor=backend)

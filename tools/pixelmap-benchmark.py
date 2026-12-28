@@ -19,7 +19,8 @@ def main():
     parser.add_argument("--gpu", action="store_true", help="explicitly test the optional GPU worker too")
     parser.add_argument("--frames", type=int, default=120)
     parser.add_argument("--pixels", type=int, choices=(512,1024), default=512)
-    parser.add_argument("--media", action="store_true", help="mix static raster and changing 16x16 RGBA source layers")
+    parser.add_argument("--media", action="store_true", help="mix static raster and changing RGBA source layers")
+    parser.add_argument("--media-side", type=int, choices=(16,256), default=16)
     args = parser.parse_args()
     if not 10 <= args.frames <= 1000:
         parser.error("frames must be 10–1000")
@@ -38,10 +39,14 @@ def main():
         for i in range(0,len(layers),4):
             layers[i] = raster
             layers[i+2] = {"kind":"stream","opacity":.45,"blend":"add"}
-        sources = [(16,16,bytes((j*13+i*7)%256 for j in range(16*16*4))) for i in range(args.frames)]
+        side = args.media_side
+        # Repeated synthetic 256-byte pattern; generate at most 16 distinct
+        # frames, retain bounded memory even for a long benchmark.
+        patterns = [bytes((j*13+i*7)%256 for j in range(256)) * (side*side*4//256) for i in range(16)]
+        sources = [(side,side,patterns[i%len(patterns)]) for i in range(args.frames)]
     plan = make_plan({"strips":[{"targets":[{"id":"bench","first":1,"count":n}],"columns":32}],
                       "layers":layers}, rig)
-    print(f"{n} synthetic pixels × {len(layers)} layers, {args.frames} frames; {'mixed media' if args.media else 'procedural'}; render + encoding (no transport)")
+    print(f"{n} synthetic pixels × {len(layers)} layers, {args.frames} frames; {('mixed media '+str(args.media_side)+'x'+str(args.media_side)) if args.media else 'procedural'}; render + encoding (no transport)")
     expected, cpu_times = [], []
     keys = None
     for i, source in enumerate(sources):

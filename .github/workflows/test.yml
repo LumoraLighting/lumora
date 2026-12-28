@@ -53,3 +53,4 @@ jobs:
           "$RUNNER_TEMP/pixel-gpu/bin/python" -m unittest discover -s tests -p test_pixelmap_gpu.py -v
           "$RUNNER_TEMP/pixel-gpu/bin/python" tools/pixelmap-benchmark.py --gpu --frames 30
           "$RUNNER_TEMP/pixel-gpu/bin/python" tools/pixelmap-benchmark.py --gpu --media --pixels 1024 --frames 30
+          "$RUNNER_TEMP/pixel-gpu/bin/python" tools/pixelmap-benchmark.py --gpu --media --media-side 256 --pixels 1024 --frames 30

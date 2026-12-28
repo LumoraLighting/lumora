@@ -10,6 +10,11 @@ from queue import Empty, Queue
 import struct
 from threading import Thread
 
+if __package__:
+    from .media_ingest import MAX_BYTES, MAX_SIDE
+else:
+    from media_ingest import MAX_BYTES, MAX_SIDE
+
 
 SHADER = """
 struct Point {
@@ -94,7 +99,7 @@ class Compositor:
             self.buffers.append(point_buffer)
             # First 256 u32 words contain an f32 linear-sRGB lookup table.
             # Static RGBA bytes follow; all stream layers share one reserved
-            # 16x16 RGBA source, updated only when accepted frame data changes.
+            # bounded native/browser RGBA source, updated only on changed data.
             linear = [v / 255 for v in range(256)]
             data = bytearray(struct.pack("<256f", *(v / 12.92 if v <= .04045 else
                                  ((v + .055) / 1.055) ** 2.4 for v in linear)))
@@ -105,7 +110,7 @@ class Compositor:
                     data.extend(layer.raster[2])
             self.stream_offset = len(data)
             if self.has_stream:
-                data.extend(bytes(16 * 16 * 4))
+                data.extend(bytes(MAX_BYTES))
             packed_layers = []
             slot = 0
             for i, l in enumerate(layers):
@@ -113,7 +118,7 @@ class Compositor:
                 if l.kind == "raster":
                     offset, size = static_offsets[i], len(l.raster[2]) // 4
                 elif l.kind == "stream":
-                    offset, size = self.stream_offset // 4, 16 * 16
+                    offset, size = self.stream_offset // 4, MAX_SIDE * MAX_SIDE
                 if size:
                     raster_slot = slot
                     slot += 1
@@ -163,9 +168,10 @@ class Compositor:
             if raw != self.stream_data:
                 # Clear unused bytes on smaller frames, and clear the whole
                 # slot on lease removal. No stale GPU frame may be sampled.
-                padded = (raw or b"").ljust(16 * 16 * 4, b"\0")
-                if len(padded) != 16 * 16 * 4:
+                size = max(len(raw or b""), len(self.stream_data or b""))
+                if size > MAX_BYTES:
                     raise ValueError("GPU stream frame exceeds reserved slot")
+                padded = (raw or b"").ljust(size, b"\0")
                 device.queue.write_buffer(self.buffers[4], self.stream_offset, padded)
                 self.stream_data = raw
         device.queue.write_buffer(self.buffers[0], 0, points)

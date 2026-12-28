@@ -17,9 +17,9 @@ import socket
 import time
 
 if __package__:
-    from . import psn, gpu
+    from . import psn, gpu, media_ingest
 else:
-    import psn, gpu
+    import psn, gpu, media_ingest
 
 MAX_PIXELS = 1024
 MAX_PREVIEW = 512
@@ -119,6 +119,7 @@ class Plan:
     tracking_axes: tuple = (1, 2, 3)
     tracking_offset: tuple = (0., 0., 0.)
     renderer: str = "cpu"
+    stream_input: str = "browser"
 
     @property
     def desk_ids(self):
@@ -302,7 +303,7 @@ def parse_places(raw, ids):
 
 
 def make_plan(mapping, raw_rig):
-    obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform", "renderer"), ("strips", "layers"))
+    obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform", "renderer", "stream_input"), ("strips", "layers"))
     rig = {u["id"]: u for u in raw_rig}
     types = mapping.get("types", {})
     if not isinstance(types, dict) or len(types) > 32:
@@ -420,8 +421,11 @@ def make_plan(mapping, raw_rig):
     if {abs(axis) for axis in axes} != {1,2,3}:
         raise ValueError("tracking axes must be a signed permutation of 1, 2, 3")
     offset = vector(transform.get("offset", [0,0,0]), 3, -WORLD_LIMIT, WORLD_LIMIT)
+    stream_input = choice(mapping.get("stream_input", "browser"), ("browser", "tcp"))
+    if stream_input == "tcp" and not any(layer.kind == "stream" for layer in layers):
+        raise ValueError("Native TCP input requires a stream layer")
     return Plan(tuple(pixels), tuple(layers), tuple(sorted(follow_ids)), tuple(sorted(bindings.items())),
-                axes, offset, choice(mapping.get("renderer", "cpu"), ("cpu", "gpu")))
+                axes, offset, choice(mapping.get("renderer", "cpu"), ("cpu", "gpu")), stream_input)
 
 
 def raster_index(xyz, w, h):
@@ -695,7 +699,7 @@ def tracking_request(raw, token):
 
 
 class Session:
-    def __init__(self, token=lambda: secrets.token_hex(16), receiver=None, gpu_factory=gpu.Worker):
+    def __init__(self, token=lambda: secrets.token_hex(16), receiver=None, gpu_factory=gpu.Worker, media_receiver=None):
         self.token = token
         self.signature = None
         self.arm = None
@@ -705,6 +709,9 @@ class Session:
         self.was_armed = False
         self.catalogue = []
         self.source = FrameLease(token)
+        self.media_receiver = media_receiver
+        self.media_port = None
+        self.media_error = None
         self.geometry = FrameLease(token, "places", lambda raw: parse_places(raw, self.plan.desk_ids))
         self.tracking = FrameLease(token, "places", self.tracked_places)
         self.receiver = receiver
@@ -718,6 +725,8 @@ class Session:
         self.renderer_reason = None
 
     def close(self):
+        if self.media_receiver is not None:
+            self.media_receiver.close()
         if self.gpu_worker is not None:
             self.gpu_worker.close()
 
@@ -742,6 +751,48 @@ class Session:
             self.use_gpu = True
         except Exception:
             self.renderer_reason = "GPU unavailable; CPU selected (reapply to retry or restart plugin)"
+
+    def stop_media(self):
+        if self.media_receiver is not None:
+            self.media_receiver.close()
+        self.media_port = None
+        self.source.reset()
+
+    def update_source(self, settings, seconds):
+        required = bool(self.plan and any(layer.kind == "stream" for layer in self.plan.layers))
+        if not required:
+            return False
+        if self.plan.stream_input == "browser":
+            if self.source.step(settings.get("_session_frame"), seconds):
+                self.arm = self.token()
+            return True
+        try:
+            raw = settings.get("_session_media_receiver")
+            requested = tracking_port(raw, self.source.token)
+            if self.media_port is not None and requested != self.media_port:
+                self.stop_media()
+                self.arm = self.token()
+                return True
+            if isinstance(raw, dict) and raw.get("token") == self.source.token and requested is None:
+                raise ValueError("invalid native media request")
+            if requested is None:
+                return True
+            if self.media_receiver is None:
+                raise ValueError("native media receiver unavailable")
+            if self.media_port is None:
+                self.media_receiver.configure(requested, self.source.token)
+                self.media_port = requested
+                self.media_error = None
+            frame = self.media_receiver.poll(seconds)
+            if self.source.step(frame or {}, seconds):
+                self.stop_media()
+                self.arm = self.token()
+                self.media_error = "Native media lease expired; restart receiver explicitly"
+        except (OSError, ValueError):
+            self.stop_media()
+            self.arm = self.token()
+            self.media_error = "Native media unavailable, disconnected or invalid; restart receiver explicitly"
+        return True
 
     def tracked_places(self, raw):
         binds = self.plan.external
@@ -799,7 +850,8 @@ class Session:
         if signature != self.signature:
             self.signature = signature
             self.arm = self.token()
-            self.source.reset()
+            self.stop_media()
+            self.media_error = None
             self.geometry.reset()
             self.stop_tracking()
             self.tracking_error = None
@@ -813,6 +865,8 @@ class Session:
                 if mapping is None:
                     raise ValueError("No mapping configured")
                 self.plan = make_plan(mapping, rig)
+                self.source.parse = (media_ingest.validate_frame if self.plan.stream_input == "tcp"
+                                     else lambda raw: parse_raster(raw, STREAM_SIDE))
                 # Validate the largest normal packet before enabling output.
                 keys, _ = render(self.plan, 0)
                 packet(dict.fromkeys(keys, 65535), {})
@@ -823,9 +877,7 @@ class Session:
         if self.pending_gpu and not self.held:
             self.arm = self.token()
             self.select_renderer()
-        requires_source = bool(self.plan and any(layer.kind == "stream" for layer in self.plan.layers))
-        if requires_source and self.source.step(settings.get("_session_frame"), seconds):
-            self.arm = self.token()
+        requires_source = self.update_source(settings, seconds)
         requires_geometry = bool(self.plan and self.plan.desk_ids)
         if requires_geometry and self.geometry.step(settings.get("_session_geometry"), seconds):
             self.arm = self.token()
@@ -867,7 +919,10 @@ class Session:
                   "renderer": {"requested": self.plan.renderer if self.plan else None,
                                "effective": ("gpu" if self.use_gpu else "cpu") if self.plan else None,
                                "reason": self.renderer_reason, "pending": self.pending_gpu},
-                  "rig": self.catalogue, "source": self.source.status(requires_source),
+                  "rig": self.catalogue, "source": {**self.source.status(requires_source),
+                            "input": self.plan.stream_input if requires_source else None,
+                            "port": self.media_port, "error": self.media_error,
+                            "size": list(self.source.frame[:2]) if self.source.frame is not None else None},
                   "geometry": {**self.geometry.status(requires_geometry),
                                "ids": list(self.plan.desk_ids) if requires_geometry else []},
                   "tracking": {**self.tracking.status(requires_tracking),
@@ -914,7 +969,7 @@ class Engine:
 def main():
     engine = Engine()
     receiver = TrackingReceiver()
-    session = Session(receiver=receiver)
+    session = Session(receiver=receiver, media_receiver=media_ingest.Receiver())
     start = time.monotonic()
     rig, settings = [], {}
     next_poll, next_show = 0., 0.
