@@ -87,6 +87,7 @@ async function main(){
       console.log("Pairing and arm invalidated");
     }else await send({_session_arm:null});
     await eventually(async()=>{const s=await state();return !s.parts?.pixelmap?.shows?.armed&&s.units.length===strips&&s.units.every((u,i)=>u.cells.length===cells&&u.cells.every((c,j)=>names.every(name=>c.levels[name]===before[i][j][name])));},"all keys released to underlying mix");
+    console.log("Output released after",Math.round(performance.now()-releaseStarted),"ms (UI polling + dry engine)");
     if(distributed){
       // An obsolete arm may never revive either a failed or disconnected worker session.
       await send({_session_arm:ready.arm});
@@ -99,7 +100,6 @@ async function main(){
       }
     }
     assert.equal((await state()).sending,false);
-    console.log("Output released after",Math.round(performance.now()-releaseStarted),"ms (UI polling + dry engine)");
     console.log("Step 15 scaled dry acceptance passed: "+cells*strips+" RGBW cells, "+cells*strips*4+" values, "+strips+" universes; no physical output.");
   }catch(error){
     const pluginLog=path.join(home,"plugins","pixelmap.log");
