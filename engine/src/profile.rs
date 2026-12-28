@@ -651,6 +651,8 @@ pub struct Renderer {
     defaults: Vec<u16>,
     /// Whether the attribute snaps, by place.
     snaps: Vec<bool>,
+    /// Whether a profile attribute rejects values, by place.
+    locked: Vec<bool>,
     sources: Vec<Source>,
     /// The dimmers of whole fixtures.
     dimmers: Vec<usize>,
@@ -678,7 +680,7 @@ impl Renderer {
         let mut kinds: Vec<Arc<Kind>> = Vec::new();
         let mut by_fixture = BTreeMap::new();
         let (mut defaults, mut sources, mut dimmers) = (Vec::new(), Vec::new(), Vec::new());
-        let mut snaps = Vec::new();
+        let (mut snaps, mut locked) = (Vec::new(), Vec::new());
         for (fixture, parts) in found {
             let profile = profiles.get(&fixture).ok_or(Error::MissingProfile)?;
             let has = parts.iter().map(|(&part, &(channels, _))| (part, channels));
@@ -706,7 +708,9 @@ impl Renderer {
                 // Profiles have no value above that.
                 let default = profile.default(name).unwrap_or(0);
                 defaults.push(u16::try_from(default).unwrap_or(u16::MAX));
-                snaps.push(profile.transition(name) == Some(Transition::Snap));
+                let transition = profile.transition(name);
+                snaps.push(transition == Some(Transition::Snap));
+                locked.push(transition == Some(Transition::Locked));
             }
             by_fixture.insert(fixture, kind);
         }
@@ -718,6 +722,7 @@ impl Renderer {
             names,
             defaults,
             snaps,
+            locked,
             sources,
             dimmers,
         })
@@ -762,6 +767,11 @@ impl Renderer {
     /// Whether each attribute snaps, by place.
     pub fn snaps(&self) -> &[bool] {
         &self.snaps
+    }
+
+    /// A resolved profile attribute that must not be assigned a value.
+    pub(crate) fn locked(&self, place: usize) -> bool {
+        self.locked[place]
     }
 
     /// Places of the dimmers for a whole fixture.
