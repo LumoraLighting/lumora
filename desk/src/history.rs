@@ -929,6 +929,9 @@ fn differing(a: &Show, b: &Show) -> (Show, Show) {
         lists_gone,
         preset_types,
         preset_shared,
+        palettes,
+        palette_links,
+        group_recipes,
         features,
         families,
         curves

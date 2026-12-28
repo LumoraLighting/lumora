@@ -364,11 +364,11 @@ const typeName = (type) => PRESET_TYPES.find(([value]) => value === type)?.[1] ?
  * A choice of the type a preset is saved as. Its first choice adds nothing, so the
  * type stays as it is.
  */
-function typeChoice() {
+function typeChoice(object = "preset", initial = "Colour family") {
   const e = make("select", "type");
-  e.ariaLabel = "Type of preset when it is saved";
-  e.title = "Type of preset when it is saved";
-  e.append(new Option("As it is (new: Colour family)", ""), ...PRESET_TYPES.map(([value, text]) => new Option(text, value)));
+  e.ariaLabel = `Type of ${object} when it is saved`;
+  e.title = e.ariaLabel;
+  e.append(new Option(`As it is (new: ${initial})`, ""), ...PRESET_TYPES.map(([value, text]) => new Option(text, value)));
   return e;
 }
 
@@ -575,6 +575,67 @@ function waitForm(add) {
  * buttons that are always there, `use` is the line for a number. While they are
  * edited, a press chooses one to change instead.
  */
+// Each family is an independent pool. Numbers stay text, including decimals.
+function palettePool(family, title) {
+  return {
+    name: title, about: "Apply or store attribute palettes; edit their reference mode", group: LIGHT, size: [320, 320],
+    make(body) {
+      const box = make("div", "many");
+      const tiles = make("div", "tiles"), form = make("form", "typed"), number = field("Number / name", {maxLength: 60});
+      const type = typeChoice(`${family} palette`, "Selective");
+      if (family === "position") type.title += " — Pan and tilt always remain fixture-specific";
+      const detail = make("div", "row");
+      const edit = button("Edit", () => { editing = !editing; selected = null; draw(); });
+      let editing = false, selected = null;
+      const save = make("button", "", "Store");
+      form.append(number, type, save, edit);
+      form.addEventListener("submit", e => {
+        e.preventDefault();
+        if (!number.value.trim()) return;
+        run(`Store Palette ${family} ${number.value.trim()}${type.value ? ` as ${type.value}` : ""}`);
+        type.value = "";
+      });
+      const drawTiles = filled(tiles, p => {
+        const b = button(`${p.number} ${p.name} · ${p.apply_mode}`, () => {
+          if (editing) { selected = p.id; number.value = String(p.number); type.value = ""; drawDetail(); }
+          else run(`Palette ${family} ${p.number}`);
+        });
+        if (p.id === selected) b.setAttribute("aria-pressed", "true");
+        b.title = [`Last store: ${typeName(p.type)}`, marksOn(p)].filter(Boolean).join("\n");
+        marked(b, p.colour);
+        return b;
+      });
+      function pool() { return (state?.palettes || []).filter(p => p.family === family); }
+      function drawDetail() {
+        detail.replaceChildren();
+        const p = editing && pool().find(p => p.id === selected);
+        detail.hidden = !p;
+        if (!p) return;
+        const n = p.number;
+        const text = field("New name / number", {maxLength: 60});
+        detail.append(
+          button(p.apply_mode === "reference" ? "Apply: Reference" : "Apply: Absolute", () => run(`Palette ${family} ${n} Mode ${p.apply_mode === "reference" ? "Absolute" : "Reference"}`)),
+          text,
+          button("Name", () => { if (text.value.trim()) run(`palette-name ${family} ${n} ${text.value.trim()}`); }),
+          button("Move", () => { if (text.value.trim()) run(`palette-move ${family} ${n} ${text.value.trim()}`); }),
+          button("Copy", () => { if (text.value.trim()) run(`palette-copy ${family} ${n} ${text.value.trim()}`); }),
+          button("Uses", () => run(`palette-uses ${family} ${n}`)),
+          button("Delete unused", () => run(`palette-delete ${family} ${n}`))
+        );
+      }
+      box.append(tiles, form, detail);
+      body.append(box);
+      function draw() {
+        drawTiles(pool());
+        edit.setAttribute("aria-pressed", String(editing));
+        // Preserve the text input while typing in the edit form.
+        if (!detail.contains(document.activeElement) || document.activeElement.tagName !== "INPUT") drawDetail();
+      }
+      return {draw};
+    }
+  };
+}
+
 function objects(body, { word, first = [], use, again, none, types = false }) {
   const box = make("div", "many");
   const tiles = make("div", "tiles");
@@ -591,7 +652,7 @@ function objects(body, { word, first = [], use, again, none, types = false }) {
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     if (!name.value.trim()) return say(`Give the ${word} a name first.`, true);
-    run(`${word} ${name.value.trim()}${as(pick)}`);
+    run(`${word === "preset" || word === "group" ? "Store " + word : word} ${name.value.trim()}${as(pick)}`);
     name.value = "";
     if (pick) pick.value = "";
   });
@@ -4357,6 +4418,11 @@ const parts = {
     make: (body, o) => spacePart(body, o),
   },
 
+  paletteIntensity: palettePool("intensity", "Intensity Palettes"),
+  palettePosition: palettePool("position", "Position Palettes"),
+  paletteColor: palettePool("color", "Color Palettes"),
+  paletteBeam: palettePool("beam", "Beam Palettes"),
+
   presets: {
     name: "Presets", about: "Colours, positions and looks as buttons", group: LIGHT, size: [300, 260],
     make(body) {
@@ -4420,8 +4486,11 @@ const parts = {
   groups: {
     name: "Groups", about: "Select many at once", group: LIGHT, size: [300, 200],
     make(body) {
+      let reference = false;
+      const mode = button("Fixed selection", () => { reference = !reference; mode.textContent = reference ? "Reference selection" : "Fixed selection"; mode.setAttribute("aria-pressed", String(reference)); });
+      body.append(mode);
       const draw = objects(body, {
-        word: "group", first: [["All", "f all"], ["None", "f none"]], use: (n) => `f group ${n}`,
+        word: "group", first: [["All", "f all"], ["None", "f none"]], use: (n) => reference ? `Group ${n} Reference` : `f group ${n}`,
         again: "Save the selection here",
       });
       return { draw: () => draw(state.groups) };

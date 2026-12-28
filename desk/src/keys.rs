@@ -20,6 +20,7 @@ pub enum Piece {
     Cue(u64, String),
     Group(String),
     Preset(String),
+    Palette(String),
     Macro(String),
     Snapshot(String),
     Target(String),
@@ -27,6 +28,97 @@ pub enum Piece {
 }
 
 pub type Line = Vec<Piece>;
+
+/// Migrate the unbound operator lines that Step 11 could save as raw text.
+/// Bound lines and explicit Palette commands are not reinterpreted.
+pub(crate) fn migrate_family_recall(
+    line: &mut Line,
+    find: impl Fn(&str, &str) -> Result<String, String>,
+) -> Result<(), String> {
+    migrate_family_recall_inner(line, &find)
+}
+
+fn migrate_family_recall_inner(
+    line: &mut Line,
+    find: &dyn Fn(&str, &str) -> Result<String, String>,
+) -> Result<(), String> {
+    // Older compound lines can have a bound selection followed by raw
+    // family recall words. Migrate each contiguous text run while leaving
+    // the already bound pieces and explicit palette syntax untouched.
+    if line.iter().any(|p| !matches!(p, Piece::Text(_))) {
+        let mut migrated = Vec::new();
+        let mut run = Vec::new();
+        let flush = |run: &mut Line, migrated: &mut Line| -> Result<(), String> {
+            if !run.is_empty() {
+                migrate_family_recall_inner(run, find)?;
+                migrated.append(run);
+            }
+            Ok(())
+        };
+        for piece in line.iter().cloned() {
+            if matches!(piece, Piece::Text(_)) {
+                run.push(piece);
+            } else {
+                flush(&mut run, &mut migrated)?;
+                migrated.push(piece);
+            }
+        }
+        flush(&mut run, &mut migrated)?;
+        *line = migrated;
+        return Ok(());
+    }
+    let Some(text) = line
+        .iter()
+        .map(|p| match p {
+            Piece::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join(" "))
+    else {
+        return Ok(());
+    };
+    let Ok(Some(actions)) = crate::words::translate(&text) else {
+        return Ok(());
+    };
+    if !actions.iter().any(|a| {
+        ["color", "position", "beam"]
+            .iter()
+            .any(|family| a.starts_with(&format!("palette-use {family} ")))
+    }) {
+        return Ok(());
+    }
+    let tokens: Vec<_> = text.split_whitespace().collect();
+    let mut at = 0;
+    let mut migrated = false;
+    let mut pieces = Vec::new();
+    while at < tokens.len() {
+        let family = tokens[at].to_ascii_lowercase();
+        let bare = at == 0 || !tokens[at - 1].eq_ignore_ascii_case("palette");
+        if bare && matches!(family.as_str(), "color" | "position" | "beam") {
+            if let Some(number) = tokens
+                .get(at + 1)
+                .filter(|n| crate::objects::Number::parse(n).is_ok())
+            {
+                let id = find(&family, number)?;
+                pieces.extend([
+                    Piece::Text("Preset".into()),
+                    Piece::Preset(id),
+                    Piece::Text(family),
+                ]);
+                at += 2;
+                migrated = true;
+                continue;
+            }
+        }
+        pieces.push(Piece::Text(tokens[at].into()));
+        at += 1;
+    }
+    if migrated {
+        *line = pieces;
+    }
+    Ok(())
+}
 
 /// By the name of the key, such as `Shift+F5`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -139,6 +139,11 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(Select, "f UNITS", "Select units, a group or cells"),
     a(Select, "f all", "Select all units"),
+    a(
+        Select,
+        "f-reference GROUP",
+        "Select a dynamic group reference",
+    ),
     a(Select, "f next", "Select the next fixture"),
     a(Select, "f last", "Select the previous fixture"),
     a(Select, "f none", "Select nothing"),
@@ -250,6 +255,63 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(Values, "group-save NUMBER", "Store a numbered group"),
     a(Values, "preset-save NUMBER", "Store a numbered preset"),
+    a(
+        Values,
+        "preset-save-part FAMILY NUMBER",
+        "Store selected preset family",
+    ),
+    a(Values, "palette-save FAMILY NUMBER", "Store a palette"),
+    a(Values, "palette-use FAMILY NUMBER", "Apply a palette"),
+    a(
+        Things,
+        "palette-mode FAMILY NUMBER MODE",
+        "Set palette apply mode",
+    ),
+    a(
+        Things,
+        "palette-name FAMILY NUMBER NAME",
+        "Rename a palette",
+    ),
+    a(
+        Things,
+        "palette-colour FAMILY NUMBER COLOUR",
+        "Mark a palette with a colour",
+    ),
+    a(
+        Things,
+        "palette-note FAMILY NUMBER TEXT",
+        "Set a palette note",
+    ),
+    a(Things, "palette-tag FAMILY NUMBER TAGS", "Tag a palette"),
+    a(
+        Things,
+        "palette-untag FAMILY NUMBER TAGS",
+        "Remove palette tags",
+    ),
+    a(Things, "palette-move FAMILY NUMBER TO", "Move a palette"),
+    a(Things, "palette-copy FAMILY NUMBER TO", "Copy a palette"),
+    a(
+        Things,
+        "palette-delete FAMILY NUMBER",
+        "Delete an unused palette",
+    ),
+    a(
+        Tell,
+        "palette-uses FAMILY NUMBER",
+        "Where a palette is used",
+    ),
+    a(
+        Tell,
+        "group-reference-preview CUE GROUP [FAMILY]",
+        "Preview a fixed-to-reference cue conversion",
+    ),
+    a(
+        Values,
+        "group-reference-convert CUE GROUP [FAMILY]",
+        "Convert a fixed cue subset to a group reference",
+    ),
+    a(Things, "preset-copy NUMBER TO", "Copy a preset"),
+    a(Tell, "palettes", "List palette pools"),
     a(
         Values,
         "use-part colour PRESET",
@@ -1441,7 +1503,7 @@ pub fn known(word: &str) -> bool {
 
 /// All of them, or those with this first word.
 pub fn help(word: &str) -> Result<String, String> {
-    const WORDS: &str = "Operator words: Fixture UNITS, Group NUMBER, Thru, Plus, Minus, Next, Last; At PERCENT|Full|Out, Intensity PERCENT, Color|Position|Beam PRESET, Preset NUMBER, Effect NUMBER; Store Cue CUE [Fade SECONDS] [Delay SECONDS] [only|track], Cue CUE Fade|Delay SECONDS, Store Group NUMBER, Store Preset NUMBER, Update, Clear, Undo, Please";
+    const WORDS: &str = "Operator words: Fixture UNITS, Group NUMBER, Thru, Plus, Minus, Next, Last; At PERCENT|Full|Out, Intensity PERCENT, Color|Position|Beam PALETTE, Intensity Palette NUMBER, Preset NUMBER, Effect NUMBER; Store Cue CUE [Fade SECONDS] [Delay SECONDS] [only|track], Cue CUE Fade|Delay SECONDS, Store Group NUMBER, Store Palette FAMILY NUMBER, Store Preset NUMBER [FAMILY], Group NUMBER Reference, Palette FAMILY NUMBER Mode Reference|Absolute, Update, Clear, Undo, Please";
     let lower = word.to_ascii_lowercase();
     if matches!(
         lower.as_str(),

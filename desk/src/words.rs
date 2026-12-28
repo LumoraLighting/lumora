@@ -9,6 +9,10 @@ fn number(word: &str) -> bool {
     word.parse::<u64>().is_ok()
 }
 
+fn object_number(word: &str) -> bool {
+    crate::objects::Number::parse(word).is_ok()
+}
+
 fn decimal(word: &str, max: f64) -> bool {
     !word.is_empty()
         && word.bytes().all(|b| b.is_ascii_digit() || b == b'.')
@@ -23,7 +27,15 @@ fn unit(word: &str) -> bool {
 fn value_word(word: &str) -> bool {
     matches!(
         word,
-        "at" | "intensity" | "color" | "position" | "beam" | "preset" | "effect" | "full" | "out"
+        "at" | "intensity"
+            | "color"
+            | "position"
+            | "beam"
+            | "preset"
+            | "palette"
+            | "effect"
+            | "full"
+            | "out"
     )
 }
 
@@ -113,6 +125,26 @@ pub fn translate(line: &str) -> Result<Option<Vec<String>>, String> {
     let first = words[0];
     let mut commands = Vec::new();
     match words.as_slice() {
+        ["store", "palette", family, n, ..] => {
+            crate::palettes::Family::parse(family)?;
+            if !object_number(n) {
+                return Err(wrong(n));
+            }
+            commands.push(format!("palette-save {family} {}", original[3..].join(" ")));
+        }
+        ["store", "preset", n, family]
+            if object_number(n) && crate::palettes::Family::parse(family).is_ok() =>
+        {
+            commands.push(format!("preset-save-part {family} {n}"));
+        }
+        ["palette", family, n, "mode", mode] => {
+            crate::palettes::Family::parse(family)?;
+            if !object_number(n) {
+                return Err(wrong(n));
+            }
+            crate::palettes::ApplyMode::parse(mode)?;
+            commands.push(format!("palette-mode {family} {n} {mode}"));
+        }
         ["store", kind @ ("group" | "preset"), ..] => {
             if words.len() < 3 {
                 return Err(wrong(kind));
@@ -171,6 +203,10 @@ pub fn translate(line: &str) -> Result<Option<Vec<String>>, String> {
         ["update" | "clear" | "undo"] if first != original[0] || please => {
             commands.push(first.to_string());
         }
+        ["group", n, "reference", after @ ..] if number(n) => {
+            commands.push(format!("f-reference {n}"));
+            values(after, &mut commands)?;
+        }
         ["fixture", ..]
         | ["group", _]
         | ["group", _, "plus" | "+" | "minus" | "thru" | "-", ..]
@@ -194,7 +230,20 @@ pub fn translate(line: &str) -> Result<Option<Vec<String>>, String> {
             commands.push(selection(&words[..2])?);
             values(&words[2..], &mut commands)?;
         }
-        ["preset", n] if number(n) => commands.push(format!("use {n}")),
+        ["preset", n] if object_number(n) => commands.push(format!("use {n}")),
+        ["preset", n, family]
+            if object_number(n) && crate::palettes::Family::parse(family).is_ok() =>
+        {
+            let f = crate::palettes::Family::parse(family)?;
+            commands.push(format!(
+                "use-part {} {n}",
+                match f {
+                    crate::palettes::Family::Color => "colour",
+                    crate::palettes::Family::Intensity => "dimmer",
+                    _ => f.word(),
+                }
+            ));
+        }
         ["preset", ..] => {
             return if please {
                 Ok(Some(vec![original.join(" ")]))
@@ -222,6 +271,27 @@ pub fn translate(line: &str) -> Result<Option<Vec<String>>, String> {
 fn values(mut words: &[&str], out: &mut Vec<String>) -> Result<(), String> {
     while let Some((&word, rest)) = words.split_first() {
         match word {
+            "palette" => {
+                let [family, n, after @ ..] = rest else {
+                    return Err(wrong(word));
+                };
+                let f = crate::palettes::Family::parse(family)?;
+                if !object_number(n) {
+                    return Err(wrong(n));
+                }
+                out.push(format!("palette-use {} {n}", f.word()));
+                words = after;
+            }
+            "intensity" | "color" | "position" | "beam" if rest.first() == Some(&"palette") => {
+                let ["palette", n, after @ ..] = rest else {
+                    return Err(wrong(word));
+                };
+                if !object_number(n) {
+                    return Err(wrong(n));
+                }
+                out.push(format!("palette-use {word} {n}"));
+                words = after;
+            }
             "at" | "intensity" => {
                 let (&n, after) = rest.split_first().ok_or_else(|| wrong(word))?;
                 let n = level(n)?;
@@ -239,14 +309,30 @@ fn values(mut words: &[&str], out: &mut Vec<String>) -> Result<(), String> {
             }
             "color" | "position" | "beam" | "preset" | "effect" => {
                 let (&n, after) = rest.split_first().ok_or_else(|| wrong(word))?;
-                if !number(n) {
+                if (word == "effect" && !number(n)) || (word != "effect" && !object_number(n)) {
                     return Err(wrong(n));
+                }
+                if word == "preset" {
+                    if let [family, tail @ ..] = after {
+                        if let Ok(f) = crate::palettes::Family::parse(family) {
+                            // Without a number after the family this is an explicit preset family.
+                            if tail.first().is_none_or(|n| !object_number(n)) {
+                                let f = match f {
+                                    crate::palettes::Family::Color => "colour",
+                                    crate::palettes::Family::Intensity => "dimmer",
+                                    _ => f.word(),
+                                };
+                                out.push(format!("use-part {f} {n}"));
+                                words = tail;
+                                continue;
+                            }
+                        }
+                    }
                 }
                 let line = match word {
                     "preset" => format!("use {n}"),
                     "effect" => format!("effect {n}"),
-                    "color" => format!("use-part colour {n}"),
-                    _ => format!("use-part {word} {n}"),
+                    _ => format!("palette-use {word} {n}"),
                 };
                 out.push(line);
                 words = after;

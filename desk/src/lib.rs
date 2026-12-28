@@ -66,3 +66,7 @@ pub mod when;
 pub mod why;
 
 pub mod words;
+
+pub mod palettes;
+
+pub mod recipes;

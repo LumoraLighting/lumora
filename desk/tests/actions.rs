@@ -165,6 +165,8 @@ fn fill(form: &str, blank: &str) -> &'static str {
         "USER" => "Kim",
         "GROUP" => "2",
         "FAMILY" => "colour",
+        "MODE" => "absolute",
+        "TO" => "9.1",
         "PRIORITY" => "7",
         "ATTRIBUTE" => "dimmer",
         "CURVE" => "smooth",
@@ -247,6 +249,27 @@ fn every_action_can_be_done_as_it_says() {
             });
             let line = words.collect::<Vec<_>>().join(" ");
             let mut r = show();
+            if action.word().starts_with("group-reference-") {
+                // Both fixtures have the same direct stored value in a simple
+                // cue, without timing parts or an earlier fixed override.
+                for setup in ["list 12 Convert", "clear", "f 1 2", "cyan 50", "store 2"] {
+                    r.command(setup, 0).unwrap();
+                }
+            }
+            if action.word().starts_with("palette-") {
+                for setup in [
+                    "clear",
+                    "f 1 2",
+                    "cyan 80",
+                    "Store Palette Color 2",
+                    "palette-tag Color 2 slow, blue",
+                    "clear",
+                    "f 1 2",
+                    "cyan 50",
+                ] {
+                    r.command(setup, 0).unwrap();
+                }
+            }
             if line == "cells" {
                 for line in ["patch 31 bar-12-rgb 9.1", "f 31"] {
                     r.command(line, 0).unwrap();

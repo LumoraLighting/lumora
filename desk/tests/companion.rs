@@ -136,6 +136,18 @@ fn companion_runs_the_show() {
             && m["payload"]["presets"].as_array().unwrap().iter().any(cue)
     });
     assert!(presets.to_string().contains("$(lumora:name_2_5)"));
+    // The distributed, bundled module must expose all Step 12 buttons.
+    for word in ["Palette", "Reference", "Mode", "Absolute"] {
+        let id = format!("program_word_{word}");
+        assert!(
+            presets["payload"]["presets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == id),
+            "the packaged Companion module lacks {word}"
+        );
+    }
     companion.status("ok");
     companion.variable("next", json!("1"));
     companion.act("go", json!({}));

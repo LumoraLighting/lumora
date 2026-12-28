@@ -4,20 +4,31 @@
   "name": "Lumora",
   "shortname": "lumora",
   "description": "Run cues, master and blackout, and program Lumora through the desk API",
-  "version": "0.0.0",
+  "version": "0.5.0",
   "license": "GPL-3.0-only",
   "repository": "https://github.com/LumoraLighting/lumora",
   "bugs": "https://github.com/LumoraLighting/lumora/issues",
-  "maintainers": [{ "name": "LumoraLighting" }],
+  "maintainers": [
+    {
+      "name": "LumoraLighting"
+    }
+  ],
   "legacyIds": [],
   "runtime": {
     "type": "node22",
     "api": "nodejs-ipc",
     "apiVersion": "0.0.0",
     "entrypoint": "../main.js",
-    "permissions": { "filesystem": true }
+    "permissions": {
+      "filesystem": true
+    }
   },
   "manufacturer": "Lumora",
-  "products": ["Lumora"],
-  "keywords": ["Lighting", "sACN"]
+  "products": [
+    "Lumora"
+  ],
+  "keywords": [
+    "Lighting",
+    "sACN"
+  ]
 }

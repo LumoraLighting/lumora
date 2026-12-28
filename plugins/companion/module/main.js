@@ -32,7 +32,7 @@ const sameCue = (a, b) => String(a).trim() !== "" && Number(a) === Number(b);
 const nameId = (number) => `name_${number.replace(".", "_")}`;
 /** The list that every show has. Buttons from before there were more are for it. */
 const MAIN = 1;
-const PROGRAM_WORDS = ["Fixture", "Group", "Thru", "Plus", "Minus", "Next", "Last", "At", "Intensity", "Full", "Out", "Color", "Position", "Beam", "Preset", "Effect", "Store", "Cue", "Fade", "Delay", "Only", "Track", "Update", "Clear", "Undo"];
+const PROGRAM_WORDS = ["Fixture", "Group", "Thru", "Plus", "Minus", "Next", "Last", "At", "Intensity", "Full", "Out", "Color", "Position", "Beam", "Preset", "Effect", "Store", "Cue", "Fade", "Delay", "Only", "Track", "Update", "Clear", "Undo", "Palette", "Reference", "Mode", "Absolute"];
 const DIGITS = [..."0123456789."];
 
 const listName = ({ number, shown, name }) => name || `List ${shown ?? number}`;

@@ -110,6 +110,7 @@ pub(crate) fn check_show(show: &Show, patch: &Units, types: &Types) -> Result<()
             return Err(format!("preset {name}: {a} cannot be set"));
         }
     }
+    editor::check_recipe_cache(show, patch, types)?;
     check_snapping(show, patch, types)?;
     let mut trial = rig::renderer(patch, types).map(Playback::new)?;
     let fade = FadeSettings {
@@ -1942,6 +1943,7 @@ impl Runner {
     /// can be loaded with this rig.
     pub fn recover(&mut self, show: &str, now_us: i64) -> Result<(), String> {
         let mut show = Show::loads(show)?;
+        self.editor.check_recovery(&show)?;
         self.pages = std::mem::take(&mut show.pages);
         self.pages_count += 1;
         self.settings = std::mem::take(&mut show.plugins);
@@ -7199,7 +7201,7 @@ impl Runner {
         let object = |id: &String, about: &About| {
             json!({
                 "id": id,
-                "number": about.number,
+                "number": about.number_json(),
                 "name": about.name,
                 "colour": about.marks.colour,
                 "note": about.marks.note,
@@ -7355,12 +7357,14 @@ impl Runner {
             // Another each time something was edited.
             "edits": self.editor.revision(),
             "selection": numbers(selection),
+            "reference_group": self.editor.reference_group(),
             "max_steps": effects::MAX_STEPS,
             "attributes": self.editor.attributes().iter().map(attribute).collect::<Vec<_>>(),
             "cues": cues,
             "lists": lists,
             "groups": show.groups.iter().map(group).collect::<Vec<_>>(),
             "presets": presets,
+            "palettes": show.palettes.iter().map(|(family, id, p)| { let mut o = object(id, &p.about); o["family"] = json!(family.word()); o["apply_mode"] = json!(p.holds.mode); o["type"] = json!(editor::storage_type_word(p.holds.recorded_as)); o }).collect::<Vec<_>>(),
             "effects": effects,
             "library_on": library_on.first.map(|(size, rate)| json!({ "size": size, "rate": rate })),
             "targets": show.targets.iter().map(target).collect::<Vec<_>>(),
@@ -7517,7 +7521,7 @@ impl Runner {
             if held.by.is(&who) {
                 return None;
             }
-            let object = |kind: &str, about: &About| format!("{kind} {}", about.number);
+            let object = |kind: &str, about: &About| format!("{kind} {}", about.exact());
             // What was deleted has no number, and is not listed.
             let words = match thing {
                 Thing::Cue(list, id) => {

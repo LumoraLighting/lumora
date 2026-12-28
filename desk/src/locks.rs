@@ -87,7 +87,7 @@ impl Thing {
     pub(crate) fn call(&self, shows: &[&Show]) -> String {
         let found = shows.iter().find_map(|show| {
             let numbered = |kind: &str, about: &crate::objects::About| {
-                format!("{kind} {} {}", about.number, about.name)
+                format!("{kind} {} {}", about.exact(), about.name)
             };
             match self {
                 Thing::Cue(list, id) => {
@@ -100,7 +100,11 @@ impl Thing {
                 }
                 Thing::List(id) => show.lists.get(id).map(crate::editor::call_list),
                 Thing::Group(id) => show.groups.get(id).map(|o| numbered("group", &o.about)),
-                Thing::Preset(id) => show.presets.get(id).map(|o| numbered("preset", &o.about)),
+                Thing::Preset(id) => show
+                    .presets
+                    .get(id)
+                    .map(|o| numbered("preset", &o.about))
+                    .or_else(|| show.palettes.get(id).map(|o| numbered("palette", &o.about))),
                 Thing::Effect(id) => show.effects.get(id).map(|o| numbered("effect", &o.about)),
                 Thing::Macro(id) => show.macros.get(id).map(|o| numbered("macro", &o.about)),
                 Thing::Snapshot(id) => show
@@ -120,7 +124,7 @@ impl Thing {
             }
             Thing::List(id) => show.lists.contains_key(id),
             Thing::Group(id) => show.groups.get(id).is_some(),
-            Thing::Preset(id) => show.presets.get(id).is_some(),
+            Thing::Preset(id) => show.presets.get(id).is_some() || show.palettes.get(id).is_some(),
             Thing::Effect(id) => show.effects.get(id).is_some(),
             Thing::Macro(id) => show.macros.get(id).is_some(),
             Thing::Snapshot(id) => show.snapshots.get(id).is_some(),
@@ -137,6 +141,9 @@ pub(crate) fn changed(old: &Show, new: &Show) -> Vec<Thing> {
         presets,
         preset_types,
         preset_shared,
+        palettes,
+        palette_links,
+        group_recipes,
         effects,
         macros,
         snapshots,
@@ -195,14 +202,66 @@ pub(crate) fn changed(old: &Show, new: &Show) -> Vec<Thing> {
     objects!(effects, new.effects, Thing::Effect);
     objects!(macros, new.macros, Thing::Macro);
     objects!(snapshots, new.snapshots, Thing::Snapshot);
+    let palette_ids: BTreeSet<_> = palettes
+        .iter()
+        .chain(new.palettes.iter())
+        .map(|(_, id, _)| id)
+        .collect();
+    for id in palette_ids {
+        if palettes.get(id) != new.palettes.get(id) {
+            found.push(Thing::Preset(id.clone()));
+        }
+    }
     for id in presets.ids().union(&new.presets.ids()) {
-        if presets.get(id) != new.presets.get(id)
+        if palettes.get(id) != new.palettes.get(id)
+            || palette_links.get(id) != new.palette_links.get(id)
+            || presets.get(id) != new.presets.get(id)
             || preset_types.get(id) != new.preset_types.get(id)
             || preset_shared.get(id) != new.preset_shared.get(id)
+            || group_recipes.presets.get(id) != new.group_recipes.presets.get(id)
         {
             found.push(Thing::Preset(id.clone()));
         }
     }
+    for at in group_recipes
+        .cues
+        .keys()
+        .chain(new.group_recipes.cues.keys())
+        .chain(group_recipes.shields.keys())
+        .chain(new.group_recipes.shields.keys())
+        .chain(group_recipes.order.keys())
+        .chain(new.group_recipes.order.keys())
+        .chain(group_recipes.parts.keys())
+        .chain(new.group_recipes.parts.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let (a, b) = (group_recipes.cues.get(at), new.group_recipes.cues.get(at));
+        let (x, y) = (
+            group_recipes.shields.get(at),
+            new.group_recipes.shields.get(at),
+        );
+        let (o, p) = (group_recipes.order.get(at), new.group_recipes.order.get(at));
+        let (m, n) = (group_recipes.parts.get(at), new.group_recipes.parts.get(at));
+        for cue in a
+            .into_iter()
+            .chain(b)
+            .flat_map(|c| c.keys())
+            .chain(x.into_iter().chain(y).flat_map(|c| c.keys()))
+            .chain(o.into_iter().chain(p).flat_map(|c| c.keys()))
+            .chain(m.into_iter().chain(n).flat_map(|c| c.keys()))
+            .collect::<BTreeSet<_>>()
+        {
+            if a.and_then(|c| c.get(cue)) != b.and_then(|c| c.get(cue))
+                || x.and_then(|c| c.get(cue)) != y.and_then(|c| c.get(cue))
+                || o.and_then(|c| c.get(cue)) != p.and_then(|c| c.get(cue))
+                || m.and_then(|c| c.get(cue)) != n.and_then(|c| c.get(cue))
+            {
+                found.push(Thing::Cue(*at, cue.clone()));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
     found
 }
 

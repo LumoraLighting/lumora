@@ -11,6 +11,7 @@ const programRows = [
 ];
 const programMore = [
   [["F", "Full"], ["O", "Out"], ["T", "Track"], ["C", "Only"], ["N", "All"], ["L", "None"]],
+  [["P", "Palette"], ["R", "Reference"], ["M", "Mode"], ["A", "Absolute"]],
 ];
 const programDisplays = () => document.querySelectorAll(".program-keyboard");
 const programSwitch = () => ["F12", "F11", "F10", "F9", "F8"].find(key => !state?.keys?.some(k => k.key === key));
@@ -20,7 +21,8 @@ function drawProgramKeys() {
   toggle.setAttribute("aria-pressed", String(programKeys));
   toggle.title = programSwitch() ? `${programSwitch()} switches programming keys` : "Click to switch programming keys";
   for (const box of programDisplays()) {
-    box.querySelector("output").textContent = programLine || " ";
+    const selected = state?.groups?.find(g => g.id === state?.reference_group);
+    box.querySelector("output").textContent = programLine || (selected ? `Reference: Group ${selected.number} ${selected.name}` : " ");
     const shifted = box.querySelector(".program-shift");
     shifted.setAttribute("aria-pressed", String(programShift));
     box.querySelector(".program-main").hidden = programShift;

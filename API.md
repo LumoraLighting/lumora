@@ -399,3 +399,118 @@ when another show is opened.
   on the engine between desk polls may not be observed.
 - No physical MSC device has been tested. macOS/Windows output uses midir;
   Linux has no physical MIDI backend in this project.
+
+## Step 12: palettes, presets and travelling groups (draft #507)
+
+There is one Preset pool and four separate palette pools. Each has its own
+number space, 1 to 99999 with up to three decimal places. For example, 200,
+200.01, 200.1 and 200.101 are different; 0200.100 and 200.1 are the same.
+Fractional object numbers are strings in the state and show files; existing
+integers remain numbers for compatibility. IDs do not change with renumbering.
+Cues and other object numbers are unchanged.
+
+| Operator words | Action |
+| --- | --- |
+| `Store Palette Color 12` | Store the selected colour values |
+| `Store Palette Beam 80 as universal` | Store selected beam values in a shared layer |
+| `Position 12`, `Color 12`, `Beam 80` | Recall a palette from its own pool |
+| `Intensity Palette 80` | Recall an intensity palette; `Intensity 80` still means 80% |
+| `Palette Color 12 Mode Reference` | A new recall retains the palette link |
+| `Palette Beam 80 Mode Absolute` | A new recall gives just the values |
+| `Store Preset 200.1` | Store selected programmer values, including links |
+| `Store Preset 200.1 Color` | Store only the selected colour values |
+| `Preset 200.1`, `Preset 200.1 Color` | Recall a preset, or one family from it |
+| `preset-copy 200.1 200.2` | Copy to a new stable object |
+| `palette-name color 12 Green`, `palette-move color 12 12.1`, `palette-copy color 12.1 13` | Change identity's label or number; copy creates a new ID |
+| `palette-uses color 12.1`, `palette-delete color 13` | Inspect use; delete only when unused; `restore` or Undo brings it back |
+| `palette-colour color 12 3`, `palette-note color 12 Show green`, `palette-tag color 12 Tour`, `palette-untag color 12 Tour` | Change object marks (not light values) |
+| `Group 201` | Fixed selection of the members today |
+| `Group 201 Reference At 80` | Store a constant for the group, not today's fixture IDs |
+| `Group 201 Reference At 0 Thru 100` | Linear fan in group order |
+| `Store Group 201` | Replace membership with the current selection |
+| `Store Cue 15 Fade 3` | Store mixed fixed and group values with timing |
+| `store 15 only` | Store group changes for one cue, restoring or releasing the group at the next cue |
+| `group-reference-preview 15 201 COLOR` | Check whether fixed colour data in cue 15 can become a group reference |
+| `group-reference-convert 15 201 COLOR` | Commit the conversion if all cue values across the list remain identical |
+
+Intensity is dimmer; Position is pan, tilt and pan/tilt speed; Color follows
+the engine's colour attribute family, including colour mixing and wheels;
+Beam is other supported raw attributes (including zoom). Palettes cannot
+contain effects or other objects. The existing selective, type/global,
+family and universal layers apply when storing. Each canvas palette pool
+offers these storage layers; the default for a new palette is Selective.
+An existing palette keeps its last recording type unless explicitly changed.
+Reference is the default Apply Mode, independent of the recording layer.
+Pan and tilt remain fixture-specific in every layer. For a touring remap,
+store the new fixtures' focus values in the same position palette first.
+Missing selective values refuse a remap atomically instead of borrowing
+from another fixture. Where appropriate, explicitly store a shared layer
+for the new members to resolve. Mode changes only affect new applications. For example, an Absolute Beam
+palette recalled before Store Preset becomes independent zoom; a Reference
+Color palette in the same preset follows later edits.
+
+Group recipes retain group ID, attribute and constant, fan or palette/preset
+link. Effect phase, spatial spread along axes or from a point, library index/count
+and chase width are recalculated from the current group order, size and placement. Explicit fixture values win per attribute; overlapping group rules
+resolve in recorded order. Store and recall of recipe presets require the
+full applicable group to be selected, never silently widen a partial
+selection. Fixed entries and group entries can be in one preset or cue.
+One reference group is selected at a time; alternate group-reference and
+ordinary fixture selections to put mixed data into the same programmer.
+An ordinary fixture selection returns to fixed mode. Combined group-reference
+and fixture selections in a single selection expression are not supported;
+use successive selections instead. The group pool and Keyboard show
+reference selection. Recipes are compiled to the existing
+engine cue cache on edits; no other output path. See
+`desk/tests/group_references.rs` and `desk/tests/palettes.rs` for dry examples.
+The integrated touring test `touring_two_groups_mixed_palette_preset_and_new_fixture_type`
+changes two groups, including a different type and a four-to-six fixture effect,
+and verifies linked colour, absolute zoom, fixed fixture values, tracking,
+Undo, save/reopen and dry playback. A separate live-cue test verifies that
+a group remap releases former members and applies new members through the
+same engine edit, while fixed units retain their values. Run it with
+`cargo test --locked -p lumora-desk --test group_references touring_two_groups`.
+
+Step 11's saved compound key/macro actions with bound preset IDs are read as
+explicit preset-family recalls. New `Color 12` is a real palette call.
+Raw, unbound legacy family recalls (including text runs in partially bound lines)
+in loaded keys, macros, timelines, calendar,
+songs, controls and canvas buttons are bound to their old preset when the
+meaning is unambiguous. If the preset is missing or a palette has the same
+number, the show is refused with instructions to use `Preset 12 Color` or
+`Palette Color 12` explicitly. Old named stores and `use PRESET` remain valid.
+
+Cue Only and bounded tracking of group values use logical restore/release
+boundaries, so the shield follows the new membership. Whole blocks snapshot
+logical contributions, including hidden overlaps, and stop cue-only tracking.
+Whole-group cue parts follow the same group on a remap; fixture-specific timing
+is not silently converted. Deleted cues/lists retain their group intent on
+restore, provided the adjacent cue has not changed incompatibly. Unused dynamic
+presets can be deleted and restored; in-use recipe sources are refused.
+Fixed-to-group
+conversion supports direct constant, linear fan and common linked values.
+It refuses nonuniform or ambiguous values, blocks, effects and fixture-specific
+cue parts. Preview is a dry run; conversion is one undoable edit.
+Restricted programmers may store palettes/recipes only within their unit,
+attribute and list scopes; group rules must cover an entirely permitted group.
+Opening or recovering a show with a mismatched group-recipe cache is refused before playback;
+unpatching the last member preserves the referenced empty group for reassignment.
+
+**Current limitations:** Remapping a fixture-specific cue part is refused rather
+than silently moving its timing. Partial group blocks and ambiguous fixed-to-reference
+conversions require explicit operator edits. Reference palettes can be stored from
+whole unambiguous groups; partial dynamic palette store is refused. Use explicit Store Preset/Store Palette to change a linked group source rather
+than flattening it with a generic preset update. Update changes a group assignment
+when the source cue is unambiguous and tracking is on; Update Preset can update a
+direct palette source without changing its Apply Mode. Discarded, unrecorded
+group rules do not pin their former source indefinitely.
+The loopback takeover test `backup_take_keeps_remapped_group_recipe_and_can_remap_again`
+passed. For the optional browser smoke test, build the desk and run
+`node tools/step12-browser.cjs` with Playwright and its Chromium installed
+(or set CHROME_PATH). The first CI browser run exposed a missing selective palette value on a
+replacement fixture; the remap was correctly refused. The revised browser
+test chooses explicit storage layers, refocuses the replacement fixtures and
+checks the remapped cue's dry output, including its fixed fixture. The Rust
+tests also cover both the safe refusal and the compatible remap. The revised
+browser run must pass in CI before approval. No real DMX or physical hardware
+was tested.

@@ -1,0 +1,149 @@
+// Optional browser smoke test. Run with Node and Playwright installed after
+// cargo build --locked -p lumora-desk. The desk is strictly loopback dry-run.
+const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const net = require("node:net");
+const { chromium } = require("playwright");
+
+async function freePort() {
+  const server = net.createServer();
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+async function main() {
+  const root = path.resolve(__dirname, "..");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "lumora-step12-"));
+  const file = path.join(home, "show.json");
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const part = (type, x, y, w, h) => ({ type, x, y, w, h });
+  fs.writeFileSync(file, JSON.stringify({
+    cues: [], groups: {}, presets: {},
+    pages: [{id: "test", name: "Step 12", parts: [
+      part("keyboard", 0, 0, 720, 340),
+      part("paletteIntensity", 0, 350, 320, 320),
+      part("palettePosition", 330, 350, 320, 320),
+      part("paletteColor", 660, 350, 320, 320),
+      part("paletteBeam", 990, 350, 320, 320),
+      part("presets", 730, 0, 320, 340),
+    ]}],
+  }));
+  const bin = process.env.LUMORA_PLAY || path.join(root, "target", "debug", process.platform === "win32" ? "lumora-play.exe" : "lumora-play");
+  const desk = spawn(bin, ["--rig", "rigs/iforte-ltx-24", "--profile", "profiles/robe-iforte-ltx-mode-1.json",
+    "--cues", file, "--ui", String(port), "--fade", "0"], {
+    cwd: root, env: {...process.env, LUMORA_HOME: home}, stdio: ["pipe", "inherit", "inherit"]
+  });
+  const done = new Promise((resolve, reject) => {
+    desk.on("error", reject);
+    desk.on("exit", resolve);
+  });
+  let browser;
+  try {
+    let ready = false;
+    for (let i = 0; i < 80; i++) {
+      if (desk.exitCode !== null) throw Error("desk stopped before serving");
+      try { if ((await fetch(base + "/state")).ok) { ready = true; break; } } catch {}
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert(ready, "desk did not start");
+    browser = await chromium.launch({headless: true, ...(process.env.CHROME_PATH ? {executablePath: process.env.CHROME_PATH} : {})});
+    const page = await browser.newPage({viewport: {width: 1600, height: 1000}});
+    const errors = [];
+    page.on("pageerror", error => errors.push(String(error)));
+    await page.goto(base);
+    await page.waitForFunction(() => state?.units?.length === 24);
+    const get = () => page.evaluate(() => state);
+    assert.equal((await get()).sending, false);
+    await page.keyboard.press("F12");
+    await page.waitForFunction(() => document.querySelector("#program-keys").getAttribute("aria-pressed") === "true");
+    async function command(action) {
+      const response = page.waitForResponse(r => r.url().endsWith("/command") && r.request().method() === "POST");
+      await action();
+      const result = await (await response).json();
+      assert(!result.error, JSON.stringify(result));
+    }
+    async function keys(...strokes) {
+      await page.evaluate(() => document.activeElement?.blur());
+      for (const k of strokes) await page.keyboard.press(k);
+      await command(() => page.keyboard.press("Enter"));
+    }
+    await keys("F", "1", "T", "4", "A", "8", "0");
+    await keys("S", "G", "2", "0", "1");
+    // Raw encoder values use the same commands as the view's encoders.
+    await command(() => page.evaluate(() => run("cyan 25", "pan 30", "zoom 80")));
+    // Four independent canvas forms, with the same object number.
+    const families = ["intensity", "position", "color", "beam"];
+    async function storePalette(family, scope) {
+      const type = page.getByRole("combobox", {name: `Type of ${family} palette when it is saved`, exact: true});
+      const field = type.locator("..").getByRole("textbox", {name: "Number / name", exact: true});
+      await type.selectOption(scope);
+      await field.fill("12");
+      await command(() => field.press("Enter"));
+    }
+    for (const family of families) {
+      await storePalette(family, family === "position" ? "selective" : "universal");
+    }
+    await page.waitForFunction(() => state.palettes.length === 4 && state.palettes.every(p =>
+      p.type === (p.family === "position" ? "selective" : "universal")));
+    await keys("Shift+P", "B", "1", "2", "Shift+M", "Shift+A");
+    await page.waitForFunction(() => state.palettes.some(p => p.family === "beam" && p.apply_mode === "absolute"));
+    await keys("X");
+    await keys("G", "2", "0", "1", "Shift+R");
+    await page.waitForFunction(() => Boolean(state.reference_group));
+    await keys("I", "Shift+P", "1", "2");
+    await keys("O", "1", "2");
+    await keys("J", "1", "2");
+    await keys("B", "1", "2");
+    await keys("S", "R", "2", "0", "0", ".", "1");
+    await keys("F", "8", "A", "5", "0");
+    await keys("S", "C", "1", "D", "3");
+    await keys("X");
+    // Pan/tilt are always per fixture. Refocus the new lamps in the same
+    // position palette before changing the group membership.
+    await keys("F", "5", "T", "7");
+    await command(() => page.evaluate(() => run("pan 40")));
+    await storePalette("position", "selective");
+    await keys("X");
+    await keys("F", "5", "T", "7");
+    await keys("S", "G", "2", "0", "1");
+    await keys("X");
+    await page.waitForFunction(() => state.groups[0].units.join(",") === "5,6,7");
+    const v = await get();
+    assert.equal(v.presets[0].number, "200.1");
+    assert.equal(v.cues[0].number, "1");
+    assert.deepEqual(v.cues[0].time, [3, 3, 0]);
+    // Run the remapped cue without sending. The group has moved; the fixed
+    // fixture remains in the cue, and every new member gets the same levels.
+    await command(() => page.evaluate(() => run("g")));
+    await page.waitForFunction(() => state.cues[0].current
+      && [5, 6, 7].every(n => state.units.find(u => u.number === n)?.levels.dimmer === 52428)
+      && state.units.find(u => u.number === 8)?.levels.dimmer === 32768);
+    const played = await get();
+    const levels = n => played.units.find(u => u.number === n).levels;
+    assert.equal(levels(1).dimmer, 0);
+    for (const n of [5, 6, 7]) {
+      assert.equal(levels(n).cyan, 16384);
+      assert.equal(levels(n).pan, 26214);
+      assert.equal(levels(n).zoom, 52428);
+    }
+    assert.deepEqual(errors, []);
+    assert.equal(v.sending, false);
+    console.log("Step 12 browser smoke test passed.");
+  } finally {
+    if (browser) await browser.close();
+    if (desk.exitCode === null) {
+      desk.stdin.end("q!\n");
+      const kill = setTimeout(() => desk.kill(), 3000);
+      await done;
+      clearTimeout(kill);
+    }
+    fs.rmSync(home, {recursive: true, force: true});
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });

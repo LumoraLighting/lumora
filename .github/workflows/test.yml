@@ -11,3 +11,15 @@ jobs:
         with:
           persist-credentials: false
       - run: bash test.sh
+      - name: Install browser test dependency
+        run: npm install --prefix "$RUNNER_TEMP/lumora-browser" --no-audit --no-fund --save-exact playwright@1.62.1
+      - name: Step 12 browser dry run
+        env:
+          NODE_PATH: ${{ runner.temp }}/lumora-browser/node_modules
+        run: |
+          if command -v google-chrome >/dev/null; then
+            export CHROME_PATH="$(command -v google-chrome)"
+          else
+            "$RUNNER_TEMP/lumora-browser/node_modules/.bin/playwright" install chromium
+          fi
+          node tools/step12-browser.cjs
