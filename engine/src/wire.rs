@@ -972,6 +972,12 @@ pub struct RigUnit {
     pub id: String,
     /// Names that can be set.
     pub attributes: Vec<String>,
+    /// Stable profile kind, omitted by engines before Step 15.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    /// Names whose DMX representation is inverted (for additive colour mapping).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inverted: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

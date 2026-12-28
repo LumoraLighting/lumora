@@ -1016,6 +1016,12 @@ impl Stage {
                     number,
                     id: unit.fixture.clone(),
                     attributes: names.collect(),
+                    kind: unit.kind.clone(),
+                    inverted: profile
+                        .into_iter()
+                        .flat_map(|p| p.inverted())
+                        .map(str::to_string)
+                        .collect(),
                 }
             };
             self.rig = patch.units.iter().map(unit).collect();

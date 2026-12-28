@@ -1,0 +1,419 @@
+"""Bounded reference pixel renderer, using only Lumora's plugin protocol.
+
+No DMX sockets, media downloads, or fixture-number based output. Render and
+session logic are pure and can be tested without an engine. The plugin may not
+output until armed with the token for the current process/configuration/rig.
+"""
+from __future__ import annotations
+from dataclasses import dataclass
+import json
+import math
+import os
+import secrets
+import socket
+import time
+
+MAX_PIXELS = 512
+MAX_KEYS = 2048
+MAX_PACKET = 240 * 1024  # wire limit is 256 KiB
+MAX_LAYERS = 16
+MAX_STRIPS = 32
+ROLES = ("red", "green", "blue", "white")
+
+
+def obj(value, allowed, required=()):
+    if not isinstance(value, dict) or set(value) - set(allowed) or set(required) - set(value):
+        raise ValueError(f"expected object with {', '.join(allowed)}")
+    return value
+
+
+def num(value, low, high):
+    if (type(value) not in (int, float) or not low <= value <= high
+            or not math.isfinite(value)):
+        raise ValueError(f"number must be in {low}..{high}")
+    return float(value)
+
+
+def integer(value, low, high):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"integer must be in {low}..{high}")
+    return value
+
+
+def flag(value):
+    if type(value) is not bool:
+        raise ValueError("a switch must be true or false")
+    return value
+
+
+def array(value, low, high):
+    if not isinstance(value, list) or not low <= len(value) <= high:
+        raise ValueError(f"expected {low}..{high} entries")
+    return value
+
+
+def vector(value, n, low=0, high=1):
+    return tuple(num(v, low, high) for v in array(value, n, n))
+
+
+def choice(value, options):
+    if value not in options:
+        raise ValueError(f"expected one of {', '.join(map(str, options))}")
+    return value
+
+
+def clamp(value):
+    return max(0.0, min(1.0, value))
+
+
+@dataclass(frozen=True)
+class Pixel:
+    unit: str
+    cell: int | None
+    xyz: tuple
+    channels: tuple
+    complement: bool
+    gamma: float
+    max_sum: float
+
+
+@dataclass(frozen=True)
+class Layer:
+    kind: str
+    a: tuple
+    b: tuple
+    axis: int
+    scale: int
+    speed: float
+    width: float
+    opacity: float
+    blend: str
+    mask: tuple | None
+
+
+@dataclass(frozen=True)
+class Plan:
+    pixels: tuple
+    layers: tuple
+
+
+def channels_for(attributes, inverted, cell):
+    """Only unambiguous colour channels, never dimmer, strobe or movement.
+
+    Lumora's own RGB profiles use inverted CMY attributes for additive emitters.
+    Uninverted CMY (for example subtractive moving-head flags) is NOT RGB.
+    """
+    suffix = "" if cell is None else f".{cell}"
+    rgb = [(role + suffix, role + "_led" + suffix) for role in ROLES[:3]]
+    direct = [[name for name in pair if name in attributes] for pair in rgb]
+    cmy = tuple(role + suffix for role in ("cyan", "magenta", "yellow"))
+    complementary = all(name in attributes and name in inverted for name in cmy)
+    if any(len(names) > 1 for names in direct) or (all(direct) and complementary):
+        raise ValueError(f"ambiguous RGB{suffix}")
+    if all(direct):
+        result = [names[0] for names in direct]
+        complement = False
+    elif complementary and not any(direct):
+        result = list(cmy)
+        complement = True
+    else:
+        raise ValueError(f"no unambiguous additive RGB{suffix}")
+    whites = [name for name in ("white" + suffix, "white_led" + suffix)
+              if name in attributes]
+    if len(whites) > 1:
+        raise ValueError(f"ambiguous white{suffix}")
+    result.append(whites[0] if whites else None)
+    return tuple(result), complement
+
+
+def targets(items, rig):
+    result = []
+    for item in array(items, 1, MAX_PIXELS):
+        obj(item, ("id", "first", "count"), ("id",))
+        unit = item["id"]
+        if not isinstance(unit, str) or unit not in rig:
+            raise ValueError("a mapped fixture ID is not in this rig")
+        if "first" in item or "count" in item:
+            first = integer(item.get("first"), 1, 1000000)
+            count = integer(item.get("count"), 1, MAX_PIXELS)
+            result.extend((unit, i) for i in range(first, first + count))
+        else:
+            result.append((unit, None))
+        if len(result) > MAX_PIXELS:
+            raise ValueError(f"at most {MAX_PIXELS} pixels")
+    return result
+
+
+def make_plan(mapping, raw_rig):
+    obj(mapping, ("strips", "layers", "types"), ("strips", "layers"))
+    rig = {u["id"]: u for u in raw_rig}
+    types = mapping.get("types", {})
+    if not isinstance(types, dict) or len(types) > 32:
+        raise ValueError("at most 32 named fixture-type settings")
+    kinds = {}
+    for name, config in types.items():
+        if not isinstance(name, str) or not 1 <= len(name) <= 64:
+            raise ValueError("invalid fixture-type name")
+        obj(config, ("gamma", "max_sum"))
+        kinds[name] = (num(config.get("gamma", 1), .1, 5),
+                       num(config.get("max_sum", 4), 0, 4))
+    pixels, used = [], set()
+    for strip in array(mapping["strips"], 1, MAX_STRIPS):
+        obj(strip, ("targets", "origin", "end", "columns", "serpentine",
+                    "reverse", "rotate", "mirror_x", "mirror_y"), ("targets",))
+        ordered = targets(strip["targets"], rig)
+        if flag(strip.get("reverse", False)):
+            ordered.reverse()
+        columns = integer(strip.get("columns", len(ordered)), 1, len(ordered))
+        rows = (len(ordered) + columns - 1) // columns
+        origin = vector(strip.get("origin", [0, 0, 0]), 3)
+        end = vector(strip.get("end", [1, 1 if rows > 1 else 0, 0]), 3)
+        serpentine = flag(strip.get("serpentine", False))
+        mx, my = flag(strip.get("mirror_x", False)), flag(strip.get("mirror_y", False))
+        rotate = choice(integer(strip.get("rotate", 0), 0, 270), (0, 90, 180, 270))
+        for index, (unit, cell) in enumerate(ordered):
+            if (unit, cell) in used:
+                raise ValueError("a fixture/cell is mapped more than once")
+            used.add((unit, cell))
+            row, col = divmod(index, columns)
+            if serpentine and row % 2:
+                col = columns - 1 - col
+            x = col / (columns - 1) if columns > 1 else 0
+            y = row / (rows - 1) if rows > 1 else 0
+            z = index / (len(ordered) - 1) if len(ordered) > 1 else 0
+            if mx:
+                x = 1 - x
+            if my:
+                y = 1 - y
+            x, y = {0: (x, y), 90: (1 - y, x), 180: (1 - x, 1 - y),
+                    270: (y, 1 - x)}[rotate]
+            xyz = tuple(a + (b - a) * t for a, b, t in zip(origin, end, (x, y, z)))
+            info = rig[unit]
+            channels, complement = channels_for(frozenset(info["attributes"]),
+                                                 frozenset(info.get("inverted", [])), cell)
+            gamma, cap = kinds.get(info.get("kind"), (1., 4.))
+            pixels.append(Pixel(unit, cell, xyz, channels, complement, gamma, cap))
+            if len(pixels) > MAX_PIXELS:
+                raise ValueError(f"at most {MAX_PIXELS} pixels")
+    layers = []
+    for layer in array(mapping["layers"], 1, MAX_LAYERS):
+        obj(layer, ("kind", "a", "b", "axis", "scale", "speed", "width",
+                    "opacity", "blend", "mask"), ("kind", "a"))
+        kind = choice(layer["kind"], ("solid", "gradient", "checker", "band"))
+        a = vector(layer["a"], 4)
+        b = vector(layer.get("b", [0, 0, 0, 0]), 4)
+        axis = ("x", "y", "z").index(choice(layer.get("axis", "x"), ("x", "y", "z")))
+        scale = integer(layer.get("scale", 4), 1, 128)
+        speed = num(layer.get("speed", .2), -8, 8)
+        width = num(layer.get("width", .2), .001, 1)
+        mask = None
+        if "mask" in layer:
+            area = obj(layer["mask"], ("min", "max"), ("min", "max"))
+            lo, hi = vector(area["min"], 3), vector(area["max"], 3)
+            if any(a > b for a, b in zip(lo, hi)):
+                raise ValueError("mask min exceeds max")
+            mask = (lo, hi)
+        layers.append(Layer(kind, a, b, axis, scale, speed, width,
+                            num(layer.get("opacity", 1), 0, 1),
+                            choice(layer.get("blend", "over"), ("over", "add", "multiply", "max")), mask))
+    # Explicit bound also for a single transaction with both values and gone.
+    if sum(c is not None for p in pixels for c in p.channels) > MAX_KEYS:
+        raise ValueError("too many destination attributes")
+    return Plan(tuple(pixels), tuple(layers))
+
+
+def sample(layer, xyz, seconds):
+    if layer.kind == "solid":
+        return layer.a
+    if layer.kind == "gradient":
+        mix = xyz[layer.axis]
+    elif layer.kind == "checker":
+        mix = sum(math.floor(v * layer.scale) for v in xyz) % 2
+    else:
+        phase = (xyz[layer.axis] - seconds * layer.speed) % 1
+        mix = 0 if phase < layer.width else 1
+    return tuple(a + (b - a) * mix for a, b in zip(layer.a, layer.b))
+
+
+def render(plan, seconds):
+    """A 16-bit fixture-attribute frame and a bounded preview, for one explicit time."""
+    seconds = num(seconds, -1e12, 1e12)
+    values, preview = {}, []
+    for pixel in plan.pixels:
+        result = (0., 0., 0., 0.)
+        for layer in plan.layers:
+            if layer.mask and any(not lo <= x <= hi for x, lo, hi in
+                                  zip(pixel.xyz, *layer.mask)):
+                continue
+            src = sample(layer, pixel.xyz, seconds)
+            blend = {
+                "over": lambda d, s: s, "add": lambda d, s: clamp(d + s),
+                "multiply": lambda d, s: d * s, "max": max,
+            }[layer.blend]
+            result = tuple(clamp(d + (blend(d, s) - d) * layer.opacity)
+                           for d, s in zip(result, src))
+        # RGB-only devices get the explicit white component through RGB.
+        if pixel.channels[3] is None:
+            result = tuple(clamp(v + result[3]) for v in result[:3]) + (0.,)
+        corrected = tuple(v ** pixel.gamma for v in result)
+        total = sum(corrected)
+        scale = min(1., pixel.max_sum / total) if total else 1.
+        levels = tuple(math.floor(clamp(v * scale) * 65535 + .5) for v in corrected)
+        for index, (channel, level) in enumerate(zip(pixel.channels, levels)):
+            if channel is not None:
+                values[(pixel.unit, channel)] = 65535 - level if pixel.complement and index < 3 else level
+        r, g, b, w = levels
+        preview.append([*(round(x, 6) for x in pixel.xyz), *(min(65535, v + w) // 257 for v in (r, g, b))])
+    return values, preview
+
+
+def rig_summary(rig):
+    """Only bounded, RGB-capable fixture identities, not arbitrary output keys."""
+    result = []
+    for unit in rig:
+        attrs = frozenset(unit["attributes"])
+        inverted = frozenset(unit.get("inverted", []))
+        cells = []
+        for attr in attrs:
+            base, dot, cell = attr.rpartition(".")
+            if dot and base in ("red", "red_led", "cyan") and cell.isdecimal():
+                try:
+                    channels_for(attrs, inverted, int(cell))
+                    cells.append(int(cell))
+                except ValueError:
+                    pass
+        try:
+            channels_for(attrs, inverted, None)
+            whole = True
+        except ValueError:
+            whole = False
+        if whole or cells:
+            result.append({"id": unit["id"], "number": unit["number"], "whole": whole, "kind": unit.get("kind", ""),
+                           "cells": sorted(set(cells))[:MAX_PIXELS]})
+        if len(result) >= 96:
+            break
+    # Show's 64 KiB limit includes preview and metadata; trim the catalogue.
+    while len(json.dumps(result).encode()) > 22000:
+        result.pop()
+    return result
+
+
+def packet(new, previous):
+    rows = [[*key, value] for key, value in sorted(new.items()) if previous.get(key) != value]
+    gone = [list(key) for key in sorted(previous.keys() - new.keys())]
+    message = {"Set": {"values": rows, "gone": gone}}
+    if len(json.dumps(message).encode()) >= MAX_PACKET:
+        raise ValueError("mapping exceeds a single atomic wire transaction")
+    return message
+
+
+class Session:
+    def __init__(self, token=lambda: secrets.token_hex(16)):
+        self.token = token
+        self.signature = None
+        self.arm = None
+        self.plan = None
+        self.error = None
+        self.held = {}
+        self.was_armed = False
+        self.catalogue = []
+
+    def step(self, settings, rig, seconds):
+        mapping = settings.get("mapping")
+        signature = json.dumps([mapping, rig], sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if signature != self.signature:
+            self.signature = signature
+            self.arm = self.token()
+            self.plan = None
+            self.error = None
+            self.catalogue = rig_summary(rig)
+            try:
+                if mapping is None:
+                    raise ValueError("No mapping configured")
+                self.plan = make_plan(mapping, rig)
+                # Validate the largest normal packet before enabling output.
+                keys, _ = render(self.plan, 0)
+                packet(dict.fromkeys(keys, 65535), {})
+            except (ValueError, TypeError) as error:
+                self.plan = None
+                self.error = str(error)
+        values, preview = render(self.plan, seconds) if self.plan else ({}, [])
+        if self.was_armed and settings.get("_session_arm") != self.arm:
+            # Release invalidates the previously accepted capability as well.
+            self.arm = self.token()
+        armed = bool(self.plan and settings.get("_session_arm") == self.arm)
+        wanted = values if armed else {}
+        try:
+            change = packet(wanted, self.held)
+        except ValueError as error:
+            self.error = str(error)
+            self.arm = self.token()
+            wanted = {}
+            armed = False
+            change = packet(wanted, self.held)
+        self.was_armed = armed
+        status = {"arm": self.arm, "armed": armed, "error": self.error,
+                  "pixels": len(preview), "preview": preview[:MAX_PIXELS],
+                  "rig": self.catalogue}
+        return change, wanted, status
+
+    def accepted(self, wanted):
+        self.held = wanted
+
+
+class Engine:
+    """One bounded JSON request per line on the loopback engine connection."""
+    def __init__(self):
+        raw = os.environ.get("LUMORA_ENGINE")
+        if not raw:
+            raise SystemExit("Install and start pixelmap from Lumora")
+        address = json.loads(raw)
+        self.socket = socket.create_connection(("127.0.0.1", address["port"]), timeout=2)
+        self.connection = self.socket.makefile("rb")
+        self.say({"lumora": 39, "key": address["key"]})
+
+    def say(self, value):
+        self.socket.sendall((json.dumps(value, separators=(",", ":")) + "\n").encode())
+        line = self.connection.readline(16 * 1024 * 1024 + 1)
+        if not line.endswith(b"\n"):
+            raise ConnectionError("engine response ended or is too large")
+        answer = json.loads(line)
+        if "Ok" not in answer:
+            raise ConnectionError("engine rejected pixel mapping request")
+        return answer["Ok"]
+
+    def close(self):
+        self.connection.close()
+        self.socket.close()
+
+
+def main():
+    engine = Engine()
+    session = Session()
+    start = time.monotonic()
+    rig, settings = [], {}
+    next_poll, next_show = 0., 0.
+    try:
+        while True:
+            now = time.monotonic() - start
+            if now >= next_poll:
+                rig = engine.say({"Ask": "Rig"})["Rig"]
+                settings = engine.say({"Ask": "Settings"})["Settings"]
+                next_poll = now + .2
+            msg, wanted, status = session.step(settings, rig, now)
+            if msg["Set"]["values"] or msg["Set"]["gone"]:
+                engine.say(msg)
+                session.accepted(wanted)
+            if now >= next_show:
+                engine.say({"Show": status})
+                next_show = now + .25
+            time.sleep(.025)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # Disconnect itself removes this plugin's values. Never send to DMX.
+        engine.close()
+
+
+if __name__ == "__main__":
+    main()

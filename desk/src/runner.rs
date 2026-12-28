@@ -286,6 +286,21 @@ fn to_master(number: u16, what: Rhythm) -> Do {
 /// The settings of one plugin, as text.
 const MAX_SETTINGS: usize = 8 * 1024;
 
+// Reserved session keys belong to the live plugin only, never the saved show,
+// autosave, backup or dirty-state comparison. Filter on import too.
+fn persisted_settings(all: &BTreeMap<String, Settings>) -> BTreeMap<String, Settings> {
+    all.iter()
+        .filter_map(|(name, settings)| {
+            let saved: Settings = settings
+                .iter()
+                .filter(|(key, _)| !key.starts_with("_session_"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            (!saved.is_empty()).then_some((name.clone(), saved))
+        })
+        .collect()
+}
+
 const ODD: &str = "the engine gave an answer that does not fit";
 
 /// Attributes that a control page draws on each unit, where it has them.
@@ -1030,7 +1045,7 @@ impl Runner {
         }
         let tempos = std::array::from_fn(|at| show.speed_tempo(at as u16 + 1));
         let pages = std::mem::take(&mut show.pages);
-        let settings = std::mem::take(&mut show.plugins);
+        let settings = persisted_settings(&std::mem::take(&mut show.plugins));
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         static OPENED: AtomicU64 = AtomicU64::new(0);
         let count = OPENED.fetch_add(1, Ordering::Relaxed);
@@ -1851,7 +1866,7 @@ impl Runner {
             show.set_speed_tempo(number, tempo);
         }
         show.pages = self.pages.clone();
-        show.plugins = self.settings.clone();
+        show.plugins = persisted_settings(&self.settings);
         show.hands = self.editor.hands_to_keep();
         show
     }
@@ -1860,7 +1875,7 @@ impl Runner {
         self.saved = self.editor.show().clone();
         self.saved_pages = self.pages.clone();
         self.saved_hands = self.editor.hands().worth();
-        self.saved_settings = self.settings.clone();
+        self.saved_settings = persisted_settings(&self.settings);
     }
 
     /// Another number means that the show may have changed.
@@ -1948,7 +1963,7 @@ impl Runner {
         self.editor.check_recovery(&show)?;
         self.pages = std::mem::take(&mut show.pages);
         self.pages_count += 1;
-        self.settings = std::mem::take(&mut show.plugins);
+        self.settings = persisted_settings(&std::mem::take(&mut show.plugins));
         self.settings_count += 1;
         self.tell_settings();
         let tempos = std::array::from_fn(|at| show.speed_tempo(at as u16 + 1));
@@ -2013,7 +2028,7 @@ impl Runner {
             && self.saved == *self.editor.show()
             && self.saved_pages == self.pages
             && self.saved_hands == self.editor.hands().worth()
-            && self.saved_settings == self.settings
+            && self.saved_settings == persisted_settings(&self.settings)
     }
 
     /// Run one command line. Operator compounds are applied atomically.
@@ -2870,9 +2885,12 @@ impl Runner {
                 Running::Playing => "playing",
             };
             let recording = self.recording.as_ref().filter(|p| p.id == *id);
+            let (numerator, denominator) = holds.rate.per_second();
             let one = json!({
                 "state": state,
                 "at": Timecode::from_frame(holds.rate, player.at.into()).to_string(),
+                "frame": player.at,
+                "seconds": f64::from(player.at) * f64::from(denominator) / f64::from(numerator),
                 // It waits for its timecode track.
                 "waits": player.source != TimeSource::Clock && !player.heard,
                 "recording": recording.map(|p| p.events.len()),

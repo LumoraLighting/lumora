@@ -5396,6 +5396,7 @@ function pluginFrame(body, plugin, id, name, own) {
   let ready = false;
   let wantsUnits = false;
   let wantsCues = false;
+  let wantsTimelines = false;
   let told = "";
   let units = null;
   let cues = null;
@@ -5416,6 +5417,11 @@ function pluginFrame(body, plugin, id, name, own) {
       ...Object.fromEntries(["master", "blackout", "freeze", "tempo", "beat", "paused", "sending"].map((key) => [key, state[key]])),
       lists: state.lists.map(({ id: at, number, name: called, colour, note, tags, active, cue, cue_name, level, can_go, chosen: with_, follow_left }) => ({ number: at, shown: number, name: called, colour, note, tags, active, cue, cue_name, level, can_go, chosen: with_, follow_left })),
     };
+    if (wantsTimelines) {
+      now.timelines = state.timelines;
+      now.transport = state.transport;
+      now.opened = state.opened;
+    }
     if (wantsCues) {
       const all = state.lists.flatMap((l) => cuesOf(l).map((c) => ({ list: l.id, id: c.id, number: c.number, name: c.name, colour: c.colour, note: c.note, tags: c.tags, current: c.current, next: c.next })));
       const text = JSON.stringify(all);
@@ -5436,6 +5442,7 @@ function pluginFrame(body, plugin, id, name, own) {
       ready = true;
       wantsUnits ||= message.units === true;
       wantsCues ||= message.cues === true;
+      wantsTimelines ||= message.timelines === true;
       told = "";
       units = cues = null;
       draw();

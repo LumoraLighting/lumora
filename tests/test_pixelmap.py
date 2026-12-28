@@ -1,0 +1,190 @@
+"""Pure Step 15 pixel tests. No engine connection or DMX."""
+import copy
+import math
+import unittest
+
+from plugins.pixelmap.pixelmap import Session, make_plan, packet, render
+
+RIG = [
+    {"number": 10, "id": "strip", "kind": "LED", "attributes":
+        [f"{c}.{i}" for i in range(1, 7) for c in ("red_led", "green_led", "blue_led", "white_led")]},
+    {"number": 42, "id": "rgb", "attributes": ["red", "green", "blue", "dimmer", "pan"]},
+    {"number": 43, "id": "moving", "attributes": ["pan", "tilt", "dimmer"]},
+]
+
+
+def config():
+    return {"strips": [{"targets": [{"id": "strip", "first": 1, "count": 6}],
+                        "columns": 3, "serpentine": True}],
+            "layers": [{"kind": "gradient", "a": [1, 0, 0, 0], "b": [0, 0, 1, 0]}]}
+
+
+class PixelMapTests(unittest.TestCase):
+    def test_serpentine_and_exact_16_bit_values(self):
+        plan = make_plan(config(), RIG)
+        self.assertEqual([p.xyz[:2] for p in plan.pixels],
+                         [(0, 0), (.5, 0), (1, 0), (1, 1), (.5, 1), (0, 1)])
+        values, preview = render(plan, 0)
+        self.assertEqual(len(values), 24)
+        self.assertEqual(len(preview), 6)
+        self.assertEqual(values["strip", "red_led.2"], 32768)
+        self.assertEqual(values["strip", "blue_led.4"], 65535)
+        self.assertEqual(values["strip", "red_led.6"], 65535)
+        self.assertEqual(render(plan, 0), render(plan, 0))
+
+    def test_rotation_reverse_mirror_depth(self):
+        mapping = config()
+        s = mapping["strips"][0]
+        s.update(reverse=True, mirror_x=True, rotate=90, origin=[0, 0, 0], end=[1, 1, 1])
+        plan = make_plan(mapping, RIG)
+        self.assertEqual(plan.pixels[0].cell, 6)
+        self.assertEqual(plan.pixels[-1].cell, 1)
+        self.assertEqual(plan.pixels[0].xyz, (1, 1, 0))
+        self.assertEqual(plan.pixels[-1].xyz, (0, 1, 1))
+
+    def test_masks_blends_gamma_and_nominal_limit(self):
+        mapping = config()
+        mapping["types"] = {"LED": {"gamma": 2, "max_sum": 0.5}}
+        mapping["layers"] = [
+            {"kind": "solid", "a": [.5, 0, 0, 0]},
+            {"kind": "solid", "a": [0, 1, 0, 0], "opacity": .5, "blend": "add",
+             "mask": {"min": [.4, 0, 0], "max": [.6, 1, 1]}},
+        ]
+        values, _ = render(make_plan(mapping, RIG), 0)
+        self.assertEqual(values["strip", "red_led.1"], 16384)
+        self.assertEqual(values["strip", "green_led.1"], 0)
+        self.assertEqual(values["strip", "red_led.2"], 16384)
+        self.assertEqual(values["strip", "green_led.2"], 16384)
+        mapping["types"]["LED"]["max_sum"] = .25
+        values, _ = render(make_plan(mapping, RIG), 0)
+        self.assertEqual(values["strip", "green_led.2"], 8192)
+
+    def test_rgb_white_conversion_and_no_other_attributes(self):
+        mapping = {"strips": [{"targets": [{"id": "rgb"}]}],
+                   "layers": [{"kind": "solid", "a": [.1, 0, 0, .4]}]}
+        values, _ = render(make_plan(mapping, RIG), 0)
+        self.assertEqual(values, {("rgb", "red"): 32768, ("rgb", "green"): 26214,
+                                  ("rgb", "blue"): 26214})
+        self.assertNotIn(("rgb", "dimmer"), values)
+
+    def test_lumora_inverted_cmy_profiles_and_subtractive_refusal(self):
+        mapping = {"strips": [{"targets": [{"id": "bar", "first": 1, "count": 1}]}],
+                   "layers": [{"kind": "solid", "a": [1, .5, 0, 0]}]}
+        names = ["cyan.1", "magenta.1", "yellow.1"]
+        rig = [{"number": 1, "id": "bar", "kind": "generic-bar",
+                "attributes": names + ["dimmer.1"], "inverted": names}]
+        values, _ = render(make_plan(mapping, rig), 0)
+        self.assertEqual(values, {("bar", "cyan.1"): 0, ("bar", "magenta.1"): 32767,
+                                  ("bar", "yellow.1"): 65535})
+        rig[0]["inverted"] = []
+        with self.assertRaises(ValueError):
+            make_plan(mapping, rig)
+
+    def test_moving_band_explicit_time(self):
+        mapping = config()
+        mapping["layers"] = [{"kind": "band", "a": [1, 1, 1, 0], "speed": .5, "width": .25}]
+        plan = make_plan(mapping, RIG)
+        zero, _ = render(plan, 0)
+        one, _ = render(plan, 1)
+        self.assertEqual(zero["strip", "red_led.1"], 65535)
+        self.assertEqual(one["strip", "red_led.1"], 0)
+        self.assertEqual(one["strip", "red_led.2"], 65535)
+        self.assertEqual(render(plan, 1), render(plan, 1))
+
+    def test_invalid_missing_ambiguous_duplicates_and_nonfinite(self):
+        bad = [
+            {"targets": [{"id": "missing"}]},
+            {"targets": [{"id": "moving"}]},
+            {"targets": [{"id": "strip", "first": 1, "count": 7}]},
+            {"targets": [{"id": "strip", "first": 1, "count": 513}]},
+            {"targets": [{"id": "rgb"}, {"id": "rgb"}]},
+            {"targets": [{"id": "rgb"}], "serpentine": "yes"},
+            {"targets": [{"id": "rgb"}], "end": [1, math.nan, 0]},
+            {"targets": [{"id": "rgb"}], "end": [1, math.inf, 0]},
+            {"targets": [{"id": "rgb"}], "rotate": 45},
+        ]
+        for strip in bad:
+            with self.subTest(strip=strip), self.assertRaises(ValueError):
+                make_plan({"strips": [strip], "layers": config()["layers"]}, RIG)
+        ambiguous = copy.deepcopy(RIG)
+        ambiguous[1]["attributes"].append("red_led")
+        with self.assertRaises(ValueError):
+            make_plan({"strips": [{"targets": [{"id": "rgb"}]}], "layers": config()["layers"]}, ambiguous)
+        for setting in ({"opacity": True}, {"kind": "remote"}, {"mask":{"min":[1,1,1],"max":[0,0,0]}}):
+            mapping = config()
+            mapping["layers"][0].update(setting)
+            with self.assertRaises(ValueError):
+                make_plan(mapping, RIG)
+
+    def test_arm_token_never_survives_config_rig_or_restart(self):
+        counter = iter(f"token-{i}" for i in range(20))
+        session = Session(lambda: next(counter))
+        settings = {"mapping": config(), "_session_arm": "old-token"}
+        msg, wanted, status = session.step(settings, RIG, 0)
+        self.assertFalse(status["armed"])
+        self.assertEqual(wanted, {})
+        settings["_session_arm"] = status["arm"]
+        msg, wanted, status = session.step(settings, RIG, 0)
+        self.assertTrue(status["armed"])
+        self.assertEqual(len(msg["Set"]["values"]), 24)
+        session.accepted(wanted)
+        # Repeated static frame never steals another plugin's precedence.
+        msg, _, _ = session.step(settings, RIG, 0)
+        self.assertEqual(msg["Set"], {"values": [], "gone": []})
+        settings["mapping"]["layers"][0]["a"] = [0, 1, 0, 0]
+        msg, wanted, status = session.step(settings, RIG, 0)
+        self.assertFalse(status["armed"])
+        self.assertEqual(len(msg["Set"]["gone"]), 24)
+        session.accepted(wanted)
+        settings["_session_arm"] = status["arm"]
+        _, wanted, status = session.step(settings, RIG, 0)
+        self.assertTrue(status["armed"])
+        session.accepted(wanted)
+        changed = copy.deepcopy(RIG)
+        changed[0]["number"] = 100
+        msg, wanted, status = session.step(settings, changed, 0)
+        self.assertFalse(status["armed"])
+        self.assertEqual(len(msg["Set"]["gone"]), 24)
+        session.accepted(wanted)
+        settings["_session_arm"] = status["arm"]
+        _, _, status = Session(lambda: "new-process").step(settings, RIG, 0)
+        self.assertFalse(status["armed"])
+
+    def test_release_invalidates_old_session_arm(self):
+        session = Session()
+        settings = {"mapping": config()}
+        _, _, status = session.step(settings, RIG, 0)
+        old = status["arm"]
+        settings["_session_arm"] = old
+        _, values, status = session.step(settings, RIG, 0)
+        self.assertTrue(status["armed"])
+        session.accepted(values)
+        settings.pop("_session_arm")
+        msg, wanted, status = session.step(settings, RIG, 0)
+        self.assertNotEqual(old, status["arm"])
+        self.assertEqual(len(msg["Set"]["gone"]), 24)
+        session.accepted(wanted)
+        settings["_session_arm"] = old
+        _, wanted, status = session.step(settings, RIG, 0)
+        self.assertFalse(status["armed"])
+        self.assertFalse(wanted)
+
+    def test_invalid_during_active_releases_only_mapped_keys(self):
+        session = Session()
+        settings = {"mapping": config()}
+        _, _, status = session.step(settings, RIG, 0)
+        settings["_session_arm"] = status["arm"]
+        _, wanted, _ = session.step(settings, RIG, 0)
+        session.accepted(wanted)
+        msg, new, status = session.step(settings, RIG[1:], 0)
+        self.assertFalse(status["armed"])
+        self.assertTrue(status["error"])
+        self.assertEqual(set(map(tuple, msg["Set"]["gone"])), set(wanted))
+        self.assertFalse(msg["Set"]["values"])
+        self.assertFalse(new)
+        self.assertEqual(packet({("a", "red"): 2}, {("a", "red"): 1, ("b", "blue"): 1}),
+                         {"Set": {"values": [["a", "red", 2]], "gone": [["b", "blue"]]}})
+
+
+if __name__ == "__main__":
+    unittest.main()

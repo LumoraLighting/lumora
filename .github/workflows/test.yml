@@ -12,9 +12,10 @@ jobs:
           persist-credentials: false
       - run: bash test.sh
       - run: node --test tools/step13-sheets-test.cjs
+      - run: node --test tools/step15-media-test.cjs
       - name: Install browser test dependency
         run: npm install --prefix "$RUNNER_TEMP/lumora-browser" --no-audit --no-fund --save-exact playwright@1.62.1
-      - name: Step 12 and Step 13 browser dry runs
+      - name: Step 12, 13 and 15 browser dry runs
         env:
           NODE_PATH: ${{ runner.temp }}/lumora-browser/node_modules
         run: |
@@ -25,3 +26,4 @@ jobs:
           fi
           node tools/step12-browser.cjs
           node tools/step13-browser.cjs
+          node tools/step15-dry.cjs --browser

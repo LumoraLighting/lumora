@@ -1,0 +1,199 @@
+<style>
+  body {display:grid;grid-template-rows:auto auto auto minmax(0,1fr) auto;gap:var(--gap);}
+  .row {display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
+  #tracks {overflow:auto;min-height:0;display:grid;align-content:start;gap:8px;}
+  .track {border:1px solid var(--line);border-radius:4px;padding:8px;display:grid;gap:6px;}
+  .track strong {overflow-wrap:anywhere;flex:1}
+  video {width:100%;max-height:210px;background:#111;object-fit:contain}
+  canvas {width:100%;height:44px;background:#141414;}
+  #seek {flex:1;min-width:120px}
+  label {display:flex;gap:5px;align-items:center;}
+  input[type=number] {width:76px}
+  input[type=range] {max-width:160px;}
+  #seek {max-width:none;}
+  #message {overflow-wrap:anywhere;}
+</style>
+<div class="row"><label>Add local media <input id="files" type="file" accept="audio/*,video/*,.wav,.mp3,.m4a,.flac,.ogg,.mp4,.mov,.webm" multiple></label><button id="clear">Remove all</button></div>
+<div class="row"><button id="play">Play</button><button id="pause">Pause</button><button id="stop">Stop</button>
+  <input id="seek" aria-label="Reference playhead" type="range" min="0" max="0" step=".01" value="0">
+  <output id="time">00:00.000</output><label>Speed <select id="speed"><option>.25</option><option>.5</option><option>.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select></label></div>
+<div class="row"><label>Follow Lumora timeline <select id="timeline"><option value="">Select timeline</option></select></label><button id="follow">Follow</button><button id="detach" disabled>Detach</button><span id="sync"></span></div>
+<div id="tracks"></div>
+<small id="message" role="status">Only files selected on this device are played. Reference transport can follow a Lumora timeline without controlling it.</small>
+<script id="transport-model">
+"use strict";
+// A pure clock with explicit anchor timestamps. A browser media element is
+// never the source of the playhead; it follows the shared reference clock.
+class ReferenceClock {
+  constructor(){this.anchor=0;this.since=0;this.rate=1;this.running=false;}
+  at(now){return Math.max(0,this.anchor+(this.running?Math.max(0,now-this.since)*this.rate:0));}
+  seek(pos,now){this.anchor=Math.max(0,pos);this.since=now;}
+  play(now){if(!this.running){this.since=now;this.running=true;}}
+  pause(now){this.seek(this.at(now),now);this.running=false;}
+  speed(rate,now){if(!Number.isFinite(rate)||rate<.25||rate>2)throw Error("Speed out of range");this.seek(this.at(now),now);this.rate=rate;}
+}
+function clipAt(position, offset, duration) {
+  if(![position,offset,duration].every(Number.isFinite)||duration<=0) return {active:false,time:0};
+  const t=position-offset;
+  return {active:t>=0&&t<duration,time:Math.max(0,Math.min(duration,t))};
+}
+function peakBins(channels, bins=240) {
+  if(!channels.length||!channels[0].length)return [];
+  const length=channels[0].length;
+  return Array.from({length:bins},(_,i)=>{
+    const from=Math.floor(length*i/bins),to=Math.max(from+1,Math.floor(length*(i+1)/bins));
+    // Bounded approximate envelope for review, not a spectral measurement.
+    const stride=Math.max(1,Math.floor((to-from)/256));let peak=0;
+    for(const channel of channels)for(let k=from;k<to&&k<channel.length;k+=stride)peak=Math.max(peak,Math.abs(channel[k])||0);
+    return Math.min(1,peak);
+  });
+}
+function stamp(seconds) {
+  if(!Number.isFinite(seconds))return "–";
+  const ms=Math.max(0,Math.round(seconds*1000)),mins=Math.floor(ms/60000);
+  return String(mins).padStart(2,"0")+":"+String(Math.floor(ms/1000)%60).padStart(2,"0")+"."+String(ms%1000).padStart(3,"0");
+}
+</script>
+<script>
+  const $=id=>document.getElementById(id), clock=new ReferenceClock(), tracks=[];
+  const now=()=>performance.now()/1000;
+  let dragging=false, closed=false, frame=0, decoding=false, followId=null, opened=null, sampleAt=0, timelineData={}, lastTimelineOptions="";
+  const say=text=>{$("message").textContent=text;};
+  const duration=()=>Math.max(0,...tracks.map(t=>Number.isFinite(t.media.duration)?t.offset+t.media.duration:0));
+  const make=(tag,text)=>{const e=document.createElement(tag);if(text)e.textContent=text;return e;};
+  function reconcile(t,position,force=false){
+    const m=t.media, clip=clipAt(position,t.offset,m.duration);
+    if(m.readyState>=1&&(force||Math.abs(m.currentTime-clip.time)>.12)){
+      try{m.currentTime=clip.time;}catch{}
+    }
+    m.playbackRate=clock.rate;
+    const playing=clock.running&&clip.active&&!t.error;
+    if(playing&&m.paused&&!t.pending){
+      t.pending=true;
+      m.play().catch(e=>{if(clock.running&&e.name!=="AbortError"){t.error=true;say(t.file.name+": "+e.message);}})
+        .finally(()=>{t.pending=false;if(!clock.running||!clipAt(clock.at(now()),t.offset,m.duration).active)m.pause();});
+    }else if(!playing&&!m.paused)m.pause();
+  }
+  function update(force=false) {
+    const time=clock.at(now()), end=duration(), following=followId!==null;
+    if(following&&clock.running&&now()-sampleAt>1){clock.pause(now());$("sync").textContent="Timeline connection stale · paused";}
+    if(!following&&clock.running&&time>=end){clock.pause(now());clock.seek(end,now());}
+    const position=following?clock.at(now()):Math.min(clock.at(now()),end);
+    for(const t of tracks)reconcile(t,position,force);
+    $("seek").max=String(end);
+    if(!dragging)$("seek").value=String(Math.min(position,end));
+    $("time").textContent=stamp(position)+" / "+stamp(end);
+    $("play").disabled=following||!end||clock.running;$("pause").disabled=following||!clock.running;
+    $("stop").disabled=following||!end;$("seek").disabled=following;$("speed").disabled=following;
+    $("follow").disabled=following||!$("timeline").value;$("detach").disabled=!following;
+  }
+  function wave(t){
+    if(!t.canvas||!t.peaks||!t.canvas.isConnected)return;
+    const w=Math.max(1,t.canvas.clientWidth), h=44, r=Math.min(devicePixelRatio||1,2);
+    t.canvas.width=w*r;t.canvas.height=h*r;
+    const c=t.canvas.getContext("2d");c.scale(r,r);
+    c.fillStyle="#427f92";
+    t.peaks.forEach((v,i)=>{const x=i*w/t.peaks.length;c.fillRect(x,(1-v)*h/2,Math.max(1,w/t.peaks.length-1),Math.max(1,v*h));});
+  }
+  async function decodeNext(){
+    if(decoding||closed)return;
+    const t=tracks.find(t=>t.decode==="waiting"&&Number.isFinite(t.media.duration));
+    if(!t)return;
+    if(t.video||t.file.size>32*1024*1024||t.media.duration>300){
+      t.decode="skipped";t.caption.textContent="Waveform unavailable for this file size or duration.";decodeNext();return;
+    }
+    t.decode="working";decoding=true;
+    let context;
+    try{
+      const Context=window.AudioContext||window.webkitAudioContext;
+      if(!Context)throw Error("no decoder");
+      context=new Context();
+      const data=await context.decodeAudioData(await t.file.arrayBuffer());
+      if(tracks.includes(t)&&!closed){
+        t.peaks=peakBins(Array.from({length:data.numberOfChannels},(_,i)=>data.getChannelData(i)));
+        t.decode="done";t.caption.textContent="Waveform (approximate)";wave(t);
+      }
+    }catch{t.decode="skipped";t.caption.textContent="Waveform unavailable for this codec.";}
+    finally{if(context)await context.close().catch(()=>{});decoding=false;decodeNext();}
+  }
+  function remove(t){
+    const index=tracks.indexOf(t);if(index<0)return;
+    tracks.splice(index,1);t.media.pause();t.media.removeAttribute("src");t.media.load();
+    URL.revokeObjectURL(t.url);t.row.remove();update(true);
+  }
+  function add(file){
+    const video=file.type.startsWith("video/")||/\.(mp4|mov|webm|m4v)$/i.test(file.name);
+    const audio=file.type.startsWith("audio/")||/\.(wav|mp3|m4a|flac|ogg|aac)$/i.test(file.name);
+    if(!video&&!audio){say("Unsupported file: "+file.name);return;}
+    if(tracks.length>=8||file.size>512*1024*1024||(video&&tracks.some(t=>t.video))){say("Maximum 8 tracks, one video, 512 MiB per file.");return;}
+    const media=make(video?"video":"audio");media.preload="metadata";media.playsInline=true;
+    const t={file,video,media,url:URL.createObjectURL(file),offset:0,error:false,pending:false,decode:"waiting"};
+    const row=make("section");row.className="track";t.row=row;
+    const head=make("div");head.className="row";
+    const label=make("strong",file.name);const length=make("small","Loading");
+    const offset=make("input");offset.type="number";offset.min=0;offset.max=86400;offset.step=.01;offset.value=0;offset.ariaLabel="Track offset";
+    offset.onchange=()=>{t.offset=Math.max(0,Math.min(86400,Number(offset.value)||0));offset.value=t.offset;update(true);};
+    const gain=make("input");gain.type="range";gain.min=0;gain.max=1;gain.step=.01;gain.value=1;gain.ariaLabel="Track volume";gain.oninput=()=>{media.volume=Number(gain.value);};
+    const mute=make("button","Mute");mute.ariaPressed="false";mute.onclick=()=>{media.muted=!media.muted;mute.ariaPressed=String(media.muted);};
+    const del=make("button","Remove");del.onclick=()=>remove(t);
+    const ol=make("label","Offset (s) ");ol.append(offset);
+    const gl=make("label","Volume ");gl.append(gain);
+    head.append(label,length,ol,gl,mute,del);row.append(head);
+    if(video){row.append(media);}
+    else {t.canvas=make("canvas");t.canvas.ariaLabel="Audio waveform";row.append(t.canvas,media);}
+    const caption=make("small",video?"Reference video":"Waiting for waveform");t.caption=caption;row.append(caption);
+    $("tracks").append(row);tracks.push(t);
+    media.addEventListener("loadedmetadata",()=>{length.textContent=stamp(media.duration||0);if(!video)decodeNext();update(true);});
+    media.addEventListener("error",()=>{t.error=true;length.textContent="Cannot play";say("Cannot open "+file.name+" with the browser's media codecs.");});
+    if(video)t.decode="skipped";
+    media.src=t.url;
+  }
+  function followSample(){
+    if(!followId)return;
+    const t=timelineData[followId], stampAt=now();
+    if(!t||!Number.isFinite(t.seconds)||t.waits){
+      clock.pause(stampAt);if(t&&Number.isFinite(t.seconds))clock.seek(t.seconds,stampAt);
+      $("sync").textContent=t?.waits?"Waiting for timecode":"Timeline stopped";update(true);return;
+    }
+    sampleAt=stampAt;
+    // Keep an exact reference even for fractional or drop-frame rates; seconds
+    // comes from the desk's integer frame and rational rate, never TC text.
+    clock.seek(t.seconds,stampAt);
+    clock.speed(1,stampAt);
+    if(t.state==="playing")clock.play(stampAt);else clock.pause(stampAt);
+    $("sync").textContent=t.at+" · "+t.state;
+    update();
+  }
+  function detach(){
+    followId=null;clock.pause(now());clock.seek(Math.min(clock.at(now()),duration()),now());
+    $("sync").textContent="";update(true);
+  }
+  $("timeline").onchange=()=>update();
+  $("follow").onclick=()=>{if(!$("timeline").value)return;followId=$("timeline").value;for(const t of tracks)t.error=false;followSample();};
+  $("detach").onclick=detach;
+  lumora.on(({timelines=[],transport={},opened:show})=>{
+    if(opened!==null&&show!==opened&&followId)detach();
+    opened=show;timelineData=transport??{};
+    const names=JSON.stringify(timelines);
+    if(names!==lastTimelineOptions){
+      lastTimelineOptions=names;const old=$("timeline").value;
+      $("timeline").replaceChildren(new Option("Select timeline",""),...timelines.map(t=>new Option(t.number+" "+(t.name??""),t.id)));
+      if(timelines.some(t=>t.id===old))$("timeline").value=old;
+      if(followId&&!timelines.some(t=>t.id===followId))detach();
+    }
+    followSample();update();
+  },{timelines:true});
+  $("files").onchange=()=>{if(!followId)clock.pause(now());for(const f of $("files").files)add(f);$("files").value="";update(true);};
+  $("play").onclick=()=>{if(clock.at(now())>=duration())clock.seek(0,now());for(const t of tracks)t.error=false;clock.play(now());update(true);};
+  $("pause").onclick=()=>{clock.pause(now());update(true);};
+  $("stop").onclick=()=>{clock.pause(now());clock.seek(0,now());update(true);};
+  $("speed").onchange=()=>{clock.speed(Number($("speed").value),now());update(true);};
+  $("seek").onpointerdown=()=>{dragging=true;};
+  $("seek").onpointerup=$("seek").onpointercancel=()=>{dragging=false;};
+  $("seek").oninput=()=>{clock.seek(Number($("seek").value),now());update(true);};
+  $("clear").onclick=()=>{detach();clock.pause(now());clock.seek(0,now());for(const t of [...tracks])remove(t);say("No local media loaded.");};
+  function loop(){if(closed)return;update();frame=requestAnimationFrame(loop);}
+  loop();
+  addEventListener("resize",()=>tracks.forEach(wave));
+  addEventListener("pagehide",()=>{closed=true;clock.pause(now());cancelAnimationFrame(frame);for(const t of [...tracks])remove(t);});
+</script>

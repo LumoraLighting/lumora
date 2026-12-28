@@ -168,6 +168,15 @@ fn a_part_and_its_program_reach_each_other() {
         json!({"level": 64})
     );
 
+    // Session-local keys are visible to the plugin but never saved/restored.
+    assert!(page
+        .wish(json!({"plugin": "lit", "set": {"_session_test": 42}}))
+        .ends_with("{}"));
+    assert_eq!(
+        page.state()["parts"]["lit"]["settings"]["_session_test"],
+        42
+    );
+
     // They are kept when the desk is lost, and saved in the show. Undo is for light.
     desk.say("f 2\ndimmer 10\n");
     desk.until("dimmer 10");

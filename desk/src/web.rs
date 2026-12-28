@@ -741,7 +741,7 @@ fn part_page(host: &str, text: &str) -> Response {
             "sandbox allow-scripts allow-forms; default-src 'none'; \
              script-src {own}/part.js 'unsafe-inline'; \
              style-src {own}/theme.css {own}/base.css {own}/part.css 'unsafe-inline'; \
-             img-src data:; font-src data:; base-uri 'none'; form-action 'none'; \
+             img-src data:; media-src blob:; font-src data:; base-uri 'none'; form-action 'none'; \
              frame-ancestors {own}"
         ),
         ..ok(HTML, &format!("{head}{text}"))

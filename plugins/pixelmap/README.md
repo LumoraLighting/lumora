@@ -1,0 +1,43 @@
+# Pixel mapping — Step 15 reference plugin
+
+Install the plugin folder (or ZIP containing it, via Lumora's Plugins menu) and turn it on with `plugin pixelmap on`. Add **Pixel mapping** from the canvas's Plugins group. Python 3.9+ only; the engine connection is loopback, uses the plugin's granted Values right and never sends DMX itself.
+
+## Mapping
+
+Choose an RGB fixture from the patch catalogue, use Cell 0 for its whole-fixture RGB or select a consecutive range of independently addressed RGB cells, and add a strip/grid. Adjust the JSON and press **Validate & apply mapping**. The mapped positions are normalized XYZ coordinates, independent of DMX addresses. For example, after replacing `stable-led-id` and the optional type name with the identities from your own patch:
+
+```json
+{
+  "strips": [
+    {
+      "targets": [{"id":"stable-led-id","first":1,"count":8}],
+      "origin":[0,0,0],
+      "end":[1,1,0],
+      "columns":4,
+      "serpentine":true,
+      "reverse":false,
+      "rotate":0,
+      "mirror_x":false,
+      "mirror_y":false
+    }
+  ],
+  "types": {"generic-bar-8-rgb":{"gamma":1.8,"max_sum":2.5}},
+  "layers": [
+    {"kind":"gradient","axis":"x","a":[1,0,0,0],"b":[0,0,1,0]},
+    {"kind":"band","axis":"y","a":[0,0,0,1],"width":0.2,"speed":0.25,
+     "opacity":0.5,"blend":"max","mask":{"min":[0,0,0],"max":[1,1,1]}}
+  ]
+}
+```
+
+- Targets are stable fixture IDs, **not fixture numbers**. An item without first/count maps the whole RGB fixture. A grid can contain multiple target items in physical order. Reverse reverses this order; serpentine reverses every second row. Rotate is 0/90/180/270; mirrors operate on normalized coordinates. For a line, interpolate depth via the end's Z; this increment does not read MVR geometry automatically.
+- Colors are R,G,B,W values on 0–1. Layer kinds: solid, gradient along axis, checker (integer scale), moving band (cycles per second, width). Opacity and over/add/multiply/max blending; optional 3D rectangular mask. Every frame is deterministic for the supplied elapsed time.
+- Direct RGB(_led) or CMY explicitly inverted in the Lumora profile is supported. Uninverted (subtractive) CMY is rejected, as are ambiguous or missing channels. RGB-only targets fold white into RGB. The plugin does **not** touch dimmer, strobe or pan/tilt; existing cue/programmer/master rules still determine actual output. Preview is the rendered color, not a physical photometric prediction.
+- `types` is keyed by the actual stable fixture kind shown in the fixture selector. Gamma is an exponent, max_sum is a normalized per-pixel sum limit after gamma (0–4); it is not watts or a safety interlock, and is not an individual fixture override. No power estimate is displayed.
+- Maximum 512 pixels, 32 strips, 16 layers, 2048 output keys and the existing 8 KiB setting budget. This is a bounded reference renderer, not the million-pixel target.
+
+## Preview and output
+
+Preview is always available without setting light. **Arm mapped output** explicitly enables output for the current plugin process and exact mapping/rig; Release removes only the plugin's owned keys. The token invalidates when mapping or rig identities/attributes change, on release, and on process restart. The session token uses a reserved `_session_` setting that never enters the show file or autosave. Bad/missing/duplicate mappings refuse output; disconnection removes the plugin's contribution. Actual addresses, routing, priority and the programmer remain owned by Lumora. Do not treat plugin arming as a hardware emergency stop.
+
+Tests: `python3 -m unittest discover -s tests -p test_pixelmap.py -v`, `node tools/step15-dry.cjs` after building the desk. Use a disconnected or dry engine during setup.
