@@ -16,6 +16,11 @@ import secrets
 import socket
 import time
 
+if __package__:
+    from . import psn
+else:
+    import psn
+
 MAX_PIXELS = 512
 MAX_KEYS = 2048
 MAX_PACKET = 240 * 1024  # wire limit is 256 KiB
@@ -110,6 +115,8 @@ class Plan:
     layers: tuple
     follow_ids: tuple = ()
     external: tuple = ()
+    tracking_axes: tuple = (1, 2, 3)
+    tracking_offset: tuple = (0., 0., 0.)
 
     @property
     def desk_ids(self):
@@ -293,7 +300,7 @@ def parse_places(raw, ids):
 
 
 def make_plan(mapping, raw_rig):
-    obj(mapping, ("strips", "layers", "types", "tracking"), ("strips", "layers"))
+    obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform"), ("strips", "layers"))
     rig = {u["id"]: u for u in raw_rig}
     types = mapping.get("types", {})
     if not isinstance(types, dict) or len(types) > 32:
@@ -406,7 +413,12 @@ def make_plan(mapping, raw_rig):
         raise ValueError("tracking markers must be 1–48 safe ID characters")
     if len(set(bindings.values())) != len(bindings):
         raise ValueError("each external tracking marker must be unique")
-    return Plan(tuple(pixels), tuple(layers), tuple(sorted(follow_ids)), tuple(sorted(bindings.items())))
+    transform = obj(mapping.get("tracking_transform", {}), ("axes", "offset"))
+    axes = tuple(integer(axis, -3, 3) for axis in array(transform.get("axes", [1,2,3]), 3, 3))
+    if {abs(axis) for axis in axes} != {1,2,3}:
+        raise ValueError("tracking axes must be a signed permutation of 1, 2, 3")
+    offset = vector(transform.get("offset", [0,0,0]), 3, -WORLD_LIMIT, WORLD_LIMIT)
+    return Plan(tuple(pixels), tuple(layers), tuple(sorted(follow_ids)), tuple(sorted(bindings.items())), axes, offset)
 
 
 def sample(layer, xyz, seconds, source=None, linear=False):
@@ -543,6 +555,7 @@ class TrackingReceiver:
     def __init__(self):
         self.socket = None
         self.address = None
+        self.psn = None
 
     def configure(self, port, token):
         address = (port, token) if port is not None else None
@@ -561,7 +574,17 @@ class TrackingReceiver:
             raise
         self.socket, self.address = sock, address
 
+    def configure_psn(self, spec, token, ids):
+        address = (spec, token, tuple(ids))
+        if address == self.address:
+            return
+        self.close()
+        self.psn = psn.PSNReceiver(spec, token, ids)
+        self.address = address
+
     def poll(self):
+        if self.psn is not None:
+            return self.psn.poll()
         if self.socket is None:
             return []
         rows = []
@@ -585,7 +608,9 @@ class TrackingReceiver:
     def close(self):
         if self.socket is not None:
             self.socket.close()
-        self.socket, self.address = None, None
+        if self.psn is not None:
+            self.psn.close()
+        self.socket, self.address, self.psn = None, None, None
 
 
 def tracking_port(raw, token):
@@ -593,6 +618,17 @@ def tracking_port(raw, token):
         return None
     port = raw.get("port")
     return port if type(port) is int and 1024 <= port <= 65535 else None
+
+
+def tracking_request(raw, token):
+    if not isinstance(raw, dict) or raw.get("token") != token:
+        return None
+    if raw.get("protocol") == "psn":
+        return psn.request(raw)
+    port = tracking_port(raw, token)
+    if port is None:
+        raise ValueError("invalid loopback tracking request")
+    return port
 
 
 
@@ -611,31 +647,42 @@ class Session:
         self.tracking = FrameLease(token, "places", self.tracked_places)
         self.receiver = receiver
         self.tracking_port = None
+        self.tracking_request = None
         self.tracking_error = None
 
     def tracked_places(self, raw):
         binds = self.plan.external
         by_marker = parse_places(raw, tuple(marker for _, marker in binds))
-        return {unit: by_marker[marker] for unit, marker in binds}
+        return {unit: tuple(num((1 if axis > 0 else -1) * by_marker[marker][abs(axis)-1] + offset,
+                                -WORLD_LIMIT, WORLD_LIMIT)
+                           for axis, offset in zip(self.plan.tracking_axes, self.plan.tracking_offset))
+                for unit, marker in binds}
 
     def stop_tracking(self):
         if self.receiver is not None:
             self.receiver.close()
         self.tracking_port = None
+        self.tracking_request = None
         self.tracking.reset()
 
     def update_tracking(self, settings, seconds):
         required = bool(self.plan and self.plan.external)
-        port = tracking_port(settings.get("_session_tracking"), self.tracking.token) if required else None
-        if self.tracking_port is not None and port != self.tracking_port:
-            self.stop_tracking()
-            self.arm = self.token()
-            return required
-        if not required or port is None or self.receiver is None:
-            return required
         try:
-            self.receiver.configure(port, self.tracking.token)
-            self.tracking_port = port
+            requested = tracking_request(settings.get("_session_tracking"), self.tracking.token) if required else None
+            if self.tracking_request is not None and requested != self.tracking_request:
+                self.stop_tracking()
+                self.arm = self.token()
+                return required
+            if not required or requested is None or self.receiver is None:
+                return required
+            if isinstance(requested, psn.PSNConfig):
+                markers = tuple(marker for _, marker in self.plan.external)
+                self.receiver.configure_psn(requested, self.tracking.token, markers)
+                self.tracking_port = requested.port
+            else:
+                self.receiver.configure(requested, self.tracking.token)
+                self.tracking_port = requested
+            self.tracking_request = requested
             self.tracking_error = None
             # Repeated or competing datagrams cannot refresh a lease.
             frames = self.receiver.poll()
@@ -646,7 +693,7 @@ class Session:
                     break
         except (OSError, ValueError):
             self.stop_tracking()
-            self.tracking_error = "Tracking receiver unavailable or overloaded; restart explicitly"
+            self.tracking_error = "Tracking settings invalid or receiver unavailable/overloaded; restart explicitly"
             self.arm = self.token()
         return required
 
@@ -711,7 +758,13 @@ class Session:
                                "ids": list(self.plan.desk_ids) if requires_geometry else []},
                   "tracking": {**self.tracking.status(requires_tracking),
                                "ids": [marker for _, marker in self.plan.external] if requires_tracking else [],
-                               "port": self.tracking_port, "error": self.tracking_error}}
+                               "port": self.tracking_port,
+                               "protocol": ("psn" if isinstance(self.tracking_request, psn.PSNConfig)
+                                            else "json" if self.tracking_request is not None else None),
+                               "endpoint": ({"interface": self.tracking_request.interface,
+                                             "sender": self.tracking_request.sender, "group": self.tracking_request.group}
+                                            if isinstance(self.tracking_request, psn.PSNConfig) else None),
+                               "error": self.tracking_error}}
         return change, wanted, status
 
     def accepted(self, wanted):

@@ -1,5 +1,6 @@
 <style>
   body { display: grid; grid-template-rows: auto minmax(100px, 1fr) auto auto auto minmax(100px, 1fr) auto; gap: var(--gap); }
+  #psnOptions[hidden] {display:none!important;}
   .row {display:flex; align-items:center; gap:8px; flex-wrap:wrap}
   canvas {width:100%;height:100%; min-height:100px;background:#111;border-radius:4px;}
   textarea {width:100%;height:100%;font-family:monospace;font-size:12px;resize:none;}
@@ -28,8 +29,10 @@
 <div class="row"><button id="startGeometry" disabled>Start placement tracking</button><button id="stopGeometry" disabled>Stop tracking</button><span id="geometryStatus" role="status">No followed fixtures</span></div>
 <details><summary>External position tracking</summary>
   <div class="row"><label>Marker ID <input id="markerId" maxlength="48" placeholder="Tracker ID"></label><button id="bindMarker">Bind selected fixture</button><button id="unbindMarker">Remove binding</button></div>
-  <div class="row"><label>Loopback UDP port <input id="trackerPort" type="number" min="1024" max="65535" value="9462"></label><button id="startTracker" disabled>Start receiver</button><button id="stopTracker" disabled>Stop receiver</button><span id="trackerStatus" role="status">No external bindings</span></div>
-  <label>Session packet template <textarea id="trackerPacket" readonly rows="3" aria-label="Tracking packet template"></textarea></label>
+  <div class="row"><label>Protocol <select id="trackerProtocol"><option value="json">Local JSON</option><option value="psn">PSN 2.x</option></select></label><label>UDP port <input id="trackerPort" type="number" min="1024" max="65535" value="9462"></label><button id="startTracker" disabled>Start receiver</button><button id="stopTracker" disabled>Stop receiver</button><span id="trackerStatus" role="status">No external bindings</span></div>
+  <div id="psnOptions" class="row" hidden><label>Interface IPv4 <input id="psnInterface" placeholder="Local NIC IP"></label><label>Sender IPv4 <input id="psnSender" placeholder="Tracker IP"></label><label>Multicast group <input id="psnGroup" value="236.10.10.10" placeholder="Blank for unicast"></label></div>
+  <div class="row"><label>World axes <input id="trackerAxes" value="1,2,3" placeholder="1,-3,2"></label><label>Offset XYZ (m) <input id="trackerOffset" value="0,0,0"></label><button id="trackerTransform">Set transform in draft</button></div>
+  <label>Receiver details <textarea id="trackerPacket" readonly rows="3" aria-label="Tracking packet template"></textarea></label>
 </details>
 <details><summary>Local video source</summary>
   <div class="row"><button id="addStream">Add video layer</button><label>Choose local video <input id="videoFile" type="file" accept="video/*,.webm,.mp4,.mov"></label>
@@ -89,7 +92,10 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   const initial = () => ({strips:[],layers:[{kind:"gradient",axis:"x",a:[1,0,0,0],b:[0,0,1,0]}]});
   let shows = null, saved = null, dirty = false, started = false, catalog = "", geometry=[], path=null, pathTarget=null, pending=null, currentConfig=null, receivedMapping=null;
   const editor = $("mapping");
-  function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;}
+  function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;
+    $("trackerAxes").value=(saved?.tracking_transform?.axes??[1,2,3]).join(",");
+    $("trackerOffset").value=(saved?.tracking_transform?.offset??[0,0,0]).join(",");
+  }
   function newToken(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");}
   function validated(){return !!shows&&pending===null&&(shows.configuration??null)===currentConfig&&!dirty;}
   function tell(text) {$("message").textContent=text;}
@@ -101,17 +107,47 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     const tracker=shows?.tracking;
     $("startTracker").disabled=!validated()||!tracker?.required||tracker.port!==null;
     $("stopTracker").disabled=!tracker?.required||tracker.port===null;
+    const running=tracker?.port!==null&&tracker?.port!==undefined;
+    for(const id of ["trackerProtocol","trackerPort","psnInterface","psnSender","psnGroup"])$(id).disabled=running;
+    if(running&&tracker.protocol){
+      $("trackerProtocol").value=tracker.protocol;$("trackerPort").value=tracker.port;
+      $("psnOptions").hidden=tracker.protocol!=="psn";
+      if(tracker.endpoint){$("psnInterface").value=tracker.endpoint.interface;$("psnSender").value=tracker.endpoint.sender;$("psnGroup").value=tracker.endpoint.group;}
+    }
     $("trackerStatus").textContent=tracker?.error??(tracker?.required?(tracker.port===null?"Receiver stopped":tracker.ready?"Receiving external positions":"Waiting for full marker snapshot"):"No external bindings");
-    const packet=tracker?.required&&tracker.port!==null?JSON.stringify({token:tracker.token,publisher:"<32 lowercase hex characters>",seq:0,places:tracker.ids.map(id=>[id,0,0,0])}):"";
+    const packet=tracker?.required&&tracker.port!==null?(tracker.protocol==="psn"?"PSN 2.x on UDP "+tracker.port+" · marker IDs: "+tracker.ids.join(", "):JSON.stringify({token:tracker.token,publisher:"<32 lowercase hex characters>",seq:0,places:tracker.ids.map(id=>[id,0,0,0])})):"";
     if($("trackerPacket").value!==packet)$("trackerPacket").value=packet;
   }
   $("startTracker").onclick=()=>{
     const tracker=shows?.tracking,port=Number($("trackerPort").value);
     if(!validated()||!tracker?.required||tracker.port!==null)return;
     if(!Number.isInteger(port)||port<1024||port>65535){tell("Choose a UDP port from 1024 to 65535.");return;}
-    lumora.set({_session_tracking:{token:tracker.token,port},_session_arm:null});
+    let request={token:tracker.token,port};
+    if($("trackerProtocol").value==="psn"){
+      if(tracker.ids.some(id=>! /^(0|[1-9][0-9]{0,4})$/.test(id)||Number(id)>65535)){tell("PSN requires decimal marker IDs 0–65535.");return;}
+      const ipv4=s=>typeof s==="string"&&/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(s)&&s.split(".").every(n=>Number(n)<=255&&String(Number(n))===n);
+      const intf=$("psnInterface").value.trim(),sender=$("psnSender").value.trim(),group=$("psnGroup").value.trim();
+      if(!ipv4(intf)||!ipv4(sender)||(group&&(!ipv4(group)||Number(group.split(".")[0])<224||Number(group.split(".")[0])>239))){tell("Enter valid interface and sender IPv4 addresses and multicast group (blank for unicast).");return;}
+      request={...request,protocol:"psn",interface:intf,sender,group};
+    }
+    lumora.set({_session_tracking:request,_session_arm:null});
   };
   $("stopTracker").onclick=()=>lumora.set({_session_tracking:null,_session_arm:null});
+  $("trackerProtocol").onchange=()=>{
+    const isPsn=$("trackerProtocol").value==="psn";
+    $("psnOptions").hidden=!isPsn;
+    $("trackerPort").value=isPsn?56565:9462;
+  };
+  $("trackerTransform").onclick=()=>{
+    try{
+      const values=id=>$(id).value.split(",").map(v=>v.trim()).map(v=>v===""?NaN:Number(v));
+      const mapping=JSON.parse(editor.value),axes=values("trackerAxes"),offset=values("trackerOffset");
+      if(axes.length!==3||!axes.every(v=>Number.isInteger(v)&&Math.abs(v)>=1&&Math.abs(v)<=3)||new Set(axes.map(Math.abs)).size!==3||
+        offset.length!==3||!offset.every(v=>Number.isFinite(v)&&Math.abs(v)<=100000))throw Error("Use signed axes 1, 2, 3 once each, and three metre offsets");
+      mapping.tracking_transform={axes,offset};budget(mapping);editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
+      tell("External coordinate transform set in draft. Apply to validate.");
+    }catch(error){tell(error.message);}
+  };
   function bindTracker(remove){
     try{
       const mapping=JSON.parse(editor.value),id=$("fixture").value,marker=$("markerId").value.trim();

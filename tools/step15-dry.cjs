@@ -27,6 +27,20 @@ async function positionPacket(port,packet){
   try{await new Promise((resolve,reject)=>socket.send(Buffer.from(JSON.stringify(packet)),port,"127.0.0.1",e=>e?reject(e):resolve()));}
   finally{socket.close();}
 }
+function psnChunk(id,body,nested=false){
+  const head=Buffer.alloc(4);head.writeUInt16LE(id,0);head.writeUInt16LE(body.length|(nested?0x8000:0),2);
+  return Buffer.concat([head,body]);
+}
+function psnData(frame,timestamp,id,x,y,z,validity=1){
+  const head=Buffer.alloc(12);head.writeBigUInt64LE(BigInt(timestamp),0);head[8]=2;head[9]=2;head[10]=frame;head[11]=1;
+  const pos=Buffer.alloc(12);[x,y,z].forEach((value,i)=>pos.writeFloatLE(value,i*4));
+  const status=Buffer.alloc(4);status.writeFloatLE(validity);
+  const marker=psnChunk(id,Buffer.concat([psnChunk(0,pos),psnChunk(3,status)]),true);
+  return psnChunk(0x6755,Buffer.concat([psnChunk(0,head),psnChunk(1,marker,true)]),true);
+}
+async function sendPsn(socket,port,raw){
+  await new Promise((resolve,reject)=>socket.send(raw,port,"127.0.0.1",e=>e?reject(e):resolve()));
+}
 function wav(){
   // Silence, not music or a downloaded asset. 3 seconds, 1 channel, 8 kHz.
   const length=48000,b=Buffer.alloc(44+length);
@@ -141,6 +155,27 @@ async function main(){
     assert(!Object.keys(JSON.parse(fs.readFileSync(file,"utf8")).plugins.pixelmap).some(k=>k.startsWith("_session_")));
     await eventually(async()=>{const s=await status();return !s.armed&&!s.tracking.ready&&s.tracking.port===null;},"lost external tracking releases output and closes receiver");
     assert.equal((await state()).saved,true,"external position packets do not dirty show");
+    // Real synthetic PSN 2.x unicast packets, pinned to a single local sender.
+    const psnMapping={...following,tracking:{"pixel-one":"201"}};
+    const oldTracking=(await status()).tracking.token;
+    await send({mapping:psnMapping,_session_arm:null,_session_tracking:null,_session_geometry:null});
+    const psnSource=await eventually(async()=>{const s=await status();return s?.tracking?.ids?.[0]==="201"&&s.tracking.token!==oldTracking&&!s.armed&&s;},"numeric PSN marker mapping");
+    const psnPort=await freeUdpPort(),psnSocket=dgram.createSocket("udp4");
+    try{
+      await new Promise((resolve,reject)=>{psnSocket.once("error",reject);psnSocket.bind(0,"127.0.0.1",resolve);});
+      await send({_session_tracking:{token:psnSource.tracking.token,protocol:"psn",interface:"127.0.0.1",sender:"127.0.0.1",group:"",port:psnPort}});
+      await eventually(async()=>{const s=await status();return s.tracking?.port===psnPort&&s.tracking.protocol==="psn"&&!s.tracking.ready;},"explicit PSN unicast receiver");
+      await sendPsn(psnSocket,psnPort,psnData(254,100,201,3,2,6));
+      const psnReady=await eventually(async()=>{const s=await status();return s?.tracking?.ready&&!s.armed&&s;},"PSN marker preview");
+      await send({_session_arm:psnReady.arm});
+      await sendPsn(psnSocket,psnPort,psnData(255,200,201,3,2,6));
+      await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===0;},"PSN marker arms dry color");
+      await sendPsn(psnSocket,psnPort,psnData(0,300,201,5,2,6));
+      await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.yellow===0;},"PSN frame wrap moves color");
+      await sendPsn(psnSocket,psnPort,psnData(1,400,201,5,2,6,0));
+      await eventually(async()=>{const s=await status();return !s.armed&&!s.tracking.ready&&s.tracking.port===null;},"PSN hidden marker closes receiver and releases output");
+    }finally{psnSocket.close();}
+
     await send({mapping,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null});
     await eventually(async()=>{const s=await status();return !s?.error&&s?.pixels===1&&!s.source.required&&!s.geometry.required&&!s.tracking.required&&!s.armed&&s.arm!==cal.arm;}, "static mapping restored");
     const policy=(await fetch(base+"/part/reference-media/transport")).headers.get("content-security-policy");
@@ -199,6 +234,34 @@ async function main(){
         await pixel.getByRole("button",{name:"Stop receiver"}).click();
         await eventually(async()=>{const s=await status();return !s.armed&&!s.tracking.ready&&s.tracking.port===null;},"browser stops external position output");
       }finally{clearInterval(positionTimer);}
+      // Author a numeric PSN binding and choose an explicit receiving/source
+      // address in the real browser part, then feed local synthetic packets.
+      await pixel.locator("#markerId").fill("201");
+      await pixel.getByRole("button",{name:"Bind selected fixture"}).click();
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await pixel.locator("#trackerProtocol").selectOption("psn");
+      await pixel.locator("#psnInterface").fill("127.0.0.1");
+      await pixel.locator("#psnSender").fill("127.0.0.1");
+      await pixel.locator("#psnGroup").fill("");
+      const browserPsnPort=await freeUdpPort(), browserPsn=dgram.createSocket("udp4");
+      await pixel.locator("#trackerPort").fill(String(browserPsnPort));
+      await new Promise((resolve,reject)=>{browserPsn.once("error",reject);browserPsn.bind(0,"127.0.0.1",resolve);});
+      let psnTimer;
+      try{
+        await pixel.getByRole("button",{name:"Start receiver"}).click();
+        await eventually(async()=>{const s=await status();return s.tracking?.port===browserPsnPort&&s.tracking.protocol==="psn";},"browser PSN receiver");
+        let counter=0;
+        const publish=()=>{const seq=counter++;return sendPsn(browserPsn,browserPsnPort,psnData(seq%256,100+seq*100,201,4,2,6));};
+        await publish();psnTimer=setInterval(()=>publish().catch(()=>{}),200);psnTimer.unref();
+        await eventually(async()=>Boolean((await status()).tracking?.ready),"browser PSN position preview");
+        await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+        await eventually(async()=>Boolean((await status()).armed),"browser PSN output armed");
+        clearInterval(psnTimer);
+        const seq=counter++;
+        await sendPsn(browserPsn,browserPsnPort,psnData(seq%256,100+seq*100,201,4,2,6,0));
+        await eventually(async()=>{const s=await status();return !s.armed&&!s.tracking.ready&&s.tracking.port===null;},"browser PSN validity loss releases");
+      }finally{clearInterval(psnTimer);browserPsn.close();}
+
 
 
       await pixel.locator("#mapping").fill(JSON.stringify(geometryDraft));
