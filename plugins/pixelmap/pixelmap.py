@@ -6,6 +6,8 @@ output until armed with the token for the current process/configuration/rig.
 """
 from __future__ import annotations
 from dataclasses import dataclass
+import base64
+import binascii
 import json
 import math
 import os
@@ -89,6 +91,7 @@ class Layer:
     opacity: float
     blend: str
     mask: tuple | None
+    raster: tuple | None
 
 
 @dataclass(frozen=True)
@@ -198,9 +201,25 @@ def make_plan(mapping, raw_rig):
     layers = []
     for layer in array(mapping["layers"], 1, MAX_LAYERS):
         obj(layer, ("kind", "a", "b", "axis", "scale", "speed", "width",
-                    "opacity", "blend", "mask"), ("kind", "a"))
-        kind = choice(layer["kind"], ("solid", "gradient", "checker", "band"))
-        a = vector(layer["a"], 4)
+                    "opacity", "blend", "mask", "raster"), ("kind",))
+        kind = choice(layer["kind"], ("solid", "gradient", "checker", "band", "raster"))
+        raster = None
+        if kind == "raster":
+            image = obj(layer.get("raster"), ("width", "height", "rgba"), ("width", "height", "rgba"))
+            w, h = integer(image["width"], 1, 32), integer(image["height"], 1, 32)
+            rgba = image["rgba"]
+            if not isinstance(rgba, str) or len(rgba) > 5464:
+                raise ValueError("invalid bounded raster")
+            try:
+                raw = base64.b64decode(rgba, validate=True)
+            except (ValueError, binascii.Error) as error:
+                raise ValueError("invalid raster encoding") from error
+            if len(raw) != w * h * 4:
+                raise ValueError("raster byte count does not match dimensions")
+            raster = (w, h, raw)
+        elif "raster" in layer:
+            raise ValueError("raster data requires a raster layer")
+        a = vector(layer.get("a", [0, 0, 0, 0]) if kind == "raster" else layer.get("a"), 4)
         b = vector(layer.get("b", [0, 0, 0, 0]), 4)
         axis = ("x", "y", "z").index(choice(layer.get("axis", "x"), ("x", "y", "z")))
         scale = integer(layer.get("scale", 4), 1, 128)
@@ -215,7 +234,7 @@ def make_plan(mapping, raw_rig):
             mask = (lo, hi)
         layers.append(Layer(kind, a, b, axis, scale, speed, width,
                             num(layer.get("opacity", 1), 0, 1),
-                            choice(layer.get("blend", "over"), ("over", "add", "multiply", "max")), mask))
+                            choice(layer.get("blend", "over"), ("over", "add", "multiply", "max")), mask, raster))
     # Explicit bound also for a single transaction with both values and gone.
     if sum(c is not None for p in pixels for c in p.channels) > MAX_KEYS:
         raise ValueError("too many destination attributes")
@@ -223,8 +242,16 @@ def make_plan(mapping, raw_rig):
 
 
 def sample(layer, xyz, seconds):
+    if layer.kind == "raster":
+        w, h, raw = layer.raster
+        # The raster's first row is the top, while stage Y increases upwards.
+        col = min(w - 1, math.floor(xyz[0] * w))
+        row = min(h - 1, math.floor((1 - xyz[1]) * h))
+        at = (row * w + col) * 4
+        r, g, b, alpha = raw[at:at + 4]
+        return (r / 255, g / 255, b / 255, 0.), alpha / 255
     if layer.kind == "solid":
-        return layer.a
+        return layer.a, 1.
     if layer.kind == "gradient":
         mix = xyz[layer.axis]
     elif layer.kind == "checker":
@@ -232,7 +259,7 @@ def sample(layer, xyz, seconds):
     else:
         phase = (xyz[layer.axis] - seconds * layer.speed) % 1
         mix = 0 if phase < layer.width else 1
-    return tuple(a + (b - a) * mix for a, b in zip(layer.a, layer.b))
+    return tuple(a + (b - a) * mix for a, b in zip(layer.a, layer.b)), 1.
 
 
 def render(plan, seconds):
@@ -245,12 +272,12 @@ def render(plan, seconds):
             if layer.mask and any(not lo <= x <= hi for x, lo, hi in
                                   zip(pixel.xyz, *layer.mask)):
                 continue
-            src = sample(layer, pixel.xyz, seconds)
+            src, alpha = sample(layer, pixel.xyz, seconds)
             blend = {
                 "over": lambda d, s: s, "add": lambda d, s: clamp(d + s),
                 "multiply": lambda d, s: d * s, "max": max,
             }[layer.blend]
-            result = tuple(clamp(d + (blend(d, s) - d) * layer.opacity)
+            result = tuple(clamp(d + (blend(d, s) - d) * layer.opacity * alpha)
                            for d, s in zip(result, src))
         # RGB-only devices get the explicit white component through RGB.
         if pixel.channels[3] is None:

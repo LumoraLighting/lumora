@@ -1,5 +1,5 @@
 <style>
-  body {display:grid;grid-template-rows:auto auto auto minmax(0,1fr) auto;gap:var(--gap);}
+  body {display:grid;grid-template-rows:auto auto auto auto minmax(0,1fr) auto;gap:var(--gap);}
   .row {display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
   #tracks {overflow:auto;min-height:0;display:grid;align-content:start;gap:8px;}
   .track {border:1px solid var(--line);border-radius:4px;padding:8px;display:grid;gap:6px;}
@@ -12,12 +12,15 @@
   input[type=range] {max-width:160px;}
   #seek {max-width:none;}
   #message {overflow-wrap:anywhere;}
+  #notes {max-height:100px;overflow:auto;display:grid;gap:4px;}
+  #notes button {text-align:left;}
 </style>
-<div class="row"><label>Add local media <input id="files" type="file" accept="audio/*,video/*,.wav,.mp3,.m4a,.flac,.ogg,.mp4,.mov,.webm" multiple></label><button id="clear">Remove all</button></div>
+<div class="row"><label>Add local media <input id="files" type="file" accept="audio/*,video/*,.wav,.mp3,.m4a,.flac,.ogg,.mp4,.mov,.webm" multiple></label><button id="clear">Remove all</button><button id="saveLayout">Save arrangement</button><button id="loadLayout" disabled>Load saved arrangement</button></div>
 <div class="row"><button id="play">Play</button><button id="pause">Pause</button><button id="stop">Stop</button>
   <input id="seek" aria-label="Reference playhead" type="range" min="0" max="0" step=".01" value="0">
   <output id="time">00:00.000</output><label>Speed <select id="speed"><option>.25</option><option>.5</option><option>.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select></label></div>
 <div class="row"><label>Follow Lumora timeline <select id="timeline"><option value="">Select timeline</option></select></label><button id="follow">Follow</button><button id="detach" disabled>Detach</button><span id="sync"></span></div>
+<details><summary>Rehearsal notes</summary><div class="row"><input id="note" aria-label="Rehearsal note" maxlength="120" placeholder="Note at current position"><button id="mark">Add mark</button></div><div id="notes"></div></details>
 <div id="tracks"></div>
 <small id="message" role="status">Only files selected on this device are played. Reference transport can follow a Lumora timeline without controlling it.</small>
 <script id="transport-model">
@@ -48,6 +51,32 @@ function peakBins(channels, bins=240) {
     return Math.min(1,peak);
   });
 }
+// Arrangement metadata only: no file path, byte buffer, object URL or play state.
+function checkedLayout(value){
+  if(!value||typeof value!=="object"||!Array.isArray(value.tracks)||value.tracks.length>8
+    ||!Array.isArray(value.notes)||value.notes.length>50)return null;
+  const tracks=[];
+  for(const t of value.tracks){
+    if(!t||typeof t.name!=="string"||!t.name.length||t.name.length>255
+      ||!Number.isSafeInteger(t.size)||t.size<0||t.size>512*1024*1024
+      ||typeof t.video!=="boolean"||typeof t.muted!=="boolean"
+      ||!Number.isFinite(t.offset)||t.offset<0||t.offset>86400
+      ||!Number.isFinite(t.volume)||t.volume<0||t.volume>1)return null;
+    tracks.push({name:t.name,size:t.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.muted});
+  }
+  const notes=[];
+  for(const n of value.notes){
+    if(!n||!Number.isFinite(n.at)||n.at<0||n.at>172800||typeof n.text!=="string"||!n.text.trim()||n.text.length>120)return null;
+    notes.push({at:n.at,text:n.text});
+  }
+  return {tracks,notes,timeline:typeof value.timeline==="string"&&value.timeline.length<=100?value.timeline:""};
+}
+function matchTrack(layout,file,video){
+  const matches=layout?.tracks.filter(t=>t.name===file.name&&t.size===file.size&&t.video===video)??[];
+  // A name/size match is useful when the operator reselects their file, but
+  // duplicate names of the same size are ambiguous and cannot be auto-routed.
+  return matches.length===1?matches[0]:null;
+}
 function stamp(seconds) {
   if(!Number.isFinite(seconds))return "–";
   const ms=Math.max(0,Math.round(seconds*1000)),mins=Math.floor(ms/60000);
@@ -57,7 +86,7 @@ function stamp(seconds) {
 <script>
   const $=id=>document.getElementById(id), clock=new ReferenceClock(), tracks=[];
   const now=()=>performance.now()/1000;
-  let dragging=false, closed=false, frame=0, decoding=false, followId=null, opened=null, sampleAt=0, timelineData={}, lastTimelineOptions="";
+  let dragging=false, closed=false, frame=0, decoding=false, followId=null, opened=null, sampleAt=0, timelineData={}, lastTimelineOptions="", savedLayout=null, notes=[];
   const say=text=>{$("message").textContent=text;};
   const duration=()=>Math.max(0,...tracks.map(t=>Number.isFinite(t.media.duration)?t.offset+t.media.duration:0));
   const make=(tag,text)=>{const e=document.createElement(tag);if(text)e.textContent=text;return e;};
@@ -138,6 +167,7 @@ function stamp(seconds) {
     const del=make("button","Remove");del.onclick=()=>remove(t);
     const ol=make("label","Offset (s) ");ol.append(offset);
     const gl=make("label","Volume ");gl.append(gain);
+    t.offsetControl=offset;t.gainControl=gain;t.muteControl=mute;
     head.append(label,length,ol,gl,mute,del);row.append(head);
     if(video){row.append(media);}
     else {t.canvas=make("canvas");t.canvas.ariaLabel="Audio waveform";row.append(t.canvas,media);}
@@ -148,6 +178,41 @@ function stamp(seconds) {
     if(video)t.decode="skipped";
     media.src=t.url;
   }
+  function drawNotes(){
+    const list=$("notes");list.replaceChildren(...notes.map((n,i)=>{
+      const row=make("div");row.className="row";
+      const go=make("button",stamp(n.at)+" · "+n.text);go.disabled=followId!==null;
+      go.onclick=()=>{if(!followId){clock.seek(n.at,now());update(true);}};
+      const remove=make("button","Delete");remove.onclick=()=>{notes.splice(i,1);drawNotes();};
+      row.append(go,remove);return row;
+    }));
+  }
+  $("mark").onclick=()=>{
+    const text=$("note").value.trim();
+    if(!text||notes.length>=50){say("Enter a note, up to 50 marks.");return;}
+    notes.push({at:Math.min(172800,clock.at(now())),text});notes.sort((a,b)=>a.at-b.at);$("note").value="";drawNotes();
+  };
+  $("saveLayout").onclick=()=>{
+    const layout=checkedLayout({tracks:tracks.map(t=>({name:t.file.name,size:t.file.size,video:t.video,
+      offset:t.offset,volume:t.media.volume,muted:t.media.muted})),notes,timeline:$("timeline").value});
+    if(!layout||new TextEncoder().encode(JSON.stringify(layout)).length>7600){say("Arrangement is invalid or too large for the plugin's setting budget.");return;}
+    lumora.set({layout});say("Arrangement sent to the show. Save the show normally; file contents remain local.");
+  };
+  $("loadLayout").onclick=()=>{
+    if(!savedLayout)return;
+    if(followId)detach();clock.pause(now());
+    let matched=0;
+    for(const t of tracks){
+      const m=matchTrack(savedLayout,t.file,t.video);
+      if(!m||tracks.filter(other=>other.file.name===t.file.name&&other.file.size===t.file.size&&other.video===t.video).length!==1)continue;
+      matched++;t.offset=t.offsetControl.value=m.offset;t.offset=Number(t.offset);
+      t.media.volume=t.gainControl.value=m.volume;t.media.muted=m.muted;t.muteControl.ariaPressed=String(m.muted);
+    }
+    notes=savedLayout.notes.map(n=>({...n}));
+    if([...$("timeline").options].some(o=>o.value===savedLayout.timeline))$("timeline").value=savedLayout.timeline;
+    drawNotes();update(true);
+    say("Restored "+matched+" of "+savedLayout.tracks.length+" saved track settings. Select matching local files and load again if needed; playback remains paused.");
+  };
   function followSample(){
     if(!followId)return;
     const t=timelineData[followId], stampAt=now();
@@ -166,14 +231,15 @@ function stamp(seconds) {
   }
   function detach(){
     followId=null;clock.pause(now());clock.seek(Math.min(clock.at(now()),duration()),now());
-    $("sync").textContent="";update(true);
+    $("sync").textContent="";drawNotes();update(true);
   }
   $("timeline").onchange=()=>update();
-  $("follow").onclick=()=>{if(!$("timeline").value)return;followId=$("timeline").value;for(const t of tracks)t.error=false;followSample();};
+  $("follow").onclick=()=>{if(!$("timeline").value)return;followId=$("timeline").value;for(const t of tracks)t.error=false;drawNotes();followSample();};
   $("detach").onclick=detach;
-  lumora.on(({timelines=[],transport={},opened:show})=>{
-    if(opened!==null&&show!==opened&&followId)detach();
+  lumora.on(({timelines=[],transport={},opened:show,settings={}})=>{
+    if(opened!==null&&show!==opened){detach();notes=[];drawNotes();}
     opened=show;timelineData=transport??{};
+    savedLayout=checkedLayout(settings.layout);$("loadLayout").disabled=!savedLayout;
     const names=JSON.stringify(timelines);
     if(names!==lastTimelineOptions){
       lastTimelineOptions=names;const old=$("timeline").value;

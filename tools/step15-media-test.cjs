@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const html = fs.readFileSync(path.join(__dirname,"../plugins/reference-media/media.html"),"utf8");
 const script = html.match(/<script id="transport-model">([\s\S]*?)<\/script>/)[1];
-const {ReferenceClock,clipAt,peakBins,stamp}=vm.runInNewContext(script+";({ReferenceClock,clipAt,peakBins,stamp})");
+const {ReferenceClock,clipAt,peakBins,stamp,checkedLayout,matchTrack}=vm.runInNewContext(script+";({ReferenceClock,clipAt,peakBins,stamp,checkedLayout,matchTrack})");
 test("seek, pause and variable speed do not jump",()=>{
   const clock=new ReferenceClock();
   clock.seek(30,0);clock.play(5);
@@ -31,6 +31,18 @@ test("waveforms use both channels and stay bounded",()=>{
   assert.deepEqual(bins,[.8,1]);
   assert.deepEqual(Array.from(peakBins([],2)),[]);
   assert.equal(stamp(61.125),"01:01.125");
+});
+test("arrangements persist metadata only and reject ambiguous files",()=>{
+  const t={name:"Reference.wav",size:1234,video:false,offset:60,volume:.5,muted:true,
+    url:"blob:discard",bytes:[1,2],path:"/private"};
+  const layout=checkedLayout({tracks:[t],notes:[{at:61.5,text:"Standby"}],timeline:"timeline-1"});
+  assert(layout);
+  assert(!("url" in layout.tracks[0])&&! ("bytes" in layout.tracks[0])&&! ("path" in layout.tracks[0]));
+  assert.equal(matchTrack(layout,{name:t.name,size:t.size},false).offset,60);
+  assert.equal(matchTrack(layout,{name:t.name,size:t.size+1},false),null);
+  assert.equal(matchTrack({...layout,tracks:[...layout.tracks,...layout.tracks]},{name:t.name,size:t.size},false),null);
+  assert.equal(checkedLayout({tracks:[{...t,volume:2}],notes:[]}),null);
+  assert.equal(checkedLayout({tracks:[t],notes:[{at:Infinity,text:"invalid"}]}),null);
 });
 test("all inline scripts parse without browser side effects",()=>{
   for(const name of ["reference-media/media.html","pixelmap/map.html"]){

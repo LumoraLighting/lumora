@@ -17,7 +17,7 @@
   <label>First cell <input id="first" type="number" min="0" value="0"></label>
   <label>Count <input id="count" type="number" min="1" max="512" value="1"></label>
   <label>Columns <input id="columns" type="number" min="1" value="1"></label>
-  <button id="append">Add strip/grid</button>
+  <button id="append">Add strip/grid</button><label>Add local image layer <input id="image" type="file" accept="image/png,image/jpeg,image/webp"></label>
 </div>
 <textarea id="mapping" aria-label="Pixel mapping JSON" spellcheck="false"></textarea>
 <div class="row"><button id="apply">Validate &amp; apply mapping</button>
@@ -61,6 +61,26 @@
       editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
       tell("Strip added to editor. Apply mapping to validate.");
     } catch(e){tell(e.message);}
+  };
+  $("image").onchange=async()=>{
+    const file=$("image").files[0];$("image").value="";
+    if(!file)return;
+    let bitmap;
+    try{
+      if(file.size>16*1024*1024||!["image/png","image/jpeg","image/webp"].includes(file.type))throw Error("Choose a PNG/JPEG/WebP up to 16 MiB");
+      bitmap=await createImageBitmap(file);
+      if(!bitmap.width||!bitmap.height||bitmap.width>8192||bitmap.height>8192)throw Error("Unsupported image dimensions");
+      const scale=Math.min(1,24/Math.max(bitmap.width,bitmap.height));
+      const w=Math.max(1,Math.round(bitmap.width*scale)),h=Math.max(1,Math.round(bitmap.height*scale));
+      const canvas=document.createElement("canvas");canvas.width=w;canvas.height=h;
+      const ctx=canvas.getContext("2d");ctx.drawImage(bitmap,0,0,w,h);
+      const rgba=btoa(String.fromCharCode(...ctx.getImageData(0,0,w,h).data));
+      const mapping=JSON.parse(editor.value);if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
+      mapping.layers.push({kind:"raster",raster:{width:w,height:h,rgba},blend:"over"});
+      if(new TextEncoder().encode(JSON.stringify(mapping)).length>7600)throw Error("Image layer would exceed the mapping's setting budget");
+      editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
+      tell("Local image sampled to "+w+" × "+h+" pixels. Apply mapping to include it in the show.");
+    }catch(error){tell(error.message);}finally{bitmap?.close();}
   };
   function draw(){
     const active=Boolean(shows?.armed);

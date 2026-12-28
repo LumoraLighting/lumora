@@ -1,4 +1,5 @@
 """Pure Step 15 pixel tests. No engine connection or DMX."""
+import base64
 import copy
 import math
 import unittest
@@ -79,6 +80,23 @@ class PixelMapTests(unittest.TestCase):
         rig[0]["inverted"] = []
         with self.assertRaises(ValueError):
             make_plan(mapping, rig)
+
+    def test_raster_orientation_alpha_and_validation(self):
+        mapping = config()
+        # Two rows: top red and transparent green, bottom blue and white.
+        raster = {"width": 2, "height": 2, "rgba": base64.b64encode(bytes(
+            [255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255])).decode()}
+        mapping["layers"] = [{"kind": "solid", "a": [0, 1, 0, 0]},
+                             {"kind": "raster", "raster": raster}]
+        values, _ = render(make_plan(mapping, RIG), 0)
+        self.assertEqual(values["strip", "blue_led.1"], 65535)
+        self.assertEqual(values["strip", "red_led.3"], 65535)
+        self.assertEqual(values["strip", "green_led.4"], 65535)
+        self.assertEqual(values["strip", "red_led.4"], 0)
+        self.assertEqual(values["strip", "red_led.6"], 65535)
+        raster["rgba"] = "not valid!"
+        with self.assertRaises(ValueError):
+            make_plan(mapping, RIG)
 
     def test_moving_band_explicit_time(self):
         mapping = config()
