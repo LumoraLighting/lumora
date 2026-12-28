@@ -122,7 +122,7 @@ fn a_paused_one_can_be_worked_in_without_light() {
 }
 
 #[test]
-fn the_priority_decides_and_then_the_one_worked_in() {
+fn priority_and_activation_decide_not_the_editing_target() {
     let mut r = load("[]");
     run(
         &mut r,
@@ -131,6 +131,8 @@ fn the_priority_decides_and_then_the_one_worked_in() {
     );
     assert_eq!(out(&r, 0, "dimmer"), 20.0);
     run(&mut r, 0, &["programmer 1"]);
+    assert_eq!(out(&r, 0, "dimmer"), 20.0);
+    run(&mut r, 0, &["programmer on 1"]);
     assert_eq!(out(&r, 0, "dimmer"), 10.0);
     run(&mut r, 0, &["programmer priority 2 7"]);
     assert_eq!(out(&r, 0, "dimmer"), 20.0);
@@ -149,7 +151,11 @@ fn the_priority_decides_and_then_the_one_worked_in() {
         ]
     );
     // Off and on again changes who came last.
-    run(&mut r, 0, &["programmer priority 2 5", "programmer 3"]);
+    run(
+        &mut r,
+        0,
+        &["programmer priority 2 5", "programmer on 2", "programmer 3"],
+    );
     assert_eq!(out(&r, 0, "dimmer"), 20.0);
     run(&mut r, 0, &["programmer pause 1", "programmer on 1"]);
     assert_eq!(out(&r, 0, "dimmer"), 10.0);
@@ -460,4 +466,42 @@ fn saving_keeps_which_show_is_open_and_opening_another_does_not() {
     let next = load(&r.show());
     r.change_show(next, "another.json", 0).unwrap();
     assert_ne!(r.view(0).unwrap()["opened"], opened);
+}
+
+#[test]
+fn ten_programmers_remember_selections_without_changing_the_light() {
+    let mut r = load("[]");
+    for number in 1..=10 {
+        let selection = if number % 2 == 0 { "f 2" } else { "f 1" };
+        let name = format!("programmer {number} Look {number}");
+        let dimmer = format!("dimmer {}", number * 5);
+        run(&mut r, 0, &[&name, selection, &dimmer]);
+    }
+    let before = r.view(0).unwrap();
+    let actual = (out(&r, 0, "dimmer"), of(&r, 0, "dimmer")["sources"].clone());
+    for number in (1..=10).rev() {
+        run(&mut r, 0, &[&format!("programmer {number}")]);
+        let view = r.view(0).unwrap();
+        assert_eq!(
+            view["selection"],
+            serde_json::json!([if number % 2 == 0 { 2 } else { 1 }])
+        );
+        assert_eq!(view["programmers"].as_array().unwrap().len(), 10);
+        assert_eq!(
+            (out(&r, 0, "dimmer"), of(&r, 0, "dimmer")["sources"].clone()),
+            actual
+        );
+    }
+    assert_eq!(before["programmers"].as_array().unwrap().len(), 10);
+    let reopened = load(&r.show());
+    let saved = reopened.view(0).unwrap();
+    assert_eq!(
+        saved["programmers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| h["name"].is_string() && h["on"] == false)
+            .count(),
+        10
+    );
 }

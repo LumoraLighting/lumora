@@ -363,7 +363,12 @@ impl Here {
             let (_, right) = found.filter(|(found, _)| found == name)?;
             let owner = programmer_name(name);
             let theirs = |p: &&Value| p["user"].as_str().is_some_and(|u| same_name(u, &owner));
-            let programmer = programmers.and_then(|all| all.iter().find(theirs));
+            let programmer = programmers.and_then(|all| {
+                all.iter()
+                    .filter(theirs)
+                    .find(|p| p["editing"] == true)
+                    .or_else(|| all.iter().find(theirs))
+            });
             Some(json!({
                 "name": name,
                 "role": right.word(),

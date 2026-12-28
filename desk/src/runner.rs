@@ -533,6 +533,8 @@ struct Waiting {
     run: u64,
     made: Made,
     place: Place,
+    /// Do not resume a manual macro in a different editing programmer.
+    hand: u64,
     /// The user on the network who started it, see [`Runner::as_user`].
     user: Option<String>,
     /// Whether that one was among the users then.
@@ -4429,6 +4431,7 @@ impl Runner {
                     run,
                     made: self.editor.made().clone(),
                     place: self.editor.place(),
+                    hand: self.editor.hand(),
                     user: self.user.clone(),
                     listed: self.user.as_deref().is_some_and(|name| self.listed(name)),
                     due: Instant::now() + wait,
@@ -4523,7 +4526,10 @@ impl Runner {
         make: bool,
         what: impl FnOnce(&mut Runner) -> T,
     ) -> Result<T, String> {
-        let hand = self.editor.hand_of(&users::programmer_name(name), make)?;
+        let preferred = self.seats.get(name).map_or(0, |seat| seat.hand);
+        let hand = self
+            .editor
+            .hand_of(&users::programmer_name(name), preferred, make)?;
         let made = self.editor.made().clone();
         // The history names them, and the address they came from.
         self.editor.set_who(name);
@@ -5058,6 +5064,12 @@ impl Runner {
 
     /// Go on with a macro that has waited.
     fn go_on_with(&mut self, mut job: Waiting, now_us: i64) -> Result<(), String> {
+        if !job.calendar && self.editor.hand() != job.hand {
+            return Err(format!(
+                "{} stopped: the editing programmer changed while it waited",
+                job.frames[0].name
+            ));
+        }
         // It works where it was, and so does the user.
         let (here, made) = (self.editor.place(), self.editor.made().clone());
         // What the calendar does never stays on the desk.
@@ -5080,6 +5092,7 @@ impl Runner {
         self.editor.set_gesture(None);
         self.editor.set_made(made);
         job.place = self.editor.place();
+        job.hand = self.editor.hand();
         if moved {
             self.editor.set_place(here);
         }
@@ -6354,7 +6367,7 @@ impl Runner {
         };
         let mut all: BTreeMap<Key, u16> = units.into_iter().flat_map(of).collect();
         // For the programmer that is worked in, the others are like cues.
-        let others = self.editor.hands().active(0).into_iter();
+        let others = self.editor.hands().active().into_iter();
         for (_, hand) in others.filter(|(n, _)| *n != self.editor.hand()) {
             let parts = hand.values.iter();
             let parts = parts.filter(|((_, a), _)| effects::split(a).is_some());
@@ -7276,6 +7289,10 @@ impl Runner {
             own.insert((unit, attribute), v);
         }
         let selection = self.editor.selection();
+        let mut wins = BTreeMap::<u64, usize>::new();
+        for (_, (_, programmer)) in self.editor.hands().together() {
+            *wins.entry(programmer).or_default() += 1;
+        }
         let selected: HashSet<&str> = selection.iter().map(String::as_str).collect();
         let numbers = |ids: &[String]| -> Vec<Value> {
             let numbers = ids.iter().filter_map(|id| self.editor.number(id));
@@ -7735,6 +7752,16 @@ impl Runner {
                 "user": h.user,
                 "on": h.on,
                 "chosen": *n == self.editor.hand(),
+                "editing": if h.user.is_none() {
+                    *n == self.editor.desk_programmer()
+                } else {
+                    *n == self.editor.hand() || self.seats.iter().any(|(name, seat)| seat.hand == *n && h.user.as_deref().is_some_and(|owner| users::same_name(owner, &users::programmer_name(name))))
+                },
+                "mine": match &self.user {
+                    Some(user) => h.user.as_deref().is_some_and(|owner| users::same_name(owner, &users::programmer_name(user))),
+                    None => h.user.is_none(),
+                },
+                "mix_wins": wins.get(n).copied().unwrap_or(0),
                 "priority": h.priority,
                 "values": h.values.len(),
             })).collect::<Vec<_>>(),
@@ -7912,7 +7939,7 @@ impl Runner {
         let Answer::Targets(cues) = self.link.ask(Ask::Targets, now_us)? else {
             return Err(ODD.into());
         };
-        let by_hand = self.editor.hands().together(self.editor.chosen());
+        let by_hand = self.editor.hands().together();
         let passed: HashSet<&Key> = look.passed.iter().collect();
         // What the light has now, by hand or from the cues.
         let current = |key: &Key| {

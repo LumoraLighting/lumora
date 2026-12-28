@@ -2,8 +2,9 @@
 //!
 //! Each holds values of its own. Those that are on lie over the cues, until a cue
 //! sets the same after them (see the playback of the engine). Where more
-//! than one has the same value, the one with the highest priority wins, then the
-//! one that is worked in, and then the one that was turned on last. One that is
+//! than one has the same value, the one with the highest priority wins, then a
+//! programmer of the local desk, then the one most recently activated. Editing
+//! focus does not change the order. One that is
 //! paused keeps its values and does nothing to the light, also while it is
 //! worked in.
 
@@ -102,27 +103,32 @@ impl Hands {
     }
 
     /// Those that are on, the one that wins last.
-    pub fn active(&self, chosen: u64) -> Vec<(u64, &Hand)> {
+    pub fn active(&self) -> Vec<(u64, &Hand)> {
         let mut all: Vec<_> = self.0.iter().map(|(n, h)| (*n, h)).collect();
         all.retain(|(_, h)| h.on);
-        all.sort_by_key(|(n, h)| (h.priority, *n == chosen, h.since, *n));
+        all.sort_by_key(|(n, h)| (h.priority, h.user.is_none(), h.since, *n));
         all
     }
 
     /// What wins for each value, and the number of its programmer.
-    pub fn together(&self, chosen: u64) -> BTreeMap<&Key, (u16, u64)> {
-        let active = self.active(chosen).into_iter();
+    pub fn together(&self) -> BTreeMap<&Key, (u16, u64)> {
+        let active = self.active().into_iter();
         let each = active.flat_map(|(n, h)| h.values.iter().map(move |(k, e)| (k, (e.value, n))));
         each.collect()
     }
 
-    /// What makes the show unsaved: not which are on, not an empty one of a
-    /// user on the network, and not a single one without a name, which is only
-    /// what is in hand right now.
+    /// What makes the show unsaved: not which are on, not the automatically
+    /// made empty first programmer of a network user, and not a single one
+    /// without a name, which is only what is in hand right now.
     pub fn worth(&self) -> Hands {
         let mut all = self.clone();
-        all.0
-            .retain(|_, h| h.matters() && (h.user.is_none() || !h.values.is_empty()));
+        all.0.retain(|_, h| {
+            h.matters()
+                && (h.user.is_none()
+                    || !h.values.is_empty()
+                    || !h.recipes.is_empty()
+                    || h.name.as_ref() != h.user.as_ref())
+        });
         if all.0.len() == 1 && all.0.values().all(|h| h.name.is_none()) {
             all.0.clear();
         }

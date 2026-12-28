@@ -334,8 +334,7 @@ fn each_user_has_a_selection_and_a_programmer() {
         "programmer 1",
         "programmer 3",
         "programmer Bo",
-        "programmer 2 Blue",
-        "programmer new",
+        "programmer 3 Blue",
         "programmer copy 1",
         "programmer pause 1",
         "programmer on Bo",
@@ -1668,4 +1667,121 @@ fn compound_operator_line_respects_unit_limits_and_rolls_back() {
     let after = state(&mut r, "Bo");
     assert_eq!(before["selection"], after["selection"]);
     assert_eq!(before["units"], after["units"]);
+}
+
+#[test]
+fn network_operator_switches_ten_named_programmers_independently() {
+    let mut r = runner();
+    run(&mut r, "Kim", &["f 1", "dimmer 10"]).unwrap();
+    run(&mut r, "Bo", &["f 3", "dimmer 35"]).unwrap();
+    let mut hands = vec![];
+    for i in 1..=10 {
+        let name = format!("programmer new Look {i}");
+        let unit = if i % 2 == 0 { "f 2" } else { "f 1" };
+        let value = format!("dimmer {}", i * 5);
+        run(&mut r, "Kim", &[&name, unit, &value]).unwrap();
+        let view = state(&mut r, "Kim");
+        let chosen = view["programmers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["chosen"] == true)
+            .unwrap();
+        hands.push(chosen["number"].as_u64().unwrap());
+        assert_eq!(chosen["user"], "Kim");
+    }
+    let before = output(&r);
+    for (i, n) in hands.iter().enumerate() {
+        run(&mut r, "Kim", &[&format!("programmer {n}")]).unwrap();
+        let view = state(&mut r, "Kim");
+        assert_eq!(view["selection"], json!([if i % 2 == 0 { 1 } else { 2 }]));
+        assert_eq!(
+            view["programmers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["chosen"] == true)
+                .unwrap()["number"],
+            *n
+        );
+        assert_eq!(output(&r), before);
+        let observer = state(&mut r, "Eve");
+        let all = observer["programmers"].as_array().unwrap();
+        assert!(all.iter().all(|h| h["mine"] == false));
+        assert_eq!(
+            all.iter()
+                .filter(|h| h["user"] == "Kim" && h["editing"] == true)
+                .count(),
+            1
+        );
+        assert!(all
+            .iter()
+            .any(|h| h["number"] == *n && h["editing"] == true));
+        assert_eq!(
+            all.iter()
+                .map(|h| h["mix_wins"].as_u64().unwrap())
+                .sum::<u64>(),
+            3
+        );
+        assert_eq!(state(&mut r, "Bo")["selection"], json!([3]));
+    }
+    let n = hands[0];
+    assert!(run(&mut r, "Bo", &[&format!("programmer {n}")]).is_err());
+    assert!(run(&mut r, "Bo", &[&format!("programmer pause {n}")]).is_err());
+    assert!(r
+        .work_as(
+            "Eve",
+            at("Eve"),
+            Right::Look,
+            None,
+            &["programmer new Forbidden".into()]
+        )
+        .is_err());
+    assert_eq!(output(&r), before);
+    run(&mut r, "Kim", &[&format!("programmer {n}"), "clear"]).unwrap();
+    assert_eq!(state(&mut r, "Kim")["programmer"], 0);
+    assert_eq!(state(&mut r, "Bo")["programmer"], 1);
+    // All named programmers and ownership persist even if empty; editing context is session-local.
+    let mut next = reopened(&r.show());
+    let view = state(&mut next, "Kim");
+    assert_eq!(
+        view["programmers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| h["user"] == "Kim")
+            .count(),
+        11
+    );
+}
+
+#[test]
+fn a_waiting_macro_never_resumes_in_a_different_programmer() {
+    let mut r = runner();
+    run(
+        &mut r,
+        "Kim",
+        &["record", "f 1", "wait 0.01", "dimmer 90", "macro Waited"],
+    )
+    .unwrap();
+    run(
+        &mut r,
+        "Kim",
+        &[
+            "clear",
+            "run Waited",
+            "programmer new Other",
+            "f 2",
+            "dimmer 30",
+        ],
+    )
+    .unwrap();
+    let before = output(&r);
+    let errors = r.go_on(Instant::now() + Duration::from_secs(1), 0);
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0].contains("editing programmer changed"),
+        "{errors:?}"
+    );
+    assert_eq!(output(&r), before);
 }
