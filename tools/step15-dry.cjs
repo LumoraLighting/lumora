@@ -303,7 +303,9 @@ async function main(){
       await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
       await eventually(async()=>{const s=await status();return s?.source?.required&&!s.source.ready&&!s.armed;},"video layer waits for source");
       await eventually(async()=>{const s=await status();return s.renderer?.requested==="gpu"&&["cpu","gpu"].includes(s.renderer.effective);},"GPU video renderer selected");
-      assert.match(await pixel.locator("#rendererStatus").textContent(),/GPU active|CPU selected|GPU render failed/);
+      // API status can advance before the iframe receives its next state poll.
+      // Wait for the acknowledged selection to be visible, not the previous CPU label.
+      await eventually(async()=>/GPU active|CPU selected|GPU render failed/.test(await pixel.locator("#rendererStatus").textContent()),"GPU selection reflected in browser");
       await pixel.locator("#videoFile").setInputFiles({name:"Synthetic red.webm",mimeType:"video/webm",buffer:syntheticVideo()});
       await pixel.getByRole("button",{name:"Start video sampling"}).click();
       await eventually(async()=>{const s=await status();return s?.source?.ready&&s?.preview?.[0]?.[3]>200&&!s.armed;},"browser video samples red in preview");
