@@ -1,9 +1,12 @@
 """Pure Step 15 pixel tests. No engine connection or DMX."""
 import base64
 import copy
+import json
 import math
 import unittest
+from unittest.mock import patch
 
+from plugins.pixelmap import pixelmap as p
 from plugins.pixelmap.pixelmap import Session, make_plan, packet, render
 
 RIG = [
@@ -21,6 +24,33 @@ def config():
 
 
 class PixelMapTests(unittest.TestCase):
+    def test_sparse_delta_preserves_order_and_unchanged_frame_is_empty(self):
+        previous = {("z", "red"): 10, ("a", "red"): 20, ("b", "blue"): 30}
+        wanted = {("z", "red"): 12, ("a", "red"): 20, ("c", "blue"): 0}
+        self.assertEqual(packet(wanted, previous),
+                         {"Set": {"values": [["c", "blue", 0], ["z", "red", 12]],
+                                  "gone": [["b", "blue"]]}})
+        self.assertEqual(packet(previous.copy(), previous), {"Set": {"values": [], "gone": []}})
+
+    def test_batch_chunk_preflight_splits_escaped_rows_exactly(self):
+        # Force byte-driven splitting with escaped Unicode, quotes and slashes.
+        values = [[f'ø"\\{i}', 'red', 65535] for i in range(32)]
+        gone = [[f'old-{i}', 'blue'] for i in range(32)]
+        message = {"Set": {"values": values, "gone": gone}}
+        with patch.object(p, "MAX_PACKET", 200):
+            records = p.batch_records(message, 2**64-1)
+            self.assertTrue(all(len(json.dumps(r, separators=(",", ":")).encode())+1 < p.MAX_PACKET
+                                for r in records))
+            chunks = [r["SetBatch"]["Chunk"] for r in records[1:-1]]
+            self.assertEqual([c["sequence"] for c in chunks], list(range(len(chunks))))
+            self.assertEqual([r for c in chunks for r in c["values"]], values)
+            self.assertEqual([r for c in chunks for r in c["gone"]], gone)
+            with self.assertRaises(ValueError):
+                p.batch_records({"Set": {"values": [["ø"*100,"red",1]],"gone":[]}}, 1)
+        with patch.object(p, "MAX_BATCH_BYTES", 250):
+            with self.assertRaises(ValueError):
+                p.batch_records(message, 1)
+
     def test_serpentine_and_exact_16_bit_values(self):
         plan = make_plan(config(), RIG)
         self.assertEqual([p.xyz[:2] for p in plan.pixels],
