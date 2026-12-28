@@ -118,7 +118,9 @@ impl Receiver {
                     return Err("malformed full frame");
                 }
                 sets.extend(
-                    body.as_chunks::<2>().0.iter()
+                    body.as_chunks::<2>()
+                        .0
+                        .iter()
                         .enumerate()
                         .map(|(i, v)| (i as u16, word(v))),
                 );
