@@ -455,8 +455,12 @@ and chase width are recalculated from the current group order, size and placemen
 resolve in recorded order. Store and recall of recipe presets require the
 full applicable group to be selected, never silently widen a partial
 selection. Fixed entries and group entries can be in one preset or cue.
-An ordinary fixture selection returns to fixed mode. The group pool and
-Keyboard show reference selection. Recipes are compiled to the existing
+One reference group is selected at a time; alternate group-reference and
+ordinary fixture selections to put mixed data into the same programmer.
+An ordinary fixture selection returns to fixed mode. Combined group-reference
+and fixture selections in a single selection expression are not supported;
+use successive selections instead. The group pool and Keyboard show
+reference selection. Recipes are compiled to the existing
 engine cue cache on edits; no other output path. See
 `desk/tests/group_references.rs` and `desk/tests/palettes.rs` for dry examples.
 The integrated touring test `touring_two_groups_mixed_palette_preset_and_new_fixture_type`

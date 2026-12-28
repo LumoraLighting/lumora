@@ -51,6 +51,24 @@ test("Companion programming, feedback and layouts", async () => {
     await action("program_undo");
     await action("program_line", { line: "Store Cue 15 Fade 3" });
     assert.equal(JSON.parse(requests[3].body).lines[0], "Store Cue 15 Fade 3");
+    // Step 12: the operator words must be available as real Companion
+    // presets, not just free text in a command action. Digits stay exact text.
+    for (const word of ["Palette", "Reference", "Mode", "Absolute"]) {
+      assert.ok(instance.actions.program_word.options[0].choices.some(c => c.id === word), word);
+      assert.ok(instance.layouts[`program_word_${word}`], word);
+    }
+    const type = async tokens => {
+      for (const token of tokens)
+        await action(/^[0-9.]$/.test(token) ? "program_digit" : "program_word",
+          /^[0-9.]$/.test(token) ? { digit: token } : { word: token });
+      await action("program_enter");
+    };
+    await type(["Palette", "Beam", "8", "0", "Mode", "Absolute"]);
+    assert.equal(JSON.parse(requests[4].body).lines[0], "Palette Beam 80 Mode Absolute");
+    await type(["Group", "2", "0", "1", "Reference"]);
+    assert.equal(JSON.parse(requests[5].body).lines[0], "Group 201 Reference");
+    await type(["Store", "Preset", "2", "0", "0", ".", "1", "Color"]);
+    assert.equal(JSON.parse(requests[6].body).lines[0], "Store Preset 200.1 Color");
     await instance.readTimecode();
     assert.equal(instance.values.tc_1_frame, 100);
     assert.equal(instance.values.tc_1_state, "locked");
@@ -62,6 +80,6 @@ test("Companion programming, feedback and layouts", async () => {
     instance.config = {};
     await action("program_line", { line: "Clear" });
     assert.match(instance.values.program_reply, /key file/);
-    assert.equal(requests.length, 5);
+    assert.equal(requests.length, 8);
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 });
