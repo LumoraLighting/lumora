@@ -29,7 +29,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="lumora-batch-dry-") as tmp:
         home=Path(tmp)
         rig=home/"rig";rig.mkdir()
-        profile=home/"profile.json"
+        profiles=home/"profiles";profiles.mkdir()
+        profile=profiles/"profile.json"
         show=home/"show.json"
         names=["cyan","magenta","yellow","white"]
         cells=128
@@ -75,6 +76,10 @@ def main():
                         else:os.environ["LUMORA_ENGINE"]=previous
                 setter=connect("bulk")
                 observer=connect("observer")
+                # This is a read-only test observer: decoding all 16,384 debug
+                # values can take longer than the production renderer timeout.
+                # Do not change the setter timeout or the engine batch deadline.
+                observer.socket.settimeout(15)
                 def snapshot():
                     plain=observer.say({"Ask":"Values"})["Values"]["plain"]
                     return {(f,a["name"]):plain.get(f,{}).get(a["name"],a["default"]) for f in ids for a in attrs}
@@ -91,7 +96,14 @@ def main():
                 except ConnectionError:pass
                 else:raise AssertionError("an incomplete commit was accepted")
                 assert snapshot()==before,"incomplete commit changed the light"
-                setter.batch_id=1
+                try:observer.say(records[0])
+                except ConnectionError:pass
+                else:raise AssertionError("Look-only observer could start a SetBatch")
+                records=p.batch_records(full,2)
+                setter.say(records[0]);setter.say(records[1])
+                setter.say({"SetBatch":{"Abort":{"id":2}}})
+                assert snapshot()==before,"aborted batch changed the light"
+                setter.batch_id=2
                 started=time.monotonic()
                 setter.set_atomic(full)
                 print(f"Committed {len(wanted)} values in {(time.monotonic()-started)*1000:.1f} ms (debug dry engine)",flush=True)
