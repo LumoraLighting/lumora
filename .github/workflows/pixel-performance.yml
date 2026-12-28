@@ -3,6 +3,11 @@ on:
   pull_request:
     paths:
       - 'engine/src/playback.rs'
+      - 'engine/src/pixelwire.rs'
+      - 'engine/src/offer.rs'
+      - 'engine/examples/pixelwire_bench.rs'
+      - 'vectors/pixelwire.json'
+      - 'tools/gen-pixelwire-vectors.py'
       - 'engine/src/stage.rs'
       - 'engine/examples/pixel_batch_bench.rs'
       - 'plugins/pixelmap/**'
@@ -31,14 +36,14 @@ jobs:
           cp tools/pixelmap-wire-benchmark.py "$RUNNER_TEMP/lumora-pixel-baseline/tools/"
       - name: Base synthetic wire and engine latency
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-target
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-base
         working-directory: ${{ runner.temp }}/lumora-pixel-baseline
         run: |
           python3 tools/pixelmap-wire-benchmark.py --frames 30
           cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30
       - name: Candidate synthetic wire and engine latency
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-target
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-candidate
         run: |
           python3 tools/pixelmap-wire-benchmark.py --frames 30
           cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30
@@ -50,9 +55,16 @@ jobs:
           if [ -f tools/pixelmap-delta-benchmark.py ]; then
             python3 tools/pixelmap-delta-benchmark.py --frames 30
           fi
+      - name: Rust LPX1 offline conformance and release benchmark
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-candidate
+        run: |
+          python3 tools/gen-pixelwire-vectors.py --check
+          cargo test --locked --release -p lumora-engine --lib pixelwire
+          cargo run --locked --release -p lumora-engine --example pixelwire_bench -- 100
       - name: Release build dry engine atomic SetBatch acceptance
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-target
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-candidate
         run: |
           cargo build --locked --release -p lumora-desk -p lumora-engine
           LUMORA_PLAY="$CARGO_TARGET_DIR/release/lumora-play" python3 tools/step15-batch-dry.py
