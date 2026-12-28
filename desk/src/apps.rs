@@ -128,6 +128,15 @@ fn needs_plain(line: &str) -> Result<Right, String> {
         // As Enter in the terminal.
         return Ok(Right::Play);
     };
+    // Delegation is a narrow capability checked against the authenticated
+    // recipient in Runner; it does not grant general programming rights.
+    if *word == "delegate" {
+        return Ok(if words.get(1) == Some(&"request") {
+            Right::Change
+        } else {
+            Right::Look
+        });
+    }
     // These keep a command for later.
     let inner = match *word {
         "add" | "key" => 2,

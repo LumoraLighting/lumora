@@ -4707,6 +4707,11 @@ const parts = {
     },
   },
 
+  designer: {
+    name: "Lighting designer", about: "Follow programmers and assigned live edits", group: LIGHT, size: [900, 520],
+    make: designerSheet,
+  },
+
   fixture_sheet: {
     name: "Fixture sheet", about: "Live fixture values and programmer data, with compact ranges", group: LIGHT, size: [800, 420],
     make: fixtureSheet,

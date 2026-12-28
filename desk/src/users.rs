@@ -342,6 +342,10 @@ impl Users {
         Ok(self.read()?.into_iter().map(|u| u.name).collect())
     }
 
+    pub(crate) fn roles(&self) -> Result<Vec<(String, Right)>, String> {
+        Ok(self.read()?.into_iter().map(|u| (u.name, u.role)).collect())
+    }
+
     /// The names of those who have limits, with them. If the file cannot
     /// be used, it says why.
     pub(crate) fn all_limits(&self) -> Result<Vec<(String, Limits)>, String> {

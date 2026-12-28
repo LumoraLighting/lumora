@@ -114,6 +114,7 @@ pub enum Call {
     FixtureSheetPage(bool, bool, usize),
     GroupSheet(u64),
     GroupSheetPage(u64, usize),
+    DesignerSheet(usize),
     /// What the timeline with this id holds.
     Timeline(String),
     /// The light now with the values of the programmer with this number on top.
@@ -989,6 +990,12 @@ fn respond(
         ["GET", path, _] if path.starts_with("/programmer/") => {
             match path["/programmer/".len()..].parse() {
                 Ok(number) => result(handle(Ask::Call(Call::Picture(number)))),
+                Err(_) => refuse("404 Not Found"),
+            }
+        }
+        ["GET", path, _] if path.starts_with("/sheet/designer/") => {
+            match path["/sheet/designer/".len()..].parse() {
+                Ok(page) => result(handle(Ask::Call(Call::DesignerSheet(page)))),
                 Err(_) => refuse("404 Not Found"),
             }
         }

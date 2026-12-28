@@ -1815,6 +1815,27 @@ pub struct Place {
 }
 
 /// Where they are, whatever filter was applied there.
+impl Place {
+    pub(crate) fn selected(&self) -> &[String] {
+        &self.selection
+    }
+    pub(crate) fn list_id(&self) -> u64 {
+        self.list
+    }
+}
+
+impl Seat {
+    pub(crate) fn contexts(&self) -> BTreeMap<u64, Place> {
+        let mut all = self.places.clone();
+        if let Some(place) = &self.place {
+            if self.hand != 0 {
+                all.insert(self.hand, place.clone());
+            }
+        }
+        all
+    }
+}
+
 impl PartialEq for Place {
     fn eq(&self, other: &Place) -> bool {
         self.selection == other.selection
@@ -2401,6 +2422,7 @@ fn who(made: &Made) -> &str {
 /// What Undo and Redo change, to try one and go back.
 struct Backup {
     state: State,
+    delegations: crate::delegation::Delegations,
     places: BTreeMap<u64, Place>,
     selection: Vec<String>,
     reference: Option<String>,
@@ -2437,6 +2459,8 @@ pub struct Editor {
     /// While a user on the network works, the programmer of the person at the
     /// computer. `state.hand` is then that of the user, or 0 for none.
     desk_hand: Option<u64>,
+    delegations: crate::delegation::Delegations,
+    desk_contexts: BTreeMap<u64, Place>,
     /// Editing context of inactive programmers of the current operator.
     places: BTreeMap<u64, Place>,
     undo: Vec<Past>,
@@ -3108,6 +3132,8 @@ impl Editor {
             steps: 1 << 32,
             recording: None,
             desk_hand: None,
+            delegations: Default::default(),
+            desk_contexts: BTreeMap::new(),
             places: BTreeMap::new(),
             limits: None,
             locks: Locks::default(),
@@ -3790,6 +3816,7 @@ impl Editor {
     /// light, and there is a new one to work in.
     pub fn set_hands(&mut self, mut hands: Hands) {
         self.places.clear();
+        self.delegations = Default::default();
         for hand in hands.0.values_mut() {
             self.state.show.fit(hand, |key| self.kinds.takes(key));
         }
@@ -4704,6 +4731,8 @@ impl Editor {
                 seat.place = Some(place);
             }
         }
+        self.desk_contexts = self.places.clone();
+        self.desk_contexts.insert(self.state.hand, self.place());
         let away = Away {
             places: std::mem::replace(&mut self.places, seat.places),
             place: self.place(),
@@ -4728,6 +4757,7 @@ impl Editor {
             self.state.desk_in(hand);
         }
         self.set_place(away.place);
+        self.desk_contexts.clear();
         seat
     }
 
@@ -5003,8 +5033,381 @@ impl Editor {
 
     /// What all programmers that are on set over the cues.
     pub fn over_cues(&self) -> BTreeMap<Key, u16> {
-        let all = self.state.hands.together().into_iter();
-        all.map(|(k, (v, _))| (k.clone(), v)).collect()
+        self.mixed()
+            .into_iter()
+            .map(|(key, (value, _))| (key, value))
+            .collect()
+    }
+
+    /// Actual programmer mix, independent of the editing position. The preview
+    /// uses the source's exact priority, so committing it cannot change the mix.
+    pub(crate) fn mixed(&self) -> BTreeMap<Key, (u16, u64)> {
+        let mut result = BTreeMap::new();
+        for (number, hand) in self.state.hands.active() {
+            result.extend(
+                hand.values
+                    .iter()
+                    .map(|(key, entry)| (key.clone(), (entry.value, number))),
+            );
+            for request in self
+                .delegations
+                .active
+                .values()
+                .filter(|r| r.hand == number)
+            {
+                result.extend(
+                    request
+                        .draft
+                        .iter()
+                        .map(|(key, entry)| (key.clone(), (entry.value, number))),
+                );
+            }
+        }
+        result
+    }
+
+    pub(crate) fn contexts(&self) -> BTreeMap<u64, Place> {
+        let mut all = self.desk_contexts.clone();
+        all.extend(self.places.clone());
+        if self.hand() != 0 {
+            all.insert(self.hand(), self.place());
+        }
+        all
+    }
+
+    pub(crate) fn delegations(&self) -> &crate::delegation::Delegations {
+        &self.delegations
+    }
+
+    fn check_delegations(&self, before: &State, after: &State) -> Result<(), String> {
+        if self.delegations.active.is_empty() {
+            return Ok(());
+        }
+        if before.show.patch != after.show.patch || before.show.groups != after.show.groups {
+            return Err(
+                "finish or cancel designer assignments before changing the patch or groups".into(),
+            );
+        }
+        for r in self.delegations.active.values() {
+            let blocked = || {
+                format!(
+                    "designer assignment {} owns this scope; finish or cancel it first",
+                    r.id
+                )
+            };
+            let old = before.hands.0.get(&r.hand).ok_or_else(blocked)?;
+            let new = after.hands.0.get(&r.hand).ok_or_else(blocked)?;
+            if (old.on, old.priority, old.since, &old.user, &old.recipes)
+                != (new.on, new.priority, new.since, &new.user, &new.recipes)
+            {
+                return Err(blocked());
+            }
+            if after.touched.iter().any(|key| r.keys.contains(key)) {
+                return Err(blocked());
+            }
+            for n in before
+                .hands
+                .0
+                .keys()
+                .chain(after.hands.0.keys())
+                .collect::<BTreeSet<_>>()
+            {
+                let was = before.hands.0.get(n);
+                let is = after.hands.0.get(n);
+                if was == is {
+                    continue;
+                }
+                // A competing source already holding any leased key cannot be
+                // promoted/paused mid-assignment. Unrelated programmers remain free.
+                let affecting = |h: Option<&Hand>| {
+                    h.is_some_and(|h| h.values.keys().any(|k| r.keys.contains(k)))
+                };
+                let mix = |h: Option<&Hand>| h.map(|h| (h.on, h.priority, h.since));
+                if (affecting(was) || affecting(is)) && mix(was) != mix(is) {
+                    return Err(blocked());
+                }
+                for key in &r.keys {
+                    if was.and_then(|h| h.values.get(key)) != is.and_then(|h| h.values.get(key)) {
+                        return Err(blocked());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delegate_start(
+        &mut self,
+        family: crate::palettes::Family,
+        designer: String,
+    ) -> Result<String, String> {
+        if self.delegations.active.len() >= 32 {
+            return Err("too many pending assignments".into());
+        }
+        let number = self.hand();
+        let hand = self
+            .state
+            .hands
+            .0
+            .get(&number)
+            .ok_or("choose a programmer first")?;
+        if !hand.on {
+            return Err("activate the originating programmer before delegating live".into());
+        }
+        if self.reference.is_some() || !hand.recipes.is_empty() {
+            return Err(
+                "live delegation currently requires a fixed programmer without group recipes"
+                    .into(),
+            );
+        }
+        let owner = hand.user.clone();
+        if owner
+            .as_ref()
+            .is_some_and(|u| users::same_name(u, &users::programmer_name(&designer)))
+        {
+            return Err("choose another user as designer".into());
+        }
+        let keys: BTreeSet<Key> = self
+            .attributes
+            .iter()
+            .filter(|a| family.allows(a))
+            .flat_map(|a| {
+                self.kinds
+                    .having(&self.selection, a)
+                    .into_iter()
+                    .map(move |t| t.key(a))
+            })
+            .collect();
+        if keys.is_empty() {
+            return Err("the selection has no attributes in this family".into());
+        }
+        if keys.len() > 4096 {
+            return Err("assignment exceeds 4096 attributes; split the selection".into());
+        }
+        if self
+            .delegations
+            .active
+            .values()
+            .any(|r| !r.keys.is_disjoint(&keys))
+        {
+            return Err("this overlaps an existing designer assignment".into());
+        }
+        if self
+            .bound(&self.state.show)
+            .is_some_and(|b| keys.iter().any(|k| !b.allows(k)))
+        {
+            return Err(self.deny("the assigned scope"));
+        }
+        // Keep an otherwise empty local programmer alive while another one is edited.
+        if !hand.matters() {
+            self.edit(|s, _, _| {
+                s.hands
+                    .0
+                    .get_mut(&number)
+                    .ok_or("programmer disappeared")?
+                    .name = Some(format!("Programmer {number}"));
+                Ok(String::new())
+            })?;
+        }
+        let id = crate::apps::new_key()?[..16].to_string();
+        let request = crate::delegation::Request {
+            id: id.clone(),
+            hand: number,
+            owner,
+            designer,
+            family,
+            selection: self.selection.clone(),
+            keys,
+            draft: Values::new(),
+            edited: 0,
+        };
+        self.delegations.active.insert(id.clone(), request);
+        self.revision += 1;
+        Ok(id)
+    }
+
+    pub(crate) fn delegate_scope_allowed(&self, id: &str, limits: Option<Limits>) -> bool {
+        let Some(r) = self.delegations.active.get(id) else {
+            return false;
+        };
+        let Some(limits) = limits else {
+            return true;
+        };
+        let show = &self.state.show;
+        let bound = Bound {
+            units: limits.units.as_ref().map(|groups| {
+                groups
+                    .iter()
+                    .filter_map(|id| show.groups.get(id))
+                    .flat_map(|g| g.holds.iter().cloned())
+                    .collect()
+            }),
+            families: limits.attributes,
+            lists: limits.lists,
+        };
+        r.keys.iter().all(|k| bound.allows(k))
+    }
+
+    fn delegate_recipient(&self, r: &crate::delegation::Request) -> bool {
+        self.made.user && users::same_name(&self.made.who, &r.designer)
+    }
+
+    fn delegate_owner(&self, r: &crate::delegation::Request) -> bool {
+        !self.made.user
+            || r.owner
+                .as_ref()
+                .is_some_and(|u| users::same_name(u, &users::programmer_name(&self.made.who)))
+    }
+
+    pub(crate) fn delegate_set(
+        &mut self,
+        id: &str,
+        attribute: &str,
+        value: &str,
+    ) -> Result<String, String> {
+        let r = self
+            .delegations
+            .active
+            .get(id)
+            .ok_or("no pending assignment")?;
+        if !self.delegate_recipient(r) {
+            return Err("only the assigned designer may edit".into());
+        }
+        let keys: Vec<Key> = r
+            .keys
+            .iter()
+            .filter(|(_, name)| cells::plain(name).0 == attribute)
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return Err("attribute is outside the assigned scope".into());
+        }
+        let physical: Vec<_> = keys
+            .iter()
+            .map(|(unit, name)| self.profile(unit).and_then(|p| p.physical(name)))
+            .collect();
+        let levels = levels(attribute, &[value], &physical)?;
+        let changes = keys
+            .into_iter()
+            .zip(levels)
+            .map(|(key, value)| {
+                (
+                    key,
+                    Entry {
+                        value,
+                        preset: None,
+                    },
+                )
+            })
+            .collect();
+        self.delegate_values(id, changes)
+    }
+
+    pub(crate) fn delegate_gel(&mut self, id: &str, text: &str) -> Result<String, String> {
+        let r = self
+            .delegations
+            .active
+            .get(id)
+            .ok_or("no pending assignment")?;
+        if !self.delegate_recipient(r) || r.family != crate::palettes::Family::Color {
+            return Err("only the assigned color designer may use filters".into());
+        }
+        let (book, number) = text
+            .rsplit_once(char::is_whitespace)
+            .ok_or("give a gel book and filter number")?;
+        let filter = self
+            .colours
+            .book(book)
+            .and_then(|b| {
+                b.filters()
+                    .iter()
+                    .find(|f| f.number().eq_ignore_ascii_case(number))
+            })
+            .ok_or("no such gel filter")?
+            .clone();
+        let selection = std::mem::replace(&mut self.selection, r.selection.clone());
+        let matched = self.outlook(&filter, None);
+        self.selection = selection;
+        let changes = matched?
+            .found
+            .values
+            .into_iter()
+            .map(|(key, value)| {
+                (
+                    key,
+                    Entry {
+                        value,
+                        preset: None,
+                    },
+                )
+            })
+            .collect();
+        self.delegate_values(id, changes)
+    }
+
+    fn delegate_values(&mut self, id: &str, changes: Values) -> Result<String, String> {
+        let r = self
+            .delegations
+            .active
+            .get(id)
+            .ok_or("no pending assignment")?;
+        if changes.is_empty() || changes.keys().any(|key| !r.keys.contains(key)) {
+            return Err("no matching values, or a value lies outside the assigned scope".into());
+        }
+        if self
+            .bound(&self.state.show)
+            .is_some_and(|b| changes.keys().any(|key| !b.allows(key)))
+        {
+            return Err(self.deny("the delegated values"));
+        }
+        let request = self
+            .delegations
+            .active
+            .get_mut(id)
+            .ok_or("assignment gone")?;
+        request.draft.extend(changes);
+        request.edited = request.draft.len();
+        self.revision += 1;
+        Ok(format!("designer assignment {id} preview"))
+    }
+
+    pub(crate) fn delegate_finish(&mut self, id: &str, done: bool) -> Result<String, String> {
+        let r = self
+            .delegations
+            .active
+            .get(id)
+            .ok_or("no pending assignment")?;
+        if if done {
+            !self.delegate_recipient(r)
+        } else {
+            !self.delegate_recipient(r) && !self.delegate_owner(r)
+        } {
+            return Err("not your designer assignment".into());
+        }
+        let request = self
+            .delegations
+            .active
+            .remove(id)
+            .ok_or("assignment gone")?;
+        if done {
+            let draft = request.draft.clone();
+            let hand = request.hand;
+            // Do not touch the designer's current programmer, selection or cue list.
+            // No touched flag: the engine already has these exact preview values.
+            let result = self.edit(|s, _, _| {
+                let h = s.hands.0.get_mut(&hand).ok_or("origin programmer gone")?;
+                Arc::make_mut(&mut h.values).extend(draft);
+                Ok(String::new())
+            });
+            if let Err(e) = result {
+                self.delegations.active.insert(id.to_string(), request);
+                return Err(e);
+            }
+        }
+        let status = if done { "returned" } else { "cancelled" };
+        self.delegations.close(request, status);
+        self.revision += 1;
+        Ok(format!("designer assignment {id} {status}"))
     }
 
     /// How long the change of programmers since the last time takes.
@@ -5024,7 +5427,16 @@ impl Editor {
     /// The programmers that are on and set this, the one that wins first.
     pub fn holders(&self, key: &Key) -> Vec<(u64, &Hand, &Entry)> {
         let active = self.state.hands.active().into_iter();
-        let holds = active.filter_map(|(n, h)| Some((n, h, h.values.get(key)?)));
+        let holds = active.filter_map(|(n, h)| {
+            let entry = self
+                .delegations
+                .active
+                .values()
+                .find(|r| r.hand == n && r.draft.contains_key(key))
+                .and_then(|r| r.draft.get(key))
+                .or_else(|| h.values.get(key))?;
+            Some((n, h, entry))
+        });
         holds.rev().collect()
     }
 
@@ -7076,6 +7488,53 @@ impl Editor {
         Ok((units, physical))
     }
 
+    /// Copy fixed programmer entries (including links) into the current hand.
+    /// No implicit delete, activation, ownership change or recipe flattening.
+    fn merge_hand(&mut self, from: u64) -> Result<String, String> {
+        let to = self.hand();
+        if from == to {
+            return Err("choose another programmer to merge from".into());
+        }
+        let src = self
+            .state
+            .hands
+            .0
+            .get(&from)
+            .ok_or("no source programmer")?;
+        let dst = self
+            .state
+            .hands
+            .0
+            .get(&to)
+            .ok_or("no destination programmer")?;
+        if src.user != dst.user {
+            return Err("merge requires two programmers of the same operator".into());
+        }
+        if !src.recipes.is_empty() || !dst.recipes.is_empty() || self.reference.is_some() {
+            return Err("merge currently requires fixed programmers without group recipes".into());
+        }
+        if self
+            .delegations
+            .active
+            .values()
+            .any(|r| r.hand == from || r.hand == to)
+        {
+            return Err("finish or cancel assignments before merging these programmers".into());
+        }
+        let values = src.values.clone();
+        let count = values.len();
+        self.edit(|s, _, _| {
+            Arc::make_mut(&mut s.hands.0.get_mut(&to).ok_or("destination gone")?.values).extend(
+                values
+                    .iter()
+                    .map(|(key, entry)| (key.clone(), entry.clone())),
+            );
+            Ok(format!(
+                "merged {count} values from programmer {from} into {to}"
+            ))
+        })
+    }
+
     fn hand_command(&mut self, args: &[&str]) -> Result<String, String> {
         if self.desk_hand.is_some() {
             return self.own_hand_command(args);
@@ -7090,6 +7549,10 @@ impl Editor {
             ["new", name @ ..] => {
                 let name = name.join(" ");
                 self.edit(|s, _, _| s.new_hand(&name, None))
+            }
+            ["merge", which @ ..] if !which.is_empty() => {
+                let from = find_hand(&self.state.hands, &which.join(" "))?;
+                self.merge_hand(from)
             }
             ["copy", from, name @ ..] => {
                 let from = find_hand(&self.state.hands, from)?;
@@ -7113,7 +7576,7 @@ impl Editor {
                 let number = find_hand(&self.state.hands, &which.join(" "))?;
                 self.edit(|s, _, _| Ok(s.delete_hand(number)))
             }
-            ["on" | "pause" | "only" | "copy" | "priority" | "delete", ..] => {
+            ["on" | "pause" | "only" | "copy" | "merge" | "priority" | "delete", ..] => {
                 Err(actions::wrong_use("programmer"))
             }
             _ => self.edit(|s, _, _| s.choose_hand(args)),
@@ -7154,6 +7617,10 @@ impl Editor {
             ["new", name @ ..] => {
                 let name = name.join(" ");
                 self.edit(|s, _, _| s.new_owned_hand(&owner, &name))
+            }
+            ["merge", which @ ..] if !which.is_empty() => {
+                let from = find(which).ok_or_else(refused)?;
+                self.merge_hand(from)
             }
             [word @ ("on" | "pause"), which @ ..] if !which.is_empty() => {
                 let (number, us) = if let Some(number) = find(which) {
@@ -7681,6 +8148,7 @@ impl Editor {
                 self.free(&things, &new.show)?;
             }
         }
+        self.check_delegations(&self.state, &new)?;
         self.touched.append(&mut new.touched);
         if new != self.state || self.keep_empty {
             self.settle_others();
@@ -8615,7 +9083,12 @@ impl Editor {
     fn back_locked(&mut self, who: &Person, back: bool, all: bool) -> Result<String, String> {
         let locked = self.locks.others(who);
         let kept = self.sources_kept_from().is_some();
-        if !locked && !kept && !self.keep_outputs && self.limits.is_none() {
+        if !locked
+            && !kept
+            && !self.keep_outputs
+            && self.limits.is_none()
+            && self.delegations.active.is_empty()
+        {
             let before = self.state.show.clone();
             let done = self.back_to(back, all);
             if done.is_ok() && self.state.show != before {
@@ -8632,6 +9105,11 @@ impl Editor {
         let done = self.back_to(back, all);
         if done.is_ok() {
             // Not all of it goes by [`Editor::edit`].
+            if let Err(e) = self.check_delegations(&backup.state, &self.state) {
+                self.restore_backup(backup);
+                self.locks.held = held;
+                return Err(e);
+            }
             if let Err(what) = self.check_limits(&backup.state, &self.state) {
                 self.restore_backup(backup);
                 self.locks.held = held;
@@ -9107,6 +9585,7 @@ impl Editor {
     fn backup(&self) -> Backup {
         Backup {
             state: self.state.clone(),
+            delegations: self.delegations.clone(),
             places: self.places.clone(),
             selection: self.selection.clone(),
             reference: self.reference.clone(),
@@ -9129,6 +9608,7 @@ impl Editor {
         (self.steps, self.last_id, self.revision) = (b.steps, b.last_id, b.revision);
         self.moved = b.moved;
         self.places = b.places;
+        self.delegations = b.delegations;
         self.patched();
         self.selection = b.selection;
         self.reference = b.reference;

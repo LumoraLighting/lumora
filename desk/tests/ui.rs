@@ -246,6 +246,7 @@ fn server_answers_its_own_page_only() {
         Call::State => Ok(json!({"n": 1})),
         Call::FixtureSheet(selected, sources) => Ok(json!([selected, sources])),
         Call::GroupSheet(list) => Ok(json!([list])),
+        Call::DesignerSheet(page) => Ok(json!([page])),
         Call::GroupSheetPage(list, page) => Ok(json!([list, page])),
         Call::FixtureSheetPage(selected, sources, page) => Ok(json!([selected, sources, page])),
         Call::TrackMatrix(list, scope, selector, kind, page) => {
