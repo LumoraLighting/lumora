@@ -1,7 +1,7 @@
 """Optional WebGPU compositor. No GPU import or device use on the CPU path.
 
-The host supplies *exact* CPU mask and binary-layer decisions; the compute
-shader does continuous sampling and RGBW blending. Output encoding stays in
+The host supplies *exact* CPU mask, binary-layer and nearest texel decisions;
+the compute shader samples packed RGBA8 and performs RGBW blending. Output encoding stays in
 pixelmap.py. All buffers are bounded by the validated mapping.
 """
 from __future__ import annotations
@@ -14,15 +14,22 @@ from threading import Thread
 SHADER = """
 struct Point {
     xyz: vec3<f32>, enabled: u32,
-    choice_bits: u32, pad0: u32, pad1: u32, pad2: u32,
+    choice_bits: u32, to_linear: u32, sample_base: u32, pad: u32,
 }
 struct Layer {
     a: vec4<f32>, b: vec4<f32>,
     opacity: f32, kind: u32, axis: u32, blend: u32,
+    raster_slot: u32, data_offset: u32, data_size: u32, pad: u32,
 }
 @group(0) @binding(0) var<storage, read> points: array<Point>;
 @group(0) @binding(1) var<storage, read> layers: array<Layer>;
 @group(0) @binding(2) var<storage, read_write> output: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> raster_indices: array<u32>;
+@group(0) @binding(4) var<storage, read> texels: array<u32>;
+fn decode_channel(byte: u32, to_linear: u32) -> f32 {
+    if (to_linear != 0u) { return bitcast<f32>(texels[byte]); }
+    return f32(byte) / 255.0;
+}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= arrayLength(&points)) { return; }
@@ -33,10 +40,20 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if ((p.enabled & bit) == 0u) { continue; }
         let l = layers[i];
         var src = l.a;
+        var alpha = 1.0;
         if (l.kind == 1u) {
             src = l.a + (l.b - l.a) * p.xyz[l.axis];
         } else if (l.kind == 2u && (p.choice_bits & bit) != 0u) {
             src = l.b;
+        } else if (l.kind == 3u) {
+            let index = raster_indices[p.sample_base + l.raster_slot];
+            // Missing live source uses a sentinel, never previously cached media.
+            if (index >= l.data_size) { continue; }
+            let rgba = texels[l.data_offset + index];
+            src = vec4<f32>(decode_channel(rgba & 255u, p.to_linear),
+                            decode_channel((rgba >> 8u) & 255u, p.to_linear),
+                            decode_channel((rgba >> 16u) & 255u, p.to_linear), 0.0);
+            alpha = f32(rgba >> 24u) / 255.0;
         }
         var blended = src;
         switch l.blend {
@@ -45,7 +62,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             case 3u: { blended = max(result, src); }
             default: {}
         }
-        result = clamp(result + (blended - result) * l.opacity,
+        result = clamp(result + (blended - result) * l.opacity * alpha,
                        vec4<f32>(0.0), vec4<f32>(1.0));
     }
     output[id.x] = result;
@@ -54,13 +71,16 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 
 class Compositor:
-    """One persistent pipeline and three buffers for one validated plan."""
+    """Persistent compute pipeline, packed static media and one leased stream."""
     def __init__(self, layers, count):
         import wgpu  # optional, installed explicitly by operator
 
         self.count = count
         self.device = None
         self.buffers = []
+        self.media_count = sum(l.kind in ("raster", "stream") for l in layers)
+        self.has_stream = any(l.kind == "stream" for l in layers)
+        self.stream_data = None
         try:
             adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
             if adapter is None:
@@ -72,31 +92,82 @@ class Compositor:
             usage = wgpu.BufferUsage
             point_buffer = device.create_buffer(size=count * 32, usage=usage.STORAGE | usage.COPY_DST)
             self.buffers.append(point_buffer)
-            packed = b"".join(struct.pack("<9f3I", *l.a, *l.b, l.opacity,
-                                          {"solid": 0, "gradient": 1, "checker": 2, "band": 2}[l.kind],
-                                          l.axis, ("over", "add", "multiply", "max").index(l.blend))
-                              for l in layers)
+            # First 256 u32 words contain an f32 linear-sRGB lookup table.
+            # Static RGBA bytes follow; all stream layers share one reserved
+            # 16x16 RGBA source, updated only when accepted frame data changes.
+            linear = [v / 255 for v in range(256)]
+            data = bytearray(struct.pack("<256f", *(v / 12.92 if v <= .04045 else
+                                 ((v + .055) / 1.055) ** 2.4 for v in linear)))
+            static_offsets = {}
+            for i, layer in enumerate(layers):
+                if layer.kind == "raster":
+                    static_offsets[i] = len(data) // 4
+                    data.extend(layer.raster[2])
+            self.stream_offset = len(data)
+            if self.has_stream:
+                data.extend(bytes(16 * 16 * 4))
+            packed_layers = []
+            slot = 0
+            for i, l in enumerate(layers):
+                offset, size, raster_slot = 0, 0, 0
+                if l.kind == "raster":
+                    offset, size = static_offsets[i], len(l.raster[2]) // 4
+                elif l.kind == "stream":
+                    offset, size = self.stream_offset // 4, 16 * 16
+                if size:
+                    raster_slot = slot
+                    slot += 1
+                packed_layers.append(struct.pack("<9f7I", *l.a, *l.b, l.opacity,
+                    {"solid": 0, "gradient": 1, "checker": 2, "band": 2, "raster": 3, "stream": 3}[l.kind],
+                    l.axis, ("over", "add", "multiply", "max").index(l.blend), raster_slot, offset, size, 0))
+            packed = b"".join(packed_layers)
             layer_buffer = device.create_buffer_with_data(data=packed, usage=usage.STORAGE)
             self.buffers.append(layer_buffer)
             result_buffer = device.create_buffer(size=count * 16, usage=usage.STORAGE | usage.COPY_SRC)
             self.buffers.append(result_buffer)
+            sample_buffer = device.create_buffer(size=max(4, count * self.media_count * 4),
+                                                 usage=usage.STORAGE | usage.COPY_DST)
+            self.buffers.append(sample_buffer)
+            texel_buffer = device.create_buffer_with_data(data=data, usage=usage.STORAGE | usage.COPY_DST)
+            self.buffers.append(texel_buffer)
             self.bind_group = device.create_bind_group(layout=self.pipeline.get_bind_group_layout(0), entries=[
                 {"binding": i, "resource": {"buffer": buffer, "offset": 0, "size": buffer.size}}
                 for i, buffer in enumerate(self.buffers)])
             # Warm the dispatch/readback path under the setup timeout, before
             # the session can arm, rather than cold-compiling on a live frame.
-            if self.compose([((0., 0., 0.), 0, 0)] * count) != ((0., 0., 0., 0.),) * count:
+            warm_media = [(False, (0xffffffff,) * self.media_count)] * count if self.media_count else None
+            if self.compose([((0., 0., 0.), 0, 0)] * count, warm_media) != ((0., 0., 0., 0.),) * count:
                 raise RuntimeError("GPU warm-up returned invalid data")
         except Exception:
             self.close()
             raise
 
-    def compose(self, rows):
+    def compose(self, rows, media_rows=None, source=None):
         if len(rows) != self.count:
             raise ValueError("GPU point count changed")
-        points = b"".join(struct.pack("<3f5I", *xyz, enabled, choices, 0, 0, 0)
-                         for xyz, enabled, choices in rows)
         device = self.device
+        if self.media_count:
+            if media_rows is None or len(media_rows) != self.count or any(
+                    len(indices) != self.media_count for _, indices in media_rows):
+                raise ValueError("GPU media index count changed")
+            points = b"".join(struct.pack("<3f5I", *xyz, enabled, choices, int(linear),
+                                         i * self.media_count, 0)
+                              for i, ((xyz, enabled, choices), (linear, _)) in enumerate(zip(rows, media_rows)))
+            indices = [index for _, samples in media_rows for index in samples]
+            device.queue.write_buffer(self.buffers[3], 0, struct.pack(f"<{len(indices)}I", *indices))
+        else:
+            points = b"".join(struct.pack("<3f5I", *xyz, enabled, choices, 0, 0, 0)
+                              for xyz, enabled, choices in rows)
+        if self.has_stream:
+            raw = source[2] if source is not None else None
+            if raw != self.stream_data:
+                # Clear unused bytes on smaller frames, and clear the whole
+                # slot on lease removal. No stale GPU frame may be sampled.
+                padded = (raw or b"").ljust(16 * 16 * 4, b"\0")
+                if len(padded) != 16 * 16 * 4:
+                    raise ValueError("GPU stream frame exceeds reserved slot")
+                device.queue.write_buffer(self.buffers[4], self.stream_offset, padded)
+                self.stream_data = raw
         device.queue.write_buffer(self.buffers[0], 0, points)
         encoder = device.create_command_encoder()
         compute = encoder.begin_compute_pass()
@@ -169,8 +240,8 @@ class Worker:
     def configure(self, layers, count):
         self._request("configure", (layers, count), self.setup_timeout)
 
-    def compose(self, rows):
-        return self._request("compose", (rows,), self.frame_timeout)
+    def compose(self, rows, *media):
+        return self._request("compose", (rows, *media), self.frame_timeout)
 
     def close(self):
         if not self.failed and self.thread.is_alive():

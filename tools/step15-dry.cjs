@@ -99,8 +99,9 @@ async function main(){
     const streaming={...mapping,renderer:"gpu",layers:[{kind:"stream"}]};
     await send({mapping:streaming,_session_arm:null,_session_frame:null});
     const stream=await eventually(async()=>{const s=await status();return s?.source?.required&&!s.source.ready&&s;}, "stream requires active source");
-    assert.equal(stream.renderer.requested,"gpu");assert.equal(stream.renderer.effective,"cpu");
-    assert.match(stream.renderer.reason,/raster\/video/);
+    assert.equal(stream.renderer.requested,"gpu");
+    assert(["cpu","gpu"].includes(stream.renderer.effective));
+    if(stream.renderer.effective==="cpu")assert.match(stream.renderer.reason,/GPU unavailable|GPU render failed/);
     const frame=(seq,rgba)=>({token:stream.source.token,publisher:"a".repeat(32),seq,raster:{width:1,height:1,rgba:Buffer.from(rgba).toString("base64")}});
     await send({_session_frame:frame(0,[0,255,0,255])});
     const connected=await eventually(async()=>{const s=await status();return s?.source?.ready&&!s.armed&&s;}, "stream preview without arm");
@@ -273,8 +274,8 @@ async function main(){
       assert.equal(JSON.parse(await pixel.locator("#mapping").inputValue()).renderer,"gpu");
       await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
       await eventually(async()=>{const s=await status();return s?.source?.required&&!s.source.ready&&!s.armed;},"video layer waits for source");
-      await eventually(async()=>{const s=await status();return s.renderer?.requested==="gpu"&&s.renderer.effective==="cpu";},"GPU video selects CPU");
-      assert.match(await pixel.locator("#rendererStatus").textContent(),/CPU selected/);
+      await eventually(async()=>{const s=await status();return s.renderer?.requested==="gpu"&&["cpu","gpu"].includes(s.renderer.effective);},"GPU video renderer selected");
+      assert.match(await pixel.locator("#rendererStatus").textContent(),/GPU active|CPU selected|GPU render failed/);
       await pixel.locator("#videoFile").setInputFiles({name:"Synthetic red.webm",mimeType:"video/webm",buffer:syntheticVideo()});
       await pixel.getByRole("button",{name:"Start video sampling"}).click();
       await eventually(async()=>{const s=await status();return s?.source?.ready&&s?.preview?.[0]?.[3]>200&&!s.armed;},"browser video samples red in preview");

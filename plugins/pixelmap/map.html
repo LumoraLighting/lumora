@@ -12,13 +12,13 @@
   #arm[aria-pressed=true] {background:var(--go);color:var(--on-go)}
 </style>
 <div class="row"><strong>Pixel output</strong><span id="status" role="status">Waiting for pixelmap</span>
-  <label>Renderer <select id="renderer"><option value="cpu">CPU</option><option value="gpu">GPU (procedural)</option></select></label><span id="rendererStatus" role="status"></span>
+  <label>Renderer <select id="renderer"><option value="cpu">CPU</option><option value="gpu">GPU (layers + media)</option></select></label><span id="rendererStatus" role="status"></span>
   <button id="arm" disabled>Arm mapped output</button><button id="disarm">Release output</button></div>
 <canvas id="preview" aria-label="Mapped pixel preview"></canvas>
 <div class="row">
   <label>Fixture <select id="fixture"></select></label>
   <label>First cell <input id="first" type="number" min="0" value="0"></label>
-  <label>Count <input id="count" type="number" min="1" max="512" value="1"></label>
+  <label>Count <input id="count" type="number" min="1" max="1024" value="1"></label>
   <label>Columns <input id="columns" type="number" min="1" value="1"></label>
   <button id="append">Add strip/grid</button><label>Add local image layer <input id="image" type="file" accept="image/png,image/jpeg,image/webp"></label>
 </div>
@@ -48,7 +48,7 @@
 function placedStrip(geometry, catalog, follow=false){
   const rgb=new Set(catalog.filter(f=>f.whole).map(f=>f.id));
   const selected=geometry.filter(u=>u.selected&&rgb.has(u.id)&&u.place);
-  if(!selected.length||selected.length>512)throw Error("Select 1–512 placed whole-fixture RGB targets");
+  if(!selected.length||selected.length>1024)throw Error("Select 1–1024 placed whole-fixture RGB targets");
   const points=selected.map(u=>["x","y","z"].map(k=>follow&&Number.isFinite(u.place[k])?+u.place[k].toFixed(6):u.place[k]));
   if(points.some(p=>!p.every(Number.isFinite)))throw Error("Invalid place coordinates");
   const low=[0,1,2].map(k=>Math.min(...points.map(p=>p[k])));
@@ -64,7 +64,7 @@ function placedStrip(geometry, catalog, follow=false){
   return {targets:selected.map(u=>({id:u.id})),points:points.map(p=>p.map((v,k)=>+(0.5+(v-(low[k]+high[k])/2)/length).toFixed(6)))};
 }
 function resamplePath(path,count){
-  if(!Number.isInteger(count)||count<1||count>512||path.length<2||path.length>128||
+  if(!Number.isInteger(count)||count<1||count>1024||path.length<2||path.length>128||
     path.some(p=>p.length!==3||p.some(v=>!Number.isFinite(v)||v<0||v>1)))throw Error("Draw 2–128 valid path vertices");
   const distances=[0];
   for(let i=1;i<path.length;i++)distances.push(distances[i-1]+Math.hypot(...path[i].map((v,k)=>v-path[i-1][k])));
@@ -309,7 +309,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       const mapping=JSON.parse(editor.value), f=shows?.rig.find(f=>f.id===$("fixture").value);
       if(!f)throw Error("Choose a patched RGB fixture first");
       const first=Number($("first").value), count=Number($("count").value), columns=Number($("columns").value);
-      if(!Number.isInteger(first)||!Number.isInteger(count)||!Number.isInteger(columns)||first<0||count<1||count>512||columns<1||columns>count)throw Error("Invalid cell range or column count");
+      if(!Number.isInteger(first)||!Number.isInteger(count)||!Number.isInteger(columns)||first<0||count<1||count>1024||columns<1||columns>count)throw Error("Invalid cell range or column count");
       if(first===0&&(!f.whole||count!==1))throw Error("Whole fixture mapping needs an RGB fixture and count 1");
       if(first>0&&Array.from({length:count},(_,i)=>first+i).some(n=>!f.cells.includes(n)))throw Error("One or more cells have no supported RGB channels");
       if(!Array.isArray(mapping.strips))throw Error("Mapping needs a strips array");
@@ -353,7 +353,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   function selectedTarget(){
     const f=shows?.rig.find(f=>f.id===$("fixture").value);
     const first=Number($("first").value),count=Number($("count").value);
-    if(!f||!Number.isInteger(first)||!Number.isInteger(count)||first<0||count<1||count>512||
+    if(!f||!Number.isInteger(first)||!Number.isInteger(count)||first<0||count<1||count>1024||
       (first===0?(!f.whole||count!==1):Array.from({length:count},(_,i)=>first+i).some(n=>!f.cells.includes(n))))throw Error("Choose a valid RGB fixture and cell range");
     return first?{id:f.id,first,count}:{id:f.id};
   }
@@ -443,6 +443,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("placed").disabled=!geometry.some(u=>u.selected&&(shows?.rig??[]).some(f=>f.id===u.id&&f.whole));
     $("follow").disabled=$("placed").disabled;
     $("status").textContent=pending!==null?"Validating mapping…":shows?(shows.error??(active?"Armed · "+shows.pixels+" pixels":"Preview only · "+shows.pixels+" pixels")):"Waiting for pixelmap";
+    if(shows?.preview?.length&&shows.preview.length<shows.pixels)$("status").textContent+=" · "+shows.preview.length+" preview samples";
     const renderer=shows?.renderer;
     $("rendererStatus").textContent=renderer?.reason??(renderer?.effective?renderer.effective.toUpperCase()+" active":"");
     const canvas=$("preview"), w=Math.max(1,canvas.clientWidth),h=Math.max(1,canvas.clientHeight), ratio=Math.min(devicePixelRatio||1,2);

@@ -27,6 +27,7 @@ jobs:
           node tools/step12-browser.cjs
           node tools/step13-browser.cjs
           node tools/step15-dry.cjs --browser
+          node tools/step15-scale.cjs
   pixel-gpu:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -51,3 +52,4 @@ jobs:
           test -f "$VK_ICD_FILENAMES"
           "$RUNNER_TEMP/pixel-gpu/bin/python" -m unittest discover -s tests -p test_pixelmap_gpu.py -v
           "$RUNNER_TEMP/pixel-gpu/bin/python" tools/pixelmap-benchmark.py --gpu --frames 30
+          "$RUNNER_TEMP/pixel-gpu/bin/python" tools/pixelmap-benchmark.py --gpu --media --pixels 1024 --frames 30

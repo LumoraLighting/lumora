@@ -21,8 +21,9 @@ if __package__:
 else:
     import psn, gpu
 
-MAX_PIXELS = 512
-MAX_KEYS = 2048
+MAX_PIXELS = 1024
+MAX_PREVIEW = 512
+MAX_KEYS = 4096
 MAX_PACKET = 240 * 1024  # wire limit is 256 KiB
 MAX_LAYERS = 16
 MAX_STRIPS = 32
@@ -423,16 +424,35 @@ def make_plan(mapping, raw_rig):
                 axes, offset, choice(mapping.get("renderer", "cpu"), ("cpu", "gpu")))
 
 
+def raster_index(xyz, w, h):
+    # The first row is the top, while stage Y increases upwards. Keep the
+    # exact double-precision nearest-neighbour decision for either renderer.
+    col = min(w - 1, math.floor(xyz[0] * w))
+    row = min(h - 1, math.floor((1 - xyz[1]) * h))
+    return row * w + col
+
+
+def gpu_media_rows(plan, positions, source):
+    shapes = [(source if layer.kind == "stream" else layer.raster)
+              for layer in plan.layers if layer.kind in ("raster", "stream")]
+    if not shapes:
+        return None
+    shapes = [raster[:2] if raster is not None else None for raster in shapes]
+    unique = set(shapes) - {None}
+    result = []
+    for pixel, (xyz, inside) in zip(plan.pixels, positions):
+        indexes = {shape: raster_index(xyz, *shape) for shape in unique} if inside else {}
+        result.append((pixel.spectra is not None, tuple(indexes.get(shape, 0xffffffff) for shape in shapes)))
+    return result
+
+
 def sample(layer, xyz, seconds, source=None, linear=False):
     if layer.kind in ("raster", "stream"):
         raster = source if layer.kind == "stream" else layer.raster
         if raster is None:
             return (0., 0., 0., 0.), 0.
         w, h, raw = raster
-        # The raster's first row is the top, while stage Y increases upwards.
-        col = min(w - 1, math.floor(xyz[0] * w))
-        row = min(h - 1, math.floor((1 - xyz[1]) * h))
-        at = (row * w + col) * 4
+        at = raster_index(xyz, w, h) * 4
         r, g, b, alpha = raw[at:at + 4]
         rgb = tuple(v / 255 for v in (r, g, b))
         if linear:
@@ -510,11 +530,11 @@ def render(plan, seconds, source=None, places=None, compositor=None):
     values, preview = {}, []
     positions = [position(pixel, places) for pixel in plan.pixels]
     if compositor is not None:
-        if any(layer.kind in ("raster", "stream") for layer in plan.layers):
-            raise ValueError("GPU compositor does not support raster layers")
         if any(pixel.gamma < 1 for pixel in plan.pixels):
             raise ValueError("GPU compositor requires gamma >= 1")
-        composed = compositor.compose(gpu_rows(plan, positions, seconds))
+        rows = gpu_rows(plan, positions, seconds)
+        media = gpu_media_rows(plan, positions, source)
+        composed = compositor.compose(rows, media, source) if media is not None else compositor.compose(rows)
         if len(composed) != len(plan.pixels) or any(len(row) != 4 or any(
                 not math.isfinite(v) or not 0 <= v <= 1 for v in row) for row in composed):
             raise ValueError("invalid GPU output")
@@ -584,7 +604,7 @@ def packet(new, previous):
     rows = [[*key, value] for key, value in sorted(new.items()) if previous.get(key) != value]
     gone = [list(key) for key in sorted(previous.keys() - new.keys())]
     message = {"Set": {"values": rows, "gone": gone}}
-    if len(json.dumps(message).encode()) >= MAX_PACKET:
+    if len(json.dumps(message, separators=(",", ":")).encode()) >= MAX_PACKET:
         raise ValueError("mapping exceeds a single atomic wire transaction")
     return message
 
@@ -706,9 +726,6 @@ class Session:
         self.pending_gpu = False
         self.renderer_reason = None
         if self.plan.renderer != "gpu":
-            return
-        if any(layer.kind in ("raster", "stream") for layer in self.plan.layers):
-            self.renderer_reason = "GPU does not support raster/video layers; CPU selected"
             return
         if any(pixel.gamma < 1 for pixel in self.plan.pixels):
             self.renderer_reason = "GPU requires gamma >= 1; CPU selected"
@@ -845,7 +862,8 @@ class Session:
             change = packet(wanted, self.held)
         self.was_armed = armed
         status = {"arm": self.arm, "configuration": config, "armed": armed, "error": self.error,
-                  "pixels": len(preview), "preview": preview[:MAX_PIXELS],
+                  "pixels": len(preview), "preview": preview if len(preview) <= MAX_PREVIEW else
+                      [preview[i * (len(preview) - 1) // (MAX_PREVIEW - 1)] for i in range(MAX_PREVIEW)],
                   "renderer": {"requested": self.plan.renderer if self.plan else None,
                                "effective": ("gpu" if self.use_gpu else "cpu") if self.plan else None,
                                "reason": self.renderer_reason, "pending": self.pending_gpu},
