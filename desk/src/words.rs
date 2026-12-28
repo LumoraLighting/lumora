@@ -125,6 +125,26 @@ pub fn translate(line: &str) -> Result<Option<Vec<String>>, String> {
     let first = words[0];
     let mut commands = Vec::new();
     match words.as_slice() {
+        ["fixture" | "group", ..] if words.contains(&"delegate") => {
+            let at = words
+                .iter()
+                .position(|w| *w == "delegate")
+                .ok_or_else(|| wrong("delegate"))?;
+            if at < 3 {
+                return Err(wrong("delegate"));
+            }
+            let family = crate::palettes::Family::parse(words[at - 1])?;
+            let choose = selection(&words[..at - 1])?;
+            let recipient = match &words[at + 1..] {
+                [] => String::new(),
+                ["to", rest @ ..] if !rest.is_empty() => {
+                    format!(" to {}", original[at + 2..].join(" "))
+                }
+                _ => return Err(wrong("delegate")),
+            };
+            commands.push(choose);
+            commands.push(format!("delegate request {}{recipient}", family.word()));
+        }
         ["store", "palette", family, n, ..] => {
             crate::palettes::Family::parse(family)?;
             if !object_number(n) {

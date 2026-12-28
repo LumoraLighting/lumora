@@ -114,6 +114,7 @@ pub enum Call {
     FixtureSheetPage(bool, bool, usize),
     GroupSheet(u64),
     GroupSheetPage(u64, usize),
+    DesignerSheet(usize),
     /// What the timeline with this id holds.
     Timeline(String),
     /// The light now with the values of the programmer with this number on top.
@@ -363,7 +364,12 @@ impl Here {
             let (_, right) = found.filter(|(found, _)| found == name)?;
             let owner = programmer_name(name);
             let theirs = |p: &&Value| p["user"].as_str().is_some_and(|u| same_name(u, &owner));
-            let programmer = programmers.and_then(|all| all.iter().find(theirs));
+            let programmer = programmers.and_then(|all| {
+                all.iter()
+                    .filter(theirs)
+                    .find(|p| p["editing"] == true)
+                    .or_else(|| all.iter().find(theirs))
+            });
             Some(json!({
                 "name": name,
                 "role": right.word(),
@@ -984,6 +990,12 @@ fn respond(
         ["GET", path, _] if path.starts_with("/programmer/") => {
             match path["/programmer/".len()..].parse() {
                 Ok(number) => result(handle(Ask::Call(Call::Picture(number)))),
+                Err(_) => refuse("404 Not Found"),
+            }
+        }
+        ["GET", path, _] if path.starts_with("/sheet/designer/") => {
+            match path["/sheet/designer/".len()..].parse() {
+                Ok(page) => result(handle(Ask::Call(Call::DesignerSheet(page)))),
                 Err(_) => refuse("404 Not Found"),
             }
         }

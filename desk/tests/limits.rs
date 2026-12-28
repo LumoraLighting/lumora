@@ -197,6 +197,10 @@ const LINES: &[(&str, &[&str])] = &[
     ("programmer new [NAME]", &["programmer new X"]),
     ("programmer copy PROGRAMMER [NAME]", &["programmer copy 1"]),
     (
+        "programmer merge PROGRAMMER",
+        &["programmer merge 1", "programmer merge Kim"],
+    ),
+    (
         "programmer give PROGRAMMER USER",
         &["programmer give 1 Kim", "programmer give 1 Ann"],
     ),

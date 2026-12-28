@@ -295,6 +295,7 @@ fn check(all: &[User]) -> Result<(), String> {
 
 pub struct Users {
     file: PathBuf,
+    identities: std::hash::RandomState,
 }
 
 impl Users {
@@ -303,6 +304,7 @@ impl Users {
     pub fn open(home: &Path) -> (Users, Option<String>) {
         let users = Users {
             file: home.join("users.json"),
+            identities: std::hash::RandomState::new(),
         };
         let problem = users.read().err();
         (users, problem)
@@ -340,6 +342,17 @@ impl Users {
     /// The names of all users.
     pub(crate) fn names(&self) -> Result<Vec<String>, String> {
         Ok(self.read()?.into_iter().map(|u| u.name).collect())
+    }
+
+    /// Session-local account fingerprints distinguish an account from a later
+    /// account with the same name. Neither credentials nor fingerprints are sent.
+    pub(crate) fn roles(&self) -> Result<Vec<(String, Right, u64)>, String> {
+        use std::hash::BuildHasher;
+        Ok(self
+            .read()?
+            .into_iter()
+            .map(|u| (u.name, u.role, self.identities.hash_one(&u.key)))
+            .collect())
     }
 
     /// The names of those who have limits, with them. If the file cannot

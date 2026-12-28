@@ -2012,6 +2012,12 @@ fn desk(
                             .and_then(|sheet| sheet),
                         None => runner.track_matrix(list, &scope, &selector, &kind, page),
                     },
+                    Call::DesignerSheet(page) => match user {
+                        Some((name, _, from)) => runner
+                            .as_user(&name, &from, false, |runner| runner.designer_sheet(page, 0))
+                            .and_then(|sheet| sheet),
+                        None => runner.designer_sheet(page, 0),
+                    },
                     Call::FixtureSheet(selected, sources) => match user {
                         Some((name, _, from)) => runner
                             .as_user(&name, &from, false, |runner| {

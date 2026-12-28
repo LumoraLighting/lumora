@@ -18,6 +18,7 @@ pub mod colour;
 pub mod colour_import;
 pub mod colour_library;
 pub mod controls;
+mod delegation;
 pub mod earlier;
 pub mod editor;
 pub mod families;

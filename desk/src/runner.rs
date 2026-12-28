@@ -533,6 +533,8 @@ struct Waiting {
     run: u64,
     made: Made,
     place: Place,
+    /// Do not resume a manual macro in a different editing programmer.
+    hand: u64,
     /// The user on the network who started it, see [`Runner::as_user`].
     user: Option<String>,
     /// Whether that one was among the users then.
@@ -4429,6 +4431,7 @@ impl Runner {
                     run,
                     made: self.editor.made().clone(),
                     place: self.editor.place(),
+                    hand: self.editor.hand(),
                     user: self.user.clone(),
                     listed: self.user.as_deref().is_some_and(|name| self.listed(name)),
                     due: Instant::now() + wait,
@@ -4523,7 +4526,10 @@ impl Runner {
         make: bool,
         what: impl FnOnce(&mut Runner) -> T,
     ) -> Result<T, String> {
-        let hand = self.editor.hand_of(&users::programmer_name(name), make)?;
+        let preferred = self.seats.get(name).map_or(0, |seat| seat.hand);
+        let hand = self
+            .editor
+            .hand_of(&users::programmer_name(name), preferred, make)?;
         let made = self.editor.made().clone();
         // The history names them, and the address they came from.
         self.editor.set_who(name);
@@ -5058,6 +5064,12 @@ impl Runner {
 
     /// Go on with a macro that has waited.
     fn go_on_with(&mut self, mut job: Waiting, now_us: i64) -> Result<(), String> {
+        if !job.calendar && self.editor.hand() != job.hand {
+            return Err(format!(
+                "{} stopped: the editing programmer changed while it waited",
+                job.frames[0].name
+            ));
+        }
         // It works where it was, and so does the user.
         let (here, made) = (self.editor.place(), self.editor.made().clone());
         // What the calendar does never stays on the desk.
@@ -5080,6 +5092,7 @@ impl Runner {
         self.editor.set_gesture(None);
         self.editor.set_made(made);
         job.place = self.editor.place();
+        job.hand = self.editor.hand();
         if moved {
             self.editor.set_place(here);
         }
@@ -5193,6 +5206,9 @@ impl Runner {
     fn one(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         let line = line.trim();
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        if word == "delegate" {
+            return self.delegate_command(rest.trim(), now_us).map(Reply::Text);
+        }
         // They go by what the operator did last, or by their holds. And what
         // a timeline runs does not play timelines.
         if self.editor.in_calendar()
@@ -6046,6 +6062,145 @@ impl Runner {
         Ok(format!("{reply}. Taken {from}"))
     }
 
+    fn delegate_command(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
+        // Never allow macros, external apps or mapped inputs to obtain a grant.
+        if self.editor.in_macro()
+            || self.editor.in_calendar()
+            || self.editor.made().from.starts_with("app ")
+            || (self.from_input && self.user.is_none())
+        {
+            return Err("designer assignments require an operator".into());
+        }
+        let was = self.editor.trial();
+        let result = self.delegate_order(rest);
+        match result {
+            Ok(reply) => {
+                if let Err(e) = self.tell(now_us, false) {
+                    self.editor.end_trial(was);
+                    self.sent = Sent::default();
+                    return Err(e);
+                }
+                Ok(reply)
+            }
+            Err(e) => {
+                self.editor.end_trial(was);
+                Err(e)
+            }
+        }
+    }
+
+    fn delegate_order(&mut self, rest: &str) -> Result<String, String> {
+        let words: Vec<_> = rest.split_whitespace().collect();
+        // The local desk must always be able to revoke a grant, even if the
+        // users file is damaged. Network accounts must still be the same account.
+        if let ["cancel", id] = words.as_slice() {
+            if self.user.is_none() {
+                return self.editor.delegate_finish(id, false);
+            }
+        }
+        let accounts = self.users.as_ref().ok_or("configure network users first")?;
+        let roles = accounts.roles()?;
+        let account = self
+            .user
+            .as_ref()
+            .and_then(|u| roles.iter().find(|(name, _, _)| users::same_name(name, u)));
+        if let ["cancel", id] = words.as_slice() {
+            let request = self
+                .editor
+                .delegations()
+                .active
+                .get(*id)
+                .ok_or("no pending assignment")?;
+            if !account.is_some_and(|(name, _, identity)| {
+                (users::same_name(name, &request.designer) && *identity == request.designer_account)
+                    || (request
+                        .owner
+                        .as_ref()
+                        .is_some_and(|o| users::same_name(o, &users::programmer_name(name)))
+                        && Some(*identity) == request.owner_account)
+            }) {
+                return Err("not your designer assignment".into());
+            }
+            return self.editor.delegate_finish(id, false);
+        }
+        let limits = accounts.all_limits()?;
+        let limited = |name: &str| {
+            limits
+                .iter()
+                .find(|(u, _)| users::same_name(u, name))
+                .map(|(_, l)| l.clone())
+        };
+        if let ["request", family, rest @ ..] = words.as_slice() {
+            let family = crate::palettes::Family::parse(family)?;
+            let target = match rest {
+                [] => {
+                    let mut designers = roles.iter().filter(|(_, role, _)| *role == Right::Look);
+                    let one = designers
+                        .next()
+                        .ok_or("no read-only designer; specify to USER")?;
+                    if designers.next().is_some() {
+                        return Err("more than one designer; specify to USER".into());
+                    }
+                    one
+                }
+                ["to", name @ ..] if !name.is_empty() => {
+                    let name = name.join(" ");
+                    roles
+                        .iter()
+                        .find(|(u, _, _)| users::same_name(u, &name))
+                        .ok_or("no such designer account")?
+                }
+                _ => return Err("use Delegate Request Color To USER".into()),
+            };
+            let owner = account.map(|(_, _, identity)| *identity);
+            if self.user.is_some() && owner.is_none() {
+                return Err("operator account missing".into());
+            }
+            let id = self
+                .editor
+                .delegate_start(family, target.0.clone(), owner, target.2)?;
+            if !self.editor.delegate_scope_allowed(&id, limited(&target.0)) {
+                return Err("the designer's limits exclude part of this assignment".into());
+            }
+            return Ok(format!("designer assignment {id} pending for {}", target.0));
+        }
+        let id = words.get(1).ok_or("choose a pending assignment")?;
+        let request = self
+            .editor
+            .delegations()
+            .active
+            .get(*id)
+            .ok_or("no pending assignment")?;
+        let origin = request.owner.as_ref().and_then(|owner| {
+            roles.iter().find(|(name, _, identity)| {
+                users::same_name(&users::programmer_name(name), owner)
+                    && Some(*identity) == request.owner_account
+            })
+        });
+        if request.owner.is_some() && origin.is_none()
+            || !roles.iter().any(|(name, _, identity)| {
+                users::same_name(name, &request.designer) && *identity == request.designer_account
+            })
+        {
+            return Err("assignment account removed; cancel the assignment".into());
+        }
+        if !self
+            .editor
+            .delegate_scope_allowed(id, limited(&request.designer))
+            || origin.is_some_and(|(name, role, _)| {
+                *role != Right::Change || !self.editor.delegate_scope_allowed(id, limited(name))
+            })
+        {
+            return Err("operator limits have changed; cancel the assignment".into());
+        }
+        match words.as_slice() {
+            ["set", id, attribute, value] => self.editor.delegate_set(id, attribute, value),
+            ["gel", id, text @ ..] if !text.is_empty() => self.editor.delegate_gel(id, &text.join(" ")),
+            ["done", id] => self.editor.delegate_finish(id, true),
+            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Gel ID BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
+        }
+    }
+
     fn change(&mut self, word: &str, rest: &str, now_us: i64) -> Result<String, String> {
         self.can_try(word, rest, now_us)?;
         // Only commands about effects ask what is running.
@@ -6354,7 +6509,7 @@ impl Runner {
         };
         let mut all: BTreeMap<Key, u16> = units.into_iter().flat_map(of).collect();
         // For the programmer that is worked in, the others are like cues.
-        let others = self.editor.hands().active(0).into_iter();
+        let others = self.editor.hands().active().into_iter();
         for (_, hand) in others.filter(|(n, _)| *n != self.editor.hand()) {
             let parts = hand.values.iter();
             let parts = parts.filter(|((_, a), _)| effects::split(a).is_some());
@@ -7250,6 +7405,105 @@ impl Runner {
         view
     }
 
+    fn delegate_view(&self) -> Vec<Value> {
+        let view = |r: &crate::delegation::Request, status: &str| {
+            let recipient = self
+                .user
+                .as_ref()
+                .is_some_and(|u| users::same_name(u, &r.designer));
+            let owner = self.user.as_ref().is_none_or(|u| {
+                r.owner
+                    .as_ref()
+                    .is_some_and(|o| users::same_name(o, &users::programmer_name(u)))
+            });
+            let attrs: BTreeSet<_> = r.keys.iter().map(|(_, a)| cells::plain(a).0).collect();
+            json!({"id": r.id, "programmer": r.hand, "owner": r.owner, "designer": r.designer,
+                "family": r.family.word(), "status":status, "fixtures":r.selection.iter().filter_map(|u| self.editor.number(u)).collect::<Vec<_>>(),
+                "attributes":attrs, "edited":r.edited, "may_edit":status=="pending" && recipient,
+                "may_cancel":status=="pending" && (recipient || owner)})
+        };
+        let requests = self.editor.delegations();
+        requests
+            .active
+            .values()
+            .map(|r| view(r, "pending"))
+            .chain(
+                requests
+                    .finished
+                    .iter()
+                    .rev()
+                    .map(|(r, status)| view(r, status)),
+            )
+            .collect()
+    }
+
+    /// Paged, read-only view of the programmer mix, independent of the viewer's seat.
+    pub fn designer_sheet(&self, page: usize, now_us: i64) -> Result<Value, String> {
+        let look = self.look(now_us)?;
+        let Answer::Values { output, .. } = self.link.ask(Ask::Values, now_us)? else {
+            return Err(ODD.into());
+        };
+        let hands = self.editor.hands();
+        let mut contexts = self.editor.contexts();
+        for (user, seat) in &self.seats {
+            let owner = users::programmer_name(user);
+            contexts.extend(seat.contexts().into_iter().filter(|(n, _)| {
+                hands
+                    .0
+                    .get(n)
+                    .and_then(|h| h.user.as_deref())
+                    .is_some_and(|u| users::same_name(u, &owner))
+            }));
+        }
+        let programmers: Vec<_> = hands.0.iter().map(|(n,h)| {
+            let place = contexts.get(n);
+            let list = place.map(Place::list_id);
+            let playing = list.and_then(|id| look.lists.iter().find(|l| l.number == id));
+            let list_data = list.and_then(|id| self.editor.show().lists.get(&id));
+            let cue_id = playing.and_then(|l| l.current.as_deref());
+            let cue = list_data.and_then(|l| cue_id.and_then(|id| l.cues.number(id).ok()));
+            json!({"number":n,"owner":h.user,"name":h.name,"on":h.on,"priority":h.priority,
+                "selection":place.map(|p| p.selected().iter().filter_map(|u| self.editor.number(u)).collect::<Vec<_>>()).unwrap_or_default(),
+                "list":list_data.map(|l|l.number),"cue":cue,"timing":playing,"values":h.values.len()})
+        }).collect();
+        let active = &self.editor.delegations().active;
+        let mut keys: BTreeSet<_> = hands
+            .0
+            .values()
+            .flat_map(|h| h.values.keys().cloned())
+            .collect();
+        keys.extend(active.values().flat_map(|r| r.draft.keys().cloned()));
+        let mut keys: Vec<_> = keys.into_iter().collect();
+        keys.sort_by_key(|(unit, a)| {
+            (
+                self.editor
+                    .number(unit)
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX),
+                a.clone(),
+            )
+        });
+        let total = keys.len();
+        let offset = page.saturating_mul(200);
+        let mixed = self.editor.mixed();
+        let rows: Vec<_> = keys.into_iter().skip(offset).take(200).map(|key| {
+            let sources: Vec<_> = hands.0.iter().filter_map(|(n,h)| {
+                let draft = active.values().filter(|r|r.hand==*n).find_map(|r|r.draft.get(&key));
+                let e = draft.or_else(||h.values.get(&key))?;
+                let name = e.preset.as_ref().and_then(|id| self.editor.show().presets.get(id).map(|p| format!("Preset {} {}",p.about.number,p.about.name))
+                    .or_else(||self.editor.show().palettes.get(id).map(|p|format!("Palette {} {}",p.about.number,p.about.name))));
+                Some(json!({"programmer":n,"value":e.value,"preset":e.preset,"label":name,"preview":draft.is_some(),"on":h.on}))
+            }).collect();
+            let passed = look.passed.contains(&key);
+            let (attribute, cell) = cells::plain(&key.1);
+            json!({"fixture":self.editor.number(&cells::id(&key.0,cell)),"attribute":attribute,"family":group_of(&attribute),"output":output.get(&key.0,&key.1),
+                "sources":sources,"winner":mixed.get(&key).map(|(_,n)|n),"passed":passed})
+        }).collect();
+        Ok(
+            json!({"programmers":programmers,"rows":rows,"page":page,"total":total,"more":total.saturating_sub(offset.saturating_add(200)),"delegations":self.delegate_view()}),
+        )
+    }
+
     /// Everything a control page shows. Levels are 0 to 65535.
     pub fn view(&self, now_us: i64) -> Result<Value, String> {
         let look = self.look(now_us)?;
@@ -7276,6 +7530,10 @@ impl Runner {
             own.insert((unit, attribute), v);
         }
         let selection = self.editor.selection();
+        let mut wins = BTreeMap::<u64, usize>::new();
+        for (_, (_, programmer)) in self.editor.mixed() {
+            *wins.entry(programmer).or_default() += 1;
+        }
         let selected: HashSet<&str> = selection.iter().map(String::as_str).collect();
         let numbers = |ids: &[String]| -> Vec<Value> {
             let numbers = ids.iter().filter_map(|id| self.editor.number(id));
@@ -7735,9 +7993,20 @@ impl Runner {
                 "user": h.user,
                 "on": h.on,
                 "chosen": *n == self.editor.hand(),
+                "editing": if h.user.is_none() {
+                    *n == self.editor.desk_programmer()
+                } else {
+                    *n == self.editor.hand() || self.seats.iter().any(|(name, seat)| seat.hand == *n && h.user.as_deref().is_some_and(|owner| users::same_name(owner, &users::programmer_name(name))))
+                },
+                "mine": match &self.user {
+                    Some(user) => h.user.as_deref().is_some_and(|owner| users::same_name(owner, &users::programmer_name(user))),
+                    None => h.user.is_none(),
+                },
+                "mix_wins": wins.get(n).copied().unwrap_or(0),
                 "priority": h.priority,
                 "values": h.values.len(),
             })).collect::<Vec<_>>(),
+            "delegations": self.delegate_view(),
             "saved": self.is_saved(),
             // Those on the network who are here, which [`crate::web`] knows.
             "users": [],
@@ -7912,7 +8181,7 @@ impl Runner {
         let Answer::Targets(cues) = self.link.ask(Ask::Targets, now_us)? else {
             return Err(ODD.into());
         };
-        let by_hand = self.editor.hands().together(self.editor.chosen());
+        let by_hand = self.editor.mixed();
         let passed: HashSet<&Key> = look.passed.iter().collect();
         // What the light has now, by hand or from the cues.
         let current = |key: &Key| {

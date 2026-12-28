@@ -334,8 +334,7 @@ fn each_user_has_a_selection_and_a_programmer() {
         "programmer 1",
         "programmer 3",
         "programmer Bo",
-        "programmer 2 Blue",
-        "programmer new",
+        "programmer 3 Blue",
         "programmer copy 1",
         "programmer pause 1",
         "programmer on Bo",
@@ -1668,4 +1667,324 @@ fn compound_operator_line_respects_unit_limits_and_rolls_back() {
     let after = state(&mut r, "Bo");
     assert_eq!(before["selection"], after["selection"]);
     assert_eq!(before["units"], after["units"]);
+}
+
+#[test]
+fn network_operator_switches_ten_named_programmers_independently() {
+    let mut r = runner();
+    run(&mut r, "Kim", &["f 1", "dimmer 10"]).unwrap();
+    run(&mut r, "Bo", &["f 3", "dimmer 35"]).unwrap();
+    let mut hands = vec![];
+    for i in 1..=10 {
+        let name = format!("programmer new Look {i}");
+        let unit = if i % 2 == 0 { "f 2" } else { "f 1" };
+        let value = format!("dimmer {}", i * 5);
+        run(&mut r, "Kim", &[&name, unit, &value]).unwrap();
+        let view = state(&mut r, "Kim");
+        let chosen = view["programmers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["chosen"] == true)
+            .unwrap();
+        hands.push(chosen["number"].as_u64().unwrap());
+        assert_eq!(chosen["user"], "Kim");
+    }
+    let before = output(&r);
+    for (i, n) in hands.iter().enumerate() {
+        run(&mut r, "Kim", &[&format!("programmer {n}")]).unwrap();
+        let view = state(&mut r, "Kim");
+        assert_eq!(view["selection"], json!([if i % 2 == 0 { 1 } else { 2 }]));
+        assert_eq!(
+            view["programmers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["chosen"] == true)
+                .unwrap()["number"],
+            *n
+        );
+        assert_eq!(output(&r), before);
+        let observer = state(&mut r, "Eve");
+        let all = observer["programmers"].as_array().unwrap();
+        assert!(all.iter().all(|h| h["mine"] == false));
+        assert_eq!(
+            all.iter()
+                .filter(|h| h["user"] == "Kim" && h["editing"] == true)
+                .count(),
+            1
+        );
+        assert!(all
+            .iter()
+            .any(|h| h["number"] == *n && h["editing"] == true));
+        assert_eq!(
+            all.iter()
+                .map(|h| h["mix_wins"].as_u64().unwrap())
+                .sum::<u64>(),
+            3
+        );
+        assert_eq!(state(&mut r, "Bo")["selection"], json!([3]));
+    }
+    let n = hands[0];
+    assert!(run(&mut r, "Bo", &[&format!("programmer {n}")]).is_err());
+    assert!(run(&mut r, "Bo", &[&format!("programmer pause {n}")]).is_err());
+    assert!(r
+        .work_as(
+            "Eve",
+            at("Eve"),
+            Right::Look,
+            None,
+            &["programmer new Forbidden".into()]
+        )
+        .is_err());
+    assert_eq!(output(&r), before);
+    run(&mut r, "Kim", &[&format!("programmer {n}"), "clear"]).unwrap();
+    assert_eq!(state(&mut r, "Kim")["programmer"], 0);
+    assert_eq!(state(&mut r, "Bo")["programmer"], 1);
+    // All named programmers and ownership persist even if empty; editing context is session-local.
+    let mut next = reopened(&r.show());
+    let view = state(&mut next, "Kim");
+    assert_eq!(
+        view["programmers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| h["user"] == "Kim")
+            .count(),
+        11
+    );
+}
+
+#[test]
+fn a_waiting_macro_never_resumes_in_a_different_programmer() {
+    let mut r = runner();
+    run(
+        &mut r,
+        "Kim",
+        &["record", "f 1", "wait 0.01", "dimmer 90", "macro Waited"],
+    )
+    .unwrap();
+    run(
+        &mut r,
+        "Kim",
+        &[
+            "clear",
+            "run Waited",
+            "programmer new Other",
+            "f 2",
+            "dimmer 30",
+        ],
+    )
+    .unwrap();
+    let before = output(&r);
+    let errors = r.go_on(Instant::now() + Duration::from_secs(1), 0);
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0].contains("editing programmer changed"),
+        "{errors:?}"
+    );
+    assert_eq!(output(&r), before);
+}
+
+#[test]
+fn designer_returns_color_to_origin_while_operator_edits_position() {
+    let (mut r, users) = with_users("designer-handover", &["Kim", "Bo"]);
+    tell(&users, "add Designer look").unwrap();
+    unhurried(&mut r);
+    run(
+        &mut r,
+        "Kim",
+        &[
+            "Fixture 1 Thru 2",
+            "Store Group 201",
+            "cyan 20",
+            "dimmer 30",
+        ],
+    )
+    .unwrap();
+    let chosen = |view: &Value| {
+        view["programmers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["chosen"] == true)
+            .unwrap()["number"]
+            .as_u64()
+            .unwrap()
+    };
+    let origin = chosen(&state(&mut r, "Kim"));
+    run(&mut r, "Kim", &["Group 201 Color Delegate Please"]).unwrap();
+    let view = state(&mut r, "Kim");
+    let id = view["delegations"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(view["delegations"][0]["programmer"], origin);
+    assert_eq!(view["delegations"][0]["designer"], "Designer");
+    run(
+        &mut r,
+        "Kim",
+        &["programmer new Position", "Fixture 1", "pan 20"],
+    )
+    .unwrap();
+    let position = chosen(&state(&mut r, "Kim"));
+    assert_ne!(origin, position);
+    run(&mut r, "Bo", &["Fixture 3", "dimmer 40"]).unwrap();
+    tell(&users, "add Eve look").unwrap();
+    let look = |r: &mut Runner, user: &str, cmd: String| {
+        r.work_as(user, at(user), Right::Look, None, &[cmd])
+    };
+    let show_before = r.show();
+    let position_before = of_number(&r, position);
+    let origin_before = of_number(&r, origin);
+    assert!(look(&mut r, "Eve", format!("delegate set {id} cyan 90")).is_err());
+    assert!(look(&mut r, "Eve", format!("delegate done {id}")).is_err());
+    assert!(look(&mut r, "Designer", format!("delegate set {id} dimmer 90")).is_err());
+    assert!(look(&mut r, "Designer", "cyan 80".into()).is_err());
+    assert!(run(&mut r, "Kim", &["cyan 50"]).is_err());
+    assert_eq!(r.show(), show_before);
+    look(&mut r, "Designer", format!("delegate set {id} cyan 70")).unwrap();
+    assert_eq!(r.show(), show_before, "preview is not stored");
+    let sheet = r
+        .as_user("Designer", at("Designer"), false, |r| {
+            r.designer_sheet(0, 0)
+        })
+        .unwrap()
+        .unwrap();
+    let row = sheet["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["fixture"] == "1" && row["attribute"] == "cyan")
+        .unwrap();
+    assert_eq!(row["winner"], origin);
+    assert_eq!(row["sources"][0]["preview"], true);
+    assert_eq!(row["output"], 45875);
+    assert!(sheet["programmers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["number"] == position && p["selection"] == json!(["1"])));
+    let levels_before = r.view(0).unwrap()["units"].clone();
+    look(&mut r, "Designer", format!("delegate done {id}")).unwrap();
+    assert_ne!(of_number(&r, origin), origin_before);
+    assert_eq!(of_number(&r, position), position_before);
+    assert_eq!(chosen(&state(&mut r, "Kim")), position);
+    assert_eq!(
+        r.view(0).unwrap()["units"],
+        levels_before,
+        "handover must not change output"
+    );
+    assert_eq!(state(&mut r, "Kim")["delegations"][0]["status"], "returned");
+    assert!(of_user(&r, "Designer").is_null());
+    run(
+        &mut r,
+        "Kim",
+        &[&format!("programmer {origin}"), "Store Palette Color 202"],
+    )
+    .unwrap();
+    let saved: Value = serde_json::from_str(&r.show()).unwrap();
+    assert_eq!(saved["palettes"].as_object().unwrap().len(), 1);
+    assert_eq!(output(&r), [30, 30, 40]);
+
+    // Multiple non-overlapping scopes may be previewed; cancellation doesn't touch the others.
+    run(
+        &mut r,
+        "Kim",
+        &["Group 201 Color Delegate To Designer Please"],
+    )
+    .unwrap();
+    let color_id = state(&mut r, "Kim")["delegations"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(
+        &mut r,
+        "Bo",
+        &["Fixture 3 Intensity Delegate To Designer Please"],
+    )
+    .unwrap();
+    let pending = state(&mut r, "Bo")["delegations"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let dim_id = pending
+        .iter()
+        .find(|r| r["owner"] == "Bo" && r["status"] == "pending")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    look(
+        &mut r,
+        "Designer",
+        format!("delegate set {color_id} cyan 90"),
+    )
+    .unwrap();
+    look(
+        &mut r,
+        "Designer",
+        format!("delegate set {dim_id} dimmer 80"),
+    )
+    .unwrap();
+    assert_eq!(output(&r), [30, 30, 80]);
+    run(&mut r, "Bo", &[&format!("delegate cancel {dim_id}")]).unwrap();
+    assert_eq!(output(&r), [30, 30, 40]);
+    look(&mut r, "Designer", format!("delegate cancel {color_id}")).unwrap();
+    assert_eq!(of_number(&r, position), position_before);
+    assert_eq!(r.view(0).unwrap()["units"], levels_before);
+
+    run(
+        &mut r,
+        "Kim",
+        &["Group 201 Color Delegate To Designer Please"],
+    )
+    .unwrap();
+    let pending = state(&mut r, "Kim")["delegations"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let id = pending.iter().find(|r| r["status"] == "pending").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    tell(&users, "remove Designer").unwrap();
+    tell(&users, "add Designer look").unwrap();
+    assert!(look(&mut r, "Designer", format!("delegate set {id} cyan 80")).is_err());
+    assert!(look(&mut r, "Designer", format!("delegate done {id}")).is_err());
+    assert!(look(&mut r, "Designer", format!("delegate cancel {id}")).is_err());
+    run(&mut r, "Kim", &[&format!("delegate cancel {id}")]).unwrap();
+}
+
+#[test]
+fn operator_merges_only_owned_fixed_programmers_without_deleting_source() {
+    let (mut r, _) = with_users("merge-owned", &["Kim", "Bo"]);
+    unhurried(&mut r);
+    run(
+        &mut r,
+        "Kim",
+        &[
+            "Fixture 1",
+            "dimmer 35",
+            "programmer new Other",
+            "Fixture 2",
+            "dimmer 70",
+        ],
+    )
+    .unwrap();
+    let v = state(&mut r, "Kim");
+    let hands = v["programmers"].as_array().unwrap();
+    let source = hands
+        .iter()
+        .find(|h| h["user"] == "Kim" && h["chosen"] == false)
+        .unwrap()["number"]
+        .as_u64()
+        .unwrap();
+    let dest = hands.iter().find(|h| h["chosen"] == true).unwrap()["number"]
+        .as_u64()
+        .unwrap();
+    let before = of_number(&r, source);
+    run(&mut r, "Kim", &[&format!("programmer merge {source}")]).unwrap();
+    assert_eq!(of_number(&r, source), before);
+    assert_eq!(of_number(&r, dest).as_array().unwrap().len(), 2);
+    assert_eq!(output(&r), [35, 70, 0]);
+    run(&mut r, "Bo", &["Fixture 3", "dimmer 75"]).unwrap();
+    assert!(run(&mut r, "Bo", &[&format!("programmer merge {source}")]).is_err());
+    assert_eq!(output(&r), [35, 70, 75]);
 }

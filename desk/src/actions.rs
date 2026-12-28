@@ -230,6 +230,11 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Values,
+        "programmer merge PROGRAMMER",
+        "Copy fixed values from an owned programmer into the current one",
+    ),
+    a(
+        Values,
         "programmer give PROGRAMMER USER",
         "Give a user a copy of the values of a programmer",
     ),

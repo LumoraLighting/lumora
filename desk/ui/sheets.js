@@ -337,3 +337,123 @@ function groupSheet(body, o) {
   };
   return {draw};
 }
+
+// A designer follows a set of operator identities, without changing their
+// selections or merging programmers. Named viewing groups are per browser.
+function designerSheet(body) {
+  const box = make("div", "many fixture-sheets");
+  const controls = make("div", "row");
+  const owners = make("select");
+  owners.multiple = true; owners.size = 3; owners.ariaLabel = "Operators to follow";
+  const groups = make("select"); groups.ariaLabel = "Programming group";
+  const name = field("Programming group name", {maxLength:60});
+  let remembered = {};
+  try { remembered = JSON.parse(localStorage.getItem("lumora-designer-groups") || "{}"); } catch {}
+  if (!remembered || typeof remembered !== "object" || Array.isArray(remembered)) remembered = {};
+  const safeGroups = () => Object.entries(remembered).filter(([n,v])=>n && Array.isArray(v) && v.every(x=>typeof x==="string"));
+  const save = button("Save group", () => {
+    const n=name.value.trim(); if (!n) return say("Name the programming group.",true);
+    remembered=Object.fromEntries([...safeGroups().filter(([key])=>key!==n),[n,picked()]]);
+    localStorage.setItem("lumora-designer-groups",JSON.stringify(remembered));
+    groupOptions(); groups.value=n;
+  });
+  const groupOptions = () => groups.replaceChildren(new Option("Custom / all",""), ...safeGroups().map(([n])=>new Option(n,n)));
+  groupOptions();
+  const compact = sheetToggle("Compact designer",true);
+  const family = sheetSelect("Designer attribute family", [["all","All"],["intensity","Intensity"],["position","Position"],["color","Color"],["beam","Beam"]]);
+  let page=0, snapshot=null, lastOwners="", requestSignature="", chosenRequest="", shownGroup=null;
+  const prev=button("‹",()=>{page=Math.max(0,page-1);draw();}), next=button("›",()=>{page++;draw();});
+  prev.ariaLabel="Previous designer rows";next.ariaLabel="Next designer rows";
+  const picked=()=>[...owners.selectedOptions].map(o=>o.value);
+  const follow=()=> shownGroup ?? picked();
+  const summary=make("div","row"), count=make("small");
+  controls.append(owners,groups,name,save,family,compact.e,prev,next);
+  const assignment=make("div","row"), assignList=make("select");assignList.ariaLabel="Designer assignment";
+  const attributes=make("select");attributes.ariaLabel="Assigned attribute";
+  const value=field("Assigned value",{placeholder:"0–100 or 45deg",size:9});
+  value.ariaLabel="Assigned value";
+  const set=button("Set preview",()=>{if(chosenRequest&&attributes.value&&value.value.trim()&&!/\s/.test(value.value.trim()))run(`delegate set ${chosenRequest} ${attributes.value} ${value.value.trim()}`);});
+  const gel=field("Gel book and number",{placeholder:"Book number"});
+  const gelApply=button("Apply gel",()=>{if(chosenRequest&&gel.value.trim()) run(`delegate gel ${chosenRequest} ${gel.value.trim()}`);});
+  const done=button("Done",()=>{if(chosenRequest) run(`delegate done ${chosenRequest}`);});
+  const cancel=button("Cancel",()=>{if(chosenRequest) run(`delegate cancel ${chosenRequest}`);});
+  const askFamily=sheetSelect("Delegate family",[["color","Color"],["position","Position"],["intensity","Intensity"],["beam","Beam"]]);
+  const recipient=field("Designer account",{placeholder:"Designer (blank: sole Look user)"});
+  const request=button("Delegate selected",()=>run(`delegate request ${askFamily.value}${recipient.value.trim()?" to "+recipient.value.trim():""}`));
+  const grant=make("div","row");grant.append(askFamily,recipient,request);
+  assignment.append(assignList,attributes,value,set,gel,gelApply,done,cancel);
+  const scroll=make("div","scroll fixture-sheet-grid");
+  const table=make("table");scroll.append(table);
+  box.append(controls,summary,grant,assignment,count,scroll);body.append(box);
+  const ownerOf=p=>p.owner===null?"Desk":p.owner;
+  const renderAssignments=()=>{
+    const requests=state.delegations??[];
+    const key=JSON.stringify(requests);
+    if(requestSignature!==key){
+      requestSignature=key;
+      assignList.replaceChildren(new Option("Choose assignment",""),...requests.map(r=>new Option(`${r.family} · P${r.programmer} → ${r.designer} · ${r.status} (${r.edited} edits)`,r.id)));
+      if(!requests.some(r=>r.id===chosenRequest)) chosenRequest="";
+      if(!chosenRequest) chosenRequest=requests.find(r=>r.may_edit)?.id??"";
+      assignList.value=chosenRequest;
+    }
+    const r=requests.find(r=>r.id===chosenRequest);
+    const attrs=r?.attributes??[];
+    if(JSON.stringify([...attributes.options].map(x=>x.value))!==JSON.stringify(attrs)){
+      const old=attributes.value;
+      attributes.replaceChildren(...attrs.map(a=>new Option(a,a)));
+      if(attrs.includes(old)) attributes.value=old;
+    }
+    set.disabled=attributes.disabled=value.disabled=!r?.may_edit;
+    gel.hidden=gelApply.hidden=r?.family!=="color";
+    gel.disabled=gelApply.disabled=!r?.may_edit;
+    done.disabled=!r?.may_edit;cancel.disabled=!r?.may_cancel;
+    grant.hidden=Boolean(state.you&&state.you.role!=="change");
+    request.disabled=!state.selection?.length;
+  };
+  assignList.addEventListener("change",()=>{chosenRequest=assignList.value;renderAssignments();});
+  const render=data=>{
+    snapshot=data;
+    if(!data){table.replaceChildren();setText(count,"Loading designer view…");return;}
+    const people=[...new Set(data.programmers.map(ownerOf))].sort();
+    const key=JSON.stringify(people);
+    if(key!==lastOwners){
+      const old=picked();lastOwners=key;
+      owners.replaceChildren(...people.map(p=>new Option(p,p,false,old.includes(p))));
+      if(shownGroup) for(const opt of owners.options)opt.selected=shownGroup.includes(opt.value);
+    }
+    const filter=follow();
+    const hands=data.programmers.filter(p=>!filter.length||filter.includes(ownerOf(p)));
+    const ids=new Set(hands.map(p=>p.number));
+    const handMap=new Map(data.programmers.map(p=>[p.number,p]));
+    summary.replaceChildren(...hands.map(p=>make("span","",`${ownerOf(p)} P${p.number} ${p.name??""} · ${p.on?"On":"Paused"} · ${p.values} values · Fixtures ${p.selection.length?fixtureRange(p.selection):"–"} · List ${p.list??"–"} Cue ${p.cue??"–"}${p.timing?.follow_left_us!=null?` · Follow in ${Math.max(0,p.timing.follow_left_us/1e6).toFixed(1)}s`:""}`)));
+    const wanted=({intensity:"dimmer",color:"colour"})[family.value]??family.value;
+    const rows=data.rows.filter(r=>r.sources.some(s=>ids.has(s.programmer))&&(wanted==="all"||r.family===wanted));
+    const mapped=[];
+    const byKey=new Map();
+    for(const row of rows){
+      const identity=JSON.stringify([row.attribute,row.output,row.sources,row.winner,row.passed]);
+      if(compact.input.checked&&byKey.has(identity)){byKey.get(identity).fixtures.push(row.fixture);continue;}
+      const item={...row,fixtures:[row.fixture]};mapped.push(item);byKey.set(identity,item);
+    }
+    const head=make("thead"), hr=make("tr");for(const label of ["Fixture","Attribute","Programmers (values / source)","Mix winner","Output"])hr.append(make("th","",label));head.append(hr);
+    const detail=make("tbody");
+    for(const r of mapped){
+      const tr=make("tr"), source=make("td","");
+      for(const s of r.sources){
+        const p=handMap.get(s.programmer);
+        source.append(make("small","sheet-source",`${p?ownerOf(p):""} P${s.programmer}: ${valueText(s.value,null)}${s.label?" · "+s.label:""}${s.preview?" · Preview":""}${s.on?"":" · Paused"}`));
+      }
+      tr.append(make("td","",fixtureRange(r.fixtures)),make("td","",title(r.attribute)),source,make("td","",r.passed?"Cue took value":r.winner==null?"–":`P${r.winner}`),make("td","",r.output==null?"–":valueText(r.output,null)));
+      detail.append(tr);
+    }
+    table.replaceChildren(head,detail);
+    setText(count,`${data.rows.length} of ${data.total} attributes · ${mapped.length} shown · Page ${page+1}${data.more?" · more":""}`);
+    prev.disabled=page===0;next.disabled=!data.more;
+  };
+  groups.addEventListener("change",()=>{shownGroup=groups.value?(remembered[groups.value]??[]):null;for(const opt of owners.options)opt.selected=Boolean(shownGroup?.includes(opt.value));render(snapshot);});
+  owners.addEventListener("change",()=>{shownGroup=null;groups.value="";render(snapshot);});
+  family.addEventListener("change",()=>render(snapshot));compact.input.addEventListener("change",()=>render(snapshot));
+  const poll=sheetPoll(()=>`sheet/designer/${page}`,()=>[state.opened,state.edits],render,500);
+  const draw=()=>{poll();renderAssignments();};
+  return {draw};
+}

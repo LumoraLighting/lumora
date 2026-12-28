@@ -4564,11 +4564,11 @@ const parts = {
       body.append(box);
       return { draw() {
         const now = state.programmers.find((p) => p.chosen);
-        const one = state.programmers.length === 1 && now.on && !now.name;
-        if (heading) setText(heading, one ? "Set by hand" : `Set by hand in ${[now.number, now.name].filter(Boolean).join(" ")}${now.on ? "" : ", paused"}`);
-        clear.disabled = !state.programmer;
+        const one = state.programmers.length === 1 && now?.on && !now.name;
+        if (heading) setText(heading, !now || one ? "Set by hand" : `Set by hand in ${[now.number, now.name].filter(Boolean).join(" ")}${now.on ? "" : ", paused"}`);
+        clear.disabled = !state.programmer || (state.you && state.you.role !== "change");
         for (const [b, what] of [[back, state.undo], [again, state.redo]]) {
-          b.disabled = !what;
+          b.disabled = !what || (state.you && state.you.role !== "change");
           b.title = what ?? "";
         }
         setText(clear, state.programmer ? `Clear ${state.programmer} value${state.programmer === 1 ? "" : "s"}` : "Clear");
@@ -4577,7 +4577,7 @@ const parts = {
   },
 
   programmers: {
-    name: "Programmers", about: "Versions of what is set by hand, to compare and fade between", group: LIGHT, size: [420, 330],
+    name: "Programmers", about: "Independent editing contexts and live programmer mix", group: LIGHT, size: [420, 330],
     make(body) {
       const rows = make("ul", "lists hands");
       const form = make("form", "hand");
@@ -4592,7 +4592,9 @@ const parts = {
       seconds.addEventListener("change", () => localStorage.setItem("lumora-hand-fade", seconds.value.trim()));
       const buttons = make("div", "row");
       const gone = button("Delete", () => run(`programmer delete ${chosen().number}`));
-      buttons.append(button("New", () => run("programmer new")), button("Copy", () => run(`programmer copy ${chosen().number}`)), gone);
+      const fresh = button("New", () => run("programmer new"));
+      const copy = button("Copy", () => run(`programmer copy ${chosen().number}`));
+      buttons.append(fresh, copy, gone);
       const setName = () => { const text = name.value.trim(); if (text && text !== chosen().name) run(`programmer ${chosen().number} ${text}`); };
       const own = make("div", "row");
       own.append(labelled("Name", name), labelled("Priority", priority));
@@ -4606,27 +4608,36 @@ const parts = {
       scroll.append(rows);
       box.append(scroll, form);
       body.append(box);
-      const fill = filled(rows, ([number, called, on, chosen, priority, values]) => {
+      const fill = filled(rows, ([number, called, on, chosen, priority, values, user, editing, wins, mine, remote, may]) => {
         const row = make("li", on ? "live" : "");
-        const about = [`${values || "no"} value${values === 1 ? "" : "s"}`, priority !== 5 && `priority ${priority}`].filter(Boolean).join(", ");
+        const about = [user ?? "Desk", editing && "editing", `${values || "no"} value${values === 1 ? "" : "s"}`, `${wins} win in mix`, priority !== 5 && `priority ${priority}`].filter(Boolean).join(", ");
         const choose = button("", () => run(`programmer ${number}`), "choose");
         choose.append(make("small", "", number), called ?? "", make("span", "", about));
         choose.ariaPressed = chosen;
-        choose.title = "Work in this one";
+        choose.title = "Work in this one without changing the mix";
+        choose.disabled = !may || !mine;
         const turn = button(on ? "On" : "Paused", () => run(`programmer ${on ? "pause" : "on"} ${number} ${time()}`), "turn");
         turn.ariaPressed = on;
         turn.ariaLabel = `Programmer ${number} is ${on ? "on" : "paused"}`;
+        turn.disabled = !may || (remote && !mine);
         const only = button("Only this", () => run(`programmer only ${number} ${time()}`));
         only.title = "Pause the others and work in this one";
+        only.hidden = remote;
         row.append(choose, turn, only);
         return row;
       });
       return { draw() {
-        fill(state.programmers.map((p) => [p.number, p.name, p.on, p.chosen, p.priority, p.values]));
+        const remote = Boolean(state.you), may = !remote || state.you.role === "change";
+        fill(state.programmers.map((p) => [p.number, p.name, p.on, p.chosen, p.priority, p.values, p.user, p.editing, p.mix_wins, p.mine, remote, may]));
         const now = chosen();
-        if (document.activeElement !== name) name.value = now.name ?? "";
-        if (document.activeElement !== priority) priority.value = now.priority;
-        gone.disabled = state.programmers.length === 1 && !now.values && !now.name;
+        if (document.activeElement !== name) name.value = now?.name ?? "";
+        if (document.activeElement !== priority) priority.value = now?.priority ?? 5;
+        name.disabled = !may || !now;
+        priority.disabled = !may || remote || !now;
+        fresh.disabled = !may;
+        copy.hidden = gone.hidden = remote;
+        copy.disabled = !now;
+        gone.disabled = !now || (state.programmers.length === 1 && !now.values && !now.name);
       } };
     },
   },
@@ -4694,6 +4705,11 @@ const parts = {
       };
       return { draw };
     },
+  },
+
+  designer: {
+    name: "Lighting designer", about: "Follow programmers and assigned live edits", group: LIGHT, size: [900, 520],
+    make: designerSheet,
   },
 
   fixture_sheet: {

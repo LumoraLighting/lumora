@@ -29,6 +29,7 @@ async function main() {
       part("fixture_sheet", 0, 0, 760, 420),
       part("group_sheet", 770, 0, 740, 350),
       part("track", 0, 430, 1000, 450),
+      part("designer", 1010, 360, 560, 520),
     ]}],
   }));
   const bin = process.env.LUMORA_PLAY || path.join(root, "target", "debug", process.platform === "win32" ? "lumora-play.exe" : "lumora-play");
@@ -120,6 +121,20 @@ async function main() {
     assert.equal(values["4"],19661);
     assert.equal(values["6"],19661);
     assert.equal(values["5"],undefined);
+    // Step 14 combined designer view, in the same no-output browser dry run.
+    await command("clear", "Fixture 1 3", "cyan 30", "programmer new Position", "Fixture 2", "pan 20");
+    const designer=page.locator(".fixture-sheets").filter({has:page.getByRole("listbox",{name:"Operators to follow"})});
+    await designer.getByRole("cell",{name:"1 + 3",exact:true}).waitFor();
+    await designer.getByRole("cell",{name:"Pan",exact:true}).waitFor();
+    await designer.getByRole("combobox",{name:"Designer attribute family"}).selectOption("color");
+    await page.waitForFunction(()=>![...document.querySelectorAll(".fixture-sheets")].filter(e=>e.querySelector('[aria-label="Operators to follow"]')).some(e=>[...e.querySelectorAll("td")].some(td=>td.textContent==="Pan")));
+    await designer.getByRole("checkbox",{name:"Compact designer"}).uncheck();
+    await designer.getByRole("cell",{name:"1",exact:true}).waitFor();
+    await designer.getByRole("cell",{name:"3",exact:true}).waitFor();
+    await designer.getByRole("listbox",{name:"Operators to follow"}).selectOption("Desk");
+    await designer.getByRole("textbox",{name:"Programming group name"}).fill("Rehearsal");
+    await designer.getByRole("button",{name:"Save group"}).click();
+    assert.equal(await designer.getByRole("combobox",{name:"Programming group"}).inputValue(),"Rehearsal");
     assert.deepEqual(errors, []);
     assert.equal((await get()).sending, false);
     console.log("Step 13 browser smoke test passed.");
