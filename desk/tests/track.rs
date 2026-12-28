@@ -795,3 +795,271 @@ fn a_wrong_range_changes_nothing() {
         assert_eq!(r.show(), start, "{line}");
     }
 }
+
+#[test]
+fn sheets_preserve_exact_sources_and_group_intent() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "clear",
+            "Fixture 1",
+            "cyan 25",
+            "Store Palette Color 12",
+            "clear",
+            "Fixture 1",
+            "Color 12",
+            "Store Preset 200.1",
+            "Store Cue 1",
+            "clear",
+            "Group 201 Reference At 80",
+            "Store Cue 2",
+            "clear",
+            "Fixture 2",
+            "At 25",
+            "Store Cue 3",
+            "clear",
+            "Fixture None",
+        ],
+    );
+    let sheet = r.track(1, "cyan").unwrap();
+    let source = &sheet["cues"][0]["sources"][0][1];
+    assert_eq!(source["kind"], "preset", "sheet={sheet} show={}", r.show());
+    assert_eq!(source["number"], "200.1");
+    assert_eq!(source["linked"]["kind"], "palette");
+    assert_eq!(source["linked"]["number"], "12");
+    let dimmer = r.track(1, "dimmer").unwrap();
+    assert_eq!(dimmer["cues"][1]["sources"][0][1]["kind"], "group");
+    assert_eq!(dimmer["cues"][2]["sources"], json!([]));
+    let before = r.show();
+    let group = r.group_sheet(1).unwrap();
+    assert_eq!(group["rows"][0]["group"], 201);
+    assert_eq!(group["rows"][0]["cue"], "2");
+    assert_eq!(group["rows"][0]["members"], json!(["1", "2", "3"]));
+    run(&mut r, 0, &["Fixture 3 Thru 5", "Store Group 201"]);
+    let group = r.group_sheet(1).unwrap();
+    assert_eq!(group["rows"][0]["members"], json!(["3", "4", "5"]));
+    assert_ne!(before, r.show());
+}
+
+#[test]
+fn fixture_sheet_shows_output_and_current_programmer_without_writing() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &["Fixture 1 Thru 3", "At 80", "clear", "Fixture 2", "At 25"],
+    );
+    r.tick(0).unwrap();
+    let saved = r.show();
+    let sheet = r.fixture_sheet(true, true, 0).unwrap();
+    assert_eq!(sheet["rows"].as_array().unwrap().len(), 1);
+    let row = &sheet["rows"][0];
+    assert_eq!(row["number"], "2");
+    assert_eq!(row["values"]["dimmer"]["programmer"], 16384);
+    assert_eq!(row["values"]["dimmer"]["value"], 16384);
+    assert!(row["values"]["dimmer"]["sources"].is_array());
+    assert_eq!(r.show(), saved);
+    let all = r.fixture_sheet(false, false, 0).unwrap();
+    assert_eq!(all["rows"].as_array().unwrap().len(), 24);
+    assert_eq!(all["total"], 24);
+    assert_eq!(
+        r.fixture_sheet_page(false, false, 1, 0).unwrap()["rows"],
+        json!([])
+    );
+    let bar = Profile::loads(include_str!("../../profiles/generic-bar-12-rgb.json")).unwrap();
+    r.add_type("bar-12-rgb", bar).unwrap();
+    run(
+        &mut r,
+        0,
+        &["patch 31 bar-12-rgb 9.1", "Fixture 31.1 31.10"],
+    );
+    let cells = r.fixture_sheet(true, false, 0).unwrap();
+    let numbers: Vec<_> = cells["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["number"].as_str().unwrap())
+        .collect();
+    assert_eq!(numbers, ["31.1", "31.10"]);
+}
+
+#[test]
+fn matrix_group_history_restores_and_fixed_override_stays_separate() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "Group 201 Reference At 30",
+            "Store Cue 1",
+            "clear",
+            "Fixture 8 At 25",
+            "Store Cue 2",
+            "clear",
+            "Fixture 9",
+            "cyan 40",
+            "Store Cue 3",
+            "clear",
+            "Group 201 Reference At 80",
+            "store 2 only",
+            "clear",
+            "Fixture 2 At 25",
+            "Store Cue 3",
+            "clear",
+            "Fixture None",
+        ],
+    );
+    let before = r.show();
+    let sheet = r.track_matrix(1, "list", "family-all", "both", 0).unwrap();
+    let units = sheet["units"].as_array().unwrap();
+    let group = units
+        .iter()
+        .position(|u| u["kind"] == "group" && u["number"] == "201" && u["attribute"] == "dimmer")
+        .unwrap();
+    assert_eq!(units[group]["editable"], false);
+    let at = |cue: usize, col: usize| {
+        sheet["cues"][cue]["set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e[0] == col)
+            .map(|e| e[1].clone())
+    };
+    assert_eq!(at(0, group), Some(json!({"constant":19661})));
+    assert_eq!(at(1, group), Some(json!({"constant":52428})));
+    assert_eq!(at(2, group), Some(json!({"constant":19661})));
+    let fixed = units
+        .iter()
+        .position(|u| u["kind"] == "fixture" && u["number"] == "2" && u["attribute"] == "dimmer")
+        .unwrap();
+    assert_eq!(at(2, fixed), Some(json!(16384)));
+    let detail = r.group_sheet(1).unwrap();
+    let boundary = detail["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["cue"] == "3" && row["shield"] == true)
+        .unwrap();
+    assert_eq!(boundary["intent"], json!({"constant":19661}));
+    assert!(boundary["fixed"].as_array().unwrap().contains(&json!("2")));
+    assert!(units
+        .iter()
+        .any(|u| u["attribute"] == "cyan" && u["number"] == "9"));
+    assert_eq!(r.show(), before);
+    run(
+        &mut r,
+        0,
+        &["Fixture 4 Thru 6", "Store Group 201", "Fixture None"],
+    );
+    let remap = r.track_matrix(1, "list", "dimmer", "both", 0).unwrap();
+    let columns = remap["units"].as_array().unwrap();
+    assert!(columns
+        .iter()
+        .any(|u| u["kind"] == "group" && u["id"] == units[group]["id"]));
+    assert!(columns.iter().any(|u| u["number"] == "4"));
+    assert!(columns.iter().any(|u| u["number"] == "2"));
+    assert!(!columns.iter().any(|u| u["number"] == "1"));
+}
+
+#[test]
+fn matrix_pages_selection_and_family_are_explicit() {
+    let mut r = four();
+    run(&mut r, 0, &["Fixture 1 3"]);
+    let selected = r
+        .track_matrix(1, "selected", "family-colour", "fixtures", 0)
+        .unwrap();
+    assert!(selected["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|u| u["number"] == "1" || u["number"] == "3"));
+    assert!(selected["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|u| lumora_engine::cues::group_of(u["attribute"].as_str().unwrap()) == "colour"));
+    let all = r
+        .track_matrix(1, "all", "family-all", "fixtures", 0)
+        .unwrap();
+    let two = r
+        .track_matrix(1, "all", "family-all", "fixtures", 1)
+        .unwrap();
+    assert_eq!(all["units"].as_array().unwrap().len(), 200);
+    assert!(all["more"].as_u64().unwrap() > 0);
+    let ids = |v: &Value| {
+        v["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| format!("{} {}", u["id"], u["attribute"]))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert!(ids(&all).is_disjoint(&ids(&two)));
+    assert_eq!(
+        all["cues"].as_array().unwrap().len(),
+        two["cues"].as_array().unwrap().len()
+    );
+    assert!(r.track_matrix(1, "bogus", "dimmer", "fixtures", 0).is_err());
+    run(&mut r, 0, &["Fixture None"]);
+    assert_eq!(
+        r.track_matrix(1, "selected", "dimmer", "fixtures", 0)
+            .unwrap()["total"],
+        0
+    );
+}
+
+#[test]
+fn matrix_reads_and_edits_real_500_cue_show_without_touching_other_fixtures() {
+    let cues: Vec<_> = (1..=500).map(|cue| {
+        let changes: Vec<_> = match cue {
+            1 => (1..=24).flat_map(|n| ["cyan","pan"].map(move |a|
+                json!({"fixture":format!("iforte-ltx-{n:02}"),"attribute":a,"value":26214}))).collect(),
+            250 => ["cyan","pan"].map(|a|json!({"fixture":"iforte-ltx-20","attribute":a,"value":52428})).to_vec(),
+            300 => vec![json!({"fixture":"iforte-ltx-01","attribute":"cyan","value":26214})],
+            500 => vec![json!({"fixture":"iforte-ltx-20","attribute":"cyan","value":null})],
+            _ => Vec::new(),
+        };
+        json!({"id":format!("cue-{cue}"),"number":cue.to_string(),"block":false,"changes":changes})
+    }).collect();
+    let mut r = open(&json!(cues).to_string());
+    let before = r.show();
+    let matrix = r
+        .track_matrix(1, "list", "family-all", "fixtures", 0)
+        .unwrap();
+    assert_eq!(matrix["cues"].as_array().unwrap().len(), 500);
+    assert_eq!(matrix["units"].as_array().unwrap().len(), 48);
+    assert_eq!(matrix["cues"][249]["set"].as_array().unwrap().len(), 2);
+    assert_eq!(matrix["cues"][299]["set"].as_array().unwrap().len(), 1);
+    assert_eq!(matrix["cues"][499]["set"][0][1], Value::Null);
+    assert_eq!(r.show(), before);
+    // Exactly the explicit members of a nonconsecutive compact selection.
+    run(&mut r, 0, &["in 250 cyan 30 only for 1 3"]);
+    let after = r.track_matrix(1, "list", "cyan", "fixtures", 0).unwrap();
+    let values = |cue: usize| {
+        after["cues"][cue]["set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    after["units"][e[0].as_u64().unwrap() as usize]["number"]
+                        .as_str()
+                        .unwrap(),
+                    e[1].clone(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(values(249).get("1"), Some(&json!(19661)));
+    assert_eq!(values(249).get("3"), Some(&json!(19661)));
+    assert_eq!(values(249).get("20"), Some(&json!(52428)));
+    assert!(!values(249).contains_key("2"));
+    assert_eq!(values(250).get("1"), Some(&json!(26214)));
+    assert_eq!(values(250).get("3"), Some(&json!(26214)));
+}

@@ -511,6 +511,76 @@ passed. For the optional browser smoke test, build the desk and run
 replacement fixture; the remap was correctly refused. The revised browser
 test chooses explicit storage layers, refocuses the replacement fixtures and
 checks the remapped cue's dry output, including its fixed fixture. The Rust
-tests also cover both the safe refusal and the compatible remap. The revised
-browser run must pass in CI before approval. No real DMX or physical hardware
+tests also cover both the safe refusal and the compatible remap. Step 12 was approved and merged in PR #508. No real DMX or physical hardware
 was tested.
+
+
+### Sheet read models (Step 13, draft)
+
+- `GET /track/LIST/ATTRIBUTE` retains its existing set triples and adds stable
+  column IDs and per-cue `sources` pairs (column index, typed link), including
+  direct palettes, indirect palette links via presets, and group reference intent.
+- `GET /sheet/fixtures/all/values` or `selected/values`: physical and virtual
+  attributes by fixture and cell, actual output value, current programmer value
+  (or null), physical range, selection and stable ID. Replace `values` with
+  `sources` for engine source explanations and programmer links.
+- `GET /sheet/groups/LIST`: authored rules in the current programmer and the
+  chosen cue list, current member numbers, group identity, attribute, recipe
+  intent and tracking shield indication. It does not convert fixture data.
+- The new endpoints are read-only and use the requesting user's seat. Fixture
+  rows are capped at 200 (64 with source details); the group view at 200 rules.
+  `more` reports omitted rows. The fixture view provides profile attributes, not a complete effect parameter editor. Source
+  explanations and output are sampled separately, not frame-atomic.
+- Tracking filters compute state across the complete cue list. Changes only
+  compares effective numeric values, and source identity when Sources is on.
+  Stored only includes explicit unchanged values and blocks. A selected edit
+  range may not span hidden cues; use All cues first. The ordinary tracking
+  scope still determines how an edit propagates after the selected cues.
+- Compact fixture rows compare displayed values, programmer values, fixture
+  type and visible source labels. Their member selection is a fixture selection,
+  not a new group reference. Only consecutive whole fixture numbers collapse
+  to a range; cells are exact strings.
+
+
+#### Paged tracking matrix and sheet interaction
+
+- `GET /sheet/track/LIST/SCOPE/SELECTOR/KIND/PAGE` is read-only. SCOPE:
+  `auto` (current selection or list), `selected` (empty means empty),
+  `list` (fixtures stored in the list), or `all` (all patched fixtures).
+  SELECTOR: one attribute name including an effect parameter, or
+  `family-all`, `family-dimmer`, `family-position`, `family-colour`,
+  `family-beam`. KIND: `fixtures`, `groups`, `both`.
+  PAGE starts at 0, each page contains at most 200 columns, and returns
+  `total`, `page_size`, `more`. Every cue remains in the response even
+  when it has no stored values for the page.
+- Fixture columns are exact fixture/cell IDs with attribute and physical
+  metadata; group columns are stable logical group IDs with recipe intent.
+  A group value is the authored constant/fan/link/effect intent, not the
+  actual level of every member. Logical tracking uses the same authored
+  rule history as the editor, including blocks and shield restore/release.
+  The fixture columns reflect compiled cue changes, including fixed
+  overrides. Cue fade timing is available when explicitly stored.
+- Compact tracking matches fixture type, displayed attribute set, exact
+  values, physical range and stored/tracked history over *all* cues in the
+  displayed page (including hidden cues); with Sources on it also compares
+  source identity. Expansion replaces combined edit targets with individual
+  ones. Compact group membership is a display range, never a merger of
+  separate authored group identities. Compact matching is page-local.
+- Tracking edits operate on the exact unique fixture numbers represented
+  by the chosen columns, in numeric fixture/cell order, and require one
+  editable attribute and a contiguous full cue range. Group columns and
+  effect parameter values are read-only here; select a group reference
+  from its header and use the normal programmer and Store/Update commands
+  for authored group changes. Mixed-attribute rectangles can be inspected
+  but not assigned one ambiguous value. Changing a selected source or
+  mapping may invalidate a stale selection. Tracking still propagates
+  beyond the displayed range only according to the operator's explicit
+  tracking scope.
+- Fixture and group sheets accept an optional final `/PAGE` segment
+  (`/sheet/fixtures/all/sources/0`, `/sheet/groups/1/0`).
+  Existing URLs return page zero. Group rows include `covered`, `fixed`,
+  `overlap` and `missing` member/cell numbers from the existing compiled
+  state, not a separate renderer. Group shields describe the restored
+  recipe or an explicit release. Group filtering applies to the loaded
+  page; use the page navigation for more rules. Fixture rows include
+  virtual profile attributes; effect editing remains in the effect tools.

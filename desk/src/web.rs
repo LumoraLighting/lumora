@@ -42,7 +42,7 @@ const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 26] = [
+const FILES: [(&str, &str, &str); 27] = [
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
@@ -51,6 +51,7 @@ const FILES: [(&str, &str, &str); 26] = [
     ("/press.js", SCRIPT, include_str!("../ui/press.js")),
     ("/apps.js", SCRIPT, include_str!("../ui/apps.js")),
     ("/why.js", SCRIPT, include_str!("../ui/why.js")),
+    ("/sheets.js", SCRIPT, include_str!("../ui/sheets.js")),
     ("/track.js", SCRIPT, include_str!("../ui/track.js")),
     ("/macros.js", SCRIPT, include_str!("../ui/macros.js")),
     ("/keys.js", SCRIPT, include_str!("../ui/keys.js")),
@@ -108,6 +109,11 @@ pub enum Call {
     Why(String),
     /// The track sheet of a list, by its id, for an attribute.
     Track(u64, String),
+    TrackMatrix(u64, String, String, String, usize),
+    FixtureSheet(bool, bool),
+    FixtureSheetPage(bool, bool, usize),
+    GroupSheet(u64),
+    GroupSheetPage(u64, usize),
     /// What the timeline with this id holds.
     Timeline(String),
     /// The light now with the values of the programmer with this number on top.
@@ -297,6 +303,11 @@ fn only_reads(call: &Call) -> bool {
                 | Call::Shows
                 | Call::Why(_)
                 | Call::Track(..)
+                | Call::TrackMatrix(..)
+                | Call::FixtureSheet(..)
+                | Call::FixtureSheetPage(..)
+                | Call::GroupSheet(_)
+                | Call::GroupSheetPage(..)
                 | Call::Timeline(_)
                 | Call::Picture(_)
                 | Call::ExportMvr
@@ -682,7 +693,7 @@ fn needed(method: &str, path: &str) -> Option<Option<Right>> {
         ("GET", "/state" | "/actions" | "/changes" | "/mvr") => look,
         ("GET", _) if path.starts_with("/state?since=") => look,
         ("GET", _)
-            if ["/why/", "/track/", "/programmer/", "/timeline/"]
+            if ["/why/", "/track/", "/programmer/", "/timeline/", "/sheet/"]
                 .iter()
                 .any(|p| path.starts_with(p)) =>
         {
@@ -974,6 +985,62 @@ fn respond(
             match path["/programmer/".len()..].parse() {
                 Ok(number) => result(handle(Ask::Call(Call::Picture(number)))),
                 Err(_) => refuse("404 Not Found"),
+            }
+        }
+        ["GET", path, _] if path.starts_with("/sheet/fixtures/") => {
+            match &path["/sheet/fixtures/".len()..] {
+                "all/values" => result(handle(Ask::Call(Call::FixtureSheet(false, false)))),
+                "all/sources" => result(handle(Ask::Call(Call::FixtureSheet(false, true)))),
+                "selected/values" => result(handle(Ask::Call(Call::FixtureSheet(true, false)))),
+                "selected/sources" => result(handle(Ask::Call(Call::FixtureSheet(true, true)))),
+                other => {
+                    let parts: Vec<_> = other.split('/').collect();
+                    match parts.as_slice() {
+                        [scope @ ("all" | "selected"), view @ ("values" | "sources"), page] => {
+                            match page.parse() {
+                                Ok(page) => result(handle(Ask::Call(Call::FixtureSheetPage(
+                                    *scope == "selected",
+                                    *view == "sources",
+                                    page,
+                                )))),
+                                Err(_) => refuse("404 Not Found"),
+                            }
+                        }
+                        _ => refuse("404 Not Found"),
+                    }
+                }
+            }
+        }
+        ["GET", path, _] if path.starts_with("/sheet/groups/") => {
+            let asked = &path["/sheet/groups/".len()..];
+            if let Some((list, page)) = asked.split_once('/') {
+                match (list.parse(), page.parse()) {
+                    (Ok(list), Ok(page)) => {
+                        result(handle(Ask::Call(Call::GroupSheetPage(list, page))))
+                    }
+                    _ => refuse("404 Not Found"),
+                }
+            } else {
+                match asked.parse() {
+                    Ok(list) => result(handle(Ask::Call(Call::GroupSheet(list)))),
+                    Err(_) => refuse("404 Not Found"),
+                }
+            }
+        }
+        ["GET", path, _] if path.starts_with("/sheet/track/") => {
+            let parts: Vec<_> = path["/sheet/track/".len()..].split('/').collect();
+            match parts.as_slice() {
+                [list, scope, selector, kind, page] => match (list.parse(), page.parse()) {
+                    (Ok(list), Ok(page)) => result(handle(Ask::Call(Call::TrackMatrix(
+                        list,
+                        (*scope).into(),
+                        (*selector).into(),
+                        (*kind).into(),
+                        page,
+                    )))),
+                    _ => refuse("404 Not Found"),
+                },
+                _ => refuse("404 Not Found"),
             }
         }
         ["GET", path, _] if path.starts_with("/track/") => {

@@ -253,22 +253,23 @@ Keep the existing order of work. These steps refine the operator workflow after 
    - Each palette has an Apply Mode: Reference or Absolute. Absolute copies only resolved values into the programmer; Reference keeps the link. Changing the setting affects future applications, not existing stored data. A zoom palette at 80 can therefore be used without storing a palette reference in a preset.
    - Group selection normally expands to individual fixtures. A visible reference mode instead stores the group itself. Both kinds of data may coexist in one programmer, preset or cue. Effects follow the group's order and distribution when its membership changes. Fixed touring fixtures remain unchanged when the local rig is remapped. Explicit fixture data overrides group data per attribute; overlapping group values use recorded order.
    - Store only a chosen selection and attribute family from a programmer into a palette or preset, leaving the other data untouched. When storing a reference-mode palette, replace the stored subset with its reference without changing the output.
-   - LUM-259 exact decimal preset and palette identifiers, canonical comparison and stable IDs (draft #507).
-   - LUM-260 four independent palette registers and value families (draft #507).
-   - LUM-261 direct and indirect stable palette value references (draft #507).
-   - LUM-262 Reference and Absolute apply modes (draft #507).
-   - LUM-263 selected-family store, propagation, palette marks, whole-reference-group palette store, cue/list and unused recipe preset trash/restore (draft #507).
-   - LUM-264–266 authored group rules, mixed fixture/group presets and cues, remap, normal and bounded tracking, overlapping group shields, whole blocks and cue parts, and fixed-to-group preview/convert (partial; see API.md and #507 for the remaining acceptance work).
-   - LUM-267 effect and spatial redistribution, library grouping/index/count, chase and four-to-six fixture remap (draft #507).
-   - LUM-268 operator commands, saved and partially bound action migration and shared actions (partial).
-   - LUM-269 canvas palettes with explicit storage layer and Apply Mode, keyboard and Companion 0.5; API view test and browser smoke script (revised browser acceptance pending CI).
-   - LUM-270 integrated two-group touring, live-cue remap, format, scope, recovery and loopback backup takeover tests (draft #507; full final CI and browser acceptance remain).
-   - LUM-271 API/handover documentation (draft until acceptance).
+   - LUM-259 exact decimal preset and palette identifiers, canonical comparison and stable IDs (merged via #508).
+   - LUM-260 four independent palette registers and value families (merged via #508).
+   - LUM-261 direct and indirect stable palette value references (merged via #508).
+   - LUM-262 Reference and Absolute apply modes (merged via #508).
+   - LUM-263 selected-family store, propagation, palette marks, whole-reference-group palette store, cue/list and unused recipe preset trash/restore (merged via #508).
+   - LUM-264–266 authored group rules, mixed fixture/group presets and cues, remap, normal and bounded tracking, overlapping group shields, whole blocks and cue parts, and fixed-to-group preview/convert (merged with documented limitations; see API.md).
+   - LUM-267 effect and spatial redistribution, library grouping/index/count, chase and four-to-six fixture remap (merged via #508).
+   - LUM-268 operator commands, saved and partially bound action migration and shared actions (merged with documented limitations).
+   - LUM-269 canvas palettes with explicit storage layer and Apply Mode, keyboard and Companion 0.5; API view test and browser smoke script (merged via #508).
+   - LUM-270 integrated two-group touring, live-cue remap, format, scope, recovery and loopback backup takeover tests (merged via #508).
+   - LUM-271 API/handover documentation (merged via #508).
 13. **Sheets.** Done when a programmer can find and change the relevant data in a 500-cue show without reading hundreds of identical cells.
    - Fixture Sheet with fixtures down and attributes across; Group Sheet for dynamic group data; MA2-inspired Tracking Sheet with cues down and fixtures/groups across. All keyboard accessible, also usable with mouse and touch.
    - Show actual values, palette/preset names and the source of each value, including effects and tracked data.
    - Tracking Sheet filters: all cues, changes only (hide cues with no changes for the selected fixtures and attributes), stored only (including explicit unchanged values), selected fixtures and attribute family. Combine filters. Edit selected cells and cue ranges with explicit tracking scope or cue-only behaviour, extending LUM-080–085.
    - Compact View in the sheets combines fixtures with identical displayed data even if their numbers are not consecutive. Example: fixtures 1–25 are green at position A; fixture 20 becomes blue at position B. Show two entries, `1 Thru 19 + 21 Thru 25` and `20`. Expand to individual fixtures, select all fixtures in a compact entry, and merge entries again when their data matches. Only displayed attributes determine grouping; retain source distinctions when source display is selected. This is a view, never a conversion into a group reference.
+   - LUM-272–278 (#509 / draft PR #510): typed source and fixture/cell identities, paged Fixture and Group Sheets, group intent and compiled override inspection, paged fixture/group Tracking Sheet with single-attribute or full-family columns, cue filters and compact fixture histories. Stable range edits expand only the explicitly displayed fixture columns of one editable attribute; logical group columns and effect parameters are inspection-only, with their normal programmer commands available separately. Group membership expands without combining distinct reference identities. Remaining: final CI/browser and show-scale acceptance; see API.md for display boundaries and unsupported direct edits.
 14. **Programmers and the lighting designer.** Done when two programmers can work while a designer follows both and adjusts an assigned colour without interrupting either.
    - Extend LUM-073 and LUM-183–203: several independent named programmers per user (at least ten in the acceptance scenario), each with its own selection, values and state. Switching the editing target must not change stage output. Activate, pause, clear, store and merge independently; show which sources win.
    - Programming groups combine the live view of several operators without merging their programmers. A Lighting Designer View shows selected fixtures, values, palettes, presets, unsaved changes, cue, output and timing, with individual or combined views and Compact View. Show overlapping sources and the winner.

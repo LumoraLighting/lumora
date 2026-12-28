@@ -6595,6 +6595,270 @@ impl Runner {
         track::view(&self.editor, list, attribute)
     }
 
+    pub fn track_matrix(
+        &self,
+        list: u64,
+        scope: &str,
+        selector: &str,
+        kind: &str,
+        page: usize,
+    ) -> Result<Value, String> {
+        track::matrix(&self.editor, list, scope, selector, kind, page)
+    }
+
+    /// A bounded, read-only snapshot of actual fixture output and the current
+    /// user's own programmer. Cell identities and fixture numbers stay strings.
+    pub fn fixture_sheet(
+        &self,
+        selected: bool,
+        sources: bool,
+        now_us: i64,
+    ) -> Result<Value, String> {
+        self.fixture_sheet_page(selected, sources, 0, now_us)
+    }
+
+    pub fn fixture_sheet_page(
+        &self,
+        selected: bool,
+        sources: bool,
+        page: usize,
+        now_us: i64,
+    ) -> Result<Value, String> {
+        let Answer::Values { output, .. } = self.link.ask(Ask::Values, now_us)? else {
+            return Err(ODD.into());
+        };
+        let details = if sources {
+            Some((self.look(now_us)?, self.running(now_us)?))
+        } else {
+            None
+        };
+        let selection: BTreeSet<&str> =
+            self.editor.selection().iter().map(String::as_str).collect();
+        let hand = self.editor.hands().0.get(&self.editor.hand());
+        let mut rows = Vec::new();
+        let mut columns = BTreeMap::new();
+        let mut total = 0;
+        let limit = if sources { 64 } else { track::MOST };
+        let start = page.checked_mul(limit).ok_or("page too large")?;
+        let end = start.saturating_add(limit);
+        for (number, unit) in self.editor.patch() {
+            let id = &unit.fixture;
+            let Some(profile) = self.editor.profile(id) else {
+                continue;
+            };
+            let mut cells = BTreeMap::<Option<u64>, Vec<_>>::new();
+            for actual in profile.names() {
+                let (name, cell) = cells::plain(actual);
+                let row_id = cells::id(id, cell);
+                if selected
+                    && !selection.contains(id.as_str())
+                    && !selection.contains(row_id.as_str())
+                {
+                    continue;
+                }
+                cells.entry(cell).or_default().push((name, actual));
+            }
+            let first = total;
+            total += cells.len();
+            if cells.is_empty() || total <= start || first >= end {
+                continue;
+            }
+            let why_rows = if let Some((look, running)) = &details {
+                if rows.len() < limit {
+                    let Answer::Why(all) = self.link.ask(Ask::Why(id.clone()), now_us)? else {
+                        return Err(ODD.into());
+                    };
+                    why::view(
+                        &self.editor,
+                        look,
+                        (id, None),
+                        &all,
+                        (running, self.left_out()),
+                    )
+                    .into_iter()
+                    .filter_map(|row| Some((row["attribute"].as_str()?.to_owned(), row)))
+                    .collect::<BTreeMap<_, _>>()
+                } else {
+                    BTreeMap::new()
+                }
+            } else {
+                BTreeMap::new()
+            };
+            for (i, (cell, attrs)) in cells.into_iter().enumerate() {
+                if first + i < start || first + i >= end {
+                    continue;
+                }
+                let row_id = cells::id(id, cell);
+                let mut values = BTreeMap::new();
+                for (name, actual) in attrs {
+                    columns.insert(name.clone(), group_of(&name));
+                    let entry = hand.and_then(|h| h.values.get(&(id.clone(), actual.to_owned())));
+                    let mut data = json!({
+                        "value": output.get(id, actual).map(u64::from).or_else(|| profile.default(actual)),
+                        "physical": profile.physical(actual).map(why::physical),
+                        "programmer": entry.map(|e| e.value),
+                    });
+                    if let Some(w) = why_rows.get(actual) {
+                        data["sources"] = w["sources"].clone();
+                        data["then"] = w["then"].clone();
+                    }
+                    if sources {
+                        if let Some(link) = entry.and_then(|e| e.preset.as_deref()) {
+                            data["programmer_source"] = track::source(
+                                self.editor.show(),
+                                &(id.clone(), actual.to_owned()),
+                                link,
+                            );
+                        }
+                    }
+                    values.insert(name, data);
+                }
+                let called = cell.map_or_else(|| number.to_string(), |c| format!("{number}.{c}"));
+                rows.push(json!({"id": &row_id, "number": called, "type": unit.kind,
+                    "selected": selection.contains(row_id.as_str()) || selection.contains(id.as_str()),
+                    "values": values}));
+            }
+        }
+        let attributes: Vec<_> = columns
+            .into_iter()
+            .map(|(name, family)| json!({"name": name, "family": family}))
+            .collect();
+        Ok(
+            json!({"rows": rows, "attributes": attributes, "more": total.saturating_sub(end), "total":total,"page":page,"page_size":limit,"programmer": self.editor.hand()}),
+        )
+    }
+
+    /// Show authored group recipes instead of confusing their compiled fixture
+    /// values with the group reference. No mutation or re-resolution here.
+    pub fn group_sheet(&self, list: u64) -> Result<Value, String> {
+        self.group_sheet_page(list, 0)
+    }
+
+    pub fn group_sheet_page(&self, list: u64, page: usize) -> Result<Value, String> {
+        let show = self.editor.show();
+        let cues = &show.lists.get(&list).ok_or("the list is gone")?.cues;
+        let recipes = &show.group_recipes;
+        let mut rows = Vec::new();
+        let mut total = 0;
+        let start = page.checked_mul(track::MOST).ok_or("page too large")?;
+        let end = start.saturating_add(track::MOST);
+        let mut last_compiled: Option<(String, lumora_engine::cues::State)> = None;
+        let hand = self.editor.hands().0.get(&self.editor.hand());
+        let mut push = |cue: Option<&str>, id: &str, shield: bool, restore: Option<&str>| {
+            let Some(rule) = recipes.rules.get(id) else {
+                return;
+            };
+            let Some(group) = show.groups.get(&rule.group) else {
+                return;
+            };
+            let at = total;
+            total += 1;
+            if at < start || at >= end {
+                return;
+            }
+            let members: Vec<_> = group
+                .holds
+                .iter()
+                .filter_map(|id| self.editor.number(id))
+                .collect();
+            let source_id = if shield { restore } else { Some(id) };
+            let intent = source_id
+                .and_then(|id| recipes.rules.get(id))
+                .map(|r| &r.value);
+            // Inspect the authoritative compiled state at this cue. Do not
+            // synthesize member output or flatten a recipe into fixtures.
+            if let Some(c) = cue {
+                if last_compiled.as_ref().is_none_or(|(old, _)| old != c) {
+                    last_compiled = cues.state_at(c).ok().map(|state| (c.into(), state));
+                }
+            }
+            let compiled = cue.and_then(|c| {
+                last_compiled
+                    .as_ref()
+                    .filter(|(old, _)| old == c)
+                    .map(|(_, state)| state)
+            });
+            let mut covered = BTreeSet::new();
+            let mut fixed = BTreeSet::new();
+            let mut overlap = BTreeSet::new();
+            let mut missing = BTreeSet::new();
+            for member in &group.holds {
+                let (unit, cell) =
+                    cells::from_id(member).map_or((member.as_str(), None), |(u, c)| (u, Some(c)));
+                let Some(profile) = self.editor.profile(unit) else {
+                    continue;
+                };
+                let whole = rig::takes(profile, &rule.attribute);
+                let places: Vec<_> = if cell.is_none() && !whole {
+                    self.editor.cells(unit).iter().copied().map(Some).collect()
+                } else {
+                    vec![cell]
+                };
+                let mut supported = false;
+                for cell in places {
+                    let actual = cells::of(&rule.attribute, cell);
+                    if !rig::takes(profile, &actual) {
+                        continue;
+                    }
+                    supported = true;
+                    let key = (unit.to_owned(), actual);
+                    let link = if let Some(compiled) = compiled {
+                        compiled.get(&key).map(|(_, c)| cues.link_in(c, &key))
+                    } else {
+                        hand.and_then(|h| h.values.get(&key))
+                            .map(|e| e.preset.clone())
+                    };
+                    let number = self
+                        .editor
+                        .number(&cells::id(unit, cell))
+                        .unwrap_or_else(|| member.clone());
+                    match link {
+                        Some(Some(ref active))
+                            if source_id.is_some_and(|id| recipes.same_target(id, active)) =>
+                        {
+                            covered.insert(number);
+                        }
+                        Some(Some(ref active)) if recipes.rules.contains_key(active) => {
+                            overlap.insert(number);
+                        }
+                        Some(_) => {
+                            fixed.insert(number);
+                        }
+                        None => {
+                            missing.insert(number);
+                        }
+                    }
+                }
+                if !supported {
+                    missing.insert(self.editor.number(member).unwrap_or_else(|| member.clone()));
+                }
+            }
+            rows.push(json!({
+                "id": id, "cue": cue.and_then(|c|cues.number(c).ok()), "group_id": rule.group,
+                "group": group.about.number, "name": group.about.name,
+                "members": members, "attribute": rule.attribute, "intent": intent,
+                "source": source_id.map(|id| track::source(show, &(String::new(), rule.attribute.clone()), id)),
+                "covered":covered,"fixed":fixed,"overlap":overlap,"missing":missing,
+                "shield": shield,
+            }));
+        };
+        for id in hand.into_iter().flat_map(|h| &h.recipes) {
+            push(None, id, false, None);
+        }
+        for cue in cues.order() {
+            let data = recipes.cue_data(list, &cue);
+            for id in data.ids {
+                push(Some(&cue), &id, false, None);
+            }
+            for (id, shield) in data.shields {
+                push(Some(&cue), &id, true, shield.restore.as_deref());
+            }
+        }
+        Ok(
+            json!({"rows": rows, "more":total.saturating_sub(end),"total":total,"page":page,"page_size":track::MOST,"programmer": self.editor.hand()}),
+        )
+    }
+
     fn why_text(&self, words: &str, now_us: i64) -> Result<String, String> {
         let words: Vec<&str> = words.split_whitespace().collect();
         let (which, only) = match words[..] {
@@ -7119,6 +7383,7 @@ impl Runner {
             });
             json!({
                 "name": name,
+                "family": group_of(name),
                 "physical": physical.map(why::physical),
                 "offset": offset.map(|(by, _)| by),
                 "offset_mixed": offset.is_some_and(|(_, mixed)| mixed),
