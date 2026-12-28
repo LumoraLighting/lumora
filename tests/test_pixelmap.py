@@ -191,6 +191,117 @@ class PixelMapTests(unittest.TestCase):
         _, _, status = Session(lambda: "new-process").step(settings, RIG, 0)
         self.assertFalse(status["armed"])
 
+    def test_follow_fixed_world_bounds_and_lease(self):
+        session = Session()
+        mapping = {"strips": [{"targets": [{"id": "rgb"}],
+                               "follow": {"center": [10, 0, 0], "span": 4}}],
+                   "layers": config()["layers"]}
+        settings = {"mapping": mapping}
+        _, _, status = session.step(settings, RIG, 0)
+        source = status["geometry"]
+        self.assertEqual(source["ids"], ["rgb"])
+        self.assertFalse(source["ready"])
+        # Early arm cannot start itself when a valid placement arrives.
+        settings["_session_arm"] = status["arm"]
+        _, _, status = session.step(settings, RIG, .01)
+        self.assertNotEqual(status["arm"], settings["_session_arm"])
+        frame = {"token": source["token"], "publisher": "a" * 32,
+                 "seq": 0, "places": [["rgb", 8, 0, 0]]}
+        settings["_session_geometry"] = frame
+        _, _, status = session.step(settings, RIG, .05)
+        self.assertTrue(status["geometry"]["ready"])
+        self.assertFalse(status["armed"])
+        settings["_session_arm"] = status["arm"]
+        _, wanted, status = session.step(settings, RIG, .1)
+        self.assertTrue(status["armed"])
+        self.assertEqual(wanted["rgb", "red"], 65535)
+        self.assertEqual(status["preview"][0][:3], [0, .5, .5])
+        session.accepted(wanted)
+        # A competing publisher cannot take over a lease.
+        settings["_session_geometry"] = {**frame, "seq": 1, "publisher": "b" * 32,
+                                         "places": [["rgb", 12, 0, 0]]}
+        msg, wanted, status = session.step(settings, RIG, .2)
+        self.assertEqual(msg["Set"], {"values": [], "gone": []})
+        settings["_session_geometry"] = {**frame, "seq": 1, "places": [["rgb", 12, 0, 0]]}
+        _, wanted, status = session.step(settings, RIG, .3)
+        self.assertEqual(wanted["rgb", "blue"], 65535)
+        self.assertEqual(status["preview"][0][:3], [1, .5, .5])
+        session.accepted(wanted)
+        # Leaving the authored world cube is black, not re-normalized.
+        settings["_session_geometry"] = {**frame, "seq": 2, "places": [["rgb", 13, 0, 0]]}
+        _, wanted, status = session.step(settings, RIG, .4)
+        self.assertEqual(set(wanted.values()), {0})
+        session.accepted(wanted)
+        # Repeated/stale placement expires even while the UI is absent.
+        msg, wanted, status = session.step(settings, RIG, 1.7)
+        self.assertFalse(status["armed"])
+        self.assertFalse(status["geometry"]["ready"])
+        self.assertEqual(len(msg["Set"]["gone"]), 3)
+        self.assertEqual(wanted, {})
+        settings["_session_geometry"] = {**frame, "seq": 3}
+        _, wanted, status = session.step(settings, RIG, 1.8)
+        self.assertFalse(status["armed"])
+        self.assertEqual(wanted, {})
+
+    def test_follow_and_video_both_required_and_bad_placement_releases(self):
+        session = Session()
+        settings = {"mapping": {"strips": [{"targets": [{"id": "rgb"}],
+                     "follow": {"center": [0, 0, 0], "span": 1}}],
+                     "layers": [{"kind": "stream"}]}}
+        _, _, status = session.step(settings, RIG, 0)
+        frame = {"token": status["geometry"]["token"], "publisher": "a" * 32,
+                 "seq": 0, "places": [["rgb", 0, 0, 0]]}
+        settings["_session_geometry"] = frame
+        _, _, status = session.step(settings, RIG, .1)
+        self.assertTrue(status["geometry"]["ready"])
+        self.assertFalse(status["source"]["ready"])
+        settings["_session_arm"] = status["arm"]
+        _, _, status = session.step(settings, RIG, .2)
+        self.assertFalse(status["armed"])
+        settings["_session_frame"] = {"token": status["source"]["token"], "publisher": "b" * 32,
+            "seq": 0, "raster": {"width": 1, "height": 1,
+                                 "rgba": base64.b64encode(bytes((255, 0, 0, 255))).decode()}}
+        _, _, status = session.step(settings, RIG, .3)
+        settings["_session_arm"] = status["arm"]
+        _, wanted, status = session.step(settings, RIG, .4)
+        self.assertTrue(status["armed"])
+        session.accepted(wanted)
+        settings["_session_geometry"] = {**frame, "seq": 1, "places": []}
+        msg, wanted, status = session.step(settings, RIG, .5)
+        self.assertFalse(status["armed"])
+        self.assertEqual(len(msg["Set"]["gone"]), 3)
+        self.assertTrue(status["source"]["ready"])
+        self.assertFalse(status["geometry"]["ready"])
+
+    def test_spectra_multichannel_calibrated_cell_and_validation(self):
+        rig = [{"id": "six", "number": 1, "kind": "six-colour",
+                "attributes": ["red.1", "green.1", "blue.1", "white.1", "amber.1", "lime.1", "dimmer.1", "pan", "uv.1"]}]
+        matrix = {"red": [.5, 0, 0], "green": [0, .4, 0], "blue": [0, 0, .9],
+                  "white": [.1, .2, .3], "amber": [.4, .2, 0], "lime": [0, .4, .1]}
+        calibration = {"revision": 1, "matrix": matrix, "reached": [True, False, True]}
+        mapping = {"strips": [{"targets": [{"id": "six", "first": 1, "count": 1}]}],
+                   "layers": [{"kind": "solid", "a": [1, .5, 0, 0]}],
+                   "types": {"six-colour": {"spectra": calibration}}}
+        values, _ = render(make_plan(mapping, rig), 0)
+        self.assertEqual(values["six", "red.1"], 32768)
+        self.assertEqual(values["six", "amber.1"], 32768)
+        self.assertEqual(values["six", "lime.1"], 13107)
+        self.assertEqual(len(values), 6)
+        for bad in ({"pan": [0, 0, 0]}, {"uv": [0, 0, 0]}, {"red": [1, 1, 0]}):
+            broken = copy.deepcopy(mapping)
+            broken["types"]["six-colour"]["spectra"]["matrix"].update(bad)
+            with self.assertRaises(ValueError):
+                make_plan(broken, rig)
+        broken = copy.deepcopy(mapping)
+        del broken["types"]["six-colour"]["spectra"]["matrix"]["amber"]
+        with self.assertRaises(ValueError):
+            make_plan(broken, rig)
+        # Calibrated source samples are linearized from encoded sRGB bytes.
+        mapping["layers"] = [{"kind": "raster", "raster": {"width": 1, "height": 1,
+            "rgba": base64.b64encode(bytes((128, 0, 0, 255))).decode()}}]
+        values, _ = render(make_plan(mapping, rig), 0)
+        self.assertEqual(values["six", "red.1"], 7073)
+
     def test_video_lease_requires_fresh_source_and_explicit_rearm(self):
         session = Session()
         mapping = {"strips": [{"targets": [{"id": "rgb"}]}],

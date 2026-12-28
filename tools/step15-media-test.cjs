@@ -65,7 +65,7 @@ test("FFT separates a synthetic test tone and bounds silent analysis",()=>{
   assert(analyzeAudio([pulse],8000).transients.some(t=>t>.3&&t<.65));
 });
 const geoHtml=fs.readFileSync(path.join(__dirname,"../plugins/pixelmap/map.html"),"utf8");
-const {placedStrip,resamplePath,svgPoints}=vm.runInNewContext(geoHtml.match(/<script id="geometry-model">([\s\S]*?)<\/script>/)[1]+";({placedStrip,resamplePath,svgPoints})");
+const {placedStrip,resamplePath,svgPoints}=vm.runInNewContext(geoHtml.match(/<script id="geometry-model">([\s\S]*?)<\/script>/)[1]+";({placedStrip,resamplePath,svgPoints})",{TextEncoder});
 const plain=x=>JSON.parse(JSON.stringify(x));
 test("only selected RGB fixtures enter a uniformly normalized stable-ID mapping",()=>{
   const geometry=[{id:"a",number:1,selected:true,place:{x:-2,y:0,z:2}},
@@ -75,6 +75,9 @@ test("only selected RGB fixtures enter a uniformly normalized stable-ID mapping"
   const strip=placedStrip(geometry,[{id:"a",whole:true},{id:"b",whole:true},{id:"c",whole:false},{id:"d",whole:true}]);
   assert.deepEqual(plain(strip),{targets:[{id:"a"},{id:"b"}],points:[[0,.25,.5],[1,.75,.5]]});
   assert.throws(()=>placedStrip(geometry,[]));
+  const follow=placedStrip(geometry,[{id:"a",whole:true},{id:"b",whole:true}],true);
+  assert.deepEqual(plain(follow),{targets:[{id:"a"},{id:"b"}],follow:{center:[0,1,2],span:4}});
+  assert.equal(placedStrip(geometry,[{id:"a",whole:true}],true).follow.span,1);
 });
 test("drawn and SVG paths preserve distance, aspect and depth",()=>{
   const path=[[0,0,.4],[1,0,.4],[1,1,.4]];

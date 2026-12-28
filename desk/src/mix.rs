@@ -135,6 +135,68 @@ pub fn mix(lamp: &LampData, target: &Grid, fader: f64) -> Result<Mix, String> {
     })
 }
 
+/// A fixed linear-sRGB to emitter basis for pixel mapping, built from the same
+/// measured spectra and nearest-colour/brightest solver as Spectra. No made-up
+/// target spectrum: sRGB defines XYZ, not a spectral power distribution.
+/// The three primaries share a luminance scale, chosen so their sum does not
+/// clip any emitter. Out-of-gamut primaries are projected and reported.
+pub fn pixel_primaries(lamp: &LampData) -> Result<(Vec<[f64; 3]>, [bool; 3]), String> {
+    let sources = sources(lamp)?;
+    let primaries = [
+        Xyz {
+            x: 0.4124564,
+            y: 0.2126729,
+            z: 0.0193339,
+        },
+        Xyz {
+            x: 0.3575761,
+            y: 0.7151522,
+            z: 0.1191920,
+        },
+        Xyz {
+            x: 0.1804375,
+            y: 0.0721750,
+            z: 0.9503041,
+        },
+    ];
+    let mut matrix = vec![[0.0; 3]; lamp.emitters().len()];
+    let mut reached = [false; 3];
+    for (column, primary) in primaries.into_iter().enumerate() {
+        let wanted = primary.uv().ok_or("invalid RGB primary")?;
+        let mut levels = most_light(&sources, wanted).unwrap_or_else(|| vec![0.0; sources.len()]);
+        if light(&sources, &levels) <= 0.0 || distance(&sources, &levels, wanted) > REACHED {
+            let (near, pair) = nearest(&sources, wanted);
+            levels = most_light(&sources, near).unwrap_or_else(|| pair.clone());
+            if light(&sources, &levels) < light(&sources, &pair)
+                || distance(&sources, &levels, near) > REACHED
+            {
+                levels = pair;
+            }
+        }
+        let y = light(&sources, &levels);
+        if !y.is_finite() || y <= 0.0 {
+            return Err("a pixel primary cannot be made".into());
+        }
+        reached[column] = distance(&sources, &levels, wanted) <= REACHED;
+        for (source, level) in sources.iter().zip(levels) {
+            matrix[source.place][column] = level.max(0.0) * primary.y / y;
+        }
+    }
+    let peak = matrix
+        .iter()
+        .map(|row| row.iter().sum::<f64>())
+        .fold(0.0, f64::max);
+    if !peak.is_finite() || peak <= 0.0 {
+        return Err("invalid pixel calibration".into());
+    }
+    for row in &mut matrix {
+        for value in row {
+            *value /= peak;
+        }
+    }
+    Ok((matrix, reached))
+}
+
 fn sources(lamp: &LampData) -> Result<Vec<Source>, String> {
     // One scale for all, so that no sum overflows.
     let most = lamp

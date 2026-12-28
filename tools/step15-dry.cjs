@@ -87,8 +87,29 @@ async function main(){
     await wait(450);
     assert(!(await status()).armed&&!(await status()).source.ready);
     assert.equal((await state()).saved,true,"session changes do not dirty saved show");
-    await send({mapping,_session_arm:null,_session_frame:null});
-    await eventually(async()=>{const s=await status();return !s?.error&&s?.pixels===1&&!s.source.required&&!s.armed;}, "static mapping restored");
+    const following={strips:[{targets:[{id:"pixel-one"}],follow:{center:[4,2,6],span:2}}],
+      layers:[{kind:"gradient",axis:"x",a:[1,0,0,0],b:[0,0,1,0]}]};
+    await send({mapping:following,_session_arm:null,_session_frame:null,_session_geometry:null});
+    const geo=await eventually(async()=>{const s=await status();return s?.geometry?.required&&!s.geometry.ready&&s;},"placement lease required");
+    const place=(seq,x)=>({token:geo.geometry.token,publisher:"c".repeat(32),seq,places:[["pixel-one",x,2,6]]});
+    await send({_session_geometry:place(0,3)});
+    const positioned=await eventually(async()=>{const s=await status();return s?.geometry?.ready&&!s.armed&&s;},"placement preview");
+    await send({_session_arm:positioned.arm,_session_geometry:place(1,3)});
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===0&&s.units[0].levels.yellow===65535;},"placement left endpoint");
+    await send({_session_geometry:place(2,5)});
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===65535&&s.units[0].levels.yellow===0;},"placement right endpoint");
+    desk.stdin.write("save\n");
+    await eventually(()=>Boolean(JSON.parse(fs.readFileSync(file,"utf8")).plugins?.pixelmap?.mapping?.strips?.[0]?.follow),"follow bounds saved");
+    assert(!Object.keys(JSON.parse(fs.readFileSync(file,"utf8")).plugins.pixelmap).some(k=>k.startsWith("_session_")));
+    await eventually(async()=>{const s=await state();return !s.parts?.pixelmap?.shows?.armed&&!s.parts?.pixelmap?.shows?.geometry?.ready&&s.units[0].levels.magenta===before.magenta&&s.units[0].levels.yellow===before.yellow;},"expired placement releases dry output");
+    assert.equal((await state()).saved,true,"placement samples do not dirty saved show");
+    const calibrated={...mapping,types:{[(await status()).rig[0].kind]:{spectra:{revision:1,reached:[true,true,true],matrix:{cyan:[.5,0,0],magenta:[0,.5,0],yellow:[0,0,.5],white:[.1,.2,.3]}}}}};
+    await send({mapping:calibrated,_session_arm:null,_session_geometry:null});
+    const cal=await eventually(async()=>{const s=await status();return !s?.error&&!s.geometry.required&&s.arm!==positioned.arm&&s;},"calibrated mapping validated");
+    await send({_session_arm:cal.arm});
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===32767&&s.units[0].levels.magenta===49151&&s.units[0].levels.white===13107;},"calibrated dry RGBW output");
+    await send({mapping,_session_arm:null,_session_frame:null,_session_geometry:null});
+    await eventually(async()=>{const s=await status();return !s?.error&&s?.pixels===1&&!s.source.required&&!s.geometry.required&&!s.armed&&s.arm!==cal.arm;}, "static mapping restored");
     const policy=(await fetch(base+"/part/reference-media/transport")).headers.get("content-security-policy");
     assert(policy.includes("media-src blob:")&&policy.includes("default-src 'none'")&&!policy.includes("connect-src"));
     if(process.argv.includes("--browser")){
@@ -111,6 +132,21 @@ async function main(){
       assert.deepEqual(geometryDraft.strips,[{targets:[{id:"pixel-one"}],points:[[.5,.5,.5]]}]);
       await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
       await eventually(async()=>{const s=await status();return !s?.error&&s?.preview?.[0]?.[0]===.5&&!s.armed;},"placed mapping validated");
+      await pixel.locator("#mapping").fill(JSON.stringify({...following,strips:[]}));
+      await pixel.getByRole("button",{name:"Follow selected placed fixtures"}).click();
+      const followDraft=JSON.parse(await pixel.locator("#mapping").inputValue());
+      assert.deepEqual(followDraft.strips,[{targets:[{id:"pixel-one"}],follow:{center:[4,2,6],span:1}}]);
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await pixel.getByRole("button",{name:"Start placement tracking"}).click();
+      await eventually(async()=>Boolean((await status())?.geometry?.ready),"browser placement source");
+      await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+      await eventually(async()=>Boolean((await status())?.armed),"browser placement output armed");
+      desk.stdin.write("place 1 4.5 2 6\n");
+      await eventually(async()=>{const p=await status();return p?.armed&&p.preview[0][0]===1;},"moving fixture updates source without refit");
+      await pixel.getByRole("button",{name:"Stop tracking"}).click();
+      await eventually(async()=>{const p=await status();return !p?.armed&&!p.geometry.ready;},"browser stops placement output");
+
+      await pixel.locator("#mapping").fill(JSON.stringify(geometryDraft));
       await pixel.getByText("Local video source",{exact:true}).click();
       await pixel.getByRole("button",{name:"Add video layer"}).click();
       await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
@@ -125,6 +161,15 @@ async function main(){
       await pixel.locator("#mapping").fill(JSON.stringify(mapping));
       await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
       await eventually(async()=>{const s=await status();return !s?.error&&!s.source.required;},"static preview restored");
+      await pixel.locator("#calibration").setInputFiles({name:"synthetic-calibration.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify({types:calibrated.types}))});
+      await eventually(async()=>Boolean(JSON.parse(await pixel.locator("#mapping").inputValue()).types),"browser imports matching calibration");
+      const preCalibration=(await status()).arm;
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await eventually(async()=>{const s=await status();return s.arm!==preCalibration&&!s.error;},"browser calibration validated");
+      await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+      await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.white===13107;},"browser calibrated output");
+      await pixel.getByRole("button",{name:"Release output"}).click();
+
       await media.locator('#files').setInputFiles([
         {name:"Silence A.wav",mimeType:"audio/wav",buffer:wav()},
         {name:"Silence B.wav",mimeType:"audio/wav",buffer:wav()}

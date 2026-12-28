@@ -21,10 +21,11 @@
   <button id="append">Add strip/grid</button><label>Add local image layer <input id="image" type="file" accept="image/png,image/jpeg,image/webp"></label>
 </div>
 <div class="row"><label>View <select id="projection"><option value="xy">Top (XY)</option><option value="xz">Front (XZ)</option><option value="yz">Side (YZ)</option></select></label>
-  <button id="placed">Add selected placed fixtures</button><button id="drawPath">Draw strip</button><button id="finishPath" disabled>Finish path</button><button id="cancelPath" disabled>Cancel path</button>
+  <button id="placed">Add selected placed fixtures</button><button id="follow">Follow selected placed fixtures</button><button id="drawPath">Draw strip</button><button id="finishPath" disabled>Finish path</button><button id="cancelPath" disabled>Cancel path</button>
   <label>SVG strip path <input id="svgPath" type="file" accept=".svg,image/svg+xml"></label>
-  <label>Draft depth <input id="depth" type="number" min="0" max="1" step=".01" value=".5"></label>
+  <label>Load Spectra calibration <input id="calibration" type="file" accept=".json,application/json"></label><label>Draft depth <input id="depth" type="number" min="0" max="1" step=".01" value=".5"></label>
 </div>
+<div class="row"><button id="startGeometry" disabled>Start placement tracking</button><button id="stopGeometry" disabled>Stop tracking</button><span id="geometryStatus" role="status">No followed fixtures</span></div>
 <details><summary>Local video source</summary>
   <div class="row"><button id="addStream">Add video layer</button><label>Choose local video <input id="videoFile" type="file" accept="video/*,.webm,.mp4,.mov"></label>
     <button id="startVideo" disabled>Start video sampling</button><button id="stopVideo" disabled>Stop sampling</button><span id="sourceStatus" role="status">No video layer</span></div>
@@ -35,16 +36,22 @@
   <button id="reload">Reload saved mapping</button><input id="textLayer" aria-label="Text layer" maxlength="24" placeholder="Text layer"><button id="addText">Add text layer</button><small id="message" role="status">Cell 0 uses whole-fixture RGB. Coordinates are normalized 0–1.</small></div>
 <script id="geometry-model">
 "use strict";
-function placedStrip(geometry, catalog){
+function placedStrip(geometry, catalog, follow=false){
   const rgb=new Set(catalog.filter(f=>f.whole).map(f=>f.id));
   const selected=geometry.filter(u=>u.selected&&rgb.has(u.id)&&u.place);
   if(!selected.length||selected.length>512)throw Error("Select 1–512 placed whole-fixture RGB targets");
-  const points=selected.map(u=>["x","y","z"].map(k=>u.place[k]));
+  const points=selected.map(u=>["x","y","z"].map(k=>follow&&Number.isFinite(u.place[k])?+u.place[k].toFixed(6):u.place[k]));
   if(points.some(p=>!p.every(Number.isFinite)))throw Error("Invalid place coordinates");
   const low=[0,1,2].map(k=>Math.min(...points.map(p=>p[k])));
   const high=[0,1,2].map(k=>Math.max(...points.map(p=>p[k])));
   // Uniform fit retains aspect ratios and depth, including flat/point rigs.
   const length=Math.max(...high.map((v,k)=>v-low[k]),.001);
+  if(follow){
+    if(length>100000||points.some(p=>p.some(v=>Math.abs(v)>100000)))throw Error("Selected fixtures exceed supported world bounds");
+    if(selected.length>24||selected.some(u=>new TextEncoder().encode(JSON.stringify(u.id)).length>66))throw Error("Follow supports at most 24 placed fixtures with bounded IDs");
+    // Never refit on movement. A point rig defaults to a one-metre cube.
+    return {targets:selected.map(u=>({id:u.id})),follow:{center:low.map((v,k)=>(v+high[k])/2),span:Math.max(length,1)}};
+  }
   return {targets:selected.map(u=>({id:u.id})),points:points.map(p=>p.map((v,k)=>+(0.5+(v-(low[k]+high[k])/2)/length).toFixed(6)))};
 }
 function resamplePath(path,count){
@@ -80,9 +87,45 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;}
   function tell(text) {$("message").textContent=text;}
   function budget(mapping){
-    const limit=mapping.layers?.some(l=>l.kind==="stream")?6000:7600;
+    const limit=mapping.strips?.some(s=>s.follow)?3000:mapping.layers?.some(l=>l.kind==="stream")?6000:7600;
     if(new TextEncoder().encode(JSON.stringify(mapping)).length>limit)throw Error("Mapping exceeds "+limit+" byte budget");
   }
+  let geometryRun=null,geometryTimer=null;
+  function refreshGeometry(){
+    const source=shows?.geometry;
+    $("startGeometry").disabled=!source?.required||!!source.publisher||dirty||!!geometryRun;
+    $("stopGeometry").disabled=!geometryRun;
+    $("geometryStatus").textContent=source?.required?(source.ready?(geometryRun&&source.publisher===geometryRun.publisher?"Following current desk placement":"A placement source is active"):"Waiting for explicit placement tracking"):"No applied followed fixtures";
+  }
+  function stopGeometry(clear=true){
+    const run=geometryRun;geometryRun=null;
+    clearInterval(geometryTimer);geometryTimer=null;
+    if(clear&&run&&shows?.geometry?.token===run.token&&(!shows.geometry.publisher||shows.geometry.publisher===run.publisher)){
+      lumora.set({_session_geometry:null,_session_arm:null});
+    }
+    refreshGeometry();
+  }
+  function sampleGeometry(){
+    const run=geometryRun,source=shows?.geometry;
+    if(!run)return;
+    if(!source?.required||source.token!==run.token||(source.publisher&&source.publisher!==run.publisher)||dirty){stopGeometry();return;}
+    // Acknowledge the preceding sample before sending the next one.
+    if(run.seq>0&&(source.publisher!==run.publisher||source.seq!==run.seq-1))return;
+    const byId=new Map(geometry.map(u=>[u.id,u.place]));
+    const places=source.ids.map(id=>[id,...["x","y","z"].map(k=>byId.get(id)?.[k])]);
+    if(places.some(row=>row.slice(1).some(v=>!Number.isFinite(v)||Math.abs(v)>100000))){
+      stopGeometry();tell("Placement missing or outside supported bounds; output released.");return;
+    }
+    lumora.set({_session_geometry:{token:run.token,publisher:run.publisher,seq:run.seq++,places:places.map(([id,...p])=>[id,...p.map(v=>+v.toFixed(6))])}});
+  }
+  $("startGeometry").onclick=()=>{
+    const source=shows?.geometry;
+    if(!source?.required||source.publisher||dirty||geometryRun)return;
+    const publisher=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");
+    geometryRun={token:source.token,publisher,seq:0};
+    refreshGeometry();sampleGeometry();if(geometryRun)geometryTimer=setInterval(sampleGeometry,250);
+  };
+  $("stopGeometry").onclick=()=>stopGeometry();
   const video=$("sourceVideo"),sampleCanvas=document.createElement("canvas");
   let videoUrl=null,videoRun=null,timer=null;
   function refreshSource(){
@@ -158,9 +201,9 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     }catch(e){if(videoRun===run){stopVideo();tell(e.message);}}
   };
   $("stopVideo").onclick=()=>stopVideo();
-  addEventListener("pagehide",()=>{stopVideo(false);if(videoUrl)URL.revokeObjectURL(videoUrl);});
+  addEventListener("pagehide",()=>{stopVideo(false);stopGeometry(false);if(videoUrl)URL.revokeObjectURL(videoUrl);});
 
-  editor.addEventListener("input",()=>{dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();refreshSource();});
+  editor.addEventListener("input",()=>{dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();if(geometryRun)stopGeometry();refreshSource();refreshGeometry();});
   $("reload").onclick=()=>{reset(); draw();};
   $("apply").onclick=()=>{
     if(path){tell("Finish or cancel the draft path first.");return;}
@@ -168,13 +211,13 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       const mapping=JSON.parse(editor.value);
       if(!mapping||typeof mapping!=="object"||Array.isArray(mapping))throw Error("Mapping must be an object");
       budget(mapping);
-      stopVideo();
+      stopVideo();stopGeometry();
       dirty=false; saved=mapping;
-      lumora.set({mapping,_session_arm:null,_session_frame:null});
+      lumora.set({mapping,_session_arm:null,_session_frame:null,_session_geometry:null});
       tell("Mapping sent for validation. Output released.");
     } catch (e) {tell(e.message);}
   };
-  $("arm").onclick=()=>{if(shows&&!shows.error&&!dirty&&shows.pixels>0&&(!shows.source?.required||shows.source.ready))lumora.set({_session_arm:shows.arm});};
+  $("arm").onclick=()=>{if(shows&&!shows.error&&!dirty&&shows.pixels>0&&(!shows.source?.required||shows.source.ready)&&(!shows.geometry?.required||shows.geometry.ready))lumora.set({_session_arm:shows.arm});};
   $("disarm").onclick=()=>lumora.set({_session_arm:null});
   $("fixture").onchange=()=>{
     const f=shows?.rig.find(f=>f.id===$("fixture").value);
@@ -205,6 +248,26 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("placed").onclick=()=>{
     try{const strip=placedStrip(geometry,shows?.rig??[]);appendDraft(strip);tell(strip.points.length+" placed RGB fixtures added from current show coordinates. Apply to validate.");}
     catch(e){tell(e.message);}
+  };
+  $("follow").onclick=()=>{
+    try{const strip=placedStrip(geometry,shows?.rig??[],true);appendDraft(strip);tell("Fixed world bounds authored. Apply, then start placement tracking.");}
+    catch(e){tell(e.message);}
+  };
+  $("calibration").onchange=async()=>{
+    const file=$("calibration").files?.[0];$("calibration").value="";
+    if(!file)return;
+    try{
+      if(file.size>8192)throw Error("Calibration file exceeds 8 KiB");
+      const target=shows?.rig.find(f=>f.id===$("fixture").value);
+      if(!target?.kind)throw Error("Select the exact calibrated fixture type first");
+      const data=JSON.parse(await file.text()),entries=Object.entries(data?.types??{});
+      if(entries.length!==1||entries[0][0]!==target.kind||!entries[0][1]?.spectra)throw Error("Calibration is not for the selected fixture type");
+      const spectra=entries[0][1].spectra;
+      const mapping=JSON.parse(editor.value);
+      mapping.types={...mapping.types,[target.kind]:{...mapping.types?.[target.kind],spectra}};
+      budget(mapping);editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
+      tell(spectra.reached?.every(v=>v===true)?"Spectra calibration loaded. Apply to validate.":"Calibration loaded; one or more RGB primaries are outside the measured gamut. Apply to validate.");
+    }catch(error){tell(error.message);}
   };
   function selectedTarget(){
     const f=shows?.rig.find(f=>f.id===$("fixture").value);
@@ -289,13 +352,15 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   function draw(){
     const active=Boolean(shows?.armed);
     $("arm").ariaPressed=active;
-    $("arm").disabled=!shows||Boolean(shows.error)||!shows.pixels||dirty||active||path!==null||(shows.source?.required&&!shows.source.ready);
+    $("arm").disabled=!shows||Boolean(shows.error)||!shows.pixels||dirty||active||path!==null||(shows.source?.required&&!shows.source.ready)||(shows.geometry?.required&&!shows.geometry.ready);
     if(videoRun&&(dirty||shows?.source?.token!==videoRun.token||(shows.source.publisher&&shows.source.publisher!==videoRun.publisher)))stopVideo();
-    refreshSource();
+    if(geometryRun&&(dirty||shows?.geometry?.token!==geometryRun.token||(shows.geometry.publisher&&shows.geometry.publisher!==geometryRun.publisher)))stopGeometry();
+    refreshSource();refreshGeometry();
     $("drawPath").disabled=path!==null;
     $("finishPath").disabled=!path||path.length<2;
     $("cancelPath").disabled=path===null;
     $("placed").disabled=!geometry.some(u=>u.selected&&(shows?.rig??[]).some(f=>f.id===u.id&&f.whole));
+    $("follow").disabled=$("placed").disabled;
     $("status").textContent=shows?(shows.error??(active?"Armed · "+shows.pixels+" pixels":"Preview only · "+shows.pixels+" pixels")):"Waiting for pixelmap";
     const canvas=$("preview"), w=Math.max(1,canvas.clientWidth),h=Math.max(1,canvas.clientHeight), ratio=Math.min(devicePixelRatio||1,2);
     if(canvas.width!==Math.round(w*ratio)||canvas.height!==Math.round(h*ratio)){canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);}

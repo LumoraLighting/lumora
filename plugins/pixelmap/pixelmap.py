@@ -11,6 +11,7 @@ import binascii
 import json
 import math
 import os
+import re
 import secrets
 import socket
 import time
@@ -23,6 +24,9 @@ MAX_STRIPS = 32
 STREAM_SIDE = 16
 STREAM_LEASE = 1.25
 STREAM_MAPPING_BYTES = 6000
+FOLLOW_MAPPING_BYTES = 3000
+MAX_FOLLOW = 24
+WORLD_LIMIT = 100000
 ROLES = ("red", "green", "blue", "white")
 
 
@@ -80,6 +84,9 @@ class Pixel:
     complement: bool
     gamma: float
     max_sum: float
+    follow: tuple | None = None
+    spectra: tuple | None = None
+    inverted: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -101,6 +108,7 @@ class Layer:
 class Plan:
     pixels: tuple
     layers: tuple
+    follow_ids: tuple = ()
 
 
 def channels_for(attributes, inverted, cell):
@@ -130,6 +138,57 @@ def channels_for(attributes, inverted, cell):
         raise ValueError(f"ambiguous white{suffix}")
     result.append(whites[0] if whites else None)
     return tuple(result), complement
+
+
+def additive(name, inverted):
+    """The additive subset of the desk colour attributes; never UV or flags."""
+    kind = re.sub(r"_[0-9]+$", "", name)
+    direct = ("red", "green", "blue", "white", "warm_white", "cool_white",
+              "amber", "lime", "light_blue", "cyan_led", "blue_green",
+              "purple", "pink", "magenta_led", "yellow_led",
+              "red_led", "green_led", "blue_led", "white_led")
+    return (kind in direct or
+            kind in ("cyan", "magenta", "yellow") and inverted or
+            (kind.startswith(("colour_add_", "colour_rgb_"))
+             and re.fullmatch(r"[a-z0-9_]+", kind) is not None))
+
+
+def parse_spectra(raw):
+    obj(raw, ("revision", "matrix", "reached"), ("revision", "matrix", "reached"))
+    integer(raw["revision"], 1, 1)
+    reached = array(raw["reached"], 3, 3)
+    for value in reached:
+        flag(value)
+    matrix = raw["matrix"]
+    if not isinstance(matrix, dict) or not 3 <= len(matrix) <= 16:
+        raise ValueError("Spectra calibration needs 3–16 emitter rows")
+    result = []
+    for name, row in sorted(matrix.items()):
+        if not isinstance(name, str) or not 1 <= len(name) <= 60 or "." in name or not additive(name, True):
+            raise ValueError("Spectra calibration contains a non-additive attribute")
+        coefficients = vector(row, 3)
+        if sum(coefficients) > 1.000000001:
+            raise ValueError("Spectra calibration row exceeds full output")
+        result.append((name, coefficients))
+    if any(not any(row[i] > 0 for _, row in result) for i in range(3)):
+        raise ValueError("Spectra calibration has an empty primary")
+    return tuple(result)
+
+
+def calibrated_channels(matrix, attributes, inverted, cell, required):
+    suffix = "" if cell is None else f".{cell}"
+    available = {}
+    for channel in attributes:
+        if cell is None and "." in channel:
+            continue
+        if cell is not None and not channel.endswith(suffix):
+            continue
+        name = channel[:-len(suffix)] if suffix else channel
+        if additive(name, channel in inverted):
+            available[name] = channel
+    if set(available) != {name for name, _ in matrix} or not set(required) - {None} <= set(available.values()):
+        raise ValueError("Spectra calibration does not match all additive attributes for the target")
+    return tuple(available[name] for name, _ in matrix)
 
 
 def targets(items, rig):
@@ -167,8 +226,9 @@ def parse_raster(raw_image, side=32):
 
 class FrameLease:
     """One explicit, session-bound source. Re-reading a frame is not a heartbeat."""
-    def __init__(self, token):
+    def __init__(self, token, field="raster", parse=lambda raw: parse_raster(raw, STREAM_SIDE)):
         self.token_factory = token
+        self.field, self.parse = field, parse
         self.reset()
 
     def reset(self):
@@ -195,9 +255,9 @@ class FrameLease:
         if type(seq) is not int or not self.sequence < seq <= 2**53 - 1:
             return False
         try:
-            obj(raw, ("token", "publisher", "seq", "raster"),
-                ("token", "publisher", "seq", "raster"))
-            frame = parse_raster(raw["raster"], STREAM_SIDE)
+            fields = ("token", "publisher", "seq", self.field)
+            obj(raw, fields, fields)
+            frame = self.parse(raw[self.field])
         except (ValueError, TypeError):
             if self.publisher is not None:
                 self.reset()
@@ -213,6 +273,18 @@ class FrameLease:
                 "seq": self.sequence if required else -1}
 
 
+def parse_places(raw, ids):
+    """Complete, ordered world-space coordinates for the current plan only."""
+    places = array(raw, len(ids), len(ids))
+    result = {}
+    for entry, unit in zip(places, ids):
+        row = array(entry, 4, 4)
+        if row[0] != unit:
+            raise ValueError("unexpected placement target")
+        result[unit] = vector(row[1:], 3, -WORLD_LIMIT, WORLD_LIMIT)
+    return result
+
+
 def make_plan(mapping, raw_rig):
     obj(mapping, ("strips", "layers", "types"), ("strips", "layers"))
     rig = {u["id"]: u for u in raw_rig}
@@ -223,15 +295,25 @@ def make_plan(mapping, raw_rig):
     for name, config in types.items():
         if not isinstance(name, str) or not 1 <= len(name) <= 64:
             raise ValueError("invalid fixture-type name")
-        obj(config, ("gamma", "max_sum"))
+        obj(config, ("gamma", "max_sum", "spectra"))
         kinds[name] = (num(config.get("gamma", 1), .1, 5),
-                       num(config.get("max_sum", 4), 0, 4))
-    pixels, used = [], set()
+                       num(config.get("max_sum", 4), 0, 4),
+                       parse_spectra(config["spectra"]) if "spectra" in config else None)
+    pixels, used, follow_ids = [], set(), set()
     for strip in array(mapping["strips"], 1, MAX_STRIPS):
         obj(strip, ("targets", "origin", "end", "columns", "serpentine",
-                    "reverse", "rotate", "mirror_x", "mirror_y", "points"), ("targets",))
+                    "reverse", "rotate", "mirror_x", "mirror_y", "points", "follow"), ("targets",))
         ordered = targets(strip["targets"], rig)
-        explicit = None
+        explicit, follow = None, None
+        if "follow" in strip:
+            if set(strip) != {"targets", "follow"} or any(cell is not None for _, cell in ordered):
+                raise ValueError("follow uses whole fixtures and fixed world bounds only")
+            frame = obj(strip["follow"], ("center", "span"), ("center", "span"))
+            follow = (vector(frame["center"], 3, -WORLD_LIMIT, WORLD_LIMIT),
+                      num(frame["span"], .001, WORLD_LIMIT))
+            follow_ids.update(unit for unit, _ in ordered)
+            if len(follow_ids) > MAX_FOLLOW or any(len(json.dumps(unit, ensure_ascii=False).encode()) > 66 for unit in follow_ids):
+                raise ValueError("follow supports at most 24 placed fixtures with bounded IDs")
         if "points" in strip:
             if set(strip) - {"targets", "points"}:
                 raise ValueError("explicit points cannot be combined with grid transforms")
@@ -262,11 +344,17 @@ def make_plan(mapping, raw_rig):
             x, y = {0: (x, y), 90: (1 - y, x), 180: (1 - x, 1 - y),
                     270: (y, 1 - x)}[rotate]
             xyz = explicit[index] if explicit is not None else tuple(a + (b - a) * t for a, b, t in zip(origin, end, (x, y, z)))
+            if follow is not None:
+                xyz = (.5, .5, .5)
             info = rig[unit]
-            channels, complement = channels_for(frozenset(info["attributes"]),
-                                                 frozenset(info.get("inverted", [])), cell)
-            gamma, cap = kinds.get(info.get("kind"), (1., 4.))
-            pixels.append(Pixel(unit, cell, xyz, channels, complement, gamma, cap))
+            attributes = frozenset(info["attributes"])
+            inverted = frozenset(info.get("inverted", []))
+            channels, complement = channels_for(attributes, inverted, cell)
+            gamma, cap, matrix = kinds.get(info.get("kind"), (1., 4., None))
+            if matrix is not None:
+                channels = calibrated_channels(matrix, attributes, inverted, cell, channels)
+            pixels.append(Pixel(unit, cell, xyz, channels, complement, gamma, cap, follow,
+                                matrix, inverted))
             if len(pixels) > MAX_PIXELS:
                 raise ValueError(f"at most {MAX_PIXELS} pixels")
     layers = []
@@ -297,16 +385,17 @@ def make_plan(mapping, raw_rig):
         layers.append(Layer(kind, a, b, axis, scale, speed, width,
                             num(layer.get("opacity", 1), 0, 1),
                             choice(layer.get("blend", "over"), ("over", "add", "multiply", "max")), mask, raster))
-    if any(layer.kind == "stream" for layer in layers):
-        if len(json.dumps(mapping, separators=(",", ":"), ensure_ascii=False).encode()) > STREAM_MAPPING_BYTES:
-            raise ValueError(f"stream mappings must fit within {STREAM_MAPPING_BYTES} bytes")
+    if follow_ids or any(layer.kind == "stream" for layer in layers):
+        limit = FOLLOW_MAPPING_BYTES if follow_ids else STREAM_MAPPING_BYTES
+        if len(json.dumps(mapping, separators=(",", ":"), ensure_ascii=False).encode()) > limit:
+            raise ValueError(f"live source mappings must fit within {limit} bytes")
     # Explicit bound also for a single transaction with both values and gone.
     if sum(c is not None for p in pixels for c in p.channels) > MAX_KEYS:
         raise ValueError("too many destination attributes")
-    return Plan(tuple(pixels), tuple(layers))
+    return Plan(tuple(pixels), tuple(layers), tuple(sorted(follow_ids)))
 
 
-def sample(layer, xyz, seconds, source=None):
+def sample(layer, xyz, seconds, source=None, linear=False):
     if layer.kind in ("raster", "stream"):
         raster = source if layer.kind == "stream" else layer.raster
         if raster is None:
@@ -317,7 +406,10 @@ def sample(layer, xyz, seconds, source=None):
         row = min(h - 1, math.floor((1 - xyz[1]) * h))
         at = (row * w + col) * 4
         r, g, b, alpha = raw[at:at + 4]
-        return (r / 255, g / 255, b / 255, 0.), alpha / 255
+        rgb = tuple(v / 255 for v in (r, g, b))
+        if linear:
+            rgb = tuple(v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in rgb)
+        return (*rgb, 0.), alpha / 255
     if layer.kind == "solid":
         return layer.a, 1.
     if layer.kind == "gradient":
@@ -330,29 +422,46 @@ def sample(layer, xyz, seconds, source=None):
     return tuple(a + (b - a) * mix for a, b in zip(layer.a, layer.b)), 1.
 
 
-def render(plan, seconds, source=None):
+def render(plan, seconds, source=None, places=None):
     """A 16-bit fixture-attribute frame and a bounded preview, for one explicit time."""
     seconds = num(seconds, -1e12, 1e12)
     values, preview = {}, []
     for pixel in plan.pixels:
         result = (0., 0., 0., 0.)
-        for layer in plan.layers:
+        xyz = pixel.xyz
+        inside = True
+        if pixel.follow is not None:
+            center, span = pixel.follow
+            point = (places or {}).get(pixel.unit)
+            if point is None:
+                inside = False
+            else:
+                world = tuple(.5 + (v - c) / span for v, c in zip(point, center))
+                inside = all(-1e-9 <= v <= 1 + 1e-9 for v in world)
+                xyz = tuple(clamp(v) for v in world)
+        for layer in plan.layers if inside else ():
             if layer.mask:
                 lo, hi, travel, period = layer.mask
                 phase = (seconds % period) / period
                 move = 1 - abs(2 * phase - 1)
                 if any(not a <= x - d * move <= b for x, a, b, d in
-                       zip(pixel.xyz, lo, hi, travel)):
+                       zip(xyz, lo, hi, travel)):
                     continue
-            src, alpha = sample(layer, pixel.xyz, seconds, source)
+            src, alpha = sample(layer, xyz, seconds, source, pixel.spectra is not None)
             blend = {
                 "over": lambda d, s: s, "add": lambda d, s: clamp(d + s),
                 "multiply": lambda d, s: d * s, "max": max,
             }[layer.blend]
             result = tuple(clamp(d + (blend(d, s) - d) * layer.opacity * alpha)
                            for d, s in zip(result, src))
+        # Calibrated types use a linear RGB basis exported from Spectra data.
+        # The white plane is achromatic input, not a bypass of calibration.
+        if pixel.spectra is not None:
+            rgb = tuple(clamp(v + result[3]) for v in result[:3])
+            result = tuple(clamp(sum(v * c for v, c in zip(rgb, row)))
+                           for _, row in pixel.spectra)
         # RGB-only devices get the explicit white component through RGB.
-        if pixel.channels[3] is None:
+        elif pixel.channels[3] is None:
             result = tuple(clamp(v + result[3]) for v in result[:3]) + (0.,)
         corrected = tuple(v ** pixel.gamma for v in result)
         total = sum(corrected)
@@ -360,9 +469,15 @@ def render(plan, seconds, source=None):
         levels = tuple(math.floor(clamp(v * scale) * 65535 + .5) for v in corrected)
         for index, (channel, level) in enumerate(zip(pixel.channels, levels)):
             if channel is not None:
-                values[(pixel.unit, channel)] = 65535 - level if pixel.complement and index < 3 else level
-        r, g, b, w = levels
-        preview.append([*(round(x, 6) for x in pixel.xyz), *(min(65535, v + w) // 257 for v in (r, g, b))])
+                turned = (channel in pixel.inverted if pixel.spectra is not None
+                          else pixel.complement and index < 3)
+                values[(pixel.unit, channel)] = 65535 - level if turned else level
+        if pixel.spectra is not None:
+            colour = tuple(math.floor(clamp(v ** pixel.gamma * scale) * 255) for v in rgb)
+        else:
+            r, g, b, w = levels
+            colour = tuple(min(65535, v + w) // 257 for v in (r, g, b))
+        preview.append([*(round(x, 6) for x in xyz), *colour])
     return values, preview
 
 
@@ -417,6 +532,7 @@ class Session:
         self.was_armed = False
         self.catalogue = []
         self.source = FrameLease(token)
+        self.geometry = FrameLease(token, "places", lambda raw: parse_places(raw, self.plan.follow_ids))
 
     def step(self, settings, rig, seconds):
         mapping = settings.get("mapping")
@@ -425,6 +541,7 @@ class Session:
             self.signature = signature
             self.arm = self.token()
             self.source.reset()
+            self.geometry.reset()
             self.plan = None
             self.error = None
             self.catalogue = rig_summary(rig)
@@ -441,10 +558,14 @@ class Session:
         requires_source = bool(self.plan and any(layer.kind == "stream" for layer in self.plan.layers))
         if requires_source and self.source.step(settings.get("_session_frame"), seconds):
             self.arm = self.token()
-        source_ready = not requires_source or self.source.frame is not None
+        requires_geometry = bool(self.plan and self.plan.follow_ids)
+        if requires_geometry and self.geometry.step(settings.get("_session_geometry"), seconds):
+            self.arm = self.token()
+        source_ready = ((not requires_source or self.source.frame is not None)
+                        and (not requires_geometry or self.geometry.frame is not None))
         if not source_ready and settings.get("_session_arm") == self.arm:
             self.arm = self.token()
-        values, preview = render(self.plan, seconds, self.source.frame) if self.plan else ({}, [])
+        values, preview = render(self.plan, seconds, self.source.frame, self.geometry.frame) if self.plan else ({}, [])
         if self.was_armed and settings.get("_session_arm") != self.arm:
             # Release invalidates the previously accepted capability as well.
             self.arm = self.token()
@@ -461,7 +582,9 @@ class Session:
         self.was_armed = armed
         status = {"arm": self.arm, "armed": armed, "error": self.error,
                   "pixels": len(preview), "preview": preview[:MAX_PIXELS],
-                  "rig": self.catalogue, "source": self.source.status(requires_source)}
+                  "rig": self.catalogue, "source": self.source.status(requires_source),
+                  "geometry": {**self.geometry.status(requires_geometry),
+                               "ids": list(self.plan.follow_ids) if requires_geometry else []}}
         return change, wanted, status
 
     def accepted(self, wanted):

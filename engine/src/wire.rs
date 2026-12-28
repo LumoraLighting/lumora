@@ -66,26 +66,6 @@ pub fn persistent_settings(settings: &Settings) -> Settings {
         .collect()
 }
 
-#[cfg(test)]
-mod session_setting_tests {
-    use super::*;
-
-    #[test]
-    fn only_durable_keys_enter_restart_and_show_snapshots() {
-        let settings = serde_json::json!({
-            "mapping": {"layers": ["stream"]},
-            "_session_frame": {"seq": 12, "raster": "not saved"},
-            "_session_arm": "invalid after restart",
-            "ordinary_session_name": 7
-        });
-        let saved = persistent_settings(settings.as_object().unwrap());
-        assert_eq!(
-            Value::Object(saved),
-            serde_json::json!({"mapping": {"layers": ["stream"]}, "ordinary_session_name": 7})
-        );
-    }
-}
-
 /// Orders that do not name a cue list are for this one, which every show has.
 pub const MAIN: u64 = 1;
 
@@ -1120,5 +1100,26 @@ impl Serialize for Profile {
 impl<'de> Deserialize<'de> for Profile {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Profile::loads(&String::deserialize(d)?).map_err(D::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod session_setting_tests {
+    use super::*;
+
+    #[test]
+    fn only_durable_keys_enter_restart_and_show_snapshots() {
+        let settings = serde_json::json!({
+            "mapping": {"layers": ["stream"]},
+            "_session_frame": {"seq": 12, "raster": "not saved"},
+            "_session_arm": "invalid after restart",
+            "_session_geometry": {"seq": 7, "places": [["pixel", 1, 2, 3]]},
+            "ordinary_session_name": 7
+        });
+        let saved = persistent_settings(settings.as_object().unwrap());
+        assert_eq!(
+            Value::Object(saved),
+            serde_json::json!({"mapping": {"layers": ["stream"]}, "ordinary_session_name": 7})
+        );
     }
 }
