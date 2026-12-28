@@ -36,9 +36,9 @@ use lumora_engine::server::allow;
 use lumora_engine::shown::Shown;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
-    decode, encode, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look, Network, Networks,
-    Origin, Patched, Play, Plugin, Plugins, Readiness, Request, Rhythm, Rights, Settings, Standby,
-    TempoSource, Timing, MAIN,
+    decode, encode, persistent_settings, Address, Answer, Ask, Do, Edit, ListEdit, ListLook, Look,
+    Network, Networks, Origin, Patched, Play, Plugin, Plugins, Readiness, Request, Rhythm, Rights,
+    Settings, Standby, TempoSource, Timing, MAIN,
 };
 use serde_json::{json, Value};
 
@@ -285,6 +285,17 @@ fn to_master(number: u16, what: Rhythm) -> Do {
 /// An engine that speaks the same version never gives another kind of answer.
 /// The settings of one plugin, as text.
 const MAX_SETTINGS: usize = 8 * 1024;
+
+// Reserved session keys belong to the live plugin only, never the saved show,
+// autosave, backup or dirty-state comparison. Filter on import too.
+fn persisted_settings(all: &BTreeMap<String, Settings>) -> BTreeMap<String, Settings> {
+    all.iter()
+        .filter_map(|(name, settings)| {
+            let saved = persistent_settings(settings);
+            (!saved.is_empty()).then_some((name.clone(), saved))
+        })
+        .collect()
+}
 
 const ODD: &str = "the engine gave an answer that does not fit";
 
@@ -1030,7 +1041,7 @@ impl Runner {
         }
         let tempos = std::array::from_fn(|at| show.speed_tempo(at as u16 + 1));
         let pages = std::mem::take(&mut show.pages);
-        let settings = std::mem::take(&mut show.plugins);
+        let settings = persisted_settings(&std::mem::take(&mut show.plugins));
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         static OPENED: AtomicU64 = AtomicU64::new(0);
         let count = OPENED.fetch_add(1, Ordering::Relaxed);
@@ -1851,7 +1862,7 @@ impl Runner {
             show.set_speed_tempo(number, tempo);
         }
         show.pages = self.pages.clone();
-        show.plugins = self.settings.clone();
+        show.plugins = persisted_settings(&self.settings);
         show.hands = self.editor.hands_to_keep();
         show
     }
@@ -1860,7 +1871,7 @@ impl Runner {
         self.saved = self.editor.show().clone();
         self.saved_pages = self.pages.clone();
         self.saved_hands = self.editor.hands().worth();
-        self.saved_settings = self.settings.clone();
+        self.saved_settings = persisted_settings(&self.settings);
     }
 
     /// Another number means that the show may have changed.
@@ -1948,7 +1959,7 @@ impl Runner {
         self.editor.check_recovery(&show)?;
         self.pages = std::mem::take(&mut show.pages);
         self.pages_count += 1;
-        self.settings = std::mem::take(&mut show.plugins);
+        self.settings = persisted_settings(&std::mem::take(&mut show.plugins));
         self.settings_count += 1;
         self.tell_settings();
         let tempos = std::array::from_fn(|at| show.speed_tempo(at as u16 + 1));
@@ -2013,7 +2024,7 @@ impl Runner {
             && self.saved == *self.editor.show()
             && self.saved_pages == self.pages
             && self.saved_hands == self.editor.hands().worth()
-            && self.saved_settings == self.settings
+            && self.saved_settings == persisted_settings(&self.settings)
     }
 
     /// Run one command line. Operator compounds are applied atomically.
@@ -2870,9 +2881,12 @@ impl Runner {
                 Running::Playing => "playing",
             };
             let recording = self.recording.as_ref().filter(|p| p.id == *id);
+            let (numerator, denominator) = holds.rate.per_second();
             let one = json!({
                 "state": state,
                 "at": Timecode::from_frame(holds.rate, player.at.into()).to_string(),
+                "frame": player.at,
+                "seconds": f64::from(player.at) * f64::from(denominator) / f64::from(numerator),
                 // It waits for its timecode track.
                 "waits": player.source != TimeSource::Clock && !player.heard,
                 "recording": recording.map(|p| p.events.len()),
@@ -5832,6 +5846,7 @@ impl Runner {
     /// Change settings of a plugin. Those that are null go.
     pub fn set_settings(&mut self, name: &str, changes: Settings) -> Result<(), String> {
         let mut settings = self.settings.get(name).cloned().unwrap_or_default();
+        let before = persistent_settings(&settings);
         for (key, value) in changes {
             match value {
                 Value::Null => settings.remove(&key),
@@ -5843,11 +5858,16 @@ impl Runner {
                 "the settings of {name} are longer than {MAX_SETTINGS} bytes"
             ));
         }
+        let changed = before != persistent_settings(&settings);
         match settings.is_empty() {
             true => self.settings.remove(name),
             false => self.settings.insert(name.to_string(), settings),
         };
-        self.settings_count += 1;
+        // Changing a session property (for example a sampled video frame)
+        // is not a show edit and must never schedule an autosave/backup.
+        if changed {
+            self.settings_count += 1;
+        }
         self.tell_setting(name)
     }
 
@@ -7558,6 +7578,7 @@ impl Runner {
                 })
             };
             let mut out = json!({
+                "id": id,
                 "number": number,
                 "type": u.kind,
                 "universe": u.universe,

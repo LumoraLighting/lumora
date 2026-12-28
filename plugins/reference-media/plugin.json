@@ -1,0 +1,12 @@
+{
+  "about": "Local rehearsal audio and reference video transport. No lighting output rights.",
+  "may": ["look"],
+  "parts": {
+    "transport": {
+      "name": "Reference media",
+      "about": "Load local audio tracks and reference video, seek and adjust playback speed",
+      "page": "media.html",
+      "size": [760, 550]
+    }
+  }
+}

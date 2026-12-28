@@ -1,0 +1,401 @@
+// Integration smoke: local synthetic RGBW fixture, never --send.
+// Optional --browser tests the actual sandboxed canvas with silent WAV data.
+const assert=require("node:assert/strict");
+const fs=require("node:fs"), os=require("node:os"), path=require("node:path"), net=require("node:net");
+const {spawn}=require("node:child_process");
+const dgram=require("node:dgram");
+const root=path.resolve(__dirname,"..");
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function eventually(fn,description){
+  let last;
+  for(let i=0;i<120;i++){try{last=await fn();if(last)return last;}catch(e){last=e.message;}await wait(100);}
+  throw Error("Timed out: "+description+" ("+JSON.stringify(last)+")");
+}
+async function freePort(){
+  const s=net.createServer();await new Promise(r=>s.listen(0,"127.0.0.1",r));
+  const port=s.address().port;await new Promise(r=>s.close(r));return port;
+}
+async function freeUdpPort(){
+  const socket=dgram.createSocket("udp4");
+  try{
+    await new Promise((resolve,reject)=>{socket.once("error",reject);socket.bind(0,"127.0.0.1",resolve);});
+    return socket.address().port;
+  }finally{socket.close();}
+}
+async function positionPacket(port,packet){
+  const socket=dgram.createSocket("udp4");
+  try{await new Promise((resolve,reject)=>socket.send(Buffer.from(JSON.stringify(packet)),port,"127.0.0.1",e=>e?reject(e):resolve()));}
+  finally{socket.close();}
+}
+function psnChunk(id,body,nested=false){
+  const head=Buffer.alloc(4);head.writeUInt16LE(id,0);head.writeUInt16LE(body.length|(nested?0x8000:0),2);
+  return Buffer.concat([head,body]);
+}
+function psnData(frame,timestamp,id,x,y,z,validity=1){
+  const head=Buffer.alloc(12);head.writeBigUInt64LE(BigInt(timestamp),0);head[8]=2;head[9]=2;head[10]=frame;head[11]=1;
+  const pos=Buffer.alloc(12);[x,y,z].forEach((value,i)=>pos.writeFloatLE(value,i*4));
+  const status=Buffer.alloc(4);status.writeFloatLE(validity);
+  const marker=psnChunk(id,Buffer.concat([psnChunk(0,pos),psnChunk(3,status)]),true);
+  return psnChunk(0x6755,Buffer.concat([psnChunk(0,head),psnChunk(1,marker,true)]),true);
+}
+async function sendPsn(socket,port,raw){
+  await new Promise((resolve,reject)=>socket.send(raw,port,"127.0.0.1",e=>e?reject(e):resolve()));
+}
+function nativeFrame(token,seq,w,h,rgba){
+  const head=Buffer.alloc(48);head.write("LMP1",0,"ascii");Buffer.from(token,"hex").copy(head,4);Buffer.from("f".repeat(32),"hex").copy(head,20);
+  head.writeBigUInt64BE(BigInt(seq),36);head.writeUInt16BE(w,44);head.writeUInt16BE(h,46);
+  return Buffer.concat([head,Buffer.alloc(w*h*4,Buffer.from(rgba))]);
+}
+async function nativeConnection(port){
+  return new Promise((resolve,reject)=>{const socket=net.createConnection({host:"127.0.0.1",port},()=>resolve(socket));socket.once("error",reject);});
+}
+function wav(){
+  // Silence, not music or a downloaded asset. 3 seconds, 1 channel, 8 kHz.
+  const length=48000,b=Buffer.alloc(44+length);
+  b.write("RIFF",0);b.writeUInt32LE(length+36,4);b.write("WAVEfmt ",8);
+  b.writeUInt32LE(16,16);b.writeUInt16LE(1,20);b.writeUInt16LE(1,22);
+  b.writeUInt32LE(8000,24);b.writeUInt32LE(16000,28);b.writeUInt16LE(2,32);
+  b.writeUInt16LE(16,34);b.write("data",36);b.writeUInt32LE(length,40);return b;
+}
+// Authored synthetic solid-red 16x16, 5 fps, 12 seconds, silent VP8/WebM.
+// Generated with ffmpeg lavfi color, contains no third-party media.
+const syntheticVideo=()=>Buffer.from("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","base64");
+async function main(){
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"lumora-step15-")),port=await freePort(),base="http://127.0.0.1:"+port;
+  const rig=path.join(home,"rig"),file=path.join(home,"show.json");
+  fs.mkdirSync(rig);
+  const write=(where,data)=>fs.writeFileSync(where,JSON.stringify(data));
+  write(path.join(rig,"patch.json"),[{fixture:"pixel-one",universe:1,address:1,channels:4}]);
+  write(path.join(rig,"fixtures.json"),{"pixel-one":1});
+  write(path.join(rig,"cues.json"),[]);
+  for(const name of ["pixelmap","reference-media"])fs.cpSync(path.join(root,"plugins",name),path.join(home,"plugins",name),{recursive:true});
+  write(file,{cues:[],groups:{},presets:{},pages:[{id:"test",name:"Step 15",parts:[
+    {type:"plugin:pixelmap/map",x:0,y:0,w:740,h:620},
+    {type:"plugin:reference-media/transport",x:750,y:0,w:790,h:620}
+  ]}]});
+  const bin=process.env.LUMORA_PLAY||path.join(root,"target","debug",process.platform==="win32"?"lumora-play.exe":"lumora-play");
+  const desk=spawn(bin,["--rig",rig,"--profile",path.join(root,"profiles/generic-rgbw.json"),"--cues",file,"--ui",String(port),"--fade","0"],
+    {cwd:root,env:{...process.env,LUMORA_HOME:home},stdio:["pipe","inherit","inherit"]});
+  const done=new Promise((resolve,reject)=>{desk.on("exit",resolve);desk.on("error",reject);});
+  let browser;
+  try{
+    const state=async()=>{const r=await fetch(base+"/state");assert(r.ok);return r.json();};
+    await eventually(async()=>{if(desk.exitCode!==null)throw Error("desk exited");return (await state()).units.length===1;},"startup");
+    desk.stdin.write("plugin pixelmap on\nplugin reference-media on\ntimeline add Demo rate 25\nplace 1 4 2 6\nf 1\n");
+    await eventually(async()=>{const u=(await state()).units[0];return u.id==="pixel-one"&&u.place?.x===4&&u.selected;}, "stable ID, placed fixture and selection");
+    const status=async()=>(await state()).parts?.pixelmap?.shows;
+    await eventually(async()=>{const s=await status();return s?.rig?.[0]?.id==="pixel-one"&&s;},"pixel engine rig");
+    const send=async(set)=>{
+      const r=await fetch(base+"/part",{method:"POST",headers:{"Content-Type":"application/json","Origin":base},body:JSON.stringify({plugin:"pixelmap",set})});
+      const answer=await r.json();assert(r.ok&&!answer.error,JSON.stringify(answer));
+    };
+    const mapping={strips:[{targets:[{id:"pixel-one"}]}],layers:[{kind:"solid",a:[1,.5,0,0]}]};
+    await send({mapping,_session_arm:null});
+    const ready=await eventually(async()=>{const s=await status();return s?.pixels===1&&!s.error&&!s.armed&&s;},"unarmed pixel preview");
+    const before=(await state()).units[0].levels;
+    await send({_session_arm:ready.arm});
+    await eventually(async()=>{const s=await state(),p=s.parts?.pixelmap?.shows;
+      return p?.armed&&s.units[0].levels.magenta===32767&&s.units[0].levels.yellow===65535;},"inverted CMY 16-bit pixel output");
+    assert.equal((await state()).sending,false);
+    desk.stdin.write("save\n");
+    await eventually(()=>Boolean(JSON.parse(fs.readFileSync(file,"utf8")).plugins?.pixelmap?.mapping),"saved mapping");
+    assert(!Object.keys(JSON.parse(fs.readFileSync(file,"utf8")).plugins.pixelmap).some(k=>k.startsWith("_session_")));
+    await send({_session_arm:null});
+    await eventually(async()=>{const s=await state();return !s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.magenta===before.magenta&&s.units[0].levels.yellow===before.yellow;},"release restores prior engine values");
+    // Lease-backed sample source accepts only new session frames and never
+    // resumes output on a cached frame or newly connected source.
+    const streaming={...mapping,renderer:"gpu",layers:[{kind:"stream"}]};
+    await send({mapping:streaming,_session_arm:null,_session_frame:null});
+    const stream=await eventually(async()=>{const s=await status();return s?.source?.required&&!s.source.ready&&s;}, "stream requires active source");
+    assert.equal(stream.renderer.requested,"gpu");
+    assert(["cpu","gpu"].includes(stream.renderer.effective));
+    if(stream.renderer.effective==="cpu")assert.match(stream.renderer.reason,/GPU unavailable|GPU render failed/);
+    const frame=(seq,rgba)=>({token:stream.source.token,publisher:"a".repeat(32),seq,raster:{width:1,height:1,rgba:Buffer.from(rgba).toString("base64")}});
+    await send({_session_frame:frame(0,[0,255,0,255])});
+    const connected=await eventually(async()=>{const s=await status();return s?.source?.ready&&!s.armed&&s;}, "stream preview without arm");
+    await send({_session_arm:connected.arm,_session_frame:frame(1,[0,255,0,255])});
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===65535&&s.units[0].levels.magenta===0;},"live sampled green dry output");
+    await send({_session_frame:frame(2,[255,0,0,255])});
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===0&&s.units[0].levels.magenta===65535;},"fresh sampled red dry output");
+    desk.stdin.write("save\n");
+    await eventually(()=>JSON.parse(fs.readFileSync(file,"utf8")).plugins?.pixelmap?.mapping?.layers?.[0]?.kind==="stream","stream mapping saved");
+    assert(!Object.keys(JSON.parse(fs.readFileSync(file,"utf8")).plugins.pixelmap).some(k=>k.startsWith("_session_")));
+    await eventually(async()=>{const s=await state();return !s.parts?.pixelmap?.shows?.armed&&!s.parts?.pixelmap?.shows?.source?.ready&&s.units[0].levels.magenta===before.magenta&&s.units[0].levels.yellow===before.yellow;},"expired video lease restores underlay");
+    await send({_session_frame:frame(3,[255,0,0,255]),_session_arm:connected.arm});
+    await wait(450);
+    assert(!(await status()).armed&&!(await status()).source.ready);
+    assert.equal((await state()).saved,true,"session changes do not dirty saved show");
+    // Native raw RGBA receiver lives on the same host, outside browser settings.
+    const nativeMapping={...streaming,stream_input:"tcp"};
+    await send({mapping:nativeMapping,_session_arm:null,_session_frame:null,_session_media_receiver:null});
+    const native=await eventually(async()=>{const s=await status();return s?.source?.input==="tcp"&&!s.source.ready&&s;},"native mapping preview");
+    const mediaPort=await freePort();await send({_session_media_receiver:{token:native.source.token,port:mediaPort}});
+    await eventually(async()=>((await status())?.source?.port===mediaPort),"native loopback receiver started");
+    const nativeSock=await nativeConnection(mediaPort);let nativeTimer;
+    try{
+      let seq=0,rgba=[0,255,0,255];const raw=nativeFrame(native.source.token,seq++,256,256,rgba);
+      nativeSock.write(raw.subarray(0,4096));await wait(300);assert(!(await status()).source.ready,"partial native frame cannot arm");
+      nativeSock.write(raw.subarray(4096));
+      nativeTimer=setInterval(()=>nativeSock.write(nativeFrame(native.source.token,seq++,256,256,rgba)),200);nativeTimer.unref();
+      const fresh=await eventually(async()=>{const s=await status();return s?.source?.ready&&s.source.size?.[0]===256&&!s.armed&&s;},"native 256-square preview");
+      await send({_session_arm:fresh.arm});
+      await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===65535&&s.units[0].levels.magenta===0;},"native green dry output");
+      rgba=[255,0,0,255];await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===0&&s.units[0].levels.magenta===65535;},"native red dry output");
+      desk.stdin.write("save\n");await eventually(()=>JSON.parse(fs.readFileSync(file,"utf8")).plugins?.pixelmap?.mapping?.stream_input==="tcp","native source mode persisted");
+      assert(!Object.keys(JSON.parse(fs.readFileSync(file,"utf8")).plugins.pixelmap).some(k=>k.startsWith("_session_")));
+    }finally{clearInterval(nativeTimer);nativeSock.destroy();}
+    await eventually(async()=>{const s=await state();const p=s.parts?.pixelmap?.shows;return !p?.armed&&!p?.source?.ready&&p?.source?.port===null&&s.units[0].levels.magenta===before.magenta&&s.units[0].levels.yellow===before.yellow;},"native disconnect releases engine keys");
+    const following={strips:[{targets:[{id:"pixel-one"}],follow:{center:[4,2,6],span:2}}],
+      layers:[{kind:"gradient",axis:"x",a:[1,0,0,0],b:[0,0,1,0]}]};
+    await send({mapping:following,_session_arm:null,_session_frame:null,_session_geometry:null});
+    const geo=await eventually(async()=>{const s=await status();return s?.geometry?.required&&!s.geometry.ready&&s;},"placement lease required");
+    const place=(seq,x)=>({token:geo.geometry.token,publisher:"c".repeat(32),seq,places:[["pixel-one",x,2,6]]});
+    await send({_session_geometry:place(0,3)});
+    const positioned=await eventually(async()=>{const s=await status();return s?.geometry?.ready&&!s.armed&&s;},"placement preview");
+    await send({_session_arm:positioned.arm,_session_geometry:place(1,3)});
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===0&&s.units[0].levels.yellow===65535;},"placement left endpoint");
+    await send({_session_geometry:place(2,5)});
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===65535&&s.units[0].levels.yellow===0;},"placement right endpoint");
+    desk.stdin.write("save\n");
+    await eventually(()=>Boolean(JSON.parse(fs.readFileSync(file,"utf8")).plugins?.pixelmap?.mapping?.strips?.[0]?.follow),"follow bounds saved");
+    assert(!Object.keys(JSON.parse(fs.readFileSync(file,"utf8")).plugins.pixelmap).some(k=>k.startsWith("_session_")));
+    await eventually(async()=>{const s=await state();return !s.parts?.pixelmap?.shows?.armed&&!s.parts?.pixelmap?.shows?.geometry?.ready&&s.units[0].levels.magenta===before.magenta&&s.units[0].levels.yellow===before.yellow;},"expired placement releases dry output");
+    assert.equal((await state()).saved,true,"placement samples do not dirty saved show");
+    const calibrated={...mapping,types:{[(await status()).rig[0].kind]:{spectra:{revision:1,reached:[true,true,true],matrix:{cyan:[.5,0,0],magenta:[0,.5,0],yellow:[0,0,.5],white:[.1,.2,.3]}}}}};
+    await send({mapping:calibrated,_session_arm:null,_session_geometry:null});
+    const cal=await eventually(async()=>{const s=await status();return !s?.error&&!s.geometry.required&&s.arm!==positioned.arm&&s;},"calibrated mapping validated");
+    await send({_session_arm:cal.arm});
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===32767&&s.units[0].levels.magenta===49151&&s.units[0].levels.white===13107;},"calibrated dry RGBW output");
+    const external={...following,tracking:{"pixel-one":"marker-201"}};
+    await send({mapping:external,_session_arm:null,_session_tracking:null,_session_geometry:null});
+    const tx=await eventually(async()=>{const s=await status();return s?.tracking?.required&&!s.geometry.required&&!s.armed&&s;}, "external tracking mapping");
+    const udpPort=await freeUdpPort();
+    assert.equal(tx.tracking.port,null,"no automatic network listener");
+    await send({_session_tracking:{token:tx.tracking.token,port:udpPort}});
+    await eventually(async()=>{const s=await status();return s.tracking?.port===udpPort&&!s.tracking.ready;},"explicit loopback receiver");
+    const trackingPacket=(seq,x)=>({token:tx.tracking.token,publisher:"d".repeat(32),seq,places:[["marker-201",x,2,6]]});
+    await positionPacket(udpPort,trackingPacket(0,3));
+    const extReady=await eventually(async()=>{const s=await status();return s?.tracking?.ready&&!s.armed&&s;},"external marker preview");
+    await send({_session_arm:extReady.arm});
+    await positionPacket(udpPort,trackingPacket(1,3));
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===0;},"external position arms dry output");
+    await positionPacket(udpPort,trackingPacket(2,5));
+    await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.yellow===0;},"external marker moves mapped color");
+    desk.stdin.write("save\n");
+    await eventually(()=>Boolean(JSON.parse(fs.readFileSync(file,"utf8")).plugins?.pixelmap?.mapping?.tracking),"marker binding saved");
+    assert(!Object.keys(JSON.parse(fs.readFileSync(file,"utf8")).plugins.pixelmap).some(k=>k.startsWith("_session_")));
+    await eventually(async()=>{const s=await status();return !s.armed&&!s.tracking.ready&&s.tracking.port===null;},"lost external tracking releases output and closes receiver");
+    assert.equal((await state()).saved,true,"external position packets do not dirty show");
+    // Real synthetic PSN 2.x unicast packets, pinned to a single local sender.
+    const psnMapping={...following,tracking:{"pixel-one":"201"}};
+    const oldTracking=(await status()).tracking.token;
+    await send({mapping:psnMapping,_session_arm:null,_session_tracking:null,_session_geometry:null});
+    const psnSource=await eventually(async()=>{const s=await status();return s?.tracking?.ids?.[0]==="201"&&s.tracking.token!==oldTracking&&!s.armed&&s;},"numeric PSN marker mapping");
+    const psnPort=await freeUdpPort(),psnSocket=dgram.createSocket("udp4");
+    try{
+      await new Promise((resolve,reject)=>{psnSocket.once("error",reject);psnSocket.bind(0,"127.0.0.1",resolve);});
+      await send({_session_tracking:{token:psnSource.tracking.token,protocol:"psn",interface:"127.0.0.1",sender:"127.0.0.1",group:"",port:psnPort}});
+      await eventually(async()=>{const s=await status();return s.tracking?.port===psnPort&&s.tracking.protocol==="psn"&&!s.tracking.ready;},"explicit PSN unicast receiver");
+      await sendPsn(psnSocket,psnPort,psnData(254,100,201,3,2,6));
+      const psnReady=await eventually(async()=>{const s=await status();return s?.tracking?.ready&&!s.armed&&s;},"PSN marker preview");
+      await send({_session_arm:psnReady.arm});
+      await sendPsn(psnSocket,psnPort,psnData(255,200,201,3,2,6));
+      await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.cyan===0;},"PSN marker arms dry color");
+      await sendPsn(psnSocket,psnPort,psnData(0,300,201,5,2,6));
+      await eventually(async()=>{const s=await state();return s.parts?.pixelmap?.shows?.armed&&s.units[0].levels.yellow===0;},"PSN frame wrap moves color");
+      await sendPsn(psnSocket,psnPort,psnData(1,400,201,5,2,6,0));
+      await eventually(async()=>{const s=await status();return !s.armed&&!s.tracking.ready&&s.tracking.port===null;},"PSN hidden marker closes receiver and releases output");
+    }finally{psnSocket.close();}
+
+    await send({mapping,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null});
+    await eventually(async()=>{const s=await status();return !s?.error&&s?.pixels===1&&!s.source.required&&!s.geometry.required&&!s.tracking.required&&!s.armed&&s.arm!==cal.arm;}, "static mapping restored");
+    const policy=(await fetch(base+"/part/reference-media/transport")).headers.get("content-security-policy");
+    assert(policy.includes("media-src blob:")&&policy.includes("default-src 'none'")&&!policy.includes("connect-src"));
+    if(process.argv.includes("--browser")){
+      const {chromium}=require("playwright");
+      browser=await chromium.launch({headless:true,...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{})});
+      const page=await browser.newPage({viewport:{width:1600,height:900}});
+      const errors=[];page.on("pageerror",e=>errors.push(String(e)));
+      await page.goto(base);
+      const pixel=page.frameLocator('iframe[title="Pixel mapping"]');
+      const media=page.frameLocator('iframe[title="Reference media"]');
+      await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).waitFor();
+      await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+      await eventually(async()=>Boolean((await status())?.armed),"UI arms pixel mapping");
+      await pixel.getByRole("button",{name:"Release output"}).click();
+      await eventually(async()=>!(await status())?.armed,"UI releases");
+      // Author an actual geometry mapping from the selected placed fixture.
+      await pixel.locator("#mapping").fill(JSON.stringify({...mapping,strips:[]}));
+      await pixel.getByRole("button",{name:"Add selected placed fixtures"}).click();
+      const geometryDraft=JSON.parse(await pixel.locator("#mapping").inputValue());
+      assert.deepEqual(geometryDraft.strips,[{targets:[{id:"pixel-one"}],points:[[.5,.5,.5]]}]);
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await eventually(async()=>{const s=await status();return !s?.error&&s?.preview?.[0]?.[0]===.5&&!s.armed;},"placed mapping validated");
+      await pixel.locator("#mapping").fill(JSON.stringify({...following,strips:[]}));
+      await pixel.getByRole("button",{name:"Follow selected placed fixtures"}).click();
+      const followDraft=JSON.parse(await pixel.locator("#mapping").inputValue());
+      assert.deepEqual(followDraft.strips,[{targets:[{id:"pixel-one"}],follow:{center:[4,2,6],span:1}}]);
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await pixel.getByRole("button",{name:"Start placement tracking"}).click();
+      await eventually(async()=>Boolean((await status())?.geometry?.ready),"browser placement source");
+      await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+      await eventually(async()=>Boolean((await status())?.armed),"browser placement output armed");
+      desk.stdin.write("place 1 4.5 2 6\n");
+      await eventually(async()=>{const p=await status();return p?.armed&&p.preview[0][0]===1;},"moving fixture updates source without refit");
+      await pixel.getByRole("button",{name:"Stop tracking"}).click();
+      await eventually(async()=>{const p=await status();return !p?.armed&&!p.geometry.ready;},"browser stops placement output");
+      await pixel.getByText("External position tracking",{exact:true}).click();
+      await pixel.locator("#markerId").fill("marker-201");
+      await pixel.getByRole("button",{name:"Bind selected fixture"}).click();
+      assert.equal(JSON.parse(await pixel.locator("#mapping").inputValue()).tracking["pixel-one"],"marker-201");
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      const browserPort=await freeUdpPort();
+      await pixel.locator("#trackerPort").fill(String(browserPort));
+      await pixel.getByRole("button",{name:"Start receiver"}).click();
+      const browserTracking=await eventually(async()=>{const s=await status();return s.tracking?.port===browserPort&&s;},"browser opens external tracking receiver");
+      let externalSequence=0;
+      const publishPosition=()=>positionPacket(browserPort,{token:browserTracking.tracking.token,publisher:"e".repeat(32),seq:externalSequence++,places:[["marker-201",4,2,6]]});
+      await publishPosition();
+      const positionTimer=setInterval(()=>publishPosition().catch(()=>{}),200);
+      positionTimer.unref();
+      try{
+        await eventually(async()=>Boolean((await status()).tracking?.ready),"browser external position preview");
+        await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+        await eventually(async()=>Boolean((await status()).armed),"browser external position armed");
+        await pixel.getByRole("button",{name:"Stop receiver"}).click();
+        await eventually(async()=>{const s=await status();return !s.armed&&!s.tracking.ready&&s.tracking.port===null;},"browser stops external position output");
+      }finally{clearInterval(positionTimer);}
+      // Author a numeric PSN binding and choose an explicit receiving/source
+      // address in the real browser part, then feed local synthetic packets.
+      await pixel.locator("#markerId").fill("201");
+      await pixel.getByRole("button",{name:"Bind selected fixture"}).click();
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await pixel.locator("#trackerProtocol").selectOption("psn");
+      await pixel.locator("#psnInterface").fill("127.0.0.1");
+      await pixel.locator("#psnSender").fill("127.0.0.1");
+      await pixel.locator("#psnGroup").fill("");
+      const browserPsnPort=await freeUdpPort(), browserPsn=dgram.createSocket("udp4");
+      await pixel.locator("#trackerPort").fill(String(browserPsnPort));
+      await new Promise((resolve,reject)=>{browserPsn.once("error",reject);browserPsn.bind(0,"127.0.0.1",resolve);});
+      let psnTimer;
+      try{
+        await pixel.getByRole("button",{name:"Start receiver"}).click();
+        await eventually(async()=>{const s=await status();return s.tracking?.port===browserPsnPort&&s.tracking.protocol==="psn";},"browser PSN receiver");
+        let counter=0;
+        const publish=()=>{const seq=counter++;return sendPsn(browserPsn,browserPsnPort,psnData(seq%256,100+seq*100,201,4,2,6));};
+        await publish();psnTimer=setInterval(()=>publish().catch(()=>{}),200);psnTimer.unref();
+        await eventually(async()=>Boolean((await status()).tracking?.ready),"browser PSN position preview");
+        await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+        await eventually(async()=>Boolean((await status()).armed),"browser PSN output armed");
+        clearInterval(psnTimer);
+        const seq=counter++;
+        await sendPsn(browserPsn,browserPsnPort,psnData(seq%256,100+seq*100,201,4,2,6,0));
+        await eventually(async()=>{const s=await status();return !s.armed&&!s.tracking.ready&&s.tracking.port===null;},"browser PSN validity loss releases");
+      }finally{clearInterval(psnTimer);browserPsn.close();}
+
+
+
+      await pixel.locator("#mapping").fill(JSON.stringify(geometryDraft));
+      await pixel.getByText("Local video source",{exact:true}).click();
+      await pixel.getByRole("button",{name:"Add video layer"}).click();
+      await pixel.locator("#renderer").selectOption("gpu");
+      assert.equal(JSON.parse(await pixel.locator("#mapping").inputValue()).renderer,"gpu");
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await eventually(async()=>{const s=await status();return s?.source?.required&&!s.source.ready&&!s.armed;},"video layer waits for source");
+      await eventually(async()=>{const s=await status();return s.renderer?.requested==="gpu"&&["cpu","gpu"].includes(s.renderer.effective);},"GPU video renderer selected");
+      // API status can advance before the iframe receives its next state poll.
+      // Wait for the acknowledged selection to be visible, not the previous CPU label.
+      await eventually(async()=>/GPU active|CPU selected|GPU render failed/.test(await pixel.locator("#rendererStatus").textContent()),"GPU selection reflected in browser");
+      await pixel.locator("#videoFile").setInputFiles({name:"Synthetic red.webm",mimeType:"video/webm",buffer:syntheticVideo()});
+      await pixel.getByRole("button",{name:"Start video sampling"}).click();
+      await eventually(async()=>{const s=await status();return s?.source?.ready&&s?.preview?.[0]?.[3]>200&&!s.armed;},"browser video samples red in preview");
+      await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+      await eventually(async()=>Boolean((await status())?.armed),"browser video armed explicitly");
+      await pixel.getByRole("button",{name:"Stop sampling"}).click();
+      await eventually(async()=>{const s=await status();return !s?.armed&&!s.source.ready;},"browser stop releases video output");
+      await pixel.locator("#streamInput").selectOption("tcp");
+      assert.equal(JSON.parse(await pixel.locator("#mapping").inputValue()).stream_input,"tcp");
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await eventually(async()=>{const s=await status();return s?.source?.input==="tcp"&&!s.source.ready;},"browser native input selected");
+      const nativeBrowserPort=await freePort();await pixel.locator("#mediaPort").fill(String(nativeBrowserPort));
+      await pixel.getByRole("button",{name:"Start native receiver"}).click();
+      const nativeBrowser=await eventually(async()=>{const s=await status();return s?.source?.port===nativeBrowserPort&&s;},"browser starts native receiver");
+      const nativeBrowserSock=await nativeConnection(nativeBrowserPort);let seq=0,tcpTimer;
+      try{
+        const publish=()=>nativeBrowserSock.write(nativeFrame(nativeBrowser.source.token,seq++,64,64,[0,0,255,255]));
+        publish();tcpTimer=setInterval(publish,200);tcpTimer.unref();
+        await eventually(async()=>{const s=await status();return s?.source?.ready&&s?.preview?.[0]?.[5]>200&&!s.armed;},"browser native 64-square blue preview");
+        await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+        await eventually(async()=>Boolean((await status()).armed),"browser native arm");
+        await pixel.getByRole("button",{name:"Stop native receiver"}).click();
+        await eventually(async()=>{const s=await status();return !s.armed&&!s.source.ready&&s.source.port===null;},"browser stops native receiver and releases");
+      }finally{clearInterval(tcpTimer);nativeBrowserSock.destroy();}
+      await pixel.locator("#mapping").fill(JSON.stringify(mapping));
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await eventually(async()=>{const s=await status();return !s?.error&&!s.source.required;},"static preview restored");
+      await pixel.locator("#calibration").setInputFiles({name:"synthetic-calibration.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify({types:calibrated.types}))});
+      await eventually(async()=>Boolean(JSON.parse(await pixel.locator("#mapping").inputValue()).types),"browser imports matching calibration");
+      const preCalibration=(await status()).arm;
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await eventually(async()=>{const s=await status();return s.arm!==preCalibration&&!!s.configuration&&!s.error;},"browser calibration validated");
+      await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
+      await eventually(async()=>{const s=await state();const p=s.parts?.pixelmap?.shows;if(p?.armed&&s.units[0].levels.white===13107)return true;throw Error(JSON.stringify({armed:p?.armed,configuration:p?.configuration,white:s.units[0].levels.white,error:p?.error}));},"browser calibrated output");
+      await pixel.getByRole("button",{name:"Release output"}).click();
+
+      await media.locator('#files').setInputFiles([
+        {name:"Silence A.wav",mimeType:"audio/wav",buffer:wav()},
+        {name:"Silence B.wav",mimeType:"audio/wav",buffer:wav()}
+      ]);
+      await eventually(async()=>await media.locator("audio").count()===2&&await media.getByRole("button",{name:"Play",exact:true}).isEnabled(),"silent local media loaded");
+      await media.getByRole("button",{name:"Play",exact:true}).click();
+      await eventually(async()=>await media.locator("audio").first().evaluate(a=>a.currentTime>.1&&!a.paused),"local audio playback");
+      await media.getByRole("button",{name:"Pause",exact:true}).click();
+      assert(await media.locator("audio").first().evaluate(a=>a.paused));
+      await media.getByRole("spinbutton",{name:"Source in"}).first().fill("0.2");
+      await media.getByRole("spinbutton",{name:"Source in"}).first().press("Tab");
+      await media.getByRole("spinbutton",{name:"Source out"}).first().fill("1.5");
+      await media.getByRole("spinbutton",{name:"Source out"}).first().press("Tab");
+      await media.getByRole("button",{name:"Save arrangement"}).click();
+      await eventually(async()=>{const l=(await state()).parts?.["reference-media"]?.settings?.layout;
+        return l?.tracks?.[0]?.trimIn===.2&&l.tracks[0].trimOut===1.5;},"trimmed arrangement persisted as metadata");
+      await media.getByRole("button",{name:"Analyze audio",exact:true}).first().click();
+      await eventually(async()=>{const e=media.getByRole("combobox",{name:"Detected transients"}).first();return await e.isVisible()&&(await e.textContent()).includes("Detected transients (0)");},"silent audio FFT");
+      // Same-device Web Audio mode: two silent files, second mono track on
+      // output channel 2. HTML elements stay paused; playhead uses audio clock.
+      await media.getByRole("spinbutton",{name:"Prepared output start channel"}).nth(1).fill("2");
+      await media.getByRole("spinbutton",{name:"Prepared output start channel"}).nth(1).press("Tab");
+      await media.getByRole("button",{name:"Prepare sample-aligned audio"}).click();
+      await eventually(async()=>(await media.locator("#audioMode").textContent()).includes("Sample-aligned"),"prepared single-device audio graph");
+      await media.getByRole("button",{name:"Stop",exact:true}).click();
+      await media.getByRole("button",{name:"Play",exact:true}).click();
+      await eventually(async()=>{const v=Number(await media.locator("#seek").inputValue());return v>.1&&await media.locator("audio").first().evaluate(a=>a.paused);},"audio-clock playhead progresses");
+      await media.getByRole("button",{name:"Pause",exact:true}).click();
+      const paused=await media.locator("#seek").inputValue();await wait(250);assert.equal(await media.locator("#seek").inputValue(),paused);
+      await media.getByRole("button",{name:"Leave prepared audio"}).click();
+      assert((await media.locator("#audioMode").textContent()).includes("Reference playback"));
+      await media.getByText("OTIO interchange (metadata only)",{exact:true}).click();
+      await media.getByRole("button",{name:"Create OTIO JSON"}).click();
+      const otio=JSON.parse(await media.locator("#otioText").inputValue());
+      assert.equal(otio.OTIO_SCHEMA,"Timeline.1");
+      await media.getByRole("button",{name:"Apply matching OTIO clips"}).click();
+      assert((await media.locator("#message").textContent()).includes("Applied 2 of 2"));
+      const timeline=(await state()).timelines.find(t=>t.name==="Demo");
+      await media.locator("#timeline").selectOption(timeline.id);
+      desk.stdin.write("timeline 1 start\n");
+      await media.getByRole("button",{name:"Follow",exact:true}).click();
+      await eventually(async()=>(await media.locator("#sync").textContent()).includes("playing"),"read-only timeline follow");
+      desk.stdin.write("timeline 1 pause\n");
+      await eventually(async()=>(await media.locator("#sync").textContent()).includes("paused"),"timeline pause");
+      await media.getByRole("button",{name:"Detach",exact:true}).click();
+      await media.getByRole("button",{name:"Remove all",exact:true}).click();
+      assert.equal(await media.locator("audio").count(),0);
+      assert.deepEqual(errors,[]);
+    }
+    console.log("Step 15 dry integration passed.");
+  }finally{
+    if(browser)await browser.close();
+    if(desk.exitCode===null){desk.stdin.end("q!\n");const kill=setTimeout(()=>desk.kill(),3000);await done;clearTimeout(kill);}
+    fs.rmSync(home,{recursive:true,force:true});
+  }
+}
+main().catch(e=>{console.error(e);process.exitCode=1;});

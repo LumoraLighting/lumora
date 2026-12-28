@@ -1,0 +1,143 @@
+// The same pure JavaScript used by the sandboxed media part.
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const vm = require("node:vm");
+const fs = require("node:fs");
+const path = require("node:path");
+const html = fs.readFileSync(path.join(__dirname,"../plugins/reference-media/media.html"),"utf8");
+const script = html.match(/<script id="transport-model">([\s\S]*?)<\/script>/)[1];
+const {ReferenceClock,clipAt,clipRange,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,clipAt,clipRange,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
+test("seek, pause and variable speed do not jump",()=>{
+  const clock=new ReferenceClock();
+  clock.seek(30,0);clock.play(5);
+  assert.equal(clock.at(7),32);
+  clock.speed(.5,7);
+  assert.equal(clock.at(9),33);
+  clock.pause(9);assert.equal(clock.at(100),33);
+  clock.seek(120,100);clock.play(100);assert.equal(clock.at(104),122);
+  clock.speed(2,104);assert.equal(clock.at(105),124);
+  assert.throws(()=>clock.speed(Infinity,105));
+});
+test("audio and video clips share one clock with exact offsets",()=>{
+  const check=(position,offset,length,active,time)=>{
+    const actual=clipAt(position,offset,length);
+    assert.equal(actual.active,active);assert.equal(actual.time,time);
+  };
+  check(5,10,20,false,0);check(10,10,20,true,0);check(15,10,20,true,5);
+  check(30,10,20,false,20);check(100,10,20,false,20);check(5,0,NaN,false,0);
+});
+test("prepared tracks schedule exact source offsets and shared future start time",()=>{
+  const plan=scheduleClip(4,5,20,2,12,2,100);
+  assert.equal(plan.when,100.5);
+  assert.equal(plan.source,2);
+  assert.equal(plan.length,10);
+  const mid=scheduleClip(8,5,20,2,12,1,100);
+  assert.equal(mid.when,100);assert.equal(mid.source,5);assert.equal(mid.length,7);
+  assert.equal(scheduleClip(15,5,20,2,12,1,100),null);
+  const a=scheduleClip(0,0,3,0,null,1,5),b=scheduleClip(0,0,3,0,null,1,5);
+  assert.equal(a.when,b.when);
+  assert.equal(outputChannels([{route:1,channels:2},{route:3,channels:2}],8),4);
+  assert.equal(outputChannels([{route:2,channels:2}],2),null);
+  assert.equal(outputChannels([{route:1,channels:1}],2),2);
+  assert.equal(outputChannels([{route:16,channels:2}],32),null);
+});
+test("trimmed clip range and legacy arrangement defaults",()=>{
+  assert.equal(clipRange(10,2,6).length,4);
+  assert.equal(clipAt(5,5,10,2,6).time,2);
+  assert.equal(clipAt(8,5,10,2,6).time,5);
+  assert.equal(clipAt(9,5,10,2,6).active,false);
+  assert.equal(clipRange(10,8,2),null);
+  const t={name:"test.wav",size:5,video:false,offset:0,volume:1,muted:false};
+  const layout=checkedLayout({tracks:[t],notes:[]});
+  assert.equal(layout.tracks[0].trimIn,0);assert.equal(layout.tracks[0].trimOut,null);assert.equal(layout.tracks[0].route,1);
+  assert.equal(checkedLayout({tracks:[{...t,trimIn:2,trimOut:1}],notes:[]}),null);
+});
+test("FFT separates a synthetic test tone and bounds silent analysis",()=>{
+  // Pure numerical sine test vector; no generated media or music.
+  const tone=Array.from({length:1024},(_,i)=>Math.sin(2*Math.PI*32*i/1024));
+  const spectrum=fftMagnitudes(tone,512);
+  assert.equal(spectrum.indexOf(Math.max(...spectrum)),32);
+  assert(spectrum[32]>.95&&spectrum[7]<.001);
+  const silence=analyzeAudio([new Float32Array(8000)],8000);
+  assert.equal(silence.transients.length,0);assert(silence.frames.length<=600);
+  assert(silence.frames.every(b=>b.length===20&&b.every(v=>v===0)));
+  const pulse=new Float32Array(8000);pulse.fill(.8,4000,4250);
+  assert(analyzeAudio([pulse],8000).transients.some(t=>t>.3&&t<.65));
+});
+test("constant tempo candidates are bounded, observed, and refused for ambiguous or coarse input",()=>{
+  const points=Array.from({length:24},(_,i)=>.2+i*.5+(i%3-1)*.005);
+  const result=estimateBeatGrid(points,.05);
+  assert(result&&Math.abs(result.bpm-120)<=.5);
+  assert(result.beats.every(at=>points.includes(at)));
+  assert.equal(estimateBeatGrid(points,.5),null);
+  assert.equal(estimateBeatGrid(points.slice(0,5),.05),null);
+  assert.equal(estimateBeatGrid([0,.27,.87,1.1,1.9,2.12,2.82,3.8,4.4,4.77,5.9,6.04],.05),null);
+});
+const geoHtml=fs.readFileSync(path.join(__dirname,"../plugins/pixelmap/map.html"),"utf8");
+const {placedStrip,resamplePath,svgPoints}=vm.runInNewContext(geoHtml.match(/<script id="geometry-model">([\s\S]*?)<\/script>/)[1]+";({placedStrip,resamplePath,svgPoints})",{TextEncoder});
+const plain=x=>JSON.parse(JSON.stringify(x));
+test("only selected RGB fixtures enter a uniformly normalized stable-ID mapping",()=>{
+  const geometry=[{id:"a",number:1,selected:true,place:{x:-2,y:0,z:2}},
+    {id:"b",number:2,selected:true,place:{x:2,y:2,z:2}},
+    {id:"c",number:3,selected:true,place:{x:100,y:100,z:0}},
+    {id:"d",number:4,selected:false,place:{x:200,y:200,z:0}}];
+  const strip=placedStrip(geometry,[{id:"a",whole:true},{id:"b",whole:true},{id:"c",whole:false},{id:"d",whole:true}]);
+  assert.deepEqual(plain(strip),{targets:[{id:"a"},{id:"b"}],points:[[0,.25,.5],[1,.75,.5]]});
+  assert.throws(()=>placedStrip(geometry,[]));
+  const follow=placedStrip(geometry,[{id:"a",whole:true},{id:"b",whole:true}],true);
+  assert.deepEqual(plain(follow),{targets:[{id:"a"},{id:"b"}],follow:{center:[0,1,2],span:4}});
+  assert.equal(placedStrip(geometry,[{id:"a",whole:true}],true).follow.span,1);
+});
+test("drawn and SVG paths preserve distance, aspect and depth",()=>{
+  const path=[[0,0,.4],[1,0,.4],[1,1,.4]];
+  assert.deepEqual(plain(resamplePath(path,5)),[[0,0,.4],[.5,0,.4],[1,0,.4],[1,.5,.4],[1,1,.4]]);
+  assert.deepEqual(plain(svgPoints([[0,0],[100,50]],[0,0,100,50],.25,"xz")),[[0,.25,.75],[1,.25,.25]]);
+  assert.throws(()=>resamplePath([[0,0,0],[0,0,0]],4));
+  assert.throws(()=>svgPoints([[0,0],[110,50]],[0,0,100,50],0));
+});
+test("OTIO metadata round trips, respects time ranges and refuses unsupported edits",()=>{
+  const t={name:"Silence.wav",size:1234,video:false,offset:2.5,trimIn:.2,trimOut:1.5,volume:.7,muted:false,route:2};
+  const layout={tracks:[t],notes:[{at:3,text:"Standby"}],timeline:"line"};
+  const doc=exportOtio(layout,[3]);
+  assert.equal(doc.OTIO_SCHEMA,"Timeline.1");
+  assert.equal(doc.tracks.children[0].children[0].OTIO_SCHEMA,"Gap.1");
+  const clip=doc.tracks.children[0].children[1];
+  assert.equal(clip.media_reference.OTIO_SCHEMA,"MissingReference.1");
+  assert(!JSON.stringify(doc).includes("target_url"));
+  const files=[{name:t.name,size:t.size,video:false,duration:3}];
+  const imported=plain(readOtio(doc,files));
+  assert.equal(imported.tracks[0].offset,2.5);assert.equal(imported.tracks[0].trimIn,.2);
+  assert(Math.abs(imported.tracks[0].trimOut-1.5)<1e-8);assert.equal(imported.tracks[0].route,2);
+  assert.deepEqual(imported.notes,layout.notes);
+  // An external reference is metadata only; even its URL is not consulted.
+  clip.media_reference={OTIO_SCHEMA:"ExternalReference.1",target_url:"https://example.invalid/no-fetch.wav"};
+  assert.equal(readOtio(doc,files).tracks[0].name,t.name);
+  assert.throws(()=>readOtio(doc,[]));
+  assert.throws(()=>readOtio(doc,[...files,...files]));
+  clip.effects=[{OTIO_SCHEMA:"LinearTimeWarp.1"}];
+  assert.throws(()=>readOtio(doc,files));
+});
+test("waveforms use both channels and stay bounded",()=>{
+  const bins=Array.from(peakBins([[0,.3,.2,0],[0,.8,0,1.3]],2));
+  assert.deepEqual(bins,[.8,1]);
+  assert.deepEqual(Array.from(peakBins([],2)),[]);
+  assert.equal(stamp(61.125),"01:01.125");
+});
+test("arrangements persist metadata only and reject ambiguous files",()=>{
+  const t={name:"Reference.wav",size:1234,video:false,offset:60,volume:.5,muted:true,
+    url:"blob:discard",bytes:[1,2],path:"/private"};
+  const layout=checkedLayout({tracks:[t],notes:[{at:61.5,text:"Standby"}],timeline:"timeline-1"});
+  assert(layout);
+  assert(!("url" in layout.tracks[0])&&! ("bytes" in layout.tracks[0])&&! ("path" in layout.tracks[0]));
+  assert.equal(matchTrack(layout,{name:t.name,size:t.size},false).offset,60);
+  assert.equal(matchTrack(layout,{name:t.name,size:t.size+1},false),null);
+  assert.equal(matchTrack({...layout,tracks:[...layout.tracks,...layout.tracks]},{name:t.name,size:t.size},false),null);
+  assert.equal(checkedLayout({tracks:[{...t,volume:2}],notes:[]}),null);
+  assert.equal(checkedLayout({tracks:[t],notes:[{at:Infinity,text:"invalid"}]}),null);
+});
+test("all inline scripts parse without browser side effects",()=>{
+  for(const name of ["reference-media/media.html","pixelmap/map.html"]){
+    const text=fs.readFileSync(path.join(__dirname,"../plugins",name),"utf8");
+    for(const match of text.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g))new vm.Script(match[1]);
+  }
+});

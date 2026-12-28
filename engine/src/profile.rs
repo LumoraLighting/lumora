@@ -365,6 +365,11 @@ impl Profile {
         all.map(String::as_str)
     }
 
+    /// Attributes whose DMX representation is inverted by this profile.
+    pub fn inverted(&self) -> impl Iterator<Item = &str> {
+        self.inverted.iter().map(String::as_str)
+    }
+
     /// At all its start addresses together.
     pub fn channels(&self) -> u64 {
         self.channels

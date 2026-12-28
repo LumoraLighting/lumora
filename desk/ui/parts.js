@@ -5396,6 +5396,10 @@ function pluginFrame(body, plugin, id, name, own) {
   let ready = false;
   let wantsUnits = false;
   let wantsCues = false;
+  let wantsTimelines = false;
+  let wantsGeometry = false;
+  let geometry = null;
+  let geometryUnits = null;
   let told = "";
   let units = null;
   let cues = null;
@@ -5416,6 +5420,11 @@ function pluginFrame(body, plugin, id, name, own) {
       ...Object.fromEntries(["master", "blackout", "freeze", "tempo", "beat", "paused", "sending"].map((key) => [key, state[key]])),
       lists: state.lists.map(({ id: at, number, name: called, colour, note, tags, active, cue, cue_name, level, can_go, chosen: with_, follow_left }) => ({ number: at, shown: number, name: called, colour, note, tags, active, cue, cue_name, level, can_go, chosen: with_, follow_left })),
     };
+    if (wantsTimelines) {
+      now.timelines = state.timelines;
+      now.transport = state.transport;
+      now.opened = state.opened;
+    }
     if (wantsCues) {
       const all = state.lists.flatMap((l) => cuesOf(l).map((c) => ({ list: l.id, id: c.id, number: c.number, name: c.name, colour: c.colour, note: c.note, tags: c.tags, current: c.current, next: c.next })));
       const text = JSON.stringify(all);
@@ -5427,6 +5436,13 @@ function pluginFrame(body, plugin, id, name, own) {
     const text = JSON.stringify(rest);
     if (text !== told || fresh) give(now);
     told = text;
+    if (wantsGeometry && geometryUnits !== state.units) {
+      geometryUnits = state.units;
+      const placed = state.units.filter(u => u.place).map(({ id, number, place, selected }) => ({ id, number, place, selected }));
+      const encoded = JSON.stringify(placed);
+      if (encoded !== geometry) give({ geometry: placed });
+      geometry = encoded;
+    }
     if (!wantsUnits || units === state.units) return;
     units = state.units;
     give({ units: units.map(({ number, selected, levels }) => ({ number, selected, levels })) });
@@ -5436,6 +5452,9 @@ function pluginFrame(body, plugin, id, name, own) {
       ready = true;
       wantsUnits ||= message.units === true;
       wantsCues ||= message.cues === true;
+      wantsTimelines ||= message.timelines === true;
+      wantsGeometry ||= message.geometry === true;
+      geometry = geometryUnits = null;
       told = "";
       units = cues = null;
       draw();

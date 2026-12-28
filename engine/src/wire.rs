@@ -56,6 +56,16 @@ pub const PLUGINS_FROM: u32 = 2;
 /// What has been set in the parts of a plugin, by name.
 pub type Settings = serde_json::Map<String, Value>;
 
+/// Reserved session properties are live only; neither a show nor the engine
+/// guard's restart record may keep them.
+pub fn persistent_settings(settings: &Settings) -> Settings {
+    settings
+        .iter()
+        .filter(|(key, _)| !key.starts_with("_session_"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 /// Orders that do not name a cue list are for this one, which every show has.
 pub const MAIN: u64 = 1;
 
@@ -972,6 +982,12 @@ pub struct RigUnit {
     pub id: String,
     /// Names that can be set.
     pub attributes: Vec<String>,
+    /// Stable profile kind, omitted by engines before Step 15.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    /// Names whose DMX representation is inverted (for additive colour mapping).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inverted: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1084,5 +1100,26 @@ impl Serialize for Profile {
 impl<'de> Deserialize<'de> for Profile {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Profile::loads(&String::deserialize(d)?).map_err(D::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod session_setting_tests {
+    use super::*;
+
+    #[test]
+    fn only_durable_keys_enter_restart_and_show_snapshots() {
+        let settings = serde_json::json!({
+            "mapping": {"layers": ["stream"]},
+            "_session_frame": {"seq": 12, "raster": "not saved"},
+            "_session_arm": "invalid after restart",
+            "_session_geometry": {"seq": 7, "places": [["pixel", 1, 2, 3]]},
+            "ordinary_session_name": 7
+        });
+        let saved = persistent_settings(settings.as_object().unwrap());
+        assert_eq!(
+            Value::Object(saved),
+            serde_json::json!({"mapping": {"layers": ["stream"]}, "ordinary_session_name": 7})
+        );
     }
 }

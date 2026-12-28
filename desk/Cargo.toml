@@ -5,6 +5,7 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "Lumora desk: programming, show files and control page. The engine does the light"
 publish = false
+default-run = "lumora-play"
 
 [dependencies]
 getrandom = "0.4"

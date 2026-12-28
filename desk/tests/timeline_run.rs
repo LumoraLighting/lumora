@@ -753,7 +753,7 @@ fn the_page_is_told_the_timelines_and_where_they_are() {
     play(&mut r, 0, 3);
     assert_eq!(
         told(&r).1[&id],
-        json!({ "state": "playing", "at": "00:00:03:00", "waits": false, "recording": null })
+        json!({ "state": "playing", "at": "00:00:03:00", "frame": 75, "seconds": 3.0, "waits": false, "recording": null })
     );
     say(&mut r, "timeline 2 pause");
     assert_eq!(told(&r).1[&id]["state"], "paused");
@@ -870,4 +870,15 @@ fn an_event_number_is_that_of_the_list_without_what_is_being_recorded() {
     let mut r = desk(&["timeline add Song rate 25", "timeline 1 record", "g 1"]);
     assert!(r.command("timeline 1 event 1 off", 0).is_err());
     assert!(say(&mut r, "timeline").contains("recording 1 events"));
+}
+
+#[test]
+fn transport_seconds_are_the_rational_drop_frame_position() {
+    let mut r = desk(&["timeline add 1 Reference rate 29.97df"]);
+    say(&mut r, "timeline 1 go 00:01:00;02");
+    let (all, transport) = told(&r);
+    let id = all[0]["id"].as_str().unwrap();
+    assert_eq!(transport[id]["at"], "00:01:00;02");
+    assert_eq!(transport[id]["frame"], 1800);
+    assert!((transport[id]["seconds"].as_f64().unwrap() - 60.06).abs() < 1e-9);
 }

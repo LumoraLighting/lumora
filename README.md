@@ -17,6 +17,8 @@ A Cargo workspace with two crates:
 
 A plugin is a program of its own, in any language, that connects to the engine beside the desk. `plugins/breathe` is a small one, and `desk/src/plugins.rs` describes how they are installed. `plugins/companion` is a module for Bitfocus Companion, for a Stream Deck and other button panels.
 
+Optional Step 15 reference plugins: [Reference media](plugins/reference-media/README.md) follows local audio/video or an existing timeline, and [Pixel mapping](plugins/pixelmap/README.md) previews and explicitly arms bounded RGBW strip/grid mappings through the engine.
+
 Other programs and AI tools can use the same commands as the user, see [API.md](API.md).
 
 The Python modules in `lumora/` remain the reference for the engine. Needs Rust (stable, with `rustfmt` and `clippy`).

@@ -1,0 +1,191 @@
+"""Loopback acceptance with separate TLS render-only processes; no DMX."""
+import base64
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from plugins.pixelmap import distributed as d, pixelmap as p, render_worker as w
+
+ROOT = Path(__file__).resolve().parents[1]
+LAYERS = [
+    {"kind": "gradient", "a": [1, 0, 0, 0], "b": [0, 0, 1, .2]},
+    {"kind": "checker", "a": [0, 1, 0, .1], "b": [1, 0, 0, .1],
+     "opacity": .25, "blend": "add"},
+    {"kind": "raster", "raster": {"width": 2, "height": 1,
+                                 "rgba": base64.b64encode(bytes([255,0,0,128,0,255,255,255])).decode()},
+     "opacity": .3},
+    {"kind": "stream", "opacity": .4},
+]
+
+
+class DistributionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.cert = Path(cls.temp.name)/"cert.pem"
+        cls.key = Path(cls.temp.name)/"key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=Lumora-dry-test", "-keyout", str(cls.key), "-out", str(cls.cert)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cls.pin = d.certificate_fingerprint(cls.cert)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def worker(self, renderer="cpu"):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        token = os.urandom(32).hex()
+        process = subprocess.Popen([sys.executable, str(ROOT/"plugins/pixelmap/render_worker.py"),
+                                    "--bind", "127.0.0.1", "--port", str(port),
+                                    "--cert", str(self.cert), "--key", str(self.key), "--renderer", renderer],
+                                   env={**os.environ, "LUMORA_PIXEL_WORKER_TOKEN": token},
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def cleanup():
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+        self.addCleanup(cleanup)
+        deadline = time.monotonic()+5
+        while True:
+            if process.poll() is not None or time.monotonic() > deadline:
+                self.fail("worker did not start")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=.1):
+                    break
+            except OSError:
+                time.sleep(.025)
+        return d.Endpoint("127.0.0.1", port, self.pin, token), process
+
+    def coordinator(self, endpoints, layers, count, **kw):
+        c = d.Coordinator(**kw)
+        self.addCleanup(c.close)
+        c.configure(endpoints, layers, count)
+        return c
+
+    def test_two_processes_2048_pixels_media_cache_exact_cpu_parity(self):
+        a,_ = self.worker()
+        b,_ = self.worker()
+        count = 2048
+        c = self.coordinator([a,b], LAYERS, count, frame_timeout=1)
+        self.assertEqual([x["pixels"] for x in c.status()], [1024,1024])
+        self.assertEqual(set(c.status()[0]), {"address","port","pixels","renderer"})
+        positions = [((i/(count-1), (i%37)/36, .5), i%13!=0) for i in range(count)]
+        linear = [i%2==0 for i in range(count)]
+        frame = (256,256,bytes([200,90,110,220])*256*256)
+        replacement = (2,1,bytes([0,255,0,255,255,0,0,255]))
+        layers = p.parse_layers(LAYERS)
+        for seconds,source in [(0,frame),(.375,frame),(.7,replacement),(1,None)]:
+            want = p.compose_linear(layers,positions,linear,seconds,source)
+            self.assertEqual(c.compose(positions,linear,seconds,source),tuple(want))
+        self.assertEqual(c.sequence,4)
+
+    def test_worker_loss_releases_and_requires_new_pairing_and_arm(self):
+        a,_ = self.worker()
+        b,process = self.worker()
+        rig = [{"number":1,"id":"s","kind":"LED","attributes":
+                [f"{c}.{i}" for i in range(1,17) for c in ("red_led","green_led","blue_led","white_led")]}]
+        mapping = {"renderer":"distributed","strips":[{"targets":[{"id":"s","first":1,"count":16}]}],
+                   "layers":[{"kind":"gradient","a":[1,0,0,0],"b":[0,0,1,.1]}]}
+        session = p.Session()
+        self.addCleanup(session.stop_distribution)
+        settings = {"mapping":mapping}
+        _,wanted,status = session.step(settings,rig,0)
+        self.assertFalse(wanted)
+        self.assertTrue(status["renderer"]["pending"])
+        settings["_session_workers"] = {"token":status["distributed"]["token"],
+                                       "workers":[vars(a),vars(b)]}
+        _,wanted,status = session.step(settings,rig,.1)
+        self.assertTrue(status["distributed"]["ready"],status)
+        self.assertFalse(wanted)
+        settings["_session_arm"] = status["arm"]
+        _,wanted,status = session.step(settings,rig,.2)
+        self.assertTrue(status["armed"],status)
+        self.assertEqual(wanted,p.render(p.make_plan(mapping,rig),.2)[0])
+        session.accepted(wanted)
+        old_arm,old_token=status["arm"],status["distributed"]["token"]
+        process.kill();process.wait(timeout=5)
+        change,wanted,status = session.step(settings,rig,.3)
+        self.assertFalse(wanted)
+        self.assertFalse(status["armed"])
+        self.assertFalse(status["distributed"]["ready"])
+        self.assertNotEqual(status["arm"],old_arm)
+        self.assertNotEqual(status["distributed"]["token"],old_token)
+        self.assertEqual(len(change["Set"]["gone"]),64)
+        session.accepted(wanted)
+        _,wanted,status = session.step(settings,rig,.4)
+        self.assertFalse(wanted)
+        self.assertTrue(status["renderer"]["pending"])
+        self.assertEqual(status["distributed"]["workers"],[])
+
+    def test_pin_and_pairing_rejected(self):
+        a,_=self.worker()
+        b,_=self.worker()
+        for bad in (d.Endpoint(a.address,a.port,"0"*64,a.token),
+                    d.Endpoint(a.address,a.port,a.fingerprint,"0"*64)):
+            c=d.Coordinator()
+            self.addCleanup(c.close)
+            with self.assertRaises((ValueError,OSError,TimeoutError)):
+                c.configure([bad,b],LAYERS,8)
+            self.assertEqual(c.status(),[])
+
+    def test_invalid_assignments_and_worker_frames(self):
+        ep={"address":"127.0.0.1","port":9470,"fingerprint":"a"*64,"token":"b"*64}
+        self.assertIsNone(d.request({"token":"old","workers":[ep,ep]},"new",4))
+        for workers in ([ep],[ep,ep],[ep,{**ep,"address":"224.0.0.1"}]):
+            with self.assertRaises(ValueError):
+                d.request({"token":"new","workers":workers},"new",4)
+        job="a"*32
+        meta={"op":"frame","job":job,"sequence":0,"seconds":.5,"count":1,"source":"none"}
+        body=d.POINT.pack(.1,.2,.3,1,0)
+        self.assertEqual(w.frame_input(meta,body,job,1,-1,None)[0],[((.1,.2,.3),True)])
+        for bad,raw,previous in [(meta,body,0),({**meta,"source":"same"},body,-1),
+                                 (meta,body[:-1],-1),(meta,d.POINT.pack(.1,.2,.3,2,0),-1)]:
+            with self.assertRaises(ValueError):w.frame_input(bad,raw,job,1,previous,None)
+
+    def test_partial_and_late_shards_reject_whole_result(self):
+        class Fake:
+            def __init__(self,endpoint,start,end):
+                self.endpoint,self.start,self.count=endpoint,start,end-start
+                self.renderer="cpu";self.closed=False
+            def connect(self,*args):return self.renderer
+            def compose(self,*args):
+                if self.start and self.endpoint=="late":time.sleep(.12)
+                if self.start and self.endpoint=="partial":return []
+                return [(0.,0.,0.,0.)]*self.count
+            def close(self):self.closed=True
+        for fail in ("late","partial"):
+            c=d.Coordinator(client_factory=Fake,frame_timeout=.03)
+            c.configure(["ok",fail],LAYERS,4)
+            self.addCleanup(c.close)
+            clients=c.clients[:]
+            with self.assertRaises((TimeoutError,ValueError)):
+                c.compose([((0,0,0),True)]*4,[False]*4,0,None)
+            self.assertTrue(all(x.closed for x in clients))
+            self.assertEqual(c.status(),[])
+
+    @unittest.skipUnless(os.environ.get("LUMORA_TEST_GPU") == "1","optional GPU worker")
+    def test_mixed_gpu_cpu_worker_parity(self):
+        a,_=self.worker("gpu")
+        b,_=self.worker()
+        count=32
+        c=self.coordinator([a,b],LAYERS,count,setup_timeout=10,frame_timeout=3)
+        self.assertEqual([s["renderer"] for s in c.status()],["gpu","cpu"])
+        positions=[((i/(count-1),.5,.5),True) for i in range(count)]
+        linear=[i%2==0 for i in range(count)]
+        source=(4,4,bytes([100,200,30,128])*16)
+        actual=c.compose(positions,linear,0,source)
+        want=p.compose_linear(p.parse_layers(LAYERS),positions,linear,0,source)
+        for row,expected in zip(actual,want):
+            for x,y in zip(row,expected):self.assertAlmostEqual(x,y,delta=2/65535)
+
+
+if __name__=="__main__":
+    unittest.main()
