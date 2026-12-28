@@ -90,10 +90,10 @@ async function main() {
     await page.getByRole("checkbox",{name:"Compact tracking"}).uncheck();
     const group = page.locator(".fixture-sheets").filter({has:page.getByRole("combobox",{name:"Group recipe scope"})});
     await group.getByRole("button",{name:/Group 201/}).first().waitFor();
-    await page.getByRole("combobox",{name:"Fixture scope"}).selectOption("selected");
+    await page.getByRole("combobox",{name:"Fixture scope",exact:true}).selectOption("selected");
     await page.getByRole("combobox",{name:"Attribute family",exact:true}).selectOption("colour");
     await command("cyan 50", "Fixture 2", "cyan 25", "Fixture 1 Thru 3");
-    const fixtures = page.locator(".fixture-sheets").filter({has:page.getByRole("combobox",{name:"Fixture scope"})});
+    const fixtures = page.locator(".fixture-sheets").filter({has:page.getByRole("combobox",{name:"Fixture scope",exact:true})});
     await fixtures.getByRole("button",{name:"1 + 3",exact:true}).waitFor();
     await fixtures.getByRole("button",{name:"Expand 1 + 3"}).click();
     await fixtures.getByRole("button",{name:"1",exact:true}).waitFor();
