@@ -118,7 +118,7 @@ impl Receiver {
                     return Err("malformed full frame");
                 }
                 sets.extend(
-                    body.chunks_exact(2)
+                    body.as_chunks::<2>().0.iter()
                         .enumerate()
                         .map(|(i, v)| (i as u16, word(v))),
                 );
@@ -129,7 +129,7 @@ impl Receiver {
                     return Err("malformed delta");
                 }
                 let mut last = None;
-                for row in body[..4 * values].chunks_exact(4) {
+                for row in body[..4 * values].as_chunks::<4>().0 {
                     let slot = word(&row[..2]);
                     let i = slot as usize;
                     if i >= len || last.is_some_and(|p| p >= slot) {
@@ -144,7 +144,7 @@ impl Receiver {
                 last = None;
                 // Both lists are strictly ordered: merge-walk instead of a hash set.
                 let mut sets_iter = sets.iter().peekable();
-                for row in body[4 * values..].chunks_exact(2) {
+                for row in body[4 * values..].as_chunks::<2>().0 {
                     let slot = word(row);
                     let i = slot as usize;
                     while sets_iter.peek().is_some_and(|r| r.0 < slot) {
@@ -246,7 +246,9 @@ mod tests {
     }
     fn unhex(s: &str) -> Vec<u8> {
         s.as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
             .collect()
     }
