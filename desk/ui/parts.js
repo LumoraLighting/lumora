@@ -364,11 +364,11 @@ const typeName = (type) => PRESET_TYPES.find(([value]) => value === type)?.[1] ?
  * A choice of the type a preset is saved as. Its first choice adds nothing, so the
  * type stays as it is.
  */
-function typeChoice() {
+function typeChoice(object = "preset", initial = "Colour family") {
   const e = make("select", "type");
-  e.ariaLabel = "Type of preset when it is saved";
-  e.title = "Type of preset when it is saved";
-  e.append(new Option("As it is (new: Colour family)", ""), ...PRESET_TYPES.map(([value, text]) => new Option(text, value)));
+  e.ariaLabel = `Type of ${object} when it is saved`;
+  e.title = e.ariaLabel;
+  e.append(new Option(`As it is (new: ${initial})`, ""), ...PRESET_TYPES.map(([value, text]) => new Option(text, value)));
   return e;
 }
 
@@ -580,23 +580,28 @@ function palettePool(family, title) {
   return {
     name: title, about: "Apply or store attribute palettes; edit their reference mode", group: LIGHT, size: [320, 320],
     make(body) {
-      const tiles = make("div", "tiles"), form = make("form"), number = field("Number / name", {maxLength: 60});
+      const box = make("div", "many");
+      const tiles = make("div", "tiles"), form = make("form", "typed"), number = field("Number / name", {maxLength: 60});
+      const type = typeChoice(`${family} palette`, "Selective");
+      if (family === "position") type.title += " — Pan and tilt always remain fixture-specific";
       const detail = make("div", "row");
       const edit = button("Edit", () => { editing = !editing; selected = null; draw(); });
       let editing = false, selected = null;
       const save = make("button", "", "Store");
-      form.append(number, save, edit);
+      form.append(number, type, save, edit);
       form.addEventListener("submit", e => {
         e.preventDefault();
-        if (number.value.trim()) run(`Store Palette ${family} ${number.value.trim()}`);
+        if (!number.value.trim()) return;
+        run(`Store Palette ${family} ${number.value.trim()}${type.value ? ` as ${type.value}` : ""}`);
+        type.value = "";
       });
       const drawTiles = filled(tiles, p => {
         const b = button(`${p.number} ${p.name} · ${p.apply_mode}`, () => {
-          if (editing) { selected = p.id; number.value = String(p.number); drawDetail(); }
+          if (editing) { selected = p.id; number.value = String(p.number); type.value = ""; drawDetail(); }
           else run(`Palette ${family} ${p.number}`);
         });
         if (p.id === selected) b.setAttribute("aria-pressed", "true");
-        b.title = marksOn(p);
+        b.title = [`Last store: ${typeName(p.type)}`, marksOn(p)].filter(Boolean).join("\n");
         marked(b, p.colour);
         return b;
       });
@@ -604,6 +609,7 @@ function palettePool(family, title) {
       function drawDetail() {
         detail.replaceChildren();
         const p = editing && pool().find(p => p.id === selected);
+        detail.hidden = !p;
         if (!p) return;
         const n = p.number;
         const text = field("New name / number", {maxLength: 60});
@@ -617,7 +623,8 @@ function palettePool(family, title) {
           button("Delete unused", () => run(`palette-delete ${family} ${n}`))
         );
       }
-      body.append(tiles, form, detail);
+      box.append(tiles, form, detail);
+      body.append(box);
       function draw() {
         drawTiles(pool());
         edit.setAttribute("aria-pressed", String(editing));

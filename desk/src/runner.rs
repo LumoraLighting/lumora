@@ -7364,7 +7364,7 @@ impl Runner {
             "lists": lists,
             "groups": show.groups.iter().map(group).collect::<Vec<_>>(),
             "presets": presets,
-            "palettes": show.palettes.iter().map(|(family, id, p)| { let mut o = object(id, &p.about); o["family"] = json!(family.word()); o["apply_mode"] = json!(p.holds.mode); o }).collect::<Vec<_>>(),
+            "palettes": show.palettes.iter().map(|(family, id, p)| { let mut o = object(id, &p.about); o["family"] = json!(family.word()); o["apply_mode"] = json!(p.holds.mode); o["type"] = json!(editor::storage_type_word(p.holds.recorded_as)); o }).collect::<Vec<_>>(),
             "effects": effects,
             "library_on": library_on.first.map(|(size, rate)| json!({ "size": size, "rate": rate })),
             "targets": show.targets.iter().map(target).collect::<Vec<_>>(),

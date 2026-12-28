@@ -437,8 +437,15 @@ Intensity is dimmer; Position is pan, tilt and pan/tilt speed; Color follows
 the engine's colour attribute family, including colour mixing and wheels;
 Beam is other supported raw attributes (including zoom). Palettes cannot
 contain effects or other objects. The existing selective, type/global,
-family and universal layers apply when storing. Reference is the default.
-Mode changes only affect new applications. For example, an Absolute Beam
+family and universal layers apply when storing. Each canvas palette pool
+offers these storage layers; the default for a new palette is Selective.
+An existing palette keeps its last recording type unless explicitly changed.
+Reference is the default Apply Mode, independent of the recording layer.
+Pan and tilt remain fixture-specific in every layer. For a touring remap,
+store the new fixtures' focus values in the same position palette first.
+Missing selective values refuse a remap atomically instead of borrowing
+from another fixture. Where appropriate, explicitly store a shared layer
+for the new members to resolve. Mode changes only affect new applications. For example, an Absolute Beam
 palette recalled before Store Preset becomes independent zoom; a Reference
 Color palette in the same preset follows later edits.
 
@@ -496,6 +503,10 @@ group rules do not pin their former source indefinitely.
 The loopback takeover test `backup_take_keeps_remapped_group_recipe_and_can_remap_again`
 passed. For the optional browser smoke test, build the desk and run
 `node tools/step12-browser.cjs` with Playwright and its Chromium installed
-(or set CHROME_PATH). The browser run has not yet been verified because this
-environment lacks the Chromium executable. No real DMX or physical hardware
+(or set CHROME_PATH). The first CI browser run exposed a missing selective palette value on a
+replacement fixture; the remap was correctly refused. The revised browser
+test chooses explicit storage layers, refocuses the replacement fixtures and
+checks the remapped cue's dry output, including its fixed fixture. The Rust
+tests also cover both the safe refusal and the compatible remap. The revised
+browser run must pass in CI before approval. No real DMX or physical hardware
 was tested.

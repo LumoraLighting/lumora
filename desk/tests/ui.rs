@@ -21,7 +21,12 @@ fn empty() -> Runner {
 
 fn run(r: &mut Runner, t: i64, lines: &[&str]) {
     for line in lines {
-        assert!(matches!(r.command(line, t), Ok(Reply::Text(_))), "{line}");
+        let result = r.command(line, t);
+        assert!(
+            matches!(result, Ok(Reply::Text(_))),
+            "{line}: {:?}",
+            result.err()
+        );
     }
 }
 
@@ -638,7 +643,7 @@ fn palette_pools_and_reference_selection_are_exposed_to_the_desk_ui() {
             "cyan 25",
             "pan 30",
             "zoom 80",
-            "Store Palette Intensity 200.1",
+            "Store Palette Intensity 200.1 as universal",
             "Store Palette Color 200.1",
             "Store Palette Position 200.1",
             "Store Palette Beam 200.1",
@@ -658,6 +663,14 @@ fn palette_pools_and_reference_selection_are_exposed_to_the_desk_ui() {
     for p in palettes {
         assert_eq!(p["number"], "200.1");
         assert_eq!(
+            p["type"],
+            if p["family"] == "intensity" {
+                "universal"
+            } else {
+                "selective"
+            }
+        );
+        assert_eq!(
             p["apply_mode"],
             if p["family"] == "beam" {
                 "absolute"
@@ -671,4 +684,56 @@ fn palette_pools_and_reference_selection_are_exposed_to_the_desk_ui() {
     assert_eq!(v["reference_group"], v["groups"][0]["id"]);
     run(&mut r, 0, &["Fixture 1"]);
     assert!(r.view(0).unwrap()["reference_group"].is_null());
+}
+
+#[test]
+fn palette_pools_play_remapped_cue_with_fixed_fixture() {
+    let mut r = empty();
+    run(
+        &mut r,
+        2 * S,
+        &[
+            "Fixture 1 Thru 4 At 80",
+            "Store Group 201",
+            "cyan 25",
+            "pan 30",
+            "zoom 80",
+            "Store Palette Intensity 12 as universal",
+            "Store Palette Position 12 as selective",
+            "Store Palette Color 12 as universal",
+            "Store Palette Beam 12 as universal",
+            "Palette Beam 12 Mode Absolute",
+            "clear",
+            "Group 201 Reference",
+            "Intensity Palette 12",
+            "Color 12",
+            "Position 12",
+            "Beam 12",
+            "Store Preset 200.1",
+            "Fixture 8 At 50",
+            "Store Cue 1 Fade 3",
+            "clear",
+            "Fixture 5 Thru 7",
+            "pan 40",
+            "Store Palette Position 12",
+            "clear",
+            "Fixture 5 Thru 7",
+            "Store Group 201",
+            "clear",
+            "g",
+        ],
+    );
+    r.tick(6 * S).unwrap();
+    let v = r.view(6 * S).unwrap();
+    assert_eq!(v["sending"], false);
+    assert_eq!(v["groups"][0]["units"], json!([5, 6, 7]));
+    assert_eq!(v["cues"][0]["time"], json!([3.0, 3.0, 0.0]));
+    assert_eq!(v["units"][0]["levels"]["dimmer"], 0);
+    for unit in &v["units"].as_array().unwrap()[4..7] {
+        assert_eq!(unit["levels"]["dimmer"], 52428);
+        assert_eq!(unit["levels"]["cyan"], 16384);
+        assert_eq!(unit["levels"]["pan"], 26214);
+        assert_eq!(unit["levels"]["zoom"], 52428);
+    }
+    assert_eq!(v["units"][7]["levels"]["dimmer"], 32768);
 }

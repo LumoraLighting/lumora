@@ -1367,7 +1367,10 @@ fn saved_as(show: &Show, id: &str) -> PresetType {
 
 /// The word for [`saved_as`].
 pub(crate) fn preset_type_word(show: &Show, id: &str) -> &'static str {
-    let saved = saved_as(show, id);
+    storage_type_word(saved_as(show, id))
+}
+
+pub(crate) fn storage_type_word(saved: PresetType) -> &'static str {
     let found = PRESET_TYPES.iter().find(|(_, t)| *t == saved);
     found.map_or("family", |(word, _)| word)
 }
@@ -11326,7 +11329,32 @@ impl State {
                     .map(|part| starts(f64::from(*spread) / 100_000.0 * part)),
                 constant => constant.level(index, keys.len()),
             }
-            .ok_or_else(|| format!("group recipe {id} has no {} value for {}", key.1, key.0))?;
+            .ok_or_else(|| {
+                let missing = format!("group recipe {id} has no {} value for {}", key.1, key.0);
+                if let Value::Linked(source) = &rule.value {
+                    if let Some((family, _, palette)) =
+                        show.palettes.iter().find(|(_, palette_id, _)| *palette_id == source)
+                    {
+                        let guidance = if per_unit(&key.1) {
+                            "Store the new members' fixture-specific values in this palette before remapping"
+                        } else {
+                            "Store compatible values for the new members, or explicitly store a shared layer (global, family or universal) before remapping"
+                        };
+                        return format!(
+                            "{missing}: {} palette {}. {guidance}",
+                            family.word(),
+                            palette.about.exact()
+                        );
+                    }
+                    if let Some(preset) = show.presets.get(source) {
+                        return format!(
+                            "{missing}: preset {}. Store compatible values for the new members before remapping",
+                            preset.about.exact()
+                        );
+                    }
+                }
+                missing
+            })?;
             values.insert(
                 key.clone(),
                 Entry {

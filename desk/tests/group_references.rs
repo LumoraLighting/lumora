@@ -862,3 +862,43 @@ fn cleared_unstored_group_recipes_do_not_pin_their_sources() {
     r = runner(&r.show());
     assert_eq!(level(&r, "1", 1, "dimmer"), Some(52428));
 }
+
+#[test]
+fn selective_palette_remap_is_atomic_and_shared_store_enables_new_members() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 4",
+        "Store Group 201",
+        "At 80",
+        "Store Palette Intensity 12",
+        "clear",
+        "Group 201 Reference",
+        "Intensity Palette 12",
+        "Store Preset 200.1",
+        "Store Cue 1",
+        "clear",
+        "Fixture 5 Thru 7",
+    ] {
+        run(&mut r, line);
+    }
+    let before = r.show();
+    let err = r.command("Store Group 201", 0).unwrap_err();
+    assert!(err.contains("intensity palette 12"), "{err}");
+    assert!(err.contains("universal"), "{err}");
+    assert_eq!(r.show(), before);
+    assert_eq!(level(&r, "1", 1, "dimmer"), Some(52428));
+    assert_eq!(level(&r, "1", 5, "dimmer"), None);
+
+    for line in [
+        "Fixture 1 Thru 4 At 80",
+        "Store Palette Intensity 12 as universal",
+        "clear",
+        "Fixture 5 Thru 7",
+        "Store Group 201",
+    ] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "1", 1, "dimmer"), None);
+    assert_eq!(level(&r, "1", 5, "dimmer"), Some(52428));
+    assert_eq!(level(&r, "1", 7, "dimmer"), Some(52428));
+}

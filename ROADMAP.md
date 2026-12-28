@@ -261,7 +261,7 @@ Keep the existing order of work. These steps refine the operator workflow after 
    - LUM-264–266 authored group rules, mixed fixture/group presets and cues, remap, normal and bounded tracking, overlapping group shields, whole blocks and cue parts, and fixed-to-group preview/convert (partial; see API.md and #507 for the remaining acceptance work).
    - LUM-267 effect and spatial redistribution, library grouping/index/count, chase and four-to-six fixture remap (draft #507).
    - LUM-268 operator commands, saved and partially bound action migration and shared actions (partial).
-   - LUM-269 canvas palettes, keyboard and Companion 0.5; API view test and optional browser smoke script (browser acceptance not yet verified).
+   - LUM-269 canvas palettes with explicit storage layer and Apply Mode, keyboard and Companion 0.5; API view test and browser smoke script (revised browser acceptance pending CI).
    - LUM-270 integrated two-group touring, live-cue remap, format, scope, recovery and loopback backup takeover tests (draft #507; full final CI and browser acceptance remain).
    - LUM-271 API/handover documentation (draft until acceptance).
 13. **Sheets.** Done when a programmer can find and change the relevant data in a 500-cue show without reading hundreds of identical cells.

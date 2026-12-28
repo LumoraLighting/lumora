@@ -78,13 +78,19 @@ async function main() {
     // Raw encoder values use the same commands as the view's encoders.
     await command(() => page.evaluate(() => run("cyan 25", "pan 30", "zoom 80")));
     // Four independent canvas forms, with the same object number.
-    const fields = page.getByRole("textbox", {name: "Number / name", exact: true});
-    assert.equal(await fields.count(), 4);
-    for (let i = 0; i < 4; i++) {
-      await fields.nth(i).fill("12");
-      await command(() => fields.nth(i).press("Enter"));
+    const families = ["intensity", "position", "color", "beam"];
+    async function storePalette(family, scope) {
+      const type = page.getByRole("combobox", {name: `Type of ${family} palette when it is saved`, exact: true});
+      const field = type.locator("..").getByRole("textbox", {name: "Number / name", exact: true});
+      await type.selectOption(scope);
+      await field.fill("12");
+      await command(() => field.press("Enter"));
     }
-    await page.waitForFunction(() => state.palettes.length === 4);
+    for (const family of families) {
+      await storePalette(family, family === "position" ? "selective" : "universal");
+    }
+    await page.waitForFunction(() => state.palettes.length === 4 && state.palettes.every(p =>
+      p.type === (p.family === "position" ? "selective" : "universal")));
     await keys("Shift+P", "B", "1", "2", "Shift+M", "Shift+A");
     await page.waitForFunction(() => state.palettes.some(p => p.family === "beam" && p.apply_mode === "absolute"));
     await keys("X");
@@ -98,20 +104,41 @@ async function main() {
     await keys("F", "8", "A", "5", "0");
     await keys("S", "C", "1", "D", "3");
     await keys("X");
+    // Pan/tilt are always per fixture. Refocus the new lamps in the same
+    // position palette before changing the group membership.
+    await keys("F", "5", "T", "7");
+    await command(() => page.evaluate(() => run("pan 40")));
+    await storePalette("position", "selective");
+    await keys("X");
     await keys("F", "5", "T", "7");
     await keys("S", "G", "2", "0", "1");
+    await keys("X");
     await page.waitForFunction(() => state.groups[0].units.join(",") === "5,6,7");
     const v = await get();
     assert.equal(v.presets[0].number, "200.1");
     assert.equal(v.cues[0].number, "1");
     assert.deepEqual(v.cues[0].time, [3, 3, 0]);
+    // Run the remapped cue without sending. The group has moved; the fixed
+    // fixture remains in the cue, and every new member gets the same levels.
+    await command(() => page.evaluate(() => run("g")));
+    await page.waitForFunction(() => state.cues[0].current
+      && [5, 6, 7].every(n => state.units.find(u => u.number === n)?.levels.dimmer === 52428)
+      && state.units.find(u => u.number === 8)?.levels.dimmer === 32768);
+    const played = await get();
+    const levels = n => played.units.find(u => u.number === n).levels;
+    assert.equal(levels(1).dimmer, 0);
+    for (const n of [5, 6, 7]) {
+      assert.equal(levels(n).cyan, 16384);
+      assert.equal(levels(n).pan, 26214);
+      assert.equal(levels(n).zoom, 52428);
+    }
     assert.deepEqual(errors, []);
     assert.equal(v.sending, false);
     console.log("Step 12 browser smoke test passed.");
   } finally {
     if (browser) await browser.close();
     if (desk.exitCode === null) {
-      desk.stdin.end("q\n");
+      desk.stdin.end("q!\n");
       const kill = setTimeout(() => desk.kill(), 3000);
       await done;
       clearTimeout(kill);
