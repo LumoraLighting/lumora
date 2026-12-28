@@ -41,6 +41,8 @@ jobs:
           python3 tools/pixelmap-wire-benchmark.py --frames 30
           cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30
       - name: Release build dry engine atomic SetBatch acceptance
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-target
         run: |
           cargo build --locked --release -p lumora-desk -p lumora-engine
-          LUMORA_PLAY="$PWD/target/release/lumora-play" python3 tools/step15-batch-dry.py
+          LUMORA_PLAY="$CARGO_TARGET_DIR/release/lumora-play" python3 tools/step15-batch-dry.py
