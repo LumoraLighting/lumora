@@ -7576,6 +7576,7 @@ impl Runner {
                 })
             };
             let mut out = json!({
+                "id": id,
                 "number": number,
                 "type": u.kind,
                 "universe": u.universe,

@@ -33,6 +33,29 @@ class PixelMapTests(unittest.TestCase):
         self.assertEqual(values["strip", "red_led.6"], 65535)
         self.assertEqual(render(plan, 0), render(plan, 0))
 
+    def test_explicit_mvr_or_path_points_and_mask_travel(self):
+        mapping = config()
+        points = [[0, 0, 0], [.2, .5, .2], [.4, .5, .4],
+                  [.6, .5, .6], [.8, .5, .8], [1, 0, 1]]
+        mapping["strips"][0] = {"targets": [{"id": "strip", "first": 1, "count": 6}],
+                                 "points": points}
+        mapping["layers"] = [{"kind": "solid", "a": [1, 0, 0, 0],
+                              "mask": {"min": [0, 0, 0], "max": [.1, 1, 1],
+                                       "travel": [.8, 0, 0], "period": 2}}]
+        plan = make_plan(mapping, RIG)
+        self.assertEqual([p.xyz for p in plan.pixels], list(map(tuple, points)))
+        zero, _ = render(plan, 0)
+        one, _ = render(plan, 1)
+        self.assertEqual(zero["strip", "red_led.1"], 65535)
+        self.assertEqual(one["strip", "red_led.1"], 0)
+        self.assertEqual(one["strip", "red_led.5"], 65535)
+        self.assertEqual(render(plan, 2), render(plan, 0))
+        for bad in [{"points": points[:-1]}, {"points": points, "rotate": 90},
+                    {"points": [[0, -1, 0]] * 6}]:
+            strip = mapping["strips"][0] | bad
+            with self.assertRaises(ValueError):
+                make_plan({**mapping, "strips": [strip]}, RIG)
+
     def test_rotation_reverse_mirror_depth(self):
         mapping = config()
         s = mapping["strips"][0]

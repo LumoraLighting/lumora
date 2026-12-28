@@ -43,7 +43,8 @@ async function main(){
   try{
     const state=async()=>{const r=await fetch(base+"/state");assert(r.ok);return r.json();};
     await eventually(async()=>{if(desk.exitCode!==null)throw Error("desk exited");return (await state()).units.length===1;},"startup");
-    desk.stdin.write("plugin pixelmap on\nplugin reference-media on\ntimeline add Demo rate 25\n");
+    desk.stdin.write("plugin pixelmap on\nplugin reference-media on\ntimeline add Demo rate 25\nplace 1 4 2 6\nf 1\n");
+    await eventually(async()=>{const u=(await state()).units[0];return u.id==="pixel-one"&&u.place?.x===4&&u.selected;}, "stable ID, placed fixture and selection");
     const status=async()=>(await state()).parts?.pixelmap?.shows;
     await eventually(async()=>{const s=await status();return s?.rig?.[0]?.id==="pixel-one"&&s;},"pixel engine rig");
     const send=async(set)=>{
@@ -78,6 +79,13 @@ async function main(){
       await eventually(async()=>Boolean((await status())?.armed),"UI arms pixel mapping");
       await pixel.getByRole("button",{name:"Release output"}).click();
       await eventually(async()=>!(await status())?.armed,"UI releases");
+      // Author an actual geometry mapping from the selected placed fixture.
+      await pixel.locator("#mapping").fill(JSON.stringify({...mapping,strips:[]}));
+      await pixel.getByRole("button",{name:"Add selected placed fixtures"}).click();
+      const geometryDraft=JSON.parse(await pixel.locator("#mapping").inputValue());
+      assert.deepEqual(geometryDraft.strips,[{targets:[{id:"pixel-one"}],points:[[.5,.5,.5]]}]);
+      await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+      await eventually(async()=>{const s=await status();return !s?.error&&s?.preview?.[0]?.[0]===.5&&!s.armed;},"placed mapping validated");
       await media.locator('input[type="file"]').setInputFiles([
         {name:"Silence A.wav",mimeType:"audio/wav",buffer:wav()},
         {name:"Silence B.wav",mimeType:"audio/wav",buffer:wav()}
@@ -87,6 +95,15 @@ async function main(){
       await eventually(async()=>await media.locator("audio").first().evaluate(a=>a.currentTime>.1&&!a.paused),"local audio playback");
       await media.getByRole("button",{name:"Pause",exact:true}).click();
       assert(await media.locator("audio").first().evaluate(a=>a.paused));
+      await media.getByRole("spinbutton",{name:"Source in"}).first().fill("0.2");
+      await media.getByRole("spinbutton",{name:"Source in"}).first().press("Tab");
+      await media.getByRole("spinbutton",{name:"Source out"}).first().fill("1.5");
+      await media.getByRole("spinbutton",{name:"Source out"}).first().press("Tab");
+      await media.getByRole("button",{name:"Save arrangement"}).click();
+      await eventually(async()=>{const l=(await state()).parts?.["reference-media"]?.settings?.layout;
+        return l?.tracks?.[0]?.trimIn===.2&&l.tracks[0].trimOut===1.5;},"trimmed arrangement persisted as metadata");
+      await media.getByRole("button",{name:"Analyze audio",exact:true}).first().click();
+      await eventually(async()=>{const e=media.getByRole("combobox",{name:"Detected transients"}).first();return await e.isVisible()&&(await e.textContent()).includes("Detected transients (0)");},"silent audio FFT");
       const timeline=(await state()).timelines.find(t=>t.name==="Demo");
       await media.locator("#timeline").selectOption(timeline.id);
       desk.stdin.write("timeline 1 start\n");

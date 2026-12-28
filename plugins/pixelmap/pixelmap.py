@@ -163,8 +163,13 @@ def make_plan(mapping, raw_rig):
     pixels, used = [], set()
     for strip in array(mapping["strips"], 1, MAX_STRIPS):
         obj(strip, ("targets", "origin", "end", "columns", "serpentine",
-                    "reverse", "rotate", "mirror_x", "mirror_y"), ("targets",))
+                    "reverse", "rotate", "mirror_x", "mirror_y", "points"), ("targets",))
         ordered = targets(strip["targets"], rig)
+        explicit = None
+        if "points" in strip:
+            if set(strip) - {"targets", "points"}:
+                raise ValueError("explicit points cannot be combined with grid transforms")
+            explicit = tuple(vector(point, 3) for point in array(strip["points"], len(ordered), len(ordered)))
         if flag(strip.get("reverse", False)):
             ordered.reverse()
         columns = integer(strip.get("columns", len(ordered)), 1, len(ordered))
@@ -190,7 +195,7 @@ def make_plan(mapping, raw_rig):
                 y = 1 - y
             x, y = {0: (x, y), 90: (1 - y, x), 180: (1 - x, 1 - y),
                     270: (y, 1 - x)}[rotate]
-            xyz = tuple(a + (b - a) * t for a, b, t in zip(origin, end, (x, y, z)))
+            xyz = explicit[index] if explicit is not None else tuple(a + (b - a) * t for a, b, t in zip(origin, end, (x, y, z)))
             info = rig[unit]
             channels, complement = channels_for(frozenset(info["attributes"]),
                                                  frozenset(info.get("inverted", [])), cell)
@@ -227,11 +232,13 @@ def make_plan(mapping, raw_rig):
         width = num(layer.get("width", .2), .001, 1)
         mask = None
         if "mask" in layer:
-            area = obj(layer["mask"], ("min", "max"), ("min", "max"))
+            area = obj(layer["mask"], ("min", "max", "travel", "period"), ("min", "max"))
             lo, hi = vector(area["min"], 3), vector(area["max"], 3)
             if any(a > b for a, b in zip(lo, hi)):
                 raise ValueError("mask min exceeds max")
-            mask = (lo, hi)
+            travel = vector(area.get("travel", [0, 0, 0]), 3, -1, 1)
+            period = num(area.get("period", 1), .1, 3600)
+            mask = (lo, hi, travel, period)
         layers.append(Layer(kind, a, b, axis, scale, speed, width,
                             num(layer.get("opacity", 1), 0, 1),
                             choice(layer.get("blend", "over"), ("over", "add", "multiply", "max")), mask, raster))
@@ -269,9 +276,13 @@ def render(plan, seconds):
     for pixel in plan.pixels:
         result = (0., 0., 0., 0.)
         for layer in plan.layers:
-            if layer.mask and any(not lo <= x <= hi for x, lo, hi in
-                                  zip(pixel.xyz, *layer.mask)):
-                continue
+            if layer.mask:
+                lo, hi, travel, period = layer.mask
+                phase = (seconds % period) / period
+                move = 1 - abs(2 * phase - 1)
+                if any(not a <= x - d * move <= b for x, a, b, d in
+                       zip(pixel.xyz, lo, hi, travel)):
+                    continue
             src, alpha = sample(layer, pixel.xyz, seconds)
             blend = {
                 "over": lambda d, s: s, "add": lambda d, s: clamp(d + s),

@@ -5397,6 +5397,9 @@ function pluginFrame(body, plugin, id, name, own) {
   let wantsUnits = false;
   let wantsCues = false;
   let wantsTimelines = false;
+  let wantsGeometry = false;
+  let geometry = null;
+  let geometryUnits = null;
   let told = "";
   let units = null;
   let cues = null;
@@ -5433,6 +5436,13 @@ function pluginFrame(body, plugin, id, name, own) {
     const text = JSON.stringify(rest);
     if (text !== told || fresh) give(now);
     told = text;
+    if (wantsGeometry && geometryUnits !== state.units) {
+      geometryUnits = state.units;
+      const placed = state.units.filter(u => u.place).map(({ id, number, place, selected }) => ({ id, number, place, selected }));
+      const encoded = JSON.stringify(placed);
+      if (encoded !== geometry) give({ geometry: placed });
+      geometry = encoded;
+    }
     if (!wantsUnits || units === state.units) return;
     units = state.units;
     give({ units: units.map(({ number, selected, levels }) => ({ number, selected, levels })) });
@@ -5443,6 +5453,8 @@ function pluginFrame(body, plugin, id, name, own) {
       wantsUnits ||= message.units === true;
       wantsCues ||= message.cues === true;
       wantsTimelines ||= message.timelines === true;
+      wantsGeometry ||= message.geometry === true;
+      geometry = geometryUnits = null;
       told = "";
       units = cues = null;
       draw();

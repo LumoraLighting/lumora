@@ -26,6 +26,8 @@
 //              and in order, only after lumora.on(..., { cues: true }). To remember a cue in the
 //              settings, keep its list and id: { list, id } is enough for lumora.start
 //   units      [{ number, selected, levels }], only after lumora.on(..., { units: true })
+//   geometry   [{ id, number, place, selected }], only after lumora.on(..., { geometry: true }),
+//              stable fixture IDs and existing show/MVR coordinates in metres (no light values).
 //   timelines, transport, opened: read-only timeline summaries and exact frame/seconds
 //              for active timelines, only after lumora.on(..., { timelines: true }).
 //
@@ -62,9 +64,9 @@ const lumora = (() => {
     heard();
   });
   return {
-    on(listener, { units = false, cues = false, timelines = false } = {}) {
+    on(listener, { units = false, cues = false, timelines = false, geometry = false } = {}) {
       listeners.push(listener);
-      tell({ hello: true, units, cues, timelines });
+      tell({ hello: true, units, cues, timelines, geometry });
       heard();
     },
     set(settings) {

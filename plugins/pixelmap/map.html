@@ -1,5 +1,5 @@
 <style>
-  body { display: grid; grid-template-rows: auto minmax(100px, 1fr) auto minmax(100px, 1fr) auto; gap: var(--gap); }
+  body { display: grid; grid-template-rows: auto minmax(100px, 1fr) auto auto minmax(100px, 1fr) auto; gap: var(--gap); }
   .row {display:flex; align-items:center; gap:8px; flex-wrap:wrap}
   canvas {width:100%;height:100%; min-height:100px;background:#111;border-radius:4px;}
   textarea {width:100%;height:100%;font-family:monospace;font-size:12px;resize:none;}
@@ -19,19 +19,64 @@
   <label>Columns <input id="columns" type="number" min="1" value="1"></label>
   <button id="append">Add strip/grid</button><label>Add local image layer <input id="image" type="file" accept="image/png,image/jpeg,image/webp"></label>
 </div>
+<div class="row"><label>View <select id="projection"><option value="xy">Top (XY)</option><option value="xz">Front (XZ)</option><option value="yz">Side (YZ)</option></select></label>
+  <button id="placed">Add selected placed fixtures</button><button id="drawPath">Draw strip</button><button id="finishPath" disabled>Finish path</button><button id="cancelPath" disabled>Cancel path</button>
+  <label>SVG strip path <input id="svgPath" type="file" accept=".svg,image/svg+xml"></label>
+  <label>Draft depth <input id="depth" type="number" min="0" max="1" step=".01" value=".5"></label>
+</div>
 <textarea id="mapping" aria-label="Pixel mapping JSON" spellcheck="false"></textarea>
 <div class="row"><button id="apply">Validate &amp; apply mapping</button>
-  <button id="reload">Reload saved mapping</button><small id="message" role="status">Cell 0 uses whole-fixture RGB. Coordinates are normalized 0–1.</small></div>
+  <button id="reload">Reload saved mapping</button><input id="textLayer" aria-label="Text layer" maxlength="24" placeholder="Text layer"><button id="addText">Add text layer</button><small id="message" role="status">Cell 0 uses whole-fixture RGB. Coordinates are normalized 0–1.</small></div>
+<script id="geometry-model">
+"use strict";
+function placedStrip(geometry, catalog){
+  const rgb=new Set(catalog.filter(f=>f.whole).map(f=>f.id));
+  const selected=geometry.filter(u=>u.selected&&rgb.has(u.id)&&u.place);
+  if(!selected.length||selected.length>512)throw Error("Select 1–512 placed whole-fixture RGB targets");
+  const points=selected.map(u=>["x","y","z"].map(k=>u.place[k]));
+  if(points.some(p=>!p.every(Number.isFinite)))throw Error("Invalid place coordinates");
+  const low=[0,1,2].map(k=>Math.min(...points.map(p=>p[k])));
+  const high=[0,1,2].map(k=>Math.max(...points.map(p=>p[k])));
+  // Uniform fit retains aspect ratios and depth, including flat/point rigs.
+  const length=Math.max(...high.map((v,k)=>v-low[k]),.001);
+  return {targets:selected.map(u=>({id:u.id})),points:points.map(p=>p.map((v,k)=>+(0.5+(v-(low[k]+high[k])/2)/length).toFixed(6)))};
+}
+function resamplePath(path,count){
+  if(!Number.isInteger(count)||count<1||count>512||path.length<2||path.length>128||
+    path.some(p=>p.length!==3||p.some(v=>!Number.isFinite(v)||v<0||v>1)))throw Error("Draw 2–128 valid path vertices");
+  const distances=[0];
+  for(let i=1;i<path.length;i++)distances.push(distances[i-1]+Math.hypot(...path[i].map((v,k)=>v-path[i-1][k])));
+  const total=distances.at(-1);
+  if(total<1e-8)throw Error("Draw a nonzero path");
+  let j=1;
+  return Array.from({length:count},(_,i)=>{
+    const at=count===1?total/2:i*total/(count-1);
+    while(j<path.length-1&&(distances[j]<at||distances[j]===distances[j-1]))j++;
+    const span=distances[j]-distances[j-1], t=span?(at-distances[j-1])/span:0;
+    return path[j].map((v,k)=>+(path[j-1][k]+(v-path[j-1][k])*Math.max(0,Math.min(1,t))).toFixed(6));
+  });
+}
+function svgPoints(raw,viewBox,depth,view="xy"){
+  if(raw.length<2||raw.length>128||viewBox.length!==4||!viewBox.every(Number.isFinite)||viewBox[2]<=0||viewBox[3]<=0)throw Error("Invalid SVG path or viewBox");
+  const [x,y,w,h]=viewBox,span=Math.max(w,h),[a,b,c]=axesFor(view);
+  return raw.map(([px,py])=>{
+    if(!Number.isFinite(px)||!Number.isFinite(py)||px<x||px>x+w||py<y||py>y+h)throw Error("SVG path leaves its viewBox");
+    const point=[0,0,0];point[a]=.5+(px-x-w/2)/span;point[b]=.5-(py-y-h/2)/span;point[c]=depth;return point;
+  });
+}
+function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];}
+</script>
 <script>
   const $ = id => document.getElementById(id);
   const initial = () => ({strips:[],layers:[{kind:"gradient",axis:"x",a:[1,0,0,0],b:[0,0,1,0]}]});
-  let shows = null, saved = null, dirty = false, started = false, catalog = "";
+  let shows = null, saved = null, dirty = false, started = false, catalog = "", geometry=[], path=null, pathTarget=null;
   const editor = $("mapping");
-  function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;}
+  function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;}
   function tell(text) {$("message").textContent=text;}
   editor.addEventListener("input",()=>{dirty=true; $("arm").disabled=true;});
   $("reload").onclick=()=>{reset(); draw();};
   $("apply").onclick=()=>{
+    if(path){tell("Finish or cancel the draft path first.");return;}
     try {
       const mapping=JSON.parse(editor.value);
       if(!mapping||typeof mapping!=="object"||Array.isArray(mapping))throw Error("Mapping must be an object");
@@ -62,6 +107,82 @@
       tell("Strip added to editor. Apply mapping to validate.");
     } catch(e){tell(e.message);}
   };
+  function appendDraft(strip){
+    const mapping=JSON.parse(editor.value);
+    if(!Array.isArray(mapping.strips))throw Error("Mapping needs a strips array");
+    mapping.strips.push(strip);
+    if(new TextEncoder().encode(JSON.stringify(mapping)).length>7600)throw Error("Draft exceeds the mapping setting budget");
+    editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
+  }
+  $("placed").onclick=()=>{
+    try{const strip=placedStrip(geometry,shows?.rig??[]);appendDraft(strip);tell(strip.points.length+" placed RGB fixtures added from current show coordinates. Apply to validate.");}
+    catch(e){tell(e.message);}
+  };
+  function selectedTarget(){
+    const f=shows?.rig.find(f=>f.id===$("fixture").value);
+    const first=Number($("first").value),count=Number($("count").value);
+    if(!f||!Number.isInteger(first)||!Number.isInteger(count)||first<0||count<1||count>512||
+      (first===0?(!f.whole||count!==1):Array.from({length:count},(_,i)=>first+i).some(n=>!f.cells.includes(n))))throw Error("Choose a valid RGB fixture and cell range");
+    return first?{id:f.id,first,count}:{id:f.id};
+  }
+  $("drawPath").onclick=()=>{
+    try{
+      pathTarget=selectedTarget();path=[];draw();tell("Click vertices on the preview, then Finish path. Depth sets the third coordinate.");
+    }catch(e){tell(e.message);}
+  };
+  $("preview").addEventListener("pointerdown",e=>{
+    if(!path||path.length>=128)return;
+    const rect=$("preview").getBoundingClientRect(),[a,b,c]=axesFor($("projection").value),p=[0,0,0];
+    const clamp=v=>Math.min(1,Math.max(0,v));
+    p[a]=clamp((e.clientX-rect.left-12)/Math.max(1,rect.width-24));
+    p[b]=1-clamp((e.clientY-rect.top-12)/Math.max(1,rect.height-24));
+    p[c]=clamp(Number($("depth").value)||0);path.push(p);draw();
+  });
+  $("finishPath").onclick=()=>{
+    try{const points=resamplePath(path,pathTarget.count??1);appendDraft({targets:[pathTarget],points});path=null;pathTarget=null;draw();tell("Drawn strip added. Apply mapping to validate.");}
+    catch(e){tell(e.message);}
+  };
+  $("cancelPath").onclick=()=>{path=null;pathTarget=null;draw();tell("Path cancelled.");};
+  $("projection").onchange=draw;
+  $("svgPath").onchange=async()=>{
+    const file=$("svgPath").files[0];$("svgPath").value="";if(!file)return;
+    try{
+      const target=selectedTarget();
+      if(file.size>65536)throw Error("Choose an SVG up to 64 KiB");
+      const source=await file.text();
+      if(/<!DOCTYPE|<!ENTITY/i.test(source))throw Error("SVG entities are not supported");
+      // Parse only inert numeric geometry. Never insert SVG into the document,
+      // execute markup, resolve references or follow external resource URLs.
+      const doc=new DOMParser().parseFromString(source,"image/svg+xml"),root=doc.documentElement;
+      if(root.localName!=="svg"||root.namespaceURI!=="http://www.w3.org/2000/svg"||root.hasAttribute("transform"))throw Error("Expected an SVG with viewBox");
+      const nodes=Array.from(root.children).filter(e=>["line","polyline"].includes(e.localName));
+      if(nodes.length!==1||nodes[0].hasAttribute("transform"))throw Error("Use one top-level line or polyline without transforms");
+      const node=nodes[0],numbers=value=>String(value??"").trim().split(/[ ,\t\r\n]+/).filter(Boolean).map(Number);
+      let raw;
+      if(node.localName==="line"){const attrs=["x1","y1","x2","y2"];if(attrs.some(a=>!node.hasAttribute(a)))throw Error("SVG line needs four explicit coordinates");const v=attrs.map(a=>Number(node.getAttribute(a)));raw=[v.slice(0,2),v.slice(2)];}
+      else {const v=numbers(node.getAttribute("points"));if(v.length%2)throw Error("SVG polyline needs coordinate pairs");raw=Array.from({length:v.length/2},(_,i)=>v.slice(i*2,i*2+2));}
+      const depth=Math.max(0,Math.min(1,Number($("depth").value)||0));
+      const points=resamplePath(svgPoints(raw,numbers(root.getAttribute("viewBox")),depth,$("projection").value),target.count??1);
+      appendDraft({targets:[target],points});tell("SVG geometry sampled into a strip. Apply mapping to validate.");
+    }catch(e){tell(e.message);}
+  };
+  function appendRaster(canvas){
+    const {width:w,height:h}=canvas,ctx=canvas.getContext("2d");
+    const rgba=btoa(String.fromCharCode(...ctx.getImageData(0,0,w,h).data));
+    const mapping=JSON.parse(editor.value);if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
+    mapping.layers.push({kind:"raster",raster:{width:w,height:h,rgba},blend:"over"});
+    if(new TextEncoder().encode(JSON.stringify(mapping)).length>7600)throw Error("Raster layer would exceed the mapping's setting budget");
+    editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
+    tell("Raster sampled to "+w+" × "+h+" pixels. Apply mapping to include it in the show.");
+  }
+  $("addText").onclick=()=>{
+    try{
+      const text=$("textLayer").value.trim();if(!text)throw Error("Enter text");
+      const canvas=document.createElement("canvas");canvas.width=32;canvas.height=12;
+      const ctx=canvas.getContext("2d");ctx.font="bold 10px sans-serif";ctx.textAlign="center";ctx.textBaseline="middle";
+      ctx.fillStyle="#fff";ctx.fillText(text,16,6,30);appendRaster(canvas);
+    }catch(e){tell(e.message);}
+  };
   $("image").onchange=async()=>{
     const file=$("image").files[0];$("image").value="";
     if(!file)return;
@@ -74,31 +195,49 @@
       const w=Math.max(1,Math.round(bitmap.width*scale)),h=Math.max(1,Math.round(bitmap.height*scale));
       const canvas=document.createElement("canvas");canvas.width=w;canvas.height=h;
       const ctx=canvas.getContext("2d");ctx.drawImage(bitmap,0,0,w,h);
-      const rgba=btoa(String.fromCharCode(...ctx.getImageData(0,0,w,h).data));
-      const mapping=JSON.parse(editor.value);if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
-      mapping.layers.push({kind:"raster",raster:{width:w,height:h,rgba},blend:"over"});
-      if(new TextEncoder().encode(JSON.stringify(mapping)).length>7600)throw Error("Image layer would exceed the mapping's setting budget");
-      editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
-      tell("Local image sampled to "+w+" × "+h+" pixels. Apply mapping to include it in the show.");
+      appendRaster(canvas);
     }catch(error){tell(error.message);}finally{bitmap?.close();}
   };
   function draw(){
     const active=Boolean(shows?.armed);
     $("arm").ariaPressed=active;
-    $("arm").disabled=!shows||Boolean(shows.error)||!shows.pixels||dirty||active;
+    $("arm").disabled=!shows||Boolean(shows.error)||!shows.pixels||dirty||active||path!==null;
+    $("drawPath").disabled=path!==null;
+    $("finishPath").disabled=!path||path.length<2;
+    $("cancelPath").disabled=path===null;
+    $("placed").disabled=!geometry.some(u=>u.selected&&(shows?.rig??[]).some(f=>f.id===u.id&&f.whole));
     $("status").textContent=shows?(shows.error??(active?"Armed · "+shows.pixels+" pixels":"Preview only · "+shows.pixels+" pixels")):"Waiting for pixelmap";
     const canvas=$("preview"), w=Math.max(1,canvas.clientWidth),h=Math.max(1,canvas.clientHeight), ratio=Math.min(devicePixelRatio||1,2);
     if(canvas.width!==Math.round(w*ratio)||canvas.height!==Math.round(h*ratio)){canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);}
     const ctx=canvas.getContext("2d");ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);
     ctx.strokeStyle="#444";ctx.strokeRect(12,12,Math.max(1,w-24),Math.max(1,h-24));
-    for(const [x,y,z,r,g,b] of shows?.preview??[]){
-      const px=12+x*Math.max(1,w-24),py=12+(1-y)*Math.max(1,h-24);
+    const [a,b,c]=axesFor($("projection").value);
+    const project=p=>[12+p[a]*Math.max(1,w-24),12+(1-p[b])*Math.max(1,h-24)];
+    for(const point of shows?.preview??[]){
+      const [px,py]=project(point),z=point[c],[r,g,blue]=point.slice(3);
       ctx.beginPath();ctx.arc(px,py,Math.max(3,Math.min(12,6+z*4)),0,Math.PI*2);
-      ctx.fillStyle="rgb("+r+","+g+","+b+")";ctx.fill();ctx.strokeStyle="#777";ctx.stroke();
+      ctx.fillStyle="rgb("+r+","+g+","+blue+")";ctx.fill();ctx.strokeStyle="#777";ctx.stroke();
+    }
+    // Explicit draft geometry is visibly separate from the last engine preview.
+    if(dirty||path){
+      let draft=[];
+      try{draft=(JSON.parse(editor.value).strips??[]).flatMap(s=>s.points??[]);}catch{}
+      ctx.strokeStyle="#f0c275";ctx.lineWidth=1.5;
+      for(const point of draft){
+        if(!Array.isArray(point)||point.length!==3||!point.every(Number.isFinite))continue;
+        const [x,y]=project(point);ctx.strokeRect(x-4,y-4,8,8);
+      }
+    }
+    if(path?.length){
+      ctx.strokeStyle="#62c9d6";ctx.beginPath();
+      path.forEach((point,i)=>{const [x,y]=project(point);if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);});
+      ctx.stroke();ctx.fillStyle="#62c9d6";
+      for(const point of path){const [x,y]=project(point);ctx.fillRect(x-3,y-3,6,6);}
     }
   }
   new ResizeObserver(draw).observe($("preview"));
-  lumora.on(({settings,shows:next,sending})=>{
+  lumora.on(({settings,shows:next,sending,geometry:places=[]})=>{
+    geometry=places;
     if(!started||(!dirty&&JSON.stringify(saved)!==JSON.stringify(settings.mapping??null))){
       saved=settings.mapping??null;reset();started=true;
     }
@@ -112,5 +251,5 @@
     }
     $("arm").textContent=sending?"Arm LIVE mapped output":"Arm mapped output (dry)";
     draw();
-  });
+  },{geometry:true});
 </script>

@@ -1,5 +1,5 @@
 <style>
-  body {display:grid;grid-template-rows:auto auto auto auto minmax(0,1fr) auto;gap:var(--gap);}
+  body {display:grid;grid-template-rows:auto auto auto auto auto minmax(0,1fr) auto;gap:var(--gap);}
   .row {display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
   #tracks {overflow:auto;min-height:0;display:grid;align-content:start;gap:8px;}
   .track {border:1px solid var(--line);border-radius:4px;padding:8px;display:grid;gap:6px;}
@@ -14,6 +14,13 @@
   #message {overflow-wrap:anywhere;}
   #notes {max-height:100px;overflow:auto;display:grid;gap:4px;}
   #notes button {text-align:left;}
+  #arrangement {display:grid;gap:3px;max-height:140px;overflow:auto;min-height:0;}
+  .clipLane {height:22px;position:relative;background:#141414;border:1px solid var(--line);border-radius:3px;overflow:hidden;}
+  .clipBlock {position:absolute;height:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:#26596c;color:#fff;text-align:left;cursor:grab;touch-action:none;min-width:3px;padding:0 4px;font-size:11px;}
+  .playline {position:absolute;height:100%;width:1px;background:#ffca88;pointer-events:none;z-index:2;}
+  .spectrum {height:42px;width:100%;background:#141414;}
+  .analysis {display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+  #tracks {overflow:auto;}
 </style>
 <div class="row"><label>Add local media <input id="files" type="file" accept="audio/*,video/*,.wav,.mp3,.m4a,.flac,.ogg,.mp4,.mov,.webm" multiple></label><button id="clear">Remove all</button><button id="saveLayout">Save arrangement</button><button id="loadLayout" disabled>Load saved arrangement</button></div>
 <div class="row"><button id="play">Play</button><button id="pause">Pause</button><button id="stop">Stop</button>
@@ -21,7 +28,7 @@
   <output id="time">00:00.000</output><label>Speed <select id="speed"><option>.25</option><option>.5</option><option>.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select></label></div>
 <div class="row"><label>Follow Lumora timeline <select id="timeline"><option value="">Select timeline</option></select></label><button id="follow">Follow</button><button id="detach" disabled>Detach</button><span id="sync"></span></div>
 <details><summary>Rehearsal notes</summary><div class="row"><input id="note" aria-label="Rehearsal note" maxlength="120" placeholder="Note at current position"><button id="mark">Add mark</button></div><div id="notes"></div></details>
-<div id="tracks"></div>
+<div id="arrangement" aria-label="Track arrangement"></div><div id="tracks"></div>
 <small id="message" role="status">Only files selected on this device are played. Reference transport can follow a Lumora timeline without controlling it.</small>
 <script id="transport-model">
 "use strict";
@@ -35,10 +42,68 @@ class ReferenceClock {
   pause(now){this.seek(this.at(now),now);this.running=false;}
   speed(rate,now){if(!Number.isFinite(rate)||rate<.25||rate>2)throw Error("Speed out of range");this.seek(this.at(now),now);this.rate=rate;}
 }
-function clipAt(position, offset, duration) {
-  if(![position,offset,duration].every(Number.isFinite)||duration<=0) return {active:false,time:0};
+function clipRange(duration,trimIn=0,trimOut=null){
+  if(!Number.isFinite(duration)||duration<=0||!Number.isFinite(trimIn)||trimIn<0||(trimOut!==null&&(!Number.isFinite(trimOut)||trimOut<=trimIn)))return null;
+  const end=Math.min(duration,trimOut??duration);
+  return trimIn<end?{start:trimIn,end,length:end-trimIn}:null;
+}
+function clipAt(position, offset, duration,trimIn=0,trimOut=null) {
+  const range=clipRange(duration,trimIn,trimOut);
+  if(![position,offset].every(Number.isFinite)||!range) return {active:false,time:0};
   const t=position-offset;
-  return {active:t>=0&&t<duration,time:Math.max(0,Math.min(duration,t))};
+  return {active:t>=0&&t<range.length,time:range.start+Math.max(0,Math.min(range.length,t))};
+}
+// Radix-2 FFT on a Hann-windowed decoded-audio segment. Bounded and offline;
+// this analysis never enters the lighting engine or microphone subsystem.
+function fftMagnitudes(samples,center,n=1024){
+  if(!Number.isInteger(n)||n<16||n>4096||(n&(n-1))!==0)throw Error("Invalid FFT size");
+  const re=new Float64Array(n),im=new Float64Array(n);
+  for(let i=0;i<n;i++)re[i]=(samples[center+i-Math.floor(n/2)]||0)*(.5-.5*Math.cos(2*Math.PI*i/(n-1)));
+  for(let i=1,j=0;i<n;i++){
+    let bit=n>>1;for(;j&bit;bit>>=1)j^=bit;j^=bit;
+    if(i<j)[re[i],re[j]]=[re[j],re[i]];
+  }
+  for(let len=2;len<=n;len*=2){
+    for(let i=0;i<n;i+=len)for(let j=0;j<len/2;j++){
+      const angle=-2*Math.PI*j/len,c=Math.cos(angle),s=Math.sin(angle),a=i+j,b=a+len/2;
+      const r=re[b]*c-im[b]*s,q=re[b]*s+im[b]*c;
+      re[b]=re[a]-r;im[b]=im[a]-q;re[a]+=r;im[a]+=q;
+    }
+  }
+  return Array.from({length:n/2},(_,i)=>Math.hypot(re[i],im[i])*4/n);
+}
+function* audioAnalysis(channels,sampleRate,maxFrames=600){
+  if(!channels.length||!channels[0].length||!Number.isFinite(sampleRate)||sampleRate<=0)return {frames:[],transients:[],step:0};
+  maxFrames=Math.max(1,Math.min(600,Math.floor(maxFrames)||600));
+  const n=1024,length=channels[0].length,hop=Math.max(1,Math.round(sampleRate*.05),Math.ceil(length/maxFrames));
+  const frames=[],transients=[];let previous=null,mean=0,last=-Infinity;
+  // Sample the strongest of the first two channels to avoid cancelling
+  // opposite-phase stereo signals. Analysis resolution is capped at 600 rows.
+  for(let at=0;at<length;at+=hop){
+    const window=new Float32Array(n);
+    for(let k=0;k<n;k++){
+      const i=at+k-n/2,a=channels[0][i]||0,b=channels[1]?.[i]||0;
+      window[k]=Math.abs(a)>=Math.abs(b)?a:b;
+    }
+    const mag=fftMagnitudes(window,n/2,n);
+    const bands=Array(20).fill(0);
+    for(let i=1;i<mag.length;i++){
+      const hz=i*sampleRate/n,band=Math.floor(Math.log(Math.max(40,hz)/40)/Math.log(20000/40)*bands.length);
+      if(band>=0&&band<bands.length)bands[band]=Math.max(bands[band],mag[i]);
+    }
+    const flux=previous?mag.reduce((sum,v,i)=>sum+Math.max(0,v-previous[i]),0):0;
+    const time=at/sampleRate;
+    if(previous&&flux>Math.max(.05,mean*3)&&time-last>.15){transients.push(time);last=time;}
+    mean=.85*mean+.15*flux;previous=mag;
+    frames.push(bands.map(v=>Math.min(1,Math.sqrt(v))));
+    if(frames.length%6===0)yield frames.length;
+  }
+  return {frames,transients:transients.slice(0,100),step:hop/sampleRate};
+}
+function analyzeAudio(channels,sampleRate,maxFrames=600){
+  const job=audioAnalysis(channels,sampleRate,maxFrames);let next;
+  do{next=job.next();}while(!next.done);
+  return next.value;
 }
 function peakBins(channels, bins=240) {
   if(!channels.length||!channels[0].length)return [];
@@ -62,7 +127,9 @@ function checkedLayout(value){
       ||typeof t.video!=="boolean"||typeof t.muted!=="boolean"
       ||!Number.isFinite(t.offset)||t.offset<0||t.offset>86400
       ||!Number.isFinite(t.volume)||t.volume<0||t.volume>1)return null;
-    tracks.push({name:t.name,size:t.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.muted});
+    const trimIn=t.trimIn??0,trimOut=t.trimOut??null;
+    if(!Number.isFinite(trimIn)||trimIn<0||trimIn>86400||(trimOut!==null&&(!Number.isFinite(trimOut)||trimOut<=trimIn||trimOut>86400)))return null;
+    tracks.push({name:t.name,size:t.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.muted,trimIn,trimOut});
   }
   const notes=[];
   for(const n of value.notes){
@@ -88,10 +155,11 @@ function stamp(seconds) {
   const now=()=>performance.now()/1000;
   let dragging=false, closed=false, frame=0, decoding=false, followId=null, opened=null, sampleAt=0, timelineData={}, lastTimelineOptions="", savedLayout=null, notes=[];
   const say=text=>{$("message").textContent=text;};
-  const duration=()=>Math.max(0,...tracks.map(t=>Number.isFinite(t.media.duration)?t.offset+t.media.duration:0));
+  const range=t=>clipRange(t.media.duration,t.trimIn,t.trimOut);
+  const duration=()=>Math.max(0,...tracks.map(t=>range(t)?t.offset+range(t).length:0));
   const make=(tag,text)=>{const e=document.createElement(tag);if(text)e.textContent=text;return e;};
   function reconcile(t,position,force=false){
-    const m=t.media, clip=clipAt(position,t.offset,m.duration);
+    const m=t.media, clip=clipAt(position,t.offset,m.duration,t.trimIn,t.trimOut);
     if(m.readyState>=1&&(force||Math.abs(m.currentTime-clip.time)>.12)){
       try{m.currentTime=clip.time;}catch{}
     }
@@ -100,7 +168,7 @@ function stamp(seconds) {
     if(playing&&m.paused&&!t.pending){
       t.pending=true;
       m.play().catch(e=>{if(clock.running&&e.name!=="AbortError"){t.error=true;say(t.file.name+": "+e.message);}})
-        .finally(()=>{t.pending=false;if(!clock.running||!clipAt(clock.at(now()),t.offset,m.duration).active)m.pause();});
+        .finally(()=>{t.pending=false;if(!clock.running||!clipAt(clock.at(now()),t.offset,m.duration,t.trimIn,t.trimOut).active)m.pause();});
     }else if(!playing&&!m.paused)m.pause();
   }
   function update(force=false) {
@@ -108,7 +176,12 @@ function stamp(seconds) {
     if(following&&clock.running&&now()-sampleAt>1){clock.pause(now());$("sync").textContent="Timeline connection stale · paused";}
     if(!following&&clock.running&&time>=end){clock.pause(now());clock.seek(end,now());}
     const position=following?clock.at(now()):Math.min(clock.at(now()),end);
-    for(const t of tracks)reconcile(t,position,force);
+    for(const t of tracks){reconcile(t,position,force);drawSpectrum(t,position);const r=range(t);
+      t.lane.hidden=!r;if(r&&end){
+        t.block.style.left=(t.offset/end*100)+"%";t.block.style.width=(r.length/end*100)+"%";
+        t.line.style.left=(Math.min(position,end)/end*100)+"%";t.block.disabled=following;
+      }
+    }
     $("seek").max=String(end);
     if(!dragging)$("seek").value=String(Math.min(position,end));
     $("time").textContent=stamp(position)+" / "+stamp(end);
@@ -123,6 +196,17 @@ function stamp(seconds) {
     const c=t.canvas.getContext("2d");c.scale(r,r);
     c.fillStyle="#427f92";
     t.peaks.forEach((v,i)=>{const x=i*w/t.peaks.length;c.fillRect(x,(1-v)*h/2,Math.max(1,w/t.peaks.length-1),Math.max(1,v*h));});
+  }
+  function drawSpectrum(t,position){
+    if(!t.spectrum||!t.analysis)return;
+    const clip=clipAt(position,t.offset,t.media.duration,t.trimIn,t.trimOut);
+    const index=Math.round(clip.time/t.analysis.step);
+    if(t.lastSpectrum===index&&t.lastActive===clip.active)return;
+    t.lastSpectrum=index;t.lastActive=clip.active;
+    const c=t.spectrum.getContext("2d"),w=t.spectrum.width,h=t.spectrum.height;
+    c.clearRect(0,0,w,h);c.fillStyle="#62c9d6";
+    const bins=clip.active?(t.analysis.frames[index]??[]):[];
+    bins.forEach((v,i)=>c.fillRect(i*w/bins.length,h-v*h,w/bins.length-2,v*h));
   }
   async function decodeNext(){
     if(decoding||closed)return;
@@ -139,16 +223,47 @@ function stamp(seconds) {
       context=new Context();
       const data=await context.decodeAudioData(await t.file.arrayBuffer());
       if(tracks.includes(t)&&!closed){
-        t.peaks=peakBins(Array.from({length:data.numberOfChannels},(_,i)=>data.getChannelData(i)));
+        const channels=Array.from({length:Math.min(data.numberOfChannels,2)},(_,i)=>data.getChannelData(i));
+        t.peaks=peakBins(channels);
         t.decode="done";t.caption.textContent="Waveform (approximate)";wave(t);
+        // Optional explicit analysis; retain decoded PCM only while this
+        // bounded analysis is running, never in the show.
+        t.analysisButton.disabled=false;
       }
     }catch{t.decode="skipped";t.caption.textContent="Waveform unavailable for this codec.";}
     finally{if(context)await context.close().catch(()=>{});decoding=false;decodeNext();}
   }
+  async function analyze(t){
+    if(decoding||closed){say("Wait for the current waveform decode to finish.");return;}
+    decoding=true;t.analysisButton.disabled=true;t.analysisButton.textContent="Analyzing…";
+    let context;
+    try{
+      const Context=window.AudioContext||window.webkitAudioContext;context=new Context();
+      const data=await context.decodeAudioData(await t.file.arrayBuffer());
+      const channels=Array.from({length:Math.min(data.numberOfChannels,2)},(_,i)=>data.getChannelData(i));
+      const job=audioAnalysis(channels,data.sampleRate);let next;
+      do{
+        next=job.next();
+        if(!next.done)await new Promise(r=>setTimeout(r,0));
+        if(!tracks.includes(t)||closed)return;
+      }while(!next.done);
+      const result=next.value;
+      t.analysis=result;t.spectrum.hidden=false;t.lastSpectrum=-1;
+      t.analysisButton.textContent="Analyze again";
+      t.transientSelect.replaceChildren(new Option("Detected transients ("+result.transients.length+")",""),...result.transients.map(at=>new Option(stamp(at),String(at))));
+      t.transientSelect.hidden=false;
+      say("Approximate FFT and onset candidates ready for "+t.file.name+". Not a beat grid.");
+    }catch{say("Audio analysis unavailable for this codec.");}
+    finally{if(context)await context.close().catch(()=>{});if(tracks.includes(t)){t.analysisButton.disabled=false;if(t.analysisButton.textContent==="Analyzing…")t.analysisButton.textContent="Analyze audio";}decoding=false;decodeNext();}
+  }
+  function applyTrim(t,start,end){
+    if(!clipRange(t.media.duration,start,end)||start>86400||(end!==null&&end>Math.min(86400,t.media.duration)))throw Error("Trim must be inside the media duration with end after start");
+    t.trimIn=start;t.trimOut=end;t.trimInControl.value=start;t.trimOutControl.value=end??"";update(true);
+  }
   function remove(t){
     const index=tracks.indexOf(t);if(index<0)return;
     tracks.splice(index,1);t.media.pause();t.media.removeAttribute("src");t.media.load();
-    URL.revokeObjectURL(t.url);t.row.remove();update(true);
+    URL.revokeObjectURL(t.url);t.row.remove();t.lane.remove();update(true);
   }
   function add(file){
     const video=file.type.startsWith("video/")||/\.(mp4|mov|webm|m4v)$/i.test(file.name);
@@ -156,24 +271,47 @@ function stamp(seconds) {
     if(!video&&!audio){say("Unsupported file: "+file.name);return;}
     if(tracks.length>=8||file.size>512*1024*1024||(video&&tracks.some(t=>t.video))){say("Maximum 8 tracks, one video, 512 MiB per file.");return;}
     const media=make(video?"video":"audio");media.preload="metadata";media.playsInline=true;
-    const t={file,video,media,url:URL.createObjectURL(file),offset:0,error:false,pending:false,decode:"waiting"};
+    const t={file,video,media,url:URL.createObjectURL(file),offset:0,trimIn:0,trimOut:null,error:false,pending:false,decode:"waiting"};
     const row=make("section");row.className="track";t.row=row;
     const head=make("div");head.className="row";
     const label=make("strong",file.name);const length=make("small","Loading");
     const offset=make("input");offset.type="number";offset.min=0;offset.max=86400;offset.step=.01;offset.value=0;offset.ariaLabel="Track offset";
     offset.onchange=()=>{t.offset=Math.max(0,Math.min(86400,Number(offset.value)||0));offset.value=t.offset;update(true);};
+    const trimIn=make("input"),trimOut=make("input");
+    for(const [input,name] of [[trimIn,"Source in"],[trimOut,"Source out"]]){input.type="number";input.min=0;input.max=86400;input.step=.01;input.ariaLabel=name;input.disabled=true;}
+    trimIn.value=0;trimOut.placeholder="End";
+    const trim=()=>{try{applyTrim(t,Number(trimIn.value),trimOut.value===""?null:Number(trimOut.value));}catch(e){trimIn.value=t.trimIn;trimOut.value=t.trimOut??"";say(e.message);}};
+    trimIn.onchange=trimOut.onchange=trim;t.trimInControl=trimIn;t.trimOutControl=trimOut;
+    const il=make("label","In (s) ");il.append(trimIn);const out=make("label","Out (s) ");out.append(trimOut);
     const gain=make("input");gain.type="range";gain.min=0;gain.max=1;gain.step=.01;gain.value=1;gain.ariaLabel="Track volume";gain.oninput=()=>{media.volume=Number(gain.value);};
     const mute=make("button","Mute");mute.ariaPressed="false";mute.onclick=()=>{media.muted=!media.muted;mute.ariaPressed=String(media.muted);};
     const del=make("button","Remove");del.onclick=()=>remove(t);
     const ol=make("label","Offset (s) ");ol.append(offset);
     const gl=make("label","Volume ");gl.append(gain);
     t.offsetControl=offset;t.gainControl=gain;t.muteControl=mute;
-    head.append(label,length,ol,gl,mute,del);row.append(head);
+    head.append(label,length,ol,il,out,gl,mute,del);row.append(head);
+    const lane=make("div");lane.className="clipLane";lane.hidden=true;
+    const block=make("button",file.name);block.className="clipBlock";block.title="Drag to adjust clip offset; arrow keys move by 0.1s";
+    const line=make("div");line.className="playline";lane.append(block,line);$("arrangement").append(lane);Object.assign(t,{lane,block,line});
+    let drag=null;
+    const moveOffset=value=>{t.offset=Math.max(0,Math.min(86400,Math.round(value*100)/100));offset.value=t.offset;update(true);};
+    block.onpointerdown=e=>{if(followId!==null)return;drag={x:e.clientX,offset:t.offset,scale:duration()/Math.max(1,lane.clientWidth)};block.setPointerCapture(e.pointerId);e.preventDefault();};
+    block.onpointermove=e=>{if(drag&&followId===null)moveOffset(drag.offset+(e.clientX-drag.x)*drag.scale);};
+    block.onpointerup=block.onpointercancel=()=>{drag=null;};
+    block.onkeydown=e=>{if(followId===null&&["ArrowLeft","ArrowRight"].includes(e.key)){e.preventDefault();moveOffset(t.offset+(e.key==="ArrowLeft"?-.1:.1));}};
     if(video){row.append(media);}
-    else {t.canvas=make("canvas");t.canvas.ariaLabel="Audio waveform";row.append(t.canvas,media);}
+    else {
+      t.canvas=make("canvas");t.canvas.ariaLabel="Audio waveform";row.append(t.canvas,media);
+      const analysisRow=make("div");analysisRow.className="analysis";
+      t.analysisButton=make("button","Analyze audio");t.analysisButton.disabled=true;t.analysisButton.onclick=()=>analyze(t);
+      t.transientSelect=make("select");t.transientSelect.hidden=true;t.transientSelect.ariaLabel="Detected transients";
+      t.transientSelect.onchange=()=>{if(!followId&&t.transientSelect.value!==""){const source=Number(t.transientSelect.value),r=range(t);if(r&&source>=r.start&&source<=r.end){clock.seek(t.offset+source-r.start,now());update(true);}else say("This transient is outside the clip trim.");}};
+      t.spectrum=make("canvas");t.spectrum.className="spectrum";t.spectrum.width=320;t.spectrum.height=42;t.spectrum.hidden=true;t.spectrum.ariaLabel="Approximate frequency spectrum";
+      analysisRow.append(t.analysisButton,t.transientSelect);row.append(analysisRow,t.spectrum);
+    }
     const caption=make("small",video?"Reference video":"Waiting for waveform");t.caption=caption;row.append(caption);
     $("tracks").append(row);tracks.push(t);
-    media.addEventListener("loadedmetadata",()=>{length.textContent=stamp(media.duration||0);if(!video)decodeNext();update(true);});
+    media.addEventListener("loadedmetadata",()=>{length.textContent=stamp(media.duration||0);trimIn.disabled=trimOut.disabled=false;if(!video)decodeNext();update(true);});
     media.addEventListener("error",()=>{t.error=true;length.textContent="Cannot play";say("Cannot open "+file.name+" with the browser's media codecs.");});
     if(video)t.decode="skipped";
     media.src=t.url;
@@ -194,7 +332,7 @@ function stamp(seconds) {
   };
   $("saveLayout").onclick=()=>{
     const layout=checkedLayout({tracks:tracks.map(t=>({name:t.file.name,size:t.file.size,video:t.video,
-      offset:t.offset,volume:t.media.volume,muted:t.media.muted})),notes,timeline:$("timeline").value});
+      offset:t.offset,volume:t.media.volume,muted:t.media.muted,trimIn:t.trimIn,trimOut:t.trimOut})),notes,timeline:$("timeline").value});
     if(!layout||new TextEncoder().encode(JSON.stringify(layout)).length>7600){say("Arrangement is invalid or too large for the plugin's setting budget.");return;}
     lumora.set({layout});say("Arrangement sent to the show. Save the show normally; file contents remain local.");
   };
@@ -205,7 +343,9 @@ function stamp(seconds) {
     for(const t of tracks){
       const m=matchTrack(savedLayout,t.file,t.video);
       if(!m||tracks.filter(other=>other.file.name===t.file.name&&other.file.size===t.file.size&&other.video===t.video).length!==1)continue;
+      if(!clipRange(t.media.duration,m.trimIn,m.trimOut)||(m.trimOut!==null&&m.trimOut>t.media.duration))continue;
       matched++;t.offset=t.offsetControl.value=m.offset;t.offset=Number(t.offset);
+      applyTrim(t,m.trimIn,m.trimOut);
       t.media.volume=t.gainControl.value=m.volume;t.media.muted=m.muted;t.muteControl.ariaPressed=String(m.muted);
     }
     notes=savedLayout.notes.map(n=>({...n}));
@@ -224,7 +364,7 @@ function stamp(seconds) {
     // Keep an exact reference even for fractional or drop-frame rates; seconds
     // comes from the desk's integer frame and rational rate, never TC text.
     clock.seek(t.seconds,stampAt);
-    clock.speed(1,stampAt);
+    clock.speed(1,stampAt);$("speed").value="1";
     if(t.state==="playing")clock.play(stampAt);else clock.pause(stampAt);
     $("sync").textContent=t.at+" · "+t.state;
     update();
