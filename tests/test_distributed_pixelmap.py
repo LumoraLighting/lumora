@@ -87,6 +87,46 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(c.compose(positions,linear,seconds,source),tuple(want))
         self.assertEqual(c.sequence,4)
 
+    def test_four_workers_4096_pixels_equal_local_cpu(self):
+        endpoints = [self.worker()[0] for _ in range(4)]
+        c = self.coordinator(endpoints, LAYERS, 4096, frame_timeout=2)
+        self.assertEqual([x["pixels"] for x in c.status()], [1024]*4)
+        positions = [((i/4095, .4, .5), True) for i in range(4096)]
+        linear = [i%2 == 0 for i in range(4096)]
+        source = (4,4,bytes([10,30,200,128])*16)
+        self.assertEqual(c.compose(positions,linear,.3,source),
+                         tuple(p.compose_linear(p.parse_layers(LAYERS),positions,linear,.3,source)))
+        with self.assertRaises(ValueError):
+            d.shards(4096,3)
+
+    def test_batch_set_splits_full_values_and_release_without_partial_commit(self):
+        wanted = {("fixture-"+str(i//4),"channel-"+str(i%4)):i%65536 for i in range(16384)}
+        for logical in (p.packet(wanted,{}),p.packet({},wanted)):
+            self.assertGreater(len(str(logical)),p.MAX_PACKET)
+            records=p.batch_records(logical,1)
+            self.assertEqual(records[0]["SetBatch"]["Begin"],
+                             {"id":1,"values":len(logical["Set"]["values"]),"gone":len(logical["Set"]["gone"])})
+            self.assertEqual(records[-1],{"SetBatch":{"Commit":{"id":1}}})
+            chunks=[r["SetBatch"]["Chunk"] for r in records[1:-1]]
+            self.assertGreaterEqual(len(chunks),4)
+            self.assertEqual([c["sequence"] for c in chunks],list(range(len(chunks))))
+            reconstructed={key:[row for chunk in chunks for row in chunk[key]] for key in ("values","gone")}
+            self.assertEqual(reconstructed,logical["Set"])
+            class FakeEngine:
+                batch_id=0
+                sent=[]
+                def say(self,record): self.sent.append(record)
+            fake=FakeEngine();fake.sent=[]
+            p.Engine.set_atomic(fake,logical)
+            self.assertEqual(fake.sent,records)
+            class FailingEngine(FakeEngine):
+                def say(self,record):
+                    if "Chunk" in record.get("SetBatch",{}): raise ConnectionError("synthetic transport loss")
+                    self.sent.append(record)
+            broken=FailingEngine();broken.sent=[]
+            with self.assertRaises(ConnectionError):p.Engine.set_atomic(broken,logical)
+            self.assertEqual(broken.sent,records[:1])
+
     def test_worker_loss_releases_and_requires_new_pairing_and_arm(self):
         a,_ = self.worker()
         b,process = self.worker()

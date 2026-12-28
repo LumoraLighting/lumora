@@ -188,8 +188,8 @@ class GPUSessionTests(unittest.TestCase):
         self.assertEqual(len(wanted), 4096)
         self.assertEqual(len(msg["Set"]["values"]), 4096)
         session.accepted(wanted)
-        # A long identifier makes a full frame exceed the protocol byte cap,
-        # even though its pixel/key counts are valid. No partial output.
+        # A long identifier can now use an atomic batch. Changing a mapping
+        # still releases the previous frame and requires a fresh arm.
         large_rig = copy.deepcopy(rig)
         large_mapping = copy.deepcopy(mapping)
         large_rig[0]["id"] = "x"*160
@@ -197,7 +197,15 @@ class GPUSessionTests(unittest.TestCase):
         msg, wanted, status = session.step({"mapping": large_mapping}, large_rig, .2)
         self.assertEqual(wanted, {})
         self.assertEqual(len(msg["Set"]["gone"]), 4096)
-        self.assertIn("atomic wire transaction", status["error"])
+        self.assertIsNone(status["error"])
+        self.assertFalse(status["armed"])
+        session.accepted(wanted)
+        # A truly oversized logical transaction is still refused entirely.
+        large_rig[0]["id"] = "x"*512
+        large_mapping["strips"][0]["targets"][0]["id"] = "x"*512
+        _, wanted, status = session.step({"mapping": large_mapping}, large_rig, .3)
+        self.assertFalse(wanted)
+        self.assertIn("bounded atomic Set batch", status["error"])
         self.assertFalse(status["armed"])
         excessive = copy.deepcopy(mapping)
         excessive["strips"][0]["targets"][0]["count"] = MAX_PIXELS+1

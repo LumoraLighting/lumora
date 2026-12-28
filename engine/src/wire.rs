@@ -49,7 +49,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 39;
+pub const VERSION: u32 = 40;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -502,6 +502,31 @@ pub enum Plugins {
     Shows,
 }
 
+/// Connection-local staging of one large plugin Set. Only Commit changes output.
+/// Each step receives Done; a rejected step discards the entire pending batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SetBatch {
+    Begin {
+        id: u64,
+        values: usize,
+        gone: usize,
+    },
+    Chunk {
+        id: u64,
+        sequence: u32,
+        #[serde(default)]
+        values: Vec<(String, String, u16)>,
+        #[serde(default)]
+        gone: Vec<(String, String)>,
+    },
+    Commit {
+        id: u64,
+    },
+    Abort {
+        id: u64,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Request {
     Ask(Ask),
@@ -514,6 +539,8 @@ pub enum Request {
         #[serde(default)]
         gone: Vec<(String, String)>,
     },
+    /// Stage one bounded, ordered large Set. Only a complete Commit applies it.
+    SetBatch(SetBatch),
     Plugins(Plugins),
     /// The show file of the desk, for backups. Only the desk may say it.
     ShowFile(String),

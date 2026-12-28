@@ -1161,6 +1161,19 @@ impl Playback {
         self.settable(fixture, attribute).map(|_| ())
     }
 
+    /// Yet more than can_set: validate the actual value without modifying state.
+    /// A large plugin Set must check every row before applying any of them.
+    pub fn can_set_value(&self, fixture: &str, attribute: &str, value: u16) -> Result<(), Error> {
+        self.settable(fixture, attribute)?;
+        if let Some((of, _)) = effects::split(attribute).filter(|(_, p)| *p == Param::Form) {
+            if self.settable(fixture, of)?.1 && value != Form::Steps.code() {
+                return Err(Error::NoEffect);
+            }
+        }
+        Place::find(self.renderer.places(), fixture, attribute).ok_or(Error::UnknownAttribute)?;
+        Ok(())
+    }
+
     /// Programmer values override playback until a cue takes them or they are cleared.
     pub fn set_programmer(
         &mut self,
@@ -1168,14 +1181,8 @@ impl Playback {
         attribute: &str,
         value: i64,
     ) -> Result<(), Error> {
-        self.settable(fixture, attribute)?;
         let value = u16::try_from(value).map_err(|_| merge::Error::InvalidValue)?;
-        let form = effects::split(attribute).filter(|(_, p)| *p == Param::Form);
-        if let Some((of, _)) = form {
-            if self.settable(fixture, of)?.1 && value != Form::Steps.code() {
-                return Err(Error::NoEffect);
-            }
-        }
+        self.can_set_value(fixture, attribute, value)?;
         let key = (fixture.to_string(), attribute.to_string());
         self.glides.retain(|k, g| *k != key || g.to == Some(value));
         self.enter(key, value, self.count)

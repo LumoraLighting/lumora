@@ -10,7 +10,7 @@
 //! another one can go on after a crash. A thread of its own writes that.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -32,8 +32,8 @@ use crate::output;
 use crate::stage::{Live, Loaded, Stage, Transfer};
 use crate::wire::{
     decode, encode, persistent_settings, Address, Answer, Ask, Check, Config, Do, Edit, Follow,
-    Given, Hello, Line, Network, Networks, Offer, Plugin, Plugins, Request, Rights, Settings,
-    Standby, Welcome, PLUGINS_FROM, VERSION,
+    Given, Hello, Line, Network, Networks, Offer, Plugin, Plugins, Request, Rights, SetBatch,
+    Settings, Standby, Welcome, PLUGINS_FROM, VERSION,
 };
 
 /// Longer than any [`Hello`].
@@ -45,6 +45,11 @@ const ALONE: Duration = Duration::from_secs(10);
 
 /// The longest request of a plugin.
 const MAX_LINE: u64 = 256 * 1024;
+/// Larger frames are staged outside the time-critical engine loop. This is a
+/// hard per-connection cap, not a real-time throughput guarantee.
+const MAX_BATCH_ROWS: usize = 32_768;
+const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+const BATCH_TIME: Duration = Duration::from_secs(2);
 /// The longest [`Request::Show`].
 const MAX_SHOW: usize = 64 * 1024;
 const MAX_PLUGINS: usize = 16;
@@ -724,7 +729,8 @@ impl Engine {
                                 Request::Set { values, gone } => {
                                     self.stage.set(id, &name, values, gone)
                                 }
-                                Request::Plugins(_)
+                                Request::SetBatch(_)
+                                | Request::Plugins(_)
                                 | Request::ShowFile(_)
                                 | Request::Playing(_)
                                 | Request::Show(_)
@@ -802,6 +808,7 @@ impl Engine {
                         Request::Give { main_us } => self.give(main_us, now_us()),
                         // The door has taken care of these.
                         Request::MainTake { .. }
+                        | Request::SetBatch(_)
                         | Request::Set { .. }
                         | Request::Plugins(_)
                         | Request::ShowFile(_)
@@ -1125,9 +1132,10 @@ impl Door {
                 Request::Plugins(what) => self.manage(what),
                 Request::ShowFile(text) => self.show_file(&text),
                 Request::Playing(text) => self.playing(&text),
-                Request::Set { .. } | Request::Show(_) | Request::Ask(Ask::Settings) => {
-                    Err("only plugins do that".into())
-                }
+                Request::Set { .. }
+                | Request::SetBatch(_)
+                | Request::Show(_)
+                | Request::Ask(Ask::Settings) => Err("only plugins do that".into()),
                 Request::Ask(Ask::Backups) => match &self.offering {
                     Some(offering) => Ok(Answer::Backups {
                         follow: offering.backups(),
@@ -1158,9 +1166,11 @@ impl Door {
         let Some(voice) = Voice::greet(stream, &self.board, &welcome) else {
             return;
         };
+        let mut batch = BatchState::default();
         loop {
             let mut line = Vec::new();
-            match lines.by_ref().take(MAX_LINE).read_until(b'\n', &mut line) {
+            let deadline = batch.pending.as_ref().map(|p| p.deadline);
+            match plugin_line(stream, &mut lines, &mut line, deadline) {
                 Ok(n) if n > 0 => {}
                 _ => return,
             }
@@ -1171,6 +1181,16 @@ impl Door {
                 return;
             }
             let request = decode(&String::from_utf8_lossy(&line));
+            if batch.pending.is_some() && !matches!(&request, Ok(Request::SetBatch(_))) {
+                batch.pending = None;
+                if voice
+                    .answer(Err("non-batch request discarded the pending batch".into()))
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
             if let Ok(Request::Follow(what)) = request {
                 if voice.follow(what).is_err() {
                     return;
@@ -1180,6 +1200,12 @@ impl Door {
             let answer = request.and_then(|request| {
                 allow(plugin.may, &request)?;
                 let request = match request {
+                    Request::SetBatch(step) => {
+                        match batch.step(step, line.len(), Instant::now())? {
+                            Some(commit) => commit,
+                            None => return Ok(Answer::Done),
+                        }
+                    }
                     Request::Ask(Ask::Settings) => return self.settings(id, &plugin.name),
                     Request::Show(_) if line.len() > MAX_SHOW => {
                         return Err(format!("a part can get at most {MAX_SHOW} bytes"));
@@ -1415,7 +1441,7 @@ pub fn allow(may: Rights, request: &Request) -> Result_<()> {
             return Err("only the desk may do that".into())
         }
         Request::Ask(_) | Request::Follow(_) | Request::Show(_) => return Ok(()),
-        Request::Set { .. } => (may.values, "values"),
+        Request::Set { .. } | Request::SetBatch(_) => (may.values, "values"),
         Request::Do(Do::Blackout(_) | Do::Master(_) | Do::Submaster(..)) => (may.master, "master"),
         Request::Do(Do::Edit(_) | Do::Stop)
         | Request::Plugins(_)
@@ -1431,6 +1457,156 @@ pub fn allow(may: Rights, request: &Request) -> Result_<()> {
     };
     let missing = || format!("this plugin may not do that, it needs the right {right}");
     allowed.then_some(()).ok_or_else(missing)
+}
+
+/// Read one bounded line, with an absolute deadline during a pending batch.
+/// A read timeout/EOF closes the plugin connection and releases its old values.
+fn plugin_line(
+    stream: &TcpStream,
+    lines: &mut BufReader<&TcpStream>,
+    line: &mut Vec<u8>,
+    deadline: Option<Instant>,
+) -> io::Result<usize> {
+    let Some(deadline) = deadline else {
+        stream.set_read_timeout(None)?;
+        return lines.take(MAX_LINE).read_until(b'\n', line);
+    };
+    while line.len() < MAX_LINE as usize {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Set batch expired"));
+        }
+        stream.set_read_timeout(Some(left))?;
+        let available = lines.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let available = &available[..available.len().min(MAX_LINE as usize - line.len())];
+        let newline = available.iter().position(|&b| b == b'\n');
+        let count = newline.map_or(available.len(), |at| at + 1);
+        line.extend_from_slice(&available[..count]);
+        lines.consume(count);
+        if newline.is_some() {
+            break;
+        }
+    }
+    Ok(line.len())
+}
+
+/// A malformed chunk, unexpected id, expired deadline, count mismatch or
+/// duplicate key consumes the pending frame, rather than retaining half of it.
+#[derive(Default)]
+struct BatchState {
+    pending: Option<PendingBatch>,
+    last_id: Option<u64>,
+}
+
+struct PendingBatch {
+    id: u64,
+    deadline: Instant,
+    sequence: u32,
+    expected_values: usize,
+    expected_gone: usize,
+    bytes: usize,
+    keys: BTreeSet<(String, String)>,
+    values: Vec<(String, String, u16)>,
+    gone: Vec<(String, String)>,
+}
+
+impl BatchState {
+    fn step(&mut self, step: SetBatch, bytes: usize, now: Instant) -> Result_<Option<Request>> {
+        let pending = self.pending.take();
+        if pending.as_ref().is_some_and(|p| now >= p.deadline) {
+            return Err("Set batch expired".into());
+        }
+        match step {
+            SetBatch::Begin { id, values, gone } => {
+                if pending.is_some() {
+                    return Err("a Set batch is already pending".into());
+                }
+                if self.last_id.is_some_and(|last| id <= last) {
+                    return Err("Set batch id must increase".into());
+                }
+                let total = values
+                    .checked_add(gone)
+                    .ok_or("Set batch row count overflow")?;
+                if total == 0 || total > MAX_BATCH_ROWS || bytes > MAX_BATCH_BYTES {
+                    return Err("Set batch exceeds bound or is empty".into());
+                }
+                self.last_id = Some(id);
+                self.pending = Some(PendingBatch {
+                    id,
+                    deadline: now + BATCH_TIME,
+                    sequence: 0,
+                    expected_values: values,
+                    expected_gone: gone,
+                    bytes,
+                    keys: BTreeSet::new(),
+                    values: Vec::new(),
+                    gone: Vec::new(),
+                });
+            }
+            SetBatch::Chunk {
+                id,
+                sequence,
+                values,
+                gone,
+            } => {
+                let mut p = pending.ok_or("no Set batch pending")?;
+                p.bytes = p
+                    .bytes
+                    .checked_add(bytes)
+                    .ok_or("Set batch byte count overflow")?;
+                if id != p.id
+                    || sequence != p.sequence
+                    || (values.is_empty() && gone.is_empty())
+                    || p.bytes > MAX_BATCH_BYTES
+                    || values.len() > p.expected_values - p.values.len()
+                    || gone.len() > p.expected_gone - p.gone.len()
+                {
+                    return Err("invalid or oversized Set batch chunk".into());
+                }
+                for key in values
+                    .iter()
+                    .map(|(u, a, _)| (u.clone(), a.clone()))
+                    .chain(gone.iter().cloned())
+                {
+                    if !p.keys.insert(key) {
+                        return Err("duplicate Set batch key".into());
+                    }
+                }
+                p.values.extend(values);
+                p.gone.extend(gone);
+                p.sequence = p
+                    .sequence
+                    .checked_add(1)
+                    .ok_or("Set batch sequence overflow")?;
+                self.pending = Some(p);
+            }
+            SetBatch::Commit { id } => {
+                let p = pending.ok_or("no Set batch pending")?;
+                if id != p.id
+                    || p.values.len() != p.expected_values
+                    || p.gone.len() != p.expected_gone
+                    || p.bytes
+                        .checked_add(bytes)
+                        .is_none_or(|n| n > MAX_BATCH_BYTES)
+                {
+                    return Err("incomplete or oversized Set batch".into());
+                }
+                return Ok(Some(Request::Set {
+                    values: p.values,
+                    gone: p.gone,
+                }));
+            }
+            SetBatch::Abort { id } => {
+                if pending.is_none_or(|p| p.id != id) {
+                    return Err("no matching Set batch pending".into());
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn ask(events: &Sender<Event>, from: Option<(u64, String)>, request: Request) -> Result_<Answer> {
@@ -1478,6 +1654,116 @@ pub(crate) fn read_address(file: &Path) -> Option<Address> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_complete_ordered_set_batch_becomes_one_set() {
+        let now = Instant::now();
+        let mut batch = BatchState::default();
+        let begin = |id| SetBatch::Begin {
+            id,
+            values: 2,
+            gone: 1,
+        };
+        let row = |id, sequence, name: &str| SetBatch::Chunk {
+            id,
+            sequence,
+            values: vec![(name.into(), "red".into(), 123)],
+            gone: vec![],
+        };
+        let gone = SetBatch::Chunk {
+            id: 4,
+            sequence: 2,
+            values: vec![],
+            gone: vec![("old".into(), "red".into())],
+        };
+        assert_eq!(batch.step(begin(1), 100, now).unwrap(), None);
+        assert_eq!(batch.step(row(1, 0, "a"), 100, now).unwrap(), None);
+        assert!(batch.step(SetBatch::Commit { id: 1 }, 100, now).is_err());
+        assert!(batch.pending.is_none());
+        assert!(batch.step(begin(1), 100, now).is_err()); // replay
+        assert_eq!(batch.step(begin(2), 100, now).unwrap(), None);
+        assert!(batch.step(row(2, 1, "a"), 100, now).is_err()); // missing shard
+        assert_eq!(batch.step(begin(3), 100, now).unwrap(), None);
+        assert_eq!(batch.step(row(3, 0, "a"), 100, now).unwrap(), None);
+        assert!(batch.step(row(3, 1, "a"), 100, now).is_err()); // duplicate
+        assert_eq!(batch.step(begin(4), 100, now).unwrap(), None);
+        assert_eq!(batch.step(row(4, 0, "a"), 100, now).unwrap(), None);
+        assert_eq!(batch.step(row(4, 1, "b"), 100, now).unwrap(), None);
+        assert_eq!(batch.step(gone, 100, now).unwrap(), None);
+        let committed = batch.step(SetBatch::Commit { id: 4 }, 100, now).unwrap();
+        assert_eq!(
+            committed,
+            Some(Request::Set {
+                values: vec![
+                    ("a".into(), "red".into(), 123),
+                    ("b".into(), "red".into(), 123)
+                ],
+                gone: vec![("old".into(), "red".into())],
+            })
+        );
+        assert!(batch.step(SetBatch::Commit { id: 4 }, 100, now).is_err());
+        assert_eq!(batch.step(begin(5), 100, now).unwrap(), None);
+        assert_eq!(
+            batch.step(SetBatch::Abort { id: 5 }, 100, now).unwrap(),
+            None
+        );
+        assert!(batch.pending.is_none());
+    }
+
+    #[test]
+    fn set_batches_are_bounded_expire_and_need_values_rights() {
+        let now = Instant::now();
+        let mut batch = BatchState::default();
+        let begin = SetBatch::Begin {
+            id: 1,
+            values: 1,
+            gone: 0,
+        };
+        assert!(allow(Rights::default(), &Request::SetBatch(begin.clone())).is_err());
+        assert!(allow(
+            Rights {
+                values: true,
+                ..Rights::default()
+            },
+            &Request::SetBatch(begin.clone())
+        )
+        .is_ok());
+        assert!(batch
+            .step(
+                SetBatch::Begin {
+                    id: 0,
+                    values: MAX_BATCH_ROWS,
+                    gone: 1
+                },
+                20,
+                now
+            )
+            .is_err());
+        assert_eq!(batch.step(begin, 100, now).unwrap(), None);
+        assert!(batch
+            .step(SetBatch::Commit { id: 1 }, 10, now + BATCH_TIME)
+            .is_err());
+        assert!(batch.pending.is_none());
+        let next = SetBatch::Begin {
+            id: 2,
+            values: 1,
+            gone: 0,
+        };
+        assert_eq!(batch.step(next, 100, now).unwrap(), None);
+        assert!(batch
+            .step(
+                SetBatch::Chunk {
+                    id: 2,
+                    sequence: 0,
+                    values: vec![("a".into(), "red".into(), 1)],
+                    gone: vec![]
+                },
+                MAX_BATCH_BYTES,
+                now
+            )
+            .is_err());
+        assert!(batch.pending.is_none());
+    }
 
     #[test]
     fn a_backup_takes_no_command_that_changes_the_light() {

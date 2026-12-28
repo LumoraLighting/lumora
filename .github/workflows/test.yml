@@ -29,6 +29,7 @@ jobs:
           node tools/step15-dry.cjs --browser
           node tools/step15-scale.cjs
           node tools/step15-scale.cjs --distributed
+          python3 tools/step15-batch-dry.py
   pixel-gpu:
     runs-on: ubuntu-latest
     timeout-minutes: 10
