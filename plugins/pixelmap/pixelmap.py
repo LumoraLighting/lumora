@@ -17,9 +17,9 @@ import socket
 import time
 
 if __package__:
-    from . import psn
+    from . import psn, gpu
 else:
-    import psn
+    import psn, gpu
 
 MAX_PIXELS = 512
 MAX_KEYS = 2048
@@ -117,6 +117,7 @@ class Plan:
     external: tuple = ()
     tracking_axes: tuple = (1, 2, 3)
     tracking_offset: tuple = (0., 0., 0.)
+    renderer: str = "cpu"
 
     @property
     def desk_ids(self):
@@ -300,7 +301,7 @@ def parse_places(raw, ids):
 
 
 def make_plan(mapping, raw_rig):
-    obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform"), ("strips", "layers"))
+    obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform", "renderer"), ("strips", "layers"))
     rig = {u["id"]: u for u in raw_rig}
     types = mapping.get("types", {})
     if not isinstance(types, dict) or len(types) > 32:
@@ -418,7 +419,8 @@ def make_plan(mapping, raw_rig):
     if {abs(axis) for axis in axes} != {1,2,3}:
         raise ValueError("tracking axes must be a signed permutation of 1, 2, 3")
     offset = vector(transform.get("offset", [0,0,0]), 3, -WORLD_LIMIT, WORLD_LIMIT)
-    return Plan(tuple(pixels), tuple(layers), tuple(sorted(follow_ids)), tuple(sorted(bindings.items())), axes, offset)
+    return Plan(tuple(pixels), tuple(layers), tuple(sorted(follow_ids)), tuple(sorted(bindings.items())),
+                axes, offset, choice(mapping.get("renderer", "cpu"), ("cpu", "gpu")))
 
 
 def sample(layer, xyz, seconds, source=None, linear=False):
@@ -438,48 +440,88 @@ def sample(layer, xyz, seconds, source=None, linear=False):
         return (*rgb, 0.), alpha / 255
     if layer.kind == "solid":
         return layer.a, 1.
-    if layer.kind == "gradient":
-        mix = xyz[layer.axis]
-    elif layer.kind == "checker":
-        mix = sum(math.floor(v * layer.scale) for v in xyz) % 2
-    else:
-        phase = (xyz[layer.axis] - seconds * layer.speed) % 1
-        mix = 0 if phase < layer.width else 1
+    mix = sample_mix(layer, xyz, seconds)
     return tuple(a + (b - a) * mix for a, b in zip(layer.a, layer.b)), 1.
 
 
-def render(plan, seconds, source=None, places=None):
+def sample_mix(layer, xyz, seconds):
+    if layer.kind == "gradient":
+        return xyz[layer.axis]
+    if layer.kind == "checker":
+        return sum(math.floor(v * layer.scale) for v in xyz) % 2
+    phase = (xyz[layer.axis] - seconds * layer.speed) % 1
+    return 0 if phase < layer.width else 1
+
+
+def visible(layer, xyz, seconds):
+    if layer.mask is None:
+        return True
+    lo, hi, travel, period = layer.mask
+    phase = (seconds % period) / period
+    move = 1 - abs(2 * phase - 1)
+    return all(a <= x - d * move <= b for x, a, b, d in zip(xyz, lo, hi, travel))
+
+
+def position(pixel, places):
+    if pixel.follow is None:
+        return pixel.xyz, True
+    center, span = pixel.follow
+    point = (places or {}).get(pixel.unit)
+    if point is None:
+        return pixel.xyz, False
+    world = tuple(.5 + (v - c) / span for v, c in zip(point, center))
+    return tuple(clamp(v) for v in world), all(-1e-9 <= v <= 1 + 1e-9 for v in world)
+
+
+def gpu_rows(plan, positions, seconds):
+    # Decide discontinuous cases in double precision exactly as CPU rendering
+    # does. GPU performs continuous gradient sampling and all layer blending.
+    rows = []
+    maskless = all(layer.mask is None for layer in plan.layers)
+    binary = [(1 << i, layer) for i, layer in enumerate(plan.layers)
+              if layer.kind in ("checker", "band")]
+    all_enabled = (1 << len(plan.layers)) - 1
+    for xyz, inside in positions:
+        enabled = (all_enabled if maskless else sum(1 << i for i, layer in enumerate(plan.layers)
+                                                    if visible(layer, xyz, seconds))) if inside else 0
+        choices = sum(bit for bit, layer in binary if enabled & bit and sample_mix(layer, xyz, seconds))
+        rows.append((xyz, enabled, choices))
+    return rows
+
+
+def compose_cpu(plan, pixel, xyz, inside, seconds, source):
+    result = (0., 0., 0., 0.)
+    for layer in plan.layers if inside else ():
+        if not visible(layer, xyz, seconds):
+            continue
+        src, alpha = sample(layer, xyz, seconds, source, pixel.spectra is not None)
+        blend = {
+            "over": lambda d, s: s, "add": lambda d, s: clamp(d + s),
+            "multiply": lambda d, s: d * s, "max": max,
+        }[layer.blend]
+        result = tuple(clamp(d + (blend(d, s) - d) * layer.opacity * alpha)
+                       for d, s in zip(result, src))
+    return result
+
+
+def render(plan, seconds, source=None, places=None, compositor=None):
     """A 16-bit fixture-attribute frame and a bounded preview, for one explicit time."""
     seconds = num(seconds, -1e12, 1e12)
     values, preview = {}, []
-    for pixel in plan.pixels:
-        result = (0., 0., 0., 0.)
-        xyz = pixel.xyz
-        inside = True
-        if pixel.follow is not None:
-            center, span = pixel.follow
-            point = (places or {}).get(pixel.unit)
-            if point is None:
-                inside = False
-            else:
-                world = tuple(.5 + (v - c) / span for v, c in zip(point, center))
-                inside = all(-1e-9 <= v <= 1 + 1e-9 for v in world)
-                xyz = tuple(clamp(v) for v in world)
-        for layer in plan.layers if inside else ():
-            if layer.mask:
-                lo, hi, travel, period = layer.mask
-                phase = (seconds % period) / period
-                move = 1 - abs(2 * phase - 1)
-                if any(not a <= x - d * move <= b for x, a, b, d in
-                       zip(xyz, lo, hi, travel)):
-                    continue
-            src, alpha = sample(layer, xyz, seconds, source, pixel.spectra is not None)
-            blend = {
-                "over": lambda d, s: s, "add": lambda d, s: clamp(d + s),
-                "multiply": lambda d, s: d * s, "max": max,
-            }[layer.blend]
-            result = tuple(clamp(d + (blend(d, s) - d) * layer.opacity * alpha)
-                           for d, s in zip(result, src))
+    positions = [position(pixel, places) for pixel in plan.pixels]
+    if compositor is not None:
+        if any(layer.kind in ("raster", "stream") for layer in plan.layers):
+            raise ValueError("GPU compositor does not support raster layers")
+        if any(pixel.gamma < 1 for pixel in plan.pixels):
+            raise ValueError("GPU compositor requires gamma >= 1")
+        composed = compositor.compose(gpu_rows(plan, positions, seconds))
+        if len(composed) != len(plan.pixels) or any(len(row) != 4 or any(
+                not math.isfinite(v) or not 0 <= v <= 1 for v in row) for row in composed):
+            raise ValueError("invalid GPU output")
+    else:
+        composed = [compose_cpu(plan, pixel, xyz, inside, seconds, source)
+                    for pixel, (xyz, inside) in zip(plan.pixels, positions)]
+    for pixel, (xyz, _), result in zip(plan.pixels, positions, composed):
         # Calibrated types use a linear RGB basis exported from Spectra data.
         # The white plane is achromatic input, not a bypass of calibration.
         if pixel.spectra is not None:
@@ -633,7 +675,7 @@ def tracking_request(raw, token):
 
 
 class Session:
-    def __init__(self, token=lambda: secrets.token_hex(16), receiver=None):
+    def __init__(self, token=lambda: secrets.token_hex(16), receiver=None, gpu_factory=gpu.Worker):
         self.token = token
         self.signature = None
         self.arm = None
@@ -649,6 +691,40 @@ class Session:
         self.tracking_port = None
         self.tracking_request = None
         self.tracking_error = None
+        self.gpu_factory = gpu_factory
+        self.gpu_worker = None
+        self.use_gpu = False
+        self.pending_gpu = False
+        self.renderer_reason = None
+
+    def close(self):
+        if self.gpu_worker is not None:
+            self.gpu_worker.close()
+
+    def select_renderer(self):
+        self.use_gpu = False
+        self.pending_gpu = False
+        self.renderer_reason = None
+        if self.plan.renderer != "gpu":
+            return
+        if any(layer.kind in ("raster", "stream") for layer in self.plan.layers):
+            self.renderer_reason = "GPU does not support raster/video layers; CPU selected"
+            return
+        if any(pixel.gamma < 1 for pixel in self.plan.pixels):
+            self.renderer_reason = "GPU requires gamma >= 1; CPU selected"
+            return
+        if self.held:
+            # Do not initialize a device while a previous mapping owns output.
+            self.pending_gpu = True
+            self.renderer_reason = "GPU setup pending release"
+            return
+        try:
+            if self.gpu_worker is None:
+                self.gpu_worker = self.gpu_factory()
+            self.gpu_worker.configure(self.plan.layers, len(self.plan.pixels))
+            self.use_gpu = True
+        except Exception:
+            self.renderer_reason = "GPU unavailable; CPU selected (reapply to retry or restart plugin)"
 
     def tracked_places(self, raw):
         binds = self.plan.external
@@ -711,6 +787,9 @@ class Session:
             self.stop_tracking()
             self.tracking_error = None
             self.plan = None
+            self.use_gpu = False
+            self.pending_gpu = False
+            self.renderer_reason = None
             self.error = None
             self.catalogue = rig_summary(rig)
             try:
@@ -720,9 +799,13 @@ class Session:
                 # Validate the largest normal packet before enabling output.
                 keys, _ = render(self.plan, 0)
                 packet(dict.fromkeys(keys, 65535), {})
+                self.select_renderer()
             except (ValueError, TypeError) as error:
                 self.plan = None
                 self.error = str(error)
+        if self.pending_gpu and not self.held:
+            self.arm = self.token()
+            self.select_renderer()
         requires_source = bool(self.plan and any(layer.kind == "stream" for layer in self.plan.layers))
         if requires_source and self.source.step(settings.get("_session_frame"), seconds):
             self.arm = self.token()
@@ -736,11 +819,21 @@ class Session:
         if not source_ready and settings.get("_session_arm") == self.arm:
             self.arm = self.token()
         places = {**(self.geometry.frame or {}), **(self.tracking.frame or {})}
-        values, preview = render(self.plan, seconds, self.source.frame, places) if self.plan else ({}, [])
+        if self.plan and self.use_gpu:
+            try:
+                values, preview = render(self.plan, seconds, self.source.frame, places, self.gpu_worker)
+            except Exception:
+                # Never replace live GPU output with CPU values under the old arm.
+                self.use_gpu = False
+                self.renderer_reason = "GPU render failed; output released; explicitly rearm CPU"
+                self.arm = self.token()
+                values, preview = render(self.plan, seconds, self.source.frame, places)
+        else:
+            values, preview = render(self.plan, seconds, self.source.frame, places) if self.plan else ({}, [])
         if self.was_armed and settings.get("_session_arm") != self.arm:
             # Release invalidates the previously accepted capability as well.
             self.arm = self.token()
-        armed = bool(self.plan and source_ready and settings.get("_session_arm") == self.arm)
+        armed = bool(self.plan and not self.pending_gpu and source_ready and settings.get("_session_arm") == self.arm)
         wanted = values if armed else {}
         try:
             change = packet(wanted, self.held)
@@ -753,6 +846,9 @@ class Session:
         self.was_armed = armed
         status = {"arm": self.arm, "configuration": config, "armed": armed, "error": self.error,
                   "pixels": len(preview), "preview": preview[:MAX_PIXELS],
+                  "renderer": {"requested": self.plan.renderer if self.plan else None,
+                               "effective": ("gpu" if self.use_gpu else "cpu") if self.plan else None,
+                               "reason": self.renderer_reason, "pending": self.pending_gpu},
                   "rig": self.catalogue, "source": self.source.status(requires_source),
                   "geometry": {**self.geometry.status(requires_geometry),
                                "ids": list(self.plan.desk_ids) if requires_geometry else []},
@@ -825,6 +921,7 @@ def main():
         # Disconnect itself removes this plugin's values. Never send to DMX.
         receiver.close()
         engine.close()
+        session.close()
 
 
 if __name__ == "__main__":

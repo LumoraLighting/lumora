@@ -1,6 +1,6 @@
 # Pixel mapping — Step 15 reference plugin
 
-Install the plugin folder (or ZIP containing it, via Lumora's Plugins menu) and turn it on with `plugin pixelmap on`. Add **Pixel mapping** from the canvas's Plugins group. Python 3.9+ only; the engine connection is loopback, uses the plugin's granted Values right and never sends DMX itself.
+Install the plugin folder (or ZIP containing it, via Lumora's Plugins menu) and turn it on with `plugin pixelmap on`. Add **Pixel mapping** from the canvas's Plugins group. CPU requires only Python 3.9+ (optional GPU setup below); the engine connection is loopback, uses the plugin's granted Values right and never sends DMX itself.
 
 ## Mapping
 
@@ -88,3 +88,21 @@ A source token is tied to the exact mapping/rig and plugin process, with one act
 Preview is always available without setting light. **Arm mapped output** explicitly enables output for the current plugin process and exact mapping/rig; Release removes only the plugin's owned keys. The token invalidates when mapping or rig identities/attributes change, on release, and on process restart. The session token uses a reserved `_session_` setting that never enters the show file or autosave. Bad/missing/duplicate mappings refuse output; disconnection removes the plugin's contribution. Actual addresses, routing, priority and the programmer remain owned by Lumora. Do not treat plugin arming as a hardware emergency stop.
 
 Tests: `python3 -m unittest discover -s tests -p test_pixelmap.py -v`, `node tools/step15-dry.cjs` after building the desk. Use a disconnected or dry engine during setup.
+
+## Optional GPU compositor
+
+The default is CPU; old shows keep their existing deterministic CPU output without new dependencies. To try the procedural GPU path, install `wgpu==0.33.0` explicitly into the Python environment that starts the pixelmap plugin, using Python 3.10+ and a supported WebGPU adapter (Metal, Vulkan or D3D12). Select **GPU (procedural)** in the mapping editor (or set `"renderer": "gpu"` at the mapping root), then **Validate & apply mapping**. The requested backend is persisted, not the active device or arm. The UI reports the effective backend and fallback reason before you arm. No packages are installed or network services started by the plugin.
+
+A persistent WGSL compute pipeline dispatches RGBW procedural layer composition in groups of 64 pixels. It supports solid, gradient, checker, band, translated masks and all four blend modes. CPU calculates fixed/follow geometry and exact mask/checker/band decisions, and retains the existing gamma, cap, Spectra calibration, channel inversion and 16-bit encoding. GPU continuous arithmetic uses f32 rather than CPU f64, so small output differences are possible. Mappings with gamma below 1 or any raster/video layer explicitly use CPU; gamma below 1 would amplify tiny near-black rounding differences. The existing pixel/key/layer limits and leases are unchanged.
+
+GPU initialization is deferred until the previous mapping has released its contribution. Missing adapters/dependencies or setup errors select CPU visibly before arm. A render error, nonfinite/out-of-range readback or a 150 ms worker response timeout releases mapped keys and rotates the arm token before CPU can take over. CPU fallback can be explicitly rearmed; applying the mapping retries a healthy worker, but a timed-out worker is retired until plugin restart. Device setup is bounded to a 3 s worker response timeout; a stuck driver is not forcibly killed, and this is not a hardware safety interlock. One worker/device is allocated per plugin process only after GPU is requested.
+
+Measure the complete compute path (including host encoding and readback) without a desk or DMX:
+
+```sh
+python3 tools/pixelmap-benchmark.py --frames 120
+python3 tools/pixelmap-benchmark.py --gpu --frames 120  # optional wgpu adapter required
+LUMORA_TEST_GPU=1 python3 -m unittest discover -s tests -p test_pixelmap_gpu.py -v
+```
+
+The synthetic benchmark reports median/p95 frame times and maximum difference against CPU; it uses generous test-only worker timeouts and does not qualify live latency. GPU is not inherently faster at this bounded workload; no throughput improvement or real show/hardware compatibility is claimed. CI explicitly tests compute on a software Vulkan adapter; validate performance and output on the intended Mac/Windows/Linux hardware, disconnected from physical rigs, before use.
