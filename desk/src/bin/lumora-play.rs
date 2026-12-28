@@ -2004,6 +2004,14 @@ fn desk(
                             .and_then(|track| track),
                         None => runner.track(list, &attribute),
                     },
+                    Call::TrackMatrix(list, scope, selector, kind, page) => match user {
+                        Some((name, _, from)) => runner
+                            .as_user(&name, &from, false, |runner| {
+                                runner.track_matrix(list, &scope, &selector, &kind, page)
+                            })
+                            .and_then(|sheet| sheet),
+                        None => runner.track_matrix(list, &scope, &selector, &kind, page),
+                    },
                     Call::FixtureSheet(selected, sources) => match user {
                         Some((name, _, from)) => runner
                             .as_user(&name, &from, false, |runner| {
@@ -2012,11 +2020,27 @@ fn desk(
                             .and_then(|sheet| sheet),
                         None => runner.fixture_sheet(selected, sources, 0),
                     },
+                    Call::FixtureSheetPage(selected, sources, page) => match user {
+                        Some((name, _, from)) => runner
+                            .as_user(&name, &from, false, |runner| {
+                                runner.fixture_sheet_page(selected, sources, page, 0)
+                            })
+                            .and_then(|sheet| sheet),
+                        None => runner.fixture_sheet_page(selected, sources, page, 0),
+                    },
                     Call::GroupSheet(list) => match user {
                         Some((name, _, from)) => runner
                             .as_user(&name, &from, false, |runner| runner.group_sheet(list))
                             .and_then(|sheet| sheet),
                         None => runner.group_sheet(list),
+                    },
+                    Call::GroupSheetPage(list, page) => match user {
+                        Some((name, _, from)) => runner
+                            .as_user(&name, &from, false, |runner| {
+                                runner.group_sheet_page(list, page)
+                            })
+                            .and_then(|sheet| sheet),
+                        None => runner.group_sheet_page(list, page),
                     },
                     Call::Timeline(id) => runner.timeline_view(&id),
                     Call::Picture(number) => runner.picture(number, 0),

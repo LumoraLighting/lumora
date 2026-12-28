@@ -270,6 +270,19 @@ impl Recipes {
         order: &[String],
         block: impl Fn(&str) -> bool,
     ) -> Vec<String> {
+        self.visit_active(at, order, block, |_, _| {})
+    }
+
+    /// The authored logical state after each cue, including hidden overlapping
+    /// rules. The same transition logic is used for group tracking inspection
+    /// and the editor's active-at lookup.
+    pub(crate) fn visit_active(
+        &self,
+        at: u64,
+        order: &[String],
+        block: impl Fn(&str) -> bool,
+        mut visit: impl FnMut(&str, &[String]),
+    ) -> Vec<String> {
         let mut active = Vec::<String>::new();
         let mut rank = BTreeMap::<String, usize>::new();
         let mut serial = 0usize;
@@ -291,6 +304,7 @@ impl Recipes {
                 rank.insert(id.clone(), serial);
                 active.push(id);
             }
+            visit(cue, &active);
         }
         active
     }

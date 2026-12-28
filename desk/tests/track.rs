@@ -865,6 +865,11 @@ fn fixture_sheet_shows_output_and_current_programmer_without_writing() {
     assert_eq!(r.show(), saved);
     let all = r.fixture_sheet(false, false, 0).unwrap();
     assert_eq!(all["rows"].as_array().unwrap().len(), 24);
+    assert_eq!(all["total"], 24);
+    assert_eq!(
+        r.fixture_sheet_page(false, false, 1, 0).unwrap()["rows"],
+        json!([])
+    );
     let bar = Profile::loads(include_str!("../../profiles/generic-bar-12-rgb.json")).unwrap();
     r.add_type("bar-12-rgb", bar).unwrap();
     run(
@@ -880,4 +885,131 @@ fn fixture_sheet_shows_output_and_current_programmer_without_writing() {
         .map(|r| r["number"].as_str().unwrap())
         .collect();
     assert_eq!(numbers, ["31.1", "31.10"]);
+}
+
+#[test]
+fn matrix_group_history_restores_and_fixed_override_stays_separate() {
+    let mut r = open("[]");
+    run(
+        &mut r,
+        0,
+        &[
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "Group 201 Reference At 30",
+            "Store Cue 1",
+            "clear",
+            "Fixture 8 At 25",
+            "Store Cue 2",
+            "clear",
+            "Fixture 9",
+            "cyan 40",
+            "Store Cue 3",
+            "clear",
+            "Group 201 Reference At 80",
+            "store 2 only",
+            "clear",
+            "Fixture 2 At 25",
+            "Store Cue 3",
+            "clear",
+            "Fixture None",
+        ],
+    );
+    let before = r.show();
+    let sheet = r.track_matrix(1, "list", "family-all", "both", 0).unwrap();
+    let units = sheet["units"].as_array().unwrap();
+    let group = units
+        .iter()
+        .position(|u| u["kind"] == "group" && u["number"] == "201" && u["attribute"] == "dimmer")
+        .unwrap();
+    assert_eq!(units[group]["editable"], false);
+    let at = |cue: usize, col: usize| {
+        sheet["cues"][cue]["set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e[0] == col)
+            .map(|e| e[1].clone())
+    };
+    assert_eq!(at(0, group), Some(json!({"constant":19661})));
+    assert_eq!(at(1, group), Some(json!({"constant":52428})));
+    assert_eq!(at(2, group), Some(json!({"constant":19661})));
+    let fixed = units
+        .iter()
+        .position(|u| u["kind"] == "fixture" && u["number"] == "2" && u["attribute"] == "dimmer")
+        .unwrap();
+    assert_eq!(at(2, fixed), Some(json!(16384)));
+    let detail = r.group_sheet(1).unwrap();
+    let boundary = detail["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["cue"] == "3" && row["shield"] == true)
+        .unwrap();
+    assert_eq!(boundary["intent"], json!({"constant":19661}));
+    assert!(boundary["fixed"].as_array().unwrap().contains(&json!("2")));
+    assert!(units
+        .iter()
+        .any(|u| u["attribute"] == "cyan" && u["number"] == "9"));
+    assert_eq!(r.show(), before);
+    run(
+        &mut r,
+        0,
+        &["Fixture 4 Thru 6", "Store Group 201", "Fixture None"],
+    );
+    let remap = r.track_matrix(1, "list", "dimmer", "both", 0).unwrap();
+    let columns = remap["units"].as_array().unwrap();
+    assert!(columns
+        .iter()
+        .any(|u| u["kind"] == "group" && u["id"] == units[group]["id"]));
+    assert!(columns.iter().any(|u| u["number"] == "4"));
+    assert!(columns.iter().any(|u| u["number"] == "2"));
+    assert!(!columns.iter().any(|u| u["number"] == "1"));
+}
+
+#[test]
+fn matrix_pages_selection_and_family_are_explicit() {
+    let mut r = four();
+    run(&mut r, 0, &["Fixture 1 3"]);
+    let selected = r
+        .track_matrix(1, "selected", "family-colour", "fixtures", 0)
+        .unwrap();
+    assert!(selected["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|u| u["number"] == "1" || u["number"] == "3"));
+    assert!(selected["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|u| lumora_engine::cues::group_of(u["attribute"].as_str().unwrap()) == "colour"));
+    let all = r
+        .track_matrix(1, "all", "family-all", "fixtures", 0)
+        .unwrap();
+    let two = r
+        .track_matrix(1, "all", "family-all", "fixtures", 1)
+        .unwrap();
+    assert_eq!(all["units"].as_array().unwrap().len(), 200);
+    assert!(all["more"].as_u64().unwrap() > 0);
+    let ids = |v: &Value| {
+        v["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| format!("{} {}", u["id"], u["attribute"]))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert!(ids(&all).is_disjoint(&ids(&two)));
+    assert_eq!(
+        all["cues"].as_array().unwrap().len(),
+        two["cues"].as_array().unwrap().len()
+    );
+    assert!(r.track_matrix(1, "bogus", "dimmer", "fixtures", 0).is_err());
+    run(&mut r, 0, &["Fixture None"]);
+    assert_eq!(
+        r.track_matrix(1, "selected", "dimmer", "fixtures", 0)
+            .unwrap()["total"],
+        0
+    );
 }

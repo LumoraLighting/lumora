@@ -845,3 +845,7 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .fixture-value { min-width: 75px; font-variant-numeric: tabular-nums; }
 .fixture-value small { display: block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fixture-hand { color: var(--text); font-weight: var(--weight-strong); }
+.sheet .track-colhead { display:flex; align-items:center; min-width:0; overflow:hidden; }
+.sheet .track-colhead button { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:0 3px; flex:1; height:100%; }
+.sheet .track-colhead button:first-child:not(:last-child) { flex:0 0 20px; }
+.sheet .group-intent { font-style:italic; }

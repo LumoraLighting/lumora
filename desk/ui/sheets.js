@@ -64,8 +64,61 @@ function sheetSourceText(s) {
   return s ? [s.label, sheetSourceText(s.linked)].filter(Boolean).join(" → ") : "";
 }
 
+// A compact tracking column represents an exact set of underlying columns.
+// Group by whole fixture, not individual attributes: one different displayed
+// attribute separates a fixture's entire bundle. Include the full history
+// (including hidden cues) so downstream tracking boundaries stay unambiguous.
+function compactTrackColumns(sheet, states, sources, compact, expanded = new Set()) {
+  const fixtures = new Map(), result = [];
+  for (const [i, col] of sheet.units.entries()) {
+    if (col.kind === "group") {
+      result.push({ ...col, label: `G ${col.number}`, indices: [i] });
+      continue;
+    }
+    const key = col.id;
+    if (!fixtures.has(key)) fixtures.set(key, {number:col.number, id:key, type:col.type, columns:[]});
+    fixtures.get(key).columns.push(i);
+  }
+  const key = f => [f.type, f.columns.map(i => {
+    const col = sheet.units[i];
+    return [col.attribute,col.physical,col.editable,states.map(row => {
+      const v = row[i];
+      return v ? [v[0],v[1], Boolean(v[2] || v[3]), sources ? v[3] ?? v[2] : null] : null;
+    })];
+  })];
+  const groups = compact ? compactFixtures([...fixtures.values()], key)
+    : [...fixtures.values()].map(row => ({row, members:[row], label:row.number}));
+  for (const group of groups) {
+    const bundle = JSON.stringify(group.members.map(m => m.id));
+    const open = expanded.has(bundle);
+    const add = (members, label, expandable) => {
+      members[0].columns.forEach((i,k) => result.push({
+        ...sheet.units[i], label,
+        indices:members.map(m => m.columns[k]),
+        bundle:expandable ? bundle : null,
+        expanded:open,
+      }));
+    };
+    add(group.members, group.label, group.members.length > 1);
+    if (open && group.members.length > 1) {
+      // Expanded columns replace the aggregate edit targets, not duplicate them.
+      result.splice(result.length - group.row.columns.length, group.row.columns.length);
+      for (const f of group.members) {
+        add([f], f.number, true);
+      }
+    }
+  }
+  return result;
+}
+function trackEditTarget(columns, from, to, sheet) {
+  const selected = columns.slice(Math.min(from,to), Math.max(from,to)+1);
+  if (!selected.length || selected.some(c => !c.editable || c.kind !== "fixture" || c.attribute !== selected[0].attribute)) return null;
+  const indices = [...new Set(selected.flatMap(c => c.indices))].sort((a,b)=>a-b);
+  return {attribute:selected[0].attribute, indices, numbers:indices.map(i=>sheet.units[i].number)};
+}
+
 if (typeof module !== "undefined" && module.exports)
-  module.exports = { trackedRows, visibleTrackRows, fixtureRange, compactFixtures, sheetSourceText };
+  module.exports = { trackedRows, visibleTrackRows, fixtureRange, compactFixtures, sheetSourceText, compactTrackColumns, trackEditTarget };
 
 // A sheet is a read-only view. A selection action uses the exact printed
 // fixture numbers, never silently stores cue data.
@@ -110,7 +163,11 @@ function fixtureSheet(body) {
   const family = sheetSelect("Attribute family", [["all", "All attributes"], ["dimmer", "Intensity"], ["position", "Position"], ["colour", "Color"], ["beam", "Beam"]]);
   const compact = sheetToggle("Compact", true), sources = sheetToggle("Sources");
   const controls = make("div", "row");
-  controls.append(scope, family, compact.e, sources.e);
+  let page = 0;
+  const prev = button("‹", () => { page = Math.max(0,page-1); draw(); });
+  const next = button("›", () => { page++; draw(); });
+  prev.ariaLabel="Previous fixture rows"; next.ariaLabel="Next fixture rows";
+  controls.append(scope, family, compact.e, sources.e,prev,next);
   const info = make("small");
   const scroll = make("div", "scroll fixture-sheet-grid");
   const table = make("table");
@@ -122,7 +179,7 @@ function fixtureSheet(body) {
   let current = null, signature = "";
   const describe = cell => {
     if (!cell) return ["–", "", ""];
-    const value = valueText(cell.value, cell.physical);
+    const value = cell.value == null ? "–" : valueText(cell.value, cell.physical);
     const hand = cell.programmer == null ? "" : `P: ${valueText(cell.programmer, cell.physical)}`;
     const src = sources.input.checked ? [
       ...(cell.sources ?? []).map(s => s.text),
@@ -133,14 +190,18 @@ function fixtureSheet(body) {
   };
   const render = data => {
     current = data;
+    prev.disabled=page===0; next.disabled=!data?.more;
     const cols = data?.attributes?.filter(a => family.value === "all" || a.family === family.value) ?? [];
-    const key = r => [r.type, cols.map(a => describe(r.values[a.name]))];
+    const key = r => [r.type, cols.map(a => {
+      const c=r.values[a.name];
+      return [describe(c),c?.physical,c?.value,c?.programmer,sources.input.checked?[c?.sources,c?.programmer_source]:null];
+    })];
     const groups = compact.input.checked ? compactFixtures(data?.rows ?? [], key) :
       (data?.rows ?? []).map(row => ({row, members: [row], label: row.number}));
-    const view = JSON.stringify([cols, groups.map(g => [g.label, g.members.map(r => [r.id, r.selected]), key(g.row)]), [...expanded], data?.more, data?.programmer, data?.error]);
+    const view = JSON.stringify([cols, groups.map(g => [g.label, g.members.map(r => [r.id, r.selected]), key(g.row)]), [...expanded], data?.more, data?.programmer, data?.error,page]);
     if (signature === view) return;
     signature = view;
-    setText(info, data?.error ?? (data ? `Programmer ${data.programmer} · ${data.rows.length} rows · ${groups.length} shown${data.more ? ` · ${data.more} more rows not loaded` : ""}` : "Loading fixtures…"));
+    setText(info, data?.error ?? (data ? `Programmer ${data.programmer} · ${data.rows.length} of ${data.total} rows · ${groups.length} shown · page ${page+1}${data.more ? " · more rows" : ""}` : "Loading fixtures…"));
     const focused = document.activeElement?.dataset?.sheetKey;
     const head = make("thead"), hr = make("tr");
     hr.append(make("th", "", "Fixture"), make("th", "", "Type"), ...cols.map(a => make("th", "", title(a.name))));
@@ -187,14 +248,21 @@ function fixtureSheet(body) {
     table.replaceChildren(head, rows);
     if (focused) [...rows.querySelectorAll("button")].find(b => b.dataset.sheetKey === focused)?.focus({preventScroll:true});
   };
-  const draw = sheetPoll(() => `sheet/fixtures/${scope.value}/${sources.input.checked ? "sources" : "values"}`,
+  const poll = sheetPoll(() => `sheet/fixtures/${scope.value}/${sources.input.checked ? "sources" : "values"}/${page}`,
     () => [state.opened, state.programmers.find(p => p.chosen)?.number, state.selection], render);
-  for (const input of [scope, sources.input]) input.addEventListener("change", draw);
+  let context = "";
+  const draw=()=>{
+    const now=JSON.stringify([state.opened,state.programmers.find(p=>p.chosen)?.number,scope.value==="selected"?state.selection:null]);
+    if(now!==context){context=now;page=0;expanded.clear();}
+    poll();
+  };
+  for (const input of [scope, sources.input]) input.addEventListener("change", () => {page=0;expanded.clear();draw();});
   for (const input of [family, compact.input]) input.addEventListener("change", () => render(current));
   return { draw };
 }
 function groupIntent(r) {
   const v = r.intent;
+  if (v == null) return "Release";
   if (typeof v === "string") return v.replaceAll("_", " ");
   if (v.constant !== undefined) return r.attribute.includes(".") ? String(v.constant) : valueText(v.constant, null);
   if (v.fan) return `${valueText(v.fan.first, null)} → ${valueText(v.fan.last, null)}`;
@@ -205,34 +273,61 @@ function groupIntent(r) {
 }
 function groupSheet(body, o) {
   const scope = sheetSelect("Group recipe scope", [["all","Programmer and cues"],["hand","Programmer"],["cues","Stored cues"]]);
+  let page=0;
+  const prev=button("‹",()=>{page=Math.max(0,page-1);draw();});
+  const next=button("›",()=>{page++;draw();});
+  prev.ariaLabel="Previous group rules";next.ariaLabel="Next group rules";
+  const controls=make("div","row");controls.append(scope,prev,next);
   const info = make("small");
   const scroll = make("div", "scroll fixture-sheet-grid");
   const table = make("table"); scroll.append(table);
-  const box = make("div", "fixture-sheets"); box.append(scope, info, scroll); body.append(box);
+  const box = make("div", "fixture-sheets"); box.append(controls, info, scroll); body.append(box);
   let current = null, signature = "";
+  const expandedGroups = new Set();
   const render = data => {
     current = data;
+    prev.disabled=page===0;next.disabled=!data?.more;
     const rows = (data?.rows ?? []).filter(r => scope.value === "all" || (scope.value === "hand") === (r.cue === null));
-    const key = JSON.stringify([rows, data?.more, data?.programmer, data?.error, showing]);
+    const key = JSON.stringify([rows, data?.more, data?.programmer, data?.error, showing,[...expandedGroups],page]);
     if (key === signature) return;
     signature = key;
-    setText(info, data?.error ?? (data ? `Programmer ${data.programmer} · ${rows.length} authored rules${data.more ? ` · ${data.more} more rules not loaded` : ""}` : "Loading group references…"));
+    setText(info, data?.error ?? (data ? `Programmer ${data.programmer} · ${rows.length} rules on page ${page+1} · ${data.total} total${data.more ? " · more rules" : ""}` : "Loading group references…"));
     const head = make("thead"), hr = make("tr");
-    hr.append(...["Where","Group","Members","Attribute","Intent"].map(n => make("th","",n))); head.append(hr);
+    hr.append(...["Where","Group","Members","Attribute","Intent","Resolved members"].map(n => make("th","",n))); head.append(hr);
     const list = make("tbody");
     for (const r of rows) {
       const tr = make("tr");
       const group = make("td");
       group.append(button(`Group ${r.group} ${r.name}`, () => run(`Group ${r.group} Reference`)));
       const members = fixtureRange(r.members);
-      const member = make("td", "", members || "No members");
+      const member = make("td");
+      const expanded=expandedGroups.has(r.group_id);
+      const toggle=button(expanded?"−":"+",()=>{
+        if(expanded) expandedGroups.delete(r.group_id);else expandedGroups.add(r.group_id);
+        render(current);
+      });
+      toggle.ariaLabel=`${expanded?"Collapse":"Expand"} members of Group ${r.group}`;
+      toggle.setAttribute("aria-expanded",String(expanded));
+      if(r.members.length>1) member.append(toggle);
+      member.append(expanded?r.members.join(" + "):members||"No members");
       member.title = members;
+      const status = make("td");
+      for(const [label, numbers] of [["Group",r.covered],["Fixed override",r.fixed],["Other group",r.overlap],["No value / unsupported",r.missing]]) {
+        if(numbers?.length) status.append(make("div","",`${label}: ${fixtureRange(numbers)}`));
+      }
       tr.append(make("td", "", r.cue === null ? "Programmer" : `Cue ${r.cue}${r.shield ? " · shield" : ""}`), group, member,
-        make("td", "", title(r.attribute)), make("td", "", groupIntent(r)));
+        make("td", "", title(r.attribute)), make("td", "", groupIntent(r)),status);
       list.append(tr);
     }
     table.replaceChildren(head, list);
   };
   scope.addEventListener("change", () => render(current));
-  return { draw: sheetPoll(() => `sheet/groups/${theList(o).id}`, () => [state.opened, state.programmers.find(p => p.chosen)?.number], render) };
+  const poll=sheetPoll(()=>`sheet/groups/${theList(o).id}/${page}`,()=>[state.opened,state.programmers.find(p=>p.chosen)?.number],render);
+  let context="";
+  const draw=()=>{
+    const now=JSON.stringify([state.opened,theList(o).id,state.programmers.find(p=>p.chosen)?.number]);
+    if(context!==now){context=now;page=0;expandedGroups.clear();}
+    poll();
+  };
+  return {draw};
 }
