@@ -38,9 +38,23 @@ fn staged_plugin_values_appear_only_at_complete_commit() {
     let stage = Stage::new("batch set dry");
     let mut desk = Desk::open(stage.play("a.json", &[]));
     desk.say(SHOW);
-    desk.until("cue 1, next cue");
-    let observer = join(&stage, &mut desk, "observer", "");
-    let setter = join(&stage, &mut desk, "batch", "values");
+    // Plugin commands are ordered after SHOW. A manual cue has no scheduled
+    // "next cue" text, so never wait for that unbounded stdout marker.
+    desk.say("plugin observer\nplugin batch values\n");
+    let join_ready = |name| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match Client::join(&file(&stage, name)) {
+                Ok(client) => break client,
+                Err(why) => {
+                    assert!(Instant::now() < deadline, "plugin {name} not ready: {why}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    };
+    let observer = join_ready("observer");
+    let setter = join_ready("batch");
     let begin = |id, values, gone| Request::SetBatch(SetBatch::Begin { id, values, gone });
     let chunk = |id, sequence, fixture: &str, value| {
         Request::SetBatch(SetBatch::Chunk {
@@ -62,6 +76,7 @@ fn staged_plugin_values_appear_only_at_complete_commit() {
         )
     };
     let before = read();
+    assert_eq!(before, (Some(65535), Some(65535)), "cue 1 was not loaded");
     assert!(observer.request(&begin(1, 2, 0)).is_err());
     setter.request(&begin(1, 2, 0)).unwrap();
     setter
@@ -120,7 +135,15 @@ fn staged_plugin_values_appear_only_at_complete_commit() {
     }
     drop(observer);
     desk.say("q!\n");
-    assert!(desk.child.wait().unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = desk.child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "dry desk did not quit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
