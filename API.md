@@ -530,7 +530,8 @@ number, the show is refused with instructions to use `Preset 12 Color` or
 
 Cue Only and bounded tracking of group values use logical restore/release
 boundaries, so the shield follows the new membership. At the boundary, a fixed
-value from before the group store comes back. Whole blocks snapshot
+value from before the group store comes back. It is then an ordinary fixed
+value of that cue, so a later change before it stops there. Whole blocks snapshot
 logical contributions, including hidden overlaps, and stop cue-only tracking.
 Whole-group cue parts follow the same group on a remap; fixture-specific timing
 is not silently converted. Deleted cues/lists retain their group intent on

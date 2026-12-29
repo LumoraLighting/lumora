@@ -339,7 +339,9 @@ fn cue_only_reference_gives_back_the_fixed_value_after_it() {
     for line in ["Fixture 2 At 30", "Store Cue 1 track", "clear"] {
         run(&mut r, line);
     }
-    assert_eq!(level(&r, "3", 2, "dimmer"), Some(19661));
+    // What was given back is an ordinary fixed value of cue 3, as after a
+    // cue-only store of fixed values, so a later change of cue 1 stops there.
+    assert_eq!(level(&r, "3", 2, "dimmer"), Some(16384));
     reopens(&r);
 }
 
@@ -1256,4 +1258,130 @@ fn show_saved_after_a_stopped_group_effect_opens() {
     run(&mut r, "store 1");
     assert!(!moving(&r, "1"));
     assert_eq!(level(&r, "1", 1, "dimmer"), Some(52428));
+}
+
+/// Cue 2 holds a reference for itself only, after fixed 25 on fixture 2.
+fn cue_only_between() -> Runner {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Fixture 2 At 25",
+        "Store Cue 1",
+        "clear",
+        "Fixture 9 At 40",
+        "Store Cue 2",
+        "clear",
+        "Fixture 8 At 40",
+        "Store Cue 3",
+        "clear",
+        "Group 201 Reference At 80",
+        "store 2 only",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    r
+}
+
+#[test]
+fn explicit_store_of_the_given_back_value_is_kept() {
+    let mut r = cue_only_between();
+    for line in [
+        "Fixture 2 At 25",
+        "Store Cue 3",
+        "clear",
+        "Fixture 2 At 30",
+        "Store Cue 1 track",
+    ] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "3", 2, "dimmer"), Some(16384));
+    reopens(&r);
+}
+
+#[test]
+fn deleting_another_cue_keeps_later_behaviour() {
+    let edit = |unrelated: bool| {
+        let mut r = cue_only_between();
+        for line in ["Fixture 7 At 40", "Store Cue 4", "clear"] {
+            run(&mut r, line);
+        }
+        if unrelated {
+            run(&mut r, "delete cue 4");
+        }
+        for line in ["Fixture 2 At 30", "Store Cue 1 track", "clear"] {
+            run(&mut r, line);
+        }
+        reopens(&r);
+        (1..=3)
+            .map(|unit| level(&r, "3", unit, "dimmer"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(edit(true), edit(false));
+}
+
+#[test]
+fn later_range_edit_wins_over_the_reference() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Fixture 2 At 30",
+        "Store Cue 1",
+        "clear",
+        "Group 201 Reference At 80",
+        "Store Cue 2",
+        "clear",
+        "Fixture 9 At 40",
+        "Store Cue 3",
+        "clear",
+        "in 1 thru 3 dimmer 30 for 2",
+    ] {
+        run(&mut r, line);
+    }
+    for cue in ["1", "2", "3"] {
+        assert_eq!(level(&r, cue, 2, "dimmer"), Some(19661), "cue {cue}");
+    }
+    assert_eq!(level(&r, "2", 1, "dimmer"), Some(52428));
+    reopens(&r);
+}
+
+// Saved by the version before, after a delete. It comes back as it did there.
+#[test]
+fn restore_of_what_was_deleted_before_the_upgrade_keeps_its_light() {
+    for (name, old, lists) in [
+        (
+            "reference cue",
+            include_str!("data/group-reference-deleted-reference-cue.json"),
+            1,
+        ),
+        (
+            "fixed cue",
+            include_str!("data/group-reference-deleted-fixed-cue.json"),
+            1,
+        ),
+        (
+            "list",
+            include_str!("data/group-reference-deleted-list.json"),
+            2,
+        ),
+    ] {
+        let mut r = runner(old);
+        run(&mut r, "restore");
+        let show = Show::loads(&r.show()).unwrap();
+        assert_eq!(show.lists.len(), lists, "{name}");
+        for list in show.lists.values() {
+            let seen = |cue: &str, unit: usize| {
+                let id = list.cues.find_number(cue).unwrap().unwrap();
+                let key = (format!("iforte-ltx-{unit:02}"), "dimmer".to_string());
+                list.cues.state_at(&id).unwrap().get(&key).map(|(v, _)| *v)
+            };
+            assert_eq!(seen("1", 2), Some(16384), "{name}");
+            assert_eq!(seen("2", 2), Some(16384), "{name}");
+            assert_eq!(seen("2", 1), Some(52428), "{name}");
+            assert_eq!(seen("2", 3), Some(52428), "{name}");
+        }
+        reopens(&r);
+    }
 }
