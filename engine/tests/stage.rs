@@ -186,6 +186,34 @@ fn values_of_plugins_lie_between_cues_and_programmer() {
     assert_eq!(dimmer(&mut stage, 0), 255);
 }
 
+#[test]
+fn streaming_plugin_updates_keep_pins_across_cues_and_overlapping_sources() {
+    let mut stage = Stage::new().unwrap();
+    act(&mut stage, Do::Edit(Box::new(edit())), 0).unwrap();
+    act(&mut stage, Do::Go, 0).unwrap();
+    let dim = |v| vec![("one".to_string(), "dimmer".to_string(), v)];
+    let key = || vec![("one".to_string(), "dimmer".to_string())];
+    stage.set(1, "a", dim(0x1000), vec![]).unwrap();
+    stage.set(2, "b", dim(0x2000), vec![]).unwrap();
+    for t in 1..=4 {
+        // Repeated value changes do not replace the pinned key set. A cue
+        // must never take a held key, even when changing plugin priority.
+        stage.set(1, "a", dim(t * 0x1000), vec![]).unwrap();
+        act(
+            &mut stage,
+            Do::Goto(if t % 2 == 0 { "a" } else { "b" }.into()),
+            i64::from(t) * S,
+        )
+        .unwrap();
+        assert_eq!(dimmer(&mut stage, i64::from(t) * S), (t * 0x10) as u8);
+    }
+    let later = 5 * S;
+    stage.set(1, "a", vec![], key()).unwrap();
+    assert_eq!(dimmer(&mut stage, later), 0x20);
+    stage.leave(2).unwrap();
+    assert_eq!(dimmer(&mut stage, later), 255);
+}
+
 /// After a crash another stage goes on from what was kept, and nobody can see a
 /// difference: fades, effects, follow, pause, priorities and values.
 #[test]

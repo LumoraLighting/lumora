@@ -644,7 +644,12 @@ def rig_summary(rig):
 
 
 def packet(new, previous):
-    rows = [[*key, value] for key, value in sorted(new.items()) if previous.get(key) != value]
+    # Most static or slowly changing mappings have no change, or a small
+    # delta. Do not sort the complete output map just to discard unchanged keys.
+    if new == previous:
+        return {"Set": {"values": [], "gone": []}}
+    changed = ((key, value) for key, value in new.items() if previous.get(key) != value)
+    rows = [[*key, value] for key, value in sorted(changed)]
     gone = [list(key) for key in sorted(previous.keys() - new.keys())]
     message = {"Set": {"values": rows, "gone": gone}}
     if (len(rows)+len(gone)>MAX_BATCH_ROWS
@@ -653,37 +658,53 @@ def packet(new, previous):
     return message
 
 
-def batch_records(message, job):
+def encode_record(record):
+    return (json.dumps(record, separators=(",", ":")) + "\n").encode()
+
+
+def prepare_batch(message, job):
     """Split one logical Set into bounded, ordered connection-local records.
     Preflight every record before sending a Begin; no subset is ever committed.
+    Encode candidate chunks together instead of encoding each individual row.
+    If a candidate will not fit, halve it until the exact encoded size fits.
     """
     values,gone=message["Set"]["values"],message["Set"]["gone"]
     if not 0<len(values)+len(gone)<=MAX_BATCH_ROWS:
         raise ValueError("invalid Set batch row count")
-    records=[{"SetBatch":{"Begin":{"id":job,"values":len(values),"gone":len(gone)}}}]
-    chunk={"values":[],"gone":[]}
-    size=0
-    def flush():
-        nonlocal chunk,size
-        if chunk["values"] or chunk["gone"]:
-            records.append({"SetBatch":{"Chunk":{"id":job,"sequence":len(records)-1,**chunk}}})
-            chunk={"values":[],"gone":[]}
-            size=0
-    for name in ("values","gone"):
-        for row in message["Set"][name]:
-            cost=len(json.dumps(row,separators=(",",":")).encode())+1
-            if cost>=MAX_PACKET-256:
-                raise ValueError("Set batch row exceeds line budget")
-            if size+cost>=MAX_PACKET-256 or sum(map(len,chunk.values()))>=BATCH_CHUNK_ROWS:
-                flush()
-            chunk[name].append(row)
-            size+=cost
-    flush()
-    records.append({"SetBatch":{"Commit":{"id":job}}})
-    sizes=[len(json.dumps(record,separators=(",",":")).encode())+1 for record in records]
-    if max(sizes)>=MAX_PACKET or sum(sizes)>MAX_BATCH_BYTES:
+    begin={"SetBatch":{"Begin":{"id":job,"values":len(values),"gone":len(gone)}}}
+    commit={"SetBatch":{"Commit":{"id":job}}}
+    first,last=encode_record(begin),encode_record(commit)
+    records=[(begin,first)]
+    begin_size,commit_size=len(first),len(last)
+    if max(begin_size,commit_size)>=MAX_PACKET:
         raise ValueError("Set batch exceeds wire budget")
+    total=begin_size+commit_size
+    for name,rows in (("values",values),("gone",gone)):
+        start=0
+        while start<len(rows):
+            count=min(BATCH_CHUNK_ROWS,len(rows)-start)
+            while True:
+                chunk={"values":[],"gone":[]}
+                chunk[name]=rows[start:start+count]
+                record={"SetBatch":{"Chunk":{"id":job,"sequence":len(records)-1,**chunk}}}
+                line=encode_record(record)
+                if len(line)<MAX_PACKET:
+                    break
+                if count==1:
+                    raise ValueError("Set batch row exceeds line budget")
+                count//=2
+            total+=len(line)
+            if total>MAX_BATCH_BYTES:
+                raise ValueError("Set batch exceeds wire budget")
+            records.append((record,line))
+            start+=count
+    records.append((commit,last))
     return records
+
+
+def batch_records(message, job):
+    """Decoded records for inspection and tests; live sends reuse encoded lines."""
+    return [record for record,_ in prepare_batch(message,job)]
 
 
 class TrackingReceiver:
@@ -1098,7 +1119,10 @@ class Engine:
         self.say({"lumora": 40, "key": address["key"]})
 
     def say(self, value):
-        self.socket.sendall((json.dumps(value, separators=(",", ":")) + "\n").encode())
+        return self.say_line(encode_record(value))
+
+    def say_line(self, line):
+        self.socket.sendall(line)
         line = self.connection.readline(16 * 1024 * 1024 + 1)
         if not line.endswith(b"\n"):
             raise ConnectionError("engine response ended or is too large")
@@ -1108,14 +1132,15 @@ class Engine:
         return answer["Ok"]
 
     def set_atomic(self, message):
-        if len(json.dumps(message,separators=(",",":")).encode()) < MAX_PACKET:
-            return self.say(message)
+        line=encode_record(message)
+        if len(line)<MAX_PACKET:
+            return self.say_line(line)
         self.batch_id += 1
-        records = batch_records(message,self.batch_id)
+        records=prepare_batch(message,self.batch_id)
         # If any stage fails, main exits and closes the engine connection;
         # every previously accepted pixel value is then released by the engine.
-        for record in records:
-            self.say(record)
+        for _,line in records:
+            self.say_line(line)
 
     def close(self):
         self.connection.close()

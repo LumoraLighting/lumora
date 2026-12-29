@@ -666,6 +666,7 @@ impl Stage {
                 all.retain(|(of, _)| *of != id);
             }
         }
+        let mut pins_changed = false;
         for (unit, attribute, v) in values {
             let key = (unit, attribute);
             if !self.values.contains_key(&key) || self.playback.is_lost(&key) {
@@ -673,12 +674,16 @@ impl Stage {
                 set.map_err(text)?;
             }
             let all = self.plugin_values.entry(key).or_default();
+            pins_changed |= all.is_empty();
             all.retain(|(of, _)| *of != id);
             all.push((id, v));
         }
-        match gone.is_empty() {
-            true => self.pin(),
-            false => self.override_cues(None)?,
+        // A normal streaming frame changes values, not the set of held keys.
+        // Avoid cloning and rebuilding every pinned key on every such frame.
+        if !gone.is_empty() {
+            self.override_cues(None)?;
+        } else if pins_changed {
+            self.pin();
         }
         Ok(Answer::Done)
     }

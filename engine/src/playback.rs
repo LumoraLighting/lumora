@@ -1136,7 +1136,8 @@ impl Playback {
     /// Default value, and whether the attribute snaps. Fails if it cannot be set.
     fn settable(&self, fixture: &str, attribute: &str) -> Result<(u16, bool), Error> {
         // An attribute of the profile goes before an effect value.
-        if self.renderer.default_of(fixture, attribute).is_none() {
+        let default = self.renderer.default_of(fixture, attribute);
+        if default.is_none() {
             if let Some((attribute, param)) = effects::split(attribute) {
                 let (_, snap) = self.settable(fixture, attribute)?;
                 return Ok(match param {
@@ -1145,9 +1146,7 @@ impl Playback {
                 });
             }
         }
-        let default = self
-            .renderer
-            .default_of(fixture, attribute)
+        let default = default
             .and_then(|d| u16::try_from(d).ok())
             .ok_or(Error::UnknownAttribute)?;
         match self.renderer.transition_of(fixture, attribute) {
@@ -1164,14 +1163,17 @@ impl Playback {
     /// Yet more than can_set: validate the actual value without modifying state.
     /// A large plugin Set must check every row before applying any of them.
     pub fn can_set_value(&self, fixture: &str, attribute: &str, value: u16) -> Result<(), Error> {
+        self.checked_place(fixture, attribute, value).map(|_| ())
+    }
+
+    fn checked_place(&self, fixture: &str, attribute: &str, value: u16) -> Result<Place, Error> {
         self.settable(fixture, attribute)?;
         if let Some((of, _)) = effects::split(attribute).filter(|(_, p)| *p == Param::Form) {
             if self.settable(fixture, of)?.1 && value != Form::Steps.code() {
                 return Err(Error::NoEffect);
             }
         }
-        Place::find(self.renderer.places(), fixture, attribute).ok_or(Error::UnknownAttribute)?;
-        Ok(())
+        Place::find(self.renderer.places(), fixture, attribute).ok_or(Error::UnknownAttribute)
     }
 
     /// Programmer values override playback until a cue takes them or they are cleared.
@@ -1182,15 +1184,25 @@ impl Playback {
         value: i64,
     ) -> Result<(), Error> {
         let value = u16::try_from(value).map_err(|_| merge::Error::InvalidValue)?;
-        self.can_set_value(fixture, attribute, value)?;
+        let place = self.checked_place(fixture, attribute, value)?;
         let key = (fixture.to_string(), attribute.to_string());
-        self.glides.retain(|k, g| *k != key || g.to == Some(value));
-        self.enter(key, value, self.count)
+        // Only this key can change; scanning every other glide per pixel
+        // would make large updates quadratic in the count of active glides.
+        if self.glides.get(&key).is_some_and(|g| g.to != Some(value)) {
+            self.glides.remove(&key);
+        }
+        self.enter_at(key, value, self.count, place);
+        Ok(())
     }
 
     fn enter(&mut self, key: Key, value: u16, at: u64) -> Result<(), Error> {
         let place = Place::find(self.renderer.places(), &key.0, &key.1);
         let place = place.ok_or(Error::UnknownAttribute)?;
+        self.enter_at(key, value, at, place);
+        Ok(())
+    }
+
+    fn enter_at(&mut self, key: Key, value: u16, at: u64, place: Place) {
         let mut own = Own {
             place,
             value,
@@ -1205,7 +1217,6 @@ impl Playback {
             // It needs a row for this effect.
             self.course = None;
         }
-        Ok(())
     }
 
     /// Whether a list has set the attribute since the programmer did, or has a
