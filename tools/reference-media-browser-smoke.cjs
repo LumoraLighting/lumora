@@ -21,6 +21,25 @@ async function main(){
     const seek=async value=>page.locator("#seek").evaluate((e,v)=>{e.value=String(v);e.dispatchEvent(new Event("input",{bubbles:true}));},value);
     await spin("Source in").waitFor();
     await page.waitForFunction(()=>Number(document.querySelector("#seek").max)===2);
+    // Point and range annotations use the same reference clock, never cue actions.
+    await page.getByText("Rehearsal notes",{exact:true}).click();
+    await seek(.2);await page.locator("#note").fill("Standby");await button("Add mark").click();
+    await seek(.5);await button("Start range").click();
+    await page.locator("#note").fill("Scene change");
+    await seek(.3);await button("Finish range").click();
+    assert.equal(await page.evaluate(()=>notes.length),1);
+    await seek(1.2);await button("Finish range").click();
+    assert.deepEqual(await page.evaluate(()=>notes),[{at:.2,text:"Standby"},{at:.5,text:"Scene change",end:1.2}]);
+    await button("End 00:01.200").click();assert.equal(await page.evaluate(()=>clock.at(now())),1.2);
+    await button("Save arrangement").click();assert.equal(await page.evaluate(()=>window.saved.notes[1].end),1.2);
+    await seek(.7);await button("Start range").click();
+    await button("Load saved arrangement").click();
+    assert(await button("Start range").isVisible());
+    assert.equal(await page.evaluate(()=>notes[1].end),1.2);
+    await page.locator("#timeline").selectOption("demo");await button("Follow").click();
+    assert(await button("End 00:01.200").isDisabled());
+    await button("Detach").click();assert(await button("End 00:01.200").isEnabled());
+    await page.getByText("Rehearsal notes",{exact:true}).click();
     await edit("Audio fade in",.4);await edit("Audio fade out",.4);
     await seek(.2);assert(Math.abs(await page.locator("audio").evaluate(a=>a.volume)-.5)<.001);
     await seek(1.8);assert(Math.abs(await page.locator("audio").evaluate(a=>a.volume)-.5)<.001);
