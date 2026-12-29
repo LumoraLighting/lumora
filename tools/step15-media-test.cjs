@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const html = fs.readFileSync(path.join(__dirname,"../plugins/reference-media/media.html"),"utf8");
 const script = html.match(/<script id="transport-model">([\s\S]*?)<\/script>/)[1];
-const {ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,splitPlan,sourcePlan,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,splitPlan,sourcePlan,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
+const {ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,splitPlan,sourcePlan,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedNote,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,splitPlan,sourcePlan,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedNote,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
 test("seek, pause and variable speed do not jump",()=>{
   const clock=new ReferenceClock();
   clock.seek(30,0);clock.play(5);
@@ -337,4 +337,21 @@ test("explicit paired audio crossfades are bounded and persist without OTIO loss
   const third={...next,clipId:3,offset:1.75,fadeIn:1.75,crossfadeFrom:2};
   assert.equal(lanePlan([base,mid,third]),null);
   assert.equal(checkedLayout(layout([base,mid,third])),null);
+});
+
+test("rehearsal ranges preserve endpoints, reject malformed notes and keep legacy points",()=>{
+  const point={at:1,text:"Standby"},range={at:2,end:4.5,text:"Scene change"};
+  assert.deepEqual(plain(checkedNote(point)),point);
+  assert.deepEqual(plain(checkedNote(range)),range);
+  for(const end of [null,NaN,Infinity,-1,2,1.9,172801,"4"])assert.equal(checkedNote({...range,end}),null);
+  assert.equal(checkedNote({...range,text:" "}),null);
+  assert.equal(checkedNote({...range,text:"x".repeat(121)}),null);
+  const clip={name:"Silence.wav",size:1234,video:false,offset:0,volume:.7,muted:false};
+  const layout={tracks:[clip],notes:[point,range]};
+  assert.deepEqual(plain(checkedLayout(layout)).notes,layout.notes);
+  assert.equal(checkedLayout({...layout,notes:Array(51).fill(range)}),null);
+  const doc=exportOtio(layout,[5]);
+  assert.deepEqual(plain(readOtio(doc,[{name:clip.name,size:clip.size,video:false,duration:5}])).notes,layout.notes);
+  doc.metadata.lumora.notes[1].end=2;
+  assert.throws(()=>readOtio(doc,[{name:clip.name,size:clip.size,video:false,duration:5}]));
 });
