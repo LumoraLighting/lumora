@@ -104,6 +104,23 @@ async function main(){
     assert(await page.locator("#snapFrames").isChecked());assert.equal(await page.locator("#editRate").inputValue(),"29.97df");
     await page.locator("#timeline").selectOption("demo");await button("Follow").click();
     assert(await button("Next frame").isDisabled());assert(await page.locator("#editRate").isDisabled());await button("Detach").click();
+    // Zoom and pan are view-only, with stable clip geometry and ruler seeks.
+    await seek(1.001);
+    const beforeView=await page.evaluate(()=>({time:clock.at(now()),layout:JSON.stringify(snapshot()),width:parseFloat(tracks[0].block.style.width)}));
+    await page.locator("#viewZoom").selectOption("8");
+    const zoomed=await page.evaluate(()=>({time:clock.at(now()),layout:JSON.stringify(snapshot()),view:viewport(),width:parseFloat(tracks[0].block.style.width)}));
+    assert.equal(zoomed.time,beforeView.time);assert.equal(zoomed.layout,beforeView.layout);
+    assert(Math.abs(zoomed.width/beforeView.width-8)<1e-6);
+    await page.locator("#viewPan").evaluate(e=>{e.value=e.max;e.dispatchEvent(new Event("input",{bubbles:true}));});
+    assert(await page.evaluate(()=>tracks[0].block.hidden));assert.equal(await page.evaluate(()=>clock.at(now())),beforeView.time);
+    await button("Show playhead").click();assert.equal(await page.evaluate(()=>tracks[0].block.hidden),false);
+    await page.locator("#viewFollow").check();
+    await spin("Go to frame").fill("450");await button("Go").click();
+    assert(await page.evaluate(()=>{const v=viewport(),pos=clock.at(now());return pos>=v.start&&pos<=v.end;}));
+    const ruler=button("Seek in visible timeline");const box=await ruler.boundingBox();
+    await ruler.click({position:{x:box.width/2,y:10}});
+    assert(await page.evaluate(()=>{const v=viewport(),pos=clock.at(now());return pos>=v.start&&pos<=v.end&&Math.abs(frameSnap(pos,editingRate())-pos)<1e-9;}));
+    await page.locator("#viewZoom").selectOption("1");assert.equal(await page.evaluate(()=>viewport().start),0);
     await button("Remove all").click();assert.equal(await page.locator("audio,video").count(),0);
     assert.deepEqual(errors,[]);
     console.log("Reference-media browser smoke passed (silent media, mocked local show settings).");
