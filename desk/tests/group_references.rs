@@ -221,26 +221,344 @@ fn group_cue_only_releases_new_members_at_next_cue() {
     assert!(level(&r, "2", 8, "dimmer").is_some());
 }
 
+// The newest value wins: the reference stored in cue 2 is above a fixed value
+// from cue 1, also when that one is stored into cue 1 afterwards.
 #[test]
-fn earlier_fixed_override_takes_priority_immediately() {
+fn reference_in_a_later_cue_wins_over_an_earlier_fixed_value() {
     let mut r = runner("[]");
     for line in [
         "f 1 thru 3",
         "Store Group 201",
-        "Fixture 8 At 50",
+        "Fixture 2 At 25",
         "Store Cue 1",
         "clear",
         "Group 201 Reference At 80",
         "Store Cue 2",
         "clear",
+    ] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "1", 2, "dimmer"), Some(16384));
+    assert_eq!(level(&r, "2", 2, "dimmer"), Some(52428));
+    for line in ["Fixture 2 At 30", "Store Cue 1", "clear"] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "2", 2, "dimmer"), Some(52428));
+    reopens(&r);
+}
+
+#[test]
+fn fixed_value_stored_after_the_reference_wins() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference At 80",
+        "Store Cue 1",
+        "clear",
         "Fixture 2 At 25",
+        "Store Cue 2",
+        "clear",
+        "Fixture 3 At 30",
+        "Store Cue 1",
+        "clear",
+        "Fixture 9 At 40",
+        "Store Cue 3",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    let check = |r: &Runner| {
+        assert_eq!(level(r, "1", 3, "dimmer"), Some(19661));
+        assert_eq!(level(r, "2", 2, "dimmer"), Some(16384));
+        assert_eq!(level(r, "3", 2, "dimmer"), Some(16384));
+        assert_eq!(level(r, "3", 3, "dimmer"), Some(19661));
+        assert_eq!(level(r, "3", 1, "dimmer"), Some(52428));
+    };
+    check(&r);
+    reopens(&r);
+    check(&r);
+    // unblock takes away what is the same, but not what is above a reference.
+    for line in ["block 2", "unblock 2"] {
+        run(&mut r, line);
+    }
+    check(&r);
+}
+
+#[test]
+fn new_member_of_a_group_takes_the_reference_over_an_earlier_fixed_value() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Fixture 5 At 25",
+        "Store Cue 1",
+        "clear",
+        "Group 201 Reference At 80",
+        "Store Cue 2",
+        "clear",
+        "f 4 thru 6",
+        "Store Group 201",
+    ] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "1", 5, "dimmer"), Some(16384));
+    assert_eq!(level(&r, "2", 5, "dimmer"), Some(52428));
+    reopens(&r);
+}
+
+#[test]
+fn cue_only_reference_gives_back_the_fixed_value_after_it() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Fixture 2 At 25",
+        "Store Cue 1",
+        "clear",
+        "Fixture 9 At 40",
+        "Store Cue 2",
+        "clear",
+        "Fixture 8 At 40",
+        "Store Cue 3",
+        "clear",
+        "Group 201 Reference At 80",
+        "store 2 only",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    let check = |r: &Runner| {
+        assert_eq!(level(r, "2", 2, "dimmer"), Some(52428));
+        assert_eq!(level(r, "3", 2, "dimmer"), Some(16384));
+        assert_eq!(level(r, "3", 1, "dimmer"), None);
+    };
+    check(&r);
+    reopens(&r);
+    check(&r);
+    for line in ["Fixture 2 At 30", "Store Cue 1 track", "clear"] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "3", 2, "dimmer"), Some(19661));
+    reopens(&r);
+}
+
+#[test]
+fn delete_and_restore_keep_the_reference_above_the_deleted_fixed_value() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Fixture 2 At 25",
+        "Store Cue 1",
+        "clear",
+        "Group 201 Reference At 80",
+        "Store Cue 2",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    run(&mut r, "delete cue 1");
+    assert_eq!(level(&r, "2", 2, "dimmer"), Some(52428));
+    reopens(&r);
+    run(&mut r, "restore");
+    assert_eq!(level(&r, "1", 2, "dimmer"), Some(16384));
+    assert_eq!(level(&r, "2", 2, "dimmer"), Some(52428));
+    reopens(&r);
+}
+
+#[test]
+fn delete_keeps_the_fixed_value_given_back_after_a_cue_only_reference() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Fixture 3 At 10",
+        "Store Cue 1",
+        "clear",
+        "Fixture 9 At 40",
+        "Store Cue 2",
+        "clear",
+        "Fixture 8 At 40",
+        "Store Cue 3",
+        "clear",
+        "Group 201 Reference At 80",
+        "store 2 only",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "3", 3, "dimmer"), Some(6554));
+    run(&mut r, "delete cue 1");
+    assert_eq!(level(&r, "2", 3, "dimmer"), Some(52428));
+    assert_eq!(level(&r, "3", 3, "dimmer"), Some(6554));
+    reopens(&r);
+    run(&mut r, "restore");
+    assert_eq!(level(&r, "1", 3, "dimmer"), Some(6554));
+    assert_eq!(level(&r, "3", 3, "dimmer"), Some(6554));
+    reopens(&r);
+}
+
+/// The saved show opens and can be recovered, with nothing compiled anew. A
+/// programmer is paused when a show is opened, so that is not compared.
+fn reopens(r: &Runner) {
+    let saved = r.show();
+    let content = |text: &str| {
+        let show = Show::loads(text).unwrap();
+        let hands: Vec<_> = show
+            .hands
+            .0
+            .values()
+            .filter(|h| !h.values.is_empty() || !h.recipes.is_empty())
+            .map(|h| (h.values.clone(), h.recipes.clone()))
+            .collect();
+        (show.lists, show.group_recipes, show.presets, hands)
+    };
+    let mut loaded = runner(&saved);
+    assert!(content(&loaded.show()) == content(&saved), "{saved}");
+    loaded.recover(&saved, 0).unwrap();
+    assert!(content(&loaded.show()) == content(&saved), "{saved}");
+}
+
+fn moving(r: &Runner, cue: &str) -> bool {
+    (1..=3).any(|unit| level(r, cue, unit, "dimmer.amount").is_some_and(|v| v > 0))
+}
+
+#[test]
+fn stopped_group_effect_stays_stopped_and_the_show_opens() {
+    for end in ["stop", "effect off"] {
+        let mut r = runner("[]");
+        let effect: &[&str] = match end {
+            "stop" => &["wave dimmer 0"],
+            _ => &[
+                "effect 1 new step dimmer",
+                "Group 201 Reference",
+                "effect 1",
+            ],
+        };
+        for line in [
+            "f 1 thru 3",
+            "Store Group 201",
+            "Group 201 Reference",
+            "dimmer 80",
+        ]
+        .iter()
+        .chain(effect)
+        .chain(&[end])
+        {
+            run(&mut r, line);
+        }
+        reopens(&r);
+        run(&mut r, "store 1");
+        assert!(!moving(&r, "1"), "{end}");
+        assert_eq!(level(&r, "1", 1, "dimmer.amount"), None, "{end}");
+        assert_eq!(level(&r, "1", 1, "dimmer"), Some(52428), "{end}");
+        reopens(&r);
+    }
+}
+
+#[test]
+fn stopping_a_running_group_effect_or_a_part_of_one() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference",
+        "wave dimmer 80",
+        "Store Cue 1",
+        "clear",
+        "Group 201 Reference",
+        "wave dimmer 50",
+        "clear",
+        "g",
+        "Group 201 Reference",
+        "stop",
+    ] {
+        run(&mut r, line);
+    }
+    reopens(&r);
+    run(&mut r, "store 2");
+    assert!(moving(&r, "1") && !moving(&r, "2"));
+    reopens(&r);
+    // Only a part of a group cannot lose an effect of the programmer.
+    for line in ["clear", "Group 201 Reference", "wave dimmer 50", "f 1"] {
+        run(&mut r, line);
+    }
+    let mut r = runner(&r.show());
+    for line in ["clear", "Group 201 Reference", "wave pan 20", "f 1"] {
+        run(&mut r, line);
+    }
+    let before = r.show();
+    let error = r.command("stop", 0).unwrap_err();
+    assert!(error.contains("whole group"), "{error}");
+    assert_eq!(r.show(), before);
+    reopens(&r);
+}
+
+#[test]
+fn removed_group_offset_stays_removed() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "Group 201 Reference",
+        "dimmer 80",
+        "offset dimmer 10",
+        "offset dimmer off",
+    ] {
+        run(&mut r, line);
+    }
+    reopens(&r);
+    run(&mut r, "store 1");
+    assert_eq!(level(&r, "1", 1, "dimmer.offset"), None);
+    assert_eq!(level(&r, "1", 1, "dimmer"), Some(52428));
+    reopens(&r);
+}
+
+#[test]
+fn steps_and_library_effect_replace_a_group_chase() {
+    for next in ["effect 1", "steps dimmer 10 50"] {
+        let mut r = runner("[]");
+        for line in [
+            "f 1 thru 4",
+            "Store Group 201",
+            "effect 1 new step dimmer",
+            "Group 201 Reference",
+            "chase dimmer 100",
+            next,
+        ] {
+            run(&mut r, line);
+        }
+        reopens(&r);
+        run(&mut r, "store 1");
+        assert_ne!(level(&r, "1", 1, "dimmer.width"), Some(16384), "{next}");
+        reopens(&r);
+    }
+}
+
+#[test]
+fn set_type_family_compiles_group_references_again() {
+    let mut r = runner("[]");
+    for line in [
+        "f 1 thru 3",
+        "Store Group 201",
+        "family unit spots",
+        "At 80",
+        "Store Preset 5 as family",
+        "clear",
+        "Group 201 Reference",
+        "Preset 5",
         "Store Cue 1",
         "clear",
     ] {
         run(&mut r, line);
     }
-    assert_eq!(level(&r, "2", 2, "dimmer"), level(&r, "1", 2, "dimmer"));
-    assert_ne!(level(&r, "2", 2, "dimmer"), level(&r, "2", 3, "dimmer"));
+    for line in ["family unit off", "family unit spots"] {
+        // Refused or compiled, but never a show that cannot be opened.
+        let _ = r.command(line, 0);
+        run(&mut r, "families");
+        reopens(&r);
+    }
 }
 
 #[test]
@@ -901,4 +1219,41 @@ fn selective_palette_remap_is_atomic_and_shared_store_enables_new_members() {
     assert_eq!(level(&r, "1", 1, "dimmer"), None);
     assert_eq!(level(&r, "1", 5, "dimmer"), Some(52428));
     assert_eq!(level(&r, "1", 7, "dimmer"), Some(52428));
+}
+
+// Saved by the version before, where the tracked fixed value of fixture 2 in
+// cue 1 stayed above the reference of cue 2. It opens and looks the same.
+#[test]
+fn show_saved_with_the_earlier_rule_opens_unchanged() {
+    let old = include_str!("data/group-reference-earlier-rule.json");
+    let mut r = runner(old);
+    assert_eq!(level(&r, "2", 2, "dimmer"), Some(16384));
+    assert_eq!(level(&r, "2", 1, "dimmer"), Some(52428));
+    reopens(&r);
+    let mut recovered = runner("[]");
+    recovered.recover(old, 0).unwrap();
+    assert_eq!(recovered.show(), r.show());
+    // A change of the group keeps what was seen, and a new store wins.
+    for line in ["f 1 thru 4", "Store Group 201"] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "2", 2, "dimmer"), Some(16384));
+    for line in ["Group 201 Reference At 80", "Store Cue 2", "clear"] {
+        run(&mut r, line);
+    }
+    assert_eq!(level(&r, "2", 2, "dimmer"), Some(52428));
+    reopens(&r);
+}
+
+// Saved by the version before, after a stop that left its recipe behind.
+#[test]
+fn show_saved_after_a_stopped_group_effect_opens() {
+    let old = include_str!("data/group-reference-stopped.json");
+    let r = runner(old);
+    reopens(&r);
+    let mut r = runner(old);
+    run(&mut r, "programmer 1");
+    run(&mut r, "store 1");
+    assert!(!moving(&r, "1"));
+    assert_eq!(level(&r, "1", 1, "dimmer"), Some(52428));
 }

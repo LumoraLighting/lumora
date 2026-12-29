@@ -1781,27 +1781,84 @@ pub(crate) struct State {
 
 /// A stored cache must agree with the authored recipes before the show plays.
 pub(crate) fn check_recipe_cache(show: &Show, patch: &Units, types: &Types) -> Result<(), String> {
+    upgrade_recipe_cache(&mut show.clone(), patch, types)
+}
+
+/// Where an earlier fixed value hid a group reference that was stored after it.
+type Hidden = (u64, String, Key, u16, Option<String>);
+
+/// Check the cache of a show from a file, and bring one from an earlier version
+/// up to date without changing its light. Nothing is changed if it is refused.
+pub(crate) fn upgrade_recipe_cache(
+    show: &mut Show,
+    patch: &Units,
+    types: &Types,
+) -> Result<(), String> {
     if show.group_recipes.is_empty() {
         return Ok(());
     }
-    let mut trial = State {
-        show: show.clone(),
-        list: MAIN,
-        hands: show.hands.clone(),
-        hand: 1,
-        touched: BTreeSet::new(),
+    let kinds = Kinds::new(patch, &Arc::new(types.clone()));
+    let bad = || {
+        "group recipe cache disagrees with the show and patch; restore a matching backup"
+            .to_string()
     };
-    trial.rebuild_recipes(&Kinds::new(patch, &Arc::new(types.clone())))?;
-    if trial.show.lists != show.lists
-        || trial.show.presets != show.presets
-        || trial.show.group_recipes != show.group_recipes
-        || trial.hands != show.hands
-    {
-        return Err(
-            "group recipe cache disagrees with the show and patch; restore a matching backup"
-                .into(),
-        );
+    let mut found = show.clone();
+    // Earlier versions could keep a stopped effect or removed offset in the
+    // programmer's list of recipes, with none of its values left.
+    for hand in found.hands.0.values_mut() {
+        let mut dead = Vec::new();
+        for id in &hand.recipes {
+            let Some(rule) = found.group_recipes.rules.get(id) else {
+                continue;
+            };
+            if effects::split(&rule.attribute).is_none() {
+                continue;
+            }
+            let keys = State::recipe_keys(show, &kinds, rule)?;
+            if !keys.is_empty() && keys.iter().all(|k| !hand.values.contains_key(k)) {
+                dead.push(id.clone());
+            }
+        }
+        for id in dead {
+            hand.recipes.remove(&id);
+        }
     }
+    // Whether the show is what it becomes when it is compiled again.
+    let compiled = |from: &Show, hidden: Option<&mut Vec<Hidden>>| -> Result<bool, String> {
+        let mut trial = State {
+            show: from.clone(),
+            list: MAIN,
+            hands: from.hands.clone(),
+            hand: 1,
+            touched: BTreeSet::new(),
+        };
+        trial.compile_recipes(&kinds, hidden)?;
+        Ok(trial.show.lists == from.lists
+            && trial.show.presets == from.presets
+            && trial.show.group_recipes == from.group_recipes
+            && trial.hands == from.hands)
+    };
+    if !compiled(&found, None)? {
+        // Before, an earlier tracked fixed value stayed above a reference that
+        // was stored later. Write those values into the cue of the reference,
+        // where they are newer than it, so that the show looks as it did.
+        let mut hidden = Vec::new();
+        if !compiled(&found, Some(&mut hidden))? {
+            return Err(bad());
+        }
+        for (at, cue, key, value, preset) in hidden {
+            let cues = &mut found.lists.get_mut(&at).ok_or_else(bad)?.cues;
+            cues.set_value(&cue, &key.0, &key.1, i64::from(value), false)
+                .map_err(text)?;
+            if let Some(preset) = preset {
+                cues.link(&cue, &key.0, &key.1, &preset).map_err(text)?;
+            }
+        }
+        if !compiled(&found, None)? {
+            return Err(bad());
+        }
+    }
+    *show = found;
     Ok(())
 }
 
@@ -4924,6 +4981,12 @@ impl Editor {
         self.revision
     }
 
+    /// See [`upgrade_recipe_cache`].
+    pub(crate) fn upgrade(&self, show: &mut Show) -> Result<(), String> {
+        let patch = show.patch.as_ref().unwrap_or(&self.rig).clone();
+        upgrade_recipe_cache(show, &patch, &self.types)
+    }
+
     pub(crate) fn check_recovery(&self, show: &Show) -> Result<(), String> {
         check_show(show, show.patch.as_ref().unwrap_or(&self.rig), &self.types)
     }
@@ -7409,7 +7472,8 @@ impl Editor {
     /// `block` or `unblock`, for the cue as a whole, or for `[PART] [for UNITS]`.
     fn block(&mut self, on: bool, number: &str, words: &[&str]) -> Result<String, String> {
         if words.is_empty() {
-            return self.edit(|s, _, _| s.block_all(on, number));
+            let kinds = self.kinds.clone();
+            return self.edit(|s, _, _| s.block_all(on, number, &kinds));
         }
         let (part, ids) = match words {
             ["for", units @ ..] => (None, Some(units)),
@@ -7418,7 +7482,8 @@ impl Editor {
             _ => return Err(actions::wrong_use(if on { "block" } else { "unblock" })),
         };
         let which = self.picked(part, ids)?;
-        self.edit(|s, _, _| s.block(on, number, which))
+        let kinds = self.kinds.clone();
+        self.edit(|s, _, _| s.block(on, number, which, &kinds))
     }
 
     /// Whether a value is one of `PART` for `UNITS`. Without either it is any.
@@ -8127,9 +8192,14 @@ impl Editor {
             }
         }
 
-        // A fixed value written before a reference cue must take priority now,
-        // not only the next time a group happens to be remapped.
-        if (new.show.lists != self.state.show.lists || new.show.places != self.state.show.places)
+        let removed = new.show.patch == self.state.show.patch
+            && new.forget_removed_recipes(&self.state, &self.kinds)?;
+
+        // A fixed value written into a cue must take priority now, not only the
+        // next time a group happens to be remapped.
+        if (removed
+            || new.show.lists != self.state.show.lists
+            || new.show.places != self.state.show.places)
             && new.show.patch == self.state.show.patch
         {
             new.rebuild_recipes(&self.kinds)?;
@@ -8950,6 +9020,7 @@ impl Editor {
         self.edit(|s, _, _| {
             s.show.families.insert(kind.clone(), family.clone());
             s.follow_layers(&kinds);
+            s.rebuild_recipes(&kinds)?;
             Ok(match &family {
                 Some(family) => format!("{kind} is in family {family}"),
                 None => format!("{kind} is in no family"),
@@ -9851,7 +9922,8 @@ impl Editor {
         let older = self.older.iter().rev().map(|s| Source::Kept(s));
         let rig = serde_json::from_str(&rig::dumps(&self.rig)).unwrap_or_default();
         let load = |text: &str| {
-            let show = Show::loads(text)?;
+            let mut show = Show::loads(text)?;
+            self.upgrade(&mut show)?;
             let patch = show.patch.as_ref().unwrap_or(&self.rig);
             check_show(&show, patch, &self.types)?;
             Ok(show)
@@ -11982,6 +12054,75 @@ impl State {
         Ok(values)
     }
 
+    /// A group recipe whose values were taken out of the programmer, as by stop,
+    /// goes too. Whether anything was taken out of one. It is refused if only a
+    /// part of the group would lose it, as the recipe would bring it back.
+    fn forget_removed_recipes(&mut self, before: &State, kinds: &Kinds) -> Result<bool, String> {
+        let mut any = false;
+        for (number, hand) in &mut self.hands.0 {
+            let Some(old) = before.hands.0.get(number) else {
+                continue;
+            };
+            if old.values == hand.values {
+                continue;
+            }
+            let mut gone = Vec::new();
+            for id in &hand.recipes {
+                let Some(rule) = self.show.group_recipes.rules.get(id) else {
+                    continue;
+                };
+                let keys = Self::recipe_keys(&self.show, kinds, rule)?;
+                let removed: Vec<&Key> = keys
+                    .iter()
+                    .filter(|k| old.values.contains_key(*k) && !hand.values.contains_key(*k))
+                    .collect();
+                if removed.is_empty() {
+                    continue;
+                }
+                any = true;
+                let source = Some(id.as_str());
+                let held = |k: &Key| hand.values.get(k).and_then(|e| e.preset.as_deref()) == source;
+                if !keys.iter().any(held) {
+                    gone.push(id.clone());
+                    continue;
+                }
+                // An effect that is off there may keep its other settings.
+                let off = |(unit, name): &&Key| {
+                    effects::split(name).is_some_and(|(of, _)| {
+                        let amount = (unit.clone(), Param::Amount.of(of));
+                        hand.values.get(&amount).is_some_and(|e| e.value == 0)
+                    })
+                };
+                if !removed.iter().all(off) {
+                    return Err("this would take a value from only a part of a group reference; select the whole group".into());
+                }
+            }
+            for id in gone {
+                hand.recipes.remove(&id);
+            }
+        }
+        Ok(any)
+    }
+
+    /// The values that the group references stored in a cue are for.
+    fn referenced_keys(
+        &self,
+        data: &crate::recipes::CueRecipes,
+        kinds: &Kinds,
+    ) -> Result<BTreeSet<Key>, String> {
+        let mut keys = BTreeSet::new();
+        for id in &data.ids {
+            let rule = self
+                .show
+                .group_recipes
+                .rules
+                .get(id)
+                .ok_or("recipe is gone")?;
+            keys.extend(Self::recipe_keys(&self.show, kinds, rule)?);
+        }
+        Ok(keys)
+    }
+
     /// Convert a just-completed edit in reference selection into group intent.
     /// A fixed entry keeps priority; the recipe is also kept independently,
     /// even if every current member is explicitly overridden.
@@ -12233,8 +12374,20 @@ impl State {
     }
 
     /// Rebuild the fixture cache only on an authored change, not per frame.
-    /// Fixed changes and explicit tracked fixture overrides remain above groups.
+    /// The newest value wins: a reference stored in a cue is above fixed values
+    /// from earlier cues, and a fixed value in the same or a later cue is above
+    /// the reference.
     fn rebuild_recipes(&mut self, kinds: &Kinds) -> Result<(), String> {
+        self.compile_recipes(kinds, None)
+    }
+
+    /// With `earlier`, compile as earlier versions did, where any tracked fixed
+    /// value stayed above a reference, and say where that hid a stored one.
+    fn compile_recipes(
+        &mut self,
+        kinds: &Kinds,
+        mut earlier: Option<&mut Vec<Hidden>>,
+    ) -> Result<(), String> {
         if self.show.group_recipes.is_empty() {
             return Ok(());
         }
@@ -12299,6 +12452,7 @@ impl State {
         }
         let mut releases = Vec::new();
         for (&at, list) in &mut self.show.lists {
+            let order = list.cues.order();
             let mut previous = None::<String>;
             // Logical tracking includes the contributions that are currently
             // hidden by another group. The fixture cache alone cannot recover
@@ -12306,7 +12460,7 @@ impl State {
             let mut active = Vec::<String>::new();
             let mut rank = BTreeMap::<String, usize>::new();
             let mut serial = 0usize;
-            for cue in list.cues.order() {
+            for (position, cue) in order.iter().cloned().enumerate() {
                 let block = list.cues.is_block(&cue).map_err(text)?;
                 if block {
                     active.clear();
@@ -12331,6 +12485,18 @@ impl State {
                                     );
                                 }
                                 list.cues.unset(&cue, key).map_err(text)?;
+                            }
+                        }
+                        for (unit, attr, value) in &shield.holds {
+                            let key = (unit.clone(), attr.clone());
+                            if list.cues.changes(&cue).map_err(text)?.get(&key)
+                                == Some(&Some(*value))
+                                && list
+                                    .cues
+                                    .link_in(&cue, &key)
+                                    .is_none_or(|s| !rules.rules.contains_key(&s))
+                            {
+                                list.cues.unset(&cue, &key).map_err(text)?;
                             }
                         }
                     }
@@ -12403,14 +12569,67 @@ impl State {
                         if changes.contains_key(key) && !generated.contains_key(key) {
                             continue;
                         }
-                        let overridden = !block
-                            && prior.get(key).is_some_and(|(_, source)| {
-                                list.cues
-                                    .link_in(source, key)
-                                    .is_none_or(|s| !rules.rules.contains_key(&s))
-                            });
+                        // What this cue itself says is newer than what
+                        // tracks into it.
+                        let stated = earlier.is_none()
+                            && (authored.is_some_and(|a| a.contains(id))
+                                || shields.is_none() && generated.contains_key(key));
+                        let fixed = prior.get(key).filter(|(_, source)| {
+                            list.cues
+                                .link_in(source, key)
+                                .is_none_or(|s| !rules.rules.contains_key(&s))
+                        });
+                        let overridden = !block && !stated && fixed.is_some();
                         if !overridden {
                             winners.insert(key.clone(), entry.clone());
+                        } else if authored.is_some_and(|a| a.contains(id))
+                            && !changes.contains_key(key)
+                        {
+                            if let (Some(hidden), Some((value, source))) =
+                                (earlier.as_deref_mut(), fixed)
+                            {
+                                let preset = list.cues.link_in(source, key);
+                                hidden.push((at, cue.clone(), key.clone(), *value, preset));
+                            }
+                        }
+                    }
+                }
+                // At the boundary after a group store for some cues only, a
+                // fixed value from before that store comes back.
+                let mut holds = BTreeMap::<String, BTreeMap<Key, (u16, Option<String>)>>::new();
+                if let (None, Some(shields)) = (&earlier, shields) {
+                    for id in shields.keys() {
+                        let start = order[..position].iter().rposition(|c| {
+                            rules
+                                .cues
+                                .get(&at)
+                                .and_then(|cs| cs.get(c))
+                                .is_some_and(|ids| ids.iter().any(|a| rules.same_target(a, id)))
+                        });
+                        let Some(start) = start.filter(|&s| s > 0) else {
+                            continue;
+                        };
+                        let before = list.cues.state_at(&order[start - 1]).map_err(text)?;
+                        for key in &affected {
+                            let ends = prior.get(key).is_some_and(|(_, source)| {
+                                list.cues
+                                    .link_in(source, key)
+                                    .is_some_and(|s| rules.same_target(&s, id))
+                            });
+                            let own = changes.contains_key(key) && !generated.contains_key(key);
+                            let Some((value, source)) = before.get(key).filter(|_| ends && !own)
+                            else {
+                                continue;
+                            };
+                            let preset = list.cues.link_in(source, key);
+                            if preset.as_ref().is_some_and(|s| rules.rules.contains_key(s)) {
+                                continue;
+                            }
+                            winners.remove(key);
+                            holds
+                                .entry(id.clone())
+                                .or_default()
+                                .insert(key.clone(), (*value, preset));
                         }
                     }
                 }
@@ -12435,6 +12654,7 @@ impl State {
                         let mut keys = BTreeSet::new();
                         for key in &affected {
                             if winners.contains_key(key)
+                                || holds.values().any(|held| held.contains_key(key))
                                 || changes.contains_key(key) && !generated.contains_key(key)
                             {
                                 continue;
@@ -12483,12 +12703,24 @@ impl State {
                     for key in &keys {
                         list.cues.release(&cue, &key.0, &key.1).map_err(text)?;
                     }
-                    releases.push((at, cue.clone(), id, keys));
+                    let mut held = BTreeSet::new();
+                    for (key, (value, preset)) in holds.remove(&id).unwrap_or_default() {
+                        list.cues
+                            .set_value(&cue, &key.0, &key.1, i64::from(value), false)
+                            .map_err(text)?;
+                        if let Some(preset) = preset {
+                            list.cues
+                                .link(&cue, &key.0, &key.1, &preset)
+                                .map_err(text)?;
+                        }
+                        held.insert((key.0, key.1, value));
+                    }
+                    releases.push((at, cue.clone(), id, keys, held));
                 }
                 previous = Some(cue);
             }
         }
-        for (at, cue, id, keys) in releases {
+        for (at, cue, id, keys, held) in releases {
             if let Some(shield) = self
                 .show
                 .group_recipes
@@ -12498,6 +12730,7 @@ impl State {
                 .and_then(|s| s.get_mut(&id))
             {
                 shield.releases = keys;
+                shield.holds = held;
             }
         }
         Ok(())
@@ -13425,6 +13658,11 @@ impl State {
                 selected.extend(next_id.iter().cloned());
                 let dynamic = self.show.group_recipes.cues.contains_key(&at) || self.show.group_recipes.shields.contains_key(&at);
                 let mut alone = Show::default();
+                // What the next cue's references are for stays theirs.
+                let mut referenced = BTreeSet::new();
+                if let Some(next) = next_id.as_ref().filter(|_| dynamic) {
+                    referenced = self.referenced_keys(&self.show.group_recipes.cue_data(at, next), kinds)?;
+                }
                 if dynamic {
                     alone.group_recipes = self.show.group_recipes.only_cues(at, &selected);
                     let rules = &self.show.group_recipes;
@@ -13436,11 +13674,20 @@ impl State {
                     }
                     self.show.group_recipes.set_cue_data(at, &id, crate::recipes::CueRecipes::default());
                 }
+                // Fixed values put back after a cue-only group store stay as
+                // they are: what they were taken from may be gone now.
+                self.show.group_recipes.keep_holds(at);
                 let list = self.the_list(at);
-                let next = next_id.map(|n| list.cues.only(&n)).transpose().map_err(text)?;
+                let next = next_id.as_deref().map(|n| list.cues.only(n)).transpose().map_err(text)?;
                 let mut kept = List::new(at);
                 kept.cues = list.cues.only(&id).map_err(text)?;
                 list.cues.delete_cue(&id).map_err(text)?;
+                if let (Some(next_id), Some(before)) = (&next_id, &next) {
+                    let had = before.changes(next_id).map_err(text)?;
+                    for key in referenced.iter().filter(|k| !had.contains_key(*k)) {
+                        list.cues.unset(next_id, key).map_err(text)?;
+                    }
+                }
                 if let Some(marks) = list.cue_marks.remove(&id) { kept.cue_marks.insert(id.clone(), marks); }
                 list.gone.insert(id.clone());
                 alone.lists.insert(at, kept);
@@ -14924,6 +15171,11 @@ impl State {
                 }
                 let dynamic = !alone.group_recipes.is_empty();
                 let next_id = next.as_ref().and_then(|n| n.order().into_iter().next());
+                let mut referenced = BTreeSet::new();
+                if let Some(next_id) = next_id.as_ref().filter(|_| dynamic) {
+                    referenced =
+                        self.referenced_keys(&alone.group_recipes.cue_data(*at, next_id), kinds)?;
+                }
                 if dynamic {
                     let rules = &self.show.group_recipes;
                     let original = alone.group_recipes.cue_data(*at, id);
@@ -14963,6 +15215,35 @@ impl State {
                     let free = (1..100).map(near).find(|n| taken(n) == Ok(false));
                     let free = free.ok_or("there is no free number for it")?;
                     cue.renumber(id, &free).map_err(text)?;
+                }
+                // Delete left these out of the next cue, see there. Put them in
+                // for a moment, so that it is seen as not changed since.
+                if let (Some(next_id), Some(before)) = (&next_id, &next) {
+                    let had = before.changes(next_id).map_err(text)?;
+                    let left: Vec<_> = cue
+                        .changes(id)
+                        .map_err(text)?
+                        .iter()
+                        .filter(|(k, _)| referenced.contains(*k) && !had.contains_key(*k))
+                        .map(|(k, v)| (k.clone(), *v, cue.link_in(id, k)))
+                        .collect();
+                    for ((unit, name), value, link) in left {
+                        let key = (unit.clone(), name.clone());
+                        let here = list.cues.changes(next_id);
+                        if here.map_or(true, |c| c.contains_key(&key)) {
+                            continue;
+                        }
+                        let Some(value) = value else {
+                            list.cues.release(next_id, &unit, &name).map_err(text)?;
+                            continue;
+                        };
+                        list.cues
+                            .set_value(next_id, &unit, &name, i64::from(value), false)
+                            .map_err(text)?;
+                        if let Some(link) = link {
+                            list.cues.link(next_id, &unit, &name, &link).map_err(text)?;
+                        }
+                    }
                 }
                 list.cues.bring_back(&cue, next.as_ref()).map_err(text)?;
                 if dynamic && list.cues.after(id) != next_id {
@@ -15920,7 +16201,31 @@ impl State {
         })
     }
 
-    fn block_all(&mut self, on: bool, number: &str) -> Result<String, String> {
+    /// The fixed values that a cue has for what its own references are for.
+    /// Unblock keeps them, also when they are the same as before: without
+    /// them the reference, which is newer than the cues before, would win.
+    fn above_references(
+        &self,
+        id: &str,
+        kinds: &Kinds,
+    ) -> Result<Vec<(Key, u16, Option<String>)>, String> {
+        let data = self.show.group_recipes.cue_data(self.list, id);
+        let cues = &self.show.lists[&self.list].cues;
+        let changes = cues.changes(id).map_err(text)?;
+        let mut kept = Vec::new();
+        for key in self.referenced_keys(&data, kinds)? {
+            let link = cues.link_in(id, &key);
+            let rule = link
+                .as_ref()
+                .is_some_and(|l| self.show.group_recipes.rules.contains_key(l));
+            if let Some(&Some(value)) = changes.get(&key).filter(|_| !rule) {
+                kept.push((key, value, link));
+            }
+        }
+        Ok(kept)
+    }
+
+    fn block_all(&mut self, on: bool, number: &str, kinds: &Kinds) -> Result<String, String> {
         let id = self.cue(number)?;
         let at = self.list;
         let cues = &self.show.lists[&at].cues;
@@ -15967,13 +16272,26 @@ impl State {
                         crate::recipes::Shield {
                             restore: None,
                             releases: BTreeSet::new(),
+                            holds: BTreeSet::new(),
                         },
                     );
                 }
             }
             self.show.group_recipes.set_cue_data(at, &id, data);
         }
+        let kept = match already {
+            true => self.above_references(&id, kinds)?,
+            false => Vec::new(),
+        };
         self.cues().end_block(&id).map_err(text)?;
+        for ((unit, name), value, link) in kept {
+            let cues = self.cues();
+            cues.set_value(&id, &unit, &name, i64::from(value), false)
+                .map_err(text)?;
+            if let Some(link) = link {
+                cues.link(&id, &unit, &name, &link).map_err(text)?;
+            }
+        }
         Ok(format!("cue {number} is not blocked"))
     }
 
@@ -15982,8 +16300,17 @@ impl State {
         on: bool,
         number: &str,
         which: impl Fn(&Key) -> bool,
+        kinds: &Kinds,
     ) -> Result<String, String> {
         let id = self.cue(number)?;
+        let kept: BTreeSet<Key> = match on {
+            true => BTreeSet::new(),
+            false => self
+                .above_references(&id, kinds)?
+                .into_iter()
+                .map(|(key, ..)| key)
+                .collect(),
+        };
         let cues = self.cues();
         if cues.is_block(&id).map_err(text)? {
             let help = if on {
@@ -15994,6 +16321,7 @@ impl State {
             return Err(format!("cue {number} is blocked as a whole{help}"));
         }
         if !on {
+            let which = |key: &Key| which(key) && !kept.contains(key);
             return match cues.unblock(&id, which).map_err(text)? {
                 0 => Ok(format!(
                     "cue {number} has nothing that is the same before it"

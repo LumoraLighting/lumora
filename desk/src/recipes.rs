@@ -74,6 +74,10 @@ pub struct Shield {
     pub restore: Option<String>,
     #[serde(default)]
     pub releases: BTreeSet<(String, String)>,
+    /// Fixed values from before the shielded group store, put back at this
+    /// boundary. Also only a cache: unit, attribute and value.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub holds: BTreeSet<(String, String, u16)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +113,7 @@ impl CueRecipes {
             let mut data = data.clone();
             for shield in data.shields.values_mut() {
                 shield.releases.clear();
+                shield.holds.clear();
             }
             for id in &data.ids {
                 if !data.order.contains(id) {
@@ -359,6 +364,15 @@ impl Recipes {
         first
     }
 
+    /// Let the values that were put back at boundaries be ordinary fixed
+    /// values from now on.
+    pub(crate) fn keep_holds(&mut self, at: u64) {
+        let shields = self.shields.get_mut(&at).into_iter();
+        for shield in shields.flat_map(|cues| cues.values_mut()) {
+            shield.values_mut().for_each(|s| s.holds.clear());
+        }
+    }
+
     pub fn shield(&mut self, at: u64, cue: &str, id: &str, restore: Option<String>) {
         self.shields
             .entry(at)
@@ -370,6 +384,7 @@ impl Recipes {
                 Shield {
                     restore,
                     releases: BTreeSet::new(),
+                    holds: BTreeSet::new(),
                 },
             );
     }
