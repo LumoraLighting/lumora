@@ -40,7 +40,7 @@
   <label>Go to frame <input id="frameInput" type="number" min="0" step="1" value="0"></label><button id="goFrame">Go</button></div>
 <div class="row"><label>Follow Lumora timeline <select id="timeline"><option value="">Select timeline</option></select></label><button id="follow">Follow</button><button id="detach" disabled>Detach</button><span id="sync"></span></div>
 <div class="row"><button id="prepareAudio" disabled>Prepare sample-aligned audio</button><button id="leaveAudio" disabled>Leave prepared audio</button><span id="audioMode" role="status">Reference playback · default output</span></div>
-<details><summary>Rehearsal notes</summary><div class="row"><input id="note" aria-label="Rehearsal note" maxlength="120" placeholder="Note at current position"><button id="mark">Add mark</button></div><div id="notes"></div></details>
+<details><summary>Rehearsal notes</summary><div class="row"><input id="note" aria-label="Rehearsal note" maxlength="120" placeholder="Note at current position"><button id="mark">Add mark</button><button id="rangeMark">Start range</button><button id="cancelRange" hidden>Cancel range</button><output id="rangeStart" aria-live="polite"></output></div><div id="notes"></div></details>
 <details><summary>OTIO interchange (metadata only)</summary>
   <div class="row"><button id="exportOtio">Create OTIO JSON</button><button id="importOtio">Apply matching OTIO clips</button><label>Open OTIO JSON <input id="otioFile" type="file" accept=".otio,.json,application/json"></label></div>
   <textarea id="otioText" aria-label="OTIO JSON" placeholder="Copy exported text into an .otio file, or paste supported OTIO JSON here. Select corresponding media locally before applying."></textarea>
@@ -348,6 +348,12 @@ function appendOffset(clips,lane){
   const end=plan.get(lane)?.at(-1)?.end??0;
   return end<=86400?end:null;
 }
+// A rehearsal annotation is a point or an explicit bounded time range.
+function checkedNote(n){
+  if(!n||!Number.isFinite(n.at)||n.at<0||n.at>172800||typeof n.text!=="string"||!n.text.trim()||n.text.length>120)return null;
+  if(n.end!==undefined&&(!Number.isFinite(n.end)||n.end<=n.at||n.end>172800))return null;
+  return {at:n.at,text:n.text,...(n.end===undefined?{}:{end:n.end})};
+}
 // Arrangement metadata only: no file path, byte buffer, object URL or play state.
 function checkedLayout(value){
   if(!value||typeof value!=="object"||!Array.isArray(value.tracks)||value.tracks.length>8
@@ -381,8 +387,8 @@ function checkedLayout(value){
   }
   const notes=[];
   for(const n of value.notes){
-    if(!n||!Number.isFinite(n.at)||n.at<0||n.at>172800||typeof n.text!=="string"||!n.text.trim()||n.text.length>120)return null;
-    notes.push({at:n.at,text:n.text});
+    const note=checkedNote(n);if(!note)return null;
+    notes.push(note);
   }
   const editRate=value.editRate??"25",snapFrames=value.snapFrames??false;
   if(!validRate(editRate)||typeof snapFrames!=="boolean")return null;
@@ -502,7 +508,7 @@ function stamp(seconds) {
   const $=id=>document.getElementById(id), clock=new ReferenceClock(), tracks=[];
   let audioContext=null, prepared=false, preparing=false, prepareGeneration=0, merger=null, scheduled=[];
   const now=()=>prepared&&audioContext?audioContext.currentTime:performance.now()/1000;
-  let dragging=false, closed=false, frame=0, decoding=false, followId=null, opened=null, sampleAt=0, timelineData={}, lastTimelineOptions="", savedLayout=null, notes=[];
+  let dragging=false, closed=false, frame=0, decoding=false, followId=null, opened=null, sampleAt=0, timelineData={}, lastTimelineOptions="", savedLayout=null, notes=[], pendingRange=null;
   const say=text=>{$("message").textContent=text;};
   const sourceDuration=t=>Number.isFinite(t.media.duration)?t.media.duration:t.knownDuration;
   const range=t=>clipRange(sourceDuration(t),t.trimIn,t.trimOut);
@@ -992,20 +998,48 @@ function stamp(seconds) {
     leavePrepared();clock.pause(now());
     if(add(t.file,copy)){update(true);say("Clip duplicated using the same local source. Playback paused.");}
   }
+  function annotationPosition(){
+    const at=clock.at(now());
+    return Math.max(0,Math.min(172800,followId!==null?at:Math.min(at,duration())));
+  }
+  function resetRange(){
+    pendingRange=null;$("rangeMark").textContent="Start range";$("rangeStart").textContent="";$("cancelRange").hidden=true;
+  }
+  function seekNote(at){
+    if(followId!==null)return;
+    if(at>duration()){say("This annotation is outside the available media.");return;}
+    seekFramePosition(at);
+  }
   function drawNotes(){
     const list=$("notes");list.replaceChildren(...notes.map((n,i)=>{
       const row=make("div");row.className="row";
       const go=make("button",stamp(n.at)+" · "+n.text);go.disabled=followId!==null;
-      go.onclick=()=>{if(!followId){clock.seek(n.at,now());update(true);}};
+      go.onclick=()=>seekNote(n.at);row.append(go);
+      if(n.end!==undefined){
+        const end=make("button","End "+stamp(n.end));end.disabled=followId!==null;
+        end.onclick=()=>seekNote(n.end);row.append(end);
+      }
       const remove=make("button","Delete");remove.onclick=()=>{notes.splice(i,1);drawNotes();};
-      row.append(go,remove);return row;
+      row.append(remove);return row;
     }));
   }
-  $("mark").onclick=()=>{
+  function addNote(at,end){
     const text=$("note").value.trim();
-    if(!text||notes.length>=50){say("Enter a note, up to 50 marks.");return;}
-    notes.push({at:Math.min(172800,clock.at(now())),text});notes.sort((a,b)=>a.at-b.at);$("note").value="";drawNotes();
+    if(!text||notes.length>=50){say("Enter a note, up to 50 annotations.");return false;}
+    const note=checkedNote({at,text,...(end===undefined?{}:{end})});
+    if(!note){say("Range end must be after its start, within 48 hours.");return false;}
+    notes.push(note);notes.sort((a,b)=>a.at-b.at);$("note").value="";drawNotes();return true;
+  }
+  $("mark").onclick=()=>addNote(annotationPosition());
+  $("rangeMark").onclick=()=>{
+    const at=annotationPosition();
+    if(pendingRange===null){
+      if(notes.length>=50){say("Up to 50 annotations.");return;}
+      if(!Number.isFinite(at))return;
+      pendingRange=at;$("rangeMark").textContent="Finish range";$("rangeStart").textContent="Start "+stamp(at);$("cancelRange").hidden=false;
+    }else if(addNote(pendingRange,at))resetRange();
   };
+  $("cancelRange").onclick=resetRange;
   const snapshot=()=>lanePlan(placements())?checkedLayout({tracks:tracks.map(clipSettings),notes,timeline:$("timeline").value,editRate:editingRate(),snapFrames:snapping()}):null;
   $("saveLayout").onclick=()=>{
     const layout=snapshot();
@@ -1034,7 +1068,7 @@ function stamp(seconds) {
     tracks.splice(0,tracks.length,...chosen.map(item=>item.t));
     for(const t of tracks)$("tracks").append(t.row);
     const matched=chosen.length;
-    notes=layout.notes.map(n=>({...n}));$("editRate").value=layout.editRate;$("snapFrames").checked=layout.snapFrames;
+    resetRange();notes=layout.notes.map(n=>({...n}));$("editRate").value=layout.editRate;$("snapFrames").checked=layout.snapFrames;
     if([...$("timeline").options].some(o=>o.value===layout.timeline))$("timeline").value=layout.timeline;
     drawNotes();update(true);
     return matched;
@@ -1082,11 +1116,11 @@ function stamp(seconds) {
     update();
   }
   function detach(){
-    followId=null;clock.pause(now());clock.seek(Math.min(clock.at(now()),duration()),now());
+    resetRange();followId=null;clock.pause(now());clock.seek(Math.min(clock.at(now()),duration()),now());
     $("sync").textContent="";drawNotes();update(true);
   }
   $("timeline").onchange=()=>update();
-  $("follow").onclick=()=>{if(!$("timeline").value)return;leavePrepared();followId=$("timeline").value;for(const t of tracks)t.error=false;drawNotes();followSample();};
+  $("follow").onclick=()=>{if(!$("timeline").value)return;resetRange();leavePrepared();followId=$("timeline").value;for(const t of tracks)t.error=false;drawNotes();followSample();};
   $("detach").onclick=detach;
   lumora.on(({timelines=[],transport={},opened:show,settings={}})=>{
     if(opened!==null&&show!==opened){leavePrepared();detach();notes=[];drawNotes();}
