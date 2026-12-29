@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const html = fs.readFileSync(path.join(__dirname,"../plugins/reference-media/media.html"),"utf8");
 const script = html.match(/<script id="transport-model">([\s\S]*?)<\/script>/)[1];
-const {ReferenceClock,clipAt,clipRange,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,clipAt,clipRange,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
+const {ReferenceClock,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
 test("seek, pause and variable speed do not jump",()=>{
   const clock=new ReferenceClock();
   clock.seek(30,0);clock.play(5);
@@ -49,7 +49,7 @@ test("trimmed clip range and legacy arrangement defaults",()=>{
   assert.equal(clipRange(10,8,2),null);
   const t={name:"test.wav",size:5,video:false,offset:0,volume:1,muted:false};
   const layout=checkedLayout({tracks:[t],notes:[]});
-  assert.equal(layout.tracks[0].trimIn,0);assert.equal(layout.tracks[0].trimOut,null);assert.equal(layout.tracks[0].route,1);
+  assert.equal(layout.tracks[0].trimIn,0);assert.equal(layout.tracks[0].trimOut,null);assert.equal(layout.tracks[0].route,1);assert.equal(layout.tracks[0].fadeIn,0);assert.equal(layout.tracks[0].fadeOut,0);
   assert.equal(checkedLayout({tracks:[{...t,trimIn:2,trimOut:1}],notes:[]}),null);
 });
 test("FFT separates a synthetic test tone and bounds silent analysis",()=>{
@@ -96,7 +96,7 @@ test("drawn and SVG paths preserve distance, aspect and depth",()=>{
   assert.throws(()=>svgPoints([[0,0],[110,50]],[0,0,100,50],0));
 });
 test("OTIO metadata round trips, respects time ranges and refuses unsupported edits",()=>{
-  const t={name:"Silence.wav",size:1234,video:false,offset:2.5,trimIn:.2,trimOut:1.5,volume:.7,muted:false,route:2};
+  const t={name:"Silence.wav",size:1234,video:false,offset:2.5,trimIn:.2,trimOut:1.5,volume:.7,muted:false,route:2,fadeIn:.25,fadeOut:.5};
   const layout={tracks:[t],notes:[{at:3,text:"Standby"}],timeline:"line"};
   const doc=exportOtio(layout,[3]);
   assert.equal(doc.OTIO_SCHEMA,"Timeline.1");
@@ -107,13 +107,14 @@ test("OTIO metadata round trips, respects time ranges and refuses unsupported ed
   const files=[{name:t.name,size:t.size,video:false,duration:3}];
   const imported=plain(readOtio(doc,files));
   assert.equal(imported.tracks[0].offset,2.5);assert.equal(imported.tracks[0].trimIn,.2);
-  assert(Math.abs(imported.tracks[0].trimOut-1.5)<1e-8);assert.equal(imported.tracks[0].route,2);
+  assert(Math.abs(imported.tracks[0].trimOut-1.5)<1e-8);assert.equal(imported.tracks[0].route,2);assert.equal(imported.tracks[0].fadeIn,.25);assert.equal(imported.tracks[0].fadeOut,.5);
   assert.deepEqual(imported.notes,layout.notes);
   // An external reference is metadata only; even its URL is not consulted.
   clip.media_reference={OTIO_SCHEMA:"ExternalReference.1",target_url:"https://example.invalid/no-fetch.wav"};
   assert.equal(readOtio(doc,files).tracks[0].name,t.name);
   assert.throws(()=>readOtio(doc,[]));
   assert.throws(()=>readOtio(doc,[...files,...files]));
+  clip.metadata.lumora.fadeIn=2;assert.throws(()=>readOtio(doc,files));clip.metadata.lumora.fadeIn=.25;
   clip.effects=[{OTIO_SCHEMA:"LinearTimeWarp.1"}];
   assert.throws(()=>readOtio(doc,files));
 });
@@ -140,4 +141,42 @@ test("all inline scripts parse without browser side effects",()=>{
     const text=fs.readFileSync(path.join(__dirname,"../plugins",name),"utf8");
     for(const match of text.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g))new vm.Script(match[1]);
   }
+});
+
+test("audio fades follow trimmed clip time and reject invalid or overlapping values",()=>{
+  assert.equal(fadeLevel(0,10,2,4),0);
+  assert.equal(fadeLevel(1,10,2,4),.5);
+  assert.equal(fadeLevel(4,10,2,4),1);
+  assert.equal(fadeLevel(8,10,2,4),.5);
+  assert.equal(fadeLevel(10,10,2,4),0);
+  assert.equal(fadeLevel(11,10,0,0),0);
+  assert.equal(fadeLevel(0,10,0,0),1);
+  assert.equal(validFades(3,3,6),true);
+  assert.equal(validFades(4,3,6),false);
+  assert.equal(validFades(-1,0,6),false);
+  assert.equal(validFades(NaN,0,6),false);
+  assert.equal(validFades("1",0,6),false);
+  const t={name:"Silent.wav",size:20,video:false,offset:0,volume:.5,muted:false,trimIn:2,trimOut:6};
+  assert.equal(checkedLayout({tracks:[{...t,fadeIn:3,fadeOut:2}],notes:[]}),null);
+});
+test("sample-aligned envelopes use absolute audio-clock time at start, seek and speed",()=>{
+  assert.deepEqual(plain(fadePlan(0,10,2,4,2,100)),[
+    {at:100,level:0},{at:101,level:1},{at:103,level:1},{at:105,level:0}]);
+  assert.deepEqual(plain(fadePlan(1,10,2,4,1,100)),[
+    {at:100,level:.5},{at:101,level:1},{at:105,level:1},{at:109,level:0}]);
+  assert.deepEqual(plain(fadePlan(8,10,2,4,.5,100)),[{at:100,level:.5},{at:104,level:0}]);
+  assert.deepEqual(plain(fadePlan(0,4,2,2,1,0)),[{at:0,level:0},{at:2,level:1},{at:4,level:0}]);
+  assert.deepEqual(plain(fadePlan(0,4,0,0,1,0)),[{at:0,level:1}]);
+  assert.equal(fadePlan(4,4,0,0,1,0),null);
+  assert.equal(fadePlan(0,4,3,2,1,0),null);
+});
+test("playhead trims preserve source alignment, reject exterior playheads and protect fades",()=>{
+  const edited=trimAtPlayhead(13,10,20,2,12,"in",1,1);
+  assert.deepEqual(plain(edited),{offset:13,trimIn:5,trimOut:12});
+  assert.equal(clipAt(15,10,20,2,12).time,clipAt(15,edited.offset,20,edited.trimIn,edited.trimOut).time);
+  assert.deepEqual(plain(trimAtPlayhead(13,10,20,2,null,"out",1,1)),{offset:10,trimIn:2,trimOut:5});
+  assert.equal(trimAtPlayhead(10,10,20,2,12,"in"),null);
+  assert.equal(trimAtPlayhead(20,10,20,2,12,"out"),null);
+  assert.equal(trimAtPlayhead(19,10,20,2,12,"in",1,1),null);
+  assert.equal(trimAtPlayhead(11,10,20,2,12,"out",1,1),null);
 });
