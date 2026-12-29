@@ -157,6 +157,33 @@ async function main(){
     await page.waitForFunction(()=>scheduled.length===3&&clock.running);
     await button("Pause").click();await button("Leave prepared audio").click();
     await button("Remove all").click();assert.equal(await page.locator("audio,video").count(),0);
+    // Two independent silent sources: explicit paired overlap, matched
+    // envelope levels, atomic rejection of geometry edits, and reload.
+    await page.locator("#files").setInputFiles({name:"Fade A.wav",mimeType:"audio/wav",buffer:silence()});
+    await page.waitForFunction(()=>tracks.length===1&&Number.isFinite(tracks[0].media.duration));
+    await page.locator("#files").setInputFiles({name:"Fade B.wav",mimeType:"audio/wav",buffer:silence()});
+    await page.waitForFunction(()=>tracks.length===2&&tracks.every(t=>Number.isFinite(t.media.duration)));
+    await spin("Target lane").nth(1).fill("1");await button("Append to lane").nth(1).click();
+    await spin("Crossfade duration").nth(1).fill(".5");await button("Crossfade previous").nth(1).click();
+    assert.deepEqual(await page.evaluate(()=>tracks.map(t=>[t.offset,t.fadeIn,t.fadeOut,t.crossfadeFrom])),[[0,0,.5,null],[1.5,.5,0,1]]);
+    await seek(1.75);
+    assert.deepEqual(await page.evaluate(()=>tracks.map(t=>t.media.volume)),[.5,.5]);
+    assert(await button("Split at playhead").first().isDisabled());
+    await spin("Audio fade in").nth(1).fill(".2");await spin("Audio fade in").nth(1).press("Tab");
+    assert.equal(await spin("Audio fade in").nth(1).inputValue(),"0.5");
+    await button("Save arrangement").click();
+    assert.equal(await page.evaluate(()=>window.saved.tracks[1].crossfadeFrom),1);
+    await button("Create OTIO JSON").click();assert.match(await page.locator("#message").textContent(),/Crossfades are not supported/);
+    await button("Remove crossfade").nth(1).click();assert.equal(await spin("Track offset").nth(1).inputValue(),"2");
+    await button("Load saved arrangement").click();assert.equal(await spin("Track offset").nth(1).inputValue(),"1.5");
+    await button("Prepare sample-aligned audio").click();
+    await page.waitForFunction(()=>document.querySelector("#audioMode").textContent.includes("Sample-aligned"));
+    await seek(1.75);await button("Play").click();
+    await page.waitForFunction(()=>scheduled.length===2&&clock.running);
+    await button("Pause").click();assert.equal(await page.evaluate(()=>scheduled.length),0);
+    await button("Leave prepared audio").click();
+    await button("Remove").first().click();assert.equal(await page.evaluate(()=>tracks[0].crossfadeFrom),null);
+    await button("Remove all").click();
     assert.deepEqual(errors,[]);
     console.log("Reference-media browser smoke passed (silent media, mocked local show settings).");
   }finally{await browser.close();}
