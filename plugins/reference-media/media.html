@@ -293,7 +293,7 @@ function peakBins(channels, bins=240) {
     return Math.min(1,peak);
   });
 }
-// A lane is a sequential collection of audio OR video clips. All video clips
+// A lane holds audio clips with explicit paired crossfades, or sequential video clips. All video clips
 // share one lane. Clip count and identity matching stay bounded by eight.
 function laneKinds(clips){
   const kinds=new Map();let videoLane=null;
@@ -305,6 +305,28 @@ function laneKinds(clips){
   }
   return kinds;
 }
+// Unknown ends occur only while validating saved metadata; local source
+// durations are required before any arrangement is applied or played.
+function laneRelationships(list){
+  list.sort((a,b)=>a.start-b.start);
+  const eps=1e-8;
+  for(let i=0;i<list.length;i++){
+    const current=list[i],prev=list[i-1],link=current.clip.crossfadeFrom??null;
+    const overlap=prev?.end==null?0:prev.end-current.start;
+    if(prev&&current.start===prev.start)return false;
+    if(link!==null){
+      if(!prev||current.clip.video||link!==prev.clip.clipId||
+        prev.clip.trimOut==null||current.clip.trimOut==null||
+        prev.end==null||current.end==null||overlap<=eps||
+        current.end<=prev.end+eps||
+        Math.abs(prev.clip.fadeOut-overlap)>eps||
+        Math.abs(current.clip.fadeIn-overlap)>eps||
+        !Number.isFinite(prev.clip.fadeOut)||!Number.isFinite(current.clip.fadeIn)||
+        list.slice(0,i-1).some(v=>v.end!==null&&v.end>current.start+eps))return false;
+    }else if(overlap>1e-9)return false;
+  }
+  return true;
+}
 function lanePlan(clips){
   if(clips.length>8||!laneKinds(clips))return null;
   const lanes=new Map();
@@ -315,8 +337,7 @@ function lanePlan(clips){
     lanes.get(c.lane).push({clip:c,start:c.offset,end:c.offset+r.length,range:r});
   }
   for(const list of lanes.values()){
-    list.sort((a,b)=>a.start-b.start);
-    if(list.some((v,i)=>i>0&&v.start<list[i-1].end-1e-9))return null;
+    if(!laneRelationships(list))return null;
   }
   return new Map([...lanes].sort((a,b)=>a[0]-b[0]));
 }
@@ -347,15 +368,16 @@ function checkedLayout(value){
     const lane=t.lane??index+1;
     const clipId=t.clipId??index+1;
     if(!Number.isSafeInteger(clipId)||clipId<1||ids.has(clipId))return null;
+    const crossfadeFrom=t.crossfadeFrom??null;
+    if(crossfadeFrom!==null&&(!Number.isSafeInteger(crossfadeFrom)||crossfadeFrom<1||crossfadeFrom===clipId))return null;
     ids.add(clipId);
-    tracks.push({name:t.name,size:t.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.muted,trimIn,trimOut,route,fadeIn,fadeOut,lane,clipId});
+    tracks.push({name:t.name,size:t.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.muted,trimIn,trimOut,route,fadeIn,fadeOut,lane,clipId,...(crossfadeFrom===null?{}:{crossfadeFrom})});
   }
   if(!laneKinds(tracks))return null;
   // Known source ranges can be checked even before the local files return.
   for(const lane of new Set(tracks.map(t=>t.lane))){
-    const list=tracks.filter(t=>t.lane===lane).sort((a,b)=>a.offset-b.offset);
-    if(list.some((t,i)=>i>0&&(t.offset===list[i-1].offset||
-      list[i-1].trimOut!==null&&t.offset<list[i-1].offset+list[i-1].trimOut-list[i-1].trimIn-1e-9)))return null;
+    const list=tracks.filter(t=>t.lane===lane).map(clip=>({clip,start:clip.offset,end:clip.trimOut===null?null:clip.offset+clip.trimOut-clip.trimIn}));
+    if(!laneRelationships(list))return null;
   }
   const notes=[];
   for(const n of value.notes){
@@ -403,6 +425,7 @@ const otioRange=(start,length)=>({OTIO_SCHEMA:"TimeRange.1",start_time:otioTime(
 function exportOtio(layout,durations){
   const valid=checkedLayout(layout);
   if(!valid||durations.length!==valid.tracks.length||!valid.tracks.length)throw Error("Select media before exporting");
+  if(valid.tracks.some(t=>t.crossfadeFrom!=null))throw Error("Crossfades are not supported by this OTIO subset; save the Lumora arrangement instead.");
   const plan=lanePlan(valid.tracks.map((t,i)=>({...t,duration:durations[i]})));
   if(!plan)throw Error("Invalid or overlapping arrangement lanes");
   const children=[...plan].map(([lane,items])=>{
@@ -483,7 +506,7 @@ function stamp(seconds) {
   const say=text=>{$("message").textContent=text;};
   const sourceDuration=t=>Number.isFinite(t.media.duration)?t.media.duration:t.knownDuration;
   const range=t=>clipRange(sourceDuration(t),t.trimIn,t.trimOut);
-  const clipSettings=t=>({name:t.file.name,size:t.file.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.media.muted,trimIn:t.trimIn,trimOut:t.trimOut,route:t.route,fadeIn:t.fadeIn,fadeOut:t.fadeOut,lane:t.lane,clipId:t.clipId});
+  const clipSettings=t=>({name:t.file.name,size:t.file.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.media.muted,trimIn:t.trimIn,trimOut:t.trimOut,route:t.route,fadeIn:t.fadeIn,fadeOut:t.fadeOut,lane:t.lane,clipId:t.clipId,...(t.crossfadeFrom==null?{}:{crossfadeFrom:t.crossfadeFrom})});
   function sourceCatalog(){
     const sources=new Map();
     for(const t of tracks){
@@ -495,7 +518,7 @@ function stamp(seconds) {
   }
   const freshClipId=()=>Array.from({length:8},(_,i)=>i+1).find(n=>!tracks.some(t=>t.clipId===n));
   function applyClipSettings(t,m){
-    t.clipId=m.clipId;t.lane=m.lane;t.laneControl.value=m.lane;
+    t.clipId=m.clipId;t.crossfadeFrom=m.crossfadeFrom??null;t.lane=m.lane;t.laneControl.value=m.lane;
     t.offset=m.offset;t.offsetControl.value=m.offset;
     t.trimIn=m.trimIn;t.trimOut=m.trimOut;t.trimInControl.value=m.trimIn;t.trimOutControl.value=m.trimOut??"";
     t.fadeIn=m.fadeIn;t.fadeOut=m.fadeOut;t.fadeInControl.value=m.fadeIn;t.fadeOutControl.value=m.fadeOut;
@@ -512,8 +535,30 @@ function stamp(seconds) {
   }
   const duration=()=>Math.max(0,...tracks.map(t=>range(t)?t.offset+range(t).length:0));
   const make=(tag,text)=>{const e=document.createElement(tag);if(text)e.textContent=text;return e;};
-  const placements=(except=null,edit={})=>tracks.map(t=>({lane:t.lane,video:t.video,offset:t.offset,duration:sourceDuration(t),trimIn:t.trimIn,trimOut:t.trimOut,...(t===except?edit:{})}));
+  const placements=(except=null,edit={})=>tracks.map(t=>({...clipSettings(t),duration:sourceDuration(t),...(t===except?edit:{})}));
   const fits=(t,edit)=>!!lanePlan(placements(t,edit));
+  const linked=t=>t.crossfadeFrom!=null||tracks.some(other=>other.crossfadeFrom===t.clipId);
+  const preceding=t=>tracks.filter(other=>other!==t&&other.lane===t.lane&&other.offset<t.offset).sort((a,b)=>b.offset-a.offset)[0];
+  function changeCrossfade(t,removeLink=false){
+    if(followId!==null||preparing||t.video)return;
+    const prev=preceding(t),a=prev&&range(prev),b=range(t);
+    if(!prev||!a||!b||prev.video){say("Select an audio clip with a preceding clip on the same lane.");return;}
+    const end=prev.offset+a.length;
+    const requested=Number(t.crossfadeDuration.value);
+    const at=removeLink?snapOffset(end,"ceil"):snapOffset(end-requested);
+    const overlap=end-at;
+    if(!Number.isFinite(at)||at<0||(!removeLink&&(a.end>86400||b.end>86400||!Number.isFinite(requested)||requested<=0||overlap<=1e-8||overlap>=Math.min(a.length,b.length)))||
+      (removeLink&&t.crossfadeFrom!==prev.clipId)){say("Crossfade must be shorter than both clips and survive frame snapping.");return;}
+    const left=removeLink?clipSettings(prev):{...clipSettings(prev),trimOut:a.end,fadeOut:overlap};
+    const right={...clipSettings(t),offset:at,crossfadeFrom:removeLink?null:prev.clipId,
+      ...(removeLink?{}:{trimOut:b.end,fadeIn:overlap})};
+    if(!validFades(left.fadeIn,left.fadeOut,a.length)||!validFades(right.fadeIn,right.fadeOut,b.length)||
+      !lanePlan(tracks.map(c=>({...(c===prev?left:c===t?right:clipSettings(c)),duration:sourceDuration(c)})))){
+      say("Crossfade conflicts with another clip or its fades; no clips changed.");return;
+    }
+    leavePrepared();clock.pause(now());applyClipSettings(prev,left);applyClipSettings(t,right);update(true);
+    say(removeLink?"Crossfade removed; standalone fades retained. Playback paused.":"Linear audio crossfade applied. Playback paused.");
+  }
   let laneSignature="",ruler=null,rulerKey="",viewStart=0,clipDragging=false;
   const zoom=()=>Number($("viewZoom").value);
   const viewport=()=>viewWindow(duration(),zoom(),viewStart);
@@ -686,7 +731,13 @@ function stamp(seconds) {
       t.offsetControl.step=snapping()?"any":".01";
       t.trimHereIn.disabled=following||editAt===null||!trimAtPlayhead(editAt,t.offset,t.media.duration,t.trimIn,t.trimOut,"in",t.fadeIn,t.fadeOut);
       t.trimHereOut.disabled=following||editAt===null||!trimAtPlayhead(editAt,t.offset,t.media.duration,t.trimIn,t.trimOut,"out",t.fadeIn,t.fadeOut);
-      t.splitButton.disabled=following||tracks.length>=8||editAt===null||!splitPlan({...clipSettings(t),duration:t.media.duration},editAt);
+      if(t.crossfadeButton){
+        t.crossfadeButton.disabled=following||preparing||!r||!preceding(t);
+        t.uncrossfadeButton.disabled=following||preparing||t.crossfadeFrom==null;
+        t.crossfadeDuration.disabled=following||preparing;
+        t.crossfadeStatus.textContent=t.crossfadeFrom==null?"":"Crossfade in";
+      }
+      t.splitButton.disabled=following||linked(t)||tracks.length>=8||editAt===null||!splitPlan({...clipSettings(t),duration:t.media.duration},editAt);
       t.duplicateButton.disabled=following||tracks.length>=8||!Number.isFinite(t.media.duration)||!r;
     }
     $("seek").max=String(end);$("seek").step="any";
@@ -789,6 +840,7 @@ function stamp(seconds) {
   function remove(t,quiet=false){
     const index=tracks.indexOf(t);if(index<0)return;
     leavePrepared();
+    for(const other of tracks)if(other.crossfadeFrom===t.clipId)other.crossfadeFrom=null;
     tracks.splice(index,1);t.media.pause();t.media.removeAttribute("src");t.media.load();
     URL.revokeObjectURL(t.url);t.row.remove();t.block.remove();if(!quiet)update(true);
   }
@@ -804,14 +856,14 @@ function stamp(seconds) {
     const start=initial?rawStart:rawStart===null?null:snapOffset(rawStart,"ceil");
     if(!lane||start===null||start>86400){say("Wait for the existing clip's metadata before appending video.");return;}
     const media=make(video?"video":"audio");media.preload="metadata";media.playsInline=true;
-    const t={id:++nextClipId,clipId:initial?.clipId??freshClipId(),knownDuration:initial?.duration,file,video,media,url:URL.createObjectURL(file),lane,offset:start,trimIn:0,trimOut:null,fadeIn:0,fadeOut:0,volume:1,route:1,buffer:null,error:false,pending:false,decode:"waiting"};
+    const t={id:++nextClipId,clipId:initial?.clipId??freshClipId(),knownDuration:initial?.duration,file,video,media,url:URL.createObjectURL(file),lane,offset:start,trimIn:0,trimOut:null,fadeIn:0,fadeOut:0,crossfadeFrom:null,volume:1,route:1,buffer:null,error:false,pending:false,decode:"waiting"};
     const row=make("section");row.className="track";t.row=row;
     const head=make("div");head.className="row";
     const label=make("strong",file.name);const length=make("small","Loading");
     const offset=make("input");offset.type="number";offset.min=0;offset.max=86400;offset.step=.01;offset.value=start;offset.ariaLabel="Track offset";
     const place=(value,newLane=t.lane)=>{
       if(followId!==null||!Number.isFinite(value)||!fits(t,{offset:value,lane:newLane})){
-        offset.value=t.offset;say("Clips on a lane must not overlap; audio and video lanes are separate.");return false;
+        offset.value=t.offset;say("Only explicitly paired audio crossfades may overlap; audio and video lanes are separate.");return false;
       }
       t.offset=value;t.lane=newLane;offset.value=value;update(true);return true;
     };
@@ -839,7 +891,7 @@ function stamp(seconds) {
     t.fadeInControl=fadeIn;t.fadeOutControl=fadeOut;
     const editFades=()=>{
       const a=Number(fadeIn.value),b=Number(fadeOut.value),r=range(t);
-      if(followId!==null||!r||!validFades(a,b,r.length)){fadeIn.value=t.fadeIn;fadeOut.value=t.fadeOut;say("Audio fades must fit inside the trimmed clip without overlapping.");return;}
+      if(followId!==null||!r||!validFades(a,b,r.length)||!fits(t,{fadeIn:a,fadeOut:b})){fadeIn.value=t.fadeIn;fadeOut.value=t.fadeOut;say("Audio fades must fit the trim and preserve any paired crossfade.");return;}
       t.fadeIn=a;t.fadeOut=b;update(true);
     };
     fadeIn.onchange=fadeOut.onchange=editFades;
@@ -875,6 +927,14 @@ function stamp(seconds) {
     const gl=make("label","Volume ");gl.append(gain);
     t.offsetControl=offset;t.gainControl=gain;t.muteControl=mute;
     head.append(label,length,ll,t.moveLane,t.appendLane,ol,il,out,t.trimHereIn,t.trimHereOut,t.splitButton,t.duplicateButton,fi,fo,gl,mute,rl,del);row.append(head);
+    if(!video){
+      const cross=make("div");cross.className="row";
+      t.crossfadeDuration=make("input");t.crossfadeDuration.type="number";t.crossfadeDuration.min=.01;t.crossfadeDuration.max=86400;t.crossfadeDuration.step="any";t.crossfadeDuration.value=.25;t.crossfadeDuration.ariaLabel="Crossfade duration";
+      const cl=make("label","Overlap (s) ");cl.append(t.crossfadeDuration);
+      t.crossfadeButton=make("button","Crossfade previous");t.crossfadeButton.onclick=()=>changeCrossfade(t);
+      t.uncrossfadeButton=make("button","Remove crossfade");t.uncrossfadeButton.onclick=()=>changeCrossfade(t,true);
+      t.crossfadeStatus=make("small");cross.append(cl,t.crossfadeButton,t.uncrossfadeButton,t.crossfadeStatus);row.append(cross);
+    }
     const block=make("button",file.name);block.className="clipBlock";block.title="Drag to adjust clip offset; arrow keys move by 0.1s";t.block=block;
     let drag=null;
     const moveOffset=value=>{
@@ -911,7 +971,7 @@ function stamp(seconds) {
     media.src=t.url;return t;
   }
   function splitClip(t){
-    if(followId!==null||tracks.length>=8)return;
+    if(followId!==null||linked(t)||tracks.length>=8)return;
     const at=editPosition(clock.at(now()),duration()),settings=clipSettings(t);
     const plan=at===null?null:splitPlan({...settings,duration:t.media.duration},at);
     if(!plan){say("Split inside the clip, outside its fade regions.");return;}
@@ -927,7 +987,7 @@ function stamp(seconds) {
     if(followId!==null||tracks.length>=8||!Number.isFinite(t.media.duration))return;
     const end=appendOffset(placements(),t.lane),at=end===null?null:snapOffset(end,"ceil");
     if(at===null){say("Lane end is unavailable.");return;}
-    const copy={...clipSettings(t),offset:at,clipId:freshClipId(),duration:t.media.duration};
+    const copy={...clipSettings(t),crossfadeFrom:null,offset:at,clipId:freshClipId(),duration:t.media.duration};
     if(!lanePlan([...placements(),copy])){say("Duplicate would overlap or exceed lane limits.");return;}
     leavePrepared();clock.pause(now());
     if(add(t.file,copy)){update(true);say("Clip duplicated using the same local source. Playback paused.");}
