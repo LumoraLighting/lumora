@@ -2180,6 +2180,8 @@ pub(crate) struct Trial {
     recording: Option<Recording>,
     stored: Option<Stored>,
     touched: BTreeSet<Key>,
+    put: BTreeSet<Key>,
+    kept: BTreeSet<Key>,
     hands_us: Option<i64>,
     current: Option<String>,
     held: BTreeMap<Thing, Held>,
@@ -2518,6 +2520,10 @@ pub struct Editor {
     hands_us: Option<i64>,
     /// Set by hand since the last time, also to what it was.
     touched: BTreeSet<Key>,
+    /// Returned by a designer since the last time, so set now whoever's it is.
+    put: BTreeSet<Key>,
+    /// Those that a cue keeps although what was under a preview is there again.
+    kept: BTreeSet<Key>,
     /// The time of a cue without its own, for a new part of it.
     pub(crate) fade: FadeSettings,
     /// As they were saved, before they were paused at the start.
@@ -3148,6 +3154,8 @@ impl Editor {
             stored: None,
             hands_us: None,
             touched: BTreeSet::new(),
+            put: BTreeSet::new(),
+            kept: BTreeSet::new(),
             asleep: Hands::default(),
         };
         editor.patched();
@@ -4258,6 +4266,8 @@ impl Editor {
             recording: self.recording.clone(),
             stored: self.stored.clone(),
             touched: self.touched.clone(),
+            put: self.put.clone(),
+            kept: self.kept.clone(),
             hands_us: self.hands_us,
             current: self.current.clone(),
             held: self.locks.held.clone(),
@@ -4269,6 +4279,8 @@ impl Editor {
         self.recording = trial.recording;
         self.stored = trial.stored;
         self.touched = trial.touched;
+        self.put = trial.put;
+        self.kept = trial.kept;
         self.hands_us = trial.hands_us;
         self.current = trial.current;
         self.locks.held = trial.held;
@@ -5224,6 +5236,7 @@ impl Editor {
             keys,
             draft: Values::new(),
             edited: 0,
+            taken: BTreeSet::new(),
         };
         self.delegations.active.insert(id.clone(), request);
         self.revision += 1;
@@ -5375,6 +5388,14 @@ impl Editor {
         Ok(format!("designer assignment {id} preview"))
     }
 
+    /// Note what cues have now of the pending assignments.
+    pub(crate) fn delegate_passed(&mut self, passed: &[Key]) {
+        for r in self.delegations.active.values_mut() {
+            let had = passed.iter().filter(|k| r.keys.contains(*k));
+            r.taken.extend(had.cloned());
+        }
+    }
+
     pub(crate) fn delegate_finish(&mut self, id: &str, done: bool) -> Result<String, String> {
         let r = self
             .delegations
@@ -5388,6 +5409,13 @@ impl Editor {
         } {
             return Err("not your designer assignment".into());
         }
+        // The preview is only seen where its programmer wins.
+        let seen: Vec<Key> = r
+            .draft
+            .keys()
+            .filter(|k| self.holders(k).first().is_some_and(|(n, ..)| *n == r.hand))
+            .cloned()
+            .collect();
         let request = self
             .delegations
             .active
@@ -5397,7 +5425,8 @@ impl Editor {
             let draft = request.draft.clone();
             let hand = request.hand;
             // Do not touch the designer's current programmer, selection or cue list.
-            // No touched flag: the engine already has these exact preview values.
+            // What is returned is the newest, also where a cue has taken the
+            // preview since.
             let result = self.edit(|s, _, _| {
                 let h = s.hands.0.get_mut(&hand).ok_or("origin programmer gone")?;
                 Arc::make_mut(&mut h.values).extend(draft);
@@ -5407,6 +5436,10 @@ impl Editor {
                 self.delegations.active.insert(id.to_string(), request);
                 return Err(e);
             }
+            self.put.extend(seen);
+        } else {
+            let taken = seen.into_iter().filter(|k| request.taken.contains(k));
+            self.kept.extend(taken);
         }
         let status = if done { "returned" } else { "cancelled" };
         self.delegations.close(request, status);
@@ -5426,6 +5459,14 @@ impl Editor {
         let hand = self.state.hand;
         all.retain(|k| self.holders(k).first().is_some_and(|(n, ..)| *n == hand));
         all
+    }
+
+    /// What was returned since the last time, and what a cue keeps.
+    pub(crate) fn take_returned(&mut self) -> (BTreeSet<Key>, BTreeSet<Key>) {
+        (
+            std::mem::take(&mut self.put),
+            std::mem::take(&mut self.kept),
+        )
     }
 
     /// The programmers that are on and set this, the one that wins first.

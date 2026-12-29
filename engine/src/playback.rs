@@ -1305,6 +1305,18 @@ impl Playback {
         }
     }
 
+    /// Let a cue have this again, after the programmer showed something else for
+    /// a while: the value does not show, as if the cue had just taken it.
+    pub fn give_back(&mut self, key: &Key) {
+        if self.programmer.get(key).is_some_and(|own| !own.passed) {
+            self.programmer.remove(key);
+            self.glides.remove(key);
+            self.lost.insert(key.clone());
+            self.taken = OnceLock::new();
+            self.course = None;
+        }
+    }
+
     /// Say which values of the programmer no cue takes.
     pub fn set_pins(&mut self, keys: BTreeSet<Key>) {
         if keys != self.pins {

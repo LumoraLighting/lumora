@@ -1146,6 +1146,9 @@ impl Stage {
         for key in &set {
             self.playback.touch(key);
         }
+        for key in &edit.values_taken {
+            self.playback.give_back(key);
+        }
         if !new_cues && !new_patch {
             return Ok(());
         }

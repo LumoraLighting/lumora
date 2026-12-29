@@ -6091,6 +6091,13 @@ impl Runner {
         {
             return Err("designer assignments require an operator".into());
         }
+        if !self.editor.delegations().active.is_empty() {
+            if let Link::Here(stage) = &mut self.link {
+                stage.advance(now_us)?;
+            }
+            let passed = self.look(now_us)?.passed;
+            self.editor.delegate_passed(&passed);
+        }
         let was = self.editor.trial();
         let result = self.delegate_order(rest);
         match result {
@@ -6548,11 +6555,13 @@ impl Runner {
         }
         let revision = Some(self.editor.revision());
         let mut stored = self.editor.take_stored();
-        let touched = self.editor.take_touched();
+        let mut touched = self.editor.take_touched();
         if self.sent.revision == revision && stored.is_none() && touched.is_empty() {
             return Ok(());
         }
         let hands_us = self.editor.take_hands_us();
+        let (put, kept) = self.editor.take_returned();
+        touched.extend(put);
         let whole = self.sent.revision.is_none();
         let now = &self.editor.show().lists;
         let features = &self.editor.show().features;
@@ -6634,6 +6643,7 @@ impl Runner {
             lists_gone,
             values,
             values_gone: old.into_keys().collect(),
+            values_taken: kept.into_iter().collect(),
             values_us: hands_us.filter(|us| *us > 0),
             patch,
             masters: new_masters.then(|| masters.clone()),
