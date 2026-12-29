@@ -6,6 +6,8 @@ function silence(){
   b.writeUInt16LE(1,20);b.writeUInt16LE(1,22);b.writeUInt32LE(8000,24);b.writeUInt32LE(16000,28);
   b.writeUInt16LE(2,32);b.writeUInt16LE(16,34);b.write("data",36);b.writeUInt32LE(samples*2,40);return b;
 }
+// Authored synthetic solid-red silent video from the existing Step 15 fixture.
+const syntheticVideo=()=>Buffer.from("GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAdiEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEjTbuMU6uEHFO7a1OsggdM7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjEuNy4xMDNXQYxMYXZmNjEuNy4xMDNEiYhAx3AAAAAAABZUrmvIrgEAAAAAAAA/14EBc8WIKGAeSpyqdSGcgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QL68IA4JCwgRC6gRCagQJVsIRVuYEBElTDZ/tzc59jwIBnyJlFo4dFTkNPREVSRIeMTGF2ZjYxLjcuMTAzc3PWY8CLY8WIKGAeSpyqdSFnyKFFo4dFTkNPREVSRIeUTGF2YzYxLjE5LjEwMSBsaWJ2cHhnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjEyLjAwMDAwMDAwMAAfQ7Z1QoHngQCjvYEAAIDwAgCdASoQABAAAEcIhYWIhYSIAgICdaoD+AP6Ag1NGAD+/W7z/+OZNzDE/45t//FhPA4oyP/xUQCjlYEAyACxAQABEBAAGAAYWC/0AAgAAKOVgQGQALEBAAEQEAAYABhYL/QACAAAo5WBAlgAsQEAARAQABgAGFgv9AAIAACjlYEDIACxAQABEBAAGAAYWC/0AAgAAKOVgQPoALEBAAEQEAAYABhYL/QACAAAo5WBBLAAsQEAARAQABgAGFgv9AAIAACjlYEFeACxAQABEBAUYABhYL/QACAAAKOVgQZAALEBAAEQEAAYABhYL/QACAAAo5WBBwgAsQEAARAQABgAGFgv9AAIAACjlYEH0ACxAQABEBAAGAAYWC/0AAgAAKOVgQiYALEBAAEQEAAYABhYL/QACAAAo5WBCWAAsQEAARAQABgAGFgv9AAIAACjlYEKKACxAQABEBAAGAAYWC/0AAgAAKOVgQrwALEBAAEQEAAYABhYL/QACAAAo5WBC7gAsQEAARAQABgAGFgv9AAIAACjlYEMgACxAQABEBAAGAAYWC/0AAgAAKOVgQ1IALEBAAEQEAAYABhYL/QACAAAo5WBDhAAsQEAARAQFGAAYWC/0AAgAACjlYEO2ACxAQABEBAAGAAYWC/0AAgAAKOVgQ+gALEBAAEQEAAYABhYL/QACAAAo5WBEGgAsQEAARAQABgAGFgv9AAIAACjlYERMACxAQABEBAAGAAYWC/0AAgAAKOVgRH4ALEBAAEQEAAYABhYL/QACAAAo5WBEsAAsQEAARAQABgAGFgv9AAIAACjlYETiACxAQABEBAAGAAYWC/0AAgAAB9DtnVCWueCFFCjlYEAAACxAQABEBAAGAAYWC/0AAgAAKOVgQDIALEBAAEQEAAYABhYL/QACAAAo5WBAZAAsQEAARAQABgAGFgv9AAIAACjlYECWACxAQABEBAUYABhYL/QACAAAKOVgQMgALEBAAEQEAAYABhYL/QACAAAo5WBA+gAsQEAARAQABgAGFgv9AAIAACjlYEEsACxAQABEBAAGAAYWC/0AAgAAKOVgQV4ALEBAAEQEAAYABhYL/QACAAAo5WBBkAAsQEAARAQABgAGFgv9AAIAACjlYEHCACxAQABEBAAGAAYWC/0AAgAAKOVgQfQALEBAAEQEAAYABhYL/QACAAAo5WBCJgAsQEAARAQABgAGFgv9AAIAACjlYEJYACxAQABEBAAGAAYWC/0AAgAAKOVgQooALEBAAEQEAAYABhYL/QACAAAo5WBCvAAsQEAARAQFGAAYWC/0AAgAACjlYELuACxAQABEBAAGAAYWC/0AAgAAKOVgQyAALEBAAEQEAAYABhYL/QACAAAo5WBDUgAsQEAARAQABgAGFgv9AAIAACjlYEOEACxAQABEBAAGAAYWC/0AAgAAKOVgQ7YALEBAAEQEAAYABhYL/QACAAAo5WBD6AAsQEAARAQABgAGFgv9AAIAACjlYEQaACxAQABEBAAGAAYWC/0AAgAAKOVgREwALEBAAEQEAAYABhYL/QACAAAo5WBEfgAsQEAARAQABgAGFgv9AAIAACjlYESwACxAQABEBAAGAAYWC/0AAgAAKOVgROIALEBAAEQEBRgAGFgv9AAIAAAH0O2dUC854IooKOVgQAAALEBAAEQEAAYABhYL/QACAAAo5WBAMgAsQEAARAQABgAGFgv9AAIAACjlYEBkACxAQABEBAAGAAYWC/0AAgAAKOVgQJYALEBAAEQEAAYABhYL/QACAAAo5WBAyAAsQEAARAQABgAGFgv9AAIAACjlYED6ACxAQABEBAAGAAYWC/0AAgAAKOVgQSwALEBAAEQEAAYABhYL/QACAAAo5WBBXgAsQEAARAQABgAGFgv9AAIAAAcU7trkbuPs4EAt4r3gQHxggGj8IED","base64");
 async function main(){
   const browser=await chromium.launch({headless:true,...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{})});
   try{
@@ -45,7 +47,44 @@ async function main(){
     await button("Follow").click();
     assert(await spin("Audio fade in").isDisabled());assert(await button("Trim in at playhead").isDisabled());
     await button("Detach").click();assert(await spin("Audio fade in").isEnabled());
-    await button("Remove all").click();assert.equal(await page.locator("audio").count(),0);
+    // Append a second distinct audio clip after the first one's trimmed end.
+    await page.locator("#files").setInputFiles({name:"Silence B.wav",mimeType:"audio/wav",buffer:silence()});
+    await page.waitForFunction(()=>tracks.length===2&&tracks.every(t=>Number.isFinite(t.media.duration)));
+    const target=spin("Target lane").nth(1);await target.fill("1");
+    await button("Move to lane").nth(1).click();
+    assert.equal(await page.locator(".clipLane").count(),2); // overlapping move refused
+    await button("Append to lane").nth(1).click();
+    assert.equal(await page.locator(".clipLane").count(),1);
+    assert.equal(await spin("Track offset").nth(1).inputValue(),"1.5");
+    await seek(2);assert(Math.abs(await page.locator("audio").nth(1).evaluate(a=>a.currentTime)-.5)<.05);
+    await button("Save arrangement").click();
+    assert.deepEqual(await page.evaluate(()=>window.saved.tracks.map(t=>t.lane)),[1,1]);
+    await target.fill("2");await button("Move to lane").nth(1).click();
+    assert.equal(await page.locator(".clipLane").count(),2);
+    await button("Load saved arrangement").click();assert.equal(await page.locator(".clipLane").count(),1);
+    await page.getByText("OTIO interchange (metadata only)",{exact:true}).click();
+    await button("Create OTIO JSON").click();
+    const otio=JSON.parse(await page.locator("#otioText").inputValue());
+    assert.equal(otio.tracks.children.length,1);
+    assert.deepEqual(otio.tracks.children[0].children.map(c=>c.OTIO_SCHEMA),["Gap.1","Clip.1","Clip.1"]);
+    await button("Apply matching OTIO clips").click();assert((await page.locator("#message").textContent()).includes("Applied 2 of 2"));
+    await button("Prepare sample-aligned audio").click();
+    await page.waitForFunction(()=>document.querySelector("#audioMode").textContent.includes("Sample-aligned"));
+    await seek(0);await button("Play").click();
+    await page.waitForFunction(()=>scheduled.length===2&&clock.running);
+    await button("Pause").click();await button("Leave prepared audio").click();
+    // Two distinct silent video clips share one sequential video lane.
+    await page.locator("#files").setInputFiles({name:"Red A.webm",mimeType:"video/webm",buffer:syntheticVideo()});
+    await page.waitForFunction(()=>tracks.length===3&&tracks.every(t=>Number.isFinite(t.media.duration)));
+    await page.locator("#files").setInputFiles({name:"Red B.webm",mimeType:"video/webm",buffer:syntheticVideo()});
+    await page.waitForFunction(()=>tracks.length===4&&tracks.every(t=>Number.isFinite(t.media.duration)));
+    assert.equal(await page.locator(".clipLane").count(),2);
+    const start=await page.evaluate(()=>tracks[3].offset);
+    assert.equal(start,await page.evaluate(()=>tracks[2].media.duration));
+    await seek(start+.2);
+    assert(await page.locator("video").first().evaluate(v=>v.hidden));
+    assert.equal(await page.locator("video").nth(1).evaluate(v=>v.hidden),false);
+    await button("Remove all").click();assert.equal(await page.locator("audio,video").count(),0);
     assert.deepEqual(errors,[]);
     console.log("Reference-media browser smoke passed (silent media, mocked local show settings).");
   }finally{await browser.close();}

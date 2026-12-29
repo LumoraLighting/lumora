@@ -15,6 +15,7 @@
   #notes {max-height:100px;overflow:auto;display:grid;gap:4px;}
   #notes button {text-align:left;}
   #arrangement {display:grid;gap:3px;max-height:140px;overflow:auto;min-height:0;}
+  .laneRow {display:grid;grid-template-columns:68px minmax(0,1fr);align-items:center;gap:4px;}
   .clipLane {height:22px;position:relative;background:#141414;border:1px solid var(--line);border-radius:3px;overflow:hidden;}
   .clipBlock {position:absolute;height:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:#26596c;color:#fff;text-align:left;cursor:grab;touch-action:none;min-width:3px;padding:0 4px;font-size:11px;}
   .playline {position:absolute;height:100%;width:1px;background:#ffca88;pointer-events:none;z-index:2;}
@@ -201,12 +202,46 @@ function peakBins(channels, bins=240) {
     return Math.min(1,peak);
   });
 }
+// A lane is a sequential collection of audio OR video clips. All video clips
+// share one lane. Clip count and identity matching stay bounded by eight.
+function laneKinds(clips){
+  const kinds=new Map();let videoLane=null;
+  for(const c of clips){
+    if(!Number.isInteger(c.lane)||c.lane<1||c.lane>8||typeof c.video!=="boolean")return null;
+    if(kinds.has(c.lane)&&kinds.get(c.lane)!==c.video)return null;
+    if(c.video){if(videoLane!==null&&videoLane!==c.lane)return null;videoLane=c.lane;}
+    kinds.set(c.lane,c.video);
+  }
+  return kinds;
+}
+function lanePlan(clips){
+  if(clips.length>8||!laneKinds(clips))return null;
+  const lanes=new Map();
+  for(const c of clips){
+    const r=clipRange(c.duration,c.trimIn,c.trimOut);
+    if(!r||!Number.isFinite(c.offset)||c.offset<0||c.offset>86400)return null;
+    if(!lanes.has(c.lane))lanes.set(c.lane,[]);
+    lanes.get(c.lane).push({clip:c,start:c.offset,end:c.offset+r.length,range:r});
+  }
+  for(const list of lanes.values()){
+    list.sort((a,b)=>a.start-b.start);
+    if(list.some((v,i)=>i>0&&v.start<list[i-1].end-1e-9))return null;
+  }
+  return new Map([...lanes].sort((a,b)=>a[0]-b[0]));
+}
+function appendOffset(clips,lane){
+  if(!Number.isInteger(lane)||lane<1||lane>8)return null;
+  const plan=lanePlan(clips);
+  if(!plan)return null;
+  const end=plan.get(lane)?.at(-1)?.end??0;
+  return end<=86400?end:null;
+}
 // Arrangement metadata only: no file path, byte buffer, object URL or play state.
 function checkedLayout(value){
   if(!value||typeof value!=="object"||!Array.isArray(value.tracks)||value.tracks.length>8
     ||!Array.isArray(value.notes)||value.notes.length>50)return null;
   const tracks=[];
-  for(const t of value.tracks){
+  for(const [index,t] of value.tracks.entries()){
     if(!t||typeof t.name!=="string"||!t.name.length||t.name.length>255
       ||!Number.isSafeInteger(t.size)||t.size<0||t.size>512*1024*1024
       ||typeof t.video!=="boolean"||typeof t.muted!=="boolean"
@@ -218,7 +253,15 @@ function checkedLayout(value){
     if(!Number.isInteger(route)||route<1||route>16)return null;
     const fadeIn=t.fadeIn??0,fadeOut=t.fadeOut??0;
     if(!validFades(fadeIn,fadeOut,trimOut===null?86400:trimOut-trimIn))return null;
-    tracks.push({name:t.name,size:t.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.muted,trimIn,trimOut,route,fadeIn,fadeOut});
+    const lane=t.lane??index+1;
+    tracks.push({name:t.name,size:t.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.muted,trimIn,trimOut,route,fadeIn,fadeOut,lane});
+  }
+  if(!laneKinds(tracks))return null;
+  // Known source ranges can be checked even before the local files return.
+  for(const lane of new Set(tracks.map(t=>t.lane))){
+    const list=tracks.filter(t=>t.lane===lane).sort((a,b)=>a.offset-b.offset);
+    if(list.some((t,i)=>i>0&&(t.offset===list[i-1].offset||
+      list[i-1].trimOut!==null&&t.offset<list[i-1].offset+list[i-1].trimOut-list[i-1].trimIn-1e-9)))return null;
   }
   const notes=[];
   for(const n of value.notes){
@@ -233,21 +276,27 @@ function matchTrack(layout,file,video){
   // duplicate names of the same size are ambiguous and cannot be auto-routed.
   return matches.length===1?matches[0]:null;
 }
-// Conservative OTIO JSON subset (Timeline/Stack/Track, one clip and an
-// optional leading gap per track). No URL is read or fetched by Lumora.
+// Conservative OTIO JSON subset: sequential clips and gaps per track.
+// No URL is read or fetched by Lumora.
 const otioItem=(schema,name,source_range=null,metadata={})=>({OTIO_SCHEMA:schema,metadata,name,source_range,effects:[],markers:[],enabled:true});
 const otioTime=seconds=>({OTIO_SCHEMA:"RationalTime.1",rate:1000,value:seconds*1000});
 const otioRange=(start,length)=>({OTIO_SCHEMA:"TimeRange.1",start_time:otioTime(start),duration:otioTime(length)});
 function exportOtio(layout,durations){
   const valid=checkedLayout(layout);
   if(!valid||durations.length!==valid.tracks.length||!valid.tracks.length)throw Error("Select media before exporting");
-  const children=valid.tracks.map((t,i)=>{
-    const duration=durations[i],r=clipRange(duration,t.trimIn,t.trimOut);
-    if(!r||!validFades(t.fadeIn,t.fadeOut,r.length))throw Error("A clip has no valid media duration or audio fades");
-    const clip={...otioItem("Clip.1",t.name,otioRange(r.start,r.length),{lumora:{size:t.size,volume:t.volume,muted:t.muted,route:t.route,fadeIn:t.fadeIn,fadeOut:t.fadeOut}}),
-      media_reference:{OTIO_SCHEMA:"MissingReference.1",name:t.name,metadata:{},available_range:otioRange(0,duration),available_image_bounds:null}};
-    const items=t.offset>0?[otioItem("Gap.1","Offset",otioRange(0,t.offset)),clip]:[clip];
-    return {...otioItem("Track.1",t.name),kind:t.video?"Video":"Audio",children:items};
+  const plan=lanePlan(valid.tracks.map((t,i)=>({...t,duration:durations[i]})));
+  if(!plan)throw Error("Invalid or overlapping arrangement lanes");
+  const children=[...plan].map(([lane,items])=>{
+    const clips=[];let cursor=0;
+    for(const {clip:t,start,end,range:r} of items){
+      if(!validFades(t.fadeIn,t.fadeOut,r.length))throw Error("Invalid audio fades");
+      if(start>cursor+1e-9)clips.push(otioItem("Gap.1","Gap",otioRange(0,start-cursor)));
+      clips.push({...otioItem("Clip.1",t.name,otioRange(r.start,r.length),{lumora:{size:t.size,volume:t.volume,muted:t.muted,route:t.route,fadeIn:t.fadeIn,fadeOut:t.fadeOut}}),
+        media_reference:{OTIO_SCHEMA:"MissingReference.1",name:t.name,metadata:{},available_range:otioRange(0,t.duration),available_image_bounds:null}});
+      cursor=end;
+    }
+    const video=items[0].clip.video;
+    return {...otioItem("Track.1",(video?"Video ":"Audio ")+lane,null,{lumora:{lane}}),kind:video?"Video":"Audio",children:clips};
   });
   return {OTIO_SCHEMA:"Timeline.1",metadata:{lumora:{timeline:valid.timeline,notes:valid.notes}},name:"Lumora reference arrangement",
     global_start_time:null,tracks:{...otioItem("Stack.1","Tracks"),children}};
@@ -265,32 +314,38 @@ function readOtio(value,files){
     !Array.isArray(value.tracks.children)||!value.tracks.children.length||value.tracks.children.length>8)throw Error("Unsupported OTIO timeline or track count");
   if(value.global_start_time&&otioSeconds(value.global_start_time)!==0)throw Error("Nonzero OTIO global start time is not supported");
   const plain=item=>{
-    if(item.enabled===false||item.source_range!=null&&["Stack.1","Track.1"].includes(item.OTIO_SCHEMA)||
+    if(!item||item.enabled===false||item.source_range!=null&&["Stack.1","Track.1"].includes(item.OTIO_SCHEMA)||
       (item.effects!==undefined&&(!Array.isArray(item.effects)||item.effects.length))||
       (item.markers!==undefined&&(!Array.isArray(item.markers)||item.markers.length)))throw Error("OTIO effects, markers, disabled items and composition ranges are not supported");
   };
-  plain(value.tracks);const tracks=[],used=new Set();
-  for(const track of value.tracks.children){
-    if(track?.OTIO_SCHEMA!=="Track.1"||!["Audio","Video"].includes(track.kind)||!Array.isArray(track.children)||track.children.length<1||track.children.length>2)throw Error("One clip per OTIO track is supported");
-    plain(track);const video=track.kind==="Video",children=track.children;
-    let offset=0;
-    if(children.length===2){
-      const gap=children[0];if(gap?.OTIO_SCHEMA!=="Gap.1")throw Error("Only a leading gap is supported");
-      plain(gap);const r=readOtioRange(gap.source_range);if(r.start!==0)throw Error("Nonzero gap start is not supported");offset=r.length;
+  plain(value.tracks);const tracks=[],used=new Set(),lanes=new Set();
+  for(const [index,track] of value.tracks.children.entries()){
+    if(track?.OTIO_SCHEMA!=="Track.1"||!["Audio","Video"].includes(track.kind)||!Array.isArray(track.children)||track.children.length<1||track.children.length>16)throw Error("Unsupported OTIO track");
+    plain(track);
+    const video=track.kind==="Video",lane=track.metadata?.lumora?.lane??index+1;
+    if(!Number.isInteger(lane)||lane<1||lane>8||lanes.has(lane))throw Error("Invalid or duplicate OTIO lane");
+    lanes.add(lane);
+    let offset=0,previousGap=false;
+    for(const [i,clip] of track.children.entries()){
+      plain(clip);
+      if(clip.OTIO_SCHEMA==="Gap.1"){
+        const r=readOtioRange(clip.source_range);
+        if(r.start!==0||!r.length||previousGap||i===track.children.length-1)throw Error("Invalid OTIO gap");
+        offset+=r.length;previousGap=true;continue;
+      }
+      if(!["Clip.1","Clip.2"].includes(clip.OTIO_SCHEMA))throw Error("Unsupported OTIO clip type");
+      const r=readOtioRange(clip.source_range),meta=clip.metadata?.lumora??{};
+      const options=files.filter(f=>f.name===clip.name&&f.video===video&&(meta.size===undefined||meta.size===f.size));
+      if(options.length!==1||used.has(options[0]))throw Error("Select one unique local media file named "+String(clip.name).slice(0,255));
+      const file=options[0];used.add(file);
+      const trimOut=r.start+r.length;
+      if(!r.length||!Number.isFinite(file.duration)||trimOut>file.duration+1e-6)throw Error("OTIO source range exceeds the selected media duration");
+      tracks.push({name:file.name,size:file.size,video,offset,trimIn:r.start,trimOut:Math.min(trimOut,file.duration),volume:meta.volume??1,muted:meta.muted??false,route:meta.route??1,fadeIn:meta.fadeIn??0,fadeOut:meta.fadeOut??0,lane});
+      if(tracks.length>8)throw Error("Maximum eight clips");
+      offset+=r.length;previousGap=false;
     }
-    const clip=children.at(-1);
-    if(!["Clip.1","Clip.2"].includes(clip?.OTIO_SCHEMA))throw Error("Unsupported OTIO clip type");
-    plain(clip);const r=readOtioRange(clip.source_range),meta=clip.metadata?.lumora??{};
-    // Match the explicit local selection by clip name and optional byte size.
-    // Do not inspect media_reference or its target_url, and never fetch anything.
-    const options=files.filter(f=>f.name===clip.name&&f.video===video&&(meta.size===undefined||meta.size===f.size));
-    if(options.length!==1||used.has(options[0]))throw Error("Select one unique local media file named "+String(clip.name).slice(0,255));
-    const file=options[0];used.add(file);
-    const trimOut=r.start+r.length;
-    if(!r.length||!Number.isFinite(file.duration)||trimOut>file.duration+1e-6)throw Error("OTIO source range exceeds the selected media duration");
-    tracks.push({name:file.name,size:file.size,video,offset,trimIn:r.start,trimOut:Math.min(trimOut,file.duration),volume:meta.volume??1,muted:meta.muted??false,route:meta.route??1,fadeIn:meta.fadeIn??0,fadeOut:meta.fadeOut??0});
   }
-  if(used.size!==files.length||tracks.filter(t=>t.video).length>1)throw Error("Select exactly the media used by this OTIO timeline");
+  if(used.size!==files.length)throw Error("Select exactly the media used by this OTIO timeline");
   const layout=checkedLayout({tracks,notes:value.metadata?.lumora?.notes??[],timeline:value.metadata?.lumora?.timeline??""});
   if(!layout)throw Error("OTIO metadata exceeds the supported arrangement limits");
   return layout;
@@ -310,6 +365,23 @@ function stamp(seconds) {
   const range=t=>clipRange(t.media.duration,t.trimIn,t.trimOut);
   const duration=()=>Math.max(0,...tracks.map(t=>range(t)?t.offset+range(t).length:0));
   const make=(tag,text)=>{const e=document.createElement(tag);if(text)e.textContent=text;return e;};
+  const placements=(except=null,edit={})=>tracks.map(t=>({lane:t.lane,video:t.video,offset:t.offset,duration:t.media.duration,trimIn:t.trimIn,trimOut:t.trimOut,...(t===except?edit:{})}));
+  const fits=(t,edit)=>!!lanePlan(placements(t,edit));
+  let laneSignature="";
+  function drawLanes(){
+    const signature=JSON.stringify(tracks.map(t=>[t.id,t.lane]));
+    if(signature===laneSignature)return;
+    laneSignature=signature;const container=$("arrangement");container.replaceChildren();
+    for(const lane of [...new Set(tracks.map(t=>t.lane))].sort((a,b)=>a-b)){
+      const members=tracks.filter(t=>t.lane===lane),row=make("div");row.className="laneRow";
+      row.append(make("small",(members[0].video?"Video ":"Audio ")+lane));
+      const body=make("div");body.className="clipLane";body.dataset.lane=String(lane);
+      const line=make("div");line.className="playline";body.append(line);
+      for(const t of members){t.laneElement=body;t.line=line;body.append(t.block);}
+      row.append(body);container.append(row);
+    }
+  }
+  let nextClipId=0;
   function stopScheduled(){
     for(const node of scheduled){
       try{node.source.stop();}catch{}
@@ -417,14 +489,16 @@ function stamp(seconds) {
     if(!following&&clock.running&&time>=end){clock.pause(now());clock.seek(end,now());}
     if(prepared&&(force||(!clock.running&&scheduled.length)))rebuildPrepared();
     const position=following?clock.at(now()):Math.min(clock.at(now()),end);
+    drawLanes();
     for(const t of tracks){reconcile(t,position,force);drawSpectrum(t,position);const r=range(t);
-      t.lane.hidden=!r;if(r&&end){
+      t.block.hidden=!r;if(t.video)t.media.hidden=!clipAt(position,t.offset,t.media.duration,t.trimIn,t.trimOut).active;
+      if(r&&end){
         t.block.style.left=(t.offset/end*100)+"%";t.block.style.width=(r.length/end*100)+"%";
         t.line.style.left=(Math.min(position,end)/end*100)+"%";t.block.disabled=following;
         const left=t.fadeIn/r.length*100,right=100-t.fadeOut/r.length*100;
         t.block.style.background=t.fadeIn||t.fadeOut?"linear-gradient(90deg, #17323d 0%, #397e98 "+left+"%, #397e98 "+right+"%, #17323d 100%)":"";
       }
-      for(const control of [t.offsetControl,t.trimInControl,t.trimOutControl,t.fadeInControl,t.fadeOutControl])control.disabled=following||!r;
+      for(const control of [t.offsetControl,t.trimInControl,t.trimOutControl,t.fadeInControl,t.fadeOutControl,t.laneControl,t.moveLane,t.appendLane])control.disabled=following||!r;
       t.trimHereIn.disabled=following||!trimAtPlayhead(position,t.offset,t.media.duration,t.trimIn,t.trimOut,"in",t.fadeIn,t.fadeOut);
       t.trimHereOut.disabled=following||!trimAtPlayhead(position,t.offset,t.media.duration,t.trimIn,t.trimOut,"out",t.fadeIn,t.fadeOut);
     }
@@ -514,26 +588,46 @@ function stamp(seconds) {
     const r=clipRange(t.media.duration,start,end);
     if(!r||start>86400||(end!==null&&end>Math.min(86400,t.media.duration)))throw Error("Trim must be inside the media duration with end after start");
     if(!validFades(t.fadeIn,t.fadeOut,r.length))throw Error("Shorten the audio fades before shortening this clip");
+    if(!fits(t,{trimIn:start,trimOut:end}))throw Error("Trim would overlap another clip on this lane");
     t.trimIn=start;t.trimOut=end;t.trimInControl.value=start;t.trimOutControl.value=end??"";update(true);
   }
   function remove(t){
     const index=tracks.indexOf(t);if(index<0)return;
     leavePrepared();
     tracks.splice(index,1);t.media.pause();t.media.removeAttribute("src");t.media.load();
-    URL.revokeObjectURL(t.url);t.row.remove();t.lane.remove();update(true);
+    URL.revokeObjectURL(t.url);t.row.remove();t.block.remove();update(true);
   }
   function add(file){
     const video=file.type.startsWith("video/")||/\.(mp4|mov|webm|m4v)$/i.test(file.name);
     const audio=file.type.startsWith("audio/")||/\.(wav|mp3|m4a|flac|ogg|aac)$/i.test(file.name);
     if(!video&&!audio){say("Unsupported file: "+file.name);return;}
-    if(tracks.length>=8||file.size>512*1024*1024||(video&&tracks.some(t=>t.video))){say("Maximum 8 tracks, one video, 512 MiB per file.");return;}
+    if(tracks.length>=8||file.size>512*1024*1024){say("Maximum 8 clips, 512 MiB per file.");return;}
+    if(tracks.some(t=>t.file.name===file.name&&t.file.size===file.size&&t.video===video)){say("Select distinct local files; repeated indistinguishable sources cannot be restored safely.");return;}
+    const existingVideo=video?tracks.find(t=>t.video):null;
+    const lane=existingVideo?.lane??Array.from({length:8},(_,i)=>i+1).find(n=>!tracks.some(t=>t.lane===n));
+    const start=existingVideo?appendOffset(placements(),lane):0;
+    if(!lane||start===null){say("Wait for the existing clip's metadata before appending video.");return;}
     const media=make(video?"video":"audio");media.preload="metadata";media.playsInline=true;
-    const t={file,video,media,url:URL.createObjectURL(file),offset:0,trimIn:0,trimOut:null,fadeIn:0,fadeOut:0,volume:1,route:1,buffer:null,error:false,pending:false,decode:"waiting"};
+    const t={id:++nextClipId,file,video,media,url:URL.createObjectURL(file),lane,offset:start,trimIn:0,trimOut:null,fadeIn:0,fadeOut:0,volume:1,route:1,buffer:null,error:false,pending:false,decode:"waiting"};
     const row=make("section");row.className="track";t.row=row;
     const head=make("div");head.className="row";
     const label=make("strong",file.name);const length=make("small","Loading");
-    const offset=make("input");offset.type="number";offset.min=0;offset.max=86400;offset.step=.01;offset.value=0;offset.ariaLabel="Track offset";
-    offset.onchange=()=>{t.offset=Math.max(0,Math.min(86400,Number(offset.value)||0));offset.value=t.offset;update(true);};
+    const offset=make("input");offset.type="number";offset.min=0;offset.max=86400;offset.step=.01;offset.value=start;offset.ariaLabel="Track offset";
+    const place=(value,newLane=t.lane)=>{
+      if(followId!==null||!Number.isFinite(value)||!fits(t,{offset:value,lane:newLane})){
+        offset.value=t.offset;say("Clips on a lane must not overlap; audio and video lanes are separate.");return false;
+      }
+      t.offset=value;t.lane=newLane;offset.value=value;update(true);return true;
+    };
+    offset.onchange=()=>place(Number(offset.value));
+    const laneControl=make("input");laneControl.type="number";laneControl.min=1;laneControl.max=8;laneControl.step=1;laneControl.value=lane;laneControl.ariaLabel="Target lane";
+    t.laneControl=laneControl;
+    t.moveLane=make("button","Move to lane");t.moveLane.onclick=()=>place(t.offset,Number(laneControl.value));
+    t.appendLane=make("button","Append to lane");t.appendLane.onclick=()=>{
+      const next=Number(laneControl.value),end=appendOffset(placements().filter((_,i)=>tracks[i]!==t),next);
+      if(end===null){say("Lane end is unavailable.");return;}place(end,next);
+    };
+    const ll=make("label","Target lane ");ll.append(laneControl);
     const trimIn=make("input"),trimOut=make("input");
     for(const [input,name] of [[trimIn,"Source in"],[trimOut,"Source out"]]){input.type="number";input.min=0;input.max=86400;input.step=.01;input.ariaLabel=name;input.disabled=true;}
     trimIn.value=0;trimOut.placeholder="End";
@@ -555,6 +649,7 @@ function stamp(seconds) {
       if(followId!==null)return;
       const edit=trimAtPlayhead(clock.at(now()),t.offset,media.duration,t.trimIn,t.trimOut,edge,t.fadeIn,t.fadeOut);
       if(!edit){say("Playhead must be inside the clip and the fades must fit.");return;}
+      if(!fits(t,edit)){say("Trim would overlap another clip");return;}
       t.offset=edit.offset;offset.value=t.offset;applyTrim(t,edit.trimIn,edit.trimOut);
     };
     t.trimHereIn=make("button","Trim in at playhead");t.trimHereIn.onclick=()=>trimHere("in");
@@ -576,13 +671,11 @@ function stamp(seconds) {
     const ol=make("label","Offset (s) ");ol.append(offset);
     const gl=make("label","Volume ");gl.append(gain);
     t.offsetControl=offset;t.gainControl=gain;t.muteControl=mute;
-    head.append(label,length,ol,il,out,t.trimHereIn,t.trimHereOut,fi,fo,gl,mute,rl,del);row.append(head);
-    const lane=make("div");lane.className="clipLane";lane.hidden=true;
-    const block=make("button",file.name);block.className="clipBlock";block.title="Drag to adjust clip offset; arrow keys move by 0.1s";
-    const line=make("div");line.className="playline";lane.append(block,line);$("arrangement").append(lane);Object.assign(t,{lane,block,line});
+    head.append(label,length,ll,t.moveLane,t.appendLane,ol,il,out,t.trimHereIn,t.trimHereOut,fi,fo,gl,mute,rl,del);row.append(head);
+    const block=make("button",file.name);block.className="clipBlock";block.title="Drag to adjust clip offset; arrow keys move by 0.1s";t.block=block;
     let drag=null;
-    const moveOffset=value=>{t.offset=Math.max(0,Math.min(86400,Math.round(value*100)/100));offset.value=t.offset;update(true);};
-    block.onpointerdown=e=>{if(followId!==null)return;drag={x:e.clientX,offset:t.offset,scale:duration()/Math.max(1,lane.clientWidth)};block.setPointerCapture(e.pointerId);e.preventDefault();};
+    const moveOffset=value=>place(Math.max(0,Math.min(86400,Math.round(value*100)/100)));
+    block.onpointerdown=e=>{if(followId!==null)return;drag={x:e.clientX,offset:t.offset,scale:duration()/Math.max(1,t.laneElement.clientWidth)};block.setPointerCapture(e.pointerId);e.preventDefault();};
     block.onpointermove=e=>{if(drag&&followId===null)moveOffset(drag.offset+(e.clientX-drag.x)*drag.scale);};
     block.onpointerup=block.onpointercancel=()=>{drag=null;};
     block.onkeydown=e=>{if(followId===null&&["ArrowLeft","ArrowRight"].includes(e.key)){e.preventDefault();moveOffset(t.offset+(e.key==="ArrowLeft"?-.1:.1));}};
@@ -619,28 +712,34 @@ function stamp(seconds) {
     if(!text||notes.length>=50){say("Enter a note, up to 50 marks.");return;}
     notes.push({at:Math.min(172800,clock.at(now())),text});notes.sort((a,b)=>a.at-b.at);$("note").value="";drawNotes();
   };
-  const snapshot=()=>checkedLayout({tracks:tracks.map(t=>({name:t.file.name,size:t.file.size,video:t.video,
-      offset:t.offset,volume:t.volume,muted:t.media.muted,trimIn:t.trimIn,trimOut:t.trimOut,route:t.route,fadeIn:t.fadeIn,fadeOut:t.fadeOut})),notes,timeline:$("timeline").value});
+  const snapshot=()=>lanePlan(placements())?checkedLayout({tracks:tracks.map(t=>({name:t.file.name,size:t.file.size,video:t.video,
+      offset:t.offset,volume:t.volume,muted:t.media.muted,trimIn:t.trimIn,trimOut:t.trimOut,route:t.route,fadeIn:t.fadeIn,fadeOut:t.fadeOut,lane:t.lane})),notes,timeline:$("timeline").value}):null;
   $("saveLayout").onclick=()=>{
     const layout=snapshot();
     if(!layout||new TextEncoder().encode(JSON.stringify(layout)).length>7600){say("Arrangement is invalid or too large for the plugin's setting budget.");return;}
     lumora.set({layout});say("Arrangement sent to the show. Save the show normally; file contents remain local.");
   };
   function restoreLayout(layout){
-    leavePrepared();
-    if(followId)detach();clock.pause(now());
-    let matched=0;
+    const updates=new Map();
     for(const t of tracks){
       const m=matchTrack(layout,t.file,t.video);
       if(!m||tracks.filter(other=>other.file.name===t.file.name&&other.file.size===t.file.size&&other.video===t.video).length!==1)continue;
       const r=clipRange(t.media.duration,m.trimIn,m.trimOut);
       if(!r||(m.trimOut!==null&&m.trimOut>t.media.duration)||!validFades(m.fadeIn,m.fadeOut,r.length))continue;
-      matched++;t.offset=t.offsetControl.value=m.offset;t.offset=Number(t.offset);
+      updates.set(t,m);
+    }
+    const staged=placements().map((c,i)=>({...c,...(updates.get(tracks[i])??{})}));
+    if(!lanePlan(staged))throw Error("Saved lanes conflict with the selected local clips. Select matching files and try again.");
+    leavePrepared();if(followId)detach();clock.pause(now());
+    for(const [t,m] of updates){
+      t.lane=m.lane;t.laneControl.value=m.lane;
+      t.offset=m.offset;t.offsetControl.value=m.offset;
+      t.trimIn=m.trimIn;t.trimOut=m.trimOut;t.trimInControl.value=m.trimIn;t.trimOutControl.value=m.trimOut??"";
       t.fadeIn=m.fadeIn;t.fadeOut=m.fadeOut;t.fadeInControl.value=m.fadeIn;t.fadeOutControl.value=m.fadeOut;
-      applyTrim(t,m.trimIn,m.trimOut);
       t.route=m.route;t.routeControl.value=m.route;
       t.volume=m.volume;t.gainControl.value=m.volume;t.media.muted=m.muted;t.muteControl.ariaPressed=String(m.muted);
     }
+    const matched=updates.size;
     notes=layout.notes.map(n=>({...n}));
     if([...$("timeline").options].some(o=>o.value===layout.timeline))$("timeline").value=layout.timeline;
     drawNotes();update(true);
@@ -648,8 +747,10 @@ function stamp(seconds) {
   }
   $("loadLayout").onclick=()=>{
     if(!savedLayout)return;
-    const matched=restoreLayout(savedLayout);
-    say("Restored "+matched+" of "+savedLayout.tracks.length+" saved track settings. Select matching local files and load again if needed; playback remains paused.");
+    try{
+      const matched=restoreLayout(savedLayout);
+      say("Restored "+matched+" of "+savedLayout.tracks.length+" saved clip settings. Select matching local files and load again if needed; playback remains paused.");
+    }catch(e){say(e.message);}
   };
   $("exportOtio").onclick=()=>{
     try{$("otioText").value=JSON.stringify(exportOtio(snapshot(),tracks.map(t=>t.media.duration)),null,2);say("OTIO JSON ready to copy. No media paths or file bytes exported.");}
