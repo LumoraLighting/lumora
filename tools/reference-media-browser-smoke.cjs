@@ -84,6 +84,26 @@ async function main(){
     await seek(start+.2);
     assert(await page.locator("video").first().evaluate(v=>v.hidden));
     assert.equal(await page.locator("video").nth(1).evaluate(v=>v.hidden),false);
+    // Absolute rational-frame editing: 29.97 and 29.97df share the same grid.
+    await page.locator("#editRate").selectOption("29.97df");
+    await page.locator("#snapFrames").check();
+    await spin("Go to frame").fill("3");await button("Go").click();
+    assert(Math.abs(await page.evaluate(()=>clock.at(now()))-.1001)<1e-9);
+    assert.equal(await page.locator("#frameReadout").textContent(),"Frame 3");
+    await button("Next frame").click();assert(Math.abs(await page.evaluate(()=>clock.at(now()))-4*1001/30000)<1e-9);
+    await button("Previous frame").click();assert(Math.abs(await page.evaluate(()=>clock.at(now()))-.1001)<1e-9);
+    await seek(1.009);assert(Math.abs(await page.evaluate(()=>clock.at(now()))-1.001)<1e-9);
+    await spin("Track offset").first().fill(".4");await spin("Track offset").first().press("Tab");
+    assert(Math.abs(Number(await spin("Track offset").first().inputValue())-.4004)<1e-9);
+    await button("Append to lane").nth(1).click();
+    assert(Math.abs(Number(await spin("Track offset").nth(1).inputValue())-42*1001/30000)<1e-9);
+    await button("Save arrangement").click();
+    assert.equal(await page.evaluate(()=>window.saved.editRate),"29.97df");assert.equal(await page.evaluate(()=>window.saved.snapFrames),true);
+    await page.locator("#snapFrames").uncheck();await page.locator("#editRate").selectOption("25");
+    await button("Load saved arrangement").click();
+    assert(await page.locator("#snapFrames").isChecked());assert.equal(await page.locator("#editRate").inputValue(),"29.97df");
+    await page.locator("#timeline").selectOption("demo");await button("Follow").click();
+    assert(await button("Next frame").isDisabled());assert(await page.locator("#editRate").isDisabled());await button("Detach").click();
     await button("Remove all").click();assert.equal(await page.locator("audio,video").count(),0);
     assert.deepEqual(errors,[]);
     console.log("Reference-media browser smoke passed (silent media, mocked local show settings).");
