@@ -1,0 +1,36 @@
+name: Reference media
+on:
+  pull_request:
+    paths:
+      - 'plugins/reference-media/**'
+      - 'tools/step15-media-test.cjs'
+      - 'tools/reference-media-browser-smoke.cjs'
+      - '.github/workflows/reference-media.yml'
+  push:
+    paths:
+      - 'plugins/reference-media/**'
+      - 'tools/step15-media-test.cjs'
+      - 'tools/reference-media-browser-smoke.cjs'
+      - '.github/workflows/reference-media.yml'
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node --test tools/step15-media-test.cjs
+      - run: npm install --prefix "$RUNNER_TEMP/lumora-browser" --no-audit --no-fund --save-exact playwright@1.62.1
+      - name: Silent reference media browser smoke
+        env:
+          NODE_PATH: ${{ runner.temp }}/lumora-browser/node_modules
+        run: |
+          if command -v google-chrome >/dev/null; then
+            export CHROME_PATH="$(command -v google-chrome)"
+          else
+            "$RUNNER_TEMP/lumora-browser/node_modules/.bin/playwright" install chromium
+          fi
+          node tools/reference-media-browser-smoke.cjs
