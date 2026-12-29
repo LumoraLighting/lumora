@@ -106,11 +106,13 @@ async function main(){
     assert(await button("Next frame").isDisabled());assert(await page.locator("#editRate").isDisabled());await button("Detach").click();
     // Zoom and pan are view-only, with stable clip geometry and ruler seeks.
     await seek(1.001);
-    const beforeView=await page.evaluate(()=>({time:clock.at(now()),layout:JSON.stringify(snapshot()),width:parseFloat(tracks[0].block.style.width)}));
+    const beforeView=await page.evaluate(()=>({time:clock.at(now()),layout:JSON.stringify(snapshot()),view:viewport(),width:parseFloat(tracks[0].block.style.width)}));
     await page.locator("#viewZoom").selectOption("8");
     const zoomed=await page.evaluate(()=>({time:clock.at(now()),layout:JSON.stringify(snapshot()),view:viewport(),width:parseFloat(tracks[0].block.style.width)}));
     assert.equal(zoomed.time,beforeView.time);assert.equal(zoomed.layout,beforeView.layout);
-    assert(Math.abs(zoomed.width/beforeView.width-8)<1e-6);
+    assert(Math.abs(beforeView.view.span/zoomed.view.span-8)<1e-9);
+    // CSSOM serializes percentage lengths to limited decimal precision.
+    assert(Math.abs(zoomed.width/beforeView.width-8)<1e-4,JSON.stringify({beforeView,zoomed}));
     await page.locator("#viewPan").evaluate(e=>{e.value=e.max;e.dispatchEvent(new Event("input",{bubbles:true}));});
     assert(await page.evaluate(()=>tracks[0].block.hidden));assert.equal(await page.evaluate(()=>clock.at(now())),beforeView.time);
     await button("Show playhead").click();assert.equal(await page.evaluate(()=>tracks[0].block.hidden),false);
