@@ -835,6 +835,9 @@ pub struct Edit {
     /// `values` again.
     #[serde(default)]
     pub values_taken: Vec<(String, String)>,
+    /// Those of `values` that are set now also in a `whole` edit.
+    #[serde(default)]
+    pub values_new: Vec<(String, String)>,
     /// How long the change of these values takes, if not at once.
     #[serde(default)]
     pub values_us: Option<i64>,

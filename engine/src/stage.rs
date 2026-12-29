@@ -1119,7 +1119,7 @@ impl Stage {
         }
         // What cues have taken comes back where it is set now.
         let set: BTreeSet<Key> = match edit.whole {
-            true => BTreeSet::new(),
+            true => edit.values_new.iter().cloned().collect(),
             false => {
                 let set = edit.values.iter();
                 set.map(|(u, a, _)| (u.clone(), a.clone())).collect()

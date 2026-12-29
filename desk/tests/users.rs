@@ -2067,6 +2067,8 @@ fn cancelled_preview_does_not_bring_an_old_value_over_a_cue() {
         go(&mut r);
         design(&mut r, &format!("delegate set {id} cyan 80"));
         assert_eq!(cyan(&r), 80);
+        // Nobody else can set it by hand meanwhile.
+        assert!(run(&mut r, "Kim", &["cyan 30"]).is_err());
         cancel(&mut r, by, &id);
         assert_eq!(cyan(&r), 50, "{by}");
 
