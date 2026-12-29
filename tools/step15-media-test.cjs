@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const html = fs.readFileSync(path.join(__dirname,"../plugins/reference-media/media.html"),"utf8");
 const script = html.match(/<script id="transport-model">([\s\S]*?)<\/script>/)[1];
-const {ReferenceClock,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
+const {ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
 test("seek, pause and variable speed do not jump",()=>{
   const clock=new ReferenceClock();
   clock.seek(30,0);clock.play(5);
@@ -219,4 +219,42 @@ test("multi-clip OTIO round trip preserves lane IDs, leading and interior gaps, 
   doc.tracks.children[1].metadata.lumora.lane=6;
   doc.tracks.children[0].children.push(doc.tracks.children[0].children[1]);
   assert.throws(()=>readOtio(doc,files));
+});
+
+test("rational frame grid and directional stepping stay exact across long timelines",()=>{
+  assert.equal(frameTime(30000,"29.97"),1001);
+  assert.equal(frameTime(30000,"29.97df"),1001);
+  assert.equal(frameTime(24000,"23.976"),1001);
+  assert.equal(frameTime(90000,"25"),3600);
+  for(const rate of ["23.976","24","25","29.97","29.97df","30"]){
+    for(const n of [0,1,29,1000,107892,2592000]){
+      const seconds=frameTime(n,rate);
+      assert.equal(frameIndex(seconds,rate),n);
+      assert.equal(frameIndex(seconds,rate,"floor"),n);
+      assert.equal(frameIndex(seconds,rate,"ceil"),n);
+      assert.equal(stepFrame(seconds,rate,1,200000),frameTime(n+1,rate));
+      assert.equal(stepFrame(seconds,rate,-1,200000),frameTime(Math.max(0,n-1),rate));
+    }
+  }
+  assert.equal(stepFrame(.015,"25",1,5),.04);
+  assert.equal(stepFrame(.015,"25",-1,5),0);
+  assert.equal(boundedFrame(1.019,"25",1.019),1);
+  assert.equal(frameSnap(1.001,"25","ceil"),1.04);
+  assert.equal(frameIndex(-1,"25"),null);
+  assert.equal(frameIndex(Infinity,"25"),null);
+  assert.equal(frameTime(1.5,"25"),null);
+  assert.equal(frameTime(1,"constructor"),null);
+  assert.equal(frameIndex(1,"25","bad"),null);
+});
+test("editing grid settings round trip in metadata, old layouts remain unsnapped",()=>{
+  const t={name:"Silence.wav",size:5,video:false,offset:.12,volume:1,muted:false};
+  const old=checkedLayout({tracks:[t],notes:[]});
+  assert.equal(old.editRate,"25");assert.equal(old.snapFrames,false);
+  const layout={tracks:[t],notes:[],editRate:"29.97df",snapFrames:true};
+  const doc=exportOtio(layout,[2]);
+  const restored=readOtio(doc,[{...t,duration:2}]);
+  assert.equal(restored.editRate,"29.97df");assert.equal(restored.snapFrames,true);
+  assert(Math.abs(restored.tracks[0].offset-.12)<1e-9); // settings do not move existing clips
+  assert.equal(checkedLayout({...layout,editRate:"30.1"}),null);
+  assert.equal(checkedLayout({...layout,snapFrames:"true"}),null);
 });
