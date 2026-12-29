@@ -1,5 +1,5 @@
 <style>
-  body {display:grid;grid-template-rows:auto auto auto auto auto auto auto minmax(0,1fr) auto;gap:var(--gap);}
+  body {display:grid;grid-template-rows:auto auto auto auto auto auto auto auto minmax(0,1fr) auto;gap:var(--gap);}
   .row {display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
   #tracks {overflow:auto;min-height:0;display:grid;align-content:start;gap:8px;}
   .track {border:1px solid var(--line);border-radius:4px;padding:8px;display:grid;gap:6px;}
@@ -28,6 +28,11 @@
 <div class="row"><button id="play">Play</button><button id="pause">Pause</button><button id="stop">Stop</button>
   <input id="seek" aria-label="Reference playhead" type="range" min="0" max="0" step=".01" value="0">
   <output id="time">00:00.000</output><label>Speed <select id="speed"><option>.25</option><option>.5</option><option>.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select></label></div>
+<div class="row"><label>Editing rate <select id="editRate"><option>23.976</option><option>24</option><option selected>25</option><option>29.97</option><option>29.97df</option><option>30</option></select></label>
+  <label><input id="snapFrames" type="checkbox">Snap to frames</label>
+  <button id="prevFrame" aria-label="Previous frame">−1f</button><button id="nextFrame" aria-label="Next frame">+1f</button>
+  <output id="frameReadout" aria-label="Editing frame">Frame 0</output>
+  <label>Go to frame <input id="frameInput" type="number" min="0" step="1" value="0"></label><button id="goFrame">Go</button></div>
 <div class="row"><label>Follow Lumora timeline <select id="timeline"><option value="">Select timeline</option></select></label><button id="follow">Follow</button><button id="detach" disabled>Detach</button><span id="sync"></span></div>
 <div class="row"><button id="prepareAudio" disabled>Prepare sample-aligned audio</button><button id="leaveAudio" disabled>Leave prepared audio</button><span id="audioMode" role="status">Reference playback · default output</span></div>
 <details><summary>Rehearsal notes</summary><div class="row"><input id="note" aria-label="Rehearsal note" maxlength="120" placeholder="Note at current position"><button id="mark">Add mark</button></div><div id="notes"></div></details>
@@ -48,6 +53,39 @@ class ReferenceClock {
   play(now){if(!this.running){this.since=now;this.running=true;}}
   pause(now){this.seek(this.at(now),now);this.running=false;}
   speed(rate,now){if(!Number.isFinite(rate)||rate<.25||rate>2)throw Error("Speed out of range");this.seek(this.at(now),now);this.rate=rate;}
+}
+// Exact integer frame index and seconds derived from the rational rate.
+// Drop-frame is a numbering convention, not a different time grid. This
+// editor shows absolute zero-based frames, not SMPTE timecode labels.
+const EDIT_RATES=Object.freeze({"23.976":[24000,1001],"24":[24,1],"25":[25,1],"29.97":[30000,1001],"29.97df":[30000,1001],"30":[30,1]});
+function validRate(rate){return typeof rate==="string"&&Object.hasOwn(EDIT_RATES,rate);}
+function frameIndex(seconds,rate,mode="nearest"){
+  if(!validRate(rate)||!Number.isFinite(seconds)||seconds<0)return null;
+  const [num,den]=EDIT_RATES[rate],v=seconds*num/den;
+  // Tolerate only floating-point roundoff at an exact rational boundary.
+  const eps=Math.min(1e-6,Number.EPSILON*Math.max(1,v)*8);
+  const index=mode==="floor"?Math.floor(v+eps):mode==="ceil"?Math.ceil(v-eps):mode==="nearest"?Math.round(v):NaN;
+  return Number.isSafeInteger(index)&&index>=0&&Number.isSafeInteger(index*den)?Math.max(0,index):null;
+}
+function frameTime(frame,rate){
+  if(!validRate(rate)||!Number.isSafeInteger(frame)||frame<0)return null;
+  const [num,den]=EDIT_RATES[rate];
+  return Number.isSafeInteger(frame*den)?frame*den/num:null;
+}
+function frameSnap(seconds,rate,mode="nearest"){
+  const n=frameIndex(seconds,rate,mode);
+  return n===null?null:frameTime(n,rate);
+}
+function boundedFrame(seconds,rate,end,mode="nearest"){
+  const index=frameIndex(seconds,rate,mode),last=frameIndex(end,rate,"floor");
+  if(index===null||last===null)return null;
+  return frameTime(Math.min(index,last),rate);
+}
+function stepFrame(seconds,rate,direction,end){
+  if(direction!==-1&&direction!==1)return null;
+  const n=frameIndex(seconds,rate,direction===1?"floor":"ceil"),last=frameIndex(end,rate,"floor");
+  if(n===null||last===null)return null;
+  return frameTime(Math.max(0,Math.min(last,n+direction)),rate);
 }
 function clipRange(duration,trimIn=0,trimOut=null){
   if(!Number.isFinite(duration)||duration<=0||!Number.isFinite(trimIn)||trimIn<0||(trimOut!==null&&(!Number.isFinite(trimOut)||trimOut<=trimIn)))return null;
@@ -268,7 +306,9 @@ function checkedLayout(value){
     if(!n||!Number.isFinite(n.at)||n.at<0||n.at>172800||typeof n.text!=="string"||!n.text.trim()||n.text.length>120)return null;
     notes.push({at:n.at,text:n.text});
   }
-  return {tracks,notes,timeline:typeof value.timeline==="string"&&value.timeline.length<=100?value.timeline:""};
+  const editRate=value.editRate??"25",snapFrames=value.snapFrames??false;
+  if(!validRate(editRate)||typeof snapFrames!=="boolean")return null;
+  return {tracks,notes,timeline:typeof value.timeline==="string"&&value.timeline.length<=100?value.timeline:"",editRate,snapFrames};
 }
 function matchTrack(layout,file,video){
   const matches=layout?.tracks.filter(t=>t.name===file.name&&t.size===file.size&&t.video===video)??[];
@@ -298,7 +338,7 @@ function exportOtio(layout,durations){
     const video=items[0].clip.video;
     return {...otioItem("Track.1",(video?"Video ":"Audio ")+lane,null,{lumora:{lane}}),kind:video?"Video":"Audio",children:clips};
   });
-  return {OTIO_SCHEMA:"Timeline.1",metadata:{lumora:{timeline:valid.timeline,notes:valid.notes}},name:"Lumora reference arrangement",
+  return {OTIO_SCHEMA:"Timeline.1",metadata:{lumora:{timeline:valid.timeline,notes:valid.notes,editRate:valid.editRate,snapFrames:valid.snapFrames}},name:"Lumora reference arrangement",
     global_start_time:null,tracks:{...otioItem("Stack.1","Tracks"),children}};
 }
 function otioSeconds(t){
@@ -346,7 +386,7 @@ function readOtio(value,files){
     }
   }
   if(used.size!==files.length)throw Error("Select exactly the media used by this OTIO timeline");
-  const layout=checkedLayout({tracks,notes:value.metadata?.lumora?.notes??[],timeline:value.metadata?.lumora?.timeline??""});
+  const layout=checkedLayout({tracks,notes:value.metadata?.lumora?.notes??[],timeline:value.metadata?.lumora?.timeline??"",editRate:value.metadata?.lumora?.editRate??"25",snapFrames:value.metadata?.lumora?.snapFrames??false});
   if(!layout)throw Error("OTIO metadata exceeds the supported arrangement limits");
   return layout;
 }
@@ -363,6 +403,14 @@ function stamp(seconds) {
   let dragging=false, closed=false, frame=0, decoding=false, followId=null, opened=null, sampleAt=0, timelineData={}, lastTimelineOptions="", savedLayout=null, notes=[];
   const say=text=>{$("message").textContent=text;};
   const range=t=>clipRange(t.media.duration,t.trimIn,t.trimOut);
+  const editingRate=()=>$("editRate").value;
+  const snapping=()=>$("snapFrames").checked;
+  const editPosition=(position,end)=>snapping()?boundedFrame(position,editingRate(),end):position;
+  const snapOffset=(seconds,mode="nearest")=>snapping()?frameSnap(seconds,editingRate(),mode):seconds;
+  function seekFramePosition(position){
+    if(followId!==null||position===null||!Number.isFinite(position))return;
+    clock.pause(now());clock.seek(position,now());update(true);
+  }
   const duration=()=>Math.max(0,...tracks.map(t=>range(t)?t.offset+range(t).length:0));
   const make=(tag,text)=>{const e=document.createElement(tag);if(text)e.textContent=text;return e;};
   const placements=(except=null,edit={})=>tracks.map(t=>({lane:t.lane,video:t.video,offset:t.offset,duration:t.media.duration,trimIn:t.trimIn,trimOut:t.trimOut,...(t===except?edit:{})}));
@@ -489,6 +537,7 @@ function stamp(seconds) {
     if(!following&&clock.running&&time>=end){clock.pause(now());clock.seek(end,now());}
     if(prepared&&(force||(!clock.running&&scheduled.length)))rebuildPrepared();
     const position=following?clock.at(now()):Math.min(clock.at(now()),end);
+    const editAt=editPosition(position,end);
     drawLanes();
     for(const t of tracks){reconcile(t,position,force);drawSpectrum(t,position);const r=range(t);
       t.block.hidden=!r;if(t.video)t.media.hidden=!clipAt(position,t.offset,t.media.duration,t.trimIn,t.trimOut).active;
@@ -499,10 +548,19 @@ function stamp(seconds) {
         t.block.style.background=t.fadeIn||t.fadeOut?"linear-gradient(90deg, #17323d 0%, #397e98 "+left+"%, #397e98 "+right+"%, #17323d 100%)":"";
       }
       for(const control of [t.offsetControl,t.trimInControl,t.trimOutControl,t.fadeInControl,t.fadeOutControl,t.laneControl,t.moveLane,t.appendLane])control.disabled=following||!r;
-      t.trimHereIn.disabled=following||!trimAtPlayhead(position,t.offset,t.media.duration,t.trimIn,t.trimOut,"in",t.fadeIn,t.fadeOut);
-      t.trimHereOut.disabled=following||!trimAtPlayhead(position,t.offset,t.media.duration,t.trimIn,t.trimOut,"out",t.fadeIn,t.fadeOut);
+      t.offsetControl.step=snapping()?"any":".01";
+      t.trimHereIn.disabled=following||editAt===null||!trimAtPlayhead(editAt,t.offset,t.media.duration,t.trimIn,t.trimOut,"in",t.fadeIn,t.fadeOut);
+      t.trimHereOut.disabled=following||editAt===null||!trimAtPlayhead(editAt,t.offset,t.media.duration,t.trimIn,t.trimOut,"out",t.fadeIn,t.fadeOut);
     }
-    $("seek").max=String(end);
+    $("seek").max=String(end);$("seek").step="any";
+    const currentFrame=frameIndex(position,editingRate(),"floor"),lastFrame=frameIndex(end,editingRate(),"floor");
+    const sourceFrame=timelineData[followId]?.frame;
+    $("frameReadout").textContent=following?(Number.isSafeInteger(sourceFrame)?"Lumora frame "+sourceFrame:"Following Lumora"):"Frame "+(currentFrame??"–");
+    $("frameInput").max=String(lastFrame??0);
+    for(const id of ["editRate","snapFrames","frameInput","goFrame"])$(id).disabled=following||preparing;
+    $("goFrame").disabled||=!end;
+    $("prevFrame").disabled=following||preparing||!end||position<=0;
+    $("nextFrame").disabled=following||preparing||!end||stepFrame(position,editingRate(),1,end)<=position+1e-9;
     if(!dragging)$("seek").value=String(Math.min(position,end));
     $("time").textContent=stamp(position)+" / "+stamp(end);
     $("play").disabled=following||!end||clock.running;$("pause").disabled=following||!clock.running;
@@ -605,8 +663,9 @@ function stamp(seconds) {
     if(tracks.some(t=>t.file.name===file.name&&t.file.size===file.size&&t.video===video)){say("Select distinct local files; repeated indistinguishable sources cannot be restored safely.");return;}
     const existingVideo=video?tracks.find(t=>t.video):null;
     const lane=existingVideo?.lane??Array.from({length:8},(_,i)=>i+1).find(n=>!tracks.some(t=>t.lane===n));
-    const start=existingVideo?appendOffset(placements(),lane):0;
-    if(!lane||start===null){say("Wait for the existing clip's metadata before appending video.");return;}
+    const rawStart=existingVideo?appendOffset(placements(),lane):0;
+    const start=rawStart===null?null:snapOffset(rawStart,"ceil");
+    if(!lane||start===null||start>86400){say("Wait for the existing clip's metadata before appending video.");return;}
     const media=make(video?"video":"audio");media.preload="metadata";media.playsInline=true;
     const t={id:++nextClipId,file,video,media,url:URL.createObjectURL(file),lane,offset:start,trimIn:0,trimOut:null,fadeIn:0,fadeOut:0,volume:1,route:1,buffer:null,error:false,pending:false,decode:"waiting"};
     const row=make("section");row.className="track";t.row=row;
@@ -619,13 +678,17 @@ function stamp(seconds) {
       }
       t.offset=value;t.lane=newLane;offset.value=value;update(true);return true;
     };
-    offset.onchange=()=>place(Number(offset.value));
+    offset.onchange=()=>{
+      const next=offset.value===""?null:snapOffset(Number(offset.value));
+      if(next===null){offset.value=t.offset;return;}place(next);
+    };
     const laneControl=make("input");laneControl.type="number";laneControl.min=1;laneControl.max=8;laneControl.step=1;laneControl.value=lane;laneControl.ariaLabel="Target lane";
     t.laneControl=laneControl;
     t.moveLane=make("button","Move to lane");t.moveLane.onclick=()=>place(t.offset,Number(laneControl.value));
     t.appendLane=make("button","Append to lane");t.appendLane.onclick=()=>{
       const next=Number(laneControl.value),end=appendOffset(placements().filter((_,i)=>tracks[i]!==t),next);
-      if(end===null){say("Lane end is unavailable.");return;}place(end,next);
+      const at=end===null?null:snapOffset(end,"ceil");
+      if(at===null){say("Lane end is unavailable.");return;}place(at,next);
     };
     const ll=make("label","Target lane ");ll.append(laneControl);
     const trimIn=make("input"),trimOut=make("input");
@@ -647,7 +710,8 @@ function stamp(seconds) {
     const fo=make("label","Audio fade out (s) ");fo.append(fadeOut);
     const trimHere=edge=>{
       if(followId!==null)return;
-      const edit=trimAtPlayhead(clock.at(now()),t.offset,media.duration,t.trimIn,t.trimOut,edge,t.fadeIn,t.fadeOut);
+      const position=editPosition(clock.at(now()),duration());
+      const edit=position===null?null:trimAtPlayhead(position,t.offset,media.duration,t.trimIn,t.trimOut,edge,t.fadeIn,t.fadeOut);
       if(!edit){say("Playhead must be inside the clip and the fades must fit.");return;}
       if(!fits(t,edit)){say("Trim would overlap another clip");return;}
       t.offset=edit.offset;offset.value=t.offset;applyTrim(t,edit.trimIn,edit.trimOut);
@@ -674,11 +738,19 @@ function stamp(seconds) {
     head.append(label,length,ll,t.moveLane,t.appendLane,ol,il,out,t.trimHereIn,t.trimHereOut,fi,fo,gl,mute,rl,del);row.append(head);
     const block=make("button",file.name);block.className="clipBlock";block.title="Drag to adjust clip offset; arrow keys move by 0.1s";t.block=block;
     let drag=null;
-    const moveOffset=value=>place(Math.max(0,Math.min(86400,Math.round(value*100)/100)));
+    const moveOffset=value=>{
+      const bounded=Math.max(0,Math.min(86400,value));
+      const next=snapping()?boundedFrame(bounded,editingRate(),86400):Math.round(bounded*100)/100;
+      if(next!==null)place(next);
+    };
     block.onpointerdown=e=>{if(followId!==null)return;drag={x:e.clientX,offset:t.offset,scale:duration()/Math.max(1,t.laneElement.clientWidth)};block.setPointerCapture(e.pointerId);e.preventDefault();};
     block.onpointermove=e=>{if(drag&&followId===null)moveOffset(drag.offset+(e.clientX-drag.x)*drag.scale);};
     block.onpointerup=block.onpointercancel=()=>{drag=null;};
-    block.onkeydown=e=>{if(followId===null&&["ArrowLeft","ArrowRight"].includes(e.key)){e.preventDefault();moveOffset(t.offset+(e.key==="ArrowLeft"?-.1:.1));}};
+    block.onkeydown=e=>{if(followId===null&&["ArrowLeft","ArrowRight"].includes(e.key)){
+      e.preventDefault();const direction=e.key==="ArrowLeft"?-1:1;
+      if(snapping()){const next=stepFrame(t.offset,editingRate(),direction,86400);if(next!==null)place(next);}
+      else moveOffset(t.offset+direction*.1);
+    }};
     if(video){row.append(media);}
     else {
       t.canvas=make("canvas");t.canvas.ariaLabel="Audio waveform";row.append(t.canvas,media);
@@ -713,7 +785,7 @@ function stamp(seconds) {
     notes.push({at:Math.min(172800,clock.at(now())),text});notes.sort((a,b)=>a.at-b.at);$("note").value="";drawNotes();
   };
   const snapshot=()=>lanePlan(placements())?checkedLayout({tracks:tracks.map(t=>({name:t.file.name,size:t.file.size,video:t.video,
-      offset:t.offset,volume:t.volume,muted:t.media.muted,trimIn:t.trimIn,trimOut:t.trimOut,route:t.route,fadeIn:t.fadeIn,fadeOut:t.fadeOut,lane:t.lane})),notes,timeline:$("timeline").value}):null;
+      offset:t.offset,volume:t.volume,muted:t.media.muted,trimIn:t.trimIn,trimOut:t.trimOut,route:t.route,fadeIn:t.fadeIn,fadeOut:t.fadeOut,lane:t.lane})),notes,timeline:$("timeline").value,editRate:editingRate(),snapFrames:snapping()}):null;
   $("saveLayout").onclick=()=>{
     const layout=snapshot();
     if(!layout||new TextEncoder().encode(JSON.stringify(layout)).length>7600){say("Arrangement is invalid or too large for the plugin's setting budget.");return;}
@@ -740,7 +812,7 @@ function stamp(seconds) {
       t.volume=m.volume;t.gainControl.value=m.volume;t.media.muted=m.muted;t.muteControl.ariaPressed=String(m.muted);
     }
     const matched=updates.size;
-    notes=layout.notes.map(n=>({...n}));
+    notes=layout.notes.map(n=>({...n}));$("editRate").value=layout.editRate;$("snapFrames").checked=layout.snapFrames;
     if([...$("timeline").options].some(o=>o.value===layout.timeline))$("timeline").value=layout.timeline;
     drawNotes();update(true);
     return matched;
@@ -822,7 +894,22 @@ function stamp(seconds) {
   $("speed").onchange=()=>{clock.speed(Number($("speed").value),now());update(true);};
   $("seek").onpointerdown=()=>{dragging=true;};
   $("seek").onpointerup=$("seek").onpointercancel=()=>{dragging=false;};
-  $("seek").oninput=()=>{clock.seek(Number($("seek").value),now());update(true);};
+  $("seek").oninput=()=>{
+    if(followId!==null)return;
+    const raw=Number($("seek").value),end=duration();
+    const next=snapping()?editPosition(raw,end):Math.min(end,Math.round(raw*100)/100);
+    if(next===null)return;clock.seek(next,now());$("seek").value=String(next);update(true);
+  };
+  $("editRate").onchange=$("snapFrames").onchange=()=>update();
+  $("prevFrame").onclick=()=>seekFramePosition(stepFrame(clock.at(now()),editingRate(),-1,duration()));
+  $("nextFrame").onclick=()=>seekFramePosition(stepFrame(clock.at(now()),editingRate(),1,duration()));
+  $("goFrame").onclick=()=>{
+    if(followId!==null)return;
+    const input=$("frameInput"),index=Number(input.value),last=frameIndex(duration(),editingRate(),"floor");
+    if(input.value===""||!Number.isSafeInteger(index)||index<0||last===null||index>last){say("Enter an integer frame inside the arrangement.");return;}
+    seekFramePosition(frameTime(index,editingRate()));
+  };
+  $("frameInput").onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();$("goFrame").click();}};
   $("clear").onclick=()=>{detach();clock.pause(now());clock.seek(0,now());for(const t of [...tracks])remove(t);say("No local media loaded.");};
   function loop(){if(closed)return;update();frame=requestAnimationFrame(loop);}
   loop();
