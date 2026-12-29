@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const html = fs.readFileSync(path.join(__dirname,"../plugins/reference-media/media.html"),"utf8");
 const script = html.match(/<script id="transport-model">([\s\S]*?)<\/script>/)[1];
-const {ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
+const {ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
 test("seek, pause and variable speed do not jump",()=>{
   const clock=new ReferenceClock();
   clock.seek(30,0);clock.play(5);
@@ -257,4 +257,29 @@ test("editing grid settings round trip in metadata, old layouts remain unsnapped
   assert(Math.abs(restored.tracks[0].offset-.12)<1e-9); // settings do not move existing clips
   assert.equal(checkedLayout({...layout,editRate:"30.1"}),null);
   assert.equal(checkedLayout({...layout,snapFrames:"true"}),null);
+});
+
+test("timeline viewport zoom, pan and centering preserve bounded time coordinates",()=>{
+  assert.deepEqual(plain(viewWindow(100,4,30)),{start:30,end:55,span:25,maxStart:75});
+  assert.deepEqual(plain(viewWindow(100,4,99)),{start:75,end:100,span:25,maxStart:75});
+  assert.deepEqual(plain(centeredView(100,4,50)),{start:37.5,end:62.5,span:25,maxStart:75});
+  assert.equal(centeredView(100,4,0).start,0);
+  assert.equal(centeredView(100,4,100).start,75);
+  assert.equal(viewWindow(.2,64,5).span,.2);
+  assert.equal(viewWindow(100,3,7).span,100);
+  assert.equal(viewWindow(NaN,4,0).span,0);
+  assert.equal(viewWindow(350,64,-100).start,0);
+});
+test("viewport clip geometry retains fade proportions and bounded ruler ticks",()=>{
+  const v=viewWindow(100,4,30);
+  assert.deepEqual(plain(viewClip(25,10,v)),{left:-20,width:40});
+  assert.deepEqual(plain(viewClip(50,20,v)),{left:80,width:80});
+  assert.equal(viewClip(20,10,v),null);
+  assert.equal(viewClip(55,1,v),null);
+  assert.equal(viewClip(30,0,v),null);
+  const ticks=Array.from(viewTicks(v));
+  assert(ticks.length>0&&ticks.length<=12);
+  assert(ticks.every(t=>t.at>=v.start&&t.at<=v.end&&t.left>=0&&t.left<=100));
+  assert.equal(viewTicks(viewWindow(0,1)).length,0);
+  assert(viewTicks(viewWindow(86400,64,80000)).length<=12);
 });
