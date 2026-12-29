@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const html = fs.readFileSync(path.join(__dirname,"../plugins/reference-media/media.html"),"utf8");
 const script = html.match(/<script id="transport-model">([\s\S]*?)<\/script>/)[1];
-const {ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,splitPlan,sourcePlan,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedNote,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,splitPlan,sourcePlan,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedNote,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
+const {ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,splitPlan,sourcePlan,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedNote,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,channelRoutes,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,splitPlan,sourcePlan,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedNote,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,channelRoutes,outputChannels,exportOtio,readOtio})");
 test("seek, pause and variable speed do not jump",()=>{
   const clock=new ReferenceClock();
   clock.seek(30,0);clock.play(5);
@@ -354,4 +354,32 @@ test("rehearsal ranges preserve endpoints, reject malformed notes and keep legac
   assert.deepEqual(plain(readOtio(doc,[{name:clip.name,size:clip.size,video:false,duration:5}])).notes,layout.notes);
   doc.metadata.lumora.notes[1].end=2;
   assert.throws(()=>readOtio(doc,[{name:clip.name,size:clip.size,video:false,duration:5}]));
+});
+
+test("equal-power envelopes preserve summed squared gain and schedule bounded seek ramps",()=>{
+  for(let i=0;i<=100;i++){
+    const t=i/100,a=fadeLevel(1+t,2,0,1,"linear","equal-power"),b=fadeLevel(t,2,1,0,"equal-power","linear");
+    assert(Math.abs(a*a+b*b-1)<1e-12);
+  }
+  const points=fadePlan(.25,2,1,1,2,100,"equal-power","equal-power");
+  assert(Math.abs(points[0].level-Math.sin(Math.PI/8))<1e-12);
+  assert(points.length<=66);assert.equal(points.at(-1).at,100.875);assert.equal(points.at(-1).level,0);
+  assert(points.every((p,i)=>!i||p.at>points[i-1].at));
+  assert.equal(fadePlan(0,2,1,1,1,0,"bogus"),null);
+});
+test("explicit discrete channel maps preserve order, mute channels and reject invalid routes",()=>{
+  const plain=v=>JSON.parse(JSON.stringify(v));
+  assert.deepEqual(plain(channelRoutes({route:1,channels:4,routeMap:[4,0,1,7]})),[4,0,1,7]);
+  assert.equal(outputChannels([{route:1,channels:4,routeMap:[4,0,1,7]}],8),7);
+  for(const routeMap of [[1,1],[0,0],[1,17],[1],["1",2],[]])assert.equal(channelRoutes({route:1,channels:2,routeMap}),null);
+  assert.equal(outputChannels([{route:1,channels:2,routeMap:[1,8]}],2),null);
+  const a={name:"a.wav",size:5,video:false,offset:0,volume:1,muted:false,trimIn:0,trimOut:2,lane:1,clipId:1,fadeIn:0,fadeOut:.5,fadeOutCurve:"equal-power",routeMap:[2,1]};
+  const b={...a,name:"b.wav",clipId:2,offset:1.5,fadeIn:.5,fadeOut:0,fadeInCurve:"equal-power",crossfadeFrom:1};
+  const layout={tracks:[a,b],notes:[]};
+  const checked=checkedLayout(layout);
+  assert.deepEqual(plain(checked.tracks[0].routeMap),[2,1]);assert.equal(checked.tracks[1].fadeInCurve,"equal-power");
+  assert.equal(checkedLayout({tracks:[a,{...b,fadeInCurve:"linear"}],notes:[]}),null);
+  assert.equal(checkedLayout({tracks:[{...a,routeMap:[1,1]}],notes:[]}),null);
+  const solo={...a,fadeOut:.5};const doc=exportOtio({tracks:[solo],notes:[]},[2]);
+  const restored=readOtio(doc,[{...solo,duration:2}]);assert.deepEqual(plain(restored.tracks[0].routeMap),[2,1]);assert.equal(restored.tracks[0].fadeOutCurve,"equal-power");
 });
