@@ -25,7 +25,7 @@
 <div class="row">
   <label>Fixture <select id="fixture"></select></label>
   <label>First cell <input id="first" type="number" min="0" value="0"></label>
-  <label>Count <input id="count" type="number" min="1" max="2048" value="1"></label>
+  <label>Count <input id="count" type="number" min="1" max="4096" value="1"></label>
   <label>Columns <input id="columns" type="number" min="1" value="1"></label>
   <button id="append">Add strip/grid</button><label>Add local image layer <input id="image" type="file" accept="image/png,image/jpeg,image/webp"></label>
 </div>
@@ -123,10 +123,10 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     if(workerPending!==null&&(dist?.token!==workerPending||active))workerPending=null;
     const connecting=workerPending!==null;
     $("distributedControls").hidden=$("renderer").value!=="distributed"&&!dist?.required;
-    $("count").max=$("renderer").value==="distributed"?"2048":"1024";
+    $("count").max=$("renderer").value==="distributed"?"4096":"1024";
     for(const id of ["workerAddress","workerPort","workerFingerprint","workerToken","addWorker","clearWorkers"])$(id).disabled=active||connecting;
-    $("workerDraftStatus").textContent=workerDraft.length?workerDraft.map(w=>w.address+":"+w.port).join(" · "):"Add 2–8 paired workers (session only).";
-    $("startWorkers").disabled=!validated()||!dist?.required||!dist.token||active||connecting||workerDraft.length<2||workerDraft.length>shows.pixels;
+    $("workerDraftStatus").textContent=workerDraft.length?workerDraft.map(w=>w.address+":"+w.port).join(" · "):"Add "+Math.max(2,Math.ceil((shows?.pixels??0)/1024))+"–8 paired workers (session only).";
+    $("startWorkers").disabled=!validated()||!dist?.required||!dist.token||active||connecting||workerDraft.length<Math.max(2,Math.ceil(shows.pixels/1024))||workerDraft.length>shows.pixels;
     $("stopWorkers").disabled=!active&&!connecting;
     $("distributedStatus").textContent=connecting?"Connecting…":dist?.error??(dist?.ready?
       dist.workers.map(w=>w.address+":"+w.port+" · "+w.renderer.toUpperCase()+" · "+w.pixels+" pixels").join(" | ")+" · "+dist.frame_ms+" ms":
@@ -374,7 +374,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       const mapping=JSON.parse(editor.value), f=shows?.rig.find(f=>f.id===$("fixture").value);
       if(!f)throw Error("Choose a patched RGB fixture first");
       const first=Number($("first").value), count=Number($("count").value), columns=Number($("columns").value);
-      if(!Number.isInteger(first)||!Number.isInteger(count)||!Number.isInteger(columns)||first<0||count<1||count>(mapping.renderer==="distributed"?2048:1024)||columns<1||columns>count)throw Error("Invalid cell range or column count");
+      if(!Number.isInteger(first)||!Number.isInteger(count)||!Number.isInteger(columns)||first<0||count<1||count>(mapping.renderer==="distributed"?4096:1024)||columns<1||columns>count)throw Error("Invalid cell range or column count");
       if(first===0&&(!f.whole||count!==1))throw Error("Whole fixture mapping needs an RGB fixture and count 1");
       if(first>0&&Array.from({length:count},(_,i)=>first+i).some(n=>!f.cells.includes(n)))throw Error("One or more cells have no supported RGB channels");
       if(!Array.isArray(mapping.strips))throw Error("Mapping needs a strips array");

@@ -27,7 +27,7 @@ else:
 
 VERSION = 1
 MAX_WORKERS = 8
-MAX_PIXELS = 2048
+MAX_PIXELS = 4096
 MAX_SHARD = 1024
 MAX_HEADER = 128 * 1024
 POINT = struct.Struct("!3dBB")
@@ -74,6 +74,8 @@ def request(raw, token, count):
         return None
     if set(raw) != {"token", "workers"} or not isinstance(raw["workers"], list) or not 2 <= len(raw["workers"]) <= min(MAX_WORKERS, count):
         raise ValueError("distributed rendering needs 2–8 workers with nonempty shards")
+    # No worker may receive more pixels than its bounded shard renderer.
+    shards(count, len(raw["workers"]))
     endpoints = []
     for value in raw["workers"]:
         if not isinstance(value, dict) or set(value) != {"address", "port", "fingerprint", "token"}:
@@ -135,7 +137,8 @@ def valid_colours(rows, count):
 
 
 def shards(count, worker_count):
-    if not 2 <= worker_count <= min(MAX_WORKERS,count) or count > MAX_PIXELS:
+    if (not 2 <= worker_count <= min(MAX_WORKERS,count) or count > MAX_PIXELS
+            or count > worker_count * MAX_SHARD):
         raise ValueError("invalid distributed shard count")
     return tuple((i*count//worker_count,(i+1)*count//worker_count) for i in range(worker_count))
 

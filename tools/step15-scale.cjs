@@ -1,4 +1,5 @@
-// Dry acceptance: 1024 local or 2048 distributed RGBW cells, atomic values and release.
+// Dry acceptance: 1024 local or 4096 distributed RGBW cells, atomic values and release.
+// A full distributed frame and its release must exceed the legacy 256 KiB line limit.
 // This does not open a DMX/sACN/Art-Net output socket.
 const assert=require("node:assert/strict"),fs=require("node:fs"),os=require("node:os"),path=require("node:path"),net=require("node:net");
 const {spawn,spawnSync}=require("node:child_process"),crypto=require("node:crypto");
@@ -11,11 +12,18 @@ async function main(){
   const base="http://127.0.0.1:"+port,home=fs.mkdtempSync(path.join(os.tmpdir(),"lumora-pixel-scale-"));
   const rig=path.join(home,"rig"),profile=path.join(home,"profiles","profile.json"),show=path.join(home,"show.json");
   fs.mkdirSync(rig);fs.mkdirSync(path.dirname(profile));const write=(file,data)=>fs.writeFileSync(file,JSON.stringify(data));
-  const cells=128, strips=distributed?16:8, names=["cyan","magenta","yellow","white"];
+  const cells=128, strips=distributed?32:8, names=["cyan","magenta","yellow","white"];
   const attributes=Array.from({length:cells},(_,i)=>names.map((name,j)=>({name:name+"."+(i+1),coarse:i*4+j+1,fine:null,default:0}))).flat();
   const inverted=attributes.filter(a=>!a.name.startsWith("white.")).map(a=>a.name);
   write(profile,{manufacturer:"Synthetic",model:"128 RGBW cells",mode:"scaled dry test",channels:512,inverted,dimmed:attributes.map(a=>a.name),attributes});
-  const ids=Array.from({length:strips},(_,i)=>distributed?"s"+(i+1):"synthetic-strip-"+(i+1));
+  const ids=Array.from({length:strips},(_,i)=>"synthetic-strip-"+String(i+1).padStart(2,"0"));
+  if(distributed){
+    const keys=ids.flatMap(id=>attributes.map(a=>[id,a.name]));
+    const full=keys.map(([id,name])=>[id,name,65535]);
+    const bytes=record=>Buffer.byteLength(JSON.stringify(record)+"\n");
+    assert(bytes({Set:{values:full,gone:[]}})>256*1024,"test must require a batched Set");
+    assert(bytes({Set:{values:[],gone:keys}})>256*1024,"test must require a batched release");
+  }
   write(path.join(rig,"patch.json"),ids.map((fixture,i)=>({fixture,universe:i+1,address:1,channels:512})));
   write(path.join(rig,"fixtures.json"),Object.fromEntries(ids.map((id,i)=>[id,i+1])));
   write(path.join(rig,"cues.json"),[]);write(show,{cues:[],groups:{},presets:{},pages:[{id:"test",name:"Scale",parts:[{type:"plugin:pixelmap/map",x:0,y:0,w:740,h:620}]}]});
@@ -30,7 +38,7 @@ async function main(){
       const result=spawnSync("openssl",["req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=Lumora-scale-test","-keyout",key,"-out",cert],{stdio:"ignore"});
       assert.equal(result.status,0,"create local test certificate");
       const fingerprint=new crypto.X509Certificate(fs.readFileSync(cert)).fingerprint256.replaceAll(":","").toLowerCase();
-      for(let i=0;i<2;i++){
+      for(let i=0;i<4;i++){
         const port=await freePort(),token=crypto.randomBytes(32).toString("hex");
         const worker=spawn("python3",[path.join(root,"plugins/pixelmap/render_worker.py"),"--bind","127.0.0.1","--port",String(port),"--cert",cert,"--key",key],{env:{...process.env,LUMORA_PIXEL_WORKER_TOKEN:token},stdio:["ignore","pipe","inherit"]});
         workers.push({process:worker,endpoint:{address:"127.0.0.1",port,fingerprint,token}});
@@ -57,26 +65,41 @@ async function main(){
       assert(ready.renderer.pending);
       await send({_session_workers:{token:ready.distributed.token,workers:workers.map(w=>w.endpoint)},_session_arm:null});
       ready=await eventually(async()=>{const s=await status();if(s?.distributed?.error)throw Error(s.distributed.error);return s?.distributed?.ready&&!s.armed&&s;},"distributed TLS workers ready");
-      assert.deepEqual(ready.distributed.workers.map(w=>w.pixels),[1024,1024]);
+      assert.deepEqual(ready.distributed.workers.map(w=>w.pixels),[1024,1024,1024,1024]);
       console.log("Distributed ready; shard frame:",ready.distributed.frame_ms,"ms");
     }
     console.log("Mapping ready");assert.equal(ready.preview.length,512);assert.equal(ready.preview.at(-1)[0],1);
     const expected=[0,32767,65535,16384];
+    const armStarted=performance.now();
     await send({_session_arm:ready.arm});
     const accepted=await eventually(async()=>{
       const s=await state(),p=s.parts?.pixelmap?.shows;
       if(distributed&&p?.distributed?.error)throw Error(p.distributed.error);
-      return p?.armed&&s.units.every(u=>u.cells.length===cells&&u.cells.every(c=>names.every((name,j)=>c.levels[name]===expected[j])))&&s;
+      return p?.armed&&s.units.length===strips&&s.units.every(u=>u.cells.length===cells&&u.cells.every(c=>names.every((name,j)=>c.levels[name]===expected[j])))&&s;
     },"atomic values accepted by dry engine");
-    console.log("Output accepted");assert.equal(accepted.sending,false);
+    console.log("Output accepted after",Math.round(performance.now()-armStarted),"ms (UI polling + dry engine, not frame throughput)");assert.equal(accepted.sending,false);
+    const releaseStarted=performance.now();
     if(distributed){
       assert(workers[0].process.kill(),"terminate first worker");
       console.log("Worker terminated");
       let observed=0;
-      await eventually(async()=>{const s=await status();if(observed++%10===0)console.log("After worker loss:",s?{armed:s.armed,ready:s.distributed?.ready,error:s.distributed?.error,rotated:s.distributed?.token!==ready.distributed.token}:null);return s?.distributed?.error&&!s.armed&&s.distributed.token!==ready.distributed.token;},"worker failure invalidates pairing and arm");
-      console.log("Pairing invalidated");
+      await eventually(async()=>{const s=await status();if(observed++%10===0)console.log("After worker loss:",s?{armed:s.armed,ready:s.distributed?.ready,error:s.distributed?.error,rotated:s.distributed?.token!==ready.distributed.token}:null);return s?.distributed&&!s.armed&&!s.distributed.ready&&s.distributed.token!==ready.distributed.token&&s.arm!==ready.arm;},"worker failure invalidates pairing and arm");
+      console.log("Pairing and arm invalidated");
     }else await send({_session_arm:null});
-    await eventually(async()=>{const s=await state();return !s.parts?.pixelmap?.shows?.armed&&s.units.every((u,i)=>u.cells.length===cells&&u.cells.every((c,j)=>names.every(name=>c.levels[name]===before[i][j][name])));},"all keys released to underlying mix");
+    await eventually(async()=>{const s=await state();return !s.parts?.pixelmap?.shows?.armed&&s.units.length===strips&&s.units.every((u,i)=>u.cells.length===cells&&u.cells.every((c,j)=>names.every(name=>c.levels[name]===before[i][j][name])));},"all keys released to underlying mix");
+    console.log("Output released after",Math.round(performance.now()-releaseStarted),"ms (UI polling + dry engine)");
+    if(distributed){
+      // An obsolete arm may never revive either a failed or disconnected worker session.
+      await send({_session_arm:ready.arm});
+      for(let i=0;i<3;i++){
+        await wait(300);
+        const s=await state(),p=s.parts?.pixelmap?.shows;
+        assert(p&&!p.armed&&!p.distributed.ready&&p.arm!==ready.arm);
+        assert.equal(s.units.length,strips);
+        assert(s.units.every((u,j)=>u.cells.length===cells&&u.cells.every((c,k)=>names.every(name=>c.levels[name]===before[j][k][name]))));
+      }
+    }
+    assert.equal((await state()).sending,false);
     console.log("Step 15 scaled dry acceptance passed: "+cells*strips+" RGBW cells, "+cells*strips*4+" values, "+strips+" universes; no physical output.");
   }catch(error){
     const pluginLog=path.join(home,"plugins","pixelmap.log");

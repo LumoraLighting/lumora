@@ -27,7 +27,11 @@ MAX_KEYS = 4096
 MAX_DISTRIBUTED_PIXELS = distributed.MAX_PIXELS
 MAX_DISTRIBUTED_KEYS = MAX_DISTRIBUTED_PIXELS * 4
 DISTRIBUTED_SETTINGS_RESERVE = 2200
-MAX_PACKET = 240 * 1024  # wire limit is 256 KiB
+MAX_PACKET = 240 * 1024  # each wire line limit is 256 KiB
+MAX_BATCH_ROWS = 32768
+MAX_BATCH_BYTES = 2 * 1024 * 1024
+MAX_LOGICAL_BYTES = 1800 * 1024  # reserve room for all batch headers
+BATCH_CHUNK_ROWS = 4096
 MAX_LAYERS = 16
 MAX_STRIPS = 32
 STREAM_SIDE = 16
@@ -557,6 +561,11 @@ def compose_linear(layers, positions, linear, seconds, source, compositor=None):
         rows = procedural_rows(layers, positions, seconds)
         media = media_rows(layers, positions, linear, source)
         result = compositor.compose(rows, media, source) if media is not None else compositor.compose(rows)
+    elif all(layer.kind == "solid" and layer.mask is None for layer in layers):
+        # A maskless solid stack is spatially and colour-space independent.
+        # This preserves exact CPU arithmetic and avoids identical per-pixel work.
+        colour = compose_cpu(layers,False,(0.,0.,0.),True,seconds,None)
+        result = [colour if inside else (0.,0.,0.,0.) for _,inside in positions]
     else:
         result = [compose_cpu(layers, flag, xyz, inside, seconds, source)
                   for flag, (xyz, inside) in zip(linear, positions)]
@@ -638,9 +647,43 @@ def packet(new, previous):
     rows = [[*key, value] for key, value in sorted(new.items()) if previous.get(key) != value]
     gone = [list(key) for key in sorted(previous.keys() - new.keys())]
     message = {"Set": {"values": rows, "gone": gone}}
-    if len(json.dumps(message, separators=(",", ":")).encode()) >= MAX_PACKET:
-        raise ValueError("mapping exceeds a single atomic wire transaction")
+    if (len(rows)+len(gone)>MAX_BATCH_ROWS
+            or len(json.dumps(message, separators=(",", ":")).encode())>MAX_LOGICAL_BYTES):
+        raise ValueError("mapping exceeds a bounded atomic Set batch")
     return message
+
+
+def batch_records(message, job):
+    """Split one logical Set into bounded, ordered connection-local records.
+    Preflight every record before sending a Begin; no subset is ever committed.
+    """
+    values,gone=message["Set"]["values"],message["Set"]["gone"]
+    if not 0<len(values)+len(gone)<=MAX_BATCH_ROWS:
+        raise ValueError("invalid Set batch row count")
+    records=[{"SetBatch":{"Begin":{"id":job,"values":len(values),"gone":len(gone)}}}]
+    chunk={"values":[],"gone":[]}
+    size=0
+    def flush():
+        nonlocal chunk,size
+        if chunk["values"] or chunk["gone"]:
+            records.append({"SetBatch":{"Chunk":{"id":job,"sequence":len(records)-1,**chunk}}})
+            chunk={"values":[],"gone":[]}
+            size=0
+    for name in ("values","gone"):
+        for row in message["Set"][name]:
+            cost=len(json.dumps(row,separators=(",",":")).encode())+1
+            if cost>=MAX_PACKET-256:
+                raise ValueError("Set batch row exceeds line budget")
+            if size+cost>=MAX_PACKET-256 or sum(map(len,chunk.values()))>=BATCH_CHUNK_ROWS:
+                flush()
+            chunk[name].append(row)
+            size+=cost
+    flush()
+    records.append({"SetBatch":{"Commit":{"id":job}}})
+    sizes=[len(json.dumps(record,separators=(",",":")).encode())+1 for record in records]
+    if max(sizes)>=MAX_PACKET or sum(sizes)>MAX_BATCH_BYTES:
+        raise ValueError("Set batch exceeds wire budget")
+    return records
 
 
 class TrackingReceiver:
@@ -937,9 +980,14 @@ class Session:
                 self.plan = make_plan(mapping, rig)
                 self.source.parse = (media_ingest.validate_frame if self.plan.stream_input == "tcp"
                                      else lambda raw: parse_raster(raw, STREAM_SIDE))
-                # Validate the largest normal packet before enabling output.
-                keys, _ = render(self.plan, 0)
-                packet(dict.fromkeys(keys, 65535), {})
+                # Preflight the largest possible full frame and its release.
+                # A pixel key is known without rendering a throwaway CPU frame.
+                keys = {(pixel.unit, channel):65535 for pixel in self.plan.pixels
+                        for channel in pixel.channels if channel is not None}
+                whole = packet(keys, {})
+                for message in (whole,packet({},keys)):
+                    if len(json.dumps(message,separators=(",",":")).encode())>=MAX_PACKET:
+                        batch_records(message,2**64-1)
                 self.select_renderer()
                 if self.plan.renderer == "distributed":
                     self.distributed_token = self.token()
@@ -1046,7 +1094,8 @@ class Engine:
         address = json.loads(raw)
         self.socket = socket.create_connection(("127.0.0.1", address["port"]), timeout=2)
         self.connection = self.socket.makefile("rb")
-        self.say({"lumora": 39, "key": address["key"]})
+        self.batch_id = 0
+        self.say({"lumora": 40, "key": address["key"]})
 
     def say(self, value):
         self.socket.sendall((json.dumps(value, separators=(",", ":")) + "\n").encode())
@@ -1057,6 +1106,16 @@ class Engine:
         if "Ok" not in answer:
             raise ConnectionError("engine rejected pixel mapping request")
         return answer["Ok"]
+
+    def set_atomic(self, message):
+        if len(json.dumps(message,separators=(",",":")).encode()) < MAX_PACKET:
+            return self.say(message)
+        self.batch_id += 1
+        records = batch_records(message,self.batch_id)
+        # If any stage fails, main exits and closes the engine connection;
+        # every previously accepted pixel value is then released by the engine.
+        for record in records:
+            self.say(record)
 
     def close(self):
         self.connection.close()
@@ -1079,7 +1138,7 @@ def main():
                 next_poll = now + .2
             msg, wanted, status = session.step(settings, rig, now)
             if msg["Set"]["values"] or msg["Set"]["gone"]:
-                engine.say(msg)
+                engine.set_atomic(msg)
                 session.accepted(wanted)
             if now >= next_show:
                 engine.say({"Show": status})

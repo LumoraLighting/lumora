@@ -655,8 +655,8 @@ impl Stage {
         values: Vec<(String, String, u16)>,
         gone: Vec<(String, String)>,
     ) -> Result<Answer, String> {
-        for (unit, attribute, _) in &values {
-            let can = self.playback.can_set(unit, attribute);
+        for (unit, attribute, value) in &values {
+            let can = self.playback.can_set_value(unit, attribute, *value);
             can.map_err(|e| format!("{unit} {attribute}: {e}"))?;
         }
         self.drawn = None;

@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lumora_engine::client::Client;
-use lumora_engine::wire::{Answer, Ask, Do, Edit, Follow, News, Plugins, Request, Topic};
+use lumora_engine::wire::{Answer, Ask, Do, Edit, Follow, News, Plugins, Request, SetBatch, Topic};
 
 mod common;
 use common::{Desk, Stage, DIMMER};
@@ -29,6 +29,120 @@ fn dim(v: u16) -> Request {
     Request::Set {
         values: vec![("iforte-ltx-01".into(), "dimmer".into(), v)],
         gone: vec![],
+    }
+}
+
+/// This test uses the dry engine (no physical/synthetic network DMX output).
+#[test]
+fn staged_plugin_values_appear_only_at_complete_commit() {
+    let stage = Stage::new("batch set dry");
+    let mut desk = Desk::open(stage.play("a.json", &[]));
+    desk.say(SHOW);
+    // Plugin commands are ordered after SHOW. A manual cue has no scheduled
+    // "next cue" text, so never wait for that unbounded stdout marker.
+    desk.say("plugin observer\nplugin batch values\n");
+    let join_ready = |name| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match Client::join(&file(&stage, name)) {
+                Ok(client) => break client,
+                Err(why) => {
+                    assert!(Instant::now() < deadline, "plugin {name} not ready: {why}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    };
+    let observer = join_ready("observer");
+    let setter = join_ready("batch");
+    let begin = |id, values, gone| Request::SetBatch(SetBatch::Begin { id, values, gone });
+    let chunk = |id, sequence, fixture: &str, value| {
+        Request::SetBatch(SetBatch::Chunk {
+            id,
+            sequence,
+            values: vec![(fixture.into(), "dimmer".into(), value)],
+            gone: vec![],
+        })
+    };
+    let commit = |id| Request::SetBatch(SetBatch::Commit { id });
+    let read = || {
+        let Answer::Values { plain, .. } = observer.request(&Request::Ask(Ask::Values)).unwrap()
+        else {
+            panic!("no values")
+        };
+        (
+            plain.get("iforte-ltx-01", "dimmer"),
+            plain.get("iforte-ltx-02", "dimmer"),
+        )
+    };
+    let before = read();
+    assert_eq!(before, (Some(65535), Some(65535)), "cue 1 was not loaded");
+    assert!(observer.request(&begin(1, 2, 0)).is_err());
+    setter.request(&begin(1, 2, 0)).unwrap();
+    setter
+        .request(&chunk(1, 0, "iforte-ltx-01", 10000))
+        .unwrap();
+    assert_eq!(read(), before);
+    assert!(setter.request(&commit(1)).is_err());
+    assert_eq!(read(), before);
+    setter.request(&begin(2, 2, 0)).unwrap();
+    setter
+        .request(&chunk(2, 0, "iforte-ltx-01", 10000))
+        .unwrap();
+    setter.request(&chunk(2, 1, "not-patched", 20000)).unwrap();
+    assert!(setter.request(&commit(2)).is_err());
+    assert_eq!(read(), before);
+    setter.request(&begin(3, 2, 0)).unwrap();
+    setter
+        .request(&chunk(3, 0, "iforte-ltx-01", 10000))
+        .unwrap();
+    setter
+        .request(&chunk(3, 1, "iforte-ltx-02", 20000))
+        .unwrap();
+    assert_eq!(read(), before);
+    setter.request(&commit(3)).unwrap();
+    assert_eq!(read(), (Some(10000), Some(20000)));
+    // A batch can release all keys at one commit as well.
+    setter.request(&begin(4, 0, 2)).unwrap();
+    setter
+        .request(&Request::SetBatch(SetBatch::Chunk {
+            id: 4,
+            sequence: 0,
+            values: vec![],
+            gone: vec![
+                ("iforte-ltx-01".into(), "dimmer".into()),
+                ("iforte-ltx-02".into(), "dimmer".into()),
+            ],
+        }))
+        .unwrap();
+    assert_eq!(read(), (Some(10000), Some(20000)));
+    setter.request(&commit(4)).unwrap();
+    assert_eq!(read(), before);
+    // Disconnect before commit cannot introduce a partial new frame, and the
+    // normal connection teardown releases previously accepted plugin values.
+    setter.request(&dim(30000)).unwrap();
+    assert_eq!(read(), (Some(30000), before.1));
+    setter.request(&begin(5, 2, 0)).unwrap();
+    setter
+        .request(&chunk(5, 0, "iforte-ltx-02", 40000))
+        .unwrap();
+    assert_eq!(read(), (Some(30000), before.1));
+    drop(setter);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while read() != before {
+        assert!(Instant::now() < deadline, "plugin values not released");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(observer);
+    desk.say("q!\n");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = desk.child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "dry desk did not quit");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
