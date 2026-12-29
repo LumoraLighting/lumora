@@ -124,6 +124,39 @@ async function main(){
     assert(await page.evaluate(()=>{const v=viewport(),pos=clock.at(now());return pos>=v.start&&pos<=v.end&&Math.abs(frameSnap(pos,editingRate())-pos)<1e-9;}));
     await page.locator("#viewZoom").selectOption("1");assert.equal(await page.evaluate(()=>viewport().start),0);
     await button("Remove all").click();assert.equal(await page.locator("audio,video").count(),0);
+    // Repeated source instances: split, duplicate, save, reopen with one file,
+    // OTIO interchange, and prepared playback without reselecting each clip.
+    await page.locator("#snapFrames").uncheck();await page.locator("#editRate").selectOption("25");
+    await page.locator("#files").setInputFiles({name:"One source.wav",mimeType:"audio/wav",buffer:silence()});
+    await page.waitForFunction(()=>tracks.length===1&&Number.isFinite(tracks[0].media.duration));
+    await edit("Audio fade in",.2);await edit("Audio fade out",.2);
+    await seek(.1);assert(await button("Split at playhead").isDisabled());
+    await seek(1);await button("Split at playhead").click();
+    await page.waitForFunction(()=>tracks.length===2&&tracks.every(t=>Number.isFinite(t.media.duration)));
+    const portions=await page.evaluate(()=>tracks.map(t=>[t.offset,t.trimIn,t.trimOut,t.fadeIn,t.fadeOut]));
+    assert.deepEqual(portions,[[0,0,1,.2,0],[1,1,null,0,.2]]);
+    assert(await page.evaluate(()=>tracks[0].file===tracks[1].file));
+    await button("Duplicate after lane").first().click();
+    await page.waitForFunction(()=>tracks.length===3&&tracks.every(t=>Number.isFinite(t.media.duration)));
+    assert.equal(await spin("Track offset").nth(2).inputValue(),"2");
+    await button("Save arrangement").click();
+    const savedIds=await page.evaluate(()=>window.saved.tracks.map(t=>t.clipId));
+    assert.equal(new Set(savedIds).size,3);
+    await button("Remove all").click();
+    await page.locator("#files").setInputFiles({name:"One source.wav",mimeType:"audio/wav",buffer:silence()});
+    await page.waitForFunction(()=>tracks.length===1&&Number.isFinite(tracks[0].media.duration));
+    await button("Load saved arrangement").click();
+    await page.waitForFunction(()=>tracks.length===3&&tracks.every(t=>Number.isFinite(t.media.duration)));
+    assert.deepEqual(await page.evaluate(()=>tracks.map(t=>t.clipId)),savedIds);
+    assert(await page.evaluate(()=>tracks.every(t=>t.file===tracks[0].file)));
+    await button("Create OTIO JSON").click();await button("Apply matching OTIO clips").click();
+    assert((await page.locator("#message").textContent()).includes("Applied 3 of 3"));
+    await button("Prepare sample-aligned audio").click();
+    await page.waitForFunction(()=>document.querySelector("#audioMode").textContent.includes("Sample-aligned"));
+    await seek(0);await button("Play").click();
+    await page.waitForFunction(()=>scheduled.length===3&&clock.running);
+    await button("Pause").click();await button("Leave prepared audio").click();
+    await button("Remove all").click();assert.equal(await page.locator("audio,video").count(),0);
     assert.deepEqual(errors,[]);
     console.log("Reference-media browser smoke passed (silent media, mocked local show settings).");
   }finally{await browser.close();}

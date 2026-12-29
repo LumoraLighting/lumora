@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const html = fs.readFileSync(path.join(__dirname,"../plugins/reference-media/media.html"),"utf8");
 const script = html.match(/<script id="transport-model">([\s\S]*?)<\/script>/)[1];
-const {ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
+const {ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,splitPlan,sourcePlan,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,frameIndex,frameTime,frameSnap,boundedFrame,stepFrame,viewWindow,centeredView,viewClip,viewTicks,splitPlan,sourcePlan,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
 test("seek, pause and variable speed do not jump",()=>{
   const clock=new ReferenceClock();
   clock.seek(30,0);clock.play(5);
@@ -282,4 +282,34 @@ test("viewport clip geometry retains fade proportions and bounded ruler ticks",(
   assert(ticks.every(t=>t.at>=v.start&&t.at<=v.end&&t.left>=0&&t.left<=100));
   assert.equal(viewTicks(viewWindow(0,1)).length,0);
   assert(viewTicks(viewWindow(86400,64,80000)).length<=12);
+});
+
+test("split preserves source time and original fade envelope across the boundary",()=>{
+  const t={duration:20,offset:10,trimIn:2,trimOut:12,fadeIn:2,fadeOut:3};
+  const split=splitPlan(t,15);
+  assert.deepEqual(plain(split),{left:{trimOut:7,fadeOut:0},right:{offset:15,trimIn:7,trimOut:12,fadeIn:0,fadeOut:3}});
+  for(const time of [10,11,14,15,16,19.5]){
+    const part=time<15?{...t,...split.left}:{...t,...split.right};
+    assert.equal(clipAt(time,t.offset,t.duration,t.trimIn,t.trimOut).time,clipAt(time,part.offset,part.duration,part.trimIn,part.trimOut).time);
+    const original=clipRange(t.duration,t.trimIn,t.trimOut),newRange=clipRange(part.duration,part.trimIn,part.trimOut);
+    assert.equal(fadeLevel(time-t.offset,original.length,t.fadeIn,t.fadeOut),fadeLevel(time-part.offset,newRange.length,part.fadeIn,part.fadeOut));
+  }
+  assert.equal(splitPlan(t,11),null);assert.equal(splitPlan(t,18),null);
+  assert.equal(splitPlan(t,10),null);assert.equal(splitPlan(t,20),null);
+  assert.equal(splitPlan({...t,offset:NaN},15),null);
+  assert(splitPlan({...t,trimOut:null,fadeOut:0},15));
+});
+test("one local source can restore multiple distinct clip identities and OTIO ranges",()=>{
+  const a={name:"Silence.wav",size:5,video:false,offset:0,volume:.7,muted:false,lane:1,trimIn:0,trimOut:1,fadeIn:.25,fadeOut:0,clipId:11};
+  const b={...a,offset:1,trimIn:1,trimOut:2,fadeIn:0,fadeOut:.25,clipId:12};
+  const c={...a,offset:3,clipId:13};
+  const layout={tracks:[a,b,c],notes:[]};
+  const source={name:a.name,size:a.size,video:false,duration:2};
+  const plan=sourcePlan(layout,[source]);assert.equal(plan.length,3);assert(plan.every(item=>item.source===source));
+  assert.equal(sourcePlan(layout,[]),null);assert.equal(sourcePlan(layout,[source,{...source}]),null);
+  assert.equal(sourcePlan(layout,[{...source,duration:1.5}]),null);
+  assert.equal(checkedLayout({tracks:[a,{...b,clipId:11}],notes:[]}),null);
+  const otio=exportOtio(layout,[2,2,2]);assert.deepEqual(plain(readOtio(otio,[source])),plain(checkedLayout(layout)));
+  assert.equal(sourcePlan({tracks:[a,{...b,offset:.5}],notes:[]},[source]),null);
+  assert.equal(checkedLayout({tracks:[{...a,clipId:undefined}],notes:[]}).tracks[0].clipId,1);
 });
