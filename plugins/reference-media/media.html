@@ -16,8 +16,13 @@
   #notes button {text-align:left;}
   #arrangement {display:grid;gap:3px;max-height:140px;overflow:auto;min-height:0;}
   .laneRow {display:grid;grid-template-columns:68px minmax(0,1fr);align-items:center;gap:4px;}
+  #arrangementPanel {min-width:0;display:grid;gap:4px;}
+  #viewPan {flex:1;max-width:none;min-width:90px;}
+  .timeRuler {height:24px;position:relative;overflow:hidden;background:#191f23;border:1px solid var(--line);border-radius:3px;cursor:crosshair;}
+  .timeTick {position:absolute;top:0;bottom:0;border-left:1px solid #66717a;color:#ddd;padding-left:3px;font-size:10px;white-space:nowrap;pointer-events:none;}
   .clipLane {height:22px;position:relative;background:#141414;border:1px solid var(--line);border-radius:3px;overflow:hidden;}
   .clipBlock {position:absolute;height:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:#26596c;color:#fff;text-align:left;cursor:grab;touch-action:none;min-width:3px;padding:0 4px;font-size:11px;}
+  .clipBlock[hidden],.playline[hidden] {display:none;}
   .playline {position:absolute;height:100%;width:1px;background:#ffca88;pointer-events:none;z-index:2;}
   .spectrum {height:42px;width:100%;background:#141414;}
   .analysis {display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
@@ -40,7 +45,13 @@
   <div class="row"><button id="exportOtio">Create OTIO JSON</button><button id="importOtio">Apply matching OTIO clips</button><label>Open OTIO JSON <input id="otioFile" type="file" accept=".otio,.json,application/json"></label></div>
   <textarea id="otioText" aria-label="OTIO JSON" placeholder="Copy exported text into an .otio file, or paste supported OTIO JSON here. Select corresponding media locally before applying."></textarea>
 </details>
-<div id="arrangement" aria-label="Track arrangement"></div><div id="tracks"></div>
+<section id="arrangementPanel">
+  <div class="row"><label>Zoom <select id="viewZoom"><option value="1">Fit</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option><option value="16">16×</option><option value="32">32×</option><option value="64">64×</option></select></label>
+  <button id="viewLocate">Show playhead</button><label><input id="viewFollow" type="checkbox">Follow playhead</label>
+  <input id="viewPan" aria-label="Timeline viewport position" type="range" min="0" max="0" step="any" value="0">
+  <output id="viewRange" aria-label="Visible timeline range">00:00.000</output></div>
+  <div id="arrangement" aria-label="Track arrangement"></div>
+</section><div id="tracks"></div>
 <small id="message" role="status">Only files selected on this device are played. Reference transport can follow a Lumora timeline without controlling it.</small>
 <script id="transport-model">
 "use strict";
@@ -86,6 +97,38 @@ function stepFrame(seconds,rate,direction,end){
   const n=frameIndex(seconds,rate,direction===1?"floor":"ceil"),last=frameIndex(end,rate,"floor");
   if(n===null||last===null)return null;
   return frameTime(Math.max(0,Math.min(last,n+direction)),rate);
+}
+// View state is independent of the transport, arrangement and source times.
+const VIEW_ZOOMS=[1,2,4,8,16,32,64];
+function viewWindow(end,zoom,start=0){
+  if(!Number.isFinite(end)||end<=0)return {start:0,end:0,span:0,maxStart:0};
+  if(!VIEW_ZOOMS.includes(zoom))zoom=1;
+  const span=Math.min(end,Math.max(.5,end/zoom)),maxStart=end-span;
+  const left=Math.max(0,Math.min(maxStart,Number.isFinite(start)?start:0));
+  return {start:left,end:left+span,span,maxStart};
+}
+function centeredView(end,zoom,anchor){
+  const window=viewWindow(end,zoom);
+  return viewWindow(end,zoom,(Number.isFinite(anchor)?anchor:0)-window.span/2);
+}
+function viewClip(start,length,window){
+  if(!Number.isFinite(start)||!Number.isFinite(length)||length<=0||!window.span)return null;
+  if(start>=window.end||start+length<=window.start)return null;
+  // Preserve the full clip's geometry, including fade percentages. The lane
+  // clips the offscreen portion rather than resizing or moving the source.
+  return {left:(start-window.start)/window.span*100,width:length/window.span*100};
+}
+function viewTicks(window){
+  if(!window.span)return [];
+  const target=window.span/6,power=10**Math.floor(Math.log10(target));
+  const step=Math.max(.001,([1,2,5,10].find(v=>v*power>=target)??10)*power);
+  const first=Math.ceil((window.start-1e-10)/step),ticks=[];
+  for(let i=0;i<12;i++){
+    const at=(first+i)*step;
+    if(at>window.end+1e-10)break;
+    if(at>=window.start-1e-10)ticks.push({at:Math.max(window.start,at),left:(Math.max(window.start,at)-window.start)/window.span*100});
+  }
+  return ticks;
 }
 function clipRange(duration,trimIn=0,trimOut=null){
   if(!Number.isFinite(duration)||duration<=0||!Number.isFinite(trimIn)||trimIn<0||(trimOut!==null&&(!Number.isFinite(trimOut)||trimOut<=trimIn)))return null;
@@ -415,11 +458,45 @@ function stamp(seconds) {
   const make=(tag,text)=>{const e=document.createElement(tag);if(text)e.textContent=text;return e;};
   const placements=(except=null,edit={})=>tracks.map(t=>({lane:t.lane,video:t.video,offset:t.offset,duration:t.media.duration,trimIn:t.trimIn,trimOut:t.trimOut,...(t===except?edit:{})}));
   const fits=(t,edit)=>!!lanePlan(placements(t,edit));
-  let laneSignature="";
+  let laneSignature="",ruler=null,rulerKey="",viewStart=0,clipDragging=false;
+  const zoom=()=>Number($("viewZoom").value);
+  const viewport=()=>viewWindow(duration(),zoom(),viewStart);
+  function refreshView(end,position){
+    let v=viewWindow(end,zoom(),viewStart);
+    if($("viewFollow").checked&&!clipDragging&&v.span&&(position<v.start||position>v.end)){
+      v=centeredView(end,zoom(),position);
+    }
+    viewStart=v.start;
+    $("viewPan").max=String(v.maxStart);$("viewPan").value=String(v.start);
+    $("viewPan").disabled=!v.maxStart;
+    $("viewLocate").disabled=!v.span;
+    $("viewRange").textContent=stamp(v.start)+" – "+stamp(v.end);
+    if(ruler){
+      const key=JSON.stringify(v);
+      if(key!==rulerKey){
+        rulerKey=key;ruler.replaceChildren(...viewTicks(v).map(t=>{
+          const tick=make("span",stamp(t.at));tick.className="timeTick";tick.style.left=t.left+"%";return tick;
+        }));
+      }
+      ruler.disabled=followId!==null||!v.span;
+    }
+    return v;
+  }
   function drawLanes(){
     const signature=JSON.stringify(tracks.map(t=>[t.id,t.lane]));
     if(signature===laneSignature)return;
-    laneSignature=signature;const container=$("arrangement");container.replaceChildren();
+    laneSignature=signature;const container=$("arrangement");container.replaceChildren();rulerKey="";
+    const rulerRow=make("div");rulerRow.className="laneRow";rulerRow.append(make("small","Time"));
+    ruler=make("button");ruler.type="button";ruler.className="timeRuler";ruler.ariaLabel="Seek in visible timeline";
+    ruler.onclick=e=>{
+      if(followId!==null)return;
+      const v=viewport(),rect=ruler.getBoundingClientRect();
+      if(!v.span||!rect.width)return;
+      const fraction=e.detail===0?.5:Math.max(0,Math.min(1,(e.clientX-rect.left)/rect.width));
+      const next=editPosition(v.start+fraction*v.span,duration());
+      if(next!==null){clock.seek(next,now());update(true);}
+    };
+    rulerRow.append(ruler);container.append(rulerRow);
     for(const lane of [...new Set(tracks.map(t=>t.lane))].sort((a,b)=>a-b)){
       const members=tracks.filter(t=>t.lane===lane),row=make("div");row.className="laneRow";
       row.append(make("small",(members[0].video?"Video ":"Audio ")+lane));
@@ -538,12 +615,14 @@ function stamp(seconds) {
     if(prepared&&(force||(!clock.running&&scheduled.length)))rebuildPrepared();
     const position=following?clock.at(now()):Math.min(clock.at(now()),end);
     const editAt=editPosition(position,end);
-    drawLanes();
+    drawLanes();const visible=refreshView(end,position);
     for(const t of tracks){reconcile(t,position,force);drawSpectrum(t,position);const r=range(t);
-      t.block.hidden=!r;if(t.video)t.media.hidden=!clipAt(position,t.offset,t.media.duration,t.trimIn,t.trimOut).active;
-      if(r&&end){
-        t.block.style.left=(t.offset/end*100)+"%";t.block.style.width=(r.length/end*100)+"%";
-        t.line.style.left=(Math.min(position,end)/end*100)+"%";t.block.disabled=following;
+      const geo=r?viewClip(t.offset,r.length,visible):null;
+      t.block.hidden=!geo;if(t.video)t.media.hidden=!clipAt(position,t.offset,t.media.duration,t.trimIn,t.trimOut).active;
+      t.line.hidden=!visible.span||position<visible.start||position>visible.end;
+      if(!t.line.hidden)t.line.style.left=(position-visible.start)/visible.span*100+"%";
+      if(geo){
+        t.block.style.left=geo.left+"%";t.block.style.width=geo.width+"%";t.block.disabled=following;
         const left=t.fadeIn/r.length*100,right=100-t.fadeOut/r.length*100;
         t.block.style.background=t.fadeIn||t.fadeOut?"linear-gradient(90deg, #17323d 0%, #397e98 "+left+"%, #397e98 "+right+"%, #17323d 100%)":"";
       }
@@ -743,9 +822,9 @@ function stamp(seconds) {
       const next=snapping()?boundedFrame(bounded,editingRate(),86400):Math.round(bounded*100)/100;
       if(next!==null)place(next);
     };
-    block.onpointerdown=e=>{if(followId!==null)return;drag={x:e.clientX,offset:t.offset,scale:duration()/Math.max(1,t.laneElement.clientWidth)};block.setPointerCapture(e.pointerId);e.preventDefault();};
+    block.onpointerdown=e=>{if(followId!==null)return;clipDragging=true;drag={x:e.clientX,offset:t.offset,scale:viewport().span/Math.max(1,t.laneElement.clientWidth)};block.setPointerCapture(e.pointerId);e.preventDefault();};
     block.onpointermove=e=>{if(drag&&followId===null)moveOffset(drag.offset+(e.clientX-drag.x)*drag.scale);};
-    block.onpointerup=block.onpointercancel=()=>{drag=null;};
+    block.onpointerup=block.onpointercancel=block.onlostpointercapture=()=>{drag=null;clipDragging=false;};
     block.onkeydown=e=>{if(followId===null&&["ArrowLeft","ArrowRight"].includes(e.key)){
       e.preventDefault();const direction=e.key==="ArrowLeft"?-1:1;
       if(snapping()){const next=stepFrame(t.offset,editingRate(),direction,86400);if(next!==null)place(next);}
@@ -910,7 +989,16 @@ function stamp(seconds) {
     seekFramePosition(frameTime(index,editingRate()));
   };
   $("frameInput").onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();$("goFrame").click();}};
-  $("clear").onclick=()=>{detach();clock.pause(now());clock.seek(0,now());for(const t of [...tracks])remove(t);say("No local media loaded.");};
+  let priorZoom=zoom();
+  $("viewZoom").onchange=()=>{
+    const end=duration(),old=viewWindow(end,priorZoom,viewStart),pos=clock.at(now());
+    const anchor=pos>=old.start&&pos<=old.end?pos:old.start+old.span/2;
+    viewStart=centeredView(end,zoom(),anchor).start;priorZoom=zoom();update();
+  };
+  $("viewPan").oninput=()=>{$("viewFollow").checked=false;viewStart=Number($("viewPan").value);update();};
+  $("viewLocate").onclick=()=>{viewStart=centeredView(duration(),zoom(),clock.at(now())).start;update();};
+  $("viewFollow").onchange=()=>{if($("viewFollow").checked)$("viewLocate").click();else update();};
+  $("clear").onclick=()=>{detach();clock.pause(now());clock.seek(0,now());viewStart=0;$("viewZoom").value="1";priorZoom=1;for(const t of [...tracks])remove(t);say("No local media loaded.");};
   function loop(){if(closed)return;update();frame=requestAnimationFrame(loop);}
   loop();
   addEventListener("resize",()=>tracks.forEach(wave));
