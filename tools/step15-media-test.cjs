@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const html = fs.readFileSync(path.join(__dirname,"../plugins/reference-media/media.html"),"utf8");
 const script = html.match(/<script id="transport-model">([\s\S]*?)<\/script>/)[1];
-const {ReferenceClock,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
+const {ReferenceClock,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio}=vm.runInNewContext(script+";({ReferenceClock,clipAt,clipRange,validFades,fadeLevel,fadePlan,trimAtPlayhead,lanePlan,appendOffset,peakBins,stamp,checkedLayout,matchTrack,fftMagnitudes,analyzeAudio,estimateBeatGrid,scheduleClip,outputChannels,exportOtio,readOtio})");
 test("seek, pause and variable speed do not jump",()=>{
   const clock=new ReferenceClock();
   clock.seek(30,0);clock.play(5);
@@ -179,4 +179,44 @@ test("playhead trims preserve source alignment, reject exterior playheads and pr
   assert.equal(trimAtPlayhead(20,10,20,2,12,"out"),null);
   assert.equal(trimAtPlayhead(19,10,20,2,12,"in",1,1),null);
   assert.equal(trimAtPlayhead(11,10,20,2,12,"out",1,1),null);
+});
+
+test("sequential lane plan sorts clips, preserves gaps and rejects overlap or mixed media",()=>{
+  const a={name:"A",lane:2,video:false,offset:1,duration:5,trimIn:1,trimOut:3};
+  const b={name:"B",lane:2,video:false,offset:4,duration:2,trimIn:0,trimOut:null};
+  const c={name:"C",lane:4,video:true,offset:0,duration:3,trimIn:0,trimOut:null};
+  const d={name:"D",lane:4,video:true,offset:3,duration:2,trimIn:0,trimOut:null};
+  const plan=lanePlan([d,b,a,c]);assert.deepEqual(Array.from(plan.keys()),[2,4]);
+  assert.deepEqual(plain(plan.get(2).map(x=>[x.clip.name,x.start,x.end])),[["A",1,3],["B",4,6]]);
+  assert.equal(appendOffset([d,b,a,c],2),6);assert.equal(appendOffset([d,b,a,c],4),5);assert.equal(appendOffset([d,b,a,c],8),0);
+  assert(lanePlan([a,{...b,offset:3}]));
+  assert.equal(lanePlan([a,{...b,offset:2.99}]),null);
+  assert.equal(lanePlan([a,{...b,video:true}]),null);
+  assert.equal(lanePlan([c,{...d,lane:5}]),null);
+  assert.equal(lanePlan([{...a,duration:NaN}]),null);
+  assert.equal(lanePlan([{...a,lane:9}]),null);
+});
+test("multi-clip OTIO round trip preserves lane IDs, leading and interior gaps, trim and fades",()=>{
+  const base={size:123,video:false,volume:.8,muted:false,route:1,trimIn:0,trimOut:2,fadeIn:.25,fadeOut:.25};
+  const tracks=[
+    {...base,name:"A.wav",lane:3,offset:1},
+    {...base,name:"B.wav",lane:3,offset:4},
+    {...base,name:"C.webm",lane:6,offset:0,video:true},
+    {...base,name:"D.webm",lane:6,offset:2,video:true}
+  ];
+  const layout={tracks,notes:[],timeline:""};
+  const doc=exportOtio(layout,[5,5,5,5]);
+  assert.equal(doc.tracks.children.length,2);
+  assert.deepEqual(plain(doc.tracks.children[0].children.map(c=>c.OTIO_SCHEMA)),["Gap.1","Clip.1","Gap.1","Clip.1"]);
+  assert.deepEqual(plain(doc.tracks.children[1].children.map(c=>c.OTIO_SCHEMA)),["Clip.1","Clip.1"]);
+  const files=tracks.map(t=>({...t,duration:5}));
+  assert.deepEqual(plain(readOtio(doc,files)),plain(checkedLayout(layout)));
+  assert.equal(checkedLayout({tracks:[tracks[0],{...tracks[1],offset:2}],notes:[]}),null);
+  assert.equal(checkedLayout({tracks:[tracks[0],{...tracks[2],lane:3}],notes:[]}),null);
+  assert.equal(checkedLayout({tracks:[tracks[2],{...tracks[3],lane:7}],notes:[]}),null);
+  assert.throws(()=>exportOtio({tracks:[{...tracks[0],trimOut:null},tracks[1]],notes:[]},[5,5]));
+  doc.tracks.children[1].metadata.lumora.lane=3;assert.throws(()=>readOtio(doc,files));
+  doc.tracks.children[1].metadata.lumora.lane=6;
+  doc.tracks.children[0].children.push(doc.tracks.children[0].children[1]);
+  assert.throws(()=>readOtio(doc,files));
 });
