@@ -313,3 +313,28 @@ test("one local source can restore multiple distinct clip identities and OTIO ra
   assert.equal(sourcePlan({tracks:[a,{...b,offset:.5}],notes:[]},[source]),null);
   assert.equal(checkedLayout({tracks:[{...a,clipId:undefined}],notes:[]}).tracks[0].clipId,1);
 });
+test("explicit paired audio crossfades are bounded and persist without OTIO loss",()=>{
+  const base={name:"a.wav",size:5,video:false,offset:0,volume:1,muted:false,trimIn:0,trimOut:2,duration:2,lane:1,clipId:1,fadeIn:0,fadeOut:.5};
+  const next={...base,name:"b.wav",clipId:2,offset:1.5,fadeIn:.5,fadeOut:0,crossfadeFrom:1};
+  const layout=tracks=>({tracks,notes:[]});
+  assert(lanePlan([next,base]));
+  assert.equal(appendOffset([base,next],1),3.5);
+  assert(checkedLayout(layout([next,base])));
+  assert(sourcePlan(layout([next,base]),[base,next]));
+  assert.throws(()=>exportOtio(layout([base,next]),[2,2]),/Crossfades are not supported/);
+  assert.equal(fadeLevel(1.75,2,0,.5),.5);
+  assert.equal(fadeLevel(.25,2,.5,0),.5);
+  for(const broken of [
+    {...next,crossfadeFrom:null}, {...next,crossfadeFrom:3},
+    {...next,fadeIn:.4}, {...next,offset:2}, {...next,offset:0},
+    {...next,trimOut:.25}, {...next,trimOut:null},
+  ]){
+    assert.equal(lanePlan([base,broken]),null);
+    assert.equal(checkedLayout(layout([base,broken])),null);
+  }
+  assert.equal(lanePlan([{...base,video:true},{...next,video:true}]),null);
+  const mid={...next,fadeOut:1.75};
+  const third={...next,clipId:3,offset:1.75,fadeIn:1.75,crossfadeFrom:2};
+  assert.equal(lanePlan([base,mid,third]),null);
+  assert.equal(checkedLayout(layout([base,mid,third])),null);
+});
