@@ -4,6 +4,8 @@
 * { box-sizing: border-box; margin: 0; }
 [hidden] { display: none !important; }
 body { color: var(--text); }
+summary { cursor: pointer; line-height: var(--press); scroll-margin-block: var(--press); }
+body { scroll-padding-block: var(--press); }
 b, strong { font-weight: var(--weight-strong); }
 button, input, select, textarea {
   font: inherit; color: inherit; background: var(--button); border: 1px solid var(--line);
