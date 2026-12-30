@@ -5,7 +5,7 @@ session logic are pure and can be tested without an engine. The plugin may not
 output until armed with the token for the current process/configuration/rig.
 """
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import base64
 import binascii
 import json
@@ -137,6 +137,10 @@ class Plan:
         external = {unit for unit, _ in self.external}
         return tuple(unit for unit in self.follow_ids if unit not in external)
 
+    zones: tuple = ()
+    on_loss: str = "release"
+    fade_seconds: float = 1.
+    room: tuple = ((0.,0.,0.),1.)
 
 
 def channels_for(attributes, inverted, cell):
@@ -373,9 +377,62 @@ def parse_layers(raw_layers):
     return tuple(layers)
 
 
+def anchor(name, ids):
+    if not isinstance(name,str) or not name or len(name.encode()) > 64:
+        raise ValueError("Invalid tracking target")
+    ids.add(name)
+    if len(ids) > MAX_FOLLOW:
+        raise ValueError("Too many targets")
+    return name
+
+
+def zone_weight(zone, point, places):
+    if not zone:
+        return 1.
+    target, shape, size, edge = zone
+    center = (places or {}).get(target)
+    if center is None:
+        return 0.
+    delta = [abs(a-b) for a,b in zip(point,center)]
+    distance = (size[0]-math.hypot(*delta) if shape=="ball"
+                else min(r-d for r,d in zip(size,delta)))
+    return clamp(distance/edge) if edge else float(distance>=0)
+
+
 def make_plan(mapping, raw_rig):
     obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform", "renderer", "stream_input", "loss"), ("strips", "layers"))
     renderer = choice(mapping.get("renderer", "cpu"), ("cpu", "gpu", "distributed"))
+    return motion_plan(mapping, raw_rig, renderer)
+
+
+def motion_plan(mapping, raw_rig, renderer):
+    layers = array(mapping.get("layers"),1,MAX_LAYERS)
+    follow_ids = set()
+    motion = mapping.get("tracking_transform",{})
+    if not isinstance(motion,dict):
+        raise ValueError("Invalid tracking transform")
+    space = obj(motion.get("room",{}),("origin","span"))
+    room = (vector(space.get("origin",[0,0,0]),3,-WORLD_LIMIT,WORLD_LIMIT),
+            num(space.get("span",1),.001,WORLD_LIMIT))
+    zones = [None]*len(layers)
+    for spec in array(motion.get("zones",[]),0,len(layers)):
+        obj(spec,("layer","target","shape","size","edge"),("layer","target","shape","size"))
+        index = integer(spec["layer"],1,len(layers))-1
+        if zones[index]:
+            raise ValueError("One zone per layer")
+        shape = choice(spec["shape"],("ball","box"))
+        size = vector(spec["size"],1 if shape=="ball" else 3,.000001,WORLD_LIMIT)
+        zones[index] = (anchor(spec["target"],follow_ids),shape,size,
+                        num(spec.get("edge",0),0,WORLD_LIMIT))
+    if any(zones) and mapping.get("renderer","cpu")!="cpu":
+        raise ValueError("Select CPU for moving zones")
+    loss = choice(motion.get("on_loss","release"),("hold","fade","release"))
+    fade = num(motion.get("fade_seconds",1),.01,3600)
+    plan = base_plan(mapping, raw_rig, follow_ids, renderer)
+    return replace(plan,zones=tuple(zones),on_loss=loss,fade_seconds=fade,room=room)
+
+
+def base_plan(mapping, raw_rig, follow_ids, renderer):
     pixel_limit = MAX_DISTRIBUTED_PIXELS if renderer == "distributed" else MAX_PIXELS
     key_limit = MAX_DISTRIBUTED_KEYS if renderer == "distributed" else MAX_KEYS
     rig = {u["id"]: u for u in raw_rig}
@@ -390,12 +447,19 @@ def make_plan(mapping, raw_rig):
         kinds[name] = (num(config.get("gamma", 1), .1, 5),
                        num(config.get("max_sum", 4), 0, 4),
                        parse_spectra(config["spectra"]) if "spectra" in config else None)
-    pixels, used, follow_ids = [], set(), set()
+    pixels, used = [], set()
     for strip in array(mapping["strips"], 1, MAX_STRIPS):
         obj(strip, ("targets", "origin", "end", "columns", "serpentine",
-                    "reverse", "rotate", "mirror_x", "mirror_y", "points", "follow", "centres"), ("targets",))
+                    "reverse", "rotate", "mirror_x", "mirror_y", "points", "follow", "centres", "scenery"), ("targets",))
         ordered = targets(strip["targets"], rig, pixel_limit)
         explicit, follow = None, None
+        if "scenery" in strip:
+            if set(strip) != {"targets","scenery"}:
+                raise ValueError("Scenery uses local offsets")
+            move = obj(strip["scenery"],("target","heading","offsets"),("target","heading","offsets"))
+            follow = (anchor(move["target"],follow_ids),anchor(move["heading"],follow_ids),"scenery")
+            explicit = tuple(vector(v,3,-WORLD_LIMIT,WORLD_LIMIT)
+                             for v in array(move["offsets"],len(ordered),len(ordered)))
         if "follow" in strip:
             if set(strip) != {"targets", "follow"} or any(cell is not None for _, cell in ordered):
                 raise ValueError("follow uses whole fixtures and fixed world bounds only")
@@ -444,7 +508,7 @@ def make_plan(mapping, raw_rig):
             x, y = {0: (x, y), 90: (1 - y, x), 180: (1 - x, 1 - y),
                     270: (y, 1 - x)}[rotate]
             xyz = explicit[index] if explicit is not None else tuple(a + (b - a) * t for a, b, t in zip(origin, end, (x, y, z)))
-            if follow is not None:
+            if follow is not None and len(follow)==2:
                 xyz = (.5, .5, .5)
             info = rig[unit]
             attributes = frozenset(info["attributes"])
@@ -474,7 +538,7 @@ def make_plan(mapping, raw_rig):
         raise ValueError("tracking markers must be 1–48 safe ID characters")
     if len(set(bindings.values())) != len(bindings):
         raise ValueError("each external tracking marker must be unique")
-    transform = obj(mapping.get("tracking_transform", {}), ("axes", "offset"))
+    transform = obj(mapping.get("tracking_transform", {}), ("axes", "offset", "zones", "room", "on_loss", "fade_seconds"))
     axes = tuple(integer(axis, -3, 3) for axis in array(transform.get("axes", [1,2,3]), 3, 3))
     if {abs(axis) for axis in axes} != {1,2,3}:
         raise ValueError("tracking axes must be a signed permutation of 1, 2, 3")
@@ -591,9 +655,20 @@ def visible(layer, xyz, seconds):
     return all(a <= x - d * move <= b for x, a, b, d in zip(xyz, lo, hi, travel))
 
 
-def position(pixel, places):
+def position(pixel, places, room=((0.,0.,0.),1.)):
     if pixel.follow is None:
         return pixel.xyz, True
+    if len(pixel.follow)==3:
+        origin, heading, _ = pixel.follow
+        start, end = ((places or {}).get(name) for name in (origin,heading))
+        if not start or not end or start[:2]==end[:2]:
+            return (0.,0.,0.),False
+        angle = math.atan2(end[1]-start[1],end[0]-start[0])
+        x,y,z = pixel.xyz
+        c,s = math.cos(angle),math.sin(angle)
+        point = (start[0]+x*c-y*s,start[1]+x*s+y*c,start[2]+z)
+        point = tuple((v-o)/room[1] for v,o in zip(point,room[0]))
+        return tuple(map(clamp,point)),all(-1e-9<=v<=1+1e-9 for v in point)
     center, span = pixel.follow
     point = (places or {}).get(pixel.unit)
     if point is None:
@@ -618,12 +693,15 @@ def procedural_rows(layers, positions, seconds):
     return rows
 
 
-def compose_cpu(layers, linear, xyz, inside, seconds, source):
+def compose_cpu(layers, linear, xyz, inside, seconds, source, zones=(), places=None, room=None):
     result = (0., 0., 0., 0.)
-    for layer in layers if inside else ():
+    for i,layer in enumerate(layers if inside else ()):
         if not visible(layer, xyz, seconds):
             continue
         src, alpha = sample(layer, xyz, seconds, source, linear)
+        if zones:
+            world = tuple(o+x*room[1] for o,x in zip(room[0],xyz))
+            alpha *= zone_weight(zones[i],world,places)
         blend = {
             "over": lambda d, s: s, "add": lambda d, s: clamp(d + s),
             "multiply": lambda d, s: d * s, "max": max,
@@ -689,9 +767,17 @@ def render(plan, seconds, source=None, places=None, compositor=None, coordinator
     """A 16-bit fixture-attribute frame and a bounded preview, for one explicit time."""
     seconds = num(seconds, -1e12, 1e12)
     values, preview = {}, []
-    positions = [position(pixel, places) for pixel in plan.pixels]
+    origin,span = plan.room
+    def locate(pixel):
+        if pixel.follow and len(pixel.follow)==3:
+            return position(pixel, places, plan.room)
+        return position(pixel,places)
+    positions = [locate(pixel) for pixel in plan.pixels]
     linear = [pixel.spectra is not None for pixel in plan.pixels]
-    if coordinator is not None:
+    if any(plan.zones):
+        composed = [compose_cpu(plan.layers,flag,xyz,inside,seconds,source,plan.zones,places,plan.room)
+                    for flag,(xyz,inside) in zip(linear,positions)]
+    elif coordinator is not None:
         composed = distributed.valid_colours(coordinator.compose(positions,linear,seconds,source),len(positions))
     else:
         if compositor is not None and any(pixel.gamma < 1 for pixel in plan.pixels):
@@ -959,6 +1045,7 @@ class Session:
         self.geometry = FrameLease(token, "places", lambda raw: parse_places(raw, self.plan.desk_ids))
         self.tracking = FrameLease(token, "places", self.tracked_places)
         self.receiver = receiver
+        self.lost = None
         self.tracking_port = None
         self.tracking_request = None
         self.tracking_error = None
@@ -1219,6 +1306,7 @@ class Session:
     def stop_tracking(self):
         if self.receiver is not None:
             self.receiver.close()
+        self.lost = None
         self.tracking_port = None
         self.tracking_request = None
         self.tracking.reset()
@@ -1245,9 +1333,16 @@ class Session:
             # Repeated or competing datagrams cannot refresh a lease.
             frames = self.receiver.poll()
             for frame in frames or [{}]:
+                previous, requested_token = self.tracking.frame, self.tracking.token
+                last_seq = self.tracking.sequence
                 if self.tracking.step(frame, seconds):
-                    self.stop_tracking()
-                    self.arm = self.token()
+                    if previous and self.plan.on_loss != "release" and not frame:
+                        self.lost = (previous, seconds)
+                        self.tracking.token = requested_token
+                        self.tracking.sequence = last_seq
+                    else:
+                        self.stop_tracking()
+                        self.arm = self.token()
                     break
         except (OSError, ValueError):
             self.stop_tracking()
@@ -1306,12 +1401,23 @@ class Session:
         if requires_geometry and self.geometry.step(settings.get("_session_geometry"), seconds):
             self.arm = self.token()
         requires_tracking = self.update_tracking(settings, seconds)
+        tracked, gain = self.tracking.frame, 1.
+        if tracked:
+            self.lost = None
+        elif self.lost:
+            tracked, lost_at = self.lost
+            if self.plan.on_loss == "fade":
+                gain = clamp(1-(seconds-lost_at)/self.plan.fade_seconds)
+                if gain == 0:
+                    tracked = None
+                    self.stop_tracking()
+                    self.arm = self.token()
         source_ready = ((not requires_source or self.source.frame is not None)
                         and (not requires_geometry or self.geometry.frame is not None)
-                        and (not requires_tracking or self.tracking.frame is not None))
+                        and (not requires_tracking or tracked is not None))
         if not source_ready and settings.get("_session_arm") == self.arm:
             self.arm = self.token()
-        places = {**(self.geometry.frame or {}), **(self.tracking.frame or {})}
+        places = {**(self.geometry.frame or {}), **(tracked or {})}
         if self.plan and self.coordinator is not None and (source_ready or not self.held):
             try:
                 values, preview = render(self.plan, seconds, self.source.frame, places, coordinator=self.coordinator,
@@ -1347,6 +1453,15 @@ class Session:
         armed = bool(self.plan and not self.pending_gpu and source_ready
                      and (not requires_distribution or self.distributed_ready)
                      and settings.get("_session_arm") == self.arm)
+        if gain != 1. and self.plan:
+            for pixel in self.plan.pixels:
+                for i,channel in enumerate(pixel.channels):
+                    key = (pixel.unit,channel)
+                    if key in values:
+                        off = 65535 if (channel in pixel.inverted if pixel.spectra is not None
+                                        else pixel.complement and i<3) else 0
+                        values[key] = round(off+(values[key]-off)*gain)
+            preview = [row[:3]+[round(v*gain) for v in row[3:]] for row in preview]
         wanted = values if armed else {}
         try:
             change = packet(wanted, self.held)
