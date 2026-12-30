@@ -1,10 +1,12 @@
 //! In-process synthetic atomic Set and frame rendering benchmark.
 //! No desk, worker, socket, network route or physical output is opened.
-//! cargo run --release -p lumora-engine --example pixel_batch_bench -- 30
+//! cargo run --release -p lumora-engine --example pixel_batch_bench -- 30 32
+//! Larger cases measure the in-process mixer only, NOT a supported wire size.
 use std::time::Instant;
 
+use lumora_engine::playback::Playback;
 use lumora_engine::profile::{Attribute, Profile, Transition};
-use lumora_engine::rig::{Types, Unit, Units};
+use lumora_engine::rig::{renderer, Types, Unit, Units};
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{Do, Edit, Patched};
 
@@ -28,6 +30,16 @@ fn main() {
         .map(|v| v.parse().expect("frame count"))
         .unwrap_or(30);
     assert!((1..=1000).contains(&frames), "frames must be 1..1000");
+    let universes: u64 = std::env::args()
+        .nth(2)
+        .map(|v| v.parse().expect("universe count"))
+        .unwrap_or(32);
+    assert!((1..=512).contains(&universes), "universes must be 1..512");
+    println!(
+        "{universes} synthetic universes, {} RGBW pixels, {} keys (in-process only)",
+        universes * 128,
+        universes * 512
+    );
     let attrs: Vec<Attribute> = (0..128)
         .flat_map(|cell| {
             ["cyan", "magenta", "yellow", "white"]
@@ -43,7 +55,7 @@ fn main() {
         })
         .collect();
     let profile = Profile::new("Synthetic", "128 RGBW cells", "performance", 512, &attrs).unwrap();
-    let units: Units = (1..=32)
+    let units: Units = (1..=universes)
         .map(|n| {
             (
                 n,
@@ -61,15 +73,25 @@ fn main() {
         .values()
         .flat_map(|unit| attrs.iter().map(|a| (unit.fixture.clone(), a.name.clone())))
         .collect();
+    let types = Types::from([("pixel".into(), profile)]);
+    let playback = Playback::new(renderer(&units, &types).unwrap());
+    let mut validation = Vec::new();
+    for i in 0..frames + 3 {
+        let start = Instant::now();
+        for (u, a) in &keys {
+            std::hint::black_box(playback.can_set_value(u, a, 54000)).unwrap();
+        }
+        if i >= 3 {
+            validation.push(start.elapsed().as_secs_f64() * 1000.);
+        }
+    }
+    report("dense validation only", &mut validation);
     let mut stage = Stage::new().unwrap();
     stage
         .act(
             Do::Edit(Box::new(Edit {
                 whole: true,
-                patch: Some(Patched {
-                    units,
-                    types: Types::from([("pixel".into(), profile)]),
-                }),
+                patch: Some(Patched { units, types }),
                 ..Edit::default()
             })),
             0,
@@ -93,7 +115,7 @@ fn main() {
             let start = Instant::now();
             stage.tick(now).unwrap();
             let tick_ms = start.elapsed().as_secs_f64() * 1000.;
-            assert_eq!(stage.frames().len(), 32);
+            assert_eq!(stage.frames().len(), universes as usize);
             if i >= 3 {
                 set.push(set_ms);
                 tick.push(tick_ms);
@@ -107,5 +129,5 @@ fn main() {
     let release_ms = start.elapsed().as_secs_f64() * 1000.;
     stage.tick(now + 25_000).unwrap();
     assert!(stage.frames().iter().flatten().all(|v| *v == 0));
-    println!("release Set: {release_ms:.3} ms; all 32 synthetic universes restored");
+    println!("release Set: {release_ms:.3} ms; all {universes} synthetic universes restored");
 }
