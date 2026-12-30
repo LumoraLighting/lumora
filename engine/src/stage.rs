@@ -34,8 +34,8 @@ use crate::rig::{self, Types, Unit, Units};
 use crate::route::{Protocol, Routes};
 use crate::shown::Shown;
 use crate::wire::{
-    Answer, Ask, Cue, Do, Edit, List, ListEdit, ListLook, Look, Origin, Patched, Play, Rhythm,
-    RigUnit, Source, SpeedMaster, TempoSource, Timing, Why, MAIN,
+    Answer, Ask, Cue, Do, Edit, List, ListEdit, ListLook, Look, Origin, Patched, Play, Preview,
+    Rhythm, RigUnit, Source, SpeedMaster, TempoSource, Timing, Why, MAIN,
 };
 use serde::{Deserialize, Serialize};
 
@@ -124,6 +124,8 @@ pub struct Live {
     /// The lists where the current cue may start the next one.
     follow: Vec<u64>,
     values: Vec<(String, String, u16)>,
+    #[serde(default)]
+    previews: Vec<Preview>,
     /// What each speed master follows, number 1 first.
     #[serde(default)]
     sources: Vec<TempoSource>,
@@ -159,6 +161,8 @@ pub struct Stage {
     lists: BTreeMap<u64, Listed>,
     /// Values that override the cues.
     values: BTreeMap<Key, u16>,
+    /// See [`Preview`].
+    previews: Vec<Preview>,
     /// Names of the plugins that have set values, by a number that is never
     /// used again.
     plugins: BTreeMap<u64, String>,
@@ -198,6 +202,7 @@ impl Stage {
             changes: (0, 0),
             lists: BTreeMap::from([(MAIN, Listed::default())]),
             values: BTreeMap::new(),
+            previews: Vec::new(),
             plugins: BTreeMap::new(),
             plugin_values: BTreeMap::new(),
             rig: Vec::new(),
@@ -307,6 +312,7 @@ impl Stage {
             values: values
                 .map(|((u, a), &v)| (u.clone(), a.clone(), v))
                 .collect(),
+            previews: self.previews.clone(),
             sources: self.sources.to_vec(),
         }
     }
@@ -331,6 +337,7 @@ impl Stage {
         // The patch may have changed since.
         let values = values.filter(|(u, a, _)| playback.can_set(u, a).is_ok());
         self.values = values.map(|(u, a, v)| ((u, a), v)).collect();
+        self.previews = live.previews;
         self.override_cues(None)?;
         self.playback.pass(&passed);
         Ok(())
@@ -421,7 +428,15 @@ impl Stage {
             Ask::Unit(id) => self.unit(id, now_us)?,
             Ask::Why(id) => Answer::Why(self.why(id, now_us)?),
             Ask::Programmer => {
-                let values = self.values.iter();
+                let mut held = self.values.clone();
+                for (unit, attribute, under, _) in &self.previews {
+                    let key = (unit.clone(), attribute.clone());
+                    match under {
+                        Some(v) => held.insert(key, *v),
+                        None => held.remove(&key),
+                    };
+                }
+                let values = held.iter();
                 let values = values.map(|((u, a), &v)| (u.clone(), a.clone(), v));
                 Answer::Programmer(values.collect())
             }
@@ -1139,6 +1154,20 @@ impl Stage {
                 set.map_err(text)?;
             }
         }
+        // A preview that is gone with the desk that showed it, as after a
+        // restart, leaves a cue what it had.
+        let before = std::mem::replace(&mut self.previews, edit.previews);
+        let ended: Vec<Key> = match edit.whole {
+            true => before
+                .into_iter()
+                .filter(|(u, a, _, taken)| {
+                    let still = |p: &Preview| p.0 == *u && p.1 == *a;
+                    *taken && !self.previews.iter().any(still)
+                })
+                .map(|(u, a, ..)| (u, a))
+                .collect(),
+            false => Vec::new(),
+        };
         // Cues keep what they have taken, except for what is set now.
         if edit.whole || new_patch {
             self.playback.pass(&passed);
@@ -1146,7 +1175,7 @@ impl Stage {
         for key in &set {
             self.playback.touch(key);
         }
-        for key in &edit.values_taken {
+        for key in edit.values_taken.iter().chain(&ended) {
             self.playback.give_back(key);
         }
         if !new_cues && !new_patch {

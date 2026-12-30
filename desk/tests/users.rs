@@ -1,4 +1,6 @@
-//! Users and their roles. Nothing is sent.
+//! Users and their roles. Nothing is sent, but to the test itself.
+
+mod common;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -7,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use common::{Desk, Stage};
 use lumora_desk::apps::{self, needs, Apps, Right, Want};
 use lumora_desk::canvas::Page;
 use lumora_desk::editor::Editor;
@@ -15,6 +18,7 @@ use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Show;
 use lumora_desk::users::{order, Order, Users};
 use lumora_desk::web::{self, Call};
+use lumora_engine::client::Client;
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Rig, Types};
 use serde_json::{json, Value};
@@ -2090,4 +2094,152 @@ fn returned_values_go_over_a_cue_that_took_the_preview() {
     assert_eq!(cyan(&r), 50);
     design(&mut r, &format!("delegate done {id}"));
     assert_eq!(cyan(&r), 90);
+}
+
+/// The values in each programmer of the show, by number.
+fn all_values(r: &Runner) -> Vec<(String, Value)> {
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    let all = show["programmers"].as_object().unwrap().iter();
+    all.map(|(n, h)| (n.clone(), h["values"].clone())).collect()
+}
+
+/// A desk on the engine that goes on, with these users.
+fn joined(stage: &Stage, show: &str, users: &str) -> Runner {
+    let mut r = reopened(show);
+    r.set_users(Users::open(&home(users)).0);
+    let client = Client::find(&stage.home.join("engine.json")).unwrap();
+    r.connect(client.expect("an engine that goes on")).unwrap();
+    r
+}
+
+#[test]
+fn a_restart_during_a_preview_keeps_each_programmer_and_no_preview() {
+    let stage = Stage::new("engine of a preview");
+    let mut desk = Desk::open(stage.send("a.json"));
+    desk.say("save\n");
+    desk.until("saved");
+    desk.child.kill().unwrap();
+    drop(desk);
+
+    let (mut r, users) = with_users("restart-preview", &["Kim", "Bo"]);
+    tell(&users, "add Designer look").unwrap();
+    unhurried(&mut r);
+    let client = Client::find(&stage.home.join("engine.json")).unwrap();
+    r.connect(client.unwrap()).unwrap();
+    run(
+        &mut r,
+        "Bo",
+        &["Fixture 1", "magenta 60", "Store Cue 1", "clear"],
+    )
+    .unwrap();
+    run(&mut r, "Bo", &["Fixture 3", "dimmer 40"]).unwrap();
+    run(
+        &mut r,
+        "Kim",
+        &["Fixture 1", "cyan 10", "magenta 5", "dimmer 30"],
+    )
+    .unwrap();
+    // The cue has had magenta since before the preview.
+    run(&mut r, "Bo", &["g"]).unwrap();
+    run(
+        &mut r,
+        "Kim",
+        &["Fixture 1 Color Delegate To Designer Please"],
+    )
+    .unwrap();
+    let id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+    let id = id.as_str().unwrap();
+    let before = all_values(&r);
+    let levels = r.view(0).unwrap()["units"].clone();
+    for line in ["cyan 90", "magenta 20", "yellow 50"] {
+        design(&mut r, &format!("delegate set {id} {line}"));
+    }
+    assert_ne!(r.view(0).unwrap()["units"], levels);
+    let show = r.show();
+    drop(r);
+
+    let r = joined(&stage, &show, "restart-preview");
+    assert_eq!(all_values(&r), before);
+    assert_eq!(r.view(0).unwrap()["units"], levels);
+}
+
+#[test]
+fn a_restart_takes_the_newest_value_into_the_programmer_that_had_it() {
+    let stage = Stage::new("engine of newer values");
+    let mut desk = Desk::open(stage.send("a.json"));
+    desk.say("save\n");
+    desk.until("saved");
+    desk.child.kill().unwrap();
+    drop(desk);
+
+    let (mut r, _) = with_users("restart-newest", &["Kim", "Bo"]);
+    unhurried(&mut r);
+    let client = Client::find(&stage.home.join("engine.json")).unwrap();
+    r.connect(client.unwrap()).unwrap();
+    run(&mut r, "Kim", &["Fixture 1", "dimmer 30", "pan 20"]).unwrap();
+    run(&mut r, "Bo", &["Fixture 3", "dimmer 40"]).unwrap();
+    let saved = r.show();
+    // Changed after the show was last kept.
+    run(&mut r, "Kim", &["dimmer 50"]).unwrap();
+    let newest = all_values(&r);
+    drop(r);
+
+    let r = joined(&stage, &saved, "restart-newest");
+    assert_eq!(all_values(&r), newest);
+    assert_eq!(output(&r), [50, 0, 40]);
+}
+
+#[test]
+fn one_undo_of_the_owner_takes_back_what_was_returned() {
+    // Also when another user has set something after the values were returned.
+    for (owner, after) in [
+        ("Kim", false),
+        ("Kim", true),
+        ("desk", false),
+        ("desk", true),
+    ] {
+        let name = format!("undo-returned-{owner}-{after}");
+        let (mut r, users) = with_users(&name, &["Kim", "Bo"]);
+        tell(&users, "add Designer look").unwrap();
+        unhurried(&mut r);
+        let act = |r: &mut Runner, lines: &[&str]| {
+            for line in lines {
+                match owner {
+                    "desk" => drop(r.command(line, 3_600_000_000).unwrap()),
+                    _ => drop(run(r, owner, &[line]).unwrap()),
+                }
+            }
+        };
+        let view = |r: &mut Runner| match owner {
+            "desk" => r.view(0).unwrap(),
+            _ => state(r, owner),
+        };
+        run(&mut r, "Bo", &["Fixture 3", "dimmer 40"]).unwrap();
+        act(&mut r, &["Fixture 1", "cyan 10", "dimmer 30"]);
+        act(&mut r, &["Fixture 1 Color Delegate To Designer Please"]);
+        let delegation = view(&mut r)["delegations"][0].clone();
+        let id = delegation["id"].as_str().unwrap();
+        let origin = delegation["programmer"].as_u64().unwrap().to_string();
+        // The owner goes on in another programmer.
+        act(&mut r, &["programmer new Position", "Fixture 2", "pan 20"]);
+        design(&mut r, &format!("delegate set {id} cyan 90"));
+        let before = all_values(&r);
+        design(&mut r, &format!("delegate done {id}"));
+        assert_ne!(all_values(&r), before);
+        if after {
+            run(&mut r, "Bo", &["dimmer 45"]).unwrap();
+        }
+        let mut expected = all_values(&r);
+        let returned = before.iter().find(|(n, _)| *n == origin).unwrap();
+        for hand in expected.iter_mut().filter(|(n, _)| *n == origin) {
+            hand.clone_from(returned);
+        }
+        let there = view(&mut r);
+        act(&mut r, &["undo"]);
+        assert_eq!(all_values(&r), expected, "{name}");
+        assert_eq!(cyan(&r), 10, "{name}");
+        let now = view(&mut r);
+        assert_eq!(programmers(&now), programmers(&there), "{name}");
+        assert_eq!(now["selection"], there["selection"], "{name}");
+    }
 }

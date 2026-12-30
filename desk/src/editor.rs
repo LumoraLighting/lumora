@@ -2269,6 +2269,20 @@ struct Past {
     /// Whether more of the movement still belongs to it: until its maker asks
     /// for an Undo or Redo.
     open: bool,
+    /// Whether it returned a designer's values, see [`Editor::on_behalf`].
+    returned: bool,
+}
+
+/// The number of the programmer of the person at the computer, who is never put
+/// in that of a user. It is made if there is none.
+fn desk_programmer(hands: &mut Hands) -> u64 {
+    let own = hands.active().into_iter().rev();
+    let own = own.filter(|(_, h)| h.user.is_none()).map(|(n, _)| n);
+    let own = own.take(1).next();
+    let number = own.unwrap_or_else(|| hands.free());
+    let since = hands.next_since();
+    hands.0.entry(number).or_insert_with(|| Hand::new(since));
+    number
 }
 
 /// What a step changed of the programmers, and of where its maker works: each
@@ -2536,6 +2550,8 @@ pub struct Editor {
     gesture: Option<u64>,
     /// The next change is a step, also if it changes nothing.
     keep_empty: bool,
+    /// Whose step the next edit is, if not of the one who makes it.
+    on_behalf: Option<Made>,
     /// Refuse an Undo or Redo that would change where the light is sent.
     keep_outputs: bool,
     /// A song is run, which cannot change the calendar.
@@ -3185,6 +3201,7 @@ impl Editor {
             made: Made::default(),
             gesture: None,
             keep_empty: false,
+            on_behalf: None,
             keep_outputs: false,
             in_song: false,
             in_calendar: false,
@@ -3900,24 +3917,73 @@ impl Editor {
         self.revision += 1;
     }
 
-    /// Take over what an engine that goes on still holds. If that is what the
-    /// programmers of the show were, they go on too.
+    /// Take over what the engine of a desk that starts again still holds, which
+    /// has no previews in it. The programmers of the show go on, each with its
+    /// own values. What the engine holds is newer than the show: it goes to
+    /// the programmer that wins there, and what it does not hold goes.
     pub fn hold(&mut self, values: BTreeMap<Key, u16>) {
+        if values.is_empty() || self.asleep.active().is_empty() {
+            return self.take_live(values);
+        }
+        let mut hands = self.asleep.clone();
+        // One of which it holds nothing was paused, or cleared, since. It waits
+        // with its values.
+        let idle: Vec<u64> = {
+            let active = hands.active();
+            let other = |number, key, value| {
+                let mut others = active.iter().filter(|(n, _)| *n != number);
+                others.any(|(_, h)| h.values.get(key).is_some_and(|e| e.value == value))
+            };
+            let idle = active.iter().filter(|(number, h)| {
+                !h.values.is_empty()
+                    && h.values.iter().all(|(key, entry)| {
+                        let held = values.get(key);
+                        held.is_none_or(|&v| v != entry.value && other(*number, key, v))
+                    })
+            });
+            idle.map(|(n, _)| *n).collect()
+        };
+        for (number, hand) in &mut hands.0 {
+            if idle.contains(number) {
+                hand.on = false;
+            } else if hand.on && hand.values.keys().any(|k| !values.contains_key(k)) {
+                Arc::make_mut(&mut hand.values).retain(|k, _| values.contains_key(k));
+            }
+        }
+        let number = desk_programmer(&mut hands);
+        let mix = hands.together();
+        let newer = values.iter().filter(|(key, value)| {
+            self.kinds.takes(key) && mix.get(key).is_none_or(|(v, _)| v != *value)
+        });
+        let newer: Vec<(Key, u16, u64)> = newer
+            .map(|(key, &value)| {
+                let holder = mix.get(key).map_or(number, |&(_, n)| n);
+                (key.clone(), value, holder)
+            })
+            .collect();
+        for (key, value, holder) in newer {
+            if let Some(hand) = hands.0.get_mut(&holder) {
+                let preset = None;
+                Arc::make_mut(&mut hand.values).insert(key, Entry { value, preset });
+            }
+        }
+        self.state.hands = hands;
+        self.state.hand = number;
+        self.revision += 1;
+    }
+
+    /// Take over what is live on a backup. If that is what the programmers of
+    /// the show were, they go on. Otherwise all of it is in the programmer that
+    /// is worked in.
+    pub(crate) fn take_live(&mut self, values: BTreeMap<Key, u16>) {
         let last = self.asleep.active().last().map(|(n, _)| *n);
         let same = self.asleep.together();
         let same =
             same.len() == values.len() && same.iter().all(|(k, (v, _))| values.get(*k) == Some(v));
         if last.is_some() && same && !values.is_empty() {
             let mut hands = self.asleep.clone();
-            // The person at the computer is never put in that of a user.
-            let own = hands.active().into_iter().rev();
-            let own = own.filter(|(_, h)| h.user.is_none()).map(|(n, _)| n);
-            let own = own.take(1).next();
-            let number = own.unwrap_or_else(|| hands.free());
-            let since = hands.next_since();
-            hands.0.entry(number).or_insert_with(|| Hand::new(since));
+            self.state.hand = desk_programmer(&mut hands);
             self.state.hands = hands;
-            self.state.hand = number;
         } else {
             let values = values.into_iter().filter(|(key, _)| self.kinds.takes(key));
             let entry = |(key, value)| {
@@ -3932,6 +3998,25 @@ impl Editor {
             *self.state.own_mut() = values.map(entry).collect();
         }
         self.revision += 1;
+    }
+
+    /// The values of the programmers where previews are, and whether a cue has
+    /// had each.
+    pub(crate) fn previews(&self) -> Vec<(Key, Option<u16>, bool)> {
+        if self.delegations.active.is_empty() {
+            return Vec::new();
+        }
+        let mix = self.state.hands.together();
+        let each = self.delegations.active.values().flat_map(|r| {
+            let on = self.state.hands.0.get(&r.hand).is_some_and(|h| h.on);
+            let keys = r.draft.keys().filter(move |_| on);
+            keys.map(|key| (key.clone(), r.taken.contains(key)))
+        });
+        each.map(|(key, taken)| {
+            let under = mix.get(&key).map(|&(v, _)| v);
+            (key, under, taken)
+        })
+        .collect()
     }
 
     /// The numbers of the cells of a unit, by id.
@@ -5300,6 +5385,7 @@ impl Editor {
             draft: Values::new(),
             edited: 0,
             taken: BTreeSet::new(),
+            asked: self.made.clone(),
         };
         self.delegations.active.insert(id.clone(), request);
         self.revision += 1;
@@ -5490,11 +5576,16 @@ impl Editor {
             // Do not touch the designer's current programmer, selection or cue list.
             // What is returned is the newest, also where a cue has taken the
             // preview since.
+            // It is a step of the one who asked, so their Undo takes it back.
+            let mut asked = request.asked.clone();
+            asked.what.clone_from(&self.made.what);
+            self.on_behalf = Some(asked);
             let result = self.edit(|s, _, _| {
                 let h = s.hands.0.get_mut(&hand).ok_or("origin programmer gone")?;
                 Arc::make_mut(&mut h.values).extend(draft);
                 Ok(String::new())
             });
+            self.on_behalf = None;
             if let Err(e) = result {
                 self.delegations.active.insert(id.to_string(), request);
                 return Err(e);
@@ -8282,7 +8373,8 @@ impl Editor {
                 self.locks.take(&who, things, &self.state.show);
             }
             let what = self.made.what.clone();
-            let mut made = self.made.clone();
+            let returned = self.on_behalf.is_some();
+            let mut made = self.on_behalf.take().unwrap_or(self.made.clone());
             made.at = history::now();
             made.shorten();
             // From the time, so that one that is forgotten is not given again.
@@ -8320,6 +8412,7 @@ impl Editor {
                         num: self.steps,
                         gesture: self.gesture,
                         open: true,
+                        returned,
                     });
                 }
             }
@@ -9135,6 +9228,7 @@ impl Editor {
                     num: 0,
                     gesture: None,
                     open: false,
+                    returned: false,
                 }
             }
             (None, None) if back => return Err("nothing to undo".into()),
@@ -9148,7 +9242,9 @@ impl Editor {
         self.state.show.keep_speed_tempos(&state.show);
         // What a user on the network did moves nobody else to their programmer
         // or their list.
-        if past.made.user {
+        // Nor does the return of a designer's values, which was made where the
+        // designer was.
+        if past.made.user || past.returned {
             if self.state.show.lists.contains_key(&here.1) {
                 self.state.list = here.1;
             }
@@ -9660,6 +9756,7 @@ impl Editor {
                 num: 0,
                 gesture: None,
                 open: false,
+                returned: false,
             };
             passed.push((std::mem::replace(&mut at, after), past));
         }
@@ -9683,6 +9780,7 @@ impl Editor {
                 num: 0,
                 gesture: None,
                 open: false,
+                returned: false,
             });
             self.steps = self.steps.max(past.num);
             self.undo.push(Past {
