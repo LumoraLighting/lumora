@@ -158,3 +158,14 @@ stops the decoder and releases the output. Pause holds the current frame.
 Choose Loop before Play. Play / Jump restarts at the specified seconds and
 requires arming again. Pause holds the picture. Stop, end of file or decoder
 loss releases output. Paths and playback commands are session-only.
+
+### Live sources
+Choose File or live via ffmpeg, or Named sources for up to four inputs
+(127 × 127 each). Apply the mapping first. Use List cameras and select a
+device (AVFoundation on macOS, DirectShow on Windows, V4L2 on Linux), or
+choose Network and type a plain rtsp://host/path, srt://host:port or
+udp://host:port address. Press Play to connect and arm separately.
+Do not enter passwords. Credentials, query parameters and fragments are
+rejected before launch. The address field is masked. Devices and URLs do
+not belong to saved mappings. Live reads replace the previous frame and
+do not queue for display. Stop before changing inputs.

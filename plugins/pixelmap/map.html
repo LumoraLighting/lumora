@@ -43,7 +43,7 @@
   <label>Receiver details <textarea id="trackerPacket" readonly rows="3" aria-label="Tracking packet template"></textarea></label>
 </details>
 <details><summary>Local video source</summary>
-  <div class="row"><button id="addStream">Add video layer</button><label>Stream input <select id="streamInput"><option value="browser">Browser video (16 × 16)</option><option value="multiple">Named files (up to 4)</option><option value="file">File via ffmpeg</option><option value="tcp">Native TCP (256 × 256)</option></select></label><span id="sourceStatus" role="status">No video layer</span></div>
+  <div class="row"><button id="addStream">Add video layer</button><label>Stream input <select id="streamInput"><option value="browser">Browser video (16 × 16)</option><option value="multiple">Named sources (up to 4)</option><option value="file">File or live via ffmpeg</option><option value="tcp">Native TCP (256 × 256)</option></select></label><span id="sourceStatus" role="status">No video layer</span></div>
   <div id="names" hidden>
     <label>Source name <input id="movieName" value="front" maxlength="24"></label>
     Use the same name to add a layer and to play its file. Each file accepts up to 127 × 127.
@@ -52,6 +52,9 @@
     Crop is left, top, width, height. Turn uses degrees. Move uses stage fractions.
   </div>
   <div id="fileMedia" hidden>
+    <div class="row"><label>Input <select id="movieInput"><option value="file">File</option><option value="camera">Camera</option><option value="network">Network</option></select></label>
+    <button id="listCameras">List cameras</button><select id="cameras" aria-label="Camera"></select><span id="scan"></span>
+    <label>Live URL <input id="liveUrl" type="password" autocomplete="off" placeholder="rtsp, srt or udp"></label></div>
     <div class="row"><label>Local path <input id="moviePath" placeholder="Absolute file path"></label>
     <label>Crop <input id="movieCrop" placeholder="x,y,width,height"></label>
     <label>Output <input id="movieWidth" type="number" min="1" max="1024" value="64"> ×
@@ -307,10 +310,21 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       editor.value=JSON.stringify(m,null,2);editor.dispatchEvent(new Event("input"));
     }catch(error){tell(error.message);}
   };
+  $("listCameras").onclick=()=>{
+    if(validated()&&shows?.source?.required)
+      lumora.set({_session_cameras:{token:shows.source.token,id:newToken()}});
+  };
   $("moviePlay").onclick=()=>{
     if(!validated()||!["file","multiple"].includes(shows?.source?.input))return;
     const crop=$("movieCrop").value.trim();
-    movie={token:shows.source.token,id:newToken(),path:$("moviePath").value,
+    const input=$("movieInput").value,address=input==="network"?$("liveUrl").value:"";
+    $("liveUrl").value="";
+    if(input==="network"&&!/^(rtsp|srt|udp):[/][/][A-Za-z0-9_.:-]+([/][A-Za-z0-9_./-]*)?$/.test(address)){
+      tell("Use a live address without credentials or query parameters");return;
+    }
+    if(input==="camera"&&$("cameras").selectedIndex<0){tell("List and select a camera");return;}
+    movie={token:shows.source.token,id:newToken(),input,address,camera:$("cameras").selectedIndex,
+      path:input==="file"?$("moviePath").value:"",
       width:+$("movieWidth").value,height:+$("movieHeight").value,
       seconds:+$("movieSeek").value,crop:crop?crop.split(",").map(Number):null,
       loop:$("movieLoop").checked,paused:false};
@@ -330,7 +344,13 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("names").hidden=$("streamInput").value!=="multiple";
     $("fileMedia").hidden=!["file","multiple"].includes($("streamInput").value);
     $("moviePlay").disabled=!validated()||!["file","multiple"].includes(source?.input);
-    $("moviePause").disabled=!movie||movie.token!==source?.token;
+    $("moviePause").disabled=!movie||movie.input!=="file"||movie.token!==source?.token;
+    $("scan").textContent=source?.scan??"";
+    const devices=source?.cameras??[];
+    if($("cameras").dataset.list!==JSON.stringify(devices)){
+      $("cameras").dataset.list=JSON.stringify(devices);
+      $("cameras").replaceChildren(...devices.map((name,i)=>new Option(name,String(i))));
+    }
     $("startVideo").disabled=!videoUrl||video.readyState<1||!source?.required||native||!!source.publisher||!validated()||!!videoRun;
     $("stopVideo").disabled=!videoRun;
     $("startMedia").disabled=!validated()||!source?.required||!native||source.port!==null;
