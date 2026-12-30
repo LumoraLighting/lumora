@@ -56,7 +56,7 @@ use crate::colour;
 use crate::colour_import::{self, Imported};
 use crate::controls::{check_input, Control, Fader, Moved};
 use crate::editor::RigCopy;
-use crate::editor::{self, Editor, InMacro, Place, Seat, Target};
+use crate::editor::{self, Editor, InMacro, Place, Seat, Shows, Target};
 use crate::families::Families;
 use crate::gels::{self, Book};
 use crate::hands::Hand;
@@ -617,6 +617,11 @@ pub struct Runner {
     /// The revision that the trial began at.
     tried: u64,
     seats: HashMap<String, Seat>,
+    /// `highlight` and `remdim` that are on, of the person at the computer and
+    /// of users on the network. Never kept.
+    lights: BTreeMap<Option<String>, Shows>,
+    /// What the engine has of them, see [`Runner::lay`].
+    laid: Vec<(String, String, u16)>,
     /// Those that `programmer give` can give to.
     users: Option<users::Users>,
     link: Link,
@@ -1074,6 +1079,8 @@ impl Runner {
             unsure: false,
             skipped: Vec::new(),
             unsent: false,
+            lights: BTreeMap::new(),
+            laid: Vec::new(),
             tried: 0,
             seats: HashMap::new(),
             users: None,
@@ -1214,6 +1221,8 @@ impl Runner {
             ),
             _ => return Err(ODD.into()),
         };
+        // What was taken over has none laid over it.
+        self.lights.clear();
         let tempos = self.tempos(0);
         self.go_over(true, tempos, false)
             .map_err(|e| format!("{text}. But the desk did not get all of the engine: {e}"))?;
@@ -1445,6 +1454,9 @@ impl Runner {
         self.link = Link::There(Box::new(client));
         self.watch.failures = [0; 2];
         self.sent = Sent::default();
+        // The engine let go of them when the desk was lost.
+        self.lights.clear();
+        self.laid.clear();
         self.told_playing = None;
         self.tell_settings();
         let look = self.look(0).ok();
@@ -1736,10 +1748,13 @@ impl Runner {
         std::mem::swap(&mut self.link, &mut next.link);
         next.id = Some(id.to_string());
         next.sent = Sent::default();
+        // The show that comes has none, so that the engine lets go of these.
+        next.laid = self.laid.clone();
         if let Err(e) = next.tell(now_us, true) {
             std::mem::swap(&mut self.link, &mut next.link);
             // It may have got it all the same.
             self.sent = Sent::default();
+            self.laid.clear();
             return Err(e);
         }
         // The show has come, so there is no way back.
@@ -4590,7 +4605,12 @@ impl Runner {
         make: bool,
         what: impl FnOnce(&mut Runner) -> T,
     ) -> Result<T, String> {
-        self.editor.locks.seen(&Person::User(name.to_string()));
+        let who = Person::User(name.to_string());
+        // One who was away does not get back what was on.
+        if self.editor.locks.away(&who) {
+            self.lights.remove(&Some(name.to_string()));
+        }
+        self.editor.locks.seen(&who);
         self.in_seat(name, from, make, what)
     }
 
@@ -4641,6 +4661,8 @@ impl Runner {
     pub fn forget_user(&mut self, name: &str) {
         let is_it = |other: &str| users::same_name(other, name);
         self.seats.retain(|user, _| !is_it(user));
+        self.lights
+            .retain(|user, _| !user.as_deref().is_some_and(is_it));
         self.editor.locks.forget(&Person::User(name.to_string()));
         let gone = Person::User(name.to_string());
         self.gel_choices.retain(|(who, _)| !who.is(&gone));
@@ -4884,7 +4906,7 @@ impl Runner {
         let by = rest.split_whitespace().next() == Some("by") && self.editor.sets(word);
         let stale = match word {
             // What is sent, with what is set by hand.
-            "select" => rest.trim() != "last" && (self.unsent || set),
+            "select" => !matches!(rest.trim(), "last" | "all of them") && (self.unsent || set),
             "update" | "snapshot" => self.unsent,
             // What is set by hand is known, but not what a cue has taken.
             "capture" | "aim" => self.unsent || set && !self.look(now_us)?.passed.is_empty(),
@@ -5343,6 +5365,9 @@ impl Runner {
             };
             let dark = dark(blackout, master);
             return Ok(Reply::Text(dark.unwrap_or("full light".into())));
+        }
+        if matches!(word, "highlight" | "remdim") {
+            return self.set_light(word, rest.trim(), now_us).map(Reply::Text);
         }
         if word == "freeze" {
             self.link.act(freeze(rest.trim())?, now_us)?;
@@ -6041,8 +6066,10 @@ impl Runner {
     /// `select floor`, which goes by what is sent: effects and offsets move a
     /// beam too, and a paused programmer does not.
     fn select_floor(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
-        if rest.trim() == "last" {
-            return self.editor.select_last();
+        match rest.trim() {
+            "last" => return self.editor.select_last(),
+            "all of them" => return self.editor.select_walked(),
+            _ => {}
         }
         let Answer::Values { output, .. } = self.link.ask(Ask::Values, now_us)? else {
             return Err(ODD.into());
@@ -6640,9 +6667,71 @@ impl Runner {
         Ok(all)
     }
 
+    /// `highlight [on|off]` and `remdim [on|off]` of who works now.
+    fn set_light(&mut self, word: &str, rest: &str, now_us: i64) -> Result<String, String> {
+        let mut light = self.lights.get(&self.user).cloned().unwrap_or_default();
+        let now = match word {
+            "highlight" => &mut light.high,
+            _ => &mut light.rem,
+        };
+        let on = match rest {
+            "" => !*now,
+            "on" => true,
+            "off" => false,
+            _ => return Err(actions::wrong_use(word)),
+        };
+        *now = on;
+        let said = format!("{word} is {}", if on { "on" } else { "off" });
+        // A trial changes nothing.
+        if self.dry {
+            return Ok(said);
+        }
+        match light.high || light.rem {
+            true => drop(self.lights.insert(self.user.clone(), light)),
+            false => drop(self.lights.remove(&self.user)),
+        }
+        self.lay(now_us)?;
+        Ok(said)
+    }
+
+    /// Take away the `highlight` and `remdim` of users who have gone away. The
+    /// person at this computer keeps theirs until they turn it off.
+    pub fn watch_highlight(&mut self, now_us: i64) -> Result<(), String> {
+        self.lay(now_us)
+    }
+
+    /// Give the engine what `highlight` and `remdim` lay over the output, if it
+    /// has changed.
+    fn lay(&mut self, now_us: i64) -> Result<(), String> {
+        let locks = &self.editor.locks;
+        let here = |who: &Option<String>| {
+            let user = who.as_ref();
+            user.is_none_or(|name| !locks.away(&Person::User(name.clone())))
+        };
+        self.lights.retain(|who, _| here(who));
+        if let Some(light) = self.lights.get_mut(&self.user) {
+            light.chosen = self.editor.selection().to_vec();
+        }
+        let all = self.lights.iter().map(|(who, light)| {
+            let users = self.users.as_ref();
+            let limits = who.as_ref().and_then(|name| users?.limits(name));
+            (limits, light)
+        });
+        let over = self.editor.laid(&all.collect::<Vec<_>>());
+        if over != self.laid {
+            self.link.act(Do::Over(over.clone()), now_us)?;
+            self.laid = over;
+        }
+        Ok(())
+    }
+
     /// Tell the engine what has changed in the show and the programmer.
     /// `fresh` if the engine has had another one.
     fn tell(&mut self, now_us: i64, fresh: bool) -> Result<(), String> {
+        if !self.dry {
+            // What is selected is not part of the revision.
+            self.lay(now_us)?;
+        }
         if self.dry {
             let lists = &self.editor.show().lists;
             self.unsent |= self.editor.stored().is_some() || *lists != self.sent.lists;

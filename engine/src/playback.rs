@@ -71,6 +71,8 @@
 //!   lets go. With
 //!   [`Playback::set_freeze`] the programmer goes before all lists.
 //! * Then come the masters, see [`crate::masters`].
+//! * What [`Playback::set_over`] has laid over the output goes before all of
+//!   these but the next, and is not saved.
 //! * The grand master and blackout come last. They scale `dimmer` on every fixture
 //!   that has one, whatever cues, effects and the programmer say, and they work
 //!   while paused. No stored value changes.
@@ -966,6 +968,8 @@ pub struct Playback {
     /// 65535 is full.
     master: u16,
     blackout: bool,
+    /// See [`Playback::set_over`].
+    over: BTreeMap<Key, u16>,
     holding: Holding,
     /// That of the show before, until its light has faded out.
     leaving: Option<(Holding, i128)>,
@@ -995,6 +999,7 @@ impl Playback {
             library: library::Held::default(),
             master: u16::MAX,
             blackout: false,
+            over: BTreeMap::new(),
             holding: Holding::default(),
             leaving: None,
         }
@@ -2455,6 +2460,18 @@ impl Playback {
         old.map(|(h, _)| h).into_iter().chain([&self.holding])
     }
 
+    /// Lay these values over what is sent, in place of those from before. Those
+    /// that the patch does not have do nothing.
+    pub fn set_over(&mut self, values: Vec<(String, String, u16)>) {
+        let values = values.into_iter();
+        self.over = values.map(|(u, a, v)| ((u, a), v)).collect();
+    }
+
+    /// The units that something is laid over.
+    pub fn laid_over_units(&self) -> impl Iterator<Item = &str> {
+        self.over.keys().map(|(unit, _)| unit.as_str())
+    }
+
     pub fn is_blackout(&self) -> bool {
         self.blackout
     }
@@ -2609,6 +2626,11 @@ impl Playback {
         );
         for holding in self.held_by(vt) {
             holding.hold(&mut out, defaults);
+        }
+        for ((unit, attribute), &value) in &self.over {
+            if let Some(at) = names.find(unit, attribute) {
+                out[at] = Some(value);
+            }
         }
         self.holding.darken(
             &mut out,
