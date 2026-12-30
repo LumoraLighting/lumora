@@ -216,3 +216,23 @@ fn raw_step_eleven_family_recall_migrates_or_refuses_ambiguity() {
         .unwrap();
     assert!(error.contains("ambiguous saved color 12"), "{error}");
 }
+
+#[test]
+fn both_ways_to_store_give_the_same_warnings() {
+    let reply = |line: &str| {
+        let mut r = Runner::load(PATCH, FIXTURES, PROFILE, "[]", 0).unwrap();
+        say(&mut r, "list 2 Other");
+        say(&mut r, "Fixture 1 At 80");
+        match r.command(line, 0) {
+            Ok(Reply::Text(text)) => text,
+            _ => panic!("{line}"),
+        }
+    };
+    let plain = reply("Store Cue 5");
+    let warning = ". Press go in ";
+    assert!(plain.contains(warning), "{plain}");
+    let (stored, warnings) = plain.split_at(plain.find(warning).unwrap());
+    let timed = reply("Store Cue 5 Fade 3");
+    assert!(timed.starts_with(stored), "{timed}");
+    assert!(timed.ends_with(warnings), "{timed}");
+}

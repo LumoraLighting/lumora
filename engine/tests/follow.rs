@@ -941,3 +941,30 @@ fn channels_that_are_off_are_not_taken_for_rounding() {
     let main = first.levels_at(S).unwrap();
     assert_eq!(differ(&main, &second.levels_at(S).unwrap()), 1);
 }
+
+/// A desk that connects again sends everything. A preview that it has returned
+/// since is set then, and is not given back to the cue that had the attribute.
+#[test]
+fn a_returned_preview_sent_whole_is_not_given_back_to_the_cue() {
+    let mut stage = stage(show());
+    stage.act(Do::Go, S).unwrap();
+    let key = || ("one".to_string(), "pan".to_string());
+    let values = vec![("one".into(), "pan".into(), 1_000)];
+    let preview = Edit {
+        values: values.clone(),
+        previews: vec![("one".into(), "pan".into(), None, true)],
+        ..Edit::default()
+    };
+    stage.act(Do::Edit(Box::new(preview)), 10 * S).unwrap();
+    let returned = Edit {
+        values,
+        values_new: vec![key()],
+        ..show()
+    };
+    stage.act(Do::Edit(Box::new(returned)), 11 * S).unwrap();
+    let Answer::Why(found) = stage.ask(&Ask::Why("one".into()), 30 * S).unwrap() else {
+        panic!("no unit");
+    };
+    let pan = found.iter().find(|w| w.attribute == "pan").unwrap();
+    assert_eq!(pan.plain, 1_000);
+}
