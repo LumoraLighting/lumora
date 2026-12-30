@@ -8464,6 +8464,16 @@ fn dark(blackout: bool, level: u16) -> Option<String> {
     }
 }
 
+/// Rotate a cell in fixture space, then translate it, as in MVR export.
+pub fn cell_world(at: show::Place, [x, y, z]: [f64; 3]) -> [f64; 3] {
+    let (s, c) = at.rx.to_radians().sin_cos();
+    let (y, z) = (c * y - s * z, s * y + c * z);
+    let (s, c) = at.ry.to_radians().sin_cos();
+    let (x, z) = (c * x + s * z, c * z - s * x);
+    let (s, c) = at.rz.to_radians().sin_cos();
+    [at.x + c * x - s * y, at.y + s * x + c * y, at.z + z]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8513,14 +8523,4 @@ mod tests {
         }
         std::fs::remove_dir_all(home).unwrap();
     }
-}
-
-/// Rotate a cell in fixture space, then translate it, as in MVR export.
-pub fn cell_world(at: show::Place, [x, y, z]: [f64; 3]) -> [f64; 3] {
-    let (s, c) = at.rx.to_radians().sin_cos();
-    let (y, z) = (c * y - s * z, s * y + c * z);
-    let (s, c) = at.ry.to_radians().sin_cos();
-    let (x, z) = (c * x + s * z, c * z - s * x);
-    let (s, c) = at.rz.to_radians().sin_cos();
-    [at.x + c * x - s * y, at.y + s * x + c * y, at.z + z]
 }
