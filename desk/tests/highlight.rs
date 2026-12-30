@@ -8,12 +8,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{Desk, Stage, DIMMER};
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use lumora_desk::apps::Right;
+use lumora_desk::calendar::{Light, Memory};
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::users::{order, Users};
 use serde_json::{json, Map, Value};
 
-const PROFILE: &str = r#"{"manufacturer": "Test", "model": "head", "mode": "test", "channels": 7,
+const PROFILE: &str = r#"{"manufacturer": "Test", "model": "head", "mode": "test", "channels": 8,
   "inverted": ["cyan"],
   "attributes": [
     {"name": "pan", "coarse": 1, "fine": null, "default": 32768},
@@ -22,13 +25,14 @@ const PROFILE: &str = r#"{"manufacturer": "Test", "model": "head", "mode": "test
     {"name": "shutter", "coarse": 4, "fine": null, "default": 8224, "transition": "snap"},
     {"name": "colour_wheel_1", "coarse": 5, "fine": null, "default": 0, "transition": "snap"},
     {"name": "amber", "coarse": 6, "fine": null, "default": 0},
-    {"name": "control", "coarse": 7, "fine": null, "default": 0, "transition": "locked"}
+    {"name": "control", "coarse": 7, "fine": null, "default": 0, "transition": "locked"},
+    {"name": "white", "coarse": 8, "fine": null, "default": 0}
   ]}"#;
 
 fn load() -> Runner {
     let id = |n| format!("head-{n}");
     let patch: Vec<Value> = (1..=4)
-        .map(|n| json!({"fixture": id(n), "universe": 1, "address": 7 * n - 6, "channels": 7}))
+        .map(|n| json!({"fixture": id(n), "universe": 1, "address": 8 * n - 7, "channels": 8}))
         .collect();
     let fixtures: Map<String, Value> = (1..=4).map(|n| (id(n), json!(n))).collect();
     let (patch, fixtures) = (json!(patch).to_string(), json!(fixtures).to_string());
@@ -213,6 +217,83 @@ fn each_user_has_their_own_within_their_limits() {
     r.forget_user("Lee");
     r.watch_highlight(0).unwrap();
     assert_eq!(dimmers(&r), [40, 40, 40, 100]);
+}
+
+#[test]
+fn only_a_persons_selection_counts() {
+    let mut r = coloured();
+    at(&mut r, &["record", "f 3", "wait 1", "f 4", "macro 1 Walk"]);
+    at(&mut r, &["f 2", "highlight on", "remdim on"]);
+    // A program has a selection of its own.
+    let work = |r: &mut Runner, line: &str| {
+        let lines = [line.to_string()];
+        r.work_for("tool", &mut None, 1, &lines, |_| Ok(()))
+    };
+    assert!(work(&mut r, "f 3")["error"].is_null());
+    assert_eq!(dimmers(&r), [0, 100, 0, 0]);
+    for line in ["highlight on", "highlight off", "remdim"] {
+        let error = work(&mut r, line)["error"].to_string();
+        assert!(error.contains("a program cannot"), "{line}: {error}");
+    }
+    // A macro that goes on after a wait, where the person has moved on.
+    at(&mut r, &["run Walk"]);
+    assert_eq!(dimmers(&r), [0, 0, 100, 0]);
+    at(&mut r, &["f 1"]);
+    r.go_on(Instant::now() + Duration::from_secs(2), 0);
+    assert_eq!(dimmers(&r), [100, 0, 0, 0]);
+    // The calendar has no selection of anybody.
+    at(
+        &mut r,
+        &[
+            "calendar add Walk at 18:00 once 2027-03-01 do run Walk",
+            "calendar add Lit at 18:00 once 2027-03-01 do highlight off",
+        ],
+    );
+    let time = |t: &str| t.parse::<Timestamp>().unwrap();
+    let mut memory = Memory::starting(time("2027-03-01T17:59:00Z"));
+    let at_six = time("2027-03-01T18:00:00Z");
+    let ran = r.run_calendar(&mut memory, Light::Has, at_six, &TimeZone::UTC, |_| {});
+    let ran: Vec<String> = ran.into_iter().map(|ran| ran.text).collect();
+    assert!(ran[1].contains("the calendar cannot highlight"), "{ran:?}");
+    assert_eq!(dimmers(&r), [100, 0, 0, 0]);
+    r.go_on(Instant::now() + Duration::from_secs(2), 0);
+    assert_eq!(dimmers(&r), [100, 0, 0, 0]);
+}
+
+#[test]
+fn a_key_is_the_person_at_the_computer() {
+    let mut r = coloured();
+    at(&mut r, &["map cc:1:1 do highlight on", "f 2"]);
+    r.control("cc:1:1", 1.0, 0).unwrap();
+    assert_eq!(dimmers(&r), [40, 100, 40, 40]);
+}
+
+#[test]
+fn a_lamp_that_needs_its_emitters_for_white_keeps_them() {
+    let profile = r#"{"manufacturer": "Test", "model": "two", "mode": "test", "channels": 3,
+      "attributes": [
+        {"name": "dimmer", "coarse": 1, "fine": null, "default": 0},
+        {"name": "amber", "coarse": 2, "fine": null, "default": 0},
+        {"name": "cyan_led", "coarse": 3, "fine": null, "default": 0}
+      ]}"#;
+    let patch = r#"[{"fixture": "two-1", "universe": 1, "address": 1, "channels": 3}]"#;
+    let mut r = Runner::load(patch, r#"{"two-1": 1}"#, profile, "[]", 0).unwrap();
+    at(&mut r, &["f 1", "highlight on"]);
+    for attribute in ["dimmer", "amber", "cyan_led"] {
+        assert_eq!(out(&r, 1, attribute), 65535, "{attribute}");
+    }
+}
+
+#[test]
+fn select_active_goes_by_what_is_on_without_them() {
+    let mut r = load();
+    at(
+        &mut r,
+        &["f 1", "dimmer 40", "f 2", "highlight on", "remdim on"],
+    );
+    assert_eq!(dimmers(&r), [0, 100, 0, 0]);
+    assert_eq!(at(&mut r, &["select active"]), "1 units selected");
+    assert_eq!(dimmers(&r), [100, 0, 0, 0]);
 }
 
 #[test]

@@ -426,6 +426,11 @@ impl Stage {
                 let Drawn { plain, output } = self.shown(now_us)?;
                 Answer::Values { output, plain }
             }
+            Ask::Under => {
+                let drawn = self.playback.drawn_under(now_us).map_err(text)?;
+                let Drawn { plain, output } = drawn;
+                Answer::Values { output, plain }
+            }
             Ask::Targets => Answer::Targets(by_unit(self.playback.effect_targets())),
             Ask::Unit(id) => self.unit(id, now_us)?,
             Ask::Why(id) => Answer::Why(self.why(id, now_us)?),

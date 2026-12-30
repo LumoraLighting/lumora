@@ -2139,15 +2139,10 @@ pub(crate) struct Shows {
     pub chosen: Vec<String>,
 }
 
-/// Attributes of which a lamp needs one to make white.
-const WHITE_FROM: [&str; 6] = [
-    "cyan",
-    "red",
-    "white",
-    "warm_white",
-    "cool_white",
-    "cyan_led",
-];
+/// A lamp with one of these makes white with it alone, and one with all of one
+/// of the mixes too. Else it needs all its emitters for it.
+const WHITES: [&str; 3] = ["white", "warm_white", "cool_white"];
+const MIXES: [[&str; 3]; 2] = [["cyan", "magenta", "yellow"], ["red", "green", "blue"]];
 
 /// Whether it lets the light out: a dimmer or a shutter.
 fn opens(name: &str) -> bool {
@@ -2155,7 +2150,8 @@ fn opens(name: &str) -> bool {
 }
 
 /// Where `highlight` has an attribute: full, open or white. Nothing else is
-/// touched. `white` is whether the lamp can make white.
+/// touched. `white` is whether the lamp can make white without the other
+/// emitters.
 fn highlighted(name: &str, white: bool, default: Option<u16>) -> Option<u16> {
     const EMITTERS: [&str; 10] = [
         "amber",
@@ -2175,8 +2171,8 @@ fn highlighted(name: &str, white: bool, default: Option<u16>) -> Option<u16> {
         "red" | "green" | "blue" | "white" | "warm_white" | "cool_white" => Some(u16::MAX),
         "cto" | "ctc" | "ctb" | "tint" => default,
         _ if opens(name) || name.starts_with("colour_wheel") => default,
-        // Without another source these are the only light.
-        _ if white && EMITTERS.contains(&name) => Some(0),
+        // Without another source of white these are needed for it.
+        _ if EMITTERS.contains(&name) => Some(if white { 0 } else { u16::MAX }),
         _ => None,
     }
 }
@@ -10989,10 +10985,14 @@ impl Editor {
                 };
                 for name in profile.names().filter(|n| its(n)) {
                     let (base, of) = cells::plain(name);
-                    let white = profile.names().any(|n| {
-                        let (other, at) = cells::plain(n);
-                        at == of && WHITE_FROM.contains(&other.as_str())
-                    });
+                    let has = |wanted: &str| {
+                        profile.names().any(|n| {
+                            let (other, at) = cells::plain(n);
+                            at == of && other == wanted
+                        })
+                    };
+                    let white = WHITES.iter().any(|w| has(w))
+                        || MIXES.iter().any(|all| all.iter().all(|c| has(c)));
                     let default = profile.default(name).and_then(|v| u16::try_from(v).ok());
                     if let Some(value) = highlighted(&base, white, default) {
                         put(bound, unit, name, value);

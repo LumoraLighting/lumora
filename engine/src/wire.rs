@@ -650,6 +650,8 @@ pub enum Ask {
     Look,
     /// [`Answer::Values`]
     Values,
+    /// [`Answer::Values`] without what [`Do::Over`] has laid over the output.
+    Under,
     /// The effects that cues are running, see `Playback::effect_targets`.
     Targets,
     /// [`Answer::Unit`]

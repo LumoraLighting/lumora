@@ -620,6 +620,9 @@ pub struct Runner {
     /// `highlight` and `remdim` that are on, of the person at the computer and
     /// of users on the network. Never kept.
     lights: BTreeMap<Option<String>, Shows>,
+    /// While the editor holds a selection that is not a person's, as that of
+    /// the calendar or of a program, what the person has selected.
+    real: Option<Vec<String>>,
     /// What the engine has of them, see [`Runner::lay`].
     laid: Vec<(String, String, u16)>,
     /// Those that `programmer give` can give to.
@@ -1080,6 +1083,7 @@ impl Runner {
             skipped: Vec::new(),
             unsent: false,
             lights: BTreeMap::new(),
+            real: None,
             laid: Vec::new(),
             tried: 0,
             seats: HashMap::new(),
@@ -2718,6 +2722,7 @@ impl Runner {
     fn scheduled<T>(&mut self, timeline: Option<&str>, what: impl FnOnce(&mut Runner) -> T) -> T {
         let (here, made) = (self.editor.place(), self.editor.made().clone());
         let gesture = self.editor.gesture();
+        let real = self.borrow_from(&here);
         self.editor.set_place(self.editor.nowhere());
         self.editor.set_who(match timeline {
             Some(_) => "a timeline",
@@ -2732,7 +2737,16 @@ impl Runner {
         self.editor.set_gesture(gesture);
         self.editor.set_made(made);
         self.editor.set_place(here);
+        self.real = real;
         done
+    }
+
+    /// The editor is to hold another selection than that of `here` for a while.
+    /// Returns what to set `real` back to.
+    fn borrow_from(&mut self, here: &Place) -> Option<Vec<String>> {
+        let before = self.real.clone();
+        self.real.get_or_insert_with(|| here.selected().to_vec());
+        before
     }
 
     fn set_scheduled(&mut self, now: bool, timeline: Option<String>) {
@@ -4553,6 +4567,7 @@ impl Runner {
         }
         let (here, made) = (self.editor.place(), self.editor.made().clone());
         let there = place.take().unwrap_or_else(|| self.editor.nowhere());
+        let real = self.borrow_from(&here);
         self.editor.set_place(there);
         self.editor.set_from(&format!("app {name}"));
         let who = Person::Program(name.to_string());
@@ -4563,6 +4578,7 @@ impl Runner {
         };
         *place = Some(self.editor.place());
         self.editor.set_place(here);
+        self.real = real;
         self.editor.set_made(made);
         json!({ "done": done, "error": error })
     }
@@ -5178,6 +5194,10 @@ impl Runner {
         let moved = job.calendar || here != job.place;
         // Where they are the same, what `gel` applied last holds.
         let there = if moved { job.place } else { here.clone() };
+        let real = self.real.clone();
+        if moved {
+            self.borrow_from(&here);
+        }
         self.editor.set_place(there);
         self.editor.set_made(job.made.clone());
         self.editor.set_gesture(job.gesture);
@@ -5198,6 +5218,7 @@ impl Runner {
         if moved {
             self.editor.set_place(here);
         }
+        self.real = real;
         if let Some(wait) = result? {
             // From when it should have been, so that it keeps the time.
             job.due += wait;
@@ -6071,7 +6092,8 @@ impl Runner {
             "all of them" => return self.editor.select_walked(),
             _ => {}
         }
-        let Answer::Values { output, .. } = self.link.ask(Ask::Values, now_us)? else {
+        // What highlight and remdim show is not what is on.
+        let Answer::Values { output, .. } = self.link.ask(Ask::Under, now_us)? else {
             return Err(ODD.into());
         };
         let now = |unit: &str, name: &str| output.get(unit, name);
@@ -6669,6 +6691,18 @@ impl Runner {
 
     /// `highlight [on|off]` and `remdim [on|off]` of who works now.
     fn set_light(&mut self, word: &str, rest: &str, now_us: i64) -> Result<String, String> {
+        // It goes by a person's selection. An input or key is the person at
+        // this computer.
+        let made = self.editor.made();
+        let program = ["app ", "plugin "]
+            .iter()
+            .any(|p| !made.user && made.from.starts_with(p));
+        if self.editor.in_calendar() {
+            return Err(format!("{} cannot {word}", self.editor.scheduled()));
+        }
+        if program {
+            return Err(format!("a program cannot {word}"));
+        }
         let mut light = self.lights.get(&self.user).cloned().unwrap_or_default();
         let now = match word {
             "highlight" => &mut light.high,
@@ -6710,7 +6744,8 @@ impl Runner {
         };
         self.lights.retain(|who, _| here(who));
         if let Some(light) = self.lights.get_mut(&self.user) {
-            light.chosen = self.editor.selection().to_vec();
+            let chosen = self.real.as_deref();
+            light.chosen = chosen.unwrap_or(self.editor.selection()).to_vec();
         }
         let all = self.lights.iter().map(|(who, light)| {
             let users = self.users.as_ref();

@@ -2610,7 +2610,7 @@ impl Playback {
     }
 
     /// With effects, the master and blackout.
-    fn finish(&self, plain: Vec<Option<u16>>, running: &Running, vt: i64) -> Drawn {
+    fn finish(&self, plain: Vec<Option<u16>>, running: &Running, vt: i64, over: bool) -> Drawn {
         let names = self.renderer.places();
         let defaults = self.renderer.defaults();
         let mut out = plain.clone();
@@ -2627,7 +2627,7 @@ impl Playback {
         for holding in self.held_by(vt) {
             holding.hold(&mut out, defaults);
         }
-        for ((unit, attribute), &value) in &self.over {
+        for ((unit, attribute), &value) in self.over.iter().filter(|_| over) {
             if let Some(at) = names.find(unit, attribute) {
                 out[at] = Some(value);
             }
@@ -2662,6 +2662,15 @@ impl Playback {
 
     /// What a frame at `now_us` would show. Changes nothing.
     pub fn drawn_at(&self, now_us: i64) -> Result<Drawn, Error> {
+        self.drawn(now_us, true)
+    }
+
+    /// The same without what [`Playback::set_over`] has laid over it.
+    pub fn drawn_under(&self, now_us: i64) -> Result<Drawn, Error> {
+        self.drawn(now_us, false)
+    }
+
+    fn drawn(&self, now_us: i64, over: bool) -> Result<Drawn, Error> {
         let vt = self.virtual_time(now_us)?;
         let mut course = self.course();
         self.go_on(&mut course, vt);
@@ -2669,7 +2678,7 @@ impl Playback {
         for holding in self.held_by(vt) {
             holding.damp(&mut running);
         }
-        Ok(self.finish(plain, &running, vt))
+        Ok(self.finish(plain, &running, vt, over))
     }
 
     /// Merge playback values with programmer values and render one frame per
@@ -2698,7 +2707,7 @@ impl Playback {
             &self.speed_masters,
         );
         self.clocks = clocks;
-        let drawn = self.finish(plain, &running, vt);
+        let drawn = self.finish(plain, &running, vt, true);
         self.renderer.draw(drawn.output.values(), frames)?;
         Ok(drawn)
     }
