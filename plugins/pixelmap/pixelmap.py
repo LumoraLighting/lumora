@@ -331,7 +331,13 @@ def parse_places(raw, ids):
 def node_layers(raw_layers):
     parsed = []
     for layer in array(raw_layers,1,MAX_LAYERS):
-        if isinstance(layer,dict) and layer.get("kind")=="nodes":
+        if isinstance(layer,dict) and layer.get("kind")=="shader":
+            obj(layer,("kind","expression","values","opacity","blend","mask"),("kind","expression"))
+            text = gpu.shader.expression(layer["expression"])
+            solid = {k:v for k,v in layer.items() if k not in ("expression","values")}
+            solid.update(kind="solid",a=list(vector(layer.get("values",[0,0,0,0]),4)))
+            parsed.append((solid,text))
+        elif isinstance(layer,dict) and layer.get("kind")=="nodes":
             obj(layer,("kind","nodes","opacity","blend","mask"),("kind","nodes"))
             graph = nodes.Graph(layer["nodes"],parse_raster)
             solid = {k:v for k,v in layer.items() if k!="nodes"}
@@ -340,14 +346,14 @@ def node_layers(raw_layers):
         else:
             parsed.append((layer,None))
     layers = parse_layers([v for v,_ in parsed])
-    return tuple(replace(layer,kind="nodes",raster=graph) if graph else layer
+    return tuple(replace(layer,kind="shader" if isinstance(graph,str) else "nodes",raster=graph) if graph else layer
                  for layer,(_,graph) in zip(layers,parsed))
 
 
 def parse_layers(raw_layers):
     names = []
     layers = []
-    if any(isinstance(v,dict) and v.get("kind")=="nodes"
+    if any(isinstance(v,dict) and v.get("kind") in ("nodes","shader")
            for v in array(raw_layers,1,MAX_LAYERS)):
         return node_layers(raw_layers)
     for layer in array(raw_layers, 1, MAX_LAYERS):
@@ -546,6 +552,8 @@ def base_plan(mapping, raw_rig, follow_ids, renderer):
             if len(pixels) > pixel_limit:
                 raise ValueError(f"at most {pixel_limit} pixels")
     layers = parse_layers(mapping["layers"])
+    if renderer!="gpu" and any(l.kind=="shader" for l in layers):
+        raise ValueError("Shader layers require GPU rendering")
     if renderer=="gpu" and any(l.kind=="nodes" for l in layers):
         raise ValueError("Node layers require CPU or CPU workers")
     if follow_ids or any(layer.kind == "stream" for layer in layers) or renderer == "distributed":
@@ -1084,6 +1092,8 @@ class Session:
         self.tracking_port = None
         self.tracking_request = None
         self.tracking_error = None
+        self.shader_token = None
+        self.shader_allowed = False
         self.gpu_factory = gpu_factory
         self.gpu_worker = None
         self.use_gpu = False
@@ -1109,8 +1119,11 @@ class Session:
         self.renderer_reason = None
         if self.plan.renderer != "gpu":
             return
+        if self.shader_token and not self.shader_allowed:
+            self.renderer_reason = "Shader blocked until explicitly allowed"
+            return
         if any(pixel.gamma < 1 for pixel in self.plan.pixels):
-            self.renderer_reason = "GPU requires gamma >= 1; CPU selected"
+            self.renderer_reason = "Shader requires gamma >= 1" if self.shader_token else "GPU requires gamma >= 1; CPU selected"
             return
         if self.held:
             # Do not initialize a device while a previous mapping owns output.
@@ -1119,11 +1132,22 @@ class Session:
             return
         try:
             if self.gpu_worker is None:
-                self.gpu_worker = self.gpu_factory()
+                self.gpu_worker = gpu.shader.Worker() if self.shader_token else self.gpu_factory()
             self.gpu_worker.configure(self.plan.layers, len(self.plan.pixels))
             self.use_gpu = True
         except Exception:
-            self.renderer_reason = "GPU unavailable; CPU selected (reapply to retry or restart plugin)"
+            if self.shader_token:
+                self.block_shader()
+            else:
+                self.renderer_reason = "GPU unavailable; CPU selected (reapply to retry or restart plugin)"
+
+    def block_shader(self):
+        if self.gpu_worker:
+            self.gpu_worker.close()
+        self.gpu_worker = None
+        self.use_gpu = self.shader_allowed = False
+        self.arm,self.shader_token = self.token(),self.token()
+        self.renderer_reason = "Shader failed or timed out. Output released"
 
     def stop_distribution(self, rotate=False):
         self.render_cache.clear()
@@ -1393,6 +1417,11 @@ class Session:
         signature = json.dumps([mapping, rig, config], sort_keys=True, separators=(",", ":"), allow_nan=False)
         if signature != self.signature:
             self.signature = signature
+            if self.shader_token and self.gpu_worker:
+                self.gpu_worker.close()
+                self.gpu_worker = None
+            self.shader_token = None
+            self.shader_allowed = False
             self.arm = self.token()
             self.stop_distribution()
             self.distributed_error = None
@@ -1421,12 +1450,21 @@ class Session:
                 for message in (whole,packet({},keys)):
                     if len(json.dumps(message,separators=(",",":")).encode())>=MAX_PACKET:
                         batch_records(message,2**64-1)
+                if any(l.kind=="shader" for l in self.plan.layers):
+                    self.shader_token = self.token()
+                    if self.gpu_worker:
+                        self.gpu_worker.close()
+                        self.gpu_worker = None
                 self.select_renderer()
                 if self.plan.renderer == "distributed":
                     self.distributed_token = self.token()
             except (ValueError, TypeError) as error:
                 self.plan = None
                 self.error = str(error)
+        if self.shader_token and not self.shader_allowed and settings.get("_session_shader")==self.shader_token:
+            self.shader_allowed = True
+            self.arm = self.token()
+            self.select_renderer()
         if self.pending_gpu and not self.held:
             self.arm = self.token()
             self.select_renderer()
@@ -1475,15 +1513,23 @@ class Session:
         elif self.plan and self.plan.renderer == "distributed" and self.held:
             # A stopped worker session or lost source must release without a CPU render.
             values, preview = {}, []
+        elif self.shader_token and not self.use_gpu:
+            values,preview = {},[]
         elif self.plan and self.use_gpu:
             try:
+                if self.shader_token:
+                    self.gpu_worker.clock = (seconds,settings.get("_look",{}).get("tempo",12000)/100)
                 values, preview = render(self.plan, seconds, self.source.frame, places, self.gpu_worker)
             except Exception:
                 # Never replace live GPU output with CPU values under the old arm.
                 self.use_gpu = False
                 self.renderer_reason = "GPU render failed; output released; explicitly rearm CPU"
                 self.arm = self.token()
-                values, preview = render(self.plan, seconds, self.source.frame, places)
+                if self.shader_token:
+                    self.block_shader()
+                    values,preview = {},[]
+                else:
+                    values, preview = render(self.plan, seconds, self.source.frame, places)
         else:
             values, preview = render(self.plan, seconds, self.source.frame, places) if self.plan else ({}, [])
         if self.was_armed and settings.get("_session_arm") != self.arm:
@@ -1492,7 +1538,7 @@ class Session:
         requires_distribution = bool(self.plan and self.plan.renderer == "distributed")
         if requires_distribution and not self.distributed_ready and settings.get("_session_arm") == self.arm:
             self.arm = self.token()
-        armed = bool(self.plan and not self.pending_gpu and source_ready
+        armed = bool(self.plan and (not self.shader_token or self.use_gpu) and not self.pending_gpu and source_ready
                      and (not requires_distribution or self.distributed_ready)
                      and settings.get("_session_arm") == self.arm)
         if gain != 1. and self.plan:
@@ -1517,8 +1563,9 @@ class Session:
         status = {"arm": self.arm, "configuration": config, "armed": armed, "error": self.error,
                   "pixels": len(self.plan.pixels) if self.plan else 0, "preview": preview if len(preview) <= MAX_PREVIEW else
                       [preview[i * (len(preview) - 1) // (MAX_PREVIEW - 1)] for i in range(MAX_PREVIEW)],
+                  "shader": self.shader_token if not self.shader_allowed else None,
                   "renderer": {"requested": self.plan.renderer if self.plan else None,
-                               "effective": ("distributed" if self.distributed_ready else "gpu" if self.use_gpu else "cpu") if self.plan else None,
+                               "effective": ("distributed" if self.distributed_ready else "gpu" if self.use_gpu else "blocked" if self.shader_token else "cpu") if self.plan else None,
                                "reason": (self.distributed_error or (None if self.distributed_ready else "CPU preview only; connect all render workers")) if requires_distribution else self.renderer_reason,
                                "pending": self.pending_gpu or (requires_distribution and not self.distributed_ready)},
                   "distributed": {"required": requires_distribution, "ready": self.distributed_ready,
@@ -1611,7 +1658,7 @@ def main():
                 next_poll = now + .2
             mapping = settings.get("mapping")
             if isinstance(mapping,dict) and isinstance(mapping.get("layers"),list) and any(
-                    isinstance(l,dict) and l.get("kind")=="nodes" for l in mapping["layers"]):
+                    isinstance(l,dict) and l.get("kind") in ("nodes","shader") for l in mapping["layers"]):
                 settings["_look"] = engine.say({"Ask":"Look"})["Look"]
             msg, wanted, status = session.step(settings, rig, now)
             if msg["Set"]["values"] or msg["Set"]["gone"]:

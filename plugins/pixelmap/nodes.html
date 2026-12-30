@@ -1,0 +1,172 @@
+<style>
+body{display:grid;grid-template-rows:auto minmax(200px,1fr) auto auto;gap:8px;margin:10px;font:14px system-ui}
+header,footer{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+button,select{min-height:38px}main{overflow:auto;background-color:#12191f;background-image:radial-gradient(#34444c 1px,transparent 1px);background-size:18px 18px}
+#graph{position:relative;min-width:100%;min-height:100%}svg{position:absolute;inset:0;pointer-events:none}
+.node{position:absolute;display:grid;min-width:136px;padding:8px;gap:6px;border:1px solid #678391;border-radius:9px;color:#e5f4fc;background:#223443;box-shadow:0 6px 12px #0005}
+.node:last-child{border-color:#65d5b9}strong{cursor:grab;touch-action:none;padding:6px}
+.node select{width:128px;background:#182630;color:white}
+section{display:flex;gap:10px}textarea{flex:1;min-width:0;font:13px monospace;resize:vertical}
+canvas{width:160px;height:120px;background:#111;image-rendering:pixelated}#error{color:#ffb991;overflow-wrap:anywhere}
+</style>
+<header><b>Pixel nodes</b><label>Layer <select id="layer"></select></label>
+<select id="op" aria-label="Operation"></select><button id="add">Add node</button><button id="undo">Remove last</button>
+<span>Last node is the output</span></header>
+<main><div id="graph"></div></main>
+<section><textarea id="text" rows="8" spellcheck="false" aria-label="Node JSON">[]</textarea>
+<canvas id="preview" width="64" height="48" aria-label="Draft preview"></canvas></section>
+<footer><button id="apply">Apply to mapping</button><button id="reload">Reload</button>
+<span id="error" role="status"></span></footer>
+<script>
+(()=>{
+const $=id=>document.getElementById(id),counts={colour:0,gradient:1,noise:1,time:0,tempo:0,variable:0,move:2,wave:1,shape:1,picture:1,mix:3};
+let rows=[],mapping=null,dirty=false,tempo=120,order=[],locations=new Map(),saved="",ok=false;
+for(const name of Object.keys(counts))$("op").add(new Option(name,name));
+function error(message){$("error").textContent=message;ok=false;$("apply").disabled=true;$("preview").getContext("2d").clearRect(0,0,64,48);}
+function validate(){
+  if(!Array.isArray(rows)||!rows.length||rows.length>32)throw Error("Choose 1–32 nodes");
+  const byId=new Map(),active=new Set(),done=new Set();order=[];
+  for(const [i,n] of rows.entries()){
+    if(typeof n?.id!=="string"||!/^[a-zA-Z0-9_-]{1,24}$/.test(n.id)||byId.has(n.id))throw Error("Invalid or duplicate ID at node "+(i+1));
+    byId.set(n.id,n);
+  }
+  function visit(n){
+    if(done.has(n.id))return;
+    if(active.has(n.id))throw Error("Loop at "+n.id);
+    active.add(n.id);
+    const bad=why=>{throw Error(n.id+" · "+why);};
+    if(!Object.hasOwn(counts,n.op))bad("unknown operation");
+    const refs=n.inputs??[];
+    if(!Array.isArray(refs)||refs.length>counts[n.op]||(n.op==="mix"&&refs.length!==3))bad("check input count");
+    for(const id of refs){if(!byId.has(id))bad("missing input "+id);visit(byId.get(id));}
+    if(n.op==="colour"&&(!Array.isArray(n.value)||n.value.length!==4||n.value.some(x=>!Number.isFinite(x)||x<0||x>1)))bad("RGBW needs four levels in 0–1");
+    if(n.op==="variable"&&(!Number.isInteger(n.number)||n.number<1||n.number>64))bad("variable must be 1–64");
+    for(const k of ["scale","x","y"])if(k in n&&(!Number.isFinite(n[k])||Math.abs(n[k])>10000))bad("invalid "+k);
+    if(n.op==="picture"){
+      const {width:w,height:h,rgba}=n.raster??{};
+      if(![w,h].every(x=>Number.isInteger(x)&&x>=1&&x<=32)||typeof rgba!=="string"||rgba.length>5464)bad("invalid raster");
+      try{if(atob(rgba).length!==w*h*4)bad("size");}catch{bad("invalid RGBA bytes");}
+    }
+    active.delete(n.id);done.add(n.id);order.push(n);
+  }
+  rows.forEach(visit);
+}
+function draw(){
+  const g=$("graph");g.replaceChildren();
+  const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");g.append(svg);
+  const boxes=new Map();
+  function lines(){
+    svg.replaceChildren();let w=0,h=0;
+    for(const n of rows){
+      const b=boxes.get(n.id);w=Math.max(w,b.offsetLeft+180);h=Math.max(h,b.offsetTop+b.offsetHeight+24);
+      (n.inputs??[]).forEach((id,i)=>{
+        const a=boxes.get(id);if(!a)return;
+        const path=document.createElementNS(svg.namespaceURI,"path"),x=a.offsetLeft+a.offsetWidth,y=a.offsetTop+22;
+        const u=b.offsetLeft,v=b.offsetTop+60+44*i;
+        path.setAttribute("d","M"+x+" "+y+" C"+(x+45)+" "+y+" "+(u-45)+" "+v+" "+u+" "+v);
+        path.setAttribute("stroke","#65d5b9");path.setAttribute("stroke-width","3");path.setAttribute("fill","none");svg.append(path);
+      });
+    }
+    g.style.width=w+"px";g.style.height=h+"px";svg.setAttribute("width",w);svg.setAttribute("height",h);
+  }
+  rows.forEach((n,i)=>{
+    const b=document.createElement("div"),title=document.createElement("strong");
+    b.className="node";title.textContent=n.id+" · "+n.op;b.append(title);g.append(b);boxes.set(n.id,b);
+    let [x,y]=locations.get(n.id)??[16+200*(i%4),14+205*Math.floor(i/4)];
+    function place(){b.style.left=x+"px";b.style.top=y+"px";}
+    place();
+    title.onpointerdown=e=>{
+      title.setPointerCapture(e.pointerId);const dx=e.clientX-x,dy=e.clientY-y;
+      title.onpointermove=e=>{x=Math.max(0,e.clientX-dx);y=Math.max(0,e.clientY-dy);locations.set(n.id,[x,y]);place();lines();};
+      title.onlostpointercapture=()=>title.onpointermove=null;
+    };
+    for(let k=0;k<counts[n.op];k++){
+      const s=document.createElement("select");s.setAttribute("aria-label",n.id+" input "+(k+1));
+      s.add(new Option(n.op==="mix"?["Colour A","Colour B","Weight"][k]:"Default",""));
+      for(const src of rows)if(src!==n)s.add(new Option(src.id,src.id));
+      s.value=n.inputs?.[k]??"";
+      s.onchange=()=>{n.inputs=Array.from(b.querySelectorAll("select"),s=>s.value);
+        if(n.op!=="mix")while(n.inputs.at(-1)==="")n.inputs.pop();sync();};
+      b.append(s);
+    }
+  });
+  lines();
+}
+function sync(edit=true){
+  if(edit){dirty=true;$("text").value=JSON.stringify(rows,null,2);}
+  try{
+    if(Array.isArray(rows)&&rows.length<=32&&rows.every(n=>n&&typeof n.id==="string"&&Array.isArray(n.inputs??[])))draw();
+    validate();ok=true;$("apply").disabled=false;$("error").textContent="Preview · unset variables at full";
+  }catch(e){error(e.message);}
+}
+$("text").oninput=()=>{dirty=true;try{rows=JSON.parse($("text").value);sync(false);}catch(e){error(e.message);}};
+$("add").onclick=()=>{
+  if(!Array.isArray(rows)||rows.length>=32)return error("Use at most 32 nodes");
+  let i=1;while(rows.some(n=>n.id==="n"+i))i++;
+  const op=$("op").value,n={id:"n"+i,op};
+  if(op==="colour")n.value=rows.length?[.1,.45,1,0]:[1,.12,.02,0];
+  if(op==="variable")n.number=1;
+  if(op==="picture")n.raster={width:1,height:1,rgba:"/////w=="};
+  if(op==="mix")n.inputs=rows.slice(-3).map(v=>v.id);
+  if(op==="wave"&&rows.length)n.inputs=[rows.at(-1).id];
+  rows.push(n);sync();
+};
+$("undo").onclick=()=>{if(Array.isArray(rows)){rows.pop();sync();}};
+function load(){
+  const layers=mapping?.layers??[];rows=structuredClone(layers[+$("layer").value]?.nodes??[]);
+  $("text").value=JSON.stringify(rows,null,2);dirty=false;saved=JSON.stringify(mapping);sync(false);
+}
+$("layer").onchange=$("reload").onclick=load;
+$("apply").onclick=()=>{
+  if(!ok||!mapping)return error("Apply a strip mapping in Pixel mapping first");
+  if(saved!==JSON.stringify(mapping))return error("Mapping changed. Reload first.");
+  const m=structuredClone(mapping),i=+$("layer").value;
+  m.layers[i]={...m.layers[i],kind:"nodes",nodes:rows};
+  if(m.renderer==="gpu")return error("Select CPU in Pixel mapping first");
+  if(new TextEncoder().encode(JSON.stringify(m)).length>7600)return error("Mapping exceeds 7600 bytes");
+  dirty=false;lumora.set({mapping:m,_session_arm:null,_session_config:Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,"0")).join("")});
+};
+lumora.on(now=>{
+  tempo=now.tempo??120;
+  const next=now.settings.mapping??null;
+  if(JSON.stringify(next)===JSON.stringify(mapping)&&$("layer").options.length)return;
+  mapping=next;if(dirty)return;
+  const l=$("layer");l.replaceChildren();
+  (mapping?.layers??[]).forEach((v,i)=>{if(v.kind==="nodes")l.add(new Option("Layer "+(i+1),i));});
+  l.add(new Option("New",mapping?.layers?.length??0));load();
+});
+const ctx=$("preview").getContext("2d"),im=ctx.createImageData(64,48),clip=x=>Math.min(1,Math.max(0,x));
+setInterval(()=>{
+ if(!ok)return;
+ const t=performance.now()/1000,val=new Map();
+ for(let j=0;j<48;j++)for(let i=0;i<64;i++){
+   for(const n of order){
+     const a=(n.inputs??[]).map(id=>val.get(id)),[x,y]=a[0]??[i/63,1-j/47],v=n.scale??1;
+     let c,f;
+     switch(n.op){
+       case "colour":c=n.value;break;
+       case "mix":c=a[0].map((u,k)=>u+(a[1][k]-u)*clip(a[2][0]));break;
+       case "gradient":f=x*v;break;
+       case "shape":f=+(Math.hypot(x-.5,y-.5)<=v*.5);break;
+       case "wave":f=.5+.5*Math.sin(2*Math.PI*x*v);break;
+       case "noise":f=Math.sin((x*12.9898+y*78.233)*v)*43758.5453;f-=Math.floor(f);break;
+       case "move":c=[x-(n.x??0)*(a[1]?.[0]??1),y-(n.y??0)*(a[1]?.[0]??1),0,0].map(z=>z-Math.floor(z));break;
+       case "time":f=t*v;break;
+       case "tempo":f=tempo/60*v;break;
+       case "picture":{
+         const {width:w,height:h,rgba}=n.raster,raw=atob(rgba);
+         const at=4*(Math.min(w-1,Math.floor(clip(x)*w))+w*Math.min(h-1,Math.floor(clip(1-y)*h)));
+         c=[0,1,2].map(k=>raw.charCodeAt(at+k)*raw.charCodeAt(at+3)/65025).concat(0);break;
+       }
+       default:f=1;
+     }
+     val.set(n.id,c??[f,f,f,0]);
+   }
+   const colour=val.get(rows.at(-1).id),at=(j*64+i)*4;
+   for(let k=0;k<3;k++)im.data[at+k]=255*clip(clip(colour[k])+clip(colour[3]));
+   im.data[at+3]=255;
+ }
+ ctx.putImageData(im,0,0);
+},100);
+})();
+</script>
