@@ -13,7 +13,7 @@
   #arm[aria-pressed=true] {background:var(--go);color:var(--on-go)}
 </style>
 <div><div class="row"><strong>Pixel output</strong><span id="status" role="status">Waiting for pixelmap</span>
-  <label>Renderer <select id="renderer"><option value="cpu">CPU</option><option value="gpu">GPU (layers + media)</option><option value="distributed">Distributed (workers)</option></select></label><span id="rendererStatus" role="status"></span>
+  <span>Open Pixel nodes to edit CPU node layers.</span><label>Renderer <select id="renderer"><option value="cpu">CPU</option><option value="gpu">GPU (layers + media)</option><option value="distributed">Distributed (workers)</option></select></label><span id="rendererStatus" role="status"></span>
   <button id="arm" disabled>Arm mapped output</button><button id="disarm">Release output</button></div>
 <details id="distributedControls" hidden><summary>Distributed render workers</summary>
   <div class="row"><label>Worker IPv4 <input id="workerAddress" placeholder="10.10.1.50"></label><label>Port <input id="workerPort" type="number" min="1024" max="65535" value="9470"></label></div>
