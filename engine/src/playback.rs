@@ -529,7 +529,7 @@ impl Layer {
 /// Where an attribute or a value of an effect on it is among all of a rig, see
 /// [`Names`].
 #[derive(Debug, Clone, Copy)]
-struct Place {
+pub(crate) struct Place {
     /// Of the attribute.
     at: u32,
     param: Option<Param>,
@@ -1166,14 +1166,58 @@ impl Playback {
         self.checked_place(fixture, attribute, value).map(|_| ())
     }
 
-    fn checked_place(&self, fixture: &str, attribute: &str, value: u16) -> Result<Place, Error> {
-        self.settable(fixture, attribute)?;
+    /// Resolve and validate once against the current renderer. A caller may
+    /// reuse this place only within the same synchronous transaction.
+    pub(crate) fn checked_place(
+        &self,
+        fixture: &str,
+        attribute: &str,
+        value: u16,
+    ) -> Result<Place, Error> {
+        let place = Place::find(self.renderer.places(), fixture, attribute);
+        if let Some(place) = place.filter(|p| p.param.is_none()) {
+            // Profile construction already validated the default's range;
+            // transition metadata is indexed alongside the renderer's names.
+            if self.renderer.locked(place.at as usize) {
+                return Err(Error::LockedAttribute);
+            }
+        } else {
+            // Keep the original validation for effect parameters and unknown
+            // attributes, including the distinction between locked/unknown.
+            self.settable(fixture, attribute)?;
+        }
         if let Some((of, _)) = effects::split(attribute).filter(|(_, p)| *p == Param::Form) {
             if self.settable(fixture, of)?.1 && value != Form::Steps.code() {
                 return Err(Error::NoEffect);
             }
         }
-        Place::find(self.renderer.places(), fixture, attribute).ok_or(Error::UnknownAttribute)
+        place.ok_or(Error::UnknownAttribute)
+    }
+
+    /// Apply a row checked against this renderer earlier in the current Set.
+    /// No fallible lookup or patch mutation may occur between check and apply.
+    pub(crate) fn apply_checked_plugin_value(&mut self, key: &Key, value: u16, place: Place) {
+        if self.glides.get(key).is_some_and(|g| g.to != Some(value)) {
+            self.glides.remove(key);
+        }
+        // Streaming values normally already hold a pin. No cue can take a
+        // pinned value: update its existing entry without reallocating its key.
+        // Leave effect/course setup and unpinned values on the normal path.
+        if place.param.is_none() && self.pins.contains(key) {
+            if let Some(own) = self.programmer.get_mut(key) {
+                if own.passed {
+                    self.taken = OnceLock::new();
+                }
+                *own = Own {
+                    place,
+                    value,
+                    at: self.count,
+                    passed: false,
+                };
+                return;
+            }
+        }
+        self.enter_at(key.clone(), value, self.count, place);
     }
 
     /// Programmer values override playback until a cue takes them or they are cleared.
