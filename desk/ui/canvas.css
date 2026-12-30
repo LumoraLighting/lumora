@@ -849,3 +849,20 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .sheet .track-colhead button { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:0 3px; flex:1; height:100%; }
 .sheet .track-colhead button:first-child:not(:last-child) { flex:0 0 20px; }
 .sheet .group-intent { font-style:italic; }
+
+/* The lighting designer: the assignment and its tools first, then the mix. */
+.many.designer { display: flex; flex-direction: column; }
+.designer > * { flex: none; }
+.designer .row { flex-wrap: wrap; }
+.designer .fixture-sheet-grid { min-height: 160px; max-height: 320px; }
+.designer-assignment, .designer-tools, .designer-values { display: grid; gap: var(--gap); }
+.designer-finish { display: grid; grid-template-columns: 2fr 1fr; gap: var(--gap); }
+.designer .finish { min-height: 56px; font-size: 1.25em; font-weight: 700; }
+.designer .finish.done:enabled { background: var(--go); color: var(--on-go); }
+.designer [hidden] { display: none; }
+.designer-tools section { display: grid; gap: var(--gap); padding: var(--gap); background: var(--well); border-radius: var(--round); }
+.designer-tools h3 { margin: 0; font-size: var(--size-small); color: var(--muted); }
+.designer-tools .swatches { max-height: 180px; }
+.designer-tools [aria-pressed=true] { outline: 3px solid var(--text); outline-offset: -3px; }
+.designer-tools .row > .slide { flex: 1; min-width: 260px; }
+.designer-value { display: grid; grid-template-columns: minmax(0, 1fr) 7em auto; gap: var(--gap); align-items: center; }

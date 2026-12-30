@@ -71,6 +71,8 @@
 //!   lets go. With
 //!   [`Playback::set_freeze`] the programmer goes before all lists.
 //! * Then come the masters, see [`crate::masters`].
+//! * What [`Playback::set_over`] has laid over the output goes before all of
+//!   these but the next, and is not saved.
 //! * The grand master and blackout come last. They scale `dimmer` on every fixture
 //!   that has one, whatever cues, effects and the programmer say, and they work
 //!   while paused. No stored value changes.
@@ -966,6 +968,8 @@ pub struct Playback {
     /// 65535 is full.
     master: u16,
     blackout: bool,
+    /// See [`Playback::set_over`].
+    over: BTreeMap<Key, u16>,
     holding: Holding,
     /// That of the show before, until its light has faded out.
     leaving: Option<(Holding, i128)>,
@@ -995,6 +999,7 @@ impl Playback {
             library: library::Held::default(),
             master: u16::MAX,
             blackout: false,
+            over: BTreeMap::new(),
             holding: Holding::default(),
             leaving: None,
         }
@@ -2455,6 +2460,18 @@ impl Playback {
         old.map(|(h, _)| h).into_iter().chain([&self.holding])
     }
 
+    /// Lay these values over what is sent, in place of those from before. Those
+    /// that the patch does not have do nothing.
+    pub fn set_over(&mut self, values: Vec<(String, String, u16)>) {
+        let values = values.into_iter();
+        self.over = values.map(|(u, a, v)| ((u, a), v)).collect();
+    }
+
+    /// The units that something is laid over.
+    pub fn laid_over_units(&self) -> impl Iterator<Item = &str> {
+        self.over.keys().map(|(unit, _)| unit.as_str())
+    }
+
     pub fn is_blackout(&self) -> bool {
         self.blackout
     }
@@ -2593,7 +2610,7 @@ impl Playback {
     }
 
     /// With effects, the master and blackout.
-    fn finish(&self, plain: Vec<Option<u16>>, running: &Running, vt: i64) -> Drawn {
+    fn finish(&self, plain: Vec<Option<u16>>, running: &Running, vt: i64, over: bool) -> Drawn {
         let names = self.renderer.places();
         let defaults = self.renderer.defaults();
         let mut out = plain.clone();
@@ -2609,6 +2626,11 @@ impl Playback {
         );
         for holding in self.held_by(vt) {
             holding.hold(&mut out, defaults);
+        }
+        for ((unit, attribute), &value) in self.over.iter().filter(|_| over) {
+            if let Some(at) = names.find(unit, attribute) {
+                out[at] = Some(value);
+            }
         }
         self.holding.darken(
             &mut out,
@@ -2640,6 +2662,15 @@ impl Playback {
 
     /// What a frame at `now_us` would show. Changes nothing.
     pub fn drawn_at(&self, now_us: i64) -> Result<Drawn, Error> {
+        self.drawn(now_us, true)
+    }
+
+    /// The same without what [`Playback::set_over`] has laid over it.
+    pub fn drawn_under(&self, now_us: i64) -> Result<Drawn, Error> {
+        self.drawn(now_us, false)
+    }
+
+    fn drawn(&self, now_us: i64, over: bool) -> Result<Drawn, Error> {
         let vt = self.virtual_time(now_us)?;
         let mut course = self.course();
         self.go_on(&mut course, vt);
@@ -2647,7 +2678,7 @@ impl Playback {
         for holding in self.held_by(vt) {
             holding.damp(&mut running);
         }
-        Ok(self.finish(plain, &running, vt))
+        Ok(self.finish(plain, &running, vt, over))
     }
 
     /// Merge playback values with programmer values and render one frame per
@@ -2676,7 +2707,7 @@ impl Playback {
             &self.speed_masters,
         );
         self.clocks = clocks;
-        let drawn = self.finish(plain, &running, vt);
+        let drawn = self.finish(plain, &running, vt, true);
         self.renderer.draw(drawn.output.values(), frames)?;
         Ok(drawn)
     }
@@ -2921,13 +2952,40 @@ impl Playback {
         };
         let before = self.before(now_us)?;
         let mixed = self.seen_mixed(now_us)?;
-        let seen = self.takeable(list, &before);
+        let mut seen = self.takeable(list, &before);
+        // The newest wins: what the programmer is letting go of, a cue that sets
+        // it takes from where it is seen.
+        let leaving = self.glides.iter();
+        let leaving = leaving.filter(|(_, g)| g.own && g.to.is_none() && !g.is_over(now_us));
+        let leaving = leaving.map(|(k, _)| self.seen(k, now_us, vt));
+        let leaving = leaving.collect::<Result<Vec<_>, _>>()?;
+        seen.extend(leaving.iter().cloned());
         let tracks = self.retarget(list, &target, (true, &seen), vt, time)?;
         // Now, so that nothing that changes the stage later counts.
         let faded = longest_fade(&self.tracks, &tracks, vt);
         self.commit(list, now_us, offset, Some(cue_id.to_string()), tracks);
         self.lists.entry(list).or_default().rate = rate;
         self.expect(list, plan, ready);
+        // Where the cue has taken one over from where it is seen, its fade is all
+        // there is. Elsewhere, as where it lets go, the programmer goes on fading,
+        // as the light would jump without.
+        for (k, from) in leaving {
+            let layers = self.tracks.get(&k.0, &k.1).unwrap_or_default();
+            let taken = |l: &Layer| {
+                let new = l.list == list && l.track.begun_us == vt;
+                new && !l.track.released && l.mix.is_none()
+            };
+            // Offsets add up, others are covered by those above.
+            let taken = match is_offset(&k.1) {
+                true => layers.iter().any(taken),
+                false => layers.last().is_some_and(taken),
+            };
+            // Just before it begins, so also one without a time is at its start.
+            let start = self.pile(&k, layers, vt.saturating_sub(1)).value;
+            if taken && start.abs_diff(from) <= 1 {
+                self.glides.remove(&k);
+            }
+        }
         let s = paced(s, rate);
         // One that lets go has no time of its own, unless a part holds it.
         let handed = self.hand_over(before, &seen, now_us, |k| of_part(k).unwrap_or(s))?;
