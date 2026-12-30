@@ -5433,6 +5433,8 @@ impl Editor {
             edited: 0,
             taken: BTreeSet::new(),
             removed: BTreeSet::new(),
+            list: self.state.list,
+            time: None,
             asked: self.made.clone(),
         };
         self.delegations.active.insert(id.clone(), request);
@@ -5459,7 +5461,9 @@ impl Editor {
             families: limits.attributes,
             lists: limits.lists,
         };
+        let listed = bound.lists.as_ref();
         r.keys.iter().all(|k| bound.allows(k))
+            && (r.time.is_none() || listed.is_none_or(|all| all.contains(&r.list)))
     }
 
     fn delegate_recipient(&self, r: &crate::delegation::Request) -> bool {
@@ -5583,6 +5587,84 @@ impl Editor {
         request.edited = edited(&request.draft);
         self.revision += 1;
         Ok(format!("designer assignment {id} preview"))
+    }
+
+    /// `delegate time ID CUE UP [DOWN [DELAY]]`. It is kept with the
+    /// assignment, and no cue changes until the owner gives `delegate done`.
+    pub(crate) fn delegate_time(&mut self, id: &str, words: &[&str]) -> Result<String, String> {
+        let r = self
+            .delegations
+            .active
+            .get(id)
+            .ok_or("no pending assignment")?;
+        if !self.delegate_recipient(r) {
+            return Err("only the assigned designer may edit".into());
+        }
+        let (number, times) = match words {
+            [number, times @ ..] if (1..=3).contains(&times.len()) => (*number, times),
+            _ => return Err("use Delegate Time ID CUE UP DOWN DELAY".into()),
+        };
+        let new = timing(times, None)?;
+        let list = self.state.show.lists.get(&r.list);
+        let list = list.ok_or("the cue list of the assignment is gone")?;
+        let cue = list.cues.find_number(number).map_err(text)?;
+        let cue = cue.ok_or_else(|| format!("no cue {number}"))?;
+        let changes = list.cues.changes(&cue).map_err(text)?;
+        if !changes.keys().any(|k| r.covers(k)) {
+            return Err(format!("cue {number} sets nothing of what was given"));
+        }
+        if let Some(bound) = self.bound(&self.state.show) {
+            if bound.lists.is_some_and(|all| !all.contains(&r.list)) {
+                return Err(self.deny("the cue list of the assignment"));
+            }
+        }
+        // A lock of the owner is no hindrance, as they are the one to take it.
+        let owner = r.owner.clone();
+        let theirs = |by: &Person| match (by, &owner) {
+            (Person::User(name), Some(owner)) => {
+                users::same_name(owner, &users::programmer_name(name))
+            }
+            (Person::Desk, None) => true,
+            _ => false,
+        };
+        let thing = Thing::Cue(r.list, cue.clone());
+        self.locks.expire();
+        let blocked = self.locks.in_the_way(&Person::of(&self.made), &thing);
+        if let Some((thing, by)) = blocked.filter(|(_, by)| !theirs(by)) {
+            let e = has(&by, &thing.call(&[&self.state.show]));
+            return Err(self.locked(e));
+        }
+        let proposed = crate::delegation::CueTime {
+            cue,
+            up_us: new.up_us,
+            down_us: new.down_us,
+            delay_us: times.get(2).map(|_| new.delay_us),
+        };
+        let r = self
+            .delegations
+            .active
+            .get_mut(id)
+            .ok_or("assignment gone")?;
+        r.time = Some(proposed);
+        self.revision += 1;
+        Ok(format!(
+            "designer assignment {id} proposes times for cue {number}"
+        ))
+    }
+
+    /// The proposed times of an assignment, as the owner sees them.
+    pub(crate) fn delegate_times(
+        &self,
+        r: &crate::delegation::Request,
+    ) -> Option<serde_json::Value> {
+        let time = r.time.as_ref()?;
+        let list = self.state.show.lists.get(&r.list);
+        let cue = list.and_then(|l| l.cues.number(&time.cue).ok());
+        let seconds = |us: i64| us as f64 / 1e6;
+        Some(serde_json::json!({
+            "list": list.map(|l| l.number), "cue": cue, "up": seconds(time.up_us),
+            "down": seconds(time.down_us), "delay": time.delay_us.map(seconds)
+        }))
     }
 
     /// The programmer that an assignment came from.
@@ -5710,7 +5792,12 @@ impl Editor {
             .active
             .get(id)
             .ok_or("no pending assignment")?;
-        if if done {
+        if done && r.time.is_some() {
+            // It changes a cue, so it is for the owner to take.
+            if !self.delegate_owner(r) {
+                return Err("the owner takes proposed cue times with Delegate Done".into());
+            }
+        } else if if done {
             !self.delegate_recipient(r)
         } else {
             !self.delegate_recipient(r) && !self.delegate_owner(r)
@@ -5729,6 +5816,7 @@ impl Editor {
             .active
             .remove(id)
             .ok_or("assignment gone")?;
+        let mut timed = String::new();
         if done {
             let mut draft = request.draft.clone();
             // What was taken out stays out. A stop over the effect of a cue
@@ -5744,17 +5832,30 @@ impl Editor {
             let mut asked = request.asked.clone();
             asked.what.clone_from(&self.made.what);
             self.on_behalf = Some(asked);
+            let fade = self.fade;
             let result = self.edit(|s, _, _| {
+                let mut reply = String::new();
+                if let Some(time) = &request.time {
+                    // The list that the owner works in stays theirs.
+                    let was = s.list;
+                    s.list = request.list;
+                    let timed = s.time_given(time, fade, |k| request.covers(k));
+                    s.list = was;
+                    reply = timed?;
+                }
                 let h = s.hands.0.get_mut(&hand).ok_or("origin programmer gone")?;
                 let values = Arc::make_mut(&mut h.values);
                 values.retain(|key, _| !gone.contains(key));
                 values.extend(draft);
-                Ok(String::new())
+                Ok(reply)
             });
             self.on_behalf = None;
-            if let Err(e) = result {
-                self.delegations.active.insert(id.to_string(), request);
-                return Err(e);
+            match result {
+                Ok(reply) => timed = reply,
+                Err(e) => {
+                    self.delegations.active.insert(id.to_string(), request);
+                    return Err(e);
+                }
             }
             self.put.extend(seen);
         } else {
@@ -5764,7 +5865,11 @@ impl Editor {
         let status = if done { "returned" } else { "cancelled" };
         self.delegations.close(request, status);
         self.revision += 1;
-        Ok(format!("designer assignment {id} {status}"))
+        let timed = match timed.is_empty() {
+            true => timed,
+            false => format!(": {timed}"),
+        };
+        Ok(format!("designer assignment {id} {status}{timed}"))
     }
 
     /// How long the change of programmers since the last time takes.
@@ -16932,6 +17037,44 @@ impl State {
         data.parts.retain(|_, n| *n != part);
         self.show.group_recipes.set_cue_data(self.list, &id, data);
         Ok(format!("part {part} of cue {number} is gone"))
+    }
+
+    /// Give what a cue of the chosen list sets of `which` the proposed times,
+    /// as a part of the cue.
+    fn time_given(
+        &mut self,
+        time: &crate::delegation::CueTime,
+        fade: FadeSettings,
+        which: impl Fn(&Key) -> bool,
+    ) -> Result<String, String> {
+        let gone = "the cue of the proposed times is deleted; cancel the assignment";
+        let list = self.show.lists.get(&self.list).ok_or(gone)?;
+        let cues = &list.cues;
+        let id = &time.cue;
+        let number = cues.number(id).map_err(|_| gone)?.to_string();
+        let changes = cues.changes(id).map_err(text)?;
+        let given: BTreeSet<Key> = changes.keys().filter(|k| which(k)).cloned().collect();
+        if given.is_empty() {
+            return Err(format!("cue {number} sets nothing of what was given"));
+        }
+        // A part with just these is used again.
+        let parts = cues.parts(id).map_err(text)?;
+        let same = parts.iter().find(|(_, p)| p.keys == given).map(|(n, _)| *n);
+        let part = same
+            .or_else(|| (1..=cues::MAX_PART).find(|n| !parts.contains_key(n)))
+            .ok_or_else(|| format!("cue {number} has no free part"))?;
+        let old = parts.get(&part).map(|p| p.time);
+        let old = old.or(cues.timing(id).map_err(text)?).unwrap_or(fade);
+        self.put_in_part(&number, part, fade, |k| given.contains(k))?;
+        let new = FadeSettings {
+            up_us: time.up_us,
+            down_us: time.down_us,
+            delay_us: time.delay_us.unwrap_or(old.delay_us),
+            curve: old.curve,
+        };
+        let cues = self.cues();
+        cues.set_part_time(id, i64::from(part), new).map_err(text)?;
+        Ok(format!("time set for part {part} of cue {number}"))
     }
 
     fn time(&mut self, number: &str, times: &[&str]) -> Result<String, String> {

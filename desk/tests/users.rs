@@ -2522,3 +2522,114 @@ fn a_designer_puts_a_library_effect_on_what_was_given() {
     assert_eq!(wave_of(&mut r), [10; 8]);
     assert_eq!(all_values(&r), before);
 }
+
+/// The times of the parts of cue 1: up, down and delay in seconds, and how many
+/// values each part has.
+fn parts_of_cue_1(r: &Runner) -> Vec<(f64, f64, f64, usize)> {
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    let parts = show["cues"][0]["parts"].as_object();
+    let seconds = |v: &Value| v.as_f64().unwrap() / 1e6;
+    let one = |p: &Value| {
+        let time = &p["time"];
+        let keys = p["keys"].as_array().unwrap().len();
+        let (up, down) = (seconds(&time["up_us"]), seconds(&time["down_us"]));
+        (up, down, seconds(&time["delay_us"]), keys)
+    };
+    parts
+        .into_iter()
+        .flat_map(|p| p.values())
+        .map(one)
+        .collect()
+}
+
+fn propose(r: &mut Runner, id: &str, words: &str) -> Result<String, String> {
+    let lines = [format!("delegate time {id} {words}")];
+    r.work_as("Designer", at("Designer"), Right::Look, None, &lines)
+}
+
+#[test]
+fn a_designer_proposes_cue_times_that_the_owner_takes() {
+    let (mut r, id) = delegated_over_cue("time");
+    // Cue 2 sets a dimmer as well, which is not given.
+    run(&mut r, "Kim", &[&format!("delegate cancel {id}"), "clear"]).unwrap();
+    let cue = ["Fixture 1", "cyan 30", "dimmer 40", "Store Cue 2", "clear"];
+    run(&mut r, "Bo", &cue).unwrap();
+    run(&mut r, "Kim", &["Fixture 1", "cyan 10"]).unwrap();
+    let delegate = "Fixture 1 Color Delegate To Designer Please";
+    run(&mut r, "Kim", &[delegate]).unwrap();
+    let id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+    let id = id.as_str().unwrap();
+    let before = r.show();
+
+    for words in ["9 2", "2", "2 x", "2 1 2 3 4"] {
+        assert!(propose(&mut r, id, words).is_err(), "{words}");
+    }
+    assert!(run(&mut r, "Kim", &[&format!("delegate time {id} 2 3")]).is_err());
+    propose(&mut r, id, "2 3 4 1").unwrap();
+    assert_eq!(r.show(), before);
+    let seen = state(&mut r, "Kim")["delegations"][0].clone();
+    let time = json!({"list": 1, "cue": "2", "up": 3.0, "down": 4.0, "delay": 1.0});
+    assert_eq!(seen["time"], time);
+    assert_eq!(seen["may_done"], true);
+    // The designer cannot put it in the cue.
+    let done = [format!("delegate done {id}")];
+    let by_designer = r.work_as("Designer", at("Designer"), Right::Look, None, &done);
+    assert!(by_designer.is_err());
+    assert_eq!(r.show(), before);
+
+    run(&mut r, "Kim", &[&done[0]]).unwrap();
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    let part = &show["cues"][1]["parts"]["1"];
+    let time = json!({"curve": "linear", "delay_us": 1_000_000, "down_us": 4_000_000,
+        "up_us": 3_000_000});
+    assert_eq!(part["time"], time);
+    assert_eq!(part["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(part["keys"][0]["attribute"], "cyan");
+    // One undo of the owner takes it all back.
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(r.show(), before);
+}
+
+#[test]
+fn proposed_cue_times_hold_to_locks_deleted_cues_and_cancel() {
+    let (mut r, id) = delegated_over_cue("time-locked");
+    // From here on a lock stays, and what was only changed is free.
+    let now = Instant::now() + Duration::from_secs(86_400);
+    r.set_clock(move || now);
+    let before = r.show();
+    let done = format!("delegate done {id}");
+
+    run(&mut r, "Bo", &["lock cue 1"]).unwrap();
+    assert!(propose(&mut r, &id, "1 2").is_err());
+    run(&mut r, "Bo", &["unlock cue 1"]).unwrap();
+    propose(&mut r, &id, "1 2").unwrap();
+    run(&mut r, "Bo", &["lock cue 1"]).unwrap();
+    let refused = run(&mut r, "Kim", &[&done]).unwrap_err();
+    assert!(refused.contains("Bo"), "{refused}");
+    assert_eq!(parts_of_cue_1(&r), []);
+    assert_eq!(state(&mut r, "Kim")["delegations"][0]["status"], "pending");
+    run(&mut r, "Bo", &["unlock cue 1"]).unwrap();
+
+    // Cancel leaves the cue as it was.
+    run(&mut r, "Kim", &[&format!("delegate cancel {id}")]).unwrap();
+    assert!(run(&mut r, "Kim", &[&done]).is_err());
+    assert_eq!(parts_of_cue_1(&r), []);
+    assert_eq!(r.show(), before);
+
+    let delegate = "Fixture 1 Color Delegate To Designer Please";
+    run(&mut r, "Kim", &[delegate]).unwrap();
+    let id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+    let id = id.as_str().unwrap();
+    propose(&mut r, id, "1 2").unwrap();
+    // A new number is the same cue.
+    run(&mut r, "Bo", &["renumber cue 1 5"]).unwrap();
+    assert_eq!(state(&mut r, "Kim")["delegations"][0]["time"]["cue"], "5");
+    run(&mut r, "Bo", &["delete cue 5"]).unwrap();
+    let after = r.show();
+    let done = format!("delegate done {id}");
+    let refused = run(&mut r, "Kim", &[&done]).unwrap_err();
+    assert!(refused.contains("deleted"), "{refused}");
+    assert_eq!(r.show(), after);
+    run(&mut r, "Kim", &[&format!("delegate cancel {id}")]).unwrap();
+    assert_eq!(r.show(), after);
+}

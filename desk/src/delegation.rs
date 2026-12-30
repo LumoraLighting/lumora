@@ -26,6 +26,22 @@ pub(crate) struct Request {
     /// What an effect command took out of the programmer. The draft has for
     /// these what nothing sets them to, and Done takes them out.
     pub removed: BTreeSet<Key>,
+    /// The cue list that the owner was in when they asked. Times are proposed
+    /// for its cues.
+    pub list: u64,
+    /// Proposed cue times. They are in no cue until the owner takes them.
+    pub time: Option<CueTime>,
+}
+
+/// Proposed times for what a cue sets of what was given.
+#[derive(Clone, Debug)]
+pub(crate) struct CueTime {
+    /// The id of the cue, so that it can be renumbered meanwhile.
+    pub cue: String,
+    pub up_us: i64,
+    pub down_us: i64,
+    /// Without one, the delay stays as it is.
+    pub delay_us: Option<i64>,
 }
 
 impl Request {
@@ -49,6 +65,7 @@ impl Delegations {
         request.draft.clear();
         request.taken.clear();
         request.removed.clear();
+        request.time = None;
         self.finished.push((request, status));
         if self.finished.len() > 32 {
             self.finished.remove(0);

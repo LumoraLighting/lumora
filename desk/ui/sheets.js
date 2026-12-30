@@ -393,7 +393,7 @@ function designerSheet(body) {
     const key=JSON.stringify(requests);
     if(requestSignature!==key){
       requestSignature=key;
-      assignList.replaceChildren(new Option("Choose assignment",""),...requests.map(r=>new Option(`${r.family} · P${r.programmer} → ${r.designer} · ${r.status} (${r.edited} edits)`,r.id)));
+      assignList.replaceChildren(new Option("Choose assignment",""),...requests.map(r=>new Option(`${r.family} · P${r.programmer} → ${r.designer} · ${r.status} (${r.edited} edits)${r.time?` · Cue ${r.time.cue??"deleted"} time ${r.time.up}/${r.time.down}${r.time.delay==null?"":` delay ${r.time.delay}`}`:""}`,r.id)));
       if(!requests.some(r=>r.id===chosenRequest)) chosenRequest="";
       if(!chosenRequest) chosenRequest=requests.find(r=>r.may_edit)?.id??"";
       assignList.value=chosenRequest;
@@ -408,7 +408,7 @@ function designerSheet(body) {
     set.disabled=attributes.disabled=value.disabled=!r?.may_edit;
     gel.hidden=gelApply.hidden=r?.family!=="color";
     gel.disabled=gelApply.disabled=!r?.may_edit;
-    done.disabled=!r?.may_edit;cancel.disabled=!r?.may_cancel;
+    done.disabled=!r?.may_done;cancel.disabled=!r?.may_cancel;
     grant.hidden=Boolean(state.you&&state.you.role!=="change");
     request.disabled=!state.selection?.length;
   };
