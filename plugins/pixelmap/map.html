@@ -179,17 +179,26 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     if(new TextEncoder().encode(JSON.stringify(mapping)).length>limit)throw Error("Mapping exceeds "+limit+" bytes. Save JSON with pixelmap.py --store-mapping and paste the printed reference here.");
   }
   let workerDraft=[],workerPending=null;
-  const SETTINGS_BYTES=8192,SPARE_BYTES=200,HEX="0".repeat(32),LAST=Number.MAX_SAFE_INTEGER;
-  // The settings after these changes, with the largest of what the running
-  // session still has to send: a picture, placements, a tracker, an arm.
+  // As the desk counts the settings of a plugin after these changes (MAX_SETTINGS).
+  const SETTINGS_BYTES=8192,HEX="0".repeat(32),LAST=Number.MAX_SAFE_INTEGER,PATH_ROOM=128;
   function settingsBytes(changes){
-    const next={...movieSettings,...changes,_session_arm:HEX},source=shows?.source;
-    if(source?.required&&source.input==="browser")next._session_frame={token:HEX,publisher:HEX,seq:LAST,raster:{width:16,height:16,rgba:"A".repeat(1368)}};
-    if(source?.required&&source.input==="tcp")next._session_media_receiver={token:HEX,port:65535};
-    if(shows?.geometry?.required)next._session_geometry={token:HEX,publisher:HEX,seq:LAST,places:shows.geometry.ids.map(id=>[id,-100000.000001,-100000.000001,-100000.000001])};
-    if(shows?.tracking?.required)next._session_tracking={token:HEX,port:65535,protocol:"natnet",version:"3.1",interface:"255.255.255.255",sender:"255.255.255.255",group:"255.255.255.255"};
+    const next={...movieSettings,...changes};
     for(const key of Object.keys(next))if(next[key]===null)delete next[key];
-    return new TextEncoder().encode(JSON.stringify(next)).length+SPARE_BYTES;
+    return new TextEncoder().encode(JSON.stringify(next)).length;
+  }
+  // What a running session of the applied mapping still sends, at its largest.
+  function stillToSend(){
+    const source=shows?.source,input=source?.required?source.input:null,more={_session_arm:HEX};
+    if(input==="browser")more._session_frame={token:HEX,publisher:HEX,seq:LAST,raster:{width:16,height:16,rgba:"A".repeat(1368)}};
+    if(input==="tcp")more._session_media_receiver={token:HEX,port:65535};
+    const command={token:HEX,id:HEX,input:"network",address:"",sender:-1,camera:-1,path:"x".repeat(PATH_ROOM),
+      width:1024,height:1024,seconds:86400,crop:[3840,2160,3840,2160],loop:false,paused:false};
+    const larger=(key,value)=>{more[key]=JSON.stringify(movieSettings[key]??"").length>JSON.stringify(value).length?movieSettings[key]:value;};
+    if(input==="file")larger("_session_video",command);
+    if(input==="multiple")sourceNames().slice(0,4).forEach((name,slot)=>larger("_session_movie_"+slot,{token:HEX,name,command}));
+    if(shows?.geometry?.required)more._session_geometry={token:HEX,publisher:HEX,seq:LAST,places:shows.geometry.ids.map(id=>[id,-100000.000001,-100000.000001,-100000.000001])};
+    if(shows?.tracking?.required)more._session_tracking={token:HEX,port:65535,protocol:"natnet",version:"3.1",interface:"255.255.255.255",sender:"255.255.255.255",group:"255.255.255.255"};
+    return more;
   }
   function refreshDistribution(){
     const dist=shows?.distributed,active=Boolean(dist?.workers?.length);
@@ -221,9 +230,10 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     if($("startWorkers").disabled)return;
     const request=count=>({_session_workers:{token:dist.token,workers:workerDraft.slice(0,count).map(w=>({...w}))}});
     let fits=workerDraft.length;
-    while(fits&&settingsBytes(request(fits))>SETTINGS_BYTES)fits--;
+    const more=stillToSend();
+    while(fits&&settingsBytes({...more,...request(fits)})>SETTINGS_BYTES)fits--;
     if(fits<workerDraft.length){
-      tell("Not connected: "+workerDraft.length+" workers do not fit the 8192 bytes of settings with this mapping and its inputs; "+fits+" would. "+(inFile(saved)?"Use fewer workers.":"Keep the mapping in its own file (pixelmap.py --store-mapping) or use fewer workers."));return;
+      tell("Not connected: "+workerDraft.length+" workers do not fit the 8192 bytes of settings with this mapping and what its inputs still send"+(["file","multiple"].includes(shows.source?.input)?" (a "+PATH_ROOM+"-character path for each source)":"")+"; "+fits+" would. "+(inFile(saved)?"Use fewer workers.":"Keep the mapping in its own file (pixelmap.py --store-mapping) or use fewer workers."));return;
     }
     workerPending=dist.token;
     lumora.set({...request(fits),_session_arm:null});
@@ -338,11 +348,13 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   const video=$("sourceVideo"),sampleCanvas=document.createElement("canvas");
   let videoUrl=null,videoRun=null,timer=null;
   let movie=null,movieSettings={};
+  function sourceNames(){
+    return fileInfo(receivedMapping)?.sources??[...new Set((Array.isArray(receivedMapping?.layers)?receivedMapping.layers:[])
+      .filter(l=>l?.kind==="stream").map(l=>l.source))];
+  }
   function movieSlot(){
     // Stop remains available while this tab has unsaved edits.
-    const names=fileInfo(receivedMapping)?.sources??[...new Set((Array.isArray(receivedMapping?.layers)?receivedMapping.layers:[])
-      .filter(l=>l?.kind==="stream").map(l=>l.source))];
-    const slot=names.indexOf($("movieName").value);
+    const slot=sourceNames().indexOf($("movieName").value);
     return slot>=0&&slot<4?"_session_movie_"+slot:null;
   }
   function readMovie(){
@@ -352,18 +364,26 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     return legacy&&legacy.token===token&&Object.hasOwn(legacy.files??{},name)?legacy.files[name]:null;
   }
   function setMovie(changes){
-    // Stop always goes; a new file or jump must leave the settings in bounds.
-    if(movie&&settingsBytes(changes)>SETTINGS_BYTES){tell("Not sent: the settings would be longer than 8192 bytes. Use fewer workers or a shorter path.");return;}
-    lumora.set(changes);
+    // Stop always goes. What the desk would refuse is not sent, and a new file
+    // or jump releases the output, so the old picture does not stay armed.
+    const bytes=movie?settingsBytes(changes):0;
+    if(bytes>SETTINGS_BYTES){
+      const release="_session_arm" in changes;
+      if(release)lumora.set({_session_arm:null});
+      tell("Not sent: the settings would be "+bytes+" bytes, and the desk takes 8192. Use a shorter path or fewer workers."+(release?" Output released.":""));
+      return false;
+    }
+    lumora.set(changes);return true;
   }
   function sendMovie(disarm){
     const changes=disarm?{_session_arm:null}:{};
     if(shows?.source?.input==="multiple"){
       const slot=movieSlot();
-      if(!slot){tell("Choose a source name in the applied mapping.");return;}
+      if(!slot){tell("Choose a source name in the applied mapping.");return false;}
       const item={token:shows.source.token,name:$("movieName").value,command:movie};
-      setMovie({...changes,[slot]:item});
-    }else setMovie({...changes,_session_video:movie});
+      return setMovie({...changes,[slot]:item});
+    }
+    return setMovie({...changes,_session_video:movie});
   }
   function syncMovie(){
     const next=readMovie();
@@ -411,6 +431,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
         tell("Choose shared output width and height from 1 to "+max+".");return;
       }
     }
+    const previous=movie;
     movie={token:shows.source.token,id:newToken(),input,address,
       ndi_name:input==="ndi"?$("ndiNames").value:undefined,
       listing:input==="shared"?shows.source.listing:undefined,sender:$("shared").selectedIndex,camera:$("cameras").selectedIndex,
@@ -418,14 +439,15 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       width:+$("movieWidth").value,height:+$("movieHeight").value,
       seconds:+$("movieSeek").value,crop:crop?crop.split(",").map(Number):null,
       loop:$("movieLoop").checked,paused:false};
-    $("moviePause").textContent="Pause";
-    sendMovie(true);
+    if(sendMovie(true))$("moviePause").textContent="Pause";
+    else movie=previous;
   };
   $("moviePause").onclick=()=>{
     if(!movie||movie.token!==shows?.source?.token)return;
+    const previous=movie;
     movie={...movie,paused:!movie.paused};
-    $("moviePause").textContent=movie.paused?"Resume":"Pause";
-    sendMovie(false);
+    if(sendMovie(false))$("moviePause").textContent=movie.paused?"Resume":"Pause";
+    else movie=previous;
   };
   $("movieStop").onclick=()=>{movie=null;sendMovie(shows?.source?.input!=="multiple");};
   function refreshSource(){

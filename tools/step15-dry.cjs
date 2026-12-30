@@ -69,9 +69,11 @@ async function mappingInAFile(pixel,{send,status,state,storeMapping,mapping}){
     await eventually(async()=>{const s=await status();return s?.file?.pixel_file===reference.pixel_file&&!s.error&&await ready(s);},"mapping from a file: "+JSON.stringify(data.stream_input??data.renderer));
   };
   const stream={...mapping,layers:[{kind:"stream"}]};
-  await apply({...stream,stream_input:"tcp"},async()=>await pixel.locator("#nativeMedia").isVisible()&&
+  await apply({...stream,stream_input:"tcp",tracking_transform:{axes:[1,-3,2],offset:[1,2,3]}},async()=>await pixel.locator("#nativeMedia").isVisible()&&
     !await pixel.locator("#browserMedia").isVisible()&&await pixel.getByRole("button",{name:"Start native receiver"}).isEnabled());
   assert.equal(await pixel.locator("#streamInput").inputValue(),"tcp");
+  assert.equal(await pixel.locator("#trackerAxes").inputValue(),"1,-3,2");
+  assert.equal(await pixel.locator("#trackerOffset").inputValue(),"1,2,3");
   assert(await pixel.locator("#streamInput").isDisabled(),"the reference cannot be edited by the dropdown");
   await apply({...stream,stream_input:"file"},async()=>await pixel.locator("#fileMedia").isVisible()&&
     !await pixel.locator("#browserMedia").isVisible()&&await pixel.getByRole("button",{name:"Play / Jump"}).isEnabled());
@@ -89,8 +91,96 @@ async function mappingInAFile(pixel,{send,status,state,storeMapping,mapping}){
   await send({mapping,_session_movie_1:null,_session_arm:null});
   await eventually(async()=>{const s=await status();return !s?.error&&!s.file&&!s.source.required&&!s.distributed.required;},"inline mapping again");
 }
+const bytes=value=>Buffer.byteLength(JSON.stringify(value));
+// Connect leaves room for what each input still sends, and Play and Pause send
+// exactly what the desk takes.
+async function inputsAndSettings({page,add,sent,holds,token}){
+  const hex="f".repeat(32),mapping={renderer:"distributed",stream_input:"file",layers:[{kind:"stream"}]};
+  const feed=(settings,shows)=>page.evaluate(([settings,shows,token])=>{
+    window.sets.length=0;
+    window.feed({settings,shows:{rig:[],pixels:4096,preview:[],arm:token,distributed:{required:true,token,workers:[]},...shows}});
+  },[settings,shows,token]);
+  const padded=(settings,size)=>({...settings,filler:"x".repeat(size-bytes({...settings,filler:""}))});
+  await add(16);
+  await feed({mapping},{source:{required:false}});
+  await page.locator("#startWorkers").click();
+  const workers=(await sent(page))[0]._session_workers;
+  await page.locator("#stopWorkers").click();
+  // For each input, the largest thing the session sends after Connect.
+  const source=(input)=>({source:{required:true,input,token}});
+  const command=path=>({token:hex,id:hex,input:"file",address:"",sender:-1,camera:-1,path,width:64,height:64,seconds:0,crop:null,loop:false,paused:false});
+  const names=["front","back","left","right"];
+  const later={
+    browser:[mapping,source("browser"),{_session_frame:{token,publisher:token,seq:9,raster:{width:16,height:16,rgba:"A".repeat(1368)}}}],
+    tcp:[mapping,source("tcp"),{_session_media_receiver:{token,port:9463}}],
+    file:[mapping,source("file"),{_session_video:command("/"+"p".repeat(99))}],
+    multiple:[{...mapping,layers:names.map(name=>({kind:"stream",source:name}))},source("multiple"),
+      Object.fromEntries(names.map((name,i)=>["_session_movie_"+i,{token,name,command:command("/"+"p".repeat(99))}]))],
+    placements:[mapping,{source:{required:false},geometry:{required:true,token,ids:["pixel-one","pixel-two"]}},
+      {_session_geometry:{token,publisher:token,seq:9,places:[["pixel-one",4.5,2,6],["pixel-two",-4.5,2,6]]}}],
+    tracker:[mapping,{source:{required:false},tracking:{required:true,token,ids:["201"],port:null}},
+      {_session_tracking:{token,port:56565,protocol:"psn",interface:"192.168.100.10",sender:"192.168.100.20",group:"236.10.10.10"}}],
+  };
+  for(const [name,[applied,shows,message]] of Object.entries(later)){
+    const room=8192-bytes(message)-bytes({_session_workers:workers});
+    for(const [size,connects] of [[room+10,false],[room-800,true]]){
+      // The size is of the settings before the workers and the message are added.
+      await add(16);
+      await feed(padded({mapping:applied},size),shows);
+      await page.locator("#startWorkers").click();
+      assert.equal((await sent(page)).length,connects?1:0,name+" "+size+": "+await page.locator("#message").textContent());
+      if(connects)await page.locator("#stopWorkers").click();
+    }
+  }
+  // Play: 8192 bytes go, one more is refused and releases the output.
+  await page.getByText("Local video source",{exact:true}).click();
+  await page.locator("#moviePath").fill("/synthetic/\u00e4.webm");
+  const play=async(size)=>{
+    await feed(padded({mapping,_session_arm:token},size),source("file"));
+    await page.getByRole("button",{name:"Play / Jump"}).click();
+    return page.evaluate(()=>window.sets);
+  };
+  const first=(await play(2000))[0];
+  const growth=bytes({...padded({mapping,_session_arm:token},2000),...first,_session_arm:undefined})-2000;
+  const fitting=await play(8192-growth);
+  assert.equal(bytes({...padded({mapping,_session_arm:token},8192-growth),...fitting[0],_session_arm:undefined}),8192);
+  assert(fitting[0]._session_video,"a command that fits is sent");
+  // The desk itself draws the line in the same place.
+  const full={...padded({mapping,_session_arm:token},8192-growth),...fitting[0]};delete full._session_arm;
+  assert.equal(await holds(full),true);
+  assert.equal(await holds({...full,filler:full.filler+"x"}),false);
+  assert.deepEqual(await play(8192-growth+1),[{_session_arm:null}]);
+  assert.match(await page.locator("#message").textContent(),/would be 8193 bytes.*Output released/);
+  // The buttons still belong to the source that is playing, not the refused one.
+  const old=(await play(2000))[0]._session_video.id;
+  assert.deepEqual(await play(8192),[{_session_arm:null}]);
+  await feed({mapping},source("file"));
+  await page.getByRole("button",{name:"Pause"}).click();
+  assert.equal((await page.evaluate(()=>window.sets))[0]._session_video.id,old);
+  // Resume is a byte longer than Pause: what does not fit changes nothing.
+  const playing=(await play(2000))[0]._session_video;
+  await feed(padded({mapping,_session_video:playing},8192),source("file"));
+  await page.getByRole("button",{name:"Pause"}).click();
+  const paused=(await page.evaluate(()=>window.sets))[0]._session_video;
+  assert.equal(paused.paused,true,"Pause makes the settings shorter and goes");
+  await feed(padded({mapping,_session_video:paused},8192),source("file"));
+  await page.getByRole("button",{name:"Resume"}).click();
+  assert.deepEqual(await page.evaluate(()=>window.sets),[]);
+  assert.equal(await page.locator("#moviePause").textContent(),"Resume");
+  await feed({mapping,_session_video:paused},source("file"));
+  await page.getByRole("button",{name:"Resume"}).click();
+  assert.equal((await page.evaluate(()=>window.sets))[0]._session_video.paused,false,"Resume again resumes");
+}
 // The pages alone, with a made-up desk, then what they send against the real one.
-async function workersAndSettings(browser,{send,errors,mapping}){
+async function workersAndSettings(browser,{send,state,base,errors,mapping}){
+  // Whether the desk takes these as all the settings of the plugin.
+  const holds=async(settings)=>{
+    await send(Object.fromEntries(Object.keys((await state()).parts.pixelmap.settings??{}).map(key=>[key,null])));
+    const r=await fetch(base+"/part",{method:"POST",headers:{"Content-Type":"application/json","Origin":base},body:JSON.stringify({plugin:"pixelmap",set:settings})});
+    const answer=await r.json(),taken=r.ok&&!answer.error;
+    await send({...Object.fromEntries(Object.keys(settings).map(key=>[key,null])),mapping});
+    return taken;
+  };
   const open=async(name)=>{
     const page=await browser.newPage();page.on("pageerror",e=>errors.push(name+": "+e));
     await page.setContent("<script>window.sets=[];window.lumora={on:f=>window.feed=f,set:v=>window.sets.push(v)}</script>"+
@@ -127,25 +217,8 @@ async function workersAndSettings(browser,{send,errors,mapping}){
   const connected=await sent(page);
   assert.equal(connected.length,1);assert.equal(connected[0]._session_workers.workers.length,16);
   await accepted(reference,connected[0]._session_workers);
-  // An inline stream mapping near its limit leaves no room for 16 and a picture.
-  const large={renderer:"distributed",strips:[],layers:[{kind:"stream"}],types:{padding:"x".repeat(3600)}};
   await page.locator("#stopWorkers").click();
-  await page.evaluate(()=>window.sets.length=0);
-  await show({mapping:large});
-  await add(16);
-  await page.locator("#startWorkers").click();
-  assert.equal((await sent(page)).length,0,"a request the desk would refuse is not sent");
-  const refusal=await page.locator("#message").textContent();
-  assert.match(refusal,/^Not connected: 16 workers do not fit/);
-  assert.match(refusal,/--store-mapping/);
-  // The number that it says fits does fit.
-  const fits=Number(refusal.match(/; (\d+) would/)[1]);
-  assert(fits>=4&&fits<16,refusal);
-  await add(fits);
-  await page.locator("#startWorkers").click();
-  const fewer=await sent(page);
-  assert.equal(fewer[0]._session_workers.workers.length,fits);
-  await accepted(large,fewer[0]._session_workers);
+  await inputsAndSettings({page,add,sent,holds,token});
   await page.close();
   const nodes=await open("nodes.html");
   await nodes.evaluate(reference=>window.feed({settings:{mapping:reference},tempo:120}),reference);
@@ -447,7 +520,7 @@ async function main(){
       await pixel.getByRole("button",{name:"Release output"}).click();
 
       await mappingInAFile(pixel,{send,status,state,storeMapping,mapping});
-      await workersAndSettings(browser,{send,errors,mapping});
+      await workersAndSettings(browser,{send,state,base,errors,mapping});
 
       await media.locator('#files').setInputFiles([
         {name:"Silence A.wav",mimeType:"audio/wav",buffer:wav()},
