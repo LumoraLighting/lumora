@@ -471,7 +471,11 @@ fn operator(original: &[&str], please: bool) -> Result<Option<Vec<String>>, Stri
         ["update" | "clear" | "undo"] if first != original[0] || please => {
             commands.push(first.to_string());
         }
-        ["home" | "sneak", ..] | ["select", "last" | "active"] if words != original || please => {
+        ["home" | "sneak" | "highlight" | "remdim", ..]
+        | ["select", "last" | "active"]
+        | ["select", "all", "of", "them"]
+            if words != original || please =>
+        {
             commands.push(words.join(" "));
         }
         ["group", n, "reference", after @ ..] if number(n) => {

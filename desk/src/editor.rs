@@ -1908,12 +1908,27 @@ pub(crate) fn upgrade_recipe_cache(
 /// Selected ids, and the group if it is by reference.
 type Chosen = (Vec<String>, Option<String>);
 
+/// The selection that `next` and `last` step through, and where they are.
+#[derive(Clone)]
+struct Walk {
+    all: Chosen,
+    at: usize,
+}
+
+impl Walk {
+    /// Whether the selection is still the step that was taken.
+    fn is_at(&self, selection: &[String]) -> bool {
+        matches!(selection, [one] if self.all.0.get(self.at) == Some(one))
+    }
+}
+
 /// What is worked with: the selected units and the cue list.
 #[derive(Clone)]
 pub struct Place {
     selection: Vec<String>,
     reference: Option<String>,
     before: Option<Chosen>,
+    walk: Option<Walk>,
     list: u64,
     applied: Option<Arc<Applied>>,
 }
@@ -2115,7 +2130,67 @@ struct Bound {
     lists: Option<Vec<u64>>,
 }
 
+/// What `highlight` and `remdim` of one person are.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Shows {
+    pub high: bool,
+    pub rem: bool,
+    /// What they had selected when they last did something.
+    pub chosen: Vec<String>,
+}
+
+/// A lamp with one of these makes white with it alone, and one with all of one
+/// of the mixes too. Else it needs all its emitters for it.
+const WHITES: [&str; 3] = ["white", "warm_white", "cool_white"];
+const MIXES: [[&str; 3]; 2] = [["cyan", "magenta", "yellow"], ["red", "green", "blue"]];
+
+/// Whether it lets the light out: a dimmer or a shutter.
+fn opens(name: &str) -> bool {
+    name == "dimmer" || name.starts_with("shutter") || name.starts_with("strobe")
+}
+
+/// Where `highlight` has an attribute: full, open or white. Nothing else is
+/// touched. `white` is whether the lamp can make white without the other
+/// emitters.
+fn highlighted(name: &str, white: bool, default: Option<u16>) -> Option<u16> {
+    const EMITTERS: [&str; 10] = [
+        "amber",
+        "lime",
+        "blue_green",
+        "light_blue",
+        "purple",
+        "pink",
+        "uv",
+        "cyan_led",
+        "magenta_led",
+        "yellow_led",
+    ];
+    match name {
+        "dimmer" => Some(u16::MAX),
+        "cyan" | "magenta" | "yellow" => Some(0),
+        "red" | "green" | "blue" | "white" | "warm_white" | "cool_white" => Some(u16::MAX),
+        "cto" | "ctc" | "ctb" | "tint" => default,
+        _ if opens(name) || name.starts_with("colour_wheel") => default,
+        // Without another source of white these are needed for it.
+        _ if EMITTERS.contains(&name) => Some(if white { 0 } else { u16::MAX }),
+        _ => None,
+    }
+}
+
 impl Bound {
+    /// Those limits in this show.
+    fn of(limits: &Limits, show: &Show) -> Bound {
+        let units = limits.units.as_ref().map(|groups| {
+            let held = groups.iter().filter_map(|id| show.groups.get(id));
+            held.flat_map(|g| g.holds.iter().cloned()).collect()
+        });
+        Bound {
+            units,
+            families: limits.attributes.clone(),
+            lists: limits.lists.clone(),
+        }
+    }
+
     fn family(&self, attribute: &str) -> bool {
         let (name, _) = cells::plain(attribute);
         let name = effects::split(&name).map_or(name.as_str(), |(a, _)| a);
@@ -2547,6 +2622,7 @@ struct Backup {
     selection: Vec<String>,
     reference: Option<String>,
     before: Option<Chosen>,
+    walk: Option<Walk>,
     applied: Option<Arc<Applied>>,
     undo: Vec<Past>,
     redo: Vec<Past>,
@@ -2578,6 +2654,7 @@ pub struct Editor {
     reference: Option<String>,
     /// The selection before this one, for `select last`.
     before: Option<Chosen>,
+    walk: Option<Walk>,
     state: State,
     /// While a user on the network works, the programmer of the person at the
     /// computer. `state.hand` is then that of the user, or 0 for none.
@@ -3245,6 +3322,7 @@ impl Editor {
             selection: Vec::new(),
             reference: None,
             before: None,
+            walk: None,
             state: State {
                 taken,
                 show,
@@ -4531,16 +4609,7 @@ impl Editor {
 
     /// The limits, with the units that the groups of `show` have.
     fn bound(&self, show: &Show) -> Option<Bound> {
-        let limits = self.limits.as_ref()?;
-        let units = limits.units.as_ref().map(|groups| {
-            let held = groups.iter().filter_map(|id| show.groups.get(id));
-            held.flat_map(|g| g.holds.iter().cloned()).collect()
-        });
-        Some(Bound {
-            units,
-            families: limits.attributes.clone(),
-            lists: limits.lists.clone(),
-        })
+        Some(Bound::of(self.limits.as_ref()?, show))
     }
 
     /// Whether all that differs between these is within the limits. If not,
@@ -4841,6 +4910,7 @@ impl Editor {
             selection: self.selection.clone(),
             reference: self.reference.clone(),
             before: self.before.clone(),
+            walk: self.walk.clone(),
             list: self.state.list,
             applied: self.applied.clone(),
         }
@@ -4988,6 +5058,7 @@ impl Editor {
             selection: Vec::new(),
             reference: None,
             before: None,
+            walk: None,
             list: self.state.list,
             applied: None,
         }
@@ -4997,6 +5068,7 @@ impl Editor {
     pub fn set_place(&mut self, place: Place) {
         self.selection = place.selection;
         self.before = place.before;
+        self.walk = place.walk;
         self.reference = place
             .reference
             .filter(|id| self.state.show.groups.get(id).is_some());
@@ -10295,6 +10367,7 @@ impl Editor {
             selection: self.selection.clone(),
             reference: self.reference.clone(),
             before: self.before.clone(),
+            walk: self.walk.clone(),
             applied: self.applied.clone(),
             undo: self.undo.clone(),
             redo: self.redo.clone(),
@@ -10319,6 +10392,7 @@ impl Editor {
         self.selection = b.selection;
         self.reference = b.reference;
         self.before = b.before;
+        self.walk = b.walk;
         self.applied = b.applied;
     }
 
@@ -10759,6 +10833,7 @@ impl Editor {
         }
         self.selection = selection;
         self.reference = reference;
+        self.walk = None;
     }
 
     /// `select last`: the selection before this one.
@@ -10803,8 +10878,139 @@ impl Editor {
         }
     }
 
+    /// `f next` and `f last` with more than one unit selected, or again after
+    /// that: one of them at a time. `None` if there is nothing to step through.
+    fn step_selection(&mut self, reverse: bool) -> Option<String> {
+        let walk = self.walk.take().filter(|w| w.is_at(&self.selection));
+        let (all, at) = match walk {
+            Some(walk) => (walk.all, Some(walk.at)),
+            None if self.selection.len() > 1 => {
+                ((self.selection.clone(), self.reference.clone()), None)
+            }
+            None => return None,
+        };
+        let count = all.0.len();
+        let back = if reverse { count - 1 } else { 1 };
+        let first = if reverse { count - 1 } else { 0 };
+        let mut at = at.map_or(first, |at| (at + back) % count);
+        // Past those that are no longer patched.
+        for _ in 0..count {
+            if self.kinds.target(&all.0[at]).is_some() {
+                break;
+            }
+            at = (at + back) % count;
+        }
+        self.kinds.target(&all.0[at])?;
+        self.choose(vec![all.0[at].clone()], None);
+        self.walk = Some(Walk { all, at });
+        self.applied = None;
+        Some(format!("{} selected", amount(&self.selected())))
+    }
+
+    /// `select all of them`: all that `next` and `last` step through.
+    pub fn select_walked(&mut self) -> Result<String, String> {
+        let none = "you are not stepping through a selection";
+        let walk = self.walk.clone().filter(|w| w.is_at(&self.selection));
+        let (mut selection, reference) = walk.ok_or(none)?.all;
+        let group = reference.as_ref();
+        let group = group.and_then(|id| self.state.show.groups.get(id));
+        let reference = group.and(reference.clone());
+        if let Some(group) = group {
+            selection.clone_from(&group.holds);
+        }
+        selection.retain(|id| self.kinds.target(id).is_some());
+        self.choose(selection, reference);
+        self.applied = None;
+        Ok(format!("{} selected", amount(&self.selected())))
+    }
+
+    /// What `highlight` and `remdim` lay over the output, for all who have one
+    /// of them on: each with their limits and what they have selected.
+    pub(crate) fn laid(&self, all: &[(Option<Limits>, &Shows)]) -> Vec<(String, String, u16)> {
+        let show = &self.state.show;
+        let all: Vec<_> = all
+            .iter()
+            .map(|(limits, light)| {
+                let bound = limits.as_ref().map(|l| Bound::of(l, show));
+                let theirs = |t: &Target| {
+                    let units = bound.as_ref().and_then(|b| b.units.as_ref());
+                    let id = cells::id(&t.unit, t.cell);
+                    units.is_none_or(|u| u.contains(&t.unit) || u.contains(&id))
+                };
+                let chosen = light.chosen.iter();
+                let chosen = chosen.filter_map(|id| self.kinds.target(id));
+                let chosen: Vec<Target> = chosen.filter(theirs).collect();
+                (bound, chosen, *light)
+            })
+            .collect();
+        let spared: BTreeSet<(&str, Option<u64>)> = all
+            .iter()
+            .flat_map(|(_, chosen, _)| chosen)
+            .map(|t| (t.unit.as_str(), t.cell))
+            .collect();
+        let mut laid = BTreeMap::new();
+        let mut put = |bound: &Option<Bound>, unit: &str, name: &str, value: u16| {
+            let key = (unit.to_string(), name.to_string());
+            if self.kinds.takes(&key) && bound.as_ref().is_none_or(|b| b.allows(&key)) {
+                laid.insert(key, value);
+            }
+        };
+        // Nothing selected leaves all as it is, and not all dark.
+        for (bound, _, _) in all.iter().filter(|(_, c, l)| l.rem && !c.is_empty()) {
+            for unit in self.patch().values().map(|u| u.fixture.as_str()) {
+                let Some(profile) = self.kinds.profile(unit) else {
+                    continue;
+                };
+                for name in profile.names() {
+                    let (base, cell) = cells::plain(name);
+                    let kept = spared.contains(&(unit, None))
+                        || cell.is_some() && spared.contains(&(unit, cell))
+                        || cell.is_none()
+                            && spared.range((unit, None)..).next().map(|s| s.0) == Some(unit);
+                    if base == "dimmer" && !kept {
+                        put(bound, unit, name, 0);
+                    }
+                }
+            }
+        }
+        for (bound, chosen, _) in all.iter().filter(|(_, _, l)| l.high) {
+            for Target { unit, cell } in chosen {
+                let Some(profile) = self.kinds.profile(unit) else {
+                    continue;
+                };
+                // Of a cell its own, and what the whole unit lets it through with.
+                let its = |name: &str| {
+                    let (base, of) = cells::plain(name);
+                    cell.is_none() || of == *cell || of.is_none() && opens(&base)
+                };
+                for name in profile.names().filter(|n| its(n)) {
+                    let (base, of) = cells::plain(name);
+                    let has = |wanted: &str| {
+                        profile.names().any(|n| {
+                            let (other, at) = cells::plain(n);
+                            at == of && other == wanted
+                        })
+                    };
+                    let white = WHITES.iter().any(|w| has(w))
+                        || MIXES.iter().any(|all| all.iter().all(|c| has(c)));
+                    let default = profile.default(name).and_then(|v| u16::try_from(v).ok());
+                    if let Some(value) = highlighted(&base, white, default) {
+                        put(bound, unit, name, value);
+                    }
+                }
+            }
+        }
+        let laid = laid.into_iter();
+        laid.map(|((u, a), v)| (u, a, v)).collect()
+    }
+
     fn select(&mut self, rest: &str) -> Result<String, String> {
         let words: Vec<_> = rest.split_whitespace().collect();
+        if let ["next" | "last"] = words[..] {
+            if let Some(said) = self.step_selection(words[0] == "last") {
+                return Ok(said);
+            }
+        }
         let selection = match words.as_slice() {
             ["next" | "last"] => {
                 let reverse = words[0] == "last";

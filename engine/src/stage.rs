@@ -436,6 +436,11 @@ impl Stage {
                 let Drawn { plain, output } = self.shown(now_us)?;
                 Answer::Values { output, plain }
             }
+            Ask::Under => {
+                let drawn = self.playback.drawn_under(now_us).map_err(text)?;
+                let Drawn { plain, output } = drawn;
+                Answer::Values { output, plain }
+            }
             Ask::Targets => Answer::Targets(by_unit(self.playback.effect_targets())),
             Ask::Unit(id) => self.unit(id, now_us)?,
             Ask::Why(id) => Answer::Why(self.why(id, now_us)?),
@@ -518,6 +523,10 @@ impl Stage {
                     false => Err(format!("no variable {number}")),
                 };
             }
+            Do::Over(values) => {
+                self.playback.set_over(values);
+                return Ok(Answer::Done);
+            }
             Do::Freeze(on) => {
                 let on = on.unwrap_or(!self.playback.is_freeze());
                 self.playback.set_freeze(on);
@@ -552,6 +561,7 @@ impl Stage {
             | Do::Submaster(..)
             | Do::Variable(..)
             | Do::Freeze(_)
+            | Do::Over(_)
             | Do::Stop => {}
         }
         Ok(Answer::Done)
@@ -1334,7 +1344,9 @@ impl Stage {
         let mut units = Vec::new();
         let held = self.plugin_values.iter();
         let held = held.filter(|(_, all)| !all.is_empty());
-        let held: BTreeSet<&str> = held.map(|((unit, _), _)| unit.as_str()).collect();
+        let held = held.map(|((unit, _), _)| unit.as_str());
+        // Nor has a backup what is laid over the output.
+        let held: BTreeSet<&str> = held.chain(self.playback.laid_over_units()).collect();
         for (n, unit) in renderer.fixtures().enumerate() {
             units.push((!held.contains(unit.as_str())).then(Vec::new));
             for place in places.of_unit(unit).into_iter().flatten() {
