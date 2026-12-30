@@ -77,3 +77,66 @@ pub fn fits(name: &str) -> bool {
         && !name.chars().any(char::is_control)
         && !name.eq_ignore_ascii_case("off")
 }
+
+/// The feature table excludes housekeeping channels that the engine
+/// deliberately includes in its catch-all Beam timing group.
+pub(crate) fn feature(name: &str) -> Option<&'static str> {
+    if name == "pan_tilt_speed" {
+        return None;
+    }
+    let group = lumora_engine::cues::group_of(name);
+    if group == "beam"
+        && ![
+            "zoom", "edge", "focus", "iris", "gobo", "prism", "strobe", "shutter", "frost",
+        ]
+        .iter()
+        .any(|part| name.split('_').any(|word| word == *part))
+    {
+        return None;
+    }
+    Some(group)
+}
+
+pub(crate) fn feature_source(
+    show: &crate::show::Show,
+    key: &lumora_engine::playback::Key,
+    link: &str,
+) -> Option<Value> {
+    let source = crate::track::source(show, key, link);
+    let source = if source["kind"] == "group" {
+        &source["linked"]
+    } else {
+        &source
+    };
+    let id = source["id"].as_str()?;
+    let name = show.presets.get(id).map(|p| &p.about.name).or_else(|| {
+        show.palettes
+            .iter()
+            .find(|(_, k, _)| k.as_str() == id)
+            .map(|(_, _, p)| &p.about.name)
+    })?;
+    Some(serde_json::json!({"id":id,"kind":source["kind"],"number":source["number"],"name":name}))
+}
+
+/// Same subtractive mix and CTO preview as colourOf in common.js.
+pub(crate) fn screen_colour(values: &serde_json::Map<String, Value>) -> [u8; 3] {
+    let level = |name: &str| {
+        values
+            .get(name)
+            .and_then(|v| v["value"].as_f64())
+            .unwrap_or_default()
+            / 65535.
+    };
+    let cmy = ["cyan", "magenta", "yellow"];
+    let inks = cmy.iter().any(|n| values.contains_key(*n));
+    let white = level("white") + level("white_led");
+    std::array::from_fn(|i| {
+        let led = ["red_led", "green_led", "blue_led"][i];
+        let base = if inks {
+            (1. - level(cmy[i])) * (1. - [0., 0.28, 0.58][i] * level("cto"))
+        } else {
+            level(led)
+        };
+        ((base + white).min(1.) * 255.).round() as u8
+    })
+}

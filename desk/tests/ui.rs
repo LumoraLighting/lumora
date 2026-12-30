@@ -248,6 +248,7 @@ fn server_answers_its_own_page_only() {
     let port = listener.local_addr().unwrap().port();
     serve(listener, |call| match call {
         Call::State => Ok(json!({"n": 1})),
+        Call::Features(target) => Ok(json!({"target":target})),
         Call::FixtureSheet(selected, sources) => Ok(json!([selected, sources])),
         Call::GroupSheet(list) => Ok(json!([list])),
         Call::DesignerSheet(page) => Ok(json!([page])),
@@ -296,6 +297,10 @@ fn server_answers_its_own_page_only() {
         ("/sheets.js", "text/javascript"),
         ("/sheet/fixtures/selected/sources", "[true,true]"),
         ("/sheet/fixtures/all/values", "[false,false]"),
+        ("/sheet/features", r#"{"target":null}"#),
+        ("/sheet/features/1/2.5", r#"{"target":[1,"2.5"]}"#),
+        ("/sheet/features/1", "404"),
+        ("/sheet/features/1/2/3", "404"),
         ("/sheet/fixtures/invalid/values", "404"),
         ("/sheet/groups/2", "[2]"),
         ("/sheet/groups/2/1", "[2,1]"),
@@ -877,4 +882,121 @@ fn the_fader_of_a_designer_changes_what_is_previewed() {
     assert_ne!(brightest, best);
     assert_eq!(at(0), brightest);
     std::fs::remove_dir_all(home).unwrap();
+}
+
+fn features(r: &Runner, target: Option<&str>) -> Value {
+    r.feature_sheet_job(target.map(|n| (1, n.to_string())), 0)
+        .unwrap()()
+    .unwrap()
+}
+
+#[test]
+fn features_report_links_manual_overrides_and_tracked_cues() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 50",
+            "Store Palette Intensity 1",
+            "clear",
+            "f 1",
+            "pan 20",
+            "tilt 40",
+            "Store Preset 2",
+            "clear",
+            "f 1",
+            "pan 70",
+            "Store Preset 3",
+            "clear",
+            "f 1",
+            "Intensity Palette 1",
+            "Preset 2",
+        ],
+    );
+    let view = features(&r, None);
+    let groups = &view["rows"][0]["features"];
+    assert_eq!(groups["dimmer"]["source"]["kind"], "palette");
+    assert_eq!(groups["position"]["source"]["number"], "2");
+    assert_eq!(groups["position"]["values"]["tilt"]["status"], "hand");
+    run(
+        &mut r,
+        0,
+        &[
+            "Store Cue 1",
+            "clear",
+            "f 1",
+            "dimmer 25",
+            "Store Cue 2",
+            "clear",
+        ],
+    );
+    run(&mut r, 0, &["f 1", "dimmer 25", "Store Cue 3", "clear"]);
+    let same = features(&r, Some("3"));
+    assert!(same["rows"][0]["features"]
+        .as_object()
+        .unwrap()
+        .values()
+        .all(|feature| feature["changed"] == false));
+    let cue = features(&r, Some("2"));
+    let groups = &cue["rows"][0]["features"];
+    assert_eq!(groups["dimmer"]["values"]["dimmer"]["status"], "down");
+    assert_eq!(groups["position"]["values"]["pan"]["status"], "unchanged");
+    assert_eq!(groups["position"]["source"]["number"], "2");
+    run(&mut r, 0, &["f 1", "Preset 2", "pan 50"]);
+    let mixed = features(&r, None);
+    assert!(mixed["rows"][0]["features"]["position"]["source"].is_null());
+    run(&mut r, 0, &["Preset 3"]);
+    let mixed = features(&r, None);
+    let pos = &mixed["rows"][0]["features"]["position"];
+    assert!(pos["source"].is_null());
+    assert_eq!(pos["values"]["pan"]["source"]["number"], "3");
+    assert_eq!(pos["values"]["tilt"]["source"]["number"], "2");
+}
+
+#[test]
+fn features_keep_cell_addresses_and_user_limits() {
+    use lumora_desk::users::{order, Users};
+    let bar = include_str!("../../profiles/generic-bar-12-rgb.json");
+    let cells = Runner::load(
+        r#"[{"fixture":"bar","universe":1,"address":1,"channels":36}]"#,
+        r#"{"bar":1}"#,
+        bar,
+        "[]",
+        0,
+    )
+    .unwrap();
+    let page = features(&cells, None);
+    assert_eq!(page["rows"].as_array().unwrap().len(), 13); // Virtual master and twelve RGB cells.
+    assert_eq!(page["rows"][2]["number"], "1.2");
+    assert_eq!(
+        page["rows"][2]["features"]["colour"]["colour"],
+        json!([255, 255, 255])
+    );
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("feature-limits");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let users = Users::open(&home).0;
+    users
+        .order(order("add Kim change").unwrap().unwrap())
+        .unwrap();
+    let mut r = empty();
+    r.set_users(Users::open(&home).0);
+    run(&mut r, 0, &["f 2", "group Front"]);
+    for cmd in ["user Kim units Front", "user Kim attributes colour"] {
+        let Reply::Users(change) = r.command(cmd, 0).unwrap() else {
+            panic!()
+        };
+        users.order(change).unwrap();
+    }
+    let job = r
+        .as_user("Kim", "local", true, |r| r.feature_sheet_job(None, 0))
+        .unwrap()
+        .unwrap();
+    let page = job().unwrap();
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["rows"][0]["number"], "2");
+    assert_eq!(page["rows"][0]["features"].as_object().unwrap().len(), 1);
+    assert!(page["rows"][0]["features"]["colour"].is_object());
 }

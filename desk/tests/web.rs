@@ -994,6 +994,13 @@ fn sheets_asked_all_the_time_do_not_hold_up_a_command() {
     let p = program_with("sheets", &["--cues", file.to_str().unwrap()]);
     let port = p.local;
     let sheet = move || answer(port, "", "/sheet/groups/1/4", None);
+    assert_eq!(
+        answer(port, "", "/sheet/features/1/500", None)["cue"],
+        "500"
+    );
+    let (status, data) = p.get(&p.look, "/sheet/features");
+    assert_eq!(status, 200);
+    assert!(data.contains("\"features\""));
     let started = Instant::now();
     assert_eq!(sheet()["total"], 1000);
     let one_sheet = started.elapsed();
@@ -1014,11 +1021,17 @@ fn sheets_asked_all_the_time_do_not_hold_up_a_command() {
     }
     std::thread::scope(|scope| {
         let _stop = Stop(&stop);
-        // The last page, which takes longest. Two ask, so that one is always waiting.
-        for _ in 0..2 {
-            scope.spawn(|| {
+        // Keep the last group page, last cue and live view under concurrent load.
+        for path in [
+            "/sheet/groups/1/4",
+            "/sheet/features/1/500",
+            "/sheet/features",
+        ] {
+            let stop = &stop;
+            let sheets = &sheets;
+            scope.spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
-                    let (_, got) = request(port, "", "/sheet/groups/1/4", None);
+                    let (_, got) = request(port, "", path, None);
                     if got.contains("\"total\":1000") {
                         sheets.fetch_add(1, Ordering::SeqCst);
                     }

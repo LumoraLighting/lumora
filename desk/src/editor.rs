@@ -2124,7 +2124,7 @@ fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
 }
 
 /// [`Limits`] with the units in place of the groups.
-struct Bound {
+pub(crate) struct Bound {
     units: Option<BTreeSet<String>>,
     families: Option<Vec<String>>,
     lists: Option<Vec<u64>>,
@@ -2201,12 +2201,16 @@ impl Bound {
 
     /// Whether the user may use this lamp and attribute. A cell is theirs with
     /// its unit, but a unit is not with only one of its cells.
-    fn allows(&self, (unit, attribute): &Key) -> bool {
+    pub(crate) fn allows(&self, (unit, attribute): &Key) -> bool {
         let lamp = self.units.as_ref().is_none_or(|all| {
             let (_, cell) = cells::plain(attribute);
             all.contains(unit) || cell.is_some_and(|c| all.contains(&cells::id(unit, Some(c))))
         });
         lamp && self.family(attribute)
+    }
+
+    pub(crate) fn includes_list(&self, id: u64) -> bool {
+        self.lists.as_ref().is_none_or(|lists| lists.contains(&id))
     }
 
     /// Whether all that the cues set is theirs.
@@ -4608,7 +4612,7 @@ impl Editor {
     }
 
     /// The limits, with the units that the groups of `show` have.
-    fn bound(&self, show: &Show) -> Option<Bound> {
+    pub(crate) fn bound(&self, show: &Show) -> Option<Bound> {
         Some(Bound::of(self.limits.as_ref()?, show))
     }
 

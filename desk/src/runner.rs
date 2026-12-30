@@ -7153,6 +7153,15 @@ impl Runner {
     /// sheet is made by what is returned, which can be in another thread. The
     /// copy of the show is used again while nothing has changed.
     pub fn group_sheet_job(&self, list: u64, page: usize) -> Result<SheetJob, String> {
+        let copy = self.sheet_snapshot(list)?;
+        let number = self.editor.hand();
+        let hand = self.editor.hands().0.get(&number).cloned();
+        Ok(Box::new(move || {
+            group_rows(&copy, list, page, number, hand.as_ref())
+        }))
+    }
+
+    fn sheet_snapshot(&self, list: u64) -> Result<Arc<SheetCopy>, String> {
         let at = (self.opened, self.editor.revision(), list);
         let mut kept = self.sheet_copy.borrow_mut();
         let copy = match kept.as_ref().filter(|(of, _)| *of == at) {
@@ -7177,10 +7186,151 @@ impl Runner {
                 copy
             }
         };
-        let number = self.editor.hand();
-        let hand = self.editor.hands().0.get(&number).cloned();
+        Ok(copy)
+    }
+
+    /// Capture one coherent desk selection and release the main loop before
+    /// resolving tracking, references, cell rows or colour previews.
+    pub fn feature_sheet_job(
+        &self,
+        target: Option<(u64, String)>,
+        now_us: i64,
+    ) -> Result<SheetJob, String> {
+        let list = target
+            .as_ref()
+            .map_or(self.editor.list(), |(list, _)| *list);
+        let bound = self.editor.bound(self.editor.show());
+        if bound.as_ref().is_some_and(|b| !b.includes_list(list)) {
+            return Err("cue list outside user limits".into());
+        }
+        let copy = self.sheet_snapshot(list)?;
+        let fixtures: Vec<_> = self
+            .editor
+            .patch()
+            .iter()
+            .map(|(n, u)| (*n, u.fixture.clone(), u.kind.clone()))
+            .collect();
+        let selection: BTreeSet<_> = self.editor.selection().iter().cloned().collect();
+        let mut hand = None;
+        let mut passed = BTreeSet::new();
+        let mut output = None;
+        let current = if let Some((_, number)) = target {
+            let cues = &copy.show.lists[&list].cues;
+            Some(
+                cues.find_number(&number)
+                    .map_err(text)?
+                    .ok_or("no such cue")?,
+            )
+        } else {
+            let look = self.look(now_us)?;
+            passed.extend(look.passed.iter().cloned());
+            hand = self.editor.hands().0.get(&self.editor.hand()).cloned();
+            let Answer::Values { output: levels, .. } = self.link.ask(Ask::Values, now_us)? else {
+                return Err(ODD.into());
+            };
+            output = Some(levels);
+            playing(&look, list).ok().and_then(|l| l.current.clone())
+        };
         Ok(Box::new(move || {
-            group_rows(&copy, list, page, number, hand.as_ref())
+            let show = &copy.show;
+            let cues = &show.lists[&list].cues;
+            let mut previous = lumora_engine::cues::State::new();
+            let mut current_state = previous.clone();
+            if let Some(id) = &current {
+                let order = cues.order();
+                if let Some(index) = order.iter().position(|c| c == id) {
+                    if index > 0 {
+                        previous = cues.state_at(&order[index - 1]).map_err(text)?;
+                    }
+                    current_state = cues.step(&previous, id).map_err(text)?;
+                }
+            }
+            let mut rows = Vec::new();
+            for (number, id, kind) in fixtures {
+                let Some(profile) = copy.rig.profile(&id) else {
+                    continue;
+                };
+                let mut by_cell =
+                    BTreeMap::<Option<u64>, BTreeMap<&str, serde_json::Map<String, Value>>>::new();
+                for actual in profile.names() {
+                    let (name, cell) = cells::plain(actual);
+                    let Some(family) = crate::families::feature(&name) else {
+                        continue;
+                    };
+                    let key = (id.clone(), actual.to_owned());
+                    if bound.as_ref().is_some_and(|b| !b.allows(&key)) {
+                        continue;
+                    }
+                    let default = profile.default(actual).unwrap_or_default() as u16;
+                    let before = previous.get(&key).map_or(default, |v| v.0);
+                    let entry = current_state.get(&key);
+                    let then = entry.map_or(default, |v| v.0);
+                    let value = output
+                        .as_ref()
+                        .map_or(then, |levels| levels.get(&id, actual).unwrap_or(default));
+                    let manual = hand
+                        .as_ref()
+                        .filter(|h| h.on && !passed.contains(&key))
+                        .and_then(|h| h.values.get(&key));
+                    let link = match manual {
+                        Some(e) => e.preset.clone(),
+                        None => entry.and_then(|(_, cue)| cues.link_in(cue, &key)),
+                    };
+                    let status = if manual.is_some() {
+                        "hand"
+                    } else if then == before {
+                        "unchanged"
+                    } else if family == "dimmer" && then < before {
+                        "down"
+                    } else {
+                        "up"
+                    };
+                    let source =
+                        link.and_then(|link| crate::families::feature_source(show, &key, &link));
+                    by_cell.entry(cell).or_default().entry(family).or_default().insert(name,json!({
+                        "value":value,"before":before,"changed":then!=before,"status":status,"source":source,
+                        "physical":profile.physical(actual).map(why::physical)
+                    }));
+                }
+                for (cell, features) in by_cell {
+                    let row_id = cells::id(&id, cell);
+                    let group = show
+                        .groups
+                        .iter()
+                        .find(|(_, g)| g.holds.len() == 1 && g.holds.contains(&row_id))
+                        .map(|(_, g)| &g.about.name);
+                    let called =
+                        cell.map_or_else(|| number.to_string(), |c| format!("{number}.{c}"));
+                    let mut groups = serde_json::Map::new();
+                    for (family, values) in features {
+                        let mut links = values.values().map(|v| &v["source"]);
+                        let source = links
+                            .next()
+                            .filter(|first| links.all(|link| link == *first));
+                        let changed = values.values().any(|v| v["changed"] == true);
+                        let colour =
+                            (family == "colour").then(|| crate::families::screen_colour(&values));
+                        groups.insert(family.to_owned(),json!({"values":values,"source":source,"changed":changed,"colour":colour}));
+                    }
+                    rows.push(json!({"id":row_id,"number":called,"type":kind,"group":group,
+                        "selected":selection.contains(&row_id)||selection.contains(&id),"features":groups}));
+                }
+            }
+            // Name a compact row only when it represents a complete group.
+            // Never disclose omitted fixtures through the membership list.
+            let visible: BTreeSet<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+            let groups: Vec<_> = show
+                .groups
+                .iter()
+                .filter(|(_, group)| {
+                    !group.holds.is_empty()
+                        && group.holds.iter().all(|id| visible.contains(id.as_str()))
+                })
+                .map(|(id, group)| json!({"id":id,"name":group.about.name,"members":group.holds}))
+                .collect();
+            Ok(
+                json!({"list":list,"cue":current.as_deref().and_then(|id|cues.number(id).ok()),"rows":rows,"groups":groups}),
+            )
         }))
     }
 

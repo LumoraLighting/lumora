@@ -110,6 +110,7 @@ pub enum Call {
     /// The track sheet of a list, by its id, for an attribute.
     Track(u64, String),
     TrackMatrix(u64, String, String, String, usize),
+    Features(Option<(u64, String)>),
     FixtureSheet(bool, bool),
     FixtureSheetPage(bool, bool, usize),
     GroupSheet(u64),
@@ -305,6 +306,7 @@ fn only_reads(call: &Call) -> bool {
                 | Call::Why(_)
                 | Call::Track(..)
                 | Call::TrackMatrix(..)
+                | Call::Features(_)
                 | Call::FixtureSheet(..)
                 | Call::FixtureSheetPage(..)
                 | Call::GroupSheet(_)
@@ -991,6 +993,18 @@ fn respond(
             match path["/programmer/".len()..].parse() {
                 Ok(number) => result(handle(Ask::Call(Call::Picture(number)))),
                 Err(_) => refuse("404 Not Found"),
+            }
+        }
+        ["GET", "/sheet/features", _] => result(handle(Ask::Call(Call::Features(None)))),
+        ["GET", path, _] if path.starts_with("/sheet/features/") => {
+            let Some((list, cue)) = path["/sheet/features/".len()..].split_once('/') else {
+                return Ok(refuse("404 Not Found"));
+            };
+            match list.parse() {
+                Ok(list) if !cue.is_empty() && !cue.contains('/') => result(handle(Ask::Call(
+                    Call::Features(Some((list, cue.to_owned()))),
+                ))),
+                _ => refuse("404 Not Found"),
             }
         }
         ["GET", path, _] if path.starts_with("/sheet/designer/") => {
