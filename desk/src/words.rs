@@ -1,6 +1,11 @@
 //! Operator words. Translate a line into the desk's existing actions, before
 //! the runner checks rights and changes anything.
 
+use lumora_engine::profile::Profile;
+use lumora_engine::rig;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
+
 /// A name that another desk has for something that a command of this one
 /// does: the name, the desk, and the command. For the page and `help`.
 pub const OTHER_NAMES: &[(&str, &str, &str)] = &[
@@ -205,9 +210,53 @@ fn entered(original: &[&str]) -> bool {
         [first, ..] if other_first_word(first) => true,
         ["clear" | "undo" | "update", ..] => true,
         ["store", cue, ..] if decimal(cue, f64::MAX) => true,
-        // Refused with the word, so it cannot have been meant as anything.
-        _ => operator(original, false).is_err(),
+        ["effect", which, ..] if lower.len() == 2 && (number(which) || which == "off") => true,
+        [first, ..] => match operator(original, false) {
+            // Refused with the word, so it cannot have been meant as anything.
+            Err(_) => true,
+            // A plain command is in small letters. Written otherwise, such as
+            // `Group 5 Enter`, it was refused, and saves no name.
+            Ok(None) => matches!(first, "group" | "preset" | "effect") && before[0] != first,
+            Ok(Some(_)) => false,
+        },
     }
+}
+
+/// The names of other desks that a lamp type of this desk has an attribute of.
+/// A line that sets such an attribute stays what it was. The clones share what
+/// they know, so that it is the same after undo.
+#[derive(Debug, Clone, Default)]
+pub struct Taken(Arc<Mutex<BTreeSet<String>>>);
+
+impl PartialEq for Taken {
+    /// It is of the lamp types, not of the show that is compared.
+    fn eq(&self, _: &Taken) -> bool {
+        true
+    }
+}
+
+impl Taken {
+    pub fn add(&self, profile: &Profile) {
+        let names = OTHER_NAMES
+            .iter()
+            .filter_map(|(name, ..)| name.split(' ').next())
+            .map(str::to_ascii_lowercase)
+            .filter(|name| other_first_word(name) && rig::reaches(profile, name));
+        let mut taken = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.extend(names);
+    }
+
+    /// Whether these words set such an attribute. It is in small letters, and
+    /// has more after it than `Please`.
+    fn sets(&self, words: &[&str]) -> bool {
+        let taken = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        words.first().is_some_and(|w| taken.contains(*w))
+            && words.get(1).is_some_and(|w| !is_end(w))
+    }
+}
+
+fn is_end(word: &str) -> bool {
+    word.eq_ignore_ascii_case("please") || word.eq_ignore_ascii_case("enter")
 }
 
 fn level(word: &str) -> Result<&str, String> {
@@ -278,7 +327,16 @@ fn selection(words: &[&str]) -> Result<String, String> {
 /// Existing names and free text are not lowercased. Numeric Group/Preset are
 /// the intentionally changed forms: Store Group/Preset saves them instead.
 pub fn translate(line: &str) -> Result<Option<Vec<String>>, String> {
+    translate_beside(line, &Taken::default())
+}
+
+/// [`translate`] on a desk with these attributes.
+pub fn translate_beside(line: &str, taken: &Taken) -> Result<Option<Vec<String>>, String> {
     let original: Vec<&str> = line.split_whitespace().collect();
+    if taken.sets(&original) {
+        let end = original.len() - usize::from(original.last().is_some_and(|w| is_end(w)));
+        return Ok((end < original.len()).then(|| vec![original[..end].join(" ")]));
+    }
     let please = original
         .last()
         .is_some_and(|w| w.eq_ignore_ascii_case("please"))

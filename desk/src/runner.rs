@@ -88,6 +88,7 @@ use crate::typical;
 use crate::users;
 use crate::web::OutsideAsk;
 use crate::why;
+use crate::words::Taken;
 
 const APP: &str = "app NAME look, play or change lets a program in. app NAME key, app NAME remove, app all on or app all off";
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
@@ -811,8 +812,8 @@ impl Watch {
 }
 
 /// Whether a user on the network with this right may give this command.
-fn may_do(name: &str, right: Right, line: &str) -> Result<(), String> {
-    match apps::needs(line)? {
+fn may_do(name: &str, right: Right, line: &str, taken: &Taken) -> Result<(), String> {
+    match apps::needs_beside(line, taken)? {
         needs if needs <= right => Ok(()),
         needs => Err(format!(
             "this needs the right to {}, and {name} may only {}",
@@ -864,9 +865,9 @@ fn no_light(job: &Waiting) -> String {
 /// Whether an input may have this done for it by a macro or a song: what a
 /// macro can be given, and nothing with files, programs or where the light is
 /// sent.
-fn input_may(line: &str) -> bool {
+fn input_may(line: &str, taken: &Taken) -> bool {
     let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    actions::is_step(&line) && apps::needs(&line).is_ok()
+    actions::is_step_beside(&line, taken) && apps::needs_beside(&line, taken).is_ok()
 }
 
 /// The most blocks and samples of the sound that are taken in at a time, so
@@ -2054,6 +2055,11 @@ impl Runner {
     }
 
     /// Run one command line. Operator compounds are applied atomically.
+    /// See [`crate::words::Taken`].
+    pub(crate) fn taken(&self) -> Taken {
+        self.editor.taken_names()
+    }
+
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         self.command_words(line, now_us, true)
     }
@@ -2066,7 +2072,7 @@ impl Runner {
                 this.one(line, now_us)
             }
         };
-        let Some(lines) = crate::words::translate(line)? else {
+        let Some(lines) = crate::words::translate_beside(line, &self.taken())? else {
             return single(self, line);
         };
         if let [one] = lines.as_slice() {
@@ -2728,7 +2734,7 @@ impl Runner {
             line.split_whitespace().next(),
             Some("song" | "calendar" | "outside" | "timeline")
         ) || actions::is_give(&line)
-            || apps::needs(&line).is_err()
+            || apps::needs_beside(&line, &self.taken()).is_err()
         {
             return Err(format!("{by} cannot do {line}"));
         }
@@ -4654,7 +4660,8 @@ impl Runner {
         gesture: Option<u64>,
         lines: &[String],
     ) -> Result<String, String> {
-        let may = |line: &str| may_do(name, right, line);
+        let taken = self.taken();
+        let may = |line: &str| may_do(name, right, line, &taken);
         all_may(lines, &may).map_err(|(_, e)| e)?;
         // Other than those of other users, of the page, programs and macros, so
         // that no undo step holds what two of them did.
@@ -4750,7 +4757,7 @@ impl Runner {
     /// Whether this line can change what can be locked, other than by a macro
     /// or a song.
     fn may_change(&self, line: &str) -> bool {
-        if let Ok(Some(lines)) = crate::words::translate(line) {
+        if let Ok(Some(lines)) = crate::words::translate_beside(line, &self.taken()) {
             if lines.len() > 1 || lines.first().is_some_and(|l| l != line) {
                 return lines.iter().any(|l| self.may_change(l));
             }
@@ -4905,7 +4912,9 @@ impl Runner {
         }
         let may = |line: &Line| {
             let line = self.editor.command_of(line);
-            line.is_ok_and(|line| apps::needs(&line).is_ok_and(|needs| needs <= right))
+            line.is_ok_and(|line| {
+                apps::needs_beside(&line, &self.taken()).is_ok_and(|needs| needs <= right)
+            })
         };
         let parts = self.pages.iter().flat_map(|p| &p.parts);
         let mut there: Vec<_> = parts.map(|p| (&p.kind, &p.text, &p.own)).collect();
@@ -5064,11 +5073,11 @@ impl Runner {
             _ => {}
         }
         // A macro can do more than an entry of the calendar.
-        if self.editor.in_calendar() && apps::needs(line).is_err() {
+        if self.editor.in_calendar() && apps::needs_beside(line, &self.taken()).is_err() {
             return Err(format!("{} cannot do this", self.editor.scheduled()));
         }
         // Also in a show file edited by hand.
-        if self.from_input && !input_may(line) {
+        if self.from_input && !input_may(line, &self.taken()) {
             return Err("an input cannot do this".into());
         }
         match self.command_words(line, now_us, false)? {
@@ -5773,13 +5782,13 @@ impl Runner {
             if command.split_whitespace().next() == Some("song") {
                 return Err(format!("{called}: what a song does cannot start with song"));
             }
-            apps::needs(command).map_err(|_| {
+            apps::needs_beside(command, &self.taken()).map_err(|_| {
                 format!("{called}: a song cannot do anything with files, plugins, other programs or where the light is sent")
             })?;
             if actions::is_give(command) {
                 return Err(format!("{called}: a song cannot give a programmer"));
             }
-            if self.from_input && !input_may(command) {
+            if self.from_input && !input_may(command, &self.taken()) {
                 return Err(format!("{called}: an input cannot do this"));
             }
         }

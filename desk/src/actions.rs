@@ -4,6 +4,7 @@
 //! command that is not here is refused, so that nothing can be left out. The help
 //! and the field that finds things are made from the list.
 
+use crate::words::Taken;
 use serde_json::{json, Value};
 
 /// What an action is for. The help and the page show them by this.
@@ -1581,8 +1582,8 @@ pub fn name_of(line: &str) -> Option<&'static str> {
 /// sets values or runs effects. `sets` is whether the first word is something
 /// that a unit can do. Not undo and redo: they can bring back where the light
 /// was sent before, and inputs come over the network.
-pub fn for_control(line: &str, sets: bool) -> bool {
-    match crate::words::translate(line) {
+pub fn for_control(line: &str, sets: bool, taken: &Taken) -> bool {
+    match crate::words::translate_beside(line, taken) {
         Ok(Some(lines)) => lines.iter().all(|l| for_control_plain(l, sets)),
         Ok(None) => for_control_plain(line, sets),
         Err(_) => false,
@@ -1860,7 +1861,12 @@ pub fn changes_timeline(line: &str) -> bool {
 /// something, and what changes a macro, a key, an input, the setlist or the
 /// calendar, chooses inputs, or goes back.
 pub fn is_step(line: &str) -> bool {
-    match crate::words::translate(line) {
+    is_step_beside(line, &Taken::default())
+}
+
+/// [`is_step`] on a desk with these attributes.
+pub fn is_step_beside(line: &str, taken: &Taken) -> bool {
+    match crate::words::translate_beside(line, taken) {
         Ok(Some(lines)) => lines.iter().all(|l| is_step_plain(l)),
         Ok(None) => is_step_plain(line),
         Err(_) => false,

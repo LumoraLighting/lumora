@@ -1,7 +1,8 @@
 //! Operator commands and their existing desk actions. Nothing is sent.
-use lumora_desk::apps::{needs, Right};
+use lumora_desk::apps::{needs, needs_beside, Right};
 use lumora_desk::runner::{Reply, Runner};
-use lumora_desk::words::{translate, OTHER_NAMES};
+use lumora_desk::words::{translate, translate_beside, Taken, OTHER_NAMES};
+use lumora_engine::profile::Profile;
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
@@ -412,4 +413,56 @@ fn the_new_names_work_on_the_desk_and_are_kept_as_the_command() {
     say(&mut r, "Clear");
     say(&mut r, "run Two");
     assert_eq!(r.view(0).unwrap()["selection"], serde_json::json!([2]));
+}
+
+#[test]
+fn enter_is_please_where_no_name_is_saved() {
+    for (line, expected) in [
+        ("Group 5 Enter", "f group 5"),
+        ("Preset 3 Enter", "use 3"),
+        ("Effect 3 Enter", "effect 3"),
+    ] {
+        assert_eq!(translate(line).unwrap().unwrap(), [expected], "{line}");
+        let please = line.replace("Enter", "Please");
+        assert_eq!(translate(&please).unwrap().unwrap(), [expected]);
+    }
+    assert_eq!(translate("effect 3 Enter"), translate("effect 3 Please"));
+    for name in ["group 5 Enter", "preset 3 Enter"] {
+        assert_eq!(translate(name).unwrap(), None, "{name}");
+    }
+}
+
+#[test]
+fn an_attribute_with_a_new_name_is_still_set() {
+    for word in [
+        "off", "pause", "label", "goto", "back", "channel", "record", "go", "cp",
+    ] {
+        let profile = PROFILE.replace("\"zoom\"", &format!("\"{word}\""));
+        let taken = Taken::default();
+        taken.add(&Profile::loads(&profile).unwrap());
+        let set = format!("{word} by 10");
+        assert_eq!(translate_beside(&set, &taken).unwrap(), None, "{set}");
+        let please = translate_beside(&format!("{set} Please"), &taken).unwrap();
+        assert_eq!(please.unwrap(), [set.as_str()]);
+        assert_eq!(needs_beside(&set, &taken).unwrap(), Right::Change);
+
+        let mut r = Runner::load(PATCH, FIXTURES, &profile, "[]", 0).unwrap();
+        // What the programmer holds of the attribute.
+        let held = |r: &Runner| {
+            let show: serde_json::Value = serde_json::from_str(&r.show()).unwrap();
+            let name = format!("\"{word}\"");
+            show["programmers"].to_string().contains(&name)
+        };
+        say(&mut r, "Fixture 1");
+        assert!(!held(&r), "{set}");
+        say(&mut r, &set);
+        assert!(held(&r), "{set}: {}", r.show());
+        say(&mut r, "Undo");
+        say(&mut r, &format!("key F5 {set}"));
+        let keys = r.view(0).unwrap()["keys"].clone();
+        assert_eq!(keys[0]["line"], set.as_str(), "{keys}");
+        assert!(!held(&r), "{set}");
+        say(&mut r, &set);
+        assert!(held(&r), "{set}");
+    }
 }
