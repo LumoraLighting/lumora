@@ -221,6 +221,15 @@ mod tests {
         .unwrap();
         let digest = *d.digest();
         let epoch = [1; 16];
+        let mut original = setup(patch(32, 512));
+        let rows = d
+            .keys()
+            .iter()
+            .cloned()
+            .map(|(u, a)| (u, a, 0x4400))
+            .collect();
+        original.set(1, "pixel", rows, vec![]).unwrap();
+        original.tick(0).unwrap();
         let mut session =
             DryPixelSession::register(&mut stage, 1, "pixel".into(), d, epoch).unwrap();
         let mut full = packet(&digest, epoch, 1, 1, MAX_KEYS as u16, 0);
@@ -229,15 +238,29 @@ mod tests {
         }
         session.apply(&full).unwrap();
         session.tick(0).unwrap();
+        assert_eq!(session.frames(), original.frames());
         assert_eq!(session.frames().len(), 32);
         assert!(session.frames().iter().flatten().all(|v| *v == 0x44));
         let mut sparse = packet(&digest, epoch, 2, 2, 1, 1);
         sparse.extend([0, 0, 0x66, 0, 0, 1]);
         session.apply(&sparse).unwrap();
         session.tick(25000).unwrap();
+        original
+            .set(
+                1,
+                "pixel",
+                vec![("strip-01".into(), "red.000".into(), 0x6600)],
+                vec![("strip-01".into(), "red.001".into())],
+            )
+            .unwrap();
+        original.tick(25000).unwrap();
+        assert_eq!(session.frames(), original.frames());
         assert_eq!(&session.frames()[0][..3], &[0x66, 0, 0x44]);
         session.apply(&packet(&digest, epoch, 3, 3, 0, 0)).unwrap();
         session.tick(50000).unwrap();
+        original.leave(1).unwrap();
+        original.tick(50000).unwrap();
+        assert_eq!(session.frames(), original.frames());
         assert!(session.closed());
         assert_eq!(session.sequence(), 3);
         assert!(session.frames().iter().flatten().all(|v| *v == 0));

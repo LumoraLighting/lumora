@@ -1121,7 +1121,7 @@ impl Stage {
         }
         // What cues have taken comes back where it is set now.
         let set: BTreeSet<Key> = match edit.whole {
-            true => BTreeSet::new(),
+            true => edit.values_new.iter().cloned().collect(),
             false => {
                 let set = edit.values.iter();
                 set.map(|(u, a, _)| (u.clone(), a.clone())).collect()
@@ -1147,6 +1147,9 @@ impl Stage {
         }
         for key in &set {
             self.playback.touch(key);
+        }
+        for key in &edit.values_taken {
+            self.playback.give_back(key);
         }
         if !new_cues && !new_patch {
             return Ok(());
