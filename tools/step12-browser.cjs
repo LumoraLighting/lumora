@@ -73,6 +73,13 @@ async function main() {
       for (const k of strokes) await page.keyboard.press(k);
       await command(() => page.keyboard.press("Enter"));
     }
+    // Clear first takes the selection and, pressed again, the values.
+    async function clear() {
+      await page.evaluate(() => document.activeElement?.blur());
+      await command(() => page.keyboard.press("X"));
+      await command(() => page.keyboard.press("X"));
+      await page.waitForFunction(() => !state.selection.length && !state.programmer);
+    }
     await keys("F", "1", "T", "4", "A", "8", "0");
     await keys("S", "G", "2", "0", "1");
     // Raw encoder values use the same commands as the view's encoders.
@@ -93,7 +100,7 @@ async function main() {
       p.type === (p.family === "position" ? "selective" : "universal")));
     await keys("Shift+P", "B", "1", "2", "Shift+M", "Shift+A");
     await page.waitForFunction(() => state.palettes.some(p => p.family === "beam" && p.apply_mode === "absolute"));
-    await keys("X");
+    await clear();
     await keys("G", "2", "0", "1", "Shift+R");
     await page.waitForFunction(() => Boolean(state.reference_group));
     await keys("I", "Shift+P", "1", "2");
@@ -103,16 +110,16 @@ async function main() {
     await keys("S", "R", "2", "0", "0", ".", "1");
     await keys("F", "8", "A", "5", "0");
     await keys("S", "C", "1", "D", "3");
-    await keys("X");
+    await clear();
     // Pan/tilt are always per fixture. Refocus the new lamps in the same
     // position palette before changing the group membership.
     await keys("F", "5", "T", "7");
     await command(() => page.evaluate(() => run("pan 40")));
     await storePalette("position", "selective");
-    await keys("X");
+    await clear();
     await keys("F", "5", "T", "7");
     await keys("S", "G", "2", "0", "1");
-    await keys("X");
+    await clear();
     await page.waitForFunction(() => state.groups[0].units.join(",") === "5,6,7");
     const v = await get();
     assert.equal(v.presets[0].number, "200.1");
