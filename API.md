@@ -463,14 +463,14 @@ when another show is opened.
 
 ## Words of other desks (step 14)
 
-Operators who come from ETC Eos or grandMA3 can type their own names for today's commands. The names translate to the existing commands and keep their meaning. The names are in the table `OTHER_NAMES` in `desk/src/words.rs`. `help` does not list them yet.
+Operators who come from ETC Eos or grandMA3 can type their own names for today's commands. The names translate to the existing commands and keep their meaning. The names are in the table `OTHER_NAMES` in `desk/src/words.rs`. None of these names is a command, and none is in `help`: `help Chan` answers unknown command. Each is a word that the line reader turns into a Lumora command before the line runs, and only in the positions the notes below give.
 
 | Name | Desk | In Lumora |
 |---|---|---|
 | Chan | Eos | `Fixture UNITS` |
 | Channel | grandMA | `Fixture UNITS` |
-| Record | Eos | `store CUE`, when a cue follows |
-| Enter | Eos | `Please`, at the end of a line |
+| Record | Eos | `Store`, with what follows: `Store Cue CUE`, `Store Group NUMBER`, `Store Preset NUMBER`, `Store Palette FAMILY NUMBER` |
+| Enter | Eos | `Please`, at the end of a line, with two exceptions (see the notes) |
 | Oops | grandMA | `undo` |
 | Previous | grandMA | `Last` |
 | Label | Eos | `name CUE [NAME]` and the other `name` forms |
@@ -492,9 +492,22 @@ Operators who come from ETC Eos or grandMA3 can type their own names for today's
 | +% | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with 10 |
 | -% | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with -10 |
 
-- Words are case-insensitive. `Record` alone is not a command. In lowercase, `record` starts a macro (`help record`).
+- Words are case-insensitive, but names keep the letters that were typed. `Group 5 Enter` selects group 5, while `group 5 Enter` saves a group named Enter.
+- `Enter` at the end of a line is `Please`, whatever its letters, except in two cases where it is part of a name. A line that begins `Store Group` or `Store Preset` takes it as the name (`Store Group 12 Enter`). A line that begins `group` or `preset` in small letters takes it as the name (`group 5 Enter`, `preset 4 Enter`). `Group 5 enter` and `GROUP 5 ENTER` are `Please`.
+- `Record` is `Store` for any line with something after it. So `Record Group 7` saves group 7, `Record Preset 3` saves preset 3, `Record CP 4` goes to the palette store, and `Record Cue 6` stores cue 6. In small letters, `record 9` stores cue 9 too. `Record` alone, `Record off` and `record off` are not translated: `record` in small letters starts a macro, and `record off` stops it (`help record`). `Record off` in capitals is unknown.
 - Storing a Position, Color or Beam palette needs values in that family in the selection. Recalling a palette number that does not exist says so.
 - Today's commands keep their meaning. These names only translate to them.
+
+## Selection and copy commands (step 14)
+
+Each line below is in `help`. `home`, `sneak` and `copy cue` are undo steps. The selection commands, `highlight` and `remdim` are not.
+
+- `home [ATTRIBUTE]` sets the selected units to their default values, and stops their effects. Offsets stay until `offset off`.
+- `sneak [SECONDS]` lets go of what is set by hand on the selected units, fading to what is under it, in 5 seconds unless said.
+- `select last` selects what was selected before. `select active` selects the units that are lit.
+- `highlight [on|off]` shows the selected units at full, open and white. `remdim [on|off]` takes the other units to 0. Both are laid over the output only: they are not stored and are not undo steps.
+- `f next` and `f last` go through the selection one unit at a time, when more than one unit is selected. `select all of them` selects them all again.
+- `copy cue CUE [thru CUE] FREE` copies cues as they look to free numbers. `copy cue CUE [thru CUE] to FREE [LIST]` copies them to another cue list.
 
 ## Keyboard layouts (step 14)
 
