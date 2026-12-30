@@ -82,6 +82,7 @@ function cueTable(body, o) {
     const td = e.target.closest("td");
     if (!td) return;
     chosen = td.parentNode.dataset.id;
+    cueChoices.set(list().id,{show:state.opened,id:chosen,table});
     tools();
     rows.querySelector('[tabindex="0"]')?.setAttribute("tabindex","-1");
     td.tabIndex = 0;
@@ -125,5 +126,83 @@ function cueTable(body, o) {
       });
     }
     for (const row of existing.values()) row.remove();
+  }};
+}
+
+// Selections are local to the page and list, never a playback command.
+const cueChoices = new Map();
+function cuePathFor(o,body,inside = false) {
+  const list = theList(o), choice = cueChoices.get(list.id);
+  const selected = choice?.table.isConnected && choice.show === state.opened
+    ? cuesOf(list).find(c => c.id === choice.id) : null;
+  const cue = selected || cuesOf(list).find(c => c.next);
+  const heading = body.parentElement?.querySelector("h2");
+  const label = cue ? "cue "+cueWords(cue) : "the cue";
+  if (heading) setText(heading, inside ? "Inside "+label : "What "+label+" changes");
+  return cue ? "sheet/features/"+list.number+"/"+cue.number : "";
+}
+
+function insideCue(body,o) {
+  return featureTable(body,o,()=>cuePathFor(o,body,true));
+}
+
+function cueChanges(body,o) {
+  const scroll = make("div","feature-scroll cue-comparison"), table = make("table");
+  const head = table.createTHead().insertRow(), rows = table.createTBody();
+  for (const name of ["Fixtures","Feature","Now","Then"]) head.append(make("th","",name));
+  const note = make("p","none");
+  scroll.append(table,note);
+  body.append(scroll);
+  const open = new Set();
+  let active, data;
+  function render() {
+    rows.replaceChildren();
+    for (const [family,name] of Object.entries(featureNames)) {
+      const changed = (data?.rows || []).filter(r=>r.features[family]?.changed);
+      const describe = row => {
+        const f = row.features[family];
+        const text = field => Object.entries(f.values).map(([attr,v]) =>
+          (family === "dimmer" ? "" : title(attr)+" ")+valueText(v[field],v.physical)).join(" / ");
+        return [text("before"),f.source ? [f.source.number,f.source.name].filter(Boolean).join(" ") : text("value")];
+      };
+      for (const {row,members,label} of compactFixtures(changed,describe)) {
+        const key = family+":"+label;
+        function line(fixtures,caption,child) {
+          const tr = rows.insertRow(), first = tr.insertCell();
+          if (!child && fixtures.length > 1) {
+            const toggle = button(open.has(key) ? "▾" : "▸",()=>{
+              if (!open.delete(key)) open.add(key);
+              render();
+              [...rows.querySelectorAll("button")].find(b=>b.ariaLabel===toggle.ariaLabel)?.focus();
+            });
+            toggle.ariaLabel = "Expand "+name+" "+label;
+            toggle.ariaExpanded = String(open.has(key));
+            first.append(toggle);
+          }
+          const choose = () => choosing(()=>fixtures.map(r=>r.number.includes(".") ? r.number : Number(r.number)));
+          const select = button(caption.replaceAll(" Thru ","–").replaceAll(" + ",", "),choose);
+          first.append(select);
+          for (const value of [name,...describe(row)]) tr.insertCell().textContent = value;
+          tr.onclick = e => {if (!e.target.closest("button")) choose();};
+        }
+        line(members,label,false);
+        if (members.length > 1 && open.has(key)) for (const r of members) line([r],r.number,true);
+      }
+    }
+    note.hidden = !!rows.rows.length;
+    setText(note,!active ? "No cue selected" : data?.error || (data ? "No changes" : "Reading cue…"));
+  }
+  const poll = sheetPoll(()=>active,()=>[state.opened,state.edits],answer=>{
+    data = answer;
+    render();
+  });
+  return {draw(){
+    const path = cuePathFor(o,body);
+    if (active !== path) {
+      active = path;
+      open.clear();
+      if (!path) {data = null;render();}
+    }
+    if (path) poll();
   }};
 }

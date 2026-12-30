@@ -915,3 +915,4 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .cue-scroll tr.on-stage { background: var(--chosen); color: var(--on-next); }
 .cue-scroll .next-cue td:first-child { box-shadow: inset 3px 0 var(--up); }
 .cue-scroll tr:not([title=""]) td { cursor: help; }
+.cue-comparison { height: 100%; }

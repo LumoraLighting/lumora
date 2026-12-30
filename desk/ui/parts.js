@@ -4597,6 +4597,16 @@ const parts = {
     },
   },
 
+  inside_cue: {
+    name: "Inside the cue", about: "All fixtures or those changing in the chosen cue", group: CUES, size: [550,390], list: true,
+    make: insideCue,
+  },
+
+  cue_changes: {
+    name: "What the cue changes", about: "Compare feature values before and after the cue", group: CUES, size: [420,390], list: true,
+    make: cueChanges,
+  },
+
   cue_table: {
     name: "Cue table", about: "Edit and play cues in a list", group: CUES, size: [800, 420], list: true,
     make: cueTable,

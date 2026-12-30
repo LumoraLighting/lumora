@@ -4,7 +4,7 @@ const featureNames = { dimmer: "Dimmer", position: "Position", colour: "Colour",
 const featureStates = { hand: "By hand", up: "Changed", down: "Dimmer down", unchanged: "Unchanged" };
 const featureMarks = { hand: "•", up: "↑", down: "↓", unchanged: "=" };
 
-function featureTable(body) {
+function featureTable(body, o, cuePath = null) {
   const box = make("div", "features-table");
   const tools = make("div", "feature-tools");
   const viewport = make("div", "feature-scroll");
@@ -19,7 +19,8 @@ function featureTable(body) {
   let scope = "All", grouped = true, detailed = false, data;
   let visible = [], anchor = null, drag = null, context = "", lastHeader = "";
   const expanded = new Set(), cache = new Map(), filters = new Map();
-  for (const name of ["All", "On", "Selected", "Group equal", "Presets", "Values"]) {
+  if (cuePath) scope = "Everything";
+  for (const name of cuePath ? ["Everything","Changes"] : ["All", "On", "Selected", "Group equal", "Presets", "Values"]) {
     const b = button(name, () => {
       if (name === "Group equal") grouped = !grouped;
       else if (name === "Values" || name === "Presets") detailed = name === "Values";
@@ -95,7 +96,7 @@ function featureTable(body) {
       head.replaceChildren(tr);
       lastHeader = header;
     }
-    const shown = all.filter(r => scope === "All" || (scope === "On" ? lit(r) : r.selected));
+    const shown = cuePath ? all.filter(r => scope === "Everything" || Object.values(r.features).some(f => f.changed)) : all.filter(r => scope === "All" || (scope === "On" ? lit(r) : r.selected));
     const display = new Map(shown.map(r => [r, cellsFor(r, columns)]));
     const groups = compactFixtures(shown, r => grouped ? display.get(r) : r.id);
     const names = new Map(data.groups?.map(g => [namesKey(g.members), g.name]));
@@ -204,12 +205,13 @@ function featureTable(body) {
     const i = index(e.target), next = i + (e.key === "ArrowDown" ? 1 : -1);
     if (visible[next]) choose(from(e.shiftKey ? i : next,e.shiftKey),next,e.ctrlKey || e.metaKey);
   });
-  const identity = () => JSON.stringify([state.opened,state.edits,state.programmers.find(p => p.chosen)?.number]);
-  const draw = sheetPoll(() => "sheet/features", () => [identity(),state.selection], answer => {
+  const identity = () => JSON.stringify([cuePath?.(),state.opened,state.edits,state.programmers.find(p => p.chosen)?.number]);
+  const poll = sheetPoll(cuePath || (() => "sheet/features"), () => [identity(),state.selection], answer => {
     if (!answer) {
       if (context && context !== identity()) {
         drag = anchor = null;
         expanded.clear();
+        if (cuePath) {data = {rows:[]};render();}
       }
       return;
     }
@@ -217,5 +219,12 @@ function featureTable(body) {
     data = answer;
     render();
   }, 250);
-  return {draw};
+  return {draw() {
+    if (!cuePath || cuePath()) return poll();
+    if (context !== "empty") {
+      context = "empty";
+      data = {rows:[],error:"No cue selected"};
+      render();
+    }
+  }};
 }
