@@ -99,7 +99,7 @@ function keysThatDo() {
     if (line !== null) row.title = line;
     return row;
   });
-  box.append(make("h3", "", "Keys"), rows, make("p", "", "To give a key something to do, look it up with Find and press Set key. The keys are saved in the show."));
+  box.append(layoutChoice(), make("h3", "", "Keys"), rows, make("p", "", "To give a key something to do, look it up with Find and press Set key. The keys are saved in the show."));
   drawKeys = () => fill(state.keys);
   keyList = box;
   if (state) drawKeys();

@@ -32,6 +32,8 @@ async function main() {
       part("paletteColor", 660, 350, 320, 320),
       part("paletteBeam", 990, 350, 320, 320),
       part("presets", 730, 0, 320, 340),
+      {...part("fader", 1060, 0, 120, 340), own: {what: {master: "grand"}}},
+      part("curves", 1190, 0, 360, 340),
     ]}],
   }));
   const bin = process.env.LUMORA_PLAY || path.join(root, "target", "debug", process.platform === "win32" ? "lumora-play.exe" : "lumora-play");
@@ -73,6 +75,13 @@ async function main() {
       for (const k of strokes) await page.keyboard.press(k);
       await command(() => page.keyboard.press("Enter"));
     }
+    // Clear first takes the selection and, pressed again, the values.
+    async function clear() {
+      await page.evaluate(() => document.activeElement?.blur());
+      await command(() => page.keyboard.press("X"));
+      await command(() => page.keyboard.press("X"));
+      await page.waitForFunction(() => !state.selection.length && !state.programmer);
+    }
     await keys("F", "1", "T", "4", "A", "8", "0");
     await keys("S", "G", "2", "0", "1");
     // Raw encoder values use the same commands as the view's encoders.
@@ -93,7 +102,7 @@ async function main() {
       p.type === (p.family === "position" ? "selective" : "universal")));
     await keys("Shift+P", "B", "1", "2", "Shift+M", "Shift+A");
     await page.waitForFunction(() => state.palettes.some(p => p.family === "beam" && p.apply_mode === "absolute"));
-    await keys("X");
+    await clear();
     await keys("G", "2", "0", "1", "Shift+R");
     await page.waitForFunction(() => Boolean(state.reference_group));
     await keys("I", "Shift+P", "1", "2");
@@ -103,16 +112,16 @@ async function main() {
     await keys("S", "R", "2", "0", "0", ".", "1");
     await keys("F", "8", "A", "5", "0");
     await keys("S", "C", "1", "D", "3");
-    await keys("X");
+    await clear();
     // Pan/tilt are always per fixture. Refocus the new lamps in the same
     // position palette before changing the group membership.
     await keys("F", "5", "T", "7");
     await command(() => page.evaluate(() => run("pan 40")));
     await storePalette("position", "selective");
-    await keys("X");
+    await clear();
     await keys("F", "5", "T", "7");
     await keys("S", "G", "2", "0", "1");
-    await keys("X");
+    await clear();
     await page.waitForFunction(() => state.groups[0].units.join(",") === "5,6,7");
     const v = await get();
     assert.equal(v.presets[0].number, "200.1");
@@ -131,6 +140,226 @@ async function main() {
       assert.equal(levels(n).cyan, 16384);
       assert.equal(levels(n).pan, 26214);
       assert.equal(levels(n).zoom, 52428);
+    }
+    // Clear takes away the last word only, and sends nothing.
+    const line = () => page.locator(".program-keyboard output").textContent();
+    let sent = 0;
+    page.on("request", r => { if (r.url().endsWith("/command")) sent++; });
+    await page.evaluate(() => document.activeElement?.blur());
+    for (const k of ["F", "1", "T", "4"]) await page.keyboard.press(k);
+    assert.equal(await line(), "Fixture 1 Thru 4");
+    await page.keyboard.press("X");
+    assert.equal(await line(), "Fixture 1 Thru");
+    await page.locator(".program-main button[data-word=Clear]").click();
+    assert.equal(await line(), "Fixture 1");
+    await page.waitForTimeout(500);
+    assert.equal(sent, 0);
+    await page.keyboard.press("Escape");
+    // All of each layout is in the part of 720 by 340 that saved pages have.
+    for (const layout of ["lumora", "eos", "ma3"]) {
+      await page.locator(".program-keyboard select").selectOption(layout);
+      for (const layer of ["first", "second"]) {
+        const over = await page.locator(".program-keyboard").evaluate(box => {
+          const body = box.parentElement;
+          const wide = [...box.querySelectorAll("button")].filter(b => b.scrollWidth > b.clientWidth);
+          return [body.scrollHeight - body.clientHeight, ...wide.map(b => b.textContent)];
+        });
+        assert.deepEqual(over, [0], `${layout}, ${layer} layer`);
+        await page.locator(".program-shift").click();
+      }
+    }
+    // Backspace takes away a word there too, and is Clear in Eos.
+    await page.locator(".program-keyboard select").selectOption("eos");
+    for (const k of ["1", "T", "4"]) await page.keyboard.press(k);
+    await page.keyboard.press("Backspace");
+    assert.equal(await line(), "1 Thru");
+    assert.equal(sent, 0);
+    await page.keyboard.press("Escape");
+    // What the keys of Eos send, and that the desk takes it.
+    async function sends(strokes, ...want) {
+      for (const k of strokes) await page.keyboard.press(k);
+      const request = page.waitForRequest(r => r.url().endsWith("/command"));
+      await command(() => page.keyboard.press("Enter"));
+      assert.deepEqual((await request).postDataJSON().lines, want);
+    }
+    await command(() => page.evaluate(() => run("submaster House")));
+    await sends(["1", "T", "4", "A", "8", "0"], "Chan 1 Thru 4 At 80");
+    await sends(["C", "Q", "1", "C", "5"], "Copy Cue 1 To 5");
+    await sends(["Delete", "Q", "5"], "delete cue 5");
+    await sends(["Q", "1", "B"], "block 1");
+    await sends(["S", "1", "A", "5", "0"], "master 1 50");
+    await sends(["S", "1", "F"], "master 1 100");
+    await sends(["S", "1", "O"], "master 1 0");
+    await sends(["1", "Home"], "Chan 1", "home");
+    await sends(["1", "N"], "Chan 1", "sneak");
+    // A submaster without a level would be the grand master, so it is not sent.
+    const before = sent;
+    for (const k of ["S", "5", "0", "Enter"]) await page.keyboard.press(k);
+    await page.waitForTimeout(300);
+    assert.equal(sent, before);
+    assert.equal(await line(), "master 50");
+    await page.keyboard.press("Escape");
+    // A fader or a button that has the focus leaves these keys to the keyboard.
+    for (const focus of [".part [role=slider]", "#edit"]) {
+      await page.locator(focus).first().focus();
+      for (const k of ["1", "PageDown", "Home"]) await page.keyboard.press(k);
+      assert.equal(await line(), "1 Next Home", focus);
+      await page.keyboard.press("Backspace");
+      await page.keyboard.press("Backspace");
+      assert.equal(await line(), "1", focus);
+      await sends([], "Chan 1");
+      assert.equal(await page.locator("#edit").getAttribute("aria-pressed"), "false");
+    }
+    // A long line does not push Please out of the part.
+    await page.evaluate(() => { for (let i = 0; i < 40; i++) programKey("Thru"); });
+    assert.equal(await page.locator(".program-keyboard").evaluate(b => b.parentElement.scrollHeight - b.parentElement.clientHeight), 0);
+    await page.keyboard.press("Escape");
+    // Go and the other keys that act at once are sent when pressed, also while
+    // Clear waits to hear what is selected. In Eos units on the line go first.
+    const lines = [];
+    page.on("request", r => { if (r.url().endsWith("/command")) lines.push(r.postDataJSON().lines); });
+    const settle = () => page.waitForFunction(() => !clearWaits && settled());
+    async function after(action, ...want) {
+      lines.length = 0;
+      await action();
+      await settle();
+      assert.deepEqual(lines, want);
+    }
+    const press = (...strokes) => async () => { for (const k of strokes) await page.keyboard.press(k); };
+    await command(() => page.evaluate(() => run("f 1")));
+    await settle();
+    await page.route("**/state?*", async route => {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      await route.continue();
+    });
+    lines.length = 0;
+    await press("Backspace", "Space")();
+    await page.waitForTimeout(300);
+    assert.deepEqual(lines, [["Go"]]);
+    await settle();
+    assert.deepEqual(lines, [["Go"], ["f none"]]);
+    await page.unroute("**/state?*");
+    // What else is pressed while Clear waits comes after it, in the order it
+    // was pressed. Only Go and Back do not wait.
+    async function waiting(strokes, atOnce, ...want) {
+      await command(() => page.evaluate(() => run("highlight off", "remdim off", "f 1 thru 3")));
+      await settle();
+      await page.route("**/state?*", async route => {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        await route.continue();
+      });
+      lines.length = 0;
+      await press(...strokes)();
+      await page.waitForTimeout(300);
+      assert.deepEqual(lines, atOnce, strokes.join(" "));
+      await settle();
+      assert.deepEqual(lines, [...atOnce, ...want], strokes.join(" "));
+      await page.unroute("**/state?*");
+      assert.equal((await line()).trim(), "");
+    }
+    await waiting(["Backspace", "2", "\\"], [], ["f none"], ["Chan 2", "Highlight"]);
+    await waiting(["Backspace", "2", "H"], [], ["f none"], ["Chan 2", "Remdim"]);
+    await waiting(["Backspace", "H", "\\"], [], ["f none"], ["Remdim"], ["Highlight"]);
+    await waiting(["Backspace", "C", "Q", "1", "C", "7", "Enter"], [], ["f none"], ["Copy Cue 1 To 7"]);
+    await waiting(["Backspace", "9", "Shift+Backspace", "3", "Enter"], [], ["f none"], ["Chan 3"]);
+    await waiting(["Backspace", "1", "T", "Backspace", "Enter"], [], ["f none"], ["Chan 1"]);
+    await waiting(["Backspace", "Backspace", "2", "Enter"], [], ["f none"], ["clear"], ["Chan 2"]);
+    await waiting(["Backspace", "Space", "Control+Space"], [["Go"], ["Back"]], ["f none"]);
+    // Lumora and MA3 have Clear on X, and the same order.
+    for (const [layout, unit] of [["lumora", "F"], ["ma3", "F"]]) {
+      await page.locator(".program-keyboard select").selectOption(layout);
+      await waiting(["X", unit, "2", "Enter", "H"], [], ["f none"], ["Fixture 2"], ["Highlight"]);
+    }
+    await page.locator(".program-keyboard select").selectOption("eos");
+    await command(() => page.evaluate(() => run("highlight off", "remdim off")));
+    // Without contact Clear is not done, which is said. What was typed since is
+    // kept up to the first key that sends or clears, so no lines are joined.
+    async function failed(strokes, kept, from, atOnce = []) {
+      await settle();
+      await page.route("**/state?*", async route => {
+        await new Promise(resolve => setTimeout(resolve, 800));
+        await route.abort();
+      });
+      lines.length = 0;
+      await press("Backspace", ...strokes)();
+      await page.waitForFunction(() => !clearWaits);
+      const said = await page.locator("#hint").textContent();
+      assert.match(said, /Clear was not done/);
+      assert.equal(/from (.*) on is dropped/.exec(said)?.[1], from, strokes.join(" "));
+      await page.unroute("**/state?*");
+      const since = await page.evaluate(() => performance.now());
+      await page.waitForFunction(t => stateAsked > t && settled(), since);
+      assert.deepEqual(lines, atOnce, strokes.join(" "));
+      assert.equal((await line()).trim(), kept, strokes.join(" "));
+      await page.keyboard.press("Shift+Backspace");
+    }
+    await failed(["Q", "1", "Enter", "5"], "Cue 1", "Enter");
+    await failed(["1", "H", "5"], "1", "Rem Dim");
+    await failed(["1", "\\", "5"], "1", "Highlight");
+    await failed(["Backspace", "5"], "", "Clear");
+    await failed(["1", "Backspace", "2", "Enter"], "2", "Enter");
+    await failed(["1", "Shift+Backspace", "2"], "2", undefined);
+    await failed(["C", "Q", "1", "C", "5"], "Copy Cue 1 To 5", undefined);
+    await failed(["Space", "Control+Space", "4"], "4", undefined, [["Go"], ["Back"]]);
+    await after(press("1", "H"), ["Chan 1", "Remdim"]);
+    await after(press("1", "\\"), ["Chan 1", "Highlight"]);
+    // AltGr, as some keyboards need it for the backslash.
+    const down = event => () => page.evaluate(e =>
+      document.body.dispatchEvent(new KeyboardEvent("keydown", {bubbles: true, cancelable: true, ...e})), event);
+    await after(down({key: "\\", code: "Minus", ctrlKey: true, altKey: true}), ["Highlight"]);
+    // Option with E and I on a Mac.
+    for (const code of ["KeyE", "KeyI"]) await down({key: "Dead", code, altKey: true})();
+    assert.equal(await line(), "Effect IP");
+    await page.keyboard.press("Escape");
+    // After a click, Space is Go and not the button again.
+    for (const [button, sent] of [[".program-main button[data-word=Remdim]", "Remdim"], ["#blackout", "blackout on"]]) {
+      await after(() => page.locator(button).click(), [sent]);
+      await after(press("Space"), ["Go"]);
+    }
+    // A button that was reached with Tab is pressed by Space.
+    await page.locator(".program-main button[data-word=Highlight]").focus();
+    await press("Tab", "Shift+Tab")();
+    await after(press("Space"), ["Highlight"]);
+    // The lamps show what is on.
+    const lamps = () => page.locator(".program-lamp.on").allTextContents();
+    await command(() => page.evaluate(() => run("highlight on", "remdim on", "freeze on", "blackout on")));
+    await page.waitForFunction(() => document.querySelectorAll(".program-lamp.on").length === 4);
+    assert.deepEqual(await lamps(), ["Highlight on", "Rem Dim on", "Blackout on", "Freeze on"]);
+    await command(() => page.evaluate(() => run("highlight off", "remdim off", "freeze off", "blackout off")));
+    await page.waitForFunction(() => !document.querySelector(".program-lamp.on"));
+    // The keys of what Lumora does not have do nothing, also where the show has
+    // something on them.
+    await command(() => page.evaluate(() => run("key E tap")));
+    await page.waitForFunction(() => state.keys.some(k => k.key === "E"));
+    await after(press("E", "J", "K", "L", "P", "V", "W", "Y", "Z", ";", "'", "/", "[", "]"));
+    assert.equal((await line()).trim(), "");
+    // Each user has a layout of their own.
+    assert.deepEqual(await page.evaluate(() => {
+      const was = state.you;
+      const names = [];
+      state.you = {name: "Anna"};
+      chooseLayout("ma3");
+      names.push(layoutName());
+      state.you = {name: "Bo"};
+      names.push(layoutName());
+      state.you = was;
+      names.push(layoutName());
+      drawProgramKeys();
+      return names;
+    }), ["ma3", "lumora", "eos"]);
+    // A point of a curve is taken away with Delete and Backspace, which the
+    // keyboard leaves to it.
+    await command(() => page.evaluate(() => run("curve soft 0 0 30 30 60 60 100 100")));
+    await page.getByRole("combobox", {name: "Curve", exact: false}).last().selectOption("soft");
+    const dots = page.locator(".curve button");
+    await page.waitForFunction(() => document.querySelectorAll(".curve button").length === 4);
+    for (const [k, left] of [["Delete", 3], ["Backspace", 2]]) {
+      await settle();
+      await dots.first().focus();
+      await command(() => page.keyboard.press(k));
+      await settle();
+      await page.waitForFunction(n => document.querySelectorAll(".curve button").length === n, left);
+      assert.equal((await line()).trim(), "");
     }
     assert.deepEqual(errors, []);
     assert.equal(v.sending, false);

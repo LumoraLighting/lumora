@@ -819,11 +819,20 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .raw-row .fader.slide { grid-template-columns: minmax(5em, 9em) minmax(40px, 1fr) 4.6em; }
 
 /* The operator keyboard is its own canvas part. */
-.program-keyboard { display: grid; gap: .45rem; padding: .5rem; }
-.program-keyboard output { display: block; min-height: 2rem; padding: .5rem; overflow-wrap: anywhere; border: 1px solid currentColor; border-radius: .3rem; font-family: monospace; }
-.program-keyboard .program-row { display: flex; flex-wrap: wrap; gap: .3rem; margin-bottom: .3rem; }
-.program-keyboard .program-row button { flex: 1 1 3.2rem; min-height: 2.4rem; }
-.program-keyboard .program-please { flex-grow: 2; font-weight: bold; }
+/* All of it is in a part of 720 by 340, which saved pages have. */
+.program-keyboard { display: grid; gap: .25rem; }
+.program-keyboard output { display: block; box-sizing: border-box; height: 1.7rem; overflow-y: auto; padding: .2rem .5rem; overflow-wrap: anywhere; border: 1px solid currentColor; border-radius: .3rem; font-family: monospace; }
+.program-keyboard .program-row { display: flex; gap: .25rem; }
+.program-keyboard .program-main, .program-keyboard .program-more { display: grid; gap: .25rem; align-content: start; }
+.program-keyboard [hidden] { display: none; }
+.program-keyboard .program-row button { flex: 1 1 0; min-width: 0; min-height: 2rem; padding: 0 .1rem; font-size: .8rem; line-height: 1.1; white-space: nowrap; overflow: hidden; }
+.program-keyboard .program-row button kbd { display: block; padding: 0; border: 0; font-size: .55rem; opacity: .65; }
+.program-keyboard .program-row .program-please { flex-grow: 2; font-weight: bold; }
+.program-keyboard .program-top { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; font-size: .8rem; }
+.program-keyboard .program-lamp { padding: 0 .4rem; border: 1px solid currentColor; border-radius: 1rem; opacity: .5; }
+.program-keyboard .program-lamp.on { opacity: 1; font-weight: bold; outline: 2px solid currentColor; }
+.program-keyboard button[aria-pressed=true] { outline: 2px solid currentColor; }
+.program-keyboard .program-kept { margin: 0; }
 #program-keys[aria-pressed=true], .program-shift[aria-pressed=true] { outline: 2px solid currentColor; }
 
 /* Step 13: read the provenance in the cell without copying another console. */
