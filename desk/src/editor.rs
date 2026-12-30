@@ -8992,7 +8992,7 @@ impl Editor {
             let gone: usize = lists.map(|l| l.cues.retain(fits)).sum();
             s.show.remove_units(&removed);
             s.show.patch = Some(units.clone());
-            s.follow_layers(&kinds);
+            s.follow_layers(&kinds, &s.show.families.clone());
             s.rebuild_recipes(&kinds)?;
             Ok(match gone {
                 0 => String::new(),
@@ -9161,8 +9161,9 @@ impl Editor {
         };
         let kinds = self.kinds.clone();
         self.edit(|s, _, _| {
+            let before = s.show.families.clone();
             s.show.families.insert(kind.clone(), family.clone());
-            s.follow_layers(&kinds);
+            s.follow_layers(&kinds, &before);
             s.rebuild_recipes(&kinds)?;
             Ok(match &family {
                 Some(family) => format!("{kind} is in family {family}"),
@@ -13546,6 +13547,13 @@ impl State {
     /// Give what comes from a preset or palette its values, in all programmers
     /// and cue lists. Returns how many values changed in cues.
     fn follow_preset(&mut self, id: &str, kinds: &Kinds) -> usize {
+        self.follow_since(id, kinds, None)
+    }
+
+    /// [`State::follow_preset`], but with `was` only for what it gives another
+    /// value than `was` did. The rest keep theirs. Cues lose the link of what
+    /// is left alone, so the caller links that again.
+    fn follow_since(&mut self, id: &str, kinds: &Kinds, was: Option<&Taking>) -> usize {
         let preset = self.show.presets.get(id);
         let preset = preset.map(|p| (&p.holds, self.show.preset_shared.get(id)));
         let palette = || self.show.palettes.get(id);
@@ -13555,27 +13563,37 @@ impl State {
         };
         let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
         let taking = sources.of(values, layers);
+        let new = |key: &Key| {
+            let value = taking.value(key);
+            value.filter(|&v| was.is_none_or(|was| was.value(key) != Some(v)))
+        };
         let linked = |e: &Entry| e.preset.as_deref() == Some(id);
         for hand in self.hands.0.values_mut() {
             if hand.values.values().any(linked) {
                 for (key, entry) in Arc::make_mut(&mut hand.values) {
                     if linked(entry) {
-                        entry.value = taking.value(key).unwrap_or(entry.value);
+                        entry.value = new(key).unwrap_or(entry.value);
                     }
                 }
             }
         }
         let lists = self.show.lists.values_mut();
-        lists
-            .map(|l| l.cues.update_links(id, |k| taking.value(k)))
-            .sum()
+        lists.map(|l| l.cues.update_links(id, new)).sum()
     }
 
     /// Give presets that use a palette, programmers and cues what presets and
     /// palettes have now that a unit can have another type or family. A value
     /// that is not given any more stays, and so does its link, so that opening
     /// the show changes nothing.
-    fn follow_layers(&mut self, kinds: &Kinds) {
+    ///
+    /// A preset without layers can take from another unit, so a move in the
+    /// patch can change what it gives. It is only followed where the families,
+    /// which were `before`, or its palettes change that.
+    fn follow_layers(&mut self, kinds: &Kinds, before: &Families) {
+        let old = self.show.presets.iter();
+        let old = old.filter(|(id, _)| !self.show.preset_shared.contains_key(*id));
+        let old: BTreeMap<String, Preset> =
+            old.map(|(id, p)| (id.clone(), p.holds.clone())).collect();
         // First the presets, as what uses them takes their values from them.
         self.take_from_palettes(kinds);
         let palettes = self.show.palettes.iter().map(|(_, id, _)| id);
@@ -13589,8 +13607,16 @@ impl State {
                     linked.extend(keys.into_iter().map(|k| (at, cue.clone(), k)));
                 }
             }
-            self.follow_preset(&id, kinds);
-            // Those that got no value lost their link.
+            match old.get(&id) {
+                Some(preset) => {
+                    let sources = Sources::new(kinds, before, &self.show.variables);
+                    self.follow_since(&id, kinds, Some(&sources.of(preset, None)));
+                }
+                None => {
+                    self.follow_preset(&id, kinds);
+                }
+            }
+            // Those that got no new value lost their link.
             for (at, cue, (unit, attribute)) in linked {
                 if let Some(list) = self.show.lists.get_mut(&at) {
                     // It was linked just now, so it can be again.

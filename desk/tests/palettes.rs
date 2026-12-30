@@ -388,3 +388,74 @@ fn a_cue_follows_a_preset_without_layers_to_another_family() {
     run(&mut r, "undo");
     assert_eq!(cyan_of_25(&r, "1"), 49151);
 }
+
+fn output_of_25(r: &Runner) -> u64 {
+    let view = r.why("25", 0).unwrap();
+    let mut all = view["attributes"].as_array().unwrap().iter();
+    let cyan = all.find(|a| a["attribute"] == "cyan").unwrap();
+    cyan["output"].as_u64().unwrap()
+}
+
+/// Unit 25 has taken the value of unit 1 from a preset without layers. Another
+/// unit is the lowest after an unpatch or a renumbering, which changes what the
+/// preset gives but nothing that is stored.
+#[test]
+fn a_patch_change_does_not_follow_a_preset_without_layers() {
+    let mut r = two_types("[]");
+    for line in [
+        "family unit Big",
+        "patch 25 other 7.1",
+        "family other Big",
+        "f 1",
+        "cyan 75",
+        "f 2",
+        "cyan 25",
+        "f 1 2",
+        "Store Preset 1 as selective",
+        "clear",
+    ] {
+        run(&mut r, line);
+    }
+    let mut old: Value = serde_json::from_str(&r.show()).unwrap();
+    let entries = old.as_object_mut().unwrap();
+    entries.remove("preset_shared").unwrap();
+    let mut r = two_types(&old.to_string());
+    for line in [
+        "f 25",
+        "Preset 1",
+        "Store Cue 1",
+        "clear",
+        "f 25",
+        "Preset 1",
+    ] {
+        run(&mut r, line);
+    }
+    let stored: Value = serde_json::from_str(&r.show()).unwrap();
+
+    // Unit 1 and unit 2 change numbers.
+    let mut renumbered = stored.clone();
+    for row in renumbered["patch"].as_array_mut().unwrap() {
+        match row["unit"].as_u64() {
+            Some(1) => row["unit"] = 2.into(),
+            Some(2) => row["unit"] = 1.into(),
+            _ => {}
+        }
+    }
+    let renumbered = two_types(&renumbered.to_string());
+
+    // The first one still has the value in the programmer too.
+    for (what, mut r, change) in [
+        ("unpatch", r, "unpatch 1"),
+        ("renumber", renumbered, "patch 24 7.301"),
+    ] {
+        // Then an ordinary move, and a family that has nothing to do with it.
+        for line in [change, "patch 25 7.201", "family third Small"] {
+            run(&mut r, line);
+            assert_eq!(cyan_of_25(&r, "1"), 49151, "{what}: {line}");
+            if what == "unpatch" {
+                assert_eq!(output_of_25(&r), 49151, "{what}: {line}");
+            }
+        }
+        assert_eq!(cyan_of_25(&two_types(&r.show()), "1"), 49151, "{what}");
+    }
+}
