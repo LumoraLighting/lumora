@@ -18,6 +18,9 @@ pub(crate) struct Request {
     pub keys: BTreeSet<Key>,
     pub draft: Values,
     pub edited: usize,
+    /// What a cue has had at some time while this was pending. A preview that
+    /// is cancelled leaves it with the cue.
+    pub taken: BTreeSet<Key>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -31,6 +34,7 @@ impl Delegations {
     pub fn close(&mut self, mut request: Request, status: &'static str) {
         request.keys.clear();
         request.draft.clear();
+        request.taken.clear();
         self.finished.push((request, status));
         if self.finished.len() > 32 {
             self.finished.remove(0);

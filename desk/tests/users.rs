@@ -1988,3 +1988,106 @@ fn operator_merges_only_owned_fixed_programmers_without_deleting_source() {
     assert!(run(&mut r, "Bo", &[&format!("programmer merge {source}")]).is_err());
     assert_eq!(output(&r), [35, 70, 75]);
 }
+
+/// Kim has cyan 10 on fixture 1 and has delegated colour, and cue 1 has cyan 50.
+fn delegated_over_cue(name: &str) -> (Runner, String) {
+    let (mut r, users) = with_users(name, &["Kim", "Bo"]);
+    tell(&users, "add Designer look").unwrap();
+    unhurried(&mut r);
+    run(
+        &mut r,
+        "Bo",
+        &["Fixture 1", "cyan 50", "Store Cue 1", "clear"],
+    )
+    .unwrap();
+    run(&mut r, "Kim", &["Fixture 1", "cyan 10"]).unwrap();
+    run(
+        &mut r,
+        "Kim",
+        &["Fixture 1 Color Delegate To Designer Please"],
+    )
+    .unwrap();
+    let id = state(&mut r, "Kim")["delegations"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (r, id)
+}
+
+fn design(r: &mut Runner, line: &str) {
+    let lines = [line.to_string()];
+    r.work_as("Designer", at("Designer"), Right::Look, None, &lines)
+        .unwrap();
+}
+
+fn cyan(r: &Runner) -> u64 {
+    let view = r.view(0).unwrap();
+    (view["units"][0]["levels"]["cyan"].as_u64().unwrap() * 100 + 32767) / 65535
+}
+
+fn go(r: &mut Runner) {
+    run(r, "Bo", &["g"]).unwrap();
+}
+
+fn cancel(r: &mut Runner, by: &str, id: &str) {
+    let line = format!("delegate cancel {id}");
+    match by {
+        "designer" => design(r, &line),
+        "operator" => drop(run(r, "Kim", &[&line]).unwrap()),
+        _ => drop(r.command(&line, 3_600_000_000).unwrap()),
+    }
+}
+
+#[test]
+fn cancelled_preview_does_not_bring_an_old_value_over_a_cue() {
+    for by in ["designer", "operator", "desk"] {
+        // A cue takes the preview.
+        let (mut r, id) = delegated_over_cue(&format!("cancel-taken-{by}"));
+        design(&mut r, &format!("delegate set {id} cyan 90"));
+        assert_eq!(cyan(&r), 90);
+        go(&mut r);
+        assert_eq!(cyan(&r), 50);
+        cancel(&mut r, by, &id);
+        assert_eq!(cyan(&r), 50, "{by}");
+        // The value is the operator's still, and new when it is given again.
+        run(&mut r, "Kim", &["cyan 10"]).unwrap();
+        assert_eq!(cyan(&r), 10, "{by}");
+
+        // A cue had it before the preview.
+        let (mut r, id) = delegated_over_cue(&format!("cancel-had-{by}"));
+        go(&mut r);
+        design(&mut r, &format!("delegate set {id} cyan 90"));
+        assert_eq!(cyan(&r), 90);
+        cancel(&mut r, by, &id);
+        assert_eq!(cyan(&r), 50, "{by}");
+
+        // A cue takes one preview, and another follows.
+        let (mut r, id) = delegated_over_cue(&format!("cancel-again-{by}"));
+        design(&mut r, &format!("delegate set {id} cyan 90"));
+        go(&mut r);
+        design(&mut r, &format!("delegate set {id} cyan 80"));
+        assert_eq!(cyan(&r), 80);
+        // Nobody else can set it by hand meanwhile.
+        assert!(run(&mut r, "Kim", &["cyan 30"]).is_err());
+        cancel(&mut r, by, &id);
+        assert_eq!(cyan(&r), 50, "{by}");
+
+        // No cue takes it.
+        let (mut r, id) = delegated_over_cue(&format!("cancel-free-{by}"));
+        design(&mut r, &format!("delegate set {id} cyan 90"));
+        cancel(&mut r, by, &id);
+        assert_eq!(cyan(&r), 10, "{by}");
+        go(&mut r);
+        assert_eq!(cyan(&r), 50, "{by}");
+    }
+}
+
+#[test]
+fn returned_values_go_over_a_cue_that_took_the_preview() {
+    let (mut r, id) = delegated_over_cue("done-taken");
+    design(&mut r, &format!("delegate set {id} cyan 90"));
+    go(&mut r);
+    assert_eq!(cyan(&r), 50);
+    design(&mut r, &format!("delegate done {id}"));
+    assert_eq!(cyan(&r), 90);
+}
