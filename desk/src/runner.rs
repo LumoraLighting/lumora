@@ -7443,7 +7443,7 @@ impl Runner {
             json!({"id": r.id, "programmer": r.hand, "owner": r.owner, "designer": r.designer,
                 "family": r.family.word(), "status":status, "fixtures":r.selection.iter().filter_map(|u| self.editor.number(u)).collect::<Vec<_>>(),
                 "attributes":attrs, "edited":r.edited, "may_edit":status=="pending" && recipient,
-                "time":self.editor.delegate_times(r),
+                "time":self.editor.delegate_times(r), "report":r.report,
                 "may_done":status=="pending" && if r.time.is_some() { owner } else { recipient },
                 "may_cancel":status=="pending" && (recipient || owner)})
         };

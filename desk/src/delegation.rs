@@ -31,6 +31,14 @@ pub(crate) struct Request {
     pub list: u64,
     /// Proposed cue times. They are in no cue until the owner takes them.
     pub time: Option<CueTime>,
+    /// The group that was selected by reference.
+    pub reference: Option<String>,
+    /// The groups whose references can come back, as they were.
+    pub groups: BTreeMap<String, Vec<String>>,
+    /// The effect commands that were given, which say how a phase is spread.
+    pub effects: Vec<String>,
+    /// What came back as references and what as fixed values.
+    pub report: String,
 }
 
 /// Proposed times for what a cue sets of what was given.
@@ -66,6 +74,8 @@ impl Delegations {
         request.taken.clear();
         request.removed.clear();
         request.time = None;
+        request.groups.clear();
+        request.effects.clear();
         self.finished.push((request, status));
         if self.finished.len() > 32 {
             self.finished.remove(0);
