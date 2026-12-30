@@ -4177,7 +4177,7 @@ const parts = {
           if (size > best[0]) best = [size, across];
         }
         box.style.gridTemplateColumns = `repeat(${best[1]}, minmax(0, 1fr))`;
-        box.style.fontSize = `${Math.min(16, Math.max(3, best[0] / 5.5))}px`;
+        box.style.fontSize = `${Math.min(13, Math.max(3, best[0] / 5.5))}px`;
       };
       return { draw, fit };
     },

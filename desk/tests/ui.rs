@@ -879,36 +879,39 @@ fn the_fader_of_a_designer_changes_what_is_previewed() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+fn luminance(name: &str) -> f64 {
+    let css = include_str!("../ui/theme.css");
+    let prefix = format!("--{name}: #");
+    let hex = css
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing {name}"));
+    let channel = |i| {
+        let v = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+}
+
+/// That `ink` can be read on `paper`, two colours of theme.css.
+fn readable(ink: &str, paper: &str) {
+    let a = luminance(ink);
+    let b = luminance(paper);
+    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    assert!(ratio >= 4.5, "{ink} on {paper}: {ratio}");
+}
+
 #[test]
 fn canvas_theme_has_readable_text() {
-    fn luminance(name: &str) -> f64 {
-        let css = include_str!("../ui/theme.css");
-        let prefix = format!("--{name}: #");
-        let hex = css
-            .lines()
-            .find_map(|line| line.trim().strip_prefix(&prefix))
-            .unwrap_or_else(|| panic!("missing {name}"));
-        let channel = |i| {
-            let v = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
-    }
-    let check = |ink, paper| {
-        let a = luminance(ink);
-        let b = luminance(paper);
-        let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-        assert!(ratio >= 4.5, "{ink} on {paper}: {ratio}");
-    };
     for ink in ["text", "muted", "held", "up", "down", "unchanged", "next"] {
         for paper in [
             "ground", "well", "panel", "heading", "button", "line", "live", "dark",
         ] {
-            check(ink, paper);
+            readable(ink, paper);
         }
     }
     for (ink, paper) in [
@@ -917,23 +920,177 @@ fn canvas_theme_has_readable_text() {
         ("on-next", "next"),
         ("go", "panel"),
     ] {
-        check(ink, paper);
+        readable(ink, paper);
     }
-    for css in [
-        include_str!("../ui/base.css"),
-        include_str!("../ui/canvas.css"),
+}
+
+const BASE: &str = include_str!("../ui/base.css");
+const CANVAS: &str = include_str!("../ui/canvas.css");
+/// The pages of parts that plugins have, which get theme.css and base.css.
+const PLUGIN_PAGES: [&str; 7] = [
+    include_str!("../../plugins/breathe/breath.html"),
+    include_str!("../../plugins/cues/buttons.html"),
+    include_str!("../../plugins/cues/cue.html"),
+    include_str!("../../plugins/cues/now.html"),
+    include_str!("../../plugins/pixelmap/map.html"),
+    include_str!("../../plugins/pixelmap/nodes.html"),
+    include_str!("../../plugins/reference-media/media.html"),
+];
+
+/// The style sheet, and that in the plugin pages.
+fn styles() -> impl Iterator<Item = &'static str> {
+    let pages = PLUGIN_PAGES.iter().map(|page| {
+        let (_, rest) = page.split_once("<style>").unwrap();
+        rest.split_once("</style>").unwrap().0
+    });
+    [BASE, CANVAS].into_iter().chain(pages)
+}
+
+/// The selector and what it declares, of each rule. Of `@media` the rules inside.
+fn rules(css: &str) -> Vec<(String, Vec<(&str, &str)>)> {
+    let mut bare = String::new();
+    let mut rest = css;
+    while let Some((before, comment)) = rest.split_once("/*") {
+        bare.push_str(before);
+        rest = comment.split_once("*/").unwrap().1;
+    }
+    bare.push_str(rest);
+    let bare: &'static str = bare.leak();
+    bare.split('}')
+        .filter_map(|block| {
+            let (selector, body) = block.rsplit_once('{')?;
+            let selector = selector.rsplit('{').next().unwrap().trim();
+            let declared = body
+                .split(';')
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.trim(), value.trim()))
+                .collect();
+            Some((selector.to_string(), declared))
+        })
+        .collect()
+}
+
+#[test]
+fn canvas_colours_are_put_together_readably() {
+    // What is bright, so that the ink of the ground around it cannot be read on it.
+    const BRIGHT: [&str; 5] = ["chosen", "next", "go", "held", "text"];
+    // These have no words, or keep the ink of `.go`, which is checked below.
+    const NO_INK: [&str; 8] = [
+        ".corner",
+        ".pad i",
+        ".speed .light.on",
+        ".music .level i",
+        ".curve button",
+        ".go:active",
+        "#dot",
+        ".playline",
+    ];
+    let name = |value: &'static str| {
+        let word = value.strip_prefix("var(--")?.split(')').next()?;
+        Some(if word == "chosen" { "next" } else { word })
+    };
+    for css in styles() {
+        for (selector, declared) in rules(css) {
+            let of = |wanted: &[&str]| {
+                let found = declared.iter().rev().find(|(n, _)| wanted.contains(n));
+                found.and_then(|(_, value)| name(value))
+            };
+            let paper = of(&["background", "background-color"]);
+            let Some(paper) = paper else { continue };
+            match of(&["color"]) {
+                Some(ink) => readable(ink, paper),
+                None => assert!(
+                    !BRIGHT.contains(&paper)
+                        || NO_INK.contains(&selector.as_str())
+                        || selector.ends_with("-thumb"),
+                    "{selector}: words on {paper} without an ink of their own"
+                ),
+            }
+        }
+    }
+    readable("on-go", "text");
+    // What is inside a selected or hovered row does not keep its own quiet ink,
+    // and by hand stays marked on a selected unit.
+    for rule in [
+        ".find li:hover:not([aria-selected=true]) :is(span, em) { color: inherit; }",
+        ":is(.cues .on, .object.on, .choose[aria-pressed=true], .sheet .on, .sheet .reached) :is(span, small, .note, .level) { color: inherit; }",
+        ".unit.held[aria-pressed=true] .level { padding: 0 2px; background: var(--held); color: var(--on-held); }",
+        ".act:is(.live, .down) small { color: inherit; }",
     ] {
-        assert!(!css.contains("rgb(") && !css.contains("hsl("));
-        for tail in css.split('#').skip(1) {
-            let word = tail
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                .next()
-                .unwrap();
+        assert!(CANVAS.contains(rule), "{rule}");
+    }
+}
+
+#[test]
+fn canvas_and_plugin_parts_have_the_look() {
+    // Colours that stand for light are not part of the look and stay in the
+    // scripts: those of the emitters and the first one of the colour field in
+    // parts.js, what is mixed from the values on the output, and the white
+    // letters that pixelmap makes into a picture for the lamps.
+    for css in styles() {
+        for (selector, declared) in rules(css) {
+            for (name, value) in declared {
+                let words: Vec<&str> = value
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '#' && c != '-')
+                    .collect();
+                let hex = words.iter().any(|w| {
+                    w.strip_prefix('#')
+                        .is_some_and(|w| w.chars().all(|c| c.is_ascii_hexdigit()))
+                });
+                assert!(
+                    !hex && !value.contains("rgb(")
+                        && !value.contains("hsl(")
+                        && !words.contains(&"white")
+                        && !words.contains(&"black"),
+                    "{selector}: {name}: {value}"
+                );
+                if name.ends_with("radius") {
+                    // A circle is a shape and not a corner.
+                    assert!(
+                        value == "50%"
+                            || value
+                                .split_whitespace()
+                                .all(|w| w == "0" || w == "2px" || w.starts_with("var(--round")),
+                        "{selector}: {name}: {value}"
+                    );
+                }
+            }
+        }
+    }
+    for page in PLUGIN_PAGES {
+        for script in [
+            "Style=\"#",
+            "Style = \"#",
+            "\"stroke\",\"#",
+            "background=\"#",
+        ] {
             assert!(
-                !matches!(word.len(), 3 | 4 | 6 | 8)
-                    || !word.chars().all(|c| c.is_ascii_hexdigit()),
-                "literal colour #{word}"
+                page.matches(script).count() == page.matches(&format!("{script}fff\"")).count(),
+                "a colour in a script: {script}"
             );
         }
     }
+    // Dense is the rows of theme.css and Roomy larger ones. The choice is kept
+    // in the browser and told to the plugin parts, and the track sheet counts
+    // with the height of a row.
+    let theme = include_str!("../ui/theme.css");
+    for value in [
+        "--round: 2px;",
+        "--size: 13px;",
+        "--press: 22px;",
+        "--heading-height: 24px;",
+        ":root[data-rows=\"roomy\"] {\n  --press: 36px;",
+    ] {
+        assert!(theme.contains(value), "{value}");
+    }
+    let canvas = include_str!("../ui/canvas.js");
+    for part in [
+        "localStorage.getItem(rowKey)",
+        "localStorage.setItem(rowKey",
+        "querySelectorAll(\"iframe.frame\").forEach(sendRows)",
+    ] {
+        assert!(canvas.contains(part), "{part}");
+    }
+    assert!(include_str!("../ui/part.js").contains("dataset.rows = event.data.rows"));
+    assert!(include_str!("../ui/track.js").contains("getPropertyValue(\"--press\")"));
 }

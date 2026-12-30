@@ -16,6 +16,44 @@ async function freePort() {
   return port;
 }
 
+// The words of a document that cannot be read on what is behind them, and, in a
+// part of the canvas or of a plugin, those that are not 13 px. What is large on
+// purpose keeps its size, and what is off is not looked at.
+function unreadable() {
+  const colour = s => { const [r, g, b, a = 1] = s.match(/[\d.]+/g).map(Number); return [r, g, b, a]; };
+  const over = ([r, g, b, a], under) => under.map((v, i) => [r, g, b][i] * a + v * (1 - a));
+  const light = c => {
+    const [r, g, b] = c.map(v => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const panel = document.createElement("i");
+  panel.style.color = "var(--panel)";
+  document.body.append(panel);
+  const ground = colour(getComputedStyle(panel).color).slice(0, 3);
+  panel.remove();
+  const found = [];
+  for (const e of document.body.querySelectorAll("*")) {
+    const written = e.matches("select, textarea, input:not([type=range], [type=color], [type=checkbox], [type=file])")
+      || [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
+    if (!written || e.closest("option, style, script, svg, :disabled, .off") || !e.checkVisibility({visibilityProperty: true})) continue;
+    const chain = [];
+    for (let n = e; n; n = n.parentElement) chain.unshift(n);
+    let paper = ground;
+    for (const n of chain) {
+      const c = colour(getComputedStyle(n).backgroundColor);
+      if (c[3]) paper = over(c, paper);
+    }
+    const style = getComputedStyle(e);
+    const [a, b] = [light(over(colour(style.color), paper)), light(paper)];
+    const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    const words = `${e.tagName}.${e.className} "${(e.textContent || e.value).slice(0, 30)}"`;
+    if (ratio < 4.5) found.push(`contrast ${ratio.toFixed(2)}: ${words}`);
+    const inPart = e.closest(".part") || window !== parent;
+    if (inPart && !e.closest(".go, .timecode-digits, .timeline-position") && style.fontSize !== "13px") found.push(`${style.fontSize}: ${words}`);
+  }
+  return found;
+}
+
 async function main() {
   const root = path.resolve(__dirname, "..");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "lumora-step12-"));
@@ -23,6 +61,9 @@ async function main() {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const part = (type, x, y, w, h) => ({ type, x, y, w, h });
+  for (const name of ["pixelmap", "reference-media"]) {
+    fs.cpSync(path.join(root, "plugins", name), path.join(home, "plugins", name), {recursive: true});
+  }
   fs.writeFileSync(file, JSON.stringify({
     cues: [], groups: {}, presets: {},
     pages: [{id: "test", name: "Step 12", parts: [
@@ -34,7 +75,14 @@ async function main() {
       part("presets", 730, 0, 320, 340),
       {...part("fader", 1060, 0, 120, 340), own: {what: {master: "grand"}}},
       part("curves", 1190, 0, 360, 340),
-    ]}],
+    ]}, {id: "look", name: "Look", parts: [
+      part("units", 0, 0, 500, 400),
+      part("track", 510, 0, 500, 400),
+      part("cues", 1020, 0, 500, 400),
+      part("plugin:pixelmap/nodes", 0, 410, 500, 500),
+      part("plugin:pixelmap/map", 510, 410, 500, 500),
+      part("plugin:reference-media/transport", 1020, 410, 500, 500),
+    ].map(p => p.type === "cues" || p.type === "track" ? {...p, list: 1} : p)}],
   }));
   const bin = process.env.LUMORA_PLAY || path.join(root, "target", "debug", process.platform === "win32" ? "lumora-play.exe" : "lumora-play");
   const desk = spawn(bin, ["--rig", "rigs/iforte-ltx-24", "--profile", "profiles/robe-iforte-ltx-mode-1.json",
@@ -361,6 +409,61 @@ async function main() {
       await page.waitForFunction(n => document.querySelectorAll(".curve button").length === n, left);
       assert.equal((await line()).trim(), "");
     }
+    // The look, with what is really put on top of what.
+    desk.stdin.write("plugin pixelmap on\nplugin reference-media on\n");
+    await command(() => page.evaluate(() => run("f none", "clear", "f 1 thru 6", "dimmer 70")));
+    await page.locator("#pages button", {hasText: "Look"}).click();
+    await page.waitForFunction(() => document.querySelectorAll("iframe.frame").length === 3);
+    const nodes = page.frameLocator('iframe.frame[src*="nodes"]');
+    await nodes.locator("#add").click();
+    await nodes.locator("#add").click();
+    const readable = async what => {
+      await settle();
+      assert.deepEqual(await page.evaluate(unreadable), [], what);
+      for (const frame of page.frames().slice(1)) assert.deepEqual(await frame.evaluate(unreadable), [], `${what}, ${frame.url()}`);
+    };
+    await readable("selected units and plugin parts");
+    // By hand is still marked on a selected unit.
+    const ground = locator => locator.evaluate(e => getComputedStyle(e).backgroundColor);
+    assert.equal(await ground(page.locator(".unit.held[aria-pressed=true] .level").first()), "rgb(255, 138, 127)");
+    await page.locator(".cues button").first().hover();
+    await readable("a cue under the mouse");
+    await page.locator("#find").click();
+    await page.keyboard.type("1");
+    for (const row of [".find li[aria-selected=false]", ".find li[aria-selected=true]"]) {
+      await page.locator(row).first().hover();
+      await readable(row);
+    }
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    // No corner of a plugin part is rounder than 2 px.
+    for (const frame of page.frames().slice(1)) {
+      assert.deepEqual(await frame.evaluate(() => [...document.querySelectorAll("*")]
+        .map(e => getComputedStyle(e).borderTopLeftRadius).filter(r => parseFloat(r) > 2 && r !== "50%")), [], frame.url());
+    }
+    // Rows: Roomy is for this browser, also in the plugin parts and after a reload.
+    async function rows(want, height) {
+      await page.waitForFunction(h => document.querySelector(".sheet .line")?.offsetHeight === h, height);
+      assert.equal(await page.evaluate(() => localStorage.getItem("lumora-rows")), want);
+      for (const frame of page.frames()) {
+        await frame.waitForFunction(w => document.documentElement.dataset.rows === w, want);
+        assert.equal(await frame.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--press").trim()), `${height}px`);
+      }
+    }
+    async function choose(label) {
+      await page.getByRole("button", {name: "Settings", exact: true}).click();
+      await page.getByLabel("Rows:").selectOption({label});
+      await page.keyboard.press("Escape");
+    }
+    await choose("Roomy");
+    await rows("roomy", 36);
+    await page.reload();
+    await page.waitForFunction(() => state?.units?.length === 24);
+    await page.locator("#pages button", {hasText: "Look"}).click();
+    await page.waitForFunction(() => document.querySelectorAll("iframe.frame").length === 3);
+    await rows("roomy", 36);
+    await choose("Dense");
+    await rows("dense", 22);
     assert.deepEqual(errors, []);
     assert.equal(v.sending, false);
     console.log("Step 12 browser smoke test passed.");

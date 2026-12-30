@@ -2,10 +2,10 @@
   body {display:grid;grid-template-rows:auto auto auto auto auto auto auto auto minmax(0,1fr) auto;gap:var(--gap);}
   .row {display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
   #tracks {overflow:auto;min-height:0;display:grid;align-content:start;gap:8px;}
-  .track {border:1px solid var(--line);border-radius:4px;padding:8px;display:grid;gap:6px;}
+  .track {border:1px solid var(--line);border-radius:var(--round);padding:8px;display:grid;gap:6px;}
   .track strong {overflow-wrap:anywhere;flex:1}
-  video {width:100%;max-height:210px;background:#111;object-fit:contain}
-  canvas {width:100%;height:44px;background:#141414;}
+  video {width:100%;max-height:210px;background:var(--dark);object-fit:contain}
+  canvas {width:100%;height:44px;background:var(--well);}
   #seek {flex:1;min-width:120px}
   label {display:flex;gap:5px;align-items:center;}
   input[type=number] {width:76px}
@@ -18,16 +18,16 @@
   .laneRow {display:grid;grid-template-columns:68px minmax(0,1fr);align-items:center;gap:4px;}
   #arrangementPanel {min-width:0;display:grid;gap:4px;}
   #viewPan {flex:1;max-width:none;min-width:90px;}
-  .timeRuler {height:24px;position:relative;overflow:hidden;background:#191f23;border:1px solid var(--line);border-radius:3px;cursor:crosshair;}
-  .timeTick {position:absolute;top:0;bottom:0;border-left:1px solid #66717a;color:#ddd;padding-left:3px;font-size:10px;white-space:nowrap;pointer-events:none;}
-  .clipLane {height:22px;position:relative;background:#141414;border:1px solid var(--line);border-radius:3px;overflow:hidden;}
-  .clipBlock {position:absolute;height:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:#26596c;color:#fff;text-align:left;cursor:grab;touch-action:none;min-width:3px;padding:0 4px;font-size:11px;}
+  .timeRuler {height:24px;position:relative;overflow:hidden;background:var(--panel);border:1px solid var(--line);border-radius:var(--round);cursor:crosshair;}
+  .timeTick {position:absolute;top:0;bottom:0;border-left:1px solid var(--muted);color:var(--muted);padding-left:3px;white-space:nowrap;pointer-events:none;}
+  .clipLane {height:22px;position:relative;background:var(--well);border:1px solid var(--line);border-radius:var(--round);overflow:hidden;}
+  .clipBlock {position:absolute;height:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:var(--button);text-align:left;cursor:grab;touch-action:none;min-width:3px;padding:0 4px;}
   .clipBlock[hidden],.playline[hidden] {display:none;}
-  .playline {position:absolute;height:100%;width:1px;background:#ffca88;pointer-events:none;z-index:2;}
-  .spectrum {height:42px;width:100%;background:#141414;}
+  .playline {position:absolute;height:100%;width:1px;background:var(--next);pointer-events:none;z-index:2;}
+  .spectrum {height:42px;width:100%;background:var(--well);}
   .analysis {display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
   #tracks {overflow:auto;}
-  #otioText {width:100%;height:90px;font-family:monospace;font-size:11px;}
+  #otioText {width:100%;height:90px;font-family:monospace;}
 </style>
 <div class="row"><label>Add local media <input id="files" type="file" accept="audio/*,video/*,.wav,.mp3,.m4a,.flac,.ogg,.mp4,.mov,.webm" multiple></label><button id="clear">Remove all</button><button id="saveLayout">Save arrangement</button><button id="loadLayout" disabled>Load saved arrangement</button></div>
 <div class="row"><button id="play">Play</button><button id="pause">Pause</button><button id="stop">Stop</button>
@@ -756,7 +756,7 @@ function stamp(seconds) {
       if(geo){
         t.block.style.left=geo.left+"%";t.block.style.width=geo.width+"%";t.block.disabled=following;
         const left=t.fadeIn/r.length*100,right=100-t.fadeOut/r.length*100;
-        t.block.style.background=t.fadeIn||t.fadeOut?"linear-gradient(90deg, #17323d 0%, #397e98 "+left+"%, #397e98 "+right+"%, #17323d 100%)":"";
+        t.block.style.background=t.fadeIn||t.fadeOut?"linear-gradient(90deg, var(--well) 0%, var(--button) "+left+"%, var(--button) "+right+"%, var(--well) 100%)":"";
       }
       for(const control of [t.offsetControl,t.trimInControl,t.trimOutControl,t.fadeInControl,t.fadeOutControl,t.laneControl,t.moveLane,t.appendLane])control.disabled=following||!r;
       t.offsetControl.step=snapping()?"any":".01";
@@ -798,7 +798,7 @@ function stamp(seconds) {
     const w=Math.max(1,t.canvas.clientWidth), h=44, r=Math.min(devicePixelRatio||1,2);
     t.canvas.width=w*r;t.canvas.height=h*r;
     const c=t.canvas.getContext("2d");c.scale(r,r);
-    c.fillStyle="#427f92";
+    c.fillStyle=getComputedStyle(t.canvas).getPropertyValue("--muted");
     t.peaks.forEach((v,i)=>{const x=i*w/t.peaks.length;c.fillRect(x,(1-v)*h/2,Math.max(1,w/t.peaks.length-1),Math.max(1,v*h));});
   }
   function drawSpectrum(t,position){
@@ -808,7 +808,7 @@ function stamp(seconds) {
     if(t.lastSpectrum===index&&t.lastActive===clip.active)return;
     t.lastSpectrum=index;t.lastActive=clip.active;
     const c=t.spectrum.getContext("2d"),w=t.spectrum.width,h=t.spectrum.height;
-    c.clearRect(0,0,w,h);c.fillStyle="#62c9d6";
+    c.clearRect(0,0,w,h);c.fillStyle=getComputedStyle(t.spectrum).getPropertyValue("--text");
     const bins=clip.active?(t.analysis.frames[index]??[]):[];
     bins.forEach((v,i)=>c.fillRect(i*w/bins.length,h-v*h,w/bins.length-2,v*h));
   }
