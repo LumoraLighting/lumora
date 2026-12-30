@@ -30,7 +30,7 @@ function unreadable(force) {
     all(".editor .chart .line:not(.head)").forEach(e => e.classList.add("picked"));
     all(".cues button, .object, .playback button, .beat button, .finish, .program-lamp, .speed .light")
       .forEach(e => e.classList.add("on"));
-    all(".sheet .rows button").forEach(e => e.classList.add(...force === "held" ? ["set", "reached"] : ["on"]));
+    all(".sheet .rows button:not(.cue)").forEach(e => e.classList.add(...force === "held" ? ["set", "reached"] : ["on"]));
     all(".lists li").forEach(e => e.classList.add("live"));
     if (force === "live" || force === "down") all(".act").forEach(e => e.classList.add(force));
     if (force === "live") all(".cues button").forEach(e => e.classList.add("now", "next"));
@@ -69,6 +69,35 @@ function unreadable(force) {
     if (ratio < 4.5) found.push(`contrast ${ratio.toFixed(2)}: ${words}`);
     const inPart = e.closest(".part") || window !== parent;
     if (inPart && !e.closest(".go, .jump:not(.unset), .timecode-digits, .timeline-position, #live, #next") && style.fontSize !== "13px") found.push(`${style.fontSize}: ${words}`);
+  }
+  return found;
+}
+
+// A selected element must still look different when it is also held by hand,
+// live, held down or off limits. Gives those that do not.
+function hidden() {
+  const look = e => [e, ...e.querySelectorAll("*")].map(x => {
+    const s = getComputedStyle(x);
+    return [s.backgroundColor, s.color, s.outlineStyle, s.opacity].join();
+  }).join();
+  const found = [];
+  for (const e of document.querySelectorAll(window === parent ? ".part button, .part .fader" : "button")) {
+    const states = e.matches(".unit, .bar .cell, .fader") ? ["held"] : e.matches(".act") ? ["live", "down"] : ["disabled"];
+    const pressed = e.matches(".fader") ? e.querySelector("button.name") : e;
+    const was = {name: e.className, pressed: pressed?.getAttribute("aria-pressed"), disabled: e.disabled};
+    pressed?.setAttribute("aria-pressed", "true");
+    for (const state of states) {
+      e.classList.remove(...states);
+      if (state === "disabled") e.disabled = false;
+      const plain = look(e);
+      if (state === "disabled") e.disabled = true;
+      else e.classList.add(state);
+      if (look(e) === plain) found.push(`${state} is lost when selected: ${e.tagName}.${was.name} in .${e.parentElement.className}`);
+      e.className = was.name;
+      if (state === "disabled") e.disabled = was.disabled;
+    }
+    if (was.pressed === null) pressed?.removeAttribute("aria-pressed");
+    else if (pressed) pressed.setAttribute("aria-pressed", was.pressed);
   }
   return found;
 }
@@ -447,19 +476,31 @@ async function main() {
     const nodes = page.frameLocator('iframe.frame[src*="nodes"]');
     await nodes.locator("#add").evaluate(e => e.click());
     await nodes.locator("#add").evaluate(e => e.click());
-    // A plugin part is a frame, which is there before its page is.
-    const loaded = async () => {
-      await page.waitForFunction(() => document.querySelectorAll("iframe.frame").length
-        === page.parts.filter(o => o.type.startsWith("plugin:")).length);
-      for (const frame of page.frames().slice(1)) {
-        await frame.waitForFunction(() => document.readyState === "complete" && typeof lumora === "object");
+    // Does `run` in the page of each plugin part that is on the canvas now. A
+    // frame is there before its page is, and one that is replaced meanwhile
+    // starts it all again.
+    async function inFrames(run) {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await page.waitForFunction(() => document.querySelectorAll("iframe.frame").length
+            === page.parts.filter(o => o.type.startsWith("plugin:")).length);
+          const results = [];
+          for (const element of await page.$$("#world iframe.frame")) {
+            const frame = await element.contentFrame();
+            await frame.waitForFunction(() => document.readyState === "complete" && typeof lumora === "object");
+            results.push([frame.url(), await run(frame)]);
+          }
+          return results;
+        } catch (error) {
+          if (attempt === 5 || !/detached|not attached|context was destroyed|reading 'waitForFunction'|of null/i.test(error.message)) throw error;
+        }
       }
-    };
-    const readable = async what => {
+    }
+    const readable = async (what, force) => {
       await settle();
-      await loaded();
-      assert.deepEqual(await page.evaluate(unreadable), [], what);
-      for (const frame of page.frames().slice(1)) assert.deepEqual(await frame.evaluate(unreadable), [], `${what}, ${frame.url()}`);
+      const frames = await inFrames(frame => frame.evaluate(unreadable, force));
+      assert.deepEqual(await page.evaluate(unreadable, force), [], `${what} ${force ?? ""}`);
+      for (const [url, found] of frames) assert.deepEqual(found, [], `${what} ${force ?? ""}, ${url}`);
     };
     await readable("selected units and plugin parts");
     const oneLine = [".sheet .rows .line", ".cues button", ".fixture-name button", ".lists .choose"];
@@ -528,17 +569,20 @@ async function main() {
     await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
     // No corner of a plugin part is rounder than 2 px.
-    for (const frame of page.frames().slice(1)) {
-      assert.deepEqual(await frame.evaluate(() => [...document.querySelectorAll("*")]
-        .map(e => getComputedStyle(e).borderTopLeftRadius).filter(r => parseFloat(r) > 2 && r !== "50%")), [], frame.url());
+    for (const [url, round] of await inFrames(frame => frame.evaluate(() => [...document.querySelectorAll("*")]
+      .map(e => getComputedStyle(e).borderTopLeftRadius).filter(r => parseFloat(r) > 2 && r !== "50%")))) {
+      assert.deepEqual(round, [], url);
     }
     // Rows: Roomy is for this browser, also in the plugin parts and after a reload.
     async function rows(want, height) {
       await page.waitForFunction(h => document.querySelector(".sheet .rows .line")?.offsetHeight === h, height);
       assert.equal(await page.evaluate(() => localStorage.getItem("lumora-rows")), want);
-      for (const frame of page.frames()) {
+      const told = async frame => {
         await frame.waitForFunction(w => document.documentElement.dataset.rows === w, want);
-        assert.equal(await frame.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--press").trim()), `${height}px`);
+        return frame.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--press").trim());
+      };
+      for (const press of [await told(page.mainFrame()), ...(await inFrames(told)).map(([, p]) => p)]) {
+        assert.equal(press, `${height}px`);
       }
     }
     async function choose(label) {
@@ -567,11 +611,9 @@ async function main() {
       show();
     }, types);
     const forced = async what => {
-      await settle();
-      await loaded();
-      for (const force of ["on", "live", "down", "held"]) {
-        for (const frame of page.frames()) assert.deepEqual(await frame.evaluate(unreadable, force), [], `${what}, ${force}`);
-      }
+      for (const force of ["on", "live", "down", "held"]) await readable(what, force);
+      assert.deepEqual(await page.evaluate(hidden), [], what);
+      for (const [url, found] of await inFrames(frame => frame.evaluate(hidden))) assert.deepEqual(found, [], `${what}, ${url}`);
     };
     // The rows of one line, in Dense.
     const measure = () => page.evaluate(() => [".speed", ".raw-row", ".cues button", ".sheet .rows .line", ".fixture-name button"]
@@ -603,6 +645,18 @@ async function main() {
       await forced(some.join(" "));
     }
     assert.equal(measured.size, 5, [...measured].join());
+    // By hand stays red on selected cells, with a bar that has several.
+    await command(() => page.evaluate(() => run("patch 25 generic-bar-12-rgb 9.1")));
+    await page.waitForFunction(() => state.units.some(u => u.number === 25 && u.cells.length === 12));
+    await command(() => page.evaluate(() => run("f none", "clear", "f 25")));
+    await put(["cells"]);
+    await page.getByRole("button", {name: "Select cells one by one"}).click();
+    await command(() => page.evaluate(() => run("dimmer 60")));
+    const cell = page.locator(".bar .cell.held[aria-pressed=true]").first();
+    await cell.waitFor();
+    assert.equal(await cell.evaluate(e => getComputedStyle(e).backgroundColor), "rgb(255, 138, 127)");
+    await readable("cells held by hand");
+    assert.deepEqual(await page.evaluate(hidden), [], "cells");
     // Selected tags, picks, gels and designer choices are yellow, and the rows of
     // Find are on the colour of rows, with or without data for them on the page.
     assert.deepEqual(await page.evaluate(() => [

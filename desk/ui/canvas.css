@@ -542,7 +542,6 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .bar [aria-pressed=true] { border-color: var(--chosen); background: var(--chosen); color: var(--on-next); }
 .bar .cell[aria-pressed=true] { border-bottom-color: var(--light, var(--dark)); }
 .bar .held { color: var(--held); }
-.bar .held[aria-pressed=true] { background: var(--held); color: var(--on-held); }
 
 /* Places */
 .places { display: grid; gap: var(--gap); margin-top: var(--gap); }
@@ -653,8 +652,9 @@ label { display: flex; align-items: center; gap: var(--gap); }
 #following, #clocking, #hearing { max-width: 22em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .master-setup { display: grid; gap: var(--gap); }
 /* A pressed button of a part is yellow with dark text, also one that has no
-   ground of its own. These have other colours for being on. */
-.part button[aria-pressed=true]:not(.unit, .plan-unit, .mark, .controls-switch, .sound-step) { background: var(--chosen); color: var(--on-next); }
+   ground of its own. These have colours of their own for a state: the rule
+   leaves them out, and weighs no more than a class and the attribute. */
+.part button[aria-pressed=true]:not(:where(.unit, .plan-unit, .mark, .controls-switch, .sound-step, .act.live, .act.down, .sheet .live .cue)) { background: var(--chosen); color: var(--on-next); }
 .row.picked { display: flex; justify-content: space-between; align-items: center; gap: var(--gap); min-height: var(--press); }
 .row.picked span { color: var(--muted); overflow-wrap: anywhere; min-width: 0; }
 .racked form.row, .master-setup .row { display: flex; gap: var(--gap); }
@@ -845,7 +845,6 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .program-keyboard .program-top { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
 .program-keyboard .program-lamp { padding: 0 .4rem; border: 1px solid currentColor; border-radius: var(--round); color: var(--muted); }
 .program-keyboard .program-lamp.on { color: var(--text); font-weight: bold; outline: 2px solid currentColor; }
-.program-keyboard button[aria-pressed=true] { outline: 2px solid currentColor; }
 .program-keyboard .program-kept { margin: 0; }
 #program-keys[aria-pressed=true], .program-shift[aria-pressed=true] { outline: 2px solid currentColor; }
 

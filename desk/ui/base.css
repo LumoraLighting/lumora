@@ -20,6 +20,9 @@ button:disabled, input:disabled { color: var(--muted); background: var(--panel);
 /* What is selected, and what is pressed in, is yellow with dark text. */
 button[aria-pressed=true], button[aria-pressed=true]:disabled { background: var(--chosen); color: var(--on-next); }
 button[aria-pressed=true] :is(span, small, kbd) { color: inherit; }
+/* What is selected still shows that it is held by hand, or cannot be pressed. */
+button.held[aria-pressed=true]:not(.unit) { background: var(--held); color: var(--on-held); }
+button[aria-pressed=true]:disabled { outline: 1px dashed var(--on-next); outline-offset: -3px; }
 input, textarea { background: var(--well); border-color: var(--line); min-width: 0; }
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 input[type=checkbox] { min-height: 0; width: 18px; height: 18px; }

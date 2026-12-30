@@ -1021,8 +1021,7 @@ fn canvas_colours_are_put_together_readably() {
     // and by hand stays marked on a selected unit.
     for rule in [
         ".find li[aria-selected=true] :is(span, em) { color: inherit; }",
-        ".bar .held[aria-pressed=true] { background: var(--held); color: var(--on-held); }",
-        ":is(.cues .on, .object.on, .choose[aria-pressed=true], .sheet .on, .sheet .reached) :is(span, small, .note, .level) { color: inherit; }",
+                ":is(.cues .on, .object.on, .choose[aria-pressed=true], .sheet .on, .sheet .reached) :is(span, small, .note, .level) { color: inherit; }",
         ".unit.held[aria-pressed=true] .level { padding: 0 2px; background: var(--held); color: var(--on-held); }",
         ".act:is(.live, .down) small { color: inherit; }",
     ] {
@@ -1211,6 +1210,18 @@ fn canvas_look_is_as_specified() {
             "var(--chosen)",
         ),
         (CANVAS, ".find li:hover", "background", "var(--button)"),
+        (
+            BASE,
+            "button.held[aria-pressed=true]:not(.unit)",
+            "background",
+            "var(--held)",
+        ),
+        (
+            BASE,
+            "button[aria-pressed=true]:disabled",
+            "outline",
+            "1px dashed var(--on-next)",
+        ),
         (
             CANVAS,
             ".bar [aria-pressed=true]",
