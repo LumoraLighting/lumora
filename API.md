@@ -594,7 +594,8 @@ was tested.
   `more` reports omitted rows. The fixture view provides profile attributes, not a complete effect parameter editor. Source
   explanations and output are sampled separately, not frame-atomic.
 - The Group Sheet is made from a copy, outside the thread that plays, one at a
-  time. If four already wait, the answer is the error `Lumora is busy`.
+  time. Four of the computer and two of all network users may wait or be made;
+  one more is answered with the error `Lumora is busy`.
 - Tracking filters compute state across the complete cue list. Changes only
   compares effective numeric values, and source identity when Sources is on.
   Stored only includes explicit unchanged values and blocks. A selected edit
