@@ -856,6 +856,7 @@ class Session:
         self.arm = None
         self.plan = None
         self.error = None
+        self.indexed = False
         self.held = {}
         self.was_armed = False
         self.catalogue = []
@@ -1032,7 +1033,7 @@ class Session:
             self.arm = self.token()
         return required
 
-    def step(self, settings, rig, seconds, *, indexed=False):
+    def step(self, settings, rig, seconds):
         mapping = settings.get("mapping")
         config = settings.get("_session_config")
         if not isinstance(config, str) or len(config) != 32 or any(c not in "0123456789abcdef" for c in config):
@@ -1128,7 +1129,7 @@ class Session:
         try:
             # Once the engine has acknowledged a dictionary, the encoder
             # validates its keys. Avoid constructing a second, unused JSON delta.
-            change = None if indexed else packet(wanted, self.held)
+            change = None if self.indexed else packet(wanted, self.held)
         except ValueError as error:
             self.error = str(error)
             self.arm = self.token()
@@ -1259,9 +1260,10 @@ def main():
                 rig = engine.say({"Ask": "Rig"})["Rig"]
                 settings = engine.say({"Ask": "Settings"})["Settings"]
                 next_poll = now + .2
-            msg, wanted, status = session.step(settings, rig, now, indexed=engine.dictionary is not None)
+            msg, wanted, status = session.step(settings, rig, now)
             if wanted != session.held:
                 engine.send_pixels(msg,wanted,session.held)
+                session.indexed = engine.dictionary is not None
                 session.accepted(wanted)
             if now >= next_show:
                 engine.say({"Show": status})

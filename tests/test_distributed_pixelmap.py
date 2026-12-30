@@ -153,9 +153,11 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(wanted,p.render(p.make_plan(mapping,rig),.2)[0])
         self.assertEqual(len(wanted),16384)
         session.accepted(wanted)
-        change,again,_ = session.step(settings,rig,.25,indexed=True)
+        session.indexed=True
+        change,again,_ = session.step(settings,rig,.25)
         self.assertIsNone(change)
         self.assertEqual(again,wanted)
+        session.indexed=False
         old_arm,old_token=status["arm"],status["distributed"]["token"]
         process.kill();process.wait(timeout=5)
         change,wanted,status = session.step(settings,rig,.3)
