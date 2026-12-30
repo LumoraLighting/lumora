@@ -7588,6 +7588,9 @@ impl Runner {
                     "selected": selected.contains(&*cells::id(id, Some(c))),
                     "programmer": held.is_some_and(|h| h.iter().any(mine)),
                     "levels": levels(Some(c)),
+                    "centre": self.editor.show().place(id).and_then(|at| {
+                        self.editor.profile(id)?.cell_position(c).map(|p|cell_world(at,p))
+                    }),
                 })
             };
             let mut out = json!({
@@ -8510,4 +8513,14 @@ mod tests {
         }
         std::fs::remove_dir_all(home).unwrap();
     }
+}
+
+/// Rotate a cell in fixture space, then translate it, as in MVR export.
+pub fn cell_world(at: show::Place, [x, y, z]: [f64; 3]) -> [f64; 3] {
+    let (s, c) = at.rx.to_radians().sin_cos();
+    let (y, z) = (c * y - s * z, s * y + c * z);
+    let (s, c) = at.ry.to_radians().sin_cos();
+    let (x, z) = (c * x + s * z, c * z - s * x);
+    let (s, c) = at.rz.to_radians().sin_cos();
+    [at.x + c * x - s * y, at.y + s * x + c * y, at.z + z]
 }

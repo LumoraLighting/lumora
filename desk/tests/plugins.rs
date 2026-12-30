@@ -456,3 +456,20 @@ fn plugins_can_follow_what_goes_on() {
     assert!(start.elapsed() < Duration::from_secs(3));
     assert!(two.is_lost());
 }
+
+#[test]
+fn turned_bar_and_moved_matrix_in_metres() {
+    use lumora_desk::{runner::cell_world, show::Place};
+    let mut at = Place {
+        x: 1.,
+        y: 2.,
+        z: 3.,
+        rz: 90.,
+        ..Place::default()
+    };
+    assert_eq!(cell_world(at, [0.25, 0., 0.]), [1., 2.25, 3.]);
+    assert_eq!(cell_world(at, [0.25, 0.5, 0.]), [0.5, 2.25, 3.]);
+    at.x = 4.;
+    at.rx = 90.;
+    assert_eq!(cell_world(at, [0., 0.5, 0.]), [4., 2., 3.5]);
+}

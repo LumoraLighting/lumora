@@ -30,6 +30,10 @@
   <button id="append">Add strip/grid</button><label>Add local image layer <input id="image" type="file" accept="image/png,image/jpeg,image/webp"></label>
 </div>
 <div class="row"><label>View <select id="projection"><option value="xy">Top (XY)</option><option value="xz">Front (XZ)</option><option value="yz">Side (YZ)</option></select></label>
+  <button id="realCells">Add selected cell positions</button>
+  <label>Metres <input id="metres" type="number" step=".01" min=".001" value="1"></label>
+  <label>Pixels/m <input id="density" type="number" min=".001" value="60"></label>
+  <button id="byDensity">Add by density</button>
   <button id="placed">Add selected placed fixtures</button><button id="follow">Follow selected placed fixtures</button><button id="drawPath">Draw strip</button><button id="finishPath" disabled>Finish path</button><button id="cancelPath" disabled>Cancel path</button>
   <label>SVG strip path <input id="svgPath" type="file" accept=".svg,image/svg+xml"></label>
   <label>Load Spectra calibration <input id="calibration" type="file" accept=".json,application/json"></label><label>Draft depth <input id="depth" type="number" min="0" max="1" step=".01" value=".5"></label>
@@ -391,6 +395,34 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     budget(mapping);
     editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
   }
+  $("realCells").onclick=()=>{
+    try{
+      const targets=[],centres=[];
+      for(const unit of geometry.filter(u=>u.selected)){
+        const cells=shows?.rig.find(f=>f.id===unit.id)?.cells??[];
+        if(!cells.length)throw Error("No RGB cells for fixture "+unit.number);
+        for(const n of cells){
+          const point=unit.centres?.find(row=>row[0]===n);
+          if(!point)throw Error("No imported cell position for "+unit.number+"."+n);
+          const last=targets.at(-1);
+          if(last&&last.id===unit.id&&last.first+last.count===n)last.count++;
+          else targets.push({id:unit.id,first:n,count:1});
+          centres.push(point.slice(1).map(v=>+v.toFixed(6)));
+        }
+      }
+      if(!targets.length)throw Error("Select placed fixtures with imported cell positions");
+      appendDraft({targets,centres});
+      tell("Cell positions captured. Rebuild the strip after moving the fixtures.");
+    }catch(error){tell(error.message);}
+  };
+  $("byDensity").onclick=()=>{
+    try{
+      const first=Number($("first").value)||1,length=+$("metres").value,per_metre=+$("density").value;
+      if(!(length>0&&per_metre>0&&Math.round(length*per_metre)>0))throw Error("Check strip length and density");
+      appendDraft({targets:[{id:$("fixture").value,first,length,per_metre}]});
+      tell(Math.round(length*per_metre)+" cells added. Apply to validate.");
+    }catch(error){tell(error.message);}
+  };
   $("placed").onclick=()=>{
     try{const strip=placedStrip(geometry,shows?.rig??[]);appendDraft(strip);tell(strip.points.length+" placed RGB fixtures added from current show coordinates. Apply to validate.");}
     catch(e){tell(e.message);}
