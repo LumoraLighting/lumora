@@ -12,6 +12,7 @@ use std::io::{BufRead, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,7 +35,7 @@ use lumora_desk::mvr;
 use lumora_desk::osc;
 use lumora_desk::package::Package;
 use lumora_desk::plugins::Host;
-use lumora_desk::runner::{Reply, Runner};
+use lumora_desk::runner::{Reply, Runner, SheetJob};
 use lumora_desk::sound;
 use lumora_desk::users::{self, Users};
 use lumora_desk::web::{self, Call};
@@ -1022,6 +1023,78 @@ fn store_type(folder: &Path, made: &Imported) -> Result<String, String> {
     unreachable!("some number is free")
 }
 
+/// How many sheets of the computer may wait or be made. More are refused.
+const SHEETS_HERE: usize = 4;
+/// And how many of all users on the network together. They have places of
+/// their own, so that they never leave the person at the computer without one,
+/// who then waits for no more than these.
+const SHEETS_NETWORK: usize = 2;
+
+type Answer = mpsc::Sender<Result<Value, String>>;
+/// How many have a place, of the computer or of the network.
+type Places = Arc<AtomicUsize>;
+
+/// The thread that makes the sheets which take long, one at a time, so that
+/// neither go nor a command waits for them.
+struct Sheets {
+    waiting: mpsc::Sender<(SheetJob, Places, Answer)>,
+    here: Places,
+    network: Places,
+}
+
+impl Sheets {
+    fn start() -> Sheets {
+        let (sheets, waiting) = mpsc::channel::<(SheetJob, Places, Answer)>();
+        std::thread::spawn(move || {
+            for (job, places, reply) in waiting {
+                let sheet = job();
+                // Free before the answer, after which the page asks again.
+                places.fetch_sub(1, Ordering::SeqCst);
+                // The browser may have given up.
+                let _ = reply.send(sheet);
+            }
+        });
+        Sheets {
+            waiting: sheets,
+            here: Places::default(),
+            network: Places::default(),
+        }
+    }
+
+    /// Only the main loop calls this, so no other takes a place meanwhile.
+    fn make(&self, network: bool, job: SheetJob, reply: Answer) {
+        let (places, most) = match network {
+            true => (&self.network, SHEETS_NETWORK),
+            false => (&self.here, SHEETS_HERE),
+        };
+        if places.load(Ordering::SeqCst) >= most {
+            let _ = reply.send(Err("Lumora is busy".into()));
+            return;
+        }
+        places.fetch_add(1, Ordering::SeqCst);
+        // It fails only if the thread is gone, and then the one who asks is
+        // told that Lumora is not answering.
+        let _ = self.waiting.send((job, places.clone(), reply));
+    }
+}
+
+/// What makes the Group Sheet, with the programmer of the one who asks. Only
+/// this copy is made in the main loop.
+fn group_sheet(
+    runner: &mut Runner,
+    user: Option<(String, Right, String)>,
+    list: u64,
+    page: usize,
+) -> Option<(bool, Result<SheetJob, String>)> {
+    let network = user.is_some();
+    let job = |r: &mut Runner| r.group_sheet_job(list, page);
+    let job = match user {
+        Some((name, _, from)) => runner.as_user(&name, &from, false, job).and_then(|job| job),
+        None => job(runner),
+    };
+    Some((network, job))
+}
+
 /// Ask the main loop.
 fn ask(
     events: &mpsc::Sender<Event>,
@@ -1758,6 +1831,7 @@ fn desk(
     // For the control page when the engine does not answer.
     let mut last = json!(null);
     let mut backups = Backups::default();
+    let sheets = Sheets::start();
     let mut calendar = Calendar::open(&home_folder, taken);
     // The clock of the timelines.
     let started = Instant::now();
@@ -1915,6 +1989,8 @@ fn desk(
                 {
                     (user, _turn, call) = (Some((name, right, from)), Some(turn), *asked);
                 }
+                // A sheet that takes long, and is made in another thread.
+                let mut later = None;
                 let result = match call {
                     Call::Command { lines, gesture } if user.is_some() => {
                         let (name, right, from) =
@@ -2034,20 +2110,14 @@ fn desk(
                             .and_then(|sheet| sheet),
                         None => runner.fixture_sheet_page(selected, sources, page, 0),
                     },
-                    Call::GroupSheet(list) => match user {
-                        Some((name, _, from)) => runner
-                            .as_user(&name, &from, false, |runner| runner.group_sheet(list))
-                            .and_then(|sheet| sheet),
-                        None => runner.group_sheet(list),
-                    },
-                    Call::GroupSheetPage(list, page) => match user {
-                        Some((name, _, from)) => runner
-                            .as_user(&name, &from, false, |runner| {
-                                runner.group_sheet_page(list, page)
-                            })
-                            .and_then(|sheet| sheet),
-                        None => runner.group_sheet_page(list, page),
-                    },
+                    Call::GroupSheet(list) => {
+                        later = group_sheet(&mut runner, user, list, 0);
+                        Ok(Value::Null)
+                    }
+                    Call::GroupSheetPage(list, page) => {
+                        later = group_sheet(&mut runner, user, list, page);
+                        Ok(Value::Null)
+                    }
                     Call::Timeline(id) => runner.timeline_view(&id),
                     Call::Picture(number) => runner.picture(number, 0),
                     Call::App { key, want } => {
@@ -2158,7 +2228,11 @@ fn desk(
                     }
                 };
                 // The browser may have given up.
-                let _ = reply.send(result);
+                match later {
+                    Some((network, Ok(job))) => sheets.make(network, job, reply),
+                    Some((_, Err(e))) => drop(reply.send(Err(e))),
+                    None => drop(reply.send(result)),
+                }
             }
             Ok(Event::NewType(name, profile, reply)) => {
                 let added = runner.add_type(&name, profile);
@@ -2428,6 +2502,39 @@ fn report(done: Result<(), String>) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_network_cannot_take_the_place_of_the_computer_for_a_sheet() {
+        use super::{mpsc, Arc, Duration, Mutex, Sheets, SHEETS_HERE, SHEETS_NETWORK};
+        let sheets = Sheets::start();
+        // No sheet is done before this is opened, on however slow a machine.
+        let gate = Arc::new(Mutex::new(()));
+        let closed = gate.lock().unwrap();
+        let ask = |network| {
+            let (reply, answer) = mpsc::channel();
+            let gate = gate.clone();
+            let job = Box::new(move || {
+                drop(gate.lock());
+                Ok(serde_json::json!("sheet"))
+            });
+            sheets.make(network, job, reply);
+            answer
+        };
+        let wait = Duration::from_secs(60);
+        let flood: Vec<_> = (0..20).map(|_| ask(true)).collect();
+        for refused in &flood[SHEETS_NETWORK..] {
+            let answer = refused.recv_timeout(wait).unwrap();
+            assert_eq!(answer, Err("Lumora is busy".into()));
+        }
+        let here: Vec<_> = (0..SHEETS_HERE).map(|_| ask(false)).collect();
+        assert!(here.iter().all(|a| a.try_recv().is_err()), "refused");
+        drop(closed);
+        for answer in flood[..SHEETS_NETWORK].iter().chain(&here) {
+            assert!(answer.recv_timeout(wait).unwrap().is_ok());
+        }
+        // Their places are free again.
+        assert!(ask(true).recv_timeout(wait).unwrap().is_ok());
+    }
+
     #[test]
     fn waiting_does_not_hide_the_network_alarm() {
         let both = super::loud(Some("waits"), Some("off"), Some("other"));

@@ -665,7 +665,36 @@ def compose_linear(layers, positions, linear, seconds, source, compositor=None):
     return distributed.valid_colours(result,len(positions))
 
 
-def render(plan, seconds, source=None, places=None, compositor=None, coordinator=None):
+def finish_pixel(pixel, xyz, result):
+    """Pure final conversion to fixture values and preview."""
+    # Calibrated types use a linear RGB basis exported from Spectra data.
+    # The white plane is achromatic input, not a bypass of calibration.
+    if pixel.spectra is not None:
+        rgb = tuple(clamp(v + result[3]) for v in result[:3])
+        result = tuple(clamp(sum(v * c for v, c in zip(rgb, row)))
+                       for _, row in pixel.spectra)
+    # RGB-only devices get the explicit white component through RGB.
+    elif pixel.channels[3] is None:
+        result = tuple(clamp(v + result[3]) for v in result[:3]) + (0.,)
+    corrected = tuple(v ** pixel.gamma for v in result)
+    total = sum(corrected)
+    scale = min(1., pixel.max_sum / total) if total else 1.
+    levels = tuple(math.floor(clamp(v * scale) * 65535 + .5) for v in corrected)
+    rows = []
+    for index, (channel, level) in enumerate(zip(pixel.channels, levels)):
+        if channel is not None:
+            turned = (channel in pixel.inverted if pixel.spectra is not None
+                      else pixel.complement and index < 3)
+            rows.append(((pixel.unit, channel), 65535 - level if turned else level))
+    if pixel.spectra is not None:
+        colour = tuple(math.floor(clamp(v ** pixel.gamma * scale) * 255) for v in rgb)
+    else:
+        r, g, b, w = levels
+        colour = tuple(min(65535, v + w) // 257 for v in (r, g, b))
+    return tuple(rows), (*(round(x, 6) for x in xyz), *colour)
+
+
+def render(plan, seconds, source=None, places=None, compositor=None, coordinator=None, cache=None):
     """A 16-bit fixture-attribute frame and a bounded preview, for one explicit time."""
     seconds = num(seconds, -1e12, 1e12)
     values, preview = {}, []
@@ -685,32 +714,60 @@ def render(plan, seconds, source=None, places=None, compositor=None, coordinator
         if compositor is not None and any(pixel.gamma < 1 for pixel in plan.pixels):
             raise ValueError("GPU compositor requires gamma >= 1")
         composed = compose_linear(plan.layers, positions, linear, seconds, source, compositor)
+    if cache is not None and coordinator is not None:
+        return cache.finish(plan, positions, composed)
     for pixel, (xyz, _), result in zip(plan.pixels, positions, composed):
-        # Calibrated types use a linear RGB basis exported from Spectra data.
-        # The white plane is achromatic input, not a bypass of calibration.
-        if pixel.spectra is not None:
-            rgb = tuple(clamp(v + result[3]) for v in result[:3])
-            result = tuple(clamp(sum(v * c for v, c in zip(rgb, row)))
-                           for _, row in pixel.spectra)
-        # RGB-only devices get the explicit white component through RGB.
-        elif pixel.channels[3] is None:
-            result = tuple(clamp(v + result[3]) for v in result[:3]) + (0.,)
-        corrected = tuple(v ** pixel.gamma for v in result)
-        total = sum(corrected)
-        scale = min(1., pixel.max_sum / total) if total else 1.
-        levels = tuple(math.floor(clamp(v * scale) * 65535 + .5) for v in corrected)
-        for index, (channel, level) in enumerate(zip(pixel.channels, levels)):
-            if channel is not None:
-                turned = (channel in pixel.inverted if pixel.spectra is not None
-                          else pixel.complement and index < 3)
-                values[(pixel.unit, channel)] = 65535 - level if turned else level
-        if pixel.spectra is not None:
-            colour = tuple(math.floor(clamp(v ** pixel.gamma * scale) * 255) for v in rgb)
-        else:
-            r, g, b, w = levels
-            colour = tuple(min(65535, v + w) // 257 for v in (r, g, b))
-        preview.append([*(round(x, 6) for x in xyz), *colour])
+        rows, colour = finish_pixel(pixel, xyz, result)
+        values.update(rows)
+        preview.append(list(colour))
     return values, preview
+
+
+class RenderDeltaCache:
+    """Reuse only final per-pixel conversion after a complete validated frame.
+
+    Never skip a worker request or liveness/colour validation. Retain at most
+    one frame, invalidated on plan identity or coordinator teardown.
+    """
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.plan = None
+        self.entries = ()
+        self.sample = ()
+
+    def finish(self, plan, positions, composed):
+        old = self.entries if self.plan is plan else ()
+        n = len(positions)
+        # Sample only to decide whether caching is worthwhile. It never
+        # decides whether a pixel changed or whether a frame is valid.
+        indices = range(min(64, n))
+        sample = tuple((positions[i][0], tuple(composed[i])) for i in indices)
+        dense = (self.plan is plan and self.sample and
+                 sum(a != b for a, b in zip(self.sample, sample)) > len(sample) // 2)
+        if dense:
+            values, preview = {}, []
+            for pixel, (xyz, _), result in zip(plan.pixels, positions, composed):
+                rows, colour = finish_pixel(pixel, xyz, result)
+                values.update(rows)
+                preview.append(list(colour))
+            self.plan, self.entries, self.sample = plan, (), sample
+            return values, preview
+        entries, values, preview = [], {}, []
+        for i, (pixel, (xyz, _), result) in enumerate(zip(plan.pixels, positions, composed)):
+            # Snapshot mutable worker results; position and Plan are immutable.
+            inputs = (xyz, tuple(result))
+            if i < len(old) and old[i][0] == inputs:
+                entry = old[i]
+            else:
+                entry = (inputs, finish_pixel(pixel, xyz, inputs[1]))
+            entries.append(entry)
+            rows, colour = entry[1]
+            values.update(rows)
+            preview.append(list(colour))
+        self.plan, self.entries, self.sample = plan, tuple(entries), sample
+        return values, preview
 
 
 def rig_summary(rig):
@@ -921,6 +978,7 @@ class Session:
         self.renderer_reason = None
         self.distributed_factory = distributed_factory
         self.coordinator = None
+        self.render_cache = RenderDeltaCache()
         self.distributed_token = None
         self.distributed_request = None
         self.distributed_error = None
@@ -956,6 +1014,7 @@ class Session:
             self.renderer_reason = "GPU unavailable; CPU selected (reapply to retry or restart plugin)"
 
     def stop_distribution(self, rotate=False):
+        self.render_cache.clear()
         if self.coordinator is not None:
             self.coordinator.close()
         self.coordinator = None
@@ -1153,7 +1212,8 @@ class Session:
         places = {**(self.geometry.frame or {}), **(tracked or {})}
         if self.plan and self.coordinator is not None and (source_ready or not self.held):
             try:
-                values, preview = render(self.plan, seconds, self.source.frame, places, coordinator=self.coordinator)
+                values, preview = render(self.plan, seconds, self.source.frame, places, coordinator=self.coordinator,
+                                         cache=self.render_cache)
                 self.distributed_ready = True
             except Exception:
                 # All or nothing: no shard has any path to the engine. Release
