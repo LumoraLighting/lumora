@@ -23,6 +23,58 @@ def config():
             "layers": [{"kind": "gradient", "a": [1, 0, 0, 0], "b": [0, 0, 1, 0]}]}
 
 
+class ZoneTests(unittest.TestCase):
+    def test_moving_soft_edge_and_scenery(self):
+        mapping = {"strips":[{"targets":[{"id":"strip","first":1,"count":3}]}],
+                   "layers":[{"kind":"solid","a":[1,0,0,0]}],
+                   "zones":[{"layer":1,"shape":"ball","size":[.75],"edge":.5,"target":"spot"}]}
+        mapping["tracking_transform"] = {"zones":mapping.pop("zones")}
+        for shape,size in [("ball",[.75]),("box",[.75,1,1])]:
+            mapping["tracking_transform"]["zones"][0].update(shape=shape,size=size)
+            plan = make_plan(mapping,RIG)
+            _,left = render(plan,0,places={"spot":(0,0,0)})
+            _,right = render(plan,0,places={"spot":(1,0,0)})
+            self.assertEqual(left[0][3],right[2][3])
+            self.assertEqual(left[2][3],0)
+            self.assertGreater(left[1][3],0)
+            self.assertLess(left[1][3],left[0][3])
+        mapping.pop("tracking_transform")
+        mapping["strips"][0]["scenery"] = {"target":"car","heading":"nose",
+                                           "offsets":[[0,0,0],[.25,0,0],[.5,0,0]]}
+        plan = make_plan(mapping,RIG)
+        _,frame = render(plan,0,places={"car":(.2,.2,0),"nose":(.2,1,0)})
+        self.assertEqual(frame[2][:3],[.2,.7,0.])
+
+    def test_loss(self):
+        from unittest.mock import Mock
+        for mode in ("hold","fade","release"):
+            receiver = Mock()
+            session = Session(receiver=receiver)
+            settings = {"mapping":{"strips":[{"targets":[{"id":"rgb"}]}],
+                "layers":[{"kind":"solid","a":[1,0,0,0]}],"on_loss":mode,
+                "tracking":{"spot":"1"},
+                "zones":[{"layer":1,"shape":"ball","size":[2],"target":"spot"}]}}
+            m = settings["mapping"]
+            m["tracking_transform"] = {k:m.pop(k) for k in ("zones","on_loss")}
+            status = session.step(settings,RIG,0)[2]
+            token = status["tracking"]["token"]
+            settings["_session_tracking"] = {"token":token,"port":9462}
+            receiver.poll.return_value = [{"token":token,"publisher":"a"*32,
+                                          "places":[["1",0,0,0]],"seq":0}]
+            status = session.step(settings,RIG,.1)[2]
+            settings["_session_arm"] = status["arm"]
+            receiver.poll.return_value = []
+            session.accepted(session.step(settings,RIG,.2)[1])
+            session.step(settings,RIG,2)
+            result = session.step(settings,RIG,2.5)[1]
+            if mode=="release":
+                self.assertFalse(result)
+            else:
+                self.assertEqual(result["rgb","red"],65535 if mode=="hold" else 32768)
+            if mode=="fade":
+                self.assertFalse(session.step(settings,RIG,3.1)[1])
+
+
 class CellGeometry(unittest.TestCase):
     def test_world_points_and_density(self):
         mapping = config()

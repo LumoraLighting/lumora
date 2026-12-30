@@ -2,6 +2,43 @@
 
 Install the plugin folder (or ZIP containing it, via Lumora's Plugins menu) and turn it on with `plugin pixelmap on`. Add **Pixel mapping** from the canvas's Plugins group. CPU requires only Python 3.9+ (optional GPU setup below); the engine connection is loopback, uses the plugin's granted Values right and never sends DMX itself.
 
+## NatNet tracking
+
+Choose NatNet 3.1 in the part and match that bitstream in Motive. The data
+packet does not advertise a version. Other configured versions and layouts
+are rejected. Stream rigid bodies only. Disable marker sets, unlabelled and
+labelled markers, skeletons, force plates and devices. Bind decimal IDs
+0–65535. Enter the local interface and sender IPv4, port (usually 1511)
+and multicast group or blank for unicast. Invalid or untracked bodies do
+not renew the lease. See [OptiTrack documentation](https://docs.optitrack.com/v3.1/developer-tools/natnet-sdk/natnet-4.0).
+Only synthetic packets tested. No vendor library or sample code is included.
+
+## OSC tracking
+
+Choose OSC under External position tracking. Set the local IPv4 interface,
+permitted sender and unicast port. A pattern such as `/tracker/{id}/xyz`
+matches one marker ID. Send a single OSC message per marker with three
+float, double or integer coordinates in metres. All selected markers must
+arrive within 200 ms. Bundles are ignored. Tracking transform, expiry and
+rearming are shared with PSN. Tested with synthetic messages only.
+
+## Moving zones and scenery
+
+With CPU rendering, use Moving zones and scenery to set a layer's ball radius
+or box half-sizes and an inward soft edge, in metres. Layer numbers start at 1.
+Use a placed fixture ID for a desk target or bind a tracker alias with
+`"tracking":{"spot":"201"}`. Set zones, room, on_loss and fade_seconds inside tracking_transform. The room defaults to a metre cube. For a larger
+space set e.g. `"room":{"origin":[-5,-5,0],"span":10}`.
+For a two-pixel strip on scenery set
+`"scenery":{"target":"cart","heading":"front","offsets":[[0,0,0],[1,0,0]]}`
+beside its targets. Bind both points. The vector from cart to front turns
+the local X axis about Z. Avoid coincident heading points.
+Apply, start the relevant receiver or desk placement feed, then arm.
+On external tracker expiry the mapping releases by default. Choose hold
+for the last pose or fade for a fade to black before release
+(`"fade_seconds":1` by default). Explicit stop releases immediately.
+Tests use simulated movement only.
+
 ## Mapping
 
 Choose an RGB fixture from the patch catalogue, use Cell 0 for its whole-fixture RGB or select a consecutive range of independently addressed RGB cells, and add a strip/grid. Adjust the JSON and press **Validate & apply mapping**. The mapped positions are normalized XYZ coordinates, independent of DMX addresses. For example, after replacing `stable-led-id` and the optional type name with the identities from your own patch:
