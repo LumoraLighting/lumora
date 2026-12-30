@@ -214,6 +214,93 @@ fn streaming_plugin_updates_keep_pins_across_cues_and_overlapping_sources() {
     assert_eq!(dimmer(&mut stage, later), 255);
 }
 
+#[test]
+fn resolved_plugin_rows_reject_locked_and_invalid_effect_before_any_release() {
+    use lumora_engine::effects::Form;
+    use lumora_engine::profile::{Attribute, Transition};
+
+    let mut stage = Stage::new().unwrap();
+    let mut patch = edit();
+    patch.lists.clear();
+    let profile = |locked| {
+        let attr = |name: &str, coarse, transition| Attribute {
+            name: name.into(),
+            coarse,
+            fine: None,
+            default: 0,
+            transition,
+        };
+        Profile::new(
+            "Test",
+            "RGB",
+            "test",
+            4,
+            &[
+                attr("dimmer", 1, Transition::Fade),
+                attr("shutter", 2, Transition::Snap),
+                attr(
+                    "control",
+                    3,
+                    if locked {
+                        Transition::Locked
+                    } else {
+                        Transition::Fade
+                    },
+                ),
+                // A real profile attribute can have an effect-like name.
+                attr("shutter.form", 4, Transition::Fade),
+            ],
+        )
+        .unwrap()
+    };
+    patch.patch.as_mut().unwrap().types = Types::from([("ltx".into(), profile(true))]);
+    act(&mut stage, Do::Edit(Box::new(patch.clone())), 0).unwrap();
+    let row = |a: &str, v| ("one".into(), a.into(), v);
+    let release = || vec![("one".into(), "dimmer".into())];
+    stage
+        .set(1, "pixel", vec![row("dimmer", 0x4400)], vec![])
+        .unwrap();
+    for invalid in [
+        row("control", 1),
+        row("shutter.form", Form::Sine.code()),
+        row("shutter.speed.form", Form::Sine.code()),
+        row("not-patched", 1),
+    ] {
+        assert!(stage
+            .set(1, "pixel", vec![row("dimmer", 0x9900), invalid], release())
+            .is_err());
+        stage.tick(0).unwrap();
+        assert_eq!(stage.frames()[0][0], 0x44);
+    }
+    // A validated actual profile attribute with an effect-like name is still
+    // writable if its form is allowed; direct and virtual forms remain distinct.
+    stage
+        .set(
+            1,
+            "pixel",
+            vec![
+                row("shutter.form", Form::Steps.code()),
+                row("dimmer.form", Form::Sine.code()),
+                row("dimmer", 0x5500),
+            ],
+            vec![],
+        )
+        .unwrap();
+    stage.tick(0).unwrap();
+    assert_eq!(stage.frames()[0][0], 0x55);
+    stage.leave(1).unwrap();
+    stage.tick(0).unwrap();
+    assert_eq!(stage.frames()[0][0], 0);
+    // Resolving a new patch must not retain old locked metadata or place IDs.
+    patch.patch.as_mut().unwrap().types = Types::from([("ltx".into(), profile(false))]);
+    act(&mut stage, Do::Edit(Box::new(patch)), 0).unwrap();
+    stage
+        .set(2, "pixel", vec![row("control", 0x6600)], vec![])
+        .unwrap();
+    stage.tick(0).unwrap();
+    assert_eq!(stage.frames()[0][2], 0x66);
+}
+
 /// After a crash another stage goes on from what was kept, and nobody can see a
 /// difference: fades, effects, follow, pause, priorities and values.
 #[test]
