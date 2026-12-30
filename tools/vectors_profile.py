@@ -58,6 +58,9 @@ def loads_inputs():
         parts([512, 512], 512), parts([513, 1], 512),
         parts([512, 512], 512).replace('"channels": 512', '"channels": 1024')
         .replace('"coarse": 3', '"coarse": 1024'),
+        *(json.dumps(dict(json.loads(bar(ALL)), cell_um=places)) for places in (
+            {"2": [100, -500, 0], "1": [0, 0, 0]}, {"3": [0, 0, 0]},
+            {"1": [0, 0, 1000000001]}, {"1": [True, 1, 2]}, None)),
         bar(ALL), bar(ALL, "dimmer"), bar(ALL, "dimmer.2"),
         bar(["cyan.1", "dimmer.2"], "dimmer.2"),
         bar(["dimmer.2"], "dimmer", "dimmer.2"), bar(["dimmer.1"]),
