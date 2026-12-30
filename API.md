@@ -463,14 +463,14 @@ when another show is opened.
 
 ## Words of other desks (step 14)
 
-Operators who come from ETC Eos or grandMA3 can type their own names for today's commands. The names translate to the existing commands and keep their meaning. The names are in the table `OTHER_NAMES` in `desk/src/words.rs`. None of these names is a command, and none is in `help`: `help Chan` answers unknown command. Each is a word that the line reader turns into a Lumora command before the line runs, and only in the positions the notes below give.
+Operators who come from ETC Eos or grandMA3 can type their own names for today's commands. The names translate to the existing commands and keep their meaning. The names are in the table `OTHER_NAMES` in `desk/src/words.rs`. None of these names is a command, and none is in `help`: `help Chan` answers unknown command. The line reader turns them into Lumora commands before a line runs. The first two notes below say where they go on a line.
 
 | Name | Desk | In Lumora |
 |---|---|---|
 | Chan | Eos | `Fixture UNITS` |
 | Channel | grandMA | `Fixture UNITS` |
 | Record | Eos | `Store`, with what follows: `Store Cue CUE`, `Store Group NUMBER`, `Store Preset NUMBER`, `Store Palette FAMILY NUMBER` |
-| Enter | Eos | `Please`, at the end of a line, with two exceptions (see the notes) |
+| Enter | Eos | `Please`, at the end of the lines that the notes list |
 | Oops | grandMA | `undo` |
 | Previous | grandMA | `Last` |
 | Label | Eos | `name CUE [NAME]` and the other `name` forms |
@@ -492,11 +492,18 @@ Operators who come from ETC Eos or grandMA3 can type their own names for today's
 | +% | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with 10 |
 | -% | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with -10 |
 
-- Words are case-insensitive, but names keep the letters that were typed. `Group 5 Enter` selects group 5, while `group 5 Enter` saves a group named Enter.
-- `Enter` at the end of a line is `Please`, whatever its letters, except in two cases where it is part of a name. A line that begins `Store Group` or `Store Preset` takes it as the name (`Store Group 12 Enter`). A line that begins `group` or `preset` in small letters takes it as the name (`group 5 Enter`, `preset 4 Enter`). `Group 5 enter` and `GROUP 5 ENTER` are `Please`.
-- `Record` is `Store` for any line with something after it. So `Record Group 7` saves group 7, `Record Preset 3` saves preset 3, `Record CP 4` goes to the palette store, and `Record Cue 6` stores cue 6. In small letters, `record 9` stores cue 9 too. `Record` alone, `Record off` and `record off` are not translated: `record` in small letters starts a macro, and `record off` stops it (`help record`). `Record off` in capitals is unknown.
+- `Record`, `Oops`, `Previous`, `Label`, `Go`, `Go+`, `Go-`, `Back`, `Goto`, `Go To Cue`, `Pause` and `Off` begin a line. `Chan` and `Channel` begin a line, and in a selection they can also follow `Plus` or `Minus`, as in `Fixture 1 Plus Chan 2`.
+- `IP`, `FP`, `CP` and `BP` come before a palette number where a palette is recalled (`CP 1`, `Fixture 1 CP 1`) or stored (`Record CP 4`). `At +`, `At -`, `+%` and `-%` are values, as in `At + 10` and `Fixture 1 At + 10`. `Cue Only` comes after the cue number on a line that stores a cue.
+- The names in the table can be written with small or capital letters (`chan 1`, `CHAN 1`). Names that you give keep the letters that were typed.
+- A line that begins `Record` and goes on with something other than `off` is read as `Store`. So `Record Group 7` saves group 7, `Record Preset 3` saves preset 3 and `Record Cue 6` stores cue 6. `record 9` stores cue 9 too. In small letters, `record` alone starts a macro and `record off` stops it (`help record`). `Record` alone and `Record off` with a capital are unknown.
+- `Enter` at the end of these lines counts as `Please`, in small or capital letters:
+  - a line that begins with a name in the table, such as `Record Group 7 Enter` or `Go Enter`;
+  - a line that begins `Fixture`, `At`, `Intensity`, `Color`, `Position`, `Beam`, `Palette`, `Full`, `Out`, `Next`, `Last`, `Cue` or `Store Cue`;
+  - a line that begins `Clear`, `Undo` or `Update`, `store` with a cue number, `effect` with a number, or `effect off`;
+  - a line that begins `Group` or `Preset`, if that word has a capital letter. `Group 5 Enter` selects group 5, while `group 5 Enter` saves a group named Enter.
+- After `Delegate To` on a `Fixture` or `Group` line, `Enter` is part of the name of who gets it. End that line with `Please`.
+- On other lines, leave `Enter` out. It can end up in a name, as with `name group 3 Front Enter`, `Store Group 12 Enter` or `Store Palette Position 2 Enter`, or the line is refused, as with `g Enter` or `home Enter`.
 - Storing a Position, Color or Beam palette needs values in that family in the selection. Recalling a palette number that does not exist says so.
-- Today's commands keep their meaning. These names only translate to them.
 
 ## Selection and copy commands (step 14)
 
@@ -507,11 +514,11 @@ Each line below is in `help`. `home`, `sneak` and `copy cue` are undo steps. The
 - `select last` selects what was selected before. `select active` selects the units that are lit.
 - `highlight [on|off]` shows the selected units at full, open and white. `remdim [on|off]` takes the other units to 0. Both are laid over the output only: they are not stored and are not undo steps.
 - `f next` and `f last` go through the selection one unit at a time, when more than one unit is selected. `select all of them` selects them all again.
-- `copy cue CUE [thru CUE] FREE` copies cues as they look to free numbers. `copy cue CUE [thru CUE] to FREE [LIST]` copies them to another cue list.
+- `copy cue CUE [thru CUE] FREE` copies cues as they look to free numbers. With `to FREE LIST` the copies go to another cue list.
 
 ## Keyboard layouts (step 14)
 
-The Keyboard part and the program keys have a Key layout list with three layouts. Each user chooses their own, which is kept in their browser.
+The Keyboard part and the Settings menu have a Key layout list with three layouts. Each user chooses their own, which is kept in their browser.
 
 - **Lumora** is the layout as before.
 - **Eos** has the letters that ETC lists for a computer keyboard on Windows, for what Lumora has: Q Cue, R Record, F Full, N Sneak. Keys for things Lumora does not have do nothing (E, J, K, L, P, V, W, Y, Z, `;`, `'`, `/`, `[` and `]`). A line that begins with a number is read as Chan. Where the browser keeps a key, such as Ctrl+L, Lumora uses another, Alt+L here, and the page shows which.
