@@ -5580,7 +5580,13 @@ impl Editor {
         self.delegate_values(id, changes)
     }
 
-    pub(crate) fn delegate_gel(&mut self, id: &str, text: &str) -> Result<String, String> {
+    /// `blend` is where the fader is, or none, as for `gel`.
+    pub(crate) fn delegate_gel(
+        &mut self,
+        id: &str,
+        text: &str,
+        blend: Option<f64>,
+    ) -> Result<String, String> {
         let r = self
             .delegations
             .active
@@ -5603,7 +5609,7 @@ impl Editor {
             .ok_or("no such gel filter")?
             .clone();
         let selection = std::mem::replace(&mut self.selection, r.selection.clone());
-        let matched = self.outlook(&filter, None);
+        let matched = self.outlook(&filter, blend);
         self.selection = selection;
         let changes = matched?
             .found
