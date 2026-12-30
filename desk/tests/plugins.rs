@@ -539,7 +539,8 @@ fn indexed_values_survive_idle_and_patch_then_release_on_same_socket() {
         plain.get("iforte-ltx-01", "dimmer")
     };
     assert_eq!(read(), Some(65535));
-    send(2, 1, &[0, 1, 0, 0, 0x12, 0x34]);
+    // A delta names its slot; the release after it shows the stream goes on.
+    send(2, 2, &[0, 1, 0, 0, 0, 0, 0x12, 0x34]);
     assert_eq!(read(), Some(0x1234));
     desk.say("unpatch 3\n");
     let _after = join(&stage, &mut desk, "after", "");
