@@ -35,7 +35,18 @@ function drawInstalled(plugins) {
   });
 }
 
-function drawOutputs({ outputs, only_to: only }) {
+function drawOutputs({ outputs, only_to: only, units, types }) {
+  const sizes = new Map(types.map(t=>[t.name,t.parts]));
+  const used = new Map();
+  for (const u of units) {
+    [[u.universe,u.address],...u.more].forEach(([n,start],i)=>{
+      if (!used.has(n)) used.set(n,new Set());
+      const count = sizes.get(u.type)?.[i] ?? 1;
+      for (let j=start; j<start+count; j++) used.get(n).add(j);
+    });
+  }
+  list("universe-fill", [...used].sort(([a],[b])=>a-b).map(([n,s])=>[n,s.size]), ([n,count])=>
+    make("li","","Universe "+n+" · "+count+" / 512 channels ("+Math.round(count*100/512)+"%)"));
   list("output-list", outputs, ([from, to, places]) => {
     const row = make("li");
     const where = make("div");
