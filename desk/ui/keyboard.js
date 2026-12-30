@@ -122,8 +122,14 @@ function programClear() {
   const since = performance.now();
   const failed = failures;
   const decide = () => {
-    // Without contact nothing is cleared later by itself.
-    if (failures !== failed) return void (clearWaits = null);
+    // Without contact nothing is cleared later by itself. What was typed since
+    // is put on the line, and not sent.
+    if (failures !== failed) {
+      const typed = clearWaits;
+      clearWaits = null;
+      typed.filter((w) => w !== "Please" && w !== "Clear").forEach(programKey);
+      return say("Clear was not done, as Lumora did not answer.", true);
+    }
     if (!settled() || stateAsked <= since) return void setTimeout(decide, 20);
     const next = clearWaits;
     clearWaits = null;
@@ -132,8 +138,11 @@ function programClear() {
   };
   decide();
 }
-// Go and Back of Eos, too, are done when they are pressed.
+// These are sent when they are pressed, also while Clear waits, and Go and Back
+// of Eos are among them.
 const AT_ONCE = ["Highlight", "Remdim", "Go", "Back"];
+// Units on a line, which can be followed by what to do with them.
+const UNITS = "(?:Chan|Group)(?: (?:[0-9.]+|Thru|Plus|Minus|Group))+";
 // Commands of the desk that are written in small letters, and what follows them.
 const SMALL = /^(run|master|block|delete|stop|capture)\b/;
 /** What a line of the keyboard sends, or null if it may not be sent. */
@@ -142,8 +151,7 @@ function linesFor(typed) {
   let line = numbers && /^[0-9]/.test(typed) ? `${numbers} ${typed}` : typed;
   if (numbers) {
     // As Eos has it: the units or the cue first, and then what to do with them.
-    const units = /^((?:Chan|Group)(?: (?:[0-9.]+|Thru|Plus|Minus|Group))+) (Sneak(?: [0-9.]+)?|Home|stop|capture)$/;
-    const [, chosen, then] = units.exec(line) ?? [];
+    const [, chosen, then] = new RegExp(`^(${UNITS}) (Sneak(?: [0-9.]+)?|Home|stop|capture)$`).exec(line) ?? [];
     if (chosen) return [chosen, then.toLowerCase()]; // the second only if the first is done
     line = line.replace(/^Cue ([0-9.]+) block$/, "block $1");
   }
@@ -154,15 +162,24 @@ function linesFor(typed) {
   }
   return [SMALL.test(line) ? line.toLowerCase() : line];
 }
+/** Send a key that is done at once. The line stays, except where Eos has the
+ *  units first and then what to do with them, such as `1 Highlight`. */
+function atOnce(word) {
+  const { numbers } = LAYOUTS[layoutName()];
+  const line = numbers && /^[0-9]/.test(programLine) ? `${numbers} ${programLine}` : programLine;
+  if (numbers && (word === "Highlight" || word === "Remdim") && new RegExp(`^${UNITS}$`).test(line) && /[0-9]$/.test(line)) {
+    programLine = "";
+    ask(line, word); // the second only if the first is done
+  } else ask(word);
+}
 function programKey(word) {
-  if (clearWaits) return void clearWaits.push(word);
+  if (clearWaits && !AT_ONCE.includes(word)) return void clearWaits.push(word);
   // One key of Eos for both words of a copy.
   if (word === "Copy To") word = /\bCopy\b/.test(programLine) ? "To" : "Copy";
   if (word === "Clear") {
     programClear();
   } else if (AT_ONCE.includes(word)) {
-    // These turn at once, and leave the line.
-    ask(word);
+    atOnce(word);
   } else if (word === "Please") {
     const line = programLine.trim();
     const lines = line ? linesFor(line) : [];
@@ -182,11 +199,16 @@ function programKey(word) {
   }
   drawProgramKeys();
 }
+// Whether the focus was moved with the keyboard, and not by the pointer.
+let tabbed = false;
+addEventListener("keydown", (event) => { if (event.key === "Tab") tabbed = true; }, true);
+addEventListener("pointerdown", () => { tabbed = false; }, true);
 /** Whether what has the focus uses this key itself. What is written in is left
  *  alone already, and a fader has only the arrows, which are not used here. */
 function usedBy(target, key) {
   if (!(target instanceof HTMLElement)) return false;
-  if (key === "Space") return target.matches("button, summary, a[href], [role=button]");
+  // A button that was clicked keeps the focus, but Space is not meant for it.
+  if (key === "Space") return tabbed && target.matches("button, summary, a[href], [role=button]");
   return target.dataset.keys?.split(" ").includes(key) ?? false;
 }
 function programPhysical(event) {
@@ -218,6 +240,10 @@ function programName(event) {
   const { key, code, shiftKey, ctrlKey, altKey } = event;
   // Some keyboards need AltGr for it.
   if (key === "\\") return key;
+  // macOS makes Option with some letters, such as E and I, a dead key.
+  if (key === "Dead" && altKey && /^Key[A-Z]$/.test(code)) {
+    return keyName({ key: code.slice(3), code, ctrlKey, altKey, shiftKey });
+  }
   if (shiftKey && !ctrlKey && !altKey) {
     if (code === "Equal" && (key === "+" || key === "=")) return "Shift+=";
     if (code === "Minus" && (key === "_" || key === "-")) return "Shift+-";

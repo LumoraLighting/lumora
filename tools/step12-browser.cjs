@@ -33,6 +33,7 @@ async function main() {
       part("paletteBeam", 990, 350, 320, 320),
       part("presets", 730, 0, 320, 340),
       {...part("fader", 1060, 0, 120, 340), own: {what: {master: "grand"}}},
+      part("curves", 1190, 0, 360, 340),
     ]}],
   }));
   const bin = process.env.LUMORA_PLAY || path.join(root, "target", "debug", process.platform === "win32" ? "lumora-play.exe" : "lumora-play");
@@ -213,6 +214,102 @@ async function main() {
     await page.evaluate(() => { for (let i = 0; i < 40; i++) programKey("Thru"); });
     assert.equal(await page.locator(".program-keyboard").evaluate(b => b.parentElement.scrollHeight - b.parentElement.clientHeight), 0);
     await page.keyboard.press("Escape");
+    // Go and the other keys that act at once are sent when pressed, also while
+    // Clear waits to hear what is selected. In Eos units on the line go first.
+    const lines = [];
+    page.on("request", r => { if (r.url().endsWith("/command")) lines.push(r.postDataJSON().lines); });
+    const settle = () => page.waitForFunction(() => !clearWaits && settled());
+    async function after(action, ...want) {
+      lines.length = 0;
+      await action();
+      await settle();
+      assert.deepEqual(lines, want);
+    }
+    const press = (...strokes) => async () => { for (const k of strokes) await page.keyboard.press(k); };
+    await command(() => page.evaluate(() => run("f 1")));
+    await settle();
+    await page.route("**/state?*", async route => {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      await route.continue();
+    });
+    lines.length = 0;
+    await press("Backspace", "Space")();
+    await page.waitForTimeout(300);
+    assert.deepEqual(lines, [["Go"]]);
+    await settle();
+    assert.deepEqual(lines, [["Go"], ["f none"]]);
+    await page.unroute("**/state?*");
+    // Without contact Clear is not done, which is said, and the rest is kept.
+    await page.route("**/state?*", route => route.abort());
+    lines.length = 0;
+    await press("Backspace", "1", "Enter", "Space")();
+    await page.waitForFunction(() => !clearWaits);
+    assert.match(await page.locator("#hint").textContent(), /Clear was not done/);
+    await page.unroute("**/state?*");
+    await settle();
+    assert.deepEqual(lines, [["Go"]]);
+    assert.equal(await line(), "1");
+    await page.keyboard.press("Escape");
+    await after(press("1", "H"), ["Chan 1", "Remdim"]);
+    await after(press("1", "\\"), ["Chan 1", "Highlight"]);
+    // AltGr, as some keyboards need it for the backslash.
+    const down = event => () => page.evaluate(e =>
+      document.body.dispatchEvent(new KeyboardEvent("keydown", {bubbles: true, cancelable: true, ...e})), event);
+    await after(down({key: "\\", code: "Minus", ctrlKey: true, altKey: true}), ["Highlight"]);
+    // Option with E and I on a Mac.
+    for (const code of ["KeyE", "KeyI"]) await down({key: "Dead", code, altKey: true})();
+    assert.equal(await line(), "Effect IP");
+    await page.keyboard.press("Escape");
+    // After a click, Space is Go and not the button again.
+    for (const [button, sent] of [[".program-main button[data-word=Remdim]", "Remdim"], ["#blackout", "blackout on"]]) {
+      await after(() => page.locator(button).click(), [sent]);
+      await after(press("Space"), ["Go"]);
+    }
+    // A button that was reached with Tab is pressed by Space.
+    await page.locator(".program-main button[data-word=Highlight]").focus();
+    await press("Tab", "Shift+Tab")();
+    await after(press("Space"), ["Highlight"]);
+    // The lamps show what is on.
+    const lamps = () => page.locator(".program-lamp.on").allTextContents();
+    await command(() => page.evaluate(() => run("highlight on", "remdim on", "freeze on", "blackout on")));
+    await page.waitForFunction(() => document.querySelectorAll(".program-lamp.on").length === 4);
+    assert.deepEqual(await lamps(), ["Highlight on", "Rem Dim on", "Blackout on", "Freeze on"]);
+    await command(() => page.evaluate(() => run("highlight off", "remdim off", "freeze off", "blackout off")));
+    await page.waitForFunction(() => !document.querySelector(".program-lamp.on"));
+    // The keys of what Lumora does not have do nothing, also where the show has
+    // something on them.
+    await command(() => page.evaluate(() => run("key E tap")));
+    await page.waitForFunction(() => state.keys.some(k => k.key === "E"));
+    await after(press("E", "J", "K", "L", "P", "V", "W", "Y", "Z", ";", "'", "/", "[", "]"));
+    assert.equal((await line()).trim(), "");
+    // Each user has a layout of their own.
+    assert.deepEqual(await page.evaluate(() => {
+      const was = state.you;
+      const names = [];
+      state.you = {name: "Anna"};
+      chooseLayout("ma3");
+      names.push(layoutName());
+      state.you = {name: "Bo"};
+      names.push(layoutName());
+      state.you = was;
+      names.push(layoutName());
+      drawProgramKeys();
+      return names;
+    }), ["ma3", "lumora", "eos"]);
+    // A point of a curve is taken away with Delete and Backspace, which the
+    // keyboard leaves to it.
+    await command(() => page.evaluate(() => run("curve soft 0 0 30 30 60 60 100 100")));
+    await page.getByRole("combobox", {name: "Curve", exact: false}).last().selectOption("soft");
+    const dots = page.locator(".curve button");
+    await page.waitForFunction(() => document.querySelectorAll(".curve button").length === 4);
+    for (const [k, left] of [["Delete", 3], ["Backspace", 2]]) {
+      await settle();
+      await dots.first().focus();
+      await command(() => page.keyboard.press(k));
+      await settle();
+      await page.waitForFunction(n => document.querySelectorAll(".curve button").length === n, left);
+      assert.equal((await line()).trim(), "");
+    }
     assert.deepEqual(errors, []);
     assert.equal(v.sending, false);
     console.log("Step 12 browser smoke test passed.");
