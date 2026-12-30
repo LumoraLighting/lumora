@@ -878,3 +878,29 @@ fn the_fader_of_a_designer_changes_what_is_previewed() {
     assert_eq!(at(0), brightest);
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn pool_checks_selective_presets_and_keeps_effects_visible_after_deselecting() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "pan 20",
+            "preset 1 Singer as selective",
+            "clear",
+            "f 2",
+        ],
+    );
+    let view = r.view(0).unwrap();
+    assert_eq!(view["presets"][0]["fits"], false);
+    assert_eq!(view["presets"][0]["features"], json!(["position"]));
+    run(
+        &mut r,
+        0,
+        &["f 1", "effect 1 new absolute dimmer", "effect 1", "f none"],
+    );
+    let view = r.view(0).unwrap();
+    assert_eq!(view["effects"][0]["playing"][0][0], "1");
+}

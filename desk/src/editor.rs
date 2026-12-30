@@ -8749,6 +8749,67 @@ impl Editor {
         found.map(|(_, e)| e.holds.effect())
     }
 
+    /// Resolve the same selective and shared layers as use, without changing
+    /// the programmer. A preset can legitimately hit only part of a selection.
+    pub(crate) fn pool_info(&self, id: &str, preset: &Preset) -> (BTreeSet<&'static str>, bool) {
+        let show = &self.state.show;
+        let sources = Sources::new(&self.kinds, &show.families, &show.variables);
+        let layers = show.preset_shared(id);
+        let taking = sources.of(preset, layers);
+        let mut names: BTreeSet<_> = preset.keys().collect();
+        if let Some(layers) = layers {
+            for shared in layers
+                .types
+                .values()
+                .chain(layers.families.values())
+                .chain([&layers.universal])
+            {
+                names.extend(shared.keys());
+            }
+        }
+        let groups = names
+            .iter()
+            .map(|name| {
+                let plain = effects::split(name).map_or(name.as_str(), |(a, _)| a);
+                cues::group_of(&cells::plain(plain).0)
+            })
+            .collect();
+        let fits = names.iter().any(|name| {
+            self.kinds
+                .having(&self.selection, name)
+                .iter()
+                .any(|t| taking.value(&t.key(name)).is_some())
+        });
+        (groups, fits)
+    }
+
+    /// The selection-only library light cannot describe effects on other fixtures.
+    pub(crate) fn pool_effects(
+        &self,
+        running: &Running,
+    ) -> BTreeMap<u16, BTreeSet<(String, String, u16)>> {
+        let mut found = BTreeMap::<u16, BTreeSet<_>>::new();
+        if self.state.show.effects.is_empty() {
+            return found;
+        }
+        for (unit, key) in running.keys().chain(self.state.own().keys()) {
+            let Some((name, Param::Effect)) = effects::split(key) else {
+                continue;
+            };
+            if self.state.plays_library(running, unit, name) {
+                let param = |p| self.state.param(running, unit, name, p).unwrap_or_default();
+                if let Some(number) = self.number(unit) {
+                    found.entry(param(Param::Effect)).or_default().insert((
+                        number,
+                        cells::plain(name).0.to_string(),
+                        param(Param::Speed),
+                    ));
+                }
+            }
+        }
+        found
+    }
+
     /// See [`LibraryOn`].
     pub fn library_on(&self, running: &Running) -> LibraryOn {
         let mut found = LibraryOn::default();

@@ -4378,6 +4378,18 @@ const parts = {
   paletteColor: palettePool("color", "Color Palettes"),
   paletteBeam: palettePool("beam", "Beam Palettes"),
 
+  pool: {
+    name: "Groups and presets", about: "Choose or update a group or preset", group: LIGHT, size: [400, 340], make: poolTable,
+  },
+  list_summary: {
+    name: "Cue lists", about: "Current cue, priority and level", group: CUES, size: [400, 200],
+    make: body => poolSummary(body,false),
+  },
+  running_effects: {
+    name: "Running effects", about: "Active effects by fixture and speed", group: LIGHT, size: [400, 200],
+    make: body => poolSummary(body,true),
+  },
+
   presets: {
     name: "Presets", about: "Colours, positions and looks as buttons", group: LIGHT, size: [300, 260],
     make(body) {
