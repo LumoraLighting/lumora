@@ -144,6 +144,7 @@ pub fn modes(description: &str) -> Result<Vec<Mode>, String> {
 /// A place where the channels of a geometry are used. A cell of an LED bar is a
 /// reference to a geometry, with an offset for each DMX break.
 struct Place {
+    centre: Option<[i64; 3]>,
     geometry: String,
     /// Numbers of the geometries that it is inside of, and its own.
     path: Vec<usize>,
@@ -155,9 +156,66 @@ struct Place {
 /// The outer places of the one that is walked to.
 #[derive(Clone, Default)]
 struct Outer {
+    transform: Transform,
     path: Vec<usize>,
     reference: Option<usize>,
     breaks: Option<Vec<(u64, u64)>>,
+}
+
+#[derive(Clone, Default)]
+enum Transform {
+    #[default]
+    Missing,
+    Invalid,
+    Matrix([[f64; 4]; 4]),
+}
+
+impl Transform {
+    fn append(&mut self, node: Node) {
+        let Some(text) = node.attribute("Position") else {
+            return;
+        };
+        let Some(own) = Self::parse(text) else {
+            *self = Self::Invalid;
+            return;
+        };
+        *self = match self {
+            Self::Missing => Self::Matrix(own),
+            Self::Invalid => Self::Invalid,
+            Self::Matrix(parent) => Self::Matrix(std::array::from_fn(|r| {
+                std::array::from_fn(|c| (0..4).map(|k| parent[r][k] * own[k][c]).sum())
+            })),
+        }
+    }
+
+    fn parse(text: &str) -> Option<[[f64; 4]; 4]> {
+        let mut rows = [[0.; 4]; 4];
+        let mut rest = text.trim();
+        for row in &mut rows {
+            let (values, tail) = rest.strip_prefix('{')?.split_once('}')?;
+            let mut cells = values.split(',');
+            for cell in row {
+                let v = cells.next()?.trim().parse::<f64>().ok()?;
+                if !v.is_finite() {
+                    return None;
+                }
+                *cell = v;
+            }
+            if cells.next().is_some() {
+                return None;
+            }
+            rest = tail.trim();
+        }
+        (rest.is_empty() && rows[3] == [0., 0., 0., 1.]).then_some(rows)
+    }
+
+    fn centre(&self) -> Option<[i64; 3]> {
+        let Self::Matrix(m) = self else { return None };
+        let p = [m[0][3], m[1][3], m[2][3]];
+        p.iter()
+            .all(|x| x.abs() <= 1000.)
+            .then(|| p.map(|x| (x * 1e6).round() as i64))
+    }
 }
 
 fn walk(node: Node, all: &[Node], outer: &Outer, out: &mut Vec<Place>) -> Result<(), String> {
@@ -165,6 +223,7 @@ fn walk(node: Node, all: &[Node], outer: &Outer, out: &mut Vec<Place>) -> Result
         return Err("its geometry is too large".into());
     }
     let mut inner = outer.clone();
+    inner.transform.append(node);
     // Not the number of a place inside, because this one comes first.
     inner.path.push(out.len());
     let mut node = node;
@@ -183,9 +242,11 @@ fn walk(node: Node, all: &[Node], outer: &Outer, out: &mut Vec<Place>) -> Result
         });
         inner.breaks = Some(own.collect());
         inner.reference = Some(out.len());
+        // The reference places the instance root. Children keep their local transforms.
         node = *target;
     }
     out.push(Place {
+        centre: inner.transform.centre(),
         geometry: node.attribute("Name").unwrap_or("").to_string(),
         path: inner.path.clone(),
         reference: inner.reference,
@@ -541,6 +602,7 @@ fn import(
                 .collect();
             places.extend(names.into_iter().enumerate().map(|(i, n)| Place {
                 geometry: n.to_string(),
+                centre: None,
                 path: vec![i],
                 reference: None,
                 breaks: None,
@@ -678,6 +740,36 @@ fn import(
     // left in the same place is numbered in DMX order.
     channels.sort_by_key(|c| c.offsets[0]);
     let cell = cells_of(&channels);
+    // Prefer the deepest channel geometry on a single branch (e.g. the
+    // beam below a dimmer). Divergent branches must agree on their centre.
+    let mut paths: BTreeMap<u64, Vec<&[usize]>> = BTreeMap::new();
+    for (channel, id) in channels.iter().zip(&cell) {
+        if let Some(id) = id {
+            paths.entry(*id).or_default().push(&channel.path);
+        }
+    }
+    let mut centres = BTreeMap::new();
+    for (id, mut branches) in paths {
+        branches.sort_unstable();
+        let mut leaves = branches
+            .iter()
+            .enumerate()
+            .filter(|(i, path)| {
+                !branches
+                    .get(i + 1)
+                    .is_some_and(|next| next.starts_with(path))
+            })
+            .map(|(_, path)| path.last().and_then(|i| places[*i].centre));
+        if let Some(Some(point)) = leaves.next() {
+            if leaves.all(|p| p == Some(point)) {
+                centres.insert(id, point);
+            }
+        }
+    }
+    // A common origin alone tells us nothing about the layout.
+    if centres.len() > 1 && centres.values().all(|p| Some(p) == centres.values().next()) {
+        centres.clear();
+    }
     let mut names: Vec<String> = Vec::new();
     let mut many = BTreeSet::new();
     let bases: BTreeSet<&str> = channels.iter().map(|c| c.base.as_str()).collect();
@@ -765,6 +857,7 @@ fn import(
     let profile = Profile::in_parts(manufacturer, model, mode_name, &parts, &attributes)
         .and_then(|p| p.with_mixing(&inverted, &dimmed))
         .and_then(|p| p.with_physical(physical))
+        .and_then(|p| p.with_cell_um(centres))
         .map_err(|e| e.to_string())?;
     if parts.len() > 1 {
         let (count, size) = (parts.len(), profile.size());
