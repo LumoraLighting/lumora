@@ -43,7 +43,18 @@
   <label>Receiver details <textarea id="trackerPacket" readonly rows="3" aria-label="Tracking packet template"></textarea></label>
 </details>
 <details><summary>Local video source</summary>
-  <div class="row"><button id="addStream">Add video layer</button><label>Stream input <select id="streamInput"><option value="browser">Browser video (16 × 16)</option><option value="tcp">Native TCP (256 × 256)</option></select></label><span id="sourceStatus" role="status">No video layer</span></div>
+  <div class="row"><button id="addStream">Add video layer</button><label>Stream input <select id="streamInput"><option value="browser">Browser video (16 × 16)</option><option value="file">File via ffmpeg</option><option value="tcp">Native TCP (256 × 256)</option></select></label><span id="sourceStatus" role="status">No video layer</span></div>
+  <div id="fileMedia" hidden>
+    <div class="row"><label>Local path <input id="moviePath" placeholder="Absolute file path"></label>
+    <label>Crop <input id="movieCrop" placeholder="x,y,width,height"></label>
+    <label>Output <input id="movieWidth" type="number" min="1" max="1024" value="64"> ×
+    <input id="movieHeight" type="number" min="1" max="1024" value="64"></label></div>
+    <div class="row"><label>Seconds <input id="movieSeek" type="number" min="0" value="0"></label>
+    <label><input id="movieLoop" type="checkbox"> Loop</label>
+    <button id="moviePlay">Play / Jump</button><button id="moviePause">Pause</button>
+    <button id="movieStop">Stop</button></div>
+    Install ffmpeg with ffprobe. Set LUMORA_FFMPEG to its path if needed. GPU and workers accept up to 256 × 256.
+  </div>
   <div id="browserMedia"><div class="row"><label>Choose local video <input id="videoFile" type="file" accept="video/*,.webm,.mp4,.mov"></label>
     <button id="startVideo" disabled>Start video sampling</button><button id="stopVideo" disabled>Stop sampling</button></div>
     <video id="sourceVideo" muted playsinline preload="metadata" hidden></video></div>
@@ -248,9 +259,30 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("stopGeometry").onclick=()=>stopGeometry();
   const video=$("sourceVideo"),sampleCanvas=document.createElement("canvas");
   let videoUrl=null,videoRun=null,timer=null;
+  let movie=null;
+  $("moviePlay").onclick=()=>{
+    if(!validated()||shows?.source?.input!=="file")return;
+    const crop=$("movieCrop").value.trim();
+    movie={token:shows.source.token,id:newToken(),path:$("moviePath").value,
+      width:+$("movieWidth").value,height:+$("movieHeight").value,
+      seconds:+$("movieSeek").value,crop:crop?crop.split(",").map(Number):null,
+      loop:$("movieLoop").checked,paused:false};
+    $("moviePause").textContent="Pause";
+    lumora.set({_session_video:movie,_session_arm:null});
+  };
+  $("moviePause").onclick=()=>{
+    if(!movie||movie.token!==shows?.source?.token)return;
+    movie={...movie,paused:!movie.paused};
+    $("moviePause").textContent=movie.paused?"Resume":"Pause";
+    lumora.set({_session_video:movie});
+  };
+  $("movieStop").onclick=()=>{movie=null;lumora.set({_session_video:null,_session_arm:null});};
   function refreshSource(){
     const source=shows?.source, native=source?.input==="tcp", draftNative=$("streamInput").value==="tcp";
-    $("nativeMedia").hidden=!draftNative;$("browserMedia").hidden=draftNative;
+    $("nativeMedia").hidden=!draftNative;$("browserMedia").hidden=$("streamInput").value!=="browser";
+    $("fileMedia").hidden=$("streamInput").value!=="file";
+    $("moviePlay").disabled=!validated()||source?.input!=="file";
+    $("moviePause").disabled=!movie||movie.token!==source?.token;
     $("startVideo").disabled=!videoUrl||video.readyState<1||!source?.required||native||!!source.publisher||!validated()||!!videoRun;
     $("stopVideo").disabled=!videoRun;
     $("startMedia").disabled=!validated()||!source?.required||!native||source.port!==null;
@@ -258,7 +290,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("mediaPort").disabled=native&&source.port!==null;
     if(native&&source.port!==null)$("mediaPort").value=source.port;
     $("mediaDetails").value=native&&source.port!==null?"127.0.0.1:"+source.port+"\nLMP1 token: "+source.token+"\nRGBA8, up to 256 × 256":"Start receiver to obtain the local bridge token.";
-    $("sourceStatus").textContent=source?.error??(source?.required?(source.ready?(native?"Native frame "+source.size.join(" × "):videoRun&&source.publisher===videoRun.publisher?"Sampling local video · preview/live controlled separately":"A source is active"):(native?(source.port===null?"Native receiver stopped":"Waiting for native frames"):"Waiting for explicit video sampling")):"No applied video layer");
+    $("sourceStatus").textContent=source?.error??(source?.input==="file"?(source.ready?"File "+source.size.join(" × "):"Waiting for video"):source?.required?(source.ready?(native?"Native frame "+source.size.join(" × "):videoRun&&source.publisher===videoRun.publisher?"Sampling local video · preview/live controlled separately":"A source is active"):(native?(source.port===null?"Native receiver stopped":"Waiting for native frames"):"Waiting for explicit video sampling")):"No applied video layer");
   }
   $("streamInput").onchange=()=>{
     try{const mapping=JSON.parse(editor.value);mapping.stream_input=$("streamInput").value;budget(mapping);
