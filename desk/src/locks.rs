@@ -410,6 +410,15 @@ impl Locks {
         }
     }
 
+    /// Whether this one has not asked for anything for [`AWAY`].
+    pub(crate) fn away(&self, who: &Person) -> bool {
+        let now = (self.clock)();
+        !self
+            .seen
+            .iter()
+            .any(|(other, at)| other.is(who) && now.saturating_duration_since(*at) < AWAY)
+    }
+
     /// Whether another than this one has anything.
     pub(crate) fn others(&mut self, who: &Person) -> bool {
         self.expire();
