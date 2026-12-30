@@ -1,4 +1,4 @@
-//! Experimental LPX1 offline decoder. No socket, wire negotiation or mixer access.
+//! LPX1 transactional decoder shared by dry and authenticated sessions.
 //! A prepared transaction does not modify ownership until explicitly committed.
 //! Live integration must authenticate, bind epoch and dictionary to the current
 //! patch, apply atomically to the mixer and ACK, or disconnect/release on failure.

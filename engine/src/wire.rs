@@ -506,6 +506,19 @@ pub enum Plugins {
 /// Each step receives Done; a rejected step discards the entire pending batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SetBatch {
+    /// Exactly this many bytes of UTF-8 JSON slot names follow the line.
+    PixelMap {
+        bytes: usize,
+        epoch: [u8; 16],
+    },
+    /// Exactly this many LPX1 bytes follow the line.
+    PixelFrame {
+        bytes: usize,
+    },
+    #[serde(skip)]
+    Register(Vec<(String, String)>, [u8; 16]),
+    #[serde(skip)]
+    Apply(Vec<u8>),
     Begin {
         id: u64,
         values: usize,

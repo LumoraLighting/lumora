@@ -1,4 +1,4 @@
-"""Experimental, offline indexed 16-bit pixel frames. Not used by live I/O."""
+"""LPX1 indexed 16-bit frames negotiated on authenticated Values connections."""
 import hashlib
 import struct
 from types import MappingProxyType
@@ -15,7 +15,7 @@ MAX_FRAME = HEADER.size + MAX_KEYS * ROW.size
 
 
 class Dictionary:
-    """Immutable slot order for one negotiated mapping, not a wire registration API."""
+    """Immutable slot order for one negotiated mapping."""
     def __init__(self, keys):
         keys = tuple(keys)
         if not 0 < len(keys) <= MAX_KEYS:

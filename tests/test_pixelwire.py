@@ -105,3 +105,30 @@ class PixelWireTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LivePixels(unittest.TestCase):
+    def test_negotiation_fallback_and_ack(self):
+        import json
+        from unittest.mock import Mock
+        from plugins.pixelmap.pixelmap import Engine,packet
+        sender = Engine.__new__(Engine)
+        sender.indexed = False
+        sender.dictionary = None
+        sender.say_line = Mock(return_value="Done")
+        new = {("lamp","red"):123}
+        sender.send_pixels(packet(new,{}),new,{})
+        self.assertIn("Set",json.loads(sender.say_line.call_args.args[0]))
+        sender.indexed = True
+        sender.send_pixels(packet(new,{}),new,{})
+        _,body = sender.say_line.call_args.args[0].split(b"\n",1)
+        receiver = w.Receiver(w.Dictionary(new),sender.epoch)
+        receiver.apply(body)
+        self.assertEqual(receiver.held,new)
+        sender.say_line.return_value = "bad"
+        with self.assertRaises(ConnectionError):
+            sender.send_pixels(packet({},new),{},new)
+        self.assertEqual(sender.sequence,1)
+        sender.say_line.return_value = "Done"
+        sender.send_pixels(packet({},new),{},new)
+        self.assertIsNone(sender.dictionary)

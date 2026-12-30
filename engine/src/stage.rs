@@ -168,6 +168,7 @@ pub struct Stage {
     /// Names of the plugins that have set values, by a number that is never
     /// used again.
     plugins: BTreeMap<u64, String>,
+    pixel_sessions: BTreeMap<u64, crate::pixelwire::Receiver>,
     /// Their values, under those above. The latest is last.
     plugin_values: BTreeMap<Key, Vec<(u64, u16)>>,
     rig: Vec<RigUnit>,
@@ -206,6 +207,7 @@ impl Stage {
             values: BTreeMap::new(),
             previews: Vec::new(),
             plugins: BTreeMap::new(),
+            pixel_sessions: BTreeMap::new(),
             plugin_values: BTreeMap::new(),
             rig: Vec::new(),
             frames: Vec::new(),
@@ -705,8 +707,75 @@ impl Stage {
         Ok(Answer::Done)
     }
 
+    /// Bound to a single authenticated Values connection and current patch.
+    pub fn register_pixels(
+        &mut self,
+        id: u64,
+        keys: Vec<Key>,
+        epoch: [u8; 16],
+    ) -> Result<Answer, String> {
+        if self
+            .plugin_values
+            .values()
+            .any(|rows| rows.iter().any(|(owner, _)| *owner == id))
+            || self.pixel_sessions.contains_key(&id)
+            || self.patch.is_none()
+        {
+            return Err("expected a fresh pixel session".into());
+        }
+        let dictionary = crate::pixelwire::Dictionary::new(keys)?;
+        for (u, a) in dictionary.keys() {
+            if self.playback.renderer().default_of(u, a).is_none() {
+                return Err("invalid pixel attribute".into());
+            }
+            self.playback.can_set(u, a).map_err(text)?;
+        }
+        self.pixel_sessions
+            .insert(id, crate::pixelwire::Receiver::new(dictionary, epoch));
+        Ok(Answer::Done)
+    }
+
+    pub fn apply_pixels(&mut self, id: u64, name: &str, frame: &[u8]) -> Result<Answer, String> {
+        let mut receiver = self
+            .pixel_sessions
+            .remove(&id)
+            .ok_or("register the pixel map first")?;
+        let applied = (|| -> Result<(), String> {
+            let tx = receiver.prepare(frame)?;
+            if frame[4] == 3 {
+                self.leave(id)?;
+            } else if !tx.sets().is_empty() || !tx.releases().is_empty() {
+                let values = tx
+                    .sets()
+                    .iter()
+                    .map(|(slot, v)| {
+                        let (u, a) = &tx.keys()[*slot as usize];
+                        (u.clone(), a.clone(), *v)
+                    })
+                    .collect();
+                let gone = tx
+                    .releases()
+                    .iter()
+                    .map(|slot| tx.keys()[*slot as usize].clone())
+                    .collect();
+                self.set(id, name, values, gone)?;
+            }
+            tx.commit();
+            Ok(())
+        })();
+        if let Err(why) = applied {
+            self.leave(id)?;
+            return Err(why);
+        }
+        if !receiver.closed() {
+            self.pixel_sessions.insert(id, receiver);
+        }
+        Ok(Answer::Done)
+    }
+
     /// Take back everything that the plugin has set.
     pub fn leave(&mut self, id: u64) -> Result<(), String> {
+        self.pixel_sessions.remove(&id);
         if self.plugins.remove(&id).is_none() {
             return Ok(());
         }
@@ -1022,6 +1091,11 @@ impl Stage {
         if new_patch || new_routes {
             let renderer = renderer.as_ref().unwrap_or(self.playback.renderer());
             routes.targets(&universes(renderer))?;
+        }
+        if new_patch || edit.whole || edit.fresh || edit.show.is_some() {
+            for id in std::mem::take(&mut self.pixel_sessions).into_keys() {
+                self.leave(id)?;
+            }
         }
         if edit.fresh {
             self.let_go(now_us)?;

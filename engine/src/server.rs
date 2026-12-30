@@ -729,6 +729,12 @@ impl Engine {
                                 Request::Set { values, gone } => {
                                     self.stage.set(id, &name, values, gone)
                                 }
+                                Request::SetBatch(SetBatch::Register(keys, epoch)) => {
+                                    self.stage.register_pixels(id, keys, epoch)
+                                }
+                                Request::SetBatch(SetBatch::Apply(frame)) => {
+                                    self.stage.apply_pixels(id, &name, &frame)
+                                }
                                 Request::SetBatch(_)
                                 | Request::Plugins(_)
                                 | Request::ShowFile(_)
@@ -1167,9 +1173,14 @@ impl Door {
             return;
         };
         let mut batch = BatchState::default();
+        let mut binary = false;
         loop {
             let mut line = Vec::new();
-            let deadline = batch.pending.as_ref().map(|p| p.deadline);
+            let deadline = batch
+                .pending
+                .as_ref()
+                .map(|p| p.deadline)
+                .or_else(|| binary.then(|| Instant::now() + BATCH_TIME));
             match plugin_line(stream, &mut lines, &mut line, deadline) {
                 Ok(n) if n > 0 => {}
                 _ => return,
@@ -1181,6 +1192,35 @@ impl Door {
                 return;
             }
             let request = decode(&String::from_utf8_lossy(&line));
+            if let Ok(Request::SetBatch(
+                step @ (SetBatch::PixelMap { .. } | SetBatch::PixelFrame { .. }),
+            )) = &request
+            {
+                if !plugin.may.values || batch.pending.is_some() {
+                    return;
+                }
+                let Ok((step, active)) = pixel_body(stream, &mut lines, step, binary) else {
+                    return;
+                };
+                let answer = ask(
+                    events,
+                    Some((id, plugin.name.clone())),
+                    Request::SetBatch(step),
+                );
+                if answer.is_err() || voice.answer(answer).is_err() {
+                    return;
+                }
+                binary = active;
+                continue;
+            }
+            if binary
+                && matches!(
+                    request,
+                    Err(_) | Ok(Request::Set { .. } | Request::SetBatch(_))
+                )
+            {
+                return;
+            }
             if batch.pending.is_some() && !matches!(&request, Ok(Request::SetBatch(_))) {
                 batch.pending = None;
                 if voice
@@ -1368,7 +1408,14 @@ struct Voice {
 
 impl Voice {
     fn greet(stream: &TcpStream, board: &Arc<Board>, welcome: &Result_<Welcome>) -> Option<Voice> {
-        say(stream, welcome).ok()?;
+        let mut hello = serde_json::to_value(welcome).ok()?;
+        if welcome
+            .as_ref()
+            .is_ok_and(|w| w.plugin.as_ref().is_some_and(|p| p.may.values))
+        {
+            hello["Ok"]["pixelwire"] = Value::from("LPX1");
+        }
+        say(stream, &hello).ok()?;
         Some(Voice {
             stream: Arc::new(Mutex::new(stream.try_clone().ok()?)),
             turn: Arc::default(),
@@ -1457,6 +1504,47 @@ pub fn allow(may: Rights, request: &Request) -> Result_<()> {
     };
     let missing = || format!("this plugin may not do that, it needs the right {right}");
     allowed.then_some(()).ok_or_else(missing)
+}
+
+fn pixel_body(
+    stream: &TcpStream,
+    lines: &mut BufReader<&TcpStream>,
+    step: &SetBatch,
+    active: bool,
+) -> io::Result<(SetBatch, bool)> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let len = match step {
+        SetBatch::PixelMap { bytes, .. } if !active && *bytes <= MAX_BATCH_BYTES => *bytes,
+        SetBatch::PixelFrame { bytes }
+            if active
+                && (crate::pixelwire::HEADER..=crate::pixelwire::MAX_FRAME).contains(bytes) =>
+        {
+            *bytes
+        }
+        _ => return Err(invalid()),
+    };
+    let deadline = Instant::now() + BATCH_TIME;
+    let mut body = vec![0; len];
+    let mut at = 0;
+    while at < len {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(invalid());
+        }
+        stream.set_read_timeout(Some(left))?;
+        let got = lines.read(&mut body[at..])?;
+        if got == 0 {
+            return Err(invalid());
+        }
+        at += got;
+    }
+    if let SetBatch::PixelMap { epoch, .. } = step {
+        let keys = serde_json::from_slice(&body).map_err(|_| invalid())?;
+        Ok((SetBatch::Register(keys, *epoch), true))
+    } else {
+        let active = body[4] != 3;
+        Ok((SetBatch::Apply(body), active))
+    }
 }
 
 /// Read one bounded line, with an absolute deadline during a pending batch.
@@ -1599,6 +1687,10 @@ impl BatchState {
                     gone: p.gone,
                 }));
             }
+            SetBatch::PixelMap { .. }
+            | SetBatch::PixelFrame { .. }
+            | SetBatch::Register(..)
+            | SetBatch::Apply(_) => return Err("not a JSON batch".into()),
             SetBatch::Abort { id } => {
                 if pending.is_none_or(|p| p.id != id) {
                     return Err("no matching Set batch pending".into());
