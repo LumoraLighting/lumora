@@ -2568,7 +2568,8 @@ fn a_designer_proposes_cue_times_that_the_owner_takes() {
     propose(&mut r, id, "2 3 4 1").unwrap();
     assert_eq!(r.show(), before);
     let seen = state(&mut r, "Kim")["delegations"][0].clone();
-    let time = json!({"list": 1, "cue": "2", "up": 3.0, "down": 4.0, "delay": 1.0});
+    let time = json!({"list": 1, "list_name": "list 1", "cue": "2", "up": 3.0, "down": 4.0,
+        "delay": 1.0});
     assert_eq!(seen["time"], time);
     assert_eq!(seen["may_done"], true);
     // The designer cannot put it in the cue.
@@ -2632,4 +2633,45 @@ fn proposed_cue_times_hold_to_locks_deleted_cues_and_cancel() {
     assert_eq!(r.show(), after);
     run(&mut r, "Kim", &[&format!("delegate cancel {id}")]).unwrap();
     assert_eq!(r.show(), after);
+}
+
+#[test]
+fn proposed_cue_times_keep_the_delay_that_each_value_has() {
+    for delay in [None, Some(1.0)] {
+        let (mut r, id) = delegated_over_cue(&format!("time-parts-{}", delay.is_some()));
+        run(&mut r, "Kim", &[&format!("delegate cancel {id}"), "clear"]).unwrap();
+        // In cue 1 magenta is in a part and yellow has a time of its own.
+        let cue = [
+            "Fixture 1",
+            "magenta 20",
+            "yellow 30",
+            "Store Cue 1",
+            "clear",
+        ];
+        run(&mut r, "Bo", &cue).unwrap();
+        let times = ["cuepart 1 1 magenta for 1", "cuepart 1 1 time 2 2 5"];
+        run(&mut r, "Bo", &times).unwrap();
+        run(&mut r, "Bo", &["time 1 yellow 1 1 3"]).unwrap();
+        run(&mut r, "Kim", &["Fixture 1", "cyan 10"]).unwrap();
+        let delegate = "Fixture 1 Color Delegate To Designer Please";
+        run(&mut r, "Kim", &[delegate]).unwrap();
+        let id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+        let id = id.as_str().unwrap();
+        let before = r.show();
+        let words = delay.map_or("1 7".to_string(), |d| format!("1 7 7 {d}"));
+        propose(&mut r, id, &words).unwrap();
+        run(&mut r, "Kim", &[&format!("delegate done {id}")]).unwrap();
+        let mut parts = parts_of_cue_1(&r);
+        parts.retain(|p| p.3 > 0);
+        parts.sort_by(|a, b| a.2.total_cmp(&b.2));
+        match delay {
+            None => assert_eq!(
+                parts,
+                [(7.0, 7.0, 0.0, 1), (7.0, 7.0, 3.0, 1), (7.0, 7.0, 5.0, 1)]
+            ),
+            Some(d) => assert_eq!(parts, [(7.0, 7.0, d, 3)]),
+        }
+        run(&mut r, "Kim", &["undo"]).unwrap();
+        assert_eq!(r.show(), before);
+    }
 }

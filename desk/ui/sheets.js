@@ -393,7 +393,7 @@ function designerSheet(body) {
     const key=JSON.stringify(requests);
     if(requestSignature!==key){
       requestSignature=key;
-      assignList.replaceChildren(new Option("Choose assignment",""),...requests.map(r=>new Option(`${r.family} · P${r.programmer} → ${r.designer} · ${r.status} (${r.edited} edits)${r.time?` · Cue ${r.time.cue??"deleted"} time ${r.time.up}/${r.time.down}${r.time.delay==null?"":` delay ${r.time.delay}`}`:""}`,r.id)));
+      assignList.replaceChildren(new Option("Choose assignment",""),...requests.map(r=>new Option(`${r.family} · P${r.programmer} → ${r.designer} · ${r.status} (${r.edited} edits)${r.time?` · ${r.time.list_name??"deleted list"} cue ${r.time.cue??"deleted"} time ${r.time.up}/${r.time.down}${r.time.delay==null?"":` delay ${r.time.delay}`}`:""}`,r.id)));
       if(!requests.some(r=>r.id===chosenRequest)) chosenRequest="";
       if(!chosenRequest) chosenRequest=requests.find(r=>r.may_edit)?.id??"";
       assignList.value=chosenRequest;

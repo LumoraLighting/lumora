@@ -5662,7 +5662,7 @@ impl Editor {
         let cue = list.and_then(|l| l.cues.number(&time.cue).ok());
         let seconds = |us: i64| us as f64 / 1e6;
         Some(serde_json::json!({
-            "list": list.map(|l| l.number), "cue": cue, "up": seconds(time.up_us),
+            "list": list.map(|l| l.number), "list_name": list.map(call_list), "cue": cue, "up": seconds(time.up_us),
             "down": seconds(time.down_us), "delay": time.delay_us.map(seconds)
         }))
     }
@@ -17057,24 +17057,44 @@ impl State {
         if given.is_empty() {
             return Err(format!("cue {number} sets nothing of what was given"));
         }
-        // A part with just these is used again.
+        // Each value keeps its curve, and without a proposed one its delay, so
+        // those that differ in these go in parts of their own.
         let parts = cues.parts(id).map_err(text)?;
-        let same = parts.iter().find(|(_, p)| p.keys == given).map(|(n, _)| *n);
-        let part = same
-            .or_else(|| (1..=cues::MAX_PART).find(|n| !parts.contains_key(n)))
-            .ok_or_else(|| format!("cue {number} has no free part"))?;
-        let old = parts.get(&part).map(|p| p.time);
-        let old = old.or(cues.timing(id).map_err(text)?).unwrap_or(fade);
-        self.put_in_part(&number, part, fade, |k| given.contains(k))?;
-        let new = FadeSettings {
-            up_us: time.up_us,
-            down_us: time.down_us,
-            delay_us: time.delay_us.unwrap_or(old.delay_us),
-            curve: old.curve,
-        };
-        let cues = self.cues();
-        cues.set_part_time(id, i64::from(part), new).map_err(text)?;
-        Ok(format!("time set for part {part} of cue {number}"))
+        let own = cues.own_times(id).map_err(text)?;
+        let whole = cues.timing(id).map_err(text)?.unwrap_or(fade);
+        let mut groups: Vec<(FadeSettings, BTreeSet<Key>)> = Vec::new();
+        for key in given {
+            let part = parts.values().find(|p| p.keys.contains(&key));
+            let old = part.map_or_else(|| cues::time_of(own, &key.1, whole), |p| p.time);
+            let new = FadeSettings {
+                up_us: time.up_us,
+                down_us: time.down_us,
+                delay_us: time.delay_us.unwrap_or(old.delay_us),
+                curve: old.curve,
+            };
+            match groups.iter_mut().find(|(t, _)| *t == new) {
+                Some((_, keys)) => {
+                    keys.insert(key);
+                }
+                None => groups.push((new, BTreeSet::from([key]))),
+            }
+        }
+        let mut used = Vec::new();
+        for (new, keys) in groups {
+            // A part with just these is used again.
+            let parts = self.cues().parts(id).map_err(text)?;
+            let same = parts.iter().find(|(_, p)| p.keys == keys).map(|(n, _)| *n);
+            let part = same
+                .or_else(|| (1..=cues::MAX_PART).find(|n| !parts.contains_key(n)))
+                .ok_or_else(|| format!("cue {number} has no free part"))?;
+            self.put_in_part(&number, part, fade, |k| keys.contains(k))?;
+            let cues = self.cues();
+            cues.set_part_time(id, i64::from(part), new).map_err(text)?;
+            used.push(part.to_string());
+        }
+        let parts = if used.len() == 1 { "part" } else { "parts" };
+        let used = used.join(" and ");
+        Ok(format!("time set for {parts} {used} of cue {number}"))
     }
 
     fn time(&mut self, number: &str, times: &[&str]) -> Result<String, String> {
