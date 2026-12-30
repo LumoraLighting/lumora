@@ -23,6 +23,24 @@ def config():
             "layers": [{"kind": "gradient", "a": [1, 0, 0, 0], "b": [0, 0, 1, 0]}]}
 
 
+class CellGeometry(unittest.TestCase):
+    def test_world_points_and_density(self):
+        mapping = config()
+        strip = {"targets":[{"id":"strip","length":.5,"per_metre":8}],
+                 "centres":[[2,0,1],[2,1,1],[1,0,1],[1,1,1]]}
+        mapping["strips"] = [strip]
+        plan = make_plan(mapping,RIG)
+        self.assertEqual([v.cell for v in plan.pixels],[1,2,3,4])
+        self.assertEqual([v.xyz for v in plan.pixels],[(1,0,.5),(1,1,.5),(0,0,.5),(0,1,.5)])
+        strip["centres"].pop()
+        with self.assertRaises(ValueError):
+            make_plan(mapping,RIG)
+        del strip["centres"]
+        strip["targets"][0]["per_metre"]=0
+        with self.assertRaises(ValueError):
+            make_plan(mapping,RIG)
+
+
 class PixelMapTests(unittest.TestCase):
     def test_sparse_delta_preserves_order_and_unchanged_frame_is_empty(self):
         previous = {("z", "red"): 10, ("a", "red"): 20, ("b", "blue"): 30}
