@@ -6279,7 +6279,15 @@ impl Runner {
         }
         match words.as_slice() {
             ["set", id, attribute, value] => self.editor.delegate_set(id, attribute, value),
-            ["gel", id, text @ ..] if !text.is_empty() => self.editor.delegate_gel(id, &text.join(" ")),
+            ["gel", id, text @ ..] if !text.is_empty() => {
+                self.editor.delegate_gel(id, &text.join(" "), None)
+            }
+            ["blend", id, percent, text @ ..] if !text.is_empty() => {
+                let percent = percent.parse::<u8>().ok().filter(|p| *p <= 100);
+                let percent = percent.ok_or("the fader goes from 0 to 100")?;
+                let blend = Some(f64::from(percent) / 100.0);
+                self.editor.delegate_gel(id, &text.join(" "), blend)
+            }
             ["effect", id, word, ..] if EFFECTS.contains(word) => {
                 // The words after the id, as they were written.
                 let line = rest.split_once(*id).map_or("", |(_, line)| line.trim_start());
@@ -6291,7 +6299,7 @@ impl Runner {
             }
             ["time", id, words @ ..] => self.editor.delegate_time(id, words),
             ["done", id] => self.editor.delegate_finish(id, true),
-            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Effect ID and an effect command, Delegate Time ID CUE UP DOWN DELAY, Delegate Gel ID BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
+            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Effect ID and an effect command, Delegate Time ID CUE UP DOWN DELAY, Delegate Gel ID BOOK NUMBER, Delegate Blend ID PERCENT BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
         }
     }
 
@@ -7440,12 +7448,21 @@ impl Runner {
                     .is_some_and(|o| users::same_name(o, &users::programmer_name(u)))
             });
             let attrs: BTreeSet<_> = r.keys.iter().map(|(_, a)| cells::plain(a).0).collect();
-            json!({"id": r.id, "programmer": r.hand, "owner": r.owner, "designer": r.designer,
+            let may_edit = status == "pending" && recipient;
+            let mut entry = json!({"id": r.id, "programmer": r.hand, "owner": r.owner, "designer": r.designer,
                 "family": r.family.word(), "status":status, "fixtures":r.selection.iter().filter_map(|u| self.editor.number(u)).collect::<Vec<_>>(),
-                "attributes":attrs, "edited":r.edited, "may_edit":status=="pending" && recipient,
+                "attributes":attrs, "edited":r.edited, "may_edit":may_edit,
                 "time":self.editor.delegate_times(r), "report":r.report,
                 "may_done":status=="pending" && if r.time.is_some() { owner } else { recipient },
-                "may_cancel":status=="pending" && (recipient || owner)})
+                "may_cancel":status=="pending" && (recipient || owner)});
+            // The tools are only for the one who may work on the assignment.
+            if may_edit {
+                let (tools, values, cues) = self.delegate_tools(r);
+                entry["tools"] = json!(tools);
+                entry["values"] = values;
+                entry["cues"] = json!(cues);
+            }
+            entry
         };
         let requests = self.editor.delegations();
         requests
@@ -7460,6 +7477,37 @@ impl Runner {
                     .map(|(r, status)| view(r, status)),
             )
             .collect()
+    }
+
+    /// What the page needs for the tools of a pending assignment: which there
+    /// are, the value of each attribute as it is previewed, or else as it is in
+    /// the programmer it came from, or null where they differ or there is none,
+    /// and the numbers of the cues that times can be proposed for.
+    fn delegate_tools(&self, r: &crate::delegation::Request) -> (Vec<&str>, Value, Vec<String>) {
+        let family = r.family.word();
+        let mut tools = vec![family, "effects", "times"];
+        if r.family == crate::palettes::Family::Color {
+            tools.insert(0, "gel");
+        }
+        let hand = self.editor.hands().0.get(&r.hand);
+        let mut values: BTreeMap<String, Option<u16>> = BTreeMap::new();
+        for key in &r.keys {
+            let held = hand.and_then(|h| h.values.get(key));
+            let value = r.draft.get(key).or(held).map(|e| e.value);
+            let attribute = cells::plain(&key.1).0.to_string();
+            let all = values.entry(attribute).or_insert(value);
+            if *all != value {
+                *all = None;
+            }
+        }
+        let list = self.editor.show().lists.get(&r.list);
+        let cues = list.map_or_else(Vec::new, |l| {
+            let order = l.cues.order().into_iter();
+            order
+                .filter_map(|id| l.cues.number(&id).ok().map(str::to_string))
+                .collect()
+        });
+        (tools, json!(values), cues)
     }
 
     /// Paged, read-only view of the programmer mix, independent of the viewer's seat.
