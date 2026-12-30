@@ -1063,3 +1063,43 @@ fn matrix_reads_and_edits_real_500_cue_show_without_touching_other_fixtures() {
     assert_eq!(values(250).get("1"), Some(&json!(26214)));
     assert_eq!(values(250).get("3"), Some(&json!(26214)));
 }
+
+/// A lamp with two cells that have dimmers of their own, besides that of the
+/// lamp.
+#[test]
+fn matrix_shows_cell_dimmers_that_differ_from_the_lamps() {
+    let profile = r#"{"manufacturer": "Made up", "model": "Bar", "mode": "1", "channels": 3,
+        "attributes": [
+            {"name": "dimmer", "coarse": 1, "fine": null, "default": 0},
+            {"name": "dimmer.1", "coarse": 2, "fine": null, "default": 0},
+            {"name": "dimmer.2", "coarse": 3, "fine": null, "default": 0}]}"#;
+    let patch = r#"[{"fixture": "bar", "universe": 1, "address": 1, "channels": 3}]"#;
+    let mut r = Runner::load(patch, r#"{"bar": 1}"#, profile, "[]", 0).unwrap();
+    let shown = |r: &Runner, scope: &str| -> Vec<String> {
+        let sheet = r.track_matrix(1, scope, "dimmer", "fixtures", 0).unwrap();
+        let units = sheet["units"].as_array().unwrap().iter();
+        units
+            .map(|u| u["number"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    run(&mut r, 0, &["f 1", "dimmer 50", "store 1"]);
+    for scope in ["all", "selected", "list"] {
+        assert_eq!(shown(&r, scope), ["1"], "{scope}");
+    }
+    // In the programmer, another level than that of the lamp.
+    run(&mut r, 0, &["f 1.2", "dimmer 20"]);
+    assert_eq!(shown(&r, "all"), ["1", "1.2"]);
+    assert_eq!(shown(&r, "list"), ["1", "1.2"]);
+    // The same level as that of the lamp says nothing more.
+    run(&mut r, 0, &["f 1.2", "dimmer 50"]);
+    assert_eq!(shown(&r, "all"), ["1"]);
+    // What a cue sets has its column also without the programmer.
+    run(
+        &mut r,
+        0,
+        &["f 1.1", "dimmer 70", "store 2", "clear", "f 1"],
+    );
+    for scope in ["all", "selected", "list"] {
+        assert!(shown(&r, scope).contains(&"1.1".to_string()), "{scope}");
+    }
+}

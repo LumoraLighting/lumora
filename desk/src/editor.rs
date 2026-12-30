@@ -926,6 +926,36 @@ struct Kinds {
     types: Arc<Types>,
 }
 
+/// See [`Editor::rig_copy`]. Each does what that of [`Editor`] does.
+pub(crate) struct RigCopy {
+    units: BTreeMap<u64, String>,
+    kinds: Kinds,
+}
+
+impl RigCopy {
+    pub(crate) fn profile(&self, unit: &str) -> Option<&Profile> {
+        self.kinds.profile(unit)
+    }
+
+    pub(crate) fn cells(&self, unit: &str) -> &[u64] {
+        self.profile(unit).map_or(&[], |p| p.cells())
+    }
+
+    pub(crate) fn number(&self, id: &str) -> Option<String> {
+        number_of(&self.units, &self.kinds, id)
+    }
+}
+
+/// The number of a unit or cell, as it is said.
+fn number_of(units: &BTreeMap<u64, String>, kinds: &Kinds, id: &str) -> Option<String> {
+    let t = kinds.target(id)?;
+    let (n, _) = units.iter().find(|(_, u)| **u == t.unit)?;
+    Some(match t.cell {
+        None => n.to_string(),
+        Some(c) => format!("{n}.{c}"),
+    })
+}
+
 impl Kinds {
     fn new(patch: &Units, types: &Arc<Types>) -> Kinds {
         let units = patch.values();
@@ -10406,12 +10436,15 @@ impl Editor {
 
     /// `25` for a unit and `25.3` for a cell.
     pub fn number(&self, id: &str) -> Option<String> {
-        let t = self.kinds.target(id)?;
-        let (n, _) = self.units.iter().find(|(_, u)| **u == t.unit)?;
-        Some(match t.cell {
-            None => n.to_string(),
-            Some(c) => format!("{n}.{c}"),
-        })
+        number_of(&self.units, &self.kinds, id)
+    }
+
+    /// A copy of the patch for work outside the thread that plays.
+    pub(crate) fn rig_copy(&self) -> RigCopy {
+        RigCopy {
+            units: self.units.clone(),
+            kinds: self.kinds.clone(),
+        }
     }
 
     fn groups(&self) -> String {

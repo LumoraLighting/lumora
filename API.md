@@ -593,6 +593,9 @@ was tested.
   rows are capped at 200 (64 with source details); the group view at 200 rules.
   `more` reports omitted rows. The fixture view provides profile attributes, not a complete effect parameter editor. Source
   explanations and output are sampled separately, not frame-atomic.
+- The Group Sheet is made from a copy, outside the thread that plays, one at a
+  time. Four of the computer and two of all network users may wait or be made;
+  one more is answered with the error `Lumora is busy`.
 - Tracking filters compute state across the complete cue list. Changes only
   compares effective numeric values, and source identity when Sources is on.
   Stored only includes explicit unchanged values and blocks. A selected edit
@@ -622,6 +625,9 @@ was tested.
   rule history as the editor, including blocks and shield restore/release.
   The fixture columns reflect compiled cue changes, including fixed
   overrides. Cue fade timing is available when explicitly stored.
+- A `dimmer` of a fixture is not repeated on its cells. A cell gets its own
+  column if the list sets its dimmer, or if the reader's programmer has another
+  level for it than for the fixture.
 - Compact tracking matches fixture type, displayed attribute set, exact
   values, physical range and stored/tracked history over *all* cues in the
   displayed page (including hidden cues); with Sources on it also compares

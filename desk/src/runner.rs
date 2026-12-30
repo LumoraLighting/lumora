@@ -55,9 +55,11 @@ use crate::clock::Reading;
 use crate::colour;
 use crate::colour_import::{self, Imported};
 use crate::controls::{check_input, Control, Fader, Moved};
+use crate::editor::RigCopy;
 use crate::editor::{self, Editor, InMacro, Place, Seat, Target};
 use crate::families::Families;
 use crate::gels::{self, Book};
+use crate::hands::Hand;
 use crate::hands::{Hands, Values};
 use crate::history::{History, Made, Refused, Snapshot};
 use crate::keys::{Line, Piece};
@@ -634,6 +636,9 @@ pub struct Runner {
     /// Also the scores, each with the patch that it was worked out for.
     gels_scored: RefCell<HashMap<ScoreOf, (Units, Arc<Value>)>>,
     raw_built: RefCell<RawBuilt>,
+    /// The last copy for [`Runner::group_sheet_job`], by the show, revision
+    /// and list that it is of.
+    sheet_copy: RefCell<Option<(SheetAt, Arc<SheetCopy>)>>,
     /// The places and dimmers of the patch, for [`Runner::picture`], by the
     /// revision that they are for.
     places: RefCell<Option<(u64, Renderer)>>,
@@ -1140,6 +1145,7 @@ impl Runner {
             gels_built: RefCell::default(),
             gels_scored: RefCell::default(),
             raw_built: RefCell::default(),
+            sheet_copy: RefCell::new(None),
             places: RefCell::new(None),
             fade,
         };
@@ -6971,135 +6977,49 @@ impl Runner {
         )
     }
 
-    /// Show authored group recipes instead of confusing their compiled fixture
-    /// values with the group reference. No mutation or re-resolution here.
+    /// [`Runner::group_sheet_job`], done at once.
     pub fn group_sheet(&self, list: u64) -> Result<Value, String> {
         self.group_sheet_page(list, 0)
     }
 
     pub fn group_sheet_page(&self, list: u64, page: usize) -> Result<Value, String> {
-        let show = self.editor.show();
-        let cues = &show.lists.get(&list).ok_or("the list is gone")?.cues;
-        let recipes = &show.group_recipes;
-        let mut rows = Vec::new();
-        let mut total = 0;
-        let start = page.checked_mul(track::MOST).ok_or("page too large")?;
-        let end = start.saturating_add(track::MOST);
-        let mut last_compiled: Option<(String, lumora_engine::cues::State)> = None;
-        let hand = self.editor.hands().0.get(&self.editor.hand());
-        let mut push = |cue: Option<&str>, id: &str, shield: bool, restore: Option<&str>| {
-            let Some(rule) = recipes.rules.get(id) else {
-                return;
-            };
-            let Some(group) = show.groups.get(&rule.group) else {
-                return;
-            };
-            let at = total;
-            total += 1;
-            if at < start || at >= end {
-                return;
+        self.group_sheet_job(list, page)?()
+    }
+
+    /// The Group Sheet takes long with many cues. So this only copies what it
+    /// needs, of the show and of the programmer of the one who reads, and the
+    /// sheet is made by what is returned, which can be in another thread. The
+    /// copy of the show is used again while nothing has changed.
+    pub fn group_sheet_job(&self, list: u64, page: usize) -> Result<SheetJob, String> {
+        let at = (self.opened, self.editor.revision(), list);
+        let mut kept = self.sheet_copy.borrow_mut();
+        let copy = match kept.as_ref().filter(|(of, _)| *of == at) {
+            Some((_, copy)) => copy.clone(),
+            None => {
+                // Before the new one, so that there are not two for long.
+                *kept = None;
+                let show = self.editor.show();
+                let mut part = Show::default();
+                let playing = show.lists.get(&list).ok_or("the list is gone")?;
+                part.lists.insert(list, playing.clone());
+                part.group_recipes = show.group_recipes.clone();
+                part.groups = show.groups.clone();
+                part.presets = show.presets.clone();
+                part.palettes = show.palettes.clone();
+                part.palette_links = show.palette_links.clone();
+                let copy = Arc::new(SheetCopy {
+                    show: part,
+                    rig: self.editor.rig_copy(),
+                });
+                *kept = Some((at, copy.clone()));
+                copy
             }
-            let members: Vec<_> = group
-                .holds
-                .iter()
-                .filter_map(|id| self.editor.number(id))
-                .collect();
-            let source_id = if shield { restore } else { Some(id) };
-            let intent = source_id
-                .and_then(|id| recipes.rules.get(id))
-                .map(|r| &r.value);
-            // Inspect the authoritative compiled state at this cue. Do not
-            // synthesize member output or flatten a recipe into fixtures.
-            if let Some(c) = cue {
-                if last_compiled.as_ref().is_none_or(|(old, _)| old != c) {
-                    last_compiled = cues.state_at(c).ok().map(|state| (c.into(), state));
-                }
-            }
-            let compiled = cue.and_then(|c| {
-                last_compiled
-                    .as_ref()
-                    .filter(|(old, _)| old == c)
-                    .map(|(_, state)| state)
-            });
-            let mut covered = BTreeSet::new();
-            let mut fixed = BTreeSet::new();
-            let mut overlap = BTreeSet::new();
-            let mut missing = BTreeSet::new();
-            for member in &group.holds {
-                let (unit, cell) =
-                    cells::from_id(member).map_or((member.as_str(), None), |(u, c)| (u, Some(c)));
-                let Some(profile) = self.editor.profile(unit) else {
-                    continue;
-                };
-                let whole = rig::takes(profile, &rule.attribute);
-                let places: Vec<_> = if cell.is_none() && !whole {
-                    self.editor.cells(unit).iter().copied().map(Some).collect()
-                } else {
-                    vec![cell]
-                };
-                let mut supported = false;
-                for cell in places {
-                    let actual = cells::of(&rule.attribute, cell);
-                    if !rig::takes(profile, &actual) {
-                        continue;
-                    }
-                    supported = true;
-                    let key = (unit.to_owned(), actual);
-                    let link = if let Some(compiled) = compiled {
-                        compiled.get(&key).map(|(_, c)| cues.link_in(c, &key))
-                    } else {
-                        hand.and_then(|h| h.values.get(&key))
-                            .map(|e| e.preset.clone())
-                    };
-                    let number = self
-                        .editor
-                        .number(&cells::id(unit, cell))
-                        .unwrap_or_else(|| member.clone());
-                    match link {
-                        Some(Some(ref active))
-                            if source_id.is_some_and(|id| recipes.same_target(id, active)) =>
-                        {
-                            covered.insert(number);
-                        }
-                        Some(Some(ref active)) if recipes.rules.contains_key(active) => {
-                            overlap.insert(number);
-                        }
-                        Some(_) => {
-                            fixed.insert(number);
-                        }
-                        None => {
-                            missing.insert(number);
-                        }
-                    }
-                }
-                if !supported {
-                    missing.insert(self.editor.number(member).unwrap_or_else(|| member.clone()));
-                }
-            }
-            rows.push(json!({
-                "id": id, "cue": cue.and_then(|c|cues.number(c).ok()), "group_id": rule.group,
-                "group": group.about.number, "name": group.about.name,
-                "members": members, "attribute": rule.attribute, "intent": intent,
-                "source": source_id.map(|id| track::source(show, &(String::new(), rule.attribute.clone()), id)),
-                "covered":covered,"fixed":fixed,"overlap":overlap,"missing":missing,
-                "shield": shield,
-            }));
         };
-        for id in hand.into_iter().flat_map(|h| &h.recipes) {
-            push(None, id, false, None);
-        }
-        for cue in cues.order() {
-            let data = recipes.cue_data(list, &cue);
-            for id in data.ids {
-                push(Some(&cue), &id, false, None);
-            }
-            for (id, shield) in data.shields {
-                push(Some(&cue), &id, true, shield.restore.as_deref());
-            }
-        }
-        Ok(
-            json!({"rows": rows, "more":total.saturating_sub(end),"total":total,"page":page,"page_size":track::MOST,"programmer": self.editor.hand()}),
-        )
+        let number = self.editor.hand();
+        let hand = self.editor.hands().0.get(&number).cloned();
+        Ok(Box::new(move || {
+            group_rows(&copy, list, page, number, hand.as_ref())
+        }))
     }
 
     fn why_text(&self, words: &str, now_us: i64) -> Result<String, String> {
@@ -8514,6 +8434,151 @@ fn dark(blackout: bool, level: u16) -> Option<String> {
         (_, u16::MAX) => None,
         _ => Some(format!("master at {}%", master(level))),
     }
+}
+
+/// The show that was opened, its revision and a list.
+type SheetAt = (u64, u64, u64);
+
+/// Makes a sheet from copies, see [`Runner::group_sheet_job`].
+pub type SheetJob = Box<dyn FnOnce() -> Result<Value, String> + Send>;
+
+/// What the Group Sheet needs of the show and the patch.
+struct SheetCopy {
+    /// Only what the sheet reads.
+    show: Show,
+    rig: RigCopy,
+}
+
+/// Show authored group recipes instead of confusing their compiled fixture
+/// values with the group reference. No mutation or re-resolution here.
+fn group_rows(
+    copy: &SheetCopy,
+    list: u64,
+    page: usize,
+    number: u64,
+    hand: Option<&Hand>,
+) -> Result<Value, String> {
+    let show = &copy.show;
+    let cues = &show.lists.get(&list).ok_or("the list is gone")?.cues;
+    let recipes = &show.group_recipes;
+    let mut rows = Vec::new();
+    let mut total = 0;
+    let start = page.checked_mul(track::MOST).ok_or("page too large")?;
+    let end = start.saturating_add(track::MOST);
+    let mut last_compiled: Option<(String, lumora_engine::cues::State)> = None;
+    let mut push = |cue: Option<&str>, id: &str, shield: bool, restore: Option<&str>| {
+        let Some(rule) = recipes.rules.get(id) else {
+            return;
+        };
+        let Some(group) = show.groups.get(&rule.group) else {
+            return;
+        };
+        let at = total;
+        total += 1;
+        if at < start || at >= end {
+            return;
+        }
+        let members: Vec<_> = group
+            .holds
+            .iter()
+            .filter_map(|id| copy.rig.number(id))
+            .collect();
+        let source_id = if shield { restore } else { Some(id) };
+        let intent = source_id
+            .and_then(|id| recipes.rules.get(id))
+            .map(|r| &r.value);
+        // Inspect the authoritative compiled state at this cue. Do not
+        // synthesize member output or flatten a recipe into fixtures.
+        if let Some(c) = cue {
+            if last_compiled.as_ref().is_none_or(|(old, _)| old != c) {
+                last_compiled = cues.state_at(c).ok().map(|state| (c.into(), state));
+            }
+        }
+        let compiled = cue.and_then(|c| {
+            last_compiled
+                .as_ref()
+                .filter(|(old, _)| old == c)
+                .map(|(_, state)| state)
+        });
+        let mut covered = BTreeSet::new();
+        let mut fixed = BTreeSet::new();
+        let mut overlap = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        for member in &group.holds {
+            let (unit, cell) =
+                cells::from_id(member).map_or((member.as_str(), None), |(u, c)| (u, Some(c)));
+            let Some(profile) = copy.rig.profile(unit) else {
+                continue;
+            };
+            let whole = rig::takes(profile, &rule.attribute);
+            let places: Vec<_> = if cell.is_none() && !whole {
+                copy.rig.cells(unit).iter().copied().map(Some).collect()
+            } else {
+                vec![cell]
+            };
+            let mut supported = false;
+            for cell in places {
+                let actual = cells::of(&rule.attribute, cell);
+                if !rig::takes(profile, &actual) {
+                    continue;
+                }
+                supported = true;
+                let key = (unit.to_owned(), actual);
+                let link = if let Some(compiled) = compiled {
+                    compiled.get(&key).map(|(_, c)| cues.link_in(c, &key))
+                } else {
+                    hand.and_then(|h| h.values.get(&key))
+                        .map(|e| e.preset.clone())
+                };
+                let number = copy
+                    .rig
+                    .number(&cells::id(unit, cell))
+                    .unwrap_or_else(|| member.clone());
+                match link {
+                    Some(Some(ref active))
+                        if source_id.is_some_and(|id| recipes.same_target(id, active)) =>
+                    {
+                        covered.insert(number);
+                    }
+                    Some(Some(ref active)) if recipes.rules.contains_key(active) => {
+                        overlap.insert(number);
+                    }
+                    Some(_) => {
+                        fixed.insert(number);
+                    }
+                    None => {
+                        missing.insert(number);
+                    }
+                }
+            }
+            if !supported {
+                missing.insert(copy.rig.number(member).unwrap_or_else(|| member.clone()));
+            }
+        }
+        rows.push(json!({
+                "id": id, "cue": cue.and_then(|c|cues.number(c).ok()), "group_id": rule.group,
+                "group": group.about.number, "name": group.about.name,
+                "members": members, "attribute": rule.attribute, "intent": intent,
+                "source": source_id.map(|id| track::source(show, &(String::new(), rule.attribute.clone()), id)),
+                "covered":covered,"fixed":fixed,"overlap":overlap,"missing":missing,
+                "shield": shield,
+            }));
+    };
+    for id in hand.into_iter().flat_map(|h| &h.recipes) {
+        push(None, id, false, None);
+    }
+    for cue in cues.order() {
+        let data = recipes.cue_data(list, &cue);
+        for id in data.ids {
+            push(Some(&cue), &id, false, None);
+        }
+        for (id, shield) in data.shields {
+            push(Some(&cue), &id, true, shield.restore.as_deref());
+        }
+    }
+    Ok(
+        json!({"rows": rows, "more":total.saturating_sub(end),"total":total,"page":page,"page_size":track::MOST,"programmer": number}),
+    )
 }
 
 #[cfg(test)]
