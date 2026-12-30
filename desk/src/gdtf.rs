@@ -242,8 +242,8 @@ fn walk(node: Node, all: &[Node], outer: &Outer, out: &mut Vec<Place>) -> Result
         });
         inner.breaks = Some(own.collect());
         inner.reference = Some(out.len());
+        // The reference places the instance root. Children keep their local transforms.
         node = *target;
-        inner.transform.append(node);
     }
     out.push(Place {
         centre: inner.transform.centre(),
@@ -740,25 +740,36 @@ fn import(
     // left in the same place is numbered in DMX order.
     channels.sort_by_key(|c| c.offsets[0]);
     let cell = cells_of(&channels);
-    // Keep the address-derived numbering. Conflicting positions are unknown.
-    let mut centres = BTreeMap::new();
+    // Prefer the deepest channel geometry on a single branch (e.g. the
+    // beam below a dimmer). Divergent branches must agree on their centre.
+    let mut paths: BTreeMap<u64, Vec<&[usize]>> = BTreeMap::new();
     for (channel, id) in channels.iter().zip(&cell) {
         if let Some(id) = id {
-            let here = channel.path.last().and_then(|i| places[*i].centre);
-            centres
-                .entry(*id)
-                .and_modify(|old| {
-                    if *old != here {
-                        *old = None
-                    }
-                })
-                .or_insert(here);
+            paths.entry(*id).or_default().push(&channel.path);
         }
     }
-    let centres = centres
-        .into_iter()
-        .filter_map(|(id, p)| Some((id, p?)))
-        .collect();
+    let mut centres = BTreeMap::new();
+    for (id, mut branches) in paths {
+        branches.sort_unstable();
+        let mut leaves = branches
+            .iter()
+            .enumerate()
+            .filter(|(i, path)| {
+                !branches
+                    .get(i + 1)
+                    .is_some_and(|next| next.starts_with(path))
+            })
+            .map(|(_, path)| path.last().and_then(|i| places[*i].centre));
+        if let Some(Some(point)) = leaves.next() {
+            if leaves.all(|p| p == Some(point)) {
+                centres.insert(id, point);
+            }
+        }
+    }
+    // A common origin alone tells us nothing about the layout.
+    if centres.len() > 1 && centres.values().all(|p| Some(p) == centres.values().next()) {
+        centres.clear();
+    }
     let mut names: Vec<String> = Vec::new();
     let mut many = BTreeSet::new();
     let bases: BTreeSet<&str> = channels.iter().map(|c| c.base.as_str()).collect();

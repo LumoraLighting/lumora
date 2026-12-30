@@ -49,7 +49,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 41;
+pub const VERSION: u32 = 42;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -809,6 +809,11 @@ pub enum Play {
     Level(u16),
 }
 
+/// Unit and attribute of a value that is a preview, the value without it if
+/// there is one, and whether a cue has had that. A desk that starts again gets
+/// this in place of the preview.
+pub type Preview = (String, String, Option<u16>, bool);
+
 /// What to play. Only what has changed, unless it is `whole`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Edit {
@@ -838,6 +843,10 @@ pub struct Edit {
     /// Those of `values` that are set now also in a `whole` edit.
     #[serde(default)]
     pub values_new: Vec<(String, String)>,
+    /// Those of `values` that are only shown for a while, all of them each
+    /// time: see [`Preview`].
+    #[serde(default)]
+    pub previews: Vec<Preview>,
     /// How long the change of these values takes, if not at once.
     #[serde(default)]
     pub values_us: Option<i64>,
