@@ -1187,11 +1187,9 @@ impl Door {
         let mut binary = false;
         loop {
             let mut line = Vec::new();
-            let deadline = batch
-                .pending
-                .as_ref()
-                .map(|p| p.deadline)
-                .or_else(|| binary.then(|| Instant::now() + BATCH_TIME));
+            // Only incomplete batches and declared bodies expire. An idle
+            // plugin may hold a static look indefinitely between records.
+            let deadline = batch.pending.as_ref().map(|p| p.deadline);
             match plugin_line(stream, &mut lines, &mut line, deadline) {
                 Ok(n) if n > 0 => {}
                 _ => return,

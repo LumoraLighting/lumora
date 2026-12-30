@@ -81,7 +81,10 @@ fn same_picture_and_release_on_disconnect_cut_wrong_map_and_patch() {
             }
             _ => {
                 stage.act(patch(), 1).unwrap();
-                assert!(stage.apply_pixels(1, "pixel", &next).is_err());
+                stage.apply_pixels(1, "pixel", &next).unwrap();
+                stage.tick(2).unwrap();
+                assert_eq!(stage.frames(), original.frames());
+                stage.leave(1).unwrap();
             }
         }
         original.leave(1).unwrap();

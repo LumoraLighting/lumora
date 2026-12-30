@@ -1119,13 +1119,9 @@ impl Stage {
             let renderer = renderer.as_ref().unwrap_or(self.playback.renderer());
             routes.targets(&universes(renderer))?;
         }
-        // Saving (including Save As) updates only the show ID. The mapping
-        // remains valid until a patch or whole show is replaced.
-        if new_patch || edit.whole || edit.fresh {
-            for id in std::mem::take(&mut self.pixel_sessions).into_keys() {
-                self.leave(id)?;
-            }
-        }
+        // LPX1 slots name stable fixture/attribute pairs, never addresses.
+        // As with Set, override_cues drops missing keys and set checks the
+        // new renderer. Keep the epoch so a rig change can still release.
         if edit.fresh {
             self.let_go(now_us)?;
         }
