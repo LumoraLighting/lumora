@@ -875,3 +875,28 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .designer-tools [aria-pressed=true] { outline: 3px solid var(--text); outline-offset: -3px; }
 .designer-tools .row > .slide { flex: 1; min-width: 260px; }
 .designer-value { display: grid; grid-template-columns: minmax(0, 1fr) 7em auto; gap: var(--gap); align-items: center; }
+
+/* The two fixed lines leave the whole middle for the moving canvas. */
+#bar, #command-bar { flex: 0 0 max(26px,var(--press)); flex-wrap: nowrap; padding: 0 var(--gap); gap: var(--gap); white-space: nowrap; }
+#bar > strong { margin: 0 var(--gap); }
+#bar > #tabs { min-width: 0; min-height: 0; padding: 0; flex: 1; flex-wrap: nowrap; }
+#bar > #tabs #pages { scrollbar-width: none; }
+#bar > #tabs #pages button, #bar > .end > button, #menus > * { padding-inline: var(--gap); }
+#bar #file { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+#bar .end { margin-left: 0; }
+#bar .sign { width: var(--press); height: var(--press); padding: 0; }
+#bar .sign svg { max-height: 100%; max-width: 100%; }
+#bar #master { width: 3em; }
+#master svg { display: none; }
+#master b::after { content: "%"; }
+#grand-label { display: flex; align-items: center; gap: var(--gap); }
+#grand { width: 6em; accent-color: var(--chosen); padding: 0; }
+#stage-now { color: var(--chosen); max-width: 15em; overflow: hidden; text-overflow: ellipsis; }
+#manual-count, #desk-fault { color: var(--held); }
+#desk-fault { max-width: 12em; overflow: hidden; text-overflow: ellipsis; }
+#command-bar { display: flex; align-items: center; border-top: 1px solid var(--chosen); background: var(--ground); }
+#command-bar > label { color: var(--chosen); font-weight: var(--weight-strong); }
+#desk-entry { flex: 1 1 28em; min-width: 8em; }
+#hint { flex: 1 1 16em; min-width: 0; }
+#bar #page-tools:not([hidden]) { position: absolute; top: 100%; left: 0; background: var(--panel); padding: var(--gap); }
+#bar .menu { white-space: normal; z-index: 6; }

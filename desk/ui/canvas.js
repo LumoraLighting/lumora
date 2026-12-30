@@ -781,7 +781,7 @@ function closeAll() {
     else e.remove();
   }
   $("picker")?.remove();
-  for (const b of document.querySelectorAll("#bar [aria-expanded=true]")) b.ariaExpanded = false;
+  for (const b of document.querySelectorAll("#bar [aria-expanded=true], #menus [aria-expanded=true]")) b.ariaExpanded = false;
 }
 /** `content` is an element that stays on the page, or what to put in a new one. */
 function openMenu(from, name, content) {
@@ -798,7 +798,7 @@ function openMenu(from, name, content) {
     e.hidden = false;
     if (state) drawMenus();
   }
-  e.style.left = `${within(from.offsetLeft, 10, Math.max(10, innerWidth - e.offsetWidth - 10))}px`;
+  e.style.left = `${within(from.getBoundingClientRect().left, 10, Math.max(10, innerWidth - e.offsetWidth - 10))}px`;
 }
 
 /** What can be opened, and a form for a new one. */
@@ -1021,8 +1021,18 @@ $("blackout").append(symbol("blackout"));
 // Says what is wanted, so two presses in a hurry cannot cancel each other.
 $("blackout").addEventListener("click", () => run(state?.blackout ? "blackout off" : "blackout on"));
 
+parts.command.make($("desk-entry"));
+$("desk-entry").firstChild.id = "desk-input";
+$("output-state").onclick = () => openMenu($("output-state"),"",$("network"));
+let grandGesture;
+$("grand").oninput = e => {
+  grandGesture ??= newGesture();
+  send(masterLines(Number(e.target.value)),grandGesture,"master");
+};
+$("grand").onchange = () => {grandGesture = null;};
 let masterFader = null;
 function drawMaster(level) {
+  if (document.activeElement !== $("grand")) $("grand").value = level;
   $("ring").setAttribute("stroke-dasharray", `${level} 100`);
   $("master").querySelector("b").textContent = Math.round(level);
   $("master").ariaLabel = `Master, ${Math.round(level)} percent`;
@@ -1058,7 +1068,7 @@ $("zoom").append(
 );
 
 document.addEventListener("pointerdown", (event) => {
-  if (!event.target.closest(".menu, #picker, #bar")) closeAll();
+  if (!event.target.closest(".menu, #picker, #bar, #menus")) closeAll();
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") closeAll();
@@ -1080,11 +1090,24 @@ function blind() {
 
 function draw() {
   takePages();
+  const stage = state.lists.find(l=>l.chosen);
+  const position = state.timecode?.tracks.find(t=>t.position)?.position;
+  setText($("stage-now"), "On stage " + (stage?.active ? [stage.cue,stage.cue_name].filter(Boolean).join(" ") : "–"));
+  $("stage-now").title = $("stage-now").textContent;
+  setText($("manual-count"), "By hand " + state.programmer);
+  setText($("desk-tempo"), "Tempo " + Math.round(state.tempo));
+  setText($("desk-time"), "Timecode " + (position ? timecodeText(position,position.frame) : "no signal"));
+  setText($("output-state"), state.sending ? "Output: sending" : "Output: dry run");
+  const fault = [state.problem,...(state.timecode?.problems || []),...state.installed.filter(p=>p.error).map(p=>p.error)].filter(Boolean).join(". ");
+  $("desk-fault").hidden = !fault;
+  $("desk-fault").title = fault;
+  setText($("desk-fault"), fault ? "Fault: "+fault : "");
   const sent = state.sending ? "sending to lights" : "nothing is sent, dry run";
   // They lie over the cues, so it must be easy to see why the light is not as stored.
   const over = state.plugins.map(([name, n]) => `, ${name} sets ${n} value${n === 1 ? "" : "s"}`).join("");
   $("file").title = `${state.file ?? "Example show"}${over}`;
   setText($("file"), `${state.file?.split(/[\\/]/).pop() ?? "Example show"}, ${state.saved ? "" : "not saved, "}${sent}${state.freeze ? ", freeze is on" : ""}${taken()}${over}${blind()}`);
+  $("menus").firstElementChild.title = $("file").textContent;
   $("freeze").ariaPressed = state.freeze;
   $("blackout").ariaPressed = state.blackout;
   if (turn.gesture === null && performance.now() > turn.until) {
