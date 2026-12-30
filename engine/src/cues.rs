@@ -560,6 +560,30 @@ fn write_timing(out: &mut String, t: &FadeSettings) {
     ));
 }
 
+/// `number` as far after `to` as it is after `from`, so that a range of cues
+/// keeps its spacing. Nothing for what is not a cue number or is before `from`.
+pub fn number_from(number: &str, from: &str, to: &str) -> Option<String> {
+    let parsed = [number, from, to].map(|n| Number::parse(n).ok());
+    let [Some(number), Some(from), Some(to)] = parsed else {
+        return None;
+    };
+    let all = [number, from, to];
+    let places = all.iter().map(|n| n.frac.len()).max().unwrap_or(0);
+    let scaled = |n: &Number| {
+        let digits = format!("0{}{:0<places$}", n.int, n.frac);
+        digits.parse::<u128>().ok()
+    };
+    let [number, from, to] = all.each_ref().map(scaled);
+    let sum = to?.checked_add(number?.checked_sub(from?)?)?;
+    let digits = format!("{sum:0>width$}", width = places + 1);
+    let (int, frac) = digits.split_at(digits.len() - places);
+    let frac = frac.trim_end_matches('0');
+    Some(match frac {
+        "" => int.to_string(),
+        _ => format!("{int}.{frac}"),
+    })
+}
+
 fn apply(state: &mut State, cue_id: &str, cue: &Cue) {
     if cue.block {
         state.clear();
@@ -757,6 +781,26 @@ impl CueList {
             cue.number = number.to_string();
             cue.parsed = parsed;
         }
+        Ok(())
+    }
+
+    /// Add all that the cue `cue_id` of `from` holds as a new cue. What the cues
+    /// before either of them have is not looked at.
+    pub fn add_copy(
+        &mut self,
+        from: &CueList,
+        cue_id: &str,
+        new_id: &str,
+        number: &str,
+    ) -> Result<(), Error> {
+        let mut cue = from.cues.get(cue_id).ok_or(Error::UnknownCue)?.clone();
+        text(new_id, "cue id")?;
+        if self.cues.contains_key(new_id) {
+            return Err(Error::DuplicateId);
+        }
+        cue.parsed = self.check_number(number, None)?;
+        cue.number = number.to_string();
+        self.cues.insert(new_id.to_string(), cue);
         Ok(())
     }
 

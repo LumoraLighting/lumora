@@ -79,7 +79,7 @@ fn commands_run_the_demo_cues() {
 #[test]
 fn bad_commands_change_nothing() {
     let mut r = runner();
-    for bad in ["x", "go", "c", "c 9", "g 2", "b"] {
+    for bad in ["x", "gone", "c", "c 9", "g 2", "b"] {
         assert!(r.command(bad, 0).is_err(), "{bad}");
     }
     let Ok(Reply::Text(status)) = r.command("s", 0) else {
