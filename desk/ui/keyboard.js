@@ -6,8 +6,10 @@ let programShift = false;
 let programLine = "";
 // The keys of each layout: the key of the computer keyboard, what is on the key,
 // and the word that goes into the line if that is another. desk/tests/keys.rs
-// reads it, so it is JSON. `kept` has what the desk of that name is used with
-// and the browser or the system has for itself.
+// reads it, so it is JSON. Those of Eos are what ETC lists for a computer
+// keyboard with Windows: `kept` has what the browser has for itself, `also` other
+// characters for a word, `idle` the keys for what Lumora does not have, which do
+// nothing, and `numbers` the word before a line that begins with a number.
 // layouts: begin
 const LAYOUTS = {
   "lumora": { "name": "Lumora", "enter": "Please",
@@ -23,17 +25,17 @@ const LAYOUTS = {
       [["Shift+H", "Home"], ["Shift+S", "Select Last"], ["Shift+V", "Select Active"], ["Shift+E", "Select All", "Select All Of Them"]]
     ]
   },
-  "eos": { "name": "Eos", "enter": "Enter", "kept": {"Alt+G": "Ctrl+G", "Alt+C": "Ctrl+C"},
+  "eos": { "name": "Eos", "enter": "Enter", "numbers": "Chan", "kept": {"Alt+L": "Ctrl+L"},
+    "also": {"@": "At", "*": "At"}, "idle": ["E", "J", "K", "L", "P", "V", "W", "Y", "Z", ";", "'", "/", "[", "]"],
     "main": [
-      [["C", "Chan"], ["G", "Group"], ["T", "Thru"], ["Plus", "+", "Plus"], ["-", "−", "Minus"], ["PageUp", "Last"], ["PageDown", "Next"]],
-      [["A", "At"], ["F", "Full"], ["O", "Out"], ["P", "Preset"], ["E", "Effect"], ["H", "Highlight"], ["M", "Rem Dim", "Remdim"]],
-      [["Q", "Cue"], ["R", "Record"], ["U", "Update"], ["I", "Time", "Fade"], ["D", "Delay"], ["Alt+Backspace", "Clear"], ["N", "Sneak"]],
-      [["Home", "Home"], ["Z", "Undo"], ["S", "Select Last"], ["V", "Select Active"], ["L", "Select All", "Select All Of Them"]]
+      [["G", "Group"], ["T", "Thru"], ["=", "+", "Plus"], ["-", "−", "Minus"], ["PageUp", "Last"], ["PageDown", "Next"], ["C", "Copy To"]],
+      [["A", "At"], ["F", "Full"], ["O", "Out"], ["H", "Rem Dim", "Remdim"], ["\\", "Highlight"], ["N", "Sneak"], ["Home", "Home"], ["Space", "Go"]],
+      [["Q", "Cue"], ["X", "Cue Only"], ["R", "Record"], ["U", "Update"], ["I", "Time", "Fade"], ["D", "Delay"], ["Backspace", "Clear"], ["Shift+Backspace", "Clear Line", "Escape"]],
+      [["M", "Macro", "run"], ["S", "Submaster", "master"], ["B", "Block", "block"], ["Delete", "Delete", "delete"], ["Ctrl+X", "Undo"], ["Alt+L", "Select Last"], ["Ctrl+A", "Select Active"]]
     ],
     "more": [
-      [["Shift+I", "IP"], ["Shift+F", "FP"], ["Shift+C", "CP"], ["Shift+B", "BP"], ["Shift+P", "+%"], ["Shift+M", "-%"]],
-      [["Alt+G", "Go To Cue"], ["Shift+G", "Go"], ["Shift+S", "Back"], ["Shift+U", "Cue Only"], ["Shift+R", "Track"]],
-      [["Alt+C", "Copy"], ["Shift+T", "To"], ["Shift+A", "All"], ["Shift+N", "None"]]
+      [["Shift+=", "+%"], ["Shift+-", "-%"], ["Alt+I", "Intensity Palette", "IP"], ["Alt+F", "Focus Palette", "FP"], ["Alt+C", "Color Palette", "CP"], ["Alt+B", "Beam Palette", "BP"]],
+      [["Alt+P", "Preset"], ["Alt+E", "Effect"], ["Ctrl+G", "Go To Cue"], ["Ctrl+Space", "Stop / Back", "Back"], ["Alt+Shift+E", "Stop Effect", "stop"], ["Ctrl+Alt+P", "Capture", "capture"]]
     ]
   },
   "ma3": { "name": "MA3", "enter": "Please",
@@ -128,15 +130,24 @@ function programClear() {
   };
   decide();
 }
+// Go and Back of Eos, too, are done when they are pressed.
+const AT_ONCE = ["Highlight", "Remdim", "Go", "Back"];
+// Commands of the desk that are written in small letters, and what follows them.
+const SMALL = /^(run|master|block|delete|stop|capture)\b/;
 function programKey(word) {
   if (clearWaits) return void clearWaits.push(word);
+  // One key of Eos for both words of a copy.
+  if (word === "Copy To") word = /\bCopy\b/.test(programLine) ? "To" : "Copy";
   if (word === "Clear") {
     programClear();
-  } else if (word === "Highlight" || word === "Remdim") {
+  } else if (AT_ONCE.includes(word)) {
     // These turn at once, and leave the line.
     ask(word);
   } else if (word === "Please") {
-    const line = programLine.trim();
+    let line = programLine.trim();
+    const { numbers } = LAYOUTS[layoutName()];
+    if (numbers && /^[0-9]/.test(line)) line = `${numbers} ${line}`;
+    if (SMALL.test(line)) line = line.toLowerCase();
     if (line) ask(line);
     programLine = "";
   } else if (word === "Backspace") {
@@ -153,24 +164,39 @@ function programKey(word) {
   drawProgramKeys();
 }
 function programPhysical(event) {
-  if (event.ctrlKey || event.metaKey || event.isComposing) return false;
+  if (event.metaKey || event.isComposing) return false;
   const target = event.target;
   const typing = target instanceof Element && target.matches("input, textarea, select, [contenteditable=true]");
-  if (event.key === programSwitch() && !event.altKey && !typing) {
+  if (event.key === programSwitch() && !event.altKey && !event.ctrlKey && !typing) {
     if (!event.repeat) toggleProgramKeys();
     return true;
   }
   if (!programKeys || typing || document.querySelector(".editing")) return false;
   const key = event.key;
   const special = { Enter: "Please", Backspace: "Backspace", Escape: "Escape", "+": "Plus", "-": "Minus" };
-  const name = keyName(event);
-  if (name && wanted(target, name)) return false;
+  const name = programName(event);
+  if (!name || wanted(target, name)) return false;
+  const { idle = [], also = {} } = LAYOUTS[layoutName()];
+  if (idle.includes(name)) return true;
   const [, label, other] = layoutKeys().find(([k]) => k === name) ?? [];
   let word = other ?? label;
-  if (!word && !event.altKey) word = special[key] || (/^[0-9.]$/.test(key) ? key : undefined);
+  if (!word && !event.ctrlKey && !event.altKey) {
+    word = also[key] ?? special[key] ?? (/^[0-9.]$/.test(key) ? key : undefined);
+  }
   if (!word) return false;
   if (!event.repeat || word === "Backspace") programKey(word);
   return true;
+}
+/** As `keyName`, but a sign is known by what it writes. */
+function programName(event) {
+  const { key, code, shiftKey, ctrlKey, altKey } = event;
+  // Some keyboards need AltGr for it.
+  if (key === "\\") return key;
+  if (shiftKey && !ctrlKey && !altKey) {
+    if (code === "Equal" && (key === "+" || key === "=")) return "Shift+=";
+    if (code === "Minus" && (key === "_" || key === "-")) return "Shift+-";
+  }
+  return keyName(event);
 }
 function fillLayout(box, name) {
   const { main, more, enter, kept = {} } = LAYOUTS[name];
@@ -210,7 +236,8 @@ function programKeyboard(body) {
   const control = make("div", "program-row");
   control.append(shift, button("Backspace", () => programKey("Backspace")),
     button("Escape", () => programKey("Escape")), button("Please", () => programKey("Please"), "program-please"));
-  box.append(top, display, make("div", "program-main"), make("div", "program-more"), numbers, control, make("p", "program-kept"));
+  top.append(make("span", "program-kept"));
+  box.append(top, display, make("div", "program-main"), make("div", "program-more"), numbers, control);
   fillLayout(box, layoutName());
   body.append(box);
   drawProgramKeys();

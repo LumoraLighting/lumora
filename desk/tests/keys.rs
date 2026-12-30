@@ -175,7 +175,14 @@ fn entries(layout: &serde_json::Value) -> Vec<Vec<&str>> {
 }
 
 /// A line with each word of a layout.
-const LINES: [(&str, &str); 49] = [
+const LINES: [(&str, &str); 56] = [
+    ("Copy To", "Copy Cue 1 To 5"),
+    ("run", "run 1"),
+    ("master", "master 1 50"),
+    ("block", "block 1"),
+    ("delete", "delete cue 2"),
+    ("stop", "stop"),
+    ("capture", "capture"),
     ("Clear", "clear"),
     ("Fixture", "Fixture 1"),
     ("Chan", "Chan 1"),
@@ -240,8 +247,79 @@ const MORE_LINES: [(&str, &str); 9] = [
 /// `Mode Absolute` comes after a palette.
 const MODE: &str = "Palette Color 1 Mode Absolute";
 
+/// What ETC lists in "Eos Windows and macOS Keyboard Shortcuts", in the column
+/// for Windows, for what Lumora has: the key and the word, with the name in the
+/// list behind.
+const EOS: [(&str, &str); 42] = [
+    ("G", "Group"),                // Group
+    ("T", "Thru"),                 // Thru
+    ("=", "Plus"),                 // + (Plus)
+    ("-", "Minus"),                // - (Minus)
+    ("PageUp", "Last"),            // Last
+    ("PageDown", "Next"),          // Next
+    ("C", "Copy To"),              // Copy To
+    ("A", "At"),                   // At
+    ("F", "Full"),                 // Full
+    ("O", "Out"),                  // Out
+    ("H", "Remdim"),               // Rem Dim
+    ("\\", "Highlight"),           // Highlight
+    ("N", "Sneak"),                // Sneak
+    ("Home", "Home"),              // Home
+    ("Space", "Go"),               // Go
+    ("Q", "Cue"),                  // Cue
+    ("X", "Cue Only"),             // Cue Only / Track
+    ("R", "Record"),               // Record
+    ("U", "Update"),               // Update
+    ("I", "Fade"),                 // Time
+    ("D", "Delay"),                // Delay
+    ("Backspace", "Clear"),        // Clear
+    ("Shift+Backspace", "Escape"), // Clear Command Line
+    ("M", "run"),                  // Macro
+    ("S", "master"),               // Submaster
+    ("B", "block"),                // Block
+    ("Delete", "delete"),          // Delete
+    ("Ctrl+X", "Undo"),            // Undo
+    ("Alt+L", "Select Last"),      // Select Last, Control+L in the list
+    ("Ctrl+A", "Select Active"),   // Select Active
+    ("Shift+=", "+%"),             // +% (Plus Percent)
+    ("Shift+-", "-%"),             // -% (Minus Percent)
+    ("Alt+I", "IP"),               // Intensity Palette
+    ("Alt+F", "FP"),               // Focus Palette
+    ("Alt+C", "CP"),               // Color Palette
+    ("Alt+B", "BP"),               // Beam Palette
+    ("Alt+P", "Preset"),           // Preset
+    ("Alt+E", "Effect"),           // Effect
+    ("Ctrl+G", "Go To Cue"),       // Go To Cue
+    ("Ctrl+Space", "Back"),        // Stop / Back
+    ("Alt+Shift+E", "stop"),       // Stop Effect
+    ("Ctrl+Alt+P", "capture"),     // Capture
+];
+/// The browser has Control+L for itself.
+const EOS_KEPT: (&str, &str) = ("Alt+L", "Ctrl+L");
+/// Recall From, Trace, Mark, Label, Part, Fader Page, Fan, About, Shift, Patch,
+/// Filter, the slash and Workspace: what these do is not done by a key here.
+const EOS_IDLE: [&str; 14] = [
+    "E", "J", "K", "L", "P", "V", "W", "Y", "Z", ";", "'", "/", "[", "]",
+];
+
+#[test]
+fn the_eos_layout_has_the_keys_of_the_manual() {
+    let layouts = layouts();
+    let eos = &layouts["eos"];
+    let found: std::collections::BTreeSet<_> = entries(eos)
+        .iter()
+        .map(|e| (e[0], e[e.len() - 1]))
+        .collect();
+    assert_eq!(found, EOS.into_iter().collect());
+    assert_eq!(eos["kept"], serde_json::json!({ EOS_KEPT.0: EOS_KEPT.1 }));
+    assert_eq!(eos["idle"], serde_json::json!(EOS_IDLE));
+    assert_eq!(eos["also"], serde_json::json!({ "@": "At", "*": "At" }));
+    // A number alone is a channel.
+    assert_eq!(eos["numbers"], "Chan");
+}
+
 /// So that each of the lines has what it works on.
-const READY: [&str; 14] = [
+const READY: [&str; 19] = [
     "g",
     "g",
     "f all",
@@ -255,6 +333,11 @@ const READY: [&str; 14] = [
     "Store Palette Position 1",
     "Store Palette Beam 1",
     "effect 1 new focus",
+    "effect 1",
+    "record",
+    "dimmer 50",
+    "macro 1 Test",
+    "submaster House",
     "next",
 ];
 
@@ -267,6 +350,10 @@ fn each_layout_names_words_that_exist_and_has_no_key_twice() {
         for entry in entries(layout) {
             let (key, word) = (entry[0], entry[entry.len() - 1]);
             assert!(keys.insert(key), "{name}: {key} twice");
+            // It takes the line away, and sends none.
+            if word == "Escape" {
+                continue;
+            }
             let line = match word {
                 "Mode" | "Absolute" => MODE,
                 _ => {
@@ -283,7 +370,12 @@ fn each_layout_names_words_that_exist_and_has_no_key_twice() {
                     .windows(word.len())
                     .any(|w| w.iter().zip(&word).all(|(a, b)| a.eq_ignore_ascii_case(b)))
             };
-            assert!(has(line), "{name}: {line} is without {word}");
+            // `Copy To` is one key of Eos for two words.
+            let there = match word {
+                "Copy To" => line.starts_with("Copy ") && line.contains(" To "),
+                _ => has(line),
+            };
+            assert!(there, "{name}: {line} is without {word}");
             let mut r = show();
             for before in READY {
                 say(&mut r, before);

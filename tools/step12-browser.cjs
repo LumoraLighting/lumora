@@ -139,6 +139,40 @@ async function main() {
       assert.equal(levels(n).pan, 26214);
       assert.equal(levels(n).zoom, 52428);
     }
+    // Clear takes away the last word only, and sends nothing.
+    const line = () => page.locator(".program-keyboard output").textContent();
+    let sent = 0;
+    page.on("request", r => { if (r.url().endsWith("/command")) sent++; });
+    await page.evaluate(() => document.activeElement?.blur());
+    for (const k of ["F", "1", "T", "4"]) await page.keyboard.press(k);
+    assert.equal(await line(), "Fixture 1 Thru 4");
+    await page.keyboard.press("X");
+    assert.equal(await line(), "Fixture 1 Thru");
+    await page.locator(".program-main button[data-word=Clear]").click();
+    assert.equal(await line(), "Fixture 1");
+    await page.waitForTimeout(500);
+    assert.equal(sent, 0);
+    await page.keyboard.press("Escape");
+    // All of each layout is in the part of 720 by 340 that saved pages have.
+    for (const layout of ["lumora", "eos", "ma3"]) {
+      await page.locator(".program-keyboard select").selectOption(layout);
+      for (const layer of ["first", "second"]) {
+        const over = await page.locator(".program-keyboard").evaluate(box => {
+          const body = box.parentElement;
+          const wide = [...box.querySelectorAll("button")].filter(b => b.scrollWidth > b.clientWidth);
+          return [body.scrollHeight - body.clientHeight, ...wide.map(b => b.textContent)];
+        });
+        assert.deepEqual(over, [0], `${layout}, ${layer} layer`);
+        await page.locator(".program-shift").click();
+      }
+    }
+    // Backspace takes away a word there too, and is Clear in Eos.
+    await page.locator(".program-keyboard select").selectOption("eos");
+    for (const k of ["1", "T", "4"]) await page.keyboard.press(k);
+    await page.keyboard.press("Backspace");
+    assert.equal(await line(), "1 Thru");
+    assert.equal(sent, 0);
+    await page.keyboard.press("Escape");
     assert.deepEqual(errors, []);
     assert.equal(v.sending, false);
     console.log("Step 12 browser smoke test passed.");
