@@ -1075,6 +1075,15 @@ fn preset_level(show: &Show, sources: &Sources, id: &str, attribute: &str) -> li
     }
 }
 
+/// On how many attributes of units a preview has something.
+fn edited(draft: &Values) -> usize {
+    let plain = |(unit, name): &Key| {
+        let attribute = effects::split(name).map_or(name.as_str(), |(a, _)| a);
+        (unit.clone(), attribute.to_string())
+    };
+    draft.keys().map(plain).collect::<BTreeSet<_>>().len()
+}
+
 /// What is said when effects do not all fit.
 pub(crate) fn too_many_levels() -> String {
     format!(
@@ -2562,6 +2571,9 @@ pub struct Editor {
     /// While a user on the network works, the programmer of the person at the
     /// computer. `state.hand` is then that of the user, or 0 for none.
     desk_hand: Option<u64>,
+    /// Whether [`Editor::edit`] only changes the state, see
+    /// [`Editor::delegate_effect`].
+    scratch: bool,
     delegations: crate::delegation::Delegations,
     desk_contexts: BTreeMap<u64, Place>,
     /// Editing context of inactive programmers of the current operator.
@@ -3243,6 +3255,7 @@ impl Editor {
             recording: None,
             desk_hand: None,
             delegations: Default::default(),
+            scratch: false,
             desk_contexts: BTreeMap::new(),
             places: BTreeMap::new(),
             limits: None,
@@ -5296,7 +5309,7 @@ impl Editor {
             {
                 return Err(blocked());
             }
-            if after.touched.iter().any(|key| r.keys.contains(key)) {
+            if after.touched.iter().any(|key| r.covers(key)) {
                 return Err(blocked());
             }
             for n in before
@@ -5313,14 +5326,14 @@ impl Editor {
                 }
                 // A competing source already holding any leased key cannot be
                 // promoted/paused mid-assignment. Unrelated programmers remain free.
-                let affecting = |h: Option<&Hand>| {
-                    h.is_some_and(|h| h.values.keys().any(|k| r.keys.contains(k)))
-                };
+                let affecting =
+                    |h: Option<&Hand>| h.is_some_and(|h| h.values.keys().any(|k| r.covers(k)));
                 let mix = |h: Option<&Hand>| h.map(|h| (h.on, h.priority, h.since));
                 if (affecting(was) || affecting(is)) && mix(was) != mix(is) {
                     return Err(blocked());
                 }
-                for key in &r.keys {
+                let held = was.into_iter().chain(is).flat_map(|h| h.values.keys());
+                for key in held.filter(|k| r.covers(k)) {
                     if was.and_then(|h| h.values.get(key)) != is.and_then(|h| h.values.get(key)) {
                         return Err(blocked());
                     }
@@ -5419,6 +5432,7 @@ impl Editor {
             draft: Values::new(),
             edited: 0,
             taken: BTreeSet::new(),
+            removed: BTreeSet::new(),
             asked: self.made.clone(),
         };
         self.delegations.active.insert(id.clone(), request);
@@ -5566,16 +5580,119 @@ impl Editor {
             .get_mut(id)
             .ok_or("assignment gone")?;
         request.draft.extend(changes);
-        request.edited = request.draft.len();
+        request.edited = edited(&request.draft);
         self.revision += 1;
         Ok(format!("designer assignment {id} preview"))
+    }
+
+    /// The programmer that an assignment came from.
+    pub(crate) fn delegate_origin(&self, id: &str) -> Option<u64> {
+        self.delegations.active.get(id).map(|r| r.hand)
+    }
+
+    /// `delegate effect ID` and the words of an effect command. It is run on a
+    /// copy of the programmer that the assignment came from, with its preview
+    /// and only what is assigned, and what it changes there goes in the
+    /// preview. `running` is as for that programmer.
+    pub(crate) fn delegate_effect(
+        &mut self,
+        id: &str,
+        word: &str,
+        rest: &str,
+        running: &Running,
+    ) -> Result<String, String> {
+        let r = self
+            .delegations
+            .active
+            .get(id)
+            .ok_or("no pending assignment")?;
+        if !self.delegate_recipient(r) {
+            return Err("only the assigned designer may edit".into());
+        }
+        let mut running = running.clone();
+        running.retain(|key, _| r.covers(key));
+        let mut state = self.state.clone();
+        state.hand = r.hand;
+        state.touched.clear();
+        let hand = state.hands.0.get_mut(&r.hand);
+        let values = Arc::make_mut(&mut hand.ok_or("origin programmer gone")?.values);
+        values.extend(r.draft.clone());
+        values.retain(|k, _| r.covers(k) && !r.removed.contains(k));
+        let before = values.clone();
+        let hand = r.hand;
+
+        let selection = std::mem::replace(&mut self.selection, r.selection.clone());
+        let reference = self.reference.take();
+        let own = std::mem::replace(&mut self.state, state);
+        self.scratch = true;
+        let reply = self.command(word, rest, &running);
+        self.scratch = false;
+        let mut after = std::mem::replace(&mut self.state, own);
+        self.selection = selection;
+        self.reference = reference;
+        let reply = reply.ok_or("that is no effect command")??;
+
+        if after.show != self.state.show {
+            return Err("an assignment cannot change the effects of the library".into());
+        }
+        let values = after.hands.0.remove(&hand);
+        let values = values.ok_or("origin programmer gone")?.values;
+        let mut put = std::mem::take(&mut after.touched);
+        let changed = values.iter().filter(|(k, e)| before.get(*k) != Some(*e));
+        put.extend(changed.map(|(k, _)| k.clone()));
+        put.retain(|k| values.contains_key(k));
+        let gone = before.keys().filter(|k| !values.contains_key(*k));
+        let gone: Vec<Key> = gone.cloned().collect();
+        let r = self
+            .delegations
+            .active
+            .get(id)
+            .ok_or("no pending assignment")?;
+        let effect = |k: &&Key| r.covers(k) && effects::split(&k.1).is_some();
+        if !put.iter().chain(&gone).all(|k| effect(&k)) {
+            return Err("attribute is outside the assigned scope".into());
+        }
+        if self
+            .bound(&self.state.show)
+            .is_some_and(|b| put.iter().chain(&gone).any(|k| !b.allows(k)))
+        {
+            return Err(self.deny("the delegated values"));
+        }
+        let r = self
+            .delegations
+            .active
+            .get_mut(id)
+            .ok_or("assignment gone")?;
+        for key in &put {
+            r.removed.remove(key);
+            r.draft.insert(key.clone(), values[key].clone());
+        }
+        for key in gone {
+            let Some((attribute, param)) = effects::split(&key.1) else {
+                continue;
+            };
+            let value = param.unset(attribute);
+            let entry = Entry {
+                value,
+                preset: None,
+            };
+            r.draft.insert(key.clone(), entry);
+            r.removed.insert(key);
+        }
+        r.edited = edited(&r.draft);
+        // What is set again goes over a cue that has taken it.
+        put.retain(|k| self.holders(k).first().is_some_and(|(n, ..)| *n == hand));
+        self.put.extend(put);
+        self.revision += 1;
+        Ok(format!("designer assignment {id} preview: {reply}"))
     }
 
     /// Note what cues have now of the pending assignments.
     pub(crate) fn delegate_passed(&mut self, passed: &[Key]) {
         for r in self.delegations.active.values_mut() {
-            let had = passed.iter().filter(|k| r.keys.contains(*k));
-            r.taken.extend(had.cloned());
+            let had = passed.iter().filter(|k| r.covers(k)).cloned();
+            let had: Vec<Key> = had.collect();
+            r.taken.extend(had);
         }
     }
 
@@ -5605,7 +5722,21 @@ impl Editor {
             .remove(id)
             .ok_or("assignment gone")?;
         if done {
-            let draft = request.draft.clone();
+            let mut draft = request.draft.clone();
+            // What nothing was set to is taken out, unless a cue has had what
+            // stops an effect or an offset since.
+            let gone: Vec<Key> = request
+                .removed
+                .iter()
+                .filter(|key| {
+                    let stops = effects::split(&key.1)
+                        .is_some_and(|(_, p)| matches!(p, Param::Amount | Param::Offset));
+                    !(stops && request.taken.contains(*key))
+                })
+                .cloned()
+                .collect();
+            draft.retain(|key, _| !gone.contains(key));
+            let seen: Vec<Key> = seen.into_iter().filter(|k| !gone.contains(k)).collect();
             let hand = request.hand;
             // Do not touch the designer's current programmer, selection or cue list.
             // What is returned is the newest, also where a cue has taken the
@@ -5616,7 +5747,9 @@ impl Editor {
             self.on_behalf = Some(asked);
             let result = self.edit(|s, _, _| {
                 let h = s.hands.0.get_mut(&hand).ok_or("origin programmer gone")?;
-                Arc::make_mut(&mut h.values).extend(draft);
+                let values = Arc::make_mut(&mut h.values);
+                values.retain(|key, _| !gone.contains(key));
+                values.extend(draft);
                 Ok(String::new())
             });
             self.on_behalf = None;
@@ -8352,6 +8485,11 @@ impl Editor {
         let mut new = self.state.clone();
         let units: Vec<String> = self.units.values().cloned().collect();
         let reply = change(&mut new, &self.selection, &units)?;
+        // The state is a copy, and the caller takes what it needs of it.
+        if self.scratch {
+            self.state = new;
+            return Ok(reply);
+        }
         if let Some(group) = &self.reference {
             let same_recipes = new.hands.0.get(&new.hand).map(|h| &h.recipes)
                 == self.state.hands.0.get(&self.state.hand).map(|h| &h.recipes);

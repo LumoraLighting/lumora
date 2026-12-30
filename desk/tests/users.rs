@@ -2154,6 +2154,7 @@ fn a_restart_during_a_preview_keeps_each_programmer_and_no_preview() {
     for line in ["cyan 90", "magenta 20", "yellow 50"] {
         design(&mut r, &format!("delegate set {id} {line}"));
     }
+    effect(&mut r, id, "wave yellow 100").unwrap();
     assert_ne!(r.view(0).unwrap()["units"], levels);
     let show = r.show();
     drop(r);
@@ -2317,5 +2318,169 @@ fn returns_to_two_users_in_one_movement_are_two_undo_steps() {
     for owner in ["Bo", "Kim"] {
         run(&mut r, owner, &["undo"]).unwrap();
     }
+    assert_eq!(all_values(&r), before);
+}
+
+/// Cyan of fixture 1 in percent, at eight moments of a second. Each call is a
+/// later second, as an effect moves only as time does.
+fn wave_of(r: &mut Runner) -> Vec<u64> {
+    static SECOND: AtomicU64 = AtomicU64::new(3600);
+    let second = SECOND.fetch_add(1, Ordering::Relaxed) as i64;
+    let at = |k: i64| {
+        let now = second * 1_000_000 + k * 125_000 + 10_000;
+        r.tick(now).unwrap();
+        let view = r.view(now).unwrap();
+        (view["units"][0]["levels"]["cyan"].as_u64().unwrap() * 100 + 32767) / 65535
+    };
+    (0..8).map(at).collect()
+}
+
+fn effect(r: &mut Runner, id: &str, words: &str) -> Result<String, String> {
+    let lines = [format!("delegate effect {id} {words}")];
+    r.work_as("Designer", at("Designer"), Right::Look, None, &lines)
+}
+
+fn moves(samples: &[u64]) -> bool {
+    samples.iter().any(|v| *v != samples[0])
+}
+
+#[test]
+fn a_designer_makes_changes_and_stops_effects_until_done() {
+    let (mut r, id) = delegated_over_cue("effects");
+    let before = all_values(&r);
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+
+    effect(&mut r, &id, "wave cyan 100").unwrap();
+    effect(&mut r, &id, "speed 60").unwrap();
+    let wave = wave_of(&mut r);
+    assert!(moves(&wave), "{wave:?}");
+    // A preview is in no programmer yet.
+    assert_eq!(all_values(&r), before);
+
+    effect(&mut r, &id, "steps cyan 100 0").unwrap();
+    let steps = wave_of(&mut r);
+    assert!(moves(&steps) && steps.iter().all(|v| [0, 100].contains(v)));
+    effect(&mut r, &id, "speed 120").unwrap();
+    let faster = wave_of(&mut r);
+    assert_eq!(faster[..4], faster[4..]);
+    assert_ne!(faster, steps);
+
+    effect(&mut r, &id, "stop").unwrap();
+    assert_eq!(wave_of(&mut r), [10; 8]);
+    assert!(effect(&mut r, &id, "speed 60").is_err());
+
+    // Only what is assigned, and nothing of the library.
+    for words in [
+        "wave dimmer 100",
+        "circle 50",
+        "steps dimmer 100 0",
+        "random cyan 0 100",
+        "effect 1 new linear cyan",
+    ] {
+        assert!(effect(&mut r, &id, words).is_err(), "{words}");
+    }
+    let now: Value = serde_json::from_str(&r.show()).unwrap();
+    assert_eq!(now["effects"], show["effects"]);
+    assert_eq!(all_values(&r), before);
+    // Nor can the operator, meanwhile.
+    assert!(run(&mut r, "Kim", &["wave cyan 50"]).is_err());
+
+    // Done gives it back, and the light goes on as it was.
+    effect(&mut r, &id, "wave cyan 100").unwrap();
+    effect(&mut r, &id, "speed 60").unwrap();
+    let preview = wave_of(&mut r);
+    assert!(moves(&preview));
+    design(&mut r, &format!("delegate done {id}"));
+    assert_eq!(wave_of(&mut r), preview);
+    assert_ne!(all_values(&r), before);
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(all_values(&r), before);
+    assert_eq!(wave_of(&mut r), [10; 8]);
+}
+
+/// [`delegated_over_cue`], with a wave of Kim's on cyan since before.
+fn delegated_wave(name: &str) -> (Runner, String) {
+    let (mut r, id) = delegated_over_cue(name);
+    run(&mut r, "Kim", &[&format!("delegate cancel {id}")]).unwrap();
+    run(&mut r, "Kim", &["wave cyan 100", "speed 60"]).unwrap();
+    let delegate = "Fixture 1 Color Delegate To Designer Please";
+    run(&mut r, "Kim", &[delegate]).unwrap();
+    let id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+    (r, id.as_str().unwrap().to_string())
+}
+
+#[test]
+fn a_designer_stops_an_effect_of_the_operator_without_a_jump() {
+    for done in [false, true] {
+        let (mut r, id) = delegated_wave(&format!("effect-stop-{done}"));
+        let before = all_values(&r);
+        let wave = wave_of(&mut r);
+        assert!(moves(&wave));
+        effect(&mut r, &id, "stop").unwrap();
+        let stopped = wave_of(&mut r);
+        assert_eq!(stopped, [10; 8]);
+        if done {
+            design(&mut r, &format!("delegate done {id}"));
+            assert_eq!(wave_of(&mut r), stopped);
+            // As `stop` of the operator, which takes the effect out.
+            let left = serde_json::to_string(&all_values(&r)).unwrap();
+            assert!(!left.contains("cyan."), "{left}");
+            run(&mut r, "Kim", &["undo"]).unwrap();
+        } else {
+            design(&mut r, &format!("delegate cancel {id}"));
+        }
+        assert_eq!(all_values(&r), before);
+        assert_eq!(wave_of(&mut r), wave);
+    }
+}
+
+#[test]
+fn a_cancelled_effect_leaves_the_light_to_a_cue() {
+    // A cue of levels, and one with an effect of its own.
+    for with_effect in [false, true] {
+        let (mut r, id) = delegated_over_cue(&format!("effect-cue-{with_effect}"));
+        if with_effect {
+            run(&mut r, "Kim", &[&format!("delegate cancel {id}"), "clear"]).unwrap();
+            let cue = ["Fixture 1", "cyan 50", "steps cyan 60 40", "speed 60"];
+            run(&mut r, "Bo", &cue).unwrap();
+            run(&mut r, "Bo", &["Store Cue 2", "clear"]).unwrap();
+            run(&mut r, "Kim", &["Fixture 1", "cyan 10"]).unwrap();
+            let delegate = "Fixture 1 Color Delegate To Designer Please";
+            run(&mut r, "Kim", &[delegate]).unwrap();
+        }
+        let id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+        let id = id.as_str().unwrap();
+        effect(&mut r, id, "wave cyan 100").unwrap();
+        effect(&mut r, id, "speed 60").unwrap();
+        go(&mut r);
+        if with_effect {
+            go(&mut r);
+        }
+        design(&mut r, &format!("delegate cancel {id}"));
+        let left = wave_of(&mut r);
+        match with_effect {
+            true => assert!(
+                moves(&left) && left.iter().all(|v| [40, 60].contains(v)),
+                "{left:?}"
+            ),
+            false => assert_eq!(left, [50; 8]),
+        }
+    }
+}
+
+#[test]
+fn a_designer_puts_a_library_effect_on_what_was_given() {
+    let (mut r, id) = delegated_over_cue("effect-library");
+    run(&mut r, "Bo", &["effect 1 new linear cyan"]).unwrap();
+    let before = all_values(&r);
+    effect(&mut r, &id, "effect 1").unwrap();
+    assert!(moves(&wave_of(&mut r)));
+    effect(&mut r, &id, "effect size 50").unwrap();
+    effect(&mut r, &id, "effect off").unwrap();
+    assert_eq!(wave_of(&mut r), [10; 8]);
+    effect(&mut r, &id, "effect 1").unwrap();
+    assert!(moves(&wave_of(&mut r)));
+    design(&mut r, &format!("delegate cancel {id}"));
+    assert_eq!(wave_of(&mut r), [10; 8]);
     assert_eq!(all_values(&r), before);
 }
