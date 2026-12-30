@@ -40,7 +40,7 @@
   <label>Go to frame <input id="frameInput" type="number" min="0" step="1" value="0"></label><button id="goFrame">Go</button></div>
 <div class="row"><label>Follow Lumora timeline <select id="timeline"><option value="">Select timeline</option></select></label><button id="follow">Follow</button><button id="detach" disabled>Detach</button><span id="sync"></span></div>
 <div class="row"><button id="prepareAudio" disabled>Prepare sample-aligned audio</button><button id="leaveAudio" disabled>Leave prepared audio</button><span id="audioMode" role="status">Reference playback · default output</span></div>
-<details><summary>Rehearsal notes</summary><div class="row"><input id="note" aria-label="Rehearsal note" maxlength="120" placeholder="Note at current position"><button id="mark">Add mark</button></div><div id="notes"></div></details>
+<details><summary>Rehearsal notes</summary><div class="row"><input id="note" aria-label="Rehearsal note" maxlength="120" placeholder="Note at current position"><button id="mark">Add mark</button><button id="rangeMark">Start range</button><button id="cancelRange" hidden>Cancel range</button><output id="rangeStart" aria-live="polite"></output></div><div id="notes"></div></details>
 <details><summary>OTIO interchange (metadata only)</summary>
   <div class="row"><button id="exportOtio">Create OTIO JSON</button><button id="importOtio">Apply matching OTIO clips</button><label>Open OTIO JSON <input id="otioFile" type="file" accept=".otio,.json,application/json"></label></div>
   <textarea id="otioText" aria-label="OTIO JSON" placeholder="Copy exported text into an .otio file, or paste supported OTIO JSON here. Select corresponding media locally before applying."></textarea>
@@ -157,18 +157,23 @@ function validFades(fadeIn,fadeOut,length=86400){
   return [fadeIn,fadeOut,length].every(Number.isFinite)&&fadeIn>=0&&fadeOut>=0&&
     fadeIn<=86400&&fadeOut<=86400&&length>0&&fadeIn+fadeOut<=length+1e-9;
 }
-function fadeLevel(elapsed,length,fadeIn=0,fadeOut=0){
-  if(!validFades(fadeIn,fadeOut,length)||!Number.isFinite(elapsed)||elapsed<0||elapsed>length)return 0;
-  return Math.max(0,Math.min(1,fadeIn?elapsed/fadeIn:1,fadeOut?(length-elapsed)/fadeOut:1));
+const validCurve=curve=>curve==="linear"||curve==="equal-power";
+const curveLevel=(fraction,curve)=>curve==="equal-power"?Math.sin(Math.PI/2*fraction):fraction;
+function fadeLevel(elapsed,length,fadeIn=0,fadeOut=0,inCurve="linear",outCurve="linear"){
+  if(!validFades(fadeIn,fadeOut,length)||!validCurve(inCurve)||!validCurve(outCurve)||!Number.isFinite(elapsed)||elapsed<0||elapsed>length)return 0;
+  return Math.min(curveLevel(Math.min(1,fadeIn?elapsed/fadeIn:1),inCurve),curveLevel(Math.min(1,fadeOut?(length-elapsed)/fadeOut:1),outCurve));
 }
 // Absolute AudioContext times; seeking into either fade starts at its exact
 // level. The source playback rate also scales the duration of the envelope.
-function fadePlan(elapsed,length,fadeIn,fadeOut,rate,when){
-  if(!validFades(fadeIn,fadeOut,length)||![elapsed,rate,when].every(Number.isFinite)||elapsed<0||elapsed>=length||rate<.25||rate>2)return null;
-  const points=[{at:when,level:fadeLevel(elapsed,length,fadeIn,fadeOut)}];
+function fadePlan(elapsed,length,fadeIn,fadeOut,rate,when,inCurve="linear",outCurve="linear"){
+  if(!validFades(fadeIn,fadeOut,length)||!validCurve(inCurve)||!validCurve(outCurve)||![elapsed,rate,when].every(Number.isFinite)||elapsed<0||elapsed>=length||rate<.25||rate>2)return null;
+  const points=[{at:when,level:fadeLevel(elapsed,length,fadeIn,fadeOut,inCurve,outCurve)}];
   const add=(end,level)=>{if(end>elapsed&&(!points.length||when+(end-elapsed)/rate>points.at(-1).at))points.push({at:when+(end-elapsed)/rate,level});};
-  if(fadeIn)add(fadeIn,1);
-  if(fadeOut){add(length-fadeOut,1);add(length,0);}
+  // Bounded 32-segment ramps approximate equal-power to <0.001 gain error.
+  if(fadeIn){const n=inCurve==="equal-power"?32:1;
+    for(let i=1;i<=n;i++)add(fadeIn*i/n,curveLevel(i/n,inCurve));}
+  if(fadeOut){add(length-fadeOut,1);const n=outCurve==="equal-power"?32:1;
+    for(let i=1;i<=n;i++)add(length-fadeOut+fadeOut*i/n,curveLevel(1-i/n,outCurve));}
   return points;
 }
 // Trim at the playhead without shifting surviving source samples on the
@@ -190,12 +195,22 @@ function scheduleClip(position,offset,duration,trimIn,trimOut,rate,when){
   if(left<=0)return null;
   return {when:when+Math.max(0,offset-position)/rate,source:r.start+elapsed,length:left};
 }
+// Source channel order -> one-based destination; 0 intentionally disconnects.
+function validRouteMap(map){
+  return Array.isArray(map)&&map.length>=1&&map.length<=8&&map.every(v=>Number.isInteger(v)&&v>=0&&v<=16)&&map.some(v=>v>0)&&new Set(map.filter(v=>v>0)).size===map.filter(v=>v>0).length;
+}
+function channelRoutes(t){
+  if(!Number.isInteger(t.route)||t.route<1||t.route>16||!Number.isInteger(t.channels)||t.channels<1||t.channels>8)return null;
+  if(t.routeMap!=null)return validRouteMap(t.routeMap)&&t.routeMap.length===t.channels?[...t.routeMap]:null;
+  const map=Array.from({length:t.channels},(_,i)=>t.route+i);
+  return map.every(v=>v<=16)?map:null;
+}
 function outputChannels(tracks,maxChannelCount){
   if(!Number.isInteger(maxChannelCount)||maxChannelCount<1)return null;
   let needed=1;
   for(const t of tracks){
-    if(!Number.isInteger(t.route)||t.route<1||!Number.isInteger(t.channels)||t.channels<1||t.channels>8)return null;
-    needed=Math.max(needed,t.route+t.channels-1);
+    const map=channelRoutes(t);if(!map)return null;
+    needed=Math.max(needed,...map);
   }
   return needed<=Math.min(maxChannelCount,16)?Math.max(Math.min(2,maxChannelCount),needed):null;
 }
@@ -321,6 +336,7 @@ function laneRelationships(list){
         current.end<=prev.end+eps||
         Math.abs(prev.clip.fadeOut-overlap)>eps||
         Math.abs(current.clip.fadeIn-overlap)>eps||
+        (prev.clip.fadeOutCurve??"linear")!==(current.clip.fadeInCurve??"linear")||
         !Number.isFinite(prev.clip.fadeOut)||!Number.isFinite(current.clip.fadeIn)||
         list.slice(0,i-1).some(v=>v.end!==null&&v.end>current.start+eps))return false;
     }else if(overlap>1e-9)return false;
@@ -348,6 +364,12 @@ function appendOffset(clips,lane){
   const end=plan.get(lane)?.at(-1)?.end??0;
   return end<=86400?end:null;
 }
+// A rehearsal annotation is a point or an explicit bounded time range.
+function checkedNote(n){
+  if(!n||!Number.isFinite(n.at)||n.at<0||n.at>172800||typeof n.text!=="string"||!n.text.trim()||n.text.length>120)return null;
+  if(n.end!==undefined&&(!Number.isFinite(n.end)||n.end<=n.at||n.end>172800))return null;
+  return {at:n.at,text:n.text,...(n.end===undefined?{}:{end:n.end})};
+}
 // Arrangement metadata only: no file path, byte buffer, object URL or play state.
 function checkedLayout(value){
   if(!value||typeof value!=="object"||!Array.isArray(value.tracks)||value.tracks.length>8
@@ -363,6 +385,10 @@ function checkedLayout(value){
     if(!Number.isFinite(trimIn)||trimIn<0||trimIn>86400||(trimOut!==null&&(!Number.isFinite(trimOut)||trimOut<=trimIn||trimOut>86400)))return null;
     const route=t.route??1;
     if(!Number.isInteger(route)||route<1||route>16)return null;
+    const routeMap=t.routeMap??null;
+    if(routeMap!==null&&(!validRouteMap(routeMap)||t.video))return null;
+    const fadeInCurve=t.fadeInCurve??"linear",fadeOutCurve=t.fadeOutCurve??"linear";
+    if(!validCurve(fadeInCurve)||!validCurve(fadeOutCurve)||t.video&&(fadeInCurve!=="linear"||fadeOutCurve!=="linear"))return null;
     const fadeIn=t.fadeIn??0,fadeOut=t.fadeOut??0;
     if(!validFades(fadeIn,fadeOut,trimOut===null?86400:trimOut-trimIn))return null;
     const lane=t.lane??index+1;
@@ -371,7 +397,7 @@ function checkedLayout(value){
     const crossfadeFrom=t.crossfadeFrom??null;
     if(crossfadeFrom!==null&&(!Number.isSafeInteger(crossfadeFrom)||crossfadeFrom<1||crossfadeFrom===clipId))return null;
     ids.add(clipId);
-    tracks.push({name:t.name,size:t.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.muted,trimIn,trimOut,route,fadeIn,fadeOut,lane,clipId,...(crossfadeFrom===null?{}:{crossfadeFrom})});
+    tracks.push({name:t.name,size:t.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.muted,trimIn,trimOut,route,fadeIn,fadeOut,lane,clipId,...(routeMap===null?{}:{routeMap:[...routeMap]}),...(fadeInCurve==="linear"?{}:{fadeInCurve}),...(fadeOutCurve==="linear"?{}:{fadeOutCurve}),...(crossfadeFrom===null?{}:{crossfadeFrom})});
   }
   if(!laneKinds(tracks))return null;
   // Known source ranges can be checked even before the local files return.
@@ -381,8 +407,8 @@ function checkedLayout(value){
   }
   const notes=[];
   for(const n of value.notes){
-    if(!n||!Number.isFinite(n.at)||n.at<0||n.at>172800||typeof n.text!=="string"||!n.text.trim()||n.text.length>120)return null;
-    notes.push({at:n.at,text:n.text});
+    const note=checkedNote(n);if(!note)return null;
+    notes.push(note);
   }
   const editRate=value.editRate??"25",snapFrames=value.snapFrames??false;
   if(!validRate(editRate)||typeof snapFrames!=="boolean")return null;
@@ -433,7 +459,7 @@ function exportOtio(layout,durations){
     for(const {clip:t,start,end,range:r} of items){
       if(!validFades(t.fadeIn,t.fadeOut,r.length))throw Error("Invalid audio fades");
       if(start>cursor+1e-9)clips.push(otioItem("Gap.1","Gap",otioRange(0,start-cursor)));
-      clips.push({...otioItem("Clip.1",t.name,otioRange(r.start,r.length),{lumora:{size:t.size,volume:t.volume,muted:t.muted,route:t.route,fadeIn:t.fadeIn,fadeOut:t.fadeOut,clipId:t.clipId}}),
+      clips.push({...otioItem("Clip.1",t.name,otioRange(r.start,r.length),{lumora:{size:t.size,volume:t.volume,muted:t.muted,route:t.route,fadeIn:t.fadeIn,fadeOut:t.fadeOut,clipId:t.clipId,...(t.routeMap?{routeMap:t.routeMap}:{}),...(t.fadeInCurve?{fadeInCurve:t.fadeInCurve}:{}),...(t.fadeOutCurve?{fadeOutCurve:t.fadeOutCurve}:{})}}),
         media_reference:{OTIO_SCHEMA:"MissingReference.1",name:t.name,metadata:{},available_range:otioRange(0,t.duration),available_image_bounds:null}});
       cursor=end;
     }
@@ -482,7 +508,7 @@ function readOtio(value,files){
       const file=options[0];used.add(file);
       const trimOut=r.start+r.length;
       if(!r.length||!Number.isFinite(file.duration)||trimOut>file.duration+1e-6)throw Error("OTIO source range exceeds the selected media duration");
-      tracks.push({name:file.name,size:file.size,video,offset,trimIn:r.start,trimOut:Math.min(trimOut,file.duration),volume:meta.volume??1,muted:meta.muted??false,route:meta.route??1,fadeIn:meta.fadeIn??0,fadeOut:meta.fadeOut??0,lane,clipId:meta.clipId});
+      tracks.push({name:file.name,size:file.size,video,offset,trimIn:r.start,trimOut:Math.min(trimOut,file.duration),volume:meta.volume??1,muted:meta.muted??false,route:meta.route??1,routeMap:meta.routeMap??null,fadeIn:meta.fadeIn??0,fadeOut:meta.fadeOut??0,fadeInCurve:meta.fadeInCurve??"linear",fadeOutCurve:meta.fadeOutCurve??"linear",lane,clipId:meta.clipId});
       if(tracks.length>8)throw Error("Maximum eight clips");
       offset+=r.length;previousGap=false;
     }
@@ -502,11 +528,11 @@ function stamp(seconds) {
   const $=id=>document.getElementById(id), clock=new ReferenceClock(), tracks=[];
   let audioContext=null, prepared=false, preparing=false, prepareGeneration=0, merger=null, scheduled=[];
   const now=()=>prepared&&audioContext?audioContext.currentTime:performance.now()/1000;
-  let dragging=false, closed=false, frame=0, decoding=false, followId=null, opened=null, sampleAt=0, timelineData={}, lastTimelineOptions="", savedLayout=null, notes=[];
+  let dragging=false, closed=false, frame=0, decoding=false, followId=null, opened=null, sampleAt=0, timelineData={}, lastTimelineOptions="", savedLayout=null, notes=[], pendingRange=null;
   const say=text=>{$("message").textContent=text;};
   const sourceDuration=t=>Number.isFinite(t.media.duration)?t.media.duration:t.knownDuration;
   const range=t=>clipRange(sourceDuration(t),t.trimIn,t.trimOut);
-  const clipSettings=t=>({name:t.file.name,size:t.file.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.media.muted,trimIn:t.trimIn,trimOut:t.trimOut,route:t.route,fadeIn:t.fadeIn,fadeOut:t.fadeOut,lane:t.lane,clipId:t.clipId,...(t.crossfadeFrom==null?{}:{crossfadeFrom:t.crossfadeFrom})});
+  const clipSettings=t=>({name:t.file.name,size:t.file.size,video:t.video,offset:t.offset,volume:t.volume,muted:t.media.muted,trimIn:t.trimIn,trimOut:t.trimOut,route:t.route,fadeIn:t.fadeIn,fadeOut:t.fadeOut,lane:t.lane,clipId:t.clipId,...(t.routeMap==null?{}:{routeMap:[...t.routeMap]}),...(t.fadeInCurve==="linear"?{}:{fadeInCurve:t.fadeInCurve}),...(t.fadeOutCurve==="linear"?{}:{fadeOutCurve:t.fadeOutCurve}),...(t.crossfadeFrom==null?{}:{crossfadeFrom:t.crossfadeFrom})});
   function sourceCatalog(){
     const sources=new Map();
     for(const t of tracks){
@@ -523,6 +549,10 @@ function stamp(seconds) {
     t.trimIn=m.trimIn;t.trimOut=m.trimOut;t.trimInControl.value=m.trimIn;t.trimOutControl.value=m.trimOut??"";
     t.fadeIn=m.fadeIn;t.fadeOut=m.fadeOut;t.fadeInControl.value=m.fadeIn;t.fadeOutControl.value=m.fadeOut;
     t.route=m.route;t.routeControl.value=m.route;
+    t.routeMap=m.routeMap?[...m.routeMap]:null;
+    if(t.routeMapControl)t.routeMapControl.value=t.routeMap?.join(",")??"";
+    t.fadeInCurve=m.fadeInCurve??"linear";t.fadeOutCurve=m.fadeOutCurve??"linear";
+    if(t.crossfadeCurve)t.crossfadeCurve.value=t.fadeInCurve;
     t.volume=m.volume;t.gainControl.value=m.volume;t.media.muted=m.muted;t.muteControl.ariaPressed=String(m.muted);
   }
   const editingRate=()=>$("editRate").value;
@@ -549,15 +579,15 @@ function stamp(seconds) {
     const overlap=end-at;
     if(!Number.isFinite(at)||at<0||(!removeLink&&(a.end>86400||b.end>86400||!Number.isFinite(requested)||requested<=0||overlap<=1e-8||overlap>=Math.min(a.length,b.length)))||
       (removeLink&&t.crossfadeFrom!==prev.clipId)){say("Crossfade must be shorter than both clips and survive frame snapping.");return;}
-    const left=removeLink?clipSettings(prev):{...clipSettings(prev),trimOut:a.end,fadeOut:overlap};
+    const left=removeLink?clipSettings(prev):{...clipSettings(prev),trimOut:a.end,fadeOut:overlap,fadeOutCurve:t.crossfadeCurve.value};
     const right={...clipSettings(t),offset:at,crossfadeFrom:removeLink?null:prev.clipId,
-      ...(removeLink?{}:{trimOut:b.end,fadeIn:overlap})};
+      ...(removeLink?{}:{trimOut:b.end,fadeIn:overlap,fadeInCurve:t.crossfadeCurve.value})};
     if(!validFades(left.fadeIn,left.fadeOut,a.length)||!validFades(right.fadeIn,right.fadeOut,b.length)||
       !lanePlan(tracks.map(c=>({...(c===prev?left:c===t?right:clipSettings(c)),duration:sourceDuration(c)})))){
       say("Crossfade conflicts with another clip or its fades; no clips changed.");return;
     }
     leavePrepared();clock.pause(now());applyClipSettings(prev,left);applyClipSettings(t,right);update(true);
-    say(removeLink?"Crossfade removed; standalone fades retained. Playback paused.":"Linear audio crossfade applied. Playback paused.");
+    say(removeLink?"Crossfade removed; standalone fades retained. Playback paused.":"Audio crossfade applied ("+t.fadeInCurve+"). Playback paused.");
   }
   let laneSignature="",ruler=null,rulerKey="",viewStart=0,clipDragging=false;
   const zoom=()=>Number($("viewZoom").value);
@@ -645,7 +675,7 @@ function stamp(seconds) {
         if(bytes>128*1024*1024||data.duration>300||data.numberOfChannels>8)throw Error("Prepared audio exceeds the 128 MiB / 5 minute / eight-channel limits");
         t.buffer=data;
       }
-      const channels=outputChannels(selected.map(t=>({route:t.route,channels:t.buffer.numberOfChannels})),context.destination.maxChannelCount);
+      const channels=outputChannels(selected.map(t=>({route:t.route,routeMap:t.routeMap,channels:t.buffer.numberOfChannels})),context.destination.maxChannelCount);
       if(!channels)throw Error("Track routes exceed this audio device's output channels");
       context.destination.channelCount=channels;
       if(context.destination.channelCount!==channels)throw Error("Browser did not accept the requested output channels");
@@ -663,7 +693,7 @@ function stamp(seconds) {
     if(!prepared||!clock.running||!audioContext)return;
     const context=audioContext,pos=clock.at(now()),rate=clock.rate;
     if(context.state!=="running"){clock.pause(now());return;}
-    const channels=outputChannels(tracks.map(t=>({route:t.route,channels:t.buffer?.numberOfChannels})),context.destination.maxChannelCount);
+    const channels=outputChannels(tracks.map(t=>({route:t.route,routeMap:t.routeMap,channels:t.buffer?.numberOfChannels})),context.destination.maxChannelCount);
     if(!channels){clock.pause(now());say("Audio routing exceeds this device's channels.");return;}
     try{
       context.destination.channelCount=channels;
@@ -677,14 +707,15 @@ function stamp(seconds) {
         const plan=scheduleClip(pos,t.offset,t.buffer.duration,t.trimIn,t.trimOut,rate,when);
         if(!plan)continue;
         const r=clipRange(t.buffer.duration,t.trimIn,t.trimOut);
-        const points=fadePlan(plan.source-r.start,r.length,t.fadeIn,t.fadeOut,rate,plan.when);
+        const points=fadePlan(plan.source-r.start,r.length,t.fadeIn,t.fadeOut,rate,plan.when,t.fadeInCurve,t.fadeOutCurve);
         if(!points)throw Error("Invalid audio fade for decoded clip");
         const source=context.createBufferSource(),gain=context.createGain(),envelope=context.createGain(),split=context.createChannelSplitter(t.buffer.numberOfChannels);
         source.buffer=t.buffer;source.playbackRate.value=rate;gain.gain.value=t.media.muted?0:t.volume;
         envelope.gain.setValueAtTime(points[0].level,points[0].at);
         for(const point of points.slice(1))envelope.gain.linearRampToValueAtTime(point.level,point.at);
         source.connect(gain);gain.connect(envelope);envelope.connect(split);
-        for(let i=0;i<t.buffer.numberOfChannels;i++)split.connect(merger,i,t.route-1+i);
+        const routes=channelRoutes({route:t.route,routeMap:t.routeMap,channels:t.buffer.numberOfChannels});
+        for(const [i,destination] of routes.entries())if(destination)split.connect(merger,i,destination-1);
         scheduled.push({track:t,source,gain,envelope,split});
         source.start(plan.when,plan.source,plan.length);
       }
@@ -700,7 +731,7 @@ function stamp(seconds) {
     }
     m.playbackRate=clock.rate;
     const r=range(t);
-    const volume=clip.active&&r?t.volume*fadeLevel(position-t.offset,r.length,t.fadeIn,t.fadeOut):0;
+    const volume=clip.active&&r?t.volume*fadeLevel(position-t.offset,r.length,t.fadeIn,t.fadeOut,t.fadeInCurve,t.fadeOutCurve):0;
     if(m.volume!==volume)m.volume=volume;
     const playing=clock.running&&clip.active&&!t.error;
     if(playing&&m.paused&&!t.pending){
@@ -735,7 +766,10 @@ function stamp(seconds) {
         t.crossfadeButton.disabled=following||preparing||!r||!preceding(t);
         t.uncrossfadeButton.disabled=following||preparing||t.crossfadeFrom==null;
         t.crossfadeDuration.disabled=following||preparing;
-        t.crossfadeStatus.textContent=t.crossfadeFrom==null?"":"Crossfade in";
+        t.crossfadeCurve.disabled=following||preparing;
+        t.crossfadeStatus.textContent=t.crossfadeFrom==null?"":"Crossfade in · "+t.fadeInCurve;
+        t.routeMapControl.disabled=following||preparing;
+        t.routeControl.disabled=following||preparing||t.routeMap!==null;
       }
       t.splitButton.disabled=following||linked(t)||tracks.length>=8||editAt===null||!splitPlan({...clipSettings(t),duration:t.media.duration},editAt);
       t.duplicateButton.disabled=following||tracks.length>=8||!Number.isFinite(t.media.duration)||!r;
@@ -856,7 +890,7 @@ function stamp(seconds) {
     const start=initial?rawStart:rawStart===null?null:snapOffset(rawStart,"ceil");
     if(!lane||start===null||start>86400){say("Wait for the existing clip's metadata before appending video.");return;}
     const media=make(video?"video":"audio");media.preload="metadata";media.playsInline=true;
-    const t={id:++nextClipId,clipId:initial?.clipId??freshClipId(),knownDuration:initial?.duration,file,video,media,url:URL.createObjectURL(file),lane,offset:start,trimIn:0,trimOut:null,fadeIn:0,fadeOut:0,crossfadeFrom:null,volume:1,route:1,buffer:null,error:false,pending:false,decode:"waiting"};
+    const t={id:++nextClipId,clipId:initial?.clipId??freshClipId(),knownDuration:initial?.duration,file,video,media,url:URL.createObjectURL(file),lane,offset:start,trimIn:0,trimOut:null,fadeIn:0,fadeOut:0,fadeInCurve:"linear",fadeOutCurve:"linear",crossfadeFrom:null,volume:1,route:1,routeMap:null,buffer:null,error:false,pending:false,decode:"waiting"};
     const row=make("section");row.className="track";t.row=row;
     const head=make("div");head.className="row";
     const label=make("strong",file.name);const length=make("small","Loading");
@@ -915,9 +949,9 @@ function stamp(seconds) {
     const route=make("input");route.type="number";route.min=1;route.max=16;route.step=1;route.value=1;route.ariaLabel="Prepared output start channel";route.disabled=video;t.routeControl=route;
     route.onchange=()=>{
       const next=Number(route.value),before=t.route;
-      if(!Number.isInteger(next)||next<1||next>16){route.value=before;return;}
+      if(followId!==null||preparing||t.routeMap!==null||!Number.isInteger(next)||next<1||next>16){route.value=before;return;}
       t.route=next;
-      if(prepared&&!outputChannels(tracks.map(track=>({route:track.route,channels:track.buffer?.numberOfChannels})),audioContext.destination.maxChannelCount)){
+      if(prepared&&!outputChannels(tracks.map(track=>({route:track.route,routeMap:track.routeMap,channels:track.buffer?.numberOfChannels})),audioContext.destination.maxChannelCount)){
         t.route=before;route.value=before;say("Requested route exceeds the current device.");return;
       }
       update(true);
@@ -928,12 +962,26 @@ function stamp(seconds) {
     t.offsetControl=offset;t.gainControl=gain;t.muteControl=mute;
     head.append(label,length,ll,t.moveLane,t.appendLane,ol,il,out,t.trimHereIn,t.trimHereOut,t.splitButton,t.duplicateButton,fi,fo,gl,mute,rl,del);row.append(head);
     if(!video){
+      const routing=make("div");routing.className="row";
+      const routeMap=make("input");routeMap.type="text";routeMap.maxLength=32;routeMap.placeholder="Auto: consecutive";routeMap.ariaLabel="Source channel output map";t.routeMapControl=routeMap;
+      routeMap.onchange=()=>{
+        const before=t.routeMap,raw=routeMap.value.trim();
+        const next=raw===""?null:raw.split(",").map(v=>/^\s*\d{1,2}\s*$/.test(v)?Number(v):NaN);
+        const reset=()=>{t.routeMap=before;routeMap.value=before?.join(",")??"";say("Invalid channel map: use 1–16 distinct outputs or 0 to mute; match decoded source channels.");};
+        if(followId!==null||preparing||next!==null&&!validRouteMap(next)){reset();return;}
+        t.routeMap=next;
+        if(prepared&&!outputChannels(tracks.map(track=>({route:track.route,routeMap:track.routeMap,channels:track.buffer?.numberOfChannels})),audioContext.destination.maxChannelCount)){reset();return;}
+        routeMap.value=next?.join(",")??"";update(true);
+      };
+      const rm=make("label","Source channel map ");rm.append(routeMap);routing.append(rm);row.append(routing);
       const cross=make("div");cross.className="row";
       t.crossfadeDuration=make("input");t.crossfadeDuration.type="number";t.crossfadeDuration.min=.01;t.crossfadeDuration.max=86400;t.crossfadeDuration.step="any";t.crossfadeDuration.value=.25;t.crossfadeDuration.ariaLabel="Crossfade duration";
       const cl=make("label","Overlap (s) ");cl.append(t.crossfadeDuration);
       t.crossfadeButton=make("button","Crossfade previous");t.crossfadeButton.onclick=()=>changeCrossfade(t);
       t.uncrossfadeButton=make("button","Remove crossfade");t.uncrossfadeButton.onclick=()=>changeCrossfade(t,true);
-      t.crossfadeStatus=make("small");cross.append(cl,t.crossfadeButton,t.uncrossfadeButton,t.crossfadeStatus);row.append(cross);
+      t.crossfadeCurve=make("select");t.crossfadeCurve.ariaLabel="Crossfade curve";t.crossfadeCurve.append(new Option("Linear","linear"),new Option("Equal power","equal-power"));
+      const curveLabel=make("label","Curve ");curveLabel.append(t.crossfadeCurve);
+      t.crossfadeStatus=make("small");cross.append(cl,curveLabel,t.crossfadeButton,t.uncrossfadeButton,t.crossfadeStatus);row.append(cross);
     }
     const block=make("button",file.name);block.className="clipBlock";block.title="Drag to adjust clip offset; arrow keys move by 0.1s";t.block=block;
     let drag=null;
@@ -992,20 +1040,48 @@ function stamp(seconds) {
     leavePrepared();clock.pause(now());
     if(add(t.file,copy)){update(true);say("Clip duplicated using the same local source. Playback paused.");}
   }
+  function annotationPosition(){
+    const at=clock.at(now());
+    return Math.max(0,Math.min(172800,followId!==null?at:Math.min(at,duration())));
+  }
+  function resetRange(){
+    pendingRange=null;$("rangeMark").textContent="Start range";$("rangeStart").textContent="";$("cancelRange").hidden=true;
+  }
+  function seekNote(at){
+    if(followId!==null)return;
+    if(at>duration()){say("This annotation is outside the available media.");return;}
+    seekFramePosition(at);
+  }
   function drawNotes(){
     const list=$("notes");list.replaceChildren(...notes.map((n,i)=>{
       const row=make("div");row.className="row";
       const go=make("button",stamp(n.at)+" · "+n.text);go.disabled=followId!==null;
-      go.onclick=()=>{if(!followId){clock.seek(n.at,now());update(true);}};
+      go.onclick=()=>seekNote(n.at);row.append(go);
+      if(n.end!==undefined){
+        const end=make("button","End "+stamp(n.end));end.disabled=followId!==null;
+        end.onclick=()=>seekNote(n.end);row.append(end);
+      }
       const remove=make("button","Delete");remove.onclick=()=>{notes.splice(i,1);drawNotes();};
-      row.append(go,remove);return row;
+      row.append(remove);return row;
     }));
   }
-  $("mark").onclick=()=>{
+  function addNote(at,end){
     const text=$("note").value.trim();
-    if(!text||notes.length>=50){say("Enter a note, up to 50 marks.");return;}
-    notes.push({at:Math.min(172800,clock.at(now())),text});notes.sort((a,b)=>a.at-b.at);$("note").value="";drawNotes();
+    if(!text||notes.length>=50){say("Enter a note, up to 50 annotations.");return false;}
+    const note=checkedNote({at,text,...(end===undefined?{}:{end})});
+    if(!note){say("Range end must be after its start, within 48 hours.");return false;}
+    notes.push(note);notes.sort((a,b)=>a.at-b.at);$("note").value="";drawNotes();return true;
+  }
+  $("mark").onclick=()=>addNote(annotationPosition());
+  $("rangeMark").onclick=()=>{
+    const at=annotationPosition();
+    if(pendingRange===null){
+      if(notes.length>=50){say("Up to 50 annotations.");return;}
+      if(!Number.isFinite(at))return;
+      pendingRange=at;$("rangeMark").textContent="Finish range";$("rangeStart").textContent="Start "+stamp(at);$("cancelRange").hidden=false;
+    }else if(addNote(pendingRange,at))resetRange();
   };
+  $("cancelRange").onclick=resetRange;
   const snapshot=()=>lanePlan(placements())?checkedLayout({tracks:tracks.map(clipSettings),notes,timeline:$("timeline").value,editRate:editingRate(),snapFrames:snapping()}):null;
   $("saveLayout").onclick=()=>{
     const layout=snapshot();
@@ -1034,7 +1110,7 @@ function stamp(seconds) {
     tracks.splice(0,tracks.length,...chosen.map(item=>item.t));
     for(const t of tracks)$("tracks").append(t.row);
     const matched=chosen.length;
-    notes=layout.notes.map(n=>({...n}));$("editRate").value=layout.editRate;$("snapFrames").checked=layout.snapFrames;
+    resetRange();notes=layout.notes.map(n=>({...n}));$("editRate").value=layout.editRate;$("snapFrames").checked=layout.snapFrames;
     if([...$("timeline").options].some(o=>o.value===layout.timeline))$("timeline").value=layout.timeline;
     drawNotes();update(true);
     return matched;
@@ -1082,11 +1158,11 @@ function stamp(seconds) {
     update();
   }
   function detach(){
-    followId=null;clock.pause(now());clock.seek(Math.min(clock.at(now()),duration()),now());
+    resetRange();followId=null;clock.pause(now());clock.seek(Math.min(clock.at(now()),duration()),now());
     $("sync").textContent="";drawNotes();update(true);
   }
   $("timeline").onchange=()=>update();
-  $("follow").onclick=()=>{if(!$("timeline").value)return;leavePrepared();followId=$("timeline").value;for(const t of tracks)t.error=false;drawNotes();followSample();};
+  $("follow").onclick=()=>{if(!$("timeline").value)return;resetRange();leavePrepared();followId=$("timeline").value;for(const t of tracks)t.error=false;drawNotes();followSample();};
   $("detach").onclick=detach;
   lumora.on(({timelines=[],transport={},opened:show,settings={}})=>{
     if(opened!==null&&show!==opened){leavePrepared();detach();notes=[];drawNotes();}

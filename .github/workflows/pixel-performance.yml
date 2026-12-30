@@ -9,6 +9,8 @@ on:
       - 'engine/examples/pixel_batch_bench.rs'
       - 'plugins/pixelmap/**'
       - 'tools/pixelmap-wire-benchmark.py'
+      - 'tools/pixelmap-delta-benchmark.py'
+      - 'tools/pixelwire-benchmark.py'
       - '.github/workflows/pixel-performance.yml'
 permissions:
   contents: read
@@ -44,6 +46,14 @@ jobs:
           python3 tools/pixelmap-wire-benchmark.py --frames 30
           cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30 32
           cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 12 128
+      - name: Candidate experimental offline codec and render delta measurements
+        run: |
+          if [ -f tools/pixelwire-benchmark.py ]; then
+            python3 tools/pixelwire-benchmark.py --frames 30
+          fi
+          if [ -f tools/pixelmap-delta-benchmark.py ]; then
+            python3 tools/pixelmap-delta-benchmark.py --frames 30
+          fi
       - name: Release build dry engine atomic SetBatch acceptance
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-candidate

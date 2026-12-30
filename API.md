@@ -403,6 +403,12 @@ underlying actions.
   Real palettes and decimal preset identifiers are step 12.
 - `Store Group 5`, `Store Preset 12` save numbered objects. Existing
   named commands `group 5 Front` and `preset 12 Warm` still save.
+  After a group number, a name that starts with `At`, `Full`, `Out`,
+  `Intensity`, `Color`, `Position`, `Beam`, `Preset`, `Palette`, `Effect`,
+  `Reference`, `Plus`, `Minus`, `Thru`, `Fixture` or `Group` is read as a
+  command, not saved as a name, and so is a line that has `Delegate` in it.
+  `group 5 Full` sets group 5 to full. To save such a name, use
+  `Store Group 5 Full`, which stores the selection as group 5 named Full.
 - `Store Cue 15 Fade 3 Delay 1 only`, `Cue 15 Fade 4`,
   `Cue 15 Delay 2`, `Update`, `Clear`, `Undo`. Optional `Please`
   at the end of a command; no extra confirmation state.
@@ -489,8 +495,12 @@ Color palette in the same preset follows later edits.
 
 Group recipes retain group ID, attribute and constant, fan or palette/preset
 link. Effect phase, spatial spread along axes or from a point, library index/count
-and chase width are recalculated from the current group order, size and placement. Explicit fixture values win per attribute; overlapping group rules
-resolve in recorded order. Store and recall of recipe presets require the
+and chase width are recalculated from the current group order, size and placement.
+In a cue, the newest value wins. A group reference stored in a cue is above
+fixed values that track from earlier cues, from that cue on, also for members
+that join the group later. A fixed value stored in a later cue, or later into
+the same cue, is above the reference. In a programmer, explicit fixture values
+win per attribute. Overlapping group rules resolve in recorded order. Store and recall of recipe presets require the
 full applicable group to be selected, never silently widen a partial
 selection. Fixed entries and group entries can be in one preset or cue.
 One reference group is selected at a time; alternate group-reference and
@@ -519,7 +529,9 @@ number, the show is refused with instructions to use `Preset 12 Color` or
 `Palette Color 12` explicitly. Old named stores and `use PRESET` remain valid.
 
 Cue Only and bounded tracking of group values use logical restore/release
-boundaries, so the shield follows the new membership. Whole blocks snapshot
+boundaries, so the shield follows the new membership. At the boundary, a fixed
+value from before the group store comes back. It is then an ordinary fixed
+value of that cue, so a later change before it stops there. Whole blocks snapshot
 logical contributions, including hidden overlaps, and stop cue-only tracking.
 Whole-group cue parts follow the same group on a remap; fixture-specific timing
 is not silently converted. Deleted cues/lists retain their group intent on
@@ -533,6 +545,15 @@ Restricted programmers may store palettes/recipes only within their unit,
 attribute and list scopes; group rules must cover an entirely permitted group.
 Opening or recovering a show with a mismatched group-recipe cache is refused before playback;
 unpatching the last member preserves the referenced empty group for reassignment.
+`stop`, `effect off` and `offset off` also drop the group rules whose values
+they take out of the programmer. They are refused if only part of a group would
+lose an effect or offset that is in the programmer alone.
+
+Shows saved by earlier versions, where an earlier fixed value stayed above a
+later group reference, open with the same light: that value is written into the
+cue of the reference. Store the reference again to let it win there. A show
+that an earlier `stop` left unopenable opens too. Undo history from before the
+upgrade may not be taken up again for such a show.
 
 **Current limitations:** Remapping a fixture-specific cue part is refused rather
 than silently moving its timing. Partial group blocks and ambiguous fixed-to-reference

@@ -80,6 +80,10 @@ pub struct Shield {
 #[serde(deny_unknown_fields, default)]
 pub struct Recipes {
     made: u64,
+    /// Set in what is deleted now. What is in the trash without it was deleted
+    /// when fixed values from before stayed above a reference.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub newest: bool,
     pub rules: BTreeMap<String, Rule>,
     pub cues: BTreeMap<u64, BTreeMap<String, BTreeSet<String>>>,
     /// Explicit order for snapshots or moved assignments. Ordinary assignments
@@ -223,6 +227,7 @@ impl Recipes {
     pub(crate) fn only_cues(&self, at: u64, cues: &[String]) -> Self {
         let mut alone = Self {
             made: self.made,
+            newest: true,
             rules: self.rules.clone(),
             ..Self::default()
         };
