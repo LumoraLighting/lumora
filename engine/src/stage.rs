@@ -22,7 +22,9 @@ pub mod pixel_session;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::awake::Moment;
 use crate::cues::{self, CueList, MAX_TEMPO, MIN_TEMPO};
 use crate::effects::{self, speed_master, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
@@ -173,6 +175,7 @@ pub struct Stage {
     rig: Vec<RigUnit>,
     frames: Vec<Frame>,
     output: Option<Output>,
+    awake: Option<(Moment, Duration)>,
     routes: Routes,
     /// For release of lists without their own time, and for cues without theirs.
     fade: FadeSettings,
@@ -210,6 +213,7 @@ impl Stage {
             rig: Vec::new(),
             frames: Vec::new(),
             output: None,
+            awake: None,
             routes: Routes::default(),
             fade: FadeSettings {
                 delay_us: 0,
@@ -363,6 +367,12 @@ impl Stage {
         .into_iter()
         .filter_map(|(differs, what)| differs.then_some(what))
         .collect()
+    }
+
+    /// See [`Output::only_while_awake`]. Also for an output that is attached
+    /// later.
+    pub(crate) fn only_while_awake(&mut self, awake: Option<(Moment, Duration)>) {
+        self.awake = awake;
     }
 
     /// Take the output back, so that nothing is sent until it is attached again.
@@ -1401,6 +1411,7 @@ impl Stage {
         let universes = self.universes();
         if let Some(out) = &mut self.output {
             out.watch();
+            out.only_while_awake(self.awake);
         }
         let failed = match &mut self.output {
             None => Vec::new(),

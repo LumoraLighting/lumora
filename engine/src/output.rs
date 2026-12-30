@@ -10,6 +10,7 @@
 //! other one. What is wrong with it is in [`Output::trouble`].
 
 use crate::artnet;
+use crate::awake::Moment;
 use crate::card::{self, Card, Setup};
 use crate::route::{is_receiver, Protocol, Route, Routes, Target};
 pub use crate::route::{ARTNET_PORT, SACN_PORT};
@@ -207,6 +208,8 @@ pub struct Output {
     net: Net,
     streams: BTreeMap<i64, Stream>,
     enabled: bool,
+    /// See [`Output::only_while_awake`].
+    awake: Option<(Moment, Duration)>,
 }
 
 impl Output {
@@ -255,6 +258,7 @@ impl Output {
             net,
             streams: BTreeMap::new(),
             enabled: false,
+            awake: None,
         };
         output.set(&universes, &Routes::default())?;
         Ok(output)
@@ -421,6 +425,14 @@ impl Output {
         self.streams.get(&universe).map_or(&[], |s| &s.to)
     }
 
+    /// Send no frame more than this long after that moment, or whenever `None`.
+    /// It is looked at for every packet, so that also a frame that was made
+    /// before the computer slept does not go out after it. The ends of streams
+    /// always go.
+    pub(crate) fn only_while_awake(&mut self, awake: Option<(Moment, Duration)>) {
+        self.awake = awake;
+    }
+
     /// Allow sending. Does not send anything itself.
     pub fn enable(&mut self) {
         self.enabled = true;
@@ -438,7 +450,7 @@ impl Output {
         let by = [self.off != Some(0), self.off != Some(1)];
         for target in &stream.to {
             let n = stream.sequence;
-            let sent = send(&self.net, &self.config, target, data, n, 0, by);
+            let sent = send(&self.net, &self.config, target, data, n, 0, by, self.awake);
             result = result.and(sent);
         }
         // It advances per attempt.
@@ -649,12 +661,15 @@ fn terminate(
         let n = *sequence;
         *sequence = n.wrapping_add(1);
         let nothing = [0; sacn::UNIVERSE_SIZE];
-        send(net, config, target, &nothing, n, OPTION_TERMINATED, cards)?;
+        let options = OPTION_TERMINATED;
+        send(net, config, target, &nothing, n, options, cards, None)?;
     }
     Ok(())
 }
 
-/// Send one packet. `options` are for sACN.
+/// Send one packet. `options` are for sACN. For `awake`, see
+/// [`Output::only_while_awake`].
+#[allow(clippy::too_many_arguments)]
 fn send(
     net: &Net,
     config: &Config,
@@ -663,6 +678,7 @@ fn send(
     sequence: u32,
     options: i64,
     cards: [bool; 2],
+    awake: Option<(Moment, Duration)>,
 ) -> Result<(), Error> {
     let to = target.address;
     let failed = |e| Error::Send(to, e);
@@ -695,6 +711,10 @@ fn send(
             buf
         }
     };
+    // Last, as the computer can sleep between any two steps before this.
+    if awake.is_some_and(|(since, most)| since.elapsed() > most) {
+        return Ok(());
+    }
     match net {
         Net::One(socket) => {
             let sent = socket.send_to(packet, &SockAddr::from(to));
@@ -937,6 +957,33 @@ mod tests {
         // Dropping a never-enabled output sends nothing either.
         drop(out);
         assert!(rx.recv(&mut [0u8; 1024]).is_err());
+    }
+
+    #[test]
+    fn nothing_but_the_end_goes_out_after_a_sleep() {
+        let rx = UdpSocket::bind((LO, 0)).unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let SocketAddr::V4(to) = rx.local_addr().unwrap() else {
+            panic!("not IPv4");
+        };
+        let mut config = Config::new(LO, vec![1], CID);
+        config.destination = Destination::Unicast(to);
+        let mut out = Output::new(config).unwrap();
+        out.enable();
+        // As if it had slept since that moment.
+        out.only_while_awake(Some((Moment::now(), Duration::ZERO)));
+        std::thread::sleep(Duration::from_millis(2));
+        out.send(1, &[1; 512]).unwrap();
+        out.only_while_awake(Some((Moment::now(), Duration::from_secs(60))));
+        out.send(1, &[2; 512]).unwrap();
+        out.only_while_awake(Some((Moment::now(), Duration::ZERO)));
+        std::thread::sleep(Duration::from_millis(2));
+        out.stop();
+        let mut packet = [0; sacn::PACKET_SIZE];
+        rx.recv(&mut packet).unwrap();
+        assert_eq!((packet[112] & 0x40, packet[126]), (0, 2));
+        rx.recv(&mut packet).unwrap();
+        assert_eq!(packet[112] & 0x40, 0x40);
     }
 
     #[test]

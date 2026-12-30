@@ -751,8 +751,15 @@ impl Engine {
             };
             // Here, after the wait and before a frame, so that not one old frame
             // goes out after a sleep.
+            // The new moment first: a sleep between two readings in the other
+            // order would never be seen.
+            let woke = Moment::now();
             let gap = ran.elapsed();
-            ran = Moment::now();
+            ran = woke;
+            // A sleep from here on is after the look at it, so what is sent
+            // looks again.
+            let awake = self.gated().then_some((ran, stall));
+            self.stage.only_while_awake(awake);
             let offering = door.offering.as_ref();
             if let Some(offering) = offering.filter(|_| gap > stall && self.gated()) {
                 self.hold(offering);
