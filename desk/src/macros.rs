@@ -81,7 +81,8 @@ fn shape(line: &str, sets: bool) -> Option<String> {
         }
         _ if sets => words.truncate(1),
         // Each takes the place of the selection before.
-        "f" => words.truncate(1),
+        // Not a step, which goes by the selection before it.
+        "f" if !matches!(words.get(1), Some(&"next" | &"last")) => words.truncate(1),
         _ => return None,
     }
     Some(words.join(" "))

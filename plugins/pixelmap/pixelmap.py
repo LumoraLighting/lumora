@@ -1020,17 +1020,17 @@ class Session:
             self.arm = self.token()
             self.distributed_error = "Worker pairing, setup or configuration failed; reconnect explicitly"
 
-    def stop_media(self):
+    def stop_media(self, *, keep_list=False):
         for _, movie in self.movies.values():
             movie.close()
         self.movies.clear()
-        if self.shared:
-            self.shared.close()
-            self.shared = None
         self.failed_movies.clear()
         if self.movie:
             self.movie.close()
             self.movie = self.movie_id = None
+        if self.shared and not keep_list:
+            self.shared.close()
+            self.shared = self.shared_id = None
         if self.media_receiver is not None:
             self.media_receiver.close()
         self.media_port = None
@@ -1043,7 +1043,8 @@ class Session:
         if request.get("input") == "ndi":
             return ndi.Receiver(self.ndi,request,limit)
         if request.get("input") == "shared":
-            return shared_video.Receiver(self.shared,request,limit)
+            directory = self.shared if request.get("listing") == self.shared_id else None
+            return shared_video.Receiver(directory,request,limit)
         if request.get("input") == "camera":
             index = request.get("camera")
             items = self.cameras.items if self.cameras else []
@@ -1061,8 +1062,13 @@ class Session:
         names = dict.fromkeys(l.source for l in self.plan.layers if l.source)
         frames = []
         errors = []
-        for name in names:
+        for slot, name in enumerate(names):
+            # Each page updates one slot, so a stale page cannot overwrite
+            # commands for the other three. Accept older pages' combined form.
             req = commands.get(name)
+            item = settings.get(f"_session_movie_{slot}")
+            if isinstance(item, dict) and item.get("token") == self.source.token and item.get("name") == name:
+                req = item.get("command")
             key = req.get("id") if isinstance(req, dict) else None
             previous, movie = self.movies.get(name, (None,None))
             if movie and previous != key:
@@ -1071,8 +1077,9 @@ class Session:
                 movie = None
             frame = None
             if isinstance(key, str) and key:
-                if self.failed_movies.get(name) == key:
-                    errors.append(name)
+                failed, reason = self.failed_movies.get(name, (None, None))
+                if failed == key:
+                    errors.append(f"{name}: {reason}")
                 else:
                     if not movie:
                         movie = self.open_movie(req, 127)
@@ -1080,14 +1087,20 @@ class Session:
                     try:
                         movie.pause(req.get("paused") is True)
                         frame = movie.poll()
-                    except ValueError:
-                        errors.append(name)
-                        self.failed_movies[name] = key
+                    except ValueError as exc:
+                        reason = str(exc) or "Decoder stopped"
+                        errors.append(f"{name}: {reason}")
+                        self.failed_movies[name] = (key, reason)
                         movie.close()
                         del self.movies[name]
             frames.append(frame)
         self.media_error = "Lost source: " + ", ".join(errors) if errors else None
-        ready = any(frames) if self.plan.loss == "layer" else all(frames)
+        # Empty atlas slots are transparent. With nothing underneath, give
+        # control back to the desk instead of taking ownership of black.
+        if self.plan.loss == "layer":
+            ready = any(frames) or any(layer.kind != "stream" for layer in self.plan.layers)
+        else:
+            ready = all(frames)
         if not ready and self.source.frame is not None:
             self.arm = self.token()
         self.source.frame = atlas(frames) if ready else None
@@ -1128,7 +1141,7 @@ class Session:
             if (not isinstance(request, dict) or request.get("token") != self.source.token
                     or not isinstance(request.get("id"), str) or not request["id"]):
                 if self.movie:
-                    self.stop_media()
+                    self.stop_media(keep_list=True)
                     self.arm = self.token()
                 return True
             if request["id"] != self.movie_id:
@@ -1144,7 +1157,7 @@ class Session:
                 self.movie.pause(request.get("paused") is True)
                 self.source.frame = self.movie.poll()
             except ValueError as exc:
-                self.stop_media()
+                self.stop_media(keep_list=True)
                 self.arm = self.token()
                 self.media_error = str(exc)
             return True
@@ -1342,6 +1355,7 @@ class Session:
                                   "frame_ms": self.coordinator.last_ms if self.coordinator else None},
                   "rig": self.catalogue, "source": {**self.source.status(requires_source),
                             "input": self.plan.stream_input if requires_source else None,
+                            "listing": self.shared_id,
                             "ndi_names": [n.decode("utf8","replace") for n in self.ndi.items] if self.ndi else [],
                             "ndi_status": self.ndi.message if self.ndi else "",
                             "senders": [name[:80] for name,_ in self.shared.items] if self.shared else [],

@@ -63,6 +63,10 @@ async function main() {
       await page.evaluate(lines => run(...lines), lines);
       const result = await (await response).json();
       assert(!result.error, JSON.stringify(result));
+      // The answer comes before the page shows what was done. Until it does, a
+      // sheet can already be newer than the state, and a cell chosen in it is
+      // lost when the state comes.
+      await page.waitForFunction(() => settled());
     }
     await command("Fixture 1 Thru 3", "Store Group 201", "clear",
       "Group 201 Reference At 80", "Store Cue 1", "clear",
