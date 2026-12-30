@@ -2,6 +2,18 @@
 
 Install the plugin folder (or ZIP containing it, via Lumora's Plugins menu) and turn it on with `plugin pixelmap on`. Add **Pixel mapping** from the canvas's Plugins group. CPU requires only Python 3.9+ (optional GPU setup below); the engine connection is loopback, uses the plugin's granted Values right and never sends DMX itself.
 
+## Pixel nodes
+
+Apply a CPU mapping first. Open Pixel nodes, choose New or an existing node
+layer, then add boxes. Drag the title to move a box and choose input IDs
+from its menus. Edit parameters in the JSON below the graph. The last row
+is the output. For a colour blend add two colours, gradient, wave and mix.
+Choose the two colours and wave for the mix inputs. The preview uses local
+time and full unset variables. Apply writes the same nodes array to the
+mapping and disarms output. Box positions are local to the editor.
+There are at most 32 nodes per layer and no cycles. The CPU workers use
+the same time, tempo and effect variable levels as the host.
+
 ## NatNet tracking
 
 Choose NatNet 3.1 in the part and match that bitstream in Motive. The data
