@@ -281,7 +281,16 @@ Keep the existing order of work. These steps refine the operator workflow after 
 
 For these steps add small engine and UI tests, including show-file round trips, tracking filters, mixed fixed/reference cues after a rig change, and delegated-control permissions and handover. No real DMX transmission during automated tests.
 
-### F. Sound, video and pixels
+### F. The new interface
+
+Before step 15, so that the pages for sound are made in the new look from the start (maintainer, 2026-12-30). The steps are done in the order that they stand here, not by number.
+
+16. **The new interface** (78, #590). Done when a whole evening can be patched, programmed, run and busked on ready-made pages at 1440 × 900, with only a mouse or only a keyboard, and nothing cut off.
+   - Dense parts on the free canvas in the look of ETC Eos, for mouse and keyboard first: fixtures by feature group with their presets, values, cues, playbacks and patch.
+   - Effects of key frames, with curves, layers, overlap and Quick build.
+   - The installer is planned after this step.
+
+### G. Sound, video and pixels
 
 15. **Sound playback, video and pixel mapping** (291–320, #513).
    - First increment: `reference-media` Look-only browser plugin for user-selected local multitrack audio and one reference video, approximate waveforms, offsets, gain/mute, seek/speed, independent transport or read-only follow of exact timeline frame/rational seconds. Missing/stale clock pauses playback; files remain local and are not saved. Explicit arrangement save/load retains track metadata, timeline choice and rehearsal marks; no automatic playback.
@@ -298,9 +307,9 @@ For these steps add small engine and UI tests, including show-file round trips, 
    - Eleventh increment: bounded wire v40 staged atomic plugin SetBatch (Begin/ordered Chunk/Commit/Abort, max 32,768 rows and 2 MiB staged for two seconds outside the mixer); no partially applied chunks. Pixel coordinator selects SetBatch when a full frame/release exceeds the existing line cap. Increase distributed mapping to 4,096 pixels/16,384 output keys, minimum four workers at that scale. Separate-process CPU parity, batch reconstruction and dry atomicity/rights/disconnect tests. Real show-scale throughput and larger engine acceptance remain open.
    - Remaining: persisted media assets and advanced multi-clip timeline editing, native sample-accurate/multi-device routing and external timecode lock, full-length/variable-tempo beat tracking, capture and richer timeline annotations, full OTIO/editor interoperability and external media plugins; full MVR/cell geometry, native PSN transmit, hardware/multicast acceptance, NatNet/OSC tracking adapters and moving fixture zones, full-resolution image/video/network/live camera inputs and node/shader sources, full per-color Spectra optimization and physical calibration, full-resolution GPU media and wider node/shader rendering, larger-scale distributed rendering (beyond the bounded batch ceiling) and real multi-host/show-scale/physical acceptance. The reference plugins are deliberately bounded; see their README files and API.md.
 
-### G. Community
+### H. Community
 
-16. **Community** (46–49, 236–250, 381–397): libraries, association, releases, test shows.
+17. **Community** (46–49, 236–250, 381–397): libraries, association, releases, test shows.
 
 ## Until steps 1 to 3 are done
 

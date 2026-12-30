@@ -240,6 +240,24 @@ class GPUSessionTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("LUMORA_TEST_GPU") == "1", "requires explicit WebGPU test adapter")
 class RealGPUComputeTests(unittest.TestCase):
+    def test_named_planes_and_transforms(self):
+        from plugins.pixelmap.pixelmap import atlas
+        rig, mapping = rig_and_mapping(65)
+        mapping["types"] = {}
+        mapping.update(stream_input="multiple", layers=[
+            {"kind":"stream","source":"left","picture":{"turn":90}},
+            {"kind":"stream","source":"right","blend":"add","picture":{"move":[.2,0]}}])
+        plan = make_plan(mapping,rig)
+        backend = Compositor(plan.layers,len(plan.pixels))
+        try:
+            a = (2,1,bytes([255,0,0,255,0,255,0,255]))
+            for b in ((1,1,bytes([0,0,255,255])),None):
+                picture = atlas([a,b])
+                self.assertEqual(render(plan,0,picture),render(plan,0,picture,compositor=backend))
+        finally:
+            backend.close()
+
+
     def test_procedural_pipeline_full_capacity_and_cpu_parity(self):
         rig, mapping = rig_and_mapping(MAX_PIXELS)
         # Exercise all 16 layers, partial workgroups in a separate case, and

@@ -191,3 +191,52 @@ In the pixel mapping part, open **Distributed render workers**, enter the numeri
 Distributed bounds: up to 4,096 pixels, 16,384 destination keys, 2–8 nonempty shards (at most 1,024 pixels each; four or more for 4,096 pixels), subject to the bounded atomic SetBatch protocol. A complete new frame or release remains one mixer update regardless of how many record lines were sent. The durable mapping is limited to 5,400 bytes (3,800 for a stream layer, 1,000 for followed positions) to leave room in the existing 8 KiB settings budget for session-only worker descriptors and source leases. Setup waits at most four seconds and the complete render-shard response has a 250 ms deadline, not a guaranteed frame rate. A worker accepts one authenticated job at a time and closes idle sessions after five seconds. See API.md for the bounded wire protocol. Synthetic loopback separate-process tests exercise exact CPU parity, cached source changes, rejection and full release. Real separate-host latency, physical hardware and show-network throughput still need measurement.
 
 Large Set frames require matching v40 engine and desk; previous small frames still use ordinary Set. For larger messages the coordinator preflights every chunk before Begin, sends ordered chunks and commits once. A failed stage closes the connection rather than carrying stale output. The engine allows up to two seconds for assembly, not a display-frame deadline or a promised physical throughput. CPU-only exact separate-process parity tests exercise 4,096 pixels over four workers and reconstruct 16,384-key full frames and releases. Multi-host timing and large engine/physical output still need validation.
+
+### Local files
+Install ffmpeg and ffprobe together on PATH or set LUMORA_FFMPEG to the
+absolute ffmpeg executable before starting Lumora. Add a video layer, choose
+File via ffmpeg and Apply. Enter an absolute local path (MP4, MOV, MKV, WebM,
+AVI, MPEG, FLV or Ogg, up to 3840 × 2160). Optionally crop in source pixels
+with x,y,width,height. Set the output to the sampling grid you need, up to
+1024 × 1024 on CPU or 256 × 256 with GPU or workers. Playback targets 30 fps. A decoder that cannot keep up plays the file more
+slowly. If no complete frame arrives for 1.25 seconds during playback, Lumora
+stops the decoder and releases the output. Pause holds the current frame.
+Choose Loop before Play. Play / Jump restarts at the specified seconds and
+requires arming again. Pause holds the picture. Stop, end of file or decoder
+loss releases output. Paths and playback commands are session-only.
+
+### Live sources
+Choose File or live via ffmpeg, or Named sources for up to four inputs
+(127 × 127 each). Apply the mapping first. Use List cameras and select a
+device (AVFoundation on macOS, DirectShow on Windows, V4L2 on Linux), or
+choose Network and type a plain rtsp://host/path, srt://host:port or
+udp://host:port address. Press Play to connect and arm separately.
+Do not enter passwords. Credentials, query parameters and fragments are
+rejected before launch. The address field is masked. Devices and URLs do
+not belong to saved mappings. Live reads replace the previous frame and
+do not queue for display. Stop before changing inputs.
+
+### Shared pictures
+Install syphon-python==0.2.0 on macOS 12+ with Python 3.10+ or
+SpoutGL==0.1.2 on Windows with Python 3.11+ in the plugin Python environment. Apply a file
+or named stream layer. Choose Syphon / Spout, List shared pictures, select
+the running sender, then Play. Choose up to 256 × 256 (127 × 127 in named
+mode). The input must be an 8-bit RGBA or BGRA texture up to 4096 per side.
+If a sender publishes no new frame for 1.25 seconds, its picture expires.
+Use a sender that publishes continuously, even for a still picture. Stop
+and playback errors keep the list. Choose Play again to restart. Listing
+again requires a new selection so a reordered list cannot substitute a sender.
+Other inputs
+work without either package. Tested with simulated senders only.
+
+### [NDI®](https://ndi.video/) reception on desktop computers
+NDI® is a registered trademark of Vizrt NDI AB.
+
+Install the vendor runtime separately. Set LUMORA_NDI_LIBRARY to the absolute
+path of the installed runtime library. Apply a stream layer, choose the NDI
+input and press Find NDI senders to discover for three seconds. Select a
+sender and press Play. Only the chosen source is received. Stop releases the
+picture. A missing runtime leaves other inputs available. No SDK, runtime or
+tools are distributed. See the [vendor terms](https://docs.ndi.video/all/developing-with-ndi/sdk/licensing)
+before deployment, especially for fixed-purpose hardware. Only a simulated
+runtime has been tested.
