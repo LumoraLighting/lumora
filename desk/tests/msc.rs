@@ -121,19 +121,18 @@ fn stop_resume_load_and_flood() {
     let command = |kind| read(&[0xf0, 0x7f, 3, 2, 1, kind, b'1', 0xf7]).unwrap();
     runner.msc_in("Pad", command(2), at, 0).unwrap();
     assert!(runner.look(0).unwrap().paused);
-    // Repeated packets in a flood don't turn a Stop into a toggle.
-    for _ in 0..100 {
-        runner.msc_in("Pad", command(3), at, 0).unwrap();
-    }
-    assert!(runner.look(0).unwrap().paused);
+    // Another command close after it is carried out.
+    runner
+        .msc_in("Pad", command(3), at + Duration::from_millis(5), 0)
+        .unwrap();
+    assert!(!runner.look(0).unwrap().paused);
     runner
         .msc_in("Pad", command(2), at + Duration::from_millis(50), 0)
         .unwrap();
     assert!(runner.look(0).unwrap().paused);
     runner
-        .msc_in("Pad", command(3), at + Duration::from_millis(100), 0)
+        .msc_in("Pad", command(2), at + Duration::from_millis(100), 0)
         .unwrap();
-    assert!(!runner.look(0).unwrap().paused);
     runner
         .msc_in("Pad", command(3), at + Duration::from_millis(150), 0)
         .unwrap();
@@ -180,4 +179,54 @@ fn goto_and_observed_follow_send_the_correct_cue() {
     assert_eq!(second.list.unwrap().as_str(), "1");
     runner.follow_msc(2_000_000);
     assert!(received.try_recv().is_err());
+}
+
+#[test]
+fn close_messages_are_dropped_only_when_equal_and_floods_are_limited() {
+    let mut runner = Runner::load(PATCH, FIXTURES, PROFILE, "[]", 0).unwrap();
+    for line in [
+        "f 1",
+        "dimmer 10",
+        "store 1",
+        "dimmer 20",
+        "store 2",
+        "midi Pad msc 3",
+    ] {
+        runner.command(line, 0).unwrap();
+    }
+    let said = |r: &Runner| r.view(0).unwrap()["wrong"].clone();
+    let go = |cue| read(&go(3, cue, None).unwrap()).unwrap();
+    let at = Instant::now() - Duration::from_millis(500);
+    let ms = |n| at + Duration::from_millis(n);
+    let cue = |r: &Runner| r.look(0).unwrap().current;
+
+    // Two different ones 5 ms apart are both carried out.
+    runner.msc_in("Pad", go("1"), ms(0), 0).unwrap();
+    let first = cue(&runner);
+    runner.msc_in("Pad", go("2"), ms(5), 0).unwrap();
+    assert_ne!(cue(&runner), first);
+
+    // Of two equal ones the second is dropped, and that is said.
+    let before = said(&runner);
+    let error = runner.msc_in("Pad", go("2"), ms(10), 0).unwrap_err();
+    assert!(error.contains("same message again"), "{error}");
+    let after = said(&runner);
+    assert_ne!(after, before);
+    assert_eq!(after[1], serde_json::json!(error));
+
+    // A flood is carried out only so far, and said once.
+    let count = after[0].as_u64().unwrap();
+    let mut errors = Vec::new();
+    for n in 0..1000 {
+        let which = if n % 2 == 0 { "1" } else { "2" };
+        errors.extend(runner.msc_in("Pad", go(which), ms(100), 0).err());
+    }
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("too many"), "{errors:?}");
+    assert_eq!(said(&runner)[0].as_u64().unwrap(), count + 1);
+    // The eighth, which is cue 2, was the last one carried out.
+    assert_ne!(cue(&runner), first);
+    // After it, the input is heard again.
+    runner.msc_in("Pad", go("1"), ms(140), 0).unwrap();
+    assert_eq!(cue(&runner), first);
 }

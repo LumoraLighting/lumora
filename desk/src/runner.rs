@@ -568,6 +568,23 @@ pub struct Ran {
     pub failed: bool,
 }
 
+/// MSC messages that come closer than this are one burst.
+const MSC_CLOSE: Duration = Duration::from_millis(40);
+/// The most messages of one input that are carried out in a burst.
+const MSC_BURST: u8 = 8;
+
+/// What an MSC input sent lately.
+struct MscRecent {
+    /// The last one that was carried out, and when it came.
+    last: crate::msc::Heard,
+    at: Instant,
+    /// When the burst began, and how many of it were carried out.
+    since: Instant,
+    count: u8,
+    /// Whether it has been said that one of it was dropped.
+    said: bool,
+}
+
 pub struct Runner {
     /// Where the timecode tracks are.
     timecode: tracks::Running,
@@ -686,7 +703,7 @@ pub struct Runner {
     midi: midi::View,
     // Machine-local, never restored from a show.
     msc_inputs: BTreeMap<String, u8>,
-    msc_last: BTreeMap<String, Instant>,
+    msc_last: BTreeMap<String, MscRecent>,
     msc_send: Option<(String, u8)>,
     msc_output: Option<crate::msc::Output>,
     msc_seen: BTreeMap<u64, Option<String>>,
@@ -2070,13 +2087,19 @@ impl Runner {
             self.macros_run += 1;
             self.editor.set_gesture(Some((1 << 63) + self.macros_run));
         }
-        let result: Result<String, String> = lines.iter().try_fold(String::new(), |_, command| {
-            self.editor.set_what(command);
-            match self.one(command, now_us)? {
-                Reply::Text(text) => Ok(text),
-                _ => Err("not a programming command".into()),
-            }
-        });
+        // What a store says has its warnings, so it is kept with what comes
+        // after it. Of other lines, only the last reply is kept.
+        let stores = lines.iter().any(|l| l.starts_with("store "));
+        let played = self.left_out().to_vec();
+        let result: Result<String, String> =
+            lines.iter().try_fold(String::new(), |all, command| {
+                self.editor.set_what(command);
+                match self.one(command, now_us)? {
+                    Reply::Text(text) if stores && !all.is_empty() => Ok(format!("{all}. {text}")),
+                    Reply::Text(text) => Ok(text),
+                    _ => Err("not a programming command".into()),
+                }
+            });
         if record && result.is_ok() {
             self.editor.record(line, before);
         }
@@ -2087,6 +2110,7 @@ impl Runner {
             (self.unsent, self.tried) = (unsent, tried);
             return Err(format!("{error}. Nothing was done"));
         }
+        let mut warnings = String::new();
         if !dry {
             (self.unsent, self.tried) = (unsent, tried);
             if let Err(error) = self.tell(now_us, false) {
@@ -2094,8 +2118,13 @@ impl Runner {
                 self.sent = Sent::default();
                 return Err(error);
             }
+            // These are known only when the engine has all of it.
+            warnings = self.newly_left_out(&played);
+            if stores {
+                warnings += &self.not_on_top(now_us)?;
+            }
         }
-        result.map(Reply::Text)
+        result.map(|text| Reply::Text(text + &warnings))
     }
 
     fn command_plain(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
@@ -3589,6 +3618,8 @@ impl Runner {
     }
 
     /// MIDI from a chosen input. Unknown devices and stale messages do nothing.
+    /// One dropped for coming too soon is said in the status, and is an error
+    /// the first time in each burst.
     pub fn msc_in(
         &mut self,
         name: &str,
@@ -3603,14 +3634,41 @@ impl Runner {
         if (heard.device != device && heard.device != ALL)
             || self.light() != Light::Has
             || at.elapsed() > Duration::from_secs(1)
-            || self
-                .msc_last
-                .get(name)
-                .is_some_and(|last| at.saturating_duration_since(*last) < Duration::from_millis(40))
         {
             return Ok(());
         }
-        self.msc_last.insert(name.to_string(), at);
+        let mut recent = MscRecent {
+            last: heard,
+            at,
+            since: at,
+            count: 1,
+            said: false,
+        };
+        if let Some(old) = self.msc_last.get_mut(name) {
+            let close = |from| at.saturating_duration_since(from) < MSC_CLOSE;
+            let what = |h: crate::msc::Heard| (h.command, h.cue, h.list);
+            let in_burst = close(old.since);
+            let why = if close(old.at) && what(old.last) == what(heard) {
+                Some("the same message again")
+            } else if in_burst && old.count >= MSC_BURST {
+                Some("too many messages at once")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                // Once in a burst, so that a flood does not flood the replies.
+                if std::mem::replace(&mut old.said, true) {
+                    return Ok(());
+                }
+                let said = format!("MSC from {name}: {why}, so it was dropped");
+                self.wrong = (self.wrong.0 + 1, said.clone());
+                return Err(said);
+            }
+            if in_burst {
+                (recent.since, recent.count, recent.said) = (old.since, old.count + 1, old.said);
+            }
+        }
+        self.msc_last.insert(name.to_string(), recent);
         let list = match heard.list {
             Some(number) => {
                 let shown = number
