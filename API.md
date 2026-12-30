@@ -268,10 +268,20 @@ timeline NUMBER go TIME
 - On disconnect the preview is held until explicit Done/Cancel; a removed or recreated account or changed limits prevents further editing/Done. The desk can revoke it. Grants are session-only and not recovered on restart/show load: a desk that starts again on an engine that goes on gets its programmers back, each with its own values and the newest of what was set by hand, and no preview. What `delegate done` returns is one undo step of the one who asked. Recent pending/returned/cancelled status appears in `/state.delegations` and the designer sheet. A returned color can then be stored in a palette or preset by switching back to the original programmer.
 - Boundaries of this increment: raw attribute and gel controls are integrated; the dedicated effect editor, other timing delegation than cue part times, rich Spectra editor integration, and shared persisted viewing groups are not implemented. Physical/show-scale acceptance remains outstanding.
 
-
 The page on the network starts with `lumora-play --cues shows/my-show.json --ui 7070 --network 192.168.1.20`. `--ui` serves the page to this computer only, and `--network` also serves it on that address. The program prints one link per network address, with a placeholder, such as `http://192.168.1.20:7070/#key=THEIR-KEY`. Each user puts their own key in place of `THEIR-KEY`.
 
 `lock cue CUE [LIST]`, `lock list LIST` and `lock group|preset|effect|macro|snapshot NUMBER` keep that thing from being changed by others, and `unlock` with the same words opens it.
+
+### Designer tools on the page (Step 14)
+
+The Lighting Designer part shows the tools of an assignment only to the one who may edit it. There are four:
+
+- Gels, for colour: a gel book, search by number or name, sorting by number, hue or name, and Apply gel. The fader moves the applied filter from Brightest to Best match. It does nothing for lamps with cyan, magenta and yellow flags.
+- Values: a slider and a typed value for each attribute of the family, such as `50` or `45deg`.
+- Effects: wave, ramp, step and chase, with circle for pan and tilt, and a size in percent. Speed is in BPM, spread in percent, and Stop effects stops them.
+- Times: up, down and delay in seconds, for a cue of the list the owner was in. Times are only proposed. No cue changes until the owner takes them with Done.
+
+Gels, values and effects are previews until Done. Done and Cancel are large buttons. Done returns the draft to the operator's programmer, and Cancel discards it.
 
 ## Undo for each user
 `undo` takes back the last change of the one who asks, and `redo` the last one of theirs that was taken back. Nobody undoes a change of another user, and a program (`app`) undoes only what it did itself. `undo all` takes back the latest step of anyone, and only the person at the computer can give it. What you change is yours for 30 seconds after your last change of it, and others cannot change it, also not by undo. `lock cue CUE [LIST]`, `lock list LIST` and `lock group|preset|effect|macro|snapshot NUMBER` keep that thing from being changed by others, and `unlock` with the same words opens it. For the person at the computer, `undo` also takes back what programs did, unless the program has locked it. Nothing is taken back if a later change of another is in the way.
@@ -450,6 +460,59 @@ when another show is opened.
   on the engine between desk polls may not be observed.
 - No physical MSC device has been tested. macOS/Windows output uses midir;
   Linux has no physical MIDI backend in this project.
+
+## Words of other desks (step 14)
+
+Operators who come from ETC Eos or grandMA3 can type their own names for today's commands. The names translate to the existing commands and keep their meaning. The names are in the table `OTHER_NAMES` in `desk/src/words.rs`. `help` does not list them yet.
+
+| Name | Desk | In Lumora |
+|---|---|---|
+| Chan | Eos | `Fixture UNITS` |
+| Channel | grandMA | `Fixture UNITS` |
+| Record | Eos | `store CUE`, when a cue follows |
+| Enter | Eos | `Please`, at the end of a line |
+| Oops | grandMA | `undo` |
+| Previous | grandMA | `Last` |
+| Label | Eos | `name CUE [NAME]` and the other `name` forms |
+| Go | Eos | `g [LIST]` |
+| Go+ | grandMA | `g [LIST]` |
+| Go- | grandMA | `b [LIST]` |
+| Back | Eos | `b [LIST]` |
+| Goto | grandMA | `c CUE [LIST]` |
+| Go To Cue | Eos | `c CUE [LIST]` |
+| Pause | grandMA | `p` |
+| Off | grandMA | `r [LIST]` |
+| Cue Only | Eos | `store CUE only`, after a cue number |
+| IP | Eos | `Intensity Palette NUMBER` |
+| FP | Eos | `Position PALETTE` |
+| CP | Eos | `Color PALETTE` |
+| BP | Eos | `Beam PALETTE` |
+| At + 10 | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with 10 |
+| At - 10 | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with -10 |
+| +% | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with 10 |
+| -% | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with -10 |
+
+- Words are case-insensitive. `Record` alone is not a command. In lowercase, `record` starts a macro (`help record`).
+- Storing a Position, Color or Beam palette needs values in that family in the selection. Recalling a palette number that does not exist says so.
+- Today's commands keep their meaning. These names only translate to them.
+
+## Keyboard layouts (step 14)
+
+The Keyboard part and the program keys have a Key layout list with three layouts. Each user chooses their own, which is kept in their browser.
+
+- **Lumora** is the layout as before.
+- **Eos** has the letters that ETC lists for a computer keyboard on Windows, for what Lumora has: Q Cue, R Record, F Full, N Sneak. Keys for things Lumora does not have do nothing (E, J, K, L, P, V, W, Y, Z, `;`, `'`, `/`, `[` and `]`). A line that begins with a number is read as Chan. Where the browser keeps a key, such as Ctrl+L, Lumora uses another, Alt+L here, and the page shows which.
+- **MA3** has the names of grandMA3 on the keys, and a Shift layer with Go+, Go-, Pause, Goto, Copy and Cue Only.
+
+The Keyboard part shows whether Highlight, Rem Dim, Blackout and Freeze are on, whichever layout is chosen. `tools/step12-browser.cjs` checks the three layouts in a browser. `test.sh` does not run it.
+
+## Step 14: not tried yet
+
+- Nothing has run with real lamps or DMX. The tests and dry runs send nothing.
+- The designer's tools, and the layouts, have not been used with a real operator or designer on real equipment. Physical and show-scale acceptance of the designer is still open (#511).
+- The layouts have not been tried on a real Eos or grandMA3 keyboard.
+- Two keyboard tests are still missing (#592).
+- Left out of step 14 by choice 5 of #511: Blind and Preview, Park, Solo in cues, Query, Trace, Make Null, Recall From, At filters, Assign and Align. The list is also in ROADMAP.md.
 
 ## Step 12: palettes, presets and travelling groups (draft #507)
 
