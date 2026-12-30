@@ -49,7 +49,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 43;
+pub const VERSION: u32 = 44;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -506,6 +506,19 @@ pub enum Plugins {
 /// Each step receives Done; a rejected step discards the entire pending batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SetBatch {
+    /// Exactly this many bytes of UTF-8 JSON slot names follow the line.
+    PixelMap {
+        bytes: usize,
+        epoch: [u8; 16],
+    },
+    /// Exactly this many LPX1 bytes follow the line.
+    PixelFrame {
+        bytes: usize,
+    },
+    #[serde(skip)]
+    Register(Vec<(String, String)>, [u8; 16]),
+    #[serde(skip)]
+    Apply(Vec<u8>),
     Begin {
         id: u64,
         values: usize,
