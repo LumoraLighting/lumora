@@ -169,3 +169,28 @@ Do not enter passwords. Credentials, query parameters and fragments are
 rejected before launch. The address field is masked. Devices and URLs do
 not belong to saved mappings. Live reads replace the previous frame and
 do not queue for display. Stop before changing inputs.
+
+### Shared pictures
+Install syphon-python==0.2.0 on macOS 12+ with Python 3.10+ or
+SpoutGL==0.1.2 on Windows with Python 3.11+ in the plugin Python environment. Apply a file
+or named stream layer. Choose Syphon / Spout, List shared pictures, select
+the running sender, then Play. Choose up to 256 × 256 (127 × 127 in named
+mode). The input must be an 8-bit RGBA or BGRA texture up to 4096 per side.
+If a sender publishes no new frame for 1.25 seconds, its picture expires.
+Use a sender that publishes continuously, even for a still picture. Stop
+and playback errors keep the list. Choose Play again to restart. Listing
+again requires a new selection so a reordered list cannot substitute a sender.
+Other inputs
+work without either package. Tested with simulated senders only.
+
+### [NDI®](https://ndi.video/) reception on desktop computers
+NDI® is a registered trademark of Vizrt NDI AB.
+
+Install the vendor runtime separately. Set LUMORA_NDI_LIBRARY to the absolute
+path of the installed runtime library. Apply a stream layer, choose the NDI
+input and press Find NDI senders to discover for three seconds. Select a
+sender and press Play. Only the chosen source is received. Stop releases the
+picture. A missing runtime leaves other inputs available. No SDK, runtime or
+tools are distributed. See the [vendor terms](https://docs.ndi.video/all/developing-with-ndi/sdk/licensing)
+before deployment, especially for fixed-purpose hardware. Only a simulated
+runtime has been tested.
