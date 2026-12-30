@@ -22,9 +22,9 @@ else:
     import psn, gpu, media_ingest, distributed, video, shared_video, ndi
 
 if __package__:
-    from . import osc_tracking, natnet
+    from . import osc_tracking, natnet, nodes
 else:
-    import osc_tracking, natnet
+    import osc_tracking, natnet, nodes
 
 MAX_PIXELS = 1024
 MAX_PREVIEW = 512
@@ -328,9 +328,28 @@ def parse_places(raw, ids):
     return result
 
 
+def node_layers(raw_layers):
+    parsed = []
+    for layer in array(raw_layers,1,MAX_LAYERS):
+        if isinstance(layer,dict) and layer.get("kind")=="nodes":
+            obj(layer,("kind","nodes","opacity","blend","mask"),("kind","nodes"))
+            graph = nodes.Graph(layer["nodes"],parse_raster)
+            solid = {k:v for k,v in layer.items() if k!="nodes"}
+            solid.update(kind="solid",a=[0,0,0,0])
+            parsed.append((solid,graph))
+        else:
+            parsed.append((layer,None))
+    layers = parse_layers([v for v,_ in parsed])
+    return tuple(replace(layer,kind="nodes",raster=graph) if graph else layer
+                 for layer,(_,graph) in zip(layers,parsed))
+
+
 def parse_layers(raw_layers):
     names = []
     layers = []
+    if any(isinstance(v,dict) and v.get("kind")=="nodes"
+           for v in array(raw_layers,1,MAX_LAYERS)):
+        return node_layers(raw_layers)
     for layer in array(raw_layers, 1, MAX_LAYERS):
         obj(layer, ("kind", "a", "b", "axis", "scale", "speed", "width",
                     "opacity", "blend", "mask", "raster", "source", "picture"), ("kind",))
@@ -527,6 +546,8 @@ def base_plan(mapping, raw_rig, follow_ids, renderer):
             if len(pixels) > pixel_limit:
                 raise ValueError(f"at most {pixel_limit} pixels")
     layers = parse_layers(mapping["layers"])
+    if renderer=="gpu" and any(l.kind=="nodes" for l in layers):
+        raise ValueError("Node layers require CPU or CPU workers")
     if follow_ids or any(layer.kind == "stream" for layer in layers) or renderer == "distributed":
         limit = FOLLOW_MAPPING_BYTES if follow_ids else STREAM_MAPPING_BYTES if any(layer.kind == "stream" for layer in layers) else 7600
         if renderer == "distributed":
@@ -636,6 +657,8 @@ def sample(layer, xyz, seconds, source=None, linear=False):
         if linear:
             rgb = tuple(v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in rgb)
         return (*rgb, 0.), alpha / 255
+    if layer.kind=="nodes":
+        return layer.raster.evaluate(xyz,seconds,linear),1.
     if layer.kind == "solid":
         return layer.a, 1.
     mix = sample_mix(layer, xyz, seconds)
@@ -1127,7 +1150,7 @@ class Session:
             self.distributed_request = requested
             self.coordinator = self.distributed_factory()
             self.coordinator.configure(requested,mapping["layers"],len(self.plan.pixels),
-                                       allow_gpu=all(pixel.gamma>=1 for pixel in self.plan.pixels))
+                                       allow_gpu=all(pixel.gamma>=1 for pixel in self.plan.pixels) and not any(l.kind=="nodes" for l in self.plan.layers))
             self.distributed_error = None
         except Exception:
             self.stop_distribution(rotate=True)
@@ -1408,6 +1431,13 @@ class Session:
             self.arm = self.token()
             self.select_renderer()
         self.update_distribution(settings,mapping)
+        if self.plan and any(l.kind=="nodes" for l in self.plan.layers):
+            inputs = nodes.controls(settings.get("_look",{}))
+            for layer in self.plan.layers:
+                if layer.kind=="nodes":
+                    layer.raster.inputs = inputs
+            if self.coordinator:
+                self.coordinator.inputs = inputs
         requires_source = self.update_source(settings, seconds)
         requires_geometry = bool(self.plan and self.plan.desk_ids)
         if requires_geometry and self.geometry.step(settings.get("_session_geometry"), seconds):
@@ -1579,6 +1609,10 @@ def main():
                 rig = engine.say({"Ask": "Rig"})["Rig"]
                 settings = engine.say({"Ask": "Settings"})["Settings"]
                 next_poll = now + .2
+            mapping = settings.get("mapping")
+            if isinstance(mapping,dict) and isinstance(mapping.get("layers"),list) and any(
+                    isinstance(l,dict) and l.get("kind")=="nodes" for l in mapping["layers"]):
+                settings["_look"] = engine.say({"Ask":"Look"})["Look"]
             msg, wanted, status = session.step(settings, rig, now)
             if msg["Set"]["values"] or msg["Set"]["gone"]:
                 engine.set_atomic(msg)

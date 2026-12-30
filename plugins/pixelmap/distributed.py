@@ -215,6 +215,8 @@ class Client:
         body=b"".join(POINT.pack(*xyz,int(inside),int(flag)) for (xyz,inside),flag in
                       zip(positions[self.start:self.end],linear[self.start:self.end]))
         meta={"op":"frame","job":job,"sequence":sequence,"seconds":seconds,"count":self.count}
+        if getattr(self,"inputs",None) is not None:
+            meta["inputs"] = self.inputs
         if source is None:
             meta["source"]="none"
         elif source==self.last_source:
@@ -285,6 +287,9 @@ class Coordinator:
             raise ValueError("distributed session is not ready")
         start=time.monotonic();deadline=start+self.frame_timeout
         try:
+            if hasattr(self,"inputs"):
+                for client in self.clients:
+                    client.inputs = self.inputs
             result=self._parallel(lambda c:c.compose(positions,linear,seconds,source,self.job,self.sequence,deadline),deadline)
             combined=valid_colours(tuple(row for shard in result for row in shard),self.count)
             deadline_left(deadline)
