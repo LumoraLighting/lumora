@@ -481,6 +481,9 @@ def store_mapping(source):
 
 
 def resolve_mapping(settings):
+    # Only this function marks a mapping as read from a file: a setting of the
+    # same name must not lift the byte limit of an inline mapping.
+    settings = {key: value for key, value in settings.items() if key != "_file_source"}
     ref = settings.get("mapping")
     if not isinstance(ref, dict) or set(ref) != {"pixel_file"}:
         return settings
@@ -1761,7 +1764,6 @@ def main():
             if now >= next_poll:
                 rig = engine.say({"Ask": "Rig"})["Rig"]
                 settings = engine.say({"Ask": "Settings"})["Settings"]
-                settings.pop("_file_source", None)
                 settings = resolve_mapping(settings)
                 next_poll = now + .2
             mapping = settings.get("mapping")

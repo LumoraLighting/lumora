@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from plugins.pixelmap import distributed as d, pixelmap as p, render_worker as w
 
@@ -185,7 +186,25 @@ class DistributionTests(unittest.TestCase):
         self.assertTrue(status["renderer"]["pending"])
         self.assertEqual(status["distributed"]["workers"],[])
 
-    def test_sixteen_workers_cover_every_pixel_exactly_once(self):
+    def test_sixteen_workers_render_whole_frames_and_one_lost_fails_the_frame(self):
+        started = [self.worker() for _ in range(16)]
+        raw = {"token":"t","workers":[vars(endpoint) for endpoint,_ in started]}
+        endpoints = d.request(raw,"t",4096)
+        self.assertEqual(len(endpoints),16)
+        with self.assertRaisesRegex(ValueError,"2–16 workers"):
+            d.request({"token":"t","workers":raw["workers"]+raw["workers"][:1]},"t",4096)
+        c = self.coordinator(endpoints, LAYERS, 4096, frame_timeout=2)
+        self.assertEqual([x["pixels"] for x in c.status()], [256]*16)
+        positions = [((i/4095, .4, .5), True) for i in range(4096)]
+        linear = [i%2 == 0 for i in range(4096)]
+        source = (4,4,bytes([10,30,200,128])*16)
+        self.assertEqual(c.compose(positions,linear,.3,source),
+                         tuple(p.compose_linear(p.parse_layers(LAYERS),positions,linear,.3,source)))
+        started[-1][1].kill();started[-1][1].wait(timeout=5)
+        with self.assertRaises((OSError,ValueError)):
+            c.compose(positions,linear,.4,source)
+
+    def test_sixteen_shards_cover_every_pixel_exactly_once(self):
         shards = d.shards(4096,16)
         self.assertEqual([i for start,end in shards for i in range(start,end)], list(range(4096)))
         for count, workers in [(4097,16),(4096,17)]:
@@ -255,8 +274,50 @@ class DistributionTests(unittest.TestCase):
 
 
 class FileMappingTests(unittest.TestCase):
+    def test_main_sends_only_changes_and_says_when_the_map_is_agreed(self):
+        # With an agreed map the step builds no JSON message, so main must
+        # decide from the values whether there is something to send.
+        first = {("lamp","red"):1}
+        frames, indexed = [first,first,{},{}], []
+
+        def step(session, settings, rig, now):
+            indexed.append(session.indexed)
+            return None, frames.pop(0), {}
+
+        def send(message, wanted, held):
+            # As Engine does: the map is agreed by a frame, and gone by a release.
+            engine.return_value.dictionary = object() if wanted else None
+            sent.append((wanted,held))
+
+        def stop(seconds):
+            if not frames:
+                raise KeyboardInterrupt
+
+        sent = []
+        with patch.object(p,"Engine") as engine, patch.object(p.Session,"step",step), \
+             patch.object(p.time,"sleep",stop):
+            engine.return_value.send_pixels = send
+            p.main()
+        self.assertEqual(indexed,[False,True,True,False])
+        self.assertEqual(sent,[(first,{}),({},first)])
+
+    def test_a_setting_cannot_claim_to_come_from_a_file(self):
+        settings = {"mapping":{"strips":[],"layers":[]},"_file_source":"0"*64}
+        self.assertEqual(p.resolve_mapping(settings),{"mapping":settings["mapping"]})
+
+    def test_benchmark_names_the_slow_part(self):
+        import contextlib, importlib.util, io
+        spec = importlib.util.spec_from_file_location("pixelmap_benchmark",ROOT/"tools/pixelmap-benchmark.py")
+        benchmark = importlib.util.module_from_spec(spec)
+        with patch.object(sys,"path",list(sys.path)):
+            spec.loader.exec_module(benchmark)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            benchmark.scale(10,(64,))
+        for text in ("64 dense RGBW","convert median","encode median","p95","takes the most time"):
+            self.assertIn(text,out.getvalue())
+
     def test_large_mapping_reopens_and_releases_when_changed(self):
-        from unittest.mock import patch
         rig = [{"number":1,"id":"s","kind":"LED","attributes":
                 [f"{c}.{i}" for i in range(1,1025) for c in ("red_led","green_led","blue_led","white_led")]}]
         mapping = {"strips":[{"targets":[{"id":"s","first":1,"count":1024}],
@@ -268,6 +329,14 @@ class FileMappingTests(unittest.TestCase):
             self.assertGreater(source.stat().st_size,8192)
             ref = p.store_mapping(source)
             self.assertEqual(p.store_mapping(source),ref)
+            # A distributed mapping of this size only fits in a file.
+            large = dict(mapping,renderer="distributed")
+            with self.assertRaisesRegex(ValueError,"must fit within"):
+                p.make_plan(large,rig)
+            other = Path(folder)/"large.json"
+            other.write_text(json.dumps(large))
+            _,_,status = p.Session().step(p.resolve_mapping({"mapping":p.store_mapping(other)}),rig,0)
+            self.assertEqual(status["pixels"],1024,status["error"])
             settings = {"mapping":ref}
             session = p.Session()
             _,_,status = session.step(p.resolve_mapping(settings),rig,0)
@@ -277,13 +346,22 @@ class FileMappingTests(unittest.TestCase):
             self.assertTrue(wanted)
             session.accepted(wanted)
             path = p.media_file(ref["pixel_file"])
-            path.write_bytes(b"{}")
+            # A valid mapping that is not the one that was saved.
+            path.write_text(json.dumps(dict(mapping,layers=[LAYERS[1]])))
             change,wanted,status = session.step(p.resolve_mapping(settings),rig,2)
             self.assertFalse(wanted)
             self.assertTrue(change["Set"]["gone"])
             self.assertTrue(status["error"])
+            with self.assertRaisesRegex(ValueError,"damaged"):
+                p.store_mapping(source)
             path.unlink()
             self.assertIsNone(p.resolve_mapping(settings)["mapping"])
+            path.symlink_to(source)
+            self.assertIsNone(p.resolve_mapping(settings)["mapping"])
+            path.unlink()
+            source.write_bytes(source.read_bytes()+b" "*p.MAX_MAPPING_FILE)
+            with self.assertRaisesRegex(ValueError,"512 KiB"):
+                p.store_mapping(source)
             with self.assertRaises(ValueError):
                 p.media_file("../draft")
 

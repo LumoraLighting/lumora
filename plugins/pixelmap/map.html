@@ -194,7 +194,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     const dist=shows?.distributed;
     if($("startWorkers").disabled)return;
     const bytes=new TextEncoder().encode(JSON.stringify({mapping:saved,workers:workerDraft})).length;
-    if(bytes>7600){tell("Mapping and worker list exceed the settings budget. Reduce the mapping or worker count.");return;}
+    if(bytes>7600){tell("Mapping and worker list exceed the settings budget. Keep the mapping in its own file (pixelmap.py --store-mapping) or use fewer workers.");return;}
     workerPending=dist.token;
     lumora.set({_session_workers:{token:dist.token,workers:workerDraft.map(w=>({...w}))},_session_arm:null});
     refreshDistribution();

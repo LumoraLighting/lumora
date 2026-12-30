@@ -14,7 +14,7 @@ from plugins.pixelmap.gpu import Worker
 from plugins.pixelmap.pixelmap import make_plan, render
 
 
-def scale(frames):
+def scale(frames, counts=(1024, 4096, 16384)):
     """Time the dense host path after workers reply, without raising live limits."""
     from plugins.pixelmap import pixelmap as p, pixelwire
 
@@ -22,7 +22,7 @@ def scale(frames):
         def compose(self, positions, linear, seconds, source):
             return [source] * len(positions)
 
-    for count in (1024, 4096, 16384):
+    for count in counts:
         pixels = tuple(p.Pixel(f"f{i//128}", i%128+1, (i/count,.5,.5),
                                tuple(f"{c}.{i%128+1}" for c in ("red","green","blue","white")),
                                False,1.,4.) for i in range(count))
@@ -55,6 +55,10 @@ def scale(frames):
         for key, samples in timings.items():
             print(f"  {key} median {statistics.median(samples):.2f} ms "
                   f"p95 {sorted(samples)[math.ceil(.95*frames)-1]:.2f} ms")
+        part = max(("convert", "encode"), key=lambda key: statistics.median(timings[key]))
+        total = statistics.median(timings["total"])
+        print(f"  {part} takes the most time; median host time is "
+              f"{'over' if total > 1000/30 else 'within'} the 33.33 ms of 30 frames/s")
 
 
 def main():
