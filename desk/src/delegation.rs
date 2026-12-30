@@ -1,7 +1,7 @@
 //! Session-scoped designer assignments. Drafts never enter the saved show.
 use std::collections::{BTreeMap, BTreeSet};
 
-use lumora_engine::playback::Key;
+use lumora_engine::{effects, playback::Key};
 
 use crate::{hands::Values, history::Made, palettes::Family};
 
@@ -23,6 +23,17 @@ pub(crate) struct Request {
     /// What a cue has had at some time while this was pending. A preview that
     /// is cancelled leaves it with the cue.
     pub taken: BTreeSet<Key>,
+    /// What an effect command took out of the programmer. The draft has for
+    /// these what nothing sets them to, and Done takes them out.
+    pub removed: BTreeSet<Key>,
+}
+
+impl Request {
+    /// Whether it is an assigned attribute or a value of an effect on one.
+    pub fn covers(&self, (unit, name): &Key) -> bool {
+        let attribute = effects::split(name).map_or(name.as_str(), |(a, _)| a);
+        self.keys.contains(&(unit.clone(), attribute.to_string()))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -37,6 +48,7 @@ impl Delegations {
         request.keys.clear();
         request.draft.clear();
         request.taken.clear();
+        request.removed.clear();
         self.finished.push((request, status));
         if self.finished.len() > 32 {
             self.finished.remove(0);

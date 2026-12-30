@@ -6156,7 +6156,7 @@ impl Runner {
             self.editor.delegate_passed(&passed);
         }
         let was = self.editor.trial();
-        let result = self.delegate_order(rest);
+        let result = self.delegate_order(rest, now_us);
         match result {
             Ok(reply) => {
                 if let Err(e) = self.tell(now_us, false) {
@@ -6173,7 +6173,7 @@ impl Runner {
         }
     }
 
-    fn delegate_order(&mut self, rest: &str) -> Result<String, String> {
+    fn delegate_order(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
         let words: Vec<_> = rest.split_whitespace().collect();
         // The local desk must always be able to revoke a grant, even if the
         // users file is damaged. Network accounts must still be the same account.
@@ -6280,8 +6280,17 @@ impl Runner {
         match words.as_slice() {
             ["set", id, attribute, value] => self.editor.delegate_set(id, attribute, value),
             ["gel", id, text @ ..] if !text.is_empty() => self.editor.delegate_gel(id, &text.join(" ")),
+            ["effect", id, word, ..] if EFFECTS.contains(word) => {
+                // The words after the id, as they were written.
+                let line = rest.split_once(*id).map_or("", |(_, line)| line.trim_start());
+                let words = line.split_once(word).map_or("", |(_, words)| words.trim());
+                self.can_try(word, words, now_us)?;
+                let hand = self.editor.delegate_origin(id);
+                let running = self.running_for(hand.ok_or("no pending assignment")?, now_us)?;
+                self.editor.delegate_effect(id, word, words, &running)
+            }
             ["done", id] => self.editor.delegate_finish(id, true),
-            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Gel ID BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
+            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Effect ID and an effect command, Delegate Gel ID BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
         }
     }
 
@@ -6584,6 +6593,11 @@ impl Runner {
 
     /// The effects that cues are running.
     fn running(&self, now_us: i64) -> Result<BTreeMap<Key, u16>, String> {
+        self.running_for(self.editor.hand(), now_us)
+    }
+
+    /// [`Runner::running`] as it is for this programmer.
+    fn running_for(&self, own: u64, now_us: i64) -> Result<BTreeMap<Key, u16>, String> {
         let Answer::Targets(units) = self.link.ask(Ask::Targets, now_us)? else {
             return Err(ODD.into());
         };
@@ -6594,7 +6608,7 @@ impl Runner {
         let mut all: BTreeMap<Key, u16> = units.into_iter().flat_map(of).collect();
         // For the programmer that is worked in, the others are like cues.
         let others = self.editor.hands().active().into_iter();
-        for (_, hand) in others.filter(|(n, _)| *n != self.editor.hand()) {
+        for (_, hand) in others.filter(|(n, _)| *n != own) {
             let parts = hand.values.iter();
             let parts = parts.filter(|((_, a), _)| effects::split(a).is_some());
             all.extend(parts.map(|(k, e)| (k.clone(), e.value)));
