@@ -499,7 +499,7 @@ Operators who come from ETC Eos or grandMA3 can type their own names for today's
 - `Enter` at the end of these lines counts as `Please`, in small or capital letters:
   - a line that begins with a name in the table, such as `Record Group 7 Enter` or `Go Enter`;
   - a line that begins `Fixture`, `At`, `Intensity`, `Color`, `Position`, `Beam`, `Palette`, `Full`, `Out`, `Next`, `Last`, `Cue` or `Store Cue`;
-  - a line that begins `Clear`, `Undo` or `Update`, `store` with a cue number, `effect` with a number, or `effect off`;
+  - a line that begins `Clear`, `Undo` or `Update`, or `store` with a cue number, and the lines `effect NUMBER` and `effect off` with nothing else before `Enter`;
   - a line that begins `Group` or `Preset`, if that word has a capital letter. `Group 5 Enter` selects group 5, while `group 5 Enter` saves a group named Enter.
 - After `Delegate To` on a `Fixture` or `Group` line, `Enter` is part of the name of who gets it. End that line with `Please`.
 - On other lines, leave `Enter` out. It can end up in a name, as with `name group 3 Front Enter`, `Store Group 12 Enter` or `Store Palette Position 2 Enter`, or the line is refused, as with `g Enter` or `home Enter`.
