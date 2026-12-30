@@ -240,6 +240,24 @@ const MORE_LINES: [(&str, &str); 9] = [
 /// `Mode Absolute` comes after a palette.
 const MODE: &str = "Palette Color 1 Mode Absolute";
 
+/// So that each of the lines has what it works on.
+const READY: [&str; 14] = [
+    "g",
+    "g",
+    "f all",
+    "dimmer 50",
+    "cyan 30",
+    "pan 30",
+    "zoom 80",
+    "store 3",
+    "Store Palette Intensity 1",
+    "Store Palette Color 1",
+    "Store Palette Position 1",
+    "Store Palette Beam 1",
+    "effect 1 new focus",
+    "next",
+];
+
 #[test]
 fn each_layout_names_words_that_exist_and_has_no_key_twice() {
     let layouts = layouts();
@@ -257,17 +275,21 @@ fn each_layout_names_words_that_exist_and_has_no_key_twice() {
                     found.unwrap_or_else(|| panic!("{name}: no word {word}")).1
                 }
             };
+            // The line has the word in it, and the desk does it.
+            let has = |line: &str| {
+                let words: Vec<&str> = line.split(' ').collect();
+                let word: Vec<&str> = word.split(' ').collect();
+                words
+                    .windows(word.len())
+                    .any(|w| w.iter().zip(&word).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+            };
+            assert!(has(line), "{name}: {line} is without {word}");
             let mut r = show();
-            for before in ["g", "f all", "next", "cyan 30", "Store Palette Color 1"] {
+            for before in READY {
                 say(&mut r, before);
             }
             if let Err(e) = r.command(line, 0) {
-                // What this show has nothing of is still understood.
-                let unknown = ["there is no action", "wrong use"];
-                assert!(
-                    !unknown.iter().any(|u| e.contains(u)),
-                    "{name}: {line}: {e}"
-                );
+                panic!("{name}: {line}: {e}");
             }
         }
         for key in layout["kept"].as_object().into_iter().flatten() {

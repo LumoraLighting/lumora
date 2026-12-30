@@ -27,7 +27,7 @@ const LAYOUTS = {
     "main": [
       [["C", "Chan"], ["G", "Group"], ["T", "Thru"], ["Plus", "+", "Plus"], ["-", "−", "Minus"], ["PageUp", "Last"], ["PageDown", "Next"]],
       [["A", "At"], ["F", "Full"], ["O", "Out"], ["P", "Preset"], ["E", "Effect"], ["H", "Highlight"], ["M", "Rem Dim", "Remdim"]],
-      [["Q", "Cue"], ["R", "Record"], ["U", "Update"], ["I", "Time", "Fade"], ["D", "Delay"], ["Backspace", "Clear"], ["N", "Sneak"]],
+      [["Q", "Cue"], ["R", "Record"], ["U", "Update"], ["I", "Time", "Fade"], ["D", "Delay"], ["Alt+Backspace", "Clear"], ["N", "Sneak"]],
       [["Home", "Home"], ["Z", "Undo"], ["S", "Select Last"], ["V", "Select Active"], ["L", "Select All", "Select All Of Them"]]
     ],
     "more": [
@@ -66,7 +66,10 @@ function layoutChoice() {
   const choice = make("select");
   for (const [value, { name }] of Object.entries(LAYOUTS)) choice.append(Object.assign(make("option", "", name), { value }));
   choice.value = layoutName();
-  choice.addEventListener("change", () => chooseLayout(choice.value));
+  choice.addEventListener("change", () => {
+    chooseLayout(choice.value);
+    choice.blur(); // or it would have the keys of the keyboard
+  });
   label.append(choice);
   return label;
 }
@@ -104,20 +107,29 @@ function toggleProgramKeys() {
   programKeys = !programKeys;
   drawProgramKeys();
 }
-let selectionCleared = false; // by Clear, and the state may not have told yet
+let clearWaits = null; // the keys pressed while Clear waits for the selection
 const dropWord = () => { programLine = programLine.trimEnd().replace(/\S+$/, "").trimEnd(); };
 /** Clear takes away the last word; then the selection, and then the values. */
 function programClear() {
   if (programLine) return dropWord();
-  if (state?.selection.length && !(selectionCleared && !settled())) {
-    selectionCleared = true;
-    ask("f none");
-  } else {
-    selectionCleared = false;
-    ask("clear");
-  }
+  // The selection that counts is that after all that was sent, so wait for a
+  // state that was asked for after this.
+  clearWaits = [];
+  const since = performance.now();
+  const failed = failures;
+  const decide = () => {
+    // Without contact nothing is cleared later by itself.
+    if (failures !== failed) return void (clearWaits = null);
+    if (!settled() || stateAsked <= since) return void setTimeout(decide, 20);
+    const next = clearWaits;
+    clearWaits = null;
+    ask(state.selection.length ? "f none" : "clear");
+    next.forEach(programKey);
+  };
+  decide();
 }
 function programKey(word) {
+  if (clearWaits) return void clearWaits.push(word);
   if (word === "Clear") {
     programClear();
   } else if (word === "Highlight" || word === "Remdim") {
@@ -152,6 +164,7 @@ function programPhysical(event) {
   const key = event.key;
   const special = { Enter: "Please", Backspace: "Backspace", Escape: "Escape", "+": "Plus", "-": "Minus" };
   const name = keyName(event);
+  if (name && wanted(target, name)) return false;
   const [, label, other] = layoutKeys().find(([k]) => k === name) ?? [];
   let word = other ?? label;
   if (!word && !event.altKey) word = special[key] || (/^[0-9.]$/.test(key) ? key : undefined);
