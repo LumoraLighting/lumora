@@ -14700,6 +14700,9 @@ impl State {
             // Keep the compound operator grammar intact, but retain references
             // to groups, presets and effects by their stable IDs.
             let words: Vec<_> = line.split_whitespace().collect();
+            // Names of other desks as ours, so that `CP 3` keeps its palette.
+            let words = crate::words::renamed(&words);
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
             let mut pieces = Vec::new();
             let mut at = 0;
             while at < words.len() {
