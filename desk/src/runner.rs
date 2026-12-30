@@ -6289,8 +6289,9 @@ impl Runner {
                 let running = self.running_for(hand.ok_or("no pending assignment")?, now_us)?;
                 self.editor.delegate_effect(id, word, words, &running)
             }
+            ["time", id, words @ ..] => self.editor.delegate_time(id, words),
             ["done", id] => self.editor.delegate_finish(id, true),
-            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Effect ID and an effect command, Delegate Gel ID BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
+            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Effect ID and an effect command, Delegate Time ID CUE UP DOWN DELAY, Delegate Gel ID BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
         }
     }
 
@@ -7442,6 +7443,8 @@ impl Runner {
             json!({"id": r.id, "programmer": r.hand, "owner": r.owner, "designer": r.designer,
                 "family": r.family.word(), "status":status, "fixtures":r.selection.iter().filter_map(|u| self.editor.number(u)).collect::<Vec<_>>(),
                 "attributes":attrs, "edited":r.edited, "may_edit":status=="pending" && recipient,
+                "time":self.editor.delegate_times(r),
+                "may_done":status=="pending" && if r.time.is_some() { owner } else { recipient },
                 "may_cancel":status=="pending" && (recipient || owner)})
         };
         let requests = self.editor.delegations();
