@@ -1038,8 +1038,13 @@ class Session:
         names = dict.fromkeys(l.source for l in self.plan.layers if l.source)
         frames = []
         errors = []
-        for name in names:
+        for slot, name in enumerate(names):
+            # Each page updates one slot, so a stale page cannot overwrite
+            # commands for the other three. Accept older pages' combined form.
             req = commands.get(name)
+            item = settings.get(f"_session_movie_{slot}")
+            if isinstance(item, dict) and item.get("token") == self.source.token and item.get("name") == name:
+                req = item.get("command")
             key = req.get("id") if isinstance(req, dict) else None
             previous, movie = self.movies.get(name, (None,None))
             if movie and previous != key:
@@ -1048,8 +1053,9 @@ class Session:
                 movie = None
             frame = None
             if isinstance(key, str) and key:
-                if self.failed_movies.get(name) == key:
-                    errors.append(name)
+                failed, reason = self.failed_movies.get(name, (None, None))
+                if failed == key:
+                    errors.append(f"{name}: {reason}")
                 else:
                     if not movie:
                         movie = video.FileVideo(req, 127)
@@ -1057,14 +1063,16 @@ class Session:
                     try:
                         movie.pause(req.get("paused") is True)
                         frame = movie.poll()
-                    except ValueError:
-                        errors.append(name)
-                        self.failed_movies[name] = key
+                    except ValueError as exc:
+                        reason = str(exc) or "Decoder stopped"
+                        errors.append(f"{name}: {reason}")
+                        self.failed_movies[name] = (key, reason)
                         movie.close()
                         del self.movies[name]
             frames.append(frame)
         self.media_error = "Lost source: " + ", ".join(errors) if errors else None
-        ready = any(frames) if self.plan.loss == "layer" else all(frames)
+        # Empty atlas slots are transparent, including the last lost source.
+        ready = self.plan.loss == "layer" or all(frames)
         if not ready and self.source.frame is not None:
             self.arm = self.token()
         self.source.frame = atlas(frames) if ready else None

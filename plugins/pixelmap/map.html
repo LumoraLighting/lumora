@@ -267,19 +267,36 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("stopGeometry").onclick=()=>stopGeometry();
   const video=$("sourceVideo"),sampleCanvas=document.createElement("canvas");
   let videoUrl=null,videoRun=null,timer=null;
-  let movie=null,movies={};
+  let movie=null,movieSettings={};
+  function movieSlot(){
+    const names=[...new Set((Array.isArray(saved?.layers)?saved.layers:[])
+      .filter(l=>l?.kind==="stream").map(l=>l.source))];
+    const slot=names.indexOf($("movieName").value);
+    return slot>=0&&slot<4?"_session_movie_"+slot:null;
+  }
+  function readMovie(){
+    const name=$("movieName").value,token=shows?.source?.token;
+    const item=movieSettings[movieSlot()],legacy=movieSettings._session_movies;
+    if(item&&item.name===name&&item.token===token)return item.command;
+    return legacy&&legacy.token===token&&Object.hasOwn(legacy.files??{},name)?legacy.files[name]:null;
+  }
   function sendMovie(disarm){
     const changes=disarm?{_session_arm:null}:{};
     if(shows?.source?.input==="multiple"){
-      const token=shows.source.token;
-      if(movies.token!==token)movies={token,files:{}};
-      movies.files[$("movieName").value]=movie;
-      lumora.set({...changes,_session_movies:movies});
+      const slot=movieSlot();
+      if(!slot){tell("Choose a source name in the applied mapping.");return;}
+      const item={token:shows.source.token,name:$("movieName").value,command:movie};
+      lumora.set({...changes,[slot]:item});
     }else lumora.set({...changes,_session_video:movie});
   }
-  $("movieName").oninput=()=>{
-    movie=movies.files?.[$("movieName").value]??null;
+  function syncMovie(){
+    const next=readMovie();
+    if(movie?.id!==next?.id&&next)$("moviePath").value=next.path??"";
+    movie=next;
     $("moviePause").textContent=movie?.paused?"Resume":"Pause";
+  }
+  $("movieName").oninput=()=>{
+    syncMovie();
     $("moviePath").value=movie?.path??"";
     refreshSource();
   };
@@ -420,7 +437,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       budget(mapping);
       stopVideo();stopGeometry();
       dirty=false; saved=mapping;pending=newToken();
-      lumora.set({mapping,_session_config:pending,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null,_session_media_receiver:null,_session_workers:null});
+      lumora.set({mapping,_session_movies:null,_session_movie_0:null,_session_movie_1:null,_session_movie_2:null,_session_movie_3:null,_session_config:pending,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null,_session_media_receiver:null,_session_workers:null});
       workerPending=null;draw();
       tell("Mapping sent for validation. Output released.");
     } catch (e) {tell(e.message);}
@@ -611,6 +628,8 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       saved=settings.mapping??null;reset();started=true;
     }
     shows=next;
+    movieSettings=settings;
+    if(shows?.source?.input==="multiple")syncMovie();
     const serialized=JSON.stringify(shows?.rig??[]);
     if(serialized!==catalog){
       const chosen=$("fixture").value;catalog=serialized;

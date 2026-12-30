@@ -88,6 +88,18 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(c.compose(positions,linear,seconds,source),tuple(want))
         self.assertEqual(c.sequence,4)
 
+    def test_named_planes_and_loss_match_local_render(self):
+        layers = [{"kind":"stream","source":"front"},
+                  {"kind":"stream","source":"back","blend":"add","picture":{"turn":180}}]
+        c = self.coordinator([self.worker()[0] for _ in range(2)], layers, 2, frame_timeout=2)
+        points = [((x,.5,.5),True) for x in (0.,1.)]
+        red = (1,1,bytes([255,0,0,255]))
+        green = (1,1,bytes([0,255,0,255]))
+        for frames in [(red,green),(red,None),(None,None)]:
+            source = p.atlas(frames)
+            want = p.compose_linear(p.parse_layers(layers),points,[False]*2,0,source)
+            self.assertEqual(c.compose(points,[False]*2,0,source),tuple(want))
+
     def test_four_workers_4096_pixels_equal_local_cpu(self):
         endpoints = [self.worker()[0] for _ in range(4)]
         c = self.coordinator(endpoints, LAYERS, 4096, frame_timeout=2)
