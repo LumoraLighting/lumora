@@ -5394,7 +5394,10 @@ function pluginFrame(body, plugin, id, name, own) {
     told = text;
     if (wantsGeometry && geometryUnits !== state.units) {
       geometryUnits = state.units;
-      const placed = state.units.filter(u => u.place).map(({ id, number, place, selected }) => ({ id, number, place, selected }));
+      const placed = state.units.filter(u => u.place).map(({ id, number, place, selected, cells }) => {
+        const centres = (cells || []).filter(c => c.centre).map(c => [c.number, ...c.centre]);
+        return { id, number, place, selected, ...(centres.length ? { centres } : {}) };
+      });
       const encoded = JSON.stringify(placed);
       if (encoded !== geometry) give({ geometry: placed });
       geometry = encoded;

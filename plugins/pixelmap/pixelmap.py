@@ -222,7 +222,13 @@ def calibrated_channels(matrix, attributes, inverted, cell, required):
 def targets(items, rig, limit=MAX_PIXELS):
     result = []
     for item in array(items, 1, limit):
-        obj(item, ("id", "first", "count"), ("id",))
+        obj(item, ("id", "first", "count", "length", "per_metre"), ("id",))
+        if "length" in item or "per_metre" in item:
+            if "count" in item:
+                raise ValueError("Choose count or strip density")
+            length = num(item.get("length"), .001, WORLD_LIMIT)
+            density = num(item.get("per_metre"), .001, 100000)
+            item = dict(item, first=item.get("first",1), count=math.floor(length*density+.5))
         unit = item["id"]
         if not isinstance(unit, str) or unit not in rig:
             raise ValueError("a mapped fixture ID is not in this rig")
@@ -387,7 +393,7 @@ def make_plan(mapping, raw_rig):
     pixels, used, follow_ids = [], set(), set()
     for strip in array(mapping["strips"], 1, MAX_STRIPS):
         obj(strip, ("targets", "origin", "end", "columns", "serpentine",
-                    "reverse", "rotate", "mirror_x", "mirror_y", "points", "follow"), ("targets",))
+                    "reverse", "rotate", "mirror_x", "mirror_y", "points", "follow", "centres"), ("targets",))
         ordered = targets(strip["targets"], rig, pixel_limit)
         explicit, follow = None, None
         if "follow" in strip:
@@ -399,6 +405,15 @@ def make_plan(mapping, raw_rig):
             follow_ids.update(unit for unit, _ in ordered)
             if len(follow_ids) > MAX_FOLLOW or any(len(json.dumps(unit, ensure_ascii=False).encode()) > 66 for unit in follow_ids):
                 raise ValueError("follow supports at most 24 placed fixtures with bounded IDs")
+        if "centres" in strip:
+            if set(strip) != {"targets","centres"} or any(cell is None for _,cell in ordered):
+                raise ValueError("Real positions require numbered cells only")
+            world = [vector(v,3,-WORLD_LIMIT,WORLD_LIMIT)
+                     for v in array(strip["centres"],len(ordered),len(ordered))]
+            bounds = [(min(axis),max(axis)) for axis in zip(*world)]
+            span = max(.001,max(b-a for a,b in bounds))
+            explicit = tuple(tuple(clamp(.5+(x-(a+b)/2)/span) for x,(a,b) in zip(v,bounds))
+                             for v in world)
         if "points" in strip:
             if set(strip) - {"targets", "points"}:
                 raise ValueError("explicit points cannot be combined with grid transforms")
