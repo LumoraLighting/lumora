@@ -1071,8 +1071,12 @@ class Session:
                         del self.movies[name]
             frames.append(frame)
         self.media_error = "Lost source: " + ", ".join(errors) if errors else None
-        # Empty atlas slots are transparent, including the last lost source.
-        ready = self.plan.loss == "layer" or all(frames)
+        # Empty atlas slots are transparent. With nothing underneath, give
+        # control back to the desk instead of taking ownership of black.
+        if self.plan.loss == "layer":
+            ready = any(frames) or any(layer.kind != "stream" for layer in self.plan.layers)
+        else:
+            ready = all(frames)
         if not ready and self.source.frame is not None:
             self.arm = self.token()
         self.source.frame = atlas(frames) if ready else None

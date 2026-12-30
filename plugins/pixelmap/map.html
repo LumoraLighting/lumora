@@ -269,7 +269,8 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   let videoUrl=null,videoRun=null,timer=null;
   let movie=null,movieSettings={};
   function movieSlot(){
-    const names=[...new Set((Array.isArray(saved?.layers)?saved.layers:[])
+    // Stop remains available while this tab has unsaved edits.
+    const names=[...new Set((Array.isArray(receivedMapping?.layers)?receivedMapping.layers:[])
       .filter(l=>l?.kind==="stream").map(l=>l.source))];
     const slot=names.indexOf($("movieName").value);
     return slot>=0&&slot<4?"_session_movie_"+slot:null;

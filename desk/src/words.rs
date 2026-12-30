@@ -105,6 +105,8 @@ fn other_command(original: &[&str]) -> Result<Option<String>, String> {
         _ => Err(wrong(words[0])),
     };
     match words.as_slice() {
+        // `Copy Cue 5 To 12`. In small letters it is the command itself.
+        ["copy", "cue", ..] if lower != original => Ok(Some(lower.join(" "))),
         ["go", "to", "cue", ..] => cue(3),
         ["goto", "cue", ..] => cue(2),
         ["goto", ..] => cue(1),
@@ -471,7 +473,11 @@ fn operator(original: &[&str], please: bool) -> Result<Option<Vec<String>>, Stri
         ["update" | "clear" | "undo"] if first != original[0] || please => {
             commands.push(first.to_string());
         }
-        ["home" | "sneak", ..] | ["select", "last" | "active"] if words != original || please => {
+        ["home" | "sneak" | "highlight" | "remdim", ..]
+        | ["select", "last" | "active"]
+        | ["select", "all", "of", "them"]
+            if words != original || please =>
+        {
             commands.push(words.join(" "));
         }
         ["group", n, "reference", after @ ..] if number(n) => {

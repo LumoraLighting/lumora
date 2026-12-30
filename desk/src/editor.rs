@@ -1908,12 +1908,27 @@ pub(crate) fn upgrade_recipe_cache(
 /// Selected ids, and the group if it is by reference.
 type Chosen = (Vec<String>, Option<String>);
 
+/// The selection that `next` and `last` step through, and where they are.
+#[derive(Clone)]
+struct Walk {
+    all: Chosen,
+    at: usize,
+}
+
+impl Walk {
+    /// Whether the selection is still the step that was taken.
+    fn is_at(&self, selection: &[String]) -> bool {
+        matches!(selection, [one] if self.all.0.get(self.at) == Some(one))
+    }
+}
+
 /// What is worked with: the selected units and the cue list.
 #[derive(Clone)]
 pub struct Place {
     selection: Vec<String>,
     reference: Option<String>,
     before: Option<Chosen>,
+    walk: Option<Walk>,
     list: u64,
     applied: Option<Arc<Applied>>,
 }
@@ -2115,7 +2130,67 @@ struct Bound {
     lists: Option<Vec<u64>>,
 }
 
+/// What `highlight` and `remdim` of one person are.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Shows {
+    pub high: bool,
+    pub rem: bool,
+    /// What they had selected when they last did something.
+    pub chosen: Vec<String>,
+}
+
+/// A lamp with one of these makes white with it alone, and one with all of one
+/// of the mixes too. Else it needs all its emitters for it.
+const WHITES: [&str; 3] = ["white", "warm_white", "cool_white"];
+const MIXES: [[&str; 3]; 2] = [["cyan", "magenta", "yellow"], ["red", "green", "blue"]];
+
+/// Whether it lets the light out: a dimmer or a shutter.
+fn opens(name: &str) -> bool {
+    name == "dimmer" || name.starts_with("shutter") || name.starts_with("strobe")
+}
+
+/// Where `highlight` has an attribute: full, open or white. Nothing else is
+/// touched. `white` is whether the lamp can make white without the other
+/// emitters.
+fn highlighted(name: &str, white: bool, default: Option<u16>) -> Option<u16> {
+    const EMITTERS: [&str; 10] = [
+        "amber",
+        "lime",
+        "blue_green",
+        "light_blue",
+        "purple",
+        "pink",
+        "uv",
+        "cyan_led",
+        "magenta_led",
+        "yellow_led",
+    ];
+    match name {
+        "dimmer" => Some(u16::MAX),
+        "cyan" | "magenta" | "yellow" => Some(0),
+        "red" | "green" | "blue" | "white" | "warm_white" | "cool_white" => Some(u16::MAX),
+        "cto" | "ctc" | "ctb" | "tint" => default,
+        _ if opens(name) || name.starts_with("colour_wheel") => default,
+        // Without another source of white these are needed for it.
+        _ if EMITTERS.contains(&name) => Some(if white { 0 } else { u16::MAX }),
+        _ => None,
+    }
+}
+
 impl Bound {
+    /// Those limits in this show.
+    fn of(limits: &Limits, show: &Show) -> Bound {
+        let units = limits.units.as_ref().map(|groups| {
+            let held = groups.iter().filter_map(|id| show.groups.get(id));
+            held.flat_map(|g| g.holds.iter().cloned()).collect()
+        });
+        Bound {
+            units,
+            families: limits.attributes.clone(),
+            lists: limits.lists.clone(),
+        }
+    }
+
     fn family(&self, attribute: &str) -> bool {
         let (name, _) = cells::plain(attribute);
         let name = effects::split(&name).map_or(name.as_str(), |(a, _)| a);
@@ -2547,6 +2622,7 @@ struct Backup {
     selection: Vec<String>,
     reference: Option<String>,
     before: Option<Chosen>,
+    walk: Option<Walk>,
     applied: Option<Arc<Applied>>,
     undo: Vec<Past>,
     redo: Vec<Past>,
@@ -2578,6 +2654,7 @@ pub struct Editor {
     reference: Option<String>,
     /// The selection before this one, for `select last`.
     before: Option<Chosen>,
+    walk: Option<Walk>,
     state: State,
     /// While a user on the network works, the programmer of the person at the
     /// computer. `state.hand` is then that of the user, or 0 for none.
@@ -3245,6 +3322,7 @@ impl Editor {
             selection: Vec::new(),
             reference: None,
             before: None,
+            walk: None,
             state: State {
                 taken,
                 show,
@@ -4531,16 +4609,7 @@ impl Editor {
 
     /// The limits, with the units that the groups of `show` have.
     fn bound(&self, show: &Show) -> Option<Bound> {
-        let limits = self.limits.as_ref()?;
-        let units = limits.units.as_ref().map(|groups| {
-            let held = groups.iter().filter_map(|id| show.groups.get(id));
-            held.flat_map(|g| g.holds.iter().cloned()).collect()
-        });
-        Some(Bound {
-            units,
-            families: limits.attributes.clone(),
-            lists: limits.lists.clone(),
-        })
+        Some(Bound::of(self.limits.as_ref()?, show))
     }
 
     /// Whether all that differs between these is within the limits. If not,
@@ -4841,6 +4910,7 @@ impl Editor {
             selection: self.selection.clone(),
             reference: self.reference.clone(),
             before: self.before.clone(),
+            walk: self.walk.clone(),
             list: self.state.list,
             applied: self.applied.clone(),
         }
@@ -4988,6 +5058,7 @@ impl Editor {
             selection: Vec::new(),
             reference: None,
             before: None,
+            walk: None,
             list: self.state.list,
             applied: None,
         }
@@ -4997,6 +5068,7 @@ impl Editor {
     pub fn set_place(&mut self, place: Place) {
         self.selection = place.selection;
         self.before = place.before;
+        self.walk = place.walk;
         self.reference = place
             .reference
             .filter(|id| self.state.show.groups.get(id).is_some());
@@ -6130,6 +6202,10 @@ impl Editor {
                 if is_number(which) && words.len() > 1 && is_number(words[0]) =>
             {
                 self.change_parts(which, part, words)
+            }
+            ("copy", ["cue", words @ ..]) if !words.is_empty() => {
+                let kinds = self.kinds.clone();
+                self.edit(|s, _, units| s.copy_cues(words, units, &kinds))
             }
             ("copy", ["effect", words @ ..]) if !words.is_empty() => {
                 let kinds = self.kinds.clone();
@@ -10295,6 +10371,7 @@ impl Editor {
             selection: self.selection.clone(),
             reference: self.reference.clone(),
             before: self.before.clone(),
+            walk: self.walk.clone(),
             applied: self.applied.clone(),
             undo: self.undo.clone(),
             redo: self.redo.clone(),
@@ -10319,6 +10396,7 @@ impl Editor {
         self.selection = b.selection;
         self.reference = b.reference;
         self.before = b.before;
+        self.walk = b.walk;
         self.applied = b.applied;
     }
 
@@ -10759,6 +10837,7 @@ impl Editor {
         }
         self.selection = selection;
         self.reference = reference;
+        self.walk = None;
     }
 
     /// `select last`: the selection before this one.
@@ -10803,8 +10882,139 @@ impl Editor {
         }
     }
 
+    /// `f next` and `f last` with more than one unit selected, or again after
+    /// that: one of them at a time. `None` if there is nothing to step through.
+    fn step_selection(&mut self, reverse: bool) -> Option<String> {
+        let walk = self.walk.take().filter(|w| w.is_at(&self.selection));
+        let (all, at) = match walk {
+            Some(walk) => (walk.all, Some(walk.at)),
+            None if self.selection.len() > 1 => {
+                ((self.selection.clone(), self.reference.clone()), None)
+            }
+            None => return None,
+        };
+        let count = all.0.len();
+        let back = if reverse { count - 1 } else { 1 };
+        let first = if reverse { count - 1 } else { 0 };
+        let mut at = at.map_or(first, |at| (at + back) % count);
+        // Past those that are no longer patched.
+        for _ in 0..count {
+            if self.kinds.target(&all.0[at]).is_some() {
+                break;
+            }
+            at = (at + back) % count;
+        }
+        self.kinds.target(&all.0[at])?;
+        self.choose(vec![all.0[at].clone()], None);
+        self.walk = Some(Walk { all, at });
+        self.applied = None;
+        Some(format!("{} selected", amount(&self.selected())))
+    }
+
+    /// `select all of them`: all that `next` and `last` step through.
+    pub fn select_walked(&mut self) -> Result<String, String> {
+        let none = "you are not stepping through a selection";
+        let walk = self.walk.clone().filter(|w| w.is_at(&self.selection));
+        let (mut selection, reference) = walk.ok_or(none)?.all;
+        let group = reference.as_ref();
+        let group = group.and_then(|id| self.state.show.groups.get(id));
+        let reference = group.and(reference.clone());
+        if let Some(group) = group {
+            selection.clone_from(&group.holds);
+        }
+        selection.retain(|id| self.kinds.target(id).is_some());
+        self.choose(selection, reference);
+        self.applied = None;
+        Ok(format!("{} selected", amount(&self.selected())))
+    }
+
+    /// What `highlight` and `remdim` lay over the output, for all who have one
+    /// of them on: each with their limits and what they have selected.
+    pub(crate) fn laid(&self, all: &[(Option<Limits>, &Shows)]) -> Vec<(String, String, u16)> {
+        let show = &self.state.show;
+        let all: Vec<_> = all
+            .iter()
+            .map(|(limits, light)| {
+                let bound = limits.as_ref().map(|l| Bound::of(l, show));
+                let theirs = |t: &Target| {
+                    let units = bound.as_ref().and_then(|b| b.units.as_ref());
+                    let id = cells::id(&t.unit, t.cell);
+                    units.is_none_or(|u| u.contains(&t.unit) || u.contains(&id))
+                };
+                let chosen = light.chosen.iter();
+                let chosen = chosen.filter_map(|id| self.kinds.target(id));
+                let chosen: Vec<Target> = chosen.filter(theirs).collect();
+                (bound, chosen, *light)
+            })
+            .collect();
+        let spared: BTreeSet<(&str, Option<u64>)> = all
+            .iter()
+            .flat_map(|(_, chosen, _)| chosen)
+            .map(|t| (t.unit.as_str(), t.cell))
+            .collect();
+        let mut laid = BTreeMap::new();
+        let mut put = |bound: &Option<Bound>, unit: &str, name: &str, value: u16| {
+            let key = (unit.to_string(), name.to_string());
+            if self.kinds.takes(&key) && bound.as_ref().is_none_or(|b| b.allows(&key)) {
+                laid.insert(key, value);
+            }
+        };
+        // Nothing selected leaves all as it is, and not all dark.
+        for (bound, _, _) in all.iter().filter(|(_, c, l)| l.rem && !c.is_empty()) {
+            for unit in self.patch().values().map(|u| u.fixture.as_str()) {
+                let Some(profile) = self.kinds.profile(unit) else {
+                    continue;
+                };
+                for name in profile.names() {
+                    let (base, cell) = cells::plain(name);
+                    let kept = spared.contains(&(unit, None))
+                        || cell.is_some() && spared.contains(&(unit, cell))
+                        || cell.is_none()
+                            && spared.range((unit, None)..).next().map(|s| s.0) == Some(unit);
+                    if base == "dimmer" && !kept {
+                        put(bound, unit, name, 0);
+                    }
+                }
+            }
+        }
+        for (bound, chosen, _) in all.iter().filter(|(_, _, l)| l.high) {
+            for Target { unit, cell } in chosen {
+                let Some(profile) = self.kinds.profile(unit) else {
+                    continue;
+                };
+                // Of a cell its own, and what the whole unit lets it through with.
+                let its = |name: &str| {
+                    let (base, of) = cells::plain(name);
+                    cell.is_none() || of == *cell || of.is_none() && opens(&base)
+                };
+                for name in profile.names().filter(|n| its(n)) {
+                    let (base, of) = cells::plain(name);
+                    let has = |wanted: &str| {
+                        profile.names().any(|n| {
+                            let (other, at) = cells::plain(n);
+                            at == of && other == wanted
+                        })
+                    };
+                    let white = WHITES.iter().any(|w| has(w))
+                        || MIXES.iter().any(|all| all.iter().all(|c| has(c)));
+                    let default = profile.default(name).and_then(|v| u16::try_from(v).ok());
+                    if let Some(value) = highlighted(&base, white, default) {
+                        put(bound, unit, name, value);
+                    }
+                }
+            }
+        }
+        let laid = laid.into_iter();
+        laid.map(|((u, a), v)| (u, a, v)).collect()
+    }
+
     fn select(&mut self, rest: &str) -> Result<String, String> {
         let words: Vec<_> = rest.split_whitespace().collect();
+        if let ["next" | "last"] = words[..] {
+            if let Some(said) = self.step_selection(words[0] == "last") {
+                return Ok(said);
+            }
+        }
         let selection = match words.as_slice() {
             ["next" | "last"] => {
                 let reverse = words[0] == "last";
@@ -11168,6 +11378,59 @@ fn check_snapshot_name(name: &str) -> Result<(), String> {
         }
         _ => Ok(()),
     }
+}
+
+/// What a cue has, set there or before: the value and where it comes from.
+type Look = BTreeMap<Key, (u16, Option<String>)>;
+
+/// The most cues that one `copy cue` takes.
+const MOST_COPIED: usize = 500;
+
+/// Cues times choices of groups that `copy cue` tries. With more, it does not
+/// check what later changes of groups would do.
+const MOST_TRIED: usize = 4_000;
+
+/// The most cues that the reply of `copy cue` names.
+const MOST_NAMED: usize = 10;
+
+fn look_of(cues: &CueList, state: &cues::State) -> Look {
+    let held = state.iter().map(|(key, (value, from))| {
+        let link = cues.link_in(from, key);
+        (key.clone(), (*value, link))
+    });
+    held.collect()
+}
+
+/// [`look_of`] every cue.
+fn looks(cues: &CueList) -> Result<BTreeMap<String, Look>, String> {
+    let mut state = cues::State::new();
+    let mut all = BTreeMap::new();
+    for id in cues.order() {
+        state = cues.step(&state, &id).map_err(text)?;
+        all.insert(id, look_of(cues, &state));
+    }
+    Ok(all)
+}
+
+/// The same value from the same source. A copy of a group reference is the same.
+fn same_value(
+    recipes: &crate::recipes::Recipes,
+    a: Option<&(u16, Option<String>)>,
+    b: Option<&(u16, Option<String>)>,
+) -> bool {
+    let rule = |link: &Option<String>| link.as_ref().and_then(|l| recipes.rules.get(l));
+    match (a, b) {
+        (Some((a, x)), Some((b, y))) => {
+            a == b && (x == y || rule(x).is_some() && rule(x) == rule(y))
+        }
+        (a, b) => a == b,
+    }
+}
+
+fn same_look(recipes: &crate::recipes::Recipes, a: &Look, b: &Look) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(key, value)| same_value(recipes, Some(value), b.get(key)))
 }
 
 pub fn list_name(list: &List) -> String {
@@ -13407,7 +13670,8 @@ impl State {
         let mut releases = Vec::new();
         for (&at, list) in &mut self.show.lists {
             let order = list.cues.order();
-            let mut previous = None::<String>;
+            // What goes on from the first `done` cues.
+            let (mut tracked, mut done) = (cues::State::new(), 0);
             // Logical tracking includes the contributions that are currently
             // hidden by another group. The fixture cache alone cannot recover
             // those values when a group stops or is remapped.
@@ -13455,7 +13719,6 @@ impl State {
                     })
                     .collect();
                 if authored.is_none() && generated.is_empty() && shields.is_none() {
-                    previous = Some(cue);
                     continue;
                 }
                 let mut ids = authored.cloned().unwrap_or_default();
@@ -13496,12 +13759,12 @@ impl State {
                     active.push(id.clone());
                     affected.extend(resolved[id].keys().cloned());
                 }
-                let prior = previous
-                    .as_deref()
-                    .map(|p| list.cues.state_at(p))
-                    .transpose()
-                    .map_err(text)?
-                    .unwrap_or_default();
+                // The cues before are not changed any more.
+                for before in &order[done..position] {
+                    tracked = list.cues.step(&tracked, before).map_err(text)?;
+                }
+                done = position;
+                let prior = &tracked;
                 let mut winners = Values::new();
                 for id in &active {
                     for (key, entry) in &resolved[id] {
@@ -13655,7 +13918,6 @@ impl State {
                             .map_err(text)?;
                     }
                 }
-                previous = Some(cue);
             }
         }
         for (at, cue, id, keys) in releases {
@@ -16701,6 +16963,421 @@ impl State {
         let id = self.cue(old)?;
         self.cues().renumber(&id, new).map_err(text)?;
         Ok(format!("cue {old} is now cue {new}"))
+    }
+
+    /// `copy cue CUE [thru CUE] FREE` or `... to FREE [LIST]`. Each copy looks as
+    /// its original does, also in what that has from cues before it, and the
+    /// cues that were there look as before. Where a later change of a group
+    /// could make one of them differ, the reply says so.
+    fn copy_cues(
+        &mut self,
+        words: &[&str],
+        units: &[String],
+        kinds: &Kinds,
+    ) -> Result<String, String> {
+        const USAGE: &str = "copy cue CUE [thru CUE] FREE, or to FREE LIST for another list";
+        let (first, rest) = words.split_first().ok_or(USAGE)?;
+        let (last, rest) = match rest {
+            ["thru", last, rest @ ..] => (*last, rest),
+            _ => (*first, rest),
+        };
+        let (free, list) = match rest {
+            ["to", free, list @ ..] => (*free, list.join(" ")),
+            [free] => (*free, String::new()),
+            _ => return Err(USAGE.into()),
+        };
+        let from = self.list;
+        let at = match list.as_str() {
+            "" => from,
+            word => self.find_list(word)?,
+        };
+        let plain = self.clone();
+        let source = self.the_list(from).clone();
+        let order = source.cues.order();
+        let place = |number: &str| {
+            let id = self.cue(number)?;
+            order.iter().position(|c| *c == id).ok_or("cue gone".into())
+        };
+        let (start, end): (usize, usize) = match (place(first), place(last)) {
+            (Ok(start), Ok(end)) if start <= end => (start, end),
+            (Ok(_), Ok(_)) => return Err(format!("cue {last} is before cue {first}")),
+            (Err::<_, String>(e), _) | (_, Err(e)) => return Err(e),
+        };
+        if end - start >= MOST_COPIED {
+            return Err(format!(
+                "copy at most {MOST_COPIED} cues at a time, these are {}",
+                end - start + 1
+            ));
+        }
+        let lowest = source.cues.number(&order[start]).map_err(text)?;
+        let mut copies = Vec::new();
+        for id in &order[start..=end] {
+            let number = source.cues.number(id).map_err(text)?;
+            let number = match id == &order[start] {
+                true => free.to_string(),
+                false => cues::number_from(number, lowest, free)
+                    .ok_or_else(|| format!("{free} is not a cue number"))?,
+            };
+            let there = &self.the_list(at).cues;
+            if there.find_number(&number).map_err(text)?.is_some() {
+                return Err(format!("cue {number} is there already"));
+            }
+            copies.push((id.clone(), number));
+        }
+
+        let rules = &self.show.group_recipes;
+        let dynamic = [from, at]
+            .iter()
+            .any(|l| rules.cues.contains_key(l) || rules.shields.contains_key(l));
+        let originals = self.the_list(at).cues.order();
+        let mut wants = looks(&self.the_list(at).cues)?;
+        let mut source_looks = looks(&source.cues)?;
+        let mut made = BTreeMap::new();
+        for (id, number) in &copies {
+            let mut own = source.cues.only(id).map_err(text)?;
+            if dynamic {
+                Self::strip_recipe_cache(&mut own, &plain.show.group_recipes, from)?;
+            }
+            let list = self.the_list(at);
+            let mut new = format!("cue-{number}");
+            while list.cues.number(&new).is_ok() || list.gone.contains(&new) {
+                new.push('x');
+            }
+            list.cues.add_copy(&own, id, &new, number).map_err(text)?;
+            if let Some(marks) = source.cue_marks.get(id) {
+                list.cue_marks.insert(new.clone(), marks.clone());
+            }
+            let want = source_looks.remove(id).ok_or("cue gone")?;
+            wants.insert(new.clone(), want);
+            made.insert(new, id.clone());
+        }
+        if dynamic {
+            self.copy_references(&plain, from, at, &made)?;
+        }
+        self.settle(at, &wants, kinds)?;
+
+        // Group references can reach further than a cue. Rather say so than
+        // change the light.
+        let after = looks(&self.the_list(at).cues)?;
+        let rules = &self.show.group_recipes;
+        for (cue, want) in &wants {
+            if !after.get(cue).is_some_and(|is| same_look(rules, is, want)) {
+                let number = self.show.lists[&at].cues.number(cue).map_err(text)?;
+                return Err(format!(
+                    "the copy would change what cue {number} looks like, because of its group references"
+                ));
+            }
+        }
+        let mut note = String::new();
+        if dynamic {
+            // Only cues after a copy can be moved by one.
+            let order = self.show.lists[&at].cues.order();
+            let first_copy = order.iter().position(|c| made.contains_key(c));
+            let later: Vec<&String> = order[first_copy.unwrap_or(0)..]
+                .iter()
+                .filter(|c| originals.contains(c))
+                .collect();
+            if !later.is_empty() {
+                note = self.check_later_groups(&plain, at, &later, units, kinds)?;
+            }
+        }
+
+        let what = match copies.as_slice() {
+            [(_, number)] => format!("cue {first} copied to cue {number}"),
+            _ => format!(
+                "cues {first} thru {last} copied to cues {free} thru {}",
+                copies[copies.len() - 1].1
+            ),
+        };
+        Ok(match at == from {
+            true => format!("{what}{note}"),
+            false => format!("{what} of {}{note}", list_name(&self.show.lists[&at])),
+        })
+    }
+
+    /// Give the copies in `made`, new cue to original, the group references
+    /// that are active in their originals, and let the cues after them keep
+    /// those that they had. A reference that the list has already is copied, so
+    /// that the one there keeps its place among the others.
+    fn copy_references(
+        &mut self,
+        plain: &State,
+        from: u64,
+        at: u64,
+        made: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let active = |list: u64| {
+            let cues = plain.show.lists.get(&list).map(|l| &l.cues);
+            let order = cues.map(CueList::order).unwrap_or_default();
+            let mut each = BTreeMap::<String, Vec<String>>::new();
+            let block = |c: &str| cues.is_some_and(|l| l.is_block(c).unwrap_or(false));
+            plain
+                .show
+                .group_recipes
+                .visit_active(list, &order, block, |cue, all| {
+                    each.insert(cue.to_string(), all.to_vec());
+                });
+            each
+        };
+        let (mut originals, sources) = (active(at), active(from));
+        let in_list: BTreeSet<String> = originals.values().flatten().cloned().collect();
+        let mut fresh = BTreeMap::<String, String>::new();
+        let cues = &self.show.lists[&at].cues;
+        let rules = &mut self.show.group_recipes;
+        let of = |all: &[String], rules: &crate::recipes::Recipes, rule: &str| {
+            all.iter().find(|r| rules.same_target(r, rule)).cloned()
+        };
+        // What is active now, and at the last cue that was there already.
+        let mut now = Vec::<String>::new();
+        let mut after_copy = false;
+        for cue in cues.order() {
+            let block = cues.is_block(&cue).map_err(text)?;
+            let Some(id) = made.get(&cue) else {
+                let was = originals.remove(&cue).unwrap_or_default();
+                if after_copy && !block {
+                    let data = rules.cue_data(at, &cue);
+                    for rule in now.iter().chain(&was) {
+                        let (old, new) = (of(&was, rules, rule), of(&now, rules, rule));
+                        let mut said = data.ids.iter().chain(data.shields.keys());
+                        if old != new && !said.any(|r| rules.same_target(r, rule)) {
+                            rules.shield(at, &cue, rule, old);
+                        }
+                    }
+                }
+                now = was;
+                after_copy = false;
+                continue;
+            };
+            let original = plain.show.group_recipes.cue_data(from, id);
+            let there = sources.get(id).map(Vec::as_slice).unwrap_or_default();
+            let mut ids = Vec::new();
+            let mut result = Vec::new();
+            let mut parts = BTreeMap::new();
+            for rule in there {
+                if !block && !original.ids.contains(rule) && now.contains(rule) {
+                    result.push(rule.clone());
+                    continue;
+                }
+                let used = match in_list.contains(rule) {
+                    true => fresh
+                        .entry(rule.clone())
+                        .or_insert_with(|| rules.add(rules.rules[rule].clone()))
+                        .clone(),
+                    false => rule.clone(),
+                };
+                if let Some(part) = original.parts.get(rule) {
+                    parts.insert(used.clone(), *part);
+                }
+                ids.push(used.clone());
+                result.push(used);
+            }
+            let shields = now
+                .iter()
+                .filter(|r| !block && of(there, rules, r).is_none())
+                .map(|r| {
+                    let shield = crate::recipes::Shield {
+                        restore: None,
+                        releases: BTreeSet::new(),
+                    };
+                    (r.clone(), shield)
+                })
+                .collect();
+            let data = crate::recipes::CueRecipes {
+                ids: ids.iter().cloned().collect(),
+                order: ids,
+                shields,
+                parts,
+            };
+            rules.set_cue_data(at, &cue, data);
+            now = result;
+            after_copy = true;
+        }
+        Ok(())
+    }
+
+    /// Change what the cues themselves say until each has what `wants` has for
+    /// it. One pass goes through the list once.
+    fn settle(
+        &mut self,
+        at: u64,
+        wants: &BTreeMap<String, Look>,
+        kinds: &Kinds,
+    ) -> Result<(), String> {
+        // A group reference that is given to a cue can need one more pass.
+        for _ in 0..3 {
+            self.rebuild_recipes(kinds)?;
+            let rules = &self.show.group_recipes;
+            let cues = &mut self.show.lists.get_mut(&at).ok_or("list gone")?.cues;
+            let mut state = cues::State::new();
+            let mut changed = false;
+            let mut assign = Vec::new();
+            for cue in cues.order() {
+                let mut next = cues.step(&state, &cue).map_err(text)?;
+                let want = wants.get(&cue).ok_or("cue gone")?;
+                let now = look_of(cues, &next);
+                if !same_look(rules, &now, want) {
+                    changed = true;
+                    let mut ids = BTreeSet::new();
+                    let keys: BTreeSet<&Key> = now.keys().chain(want.keys()).collect();
+                    for key in keys {
+                        if same_value(rules, now.get(key), want.get(key)) {
+                            continue;
+                        }
+                        let (unit, name) = key;
+                        match want.get(key) {
+                            None => cues.release(&cue, unit, name).map_err(text)?,
+                            Some((_, Some(link))) if rules.rules.contains_key(link) => {
+                                cues.unset(&cue, key).map_err(text)?;
+                                ids.insert(link.clone());
+                            }
+                            Some((value, link)) => {
+                                cues.set_value(&cue, unit, name, i64::from(*value), false)
+                                    .map_err(text)?;
+                                if let Some(link) = link {
+                                    cues.link(&cue, unit, name, link).map_err(text)?;
+                                }
+                            }
+                        }
+                    }
+                    assign.push((cue.clone(), ids));
+                    next = cues.step(&state, &cue).map_err(text)?;
+                }
+                state = next;
+            }
+            if !changed {
+                break;
+            }
+            for (cue, ids) in assign {
+                self.show.group_recipes.assign(at, &cue, &ids);
+            }
+        }
+        Ok(())
+    }
+
+    /// What to add to the reply of a copy, after which a later change of who is
+    /// in the groups could make `later` cues look otherwise than without it.
+    /// What a lamp shows depends only on the groups it is in, so each choice of
+    /// groups is tried with all lamps.
+    fn check_later_groups(
+        &self,
+        plain: &State,
+        at: u64,
+        later: &[&String],
+        units: &[String],
+        kinds: &Kinds,
+    ) -> Result<String, String> {
+        // Only this list, so that a try is quick.
+        let alone = |state: &State| {
+            let mut state = state.clone();
+            state.show.lists.retain(|id, _| *id == at);
+            state.show.group_recipes.cues.retain(|id, _| *id == at);
+            state.show.group_recipes.shields.retain(|id, _| *id == at);
+            for hand in state.hands.0.values_mut() {
+                hand.recipes.clear();
+            }
+            state
+        };
+        let (without, with) = (alone(plain), alone(self));
+        let rules = &with.show.group_recipes;
+        let mut groups = BTreeMap::<String, Vec<String>>::new();
+        for id in rules.authored_ids() {
+            if let Some(rule) = rules.rules.get(&id) {
+                groups.entry(rule.group.clone()).or_default().push(id);
+            }
+        }
+        if groups.is_empty() {
+            return Ok(String::new());
+        }
+        let tries = 1_usize
+            .checked_shl(groups.len() as u32)
+            .unwrap_or(usize::MAX);
+        let size = with.show.lists[&at].cues.order().len();
+        if tries.saturating_mul(size) > MOST_TRIED {
+            return Ok(format!(
+                ". Not checked whether the cues after it keep their look when groups change later: {} groups in {size} cues are too many",
+                groups.len()
+            ));
+        }
+        // The lamps that each group can have: a reference to a preset or a
+        // palette cannot take one that has no value there.
+        let mut all: BTreeSet<String> = units.iter().cloned().collect();
+        for group in groups.keys() {
+            if let Some(group) = with.show.groups.get(group) {
+                all.extend(group.holds.iter().cloned());
+            }
+        }
+        let mut can = BTreeMap::<&String, Vec<String>>::new();
+        let mut probe = with.show.clone();
+        for (group, ids) in &groups {
+            for lamp in &all {
+                let held = probe.groups.get_mut(group).ok_or("recipe group is gone")?;
+                held.holds = std::iter::once(lamp.clone()).collect();
+                let fits = |id: &String| Self::resolved_recipe(&probe, kinds, id).is_ok();
+                if ids.iter().all(fits) {
+                    can.entry(group).or_default().push(lamp.clone());
+                }
+            }
+        }
+        let mut differ = BTreeSet::new();
+        for choice in 0..tries {
+            let (mut before, mut after) = (without.clone(), with.clone());
+            for state in [&mut before, &mut after] {
+                for (bit, group) in groups.keys().enumerate() {
+                    let lamps = match choice & (1 << bit) {
+                        0 => &[][..],
+                        _ => can.get(group).map(Vec::as_slice).unwrap_or_default(),
+                    };
+                    if let Some(held) = state.show.groups.get_mut(group) {
+                        held.holds = lamps.to_vec();
+                    }
+                }
+            }
+            // What cannot be changed without the copy cannot happen.
+            if before.rebuild_recipes(kinds).is_err() {
+                continue;
+            }
+            if after.rebuild_recipes(kinds).is_err() {
+                differ.extend(later.iter().copied());
+                break;
+            }
+            let old = looks(&before.show.lists[&at].cues)?;
+            let new = looks(&after.show.lists[&at].cues)?;
+            for cue in later {
+                let same = |is: &Look| {
+                    let old = old.get(*cue);
+                    old.is_some_and(|old| same_look(&after.show.group_recipes, is, old))
+                };
+                if !new.get(*cue).is_some_and(same) {
+                    differ.insert(*cue);
+                }
+            }
+            if differ.len() == later.len() {
+                break;
+            }
+        }
+        if differ.is_empty() {
+            return Ok(String::new());
+        }
+        // In the order of the list.
+        let cues = &self.show.lists[&at].cues;
+        let numbers = later.iter().filter(|c| differ.contains(*c));
+        let numbers: Vec<&str> = numbers
+            .map(|c| cues.number(c).map_err(text))
+            .collect::<Result<_, _>>()?;
+        let named = match numbers.as_slice() {
+            [one] => format!("cue {one}"),
+            [some @ .., last] if some.len() < MOST_NAMED => {
+                format!("cues {} and {last}", some.join(", "))
+            }
+            all => format!(
+                "cues {} and {} more",
+                all[..MOST_NAMED].join(", "),
+                all.len() - MOST_NAMED
+            ),
+        };
+        Ok(format!(
+            ". After a later change of the groups, {named} may look otherwise than without the copy"
+        ))
     }
 
     fn cue(&self, number: &str) -> Result<String, String> {

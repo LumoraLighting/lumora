@@ -595,6 +595,36 @@ class NamedSources(unittest.TestCase):
                 self.assertIn("front: Install ffmpeg",status["source"]["error"])
             factory.assert_called_once()
 
+    def test_stream_only_releases_last_source_and_rejects_empty_arm(self):
+        session = Session()
+        self.addCleanup(session.close)
+        settings = {"mapping":{"strips":[{"targets":[{"id":"rgb"}]}],
+                    "stream_input":"multiple","loss":"layer",
+                    "layers":[{"kind":"stream","source":"front"}]}}
+        _,_,status = session.step(settings,RIG,0)
+        settings["_session_arm"] = status["arm"]
+        _,values,status = session.step(settings,RIG,.1)
+        self.assertFalse(status["armed"])
+        self.assertFalse(values)
+        settings["_session_movie_0"] = {"token":status["source"]["token"],
+                                        "name":"front","command":{"id":"1"}}
+        with patch.object(p.video,"FileVideo") as factory:
+            movie = factory.return_value
+            movie.poll.return_value = (1,1,bytes([0,255,0,255]))
+            _,_,status = session.step(settings,RIG,.2)
+            self.assertFalse(status["armed"])
+            settings["_session_arm"] = status["arm"]
+            _,held,status = session.step(settings,RIG,.3)
+            self.assertTrue(status["armed"])
+            self.assertTrue(held)
+            session.accepted(held)
+            movie.poll.side_effect = ValueError("Video ended")
+            change,values,status = session.step(settings,RIG,.4)
+            self.assertFalse(values)
+            self.assertFalse(status["armed"])
+            self.assertNotEqual(status["arm"],settings["_session_arm"])
+            self.assertEqual(set(map(tuple,change["Set"]["gone"])),set(held))
+
     def test_stop_one_slot_preserves_another(self):
         session = Session()
         self.addCleanup(session.close)
