@@ -275,6 +275,12 @@ fn every_action_can_be_done_as_it_says() {
                     r.command(line, 0).unwrap();
                 }
             }
+            // It brings back what was stepped through.
+            if action.form == "select all of them" {
+                for line in ["f 1 2", "f next"] {
+                    r.command(line, 0).unwrap();
+                }
+            }
             // A gel is for lamps that mix colours, and needs a book.
             if action.word() == "gel" {
                 for line in ["patch 31 bar-12-rgb 9.1", "f 31"] {
@@ -430,7 +436,7 @@ fn every_action_can_be_done_as_it_says() {
 #[test]
 fn what_is_not_in_the_list_is_refused() {
     let mut r = show();
-    for word in ["fly", "back", "STORE"] {
+    for word in ["fly", "backwards", "STORE"] {
         assert!(!known(word));
         let e = r.command(word, 0).unwrap_err();
         assert_eq!(

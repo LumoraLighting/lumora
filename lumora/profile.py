@@ -91,7 +91,7 @@ def _short(thousandths):
 
 class Profile:
     def __init__(self, manufacturer, model, mode, channels, attributes,
-                 inverted=(), dimmed=(), parts=None, physical=None):
+                 inverted=(), dimmed=(), parts=None, physical=None, cell_um=None):
         """attributes: list of (name, coarse, fine or None, default).
 
         A fifth value, the transition, is optional. physical: {name: {"from",
@@ -153,6 +153,18 @@ class Profile:
                 raise ValueError("unknown attribute: " + name)
             self._physical[name] = _real(real)
 
+        cells = {_cell(name)[1] for name in self._attrs}
+        self.cell_um = {}
+        if cell_um is not None:
+            if not isinstance(cell_um, dict):
+                raise ValueError("invalid cell position")
+            for key, xyz in cell_um.items():
+                if (not isinstance(key, str) or key not in cells
+                        or not isinstance(xyz, list) or len(xyz) != 3
+                        or any(abs(_int(x, "coordinate")) > 1_000_000_000 for x in xyz)):
+                    raise ValueError("invalid cell position")
+                self.cell_um[int(key)] = list(xyz)
+
     def _names(self, names):
         if not isinstance(names, (list, tuple)):
             raise ValueError("inverted and dimmed must be lists")
@@ -195,7 +207,7 @@ class Profile:
 
     def dumps(self):
         """Deterministic JSON, attributes sorted by name; "fade" is left out."""
-        mixing = {"inverted": self.inverted, "dimmed": self.dimmed,
+        mixing = {"cell_um": self.cell_um, "inverted": self.inverted, "dimmed": self.dimmed,
                   "parts": self.parts if len(self.parts) > 1 else None}
         return json.dumps({
             **{k: v for k, v in mixing.items() if v},
@@ -207,6 +219,8 @@ class Profile:
     @classmethod
     def loads(cls, text):
         data = json.loads(text)
+        if "cell_um" in data and not isinstance(data["cell_um"], dict):
+            raise ValueError("invalid cell position")
         rows = [(r["name"], r["coarse"], r.get("fine"), r["default"],
                  r.get("transition", "fade"))
                 for r in data["attributes"]]
@@ -215,7 +229,8 @@ class Profile:
                    data.get("inverted", []), data.get("dimmed", []),
                    data.get("parts"),
                    {r["name"]: r["physical"] for r in data["attributes"]
-                    if r.get("physical") is not None})
+                    if r.get("physical") is not None},
+                   data.get("cell_um"))
 
     def write(self, places, values):
         """Write this fixture's channels. places: (frame, 0-based index) of the

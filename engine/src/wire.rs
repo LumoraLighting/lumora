@@ -49,7 +49,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 42;
+pub const VERSION: u32 = 43;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -650,6 +650,8 @@ pub enum Ask {
     Look,
     /// [`Answer::Values`]
     Values,
+    /// [`Answer::Values`] without what [`Do::Over`] has laid over the output.
+    Under,
     /// The effects that cues are running, see `Playback::effect_targets`.
     Targets,
     /// [`Answer::Unit`]
@@ -737,6 +739,12 @@ pub enum Do {
     /// Whether no cue takes anything from [`Edit::values`]. On, off or the other one.
     Freeze(Option<bool>),
     Edit(Box<Edit>),
+    /// Unit, attribute and value that lie over what is sent, for `highlight`
+    /// and `remdim`, in place of those from before. Only the grand master and
+    /// blackout are over them. They are not part of what goes on: an engine
+    /// that starts, takes over or loses its desk has none, and backups are not
+    /// told. Only the desk may say it.
+    Over(Vec<(String, String, u16)>),
     /// End the streams and the engine.
     Stop,
 }
