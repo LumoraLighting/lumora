@@ -7802,6 +7802,13 @@ impl Runner {
                 own.map(|v| u64::from(*v))
                     .or_else(|| level_in(&plain, &t.unit, &name))
             };
+            // The strip must stop the whole selection when either end
+            // reaches a limit. Use the same programmer values as the faders.
+            let mut range = None;
+            for level in having.iter().filter_map(of) {
+                let (low, high) = range.unwrap_or((level, level));
+                range = Some((low.min(level), high.max(level)));
+            }
             let example = match first {
                 None => self.editor.example(name),
                 Some(_) => None,
@@ -7874,6 +7881,7 @@ impl Runner {
                 "moveable": self.editor.moveable(name),
                 "moves": snap != Some(Transition::Snap),
                 "value": shown.and_then(of),
+                "range": range,
                 "mixed": having.iter().any(|id| Some(of(id)) != first.map(of)),
                 "programmer": having.iter().any(|t| {
                     let held = held.get(t.unit.as_str());

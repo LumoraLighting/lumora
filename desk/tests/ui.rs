@@ -878,3 +878,27 @@ fn the_fader_of_a_designer_changes_what_is_previewed() {
     assert_eq!(at(0), brightest);
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn values_range_and_scoped_sneak_do_not_release_other_features() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &["f 1 thru 2", "dimmer 10 thru 90", "pan 30", "tilt 20"],
+    );
+    let view = r.view(0).unwrap();
+    let dim = attribute(&view, "dimmer");
+    assert_eq!(dim["range"], json!([6554, 58982]));
+    for line in ["sneak only pan", "sneak only tilt"] {
+        r.command_in(Some(5), line, 0).unwrap();
+    }
+    let view = r.view(0).unwrap();
+    assert_eq!(attribute(&view, "pan")["programmer"], false);
+    assert_eq!(attribute(&view, "tilt")["programmer"], false);
+    assert_eq!(attribute(&view, "dimmer")["programmer"], true);
+    run(&mut r, 0, &["undo"]);
+    let view = r.view(0).unwrap();
+    assert_eq!(attribute(&view, "pan")["programmer"], true);
+    assert_eq!(attribute(&view, "tilt")["programmer"], true);
+}
