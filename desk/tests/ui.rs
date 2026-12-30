@@ -878,3 +878,62 @@ fn the_fader_of_a_designer_changes_what_is_previewed() {
     assert_eq!(at(0), brightest);
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn canvas_theme_has_readable_text() {
+    fn luminance(name: &str) -> f64 {
+        let css = include_str!("../ui/theme.css");
+        let prefix = format!("--{name}: #");
+        let hex = css
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let channel = |i| {
+            let v = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+    }
+    let check = |ink, paper| {
+        let a = luminance(ink);
+        let b = luminance(paper);
+        let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        assert!(ratio >= 4.5, "{ink} on {paper}: {ratio}");
+    };
+    for ink in ["text", "muted", "held", "up", "down", "unchanged", "next"] {
+        for paper in [
+            "ground", "well", "panel", "heading", "button", "line", "live", "dark",
+        ] {
+            check(ink, paper);
+        }
+    }
+    for (ink, paper) in [
+        ("on-go", "go"),
+        ("on-held", "held"),
+        ("on-next", "next"),
+        ("go", "panel"),
+    ] {
+        check(ink, paper);
+    }
+    for css in [
+        include_str!("../ui/base.css"),
+        include_str!("../ui/canvas.css"),
+    ] {
+        assert!(!css.contains("rgb(") && !css.contains("hsl("));
+        for tail in css.split('#').skip(1) {
+            let word = tail
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .next()
+                .unwrap();
+            assert!(
+                !matches!(word.len(), 3 | 4 | 6 | 8)
+                    || !word.chars().all(|c| c.is_ascii_hexdigit()),
+                "literal colour #{word}"
+            );
+        }
+    }
+}

@@ -3,27 +3,31 @@
    of their own. The symbols are in symbols.js. */
 :root {
   /* The ground, from the back to the front */
-  --ground: #0b1328;
-  --dots: #26345f;
-  --panel: #141e3c;
-  --button: #24325c;
-  --line: #3a4b7d;
-  --well: #0b1328; /* faders, pads and fields */
-  --dark: #060b1b; /* a lamp without light */
-  --shadow: #050a18;
+  --ground: #0b0c0e;
+  --dots: #212429;
+  --panel: #16181b;
+  --button: #2f3338;
+  --line: #34373d;
+  --well: #0b0c0e; /* faders, pads and fields */
+  --dark: #060708; /* a lamp without light */
+  --shadow: #060708;
 
-  --text: #e3e9fb;
-  --muted: #a3b0d6;
+  --text: #f1f2f3;
+  --muted: #b9bdc4;
 
   /* What is going on */
-  --go: #4fc38a;
+  --go: #3fae6b;
   --on-go: #06230f;
-  --live: #1c4a42; /* behind the cue that is on stage */
-  --next: #f0b548;
+  --live: #193429; /* behind the cue that is on stage */
+  --next: #f2c230;
   --on-next: #2c1d00;
-  --held: #ff9486; /* set by hand, or needs attention */
+  --held: #ff8a7f; /* set by hand, or needs attention */
   --on-held: #2b0b06;
-  --chosen: #1b2750;
+  --chosen: var(--next);
+  --heading: #212429;
+  --up: #74b9ff;
+  --down: #62d58d;
+  --unchanged: #d9a3d4;
 
   /* The tape that marks areas. An area has the number of one of them. */
   --mark-1: #ff5fa2;
@@ -35,21 +39,39 @@
   --tape: 8px;
   --tape-length: 44px;
 
+  --swatch-white: #fff;
+  --swatch-red: #f00;
+  --swatch-yellow: #ff0;
+  --swatch-green: #0f0;
+  --swatch-cyan: #0ff;
+  --swatch-blue: #00f;
+  --swatch-magenta: #f0f;
+  --swatch-trace-two: #4cc2ff;
+  --swatch-trace-three: #ffb347;
+
   /* Letters */
-  --font: "Avenir Next", "Segoe UI Variable Text", "Noto Sans", system-ui, sans-serif;
-  --size: 15px;
-  --size-small: 13px;
-  --size-title: 17px;
-  --size-area: 26px;
+  --font: "Avenir Next Condensed", Bahnschrift, "Arial Narrow", "Liberation Sans Narrow", system-ui, sans-serif;
+  --size: 13px;
+  --size-small: var(--size);
+  --size-title: 15px;
+  --size-area: 22px;
   --weight: 400;
   --weight-strong: 600;
 
   /* Shapes and distances */
-  --round: 5px;
-  --round-panel: 7px;
-  --gap: 6px;
-  --pad: 10px;
-  --press: 36px; /* the least height of what is pressed */
-  --symbol: 22px;
+  --round: 2px;
+  --round-panel: var(--round);
+  --gap: 4px;
+  --pad: 6px;
+  --press: 22px;
+  --bar-control: max(32px, var(--press));
+  --heading-height: 24px;
+  --symbol: 16px;
   --stroke: 2;
+  --thumb: 16px;
+  --track: 4px;
+}
+:root[data-rows="roomy"] {
+  --press: 36px;
+  --thumb: 26px;
 }

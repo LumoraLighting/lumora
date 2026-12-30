@@ -1,7 +1,7 @@
 "use strict";
 // Tracking is computed across every cue. Display columns can represent a
 // single fixture attribute, a compact bundle, or authored logical group data.
-const ROW = 30;
+
 const FRESH = 250;
 const NOT_HERE = "Choose fixture cells of one editable attribute. Group recipes and effects are inspection only here.";
 const FORMS = ["Sine", "Ramp", "Step", "Cosine"];
@@ -14,6 +14,7 @@ const PART_WORDS = {
   offset: (v, physical) => offsetText((v - 32768) * 2, physical),
 };
 function trackSheet(body, o) {
+  let rowHeight;
   const which = make("select");
   which.ariaLabel = "What is shown";
   const family = sheetSelect("Tracking attribute family", [["all","All attributes"],["dimmer","Intensity"],["position","Position"],["colour","Color"],["beam","Beam"]]);
@@ -132,12 +133,13 @@ function trackSheet(body, o) {
     if(!sheet) return;
     const [upper,lower]=span()??[-1,-1], t=editTarget();
     const lasts=new Map(t?.indices.map(i=>[i,Math.min(end(lower),reach(lower,i))])??[]);
-    const first=Math.max(0,Math.floor(scroll.scrollTop/ROW)-4);
-    const last=Math.min(visible.length,first+Math.ceil(scroll.clientHeight/ROW)+8);
+    rowHeight = parseFloat(getComputedStyle(scroll).getPropertyValue("--press"));
+    const first=Math.max(0,Math.floor(scroll.scrollTop/rowHeight)-4);
+    const last=Math.min(visible.length,first+Math.ceil(scroll.clientHeight/rowHeight)+8);
     const now=l().cue;
     const wide=sources.input.checked || compact.input.checked || name==="*" || kind.value!=="fixtures";
     scroll.classList.toggle("show-sources",wide);
-    const key=JSON.stringify([first,last,picked,now,showing,far,l().cue_only,generation]);
+    const key=JSON.stringify([rowHeight,first,last,picked,now,showing,far,l().cue_only,generation]);
     if(key===shown) return;
     shown=key;
     scroll.style.setProperty("--units",display.length);
@@ -166,10 +168,10 @@ function trackSheet(body, o) {
       return h;
     }));
     if(focused) [...head.querySelectorAll("button")].find(b=>b.dataset.trackHead===focused)?.focus({preventScroll:true});
-    rows.style.height=`${visible.length*ROW}px`;
+    rows.style.height=`${visible.length*rowHeight}px`;
     rows.replaceChildren(...visible.slice(first,last).map((r,k)=>{
       const c=sheet.cues[r], e=make("div",`line${c.number===now?" live":""}${c.block?" block":""}`);
-      e.style.top=`${(first+k)*ROW}px`;
+      e.style.top=`${(first+k)*rowHeight}px`;
       const called=make("button","cue",cueWords(c)); called.type="button"; called.dataset.at=r;
       if(c.timing) called.title=`Fade in ${c.timing.fade_in_us/1e6}s · Fade out ${c.timing.fade_out_us/1e6}s · Delay ${c.timing.delay_us/1e6}s`;
       e.append(called,...display.map((col,i)=>{
@@ -216,7 +218,7 @@ function trackSheet(body, o) {
     const [cue,last]=[sheet.cues[anchor].id,sheet.cues[r].id];
     if((cue!==last||picked?.cue!==cue||picked?.last!==last)&&far!=="only"&&far!=="track") far="";
     picked={cue,last,from,to};paint();
-    scroll.scrollTop=Math.min(at*ROW,Math.max(scroll.scrollTop,(at+2)*ROW-scroll.clientHeight));
+    scroll.scrollTop=Math.min(at*rowHeight,Math.max(scroll.scrollTop,(at+2)*rowHeight-scroll.clientHeight));
     const wide=head.children[to+1], start=head.firstChild.offsetWidth;
     scroll.scrollLeft=Math.min(wide.offsetLeft-start,Math.max(scroll.scrollLeft,wide.offsetLeft+wide.offsetWidth-scroll.clientWidth));
     paint();value.focus({preventScroll:true});value.select();
