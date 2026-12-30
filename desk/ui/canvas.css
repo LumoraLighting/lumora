@@ -823,6 +823,12 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .program-keyboard output { display: block; min-height: 2rem; padding: .5rem; overflow-wrap: anywhere; border: 1px solid currentColor; border-radius: .3rem; font-family: monospace; }
 .program-keyboard .program-row { display: flex; flex-wrap: wrap; gap: .3rem; margin-bottom: .3rem; }
 .program-keyboard .program-row button { flex: 1 1 3.2rem; min-height: 2.4rem; }
+.program-keyboard .program-row button kbd { display: block; font-size: .65rem; opacity: .65; }
+.program-keyboard .program-top { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.program-keyboard .program-lamp { padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 1rem; font-size: .8rem; opacity: .5; }
+.program-keyboard .program-lamp.on { opacity: 1; font-weight: bold; outline: 2px solid currentColor; }
+.program-keyboard button[aria-pressed=true] { outline: 2px solid currentColor; }
+.program-keyboard .program-kept { margin: 0; font-size: .8rem; }
 .program-keyboard .program-please { flex-grow: 2; font-weight: bold; }
 #program-keys[aria-pressed=true], .program-shift[aria-pressed=true] { outline: 2px solid currentColor; }
 

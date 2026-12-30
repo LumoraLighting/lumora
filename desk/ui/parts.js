@@ -4132,7 +4132,7 @@ function usersPart(body) {
 
 const parts = {
   keyboard: {
-    name: "Keyboard", about: "Build operator commands, with a second layer and Please", group: LIGHT, size: [720, 340],
+    name: "Keyboard", about: "Build operator commands, with a second layer and Please", group: LIGHT, size: [720, 440],
     make: programKeyboard,
   },
   units: {

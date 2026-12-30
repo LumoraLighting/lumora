@@ -8184,6 +8184,9 @@ impl Runner {
             },
             "blackout": look.blackout,
             "freeze": look.freeze,
+            // Those of who asks.
+            "highlight": self.lights.get(&self.user).is_some_and(|l| l.high),
+            "remdim": self.lights.get(&self.user).is_some_and(|l| l.rem),
             // Values set by hand that cues have taken.
             "passed": look.passed.len(),
             "tempo": f64::from(look.tempo) / SPEED_UNIT,

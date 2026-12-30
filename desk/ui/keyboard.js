@@ -4,15 +4,74 @@
 let programKeys = false;
 let programShift = false;
 let programLine = "";
-const programRows = [
-  [["F", "Fixture"], ["G", "Group"], ["T", "Thru"], ["P", "Plus"], ["M", "Minus"], ["N", "Next"], ["L", "Last"]],
-  [["A", "At"], ["I", "Intensity"], ["O", "Color"], ["J", "Position"], ["B", "Beam"], ["R", "Preset"], ["E", "Effect"]],
-  [["S", "Store"], ["C", "Cue"], ["U", "Update"], ["D", "Fade"], ["Y", "Delay"], ["X", "Clear"], ["Z", "Undo"]],
-];
-const programMore = [
-  [["F", "Full"], ["O", "Out"], ["T", "Track"], ["C", "Only"], ["N", "All"], ["L", "None"]],
-  [["P", "Palette"], ["R", "Reference"], ["M", "Mode"], ["A", "Absolute"]],
-];
+// The keys of each layout: the key of the computer keyboard, what is on the key,
+// and the word that goes into the line if that is another. desk/tests/keys.rs
+// reads it, so it is JSON. `kept` has what the desk of that name is used with
+// and the browser or the system has for itself.
+// layouts: begin
+const LAYOUTS = {
+  "lumora": { "name": "Lumora", "enter": "Please",
+    "main": [
+      [["F", "Fixture"], ["G", "Group"], ["T", "Thru"], ["P", "Plus"], ["M", "Minus"], ["N", "Next"], ["L", "Last"]],
+      [["A", "At"], ["I", "Intensity"], ["O", "Color"], ["J", "Position"], ["B", "Beam"], ["R", "Preset"], ["E", "Effect"]],
+      [["S", "Store"], ["C", "Cue"], ["U", "Update"], ["D", "Fade"], ["Y", "Delay"], ["X", "Clear"], ["Z", "Undo"]],
+      [["H", "Highlight"], ["K", "Rem Dim", "Remdim"], ["V", "Sneak"], ["Q", "Copy"], ["W", "To"]]
+    ],
+    "more": [
+      [["Shift+F", "Full"], ["Shift+O", "Out"], ["Shift+T", "Track"], ["Shift+C", "Only"], ["Shift+N", "All"], ["Shift+L", "None"]],
+      [["Shift+P", "Palette"], ["Shift+R", "Reference"], ["Shift+M", "Mode"], ["Shift+A", "Absolute"]],
+      [["Shift+H", "Home"], ["Shift+S", "Select Last"], ["Shift+V", "Select Active"], ["Shift+E", "Select All", "Select All Of Them"]]
+    ]
+  },
+  "eos": { "name": "Eos", "enter": "Enter", "kept": {"Alt+G": "Ctrl+G", "Alt+C": "Ctrl+C"},
+    "main": [
+      [["C", "Chan"], ["G", "Group"], ["T", "Thru"], ["Plus", "+", "Plus"], ["-", "−", "Minus"], ["PageUp", "Last"], ["PageDown", "Next"]],
+      [["A", "At"], ["F", "Full"], ["O", "Out"], ["P", "Preset"], ["E", "Effect"], ["H", "Highlight"], ["M", "Rem Dim", "Remdim"]],
+      [["Q", "Cue"], ["R", "Record"], ["U", "Update"], ["I", "Time", "Fade"], ["D", "Delay"], ["Backspace", "Clear"], ["N", "Sneak"]],
+      [["Home", "Home"], ["Z", "Undo"], ["S", "Select Last"], ["V", "Select Active"], ["L", "Select All", "Select All Of Them"]]
+    ],
+    "more": [
+      [["Shift+I", "IP"], ["Shift+F", "FP"], ["Shift+C", "CP"], ["Shift+B", "BP"], ["Shift+P", "+%"], ["Shift+M", "-%"]],
+      [["Alt+G", "Go To Cue"], ["Shift+G", "Go"], ["Shift+S", "Back"], ["Shift+U", "Cue Only"], ["Shift+R", "Track"]],
+      [["Alt+C", "Copy"], ["Shift+T", "To"], ["Shift+A", "All"], ["Shift+N", "None"]]
+    ]
+  },
+  "ma3": { "name": "MA3", "enter": "Please",
+    "main": [
+      [["F", "Fixture"], ["C", "Channel"], ["G", "Group"], ["T", "Thru"], ["Plus", "+", "Plus"], ["-", "−", "Minus"], ["N", "Next"], ["P", "Prev", "Previous"]],
+      [["A", "At"], ["L", "Full"], ["S", "Store"], ["Q", "Cue"], ["U", "Update"], ["Z", "Oops"], ["X", "Clear"], ["O", "Off"]],
+      [["I", "Color"], ["J", "Position"], ["B", "Beam"], ["R", "Preset"], ["E", "Effect"], ["W", "Time", "Fade"], ["D", "Delay"], ["H", "Highlt", "Highlight"]]
+    ],
+    "more": [
+      [["Shift+G", "Go+"], ["Shift+B", "Go-"], ["Shift+P", "Pause"], ["Shift+T", "Goto"], ["Shift+C", "Copy"], ["Shift+K", "To"]],
+      [["Shift+H", "Home"], ["Shift+N", "Sneak"], ["Shift+M", "Rem Dim", "Remdim"], ["Shift+U", "Cue Only"], ["Shift+R", "Track"]],
+      [["Shift+S", "Select Last"], ["Shift+V", "Select Active"], ["Shift+E", "Select All", "Select All Of Them"], ["Shift+A", "All"], ["Shift+L", "None"]]
+    ]
+  }
+};
+// layouts: end
+// Each user has their own, in their browser.
+const layoutStore = () => `lumora-layout:${state?.you?.name ?? ""}`;
+function layoutName() {
+  const name = localStorage.getItem(layoutStore());
+  return Object.hasOwn(LAYOUTS, name ?? "") ? name : "lumora";
+}
+function chooseLayout(name) {
+  localStorage.setItem(layoutStore(), name);
+  drawProgramKeys();
+}
+/** A list to choose a layout from. */
+function layoutChoice() {
+  const label = make("label", "program-layout", "Key layout ");
+  const choice = make("select");
+  for (const [value, { name }] of Object.entries(LAYOUTS)) choice.append(Object.assign(make("option", "", name), { value }));
+  choice.value = layoutName();
+  choice.addEventListener("change", () => chooseLayout(choice.value));
+  label.append(choice);
+  return label;
+}
+const layoutKeys = () => [...LAYOUTS[layoutName()].main, ...LAYOUTS[layoutName()].more].flat();
+const LAMPS = [["highlight", "Highlight"], ["remdim", "Rem Dim"], ["blackout", "Blackout"], ["freeze", "Freeze"]];
 const programDisplays = () => document.querySelectorAll(".program-keyboard");
 const programSwitch = () => ["F12", "F11", "F10", "F9", "F8"].find(key => !state?.keys?.some(k => k.key === key));
 function drawProgramKeys() {
@@ -20,7 +79,19 @@ function drawProgramKeys() {
   toggle.textContent = programKeys ? "Program keys: On" : "Program keys: Off";
   toggle.setAttribute("aria-pressed", String(programKeys));
   toggle.title = programSwitch() ? `${programSwitch()} switches programming keys` : "Click to switch programming keys";
+  const name = layoutName();
   for (const box of programDisplays()) {
+    if (box.dataset.layout !== name) fillLayout(box, name);
+    box.querySelector("select").value = name;
+    for (const [field, text] of LAMPS) {
+      const lamp = box.querySelector(`[data-lamp=${field}]`);
+      const on = Boolean(state?.[field]);
+      lamp.classList.toggle("on", on);
+      setText(lamp, `${text} ${on ? "on" : "off"}`);
+    }
+    for (const b of box.querySelectorAll("[data-word=Highlight], [data-word=Remdim]")) {
+      b.setAttribute("aria-pressed", String(Boolean(state?.[b.dataset.word.toLowerCase()])));
+    }
     const selected = state?.groups?.find(g => g.id === state?.reference_group);
     box.querySelector("output").textContent = programLine || (selected ? `Reference: Group ${selected.number} ${selected.name}` : " ");
     const shifted = box.querySelector(".program-shift");
@@ -33,13 +104,31 @@ function toggleProgramKeys() {
   programKeys = !programKeys;
   drawProgramKeys();
 }
+let selectionCleared = false; // by Clear, and the state may not have told yet
+const dropWord = () => { programLine = programLine.trimEnd().replace(/\S+$/, "").trimEnd(); };
+/** Clear takes away the last word; then the selection, and then the values. */
+function programClear() {
+  if (programLine) return dropWord();
+  if (state?.selection.length && !(selectionCleared && !settled())) {
+    selectionCleared = true;
+    ask("f none");
+  } else {
+    selectionCleared = false;
+    ask("clear");
+  }
+}
 function programKey(word) {
-  if (word === "Please") {
+  if (word === "Clear") {
+    programClear();
+  } else if (word === "Highlight" || word === "Remdim") {
+    // These turn at once, and leave the line.
+    ask(word);
+  } else if (word === "Please") {
     const line = programLine.trim();
     if (line) ask(line);
     programLine = "";
   } else if (word === "Backspace") {
-    programLine = programLine.trimEnd().replace(/\S+$/, "").trimEnd();
+    dropWord();
   } else if (word === "Escape") {
     programLine = "";
   } else if (/^[0-9.]$/.test(word)) {
@@ -52,47 +141,64 @@ function programKey(word) {
   drawProgramKeys();
 }
 function programPhysical(event) {
-  if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return false;
+  if (event.ctrlKey || event.metaKey || event.isComposing) return false;
   const target = event.target;
   const typing = target instanceof Element && target.matches("input, textarea, select, [contenteditable=true]");
-  if (event.key === programSwitch() && !typing) {
+  if (event.key === programSwitch() && !event.altKey && !typing) {
     if (!event.repeat) toggleProgramKeys();
     return true;
   }
   if (!programKeys || typing || document.querySelector(".editing")) return false;
   const key = event.key;
   const special = { Enter: "Please", Backspace: "Backspace", Escape: "Escape", "+": "Plus", "-": "Minus" };
-  const layer = event.shiftKey ? programMore.flat() : programRows.flat();
-  const word = special[key] || (/^[0-9.]$/.test(key) ? key : layer.find(([k]) => k === key.toUpperCase())?.[1]);
+  const name = keyName(event);
+  const [, label, other] = layoutKeys().find(([k]) => k === name) ?? [];
+  let word = other ?? label;
+  if (!word && !event.altKey) word = special[key] || (/^[0-9.]$/.test(key) ? key : undefined);
   if (!word) return false;
   if (!event.repeat || word === "Backspace") programKey(word);
   return true;
+}
+function fillLayout(box, name) {
+  const { main, more, enter, kept = {} } = LAYOUTS[name];
+  box.dataset.layout = name;
+  for (const [kind, rows] of [["program-main", main], ["program-more", more]]) {
+    box.querySelector(`.${kind}`).replaceChildren(...rows.map((row) => {
+      const rowBox = make("div", "program-row");
+      for (const [key, label, word = label] of row) {
+        const b = button("", () => programKey(word));
+        b.dataset.word = word;
+        b.append(make("span", "", label), make("kbd", "", key === "Plus" ? "+" : key));
+        b.title = kept[key] ? `${key}, as the browser or the system keeps ${kept[key]}` : key;
+        rowBox.append(b);
+      }
+      return rowBox;
+    }));
+  }
+  setText(box.querySelector(".program-please"), enter);
+  setText(box.querySelector(".program-kept"), Object.entries(kept)
+    .map(([used, theirs]) => `${used} in place of ${theirs}`).join(", "));
 }
 function programKeyboard(body) {
   const box = make("div", "program-keyboard");
   const display = make("output");
   display.setAttribute("aria-label", "Command line");
   display.setAttribute("aria-live", "polite");
-  const layer = (rows, kind) => {
-    const keys = make("div", kind);
-    for (const row of rows) {
-      const rowBox = make("div", "program-row");
-      for (const [key, word] of row) {
-        const b = button(word, () => programKey(word));
-        b.title = `${kind === "program-more" ? "Shift+" : ""}${key}`;
-        rowBox.append(b);
-      }
-      keys.append(rowBox);
-    }
-    return keys;
-  };
+  const top = make("div", "program-top");
+  top.append(layoutChoice());
+  for (const [field] of LAMPS) {
+    const lamp = make("span", "program-lamp");
+    lamp.dataset.lamp = field;
+    top.append(lamp);
+  }
   const shift = button("Shift", () => { programShift = !programShift; drawProgramKeys(); }, "program-shift");
   const numbers = make("div", "program-row");
   for (const n of "1234567890.") numbers.append(button(n, () => programKey(n)));
   const control = make("div", "program-row");
   control.append(shift, button("Backspace", () => programKey("Backspace")),
     button("Escape", () => programKey("Escape")), button("Please", () => programKey("Please"), "program-please"));
-  box.append(display, layer(programRows, "program-main"), layer(programMore, "program-more"), numbers, control);
+  box.append(top, display, make("div", "program-main"), make("div", "program-more"), numbers, control, make("p", "program-kept"));
+  fillLayout(box, layoutName());
   body.append(box);
   drawProgramKeys();
   return { draw: drawProgramKeys };
