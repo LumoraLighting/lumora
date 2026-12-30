@@ -878,6 +878,7 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 
 .cue-grid { height: 100%; display: grid; grid-template-rows: auto minmax(0,1fr); }
 .cue-tools { display: flex; flex-wrap: wrap; gap: var(--gap); }
+.cue-tools .go { font-size: inherit; }
 .cue-tools button:nth-last-child(3) { margin-left: auto; }
 .cue-scroll { overflow: auto; scrollbar-width: thin; }
 .cue-scroll table { width: 100%; min-width: 39em; border-spacing: 0; table-layout: fixed; text-align: left; }
