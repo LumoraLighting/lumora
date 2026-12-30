@@ -1485,11 +1485,20 @@ fn an_engine_that_has_not_run_for_a_while_listens_again() {
     // From before it goes on, so that not one frame of it is missed.
     let seen = Recorder::start(&main);
     signal("-CONT");
-    desk.until("THE BACKUP HAS THE LIGHT");
+    let said = desk.until("THE BACKUP HAS THE LIGHT");
     seen.wait(99, 40);
+    let all = seen.end();
+    // Of each frame that should not be: where it was among all, its priority,
+    // number, universe, options and the start of its source.
+    let late: Vec<_> = (all.iter().enumerate())
+        .filter(|(_, p)| p[108] != 99)
+        .map(|(n, p)| (n, p[108], p[111], p[114], p[112], &p[22..26]))
+        .collect();
     assert!(
-        seen.end().iter().all(|p| p[108] == 99),
-        "a frame after the sleep"
+        late.is_empty(),
+        "a frame after the sleep: {late:?} of {}, the first from {:?}, and the main said {said}",
+        all.len(),
+        &all[0][22..26]
     );
     desk.say("main take\n");
     desk.until("TAKEN BACK from the backup");
