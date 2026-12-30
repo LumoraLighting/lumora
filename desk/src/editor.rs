@@ -48,6 +48,7 @@ use crate::timecode::{self, Rate, Timecode};
 use crate::timeline::{self, TimeSource, Timeline};
 use crate::trash::{Thrown, What};
 use crate::users::{self, Limit, Limits, Names, Part};
+use crate::words::Taken;
 use lumora_engine::cells;
 use lumora_engine::cues::{self, CueList, Direction, Shift, GROUPS, MAX_TIME_US};
 use lumora_engine::effects::{self, Form, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT};
@@ -1808,6 +1809,8 @@ const MAX_UNDO: usize = 200;
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct State {
+    /// What the lamp types keep from the names of other desks.
+    taken: Taken,
     pub(crate) show: Show,
     /// The cue list that is worked with. Undo goes back to the one it was in.
     pub(crate) list: u64,
@@ -1865,6 +1868,7 @@ pub(crate) fn upgrade_recipe_cache(
     // Whether the show is what it becomes when it is compiled again.
     let compiled = |from: &Show, hidden: Option<&mut Vec<Hidden>>| -> Result<bool, String> {
         let mut trial = State {
+            taken: Taken::default(),
             show: from.clone(),
             list: MAIN,
             hands: from.hands.clone(),
@@ -3207,6 +3211,8 @@ fn route(words: &[&str], from: i64) -> Result<Route, String> {
 impl Editor {
     pub fn new(rig: Rig, show: Show) -> Editor {
         let types = Arc::new(rig.types);
+        let taken = Taken::default();
+        types.values().for_each(|profile| taken.add(profile));
         let mut show = show;
         let hands = std::mem::take(&mut show.hands);
         let mut editor = Editor {
@@ -3229,6 +3235,7 @@ impl Editor {
             selection: Vec::new(),
             reference: None,
             state: State {
+                taken,
                 show,
                 list: MAIN,
                 hands: Hands(BTreeMap::from([(1, Hand::new(1))])),
@@ -3887,6 +3894,7 @@ impl Editor {
             Some(old) if *old == profile => Ok(()),
             Some(_) => Err(format!("there is another type {name}")),
             None => {
+                self.state.taken.add(&profile);
                 Arc::make_mut(&mut self.types).insert(name.to_string(), profile);
                 self.kinds.types = self.types.clone();
                 Ok(())
@@ -4078,7 +4086,7 @@ impl Editor {
 
     /// Whether a key or a button can do this later.
     fn can_wait(&self, line: &str) -> Result<(), String> {
-        if let Some(commands) = crate::words::translate(line)? {
+        if let Some(commands) = crate::words::translate_beside(line, &self.state.taken)? {
             return commands
                 .iter()
                 .try_for_each(|line| self.can_wait_plain(line));
@@ -4164,7 +4172,7 @@ impl Editor {
             return Err(format!("what {who} does cannot start with {word}"));
         }
         self.can_wait(&line)?;
-        if apps::needs(&line).is_err() {
+        if apps::needs_beside(&line, &self.state.taken).is_err() {
             return Err(format!("{who} cannot do anything with files, plugins, other programs or where the light is sent"));
         }
         let kept = self.state.keep_ids(&line)?;
@@ -4180,7 +4188,7 @@ impl Editor {
             return wait(words, f64::from(self.show().tempo) / SPEED_UNIT).map(|_| ());
         }
         self.can_wait(line)?;
-        match actions::is_step(line) {
+        match actions::is_step_beside(line, &self.state.taken) {
             true => Ok(()),
             false => Err(format!("a macro cannot do {line}")),
         }
@@ -4226,7 +4234,7 @@ impl Editor {
     pub(crate) fn can_press(&self, line: &str) -> Result<(), String> {
         self.can_wait(line)?;
         let word = line.split_whitespace().next().unwrap_or_default();
-        match actions::for_control(line, self.sets(word)) {
+        match actions::for_control(line, self.sets(word), &self.state.taken) {
             true => Ok(()),
             false => Err(format!(
                 "an input cannot do {line}. It can do what plays, selects, sets values or runs effects"
@@ -5051,7 +5059,7 @@ impl Editor {
             [] => "g".to_string(),
             words => words.join(" "),
         };
-        if !actions::is_step(&line) {
+        if !actions::is_step_beside(&line, &self.state.taken) {
             return;
         }
         let kept = self.state.keep_ids(&line);
@@ -6014,6 +6022,11 @@ impl Editor {
             Some((n, h, entry))
         });
         holds.rev().collect()
+    }
+
+    /// See [`crate::words::Taken`].
+    pub(crate) fn taken_names(&self) -> Taken {
+        self.state.taken.clone()
     }
 
     /// Whether this is something that a unit can do, so that it can be set.
@@ -9612,6 +9625,7 @@ impl Editor {
                 old.pop();
                 Past {
                     state: Arc::new(State {
+                        taken: self.state.taken.clone(),
                         show,
                         list,
                         hands,
@@ -14693,13 +14707,16 @@ impl State {
     /// Keep the things in a command by their id. A cue without a list is of
     /// the one that is worked with now.
     fn keep_ids(&self, line: &str) -> Result<Line, String> {
-        if let Some(commands) = crate::words::translate(line)? {
+        if let Some(commands) = crate::words::translate_beside(line, &self.taken)? {
             if let [command] = commands.as_slice() {
                 return self.keep_ids_plain(command);
             }
             // Keep the compound operator grammar intact, but retain references
             // to groups, presets and effects by their stable IDs.
             let words: Vec<_> = line.split_whitespace().collect();
+            // Names of other desks as ours, so that `CP 3` keeps its palette.
+            let words = crate::words::renamed(&words);
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
             let mut pieces = Vec::new();
             let mut at = 0;
             while at < words.len() {

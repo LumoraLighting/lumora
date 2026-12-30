@@ -430,7 +430,7 @@ fn every_action_can_be_done_as_it_says() {
 #[test]
 fn what_is_not_in_the_list_is_refused() {
     let mut r = show();
-    for word in ["fly", "back", "STORE"] {
+    for word in ["fly", "backwards", "STORE"] {
         assert!(!known(word));
         let e = r.command(word, 0).unwrap_err();
         assert_eq!(
