@@ -17,7 +17,7 @@ DMX, plugin authentication or wire negotiation is changed.
   Unicode/quoted keys, full, sparse add/change/release, unchanged, full again,
   terminal release. Tests also cover replay, truncation, invalid fields,
   duplicate/descending/overlapping rows, absent release, maximum size and
-  explicit disconnect. No actual mixer transaction is implemented in this PR.
+  explicit disconnect. The dry Stage tests apply frames through the mixer and check parity with Set.
 * Before live integration: authenticate the Values connection, register keys
   against current patch and attributes, bind fresh arm/connection epoch, reject
   stale dictionary/patch, enforce bounded absolute read deadline, apply through
