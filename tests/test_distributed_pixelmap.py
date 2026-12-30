@@ -317,6 +317,23 @@ class FileMappingTests(unittest.TestCase):
         for text in ("64 dense RGBW","convert median","encode median","p95","takes the most time"):
             self.assertIn(text,out.getvalue())
 
+    def test_status_tells_the_page_what_the_file_holds(self):
+        rig = [{"number":1,"id":"s","kind":"LED","attributes":["red_led","green_led","blue_led"]}]
+        mapping = {"strips":[{"targets":[{"id":"s"}]}],"stream_input":"multiple","loss":"layer",
+                   "tracking_transform":{"axes":[1,-3,2],"offset":[1,2,3]},
+                   "layers":[{"kind":"stream","source":"front"},{"kind":"stream","source":"back"},
+                             {"kind":"stream","source":"front"}]}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, LUMORA_PIXEL_MEDIA=folder):
+            source = Path(folder)/"draft.json"
+            source.write_text(json.dumps(mapping))
+            ref = p.store_mapping(source)
+            _,_,status = p.Session().step(p.resolve_mapping({"mapping":ref}),rig,0)
+            self.assertEqual(status["file"],{"pixel_file":ref["pixel_file"],"renderer":"cpu",
+                "stream_input":"multiple","loss":"layer","sources":["front","back"],
+                "axes":[1,-3,2],"offset":[1,2,3]},status["error"])
+            _,_,status = p.Session().step(p.resolve_mapping({"mapping":mapping}),rig,0)
+            self.assertIsNone(status["file"])
+
     def test_large_mapping_reopens_and_releases_when_changed(self):
         rig = [{"number":1,"id":"s","kind":"LED","attributes":
                 [f"{c}.{i}" for i in range(1,1025) for c in ("red_led","green_led","blue_led","white_led")]}]

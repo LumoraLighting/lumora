@@ -19,6 +19,7 @@ canvas{width:160px;height:120px;background:#111;image-rendering:pixelated}#error
 <span id="error" role="status"></span></footer>
 <script>
 (()=>{
+const IN_FILE="This mapping is kept in a file. Edit the nodes in that file and import it again with pixelmap.py --store-mapping.";
 const $=id=>document.getElementById(id),counts={colour:0,gradient:1,noise:1,time:0,tempo:0,variable:0,move:2,wave:1,shape:1,picture:1,mix:3};
 let rows=[],mapping=null,dirty=false,tempo=120,order=[],locations=new Map(),saved="",ok=false;
 for(const name of Object.keys(counts))$("op").add(new Option(name,name));
@@ -115,9 +116,11 @@ $("undo").onclick=()=>{if(Array.isArray(rows)){rows.pop();sync();}};
 function load(){
   const layers=mapping?.layers??[];rows=structuredClone(layers[+$("layer").value]?.nodes??[]);
   $("text").value=JSON.stringify(rows,null,2);dirty=false;saved=JSON.stringify(mapping);sync(false);
+  if(mapping?.pixel_file)error(IN_FILE);
 }
 $("layer").onchange=$("reload").onclick=load;
 $("apply").onclick=()=>{
+  if(mapping?.pixel_file)return error(IN_FILE);
   if(!ok||!mapping)return error("Apply a strip mapping in Pixel mapping first");
   if(saved!==JSON.stringify(mapping))return error("Mapping changed. Reload first.");
   const m=structuredClone(mapping),i=+$("layer").value;

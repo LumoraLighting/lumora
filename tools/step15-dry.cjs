@@ -2,7 +2,7 @@
 // Optional --browser tests the actual sandboxed canvas with silent WAV data.
 const assert=require("node:assert/strict");
 const fs=require("node:fs"), os=require("node:os"), path=require("node:path"), net=require("node:net");
-const {spawn}=require("node:child_process");
+const {spawn,spawnSync}=require("node:child_process");
 const dgram=require("node:dgram");
 const root=path.resolve(__dirname,"..");
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -60,6 +60,102 @@ function wav(){
 // Authored synthetic solid-red 16x16, 5 fps, 12 seconds, silent VP8/WebM.
 // Generated with ffmpeg lavfi color, contains no third-party media.
 const syntheticVideo=()=>Buffer.from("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","base64");
+// A mapping kept in a file works on the page as an inline one does.
+async function mappingInAFile(pixel,{send,status,state,storeMapping,mapping}){
+  const apply=async(data,ready)=>{
+    const reference=storeMapping(data);
+    await pixel.locator("#mapping").fill(JSON.stringify(reference));
+    await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+    await eventually(async()=>{const s=await status();return s?.file?.pixel_file===reference.pixel_file&&!s.error&&await ready(s);},"mapping from a file: "+JSON.stringify(data.stream_input??data.renderer));
+  };
+  const stream={...mapping,layers:[{kind:"stream"}]};
+  await apply({...stream,stream_input:"tcp"},async()=>await pixel.locator("#nativeMedia").isVisible()&&
+    !await pixel.locator("#browserMedia").isVisible()&&await pixel.getByRole("button",{name:"Start native receiver"}).isEnabled());
+  assert.equal(await pixel.locator("#streamInput").inputValue(),"tcp");
+  assert(await pixel.locator("#streamInput").isDisabled(),"the reference cannot be edited by the dropdown");
+  await apply({...stream,stream_input:"file"},async()=>await pixel.locator("#fileMedia").isVisible()&&
+    !await pixel.locator("#browserMedia").isVisible()&&await pixel.getByRole("button",{name:"Play / Jump"}).isEnabled());
+  await apply({...mapping,stream_input:"multiple",loss:"layer",layers:[{kind:"stream",source:"front"},{kind:"stream",source:"back"}]},
+    async()=>await pixel.locator("#names").isVisible()&&await pixel.getByRole("button",{name:"Play / Jump"}).isEnabled()&&
+      await pixel.locator("#movieLoss").inputValue()==="layer");
+  await pixel.locator("#movieName").fill("back");
+  await pixel.locator("#moviePath").fill("/nonexistent/synthetic.webm");
+  await pixel.getByRole("button",{name:"Play / Jump"}).click();
+  await eventually(async()=>(await state()).parts.pixelmap.settings?._session_movie_1?.name==="back","second source of a file mapping plays in its own slot");
+  await apply({...mapping,renderer:"distributed"},async()=>await pixel.locator("#renderer").inputValue()==="distributed"&&
+    await pixel.locator("#distributedControls").isVisible());
+  await pixel.getByRole("button",{name:"Add strip/grid"}).click();
+  assert.match(await pixel.locator("#message").textContent(),/kept in a file/);
+  await send({mapping,_session_movie_1:null,_session_arm:null});
+  await eventually(async()=>{const s=await status();return !s?.error&&!s.file&&!s.source.required&&!s.distributed.required;},"inline mapping again");
+}
+// The pages alone, with a made-up desk, then what they send against the real one.
+async function workersAndSettings(browser,{send,errors,mapping}){
+  const open=async(name)=>{
+    const page=await browser.newPage();page.on("pageerror",e=>errors.push(name+": "+e));
+    await page.setContent("<script>window.sets=[];window.lumora={on:f=>window.feed=f,set:v=>window.sets.push(v)}</script>"+
+      fs.readFileSync(path.join(root,"plugins/pixelmap",name),"utf8"));
+    return page;
+  };
+  const token="a".repeat(32),sent=async(page)=>page.evaluate(()=>window.sets.filter(s=>s._session_workers));
+  const page=await open("map.html");
+  const show=async(settings)=>page.evaluate(([settings,token])=>window.feed({settings,shows:{rig:[],pixels:4096,preview:[],arm:token,
+    distributed:{required:true,token,workers:[]},source:{required:true,input:"browser",token}}}),[settings,token]);
+  const add=async(count)=>{
+    await page.locator("#clearWorkers").click();
+    for(let i=1;i<=count;i++){
+      await page.locator("#workerAddress").fill("192.168.100."+(100+i));
+      await page.locator("#workerFingerprint").fill("b".repeat(64));
+      await page.locator("#workerToken").fill("c".repeat(64));
+      await page.locator("#addWorker").click();
+    }
+  };
+  const listed=async()=>(await page.locator("#workerDraftStatus").textContent()).split(" · ").length;
+  // The desk takes these workers and a browser video frame of the largest size.
+  const accepted=async(data,workers)=>{
+    const frame={token,publisher:token,seq:Number.MAX_SAFE_INTEGER,raster:{width:16,height:16,rgba:Buffer.alloc(1024,255).toString("base64")}};
+    await send({mapping:data,_session_workers:workers,_session_frame:frame,_session_arm:token});
+    await send({mapping,_session_workers:null,_session_frame:null,_session_arm:null});
+  };
+  const reference={pixel_file:"d".repeat(64)};
+  await show({mapping:reference});
+  await page.getByText("Distributed render workers",{exact:true}).click();
+  await add(17);
+  assert.equal(await listed(),16);
+  assert.match(await page.locator("#message").textContent(),/Maximum sixteen/);
+  await page.locator("#startWorkers").click();
+  const connected=await sent(page);
+  assert.equal(connected.length,1);assert.equal(connected[0]._session_workers.workers.length,16);
+  await accepted(reference,connected[0]._session_workers);
+  // An inline stream mapping near its limit leaves no room for 16 and a picture.
+  const large={renderer:"distributed",strips:[],layers:[{kind:"stream"}],types:{padding:"x".repeat(3600)}};
+  await page.locator("#stopWorkers").click();
+  await page.evaluate(()=>window.sets.length=0);
+  await show({mapping:large});
+  await add(16);
+  await page.locator("#startWorkers").click();
+  assert.equal((await sent(page)).length,0,"a request the desk would refuse is not sent");
+  const refusal=await page.locator("#message").textContent();
+  assert.match(refusal,/^Not connected: 16 workers do not fit/);
+  assert.match(refusal,/--store-mapping/);
+  // The number that it says fits does fit.
+  const fits=Number(refusal.match(/; (\d+) would/)[1]);
+  assert(fits>=4&&fits<16,refusal);
+  await add(fits);
+  await page.locator("#startWorkers").click();
+  const fewer=await sent(page);
+  assert.equal(fewer[0]._session_workers.workers.length,fits);
+  await accepted(large,fewer[0]._session_workers);
+  await page.close();
+  const nodes=await open("nodes.html");
+  await nodes.evaluate(reference=>window.feed({settings:{mapping:reference},tempo:120}),reference);
+  assert.match(await nodes.locator("#error").textContent(),/kept in a file/);
+  await nodes.locator("#add").click();
+  await nodes.locator("#apply").click();
+  assert.match(await nodes.locator("#error").textContent(),/kept in a file/);
+  assert.equal(await nodes.evaluate(()=>window.sets.length),0);
+  await nodes.close();
+}
 async function main(){
   const home=fs.mkdtempSync(path.join(os.tmpdir(),"lumora-step15-")),port=await freePort(),base="http://127.0.0.1:"+port;
   const rig=path.join(home,"rig"),file=path.join(home,"show.json");
@@ -73,9 +169,17 @@ async function main(){
     {type:"plugin:pixelmap/map",x:0,y:0,w:740,h:620},
     {type:"plugin:reference-media/transport",x:750,y:0,w:790,h:620}
   ]}]});
+  // Where mappings too large for a setting are kept.
+  const media=path.join(home,"media");fs.mkdirSync(media);
+  const storeMapping=(data)=>{
+    write(path.join(home,"draft.json"),data);
+    const run=spawnSync("python3",[path.join(root,"plugins/pixelmap/pixelmap.py"),"--store-mapping",path.join(home,"draft.json")],
+      {env:{...process.env,LUMORA_PIXEL_MEDIA:media},encoding:"utf8"});
+    assert.equal(run.status,0,run.stderr);return JSON.parse(run.stdout);
+  };
   const bin=process.env.LUMORA_PLAY||path.join(root,"target","debug",process.platform==="win32"?"lumora-play.exe":"lumora-play");
   const desk=spawn(bin,["--rig",rig,"--profile",path.join(root,"profiles/generic-rgbw.json"),"--cues",file,"--ui",String(port),"--fade","0"],
-    {cwd:root,env:{...process.env,LUMORA_HOME:home},stdio:["pipe","inherit","inherit"]});
+    {cwd:root,env:{...process.env,LUMORA_HOME:home,LUMORA_PIXEL_MEDIA:media},stdio:["pipe","inherit","inherit"]});
   const done=new Promise((resolve,reject)=>{desk.on("exit",resolve);desk.on("error",reject);});
   let browser;
   try{
@@ -341,6 +445,9 @@ async function main(){
       await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
       await eventually(async()=>{const s=await state();const p=s.parts?.pixelmap?.shows;if(p?.armed&&s.units[0].levels.white===13107)return true;throw Error(JSON.stringify({armed:p?.armed,configuration:p?.configuration,white:s.units[0].levels.white,error:p?.error}));},"browser calibrated output");
       await pixel.getByRole("button",{name:"Release output"}).click();
+
+      await mappingInAFile(pixel,{send,status,state,storeMapping,mapping});
+      await workersAndSettings(browser,{send,errors,mapping});
 
       await media.locator('#files').setInputFiles([
         {name:"Silence A.wav",mimeType:"audio/wav",buffer:wav()},

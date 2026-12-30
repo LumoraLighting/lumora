@@ -1645,6 +1645,12 @@ class Session:
                                   "token": self.distributed_token, "error": self.distributed_error,
                                   "workers": self.coordinator.status() if self.coordinator else [],
                                   "frame_ms": self.coordinator.last_ms if self.coordinator else None},
+                  # The page holds only the reference of a mapping kept in a file.
+                  "file": {"pixel_file": settings["_file_source"], "renderer": self.plan.renderer,
+                           "stream_input": self.plan.stream_input, "loss": self.plan.loss,
+                           "sources": list(dict.fromkeys(l.source for l in self.plan.layers if l.source)),
+                           "axes": list(self.plan.tracking_axes), "offset": list(self.plan.tracking_offset)}
+                          if self.plan and "_file_source" in settings else None,
                   "rig": self.catalogue, "source": {**self.source.status(requires_source),
                             "input": self.plan.stream_input if requires_source else None,
                             "listing": self.shared_id,

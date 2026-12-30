@@ -149,13 +149,27 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   const initial = () => ({strips:[],layers:[{kind:"gradient",axis:"x",a:[1,0,0,0],b:[0,0,1,0]}]});
   let shows = null, saved = null, dirty = false, started = false, catalog = "", geometry=[], path=null, pathTarget=null, pending=null, currentConfig=null, receivedMapping=null;
   const editor = $("mapping");
-  function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;
-    $("renderer").value=saved?.renderer??"cpu";
-    $("movieLoss").value=saved?.loss??"all";
-    $("streamInput").value=saved?.stream_input??"browser";
-    $("trackerAxes").value=(saved?.tracking_transform?.axes??[1,2,3]).join(",");
-    $("trackerOffset").value=(saved?.tracking_transform?.offset??[0,0,0]).join(",");
+  const inFile = mapping => typeof mapping?.pixel_file==="string";
+  // What the plugin read from the file of this reference, once it has.
+  const fileInfo = mapping => inFile(mapping)&&shows?.file?.pixel_file===mapping.pixel_file?shows.file:null;
+  function draft(){
+    const mapping=JSON.parse(editor.value);
+    if(inFile(mapping))throw Error("This mapping is kept in a file. Change the file and import it again with pixelmap.py --store-mapping.");
+    return mapping;
   }
+  function controls(mapping){
+    const info=fileInfo(mapping),shown=info??mapping;
+    $("renderer").value=shown?.renderer??"cpu";
+    $("movieLoss").value=shown?.loss??"all";
+    $("streamInput").value=shown?.stream_input??"browser";
+    for(const id of ["renderer","movieLoss","streamInput"])$(id).disabled=inFile(mapping);
+  }
+  function trackerFields(mapping){
+    const transform=fileInfo(mapping)??mapping?.tracking_transform;
+    $("trackerAxes").value=(transform?.axes??[1,2,3]).join(",");
+    $("trackerOffset").value=(transform?.offset??[0,0,0]).join(",");
+  }
+  function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;controls(saved);trackerFields(saved);}
   function newToken(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");}
   function validated(){return !!shows&&pending===null&&(shows.configuration??null)===currentConfig&&!dirty;}
   function tell(text) {$("message").textContent=text;}
@@ -165,6 +179,18 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     if(new TextEncoder().encode(JSON.stringify(mapping)).length>limit)throw Error("Mapping exceeds "+limit+" bytes. Save JSON with pixelmap.py --store-mapping and paste the printed reference here.");
   }
   let workerDraft=[],workerPending=null;
+  const SETTINGS_BYTES=8192,SPARE_BYTES=200,HEX="0".repeat(32),LAST=Number.MAX_SAFE_INTEGER;
+  // The settings after these changes, with the largest of what the running
+  // session still has to send: a picture, placements, a tracker, an arm.
+  function settingsBytes(changes){
+    const next={...movieSettings,...changes,_session_arm:HEX},source=shows?.source;
+    if(source?.required&&source.input==="browser")next._session_frame={token:HEX,publisher:HEX,seq:LAST,raster:{width:16,height:16,rgba:"A".repeat(1368)}};
+    if(source?.required&&source.input==="tcp")next._session_media_receiver={token:HEX,port:65535};
+    if(shows?.geometry?.required)next._session_geometry={token:HEX,publisher:HEX,seq:LAST,places:shows.geometry.ids.map(id=>[id,-100000.000001,-100000.000001,-100000.000001])};
+    if(shows?.tracking?.required)next._session_tracking={token:HEX,port:65535,protocol:"natnet",version:"3.1",interface:"255.255.255.255",sender:"255.255.255.255",group:"255.255.255.255"};
+    for(const key of Object.keys(next))if(next[key]===null)delete next[key];
+    return new TextEncoder().encode(JSON.stringify(next)).length+SPARE_BYTES;
+  }
   function refreshDistribution(){
     const dist=shows?.distributed,active=Boolean(dist?.workers?.length);
     if(workerPending!==null&&(dist?.token!==workerPending||active))workerPending=null;
@@ -193,10 +219,14 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("startWorkers").onclick=()=>{
     const dist=shows?.distributed;
     if($("startWorkers").disabled)return;
-    const bytes=new TextEncoder().encode(JSON.stringify({mapping:saved,workers:workerDraft})).length;
-    if(bytes>7600){tell("Mapping and worker list exceed the settings budget. Keep the mapping in its own file (pixelmap.py --store-mapping) or use fewer workers.");return;}
+    const request=count=>({_session_workers:{token:dist.token,workers:workerDraft.slice(0,count).map(w=>({...w}))}});
+    let fits=workerDraft.length;
+    while(fits&&settingsBytes(request(fits))>SETTINGS_BYTES)fits--;
+    if(fits<workerDraft.length){
+      tell("Not connected: "+workerDraft.length+" workers do not fit the 8192 bytes of settings with this mapping and its inputs; "+fits+" would. "+(inFile(saved)?"Use fewer workers.":"Keep the mapping in its own file (pixelmap.py --store-mapping) or use fewer workers."));return;
+    }
     workerPending=dist.token;
-    lumora.set({_session_workers:{token:dist.token,workers:workerDraft.map(w=>({...w}))},_session_arm:null});
+    lumora.set({...request(fits),_session_arm:null});
     refreshDistribution();
   };
   $("stopWorkers").onclick=()=>{workerPending=null;lumora.set({_session_workers:null,_session_arm:null});refreshDistribution();};
@@ -248,7 +278,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("trackerTransform").onclick=()=>{
     try{
       const values=id=>$(id).value.split(",").map(v=>v.trim()).map(v=>v===""?NaN:Number(v));
-      const mapping=JSON.parse(editor.value),axes=values("trackerAxes"),offset=values("trackerOffset");
+      const mapping=draft(),axes=values("trackerAxes"),offset=values("trackerOffset");
       if(axes.length!==3||!axes.every(v=>Number.isInteger(v)&&Math.abs(v)>=1&&Math.abs(v)<=3)||new Set(axes.map(Math.abs)).size!==3||
         offset.length!==3||!offset.every(v=>Number.isFinite(v)&&Math.abs(v)<=100000))throw Error("Use signed axes 1, 2, 3 once each, and three metre offsets");
       mapping.tracking_transform={...mapping.tracking_transform,axes,offset};budget(mapping);editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
@@ -257,7 +287,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   };
   function bindTracker(remove){
     try{
-      const mapping=JSON.parse(editor.value),id=$("fixture").value,marker=$("markerId").value.trim();
+      const mapping=draft(),id=$("fixture").value,marker=$("markerId").value.trim();
       if(!id||!mapping.strips?.some(s=>s.follow&&s.targets?.some(t=>t.id===id&&t.first===undefined&&t.count===undefined)))throw Error("Add the selected fixture to a followed strip first");
       if(!remove&&!/^[A-Za-z0-9_.:-]{1,48}$/.test(marker))throw Error("Enter a valid external marker ID");
       const tracking={...mapping.tracking};
@@ -310,7 +340,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   let movie=null,movieSettings={};
   function movieSlot(){
     // Stop remains available while this tab has unsaved edits.
-    const names=[...new Set((Array.isArray(receivedMapping?.layers)?receivedMapping.layers:[])
+    const names=fileInfo(receivedMapping)?.sources??[...new Set((Array.isArray(receivedMapping?.layers)?receivedMapping.layers:[])
       .filter(l=>l?.kind==="stream").map(l=>l.source))];
     const slot=names.indexOf($("movieName").value);
     return slot>=0&&slot<4?"_session_movie_"+slot:null;
@@ -321,14 +351,19 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     if(item&&item.name===name&&item.token===token)return item.command;
     return legacy&&legacy.token===token&&Object.hasOwn(legacy.files??{},name)?legacy.files[name]:null;
   }
+  function setMovie(changes){
+    // Stop always goes; a new file or jump must leave the settings in bounds.
+    if(movie&&settingsBytes(changes)>SETTINGS_BYTES){tell("Not sent: the settings would be longer than 8192 bytes. Use fewer workers or a shorter path.");return;}
+    lumora.set(changes);
+  }
   function sendMovie(disarm){
     const changes=disarm?{_session_arm:null}:{};
     if(shows?.source?.input==="multiple"){
       const slot=movieSlot();
       if(!slot){tell("Choose a source name in the applied mapping.");return;}
       const item={token:shows.source.token,name:$("movieName").value,command:movie};
-      lumora.set({...changes,[slot]:item});
-    }else lumora.set({...changes,_session_video:movie});
+      setMovie({...changes,[slot]:item});
+    }else setMovie({...changes,_session_video:movie});
   }
   function syncMovie(){
     const next=readMovie();
@@ -343,7 +378,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   };
   $("movieLoss").onchange=()=>{
     try{
-      const m=JSON.parse(editor.value);m.loss=$("movieLoss").value;
+      const m=draft();m.loss=$("movieLoss").value;
       editor.value=JSON.stringify(m,null,2);editor.dispatchEvent(new Event("input"));
     }catch(error){tell(error.message);}
   };
@@ -432,7 +467,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("sourceStatus").textContent=source?.error??(["file","multiple"].includes(source?.input)?(source.ready?"File "+source.size.join(" × "):"Waiting for video"):source?.required?(source.ready?(native?"Native frame "+source.size.join(" × "):videoRun&&source.publisher===videoRun.publisher?"Sampling local video · preview/live controlled separately":"A source is active"):(native?(source.port===null?"Native receiver stopped":"Waiting for native frames"):"Waiting for explicit video sampling")):"No applied video layer");
   }
   $("streamInput").onchange=()=>{
-    try{const mapping=JSON.parse(editor.value);mapping.stream_input=$("streamInput").value;budget(mapping);
+    try{const mapping=draft();mapping.stream_input=$("streamInput").value;budget(mapping);
       editor.value=JSON.stringify(mapping,null,2);editor.dispatchEvent(new Event("input"));draw();
       tell("Stream input changed in draft. Add a video layer if needed, then Apply.");
     }catch(error){tell(error.message);}
@@ -473,7 +508,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   }
   $("addStream").onclick=()=>{
     try{
-      const mapping=JSON.parse(editor.value);if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
+      const mapping=draft();if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
       mapping.layers.push({kind:"stream",blend:"over",...(mapping.stream_input==="multiple"?{source:$("movieName").value}:{})});budget(mapping);
       editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();tell("Video layer added. Apply mapping before sampling.");
     }catch(e){tell(e.message);}
@@ -514,12 +549,12 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   addEventListener("pagehide",()=>{stopVideo(false);stopGeometry(false);if(videoUrl)URL.revokeObjectURL(videoUrl);});
 
   $("renderer").onchange=()=>{
-    try{const mapping=JSON.parse(editor.value);mapping.renderer=$("renderer").value;budget(mapping);
+    try{const mapping=draft();mapping.renderer=$("renderer").value;budget(mapping);
       editor.value=JSON.stringify(mapping,null,2);editor.dispatchEvent(new Event("input"));draw();
       tell("Renderer changed in draft. Apply to validate and release current output.");
     }catch(error){tell(error.message);}
   };
-  editor.addEventListener("input",()=>{try{const mapping=JSON.parse(editor.value);$("renderer").value=mapping.renderer??"cpu";$("streamInput").value=mapping.stream_input??"browser";}catch{}dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();if(geometryRun)stopGeometry();refreshSource();refreshGeometry();refreshTracker();refreshDistribution();});
+  editor.addEventListener("input",()=>{try{controls(JSON.parse(editor.value));}catch{}dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();if(geometryRun)stopGeometry();refreshSource();refreshGeometry();refreshTracker();refreshDistribution();});
   $("reload").onclick=()=>{pending=null;saved=receivedMapping;reset();draw();};
   $("apply").onclick=()=>{
     if(path){tell("Finish or cancel the draft path first.");return;}
@@ -542,7 +577,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   };
   $("append").onclick=()=>{
     try {
-      const mapping=JSON.parse(editor.value), f=shows?.rig.find(f=>f.id===$("fixture").value);
+      const mapping=draft(), f=shows?.rig.find(f=>f.id===$("fixture").value);
       if(!f)throw Error("Choose a patched RGB fixture first");
       const first=Number($("first").value), count=Number($("count").value), columns=Number($("columns").value);
       if(!Number.isInteger(first)||!Number.isInteger(count)||!Number.isInteger(columns)||first<0||count<1||count>(mapping.renderer==="distributed"?4096:1024)||columns<1||columns>count)throw Error("Invalid cell range or column count");
@@ -556,7 +591,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     } catch(e){tell(e.message);}
   };
   function appendDraft(strip){
-    const mapping=JSON.parse(editor.value);
+    const mapping=draft();
     if(!Array.isArray(mapping.strips))throw Error("Mapping needs a strips array");
     mapping.strips.push(strip);
     budget(mapping);
@@ -601,7 +636,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("sendStop").onclick=()=>lumora.set({_session_psn_out:null});
   $("addShader").onclick=()=>{
     try{
-      const m=JSON.parse(editor.value);m.renderer="gpu";
+      const m=draft();m.renderer="gpu";
       m.layers.push({kind:"shader",expression:"vec4f(place.x, place.y, 0.5 + 0.5 * sin(time * tempo / 60.0), values.w)",values:[0,0,0,0]});
       budget(m);editor.value=JSON.stringify(m,null,2);editor.dispatchEvent(new Event("input"));
       tell("Review the WGSL colour expression before Apply. No loops or resource access.");
@@ -612,7 +647,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   };
   $("zoneAdd").onclick=()=>{
     try{
-      const m=JSON.parse(editor.value),layer=+$("zoneLayer").value;
+      const m=draft(),layer=+$("zoneLayer").value;
       const zone={layer,target:$("zoneTarget").value,shape:$("zoneShape").value,
         size:$("zoneSize").value.split(",").map(Number),edge:+$("zoneEdge").value};
       const motion=m.tracking_transform??={};
@@ -640,7 +675,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       const data=JSON.parse(await file.text()),entries=Object.entries(data?.types??{});
       if(entries.length!==1||entries[0][0]!==target.kind||!entries[0][1]?.spectra)throw Error("Calibration is not for the selected fixture type");
       const spectra=entries[0][1].spectra;
-      const mapping=JSON.parse(editor.value);
+      const mapping=draft();
       mapping.types={...mapping.types,[target.kind]:{...mapping.types?.[target.kind],spectra}};
       budget(mapping);editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
       tell(spectra.reached?.every(v=>v===true)?"Spectra calibration loaded. Apply to validate.":"Calibration loaded; one or more RGB primaries are outside the measured gamut. Apply to validate.");
@@ -697,7 +732,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   function appendRaster(canvas){
     const {width:w,height:h}=canvas,ctx=canvas.getContext("2d");
     const rgba=btoa(String.fromCharCode(...ctx.getImageData(0,0,w,h).data));
-    const mapping=JSON.parse(editor.value);if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
+    const mapping=draft();if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
     mapping.layers.push({kind:"raster",raster:{width:w,height:h,rgba},blend:"over"});
     budget(mapping);
     editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
@@ -784,6 +819,8 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     }
     shows=next;
     movieSettings=settings;
+    // The plugin answers after the reference arrived.
+    if(!dirty&&inFile(saved)){controls(saved);trackerFields(saved);}
     if(shows?.source?.input==="multiple")syncMovie();
     const serialized=JSON.stringify(shows?.rig??[]);
     if(serialized!==catalog){
