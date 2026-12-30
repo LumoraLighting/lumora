@@ -233,3 +233,35 @@ fn the_limits_of_a_user_hold() {
     assert!(done.is_ok(), "{done:?}");
     near(own, 40.0);
 }
+
+/// Where the cue does not take the light from where it is, it must not jump.
+#[test]
+fn a_cue_that_lets_go_during_a_sneak_does_not_jump() {
+    for (cued, by_hand, attribute) in [
+        ("pan 20", "pan 80", "pan"),
+        ("offset pan 10", "offset pan 30", "pan"),
+    ] {
+        let mut r = load();
+        at(&mut r, 0, &["f 1", "dimmer 10", "store 1", cued, "store 2"]);
+        at(&mut r, 0, &["time 1 2", "clear", "g", "g"]);
+        at(&mut r, S, &["f 1", by_hand, "sneak"]);
+        let before = out(&r, 1, attribute, 2 * S);
+        at(&mut r, 2 * S, &["b"]);
+        let after = out(&r, 1, attribute, 2 * S);
+        assert!(after.abs_diff(before) <= 2, "{cued}: {before} to {after}");
+        // Both are over: what cue 1 gives.
+        assert_eq!(out(&r, 1, attribute, 20 * S), 32768, "{cued}");
+    }
+}
+
+/// `select` had no other use before than `select floor`, and `f` goes on as it
+/// did beside groups with these names.
+#[test]
+fn groups_named_last_and_active_are_as_before() {
+    let mut r = load();
+    at(&mut r, 0, &["f 1 thru 2", "group last", "group active"]);
+    assert_eq!(at(&mut r, 0, &["f 4", "f active"]), "2 units selected");
+    // `f last` is the unit before, also with such a group.
+    at(&mut r, 0, &["f 4", "f last", "dimmer 50"]);
+    near(out(&r, 3, "dimmer", 0), 50.0);
+}

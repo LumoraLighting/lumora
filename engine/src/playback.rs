@@ -2935,11 +2935,23 @@ impl Playback {
         self.commit(list, now_us, offset, Some(cue_id.to_string()), tracks);
         self.lists.entry(list).or_default().rate = rate;
         self.expect(list, plan, ready);
-        // Where the cue has taken one over, its fade is all there is.
-        for (k, _) in leaving {
+        // Where the cue has taken one over from where it is seen, its fade is all
+        // there is. Elsewhere, as where it lets go, the programmer goes on fading,
+        // as the light would jump without.
+        for (k, from) in leaving {
             let layers = self.tracks.get(&k.0, &k.1).unwrap_or_default();
-            let top = layers.last().filter(|l| l.list == list && l.mix.is_none());
-            if top.is_some_and(|l| l.track.begun_us == vt) {
+            let taken = |l: &Layer| {
+                let new = l.list == list && l.track.begun_us == vt;
+                new && !l.track.released && l.mix.is_none()
+            };
+            // Offsets add up, others are covered by those above.
+            let taken = match is_offset(&k.1) {
+                true => layers.iter().any(taken),
+                false => layers.last().is_some_and(taken),
+            };
+            // Just before it begins, so also one without a time is at its start.
+            let start = self.pile(&k, layers, vt.saturating_sub(1)).value;
+            if taken && start.abs_diff(from) <= 1 {
                 self.glides.remove(&k);
             }
         }
