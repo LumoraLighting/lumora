@@ -2434,19 +2434,25 @@ fn a_designer_stops_an_effect_of_the_operator_without_a_jump() {
     }
 }
 
+/// Cue 2 with steps on cyan between 60 and 40, made after [`delegated_over_cue`],
+/// and colour delegated again.
+fn add_effect_cue(r: &mut Runner, id: &str) {
+    run(r, "Kim", &[&format!("delegate cancel {id}"), "clear"]).unwrap();
+    let cue = ["Fixture 1", "cyan 50", "steps cyan 60 40", "speed 60"];
+    run(r, "Bo", &cue).unwrap();
+    run(r, "Bo", &["Store Cue 2", "clear"]).unwrap();
+    run(r, "Kim", &["Fixture 1", "cyan 10"]).unwrap();
+    let delegate = "Fixture 1 Color Delegate To Designer Please";
+    run(r, "Kim", &[delegate]).unwrap();
+}
+
 #[test]
 fn a_cancelled_effect_leaves_the_light_to_a_cue() {
     // A cue of levels, and one with an effect of its own.
     for with_effect in [false, true] {
         let (mut r, id) = delegated_over_cue(&format!("effect-cue-{with_effect}"));
         if with_effect {
-            run(&mut r, "Kim", &[&format!("delegate cancel {id}"), "clear"]).unwrap();
-            let cue = ["Fixture 1", "cyan 50", "steps cyan 60 40", "speed 60"];
-            run(&mut r, "Bo", &cue).unwrap();
-            run(&mut r, "Bo", &["Store Cue 2", "clear"]).unwrap();
-            run(&mut r, "Kim", &["Fixture 1", "cyan 10"]).unwrap();
-            let delegate = "Fixture 1 Color Delegate To Designer Please";
-            run(&mut r, "Kim", &[delegate]).unwrap();
+            add_effect_cue(&mut r, &id);
         }
         let id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
         let id = id.as_str().unwrap();
@@ -2465,6 +2471,38 @@ fn a_cancelled_effect_leaves_the_light_to_a_cue() {
             ),
             false => assert_eq!(left, [50; 8]),
         }
+    }
+}
+
+#[test]
+fn done_after_a_stop_of_a_preview_leaves_the_effect_of_a_cue() {
+    // The stop is of a preview alone, or of a wave of Kim's. Then the effect of
+    // the cue is left alone, or changed.
+    for (own, adjust) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut r, id) = delegated_over_cue(&format!("effect-done-{own}-{adjust}"));
+        add_effect_cue(&mut r, &id);
+        let mut id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+        if own {
+            let cancel = format!("delegate cancel {}", id.as_str().unwrap());
+            run(&mut r, "Kim", &[&cancel, "wave cyan 100", "speed 60"]).unwrap();
+            let delegate = "Fixture 1 Color Delegate To Designer Please";
+            run(&mut r, "Kim", &[delegate]).unwrap();
+            id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+        }
+        let id = id.as_str().unwrap();
+        if !own {
+            effect(&mut r, id, "wave cyan 100").unwrap();
+        }
+        effect(&mut r, id, "stop").unwrap();
+        go(&mut r);
+        go(&mut r);
+        if adjust {
+            effect(&mut r, id, "speed 120").unwrap();
+        }
+        let left = wave_of(&mut r);
+        assert!(moves(&left), "{own} {adjust} {left:?}");
+        design(&mut r, &format!("delegate done {id}"));
+        assert_eq!(wave_of(&mut r), left, "{own} {adjust}");
     }
 }
 

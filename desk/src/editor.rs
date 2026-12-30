@@ -5658,6 +5658,8 @@ impl Editor {
         {
             return Err(self.deny("the delegated values"));
         }
+        let held = self.state.hands.0.get(&hand).map(|h| h.values.clone());
+        let held = held.ok_or("origin programmer gone")?;
         let r = self
             .delegations
             .active
@@ -5668,6 +5670,12 @@ impl Editor {
             r.draft.insert(key.clone(), values[key].clone());
         }
         for key in gone {
+            // What only the preview had is just dropped. What the programmer
+            // has is hidden until Done takes it out.
+            if !held.contains_key(&key) {
+                r.draft.remove(&key);
+                continue;
+            }
             let Some((attribute, param)) = effects::split(&key.1) else {
                 continue;
             };
@@ -5723,18 +5731,9 @@ impl Editor {
             .ok_or("assignment gone")?;
         if done {
             let mut draft = request.draft.clone();
-            // What nothing was set to is taken out, unless a cue has had what
-            // stops an effect or an offset since.
-            let gone: Vec<Key> = request
-                .removed
-                .iter()
-                .filter(|key| {
-                    let stops = effects::split(&key.1)
-                        .is_some_and(|(_, p)| matches!(p, Param::Amount | Param::Offset));
-                    !(stops && request.taken.contains(*key))
-                })
-                .cloned()
-                .collect();
+            // What was taken out stays out. A stop over the effect of a cue
+            // was set as a value of its own, and is not among these.
+            let gone = request.removed.clone();
             draft.retain(|key, _| !gone.contains(key));
             let seen: Vec<Key> = seen.into_iter().filter(|k| !gone.contains(k)).collect();
             let hand = request.hand;
