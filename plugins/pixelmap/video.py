@@ -1,4 +1,5 @@
 """One session-local file decoder. No subprocess work on the lighting thread."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -18,7 +19,7 @@ def programs():
 
 def command(request, limit):
     path = request.get("path")
-    if (not isinstance(path, str) or not path or path.startswith(("//", "\\\\"))
+    if (not isinstance(path, str) or not path or path.replace("\\", "/").startswith("//")
             or not Path(path).is_absolute() or not Path(path).is_file()):
         raise ValueError("Choose an absolute local video file")
     width, height = request.get("width"), request.get("height")
@@ -32,12 +33,15 @@ def command(request, limit):
     source = ["-protocol_whitelist", "file", "-format_whitelist",
               "mov,matroska,webm,avi,mpeg,mpegts,flv,ogg", "-i", path]
     result = subprocess.run([probe, "-v", "error", "-select_streams", "v:0",
-                             "-show_entries", "stream=width,height", "-of", "csv=p=0",
+                             "-show_entries", "stream=width,height", "-of", "json",
                              *source], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             check=True, timeout=4)
     try:
-        w, h = map(int, result.stdout.strip().split(b","))
-    except ValueError:
+        stream = json.loads(result.stdout)["streams"][0]
+        w, h = stream["width"], stream["height"]
+        if type(w) is not int or type(h) is not int:
+            raise ValueError
+    except (ValueError, KeyError, IndexError, TypeError):
         raise ValueError("Cannot read video dimensions") from None
     if not (0 < w <= 3840 and 0 < h <= 2160):
         raise ValueError("Video exceeds 3840 × 2160")
@@ -85,7 +89,9 @@ class FileVideo:
                         raw = proc.stdout.read(w*h*4)
                         if len(raw) != w*h*4:
                             break
-                        self.latest = (time.monotonic(), (w, h, raw))
+                        # Pause may arrive while a read is in flight.
+                        if not self.paused or self.latest is None:
+                            self.latest = (time.monotonic(), (w, h, raw))
                         self.stop.wait(max(0, 1/30 - (time.monotonic() - before)))
                 finally:
                     if proc.poll() is None:
@@ -103,9 +109,11 @@ class FileVideo:
         now = time.monotonic()
         if latest is None:
             if now - self.started > 6:
+                self.close()
                 raise ValueError("Video startup timed out")
             return None
         if not self.paused and now - max(latest[0], self.started) > 1.25:
+            self.close()
             raise ValueError("Video stalled")
         return latest[1]
 
