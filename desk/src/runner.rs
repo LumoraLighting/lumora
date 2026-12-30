@@ -9,7 +9,7 @@
 //! programmer values show at once, and so does an edit of the current cue.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 use std::net::Ipv4Addr;
@@ -55,9 +55,11 @@ use crate::clock::Reading;
 use crate::colour;
 use crate::colour_import::{self, Imported};
 use crate::controls::{check_input, Control, Fader, Moved};
+use crate::editor::RigCopy;
 use crate::editor::{self, Editor, InMacro, Place, Seat, Target};
 use crate::families::Families;
 use crate::gels::{self, Book};
+use crate::hands::Hand;
 use crate::hands::{Hands, Values};
 use crate::history::{History, Made, Refused, Snapshot};
 use crate::keys::{Line, Piece};
@@ -568,6 +570,21 @@ pub struct Ran {
     pub failed: bool,
 }
 
+/// How long a carried out MSC message counts against those that come after it.
+const MSC_CLOSE: Duration = Duration::from_millis(40);
+/// The most messages of one input that are carried out in [`MSC_CLOSE`].
+const MSC_BURST: usize = 8;
+
+/// What an MSC input sent lately.
+#[derive(Default)]
+struct MscRecent {
+    /// Those carried out less than [`MSC_CLOSE`] ago, and when they came. At
+    /// most [`MSC_BURST`].
+    carried: VecDeque<(Instant, crate::msc::Heard)>,
+    /// When it was last said that one was dropped.
+    said: Option<Instant>,
+}
+
 pub struct Runner {
     /// Where the timecode tracks are.
     timecode: tracks::Running,
@@ -619,6 +636,9 @@ pub struct Runner {
     /// Also the scores, each with the patch that it was worked out for.
     gels_scored: RefCell<HashMap<ScoreOf, (Units, Arc<Value>)>>,
     raw_built: RefCell<RawBuilt>,
+    /// The last copy for [`Runner::group_sheet_job`], by the show, revision
+    /// and list that it is of.
+    sheet_copy: RefCell<Option<(SheetAt, Arc<SheetCopy>)>>,
     /// The places and dimmers of the patch, for [`Runner::picture`], by the
     /// revision that they are for.
     places: RefCell<Option<(u64, Renderer)>>,
@@ -686,7 +706,7 @@ pub struct Runner {
     midi: midi::View,
     // Machine-local, never restored from a show.
     msc_inputs: BTreeMap<String, u8>,
-    msc_last: BTreeMap<String, Instant>,
+    msc_last: BTreeMap<String, MscRecent>,
     msc_send: Option<(String, u8)>,
     msc_output: Option<crate::msc::Output>,
     msc_seen: BTreeMap<u64, Option<String>>,
@@ -1125,6 +1145,7 @@ impl Runner {
             gels_built: RefCell::default(),
             gels_scored: RefCell::default(),
             raw_built: RefCell::default(),
+            sheet_copy: RefCell::new(None),
             places: RefCell::new(None),
             fade,
         };
@@ -2070,13 +2091,19 @@ impl Runner {
             self.macros_run += 1;
             self.editor.set_gesture(Some((1 << 63) + self.macros_run));
         }
-        let result: Result<String, String> = lines.iter().try_fold(String::new(), |_, command| {
-            self.editor.set_what(command);
-            match self.one(command, now_us)? {
-                Reply::Text(text) => Ok(text),
-                _ => Err("not a programming command".into()),
-            }
-        });
+        // What a store says has its warnings, so it is kept with what comes
+        // after it. Of other lines, only the last reply is kept.
+        let stores = lines.iter().any(|l| l.starts_with("store "));
+        let played = self.left_out().to_vec();
+        let result: Result<String, String> =
+            lines.iter().try_fold(String::new(), |all, command| {
+                self.editor.set_what(command);
+                match self.one(command, now_us)? {
+                    Reply::Text(text) if stores && !all.is_empty() => Ok(format!("{all}. {text}")),
+                    Reply::Text(text) => Ok(text),
+                    _ => Err("not a programming command".into()),
+                }
+            });
         if record && result.is_ok() {
             self.editor.record(line, before);
         }
@@ -2087,6 +2114,7 @@ impl Runner {
             (self.unsent, self.tried) = (unsent, tried);
             return Err(format!("{error}. Nothing was done"));
         }
+        let mut warnings = String::new();
         if !dry {
             (self.unsent, self.tried) = (unsent, tried);
             if let Err(error) = self.tell(now_us, false) {
@@ -2094,8 +2122,13 @@ impl Runner {
                 self.sent = Sent::default();
                 return Err(error);
             }
+            // These are known only when the engine has all of it.
+            warnings = self.newly_left_out(&played);
+            if stores {
+                warnings += &self.not_on_top(now_us)?;
+            }
         }
-        result.map(Reply::Text)
+        result.map(|text| Reply::Text(text + &warnings))
     }
 
     fn command_plain(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
@@ -3589,6 +3622,8 @@ impl Runner {
     }
 
     /// MIDI from a chosen input. Unknown devices and stale messages do nothing.
+    /// One dropped for coming too soon is said in the status and is an error,
+    /// at most once in [`MSC_CLOSE`].
     pub fn msc_in(
         &mut self,
         name: &str,
@@ -3603,14 +3638,31 @@ impl Runner {
         if (heard.device != device && heard.device != ALL)
             || self.light() != Light::Has
             || at.elapsed() > Duration::from_secs(1)
-            || self
-                .msc_last
-                .get(name)
-                .is_some_and(|last| at.saturating_duration_since(*last) < Duration::from_millis(40))
         {
             return Ok(());
         }
-        self.msc_last.insert(name.to_string(), at);
+        let close = |from| at.saturating_duration_since(from) < MSC_CLOSE;
+        let what = |h: crate::msc::Heard| (h.command, h.cue, h.list);
+        let recent = self.msc_last.entry(name.to_string()).or_default();
+        recent.carried.retain(|&(from, _)| close(from));
+        let why = if recent.carried.iter().any(|&(_, h)| what(h) == what(heard)) {
+            Some("the same message again")
+        } else if recent.carried.len() >= MSC_BURST {
+            Some("too many messages at once")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            // Now and then, so that a flood does not flood the replies.
+            if recent.said.is_some_and(close) {
+                return Ok(());
+            }
+            recent.said = Some(at);
+            let said = format!("MSC from {name}: {why}, so it was dropped");
+            self.wrong = (self.wrong.0 + 1, said.clone());
+            return Err(said);
+        }
+        recent.carried.push_back((at, heard));
         let list = match heard.list {
             Some(number) => {
                 let shown = number
@@ -6104,7 +6156,7 @@ impl Runner {
             self.editor.delegate_passed(&passed);
         }
         let was = self.editor.trial();
-        let result = self.delegate_order(rest);
+        let result = self.delegate_order(rest, now_us);
         match result {
             Ok(reply) => {
                 if let Err(e) = self.tell(now_us, false) {
@@ -6121,7 +6173,7 @@ impl Runner {
         }
     }
 
-    fn delegate_order(&mut self, rest: &str) -> Result<String, String> {
+    fn delegate_order(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
         let words: Vec<_> = rest.split_whitespace().collect();
         // The local desk must always be able to revoke a grant, even if the
         // users file is damaged. Network accounts must still be the same account.
@@ -6228,8 +6280,18 @@ impl Runner {
         match words.as_slice() {
             ["set", id, attribute, value] => self.editor.delegate_set(id, attribute, value),
             ["gel", id, text @ ..] if !text.is_empty() => self.editor.delegate_gel(id, &text.join(" ")),
+            ["effect", id, word, ..] if EFFECTS.contains(word) => {
+                // The words after the id, as they were written.
+                let line = rest.split_once(*id).map_or("", |(_, line)| line.trim_start());
+                let words = line.split_once(word).map_or("", |(_, words)| words.trim());
+                self.can_try(word, words, now_us)?;
+                let hand = self.editor.delegate_origin(id);
+                let running = self.running_for(hand.ok_or("no pending assignment")?, now_us)?;
+                self.editor.delegate_effect(id, word, words, &running)
+            }
+            ["time", id, words @ ..] => self.editor.delegate_time(id, words),
             ["done", id] => self.editor.delegate_finish(id, true),
-            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Gel ID BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
+            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Effect ID and an effect command, Delegate Time ID CUE UP DOWN DELAY, Delegate Gel ID BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
         }
     }
 
@@ -6532,6 +6594,11 @@ impl Runner {
 
     /// The effects that cues are running.
     fn running(&self, now_us: i64) -> Result<BTreeMap<Key, u16>, String> {
+        self.running_for(self.editor.hand(), now_us)
+    }
+
+    /// [`Runner::running`] as it is for this programmer.
+    fn running_for(&self, own: u64, now_us: i64) -> Result<BTreeMap<Key, u16>, String> {
         let Answer::Targets(units) = self.link.ask(Ask::Targets, now_us)? else {
             return Err(ODD.into());
         };
@@ -6542,7 +6609,7 @@ impl Runner {
         let mut all: BTreeMap<Key, u16> = units.into_iter().flat_map(of).collect();
         // For the programmer that is worked in, the others are like cues.
         let others = self.editor.hands().active().into_iter();
-        for (_, hand) in others.filter(|(n, _)| *n != self.editor.hand()) {
+        for (_, hand) in others.filter(|(n, _)| *n != own) {
             let parts = hand.values.iter();
             let parts = parts.filter(|((_, a), _)| effects::split(a).is_some());
             all.extend(parts.map(|(k, e)| (k.clone(), e.value)));
@@ -6925,135 +6992,49 @@ impl Runner {
         )
     }
 
-    /// Show authored group recipes instead of confusing their compiled fixture
-    /// values with the group reference. No mutation or re-resolution here.
+    /// [`Runner::group_sheet_job`], done at once.
     pub fn group_sheet(&self, list: u64) -> Result<Value, String> {
         self.group_sheet_page(list, 0)
     }
 
     pub fn group_sheet_page(&self, list: u64, page: usize) -> Result<Value, String> {
-        let show = self.editor.show();
-        let cues = &show.lists.get(&list).ok_or("the list is gone")?.cues;
-        let recipes = &show.group_recipes;
-        let mut rows = Vec::new();
-        let mut total = 0;
-        let start = page.checked_mul(track::MOST).ok_or("page too large")?;
-        let end = start.saturating_add(track::MOST);
-        let mut last_compiled: Option<(String, lumora_engine::cues::State)> = None;
-        let hand = self.editor.hands().0.get(&self.editor.hand());
-        let mut push = |cue: Option<&str>, id: &str, shield: bool, restore: Option<&str>| {
-            let Some(rule) = recipes.rules.get(id) else {
-                return;
-            };
-            let Some(group) = show.groups.get(&rule.group) else {
-                return;
-            };
-            let at = total;
-            total += 1;
-            if at < start || at >= end {
-                return;
+        self.group_sheet_job(list, page)?()
+    }
+
+    /// The Group Sheet takes long with many cues. So this only copies what it
+    /// needs, of the show and of the programmer of the one who reads, and the
+    /// sheet is made by what is returned, which can be in another thread. The
+    /// copy of the show is used again while nothing has changed.
+    pub fn group_sheet_job(&self, list: u64, page: usize) -> Result<SheetJob, String> {
+        let at = (self.opened, self.editor.revision(), list);
+        let mut kept = self.sheet_copy.borrow_mut();
+        let copy = match kept.as_ref().filter(|(of, _)| *of == at) {
+            Some((_, copy)) => copy.clone(),
+            None => {
+                // Before the new one, so that there are not two for long.
+                *kept = None;
+                let show = self.editor.show();
+                let mut part = Show::default();
+                let playing = show.lists.get(&list).ok_or("the list is gone")?;
+                part.lists.insert(list, playing.clone());
+                part.group_recipes = show.group_recipes.clone();
+                part.groups = show.groups.clone();
+                part.presets = show.presets.clone();
+                part.palettes = show.palettes.clone();
+                part.palette_links = show.palette_links.clone();
+                let copy = Arc::new(SheetCopy {
+                    show: part,
+                    rig: self.editor.rig_copy(),
+                });
+                *kept = Some((at, copy.clone()));
+                copy
             }
-            let members: Vec<_> = group
-                .holds
-                .iter()
-                .filter_map(|id| self.editor.number(id))
-                .collect();
-            let source_id = if shield { restore } else { Some(id) };
-            let intent = source_id
-                .and_then(|id| recipes.rules.get(id))
-                .map(|r| &r.value);
-            // Inspect the authoritative compiled state at this cue. Do not
-            // synthesize member output or flatten a recipe into fixtures.
-            if let Some(c) = cue {
-                if last_compiled.as_ref().is_none_or(|(old, _)| old != c) {
-                    last_compiled = cues.state_at(c).ok().map(|state| (c.into(), state));
-                }
-            }
-            let compiled = cue.and_then(|c| {
-                last_compiled
-                    .as_ref()
-                    .filter(|(old, _)| old == c)
-                    .map(|(_, state)| state)
-            });
-            let mut covered = BTreeSet::new();
-            let mut fixed = BTreeSet::new();
-            let mut overlap = BTreeSet::new();
-            let mut missing = BTreeSet::new();
-            for member in &group.holds {
-                let (unit, cell) =
-                    cells::from_id(member).map_or((member.as_str(), None), |(u, c)| (u, Some(c)));
-                let Some(profile) = self.editor.profile(unit) else {
-                    continue;
-                };
-                let whole = rig::takes(profile, &rule.attribute);
-                let places: Vec<_> = if cell.is_none() && !whole {
-                    self.editor.cells(unit).iter().copied().map(Some).collect()
-                } else {
-                    vec![cell]
-                };
-                let mut supported = false;
-                for cell in places {
-                    let actual = cells::of(&rule.attribute, cell);
-                    if !rig::takes(profile, &actual) {
-                        continue;
-                    }
-                    supported = true;
-                    let key = (unit.to_owned(), actual);
-                    let link = if let Some(compiled) = compiled {
-                        compiled.get(&key).map(|(_, c)| cues.link_in(c, &key))
-                    } else {
-                        hand.and_then(|h| h.values.get(&key))
-                            .map(|e| e.preset.clone())
-                    };
-                    let number = self
-                        .editor
-                        .number(&cells::id(unit, cell))
-                        .unwrap_or_else(|| member.clone());
-                    match link {
-                        Some(Some(ref active))
-                            if source_id.is_some_and(|id| recipes.same_target(id, active)) =>
-                        {
-                            covered.insert(number);
-                        }
-                        Some(Some(ref active)) if recipes.rules.contains_key(active) => {
-                            overlap.insert(number);
-                        }
-                        Some(_) => {
-                            fixed.insert(number);
-                        }
-                        None => {
-                            missing.insert(number);
-                        }
-                    }
-                }
-                if !supported {
-                    missing.insert(self.editor.number(member).unwrap_or_else(|| member.clone()));
-                }
-            }
-            rows.push(json!({
-                "id": id, "cue": cue.and_then(|c|cues.number(c).ok()), "group_id": rule.group,
-                "group": group.about.number, "name": group.about.name,
-                "members": members, "attribute": rule.attribute, "intent": intent,
-                "source": source_id.map(|id| track::source(show, &(String::new(), rule.attribute.clone()), id)),
-                "covered":covered,"fixed":fixed,"overlap":overlap,"missing":missing,
-                "shield": shield,
-            }));
         };
-        for id in hand.into_iter().flat_map(|h| &h.recipes) {
-            push(None, id, false, None);
-        }
-        for cue in cues.order() {
-            let data = recipes.cue_data(list, &cue);
-            for id in data.ids {
-                push(Some(&cue), &id, false, None);
-            }
-            for (id, shield) in data.shields {
-                push(Some(&cue), &id, true, shield.restore.as_deref());
-            }
-        }
-        Ok(
-            json!({"rows": rows, "more":total.saturating_sub(end),"total":total,"page":page,"page_size":track::MOST,"programmer": self.editor.hand()}),
-        )
+        let number = self.editor.hand();
+        let hand = self.editor.hands().0.get(&number).cloned();
+        Ok(Box::new(move || {
+            group_rows(&copy, list, page, number, hand.as_ref())
+        }))
     }
 
     fn why_text(&self, words: &str, now_us: i64) -> Result<String, String> {
@@ -7462,6 +7443,8 @@ impl Runner {
             json!({"id": r.id, "programmer": r.hand, "owner": r.owner, "designer": r.designer,
                 "family": r.family.word(), "status":status, "fixtures":r.selection.iter().filter_map(|u| self.editor.number(u)).collect::<Vec<_>>(),
                 "attributes":attrs, "edited":r.edited, "may_edit":status=="pending" && recipient,
+                "time":self.editor.delegate_times(r), "report":r.report,
+                "may_done":status=="pending" && if r.time.is_some() { owner } else { recipient },
                 "may_cancel":status=="pending" && (recipient || owner)})
         };
         let requests = self.editor.delegations();
@@ -8468,6 +8451,151 @@ fn dark(blackout: bool, level: u16) -> Option<String> {
         (_, u16::MAX) => None,
         _ => Some(format!("master at {}%", master(level))),
     }
+}
+
+/// The show that was opened, its revision and a list.
+type SheetAt = (u64, u64, u64);
+
+/// Makes a sheet from copies, see [`Runner::group_sheet_job`].
+pub type SheetJob = Box<dyn FnOnce() -> Result<Value, String> + Send>;
+
+/// What the Group Sheet needs of the show and the patch.
+struct SheetCopy {
+    /// Only what the sheet reads.
+    show: Show,
+    rig: RigCopy,
+}
+
+/// Show authored group recipes instead of confusing their compiled fixture
+/// values with the group reference. No mutation or re-resolution here.
+fn group_rows(
+    copy: &SheetCopy,
+    list: u64,
+    page: usize,
+    number: u64,
+    hand: Option<&Hand>,
+) -> Result<Value, String> {
+    let show = &copy.show;
+    let cues = &show.lists.get(&list).ok_or("the list is gone")?.cues;
+    let recipes = &show.group_recipes;
+    let mut rows = Vec::new();
+    let mut total = 0;
+    let start = page.checked_mul(track::MOST).ok_or("page too large")?;
+    let end = start.saturating_add(track::MOST);
+    let mut last_compiled: Option<(String, lumora_engine::cues::State)> = None;
+    let mut push = |cue: Option<&str>, id: &str, shield: bool, restore: Option<&str>| {
+        let Some(rule) = recipes.rules.get(id) else {
+            return;
+        };
+        let Some(group) = show.groups.get(&rule.group) else {
+            return;
+        };
+        let at = total;
+        total += 1;
+        if at < start || at >= end {
+            return;
+        }
+        let members: Vec<_> = group
+            .holds
+            .iter()
+            .filter_map(|id| copy.rig.number(id))
+            .collect();
+        let source_id = if shield { restore } else { Some(id) };
+        let intent = source_id
+            .and_then(|id| recipes.rules.get(id))
+            .map(|r| &r.value);
+        // Inspect the authoritative compiled state at this cue. Do not
+        // synthesize member output or flatten a recipe into fixtures.
+        if let Some(c) = cue {
+            if last_compiled.as_ref().is_none_or(|(old, _)| old != c) {
+                last_compiled = cues.state_at(c).ok().map(|state| (c.into(), state));
+            }
+        }
+        let compiled = cue.and_then(|c| {
+            last_compiled
+                .as_ref()
+                .filter(|(old, _)| old == c)
+                .map(|(_, state)| state)
+        });
+        let mut covered = BTreeSet::new();
+        let mut fixed = BTreeSet::new();
+        let mut overlap = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        for member in &group.holds {
+            let (unit, cell) =
+                cells::from_id(member).map_or((member.as_str(), None), |(u, c)| (u, Some(c)));
+            let Some(profile) = copy.rig.profile(unit) else {
+                continue;
+            };
+            let whole = rig::takes(profile, &rule.attribute);
+            let places: Vec<_> = if cell.is_none() && !whole {
+                copy.rig.cells(unit).iter().copied().map(Some).collect()
+            } else {
+                vec![cell]
+            };
+            let mut supported = false;
+            for cell in places {
+                let actual = cells::of(&rule.attribute, cell);
+                if !rig::takes(profile, &actual) {
+                    continue;
+                }
+                supported = true;
+                let key = (unit.to_owned(), actual);
+                let link = if let Some(compiled) = compiled {
+                    compiled.get(&key).map(|(_, c)| cues.link_in(c, &key))
+                } else {
+                    hand.and_then(|h| h.values.get(&key))
+                        .map(|e| e.preset.clone())
+                };
+                let number = copy
+                    .rig
+                    .number(&cells::id(unit, cell))
+                    .unwrap_or_else(|| member.clone());
+                match link {
+                    Some(Some(ref active))
+                        if source_id.is_some_and(|id| recipes.same_target(id, active)) =>
+                    {
+                        covered.insert(number);
+                    }
+                    Some(Some(ref active)) if recipes.rules.contains_key(active) => {
+                        overlap.insert(number);
+                    }
+                    Some(_) => {
+                        fixed.insert(number);
+                    }
+                    None => {
+                        missing.insert(number);
+                    }
+                }
+            }
+            if !supported {
+                missing.insert(copy.rig.number(member).unwrap_or_else(|| member.clone()));
+            }
+        }
+        rows.push(json!({
+                "id": id, "cue": cue.and_then(|c|cues.number(c).ok()), "group_id": rule.group,
+                "group": group.about.number, "name": group.about.name,
+                "members": members, "attribute": rule.attribute, "intent": intent,
+                "source": source_id.map(|id| track::source(show, &(String::new(), rule.attribute.clone()), id)),
+                "covered":covered,"fixed":fixed,"overlap":overlap,"missing":missing,
+                "shield": shield,
+            }));
+    };
+    for id in hand.into_iter().flat_map(|h| &h.recipes) {
+        push(None, id, false, None);
+    }
+    for cue in cues.order() {
+        let data = recipes.cue_data(list, &cue);
+        for id in data.ids {
+            push(Some(&cue), &id, false, None);
+        }
+        for (id, shield) in data.shields {
+            push(Some(&cue), &id, true, shield.restore.as_deref());
+        }
+    }
+    Ok(
+        json!({"rows": rows, "more":total.saturating_sub(end),"total":total,"page":page,"page_size":track::MOST,"programmer": number}),
+    )
 }
 
 #[cfg(test)]
