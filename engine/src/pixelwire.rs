@@ -212,6 +212,15 @@ impl Transaction<'_> {
         &self.sets
     }
 
+    /// A FULL packet is a transport optimisation. Reapplying unchanged
+    /// slots would steal precedence from another plugin on the same key.
+    pub(crate) fn changes(&self) -> impl Iterator<Item = (u16, u16)> + '_ {
+        self.sets
+            .iter()
+            .copied()
+            .filter(|&(slot, value)| self.receiver.held[usize::from(slot)] != Some(value))
+    }
+
     pub fn releases(&self) -> &[u16] {
         &self.releases
     }

@@ -423,6 +423,9 @@ impl Stage {
                 *frame = *last;
             }
         }
+        // The takeover replaces the mixer, not the plugin TCP connections.
+        // Retain their sequence and baseline, as a JSON sender does locally.
+        next.pixel_sessions = std::mem::take(&mut self.pixel_sessions);
         next.output = self.output.take();
         next.problem = self.problem.take();
         next.one_card = self.one_card;
@@ -771,20 +774,21 @@ impl Stage {
             if frame[4] == 3 {
                 self.leave(id)?;
             } else if !tx.sets().is_empty() || !tx.releases().is_empty() {
-                let values = tx
-                    .sets()
-                    .iter()
+                let values: Vec<_> = tx
+                    .changes()
                     .map(|(slot, v)| {
-                        let (u, a) = &tx.keys()[*slot as usize];
-                        (u.clone(), a.clone(), *v)
+                        let (u, a) = &tx.keys()[usize::from(slot)];
+                        (u.clone(), a.clone(), v)
                     })
                     .collect();
-                let gone = tx
+                let gone: Vec<_> = tx
                     .releases()
                     .iter()
                     .map(|slot| tx.keys()[*slot as usize].clone())
                     .collect();
-                self.set(id, name, values, gone)?;
+                if !values.is_empty() || !gone.is_empty() {
+                    self.set(id, name, values, gone)?;
+                }
             }
             tx.commit();
             Ok(())
