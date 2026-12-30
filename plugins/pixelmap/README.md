@@ -145,3 +145,14 @@ In the pixel mapping part, open **Distributed render workers**, enter the numeri
 Distributed bounds: up to 4,096 pixels, 16,384 destination keys, 2–8 nonempty shards (at most 1,024 pixels each; four or more for 4,096 pixels), subject to the bounded atomic SetBatch protocol. A complete new frame or release remains one mixer update regardless of how many record lines were sent. The durable mapping is limited to 5,400 bytes (3,800 for a stream layer, 1,000 for followed positions) to leave room in the existing 8 KiB settings budget for session-only worker descriptors and source leases. Setup waits at most four seconds and the complete render-shard response has a 250 ms deadline, not a guaranteed frame rate. A worker accepts one authenticated job at a time and closes idle sessions after five seconds. See API.md for the bounded wire protocol. Synthetic loopback separate-process tests exercise exact CPU parity, cached source changes, rejection and full release. Real separate-host latency, physical hardware and show-network throughput still need measurement.
 
 Large Set frames require matching v40 engine and desk; previous small frames still use ordinary Set. For larger messages the coordinator preflights every chunk before Begin, sends ordered chunks and commits once. A failed stage closes the connection rather than carrying stale output. The engine allows up to two seconds for assembly, not a display-frame deadline or a promised physical throughput. CPU-only exact separate-process parity tests exercise 4,096 pixels over four workers and reconstruct 16,384-key full frames and releases. Multi-host timing and large engine/physical output still need validation.
+
+### Local files
+Install ffmpeg and ffprobe together on PATH or set LUMORA_FFMPEG to the
+absolute ffmpeg executable before starting Lumora. Add a video layer, choose
+File via ffmpeg and Apply. Enter an absolute local path (MP4, MOV, MKV, WebM,
+AVI, MPEG, FLV or Ogg, up to 3840 × 2160). Optionally crop in source pixels
+with x,y,width,height. Set the output to the sampling grid you need, up to
+1024 × 1024 on CPU or 256 × 256 with GPU or workers. Decoding uses 30 fps.
+Choose Loop before Play. Play / Jump restarts at the specified seconds and
+requires arming again. Pause holds the picture. Stop, end of file or decoder
+loss releases output. Paths and playback commands are session-only.
