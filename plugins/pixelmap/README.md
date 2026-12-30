@@ -176,3 +176,15 @@ the running sender, then Play. Choose up to 256 × 256 (127 × 127 in named
 mode). The input must be an 8-bit RGBA or BGRA texture up to 4096 per side.
 A lost or stalled sender must be selected and started again. Other inputs
 work without either package. Tested with simulated senders only.
+
+### [NDI®](https://ndi.video/) reception on desktop computers
+NDI® is a registered trademark of Vizrt NDI AB.
+
+Install the vendor runtime separately. Set LUMORA_NDI_LIBRARY to the absolute
+path of the installed runtime library. Apply a stream layer, choose the NDI
+input and press Find NDI senders to discover for three seconds. Select a
+sender and press Play. Only the chosen source is received. Stop releases the
+picture. A missing runtime leaves other inputs available. No SDK, runtime or
+tools are distributed. See the [vendor terms](https://docs.ndi.video/all/developing-with-ndi/sdk/licensing)
+before deployment, especially for fixed-purpose hardware. Only a simulated
+runtime has been tested.

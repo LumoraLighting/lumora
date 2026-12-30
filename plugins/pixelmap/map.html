@@ -52,7 +52,9 @@
     Crop is left, top, width, height. Turn uses degrees. Move uses stage fractions.
   </div>
   <div id="fileMedia" hidden>
-    <div class="row"><label>Input <select id="movieInput"><option value="file">File</option><option value="camera">Camera</option><option value="shared">Syphon / Spout</option><option value="network">Network</option></select></label>
+    <div class="row"><label>Input <select id="movieInput"><option value="file">File</option><option value="camera">Camera</option><option value="ndi">NDI®</option><option value="shared">Syphon / Spout</option><option value="network">Network</option></select></label>
+    <button id="findNdi">Find NDI senders</button><select id="ndiNames" aria-label="Network sender"></select><span id="ndiStatus"></span>
+    <small><a href="https://ndi.video/" target="_blank" rel="noopener noreferrer">NDI®</a> is a registered trademark of Vizrt NDI AB.</small>
     <button id="listShared">List shared pictures</button><select id="shared" aria-label="Shared picture"></select><span id="sharedStatus"></span>
     <button id="listCameras">List cameras</button><select id="cameras" aria-label="Camera"></select><span id="scan"></span>
     <label>Live URL <input id="liveUrl" type="password" autocomplete="off" placeholder="rtsp, srt or udp"></label></div>
@@ -293,6 +295,10 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       editor.value=JSON.stringify(m,null,2);editor.dispatchEvent(new Event("input"));
     }catch(error){tell(error.message);}
   };
+  $("findNdi").onclick=()=>{
+    if(validated()&&shows?.source?.required&&$("movieInput").value==="ndi")
+      lumora.set({_session_ndi:{token:shows.source.token,id:newToken()}});
+  };
   $("listShared").onclick=()=>{
     if(validated()&&shows?.source?.required)
       lumora.set({_session_shared:{token:shows.source.token,id:newToken()}});
@@ -311,7 +317,8 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     }
     if(input==="camera"&&$("cameras").selectedIndex<0){tell("List and select a camera");return;}
     if(input==="shared"&&$("shared").selectedIndex<0){tell("List and select a shared picture");return;}
-    movie={token:shows.source.token,id:newToken(),input,address,sender:$("shared").selectedIndex,camera:$("cameras").selectedIndex,
+    if(input==="ndi"&&!$("ndiNames").value){tell("Find and select a sender");return;}
+    movie={token:shows.source.token,id:newToken(),input,address,ndi_name:$("ndiNames").value,sender:$("shared").selectedIndex,camera:$("cameras").selectedIndex,
       path:input==="file"?$("moviePath").value:"",
       width:+$("movieWidth").value,height:+$("movieHeight").value,
       seconds:+$("movieSeek").value,crop:crop?crop.split(",").map(Number):null,
@@ -333,6 +340,14 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("fileMedia").hidden=!["file","multiple"].includes($("streamInput").value);
     $("moviePlay").disabled=!validated()||!["file","multiple"].includes(source?.input);
     $("moviePause").disabled=!movie||movie.input!=="file"||movie.token!==source?.token;
+    $("ndiStatus").textContent=source?.ndi_status??"";
+    const ndiNames=source?.ndi_names??[];
+    if($("ndiNames").dataset.list!==JSON.stringify(ndiNames)){
+      const selected=$("ndiNames").value;
+      $("ndiNames").dataset.list=JSON.stringify(ndiNames);
+      $("ndiNames").replaceChildren(new Option("Select sender",""),...ndiNames.map(name=>new Option(name,name)));
+      if(ndiNames.includes(selected))$("ndiNames").value=selected;
+    }
     $("sharedStatus").textContent=source?.shared??"";
     const senders=source?.senders??[];
     if($("shared").dataset.list!==JSON.stringify(senders)){
