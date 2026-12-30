@@ -529,7 +529,7 @@ impl Layer {
 /// Where an attribute or a value of an effect on it is among all of a rig, see
 /// [`Names`].
 #[derive(Debug, Clone, Copy)]
-struct Place {
+pub(crate) struct Place {
     /// Of the attribute.
     at: u32,
     param: Option<Param>,
@@ -1166,14 +1166,58 @@ impl Playback {
         self.checked_place(fixture, attribute, value).map(|_| ())
     }
 
-    fn checked_place(&self, fixture: &str, attribute: &str, value: u16) -> Result<Place, Error> {
-        self.settable(fixture, attribute)?;
+    /// Resolve and validate once against the current renderer. A caller may
+    /// reuse this place only within the same synchronous transaction.
+    pub(crate) fn checked_place(
+        &self,
+        fixture: &str,
+        attribute: &str,
+        value: u16,
+    ) -> Result<Place, Error> {
+        let place = Place::find(self.renderer.places(), fixture, attribute);
+        if let Some(place) = place.filter(|p| p.param.is_none()) {
+            // Profile construction already validated the default's range;
+            // transition metadata is indexed alongside the renderer's names.
+            if self.renderer.locked(place.at as usize) {
+                return Err(Error::LockedAttribute);
+            }
+        } else {
+            // Keep the original validation for effect parameters and unknown
+            // attributes, including the distinction between locked/unknown.
+            self.settable(fixture, attribute)?;
+        }
         if let Some((of, _)) = effects::split(attribute).filter(|(_, p)| *p == Param::Form) {
             if self.settable(fixture, of)?.1 && value != Form::Steps.code() {
                 return Err(Error::NoEffect);
             }
         }
-        Place::find(self.renderer.places(), fixture, attribute).ok_or(Error::UnknownAttribute)
+        place.ok_or(Error::UnknownAttribute)
+    }
+
+    /// Apply a row checked against this renderer earlier in the current Set.
+    /// No fallible lookup or patch mutation may occur between check and apply.
+    pub(crate) fn apply_checked_plugin_value(&mut self, key: &Key, value: u16, place: Place) {
+        if self.glides.get(key).is_some_and(|g| g.to != Some(value)) {
+            self.glides.remove(key);
+        }
+        // Streaming values normally already hold a pin. No cue can take a
+        // pinned value: update its existing entry without reallocating its key.
+        // Leave effect/course setup and unpinned values on the normal path.
+        if place.param.is_none() && self.pins.contains(key) {
+            if let Some(own) = self.programmer.get_mut(key) {
+                if own.passed {
+                    self.taken = OnceLock::new();
+                }
+                *own = Own {
+                    place,
+                    value,
+                    at: self.count,
+                    passed: false,
+                };
+                return;
+            }
+        }
+        self.enter_at(key.clone(), value, self.count, place);
     }
 
     /// Programmer values override playback until a cue takes them or they are cleared.
@@ -2877,13 +2921,40 @@ impl Playback {
         };
         let before = self.before(now_us)?;
         let mixed = self.seen_mixed(now_us)?;
-        let seen = self.takeable(list, &before);
+        let mut seen = self.takeable(list, &before);
+        // The newest wins: what the programmer is letting go of, a cue that sets
+        // it takes from where it is seen.
+        let leaving = self.glides.iter();
+        let leaving = leaving.filter(|(_, g)| g.own && g.to.is_none() && !g.is_over(now_us));
+        let leaving = leaving.map(|(k, _)| self.seen(k, now_us, vt));
+        let leaving = leaving.collect::<Result<Vec<_>, _>>()?;
+        seen.extend(leaving.iter().cloned());
         let tracks = self.retarget(list, &target, (true, &seen), vt, time)?;
         // Now, so that nothing that changes the stage later counts.
         let faded = longest_fade(&self.tracks, &tracks, vt);
         self.commit(list, now_us, offset, Some(cue_id.to_string()), tracks);
         self.lists.entry(list).or_default().rate = rate;
         self.expect(list, plan, ready);
+        // Where the cue has taken one over from where it is seen, its fade is all
+        // there is. Elsewhere, as where it lets go, the programmer goes on fading,
+        // as the light would jump without.
+        for (k, from) in leaving {
+            let layers = self.tracks.get(&k.0, &k.1).unwrap_or_default();
+            let taken = |l: &Layer| {
+                let new = l.list == list && l.track.begun_us == vt;
+                new && !l.track.released && l.mix.is_none()
+            };
+            // Offsets add up, others are covered by those above.
+            let taken = match is_offset(&k.1) {
+                true => layers.iter().any(taken),
+                false => layers.last().is_some_and(taken),
+            };
+            // Just before it begins, so also one without a time is at its start.
+            let start = self.pile(&k, layers, vt.saturating_sub(1)).value;
+            if taken && start.abs_diff(from) <= 1 {
+                self.glides.remove(&k);
+            }
+        }
         let s = paced(s, rate);
         // One that lets go has no time of its own, unless a part holds it.
         let handed = self.hand_over(before, &seen, now_us, |k| of_part(k).unwrap_or(s))?;

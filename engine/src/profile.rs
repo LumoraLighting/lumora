@@ -231,6 +231,8 @@ pub struct Profile {
     made: BTreeMap<String, u64>,
     cells: Vec<u64>,
     physical: BTreeMap<String, Physical>,
+    // Optional fixture-relative XYZ, stored as micrometres for exact round trips.
+    cell_um: BTreeMap<u64, [i64; 3]>,
 }
 
 impl Profile {
@@ -297,6 +299,7 @@ impl Profile {
             made: BTreeMap::new(),
             cells: cells.into_iter().collect(),
             physical: BTreeMap::new(),
+            cell_um: BTreeMap::new(),
         })
     }
 
@@ -347,6 +350,22 @@ impl Profile {
         }
         (self.inverted, self.dimmed, self.made) = (inverted, scaled, made);
         Ok(self)
+    }
+
+    /// Attach measured cell centres in micrometres.
+    pub fn with_cell_um(mut self, places: BTreeMap<u64, [i64; 3]>) -> Result<Self, Error> {
+        if places.iter().any(|(id, xyz)| {
+            !self.cells.contains(id) || xyz.iter().any(|x| x.unsigned_abs() > 1_000_000_000)
+        }) {
+            return Err(Error::Parse("invalid cell position".into()));
+        }
+        self.cell_um = places;
+        Ok(self)
+    }
+
+    /// The cell centre in metres relative to the fixture origin.
+    pub fn cell_position(&self, id: u64) -> Option<[f64; 3]> {
+        self.cell_um.get(&id).map(|p| p.map(|v| v as f64 / 1e6))
     }
 
     /// The numbers of the cells, in order. None for most fixtures.
@@ -447,7 +466,12 @@ impl Profile {
             }
             out.push('}');
         }
-        out.push_str("],\"channels\":");
+        out.push(']');
+        if !self.cell_um.is_empty() {
+            out.push_str(r#","cell_um":"#);
+            out.push_str(&serde_json::to_string(&self.cell_um).expect("integer coordinates"));
+        }
+        out.push_str(r#","channels":"#);
         out.push_str(&self.channels.to_string());
         let dimmed: Vec<&String> = self.dimmed.keys().collect();
         let inverted: Vec<&String> = self.inverted.iter().collect();
@@ -562,7 +586,13 @@ impl Profile {
             &attributes,
         )?
         .with_mixing(&inverted, &dimmed)?
-        .with_physical(physical)
+        .with_physical(physical)?
+        .with_cell_um(match obj.get("cell_um") {
+            None => BTreeMap::new(),
+            Some(v) => {
+                serde_json::from_value(v.clone()).map_err(|_| parse("invalid cell positions"))?
+            }
+        })
     }
 
     /// What this fixture's channels come from. Its attributes have the places
@@ -651,6 +681,8 @@ pub struct Renderer {
     defaults: Vec<u16>,
     /// Whether the attribute snaps, by place.
     snaps: Vec<bool>,
+    /// Whether a profile attribute rejects values, by place.
+    locked: Vec<bool>,
     sources: Vec<Source>,
     /// The dimmers of whole fixtures.
     dimmers: Vec<usize>,
@@ -678,7 +710,7 @@ impl Renderer {
         let mut kinds: Vec<Arc<Kind>> = Vec::new();
         let mut by_fixture = BTreeMap::new();
         let (mut defaults, mut sources, mut dimmers) = (Vec::new(), Vec::new(), Vec::new());
-        let mut snaps = Vec::new();
+        let (mut snaps, mut locked) = (Vec::new(), Vec::new());
         for (fixture, parts) in found {
             let profile = profiles.get(&fixture).ok_or(Error::MissingProfile)?;
             let has = parts.iter().map(|(&part, &(channels, _))| (part, channels));
@@ -706,7 +738,9 @@ impl Renderer {
                 // Profiles have no value above that.
                 let default = profile.default(name).unwrap_or(0);
                 defaults.push(u16::try_from(default).unwrap_or(u16::MAX));
-                snaps.push(profile.transition(name) == Some(Transition::Snap));
+                let transition = profile.transition(name);
+                snaps.push(transition == Some(Transition::Snap));
+                locked.push(transition == Some(Transition::Locked));
             }
             by_fixture.insert(fixture, kind);
         }
@@ -718,6 +752,7 @@ impl Renderer {
             names,
             defaults,
             snaps,
+            locked,
             sources,
             dimmers,
         })
@@ -762,6 +797,11 @@ impl Renderer {
     /// Whether each attribute snaps, by place.
     pub fn snaps(&self) -> &[bool] {
         &self.snaps
+    }
+
+    /// A resolved profile attribute that must not be assigned a value.
+    pub(crate) fn locked(&self, place: usize) -> bool {
+        self.locked[place]
     }
 
     /// Places of the dimmers for a whole fixture.

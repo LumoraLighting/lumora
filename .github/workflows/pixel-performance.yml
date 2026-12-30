@@ -3,6 +3,14 @@ on:
   pull_request:
     paths:
       - 'engine/src/playback.rs'
+      - 'engine/src/pixelwire.rs'
+      - 'engine/src/stage/pixel_session.rs'
+      - 'engine/src/offer.rs'
+      - 'engine/examples/pixelwire_bench.rs'
+      - 'vectors/pixelwire.json'
+      - 'tools/gen-pixelwire-vectors.py'
+      - 'engine/src/profile.rs'
+      - 'engine/tests/stage.rs'
       - 'engine/src/stage.rs'
       - 'engine/examples/pixel_batch_bench.rs'
       - 'plugins/pixelmap/**'
@@ -35,13 +43,15 @@ jobs:
         working-directory: ${{ runner.temp }}/lumora-pixel-baseline
         run: |
           python3 tools/pixelmap-wire-benchmark.py --frames 30
-          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30
+          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30 32
+          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 12 128
       - name: Candidate synthetic wire and engine latency
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-candidate
         run: |
           python3 tools/pixelmap-wire-benchmark.py --frames 30
-          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30
+          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30 32
+          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 12 128
       - name: Candidate experimental offline codec and render delta measurements
         run: |
           if [ -f tools/pixelwire-benchmark.py ]; then
@@ -50,6 +60,14 @@ jobs:
           if [ -f tools/pixelmap-delta-benchmark.py ]; then
             python3 tools/pixelmap-delta-benchmark.py --frames 30
           fi
+      - name: Rust LPX1 offline conformance and release benchmark
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-candidate
+        run: |
+          python3 tools/gen-pixelwire-vectors.py --check
+          cargo test --locked --release -p lumora-engine --lib pixelwire
+          cargo test --locked --release -p lumora-engine --lib pixel_session
+          cargo run --locked --release -p lumora-engine --example pixelwire_bench -- 100
       - name: Release build dry engine atomic SetBatch acceptance
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-candidate
