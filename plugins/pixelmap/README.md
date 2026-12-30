@@ -93,6 +93,15 @@ Choose a local UDP port (default 9462), then explicitly **Start receiver**. Copy
 
 Replace the token with the current template token, choose one random 32-character lowercase hexadecimal publisher ID per sender session, and increment the safe-integer sequence for each fresh snapshot. Marker IDs and order must exactly match the template. The renderer polls at roughly 40 Hz, with bounded receive work; use 10–30 Hz fresh snapshots rather than flooding. Complete new snapshots are required at least every 1.25 seconds. A missing marker, stale owner stream, invalid current-owner snapshot, overload, stop or mapping/rig change releases output and closes the receiver. Start a new receiver and explicitly arm again. Local JSON opens no LAN socket. For PSN directly, use the separate PSN 2.x mode below; NatNet, OSC or other trackers still require a compatible local adapter. No physical tracker has been tested. There is no automatic output and there is no persisted source token, port or sample.
 
+## Send PSN 2.02
+
+Off by default. Start placement tracking, then choose the local IPv4 card,
+destination and UDP port under Send desk positions. Map fixture IDs to
+decimal marker strings, for example `{"unit":"201"}`. Enable only on the
+computer controlling live output. The engine is queried before each send.
+Only fresh desk placement rows are eligible. No external tracker feed is
+forwarded. Stop sending clears the session command. Verified on loopback only.
+
 ## Native PSN 2.x input
 
 External bindings may use numeric PSN tracker IDs (canonical decimal 0–65535). For example `"tracking":{"pixel-one":"201"}`. Choose **PSN 2.x** as protocol, enter the local IPv4 address of the receiving network interface, the exact IPv4 address of the tracking server, and the UDP multicast group/port (PSN defaults **236.10.10.10:56565**). Blank group means explicit unicast to the chosen local interface. Start is always manual and does not send any PSN or DMX packets. For multicast this opens a LAN listener only on request; incoming data is unauthenticated PSN and filtered to the selected sender IP, with one source UDP endpoint pinned per session. Use an isolated show network.

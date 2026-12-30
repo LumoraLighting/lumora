@@ -49,6 +49,14 @@
   <button id="zoneAdd">Set zone in draft</button></div>
   For scenery enter target, heading and local offsets in the strip JSON. See README for room coordinates.
 </details>
+<details><summary>Send desk positions via PSN 2</summary>
+  <div class="row"><label>Local IPv4 <input id="sendInterface"></label>
+  <label>Destination <input id="sendDest" value="236.10.10.10"></label>
+  <label>Port <input id="sendPort" type="number" value="56565"></label>
+  <label>Fixture ID to marker JSON <input id="sendMarkers" placeholder='{"unit":"1"}'></label>
+  <button id="sendStart">Enable sending</button><button id="sendStop">Stop sending</button>
+  <span id="sendStatus"></span></div>
+</details>
 <details><summary>External position tracking</summary>
   <div class="row"><label>Marker ID <input id="markerId" maxlength="48" placeholder="Tracker ID"></label><button id="bindMarker">Bind selected fixture</button><button id="unbindMarker">Remove binding</button></div>
   <div class="row"><label>Protocol <select id="trackerProtocol"><option value="json">Local JSON</option><option value="natnet">NatNet 3.1 · rigid bodies only</option><option value="osc">OSC</option><option value="psn">PSN 2.x</option></select></label><label>UDP port <input id="trackerPort" type="number" min="1024" max="65535" value="9462"></label><button id="startTracker" disabled>Start receiver</button><button id="stopTracker" disabled>Stop receiver</button><span id="trackerStatus" role="status">No external bindings</span></div>
@@ -443,6 +451,15 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       tell(Math.round(length*per_metre)+" cells added. Apply to validate.");
     }catch(error){tell(error.message);}
   };
+  $("sendStart").onclick=()=>{
+    try{
+      if(!validated()||!shows?.geometry?.ready)throw Error("Start desk placement tracking first");
+      lumora.set({_session_psn_out:{enabled:true,token:shows.geometry.token,
+        interface:$("sendInterface").value.trim(),destination:$("sendDest").value.trim(),
+        port:+$("sendPort").value,markers:JSON.parse($("sendMarkers").value)}});
+    }catch(error){tell(error.message);}
+  };
+  $("sendStop").onclick=()=>lumora.set({_session_psn_out:null});
   $("zoneAdd").onclick=()=>{
     try{
       const m=JSON.parse(editor.value),layer=+$("zoneLayer").value;
@@ -606,6 +623,8 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   new ResizeObserver(draw).observe($("preview"));
   lumora.on(({settings,shows:next,sending,geometry:places=[]})=>{
     geometry=places;
+    $("sendStatus").textContent=next?.psn_out?"Sending desk positions":"Off or no live output";
+    $("sendStart").disabled=!sending||!next?.geometry?.ready;
     receivedMapping=settings.mapping??null;
     currentConfig=settings._session_config??null;
     if(pending!==null&&next?.configuration===pending&&currentConfig===pending)pending=null;
