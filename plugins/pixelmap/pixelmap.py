@@ -17,9 +17,9 @@ import socket
 import time
 
 if __package__:
-    from . import psn, gpu, media_ingest, distributed, video
+    from . import psn, gpu, media_ingest, distributed, video, shared_video
 else:
-    import psn, gpu, media_ingest, distributed, video
+    import psn, gpu, media_ingest, distributed, video, shared_video
 
 MAX_PIXELS = 1024
 MAX_PREVIEW = 512
@@ -929,6 +929,8 @@ class Session:
         self.was_armed = False
         self.catalogue = []
         self.source = FrameLease(token)
+        self.shared = None
+        self.shared_id = None
         self.cameras = None
         self.scan_id = None
         self.movies = {}
@@ -1017,7 +1019,7 @@ class Session:
             self.arm = self.token()
             self.distributed_error = "Worker pairing, setup or configuration failed; reconnect explicitly"
 
-    def stop_media(self):
+    def stop_media(self, *, keep_list=False):
         for _, movie in self.movies.values():
             movie.close()
         self.movies.clear()
@@ -1025,12 +1027,18 @@ class Session:
         if self.movie:
             self.movie.close()
             self.movie = self.movie_id = None
+        if self.shared and not keep_list:
+            self.shared.close()
+            self.shared = self.shared_id = None
         if self.media_receiver is not None:
             self.media_receiver.close()
         self.media_port = None
         self.source.reset()
 
     def open_movie(self, request, limit):
+        if request.get("input") == "shared":
+            directory = self.shared if request.get("listing") == self.shared_id else None
+            return shared_video.Receiver(directory,request,limit)
         if request.get("input") == "camera":
             index = request.get("camera")
             items = self.cameras.items if self.cameras else []
@@ -1095,6 +1103,13 @@ class Session:
         required = bool(self.plan and any(layer.kind == "stream" for layer in self.plan.layers))
         if not required:
             return False
+        listing = settings.get("_session_shared")
+        if (isinstance(listing,dict) and listing.get("token") == self.source.token
+                and isinstance(listing.get("id"),str) and listing["id"] != self.shared_id):
+            self.shared_id = listing["id"]
+            if self.shared:
+                self.shared.close()
+            self.shared = shared_video.Directory()
         scan = settings.get("_session_cameras")
         if (isinstance(scan, dict) and scan.get("token") == self.source.token
                 and scan.get("id") != self.scan_id and isinstance(scan.get("id"),str)):
@@ -1108,7 +1123,7 @@ class Session:
             if (not isinstance(request, dict) or request.get("token") != self.source.token
                     or not isinstance(request.get("id"), str) or not request["id"]):
                 if self.movie:
-                    self.stop_media()
+                    self.stop_media(keep_list=True)
                     self.arm = self.token()
                 return True
             if request["id"] != self.movie_id:
@@ -1124,7 +1139,7 @@ class Session:
                 self.movie.pause(request.get("paused") is True)
                 self.source.frame = self.movie.poll()
             except ValueError as exc:
-                self.stop_media()
+                self.stop_media(keep_list=True)
                 self.arm = self.token()
                 self.media_error = str(exc)
             return True
@@ -1322,6 +1337,9 @@ class Session:
                                   "frame_ms": self.coordinator.last_ms if self.coordinator else None},
                   "rig": self.catalogue, "source": {**self.source.status(requires_source),
                             "input": self.plan.stream_input if requires_source else None,
+                            "listing": self.shared_id,
+                            "senders": [name[:80] for name,_ in self.shared.items] if self.shared else [],
+                            "shared": self.shared.message if self.shared else "",
                             "cameras": [name[:80] for name,_ in self.cameras.items] if self.cameras else [],
                             "scan": self.cameras.message if self.cameras else "",
                             "port": self.media_port, "error": self.media_error,

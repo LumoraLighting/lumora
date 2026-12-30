@@ -52,7 +52,8 @@
     Crop is left, top, width, height. Turn uses degrees. Move uses stage fractions.
   </div>
   <div id="fileMedia" hidden>
-    <div class="row"><label>Input <select id="movieInput"><option value="file">File</option><option value="camera">Camera</option><option value="network">Network</option></select></label>
+    <div class="row"><label>Input <select id="movieInput"><option value="file">File</option><option value="camera">Camera</option><option value="shared">Syphon / Spout</option><option value="network">Network</option></select></label>
+    <button id="listShared">List shared pictures</button><select id="shared" aria-label="Shared picture"></select><span id="sharedStatus"></span>
     <button id="listCameras">List cameras</button><select id="cameras" aria-label="Camera"></select><span id="scan"></span>
     <label>Live URL <input id="liveUrl" type="password" autocomplete="off" placeholder="rtsp, srt or udp"></label></div>
     <div class="row"><label>Local path <input id="moviePath" placeholder="Absolute file path"></label>
@@ -310,6 +311,10 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       editor.value=JSON.stringify(m,null,2);editor.dispatchEvent(new Event("input"));
     }catch(error){tell(error.message);}
   };
+  $("listShared").onclick=()=>{
+    if(validated()&&shows?.source?.required)
+      lumora.set({_session_shared:{token:shows.source.token,id:newToken()}});
+  };
   $("listCameras").onclick=()=>{
     if(validated()&&shows?.source?.required)
       lumora.set({_session_cameras:{token:shows.source.token,id:newToken()}});
@@ -323,7 +328,15 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       tell("Use a live address without credentials or query parameters");return;
     }
     if(input==="camera"&&$("cameras").selectedIndex<0){tell("List and select a camera");return;}
-    movie={token:shows.source.token,id:newToken(),input,address,camera:$("cameras").selectedIndex,
+    if(input==="shared"&&$("shared").selectedIndex<0){tell("List and select a shared picture");return;}
+    if(input==="shared"){
+      const max=shows.source.input==="multiple"?127:256;
+      if(["movieWidth","movieHeight"].some(id=>!Number.isInteger(+$(id).value)||+$(id).value<1||+$(id).value>max)){
+        tell("Choose shared output width and height from 1 to "+max+".");return;
+      }
+    }
+    movie={token:shows.source.token,id:newToken(),input,address,
+      listing:input==="shared"?shows.source.listing:undefined,sender:$("shared").selectedIndex,camera:$("cameras").selectedIndex,
       path:input==="file"?$("moviePath").value:"",
       width:+$("movieWidth").value,height:+$("movieHeight").value,
       seconds:+$("movieSeek").value,crop:crop?crop.split(",").map(Number):null,
@@ -345,6 +358,14 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("fileMedia").hidden=!["file","multiple"].includes($("streamInput").value);
     $("moviePlay").disabled=!validated()||!["file","multiple"].includes(source?.input);
     $("moviePause").disabled=!movie||movie.input!=="file"||movie.token!==source?.token;
+    $("sharedStatus").textContent=source?.shared??"";
+    const senders=source?.senders??[];
+    if($("shared").dataset.list!==JSON.stringify(senders)||$("shared").dataset.generation!==(source?.listing??"")){
+      $("shared").dataset.generation=source?.listing??"";
+      $("shared").dataset.list=JSON.stringify(senders);
+      $("shared").replaceChildren(...senders.map((name,i)=>new Option(name,String(i))));
+      $("shared").selectedIndex=-1;
+    }
     $("scan").textContent=source?.scan??"";
     const devices=source?.cameras??[];
     if($("cameras").dataset.list!==JSON.stringify(devices)){

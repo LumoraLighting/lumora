@@ -169,3 +169,16 @@ Do not enter passwords. Credentials, query parameters and fragments are
 rejected before launch. The address field is masked. Devices and URLs do
 not belong to saved mappings. Live reads replace the previous frame and
 do not queue for display. Stop before changing inputs.
+
+### Shared pictures
+Install syphon-python==0.2.0 on macOS 12+ with Python 3.10+ or
+SpoutGL==0.1.2 on Windows with Python 3.11+ in the plugin Python environment. Apply a file
+or named stream layer. Choose Syphon / Spout, List shared pictures, select
+the running sender, then Play. Choose up to 256 × 256 (127 × 127 in named
+mode). The input must be an 8-bit RGBA or BGRA texture up to 4096 per side.
+If a sender publishes no new frame for 1.25 seconds, its picture expires.
+Use a sender that publishes continuously, even for a still picture. Stop
+and playback errors keep the list. Choose Play again to restart. Listing
+again requires a new selection so a reordered list cannot substitute a sender.
+Other inputs
+work without either package. Tested with simulated senders only.
