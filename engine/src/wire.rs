@@ -1104,6 +1104,9 @@ pub struct Look {
     /// Those of the other masters that change something.
     #[serde(default)]
     pub masters: Levels,
+    /// Explicit show variable levels. Unset variables are at full.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variables: crate::effects::Variables,
     pub blackout: bool,
     /// See [`Do::Freeze`].
     pub freeze: bool,
