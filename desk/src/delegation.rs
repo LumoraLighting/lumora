@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lumora_engine::playback::Key;
 
-use crate::{hands::Values, palettes::Family};
+use crate::{hands::Values, history::Made, palettes::Family};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Request {
@@ -13,6 +13,8 @@ pub(crate) struct Request {
     pub designer: String,
     pub owner_account: Option<u64>,
     pub designer_account: u64,
+    /// Who asked. What is returned is a step of theirs.
+    pub asked: Made,
     pub family: Family,
     pub selection: Vec<String>,
     pub keys: BTreeSet<Key>,
