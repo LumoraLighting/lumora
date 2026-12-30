@@ -375,37 +375,43 @@ function designerSheet(body) {
   const cancel=button("Cancel",()=>{if(chosenRequest) run(`delegate cancel ${chosenRequest}`);},"finish");
   const finish=make("div","designer-finish");finish.append(done,cancel);
   const outcome=make("small");
+  const another=button("Open next assignment",()=>{
+    const next=(state.delegations??[]).find(actionable)?.id;
+    if(next){chosenRequest=next;requestSignature="";renderAssignments();}
+  },"finish");
   const tools=designerTools();
   const askFamily=sheetSelect("Delegate family",[["color","Color"],["position","Position"],["intensity","Intensity"],["beam","Beam"]]);
   const recipient=field("Designer account",{placeholder:"Designer (blank: sole Look user)"});
   const request=button("Delegate selected",()=>run(`delegate request ${askFamily.value}${recipient.value.trim()?" to "+recipient.value.trim():""}`));
   const grant=make("div","row");grant.append(askFamily,recipient,request);
-  assignment.append(assignList,finish,outcome,tools.e);
+  assignment.append(assignList,finish,outcome,another,tools.e);
   const scroll=make("div","scroll fixture-sheet-grid");
   const table=make("table");scroll.append(table);
   box.append(assignment,grant,controls,summary,count,scroll);body.append(box);
   const ownerOf=p=>p.owner===null?"Desk":p.owner;
   // Who may do what is Lumora's answer: `tools`, `may_done` and `may_cancel`.
   const actionable=r=>r.may_edit||r.may_done;
-  let byHand=false;
+  // Only the first assignment opens by itself. After that the shown one stays,
+  // also when it is over, so that no tap or drag lands on another.
+  let opened=false;
   const renderAssignments=()=>{
     const requests=state.delegations??[];
     const key=JSON.stringify(requests.map(r=>[r.id,r.family,r.programmer,r.designer,r.status,r.edited,r.time,r.may_edit,r.may_done]));
     if(requestSignature!==key){
       requestSignature=key;
       assignList.replaceChildren(new Option("Choose assignment",""),...requests.map(r=>new Option(`${r.family} · P${r.programmer} → ${r.designer} · ${r.status} (${r.edited} edits)${r.time?` · ${r.time.list_name??"deleted list"} cue ${r.time.cue??"deleted"} time ${r.time.up}/${r.time.down}${r.time.delay==null?"":` delay ${r.time.delay}`}`:""}`,r.id)));
-      const current=requests.find(r=>r.id===chosenRequest);
-      // An assignment opens by itself, also the next one when this one is over.
-      if(!current||current.status!=="pending"&&!byHand){
-        const next=requests.find(actionable)?.id;
-        chosenRequest=next??current?.id??"";
-        if(next) byHand=false;
+      if(!requests.some(r=>r.id===chosenRequest)) chosenRequest="";
+      if(!opened){
+        chosenRequest=requests.find(actionable)?.id??"";
+        opened=Boolean(chosenRequest);
       }
       assignList.value=chosenRequest;
     }
     const r=requests.find(r=>r.id===chosenRequest);
     tools.draw(r);
-    finish.hidden=r?.status!=="pending";
+    // Disabled rather than gone, so that nothing moves up under a finger.
+    finish.hidden=!opened;
+    another.hidden=r?.status==="pending"||!requests.some(actionable);
     done.disabled=!r?.may_done;cancel.disabled=!r?.may_cancel;
     setText(outcome,!r?"":r.status==="pending"
       ?(r.time&&!r.may_done&&r.may_edit?"Proposed cue times wait for the Done of the one who asked.":"")
@@ -413,7 +419,7 @@ function designerSheet(body) {
     grant.hidden=Boolean(state.you&&state.you.role!=="change");
     request.disabled=!state.selection?.length;
   };
-  assignList.addEventListener("change",()=>{chosenRequest=assignList.value;byHand=true;renderAssignments();});
+  assignList.addEventListener("change",()=>{chosenRequest=assignList.value;opened=true;renderAssignments();});
   const render=data=>{
     snapshot=data;
     if(!data){table.replaceChildren();setText(count,"Loading designer view…");return;}

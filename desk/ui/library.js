@@ -1094,6 +1094,7 @@ function designerTools() {
 
   e.append(gels, values, effects, times);
   let built = "";
+  let cuesFor = ""; // the assignment that the cue was chosen for
   const fillCues = filled(cue, (n) => new Option(`Cue ${n}`, n));
   /** `request` is the chosen assignment, or nothing. */
   const draw = (request) => {
@@ -1130,7 +1131,11 @@ function designerTools() {
         row.f.set(level === null ? 0 : (level / FULL) * 100, level === null ? "–" : undefined);
       }
     }
-    fillCues(r.cues);
+    // The chosen cue stays when the cues change, and is cleared if it is gone.
+    const was = cue.value;
+    const same = cuesFor === r.id;
+    cuesFor = r.id;
+    if (fillCues(r.cues) || !same) cue.value = !same ? r.cues[0] ?? "" : r.cues.includes(was) ? was : "";
     setText(proposed, r.time
       ? `Proposed for cue ${r.time.cue ?? "(deleted)"}: up ${r.time.up} s, down ${r.time.down} s${r.time.delay == null ? "" : `, delay ${r.time.delay} s`}. The one who asked takes it with Done.`
       : "No cue changes until the one who asked takes the times with Done.");

@@ -10,6 +10,8 @@ use lumora_desk::canvas::Page;
 use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::users::{order, Users};
 use lumora_desk::web::{serve, Call};
+use lumora_engine::profile::Profile;
+use lumora_engine::rig::{Rig, Units};
 use serde_json::{json, Value};
 
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
@@ -827,5 +829,52 @@ fn a_designer_is_given_the_tools_of_their_own_assignment() {
     let dee = given(&mut r, "Dee")[0].clone();
     assert_eq!(dee["status"], "returned");
     assert!(dee.get("tools").is_none());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn the_fader_of_a_designer_changes_what_is_previewed() {
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("ui-designer-fader");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("colour/books")).unwrap();
+    let book = include_str!("../../gels/examples.json");
+    std::fs::write(home.join("colour/books/examples.json"), book).unwrap();
+    let (users, _) = Users::open(&home);
+    for words in ["add Kim change", "add Dee look"] {
+        users.order(order(words).unwrap().unwrap()).unwrap();
+    }
+    // Emitters that mix, as the fader does nothing for flags.
+    let profile = include_str!("../../profiles/generic-rgbw.json");
+    let rig = Rig {
+        units: Units::new(),
+        types: [("rgbw".to_string(), Profile::loads(profile).unwrap())]
+            .into_iter()
+            .collect(),
+    };
+    let mut r = Runner::open(rig, "[]", 0).unwrap();
+    assert!(r.follow_colours(Some(&home.join("show.json"))).is_empty());
+    r.set_users(users);
+    run(&mut r, 0, &["patch 1 rgbw 1.1"]);
+    let tell = |r: &mut Runner, user: &str, right, line: &str| {
+        let lines = [line.to_string()];
+        r.work_as(user, "192.168.1.20", right, None, &lines)
+            .unwrap();
+    };
+    for line in ["Fixture 1", "Fixture 1 Color Delegate To Dee Please"] {
+        tell(&mut r, "Kim", Right::Change, line);
+    }
+    let given = |r: &mut Runner| {
+        let view = r.as_user("Dee", "192.168.1.20", false, |r| r.view(0));
+        view.unwrap().unwrap()["delegations"][0].clone()
+    };
+    let id = given(&mut r)["id"].as_str().unwrap().to_string();
+    let mut at = |percent: u8| {
+        let line = format!("delegate blend {id} {percent} Examples EX3");
+        tell(&mut r, "Dee", Right::Look, &line);
+        given(&mut r)["values"].clone()
+    };
+    let (brightest, best) = (at(0), at(100));
+    assert_ne!(brightest, best);
+    assert_eq!(at(0), brightest);
     std::fs::remove_dir_all(home).unwrap();
 }
