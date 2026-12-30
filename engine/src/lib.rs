@@ -25,6 +25,7 @@ pub mod news;
 pub mod offer;
 pub mod output;
 pub mod patch;
+pub mod pixelwire;
 pub mod playback;
 pub mod profile;
 pub mod rig;
